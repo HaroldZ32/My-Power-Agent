@@ -469,3 +469,120 @@ fn mcp_exposes_channel_and_runs_concurrent_calls() {
         "from 2"
     );
 }
+
+#[test]
+fn mcp_handles_empty_env_fallback_null_arguments_and_version_negotiation() {
+    let fixture = Fixture::new();
+    let path = fixture.root.join("agent-3.json");
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut credentials = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)
+        .unwrap();
+    write!(
+        credentials,
+        "{}",
+        json!({"agent_id":"3","token":token("3")})
+    )
+    .unwrap();
+    let mut child = Command::new(BIN)
+        .arg("mcp")
+        .env("AGENT_CHANNEL_ID", "")
+        .env("AGENT_CHANNEL_TOKEN", "")
+        .env("AGENT_CHANNEL_STATE_DIR", fixture.root.join("s"))
+        .env("AGENT_CHANNEL_CREDENTIALS_FILE", &path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let input = child.stdin.take().unwrap();
+    let output = BufReader::new(child.stdout.take().unwrap());
+    let mut mcp = Mcp {
+        child,
+        input,
+        output,
+        id: 0,
+    };
+    let initialized = mcp.request(
+        "initialize",
+        json!({
+            "protocolVersion":"2026-07-28","capabilities":{},"clientInfo":{"name":"pi","version":"1.7.0"}
+        }),
+    );
+    assert_eq!(initialized["result"]["protocolVersion"], "2025-11-25");
+    writeln!(
+        mcp.input,
+        "{}",
+        json!({"jsonrpc":"2.0","method":"notifications/initialized"})
+    )
+    .unwrap();
+    let omitted_args = mcp.request("tools/call", json!({"name":"whoami"}));
+    assert_eq!(omitted_args["result"]["structuredContent"]["agent_id"], "3");
+    let null_args = mcp.request("tools/call", json!({"name":"inbox","arguments":null}));
+    assert_eq!(null_args["result"]["isError"], false);
+    assert_eq!(null_args["result"]["structuredContent"]["pending"], 0);
+}
+
+#[test]
+fn pi_plugin_manifests_and_extension_bridge() {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let pi_dir = manifest_dir.join("plugins/pi");
+
+    let pkg: Value =
+        serde_json::from_slice(&fs::read(pi_dir.join("package.json")).unwrap()).unwrap();
+    assert_eq!(pkg["version"], env!("CARGO_PKG_VERSION"));
+    let extensions = pkg["pi"]["extensions"].as_array().unwrap();
+    assert!(!extensions.is_empty());
+    let entry = pi_dir.join(extensions[0].as_str().unwrap());
+    assert!(
+        entry.is_file(),
+        "missing Pi extension entry: {}",
+        entry.display()
+    );
+
+    let mcp_cfg: Value =
+        serde_json::from_slice(&fs::read(pi_dir.join("mcp.json")).unwrap()).unwrap();
+    let server = &mcp_cfg["mcpServers"]["agent_channel"];
+    assert_eq!(server["command"], "agent-channel");
+    assert_eq!(server["args"], json!(["mcp"]));
+    assert!(
+        server["timeout"].as_u64().unwrap_or(0) >= 75,
+        "Pi MCP timeout must exceed 70s server wait"
+    );
+
+    let Ok(node_check) = Command::new("node").arg("--version").output() else {
+        return;
+    };
+    if !node_check.status.success() {
+        return;
+    }
+
+    let fixture = Fixture::new();
+    use std::os::unix::fs::OpenOptionsExt;
+    let write_cred = |agent: &str| {
+        let path = fixture.root.join(format!("pi-agent-{agent}.json"));
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+            .unwrap();
+        write!(file, "{}", json!({"agent_id":agent,"token":token(agent)})).unwrap();
+        path
+    };
+    let cred1 = write_cred("1");
+    let cred2 = write_cred("2");
+
+    let status = Command::new("node")
+        .arg(manifest_dir.join("tests/pi_extension.mjs"))
+        .arg(&entry)
+        .arg(BIN)
+        .arg(fixture.root.join("s"))
+        .arg(&cred1)
+        .arg(&cred2)
+        .status()
+        .unwrap();
+    assert!(status.success(), "Pi extension integration test failed");
+}

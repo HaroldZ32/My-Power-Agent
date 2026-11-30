@@ -311,10 +311,10 @@ pub async fn serve(directory: &Path) -> MainResult<()> {
             "tools/list" => rpc_result(id, json!({"tools":tools})),
             "tools/call" => {
                 let name = params["name"].as_str().unwrap_or_default();
-                let args = params
-                    .get("arguments")
-                    .cloned()
-                    .unwrap_or_else(|| json!({}));
+                let args = match params.get("arguments") {
+                    None | Some(Value::Null) => json!({}),
+                    Some(value) => value.clone(),
+                };
                 let definition = tools.iter().find(|tool| tool["name"] == name);
                 if let Some((definition, args)) = definition.zip(args.as_object()) {
                     if !args
@@ -367,8 +367,12 @@ pub async fn serve(directory: &Path) -> MainResult<()> {
 }
 
 fn credentials() -> MainResult<(Option<String>, Option<String>)> {
-    let agent = std::env::var("AGENT_CHANNEL_ID").ok();
-    let token = std::env::var("AGENT_CHANNEL_TOKEN").ok();
+    let agent = std::env::var("AGENT_CHANNEL_ID")
+        .ok()
+        .filter(|value| !value.is_empty());
+    let token = std::env::var("AGENT_CHANNEL_TOKEN")
+        .ok()
+        .filter(|value| !value.is_empty());
     if agent.is_some() && token.is_some() {
         return Ok((agent, token));
     }

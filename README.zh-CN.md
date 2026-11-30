@@ -78,7 +78,7 @@ Tokio 处理套接字和事件等待，单独的 SQLite 写入线程使用 WAL �
 ## 工程与插件
 
 - [MemOS 通用管理接口文档（TUI / GUI 共享）](docs/memory-api.md)
-- [DSH、Codex 与 AGY 插件](docs/harnesses.md)
+- [DSH、Codex、AGY 与 Pi 插件](docs/harnesses.md)
 - [GitHub 分支与发布流程](docs/github.md)
 - [Agent 工程指南](AGENT.md)
 

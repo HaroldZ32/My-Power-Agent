@@ -13,7 +13,7 @@ cargo build --release --locked
 target/release/agent-channel serve --roster roster.json
 ```
 
-Each harness needs the same state directory and its own credential. See [DSH, Codex, and AGY setup](docs/harnesses.md) for plugin installation and tool calls.
+Each harness needs the same state directory and its own credential. See [DSH, Codex, AGY, and Pi setup](docs/harnesses.md) for plugin installation and tool calls.
 
 ## Delivery and meetings
 

@@ -26,7 +26,8 @@ jobs:
           cargo_version="$(cargo metadata --no-deps --locked --format-version 1 | jq -er '.packages[] | select(.name == "agent-channel").version')"
           codex_version="$(jq -er .version plugins/codex/.codex-plugin/plugin.json)"
           agy_version="$(jq -er .version plugins/agy/plugin.json)"
-          [[ "$TAG" == "v$cargo_version" && "$TAG" == "v$codex_version" && "$TAG" == "v$agy_version" ]]
+          pi_version="$(jq -er .version plugins/pi/package.json)"
+          [[ "$TAG" == "v$cargo_version" && "$TAG" == "v$codex_version" && "$TAG" == "v$agy_version" && "$TAG" == "v$pi_version" ]]
 
   package:
     needs: validate-tag
