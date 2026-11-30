@@ -5,8 +5,8 @@ Describe the behavior changed and link the issue if there is one.
 
 ## Verification / 验证
 
-List the commands and results. For harness changes, identify the DSH or Codex version and the tool calls exercised.
-记录验证命令和结果。涉及 harness 时，写明 DSH 或 Codex 版本及实测工具调用。
+List the commands and results. For harness changes, identify the DSH, Codex, or AGY version and the tool calls exercised.
+记录验证命令和结果。涉及 harness 时，写明 DSH、Codex 或 AGY 版本及实测工具调用。
 
 ## Compatibility / 兼容性
 

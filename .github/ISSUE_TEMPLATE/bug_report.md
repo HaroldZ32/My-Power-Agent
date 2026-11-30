@@ -5,7 +5,7 @@ about: Report a reproducible channel or harness issue
 
 ## Environment / 环境
 
-OS, agent-channel version, and DSH or Codex version when applicable.
+OS, agent-channel version, and DSH, Codex, or AGY version when applicable.
 
 ## Reproduction / 复现
 
