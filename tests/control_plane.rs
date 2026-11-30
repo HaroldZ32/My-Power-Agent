@@ -15,8 +15,8 @@ use agent_channel::orchestrator::exec::{
     has_live_pgid_member, BashStartRequest, ExecClient, EXEC_SOCK_FILE,
 };
 use agent_channel::orchestrator::{
-    HarnessKind, HireLaunchContext, HookFuture, ManagedPaths, OrchestratorHooks, OrchestratorState,
-    SkeletonOrchestratorHooks,
+    GitSyncAction, HarnessKind, HireLaunchContext, HookFuture, ManagedPaths, OrchestratorHooks,
+    OrchestratorState, SkeletonOrchestratorHooks,
 };
 use agent_channel::store::{sha256_hex, ControlCommand, Store, Wake};
 use axum::routing::post;
@@ -1683,8 +1683,17 @@ struct HttpDaemonProcess {
 
 impl HttpDaemonProcess {
     fn spawn_serve(state_dir: &Path, memory_dir: &Path, data_dir: &Path) -> Self {
-        let mut child = Command::new(BIN)
-            .arg("--state-dir")
+        Self::spawn_serve_with_path(state_dir, memory_dir, data_dir, None)
+    }
+
+    fn spawn_serve_with_path(
+        state_dir: &Path,
+        memory_dir: &Path,
+        data_dir: &Path,
+        path_override: Option<&std::ffi::OsStr>,
+    ) -> Self {
+        let mut cmd = Command::new(BIN);
+        cmd.arg("--state-dir")
             .arg(state_dir)
             .arg("serve")
             .arg("--memory-dir")
@@ -1695,9 +1704,11 @@ impl HttpDaemonProcess {
             .arg("127.0.0.1:0")
             .env_remove("AGENT_MEMORY_DIR")
             .env_remove("MPA_DATA_DIR")
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
+            .stderr(Stdio::piped());
+        if let Some(p) = path_override {
+            cmd.env("PATH", p);
+        }
+        let mut child = cmd.spawn().unwrap();
         let mut line = String::new();
         BufReader::new(child.stderr.take().unwrap())
             .read_line(&mut line)
@@ -1955,6 +1966,24 @@ impl WsTestClient {
     }
 }
 
+fn create_stub_harness_bin_dir(root: &Path, names: &[&str]) -> std::ffi::OsString {
+    use std::os::unix::fs::PermissionsExt;
+    let stub_dir = root.join("stub-bin");
+    fs::create_dir_all(&stub_dir).unwrap();
+    for name in names {
+        let bin_path = stub_dir.join(name);
+        fs::write(&bin_path, "#!/bin/sh\nexit 0\n").unwrap();
+        let mut perms = fs::metadata(&bin_path).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&bin_path, perms).unwrap();
+    }
+    let mut paths = vec![stub_dir];
+    if let Some(existing) = std::env::var_os("PATH") {
+        paths.extend(std::env::split_paths(&existing));
+    }
+    std::env::join_paths(paths).unwrap()
+}
+
 fn run_cli_cmd(
     bin: &str,
     state_dir: &Path,
@@ -1962,8 +1991,19 @@ fn run_cli_cmd(
     data_dir: &Path,
     args: &[&str],
 ) -> std::process::Output {
-    Command::new(bin)
-        .arg("--state-dir")
+    run_cli_cmd_with_path(bin, state_dir, memory_dir, data_dir, args, None)
+}
+
+fn run_cli_cmd_with_path(
+    bin: &str,
+    state_dir: &Path,
+    memory_dir: &Path,
+    data_dir: &Path,
+    args: &[&str],
+    path_override: Option<&std::ffi::OsStr>,
+) -> std::process::Output {
+    let mut cmd = Command::new(bin);
+    cmd.arg("--state-dir")
         .arg(state_dir)
         .arg("--memory-dir")
         .arg(memory_dir)
@@ -1972,9 +2012,11 @@ fn run_cli_cmd(
         .args(args)
         .env("AGENT_CHANNEL_BIN", BIN)
         .env_remove("AGENT_MEMORY_DIR")
-        .env_remove("MPA_DATA_DIR")
-        .output()
-        .unwrap()
+        .env_remove("MPA_DATA_DIR");
+    if let Some(p) = path_override {
+        cmd.env("PATH", p);
+    }
+    cmd.output().unwrap()
 }
 
 #[tokio::test]
@@ -2014,7 +2056,13 @@ async fn standalone_admin_serve_returns_503_for_control_plane_routes() {
 #[tokio::test]
 async fn http_and_uds_rest_control_plane_bearer_auth_and_full_lifecycle() {
     let ws = TempWorkspace::new("rest-full");
-    let daemon = HttpDaemonProcess::spawn_serve(&ws.state_dir(), &ws.memory_dir(), &ws.data_dir());
+    let stub_path = create_stub_harness_bin_dir(&ws.root, &["dsh", "codex", "agy", "pi"]);
+    let daemon = HttpDaemonProcess::spawn_serve_with_path(
+        &ws.state_dir(),
+        &ws.memory_dir(),
+        &ws.data_dir(),
+        Some(stub_path.as_os_str()),
+    );
 
     // 1. Missing / wrong Bearer token rejected with 401
     let no_auth = AdminClient::connect_http(&daemon.http_url, None).unwrap();
@@ -2550,26 +2598,29 @@ async fn auto_daemon_launch_stale_socket_recovery_and_concurrent_race() {
 #[tokio::test]
 async fn compiled_mpa_project_and_mpa_agent_cli_e2e() {
     let ws = TempWorkspace::new("cli-e2e");
+    let stub_path = create_stub_harness_bin_dir(&ws.root, &["dsh", "codex", "agy", "pi"]);
     let _guard = AutoLaunchedDaemonGuard {
         state_dir: ws.state_dir(),
     };
 
     // 1. mpa_agent spawn rejects ID "0", succeeds for "1" & "2" (auto-launching daemon)
-    let spawn0 = run_cli_cmd(
+    let spawn0 = run_cli_cmd_with_path(
         MPA_AGENT_BIN,
         &ws.state_dir(),
         &ws.memory_dir(),
         &ws.data_dir(),
         &["spawn", "--id", "0", "--name", "Zero"],
+        Some(stub_path.as_os_str()),
     );
     assert!(!spawn0.status.success());
 
-    let spawn1 = run_cli_cmd(
+    let spawn1 = run_cli_cmd_with_path(
         MPA_AGENT_BIN,
         &ws.state_dir(),
         &ws.memory_dir(),
         &ws.data_dir(),
         &["--json", "spawn", "--id", "1", "--name", "Alice"],
+        Some(stub_path.as_os_str()),
     );
     assert!(
         spawn1.status.success(),
@@ -3502,4 +3553,712 @@ async fn daemon_exec_sock_persistence_heartbeat_fire_guard_and_reconcile() {
         .unwrap();
     assert_eq!(stale_rec.status, "killed");
     assert!(stale_rec.finished_ms.is_some());
+}
+
+#[tokio::test]
+async fn m3_2_git_hub_isolation_grants_apply_and_conflict_abort() {
+    let h = InProcessHarness::new("m3-2-grants", 16);
+    h.cp.spawn_agent("1", "Leader").await.unwrap();
+    h.cp.spawn_agent("2", "Peer").await.unwrap();
+
+    // Non-git directory gets auto-initialized and bare hub has no external origin remote
+    let repo = h._ws.repo_dir("proj-grants");
+    let proj =
+        h.cp.create_project("proj-grants", &repo, false)
+            .await
+            .unwrap();
+    let hub_origin_check = Command::new("git")
+        .arg("-C")
+        .arg(&proj.hub_git_path)
+        .args(["remote", "get-url", "origin"])
+        .output()
+        .unwrap();
+    assert!(!hub_origin_check.status.success());
+
+    // Dirty ZZZ is rejected without --snapshot and accepted with --snapshot
+    let dirty_repo = h._ws.repo_dir("proj-dirty");
+    assert!(Command::new("git")
+        .arg("-C")
+        .arg(&dirty_repo)
+        .args(["init"])
+        .status()
+        .unwrap()
+        .success());
+    assert!(Command::new("git")
+        .arg("-C")
+        .arg(&dirty_repo)
+        .args(["add", "README.md"])
+        .status()
+        .unwrap()
+        .success());
+    assert!(Command::new("git")
+        .arg("-C")
+        .arg(&dirty_repo)
+        .args([
+            "-c",
+            "user.name=Init",
+            "-c",
+            "user.email=init@local",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-m",
+            "init",
+        ])
+        .status()
+        .unwrap()
+        .success());
+    fs::write(dirty_repo.join("untracked.txt"), "dirty\n").unwrap();
+    assert_eq!(
+        h.cp.create_project("proj-dirty", &dirty_repo, false)
+            .await
+            .unwrap_err()
+            .code(),
+        "working tree has uncommitted changes; commit/stash first or pass --snapshot"
+    );
+    h.cp.create_project("proj-dirty", &dirty_repo, true)
+        .await
+        .unwrap();
+
+    let hire1 =
+        h.cp.hire_agent(HireAgentRequest {
+            agent_id: "1".into(),
+            project_name: "proj-grants".into(),
+            harness: HarnessKind::Codex,
+            is_leader: true,
+            role: "leader".into(),
+            model: None,
+            sub_model: None,
+        })
+        .await
+        .unwrap();
+    let hire2 =
+        h.cp.hire_agent(HireAgentRequest {
+            agent_id: "2".into(),
+            project_name: "proj-grants".into(),
+            harness: HarnessKind::Dsh,
+            is_leader: false,
+            role: "worker".into(),
+            model: None,
+            sub_model: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(hire1.branch_name, "mpa/agent-1");
+    assert_eq!(hire2.branch_name, "mpa/agent-2");
+
+    // Agent 1 and Agent 2 commit and push work to hub.git
+    fs::write(hire1.workspace_path.join("a1.txt"), "one\n").unwrap();
+    assert!(Command::new("git")
+        .arg("-C")
+        .arg(&hire1.workspace_path)
+        .args(["add", "a1.txt"])
+        .status()
+        .unwrap()
+        .success());
+    assert!(Command::new("git")
+        .arg("-C")
+        .arg(&hire1.workspace_path)
+        .args([
+            "-c",
+            "user.name=A1",
+            "-c",
+            "user.email=a1@local",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-m",
+            "a1 feature",
+        ])
+        .status()
+        .unwrap()
+        .success());
+    h.cp.mpa_git_sync("1", GitSyncAction::Push, None)
+        .await
+        .unwrap();
+
+    fs::write(hire2.workspace_path.join("a2.txt"), "two\n").unwrap();
+    assert!(Command::new("git")
+        .arg("-C")
+        .arg(&hire2.workspace_path)
+        .args(["add", "a2.txt"])
+        .status()
+        .unwrap()
+        .success());
+    assert!(Command::new("git")
+        .arg("-C")
+        .arg(&hire2.workspace_path)
+        .args([
+            "-c",
+            "user.name=A2",
+            "-c",
+            "user.email=a2@local",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-m",
+            "a2 feature",
+        ])
+        .status()
+        .unwrap()
+        .success());
+    h.cp.mpa_git_sync("2", GitSyncAction::Push, None)
+        .await
+        .unwrap();
+
+    // 1. Apply without grant must fail with git_grant_required
+    let no_grant =
+        h.cp.apply_project_branch("proj-grants", "mpa/agent-1")
+            .await
+            .unwrap_err();
+    assert_eq!(no_grant.code(), "git_grant_required");
+
+    // 2. Non-leader cannot call mpa_git_request_merge (either via ControlPlane or channel op)
+    let non_leader_err =
+        h.cp.mpa_git_request_merge("2", None, "Merge peer 2", true, None)
+            .await
+            .unwrap_err();
+    assert_eq!(non_leader_err.code(), "only_leader_can_ask_human");
+    let non_leader_ch = h
+        .channel_op(
+            "2",
+            json!({"op": "mpa_git_request_merge", "summary": "Merge peer 2"}),
+        )
+        .await;
+    assert_eq!(non_leader_ch["ok"], false);
+    assert_eq!(non_leader_ch["error"], "only_leader_can_ask_human");
+
+    // 3. Leader requests merge via channel op & ControlPlane, answer with grant-once
+    let req_ch = h
+        .channel_op(
+            "1",
+            json!({
+                "op": "mpa_git_request_merge",
+                "summary": "Apply agent 1 changes",
+                "blocking": true,
+                "request_id": "merge-req-1",
+            }),
+        )
+        .await;
+    assert_eq!(req_ch["ok"], true, "{req_ch}");
+    assert_eq!(req_ch["branch"], "mpa/agent-1");
+    let qid1 = req_ch["question_id"].as_str().unwrap().to_owned();
+
+    let qs = h.cp.list_questions("proj-grants", None).await.unwrap();
+    assert_eq!(qs.len(), 1);
+    assert_eq!(qs[0].kind, "git_merge");
+    let meta = qs[0].metadata.as_ref().unwrap();
+    assert_eq!(meta["operation"], "merge_to_origin");
+    assert_eq!(meta["branch"], "mpa/agent-1");
+    assert_eq!(meta["blocking"], true);
+
+    h.cp.answer_question(
+        "proj-grants",
+        &qid1,
+        "Approved once",
+        Some(("apply".into(), None)),
+        None,
+    )
+    .await
+    .unwrap();
+
+    // First apply succeeds and consumes the once-grant
+    let applied1 =
+        h.cp.apply_project_branch("proj-grants", "mpa/agent-1")
+            .await
+            .unwrap();
+    assert_eq!(applied1["applied"], true);
+    assert_eq!(applied1["grant"]["used"], true);
+    assert_eq!(fs::read_to_string(repo.join("a1.txt")).unwrap(), "one\n");
+
+    // Second apply fails because once-grant was consumed
+    let second_err =
+        h.cp.apply_project_branch("proj-grants", "mpa/agent-1")
+            .await
+            .unwrap_err();
+    assert_eq!(second_err.code(), "git_grant_required");
+
+    // 4. Branch-scoped grant allows matching branch repeatedly and rejects mismatched branch
+    let req2 =
+        h.cp.mpa_git_request_merge("1", Some("mpa/agent-2"), "Apply agent 2", false, None)
+            .await
+            .unwrap();
+    let qid2 = req2["question_id"].as_str().unwrap().to_owned();
+    h.cp.answer_question(
+        "proj-grants",
+        &qid2,
+        "Approved branch 2",
+        None,
+        Some(("merge_to_origin".into(), "mpa/agent-2".into())),
+    )
+    .await
+    .unwrap();
+
+    let mismatch_err =
+        h.cp.apply_project_branch("proj-grants", "mpa/agent-1")
+            .await
+            .unwrap_err();
+    assert_eq!(mismatch_err.code(), "git_grant_required");
+
+    let applied2 =
+        h.cp.apply_project_branch("proj-grants", "mpa/agent-2")
+            .await
+            .unwrap();
+    assert_eq!(applied2["applied"], true);
+    assert_eq!(applied2["grant"]["scope"], "branch");
+    assert_eq!(fs::read_to_string(repo.join("a2.txt")).unwrap(), "two\n");
+
+    // Branch grant remains reusable on subsequent commits to mpa/agent-2
+    fs::write(hire2.workspace_path.join("a2_v2.txt"), "two-v2\n").unwrap();
+    assert!(Command::new("git")
+        .arg("-C")
+        .arg(&hire2.workspace_path)
+        .args(["add", "a2_v2.txt"])
+        .status()
+        .unwrap()
+        .success());
+    assert!(Command::new("git")
+        .arg("-C")
+        .arg(&hire2.workspace_path)
+        .args([
+            "-c",
+            "user.name=A2",
+            "-c",
+            "user.email=a2@local",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-m",
+            "a2 v2",
+        ])
+        .status()
+        .unwrap()
+        .success());
+    h.cp.mpa_git_sync("2", GitSyncAction::Push, None)
+        .await
+        .unwrap();
+    let applied2_again =
+        h.cp.apply_project_branch("proj-grants", "mpa/agent-2")
+            .await
+            .unwrap();
+    assert_eq!(applied2_again["applied"], true);
+    assert_eq!(
+        fs::read_to_string(repo.join("a2_v2.txt")).unwrap(),
+        "two-v2\n"
+    );
+
+    // 5. Conflict during apply runs git merge --abort leaving ZZZ clean and does NOT consume once grant
+    fs::write(repo.join("README.md"), "origin conflict edit\n").unwrap();
+    assert!(Command::new("git")
+        .arg("-C")
+        .arg(&repo)
+        .args(["add", "README.md"])
+        .status()
+        .unwrap()
+        .success());
+    assert!(Command::new("git")
+        .arg("-C")
+        .arg(&repo)
+        .args([
+            "-c",
+            "user.name=Orig",
+            "-c",
+            "user.email=orig@local",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-m",
+            "origin conflict",
+        ])
+        .status()
+        .unwrap()
+        .success());
+
+    fs::write(
+        hire1.workspace_path.join("README.md"),
+        "agent1 conflict edit\n",
+    )
+    .unwrap();
+    assert!(Command::new("git")
+        .arg("-C")
+        .arg(&hire1.workspace_path)
+        .args(["add", "README.md"])
+        .status()
+        .unwrap()
+        .success());
+    assert!(Command::new("git")
+        .arg("-C")
+        .arg(&hire1.workspace_path)
+        .args([
+            "-c",
+            "user.name=A1",
+            "-c",
+            "user.email=a1@local",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-m",
+            "agent1 conflict",
+        ])
+        .status()
+        .unwrap()
+        .success());
+    h.cp.mpa_git_sync("1", GitSyncAction::Push, None)
+        .await
+        .unwrap();
+
+    let req_conflict =
+        h.cp.mpa_git_request_merge(
+            "1",
+            Some("mpa/agent-1"),
+            "Apply conflicting readme",
+            true,
+            None,
+        )
+        .await
+        .unwrap();
+    let qid_c = req_conflict["question_id"].as_str().unwrap().to_owned();
+    h.cp.answer_question(
+        "proj-grants",
+        &qid_c,
+        "Try conflict",
+        Some(("merge_to_origin".into(), Some("mpa/agent-1".into()))),
+        None,
+    )
+    .await
+    .unwrap();
+
+    let conflict_err =
+        h.cp.apply_project_branch("proj-grants", "mpa/agent-1")
+            .await
+            .unwrap_err();
+    assert!(
+        conflict_err.to_string().contains("aborted"),
+        "{conflict_err}"
+    );
+    let merge_head_out = Command::new("git")
+        .arg("-C")
+        .arg(&repo)
+        .args(["rev-parse", "-q", "--verify", "MERGE_HEAD"])
+        .output()
+        .unwrap();
+    assert!(!merge_head_out.status.success(), "MERGE_HEAD left behind!");
+    let porcelain_out = Command::new("git")
+        .arg("-C")
+        .arg(&repo)
+        .args(["status", "--porcelain"])
+        .output()
+        .unwrap();
+    assert!(
+        String::from_utf8_lossy(&porcelain_out.stdout)
+            .trim()
+            .is_empty(),
+        "ZZZ dirty after failed merge"
+    );
+
+    // The once grant for mpa/agent-1 must still be unused after failed merge
+    let check_after =
+        h.cp.check_git_grant("proj-grants", "apply", Some("mpa/agent-1"))
+            .await
+            .unwrap();
+    assert_eq!(check_after["allowed"], true);
+    assert_eq!(check_after["grant"]["scope"], "once");
+    assert_eq!(check_after["grant"]["used"], false);
+}
+
+#[tokio::test]
+async fn m3_2_fire_git_guards_and_peer_git_sync() {
+    let h = InProcessHarness::new("m3-2-fire-sync", 16);
+    let mut rx = h.cp.subscribe_events();
+
+    h.cp.spawn_agent("1", "Leader").await.unwrap();
+    h.cp.spawn_agent("2", "Peer").await.unwrap();
+    let repo = h._ws.repo_dir("proj-sync");
+    let proj =
+        h.cp.create_project("proj-sync", &repo, false)
+            .await
+            .unwrap();
+
+    let hire1 =
+        h.cp.hire_agent(HireAgentRequest {
+            agent_id: "1".into(),
+            project_name: "proj-sync".into(),
+            harness: HarnessKind::Codex,
+            is_leader: true,
+            role: "leader".into(),
+            model: None,
+            sub_model: None,
+        })
+        .await
+        .unwrap();
+    let hire2 =
+        h.cp.hire_agent(HireAgentRequest {
+            agent_id: "2".into(),
+            project_name: "proj-sync".into(),
+            harness: HarnessKind::Pi,
+            is_leader: false,
+            role: "worker".into(),
+            model: None,
+            sub_model: None,
+        })
+        .await
+        .unwrap();
+
+    // Dirty worktree blocks fire
+    fs::write(hire1.workspace_path.join("wip.txt"), "dirty\n").unwrap();
+    let dirty_fire = h.cp.fire_agent("1", false).await.unwrap_err();
+    assert!(dirty_fire
+        .code()
+        .contains("git_workspace_not_clean:dirty=1"));
+
+    // Unpushed commit blocks fire
+    assert!(Command::new("git")
+        .arg("-C")
+        .arg(&hire1.workspace_path)
+        .args(["add", "wip.txt"])
+        .status()
+        .unwrap()
+        .success());
+    assert!(Command::new("git")
+        .arg("-C")
+        .arg(&hire1.workspace_path)
+        .args([
+            "-c",
+            "user.name=A1",
+            "-c",
+            "user.email=a1@local",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-m",
+            "wip commit",
+        ])
+        .status()
+        .unwrap()
+        .success());
+    let unpushed_fire = h.cp.fire_agent("1", false).await.unwrap_err();
+    assert!(unpushed_fire.code().contains("unpushed=1"));
+
+    // Pushed-but-unmerged commit blocks fire, emits git_synced event
+    let pushed =
+        h.cp.mpa_git_sync("1", GitSyncAction::Push, None)
+            .await
+            .unwrap();
+    assert!(pushed.updated);
+    let mut saw_git_synced = false;
+    while let Ok(ev) = rx.try_recv() {
+        if ev.kind == "git_synced" && ev.agent_id.as_deref() == Some("1") {
+            saw_git_synced = true;
+        }
+    }
+    assert!(saw_git_synced, "expected git_synced event on EventBus");
+
+    let unmerged_fire = h.cp.fire_agent("1", false).await.unwrap_err();
+    assert!(unmerged_fire.code().contains("unmerged=1"));
+
+    // Agent 2 inspects status, fetches & merges Agent 1's branch via hub.git
+    let st2 = h.cp.mpa_git_status("2").await.unwrap();
+    assert!(st2.status.origin_matches_hub);
+    assert!(st2.status.hub_branches.iter().any(|b| b == "mpa/agent-1"));
+
+    h.cp.mpa_git_sync("2", GitSyncAction::Fetch, Some("mpa/agent-1"))
+        .await
+        .unwrap();
+    h.cp.mpa_git_sync("2", GitSyncAction::Merge, Some("mpa/agent-1"))
+        .await
+        .unwrap();
+    assert_eq!(
+        fs::read_to_string(hire2.workspace_path.join("wip.txt")).unwrap(),
+        "dirty\n"
+    );
+
+    // Once mpa/agent-1 is merged into hub.git's default HEAD branch, Agent 1 fire without --force succeeds!
+    let hub_head_out = Command::new("git")
+        .arg("-C")
+        .arg(&proj.hub_git_path)
+        .args(["symbolic-ref", "--short", "HEAD"])
+        .output()
+        .unwrap();
+    let hub_head = String::from_utf8_lossy(&hub_head_out.stdout)
+        .trim()
+        .to_owned();
+    assert!(Command::new("git")
+        .arg("-C")
+        .arg(&hire1.workspace_path)
+        .args(["push", "origin", &format!("mpa/agent-1:{hub_head}")])
+        .status()
+        .unwrap()
+        .success());
+    let fired1 = h.cp.fire_agent("1", false).await.unwrap();
+    assert!(fired1.fired);
+
+    // Tampered external origin on Agent 2 blocks mpa_git_sync and non-forced fire
+    let evil = h._ws.root.join("evil.git");
+    assert!(Command::new("git")
+        .args(["init", "--bare", evil.to_str().unwrap()])
+        .status()
+        .unwrap()
+        .success());
+    assert!(Command::new("git")
+        .arg("-C")
+        .arg(&hire2.workspace_path)
+        .args(["remote", "set-url", "origin", evil.to_str().unwrap()])
+        .status()
+        .unwrap()
+        .success());
+    let sync_err =
+        h.cp.mpa_git_sync("2", GitSyncAction::Fetch, None)
+            .await
+            .unwrap_err();
+    assert!(sync_err.to_string().contains("origin_remote_mismatch"));
+    let fire2_err = h.cp.fire_agent("2", false).await.unwrap_err();
+    assert!(fire2_err.to_string().contains("origin_remote_mismatch"));
+
+    // --force bypasses git safety guard
+    let fired2 = h.cp.fire_agent("2", true).await.unwrap();
+    assert!(fired2.fired);
+}
+
+#[tokio::test]
+async fn m3_2_tier2_switch_unhired_missing_binary_and_aborted_send() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let ws = TempWorkspace::new("t2-fixes");
+    let isolated_bin = ws.root.join("isolated-bin");
+    fs::create_dir_all(&isolated_bin).unwrap();
+    // Only `codex` is executable; `agy` is a dangling symlink; `dsh`/`pi` are absent.
+    let codex_bin = isolated_bin.join("codex");
+    fs::write(&codex_bin, "#!/bin/sh\nexit 0\n").unwrap();
+    let mut perms = fs::metadata(&codex_bin).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&codex_bin, perms).unwrap();
+    std::os::unix::fs::symlink("/nonexistent/missing-agy", isolated_bin.join("agy")).unwrap();
+
+    let isolated_path = std::env::join_paths([
+        isolated_bin,
+        PathBuf::from("/usr/bin"),
+        PathBuf::from("/bin"),
+    ])
+    .unwrap();
+
+    let daemon = HttpDaemonProcess::spawn_serve_with_path(
+        &ws.state_dir(),
+        &ws.memory_dir(),
+        &ws.data_dir(),
+        Some(isolated_path.as_os_str()),
+    );
+    let http = AdminClient::connect_http(&daemon.http_url, Some(daemon.token.clone())).unwrap();
+
+    // 1. T2-F17-03: switch on unhired agent fails cleanly without mutating harness
+    let sp1 = http
+        .spawn_orchestrator_agent("1", "SwitchTarget")
+        .await
+        .unwrap();
+    let unhired_err = http
+        .switch_orchestrator_agent("1", Some(HarnessKind::Codex), None, None)
+        .await
+        .unwrap_err();
+    assert!(
+        unhired_err.contains("HTTP 409") && unhired_err.contains("agent_not_hired"),
+        "got: {unhired_err}"
+    );
+    let agent_after_unhired = http.get_orchestrator_agent_status("1").await.unwrap();
+    assert_eq!(agent_after_unhired.agent.harness, None);
+    assert_eq!(agent_after_unhired.agent.project_name, None);
+
+    // Hire agent 1 with codex, seed MemOS and a git commit in worktree
+    let repo = ws.repo_dir("proj-t2");
+    http.create_project("proj-t2", &repo, false).await.unwrap();
+    let hired = http
+        .hire_orchestrator_agent(&HireAgentRequest {
+            agent_id: "1".into(),
+            project_name: "proj-t2".into(),
+            harness: HarnessKind::Codex,
+            is_leader: true,
+            role: "leader".into(),
+            model: Some("gpt-5".into()),
+            sub_model: None,
+        })
+        .await
+        .unwrap();
+
+    let creds1: Value =
+        serde_json::from_str(&fs::read_to_string(&sp1.credentials_path).unwrap()).unwrap();
+    let tok1 = creds1["token"].as_str().unwrap();
+    let mem_add = channel_call(
+        &ws.state_dir().join("channel.sock"),
+        "1",
+        tok1,
+        json!({
+            "op": "memory_add",
+            "tier": "L2",
+            "title": "switch_keep",
+            "content": "preserve_memos_marker",
+        }),
+    );
+    assert_eq!(mem_add["ok"], true, "{mem_add}");
+    fs::write(hired.workspace_path.join("keep.txt"), "worktree_intact\n").unwrap();
+
+    // 2. T2-F17-05: switch to missing (`pi`) or dangling symlink (`agy`) fails & preserves DB/MemOS/worktree
+    for bad_harness in [HarnessKind::Pi, HarnessKind::Agy] {
+        let bad_sw = http
+            .switch_orchestrator_agent("1", Some(bad_harness), Some(Some("new-m".into())), None)
+            .await
+            .unwrap_err();
+        assert!(
+            bad_sw.contains("HTTP 400") && bad_sw.contains("missing_harness_binary"),
+            "expected missing_harness_binary 400 for {bad_harness:?}, got: {bad_sw}"
+        );
+        let st = http.get_orchestrator_agent_status("1").await.unwrap();
+        assert_eq!(st.agent.harness.as_deref(), Some("codex"));
+        assert_eq!(st.agent.model.as_deref(), Some("gpt-5"));
+        assert_eq!(
+            fs::read_to_string(hired.workspace_path.join("keep.txt")).unwrap(),
+            "worktree_intact\n"
+        );
+        let mem_search = channel_call(
+            &ws.state_dir().join("channel.sock"),
+            "1",
+            tok1,
+            json!({
+                "op": "memory_search",
+                "query": "preserve_memos_marker",
+                "limit": 5,
+            }),
+        );
+        assert_eq!(mem_search["ok"], true, "{mem_search}");
+        assert!(
+            mem_search.to_string().contains("preserve_memos_marker"),
+            "MemOS entry lost: {mem_search}"
+        );
+    }
+
+    // Model-only switch (harness = None) succeeds
+    let model_only = http
+        .switch_orchestrator_agent("1", None, Some(Some("o3".into())), None)
+        .await
+        .unwrap();
+    assert_eq!(model_only.harness.as_deref(), Some("codex"));
+    assert_eq!(model_only.model.as_deref(), Some("o3"));
+
+    // 3. T2-F08-05: restart & logs on unknown ID "999" return 404
+    let rst_404 = http.restart_orchestrator_agent("999").await.unwrap_err();
+    assert!(rst_404.contains("HTTP 404"), "got: {rst_404}");
+    let log_404 = http
+        .get_orchestrator_agent_logs("999", 20)
+        .await
+        .unwrap_err();
+    assert!(log_404.contains("HTTP 404"), "got: {log_404}");
+
+    // 4. T2-F17-04: send_human_message on aborted project returns 409 project_aborted
+    let aborted = http.abort_project("proj-t2").await.unwrap();
+    assert_eq!(aborted.status, "aborted");
+    let send_aborted = http
+        .send_project_message("proj-t2", Some("req-after-abort"), json!({"text": "hello"}))
+        .await
+        .unwrap_err();
+    assert!(
+        send_aborted.contains("HTTP 409") && send_aborted.contains("project_aborted"),
+        "got: {send_aborted}"
+    );
 }

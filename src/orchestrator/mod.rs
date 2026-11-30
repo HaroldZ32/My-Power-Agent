@@ -1,13 +1,15 @@
 pub mod exec;
+pub mod git;
 
-use crate::memory::config::{ensure_private_dir, validate_ai_agent_id};
+pub use git::*;
+
+use crate::memory::config::validate_ai_agent_id;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::process::Command;
 use std::sync::{Arc, RwLock};
 
 pub const MAX_SUBAGENTS_PER_CAPTAIN: usize = 8;
@@ -129,38 +131,6 @@ pub fn validate_project_segment(project: &str) -> Result<(), String> {
         return Err(
             "project name must be 1..=64 ASCII alphanumeric, '-', or '_' characters (cannot start with '-')".into(),
         );
-    }
-    Ok(())
-}
-
-pub fn validate_git_branch_name(branch: &str) -> Result<(), String> {
-    if branch.is_empty() || branch.len() > 256 {
-        return Err("git branch name must be 1..=256 characters".into());
-    }
-    if branch == "@"
-        || branch.starts_with('-')
-        || branch.starts_with('/')
-        || branch.ends_with('/')
-        || branch.ends_with('.')
-        || branch.ends_with(".lock")
-        || branch.contains("..")
-        || branch.contains("@{")
-    {
-        return Err(format!("invalid git branch name '{branch}'"));
-    }
-    if branch.chars().any(|c| {
-        c.is_whitespace()
-            || (c as u32) < 0x20
-            || c == '\x7f'
-            || matches!(c, '~' | '^' | ':' | '\\' | '*' | '?' | '[')
-    }) {
-        return Err(format!("invalid git branch name '{branch}'"));
-    }
-    if branch
-        .split('/')
-        .any(|seg| seg.is_empty() || seg.starts_with('.') || seg.ends_with(".lock"))
-    {
-        return Err(format!("invalid git branch name '{branch}'"));
     }
     Ok(())
 }
@@ -418,345 +388,68 @@ impl OrchestratorState {
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct GitWorkspaceStatus {
-    pub is_git_repo: bool,
-    pub has_head: bool,
-    pub dirty_files: Vec<String>,
-    pub unpushed_commits: usize,
-    pub unmerged_to_hub: usize,
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::PermissionsExt;
+        if (meta.permissions().mode() & 0o111) == 0 {
+            return false;
+        }
+        let Ok(cstr) = CString::new(path.as_os_str().as_bytes()) else {
+            return false;
+        };
+        unsafe { libc::access(cstr.as_ptr(), libc::X_OK) == 0 }
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
 }
 
-fn run_git(args: &[&str], dir: Option<&Path>) -> Result<std::process::Output, String> {
-    let mut cmd = Command::new("git");
-    if let Some(d) = dir {
-        cmd.arg("-C").arg(d);
-    }
-    cmd.args(args);
-    cmd.output()
-        .map_err(|err| format!("failed to execute git {}: {err}", args.join(" ")))
-}
-
-fn git_stdout_trimmed(args: &[&str], dir: Option<&Path>) -> Result<String, String> {
-    let out = run_git(args, dir)?;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        return Err(format!("git {} failed: {}", args.join(" "), stderr.trim()));
-    }
-    Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
-}
-
-fn git_identity_missing(repo: &Path) -> bool {
-    let name_ok = run_git(&["config", "--get", "user.name"], Some(repo))
-        .map(|o| o.status.success() && !String::from_utf8_lossy(&o.stdout).trim().is_empty())
-        .unwrap_or(false);
-    let email_ok = run_git(&["config", "--get", "user.email"], Some(repo))
-        .map(|o| o.status.success() && !String::from_utf8_lossy(&o.stdout).trim().is_empty())
-        .unwrap_or(false);
-    !(name_ok && email_ok)
-}
-
-fn git_commit_with_fallback(repo: &Path, message: &str, allow_empty: bool) -> Result<(), String> {
-    let mut args: Vec<&str> = Vec::new();
-    if git_identity_missing(repo) {
-        args.extend([
-            "-c",
-            "user.name=My-Power-Agent",
-            "-c",
-            "user.email=mpa@local",
-        ]);
-    }
-    args.push("commit");
-    if allow_empty {
-        args.push("--allow-empty");
-    }
-    args.extend(["-m", message]);
-    let out = run_git(&args, Some(repo))?;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        return Err(format!("git commit failed: {}", stderr.trim()));
-    }
-    Ok(())
-}
-
-pub fn inspect_git_workspace(
-    workspace: &Path,
-    branch: Option<&str>,
-) -> Result<GitWorkspaceStatus, String> {
-    if let Some(b) = branch {
-        validate_git_branch_name(b)?;
-    }
-    if !workspace.exists() {
-        return Ok(GitWorkspaceStatus::default());
-    }
-    let inside = run_git(&["rev-parse", "--is-inside-work-tree"], Some(workspace))?;
-    if !inside.status.success() || String::from_utf8_lossy(&inside.stdout).trim() != "true" {
-        return Ok(GitWorkspaceStatus::default());
-    }
-
-    let status_out = run_git(&["status", "--porcelain"], Some(workspace))?;
-    if !status_out.status.success() {
+fn find_harness_binary_in_path(
+    harness: HarnessKind,
+    path_var: Option<std::ffi::OsString>,
+) -> Result<PathBuf, String> {
+    let binary_name = harness.as_str();
+    let Some(path_var) = path_var.filter(|v| !v.is_empty()) else {
         return Err(format!(
-            "git status failed: {}",
-            String::from_utf8_lossy(&status_out.stderr).trim()
+            "harness binary '{binary_name}' not found (PATH is unset or empty)"
         ));
-    }
-    let dirty_files: Vec<String> = String::from_utf8_lossy(&status_out.stdout)
-        .lines()
-        .map(str::trim_end)
-        .filter(|line| !line.is_empty())
-        .map(str::to_owned)
-        .collect();
-
-    let has_head = run_git(&["rev-parse", "--verify", "HEAD"], Some(workspace))?
-        .status
-        .success();
-
-    let mut unpushed_commits = 0usize;
-    let mut unmerged_to_hub = 0usize;
-
-    if has_head {
-        let mut revs_to_check: Vec<&str> = vec!["HEAD"];
-        if let Some(b) = branch {
-            if b != "HEAD"
-                && run_git(&["rev-parse", "--verify", b], Some(workspace))?
-                    .status
-                    .success()
-            {
-                revs_to_check.push(b);
-            }
+    };
+    for dir in std::env::split_paths(&path_var) {
+        if dir.as_os_str().is_empty() {
+            continue;
         }
-
-        let has_upstream = run_git(
-            &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"],
-            Some(workspace),
-        )?
-        .status
-        .success();
-        if has_upstream {
-            if let Ok(cnt) =
-                git_stdout_trimmed(&["rev-list", "--count", "@{u}..HEAD"], Some(workspace))
-            {
-                unpushed_commits = unpushed_commits.max(cnt.parse().unwrap_or(0));
-            }
-        }
-        if run_git(&["remote", "get-url", "origin"], Some(workspace))?
-            .status
-            .success()
-        {
-            for rev in &revs_to_check {
-                if let Ok(cnt) = git_stdout_trimmed(
-                    &["rev-list", "--count", rev, "--not", "--remotes=origin"],
-                    Some(workspace),
-                ) {
-                    unpushed_commits = unpushed_commits.max(cnt.parse().unwrap_or(0));
-                }
-            }
-        }
-
-        for base_ref in ["origin/HEAD", "origin/main", "origin/master"] {
-            if run_git(&["rev-parse", "--verify", base_ref], Some(workspace))?
-                .status
-                .success()
-            {
-                for rev in &revs_to_check {
-                    if let Ok(cnt) = git_stdout_trimmed(
-                        &["rev-list", "--count", &format!("{base_ref}..{rev}")],
-                        Some(workspace),
-                    ) {
-                        unmerged_to_hub = unmerged_to_hub.max(cnt.parse().unwrap_or(0));
-                    }
-                }
-                break;
-            }
+        let candidate = dir.join(binary_name);
+        if is_executable_file(&candidate) {
+            return Ok(candidate);
         }
     }
-
-    Ok(GitWorkspaceStatus {
-        is_git_repo: true,
-        has_head,
-        dirty_files,
-        unpushed_commits,
-        unmerged_to_hub,
-    })
+    Err(format!(
+        "harness binary '{binary_name}' not found or not executable on PATH"
+    ))
 }
 
-pub fn ensure_project_git_ready(location: &Path, snapshot: bool) -> Result<(), String> {
-    if !location.is_dir() {
-        return Err(format!(
-            "project location '{}' is not an existing directory",
-            location.display()
-        ));
-    }
-    let status = inspect_git_workspace(location, None)?;
-    if !status.is_git_repo {
-        let init = run_git(&["init"], Some(location))?;
-        if !init.status.success() {
-            return Err(format!(
-                "git init failed: {}",
-                String::from_utf8_lossy(&init.stderr).trim()
-            ));
-        }
-        let add = run_git(&["add", "-A"], Some(location))?;
-        if !add.status.success() {
-            return Err(format!(
-                "git add failed: {}",
-                String::from_utf8_lossy(&add.stderr).trim()
-            ));
-        }
-        git_commit_with_fallback(location, "chore: initial mpa project snapshot", true)?;
-        return Ok(());
-    }
-
-    if !status.has_head {
-        if !status.dirty_files.is_empty() && !snapshot {
-            return Err(
-                "working tree has uncommitted changes; commit/stash first or pass --snapshot"
-                    .into(),
-            );
-        }
-        let add = run_git(&["add", "-A"], Some(location))?;
-        if !add.status.success() {
-            return Err(format!(
-                "git add failed: {}",
-                String::from_utf8_lossy(&add.stderr).trim()
-            ));
-        }
-        git_commit_with_fallback(location, "chore: initial mpa project snapshot", true)?;
-        return Ok(());
-    }
-
-    if !status.dirty_files.is_empty() {
-        if !snapshot {
-            return Err(
-                "working tree has uncommitted changes; commit/stash first or pass --snapshot"
-                    .into(),
-            );
-        }
-        let add = run_git(&["add", "-A"], Some(location))?;
-        if !add.status.success() {
-            return Err(format!(
-                "git add failed: {}",
-                String::from_utf8_lossy(&add.stderr).trim()
-            ));
-        }
-        git_commit_with_fallback(location, "chore: mpa project snapshot", false)?;
-    }
-    Ok(())
-}
-
-pub fn init_bare_hub(location: &Path, hub_git: &Path) -> Result<(), String> {
-    if let Some(parent) = hub_git.parent() {
-        ensure_private_dir(parent).map_err(|e| format!("failed to create hub parent dir: {e}"))?;
-    }
-    if hub_git.exists() {
-        let check = run_git(&["rev-parse", "--is-bare-repository"], Some(hub_git))?;
-        if check.status.success() && String::from_utf8_lossy(&check.stdout).trim() == "true" {
-            return Ok(());
-        }
-        return Err(format!(
-            "hub path '{}' already exists and is not a bare repository",
-            hub_git.display()
-        ));
-    }
-    let out = Command::new("git")
-        .arg("clone")
-        .arg("--bare")
-        .arg(location)
-        .arg(hub_git)
-        .output()
-        .map_err(|e| format!("failed to run git clone --bare: {e}"))?;
-    if !out.status.success() {
-        return Err(format!(
-            "git clone --bare failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
-    }
-    Ok(())
-}
-
-pub fn clone_agent_workspace(hub_git: &Path, workspace: &Path, branch: &str) -> Result<(), String> {
-    validate_git_branch_name(branch)?;
-    if let Some(parent) = workspace.parent() {
-        ensure_private_dir(parent)
-            .map_err(|e| format!("failed to create workspace parent dir: {e}"))?;
-    }
-    if !workspace.exists() {
-        let out = Command::new("git")
-            .arg("clone")
-            .arg("--local")
-            .arg(hub_git)
-            .arg(workspace)
-            .output()
-            .map_err(|e| format!("failed to run git clone --local: {e}"))?;
-        if !out.status.success() {
-            return Err(format!(
-                "git clone --local failed: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            ));
-        }
-    }
-    let checkout = run_git(&["checkout", "-B", branch], Some(workspace))?;
-    if !checkout.status.success() {
-        return Err(format!(
-            "git checkout -B {branch} failed: {}",
-            String::from_utf8_lossy(&checkout.stderr).trim()
-        ));
-    }
-    Ok(())
-}
-
-pub fn apply_hub_branch_to_origin(
-    hub_git: &Path,
-    origin_repo: &Path,
-    branch: &str,
-) -> Result<(), String> {
-    validate_git_branch_name(branch)?;
-    let status = inspect_git_workspace(origin_repo, None)?;
-    if !status.is_git_repo {
-        return Err(format!(
-            "origin repository '{}' is not a git repo",
-            origin_repo.display()
-        ));
-    }
-    if !status.dirty_files.is_empty() {
-        return Err(
-            "origin repository has uncommitted changes; commit or stash before applying".into(),
-        );
-    }
-    let hub_str = hub_git.to_string_lossy().to_string();
-    let fetch = run_git(&["fetch", "--", &hub_str, branch], Some(origin_repo))?;
-    if !fetch.status.success() {
-        return Err(format!(
-            "git fetch from hub failed: {}",
-            String::from_utf8_lossy(&fetch.stderr).trim()
-        ));
-    }
-    let mut merge_args = Vec::new();
-    if git_identity_missing(origin_repo) {
-        merge_args.extend([
-            "-c",
-            "user.name=My-Power-Agent",
-            "-c",
-            "user.email=mpa@local",
-        ]);
-    }
-    merge_args.extend(["merge", "--no-edit", "FETCH_HEAD"]);
-    let merge = run_git(&merge_args, Some(origin_repo))?;
-    if !merge.status.success() {
-        return Err(format!(
-            "git merge FETCH_HEAD failed: {}",
-            String::from_utf8_lossy(&merge.stderr).trim()
-        ));
-    }
-    Ok(())
+pub fn ensure_harness_binary_available(harness: HarnessKind) -> Result<PathBuf, String> {
+    find_harness_binary_in_path(harness, std::env::var_os("PATH"))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::DirBuilderExt;
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    use std::sync::atomic::{AtomicU32, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    static SEQ: AtomicU32 = AtomicU32::new(0);
 
     struct TempDir(PathBuf);
 
@@ -766,8 +459,11 @@ mod tests {
                 .duration_since(UNIX_EPOCH)
                 .unwrap()
                 .as_nanos();
-            let dir = std::env::temp_dir()
-                .join(format!("mpa-orch-{label}-{}-{nanos}", std::process::id()));
+            let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "mpa-orch-mod-{label}-{}-{nanos:x}-{seq:x}",
+                std::process::id()
+            ));
             std::fs::DirBuilder::new()
                 .recursive(true)
                 .mode(0o700)
@@ -784,111 +480,36 @@ mod tests {
     }
 
     #[test]
-    fn git_project_hub_clone_and_apply_roundtrip() {
-        let root = TempDir::new("roundtrip");
-        let origin = root.0.join("origin");
-        let hub = root.0.join("workspaces/proj/hub.git");
-        let ws = root.0.join("workspaces/proj/agents/1");
-        std::fs::create_dir_all(&origin).unwrap();
-        std::fs::write(origin.join("README.md"), "hello\n").unwrap();
+    fn harness_binary_probe_checks_executable_and_rejects_dangling_symlinks() {
+        let dir = TempDir::new("bin-probe");
+        let bin_dir = dir.0.join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
 
-        ensure_project_git_ready(&origin, false).unwrap();
-        init_bare_hub(&origin, &hub).unwrap();
-        clone_agent_workspace(&hub, &ws, "mpa/agent-1").unwrap();
+        // Missing binary fails even when PATH is set.
+        let path_val = Some(bin_dir.clone().into_os_string());
+        assert!(find_harness_binary_in_path(HarnessKind::Codex, path_val.clone()).is_err());
+        assert!(find_harness_binary_in_path(HarnessKind::Codex, None).is_err());
 
-        let clean = inspect_git_workspace(&ws, Some("mpa/agent-1")).unwrap();
-        assert!(clean.is_git_repo);
-        assert!(clean.has_head);
-        assert!(clean.dirty_files.is_empty());
-        assert_eq!(clean.unpushed_commits, 0);
+        // Non-executable file fails.
+        let codex = bin_dir.join("codex");
+        std::fs::write(&codex, "#!/bin/sh\nexit 0\n").unwrap();
+        let mut perms = std::fs::metadata(&codex).unwrap().permissions();
+        perms.set_mode(0o644);
+        std::fs::set_permissions(&codex, perms).unwrap();
+        assert!(find_harness_binary_in_path(HarnessKind::Codex, path_val.clone()).is_err());
 
-        std::fs::write(ws.join("feature.txt"), "work\n").unwrap();
-        let dirty = inspect_git_workspace(&ws, Some("mpa/agent-1")).unwrap();
-        assert_eq!(dirty.dirty_files.len(), 1);
-
-        run_git(&["add", "feature.txt"], Some(&ws)).unwrap();
-        git_commit_with_fallback(&ws, "feat: add feature", false).unwrap();
-        let unpushed = inspect_git_workspace(&ws, Some("mpa/agent-1")).unwrap();
-        assert!(unpushed.dirty_files.is_empty());
-        assert_eq!(unpushed.unpushed_commits, 1);
-
-        run_git(&["push", "origin", "mpa/agent-1"], Some(&ws)).unwrap();
-        let pushed = inspect_git_workspace(&ws, Some("mpa/agent-1")).unwrap();
-        assert_eq!(pushed.unpushed_commits, 0);
-        assert_eq!(pushed.unmerged_to_hub, 1);
-
-        apply_hub_branch_to_origin(&hub, &origin, "mpa/agent-1").unwrap();
+        // Executable file passes.
+        let mut perms = std::fs::metadata(&codex).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&codex, perms).unwrap();
         assert_eq!(
-            std::fs::read_to_string(origin.join("feature.txt")).unwrap(),
-            "work\n"
-        );
-    }
-
-    #[test]
-    fn validates_git_branch_names_and_detects_detached_head_commits() {
-        for bad in [
-            "",
-            "-foo",
-            "--upload-pack=/bin/false",
-            "/leading",
-            "trailing/",
-            "a//b",
-            "a..b",
-            "a@{0}",
-            "a b",
-            "a\nb",
-            "a~1",
-            "a^2",
-            "a:b",
-            "a\\b",
-            "a*b",
-            "a?b",
-            "a[0]",
-            "a.",
-            "a.lock",
-            "a/.hidden",
-            "a.lock/b",
-            "@",
-        ] {
-            assert!(
-                validate_git_branch_name(bad).is_err(),
-                "expected branch {bad:?} to be rejected"
-            );
-        }
-        for good in ["main", "develop", "mpa/agent-1", "feat/v1.2_3"] {
-            assert!(
-                validate_git_branch_name(good).is_ok(),
-                "expected branch {good:?} to be accepted"
-            );
-        }
-
-        let root = TempDir::new("detached");
-        let origin = root.0.join("origin");
-        let hub = root.0.join("workspaces/proj/hub.git");
-        let ws = root.0.join("workspaces/proj/agents/1");
-        std::fs::create_dir_all(&origin).unwrap();
-        std::fs::write(origin.join("README.md"), "hello\n").unwrap();
-        ensure_project_git_ready(&origin, false).unwrap();
-        init_bare_hub(&origin, &hub).unwrap();
-        clone_agent_workspace(&hub, &ws, "mpa/agent-1").unwrap();
-
-        // Rejects --upload-pack before invoking git even on dirty/non-repo paths
-        let inject_err =
-            apply_hub_branch_to_origin(&hub, &origin, "--upload-pack=/bin/false").unwrap_err();
-        assert!(
-            inject_err.contains("invalid git branch name"),
-            "{inject_err}"
+            find_harness_binary_in_path(HarnessKind::Codex, path_val.clone()).unwrap(),
+            codex
         );
 
-        // Detached HEAD with local commit must report unpushed and unmerged
-        let detach = run_git(&["checkout", "--detach", "HEAD"], Some(&ws)).unwrap();
-        assert!(detach.status.success());
-        std::fs::write(ws.join("orphan.txt"), "detached\n").unwrap();
-        run_git(&["add", "orphan.txt"], Some(&ws)).unwrap();
-        git_commit_with_fallback(&ws, "feat: detached commit", false).unwrap();
-
-        let status = inspect_git_workspace(&ws, Some("mpa/agent-1")).unwrap();
-        assert!(status.unpushed_commits >= 1, "{status:?}");
-        assert!(status.unmerged_to_hub >= 1, "{status:?}");
+        // Dangling symlink fails (T2-F17-05).
+        let agy_link = bin_dir.join("agy");
+        std::os::unix::fs::symlink("/nonexistent/missing-agy", &agy_link).unwrap();
+        assert!(find_harness_binary_in_path(HarnessKind::Agy, path_val).is_err());
     }
 }

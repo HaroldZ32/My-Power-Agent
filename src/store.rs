@@ -406,6 +406,14 @@ pub enum ControlCommand {
     ListGitGrants {
         project_name: String,
     },
+    RequestGitMerge {
+        agent_id: String,
+        branch: Option<String>,
+        summary: String,
+        blocking: bool,
+        request_id: Option<String>,
+        question_id: Option<String>,
+    },
     UpsertSubagent {
         id: String,
         captain_id: String,
@@ -830,6 +838,7 @@ impl Store {
             Some("mpa_git_check") => Ok((self.op_mpa_git_check(agent, req)?, None, Vec::new())),
             Some("mpa_git_consume") => self.op_mpa_git_consume(agent, req),
             Some("mpa_git_request") => self.op_mpa_git_request(agent, req),
+            Some("mpa_git_request_merge") => self.op_mpa_git_request_merge(agent, req),
             _ => invalid("unknown_operation"),
         }
     }
@@ -1619,10 +1628,11 @@ impl Store {
         else {
             return invalid("agent_not_in_project");
         };
-        let operation = req
+        let raw_operation = req
             .get("operation")
             .and_then(Value::as_str)
             .unwrap_or("merge_to_origin");
+        let operation = Self::normalize_git_grant_operation(raw_operation)?;
         let branch = Self::parse_optional_branch(req)?;
         let found = Self::find_matching_git_grant(&self.db, &project_name, operation, branch)?;
         Ok(json!({
@@ -1637,10 +1647,11 @@ impl Store {
         else {
             return invalid("agent_not_in_project");
         };
-        let operation = req
+        let raw_operation = req
             .get("operation")
             .and_then(Value::as_str)
             .unwrap_or("merge_to_origin");
+        let operation = Self::normalize_git_grant_operation(raw_operation)?;
         let branch = Self::parse_optional_branch(req)?;
         let grant =
             Self::consume_matching_git_grant(&mut self.db, &project_name, operation, branch)?;
@@ -1660,13 +1671,13 @@ impl Store {
     }
 
     fn op_mpa_git_request(&mut self, agent: &str, req: &Value) -> Result<EventOutcome> {
-        let operation = req
+        let raw_operation = req
             .get("operation")
             .and_then(Value::as_str)
             .unwrap_or("merge_to_origin");
-        let kind = match operation {
-            "merge_to_origin" => "git_merge",
-            "push_remote" => "git_push",
+        let (operation, kind) = match raw_operation {
+            "merge_to_origin" | "apply" => ("merge_to_origin", "git_merge"),
+            "push_remote" => ("push_remote", "git_push"),
             _ => return invalid("invalid_git_operation"),
         };
         let branch = Self::parse_optional_branch(req)?.unwrap_or("unknown");
@@ -1687,6 +1698,97 @@ impl Store {
             "request_id": req.get("request_id").cloned().unwrap_or(Value::Null),
         });
         self.op_ask_human(agent, &wrapped)
+    }
+
+    fn request_git_merge_impl(
+        &mut self,
+        agent: &str,
+        branch: Option<&str>,
+        summary: &str,
+        blocking: bool,
+        request_id: Option<&str>,
+        question_id: Option<&str>,
+    ) -> Result<EventOutcome> {
+        let SenderScope::ManagedProject {
+            project_name,
+            is_leader,
+        } = Self::sender_scope(&self.db, agent)?
+        else {
+            return invalid("agent_not_in_project");
+        };
+        if !is_leader {
+            return invalid("only_leader_can_ask_human");
+        }
+        let summary_trimmed = summary.trim();
+        if summary_trimmed.is_empty() || summary_trimmed.len() > 16 * 1024 {
+            return invalid("invalid_summary");
+        }
+        let resolved_branch = match branch {
+            Some(b) => {
+                let b_trimmed = b.trim();
+                validate_git_branch(b_trimmed)?;
+                b_trimmed.to_owned()
+            }
+            None => {
+                let assigned: Option<String> = self
+                    .db
+                    .query_row(
+                        "SELECT branch_name FROM project_members WHERE agent_id = ?1 AND project_name = ?2",
+                        params![agent, project_name],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                let assigned =
+                    assigned.ok_or_else(|| Error::Request("agent_not_in_project".into()))?;
+                validate_git_branch(&assigned)?;
+                assigned
+            }
+        };
+        let wrapped = json!({
+            "op": "ask_human",
+            "kind": "git_merge",
+            "prompt": format!("Git merge approval requested for branch '{resolved_branch}': {summary_trimmed}"),
+            "metadata": {
+                "operation": "merge_to_origin",
+                "branch": resolved_branch,
+                "summary": summary_trimmed,
+                "blocking": blocking,
+            },
+            "question_id": question_id,
+            "request_id": request_id,
+        });
+        let (mut val, wake, events) = self.op_ask_human(agent, &wrapped)?;
+        val["branch"] = json!(resolved_branch);
+        val["blocking"] = json!(blocking);
+        Ok((val, wake, events))
+    }
+
+    fn op_mpa_git_request_merge(&mut self, agent: &str, req: &Value) -> Result<EventOutcome> {
+        let branch = Self::parse_optional_branch(req)?;
+        let summary = match req.get("summary") {
+            Some(Value::String(s)) => s.as_str(),
+            Some(_) => return invalid("invalid_summary"),
+            None => match req.get("reason") {
+                Some(Value::String(s)) => s.as_str(),
+                _ => return invalid("invalid_summary"),
+            },
+        };
+        let blocking = match req.get("blocking") {
+            None | Some(Value::Null) => true,
+            Some(Value::Bool(b)) => *b,
+            Some(_) => return invalid("invalid_blocking"),
+        };
+        let request_id = match req.get("request_id") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => Some(s.as_str()),
+            Some(_) => return invalid("invalid_request_id"),
+        };
+        let question_id = match req.get("question_id") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => Some(s.as_str()),
+            Some(_) => return invalid("invalid_question_id"),
+        };
+        self.request_git_merge_impl(agent, branch, summary, blocking, request_id, question_id)
     }
 
     pub fn execute_control(&mut self, cmd: ControlCommand) -> Result<ControlOutcome> {
@@ -2154,6 +2256,9 @@ impl Store {
                 let tx = self.db.transaction()?;
                 let existing = Self::query_agent(&tx, &agent_id)?
                     .ok_or_else(|| Error::NotFound("agent_not_found".into()))?;
+                if existing.project_name.is_none() {
+                    return conflict("agent_not_hired");
+                }
                 let next_harness = harness.or(existing.harness.clone());
                 let next_model = model.unwrap_or(existing.model.clone());
                 let next_sub_model = sub_model.unwrap_or(existing.sub_model.clone());
@@ -2209,6 +2314,9 @@ impl Store {
                     .ok_or_else(|| Error::NotFound("project_not_found".into()))?;
                 if proj.status == "deleted" {
                     return conflict("project_deleted");
+                }
+                if proj.status == "aborted" {
+                    return conflict("project_aborted");
                 }
                 let Some(leader_id) = proj.leader_id.clone() else {
                     return conflict("no_active_leader");
@@ -2506,6 +2614,32 @@ impl Store {
                 Ok(ControlOutcome::plain(
                     serde_json::to_value(grants).unwrap_or(Value::Null),
                 ))
+            }
+            ControlCommand::RequestGitMerge {
+                agent_id,
+                branch,
+                summary,
+                blocking,
+                request_id,
+                question_id,
+            } => {
+                validate_ai_agent_id(&agent_id)?;
+                if Self::query_agent(&self.db, &agent_id)?.is_none() {
+                    return not_found("agent_not_found");
+                }
+                let (value, wake, events) = self.request_git_merge_impl(
+                    &agent_id,
+                    branch.as_deref(),
+                    &summary,
+                    blocking,
+                    request_id.as_deref(),
+                    question_id.as_deref(),
+                )?;
+                Ok(ControlOutcome {
+                    value,
+                    wake,
+                    events,
+                })
             }
             ControlCommand::UpsertSubagent {
                 id,
@@ -3029,6 +3163,15 @@ impl Store {
         Ok(rows)
     }
 
+    fn normalize_git_grant_operation(operation: &str) -> Result<&'static str> {
+        match operation {
+            "merge_to_origin" | "apply" => Ok("merge_to_origin"),
+            "push_remote" => Ok("push_remote"),
+            "all" => Ok("all"),
+            _ => invalid("invalid_grant_operation"),
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn insert_git_grant(
         conn: &Connection,
@@ -3043,9 +3186,7 @@ impl Store {
         if !matches!(scope, "once" | "branch") {
             return invalid("invalid_grant_scope");
         }
-        if !matches!(operation, "merge_to_origin" | "push_remote" | "all") {
-            return invalid("invalid_grant_operation");
-        }
+        let operation = Self::normalize_git_grant_operation(operation)?;
         if scope == "branch" && branch.is_none_or(str::is_empty) {
             return invalid("branch_required_for_branch_grant");
         }
@@ -3088,6 +3229,7 @@ impl Store {
         operation: &str,
         branch: Option<&str>,
     ) -> Result<Option<GitGrantRecord>> {
+        let operation = Self::normalize_git_grant_operation(operation)?;
         conn.query_row(
             "SELECT id, project_name, scope, branch, operation, granted_by, question_id, used, revoked, created_ms, used_ms
              FROM git_grants
@@ -3096,7 +3238,9 @@ impl Store {
                AND (scope = 'branch' OR used = 0)
                AND (operation = ?2 OR operation = 'all')
                AND (branch IS NULL OR branch = ?3)
-             ORDER BY CASE WHEN scope = 'once' THEN 0 ELSE 1 END, created_ms ASC
+             ORDER BY CASE WHEN scope = 'once' THEN 0 ELSE 1 END,
+                      CASE WHEN branch IS NOT NULL THEN 0 ELSE 1 END,
+                      created_ms ASC
              LIMIT 1",
             params![project_name, operation, branch],
             row_to_git_grant,
@@ -3111,6 +3255,7 @@ impl Store {
         operation: &str,
         branch: Option<&str>,
     ) -> Result<Option<GitGrantRecord>> {
+        let operation = Self::normalize_git_grant_operation(operation)?;
         let tx = conn.transaction()?;
         let Some(mut grant) = Self::find_matching_git_grant(&tx, project_name, operation, branch)?
         else {

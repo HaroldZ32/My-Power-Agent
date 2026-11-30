@@ -2,9 +2,10 @@ use crate::memory::config::ensure_private_dir;
 use crate::memory::service::{FireSummary, HireContextSummary, MemoryService};
 use crate::memory::store::MemoryError;
 use crate::orchestrator::{
-    apply_hub_branch_to_origin, clone_agent_workspace, ensure_project_git_ready, init_bare_hub,
-    inspect_git_workspace, validate_git_branch_name, HarnessKind, HireLaunchContext, ManagedPaths,
-    OrchestratorState,
+    apply_hub_branch_to_origin, check_agent_fire_git_safety, clone_agent_workspace,
+    ensure_harness_binary_available, ensure_project_git_ready, git_workspace_status, init_bare_hub,
+    sync_agent_with_hub, validate_git_branch_name, GitDetailedStatus, GitSyncAction, GitSyncResult,
+    HarnessKind, HireLaunchContext, ManagedPaths, OrchestratorState,
 };
 use crate::store::{
     mint_random_hex, sha256_bytes, validate_ai_agent_id, validate_project_name, AgentRecord,
@@ -189,6 +190,17 @@ pub struct FireAgentResult {
     pub agent: AgentRecord,
     pub project_name: String,
     pub fire_summary: FireSummary,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MpaGitStatusReport {
+    pub agent_id: String,
+    pub project_name: String,
+    pub assigned_branch: String,
+    pub workspace_path: String,
+    pub hub_git_path: String,
+    pub status: GitDetailedStatus,
+    pub grants: Vec<GitGrantRecord>,
 }
 
 #[derive(Clone)]
@@ -801,6 +813,14 @@ impl ControlPlaneHandle {
     ) -> Result<AgentRecord, ControlError> {
         let _guard = self.lifecycle_lock.lock().await;
         validate_ai_agent_id(agent_id)?;
+        let existing = self.get_agent(agent_id).await?;
+        if existing.project_name.is_none() {
+            return Err(ControlError::Conflict("agent_not_hired".into()));
+        }
+        if let Some(target_harness) = harness {
+            ensure_harness_binary_available(target_harness)
+                .map_err(|msg| ControlError::Invalid(format!("missing_harness_binary: {msg}")))?;
+        }
         let val = self
             .send_control(ControlCommand::SwitchAgent {
                 agent_id: agent_id.to_owned(),
@@ -855,20 +875,16 @@ impl ControlPlaneHandle {
 
         if !force {
             if let Some(ref ws) = guard.workspace_path {
-                let status = inspect_git_workspace(Path::new(ws), guard.branch_name.as_deref())
-                    .map_err(ControlError::Internal)?;
-                if status.is_git_repo
-                    && (!status.dirty_files.is_empty()
-                        || status.unpushed_commits > 0
-                        || status.unmerged_to_hub > 0)
-                {
-                    return Err(ControlError::Conflict(format!(
-                        "git_workspace_not_clean:dirty={},unpushed={},unmerged={}",
-                        status.dirty_files.len(),
-                        status.unpushed_commits,
-                        status.unmerged_to_hub
-                    )));
-                }
+                let proj = self.get_project(&project_name).await?;
+                let ws_path = PathBuf::from(ws);
+                let hub_path = PathBuf::from(proj.hub_git_path);
+                let branch_owned = guard.branch_name.clone();
+                tokio::task::spawn_blocking(move || {
+                    check_agent_fire_git_safety(&ws_path, Some(&hub_path), branch_owned.as_deref())
+                })
+                .await
+                .map_err(|e| ControlError::Internal(format!("git fire safety task failed: {e}")))?
+                .map_err(ControlError::Conflict)?;
             }
         }
 
@@ -1118,24 +1134,152 @@ impl ControlPlaneHandle {
         let _guard = self.lifecycle_lock.lock().await;
         validate_git_branch_name(branch).map_err(ControlError::Invalid)?;
         let proj = self.get_project(project_name).await?;
-        apply_hub_branch_to_origin(
-            Path::new(&proj.hub_git_path),
-            Path::new(&proj.location),
-            branch,
-        )
+        if proj.status == "deleted" {
+            return Err(ControlError::Conflict("project_deleted".into()));
+        }
+        let check = self
+            .check_git_grant(project_name, "merge_to_origin", Some(branch))
+            .await?;
+        if check["allowed"].as_bool() != Some(true) {
+            return Err(ControlError::Conflict("git_grant_required".into()));
+        }
+        let hub_git = PathBuf::from(&proj.hub_git_path);
+        let location = PathBuf::from(&proj.location);
+        let branch_owned = branch.to_owned();
+        tokio::task::spawn_blocking(move || {
+            apply_hub_branch_to_origin(&hub_git, &location, &branch_owned)
+        })
+        .await
+        .map_err(|e| ControlError::Internal(format!("git apply task failed: {e}")))?
         .map_err(ControlError::Conflict)?;
+
+        let consumed = self
+            .consume_git_grant(project_name, "merge_to_origin", Some(branch))
+            .await?;
         self.event_bus.publish(
             project_name,
             "git_branch_applied",
             None,
-            json!({ "branch": branch, "location": proj.location }),
+            json!({
+                "branch": branch,
+                "location": proj.location,
+                "grant": consumed["grant"],
+            }),
         );
         Ok(json!({
             "applied": true,
             "project_name": project_name,
             "branch": branch,
             "location": proj.location,
+            "grant": consumed["grant"],
         }))
+    }
+
+    pub async fn mpa_git_status(&self, agent_id: &str) -> Result<MpaGitStatusReport, ControlError> {
+        validate_ai_agent_id(agent_id)?;
+        let agent = self.get_agent(agent_id).await?;
+        let Some(project_name) = agent.project_name.clone() else {
+            return Err(ControlError::Conflict("agent_not_in_project".into()));
+        };
+        let Some(workspace_path) = agent.workspace_path.clone() else {
+            return Err(ControlError::Conflict("agent_missing_workspace".into()));
+        };
+        let assigned_branch = agent
+            .branch_name
+            .clone()
+            .unwrap_or_else(|| ManagedPaths::agent_branch_name(agent_id));
+        let proj = self.get_project(&project_name).await?;
+        let grants = self.list_git_grants(&project_name).await?;
+        let ws = PathBuf::from(&workspace_path);
+        let hub = PathBuf::from(&proj.hub_git_path);
+        let branch_for_task = assigned_branch.clone();
+        let status = tokio::task::spawn_blocking(move || {
+            git_workspace_status(&ws, Some(&hub), Some(&branch_for_task))
+        })
+        .await
+        .map_err(|e| ControlError::Internal(format!("git status task failed: {e}")))?
+        .map_err(ControlError::Internal)?;
+
+        Ok(MpaGitStatusReport {
+            agent_id: agent_id.to_owned(),
+            project_name,
+            assigned_branch,
+            workspace_path,
+            hub_git_path: proj.hub_git_path,
+            status,
+            grants,
+        })
+    }
+
+    pub async fn mpa_git_sync(
+        &self,
+        agent_id: &str,
+        action: GitSyncAction,
+        target_branch: Option<&str>,
+    ) -> Result<GitSyncResult, ControlError> {
+        validate_ai_agent_id(agent_id)?;
+        if let Some(tb) = target_branch {
+            validate_git_branch_name(tb).map_err(ControlError::Invalid)?;
+        }
+        let agent = self.get_agent(agent_id).await?;
+        let Some(project_name) = agent.project_name.clone() else {
+            return Err(ControlError::Conflict("agent_not_in_project".into()));
+        };
+        let Some(workspace_path) = agent.workspace_path.clone() else {
+            return Err(ControlError::Conflict("agent_missing_workspace".into()));
+        };
+        let assigned_branch = agent
+            .branch_name
+            .clone()
+            .unwrap_or_else(|| ManagedPaths::agent_branch_name(agent_id));
+        let proj = self.get_project(&project_name).await?;
+        let ws = PathBuf::from(&workspace_path);
+        let hub = PathBuf::from(&proj.hub_git_path);
+        let target_owned = target_branch.map(str::to_owned);
+        let res = tokio::task::spawn_blocking(move || {
+            sync_agent_with_hub(&ws, &hub, &assigned_branch, action, target_owned.as_deref())
+        })
+        .await
+        .map_err(|e| ControlError::Internal(format!("git sync task failed: {e}")))?
+        .map_err(ControlError::Conflict)?;
+
+        self.event_bus.publish(
+            &project_name,
+            "git_synced",
+            Some(agent_id.to_owned()),
+            serde_json::to_value(&res).unwrap_or(Value::Null),
+        );
+        Ok(res)
+    }
+
+    pub async fn mpa_git_request_merge(
+        &self,
+        agent_id: &str,
+        branch: Option<&str>,
+        summary: &str,
+        blocking: bool,
+        request_id: Option<&str>,
+    ) -> Result<Value, ControlError> {
+        validate_ai_agent_id(agent_id)?;
+        if let Some(b) = branch {
+            validate_git_branch_name(b).map_err(ControlError::Invalid)?;
+        }
+        if summary.trim().is_empty() || summary.len() > 16 * 1024 {
+            return Err(ControlError::Invalid("invalid_summary".into()));
+        }
+        let agent = self.get_agent(agent_id).await?;
+        if agent.project_name.is_none() {
+            return Err(ControlError::Conflict("agent_not_in_project".into()));
+        }
+        self.send_control(ControlCommand::RequestGitMerge {
+            agent_id: agent_id.to_owned(),
+            branch: branch.map(str::to_owned),
+            summary: summary.to_owned(),
+            blocking,
+            request_id: request_id.map(str::to_owned),
+            question_id: None,
+        })
+        .await
     }
 
     #[allow(clippy::too_many_arguments)]
