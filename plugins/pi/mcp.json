@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "agent_channel": {
+      "command": "agent-channel",
+      "args": ["mcp"],
+      "timeout": 75,
+      "description": "Local multi-agent channel, synchronized meetings, MemOS persistent memory, skills, and shared knowledge base."
+    }
+  }
+}
