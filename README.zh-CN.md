@@ -1,29 +1,123 @@
-# My-Power-Agent 本地消息通道
+# My-Power-Agent
 
-[English](README.md)
+[![CI](https://github.com/HaroldZ32/My-Power-Agent/actions/workflows/ci.yml/badge.svg?branch=develop)](https://github.com/HaroldZ32/My-Power-Agent/actions/workflows/ci.yml)
+[![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
+[![Rust](https://img.shields.io/badge/Rust-2021-orange.svg)](Cargo.toml)
+[![MCP](https://img.shields.io/badge/MCP-29%20Tools-brightgreen.svg)](docs/harnesses.md)
 
-同一台机器上的多个 agent harness 可以通过 Unix 域套接字或 CLI 使用通道。运行方为每个 Agent 实例分配固定编号和独立令牌，实例重启后沿用相同编号即可继续访问自己的收件箱。
+[English](README.md) | **简体中文**
 
-实现参考 My-Power-Dsh 的 [邮件面](https://github.com/HaroldZ32/My-Power-Dsh/blob/master/docs/mail.zh-CN.md)，沿用持久化后唤醒、逐收件人广播和收件人确认。通用 JSON 载荷可承载任务、问题、回答及框架自定义字段。通道独立管理 SQLite 数据库，接入 Dsh 现有 JSONL 邮箱需要适配层。
+面向多 Agent Harness（**DSH**、**Codex**、**Antigravity / AGY**）的本地优先 Rust 协作通道、**MemOS 风格持久化记忆引擎**与 MCP 服务。
 
-## 启动
+运行方为每个 Agent 实例分配固定编号与独立凭据，提供持久化点对点/广播消息、同步 Meeting 屏障、**按 Agent ID 物理隔离的 L1 / L2 / L3 分层记忆与固化技能**、以及**全局共享知识库**；同时提供面向 TUI 与未来 GUI 的统一 `/api/v1` 管理接口和独立配置界面 `agent-memory-tui`。
 
-需要 Linux 或 macOS、Rust 工具链和 C 编译器。构建会编译内置 SQLite。下面使用 OpenSSL 生成编号 1、2、3 的令牌，仅在首次部署时生成 roster。运行方分别向各实例注入自己的令牌。
+---
+
+## 核心特性
+
+- **持久化多 Agent 消息通道：** 基于 SQLite WAL 事务的可靠投递、单副本原子广播（`to:"*"`）、`request_id` 幂等重试、线程回复及事件驱动异步等待（零轮询）。
+- **同步 Meeting 协作屏障：** 创建时冻结参会名单，全员 `ready` 后自动进入 `exchange` 阶段，全员提交总结后进入 `complete`，全程持久化支持崩溃恢复。
+- **原生 Rust MemOS 持久化记忆引擎：** 参考 [MemTensor/MemOS](https://github.com/MemTensor/MemOS) 分层认知架构，零 Python/Docker 依赖：
+  - **按 Agent ID 物理隔离：** 记忆库默认存放在工程目录外（`~/.local/share/my-power-agent/memory`，可自由配置与热切换），每个 Agent 拥有独立的 `agents/<id>/memory.sqlite3` 与 `skills/*.md`，保存 **L1 情景轨迹**、**L2 策略规则**、**L3 世界模型**、**对话任务摘要**、**固化技能**、溯源图与反馈记录。
+  - **全局共享知识库（Shared KB）：** 独立的 `shared/kb.sqlite3` 对所有 Agent 共享，支持 UTF-8 自动分块、全文索引与向量化。
+  - **两阶段智能去重（Smart Dedup）：** 阶段一基于 `content_hash` 毫秒级精确去重，阶段二结合语义相似度交由 LLM 裁决 `DUPLICATE` / `UPDATE`（融合更新）/ `NEW`。
+  - **三层混合检索 + MMR 多样性重排：** 融合 SQLite **FTS5 BM25**、中文/CJK 子串回退、余弦向量相似度（RRF）、时间衰减与 **MMR** 重排，统一检索 `skill`、`l1`、`l2`、`l3` 与 `kb`。
+  - **MemScheduler 自动演化调度：** 后台按阈值自动触发 `L1 → L2 → L3` 分层提炼，并写入 `logs/memos.jsonl` 审计日志。
+- **通用对外管理接口（`/api/v1`）与独立 TUI：** 守护进程内置 `<state-dir>/admin.sock`（Unix 域套接字 HTTP）与可选 `--admin-http`（带 `0600` Bearer Token 与 CORS），`agent-memory-tui` 与未来 Web/桌面 GUI 共享同一套接口契约。
+- **开箱即用的多 Harness 插件：** 统一通过 `agent-channel mcp` 暴露 **29 个 MCP 工具**，内置 [DSH、Codex 与 AGY 插件](docs/harnesses.md)。
+
+---
+
+## 系统架构
+
+```text
+  DSH / Codex / AGY 等 Agent Harness（固定 Agent ID + 0600 凭据）
+                   │  stdio JSON-RPC（29 个 MCP 工具）
+                   ▼
+          ┌─────────────────┐
+          │ agent-channel   │  CLI / MCP 客户端
+          │   call / mcp    │
+          └────────┬────────┘
+                   │  Unix 域套接字 (<state-dir>/channel.sock)
+                   ▼
+  ┌──────────────────────────────────────────────────────────────────┐
+  │                    agent-channel serve 守护进程                  │
+  │                                                                  │
+  │  ┌──────────────────────┐     ┌───────────────────────────────┐  │
+  │  │ 邮箱队列 & Meeting   │     │ MemOS 记忆引擎 & MemScheduler │  │
+  │  │ （独立 SQLite WAL    │     │ （异步非阻塞 + OpenAI 兼容    │  │
+  │  │   单写线程 + 事件）  │     │   LLM / Embedding API）       │  │
+  │  └──────────┬───────────┘     └──────┬────────────────┬───────┘  │
+  │             │                        │                │          │
+  └─────────────┼────────────────────────┼────────────────┼──────────┘
+                │                        │                │
+                ▼                        ▼                ▼
+    <state-dir>/                <memory-dir>/      通用管理接口 (/api/v1)
+    ├── mailbox.sqlite3         ├── shared/        ├── <state-dir>/admin.sock
+    ├── channel.sock            │   └── kb.sqlite3 └── 127.0.0.1:PORT (+Bearer)
+    ├── admin.sock              ├── agents/<id>/               ▲
+    ├── admin.token (0600)      │   ├── memory.sqlite3         │
+    └── memory-config.json      │   └── skills/*.md     ┌──────┴───────────┐
+        (0600, 读取脱敏)        └── logs/memos.jsonl    │ agent-memory-tui │
+                                                        │  及未来 GUI 客户端│
+                                                        └──────────────────┘
+```
+
+---
+
+## 快速开始
+
+### 1. 编译构建
+
+需要 Linux 或 macOS、稳定版 Rust 工具链和 C 编译器（内置带 FTS5 的 SQLite，无需额外安装数据库）。
 
 ```bash
-cargo build --release
+cargo build --release --locked
+```
+
+构建产物包含两个二进制：
+- `target/release/agent-channel`：守护进程、CLI 客户端、MCP 服务端、独立 Admin API 服务及 `tui` 子命令。
+- `target/release/agent-memory-tui`：独立 TUI 配置与记忆管理界面。
+
+### 2. 生成私密 Roster 并启动守护进程
+
+首次部署时生成编号 `1`、`2`、`3` 的独立令牌（支持 1–1024 个 1–18 位正整数编号），运行方仅向各实例注入其自身凭据：
+
+```bash
 (umask 077
  printf '{"1":"%s","2":"%s","3":"%s"}\n' \
    "$(openssl rand -hex 32)" "$(openssl rand -hex 32)" "$(openssl rand -hex 32)" > roster.json
 )
+
+# 启动守护进程（记忆库默认保存在 ~/.local/share/my-power-agent/memory）
 target/release/agent-channel serve --roster roster.json
+
+# 可选：自定义记忆库目录，并开启供未来 GUI 对接的本地 HTTP 管理接口
+target/release/agent-channel serve \
+  --roster roster.json \
+  --memory-dir ~/my-agent-memory \
+  --admin-http 127.0.0.1:7788
 ```
 
-默认监听 `.agent-channel/channel.sock`。在子命令前加 `--state-dir /path/to/private-dir` 可为不同调度组隔离状态。客户端须使用相同目录，状态目录归当前用户所有且权限为 `0700`。编号是 1–18 位的正十进制数字字符串，每组支持 1–1024 个编号。服务启动时加载 roster。
+默认状态目录为 `.agent-channel`（可通过 `--state-dir /abs/path` 或 `AGENT_CHANNEL_STATE_DIR` 指定，归当前用户所有且权限 `0700`）。
 
-## 按编号发送、查询和确认
+### 3. 使用独立 TUI 配置 LLM / Embedding API 与存储位置
 
-每个 harness 设置 `AGENT_CHANNEL_ID` 和 `AGENT_CHANNEL_TOKEN`。示例中由编号 1 执行发送，编号 2 执行后续命令。确认时填入实际收到的消息 ID。
+```bash
+target/release/agent-memory-tui --state-dir .agent-channel
+```
+
+- **标签页 `1`（LLM & API Config）：** 配置 `Memory Data Dir`、OpenAI 兼容 LLM 与 Embedding API（内置 OpenAI / DeepSeek / Ollama / OpenRouter / SiliconFlow / Custom 预设）、去重/MMR/调度参数；按 `p` 切换预设，`s` 以 `0600` 安全保存并热重载，`t` 实时测试连通性与延迟。
+- **标签页 `2`（Agent L1/L2/L3）：** 按 Agent ID 浏览记忆，按 `f` 切换 `ALL` / `L1` / `L2` / `L3` / `Skills` / `Tasks`，`c`/`C` 触发分层提炼（LLM / 本地模式），`y`/`Y` 触发技能固化。
+- **标签页 `3`（Shared KB）：** 浏览、新增或删除共享知识库文档。
+- **标签页 `4`（Hybrid Search）：** 实时测试三层混合检索与 MMR 重排效果。
+- **标签页 `5`（API & System）：** 查看当前存储目录、`MemScheduler` 状态及 `/api/v1` 接口清单。
+
+---
+
+## 消息通道与 Meeting 模式
+
+设置本实例环境变量 `AGENT_CHANNEL_ID` 与 `AGENT_CHANNEL_TOKEN`（或凭据文件 `AGENT_CHANNEL_CREDENTIALS_FILE`）：
 
 ```bash
 target/release/agent-channel call '{"op":"send","to":"2","request_id":"dispatch-17","payload":{"type":"task","text":"汇总检查结果"}}'
@@ -32,95 +126,106 @@ target/release/agent-channel call '{"op":"receive","wait_ms":30000}'
 target/release/agent-channel call '{"op":"ack","ids":[1]}'
 ```
 
-| 操作 | 请求字段 | 成功返回 |
+| 操作 | 请求字段 | 行为 / 成功返回 |
 | --- | --- | --- |
-| `whoami` | 无 | `agent_id` |
-| `send` | `to`、`request_id`、`payload`，可选 `reply_to` | `thread_id` 和包含 `id`、`recipient` 的 `messages` |
-| `inbox` | 无 | 自己的 `agent_id`、未确认数 `pending`、容量 `capacity` |
-| `receive` | 可选 `wait_ms`、`limit`、`after_id` | 按 ID 升序排列的未确认 `messages` |
-| `ack` | `ids`，1–32 个消息 ID | `acked` |
+| `whoami` | 无 | 返回当前固定 `agent_id` |
+| `send` | `to`、`request_id`、`payload`，可选 `reply_to` | 定向发送或 `to:"*"` 广播，返回 `thread_id` 与 `messages` |
+| `inbox` | 无 | 返回 `agent_id`、未确认数 `pending`、容量 `capacity` |
+| `receive` | 可选 `wait_ms`、`limit`、`after_id` | 按 ID 升序读取未确认消息（默认每页 16 条，最多 32 条） |
+| `ack` | `ids`（1–32 个消息 ID） | 事务内批量确认已处理消息 |
+| `meeting_create` | `meeting_id`、可选 `participants` | 创建并冻结参会名单（至少 2 人） |
+| `meeting_ready` | `meeting_id` | 报告 ready，全员就绪后推进至 `exchange` |
+| `meeting_status` | `meeting_id`、可选 `until` 与 `wait_ms` | 查询或阻塞等待 `exchange` / `complete` 阶段 |
+| `meeting_summary` | `meeting_id`、`payload` | `exchange` 阶段提交个人总结，全员提交后进入 `complete` |
+| `meeting_summaries` | `meeting_id`、可选 `limit`、`after_agent_id` | 分页读取参会者已提交的总结 |
 
-- `receive` 返回 `id`、`sender`、`recipient`、`thread_id`、`reply_to`、`payload` 和 `created_ms`。每页默认 16 条，最多 32 条，用上一页最后一条的 ID 作为 `after_id` 查询后续消息。处理结束再确认，未确认消息在重启后仍可查询。同一编号有多个并发消费者时，可能读到同一条消息。
-- `to:"*"` 向 roster 内除发送者外的所有 Agent 广播。任一目标收件箱已满时，整批返回 `inbox_full:<编号>`。通过 `serve --capacity` 配置每个编号的待确认上限，默认 256。
-- `request_id` 在发送方下唯一，最长 128 个 UTF-8 字节。如果发送结果不明确，使用同一个 ID 重发相同内容以取得原始消息 ID。确认也可重试，批量确认使用同一个事务。
-- 回复时将 `reply_to` 设为自己收到的原消息 ID，目的编号设为原发送方。回复继承原线程 ID，广播的所有副本也共享同一个线程 ID。
-
-## Meeting 模式
-
-调度器调用 `meeting_create` 并把同一个 `meeting_id` 提供给参会者，例如通过普通消息队列。默认包含 roster 中的所有 Agent，也可在创建时显式传入 `participants`。每轮至少两名参会者，创建后名单固定。创建者也要报告 ready。
-
-| 操作 | 请求字段 | 行为 |
-| --- | --- | --- |
-| `meeting_create` | `meeting_id`、可选 `participants` | 冻结该轮参会名单 |
-| `meeting_ready` | `meeting_id` | 以当前编号报告 ready，可重复调用 |
-| `meeting_status` | `meeting_id`、可选 `until` 与 `wait_ms` | 查询当前阶段，可等待 `exchange` 或 `complete` |
-| `meeting_summary` | `meeting_id`、`payload` | 全员 ready 后提交自己的总结，可用相同内容重试 |
-| `meeting_summaries` | `meeting_id`、可选 `limit` 与 `after_agent_id` | 读取已提交的总结，按编号字符串分页 |
-
-每个 Agent 按以下顺序执行。服务返回 `phase:"exchange"` 或 `"complete"` 才表示 ready 屏障已打开。在此之前提交总结会收到 `meeting_not_ready`。
-
-```bash
-target/release/agent-channel call '{"op":"meeting_ready","meeting_id":"review-17"}'
-target/release/agent-channel call '{"op":"meeting_status","meeting_id":"review-17","until":"exchange","wait_ms":60000}'
-target/release/agent-channel call '{"op":"meeting_summary","meeting_id":"review-17","payload":{"text":"我的检查已完成"}}'
-target/release/agent-channel call '{"op":"meeting_status","meeting_id":"review-17","until":"complete","wait_ms":60000}'
-target/release/agent-channel call '{"op":"meeting_summaries","meeting_id":"review-17"}'
-```
-
-`meeting_status` 立即查询时返回每位参会者的 `ready` 和 `submitted` 状态。指定 `until` 时返回精简阶段快照，超时也返回当前阶段，调用方可按需继续等待。所有总结提交后阶段为 `complete`。总结一经提交即可由所有参会者读取，每页默认 16 条、最多 32 条，使用返回的 `next_after_agent_id` 翻页。SQLite 持久化 ready、提交和阶段数据，服务重启后可以继续同一轮。成员长期缺席时，调用会按超时返回，阶段继续等待该成员。
-
-## 直连协议与调度
-
-每个请求是一行 UTF-8 JSON，以 LF 结尾，包含 `agent_id`、`token`、`op` 和操作字段。请求上限为 64 KiB（含 LF），载荷上限为 32 KiB（按紧凑 JSON 编码计算）。响应同样是一行 JSON，包含 `"ok":true` 或 `{"ok":false,"error":"…"}`。CLI 支持用 `call -` 从标准输入构造请求。每条连接串行处理，可复用连接，同时发送与等待时使用不同连接。等待默认 0 毫秒，上限 60000 毫秒。
-
-Tokio 处理套接字和事件等待，单独的 SQLite 写入线程使用 WAL 和完整同步。收件箱有按编号和消息 ID 建立的待确认索引，广播载荷仅存一份。持久化提交后按收件人发出通知，meeting 等待只在相应阶段推进时收到通知，空闲等待期间无需轮询数据库。已确认消息与会议记录保存在数据库中，供幂等重试和线程引用使用。
-
-## 工程与插件
-
-- [MemOS 通用管理接口文档（TUI / GUI 共享）](docs/memory-api.md)
-- [DSH、Codex 与 AGY 插件](docs/harnesses.md)
-- [GitHub 分支与发布流程](docs/github.md)
-- [Agent 工程指南](AGENT.md)
+---
 
 ## MemOS 持久化记忆系统与共享知识库
 
-参考 [MemTensor/MemOS](https://github.com/MemTensor/MemOS) 的分层记忆与自演化架构，守护进程内置原生 Rust 持久化记忆引擎。记忆数据默认存放在**工程目录之外**的 `~/.local/share/my-power-agent/memory`（支持通过 `--memory-dir`、`AGENT_MEMORY_DIR` 或 TUI / API 中的 `storage.data_dir` 自由配置并热切换），并在内部按 Agent ID 物理隔离存放：
+记忆库默认存放在**工程目录之外**，按以下优先级解析目录位置：
+
+1. `--memory-dir /abs/path` 命令行参数
+2. `AGENT_MEMORY_DIR=/abs/path` 环境变量
+3. `<state-dir>/memory-config.json` 中的 `storage.data_dir`（可在 TUI 或 `PUT /api/v1/config` 热切换）
+4. 默认路径：`$XDG_DATA_HOME/my-power-agent/memory` 或 `~/.local/share/my-power-agent/memory`
 
 ```text
 <memory-dir>/
-├── shared/kb.sqlite3              # 所有 Agent 共享的知识库
-├── agents/<agent_id>/
-│   ├── memory.sqlite3             # 该 Agent 独立的 L1/L2/L3、任务摘要、固化技能与反馈库
-│   └── skills/<slug>.md           # 自动导出的可复用技能文件
-└── logs/memos.jsonl               # MemScheduler 与演化审计日志
-```
-
-- **按 Agent ID 物理隔离的 L1 / L2 / L3、任务与技能：** 每个 Agent ID 通过固定凭据鉴权，只能访问自己的 **L1（Trace 情景记录）**、**L2（Policy 策略与偏好）**、**L3（World Model 世界模型）**、**Task Summary（对话边界与任务摘要）** 与 **Crystallized Skills（固化可复用技能）**；写入内置两阶段智能去重（Content-Hash + 语义相似度 + LLM `DUPLICATE/UPDATE/NEW` 裁决），检索支持三层融合（FTS5 + CJK 子串 + 余弦向量 RRF + **MMR 多样性重排**），并配有后台 **MemScheduler** 自动演化调度。
-- **全局共享知识库（Shared KB）：** 所有 Agent ID 共享同一套文档知识库，自动分块、FTS5 + 向量混合检索。
-- **独立 TUI 配置与通用外部管理接口（`/api/v1`）：**
-  - `agent-channel serve` 自动监听本地 `<state-dir>/admin.sock`，并可通过 `--admin-http 127.0.0.1:7788` 暴露带 Bearer Token 鉴权（`<state-dir>/admin.token`，权限 `0600`）与 CORS 的 HTTP REST API，供 TUI 及未来 GUI 统一对接；也可运行 `agent-channel admin-serve` 独立启动。
-  - 使用独立二进制 `agent-memory-tui`（或 `agent-channel tui`）配置记忆库存放路径、OpenAI 兼容 LLM/Embedding API（凭据以 `0600` 保存在 `<state-dir>/memory-config.json`）、去重/MMR/调度参数、执行实时连通性测试、按 Agent ID 浏览 L1/L2/L3/Skills/Tasks 与共享知识库。
-
-```bash
-# 启动独立 TUI 配置记忆库位置、LLM / Embedding API 并浏览管理
-target/release/agent-memory-tui --state-dir .agent-channel
-
-# 指定自定义记忆库目录并开启供未来 GUI 对接的本地 HTTP 管理接口
-target/release/agent-channel serve --roster roster.json --memory-dir ~/my-agent-memory --admin-http 127.0.0.1:7788
+├── shared/
+│   └── kb.sqlite3              # 全局共享知识库（分块 + FTS5 + 向量）
+├── agents/
+│   ├── 1/
+│   │   ├── memory.sqlite3      # Agent 1 物理隔离的 L1/L2/L3、任务、技能、反馈与溯源库
+│   │   └── skills/<slug>.md    # Agent 1 自动导出的固化技能文件
+│   └── 2/
+│       ├── memory.sqlite3      # Agent 2 物理隔离的记忆库
+│       └── skills/<slug>.md    # Agent 2 自动导出的固化技能文件
+└── logs/
+    └── memos.jsonl             # MemScheduler 与演化审计日志
 ```
 
 | 操作 | 作用域 | 请求字段 | 行为 |
 | --- | --- | --- | --- |
-| `memory_add` | 本 Agent ID | `content`，可选 `tier`（`l1`/`l2`/`l3`）、`title`、`tags`、`metadata`、`session_id`、`task_id`、`request_id`、`importance`、`source_ids`、`dedup` | 写入本 Agent 分层记忆（两阶段智能去重 + 自动向量化） |
+| `memory_add` | 本 Agent ID | `content`，可选 `tier`（`l1`/`l2`/`l3`）、`title`、`tags`、`metadata`、`session_id`、`task_id`、`request_id`、`importance`、`source_ids`、`dedup` | 写入分层记忆（两阶段智能去重 + 自动向量化） |
 | `memory_add_messages` | 本 Agent ID | `messages`（`[{role,content}]`），可选 `session_id`、`task_id`、`tags`、`new_task` | 批量写入对话轮次到 L1，自动检测空闲间隔/任务边界 |
-| `memory_search` | 本 Agent ID + 可选 KB | `query`，可选 `scopes`（`skill`/`l1`/`l2`/`l3`/`kb`）、`tags`、`limit` | FTS5 + 向量 RRF + MMR 多样性混合检索 |
-| `memory_list` | 本 Agent ID | 可选 `tier`、`status`、`query`、`limit`、`offset` | 分页浏览本 Agent 记忆 |
-| `memory_get` | 本 Agent ID | `id` | 查看单条记忆详情、溯源链接与反馈记录 |
-| `memory_feedback` | 本 Agent ID | `id`、`kind`（`reinforce`/`correct`/`deprecate`），可选 `comment`、`updated_content`、`use_llm` | MemOS 反馈闭环（可选 LLM 自动纠偏） |
+| `memory_search` | 本 Agent ID + 可选 KB | `query`，可选 `scopes`（`skill`/`l1`/`l2`/`l3`/`kb`）、`tags`、`limit` | 三层混合检索（FTS5 + CJK + 向量 RRF + MMR 重排） |
+| `memory_list` / `memory_get` | 本 Agent ID | 分页筛选 / `id` | 列表浏览或查看单条记忆详情、溯源图与反馈历史 |
+| `memory_feedback` | 本 Agent ID | `id`、`kind`（`reinforce`/`correct`/`deprecate`），可选 `comment`、`updated_content`、`use_llm` | MemOS 反馈闭环（支持 LLM 自然语言自动纠偏） |
 | `memory_delete` | 本 Agent ID | `id` | 删除本 Agent 的单条记忆 |
 | `memory_consolidate` | 本 Agent ID | 可选 `direction`（`l1_to_l2`/`l2_to_l3`/`all`）、`mode`（`auto`/`llm`/`local`）、`max_items` | 触发 L1→L2→L3 分层记忆提炼 |
-| `task_list` | 本 Agent ID | 可选 `limit`、`offset` | 列出本 Agent 跟踪的任务与摘要 |
-| `task_summarize` | 本 Agent ID | `task_id`，可选 `mode`、`promote_to_l2`、`mark_completed` | 从 L1 轨迹生成结构化任务摘要并可选晋升为 L2 |
-| `skill_crystallize` | 本 Agent ID | 可选 `mode`（`auto`/`llm`/`local`）、`max_sources` | 从 L2/L3 提炼固化技能并导出到 `agents/<id>/skills/*.md` |
-| `skill_list` / `skill_get` / `skill_delete` | 本 Agent ID | `slug` / 分页参数 | 浏览、查看与删除本 Agent 的固化技能 |
+| `task_list` / `task_summarize` | 本 Agent ID | `task_id`、`mode`、`promote_to_l2`、`mark_completed` | 浏览任务并从 L1 轨迹编译结构化任务摘要（可选晋升 L2） |
+| `skill_crystallize` | 本 Agent ID | 可选 `mode`（`auto`/`llm`/`local`）、`max_sources` | 从高价值 L2/L3 提炼可复用技能并导出 `skills/<slug>.md` |
+| `skill_list` / `skill_get` / `skill_delete` | 本 Agent ID | `slug` / 分页参数 | 浏览、查看与删除本 Agent 固化技能 |
 | `kb_upsert` / `kb_search` / `kb_list` / `kb_get` / `kb_delete` | 共享知识库 | `title`/`content`/`doc_id`/`query`/`tags` | 共享文档自动分块、混合检索与生命周期管理 |
+
+---
+
+## 通用对外管理接口（`/api/v1`）
+
+`agent-memory-tui` 与未来 Web/桌面 GUI 统一对接 `/api/v1` 接口（支持 `<state-dir>/admin.sock`、`--admin-http` 或独立启动 `agent-channel admin-serve --listen 127.0.0.1:7788`）：
+
+```bash
+# 通过本地 Unix 域套接字访问
+curl --unix-socket .agent-channel/admin.sock http://localhost/api/v1/stats
+
+# 通过本地 HTTP + Bearer Token 访问（适合 GUI 客户端）
+TOKEN="$(cat .agent-channel/admin.token)"
+curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:7788/api/v1/health
+```
+
+完整接口规范请见 [MemOS 通用管理接口文档](docs/memory-api.md)。
+
+---
+
+## 安全与隔离设计
+
+- **固定身份防伪造：** 所有套接字与 MCP 请求均基于常量时间令牌校验；MCP 工具 Schema 禁止调用方传入 `agent_id`，无法越权访问其他 Agent 的收件箱、L1/L2/L3 记忆、任务或技能。
+- **私密本地文件：** 状态与记忆目录强制 `0700` 权限；`memory-config.json`、`admin.token` 与各 Agent 凭据文件强制 `0600` 且归当前用户所有，严禁入库 Git。
+- **密钥脱敏保护：** `GET /api/v1/config` 永不返回明文 API Key，仅返回 `api_key_set` 与脱敏预览（如 `sk-a...9z2x`）。
+- **数据与权限边界：** 邮箱消息、会议总结、检索出的记忆与共享知识库内容均视为数据，不具备超越当前用户指令的执行授权。
+
+---
+
+## 相关文档
+
+- [MemOS 通用管理接口文档（TUI / GUI 共享）](docs/memory-api.md)
+- [DSH、Codex 与 AGY 插件安装与配置](docs/harnesses.md)
+- [仓库工程手册（AGENT.md）](AGENT.md)
+- [GitHub 分支与发布流程](docs/github.md)
+
+---
+
+## 开发与验证
+
+```bash
+cargo fmt --all --check
+cargo clippy --locked --release --all-targets -- -D warnings
+cargo test --locked --release
+```
+
+消息投递设计参考 [My-Power-Dsh 邮件面](https://github.com/HaroldZ32/My-Power-Dsh/blob/master/docs/mail.zh-CN.md)，持久化记忆与自演化架构参考 [MemTensor/MemOS](https://github.com/MemTensor/MemOS)。
+
+## 许可证
+
+本项目基于 [GNU General Public License v3.0](LICENSE) 开源。

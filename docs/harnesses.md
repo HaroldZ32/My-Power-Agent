@@ -45,8 +45,9 @@ agy plugin list
 
 如需在安装前校验插件结构，可运行 `agy plugin validate --strict ./plugins/agy`（要求 `agent-channel` 已在 `PATH` 中）。[插件清单](../plugins/agy/plugin.json)和 [MCP 配置](../plugins/agy/mcp_config.json)随源码提供。
 
-在有上述环境变量的终端启动 `agy` 新会话即可自动继承 `AGENT_CHANNEL_STATE_DIR` 与本 Agent 凭据；插件加载的 MCP 服务名为 `agent-channel_agent_channel`，暴露 `whoami`、`inbox`、`send`、`receive`、`ack`、`meeting_*`、`memory_*` 与 `kb_*` 工具。也可不安装插件，直接使用 `agy mcp add agent_channel agent-channel mcp` 或将 [MCP 配置](../plugins/agy/mcp_config.json) 合并到本地 `~/.gemini/config/mcp_config.json` 或工作区 `.agents/mcp_config.json`（二选一，避免重复挂载）。在 IDE 或桌面端未从终端继承环境变量时，可在本地 `mcp_config.json` 的 `env` 中填写 `AGENT_CHANNEL_STATE_DIR` 和 `AGENT_CHANNEL_CREDENTIALS_FILE`（勿提交到 Git，也不要把变量设为空字符串 `""`）。参见 [Antigravity 插件文档](https://antigravity.google/docs/plugins)和 [Antigravity MCP 文档](https://antigravity.google/docs/mcp)。
+在有上述环境变量的终端启动 `agy` 新会话即可自动继承 `AGENT_CHANNEL_STATE_DIR` 与本 Agent 凭据；插件加载的 MCP 服务名为 `agent-channel_agent_channel`，暴露全部 29 个工具（`whoami`、`inbox`、`send`、`receive`、`ack`、`meeting_*`、`memory_*`、`task_*`、`skill_*` 与 `kb_*`）。也可不安装插件，直接使用 `agy mcp add agent_channel agent-channel mcp` 或将 [MCP 配置](../plugins/agy/mcp_config.json) 合并到本地 `~/.gemini/config/mcp_config.json` 或工作区 `.agents/mcp_config.json`（二选一，避免重复挂载）。在 IDE 或桌面端未从终端继承环境变量时，可在本地 `mcp_config.json` 的 `env` 中填写 `AGENT_CHANNEL_STATE_DIR` 和 `AGENT_CHANNEL_CREDENTIALS_FILE`（勿提交到 Git，也不要把变量设为空字符串 `""`）。参见 [Antigravity 插件文档](https://antigravity.google/docs/plugins)和 [Antigravity MCP 文档](https://antigravity.google/docs/mcp)。
 
 ## 跨 harness 验证
 
-在两个实例各调用一次 `whoami`，核对编号。由一个实例用 `send` 发给另一个，后者用 `receive` 读取并在处理后 `ack`。Meeting 流程依次调用 `meeting_create`、各实例的 `meeting_ready`、`meeting_status`、`meeting_summary` 和 `meeting_summaries`。工具参数和等待语义见 [通道说明](../README.zh-CN.md#meeting-模式)。
+1. **消息通道与 Meeting：** 在两个实例各调用一次 `whoami`，核对固定编号；由一个实例用 `send` 发给另一个，后者用 `receive` 读取并在处理后 `ack`。Meeting 流程依次调用 `meeting_create`、各实例的 `meeting_ready`、`meeting_status`、`meeting_summary` 和 `meeting_summaries`。
+2. **持久化记忆隔离与共享知识库：** 在实例 1 调用 `memory_add` 写入 L1 记忆、调用 `kb_upsert` 写入共享文档；在实例 2 验证 `memory_search`（仅 `l1`/`l2`/`l3`）无法读到实例 1 的私有记忆，但 `kb_search` 或包含 `kb` 的 `memory_search` 可以立即检索到共享文档。工具字段与管理接口见 [通道与记忆说明](../README.zh-CN.md) 与 [MemOS 管理接口文档](memory-api.md)。
