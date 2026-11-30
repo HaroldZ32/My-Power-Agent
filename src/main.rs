@@ -1,6 +1,12 @@
 mod mcp;
 mod store;
 
+use agent_channel::admin::{
+    load_or_create_admin_token, prepare_admin_unix_listener, serve_http, serve_unix,
+    ADMIN_TOKEN_FILE,
+};
+use agent_channel::memory::service::{is_memory_op, MemoryService};
+use agent_channel::tui::{run_tui, TuiOptions};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
@@ -14,7 +20,7 @@ use std::time::Duration;
 use store::{Error, Store, Wake};
 use subtle::ConstantTimeEq;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::net::{UnixListener, UnixStream};
+use tokio::net::{TcpListener, UnixListener, UnixStream};
 use tokio::sync::{mpsc, oneshot, watch, Semaphore};
 
 const FRAME: usize = 64 * 1024;
@@ -66,6 +72,7 @@ struct Channel {
     roster: Roster,
     events: Arc<Events>,
     jobs: mpsc::Sender<Job>,
+    memory: MemoryService,
 }
 
 impl Channel {
@@ -85,6 +92,18 @@ impl Channel {
         }
         if request["op"] == "whoami" {
             return success(json!({"agent_id":agent}));
+        }
+        if let Some(op) = request["op"].as_str() {
+            if is_memory_op(op) {
+                return match self.memory.execute_agent_op(agent, &request).await {
+                    Ok(result) => success(result),
+                    Err(err) => json!({
+                        "ok": false,
+                        "error": err.code(),
+                        "message": err.to_string(),
+                    }),
+                };
+            }
         }
         let can_wait = matches!(request["op"].as_str(), Some("receive" | "meeting_status"));
         let wait = if can_wait {
@@ -217,7 +236,13 @@ fn parse_roster(path: &Path) -> MainResult<Roster> {
     Ok(roster)
 }
 
-async fn serve(directory: &Path, roster_path: &Path, capacity: i64) -> MainResult<()> {
+async fn serve(
+    directory: &Path,
+    roster_path: &Path,
+    capacity: i64,
+    admin_http: Option<&str>,
+    memory_dir: Option<PathBuf>,
+) -> MainResult<()> {
     let roster = parse_roster(roster_path)?;
     fs::DirBuilder::new()
         .recursive(true)
@@ -249,11 +274,24 @@ async fn serve(directory: &Path, roster_path: &Path, capacity: i64) -> MainResul
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.into()),
     }
+    let roster_ids: BTreeSet<String> = roster.keys().cloned().collect();
     let store = Store::open(
         &directory.join("mailbox.sqlite3"),
         capacity,
-        roster.keys().cloned().collect(),
+        roster_ids.clone(),
     )?;
+    let memory = MemoryService::open(directory, memory_dir, roster_ids)?;
+    let (admin_unix_listener, admin_sock_path) = prepare_admin_unix_listener(directory)?;
+    let admin_http_binding = match admin_http {
+        Some(addr) => {
+            let token = load_or_create_admin_token(directory)?;
+            let tcp = TcpListener::bind(addr).await?;
+            let bound_addr = tcp.local_addr()?;
+            Some((tcp, bound_addr, token))
+        }
+        None => None,
+    };
+
     use tokio::signal::unix::{signal, SignalKind};
     let mut terminate = signal(SignalKind::terminate())?;
     let mut interrupt = signal(SignalKind::interrupt())?;
@@ -270,13 +308,48 @@ async fn serve(directory: &Path, roster_path: &Path, capacity: i64) -> MainResul
         roster,
         events,
         jobs,
+        memory: memory.clone(),
     });
     let worker_events = channel.events.clone();
     let worker_thread = std::thread::spawn(move || worker(store, receiver, &worker_events));
 
+    let (admin_shutdown_tx, admin_shutdown_rx) = watch::channel(false);
+    let scheduler_task = memory.spawn_scheduler(admin_shutdown_rx.clone());
+    let admin_unix_task = {
+        let mem = memory.clone();
+        let rx = admin_shutdown_rx.clone();
+        tokio::spawn(async move {
+            let _ = serve_unix(admin_unix_listener, mem, rx).await;
+        })
+    };
+    let admin_http_task = admin_http_binding.map(|(tcp, bound_addr, token)| {
+        let mem = memory.clone();
+        let rx = admin_shutdown_rx.clone();
+        let task = tokio::spawn(async move {
+            let _ = serve_http(tcp, mem, token, "live-http", rx).await;
+        });
+        (task, bound_addr)
+    });
+
     let limit = Arc::new(Semaphore::new(MAX_CLIENTS));
     let mut clients = tokio::task::JoinSet::new();
-    eprintln!("Listening on {}", path.display());
+    let resolved_mem_dir = memory.resolved_memory_dir().await;
+    if let Some((_, ref bound_addr)) = admin_http_task {
+        eprintln!(
+            "Listening on {} (admin_sock={}, memory_dir={}, admin_http=http://{bound_addr}, admin_token={})",
+            path.display(),
+            admin_sock_path.display(),
+            resolved_mem_dir.display(),
+            directory.join(ADMIN_TOKEN_FILE).display()
+        );
+    } else {
+        eprintln!(
+            "Listening on {} (admin_sock={}, memory_dir={})",
+            path.display(),
+            admin_sock_path.display(),
+            resolved_mem_dir.display()
+        );
+    }
     let result = loop {
         tokio::select! {
             _ = interrupt.recv() => break Ok(()),
@@ -298,14 +371,70 @@ async fn serve(directory: &Path, roster_path: &Path, capacity: i64) -> MainResul
             }
         }
     };
+    let _ = admin_shutdown_tx.send(true);
     drop(listener);
     clients.shutdown().await;
+    let _ = scheduler_task.await;
+    let _ = admin_unix_task.await;
+    if let Some((task, _)) = admin_http_task {
+        let _ = task.await;
+    }
     drop(channel);
     worker_thread
         .join()
         .map_err(|_| "storage worker panicked")?;
+    let _ = fs::remove_file(&admin_sock_path);
     fs::remove_file(path)?;
     result?;
+    Ok(())
+}
+
+async fn admin_serve(
+    directory: &Path,
+    listen: &str,
+    memory_dir: Option<PathBuf>,
+) -> MainResult<()> {
+    let memory = MemoryService::open(directory, memory_dir, BTreeSet::new())?;
+    let (unix_listener, unix_path) = prepare_admin_unix_listener(directory)?;
+    let token = load_or_create_admin_token(directory)?;
+    let tcp_listener = TcpListener::bind(listen).await?;
+    let bound_addr = tcp_listener.local_addr()?;
+
+    use tokio::signal::unix::{signal, SignalKind};
+    let mut terminate = signal(SignalKind::terminate())?;
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+    let scheduler_task = memory.spawn_scheduler(shutdown_rx.clone());
+    let unix_task = {
+        let mem = memory.clone();
+        let rx = shutdown_rx.clone();
+        tokio::spawn(async move { serve_unix(unix_listener, mem, rx).await })
+    };
+    let http_task = {
+        let mem = memory.clone();
+        let rx = shutdown_rx.clone();
+        tokio::spawn(
+            async move { serve_http(tcp_listener, mem, token, "standalone-http", rx).await },
+        )
+    };
+
+    let resolved_mem_dir = memory.resolved_memory_dir().await;
+    eprintln!(
+        "Admin API listening on http://{bound_addr} and {} (token: {}, memory_dir: {})",
+        unix_path.display(),
+        directory.join(ADMIN_TOKEN_FILE).display(),
+        resolved_mem_dir.display()
+    );
+    tokio::select! {
+        _ = interrupt.recv() => {}
+        _ = terminate.recv() => {}
+    }
+    let _ = shutdown_tx.send(true);
+    let _ = scheduler_task.await;
+    let _ = unix_task.await;
+    let _ = http_task.await;
+    let _ = fs::remove_file(&unix_path);
     Ok(())
 }
 
@@ -358,10 +487,20 @@ async fn run() -> MainResult<bool> {
         Some("serve") => {
             let mut roster = None;
             let mut capacity = 256;
+            let mut admin_http = None;
+            let mut memory_dir = None;
             while let Some(flag) = args.next() {
                 match flag.as_str() {
                     "--roster" => roster = args.next().map(PathBuf::from),
                     "--capacity" => capacity = args.next().ok_or("missing capacity")?.parse()?,
+                    "--admin-http" => {
+                        admin_http = Some(args.next().ok_or("missing --admin-http address")?)
+                    }
+                    "--memory-dir" => {
+                        memory_dir = Some(PathBuf::from(
+                            args.next().ok_or("missing --memory-dir path")?,
+                        ))
+                    }
                     _ => return Err(format!("unknown option: {flag}").into()),
                 }
             }
@@ -372,7 +511,54 @@ async fn run() -> MainResult<bool> {
                 &directory,
                 &roster.ok_or("missing --roster file")?,
                 capacity,
+                admin_http.as_deref(),
+                memory_dir,
             )
+            .await?;
+            Ok(true)
+        }
+        Some("admin-serve") => {
+            let mut listen = "127.0.0.1:7788".to_owned();
+            let mut memory_dir = None;
+            while let Some(flag) = args.next() {
+                match flag.as_str() {
+                    "--listen" => listen = args.next().ok_or("missing --listen address")?,
+                    "--memory-dir" => {
+                        memory_dir = Some(PathBuf::from(
+                            args.next().ok_or("missing --memory-dir path")?,
+                        ))
+                    }
+                    _ => return Err(format!("unknown option: {flag}").into()),
+                }
+            }
+            admin_serve(&directory, &listen, memory_dir).await?;
+            Ok(true)
+        }
+        Some("tui" | "memory-tui") => {
+            let mut endpoint = None;
+            let mut token = std::env::var("AGENT_MEMORY_ADMIN_TOKEN").ok();
+            let mut memory_dir = None;
+            let mut check_only = false;
+            while let Some(flag) = args.next() {
+                match flag.as_str() {
+                    "--endpoint" => endpoint = Some(args.next().ok_or("missing --endpoint URL")?),
+                    "--token" => token = Some(args.next().ok_or("missing --token value")?),
+                    "--memory-dir" => {
+                        memory_dir = Some(PathBuf::from(
+                            args.next().ok_or("missing --memory-dir path")?,
+                        ))
+                    }
+                    "--check" => check_only = true,
+                    _ => return Err(format!("unknown option: {flag}").into()),
+                }
+            }
+            run_tui(TuiOptions {
+                state_dir: directory,
+                memory_dir,
+                endpoint,
+                token,
+                check_only,
+            })
             .await?;
             Ok(true)
         }
@@ -388,7 +574,7 @@ async fn run() -> MainResult<bool> {
             call(&directory, &request)
         }
         Some("--help" | "-h") | None => {
-            println!("agent-channel [--state-dir DIR] serve --roster FILE [--capacity N]\nagent-channel [--state-dir DIR] call JSON|-\nagent-channel [--state-dir DIR] mcp");
+            println!("agent-channel [--state-dir DIR] serve --roster FILE [--capacity N] [--memory-dir DIR] [--admin-http 127.0.0.1:PORT]\nagent-channel [--state-dir DIR] admin-serve [--listen 127.0.0.1:PORT] [--memory-dir DIR]\nagent-channel [--state-dir DIR] tui [--memory-dir DIR] [--endpoint URL] [--token TOKEN] [--check]\nagent-channel [--state-dir DIR] call JSON|-\nagent-channel [--state-dir DIR] mcp");
             Ok(true)
         }
         Some(command) => Err(format!("unknown command: {command}").into()),

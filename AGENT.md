@@ -2,10 +2,13 @@
 
 ## Repository boundaries
 
-- `src/main.rs` owns daemon startup, Unix socket request handling, fixed identity checks, and event dispatch.
-- `src/store.rs` owns SQLite transactions, recipient queues, acknowledgements, and meeting phase transitions.
-- `src/mcp.rs` exposes the channel as local stdio MCP tools. `plugins/dsh/`, `plugins/codex/`, and `plugins/agy/` mount that same server.
-- `tests/channel.rs` exercises the daemon and MCP over their public entry points. See [harness setup](docs/harnesses.md) and [GitHub workflow](docs/github.md).
+- `src/main.rs` owns daemon startup, Unix socket request handling, fixed identity checks, event dispatch, and admin API server wiring.
+- `src/store.rs` owns mailbox SQLite transactions, recipient queues, acknowledgements, and meeting phase transitions.
+- `src/memory/` owns the MemOS persistent memory engine (stored outside the repo by default under `~/.local/share/my-power-agent/memory`, user-configurable via `--memory-dir` / `AGENT_MEMORY_DIR` / `storage.data_dir`, physically separated into `shared/kb.sqlite3` and `agents/<id>/memory.sqlite3` + `skills/*.md`, with L1/L2/L3, Skills, Task Summaries, 2-stage smart dedup, FTS5 + vector RRF + MMR search, `MemScheduler`, and private `0600` LLM/Embedding config).
+- `src/admin.rs` and `src/admin_client.rs` own the universal `/api/v1` HTTP/UDS management interface shared by the TUI and future GUI clients.
+- `src/tui.rs` and `src/bin/agent-memory-tui.rs` provide the independent TUI for configuring LLM/Embedding APIs and inspecting memories over the universal Admin API.
+- `src/mcp.rs` exposes channel, meeting, memory, and shared KB operations as local stdio MCP tools. `plugins/dsh/`, `plugins/codex/`, and `plugins/agy/` mount that same server.
+- `tests/channel.rs` and `tests/memory.rs` exercise the daemon, MCP, memory isolation, Admin API, and TUI over their public entry points. See [harness setup](docs/harnesses.md), [memory management API](docs/memory-api.md), and [GitHub workflow](docs/github.md).
 
 ## Git workflow
 

@@ -55,6 +55,8 @@ impl Fixture {
             .arg("serve")
             .arg("--roster")
             .arg(self.root.join("roster"))
+            .arg("--memory-dir")
+            .arg(self.root.join("mem"))
             .args(["--capacity", "128"])
             .stderr(Stdio::piped())
             .spawn()
@@ -392,7 +394,7 @@ fn mcp_exposes_channel_and_runs_concurrent_calls() {
     let mut first = Mcp::new(&fixture, "1");
     let mut second = Mcp::new(&fixture, "2");
     let listed = first.request("tools/list", json!({}));
-    assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 10);
+    assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 29);
     assert_eq!(
         first.call("whoami", json!({}))["structuredContent"]["agent_id"],
         "1"
