@@ -4,8 +4,9 @@ use crate::memory::store::MemoryError;
 use crate::orchestrator::{
     apply_hub_branch_to_origin, check_agent_fire_git_safety, clone_agent_workspace,
     ensure_harness_binary_available, ensure_project_git_ready, git_workspace_status, init_bare_hub,
-    sync_agent_with_hub, validate_git_branch_name, GitDetailedStatus, GitSyncAction, GitSyncResult,
-    HarnessKind, HireLaunchContext, ManagedPaths, OrchestratorState,
+    repo_git_log, repo_git_status, repo_tree, sync_agent_with_hub, validate_git_branch_name,
+    GitDetailedStatus, GitSyncAction, GitSyncResult, HarnessKind, HireLaunchContext, ManagedPaths,
+    OrchestratorState,
 };
 use crate::store::{
     mint_random_hex, sha256_bytes, validate_ai_agent_id, validate_project_name, AgentRecord,
@@ -1280,6 +1281,74 @@ impl ControlPlaneHandle {
             question_id: None,
         })
         .await
+    }
+
+    pub async fn resolve_agent_workspace(&self, agent_id: &str) -> Result<PathBuf, ControlError> {
+        validate_ai_agent_id(agent_id)?;
+        let val = self
+            .send_control(ControlCommand::ResolveAgentWorkspace {
+                id: agent_id.to_owned(),
+            })
+            .await?;
+        if val["mode"].as_str() == Some("managed") {
+            let Some(ws) = val["workspace_path"].as_str().filter(|s| !s.is_empty()) else {
+                return Err(ControlError::Conflict("agent_not_in_project".into()));
+            };
+            return Ok(PathBuf::from(ws));
+        }
+        if let Some(root) = std::env::var_os("MPA_LEGACY_REPO_ROOT").filter(|p| !p.is_empty()) {
+            return Ok(PathBuf::from(root));
+        }
+        std::env::current_dir()
+            .map_err(|e| ControlError::Internal(format!("failed to determine repo root: {e}")))
+    }
+
+    pub async fn repo_git_status(
+        &self,
+        agent_id: &str,
+        path: Option<&str>,
+    ) -> Result<Value, ControlError> {
+        let ws = self.resolve_agent_workspace(agent_id).await?;
+        let path_owned = path.map(str::to_owned);
+        tokio::task::spawn_blocking(move || repo_git_status(&ws, path_owned.as_deref()))
+            .await
+            .map_err(|e| ControlError::Internal(format!("repo_git_status task failed: {e}")))?
+            .map_err(ControlError::Invalid)
+    }
+
+    pub async fn repo_git_log(
+        &self,
+        agent_id: &str,
+        limit: Option<usize>,
+        branch: Option<&str>,
+        path: Option<&str>,
+    ) -> Result<Value, ControlError> {
+        let ws = self.resolve_agent_workspace(agent_id).await?;
+        let branch_owned = branch.map(str::to_owned);
+        let path_owned = path.map(str::to_owned);
+        tokio::task::spawn_blocking(move || {
+            repo_git_log(&ws, limit, branch_owned.as_deref(), path_owned.as_deref())
+        })
+        .await
+        .map_err(|e| ControlError::Internal(format!("repo_git_log task failed: {e}")))?
+        .map_err(ControlError::Invalid)
+    }
+
+    pub async fn repo_tree(
+        &self,
+        agent_id: &str,
+        path: Option<&str>,
+        max_depth: Option<usize>,
+        max_entries: Option<usize>,
+    ) -> Result<Value, ControlError> {
+        let ws = self.resolve_agent_workspace(agent_id).await?;
+        let path_owned = path.map(str::to_owned);
+        tokio::task::spawn_blocking(move || {
+            repo_tree(&ws, path_owned.as_deref(), max_depth, max_entries)
+        })
+        .await
+        .map_err(|e| ControlError::Internal(format!("repo_tree task failed: {e}")))?
+        .map_err(ControlError::Invalid)
     }
 
     #[allow(clippy::too_many_arguments)]

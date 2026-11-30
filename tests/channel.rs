@@ -1,4 +1,5 @@
 use serde_json::{json, Value};
+use std::collections::BTreeSet;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::{fs::DirBuilderExt, net::UnixStream};
@@ -394,7 +395,36 @@ fn mcp_exposes_channel_and_runs_concurrent_calls() {
     let mut first = Mcp::new(&fixture, "1");
     let mut second = Mcp::new(&fixture, "2");
     let listed = first.request("tools/list", json!({}));
-    assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 29);
+    let tools = listed["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 43);
+    let tool_names: BTreeSet<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
+    for expected in [
+        "project_info",
+        "project_peers",
+        "ask_human",
+        "question_status",
+        "mpa_git_status",
+        "mpa_git_sync",
+        "mpa_git_request_merge",
+        "subagent_spawn",
+        "subagent_status",
+        "subagent_output",
+        "subagent_cancel",
+        "repo_git_status",
+        "repo_git_log",
+        "repo_tree",
+    ] {
+        assert!(
+            tool_names.contains(expected),
+            "missing extended Captain MCP tool: {expected}"
+        );
+    }
+    for forbidden in ["bash_start", "bash_status", "bash_output", "bash_kill"] {
+        assert!(
+            !tool_names.contains(forbidden),
+            "Captain MCP must never expose {forbidden}"
+        );
+    }
     assert_eq!(
         first.call("whoami", json!({}))["structuredContent"]["agent_id"],
         "1"

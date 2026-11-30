@@ -476,6 +476,9 @@ pub enum ControlCommand {
     RevokeSessionNonces {
         agent_id: String,
     },
+    ResolveAgentWorkspace {
+        id: String,
+    },
 }
 
 pub struct Store {
@@ -839,6 +842,10 @@ impl Store {
             Some("mpa_git_consume") => self.op_mpa_git_consume(agent, req),
             Some("mpa_git_request") => self.op_mpa_git_request(agent, req),
             Some("mpa_git_request_merge") => self.op_mpa_git_request_merge(agent, req),
+            Some("subagent_spawn") => self.op_subagent_spawn(agent, req),
+            Some("subagent_status") => Ok((self.op_subagent_status(agent, req)?, None, Vec::new())),
+            Some("subagent_output") => Ok((self.op_subagent_output(agent, req)?, None, Vec::new())),
+            Some("subagent_cancel") => self.op_subagent_cancel(agent, req),
             _ => invalid("unknown_operation"),
         }
     }
@@ -1789,6 +1796,261 @@ impl Store {
             Some(_) => return invalid("invalid_question_id"),
         };
         self.request_git_merge_impl(agent, branch, summary, blocking, request_id, question_id)
+    }
+
+    fn parse_subagent_id_arg(req: &Value, required: bool) -> Result<Option<String>> {
+        match req.get("subagent_id").or_else(|| req.get("id")) {
+            None | Some(Value::Null) => {
+                if required {
+                    invalid("invalid_subagent_id")
+                } else {
+                    Ok(None)
+                }
+            }
+            Some(Value::String(s)) => {
+                let trimmed = s.trim();
+                if trimmed.is_empty() || trimmed.len() > 128 || trimmed.contains('\0') {
+                    return invalid("invalid_subagent_id");
+                }
+                Ok(Some(trimmed.to_owned()))
+            }
+            Some(_) => invalid("invalid_subagent_id"),
+        }
+    }
+
+    fn op_subagent_spawn(&mut self, agent: &str, req: &Value) -> Result<EventOutcome> {
+        let role_str = req
+            .get("role")
+            .and_then(Value::as_str)
+            .ok_or_else(|| Error::Request("invalid_subagent_role".into()))?;
+        let role = crate::orchestrator::SubagentRole::parse(role_str)
+            .map_err(|_| Error::Request("invalid_subagent_role".into()))?;
+        let prompt = req
+            .get("prompt")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && s.len() <= 32 * 1024 && !s.contains('\0'))
+            .ok_or_else(|| Error::Request("invalid_prompt".into()))?
+            .to_owned();
+        let explicit_model = match req.get("model") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => {
+                let trimmed = s.trim();
+                if trimmed.is_empty() || trimmed.len() > 128 || trimmed.contains('\0') {
+                    return invalid("invalid_model");
+                }
+                Some(trimmed.to_owned())
+            }
+            Some(_) => return invalid("invalid_model"),
+        };
+
+        let tx = self.db.transaction()?;
+        let SenderScope::ManagedProject { project_name, .. } = Self::sender_scope(&tx, agent)?
+        else {
+            return invalid("agent_not_in_project");
+        };
+        let (proj_status, member_sub_model): (String, Option<String>) = tx.query_row(
+            "SELECT p.status, pm.sub_model
+             FROM projects p
+             JOIN project_members pm ON pm.project_name = p.name AND pm.agent_id = ?1
+             WHERE p.name = ?2",
+            params![agent, project_name],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        if proj_status != "active" {
+            return conflict("project_not_active");
+        }
+        let active_count: i64 = tx.query_row(
+            "SELECT count(*) FROM subagents
+             WHERE captain_id = ?1 AND status IN ('queued', 'running')",
+            [agent],
+            |r| r.get(0),
+        )?;
+        if active_count >= crate::orchestrator::MAX_SUBAGENTS_PER_CAPTAIN as i64 {
+            return conflict("subagent_limit_reached");
+        }
+        let now = now_ms();
+        let sid = format!("sub-{}-{}", now, mint_random_hex(4)?);
+        let resolved_model = explicit_model.or(member_sub_model);
+        tx.execute(
+            "INSERT INTO subagents(
+                 id, captain_id, project_name, role, model, prompt, status,
+                 last_heartbeat_ms, created_ms, updated_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'queued', ?7, ?7, ?7)",
+            params![
+                sid,
+                agent,
+                project_name,
+                role.as_str(),
+                resolved_model,
+                prompt,
+                now
+            ],
+        )?;
+        let rec = Self::query_subagent(&tx, &sid)?
+            .ok_or_else(|| Error::NotFound("subagent_not_found".into()))?;
+        tx.commit()?;
+
+        let event = StoreEvent {
+            project_name: rec.project_name.clone(),
+            kind: "subagent_spawned".into(),
+            agent_id: Some(agent.to_owned()),
+            payload: json!({
+                "subagent_id": rec.id,
+                "role": rec.role,
+                "model": rec.model,
+                "status": rec.status,
+            }),
+        };
+        Ok((
+            json!({
+                "subagent_id": rec.id,
+                "id": rec.id,
+                "status": rec.status,
+                "role": rec.role,
+                "model": rec.model,
+                "project_name": rec.project_name,
+                "subagent": rec,
+            }),
+            None,
+            vec![event],
+        ))
+    }
+
+    fn op_subagent_status(&self, agent: &str, req: &Value) -> Result<Value> {
+        let SenderScope::ManagedProject { project_name, .. } = Self::sender_scope(&self.db, agent)?
+        else {
+            return invalid("agent_not_in_project");
+        };
+        if let Some(sid) = Self::parse_subagent_id_arg(req, false)? {
+            let rec = Self::query_owned_subagent(&self.db, &sid, agent)?
+                .ok_or_else(|| Error::NotFound("subagent_not_found".into()))?;
+            return Ok(json!({
+                "subagent_id": rec.id,
+                "id": rec.id,
+                "status": rec.status,
+                "role": rec.role,
+                "model": rec.model,
+                "project_name": rec.project_name,
+                "captain_id": rec.captain_id,
+                "host_session_id": rec.host_session_id,
+                "output_summary": rec.output_summary,
+                "error_text": rec.error_text,
+                "last_heartbeat_ms": rec.last_heartbeat_ms,
+                "created_ms": rec.created_ms,
+                "updated_ms": rec.updated_ms,
+                "subagent": rec,
+            }));
+        }
+        let status_filter = match req.get("status") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => {
+                let trimmed = s.trim();
+                if !matches!(
+                    trimmed,
+                    "queued" | "running" | "completed" | "failed" | "cancelled"
+                ) {
+                    return invalid("invalid_subagent_status");
+                }
+                Some(trimmed.to_owned())
+            }
+            Some(_) => return invalid("invalid_subagent_status"),
+        };
+        let mut stmt = self.db.prepare(
+            "SELECT id, captain_id, project_name, role, model, prompt, status, host_session_id,
+                    output_summary, error_text, last_heartbeat_ms, created_ms, updated_ms
+             FROM subagents
+             WHERE captain_id = ?1
+               AND (?2 IS NULL OR status = ?2)
+             ORDER BY created_ms DESC",
+        )?;
+        let list = stmt
+            .query_map(params![agent, status_filter], row_to_subagent)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let active_count: i64 = self.db.query_row(
+            "SELECT count(*) FROM subagents
+             WHERE captain_id = ?1 AND status IN ('queued', 'running')",
+            [agent],
+            |r| r.get(0),
+        )?;
+        Ok(json!({
+            "captain_id": agent,
+            "project_name": project_name,
+            "active_count": active_count,
+            "max_active": crate::orchestrator::MAX_SUBAGENTS_PER_CAPTAIN,
+            "subagents": list,
+        }))
+    }
+
+    fn op_subagent_output(&self, agent: &str, req: &Value) -> Result<Value> {
+        let SenderScope::ManagedProject { .. } = Self::sender_scope(&self.db, agent)? else {
+            return invalid("agent_not_in_project");
+        };
+        let sid = Self::parse_subagent_id_arg(req, true)?
+            .ok_or_else(|| Error::Request("invalid_subagent_id".into()))?;
+        let rec = Self::query_owned_subagent(&self.db, &sid, agent)?
+            .ok_or_else(|| Error::NotFound("subagent_not_found".into()))?;
+        Ok(json!({
+            "subagent_id": rec.id,
+            "id": rec.id,
+            "status": rec.status,
+            "role": rec.role,
+            "host_session_id": rec.host_session_id,
+            "output_summary": rec.output_summary,
+            "error_text": rec.error_text,
+            "last_heartbeat_ms": rec.last_heartbeat_ms,
+            "created_ms": rec.created_ms,
+            "updated_ms": rec.updated_ms,
+            "subagent": rec,
+        }))
+    }
+
+    fn op_subagent_cancel(&mut self, agent: &str, req: &Value) -> Result<EventOutcome> {
+        let sid = Self::parse_subagent_id_arg(req, true)?
+            .ok_or_else(|| Error::Request("invalid_subagent_id".into()))?;
+        let tx = self.db.transaction()?;
+        let SenderScope::ManagedProject { project_name, .. } = Self::sender_scope(&tx, agent)?
+        else {
+            return invalid("agent_not_in_project");
+        };
+        let rec = Self::query_owned_subagent(&tx, &sid, agent)?
+            .ok_or_else(|| Error::NotFound("subagent_not_found".into()))?;
+        if !matches!(rec.status.as_str(), "queued" | "running") {
+            return conflict("subagent_already_terminal");
+        }
+        let now = now_ms();
+        let changed = tx.execute(
+            "UPDATE subagents
+             SET status = 'cancelled', updated_ms = ?1
+             WHERE id = ?2 AND captain_id = ?3 AND status IN ('queued', 'running')",
+            params![now, sid, agent],
+        )?;
+        if changed == 0 {
+            return conflict("subagent_already_terminal");
+        }
+        let updated = Self::query_owned_subagent(&tx, &sid, agent)?
+            .ok_or_else(|| Error::NotFound("subagent_not_found".into()))?;
+        tx.commit()?;
+        let event = StoreEvent {
+            project_name,
+            kind: "subagent_cancelled".into(),
+            agent_id: Some(agent.to_owned()),
+            payload: json!({
+                "subagent_id": updated.id,
+                "status": updated.status,
+            }),
+        };
+        Ok((
+            json!({
+                "subagent_id": updated.id,
+                "id": updated.id,
+                "status": updated.status,
+                "cancelled": true,
+                "subagent": updated,
+            }),
+            None,
+            vec![event],
+        ))
     }
 
     pub fn execute_control(&mut self, cmd: ControlCommand) -> Result<ControlOutcome> {
@@ -2966,6 +3228,34 @@ impl Store {
                     "revoked_count": count,
                 })))
             }
+            ControlCommand::ResolveAgentWorkspace { id } => {
+                validate_ai_agent_id(&id)?;
+                match Self::sender_scope(&self.db, &id)? {
+                    SenderScope::ManagedProject { project_name, .. } => {
+                        let workspace_path: Option<String> = self
+                            .db
+                            .query_row(
+                                "SELECT workspace_path FROM project_members WHERE agent_id = ?1",
+                                [&id],
+                                |r| r.get(0),
+                            )
+                            .optional()?;
+                        let Some(ws) = workspace_path else {
+                            return invalid("agent_not_in_project");
+                        };
+                        Ok(ControlOutcome::plain(json!({
+                            "mode": "managed",
+                            "project_name": project_name,
+                            "workspace_path": ws,
+                        })))
+                    }
+                    SenderScope::LegacyRoster => Ok(ControlOutcome::plain(json!({
+                        "mode": "legacy",
+                        "project_name": null,
+                        "workspace_path": null,
+                    }))),
+                }
+            }
         }
     }
 
@@ -3283,6 +3573,22 @@ impl Store {
                     output_summary, error_text, last_heartbeat_ms, created_ms, updated_ms
              FROM subagents WHERE id = ?1",
             [id],
+            row_to_subagent,
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    fn query_owned_subagent(
+        conn: &Connection,
+        id: &str,
+        captain_id: &str,
+    ) -> Result<Option<SubagentRecord>> {
+        conn.query_row(
+            "SELECT id, captain_id, project_name, role, model, prompt, status, host_session_id,
+                    output_summary, error_text, last_heartbeat_ms, created_ms, updated_ms
+             FROM subagents WHERE id = ?1 AND captain_id = ?2",
+            params![id, captain_id],
             row_to_subagent,
         )
         .optional()

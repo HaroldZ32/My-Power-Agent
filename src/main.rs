@@ -11,7 +11,7 @@ use agent_channel::memory::service::{is_memory_op, MemoryService};
 use agent_channel::orchestrator::exec::{
     prepare_exec_unix_listener, serve_exec_connection, ControlPlaneExecHook, ExecManager,
 };
-use agent_channel::orchestrator::{ManagedPaths, OrchestratorState};
+use agent_channel::orchestrator::{GitSyncAction, ManagedPaths, OrchestratorState};
 use agent_channel::store::{sha256_bytes, Error, Store, Wake};
 use agent_channel::tui::{run_tui, TuiOptions};
 use serde_json::{json, Value};
@@ -109,6 +109,38 @@ struct Channel {
     events: Events,
     jobs: mpsc::Sender<WorkerJob>,
     memory: MemoryService,
+    control: ControlPlaneHandle,
+}
+
+fn control_error_value(err: agent_channel::control_plane::ControlError) -> Value {
+    json!({
+        "ok": false,
+        "error": err.code(),
+        "message": err.to_string(),
+    })
+}
+
+fn optional_str_arg<'a>(request: &'a Value, key: &str) -> Result<Option<&'a str>, &'static str> {
+    match request.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s.as_str())),
+        Some(_) => Err("invalid_argument"),
+    }
+}
+
+fn optional_positive_usize_arg(request: &Value, key: &str) -> Result<Option<usize>, &'static str> {
+    match request.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => {
+            let Some(n) = v.as_u64() else {
+                return Err("invalid_argument");
+            };
+            if n == 0 {
+                return Err("invalid_argument");
+            }
+            usize::try_from(n).map(Some).map_err(|_| "invalid_argument")
+        }
+    }
 }
 
 impl Channel {
@@ -142,6 +174,93 @@ impl Channel {
                         "message": err.to_string(),
                     }),
                 };
+            }
+            match op {
+                "mpa_git_status" => {
+                    return match self.control.mpa_git_status(agent).await {
+                        Ok(report) => match serde_json::to_value(report) {
+                            Ok(val) => success(val),
+                            Err(_) => failure("storage_error"),
+                        },
+                        Err(err) => control_error_value(err),
+                    };
+                }
+                "mpa_git_sync" => {
+                    let Some(action_raw) = request.get("action").and_then(Value::as_str) else {
+                        return failure("invalid_git_sync_action");
+                    };
+                    let Ok(action) = GitSyncAction::parse(action_raw) else {
+                        return failure("invalid_git_sync_action");
+                    };
+                    let target_branch = match (
+                        optional_str_arg(&request, "target_branch"),
+                        optional_str_arg(&request, "branch"),
+                    ) {
+                        (Ok(Some(tb)), Ok(Some(b))) if tb != b => {
+                            return failure("invalid_branch_name")
+                        }
+                        (Ok(Some(tb)), Ok(_)) => Some(tb),
+                        (Ok(None), Ok(Some(b))) => Some(b),
+                        (Ok(None), Ok(None)) => None,
+                        _ => return failure("invalid_branch_name"),
+                    };
+                    return match self
+                        .control
+                        .mpa_git_sync(agent, action, target_branch)
+                        .await
+                    {
+                        Ok(res) => match serde_json::to_value(res) {
+                            Ok(val) => success(val),
+                            Err(_) => failure("storage_error"),
+                        },
+                        Err(err) => control_error_value(err),
+                    };
+                }
+                "repo_git_status" => {
+                    let Ok(path) = optional_str_arg(&request, "path") else {
+                        return failure("invalid_repo_path");
+                    };
+                    return match self.control.repo_git_status(agent, path).await {
+                        Ok(val) => success(val),
+                        Err(err) => control_error_value(err),
+                    };
+                }
+                "repo_git_log" => {
+                    let Ok(limit) = optional_positive_usize_arg(&request, "limit") else {
+                        return failure("invalid_limit");
+                    };
+                    let Ok(branch) = optional_str_arg(&request, "branch") else {
+                        return failure("invalid_branch_name");
+                    };
+                    let Ok(path) = optional_str_arg(&request, "path") else {
+                        return failure("invalid_repo_path");
+                    };
+                    return match self.control.repo_git_log(agent, limit, branch, path).await {
+                        Ok(val) => success(val),
+                        Err(err) => control_error_value(err),
+                    };
+                }
+                "repo_tree" => {
+                    let Ok(path) = optional_str_arg(&request, "path") else {
+                        return failure("invalid_repo_path");
+                    };
+                    let Ok(max_depth) = optional_positive_usize_arg(&request, "max_depth") else {
+                        return failure("invalid_max_depth");
+                    };
+                    let Ok(max_entries) = optional_positive_usize_arg(&request, "max_entries")
+                    else {
+                        return failure("invalid_max_entries");
+                    };
+                    return match self
+                        .control
+                        .repo_tree(agent, path, max_depth, max_entries)
+                        .await
+                    {
+                        Ok(val) => success(val),
+                        Err(err) => control_error_value(err),
+                    };
+                }
+                _ => {}
             }
         }
         let can_wait = matches!(request["op"].as_str(), Some("receive" | "meeting_status"));
@@ -391,6 +510,7 @@ async fn serve(
         events: events.clone(),
         jobs,
         memory: memory.clone(),
+        control: control_plane.clone(),
     });
     let worker_thread =
         std::thread::spawn(move || worker(store, receiver, events, event_bus.clone()));
@@ -692,6 +812,10 @@ async fn run() -> MainResult<bool> {
             mcp::serve(&directory).await?;
             Ok(true)
         }
+        Some("exec-mcp") if args.next().is_none() => {
+            mcp::serve_exec(&directory).await?;
+            Ok(true)
+        }
         Some("call") => {
             let request = args.next().ok_or("missing JSON request")?;
             if args.next().is_some() {
@@ -700,7 +824,7 @@ async fn run() -> MainResult<bool> {
             call(&directory, &request)
         }
         Some("--help" | "-h") | None => {
-            println!("agent-channel [--state-dir DIR] serve [--roster FILE] [--capacity N] [--memory-dir DIR] [--data-dir DIR] [--admin-http 127.0.0.1:PORT]\nagent-channel [--state-dir DIR] admin-serve [--listen 127.0.0.1:PORT] [--memory-dir DIR]\nagent-channel [--state-dir DIR] tui [--memory-dir DIR] [--endpoint URL] [--token TOKEN] [--check]\nagent-channel [--state-dir DIR] call JSON|-\nagent-channel [--state-dir DIR] mcp");
+            println!("agent-channel [--state-dir DIR] serve [--roster FILE] [--capacity N] [--memory-dir DIR] [--data-dir DIR] [--admin-http 127.0.0.1:PORT]\nagent-channel [--state-dir DIR] admin-serve [--listen 127.0.0.1:PORT] [--memory-dir DIR]\nagent-channel [--state-dir DIR] tui [--memory-dir DIR] [--endpoint URL] [--token TOKEN] [--check]\nagent-channel [--state-dir DIR] call JSON|-\nagent-channel [--state-dir DIR] mcp\nagent-channel [--state-dir DIR] exec-mcp");
             Ok(true)
         }
         Some(command) => Err(format!("unknown command: {command}").into()),

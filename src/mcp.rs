@@ -1,4 +1,9 @@
 use crate::{failure, MainResult, FRAME};
+use agent_channel::orchestrator::exec::{
+    estimate_mcp_tools_call_frame_bytes, BashStartRequest, ExecClient, ExecError, ExecManager,
+    EXEC_SOCK_FILE, MAX_TIMEOUT_SEC,
+};
+use agent_channel::orchestrator::ManagedPaths;
 use serde_json::{json, Value};
 use std::fs::File;
 use std::io::{self, Read};
@@ -176,6 +181,111 @@ fn tools() -> Vec<Value> {
             json!({"doc_id": name}), true),
         tool("kb_delete", "Delete a document from the shared knowledge base.", &["doc_id"],
             json!({"doc_id": name}), false),
+        tool("project_info", "Get the current managed project, role, workspace, and leader metadata for this agent.", &[],
+            json!({}), true),
+        tool("project_peers", "List peer AI members in this agent's current managed project (excluding human ID 0).", &[],
+            json!({}), true),
+        tool("ask_human", "Send a structured question or approval request to the human user (ID 0). Only the project Leader may call this.", &["prompt"],
+            json!({
+                "prompt": {"type":"string","minLength":1,"maxLength":16384},
+                "kind": {"type":"string","enum":["clarification","decision","git_merge","git_push","alert"]},
+                "options": {"type":"array","maxItems":32},
+                "metadata": {"type":"object"},
+                "question_id": name,
+                "request_id": name
+            }), false),
+        tool("question_status", "Inspect the status and answer of a specific human question or list questions for this project.", &[],
+            json!({
+                "question_id": name,
+                "status": {"type":"string","enum":["pending","answered","cancelled","all"]}
+            }), true),
+        tool("mpa_git_status", "Inspect git branch, dirty state, hub.git ahead/behind counts, and active merge grants for this agent's workspace.", &[],
+            json!({}), true),
+        tool("mpa_git_sync", "Fetch, push, or merge branches with the project's local bare hub.git repository.", &["action"],
+            json!({
+                "action": {"type":"string","enum":["fetch","push","merge"]},
+                "branch": {"type":"string","minLength":1,"maxLength":256},
+                "target_branch": {"type":"string","minLength":1,"maxLength":256}
+            }), false),
+        tool("mpa_git_request_merge", "Request human approval to merge a hub.git branch back into the original project repository. Only the project Leader may call this.", &["summary"],
+            json!({
+                "summary": {"type":"string","minLength":1,"maxLength":16384},
+                "branch": {"type":"string","minLength":1,"maxLength":256},
+                "blocking": {"type":"boolean"},
+                "request_id": name,
+                "question_id": name
+            }), false),
+        tool("subagent_spawn", "Spawn an isolated asynchronous subagent (reader, reviewer, or worker; max 8 active per Captain).", &["role","prompt"],
+            json!({
+                "role": {"type":"string","enum":["reader","reviewer","worker"]},
+                "prompt": {"type":"string","minLength":1,"maxLength":32768},
+                "model": {"type":"string","minLength":1,"maxLength":128}
+            }), false),
+        tool("subagent_status", "Check status for a specific subagent or list all subagents owned by this Captain.", &[],
+            json!({
+                "subagent_id": name,
+                "status": {"type":"string","enum":["queued","running","completed","failed","cancelled"]}
+            }), true),
+        tool("subagent_output", "Read the output summary and error state of a subagent owned by this Captain.", &["subagent_id"],
+            json!({"subagent_id": name}), true),
+        tool("subagent_cancel", "Cancel a queued or running subagent owned by this Captain.", &["subagent_id"],
+            json!({"subagent_id": name}), false),
+        tool("repo_git_status", "Read-only git status scoped to this agent's managed workspace.", &[],
+            json!({"path":{"type":"string","minLength":1,"maxLength":4096}}), true),
+        tool("repo_git_log", "Read-only git commit metadata log scoped to this agent's managed workspace.", &[],
+            json!({
+                "limit": {"type":"integer","minimum":1,"maximum":50},
+                "branch": {"type":"string","minLength":1,"maxLength":256},
+                "path": {"type":"string","minLength":1,"maxLength":4096}
+            }), true),
+        tool("repo_tree", "Read-only directory tree metadata scoped to this agent's managed workspace (does not follow symlinks or read file contents).", &[],
+            json!({
+                "path": {"type":"string","minLength":1,"maxLength":4096},
+                "max_depth": {"type":"integer","minimum":1,"maximum":8},
+                "max_entries": {"type":"integer","minimum":1,"maximum":500}
+            }), true),
+    ]
+}
+
+fn exec_tools() -> Vec<Value> {
+    let job_id = json!({"type":"string","minLength":1,"maxLength":128});
+    vec![
+        tool(
+            "bash_start",
+            "Start an asynchronous bash command in an isolated process group.",
+            &["command"],
+            json!({
+                "command": {"type":"string","minLength":1,"maxLength":32768},
+                "cwd": {"type":"string","minLength":1,"maxLength":4096},
+                "timeout_sec": {"type":"integer","minimum":1,"maximum":MAX_TIMEOUT_SEC}
+            }),
+            false,
+        ),
+        tool(
+            "bash_status",
+            "Check status, exit code, PGID, and output heartbeat timestamp of an async bash job.",
+            &["job_id"],
+            json!({"job_id": job_id}),
+            true,
+        ),
+        tool(
+            "bash_output",
+            "Read incremental UTF-8 output chunks from an async bash job by byte offset and limit.",
+            &["job_id"],
+            json!({
+                "job_id": job_id,
+                "offset": {"type":"integer","minimum":0},
+                "limit": {"type":"integer","minimum":1}
+            }),
+            true,
+        ),
+        tool(
+            "bash_kill",
+            "Terminate an async bash job and its entire process group.",
+            &["job_id"],
+            json!({"job_id": job_id}),
+            false,
+        ),
     ]
 }
 
@@ -241,6 +351,235 @@ async fn reply(output: &Output, value: Value) -> io::Result<()> {
     out.flush().await
 }
 
+#[derive(Clone)]
+enum McpBackend {
+    Channel(Arc<Client>),
+    Exec(Arc<ExecClient>),
+}
+
+impl McpBackend {
+    async fn call(&self, name: &str, args: Value) -> Value {
+        match self {
+            Self::Channel(client) => client.call(name, args).await,
+            Self::Exec(exec_client) => exec_call(exec_client, name, args).await,
+        }
+    }
+}
+
+fn exec_error(err: ExecError) -> Value {
+    json!({
+        "ok": false,
+        "error": err.code(),
+        "message": err.to_string(),
+    })
+}
+
+fn exec_ok<T: serde::Serialize>(res: T) -> Value {
+    match serde_json::to_value(res) {
+        Ok(mut val) => {
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert("ok".into(), json!(true));
+            }
+            val
+        }
+        Err(e) => exec_error(ExecError::Internal(format!("serialization error: {e}"))),
+    }
+}
+
+fn parse_exec_job_id(args: &Value) -> Result<&str, Value> {
+    let Some(id) = args.get("job_id").and_then(Value::as_str) else {
+        return Err(exec_error(ExecError::Invalid(
+            "job_id must be a non-empty string".into(),
+        )));
+    };
+    if id.is_empty() || id.len() > 128 || id.contains('\0') {
+        return Err(exec_error(ExecError::Invalid(
+            "job_id must be 1..=128 characters without NUL".into(),
+        )));
+    }
+    Ok(id)
+}
+
+async fn exec_call(exec_client: &ExecClient, name: &str, args: Value) -> Value {
+    match name {
+        "bash_start" => {
+            let Some(command) = args.get("command").and_then(Value::as_str) else {
+                return exec_error(ExecError::Invalid(
+                    "command must be a non-empty string".into(),
+                ));
+            };
+            if command.trim().is_empty() || command.len() > 32 * 1024 || command.contains('\0') {
+                return exec_error(ExecError::Invalid(
+                    "command must be 1..=32768 non-whitespace characters without NUL".into(),
+                ));
+            }
+            let cwd = match args.get("cwd") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(s)) if !s.is_empty() && s.len() <= 4096 && !s.contains('\0') => {
+                    Some(PathBuf::from(s))
+                }
+                Some(_) => {
+                    return exec_error(ExecError::Invalid("cwd must be a valid path string".into()))
+                }
+            };
+            let timeout_sec = match args.get("timeout_sec") {
+                None | Some(Value::Null) => None,
+                Some(v) => {
+                    let Some(n) = v.as_u64() else {
+                        return exec_error(ExecError::Invalid(
+                            "timeout_sec must be a positive integer".into(),
+                        ));
+                    };
+                    if n == 0 || n > MAX_TIMEOUT_SEC {
+                        return exec_error(ExecError::Invalid(format!(
+                            "timeout_sec must be between 1 and {MAX_TIMEOUT_SEC}"
+                        )));
+                    }
+                    Some(n)
+                }
+            };
+            let owner_agent_id = std::env::var("MPA_EXEC_OWNER_AGENT_ID")
+                .ok()
+                .filter(|v| !v.is_empty());
+            let subagent_id = std::env::var("MPA_EXEC_SUBAGENT_ID")
+                .ok()
+                .filter(|v| !v.is_empty());
+            let project_name = std::env::var("MPA_EXEC_PROJECT_NAME")
+                .ok()
+                .filter(|v| !v.is_empty());
+
+            match exec_client
+                .bash_start(BashStartRequest {
+                    command: command.to_owned(),
+                    cwd,
+                    timeout_sec,
+                    owner_agent_id,
+                    subagent_id,
+                    project_name,
+                    session_id: None,
+                })
+                .await
+            {
+                Ok(res) => exec_ok(res),
+                Err(err) => exec_error(err),
+            }
+        }
+        "bash_status" => {
+            let job_id = match parse_exec_job_id(&args) {
+                Ok(id) => id,
+                Err(err) => return err,
+            };
+            match exec_client.bash_status(job_id).await {
+                Ok(res) => exec_ok(res),
+                Err(err) => exec_error(err),
+            }
+        }
+        "bash_output" => {
+            let job_id = match parse_exec_job_id(&args) {
+                Ok(id) => id,
+                Err(err) => return err,
+            };
+            let offset = match args.get("offset") {
+                None | Some(Value::Null) => None,
+                Some(v) => {
+                    let Some(n) = v.as_u64() else {
+                        return exec_error(ExecError::Invalid(
+                            "offset must be a non-negative integer".into(),
+                        ));
+                    };
+                    Some(n)
+                }
+            };
+            let mut req_limit = match args.get("limit") {
+                None | Some(Value::Null) => None,
+                Some(v) => {
+                    let Some(n) = v.as_u64() else {
+                        return exec_error(ExecError::Invalid(
+                            "limit must be a positive integer".into(),
+                        ));
+                    };
+                    if n == 0 {
+                        return exec_error(ExecError::Invalid("limit must be at least 1".into()));
+                    }
+                    Some(usize::try_from(n).unwrap_or(usize::MAX))
+                }
+            };
+            let mut frame_shrunk = false;
+            let budget = (MAX_RESPONSE as usize).saturating_sub(4096);
+            loop {
+                let res = match exec_client.bash_output(job_id, offset, req_limit).await {
+                    Ok(r) => r,
+                    Err(err) => return exec_error(err),
+                };
+                let mut val = match serde_json::to_value(&res) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        return exec_error(ExecError::Internal(format!("serialization error: {e}")))
+                    }
+                };
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert("ok".into(), json!(true));
+                    obj.insert("output".into(), Value::String(res.data.clone()));
+                    if frame_shrunk {
+                        obj.insert("truncated".into(), json!(true));
+                    }
+                }
+                let frame_bytes = estimate_mcp_tools_call_frame_bytes(&val);
+                if frame_bytes <= budget || res.data.is_empty() {
+                    return val;
+                }
+                let prev_limit = req_limit.unwrap_or(usize::MAX);
+                if prev_limit <= 1 {
+                    return val;
+                }
+                frame_shrunk = true;
+                let cur_bytes = res.data.len();
+                let proportional =
+                    cur_bytes.saturating_mul(budget.saturating_sub(1024)) / frame_bytes.max(1);
+                let next_limit = proportional
+                    .min(cur_bytes.saturating_sub(1))
+                    .min(prev_limit.saturating_sub(1))
+                    .max(1);
+                req_limit = Some(next_limit);
+            }
+        }
+        "bash_kill" => {
+            let job_id = match parse_exec_job_id(&args) {
+                Ok(id) => id,
+                Err(err) => return err,
+            };
+            match exec_client.bash_kill(job_id).await {
+                Ok(res) => exec_ok(res),
+                Err(err) => exec_error(err),
+            }
+        }
+        _ => exec_error(ExecError::Invalid(format!("unknown exec tool '{name}'"))),
+    }
+}
+
+async fn resolve_exec_client(state_dir: &Path) -> MainResult<Arc<ExecClient>> {
+    if let Some(explicit) = std::env::var_os("MPA_EXEC_SOCKET").filter(|v| !v.is_empty()) {
+        let client = ExecClient::connect_unix(PathBuf::from(explicit)).await?;
+        return Ok(Arc::new(client));
+    }
+    let candidates = [
+        state_dir.join(EXEC_SOCK_FILE),
+        ManagedPaths::resolve(state_dir, None)
+            .data_root
+            .join(EXEC_SOCK_FILE),
+    ];
+    for candidate in candidates {
+        if candidate.exists() {
+            if let Ok(client) = ExecClient::connect_unix(&candidate).await {
+                return Ok(Arc::new(client));
+            }
+        }
+    }
+    Ok(Arc::new(ExecClient::in_process(Arc::new(
+        ExecManager::new(),
+    ))))
+}
+
 pub async fn serve(directory: &Path) -> MainResult<()> {
     let (agent, token) = credentials()?;
     let client = Arc::new(Client {
@@ -248,8 +587,27 @@ pub async fn serve(directory: &Path) -> MainResult<()> {
         agent,
         token,
     });
+    serve_rpc_stdio("agent-channel", tools(), McpBackend::Channel(client)).await
+}
+
+pub async fn serve_exec(state_dir: &Path) -> MainResult<()> {
+    let exec_client = resolve_exec_client(state_dir).await?;
+    let res = serve_rpc_stdio(
+        "agent-channel-exec",
+        exec_tools(),
+        McpBackend::Exec(exec_client.clone()),
+    )
+    .await;
+    let _ = exec_client.shutdown_session().await;
+    res
+}
+
+async fn serve_rpc_stdio(
+    server_name: &str,
+    tools: Vec<Value>,
+    backend: McpBackend,
+) -> MainResult<()> {
     let output = Arc::new(Mutex::new(async_io::stdout()));
-    let tools = tools();
     let mut input = BufReader::new(async_io::stdin());
     let mut frame = Vec::new();
     let mut tasks = JoinSet::new();
@@ -303,7 +661,7 @@ pub async fn serve(directory: &Path) -> MainResult<()> {
                 rpc_result(
                     id,
                     json!({"protocolVersion":version, "capabilities":{"tools":{}},
-                    "serverInfo":{"name":"agent-channel","version":env!("CARGO_PKG_VERSION")}}),
+                    "serverInfo":{"name":server_name,"version":env!("CARGO_PKG_VERSION")}}),
                 )
             }
             "ping" => rpc_result(id, json!({})),
@@ -340,10 +698,10 @@ pub async fn serve(directory: &Path) -> MainResult<()> {
                     .await?;
                     continue;
                 };
-                let (name, client, output) = (name.to_owned(), client.clone(), output.clone());
+                let (name, backend, output) = (name.to_owned(), backend.clone(), output.clone());
                 tasks.spawn(async move {
                     let _permit = permit;
-                    let result = client.call(&name, args).await;
+                    let result = backend.call(&name, args).await;
                     let response = rpc_result(
                         id,
                         json!({

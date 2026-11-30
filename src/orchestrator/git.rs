@@ -1,6 +1,8 @@
 use crate::memory::config::ensure_private_dir;
 use serde::{Deserialize, Serialize};
-use std::path::{Path, PathBuf};
+use serde_json::{json, Value};
+use std::collections::VecDeque;
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Output};
 
 pub fn validate_git_branch_name(branch: &str) -> Result<(), String> {
@@ -847,6 +849,337 @@ pub fn apply_hub_branch_to_origin(
     Ok(())
 }
 
+const MAX_REPO_STATUS_ENTRIES: usize = 500;
+const DEFAULT_REPO_LOG_LIMIT: usize = 10;
+const MAX_REPO_LOG_LIMIT: usize = 50;
+const DEFAULT_REPO_TREE_DEPTH: usize = 3;
+const MAX_REPO_TREE_DEPTH: usize = 8;
+const DEFAULT_REPO_TREE_ENTRIES: usize = 200;
+const MAX_REPO_TREE_ENTRIES: usize = 500;
+
+fn resolve_scoped_repo_path(
+    workspace_root: &Path,
+    rel_path: Option<&str>,
+) -> Result<(PathBuf, PathBuf, Option<String>), String> {
+    let canon_root = std::fs::canonicalize(workspace_root)
+        .map_err(|e| format!("invalid workspace root '{}': {e}", workspace_root.display()))?;
+    if !canon_root.is_dir() {
+        return Err(format!(
+            "workspace root '{}' is not a directory",
+            canon_root.display()
+        ));
+    }
+    let Some(raw) = rel_path
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != ".")
+    else {
+        return Ok((canon_root.clone(), canon_root, None));
+    };
+    if raw.len() > 4096 || raw.contains('\0') {
+        return Err("invalid_repo_path".into());
+    }
+    if raw.starts_with('-') || Path::new(raw).is_absolute() {
+        return Err("invalid_repo_path: absolute or flag-like paths are forbidden".into());
+    }
+
+    let mut cur = canon_root.clone();
+    let mut norm_parts = Vec::new();
+    for comp in Path::new(raw).components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err("invalid_repo_path: path traversal is forbidden".into());
+            }
+            Component::Normal(seg) => {
+                let seg_str = seg
+                    .to_str()
+                    .ok_or_else(|| "invalid_repo_path: non-UTF8 path segment".to_owned())?;
+                if seg_str == ".git" || (norm_parts.is_empty() && seg_str.starts_with('-')) {
+                    return Err("invalid_repo_path: forbidden path segment".into());
+                }
+                cur.push(seg);
+                let meta = std::fs::symlink_metadata(&cur)
+                    .map_err(|e| format!("invalid_repo_path '{}': {e}", raw))?;
+                if meta.file_type().is_symlink() {
+                    return Err("invalid_repo_path: symlinks are forbidden".into());
+                }
+                norm_parts.push(seg_str.to_owned());
+            }
+        }
+    }
+    if norm_parts.is_empty() {
+        return Ok((canon_root.clone(), canon_root, None));
+    }
+    let canon_target =
+        std::fs::canonicalize(&cur).map_err(|e| format!("invalid_repo_path '{}': {e}", raw))?;
+    if !canon_target.starts_with(&canon_root) {
+        return Err("invalid_repo_path: path escapes workspace root".into());
+    }
+    Ok((canon_root, canon_target, Some(norm_parts.join("/"))))
+}
+
+fn ensure_git_work_tree(canon_root: &Path) -> Result<(), String> {
+    let inside = run_git(&["rev-parse", "--is-inside-work-tree"], Some(canon_root))?;
+    if !inside.status.success() || String::from_utf8_lossy(&inside.stdout).trim() != "true" {
+        return Err(format!(
+            "workspace '{}' is not a git work tree",
+            canon_root.display()
+        ));
+    }
+    Ok(())
+}
+
+pub fn repo_git_status(workspace: &Path, rel_path: Option<&str>) -> Result<Value, String> {
+    let (canon_root, _, norm_rel) = resolve_scoped_repo_path(workspace, rel_path)?;
+    ensure_git_work_tree(&canon_root)?;
+    let mut args = vec!["status", "--porcelain=v1", "-b"];
+    if let Some(ref rel) = norm_rel {
+        args.push("--");
+        args.push(rel.as_str());
+    }
+    let out = run_git(&args, Some(&canon_root))?;
+    if !out.status.success() {
+        return Err(format!(
+            "git status failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    let raw = String::from_utf8_lossy(&out.stdout);
+    let mut lines = raw.lines();
+    let branch_header = lines
+        .next()
+        .and_then(|l| l.strip_prefix("## "))
+        .map(str::trim)
+        .unwrap_or("")
+        .to_owned();
+    let current_branch =
+        git_stdout_trimmed(&["symbolic-ref", "--short", "HEAD"], Some(&canon_root)).ok();
+
+    let mut entries = Vec::new();
+    let mut total_entries = 0usize;
+    let mut truncated = false;
+    for line in lines {
+        let trimmed = line.trim_end();
+        if trimmed.is_empty() {
+            continue;
+        }
+        total_entries += 1;
+        if entries.len() < MAX_REPO_STATUS_ENTRIES {
+            let status_code = trimmed.get(0..2).unwrap_or("").trim().to_owned();
+            let path_part = trimmed.get(3..).unwrap_or(trimmed).trim().to_owned();
+            entries.push(json!({
+                "code": status_code,
+                "path": path_part,
+                "raw": trimmed,
+            }));
+        } else {
+            truncated = true;
+        }
+    }
+
+    Ok(json!({
+        "is_git_repo": true,
+        "path": norm_rel,
+        "branch": current_branch,
+        "branch_header": branch_header,
+        "clean": total_entries == 0,
+        "entries": entries,
+        "total_entries": total_entries,
+        "truncated": truncated,
+    }))
+}
+
+pub fn repo_git_log(
+    workspace: &Path,
+    limit: Option<usize>,
+    branch: Option<&str>,
+    rel_path: Option<&str>,
+) -> Result<Value, String> {
+    let limit = limit.unwrap_or(DEFAULT_REPO_LOG_LIMIT);
+    if limit == 0 || limit > MAX_REPO_LOG_LIMIT {
+        return Err(format!(
+            "invalid_limit: limit must be between 1 and {MAX_REPO_LOG_LIMIT}"
+        ));
+    }
+    let branch_clean = match branch.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(b) => {
+            validate_git_branch_name(b)?;
+            Some(b.to_owned())
+        }
+        None => None,
+    };
+    let (canon_root, _, norm_rel) = resolve_scoped_repo_path(workspace, rel_path)?;
+    ensure_git_work_tree(&canon_root)?;
+
+    if branch_clean.is_none()
+        && !run_git(&["rev-parse", "--verify", "HEAD"], Some(&canon_root))?
+            .status
+            .success()
+    {
+        return Ok(json!({
+            "is_git_repo": true,
+            "has_head": false,
+            "branch": Value::Null,
+            "path": norm_rel,
+            "commits": [],
+            "count": 0,
+        }));
+    }
+
+    let limit_str = limit.to_string();
+    let mut args = vec![
+        "log",
+        "-n",
+        limit_str.as_str(),
+        "--format=%H%x1f%h%x1f%an%x1f%ae%x1f%aI%x1f%s",
+    ];
+    if let Some(ref b) = branch_clean {
+        args.push(b.as_str());
+    }
+    if let Some(ref rel) = norm_rel {
+        args.push("--");
+        args.push(rel.as_str());
+    }
+    let out = run_git(&args, Some(&canon_root))?;
+    if !out.status.success() {
+        return Err(format!(
+            "git log failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+
+    let mut commits = Vec::new();
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        if line.is_empty() {
+            continue;
+        }
+        let mut parts = line.splitn(6, '\x1f');
+        let sha = parts.next().unwrap_or("");
+        let short_sha = parts.next().unwrap_or("");
+        let author_name = parts.next().unwrap_or("");
+        let author_email = parts.next().unwrap_or("");
+        let authored_at = parts.next().unwrap_or("");
+        let subject = parts.next().unwrap_or("");
+        commits.push(json!({
+            "sha": sha,
+            "short_sha": short_sha,
+            "author_name": author_name,
+            "author_email": author_email,
+            "authored_at": authored_at,
+            "subject": subject,
+        }));
+    }
+
+    Ok(json!({
+        "is_git_repo": true,
+        "has_head": true,
+        "branch": branch_clean,
+        "path": norm_rel,
+        "commits": commits,
+        "count": commits.len(),
+    }))
+}
+
+pub fn repo_tree(
+    workspace: &Path,
+    rel_path: Option<&str>,
+    max_depth: Option<usize>,
+    max_entries: Option<usize>,
+) -> Result<Value, String> {
+    let max_depth = max_depth.unwrap_or(DEFAULT_REPO_TREE_DEPTH);
+    if max_depth == 0 || max_depth > MAX_REPO_TREE_DEPTH {
+        return Err(format!(
+            "invalid_max_depth: max_depth must be between 1 and {MAX_REPO_TREE_DEPTH}"
+        ));
+    }
+    let max_entries = max_entries.unwrap_or(DEFAULT_REPO_TREE_ENTRIES);
+    if max_entries == 0 || max_entries > MAX_REPO_TREE_ENTRIES {
+        return Err(format!(
+            "invalid_max_entries: max_entries must be between 1 and {MAX_REPO_TREE_ENTRIES}"
+        ));
+    }
+    let (canon_root, canon_target, norm_rel) = resolve_scoped_repo_path(workspace, rel_path)?;
+    if !canon_target.is_dir() {
+        return Err("invalid_repo_path: repo_tree path must be a directory".into());
+    }
+
+    let mut entries = Vec::new();
+    let mut truncated = false;
+    let mut queue = VecDeque::new();
+    queue.push_back((canon_target, 0usize));
+
+    while let Some((dir, depth)) = queue.pop_front() {
+        let read_dir = std::fs::read_dir(&dir)
+            .map_err(|e| format!("failed to read directory '{}': {e}", dir.display()))?;
+        let mut children = Vec::new();
+        for item in read_dir {
+            let item = item.map_err(|e| format!("failed to read directory entry: {e}"))?;
+            let name = item.file_name().to_string_lossy().into_owned();
+            if name == ".git" {
+                continue;
+            }
+            children.push((name, item.path()));
+        }
+        children.sort_by(|a, b| a.0.cmp(&b.0));
+
+        for (name, child_path) in children {
+            if entries.len() >= max_entries {
+                truncated = true;
+                break;
+            }
+            let meta = std::fs::symlink_metadata(&child_path)
+                .map_err(|e| format!("failed to inspect '{}': {e}", child_path.display()))?;
+            let ft = meta.file_type();
+            let kind = if ft.is_symlink() {
+                "symlink"
+            } else if ft.is_dir() {
+                "dir"
+            } else if ft.is_file() {
+                "file"
+            } else {
+                "other"
+            };
+            let rel = child_path
+                .strip_prefix(&canon_root)
+                .unwrap_or(&child_path)
+                .components()
+                .filter_map(|c| match c {
+                    Component::Normal(s) => Some(s.to_string_lossy().into_owned()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("/");
+            let size_bytes = if kind == "file" {
+                Some(meta.len())
+            } else {
+                None
+            };
+            entries.push(json!({
+                "path": rel,
+                "name": name,
+                "kind": kind,
+                "depth": depth + 1,
+                "size_bytes": size_bytes,
+            }));
+            if kind == "dir" && depth + 1 < max_depth {
+                queue.push_back((child_path, depth + 1));
+            }
+        }
+        if truncated {
+            break;
+        }
+    }
+
+    Ok(json!({
+        "root": norm_rel.unwrap_or_else(|| ".".to_owned()),
+        "max_depth": max_depth,
+        "max_entries": max_entries,
+        "count": entries.len(),
+        "truncated": truncated,
+        "entries": entries,
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1140,5 +1473,74 @@ mod tests {
             tamper_clone.contains("origin_remote_mismatch"),
             "{tamper_clone}"
         );
+    }
+
+    #[test]
+    fn repo_readonly_metadata_tools_enforce_scope_and_bounds() {
+        let root = TempDir::new("repo-meta");
+        let origin = root.0.join("origin");
+        let outside = root.0.join("outside.txt");
+        std::fs::create_dir_all(origin.join("src")).unwrap();
+        std::fs::write(origin.join("README.md"), "# repo\n").unwrap();
+        std::fs::write(origin.join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
+        std::fs::write(&outside, "secret\n").unwrap();
+
+        ensure_project_git_ready(&origin, false).unwrap();
+
+        // Symlink inside repo pointing outside must never be followed or traversed
+        std::os::unix::fs::symlink(&outside, origin.join("escape_link")).unwrap();
+        std::os::unix::fs::symlink(root.0.as_path(), origin.join("dir_link")).unwrap();
+
+        let status = repo_git_status(&origin, None).unwrap();
+        assert_eq!(status["is_git_repo"], true);
+        assert_eq!(status["clean"], false);
+
+        let log = repo_git_log(&origin, Some(5), None, Some("src")).unwrap();
+        assert_eq!(log["count"], 1);
+        assert!(log["commits"][0]["sha"].as_str().is_some());
+
+        let tree = repo_tree(&origin, None, Some(2), Some(50)).unwrap();
+        let entries = tree["entries"].as_array().unwrap();
+        assert!(entries.iter().all(|e| e["name"] != ".git"));
+        let link_entry = entries
+            .iter()
+            .find(|e| e["name"] == "dir_link")
+            .expect("symlink entry present as metadata");
+        assert_eq!(link_entry["kind"], "symlink");
+        assert!(!entries
+            .iter()
+            .any(|e| e["path"].as_str().unwrap_or("").starts_with("dir_link/")));
+
+        // Traversal, absolute, flag-injection, .git, and symlink traversal must be rejected
+        for bad in [
+            "../outside.txt",
+            "/etc/passwd",
+            "-p",
+            "--exec=sh",
+            ".git",
+            ".git/config",
+            "escape_link",
+            "dir_link/outside.txt",
+        ] {
+            assert!(
+                repo_git_status(&origin, Some(bad)).is_err(),
+                "expected repo_git_status({bad:?}) to fail"
+            );
+            assert!(
+                repo_git_log(&origin, Some(5), None, Some(bad)).is_err(),
+                "expected repo_git_log({bad:?}) to fail"
+            );
+            assert!(
+                repo_tree(&origin, Some(bad), Some(2), Some(20)).is_err(),
+                "expected repo_tree({bad:?}) to fail"
+            );
+        }
+        assert!(repo_git_log(&origin, Some(5), Some("--all"), None).is_err());
+        assert!(repo_git_log(&origin, Some(0), None, None).is_err());
+        assert!(repo_git_log(&origin, Some(51), None, None).is_err());
+        assert!(repo_tree(&origin, None, Some(0), Some(10)).is_err());
+        assert!(repo_tree(&origin, None, Some(9), Some(10)).is_err());
+        assert!(repo_tree(&origin, None, Some(2), Some(0)).is_err());
+        assert!(repo_tree(&origin, None, Some(2), Some(501)).is_err());
     }
 }
