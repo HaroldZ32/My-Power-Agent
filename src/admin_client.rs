@@ -783,7 +783,10 @@ impl AdminClient {
         name: &str,
         status: Option<&str>,
     ) -> Result<Vec<HumanQuestionRecord>, String> {
-        let path = match status.filter(|s| !s.trim().is_empty() && *s != "all") {
+        let path = match status
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"))
+        {
             Some(s) => format!(
                 "/api/v1/projects/{}/questions?status={}",
                 url_encode(name),

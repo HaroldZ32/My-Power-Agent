@@ -11,6 +11,9 @@ use agent_channel::memory::service::{ConversationMessage, MemoryService};
 use agent_channel::memory::store::{
     AgentMemoryStore, MemoryStorageManager, MemoryTier, AGENT_DB_FILE,
 };
+use agent_channel::orchestrator::exec::{
+    has_live_pgid_member, BashStartRequest, ExecClient, EXEC_SOCK_FILE,
+};
 use agent_channel::orchestrator::{
     HarnessKind, HireLaunchContext, HookFuture, ManagedPaths, OrchestratorHooks, OrchestratorState,
     SkeletonOrchestratorHooks,
@@ -3075,4 +3078,428 @@ async fn compiled_mpa_project_and_mpa_agent_cli_e2e() {
         "{}",
         String::from_utf8_lossy(&del_out.stderr)
     );
+}
+
+#[tokio::test]
+async fn http_questions_status_query_normalization() {
+    let ws = TempWorkspace::new("q-status-norm");
+    let daemon = HttpDaemonProcess::spawn_serve(&ws.state_dir(), &ws.memory_dir(), &ws.data_dir());
+    let http = AdminClient::connect_http(&daemon.http_url, Some(daemon.token.clone())).unwrap();
+
+    let sp1 = http.spawn_orchestrator_agent("1", "LeaderQ").await.unwrap();
+    let repo = ws.repo_dir("q-norm");
+    http.create_project("q-norm", &repo, false).await.unwrap();
+    http.hire_orchestrator_agent(&HireAgentRequest {
+        agent_id: "1".into(),
+        project_name: "q-norm".into(),
+        harness: HarnessKind::Codex,
+        is_leader: true,
+        role: "leader".into(),
+        model: None,
+        sub_model: None,
+    })
+    .await
+    .unwrap();
+
+    let creds1: Value =
+        serde_json::from_str(&fs::read_to_string(&sp1.credentials_path).unwrap()).unwrap();
+    let tok1 = creds1["token"].as_str().unwrap();
+
+    let q1_res = channel_call(
+        &ws.state_dir().join("channel.sock"),
+        "1",
+        tok1,
+        json!({
+            "op": "ask_human",
+            "prompt": "Question one?",
+            "kind": "clarification",
+        }),
+    );
+    assert_eq!(q1_res["ok"], true, "{q1_res}");
+    let q1_id = q1_res["question_id"].as_str().unwrap().to_owned();
+
+    let q2_res = channel_call(
+        &ws.state_dir().join("channel.sock"),
+        "1",
+        tok1,
+        json!({
+            "op": "ask_human",
+            "prompt": "Question two?",
+            "kind": "decision",
+        }),
+    );
+    assert_eq!(q2_res["ok"], true, "{q2_res}");
+    let q2_id = q2_res["question_id"].as_str().unwrap().to_owned();
+
+    // Answer q1 so we have 1 answered and 1 pending
+    http.answer_project_question("q-norm", &q1_id, "Yes to Q1", None, None)
+        .await
+        .unwrap();
+
+    let raw = reqwest::Client::new();
+    let fetch_q = |suffix: &str| {
+        let url = format!(
+            "{}/api/v1/projects/q-norm/questions{suffix}",
+            daemon.http_url
+        );
+        raw.get(url).bearer_auth(&daemon.token).send()
+    };
+
+    for suffix in ["?status=all", "?status=ALL", "?status=", ""] {
+        let resp = fetch_q(suffix).await.unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK, "suffix={suffix}");
+        let body: Value = resp.json().await.unwrap();
+        let qs = body["questions"].as_array().unwrap();
+        assert_eq!(qs.len(), 2, "suffix={suffix} body={body}");
+    }
+
+    let pending_resp = fetch_q("?status=pending").await.unwrap();
+    assert_eq!(pending_resp.status(), reqwest::StatusCode::OK);
+    let pending_body: Value = pending_resp.json().await.unwrap();
+    let pending_qs = pending_body["questions"].as_array().unwrap();
+    assert_eq!(pending_qs.len(), 1);
+    assert_eq!(pending_qs[0]["id"], q2_id);
+
+    let answered_resp = fetch_q("?status=answered").await.unwrap();
+    assert_eq!(answered_resp.status(), reqwest::StatusCode::OK);
+    let answered_body: Value = answered_resp.json().await.unwrap();
+    let answered_qs = answered_body["questions"].as_array().unwrap();
+    assert_eq!(answered_qs.len(), 1);
+    assert_eq!(answered_qs[0]["id"], q1_id);
+}
+
+#[tokio::test]
+async fn mpa_project_new_relative_location_with_mismatched_daemon_cwd() {
+    let ws = TempWorkspace::new("rel-location");
+    let daemon_cwd = ws.root.join("daemon-cwd");
+    let cli_cwd = ws.root.join("cli-cwd");
+    let sub_cwd = ws.root.join("sub-cwd");
+    let rel_repo = cli_cwd.join("my-rel-repo");
+    let dot_repo = ws.root.join("dot-repo");
+    let nested_dir = ws.root.join("other-parent").join("nested");
+    let sym_target_repo = ws.root.join("other-parent").join("bar2");
+    fs::create_dir_all(&daemon_cwd).unwrap();
+    fs::create_dir_all(&sub_cwd).unwrap();
+    fs::create_dir_all(&rel_repo).unwrap();
+    fs::create_dir_all(&dot_repo).unwrap();
+    fs::create_dir_all(&nested_dir).unwrap();
+    fs::create_dir_all(&sym_target_repo).unwrap();
+    std::os::unix::fs::symlink(&nested_dir, ws.root.join("sym_foo")).unwrap();
+    fs::write(rel_repo.join("README.md"), "# rel\n").unwrap();
+    fs::write(dot_repo.join("README.md"), "# dot\n").unwrap();
+    fs::write(sym_target_repo.join("README.md"), "# bar2\n").unwrap();
+
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(ws.state_dir())
+        .unwrap();
+
+    // Launch daemon explicitly with current_dir == daemon_cwd (different from CLI cwd)
+    let mut child = Command::new(BIN)
+        .current_dir(&daemon_cwd)
+        .arg("--state-dir")
+        .arg(ws.state_dir())
+        .arg("serve")
+        .arg("--memory-dir")
+        .arg(ws.memory_dir())
+        .arg("--data-dir")
+        .arg(ws.data_dir())
+        .env_remove("AGENT_MEMORY_DIR")
+        .env_remove("MPA_DATA_DIR")
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut line = String::new();
+    BufReader::new(child.stderr.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    assert!(line.starts_with("Listening"), "unexpected stderr: {line}");
+    let _daemon = DaemonProcess { child: Some(child) };
+
+    // 1. Relative ./my-rel-repo from cli_cwd
+    let out1 = Command::new(MPA_PROJECT_BIN)
+        .current_dir(&cli_cwd)
+        .arg("--state-dir")
+        .arg(ws.state_dir())
+        .arg("--memory-dir")
+        .arg(ws.memory_dir())
+        .arg("--data-dir")
+        .arg(ws.data_dir())
+        .args([
+            "--no-auto-launch",
+            "--json",
+            "new",
+            "--name",
+            "rel-proj",
+            "--location",
+            "./my-rel-repo",
+        ])
+        .env("AGENT_CHANNEL_BIN", BIN)
+        .output()
+        .unwrap();
+    assert!(
+        out1.status.success(),
+        "relative ./my-rel-repo failed: {}",
+        String::from_utf8_lossy(&out1.stderr)
+    );
+    let j1: Value = serde_json::from_slice(&out1.stdout).unwrap();
+    assert_eq!(
+        j1["project"]["location"].as_str().unwrap(),
+        fs::canonicalize(&rel_repo).unwrap().display().to_string()
+    );
+
+    // 2. Relative "." from dot_repo
+    let out2 = Command::new(MPA_PROJECT_BIN)
+        .current_dir(&dot_repo)
+        .arg("--state-dir")
+        .arg(ws.state_dir())
+        .arg("--memory-dir")
+        .arg(ws.memory_dir())
+        .arg("--data-dir")
+        .arg(ws.data_dir())
+        .args([
+            "--no-auto-launch",
+            "--json",
+            "new",
+            "--name",
+            "dot-proj",
+            "--location",
+            ".",
+        ])
+        .env("AGENT_CHANNEL_BIN", BIN)
+        .output()
+        .unwrap();
+    assert!(
+        out2.status.success(),
+        "relative '.' failed: {}",
+        String::from_utf8_lossy(&out2.stderr)
+    );
+    let j2: Value = serde_json::from_slice(&out2.stdout).unwrap();
+    assert_eq!(
+        j2["project"]["location"].as_str().unwrap(),
+        fs::canonicalize(&dot_repo).unwrap().display().to_string()
+    );
+
+    // 2b. Relative ../sym_foo/../bar2 preserves symlink semantics across '..'
+    let out2b = Command::new(MPA_PROJECT_BIN)
+        .current_dir(&sub_cwd)
+        .arg("--state-dir")
+        .arg(ws.state_dir())
+        .arg("--memory-dir")
+        .arg(ws.memory_dir())
+        .arg("--data-dir")
+        .arg(ws.data_dir())
+        .args([
+            "--no-auto-launch",
+            "--json",
+            "new",
+            "--name",
+            "sym-mid-proj",
+            "--location",
+            "../sym_foo/../bar2",
+        ])
+        .env("AGENT_CHANNEL_BIN", BIN)
+        .output()
+        .unwrap();
+    assert!(
+        out2b.status.success(),
+        "relative ../sym_foo/../bar2 failed: {}",
+        String::from_utf8_lossy(&out2b.stderr)
+    );
+    let j2b: Value = serde_json::from_slice(&out2b.stdout).unwrap();
+    assert_eq!(
+        j2b["project"]["location"].as_str().unwrap(),
+        fs::canonicalize(&sym_target_repo)
+            .unwrap()
+            .display()
+            .to_string()
+    );
+
+    // 3. Non-existent relative leaf and non-existent parent fail cleanly without registering
+    for (proj_name, bad_loc) in [
+        ("missing-leaf-proj", "./no-such-leaf"),
+        ("missing-parent-proj", "./no-such-parent/leaf"),
+    ] {
+        let out_bad = Command::new(MPA_PROJECT_BIN)
+            .current_dir(&cli_cwd)
+            .arg("--state-dir")
+            .arg(ws.state_dir())
+            .arg("--memory-dir")
+            .arg(ws.memory_dir())
+            .arg("--data-dir")
+            .arg(ws.data_dir())
+            .args([
+                "--no-auto-launch",
+                "new",
+                "--name",
+                proj_name,
+                "--location",
+                bad_loc,
+            ])
+            .env("AGENT_CHANNEL_BIN", BIN)
+            .output()
+            .unwrap();
+        assert!(!out_bad.status.success(), "expected failure for {bad_loc}");
+    }
+
+    let client = AdminClient::connect_unix(ws.state_dir().join(ADMIN_SOCK_FILE));
+    let projs = client.list_projects().await.unwrap();
+    assert_eq!(projs.len(), 3);
+}
+
+#[tokio::test]
+async fn daemon_exec_sock_persistence_heartbeat_fire_guard_and_reconcile() {
+    let ws = TempWorkspace::new("daemon-exec-sock");
+    let mut daemon =
+        HttpDaemonProcess::spawn_serve(&ws.state_dir(), &ws.memory_dir(), &ws.data_dir());
+    let http = AdminClient::connect_http(&daemon.http_url, Some(daemon.token.clone())).unwrap();
+
+    let exec_sock = ws.state_dir().join(EXEC_SOCK_FILE);
+    assert!(exec_sock.exists());
+    let sock_meta = fs::metadata(&exec_sock).unwrap();
+    assert_eq!(sock_meta.mode() & 0o777, 0o600);
+
+    http.spawn_orchestrator_agent("1", "ExecAgent")
+        .await
+        .unwrap();
+    let repo = ws.repo_dir("exec-proj");
+    http.create_project("exec-proj", &repo, false)
+        .await
+        .unwrap();
+    http.hire_orchestrator_agent(&HireAgentRequest {
+        agent_id: "1".into(),
+        project_name: "exec-proj".into(),
+        harness: HarnessKind::Codex,
+        is_leader: true,
+        role: "leader".into(),
+        model: None,
+        sub_model: None,
+    })
+    .await
+    .unwrap();
+
+    // Connect credential-free ExecClient to exec.sock
+    let exec_client = ExecClient::connect_unix(&exec_sock).await.unwrap();
+
+    // 1. Anonymous (owner_agent_id=None) job runs purely in memory without FK errors
+    let anon = exec_client
+        .bash_start(BashStartRequest {
+            command: "echo anon_ok".into(),
+            cwd: Some(repo.clone()),
+            timeout_sec: Some(15),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    for _ in 0..100 {
+        let st = exec_client.bash_status(&anon.job_id).await.unwrap();
+        if st.state != "running" {
+            assert_eq!(st.state, "exited");
+            assert_eq!(st.exit_code, Some(0));
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // 2. Attributed job persists exec_jobs, updates agents.last_heartbeat_ms, and blocks fire_agent
+    let before = http.get_orchestrator_agent_status("1").await.unwrap();
+    let before_hb = before.agent.last_heartbeat_ms.unwrap_or(0);
+
+    let job = exec_client
+        .bash_start(BashStartRequest {
+            command: "echo tick; sleep 1.2; echo tock; sleep 60".into(),
+            cwd: Some(repo.clone()),
+            timeout_sec: Some(60),
+            owner_agent_id: Some("1".into()),
+            project_name: Some("exec-proj".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(job.pgid > 1);
+
+    let detail_running = http.get_orchestrator_agent_status("1").await.unwrap();
+    assert!(
+        detail_running.exec_jobs.iter().any(|j| j.id == job.job_id
+            && j.status == "running"
+            && j.pgid == Some(i64::from(job.pgid))),
+        "expected running exec_job in status: {:?}",
+        detail_running.exec_jobs
+    );
+    let hb_start = detail_running.agent.last_heartbeat_ms.unwrap_or(0);
+    assert!(hb_start >= before_hb && hb_start > 0);
+
+    // Wait > 1s so throttled output heartbeat advances last_heartbeat_ms
+    tokio::time::sleep(Duration::from_millis(1450)).await;
+    let detail_mid = http.get_orchestrator_agent_status("1").await.unwrap();
+    let hb_mid = detail_mid.agent.last_heartbeat_ms.unwrap_or(0);
+    assert!(
+        hb_mid > hb_start,
+        "expected output heartbeat to advance: hb_start={hb_start}, hb_mid={hb_mid}"
+    );
+
+    // fire_agent must be blocked while exec_job is running (even with --force)
+    let fire_blocked = http.fire_orchestrator_agent("1", true).await.unwrap_err();
+    assert!(
+        fire_blocked.contains("HTTP 409") && fire_blocked.contains("active_exec_jobs:1"),
+        "expected active_exec_jobs busy guard, got: {fire_blocked}"
+    );
+
+    // Kill job and verify DB status transitions to killed and fire_agent unblocks
+    let killed = exec_client.bash_kill(&job.job_id).await.unwrap();
+    assert!(killed.killed);
+    assert_eq!(killed.state, "killed");
+
+    for _ in 0..100 {
+        if !has_live_pgid_member(job.pgid) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(!has_live_pgid_member(job.pgid));
+
+    let detail_after = http.get_orchestrator_agent_status("1").await.unwrap();
+    let rec = detail_after
+        .exec_jobs
+        .iter()
+        .find(|j| j.id == job.job_id)
+        .unwrap();
+    assert_eq!(rec.status, "killed");
+    assert!(rec.finished_ms.is_some());
+
+    let fired = http.fire_orchestrator_agent("1", true).await.unwrap();
+    assert!(fired.fired);
+
+    // 3. Startup stale exec_jobs reconciliation
+    drop(exec_client);
+    daemon.stop();
+    {
+        let mut store =
+            Store::open(&ws.state_dir().join("mailbox.sqlite3"), 64, BTreeSet::new()).unwrap();
+        store
+            .execute_control(ControlCommand::UpsertExecJob {
+                id: "stale-job-restart".into(),
+                owner_agent_id: "1".into(),
+                subagent_id: None,
+                project_name: Some("exec-proj".into()),
+                pgid: Some(999_999),
+                pid: Some(999_999),
+                command: "sleep 999".into(),
+                cwd: repo.display().to_string(),
+                timeout_sec: 60,
+                log_path: None,
+            })
+            .unwrap();
+    }
+    let daemon2 = HttpDaemonProcess::spawn_serve(&ws.state_dir(), &ws.memory_dir(), &ws.data_dir());
+    let http2 = AdminClient::connect_http(&daemon2.http_url, Some(daemon2.token.clone())).unwrap();
+    let detail_reconciled = http2.get_orchestrator_agent_status("1").await.unwrap();
+    let stale_rec = detail_reconciled
+        .exec_jobs
+        .iter()
+        .find(|j| j.id == "stale-job-restart")
+        .unwrap();
+    assert_eq!(stale_rec.status, "killed");
+    assert!(stale_rec.finished_ms.is_some());
 }

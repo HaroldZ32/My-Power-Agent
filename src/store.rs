@@ -451,6 +451,7 @@ pub enum ControlCommand {
         project_name: Option<String>,
         status: Option<String>,
     },
+    ReconcileStaleExecJobs,
     MintSessionNonce {
         agent_id: String,
         project_name: String,
@@ -1774,14 +1775,22 @@ impl Store {
                 validate_ai_agent_id(&id)?;
                 let ts = timestamp_ms.unwrap_or_else(now_ms);
                 let changed = self.db.execute(
-                    "UPDATE agents SET last_heartbeat_ms=?1, updated_ms=?1 WHERE id=?2",
+                    "UPDATE agents
+                     SET last_heartbeat_ms = max(coalesce(last_heartbeat_ms, 0), ?1),
+                         updated_ms = max(updated_ms, ?1)
+                     WHERE id = ?2",
                     params![ts, id],
                 )?;
                 if changed == 0 {
                     return not_found("agent_not_found");
                 }
+                let persisted: i64 = self.db.query_row(
+                    "SELECT coalesce(last_heartbeat_ms, ?1) FROM agents WHERE id = ?2",
+                    params![ts, id],
+                    |r| r.get(0),
+                )?;
                 Ok(ControlOutcome::plain(
-                    json!({"id": id, "last_heartbeat_ms": ts}),
+                    json!({"id": id, "last_heartbeat_ms": persisted}),
                 ))
             }
             ControlCommand::CheckFireGuards { id } => {
@@ -2652,9 +2661,9 @@ impl Store {
                 let out_ms = last_output_ms.unwrap_or(now);
                 let changed = self.db.execute(
                     "UPDATE exec_jobs
-                     SET status = ?1,
+                     SET status = CASE WHEN status = 'running' THEN ?1 ELSE status END,
                          exit_code = coalesce(?2, exit_code),
-                         last_output_ms = ?3,
+                         last_output_ms = max(last_output_ms, ?3),
                          finished_ms = coalesce(?4, finished_ms)
                      WHERE id = ?5",
                     params![status, exit_code, out_ms, finished_ms, id],
@@ -2691,6 +2700,20 @@ impl Store {
                 Ok(ControlOutcome::plain(
                     serde_json::to_value(list).unwrap_or(Value::Null),
                 ))
+            }
+            ControlCommand::ReconcileStaleExecJobs => {
+                let now = now_ms();
+                let reconciled = self.db.execute(
+                    "UPDATE exec_jobs
+                     SET status = 'killed',
+                         finished_ms = coalesce(finished_ms, ?1)
+                     WHERE status = 'running'",
+                    params![now],
+                )? as u64;
+                Ok(ControlOutcome::plain(json!({
+                    "reconciled": reconciled,
+                    "finished_ms": now,
+                })))
             }
             ControlCommand::MintSessionNonce {
                 agent_id,
@@ -2990,6 +3013,9 @@ impl Store {
         project_name: &str,
         status: Option<&str>,
     ) -> Result<Vec<HumanQuestionRecord>> {
+        let status = status
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"));
         let mut stmt = conn.prepare(
             "SELECT id, project_name, asked_by, kind, prompt, options_json, metadata_json,
                     status, answer_text, answered_by, submission_id, created_ms, answered_ms
@@ -3314,5 +3340,90 @@ mod tests {
         let store = Store::open(&db_path, 64, BTreeSet::new()).unwrap();
         let auth = store.load_agent_auth().unwrap();
         assert_eq!(auth.get("1"), Some(&sha256_bytes("secret-token-1")));
+    }
+
+    #[test]
+    fn update_exec_job_is_monotonic_and_never_reverts_terminal_status() {
+        let dir = TempDir::new("exec-job-mono");
+        let db_path = dir.0.join("mailbox.sqlite3");
+        let mut store = Store::open(&db_path, 64, BTreeSet::new()).unwrap();
+
+        let tok = sha256_hex("secret-token-1");
+        store
+            .execute_control(ControlCommand::SpawnAgent {
+                id: "1".into(),
+                name: "Alice".into(),
+                token_hash: tok,
+                credentials_path: "/tmp/creds-1.json".into(),
+            })
+            .unwrap();
+
+        store
+            .execute_control(ControlCommand::UpsertExecJob {
+                id: "job-mono".into(),
+                owner_agent_id: "1".into(),
+                subagent_id: None,
+                project_name: None,
+                pgid: Some(1234),
+                pid: Some(1234),
+                command: "echo hi".into(),
+                cwd: "/tmp".into(),
+                timeout_sec: 30,
+                log_path: None,
+            })
+            .unwrap();
+
+        let out_running = store
+            .execute_control(ControlCommand::UpdateExecJob {
+                id: "job-mono".into(),
+                status: "running".into(),
+                exit_code: None,
+                last_output_ms: Some(5_000_000_000_000),
+            })
+            .unwrap();
+        let rec_running: ExecJobRecord = serde_json::from_value(out_running.value).unwrap();
+        assert_eq!(rec_running.status, "running");
+        assert_eq!(rec_running.last_output_ms, 5_000_000_000_000);
+
+        let out_done = store
+            .execute_control(ControlCommand::UpdateExecJob {
+                id: "job-mono".into(),
+                status: "completed".into(),
+                exit_code: Some(0),
+                last_output_ms: Some(5_000_000_000_100),
+            })
+            .unwrap();
+        let rec_done: ExecJobRecord = serde_json::from_value(out_done.value).unwrap();
+        assert_eq!(rec_done.status, "completed");
+        assert_eq!(rec_done.exit_code, Some(0));
+        assert!(rec_done.finished_ms.is_some());
+
+        // Late 'running' update with older last_output_ms must NOT revert status or regress timestamp
+        let out_late_old = store
+            .execute_control(ControlCommand::UpdateExecJob {
+                id: "job-mono".into(),
+                status: "running".into(),
+                exit_code: None,
+                last_output_ms: Some(4_999_999_999_000),
+            })
+            .unwrap();
+        let rec_late_old: ExecJobRecord = serde_json::from_value(out_late_old.value).unwrap();
+        assert_eq!(rec_late_old.status, "completed");
+        assert_eq!(rec_late_old.exit_code, Some(0));
+        assert_eq!(rec_late_old.last_output_ms, 5_000_000_000_100);
+        assert_eq!(rec_late_old.finished_ms, rec_done.finished_ms);
+
+        // Late 'running' update with newer timestamp still must NOT revert terminal status
+        let out_late_new = store
+            .execute_control(ControlCommand::UpdateExecJob {
+                id: "job-mono".into(),
+                status: "running".into(),
+                exit_code: None,
+                last_output_ms: Some(5_000_000_000_200),
+            })
+            .unwrap();
+        let rec_late_new: ExecJobRecord = serde_json::from_value(out_late_new.value).unwrap();
+        assert_eq!(rec_late_new.status, "completed");
+        assert_eq!(rec_late_new.last_output_ms, 5_000_000_000_200);
     }
 }

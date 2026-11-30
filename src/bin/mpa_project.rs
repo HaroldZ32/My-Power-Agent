@@ -4,7 +4,7 @@ use agent_channel::cli_common::{
 use agent_channel::store::mint_random_hex;
 use serde_json::json;
 use std::io::{self, Write};
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 fn print_help() {
@@ -87,6 +87,69 @@ fn next_val<'a>(args: &'a [String], idx: &mut usize, flag: &str) -> Result<&'a s
         .ok_or_else(|| format!("missing value for {flag}"))
 }
 
+fn normalize_lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(p) => out.push(p.as_os_str()),
+            Component::RootDir => out.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !matches!(
+                    out.components().next_back(),
+                    Some(Component::RootDir | Component::Prefix(_))
+                ) {
+                    out.pop();
+                }
+            }
+            Component::Normal(seg) => out.push(seg),
+        }
+    }
+    if out.as_os_str().is_empty() {
+        PathBuf::from(".")
+    } else {
+        out
+    }
+}
+
+fn resolve_project_location(raw: &str) -> Result<PathBuf, String> {
+    if raw.trim().is_empty() {
+        return Err("project location cannot be empty".into());
+    }
+    let raw_path = Path::new(raw);
+    let abs_path = if raw_path.is_relative() {
+        std::env::current_dir()
+            .map_err(|e| format!("failed to resolve current directory: {e}"))?
+            .join(raw_path)
+    } else {
+        raw_path.to_path_buf()
+    };
+    match std::fs::canonicalize(&abs_path) {
+        Ok(canon) => Ok(canon),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            if let (Some(parent), Some(Component::Normal(file_name))) =
+                (abs_path.parent(), abs_path.components().next_back())
+            {
+                if let Ok(canon_parent) = std::fs::canonicalize(parent) {
+                    return Ok(canon_parent.join(file_name));
+                }
+            }
+            let normalized = normalize_lexical(&abs_path);
+            Err(format!(
+                "project location '{}' does not exist: {err}",
+                normalized.display()
+            ))
+        }
+        Err(err) => {
+            let normalized = normalize_lexical(&abs_path);
+            Err(format!(
+                "failed to resolve project location '{}': {err}",
+                normalized.display()
+            ))
+        }
+    }
+}
+
 async fn cmd_new(global: &GlobalCliOptions, args: &[String]) -> Result<(), String> {
     let mut name: Option<String> = None;
     let mut location: Option<String> = None;
@@ -112,10 +175,11 @@ async fn cmd_new(global: &GlobalCliOptions, args: &[String]) -> Result<(), Strin
     }
     let name = require_flag(name.as_deref(), "--name")?;
     let location = require_flag(location.as_deref(), "--location")?;
+    let resolved_location = resolve_project_location(location)?;
 
     let client = global.connect_client().await?;
     let project = client
-        .create_project(name, Path::new(location), snapshot)
+        .create_project(name, &resolved_location, snapshot)
         .await?;
     if global.json {
         return print_json(&json!({ "ok": true, "project": project }));
@@ -624,4 +688,127 @@ async fn cmd_delete(global: &GlobalCliOptions, args: &[String]) -> Result<(), St
     }
     println!("Deleted project '{name}'");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::Mutex;
+
+    static CWD_LOCK: Mutex<()> = Mutex::new(());
+    static SEQ: AtomicU32 = AtomicU32::new(0);
+
+    struct TempDir {
+        path: PathBuf,
+    }
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos();
+            let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "mpa-project-unit-{label}-{}-{nanos:x}-{seq:x}",
+                std::process::id()
+            ));
+            fs::create_dir_all(&path).unwrap();
+            Self { path }
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    struct CwdRestore {
+        prev: PathBuf,
+    }
+
+    impl Drop for CwdRestore {
+        fn drop(&mut self) {
+            let _ = std::env::set_current_dir(&self.prev);
+        }
+    }
+
+    #[test]
+    fn normalize_lexical_collapses_dot_and_parent_segments() {
+        assert_eq!(
+            normalize_lexical(Path::new("/a/b/./c/../d")),
+            PathBuf::from("/a/b/d")
+        );
+        assert_eq!(
+            normalize_lexical(Path::new("/../../x/y/.")),
+            PathBuf::from("/x/y")
+        );
+    }
+
+    #[test]
+    fn resolve_project_location_handles_relative_symlink_leaf_and_missing_parent() {
+        let _guard = CWD_LOCK.lock().unwrap();
+        let prev = std::env::current_dir().unwrap();
+        let _restore = CwdRestore { prev };
+
+        let tmp = TempDir::new("resolve");
+        let base = fs::canonicalize(&tmp.path).unwrap();
+        let repo = base.join("repo");
+        let sub = base.join("sub");
+        fs::create_dir_all(&repo).unwrap();
+        fs::create_dir_all(&sub).unwrap();
+        std::os::unix::fs::symlink(&repo, base.join("repo-link")).unwrap();
+
+        std::env::set_current_dir(&base).unwrap();
+
+        assert_eq!(resolve_project_location(".").unwrap(), base);
+        assert_eq!(resolve_project_location("./sub/../repo").unwrap(), repo);
+        assert_eq!(resolve_project_location("repo-link").unwrap(), repo);
+
+        // Non-existent leaf under existing parent resolves to canonical parent + leaf.
+        assert_eq!(
+            resolve_project_location("./missing-leaf").unwrap(),
+            base.join("missing-leaf")
+        );
+
+        // Missing parent fails cleanly with a descriptive error.
+        let err = resolve_project_location("./no-such-parent/leaf").unwrap_err();
+        assert!(err.contains("does not exist"), "unexpected error: {err}");
+
+        let empty_err = resolve_project_location("   ").unwrap_err();
+        assert!(empty_err.contains("empty"), "unexpected error: {empty_err}");
+    }
+
+    #[test]
+    fn resolve_project_location_preserves_symlink_semantics_across_parent_dir() {
+        let _guard = CWD_LOCK.lock().unwrap();
+        let prev = std::env::current_dir().unwrap();
+        let _restore = CwdRestore { prev };
+
+        let tmp = TempDir::new("resolve-sym-mid");
+        let base = fs::canonicalize(&tmp.path).unwrap();
+        let sub_cwd = base.join("sub_cwd");
+        let nested = base.join("other_parent").join("nested");
+        let bar2 = base.join("other_parent").join("bar2");
+        fs::create_dir_all(&sub_cwd).unwrap();
+        fs::create_dir_all(&nested).unwrap();
+        fs::create_dir_all(&bar2).unwrap();
+        std::os::unix::fs::symlink(&nested, base.join("sym_foo")).unwrap();
+
+        std::env::set_current_dir(&sub_cwd).unwrap();
+
+        // Must follow sym_foo -> other_parent/nested before applying '..'
+        assert_eq!(
+            resolve_project_location("../sym_foo/../bar2").unwrap(),
+            bar2
+        );
+        // Missing leaf under symlinked intermediate parent also resolves through sym_foo
+        assert_eq!(
+            resolve_project_location("../sym_foo/../missing_leaf").unwrap(),
+            base.join("other_parent").join("missing_leaf")
+        );
+    }
 }

@@ -229,6 +229,11 @@ impl ControlPlaneHandle {
         &self.state_dir
     }
 
+    pub fn exec_socket_path(&self) -> PathBuf {
+        self.state_dir
+            .join(crate::orchestrator::exec::EXEC_SOCK_FILE)
+    }
+
     pub fn event_bus(&self) -> &EventBus {
         &self.event_bus
     }
@@ -1265,5 +1270,24 @@ impl ControlPlaneHandle {
             .await?;
         serde_json::from_value(val)
             .map_err(|e| ControlError::Internal(format!("invalid exec_job list: {e}")))
+    }
+
+    pub async fn touch_heartbeat(
+        &self,
+        agent_id: &str,
+        timestamp_ms: Option<i64>,
+    ) -> Result<Value, ControlError> {
+        self.send_control(ControlCommand::TouchHeartbeat {
+            id: agent_id.to_owned(),
+            timestamp_ms,
+        })
+        .await
+    }
+
+    pub async fn reconcile_stale_exec_jobs(&self) -> Result<u64, ControlError> {
+        let val = self
+            .send_control(ControlCommand::ReconcileStaleExecJobs)
+            .await?;
+        Ok(val["reconciled"].as_u64().unwrap_or(0))
     }
 }

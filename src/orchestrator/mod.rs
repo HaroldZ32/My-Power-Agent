@@ -1,3 +1,5 @@
+pub mod exec;
+
 use crate::memory::config::{ensure_private_dir, validate_ai_agent_id};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;

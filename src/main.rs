@@ -8,6 +8,9 @@ use agent_channel::control_plane::{
     ControlPlaneHandle, EventBus, Events, Roster, TokenDigest, WorkerJob, WorkerOp, WorkerReply,
 };
 use agent_channel::memory::service::{is_memory_op, MemoryService};
+use agent_channel::orchestrator::exec::{
+    prepare_exec_unix_listener, serve_exec_connection, ControlPlaneExecHook, ExecManager,
+};
 use agent_channel::orchestrator::{ManagedPaths, OrchestratorState};
 use agent_channel::store::{sha256_bytes, Error, Store, Wake};
 use agent_channel::tui::{run_tui, TuiOptions};
@@ -335,6 +338,7 @@ async fn serve(
     let roster_ids: BTreeSet<String> = auth_map.keys().cloned().collect();
     let memory = MemoryService::open(directory, memory_dir, roster_ids.clone())?;
     let (admin_unix_listener, admin_sock_path) = prepare_admin_unix_listener(directory)?;
+    let (exec_unix_listener, exec_sock_path) = prepare_exec_unix_listener(directory)?;
     let admin_http_binding = match admin_http {
         Some(addr) => {
             let token = load_or_create_admin_token(directory)?;
@@ -391,6 +395,13 @@ async fn serve(
     let worker_thread =
         std::thread::spawn(move || worker(store, receiver, events, event_bus.clone()));
 
+    if let Err(err) = control_plane.reconcile_stale_exec_jobs().await {
+        eprintln!("warning: failed to reconcile stale exec_jobs: {err}");
+    }
+    let exec_manager = Arc::new(ExecManager::with_hook(Arc::new(ControlPlaneExecHook::new(
+        control_plane.clone(),
+    ))));
+
     let (admin_shutdown_tx, admin_shutdown_rx) = watch::channel(false);
     let scheduler_task = memory.spawn_scheduler(admin_shutdown_rx.clone());
     let admin_unix_task = {
@@ -416,20 +427,23 @@ async fn serve(
 
     let limit = Arc::new(Semaphore::new(MAX_CLIENTS));
     let mut clients = tokio::task::JoinSet::new();
+    let mut exec_clients = tokio::task::JoinSet::new();
     let resolved_mem_dir = memory.resolved_memory_dir().await;
     if let Some((_, ref bound_addr)) = admin_http_task {
         eprintln!(
-            "Listening on {} (admin_sock={}, memory_dir={}, admin_http=http://{bound_addr}, admin_token={})",
+            "Listening on {} (admin_sock={}, exec_sock={}, memory_dir={}, admin_http=http://{bound_addr}, admin_token={})",
             path.display(),
             admin_sock_path.display(),
+            exec_sock_path.display(),
             resolved_mem_dir.display(),
             directory.join(ADMIN_TOKEN_FILE).display()
         );
     } else {
         eprintln!(
-            "Listening on {} (admin_sock={}, memory_dir={})",
+            "Listening on {} (admin_sock={}, exec_sock={}, memory_dir={})",
             path.display(),
             admin_sock_path.display(),
+            exec_sock_path.display(),
             resolved_mem_dir.display()
         );
     }
@@ -438,6 +452,7 @@ async fn serve(
             _ = interrupt.recv() => break Ok(()),
             _ = terminate.recv() => break Ok(()),
             _ = clients.join_next(), if !clients.is_empty() => {}
+            _ = exec_clients.join_next(), if !exec_clients.is_empty() => {}
             accepted = listener.accept() => match accepted {
                 Ok((stream, _)) => {
                     if let Ok(permit) = limit.clone().try_acquire_owned() {
@@ -451,17 +466,36 @@ async fn serve(
                     }
                 }
                 Err(error) => break Err(error),
+            },
+            accepted = exec_unix_listener.accept() => match accepted {
+                Ok((stream, _)) => {
+                    if let Ok(permit) = limit.clone().try_acquire_owned() {
+                        let mgr = exec_manager.clone();
+                        let rx = admin_shutdown_rx.clone();
+                        exec_clients.spawn(async move {
+                            let _permit = permit;
+                            let _ = serve_exec_connection(stream, mgr, rx).await;
+                        });
+                    } else {
+                        let _ = stream.try_write(b"{\"ok\":false,\"error\":\"busy\"}\n");
+                    }
+                }
+                Err(error) => break Err(error),
             }
         }
     };
     let _ = admin_shutdown_tx.send(true);
     drop(listener);
+    drop(exec_unix_listener);
+    exec_manager.shutdown_all().await;
     clients.shutdown().await;
+    exec_clients.shutdown().await;
     let _ = scheduler_task.await;
     let _ = admin_unix_task.await;
     if let Some((task, _)) = admin_http_task {
         let _ = task.await;
     }
+    drop(exec_manager);
     drop(control_plane);
     drop(channel);
     worker_thread
@@ -469,6 +503,7 @@ async fn serve(
         .map_err(|_| "storage worker panicked")?;
     let _ = fs::remove_file(&pid_path);
     let _ = fs::remove_file(&admin_sock_path);
+    let _ = fs::remove_file(&exec_sock_path);
     fs::remove_file(path)?;
     result?;
     Ok(())

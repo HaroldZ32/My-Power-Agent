@@ -1217,9 +1217,12 @@ async fn list_project_questions(
     Query(query): Query<QuestionListQuery>,
 ) -> Result<Json<Value>, ApiError> {
     let control = require_control(&state)?;
-    let questions = control
-        .list_questions(&name, query.status.as_deref())
-        .await?;
+    let status = query
+        .status
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"));
+    let questions = control.list_questions(&name, status).await?;
     Ok(Json(json!({
         "ok": true,
         "project_name": name,
