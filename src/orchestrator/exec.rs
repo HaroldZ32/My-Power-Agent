@@ -331,6 +331,7 @@ struct JobRuntime {
 struct JobEntry {
     job_id: String,
     owner_agent_id: Option<String>,
+    subagent_id: Option<String>,
     runtime: StdMutex<JobRuntime>,
     cancel_tx: StdMutex<Option<oneshot::Sender<()>>>,
     done_rx: watch::Receiver<bool>,
@@ -339,6 +340,7 @@ struct JobEntry {
 struct ExecManagerInner {
     jobs: StdMutex<HashMap<String, Arc<JobEntry>>>,
     session_jobs: StdMutex<HashMap<String, HashSet<String>>>,
+    subagent_jobs: StdMutex<HashMap<String, HashSet<String>>>,
     hook: Arc<dyn ExecPersistenceHook>,
     seq: AtomicU64,
 }
@@ -348,6 +350,7 @@ impl ExecManagerInner {
         Self {
             jobs: StdMutex::new(HashMap::new()),
             session_jobs: StdMutex::new(HashMap::new()),
+            subagent_jobs: StdMutex::new(HashMap::new()),
             hook,
             seq: AtomicU64::new(1),
         }
@@ -527,6 +530,10 @@ impl ExecManager {
             .env_remove("AGENT_CHANNEL_TOKEN")
             .env_remove("AGENT_CHANNEL_CREDENTIALS_FILE")
             .env_remove("AGENT_CHANNEL_STATE_DIR")
+            .env_remove("MPA_SESSION_NONCE")
+            .env_remove("CHANNEL_ID")
+            .env_remove("CHANNEL_TOKEN")
+            .env_remove("CHANNEL_STATE_DIR")
             .process_group(0);
 
         let mut child = cmd
@@ -552,6 +559,7 @@ impl ExecManager {
         let job = Arc::new(JobEntry {
             job_id: job_id.clone(),
             owner_agent_id: req.owner_agent_id.clone(),
+            subagent_id: req.subagent_id.clone(),
             runtime: StdMutex::new(JobRuntime {
                 state: ExecJobState::Running,
                 exit_code: None,
@@ -582,6 +590,17 @@ impl ExecManager {
                 .unwrap_or_else(|e| e.into_inner());
             sessions
                 .entry(sid.clone())
+                .or_default()
+                .insert(job_id.clone());
+        }
+        if let Some(ref sub_id) = req.subagent_id {
+            let mut sub_jobs = self
+                .inner
+                .subagent_jobs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            sub_jobs
+                .entry(sub_id.clone())
                 .or_default()
                 .insert(job_id.clone());
         }
@@ -841,6 +860,70 @@ impl ExecManager {
 
     pub fn force_kill_session_sync(&self, session_id: &str) {
         self.inner.force_kill_session_sync(session_id);
+    }
+
+    pub async fn kill_jobs_for_subagent(&self, subagent_id: &str) -> usize {
+        let mut job_ids: Vec<String> = {
+            let mut sub_jobs = self
+                .inner
+                .subagent_jobs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            sub_jobs
+                .remove(subagent_id)
+                .map(|s| s.into_iter().collect())
+                .unwrap_or_default()
+        };
+        if job_ids.is_empty() {
+            let jobs = self.inner.jobs.lock().unwrap_or_else(|e| e.into_inner());
+            job_ids = jobs
+                .values()
+                .filter(|j| j.subagent_id.as_deref() == Some(subagent_id))
+                .map(|j| j.job_id.clone())
+                .collect();
+        }
+        if job_ids.is_empty() {
+            return 0;
+        }
+        self.shutdown_job_ids(&job_ids).await
+    }
+
+    pub async fn kill_jobs_for_agent(&self, owner_agent_id: &str) -> usize {
+        let job_ids: Vec<String> = {
+            let jobs = self.inner.jobs.lock().unwrap_or_else(|e| e.into_inner());
+            jobs.values()
+                .filter(|j| j.owner_agent_id.as_deref() == Some(owner_agent_id))
+                .map(|j| j.job_id.clone())
+                .collect()
+        };
+        if job_ids.is_empty() {
+            return 0;
+        }
+        self.shutdown_job_ids(&job_ids).await
+    }
+
+    pub fn latest_active_output_ms(
+        &self,
+        agent_id: &str,
+        subagent_id: Option<&str>,
+    ) -> Option<i64> {
+        let jobs = self.inner.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        let mut latest: Option<i64> = None;
+        for job in jobs.values() {
+            if job.owner_agent_id.as_deref() != Some(agent_id) {
+                continue;
+            }
+            if let Some(target_sub) = subagent_id {
+                if job.subagent_id.as_deref() != Some(target_sub) {
+                    continue;
+                }
+            }
+            let rt = job.runtime.lock().unwrap_or_else(|e| e.into_inner());
+            if !rt.state.is_terminal() {
+                latest = Some(latest.map_or(rt.last_output_ms, |prev| prev.max(rt.last_output_ms)));
+            }
+        }
+        latest
     }
 
     async fn shutdown_job_ids(&self, job_ids: &[String]) -> usize {

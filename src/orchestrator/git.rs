@@ -1036,8 +1036,10 @@ pub fn repo_git_log(
     if let Some(ref b) = branch_clean {
         args.push(b.as_str());
     }
-    if let Some(ref rel) = norm_rel {
+    if branch_clean.is_some() || norm_rel.is_some() {
         args.push("--");
+    }
+    if let Some(ref rel) = norm_rel {
         args.push(rel.as_str());
     }
     let out = run_git(&args, Some(&canon_root))?;

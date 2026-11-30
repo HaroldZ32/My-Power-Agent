@@ -226,7 +226,7 @@ impl ControlPlaneHandle {
         memory: MemoryService,
         orchestrator: Arc<OrchestratorState>,
     ) -> Self {
-        Self {
+        let handle = Self {
             state_dir,
             jobs,
             roster,
@@ -235,7 +235,24 @@ impl ControlPlaneHandle {
             memory,
             orchestrator,
             lifecycle_lock: Arc::new(Mutex::new(())),
-        }
+        };
+        handle
+            .orchestrator
+            .hooks()
+            .attach_control_plane(handle.clone());
+        handle
+    }
+
+    pub fn attach_exec_manager(&self, exec: Arc<crate::orchestrator::exec::ExecManager>) {
+        self.orchestrator.hooks().attach_exec_manager(exec);
+    }
+
+    pub fn start_runtime(&self, shutdown_rx: watch::Receiver<bool>) {
+        self.orchestrator.hooks().start_runtime(shutdown_rx);
+    }
+
+    pub async fn shutdown_runtime(&self) {
+        let _ = self.orchestrator.hooks().shutdown_runtime().await;
     }
 
     pub fn state_dir(&self) -> &Path {
@@ -438,6 +455,68 @@ impl ControlPlaneHandle {
                 pid,
                 host_session_id,
                 last_error,
+            })
+            .await?;
+        serde_json::from_value(val)
+            .map_err(|e| ControlError::Internal(format!("invalid agent record: {e}")))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn update_agent_host_runtime(
+        &self,
+        id: &str,
+        lifecycle_status: Option<&str>,
+        pid: Option<Option<i64>>,
+        subagent_pid: Option<Option<i64>>,
+        host_session_id: Option<Option<String>>,
+        last_error: Option<Option<String>>,
+        recovery_attempts: Option<i64>,
+        recovery_snapshot_json: Option<Option<String>>,
+        last_heartbeat_ms: Option<i64>,
+    ) -> Result<AgentRecord, ControlError> {
+        let val = self
+            .send_control(ControlCommand::UpdateAgentHostRuntime {
+                id: id.to_owned(),
+                lifecycle_status: lifecycle_status.map(str::to_owned),
+                pid,
+                subagent_pid,
+                host_session_id,
+                last_error,
+                recovery_attempts,
+                recovery_snapshot_json,
+                last_heartbeat_ms,
+                preserve_inactive_status: false,
+            })
+            .await?;
+        serde_json::from_value(val)
+            .map_err(|e| ControlError::Internal(format!("invalid agent record: {e}")))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn update_agent_host_runtime_if_active(
+        &self,
+        id: &str,
+        lifecycle_status: Option<&str>,
+        pid: Option<Option<i64>>,
+        subagent_pid: Option<Option<i64>>,
+        host_session_id: Option<Option<String>>,
+        last_error: Option<Option<String>>,
+        recovery_attempts: Option<i64>,
+        recovery_snapshot_json: Option<Option<String>>,
+        last_heartbeat_ms: Option<i64>,
+    ) -> Result<AgentRecord, ControlError> {
+        let val = self
+            .send_control(ControlCommand::UpdateAgentHostRuntime {
+                id: id.to_owned(),
+                lifecycle_status: lifecycle_status.map(str::to_owned),
+                pid,
+                subagent_pid,
+                host_session_id,
+                last_error,
+                recovery_attempts,
+                recovery_snapshot_json,
+                last_heartbeat_ms,
+                preserve_inactive_status: true,
             })
             .await?;
         serde_json::from_value(val)
@@ -656,7 +735,7 @@ impl ControlPlaneHandle {
         clone_agent_workspace(Path::new(&proj.hub_git_path), &workspace_path, &branch_name)
             .map_err(ControlError::Internal)?;
 
-        let hired_val = match self
+        let _hired_val = match self
             .send_control(ControlCommand::HireAgent {
                 agent_id: req.agent_id.clone(),
                 project_name: req.project_name.clone(),
@@ -792,8 +871,7 @@ impl ControlPlaneHandle {
                 }
             }
         } else {
-            serde_json::from_value(hired_val)
-                .map_err(|e| ControlError::Internal(format!("invalid agent record: {e}")))?
+            self.get_agent(&req.agent_id).await?
         };
 
         Ok(HireAgentResult {
@@ -819,8 +897,11 @@ impl ControlPlaneHandle {
             return Err(ControlError::Conflict("agent_not_hired".into()));
         }
         if let Some(target_harness) = harness {
-            ensure_harness_binary_available(target_harness)
-                .map_err(|msg| ControlError::Invalid(format!("missing_harness_binary: {msg}")))?;
+            if !self.orchestrator.hooks().has_host_override(target_harness) {
+                ensure_harness_binary_available(target_harness).map_err(|msg| {
+                    ControlError::Invalid(format!("missing_harness_binary: {msg}"))
+                })?;
+            }
         }
         let val = self
             .send_control(ControlCommand::SwitchAgent {
@@ -846,7 +927,7 @@ impl ControlPlaneHandle {
                     .map_err(ControlError::Internal)?;
             }
         }
-        Ok(agent)
+        self.get_agent(agent_id).await
     }
 
     pub async fn fire_agent(
@@ -954,6 +1035,7 @@ impl ControlPlaneHandle {
         let _guard = self.lifecycle_lock.lock().await;
         validate_ai_agent_id(agent_id)?;
         let _ = self.get_agent(agent_id).await?;
+        let _ = self.revoke_session_nonces(agent_id).await?;
         self.orchestrator
             .hooks()
             .on_agent_restarted(agent_id)
@@ -1047,11 +1129,40 @@ impl ControlPlaneHandle {
         project_name: Option<&str>,
         role: Option<&str>,
     ) -> Result<Value, ControlError> {
+        self.verify_and_consume_nonce_full(nonce, Some(agent_id), project_name, role, None)
+            .await
+    }
+
+    pub async fn verify_and_consume_nonce_full(
+        &self,
+        nonce: &str,
+        agent_id: Option<&str>,
+        project_name: Option<&str>,
+        role: Option<&str>,
+        harness: Option<&str>,
+    ) -> Result<Value, ControlError> {
         self.send_control(ControlCommand::VerifyAndConsumeNonce {
             nonce: nonce.to_owned(),
-            agent_id: agent_id.to_owned(),
+            agent_id: agent_id.map(str::to_owned),
             project_name: project_name.map(str::to_owned),
             role: role.map(str::to_owned),
+            harness: harness.map(str::to_owned),
+        })
+        .await
+    }
+
+    pub async fn record_human_alert(
+        &self,
+        project_name: &str,
+        asked_by: &str,
+        prompt: &str,
+        metadata: Option<Value>,
+    ) -> Result<Value, ControlError> {
+        self.send_control(ControlCommand::RecordHumanAlert {
+            project_name: project_name.to_owned(),
+            asked_by: asked_by.to_owned(),
+            prompt: prompt.to_owned(),
+            metadata,
         })
         .await
     }
@@ -1395,6 +1506,119 @@ impl ControlPlaneHandle {
                 output_summary: output_summary.map(str::to_owned),
                 error_text: error_text.map(str::to_owned),
             })
+            .await?;
+        serde_json::from_value(val)
+            .map_err(|e| ControlError::Internal(format!("invalid subagent record: {e}")))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn update_subagent_runtime(
+        &self,
+        id: &str,
+        status: Option<&str>,
+        host_session_id: Option<Option<String>>,
+        external_session_id: Option<Option<String>>,
+        output_summary: Option<Option<String>>,
+        error_text: Option<Option<String>>,
+        last_heartbeat_ms: Option<i64>,
+        recovery_attempts: Option<i64>,
+        recovery_snapshot_json: Option<Option<String>>,
+    ) -> Result<SubagentRecord, ControlError> {
+        let val = self
+            .send_control(ControlCommand::UpdateSubagentRuntime {
+                id: id.to_owned(),
+                status: status.map(str::to_owned),
+                host_session_id,
+                external_session_id,
+                output_summary,
+                error_text,
+                last_heartbeat_ms,
+                recovery_attempts,
+                recovery_snapshot_json,
+            })
+            .await?;
+        serde_json::from_value(val)
+            .map_err(|e| ControlError::Internal(format!("invalid subagent record: {e}")))
+    }
+
+    pub async fn subagent_spawn(
+        &self,
+        captain_id: &str,
+        role: &str,
+        prompt: &str,
+        model: Option<&str>,
+    ) -> Result<Value, ControlError> {
+        let mut val = self
+            .send_control(ControlCommand::SubagentSpawn {
+                captain_id: captain_id.to_owned(),
+                role: role.to_owned(),
+                prompt: prompt.to_owned(),
+                model: model.map(str::to_owned),
+            })
+            .await?;
+        let rec: SubagentRecord = serde_json::from_value(val["subagent"].clone())
+            .map_err(|e| ControlError::Internal(format!("invalid subagent record: {e}")))?;
+        let dispatched = self
+            .orchestrator
+            .hooks()
+            .dispatch_subagent(rec)
+            .await
+            .map_err(ControlError::Internal)?;
+        val["status"] = json!(dispatched.status);
+        val["host_session_id"] = json!(dispatched.host_session_id);
+        val["subagent"] = serde_json::to_value(&dispatched)
+            .map_err(|e| ControlError::Internal(format!("serialize subagent failed: {e}")))?;
+        Ok(val)
+    }
+
+    pub async fn subagent_status(
+        &self,
+        captain_id: &str,
+        subagent_id: Option<&str>,
+        status: Option<&str>,
+    ) -> Result<Value, ControlError> {
+        self.send_control(ControlCommand::SubagentStatus {
+            captain_id: captain_id.to_owned(),
+            subagent_id: subagent_id.map(str::to_owned),
+            status: status.map(str::to_owned),
+        })
+        .await
+    }
+
+    pub async fn subagent_output(
+        &self,
+        captain_id: &str,
+        subagent_id: &str,
+    ) -> Result<Value, ControlError> {
+        self.send_control(ControlCommand::SubagentOutput {
+            captain_id: captain_id.to_owned(),
+            subagent_id: subagent_id.to_owned(),
+        })
+        .await
+    }
+
+    pub async fn subagent_cancel(
+        &self,
+        captain_id: &str,
+        subagent_id: &str,
+    ) -> Result<Value, ControlError> {
+        let val = self
+            .send_control(ControlCommand::SubagentCancel {
+                captain_id: captain_id.to_owned(),
+                subagent_id: subagent_id.to_owned(),
+            })
+            .await?;
+        self.orchestrator
+            .hooks()
+            .cancel_subagent(captain_id, subagent_id)
+            .await
+            .map_err(ControlError::Internal)?;
+        Ok(val)
+    }
+
+    pub async fn get_subagent(&self, id: &str) -> Result<SubagentRecord, ControlError> {
+        let val = self
+            .send_control(ControlCommand::GetSubagent { id: id.to_owned() })
             .await?;
         serde_json::from_value(val)
             .map_err(|e| ControlError::Internal(format!("invalid subagent record: {e}")))

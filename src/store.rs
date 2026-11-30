@@ -142,9 +142,15 @@ pub struct AgentRecord {
     pub model: Option<String>,
     pub sub_model: Option<String>,
     pub pid: Option<i64>,
+    #[serde(default)]
+    pub subagent_pid: Option<i64>,
     pub host_session_id: Option<String>,
     pub last_heartbeat_ms: Option<i64>,
     pub last_error: Option<String>,
+    #[serde(default)]
+    pub recovery_attempts: i64,
+    #[serde(default)]
+    pub recovery_snapshot_json: Option<String>,
     pub project_name: Option<String>,
     pub is_leader: bool,
     pub role: Option<String>,
@@ -226,9 +232,15 @@ pub struct SubagentRecord {
     pub prompt: String,
     pub status: String,
     pub host_session_id: Option<String>,
+    #[serde(default)]
+    pub external_session_id: Option<String>,
     pub output_summary: Option<String>,
     pub error_text: Option<String>,
     pub last_heartbeat_ms: i64,
+    #[serde(default)]
+    pub recovery_attempts: i64,
+    #[serde(default)]
+    pub recovery_snapshot_json: Option<String>,
     pub created_ms: i64,
     pub updated_ms: i64,
 }
@@ -307,6 +319,18 @@ pub enum ControlCommand {
         pid: Option<Option<i64>>,
         host_session_id: Option<Option<String>>,
         last_error: Option<Option<String>>,
+    },
+    UpdateAgentHostRuntime {
+        id: String,
+        lifecycle_status: Option<String>,
+        pid: Option<Option<i64>>,
+        subagent_pid: Option<Option<i64>>,
+        host_session_id: Option<Option<String>>,
+        last_error: Option<Option<String>>,
+        recovery_attempts: Option<i64>,
+        recovery_snapshot_json: Option<Option<String>>,
+        last_heartbeat_ms: Option<i64>,
+        preserve_inactive_status: bool,
     },
     TouchHeartbeat {
         id: String,
@@ -431,6 +455,45 @@ pub enum ControlCommand {
         output_summary: Option<String>,
         error_text: Option<String>,
     },
+    UpdateSubagentRuntime {
+        id: String,
+        status: Option<String>,
+        host_session_id: Option<Option<String>>,
+        external_session_id: Option<Option<String>>,
+        output_summary: Option<Option<String>>,
+        error_text: Option<Option<String>>,
+        last_heartbeat_ms: Option<i64>,
+        recovery_attempts: Option<i64>,
+        recovery_snapshot_json: Option<Option<String>>,
+    },
+    SubagentSpawn {
+        captain_id: String,
+        role: String,
+        prompt: String,
+        model: Option<String>,
+    },
+    SubagentStatus {
+        captain_id: String,
+        subagent_id: Option<String>,
+        status: Option<String>,
+    },
+    SubagentOutput {
+        captain_id: String,
+        subagent_id: String,
+    },
+    SubagentCancel {
+        captain_id: String,
+        subagent_id: String,
+    },
+    GetSubagent {
+        id: String,
+    },
+    RecordHumanAlert {
+        project_name: String,
+        asked_by: String,
+        prompt: String,
+        metadata: Option<Value>,
+    },
     ListSubagents {
         captain_id: Option<String>,
         project_name: Option<String>,
@@ -469,9 +532,10 @@ pub enum ControlCommand {
     },
     VerifyAndConsumeNonce {
         nonce: String,
-        agent_id: String,
+        agent_id: Option<String>,
         project_name: Option<String>,
         role: Option<String>,
+        harness: Option<String>,
     },
     RevokeSessionNonces {
         agent_id: String,
@@ -768,6 +832,29 @@ impl Store {
             )?;
         }
 
+        if !table_has_column(&db, "agents", "subagent_pid")? {
+            db.execute_batch("ALTER TABLE agents ADD COLUMN subagent_pid INTEGER;")?;
+        }
+        if !table_has_column(&db, "agents", "recovery_attempts")? {
+            db.execute_batch(
+                "ALTER TABLE agents ADD COLUMN recovery_attempts INTEGER NOT NULL DEFAULT 0;",
+            )?;
+        }
+        if !table_has_column(&db, "agents", "recovery_snapshot_json")? {
+            db.execute_batch("ALTER TABLE agents ADD COLUMN recovery_snapshot_json TEXT;")?;
+        }
+        if !table_has_column(&db, "subagents", "external_session_id")? {
+            db.execute_batch("ALTER TABLE subagents ADD COLUMN external_session_id TEXT;")?;
+        }
+        if !table_has_column(&db, "subagents", "recovery_attempts")? {
+            db.execute_batch(
+                "ALTER TABLE subagents ADD COLUMN recovery_attempts INTEGER NOT NULL DEFAULT 0;",
+            )?;
+        }
+        if !table_has_column(&db, "subagents", "recovery_snapshot_json")? {
+            db.execute_batch("ALTER TABLE subagents ADD COLUMN recovery_snapshot_json TEXT;")?;
+        }
+
         {
             let mut stmt = db.prepare("SELECT id FROM agents ORDER BY id")?;
             let persisted = stmt
@@ -848,6 +935,19 @@ impl Store {
             Some("subagent_cancel") => self.op_subagent_cancel(agent, req),
             _ => invalid("unknown_operation"),
         }
+    }
+
+    fn is_project_leader_degraded(conn: &Connection, project_name: &str) -> Result<bool> {
+        conn.query_row(
+            "SELECT EXISTS(
+                 SELECT 1 FROM projects p
+                 JOIN agents a ON a.id = p.leader_id
+                 WHERE p.name = ?1 AND a.lifecycle_status IN ('degraded', 'failed')
+             )",
+            [project_name],
+            |r| r.get(0),
+        )
+        .map_err(Into::into)
     }
 
     fn sender_scope(conn: &Connection, agent: &str) -> Result<SenderScope> {
@@ -942,6 +1042,9 @@ impl Store {
                 is_leader,
             } => {
                 if destination == "0" {
+                    if Self::is_project_leader_degraded(&tx, project_name)? {
+                        return conflict("leader_degraded");
+                    }
                     if !*is_leader {
                         return invalid("only_leader_can_message_human");
                     }
@@ -1273,6 +1376,7 @@ impl Store {
                         "meeting_id": id,
                         "phase": phase,
                         "revision": revision,
+                        "participants": agents,
                     }),
                 });
             }
@@ -1427,6 +1531,9 @@ impl Store {
         else {
             return invalid("agent_not_in_project");
         };
+        if Self::is_project_leader_degraded(&self.db, &project_name)? {
+            return conflict("leader_degraded");
+        }
         if !is_leader {
             return invalid("only_leader_can_ask_human");
         }
@@ -1723,6 +1830,9 @@ impl Store {
         else {
             return invalid("agent_not_in_project");
         };
+        if Self::is_project_leader_degraded(&self.db, &project_name)? {
+            return conflict("leader_degraded");
+        }
         if !is_leader {
             return invalid("only_leader_can_ask_human");
         }
@@ -1958,7 +2068,8 @@ impl Store {
         };
         let mut stmt = self.db.prepare(
             "SELECT id, captain_id, project_name, role, model, prompt, status, host_session_id,
-                    output_summary, error_text, last_heartbeat_ms, created_ms, updated_ms
+                    external_session_id, output_summary, error_text, last_heartbeat_ms,
+                    recovery_attempts, recovery_snapshot_json, created_ms, updated_ms
              FROM subagents
              WHERE captain_id = ?1
                AND (?2 IS NULL OR status = ?2)
@@ -2135,6 +2246,88 @@ impl Store {
                     serde_json::to_value(updated).unwrap_or(Value::Null),
                 ))
             }
+            ControlCommand::UpdateAgentHostRuntime {
+                id,
+                lifecycle_status,
+                pid,
+                subagent_pid,
+                host_session_id,
+                last_error,
+                recovery_attempts,
+                recovery_snapshot_json,
+                last_heartbeat_ms,
+                preserve_inactive_status,
+            } => {
+                validate_ai_agent_id(&id)?;
+                let now = now_ms();
+                let tx = self.db.transaction()?;
+                let existing = Self::query_agent(&tx, &id)?
+                    .ok_or_else(|| Error::NotFound("agent_not_found".into()))?;
+                let existing_is_inactive = matches!(
+                    existing.lifecycle_status.as_str(),
+                    "degraded" | "failed" | "stopped" | "paused"
+                );
+                let requested_active = lifecycle_status
+                    .as_deref()
+                    .is_some_and(|st| matches!(st, "running" | "idle" | "starting"));
+                let block_resurrection =
+                    preserve_inactive_status && existing_is_inactive && requested_active;
+                let next_status = if block_resurrection {
+                    existing.lifecycle_status.clone()
+                } else {
+                    lifecycle_status.unwrap_or(existing.lifecycle_status)
+                };
+                if crate::orchestrator::AgentLifecycleStatus::parse(&next_status).is_err() {
+                    return invalid("invalid_lifecycle_status");
+                }
+                let next_pid = pid.unwrap_or(existing.pid);
+                let next_sub_pid = subagent_pid.unwrap_or(existing.subagent_pid);
+                let next_sess = host_session_id.unwrap_or(existing.host_session_id);
+                let next_err = if block_resurrection {
+                    existing.last_error
+                } else {
+                    last_error.unwrap_or(existing.last_error)
+                };
+                let next_attempts = if block_resurrection {
+                    existing.recovery_attempts
+                } else {
+                    recovery_attempts.unwrap_or(existing.recovery_attempts)
+                };
+                let next_snapshot = if block_resurrection {
+                    existing.recovery_snapshot_json
+                } else {
+                    recovery_snapshot_json.unwrap_or(existing.recovery_snapshot_json)
+                };
+                let next_hb = match last_heartbeat_ms {
+                    Some(ts) => Some(existing.last_heartbeat_ms.map_or(ts, |prev| prev.max(ts))),
+                    None => existing.last_heartbeat_ms,
+                };
+                tx.execute(
+                    "UPDATE agents
+                     SET lifecycle_status=?1, pid=?2, subagent_pid=?3, host_session_id=?4,
+                         last_error=?5, recovery_attempts=?6, recovery_snapshot_json=?7,
+                         last_heartbeat_ms=?8, updated_ms=?9
+                     WHERE id=?10",
+                    params![
+                        next_status,
+                        next_pid,
+                        next_sub_pid,
+                        next_sess,
+                        next_err,
+                        next_attempts,
+                        next_snapshot,
+                        next_hb,
+                        now,
+                        id
+                    ],
+                )?;
+                let updated = Self::query_agent(&tx, &id)?
+                    .ok_or_else(|| Error::NotFound("agent_not_found".into()))?;
+                tx.commit()?;
+                Ok(ControlOutcome::plain(
+                    serde_json::to_value(updated).unwrap_or(Value::Null),
+                ))
+            }
             ControlCommand::TouchHeartbeat { id, timestamp_ms } => {
                 validate_ai_agent_id(&id)?;
                 let ts = timestamp_ms.unwrap_or_else(now_ms);
@@ -2186,7 +2379,14 @@ impl Store {
                     [&id],
                 )?;
                 tx.execute(
-                    "UPDATE agents SET lifecycle_status = 'idle', pid = NULL, host_session_id = NULL, updated_ms = ?1
+                    "UPDATE agents
+                     SET lifecycle_status = 'idle',
+                         pid = NULL,
+                         subagent_pid = NULL,
+                         host_session_id = NULL,
+                         recovery_attempts = 0,
+                         recovery_snapshot_json = NULL,
+                         updated_ms = ?1
                      WHERE id = ?2",
                     params![now, id],
                 )?;
@@ -2333,15 +2533,65 @@ impl Store {
                     return invalid("invalid_project_status");
                 }
                 let now = now_ms();
-                let changed = self.db.execute(
+                let tx = self.db.transaction()?;
+                let changed = tx.execute(
                     "UPDATE projects SET status = ?1, updated_ms = ?2 WHERE name = ?3",
                     params![status, now, project_name],
                 )?;
                 if changed == 0 {
                     return not_found("project_not_found");
                 }
-                let proj = Self::query_project(&self.db, &project_name)?
+                match status.as_str() {
+                    "paused" => {
+                        tx.execute(
+                            "UPDATE agents
+                             SET lifecycle_status = 'paused', updated_ms = ?1
+                             WHERE id IN (SELECT agent_id FROM project_members WHERE project_name = ?2)
+                               AND lifecycle_status IN ('idle', 'starting', 'running')",
+                            params![now, project_name],
+                        )?;
+                    }
+                    "active" => {
+                        tx.execute(
+                            "UPDATE agents
+                             SET lifecycle_status = 'idle',
+                                 last_heartbeat_ms = max(coalesce(last_heartbeat_ms, 0), ?1),
+                                 updated_ms = ?1
+                             WHERE id IN (SELECT agent_id FROM project_members WHERE project_name = ?2)
+                               AND lifecycle_status = 'paused'",
+                            params![now, project_name],
+                        )?;
+                    }
+                    "aborted" => {
+                        tx.execute(
+                            "UPDATE session_nonces
+                             SET revoked = 1
+                             WHERE revoked = 0
+                               AND agent_id IN (SELECT agent_id FROM project_members WHERE project_name = ?1)",
+                            [&project_name],
+                        )?;
+                        tx.execute(
+                            "UPDATE subagents
+                             SET status = 'cancelled', updated_ms = ?1
+                             WHERE project_name = ?2 AND status IN ('queued', 'running')",
+                            params![now, project_name],
+                        )?;
+                        tx.execute(
+                            "UPDATE agents
+                             SET lifecycle_status = 'stopped',
+                                 pid = NULL,
+                                 subagent_pid = NULL,
+                                 host_session_id = NULL,
+                                 updated_ms = ?1
+                             WHERE id IN (SELECT agent_id FROM project_members WHERE project_name = ?2)",
+                            params![now, project_name],
+                        )?;
+                    }
+                    _ => {}
+                }
+                let proj = Self::query_project(&tx, &project_name)?
                     .ok_or_else(|| Error::NotFound("project_not_found".into()))?;
+                tx.commit()?;
                 Ok(ControlOutcome {
                     value: serde_json::to_value(&proj).unwrap_or(Value::Null),
                     wake: None,
@@ -2367,7 +2617,14 @@ impl Store {
                 let now = now_ms();
                 if !proj.members.is_empty() {
                     tx.execute(
-                        "UPDATE agents SET lifecycle_status = 'idle', pid = NULL, host_session_id = NULL, updated_ms = ?1
+                        "UPDATE agents
+                         SET lifecycle_status = 'idle',
+                             pid = NULL,
+                             subagent_pid = NULL,
+                             host_session_id = NULL,
+                             recovery_attempts = 0,
+                             recovery_snapshot_json = NULL,
+                             updated_ms = ?1
                          WHERE id IN (SELECT agent_id FROM project_members WHERE project_name = ?2)",
                         params![now, project_name],
                     )?;
@@ -2490,7 +2747,10 @@ impl Store {
                          model = NULL,
                          sub_model = NULL,
                          pid = NULL,
+                         subagent_pid = NULL,
                          host_session_id = NULL,
+                         recovery_attempts = 0,
+                         recovery_snapshot_json = NULL,
                          updated_ms = ?1
                      WHERE id = ?2",
                     params![now, agent_id],
@@ -2524,9 +2784,45 @@ impl Store {
                 let next_harness = harness.or(existing.harness.clone());
                 let next_model = model.unwrap_or(existing.model.clone());
                 let next_sub_model = sub_model.unwrap_or(existing.sub_model.clone());
+                let next_status = if matches!(
+                    existing.lifecycle_status.as_str(),
+                    "degraded" | "failed" | "stopped"
+                ) {
+                    "idle".to_owned()
+                } else {
+                    existing.lifecycle_status.clone()
+                };
+                let next_err =
+                    if matches!(existing.lifecycle_status.as_str(), "degraded" | "failed") {
+                        None
+                    } else {
+                        existing.last_error.clone()
+                    };
+                let next_attempts =
+                    if matches!(existing.lifecycle_status.as_str(), "degraded" | "failed") {
+                        0
+                    } else {
+                        existing.recovery_attempts
+                    };
                 tx.execute(
-                    "UPDATE agents SET harness = ?1, model = ?2, sub_model = ?3, updated_ms = ?4 WHERE id = ?5",
-                    params![next_harness, next_model, next_sub_model, now, agent_id],
+                    "UPDATE session_nonces SET revoked = 1 WHERE agent_id = ?1 AND revoked = 0",
+                    [&agent_id],
+                )?;
+                tx.execute(
+                    "UPDATE agents
+                     SET harness = ?1, model = ?2, sub_model = ?3, lifecycle_status = ?4,
+                         last_error = ?5, recovery_attempts = ?6, updated_ms = ?7
+                     WHERE id = ?8",
+                    params![
+                        next_harness,
+                        next_model,
+                        next_sub_model,
+                        next_status,
+                        next_err,
+                        next_attempts,
+                        now,
+                        agent_id
+                    ],
                 )?;
                 if existing.project_name.is_some() {
                     if let Some(ref h) = next_harness {
@@ -2955,22 +3251,241 @@ impl Store {
                     return invalid("invalid_subagent_status");
                 }
                 let now = now_ms();
-                let changed = self.db.execute(
+                let tx = self.db.transaction()?;
+                let existing = Self::query_subagent(&tx, &id)?
+                    .ok_or_else(|| Error::NotFound("subagent_not_found".into()))?;
+                let is_terminal = matches!(
+                    existing.status.as_str(),
+                    "completed" | "failed" | "cancelled"
+                );
+                let next_status = if is_terminal { existing.status } else { status };
+                let next_host_sid = if is_terminal {
+                    existing.host_session_id
+                } else {
+                    host_session_id.or(existing.host_session_id)
+                };
+                let next_out = if is_terminal {
+                    existing.output_summary
+                } else {
+                    output_summary.or(existing.output_summary)
+                };
+                let next_err = if is_terminal {
+                    existing.error_text
+                } else {
+                    error_text.or(existing.error_text)
+                };
+                let next_hb = existing.last_heartbeat_ms.max(now);
+                tx.execute(
                     "UPDATE subagents
                      SET status = ?1,
-                         host_session_id = coalesce(?2, host_session_id),
-                         output_summary = coalesce(?3, output_summary),
-                         error_text = coalesce(?4, error_text),
+                         host_session_id = ?2,
+                         output_summary = ?3,
+                         error_text = ?4,
                          last_heartbeat_ms = ?5,
-                         updated_ms = ?5
-                     WHERE id = ?6",
-                    params![status, host_session_id, output_summary, error_text, now, id],
+                         updated_ms = ?6
+                     WHERE id = ?7",
+                    params![
+                        next_status,
+                        next_host_sid,
+                        next_out,
+                        next_err,
+                        next_hb,
+                        now,
+                        id
+                    ],
                 )?;
-                if changed == 0 {
-                    return not_found("subagent_not_found");
+                let rec = Self::query_subagent(&tx, &id)?
+                    .ok_or_else(|| Error::NotFound("subagent_not_found".into()))?;
+                tx.commit()?;
+                Ok(ControlOutcome::plain(
+                    serde_json::to_value(rec).unwrap_or(Value::Null),
+                ))
+            }
+            ControlCommand::UpdateSubagentRuntime {
+                id,
+                status,
+                host_session_id,
+                external_session_id,
+                output_summary,
+                error_text,
+                last_heartbeat_ms,
+                recovery_attempts,
+                recovery_snapshot_json,
+            } => {
+                if let Some(ref st) = status {
+                    if !matches!(
+                        st.as_str(),
+                        "queued" | "running" | "completed" | "failed" | "cancelled"
+                    ) {
+                        return invalid("invalid_subagent_status");
+                    }
                 }
+                let now = now_ms();
+                let tx = self.db.transaction()?;
+                let existing = Self::query_subagent(&tx, &id)?
+                    .ok_or_else(|| Error::NotFound("subagent_not_found".into()))?;
+                let is_terminal = matches!(
+                    existing.status.as_str(),
+                    "completed" | "failed" | "cancelled"
+                );
+                let transition_allowed = status.as_ref().is_none_or(|_| !is_terminal);
+                let next_status = match status {
+                    Some(st) if !is_terminal => st,
+                    _ => existing.status,
+                };
+                let next_host_sid = if transition_allowed {
+                    host_session_id.unwrap_or(existing.host_session_id)
+                } else {
+                    existing.host_session_id
+                };
+                let next_ext_sid = if transition_allowed {
+                    external_session_id.unwrap_or(existing.external_session_id)
+                } else {
+                    existing.external_session_id
+                };
+                let next_out = if transition_allowed {
+                    output_summary.unwrap_or(existing.output_summary)
+                } else {
+                    existing.output_summary
+                };
+                let next_err = if transition_allowed {
+                    error_text.unwrap_or(existing.error_text)
+                } else {
+                    existing.error_text
+                };
+                let next_hb = last_heartbeat_ms.map_or(existing.last_heartbeat_ms, |ts| {
+                    existing.last_heartbeat_ms.max(ts)
+                });
+                let next_attempts = recovery_attempts.unwrap_or(existing.recovery_attempts);
+                let next_snap = recovery_snapshot_json.unwrap_or(existing.recovery_snapshot_json);
+                tx.execute(
+                    "UPDATE subagents
+                     SET status = ?1,
+                         host_session_id = ?2,
+                         external_session_id = ?3,
+                         output_summary = ?4,
+                         error_text = ?5,
+                         last_heartbeat_ms = ?6,
+                         recovery_attempts = ?7,
+                         recovery_snapshot_json = ?8,
+                         updated_ms = ?9
+                     WHERE id = ?10",
+                    params![
+                        next_status,
+                        next_host_sid,
+                        next_ext_sid,
+                        next_out,
+                        next_err,
+                        next_hb,
+                        next_attempts,
+                        next_snap,
+                        now,
+                        id
+                    ],
+                )?;
+                let rec = Self::query_subagent(&tx, &id)?
+                    .ok_or_else(|| Error::NotFound("subagent_not_found".into()))?;
+                tx.commit()?;
+                Ok(ControlOutcome::plain(
+                    serde_json::to_value(rec).unwrap_or(Value::Null),
+                ))
+            }
+            ControlCommand::SubagentSpawn {
+                captain_id,
+                role,
+                prompt,
+                model,
+            } => {
+                validate_ai_agent_id(&captain_id)?;
+                let req = json!({
+                    "op": "subagent_spawn",
+                    "role": role,
+                    "prompt": prompt,
+                    "model": model,
+                });
+                let (value, wake, events) = self.op_subagent_spawn(&captain_id, &req)?;
+                Ok(ControlOutcome {
+                    value,
+                    wake,
+                    events,
+                })
+            }
+            ControlCommand::SubagentStatus {
+                captain_id,
+                subagent_id,
+                status,
+            } => {
+                validate_ai_agent_id(&captain_id)?;
+                let req = json!({
+                    "op": "subagent_status",
+                    "subagent_id": subagent_id,
+                    "status": status,
+                });
+                let value = self.op_subagent_status(&captain_id, &req)?;
+                Ok(ControlOutcome::plain(value))
+            }
+            ControlCommand::SubagentOutput {
+                captain_id,
+                subagent_id,
+            } => {
+                validate_ai_agent_id(&captain_id)?;
+                let req = json!({
+                    "op": "subagent_output",
+                    "subagent_id": subagent_id,
+                });
+                let value = self.op_subagent_output(&captain_id, &req)?;
+                Ok(ControlOutcome::plain(value))
+            }
+            ControlCommand::SubagentCancel {
+                captain_id,
+                subagent_id,
+            } => {
+                validate_ai_agent_id(&captain_id)?;
+                let req = json!({
+                    "op": "subagent_cancel",
+                    "subagent_id": subagent_id,
+                });
+                let (value, wake, events) = self.op_subagent_cancel(&captain_id, &req)?;
+                Ok(ControlOutcome {
+                    value,
+                    wake,
+                    events,
+                })
+            }
+            ControlCommand::GetSubagent { id } => {
                 let rec = Self::query_subagent(&self.db, &id)?
                     .ok_or_else(|| Error::NotFound("subagent_not_found".into()))?;
+                Ok(ControlOutcome::plain(
+                    serde_json::to_value(rec).unwrap_or(Value::Null),
+                ))
+            }
+            ControlCommand::RecordHumanAlert {
+                project_name,
+                asked_by,
+                prompt,
+                metadata,
+            } => {
+                validate_project_name(&project_name)?;
+                let now = now_ms();
+                let qid = format!("alert-{}-{}", now, mint_random_hex(4)?);
+                let metadata_json = metadata.as_ref().map(Value::to_string);
+                let tx = self.db.transaction()?;
+                let exists: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM projects WHERE name = ?1)",
+                    [&project_name],
+                    |r| r.get(0),
+                )?;
+                if !exists {
+                    return not_found("project_not_found");
+                }
+                tx.execute(
+                    "INSERT INTO human_questions(id, project_name, asked_by, kind, prompt, options_json, metadata_json, status, submission_id, created_ms)
+                     VALUES (?1, ?2, ?3, 'alert', ?4, NULL, ?5, 'pending', NULL, ?6)",
+                    params![qid, project_name, asked_by, prompt, metadata_json, now],
+                )?;
+                let rec = Self::query_question(&tx, &project_name, &qid)?
+                    .ok_or_else(|| Error::NotFound("question_not_found".into()))?;
+                tx.commit()?;
                 Ok(ControlOutcome::plain(
                     serde_json::to_value(rec).unwrap_or(Value::Null),
                 ))
@@ -2982,7 +3497,8 @@ impl Store {
             } => {
                 let mut stmt = self.db.prepare(
                     "SELECT id, captain_id, project_name, role, model, prompt, status, host_session_id,
-                            output_summary, error_text, last_heartbeat_ms, created_ms, updated_ms
+                            external_session_id, output_summary, error_text, last_heartbeat_ms,
+                            recovery_attempts, recovery_snapshot_json, created_ms, updated_ms
                      FROM subagents
                      WHERE (?1 IS NULL OR captain_id = ?1)
                        AND (?2 IS NULL OR project_name = ?2)
@@ -3150,8 +3666,11 @@ impl Store {
                 agent_id,
                 project_name,
                 role,
+                harness,
             } => {
-                validate_ai_agent_id(&agent_id)?;
+                if let Some(ref aid) = agent_id {
+                    validate_ai_agent_id(aid)?;
+                }
                 let nonce_hash = sha256_hex(&nonce);
                 let now = now_ms();
                 let tx = self.db.transaction()?;
@@ -3197,9 +3716,12 @@ impl Store {
                 if revoked != 0
                     || consumed_ms.is_some()
                     || now > expires_ms
-                    || stored_agent != agent_id
+                    || agent_id.as_deref().is_some_and(|a| a != stored_agent)
                     || project_name.as_deref().is_some_and(|p| p != stored_project)
                     || role.as_deref().is_some_and(|r| r != stored_role)
+                    || harness
+                        .as_deref()
+                        .is_some_and(|h| !h.eq_ignore_ascii_case(&stored_harness))
                 {
                     return invalid("invalid_session_nonce");
                 }
@@ -3262,9 +3784,10 @@ impl Store {
     fn query_agent(conn: &Connection, id: &str) -> Result<Option<AgentRecord>> {
         conn.query_row(
             "SELECT a.id, a.name, a.credentials_path, a.lifecycle_status, a.harness,
-                    a.model, a.sub_model, a.pid, a.host_session_id, a.last_heartbeat_ms,
-                    a.last_error, pm.project_name, coalesce(pm.is_leader, 0), pm.role,
-                    pm.workspace_path, pm.branch_name, a.created_ms, a.updated_ms
+                    a.model, a.sub_model, a.pid, a.subagent_pid, a.host_session_id,
+                    a.last_heartbeat_ms, a.last_error, a.recovery_attempts,
+                    a.recovery_snapshot_json, pm.project_name, coalesce(pm.is_leader, 0),
+                    pm.role, pm.workspace_path, pm.branch_name, a.created_ms, a.updated_ms
              FROM agents a
              LEFT JOIN project_members pm ON pm.agent_id = a.id
              WHERE a.id = ?1",
@@ -3278,9 +3801,10 @@ impl Store {
     fn query_all_agents(conn: &Connection) -> Result<Vec<AgentRecord>> {
         let mut stmt = conn.prepare(
             "SELECT a.id, a.name, a.credentials_path, a.lifecycle_status, a.harness,
-                    a.model, a.sub_model, a.pid, a.host_session_id, a.last_heartbeat_ms,
-                    a.last_error, pm.project_name, coalesce(pm.is_leader, 0), pm.role,
-                    pm.workspace_path, pm.branch_name, a.created_ms, a.updated_ms
+                    a.model, a.sub_model, a.pid, a.subagent_pid, a.host_session_id,
+                    a.last_heartbeat_ms, a.last_error, a.recovery_attempts,
+                    a.recovery_snapshot_json, pm.project_name, coalesce(pm.is_leader, 0),
+                    pm.role, pm.workspace_path, pm.branch_name, a.created_ms, a.updated_ms
              FROM agents a
              LEFT JOIN project_members pm ON pm.agent_id = a.id
              ORDER BY CAST(a.id AS INTEGER), a.id",
@@ -3570,7 +4094,8 @@ impl Store {
     fn query_subagent(conn: &Connection, id: &str) -> Result<Option<SubagentRecord>> {
         conn.query_row(
             "SELECT id, captain_id, project_name, role, model, prompt, status, host_session_id,
-                    output_summary, error_text, last_heartbeat_ms, created_ms, updated_ms
+                    external_session_id, output_summary, error_text, last_heartbeat_ms,
+                    recovery_attempts, recovery_snapshot_json, created_ms, updated_ms
              FROM subagents WHERE id = ?1",
             [id],
             row_to_subagent,
@@ -3586,7 +4111,8 @@ impl Store {
     ) -> Result<Option<SubagentRecord>> {
         conn.query_row(
             "SELECT id, captain_id, project_name, role, model, prompt, status, host_session_id,
-                    output_summary, error_text, last_heartbeat_ms, created_ms, updated_ms
+                    external_session_id, output_summary, error_text, last_heartbeat_ms,
+                    recovery_attempts, recovery_snapshot_json, created_ms, updated_ms
              FROM subagents WHERE id = ?1 AND captain_id = ?2",
             params![id, captain_id],
             row_to_subagent,
@@ -3618,16 +4144,19 @@ fn row_to_agent(r: &rusqlite::Row<'_>) -> rusqlite::Result<AgentRecord> {
         model: r.get(5)?,
         sub_model: r.get(6)?,
         pid: r.get(7)?,
-        host_session_id: r.get(8)?,
-        last_heartbeat_ms: r.get(9)?,
-        last_error: r.get(10)?,
-        project_name: r.get(11)?,
-        is_leader: r.get::<_, i64>(12)? != 0,
-        role: r.get(13)?,
-        workspace_path: r.get(14)?,
-        branch_name: r.get(15)?,
-        created_ms: r.get(16)?,
-        updated_ms: r.get(17)?,
+        subagent_pid: r.get(8)?,
+        host_session_id: r.get(9)?,
+        last_heartbeat_ms: r.get(10)?,
+        last_error: r.get(11)?,
+        recovery_attempts: r.get(12)?,
+        recovery_snapshot_json: r.get(13)?,
+        project_name: r.get(14)?,
+        is_leader: r.get::<_, i64>(15)? != 0,
+        role: r.get(16)?,
+        workspace_path: r.get(17)?,
+        branch_name: r.get(18)?,
+        created_ms: r.get(19)?,
+        updated_ms: r.get(20)?,
     })
 }
 
@@ -3677,11 +4206,14 @@ fn row_to_subagent(r: &rusqlite::Row<'_>) -> rusqlite::Result<SubagentRecord> {
         prompt: r.get(5)?,
         status: r.get(6)?,
         host_session_id: r.get(7)?,
-        output_summary: r.get(8)?,
-        error_text: r.get(9)?,
-        last_heartbeat_ms: r.get(10)?,
-        created_ms: r.get(11)?,
-        updated_ms: r.get(12)?,
+        external_session_id: r.get(8)?,
+        output_summary: r.get(9)?,
+        error_text: r.get(10)?,
+        last_heartbeat_ms: r.get(11)?,
+        recovery_attempts: r.get(12)?,
+        recovery_snapshot_json: r.get(13)?,
+        created_ms: r.get(14)?,
+        updated_ms: r.get(15)?,
     })
 }
 

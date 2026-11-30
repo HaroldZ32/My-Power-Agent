@@ -260,6 +260,75 @@ impl Channel {
                         Err(err) => control_error_value(err),
                     };
                 }
+                "subagent_spawn" => {
+                    let Some(role) = request.get("role").and_then(Value::as_str) else {
+                        return failure("invalid_subagent_role");
+                    };
+                    let Some(prompt) = request.get("prompt").and_then(Value::as_str) else {
+                        return failure("invalid_prompt");
+                    };
+                    let Ok(model) = optional_str_arg(&request, "model") else {
+                        return failure("invalid_model");
+                    };
+                    return match self
+                        .control
+                        .subagent_spawn(agent, role, prompt, model)
+                        .await
+                    {
+                        Ok(val) => success(val),
+                        Err(err) => control_error_value(err),
+                    };
+                }
+                "subagent_status" => {
+                    let subagent_id = match (
+                        optional_str_arg(&request, "subagent_id"),
+                        optional_str_arg(&request, "id"),
+                    ) {
+                        (Ok(Some(sid)), _) => Some(sid),
+                        (Ok(None), Ok(Some(id))) => Some(id),
+                        (Ok(None), Ok(None)) => None,
+                        _ => return failure("invalid_subagent_id"),
+                    };
+                    let Ok(status) = optional_str_arg(&request, "status") else {
+                        return failure("invalid_subagent_status");
+                    };
+                    return match self
+                        .control
+                        .subagent_status(agent, subagent_id, status)
+                        .await
+                    {
+                        Ok(val) => success(val),
+                        Err(err) => control_error_value(err),
+                    };
+                }
+                "subagent_output" => {
+                    let subagent_id = match (
+                        optional_str_arg(&request, "subagent_id"),
+                        optional_str_arg(&request, "id"),
+                    ) {
+                        (Ok(Some(sid)), _) => sid,
+                        (Ok(None), Ok(Some(id))) => id,
+                        _ => return failure("invalid_subagent_id"),
+                    };
+                    return match self.control.subagent_output(agent, subagent_id).await {
+                        Ok(val) => success(val),
+                        Err(err) => control_error_value(err),
+                    };
+                }
+                "subagent_cancel" => {
+                    let subagent_id = match (
+                        optional_str_arg(&request, "subagent_id"),
+                        optional_str_arg(&request, "id"),
+                    ) {
+                        (Ok(Some(sid)), _) => sid,
+                        (Ok(None), Ok(Some(id))) => id,
+                        _ => return failure("invalid_subagent_id"),
+                    };
+                    return match self.control.subagent_cancel(agent, subagent_id).await {
+                        Ok(val) => success(val),
+                        Err(err) => control_error_value(err),
+                    };
+                }
                 _ => {}
             }
         }
@@ -479,7 +548,7 @@ async fn serve(
             .map(|id| (id, std::array::from_fn(|_| watch::channel(()).0)))
             .collect(),
     ));
-    let event_bus = EventBus::new(1024);
+    let event_bus = EventBus::new(4096);
     let orchestrator = Arc::new(OrchestratorState::new(ManagedPaths::resolve(
         directory,
         data_dir.as_deref(),
@@ -523,6 +592,8 @@ async fn serve(
     ))));
 
     let (admin_shutdown_tx, admin_shutdown_rx) = watch::channel(false);
+    control_plane.attach_exec_manager(exec_manager.clone());
+    control_plane.start_runtime(admin_shutdown_rx.clone());
     let scheduler_task = memory.spawn_scheduler(admin_shutdown_rx.clone());
     let admin_unix_task = {
         let mem = memory.clone();
@@ -615,6 +686,7 @@ async fn serve(
     if let Some((task, _)) = admin_http_task {
         let _ = task.await;
     }
+    control_plane.shutdown_runtime().await;
     drop(exec_manager);
     drop(control_plane);
     drop(channel);

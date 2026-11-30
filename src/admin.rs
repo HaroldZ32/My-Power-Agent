@@ -347,7 +347,7 @@ fn build_router_inner(
         )
         .route(
             "/api/v1/orchestrator/sessions/verify",
-            post(verify_orchestrator_session),
+            post(verify_orchestrator_session).get(verify_orchestrator_session_get),
         )
         .route("/api/v1/agents/{agent_id}/gateway", get(agent_gateway))
         .layer(middleware::from_fn_with_state(state.clone(), bearer_auth))
@@ -1569,12 +1569,27 @@ async fn get_orchestrator_agent_status(
     let control = require_control(&state)?;
     let agent = control.get_agent(&id).await?;
     let host_running = control.orchestrator().hooks().is_host_running(&id);
+    let subagent_running = control.orchestrator().hooks().is_subagent_host_running(&id);
+    let subagent_pid = agent.subagent_pid.or_else(|| {
+        control
+            .orchestrator()
+            .hooks()
+            .subagent_host_pid(&id)
+            .map(i64::from)
+    });
     let subagents = control.list_subagents(Some(&id), None, None).await?;
     let exec_jobs = control.list_exec_jobs(Some(&id), None, None).await?;
     Ok(Json(json!({
         "ok": true,
         "agent": agent,
         "host_running": host_running,
+        "last_heartbeat_ms": agent.last_heartbeat_ms,
+        "captain_pid": agent.pid,
+        "subagent_pid": subagent_pid,
+        "subagent_host": {
+            "pid": subagent_pid,
+            "running": subagent_running,
+        },
         "subagents": subagents,
         "exec_jobs": exec_jobs,
     })))
@@ -1601,24 +1616,44 @@ async fn get_orchestrator_agent_logs(
 }
 
 #[derive(Deserialize)]
-struct VerifySessionBody {
+struct VerifySessionParams {
     nonce: String,
-    agent_id: String,
+    agent_id: Option<String>,
+    #[serde(alias = "project")]
     project_name: Option<String>,
     role: Option<String>,
+    harness: Option<String>,
 }
 
 async fn verify_orchestrator_session(
     State(state): State<AdminState>,
-    Json(body): Json<VerifySessionBody>,
+    Json(body): Json<VerifySessionParams>,
 ) -> Result<Json<Value>, ApiError> {
     let control = require_control(&state)?;
     let res = control
-        .verify_and_consume_nonce(
+        .verify_and_consume_nonce_full(
             &body.nonce,
-            &body.agent_id,
+            body.agent_id.as_deref(),
             body.project_name.as_deref(),
             body.role.as_deref(),
+            body.harness.as_deref(),
+        )
+        .await?;
+    Ok(Json(with_ok(res)))
+}
+
+async fn verify_orchestrator_session_get(
+    State(state): State<AdminState>,
+    Query(query): Query<VerifySessionParams>,
+) -> Result<Json<Value>, ApiError> {
+    let control = require_control(&state)?;
+    let res = control
+        .verify_and_consume_nonce_full(
+            &query.nonce,
+            query.agent_id.as_deref(),
+            query.project_name.as_deref(),
+            query.role.as_deref(),
+            query.harness.as_deref(),
         )
         .await?;
     Ok(Json(with_ok(res)))

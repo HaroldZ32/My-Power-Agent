@@ -1,0 +1,2034 @@
+use crate::control_plane::ControlPlaneHandle;
+use crate::orchestrator::exec::ExecManager;
+use crate::orchestrator::host::{
+    now_ms, spawn_captain_event_listener_parts, AgentLogStore, HostConfig, HostEvent, HostHandle,
+    HostRegistry, HostRole, SessionSpec,
+};
+use crate::orchestrator::subagent::{subagent_system_prompt, SubagentManager};
+use crate::orchestrator::SubagentRole;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock, RwLock as StdRwLock};
+use std::time::Duration;
+use tokio::sync::watch;
+
+const RECENT_TOOLS_CAP: usize = 16;
+
+#[derive(Debug, Clone)]
+pub struct WatchdogConfig {
+    pub tick_interval: Duration,
+    pub stale_timeout: Duration,
+    pub base_backoff: Duration,
+    pub max_retries: u32,
+    pub healthy_reset_window: Duration,
+    pub db_heartbeat_throttle: Duration,
+}
+
+impl Default for WatchdogConfig {
+    fn default() -> Self {
+        Self {
+            tick_interval: Duration::from_secs(2),
+            stale_timeout: Duration::from_secs(60),
+            base_backoff: Duration::from_secs(1),
+            max_retries: 3,
+            healthy_reset_window: Duration::from_secs(60),
+            db_heartbeat_throttle: Duration::from_secs(1),
+        }
+    }
+}
+
+impl WatchdogConfig {
+    pub fn from_env() -> Self {
+        let mut cfg = Self::default();
+        if let Some(ms) = std::env::var("MPA_WATCHDOG_TICK_MS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .filter(|&v| v > 0)
+        {
+            cfg.tick_interval = Duration::from_millis(ms);
+        }
+        if let Some(ms) = std::env::var("MPA_WATCHDOG_STALE_TIMEOUT_MS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .filter(|&v| v > 0)
+        {
+            cfg.stale_timeout = Duration::from_millis(ms);
+        }
+        if let Some(ms) = std::env::var("MPA_WATCHDOG_BASE_BACKOFF_MS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .filter(|&v| v > 0)
+        {
+            cfg.base_backoff = Duration::from_millis(ms);
+        }
+        if let Some(retries) = std::env::var("MPA_WATCHDOG_MAX_RETRIES")
+            .ok()
+            .and_then(|v| v.parse::<u32>().ok())
+        {
+            cfg.max_retries = retries;
+        }
+        if let Some(ms) = std::env::var("MPA_WATCHDOG_HEALTHY_RESET_MS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .filter(|&v| v > 0)
+        {
+            cfg.healthy_reset_window = Duration::from_millis(ms);
+        }
+        cfg
+    }
+
+    pub fn with_tick_interval(mut self, d: Duration) -> Self {
+        self.tick_interval = d;
+        self
+    }
+
+    pub fn with_stale_timeout(mut self, d: Duration) -> Self {
+        self.stale_timeout = d;
+        self
+    }
+
+    pub fn with_base_backoff(mut self, d: Duration) -> Self {
+        self.base_backoff = d;
+        self
+    }
+
+    pub fn with_max_retries(mut self, retries: u32) -> Self {
+        self.max_retries = retries;
+        self
+    }
+
+    pub fn with_healthy_reset_window(mut self, d: Duration) -> Self {
+        self.healthy_reset_window = d;
+        self
+    }
+
+    pub fn with_db_heartbeat_throttle(mut self, d: Duration) -> Self {
+        self.db_heartbeat_throttle = d;
+        self
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecoverySnapshot {
+    pub session_id: String,
+    pub external_session_id: Option<String>,
+    pub role: HostRole,
+    pub subagent_role: Option<SubagentRole>,
+    pub task_description: String,
+    pub active_exec_job_ids: Vec<String>,
+    pub recent_tools: Vec<String>,
+    pub attempt: u32,
+    pub reason: String,
+    pub captured_ms: i64,
+}
+
+#[derive(Clone)]
+struct MonitoredCaptain {
+    agent_id: String,
+    project_name: String,
+    session_id: String,
+    external_session_id: Option<String>,
+    task_description: String,
+    is_leader: bool,
+    host_handle: Option<Arc<HostHandle>>,
+    last_heartbeat_ms: i64,
+    last_db_heartbeat_ms: i64,
+    recent_tools: VecDeque<String>,
+    turn_active: bool,
+    recovery_attempts: u32,
+    last_recovery_ms: Option<i64>,
+    recovering: bool,
+}
+
+#[derive(Clone)]
+struct MonitoredSubagent {
+    subagent_id: String,
+    captain_id: String,
+    project_name: String,
+    role: SubagentRole,
+    model: Option<String>,
+    external_session_id: Option<String>,
+    task_description: String,
+    host_handle: Option<Arc<HostHandle>>,
+    last_heartbeat_ms: i64,
+    last_db_heartbeat_ms: i64,
+    recent_tools: VecDeque<String>,
+    recovery_attempts: u32,
+    last_recovery_ms: Option<i64>,
+    recovering: bool,
+}
+
+pub struct Watchdog {
+    config: WatchdogConfig,
+    registry: Arc<HostRegistry>,
+    logs: Arc<AgentLogStore>,
+    cp: StdRwLock<Option<ControlPlaneHandle>>,
+    exec: StdRwLock<Option<Arc<ExecManager>>>,
+    subagents: OnceLock<std::sync::Weak<SubagentManager>>,
+    self_arc: OnceLock<std::sync::Weak<Watchdog>>,
+    shutdown_tx: OnceLock<watch::Sender<bool>>,
+    fallback_shutdown_rx: StdRwLock<Option<watch::Receiver<bool>>>,
+    listener_tasks: StdMutex<Vec<tokio::task::JoinHandle<()>>>,
+    captains: StdRwLock<HashMap<String, MonitoredCaptain>>,
+    subagent_sessions: StdRwLock<HashMap<String, MonitoredSubagent>>,
+    paused_projects: StdRwLock<HashSet<String>>,
+    aborted_projects: StdRwLock<HashSet<String>>,
+    host_recovering: StdRwLock<HashSet<(String, HostRole)>>,
+}
+
+impl Watchdog {
+    pub fn new(
+        config: WatchdogConfig,
+        registry: Arc<HostRegistry>,
+        logs: Arc<AgentLogStore>,
+    ) -> Self {
+        Self {
+            config,
+            registry,
+            logs,
+            cp: StdRwLock::new(None),
+            exec: StdRwLock::new(None),
+            subagents: OnceLock::new(),
+            self_arc: OnceLock::new(),
+            shutdown_tx: OnceLock::new(),
+            fallback_shutdown_rx: StdRwLock::new(None),
+            listener_tasks: StdMutex::new(Vec::new()),
+            captains: StdRwLock::new(HashMap::new()),
+            subagent_sessions: StdRwLock::new(HashMap::new()),
+            paused_projects: StdRwLock::new(HashSet::new()),
+            aborted_projects: StdRwLock::new(HashSet::new()),
+            host_recovering: StdRwLock::new(HashSet::new()),
+        }
+    }
+
+    pub fn attach_self(&self, self_arc: Arc<Watchdog>) {
+        let _ = self.self_arc.set(Arc::downgrade(&self_arc));
+    }
+
+    pub fn attach_shutdown_tx(&self, tx: watch::Sender<bool>) {
+        let _ = self.shutdown_tx.set(tx);
+    }
+
+    fn subscribe_shutdown(&self) -> Option<watch::Receiver<bool>> {
+        if let Some(tx) = self.shutdown_tx.get() {
+            return Some(tx.subscribe());
+        }
+        self.fallback_shutdown_rx
+            .read()
+            .ok()
+            .and_then(|g| g.clone())
+    }
+
+    fn track_listener_task(&self, jh: tokio::task::JoinHandle<()>) {
+        if let Ok(mut guard) = self.listener_tasks.lock() {
+            guard.retain(|h| !h.is_finished());
+            guard.push(jh);
+        }
+    }
+
+    pub async fn drain_listener_tasks(&self) {
+        let tasks: Vec<tokio::task::JoinHandle<()>> = {
+            let mut guard = self
+                .listener_tasks
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut *guard)
+        };
+        for t in tasks {
+            let _ = t.await;
+        }
+    }
+
+    async fn sleep_with_shutdown(&self, dur: Duration) -> bool {
+        let Some(mut srx) = self.subscribe_shutdown() else {
+            tokio::time::sleep(dur).await;
+            return false;
+        };
+        if *srx.borrow() {
+            return true;
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(dur) => false,
+            _ = srx.changed() => *srx.borrow(),
+        }
+    }
+
+    pub fn attach_control_plane(&self, cp: ControlPlaneHandle) {
+        if let Ok(mut guard) = self.cp.write() {
+            *guard = Some(cp);
+        }
+    }
+
+    pub fn attach_exec_manager(&self, exec: Arc<ExecManager>) {
+        if let Ok(mut guard) = self.exec.write() {
+            *guard = Some(exec);
+        }
+    }
+
+    pub fn attach_subagent_manager(&self, subagents: Arc<SubagentManager>) {
+        let _ = self.subagents.set(Arc::downgrade(&subagents));
+    }
+
+    pub fn clear_runtime_refs(&self) {
+        if let Ok(mut guard) = self.cp.write() {
+            *guard = None;
+        }
+        if let Ok(mut guard) = self.exec.write() {
+            *guard = None;
+        }
+    }
+
+    fn cp(&self) -> Option<ControlPlaneHandle> {
+        self.cp.read().ok().and_then(|g| g.clone())
+    }
+
+    fn exec(&self) -> Option<Arc<ExecManager>> {
+        self.exec.read().ok().and_then(|g| g.clone())
+    }
+
+    fn subagents(&self) -> Option<Arc<SubagentManager>> {
+        self.subagents.get().and_then(|w| w.upgrade())
+    }
+
+    fn self_arc(&self) -> Option<Arc<Watchdog>> {
+        self.self_arc.get().and_then(|w| w.upgrade())
+    }
+
+    pub fn register_captain(
+        &self,
+        agent_id: &str,
+        project_name: &str,
+        session_id: &str,
+        external_session_id: Option<String>,
+        task_description: &str,
+        is_leader: bool,
+    ) {
+        let now = now_ms();
+        let host_handle = self.registry.captain_host(agent_id);
+        if let Ok(mut guard) = self.aborted_projects.write() {
+            guard.remove(project_name);
+        }
+        if let Ok(mut guard) = self.captains.write() {
+            guard.insert(
+                agent_id.to_owned(),
+                MonitoredCaptain {
+                    agent_id: agent_id.to_owned(),
+                    project_name: project_name.to_owned(),
+                    session_id: session_id.to_owned(),
+                    external_session_id,
+                    task_description: task_description.to_owned(),
+                    is_leader,
+                    host_handle,
+                    last_heartbeat_ms: now,
+                    last_db_heartbeat_ms: now,
+                    recent_tools: VecDeque::new(),
+                    turn_active: true,
+                    recovery_attempts: 0,
+                    last_recovery_ms: None,
+                    recovering: false,
+                },
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn register_subagent(
+        &self,
+        subagent_id: &str,
+        captain_id: &str,
+        project_name: &str,
+        role: SubagentRole,
+        model: Option<String>,
+        external_session_id: Option<String>,
+        task_description: &str,
+    ) {
+        let now = now_ms();
+        let host_handle = self.registry.subagent_host(captain_id);
+        if let Ok(mut guard) = self.subagent_sessions.write() {
+            guard.insert(
+                subagent_id.to_owned(),
+                MonitoredSubagent {
+                    subagent_id: subagent_id.to_owned(),
+                    captain_id: captain_id.to_owned(),
+                    project_name: project_name.to_owned(),
+                    role,
+                    model,
+                    external_session_id,
+                    task_description: task_description.to_owned(),
+                    host_handle,
+                    last_heartbeat_ms: now,
+                    last_db_heartbeat_ms: now,
+                    recent_tools: VecDeque::new(),
+                    recovery_attempts: 0,
+                    last_recovery_ms: None,
+                    recovering: false,
+                },
+            );
+        }
+    }
+
+    pub fn deregister_subagent(&self, subagent_id: &str) {
+        if let Ok(mut guard) = self.subagent_sessions.write() {
+            guard.remove(subagent_id);
+        }
+    }
+
+    pub fn deregister_agent(&self, agent_id: &str) {
+        if let Ok(mut guard) = self.captains.write() {
+            guard.remove(agent_id);
+        }
+        if let Ok(mut guard) = self.subagent_sessions.write() {
+            guard.retain(|_, v| v.captain_id != agent_id);
+        }
+        if let Ok(mut guard) = self.host_recovering.write() {
+            guard.remove(&(agent_id.to_owned(), HostRole::Captain));
+            guard.remove(&(agent_id.to_owned(), HostRole::Subagent));
+        }
+    }
+
+    pub fn set_captain_turn_active(
+        &self,
+        agent_id: &str,
+        active: bool,
+        task_description: Option<String>,
+    ) {
+        let now = now_ms();
+        if let Ok(mut guard) = self.captains.write() {
+            if let Some(cap) = guard.get_mut(agent_id) {
+                cap.turn_active = active;
+                cap.last_heartbeat_ms = now;
+                if let Some(task) = task_description {
+                    cap.task_description = task;
+                }
+            }
+        }
+    }
+
+    pub fn on_project_paused(&self, project_name: &str) {
+        if let Ok(mut guard) = self.paused_projects.write() {
+            guard.insert(project_name.to_owned());
+        }
+    }
+
+    pub fn on_project_resumed(&self, project_name: &str) {
+        if let Ok(mut guard) = self.paused_projects.write() {
+            guard.remove(project_name);
+        }
+        let now = now_ms();
+        let mut agent_ids = Vec::new();
+        if let Ok(mut guard) = self.captains.write() {
+            for cap in guard.values_mut() {
+                if cap.project_name == project_name {
+                    cap.last_heartbeat_ms = now;
+                    cap.last_db_heartbeat_ms = now;
+                    agent_ids.push(cap.agent_id.clone());
+                }
+            }
+        }
+        if let Ok(mut guard) = self.subagent_sessions.write() {
+            for sub in guard.values_mut() {
+                if sub.project_name == project_name {
+                    sub.last_heartbeat_ms = now;
+                    sub.last_db_heartbeat_ms = now;
+                }
+            }
+        }
+        if let Some(cp) = self.cp().clone() {
+            let registry = self.registry.clone();
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    for aid in agent_ids {
+                        let _ = cp.touch_heartbeat(&aid, Some(now)).await;
+                        if registry.is_captain_running(&aid) {
+                            let is_active = registry
+                                .slot_state(&aid)
+                                .is_some_and(|s| s.captain_turn_active);
+                            let next_st = if is_active { "running" } else { "idle" };
+                            let _ = cp
+                                .update_agent_host_runtime_if_active(
+                                    &aid,
+                                    Some(next_st),
+                                    None,
+                                    None,
+                                    None,
+                                    None,
+                                    None,
+                                    None,
+                                    Some(now),
+                                )
+                                .await;
+                        }
+                    }
+                });
+            }
+        }
+    }
+
+    pub fn on_project_aborted(&self, project_name: &str) {
+        if let Ok(mut guard) = self.aborted_projects.write() {
+            guard.insert(project_name.to_owned());
+        }
+        if let Ok(mut guard) = self.paused_projects.write() {
+            guard.remove(project_name);
+        }
+        if let Ok(mut guard) = self.captains.write() {
+            guard.retain(|_, c| c.project_name != project_name);
+        }
+        if let Ok(mut guard) = self.subagent_sessions.write() {
+            guard.retain(|_, s| s.project_name != project_name);
+        }
+    }
+
+    fn is_project_paused_or_aborted(&self, project_name: &str) -> bool {
+        let paused = self
+            .paused_projects
+            .read()
+            .map(|g| g.contains(project_name))
+            .unwrap_or(false);
+        let aborted = self
+            .aborted_projects
+            .read()
+            .map(|g| g.contains(project_name))
+            .unwrap_or(false);
+        paused || aborted
+    }
+
+    pub async fn record_host_event(&self, agent_id: &str, role: HostRole, ev: &HostEvent) {
+        let now = now_ms();
+        let throttle_ms = self.config.db_heartbeat_throttle.as_millis() as i64;
+        let reset_ms = self.config.healthy_reset_window.as_millis() as i64;
+
+        let (session_id, event_ts, tool_name) = match ev {
+            HostEvent::Heartbeat {
+                session_id,
+                timestamp_ms,
+            } => (session_id.as_str(), (*timestamp_ms).max(now), None),
+            HostEvent::Delta { session_id, .. } => (session_id.as_str(), now, None),
+            HostEvent::ToolCall {
+                session_id,
+                tool_name,
+            } => (session_id.as_str(), now, Some(tool_name.as_str())),
+            HostEvent::Completed { .. }
+            | HostEvent::Failed { .. }
+            | HostEvent::HostExited { .. } => return,
+        };
+
+        let mut flush_captain = false;
+        let mut flush_subagent = false;
+
+        match role {
+            HostRole::Captain => {
+                if let Ok(mut guard) = self.captains.write() {
+                    if let Some(cap) = guard.get_mut(agent_id) {
+                        cap.last_heartbeat_ms = cap.last_heartbeat_ms.max(event_ts);
+                        if let Some(tool) = tool_name {
+                            if cap.recent_tools.len() >= RECENT_TOOLS_CAP {
+                                cap.recent_tools.pop_front();
+                            }
+                            cap.recent_tools.push_back(tool.to_owned());
+                        }
+                        if !cap.recovering
+                            && cap
+                                .last_recovery_ms
+                                .is_some_and(|r| now.saturating_sub(r) >= reset_ms)
+                        {
+                            cap.recovery_attempts = 0;
+                            cap.last_recovery_ms = None;
+                        }
+                        if now.saturating_sub(cap.last_db_heartbeat_ms) >= throttle_ms {
+                            cap.last_db_heartbeat_ms = now;
+                            flush_captain = true;
+                        }
+                    }
+                }
+            }
+            HostRole::Subagent => {
+                if let Ok(mut guard) = self.subagent_sessions.write() {
+                    if let Some(sub) = guard.get_mut(session_id) {
+                        sub.last_heartbeat_ms = sub.last_heartbeat_ms.max(event_ts);
+                        if let Some(tool) = tool_name {
+                            if sub.recent_tools.len() >= RECENT_TOOLS_CAP {
+                                sub.recent_tools.pop_front();
+                            }
+                            sub.recent_tools.push_back(tool.to_owned());
+                        }
+                        if !sub.recovering
+                            && sub
+                                .last_recovery_ms
+                                .is_some_and(|r| now.saturating_sub(r) >= reset_ms)
+                        {
+                            sub.recovery_attempts = 0;
+                            sub.last_recovery_ms = None;
+                        }
+                        if now.saturating_sub(sub.last_db_heartbeat_ms) >= throttle_ms {
+                            sub.last_db_heartbeat_ms = now;
+                            flush_subagent = true;
+                        }
+                    }
+                }
+                if let Ok(mut guard) = self.captains.write() {
+                    if let Some(cap) = guard.get_mut(agent_id) {
+                        cap.last_heartbeat_ms = cap.last_heartbeat_ms.max(event_ts);
+                        if now.saturating_sub(cap.last_db_heartbeat_ms) >= throttle_ms {
+                            cap.last_db_heartbeat_ms = now;
+                            flush_captain = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(cp) = self.cp() {
+            if flush_captain {
+                let _ = cp.touch_heartbeat(agent_id, Some(event_ts)).await;
+            }
+            if flush_subagent {
+                let _ = cp
+                    .update_subagent_runtime(
+                        session_id,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        Some(event_ts),
+                        None,
+                        None,
+                    )
+                    .await;
+            }
+        }
+    }
+
+    pub async fn notify_session_failed(
+        &self,
+        agent_id: &str,
+        role: HostRole,
+        session_id: &str,
+        error: &str,
+    ) {
+        match role {
+            HostRole::Captain => {
+                let cap_opt = {
+                    let mut guard = self.captains.write().unwrap_or_else(|e| e.into_inner());
+                    guard.get_mut(agent_id).and_then(|c| {
+                        if c.recovering || self.is_project_paused_or_aborted(&c.project_name) {
+                            None
+                        } else {
+                            c.recovering = true;
+                            Some(c.clone())
+                        }
+                    })
+                };
+                if let Some(cap) = cap_opt {
+                    self.spawn_captain_session_recovery(
+                        cap,
+                        format!("recoverable session failure: {error}"),
+                    );
+                }
+            }
+            HostRole::Subagent => {
+                let sub_opt = {
+                    let mut guard = self
+                        .subagent_sessions
+                        .write()
+                        .unwrap_or_else(|e| e.into_inner());
+                    guard.get_mut(session_id).and_then(|s| {
+                        if s.recovering || self.is_project_paused_or_aborted(&s.project_name) {
+                            None
+                        } else {
+                            s.recovering = true;
+                            Some(s.clone())
+                        }
+                    })
+                };
+                if let Some(sub) = sub_opt {
+                    self.spawn_subagent_session_recovery(
+                        sub,
+                        format!("recoverable subagent failure: {error}"),
+                    );
+                }
+            }
+        }
+    }
+
+    pub async fn notify_host_exited(
+        &self,
+        agent_id: &str,
+        role: HostRole,
+        code: Option<i32>,
+        error: Option<String>,
+    ) {
+        let Some(slot_state) = self.registry.slot_state(agent_id) else {
+            return;
+        };
+        if self.is_project_paused_or_aborted(&slot_state.project_name) {
+            return;
+        }
+        let claimed = {
+            let mut guard = self
+                .host_recovering
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            guard.insert((agent_id.to_owned(), role))
+        };
+        if !claimed {
+            return;
+        }
+        let reason = format!("host process exited (code={code:?}, error={error:?})");
+        self.spawn_host_crash_recovery(agent_id.to_owned(), role, reason);
+    }
+
+    pub async fn mark_agent_degraded(&self, agent_id: &str, project_name: &str, reason: &str) {
+        let cap_snap = self
+            .captains
+            .read()
+            .ok()
+            .and_then(|g| g.get(agent_id).cloned());
+        let is_leader = cap_snap.as_ref().is_some_and(|c| c.is_leader);
+        self.deregister_agent(agent_id);
+        let (cap_handle, sub_handle) = self.registry.remove_slot(agent_id);
+        if let Some(h) = cap_handle {
+            let _ = h.host.stop_host().await;
+        }
+        if let Some(h) = sub_handle {
+            let _ = h.host.stop_host().await;
+        }
+        let snapshot = self
+            .build_recovery_snapshot(
+                agent_id,
+                HostRole::Captain,
+                None,
+                cap_snap.as_ref().map_or("", |c| c.session_id.as_str()),
+                cap_snap
+                    .as_ref()
+                    .and_then(|c| c.external_session_id.clone()),
+                cap_snap
+                    .as_ref()
+                    .map_or("degraded", |c| c.task_description.as_str()),
+                cap_snap
+                    .as_ref()
+                    .map_or_else(Vec::new, |c| c.recent_tools.iter().cloned().collect()),
+                self.config.max_retries,
+                reason,
+            )
+            .await;
+        let snapshot_json = serde_json::to_string(&snapshot).ok();
+        self.logs.append_line(
+            agent_id,
+            &format!("agent {agent_id} marked degraded (is_leader={is_leader}): {reason}"),
+        );
+        if let Some(cp) = self.cp() {
+            let _ = cp.revoke_session_nonces(agent_id).await;
+            let _ = cp
+                .update_agent_host_runtime(
+                    agent_id,
+                    Some("degraded"),
+                    None,
+                    None,
+                    None,
+                    Some(Some(reason.to_owned())),
+                    Some(i64::from(self.config.max_retries)),
+                    Some(snapshot_json),
+                    None,
+                )
+                .await;
+            let current_leader = cp
+                .get_agent(agent_id)
+                .await
+                .map(|a| a.is_leader)
+                .unwrap_or(is_leader);
+            if current_leader {
+                let alert_prompt = format!(
+                    "CRITICAL: Project Leader (agent {agent_id}) exhausted {} recovery attempts and is degraded: {reason}. Workspace & MemOS preserved. Use `restart`, `switch`, `set-leader`, or `abort`.",
+                    self.config.max_retries
+                );
+                let _ = cp
+                    .record_human_alert(
+                        project_name,
+                        agent_id,
+                        &alert_prompt,
+                        Some(json!({
+                            "severity": "critical",
+                            "priority": "high",
+                            "leader_blocked": true,
+                            "agent_id": agent_id,
+                            "reason": reason,
+                        })),
+                    )
+                    .await;
+                cp.event_bus().publish(
+                    project_name,
+                    "leader_degraded",
+                    Some(agent_id.to_owned()),
+                    json!({
+                        "severity": "critical",
+                        "priority": "high",
+                        "leader_blocked": true,
+                        "agent_id": agent_id,
+                        "reason": reason,
+                    }),
+                );
+            } else {
+                cp.event_bus().publish(
+                    project_name,
+                    "agent_degraded",
+                    Some(agent_id.to_owned()),
+                    json!({
+                        "severity": "high",
+                        "agent_id": agent_id,
+                        "reason": reason,
+                    }),
+                );
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn build_recovery_snapshot(
+        &self,
+        agent_id: &str,
+        role: HostRole,
+        subagent_role: Option<SubagentRole>,
+        session_id: &str,
+        external_session_id: Option<String>,
+        task_description: &str,
+        recent_tools: Vec<String>,
+        attempt: u32,
+        reason: &str,
+    ) -> RecoverySnapshot {
+        let mut active_exec_job_ids = Vec::new();
+        if let Some(cp) = self.cp() {
+            if let Ok(jobs) = cp
+                .list_exec_jobs(Some(agent_id), None, Some("running"))
+                .await
+            {
+                for job in jobs {
+                    if role == HostRole::Subagent {
+                        if job.subagent_id.as_deref() == Some(session_id) {
+                            active_exec_job_ids.push(job.id);
+                        }
+                    } else {
+                        active_exec_job_ids.push(job.id);
+                    }
+                }
+            }
+        }
+        RecoverySnapshot {
+            session_id: session_id.to_owned(),
+            external_session_id,
+            role,
+            subagent_role,
+            task_description: task_description.to_owned(),
+            active_exec_job_ids,
+            recent_tools,
+            attempt,
+            reason: reason.to_owned(),
+            captured_ms: now_ms(),
+        }
+    }
+
+    fn format_recovery_prompt(snap: &RecoverySnapshot) -> String {
+        format!(
+            "RECOVERY RESUME (attempt {}): Previous session '{}' interrupted ({}).\n\
+             Task: {}\n\
+             Active mpa-exec bash job IDs: {:?}\n\
+             Recent tool calls: {:?}\n\
+             Continue from existing workspace/exec state without duplicating completed side effects.",
+            snap.attempt,
+            snap.session_id,
+            snap.reason,
+            snap.task_description,
+            snap.active_exec_job_ids,
+            snap.recent_tools
+        )
+    }
+
+    fn backoff_duration(&self, attempt: u32) -> Duration {
+        let shift = attempt.saturating_sub(1).min(10);
+        self.config.base_backoff.saturating_mul(1u32 << shift)
+    }
+
+    fn spawn_captain_session_recovery(&self, cap: MonitoredCaptain, reason: String) {
+        let Some(wd) = self.self_arc() else {
+            return;
+        };
+        tokio::spawn(async move {
+            wd.run_captain_session_recovery(cap, reason).await;
+        });
+    }
+
+    async fn run_captain_session_recovery(&self, mut cap: MonitoredCaptain, reason: String) {
+        let clear_recovering_if_same = || {
+            if let Ok(mut guard) = self.captains.write() {
+                if let Some(entry) = guard.get_mut(&cap.agent_id) {
+                    if entry.session_id == cap.session_id {
+                        entry.recovering = false;
+                    }
+                }
+            }
+        };
+        let Some(orig_handle) = cap
+            .host_handle
+            .clone()
+            .or_else(|| self.registry.captain_host(&cap.agent_id))
+        else {
+            clear_recovering_if_same();
+            return;
+        };
+
+        let max_retries = self.config.max_retries;
+        let mut attempt = cap.recovery_attempts + 1;
+        while attempt <= max_retries {
+            if self.is_project_paused_or_aborted(&cap.project_name) {
+                clear_recovering_if_same();
+                return;
+            }
+            let Some(handle) = self.registry.captain_host(&cap.agent_id) else {
+                clear_recovering_if_same();
+                return;
+            };
+            if !Arc::ptr_eq(&handle, &orig_handle) {
+                clear_recovering_if_same();
+                return;
+            }
+            if !handle.host.is_alive() {
+                clear_recovering_if_same();
+                self.notify_host_exited(
+                    &cap.agent_id,
+                    HostRole::Captain,
+                    None,
+                    Some("host died during Level-1 recovery".into()),
+                )
+                .await;
+                return;
+            }
+
+            self.logs.append_line(
+                &cap.agent_id,
+                &format!(
+                    "watchdog resume attempt {attempt}/{max_retries} for captain session {} ({reason})",
+                    cap.session_id
+                ),
+            );
+            let _ = handle.host.cancel_session(&cap.session_id).await;
+
+            let snap = self
+                .build_recovery_snapshot(
+                    &cap.agent_id,
+                    HostRole::Captain,
+                    None,
+                    &cap.session_id,
+                    cap.external_session_id.clone(),
+                    &cap.task_description,
+                    cap.recent_tools.iter().cloned().collect(),
+                    attempt,
+                    &reason,
+                )
+                .await;
+            let snap_json = serde_json::to_string(&snap).ok();
+            if let Some(cp) = self.cp() {
+                let _ = cp
+                    .update_agent_host_runtime(
+                        &cap.agent_id,
+                        None,
+                        None,
+                        None,
+                        None,
+                        Some(Some(reason.clone())),
+                        Some(i64::from(attempt)),
+                        Some(snap_json),
+                        None,
+                    )
+                    .await;
+            }
+
+            if self
+                .sleep_with_shutdown(self.backoff_duration(attempt))
+                .await
+            {
+                clear_recovering_if_same();
+                return;
+            }
+            if self.is_project_paused_or_aborted(&cap.project_name) {
+                clear_recovering_if_same();
+                return;
+            }
+            let Some(cur_handle) = self.registry.captain_host(&cap.agent_id) else {
+                clear_recovering_if_same();
+                return;
+            };
+            if !Arc::ptr_eq(&cur_handle, &orig_handle) {
+                clear_recovering_if_same();
+                return;
+            }
+            if !orig_handle.host.is_alive() {
+                clear_recovering_if_same();
+                self.notify_host_exited(
+                    &cap.agent_id,
+                    HostRole::Captain,
+                    None,
+                    Some("host died during Level-1 recovery backoff".into()),
+                )
+                .await;
+                return;
+            }
+
+            let recovery_prompt = Self::format_recovery_prompt(&snap);
+            let mut method = "resume";
+            let res = match orig_handle
+                .host
+                .resume_session(
+                    &cap.session_id,
+                    cap.external_session_id.as_deref(),
+                    &recovery_prompt,
+                )
+                .await
+            {
+                Ok(info) => Ok(info),
+                Err(resume_err) => {
+                    if !self
+                        .registry
+                        .captain_host(&cap.agent_id)
+                        .is_some_and(|cur| Arc::ptr_eq(&cur, &orig_handle))
+                    {
+                        clear_recovering_if_same();
+                        return;
+                    }
+                    method = "cold_start";
+                    self.logs.append_line(
+                        &cap.agent_id,
+                        &format!(
+                            "cold-resume fallback for captain session {}: {resume_err}",
+                            cap.session_id
+                        ),
+                    );
+                    let new_sid = format!("cap-{}-r{}-{}", cap.agent_id, attempt, now_ms());
+                    let cold_spec = SessionSpec {
+                        session_id: new_sid,
+                        role: HostRole::Captain,
+                        subagent_role: None,
+                        model: orig_handle.config.model.clone(),
+                        system_prompt: format!(
+                            "Recovered Captain session for agent {} in project '{}'.",
+                            cap.agent_id, cap.project_name
+                        ),
+                        initial_prompt: recovery_prompt,
+                        working_dir: orig_handle.config.working_dir.clone(),
+                        resume_from: cap.external_session_id.clone(),
+                    };
+                    orig_handle.host.start_session(&cold_spec).await
+                }
+            };
+
+            if !self
+                .registry
+                .captain_host(&cap.agent_id)
+                .is_some_and(|cur| Arc::ptr_eq(&cur, &orig_handle))
+            {
+                clear_recovering_if_same();
+                return;
+            }
+
+            match res {
+                Ok(info) => {
+                    let now = now_ms();
+                    orig_handle.record_external_session(
+                        &info.session_id,
+                        info.external_session_id.clone(),
+                    );
+                    self.registry.set_captain_session(
+                        &cap.agent_id,
+                        Some(info.session_id.clone()),
+                        info.external_session_id.clone(),
+                        true,
+                    );
+                    if let Ok(mut guard) = self.captains.write() {
+                        if let Some(entry) = guard.get_mut(&cap.agent_id) {
+                            entry.session_id = info.session_id.clone();
+                            entry.external_session_id = info.external_session_id.clone();
+                            entry.last_heartbeat_ms = now;
+                            entry.last_recovery_ms = Some(now);
+                            entry.recovery_attempts = attempt;
+                            entry.recovering = false;
+                        }
+                    }
+                    if let Some(cp) = self.cp() {
+                        let _ = cp
+                            .update_agent_host_runtime_if_active(
+                                &cap.agent_id,
+                                Some("running"),
+                                None,
+                                None,
+                                Some(Some(info.session_id.clone())),
+                                Some(None),
+                                Some(i64::from(attempt)),
+                                None,
+                                Some(now),
+                            )
+                            .await;
+                        cp.event_bus().publish(
+                            &cap.project_name,
+                            "session_resumed",
+                            Some(cap.agent_id.clone()),
+                            json!({
+                                "role": "captain",
+                                "session_id": info.session_id,
+                                "attempt": attempt,
+                                "method": method,
+                                "active_exec_jobs": snap.active_exec_job_ids,
+                            }),
+                        );
+                    }
+                    return;
+                }
+                Err(err) => {
+                    self.logs.append_line(
+                        &cap.agent_id,
+                        &format!(
+                            "watchdog captain session recovery attempt {attempt} failed: {err}"
+                        ),
+                    );
+                    cap.recovery_attempts = attempt;
+                    attempt += 1;
+                }
+            }
+        }
+
+        if self.is_project_paused_or_aborted(&cap.project_name)
+            || !self
+                .registry
+                .captain_host(&cap.agent_id)
+                .is_some_and(|cur| Arc::ptr_eq(&cur, &orig_handle))
+        {
+            clear_recovering_if_same();
+            return;
+        }
+
+        self.mark_agent_degraded(&cap.agent_id, &cap.project_name, &reason)
+            .await;
+    }
+
+    fn spawn_subagent_session_recovery(&self, sub: MonitoredSubagent, reason: String) {
+        let Some(wd) = self.self_arc() else {
+            return;
+        };
+        tokio::spawn(async move {
+            wd.run_subagent_session_recovery(sub, reason).await;
+        });
+    }
+
+    async fn run_subagent_session_recovery(&self, mut sub: MonitoredSubagent, reason: String) {
+        let clear_recovering = || {
+            if let Ok(mut guard) = self.subagent_sessions.write() {
+                if let Some(entry) = guard.get_mut(&sub.subagent_id) {
+                    entry.recovering = false;
+                }
+            }
+        };
+        let is_monitored_subagent = || {
+            self.subagent_sessions
+                .read()
+                .ok()
+                .is_some_and(|g| g.contains_key(&sub.subagent_id))
+        };
+        let Some(orig_handle) = sub
+            .host_handle
+            .clone()
+            .or_else(|| self.registry.subagent_host(&sub.captain_id))
+        else {
+            clear_recovering();
+            return;
+        };
+
+        let max_retries = self.config.max_retries;
+        let mut attempt = sub.recovery_attempts + 1;
+        while attempt <= max_retries {
+            if self.is_project_paused_or_aborted(&sub.project_name) || !is_monitored_subagent() {
+                clear_recovering();
+                return;
+            }
+            let Some(handle) = self.registry.subagent_host(&sub.captain_id) else {
+                clear_recovering();
+                return;
+            };
+            if !Arc::ptr_eq(&handle, &orig_handle) {
+                clear_recovering();
+                return;
+            }
+            if !handle.host.is_alive() {
+                clear_recovering();
+                self.notify_host_exited(
+                    &sub.captain_id,
+                    HostRole::Subagent,
+                    None,
+                    Some("subagent host died during Level-1 recovery".into()),
+                )
+                .await;
+                return;
+            }
+
+            self.logs.append_line(
+                &sub.captain_id,
+                &format!(
+                    "watchdog resume attempt {attempt}/{max_retries} for subagent {} ({reason})",
+                    sub.subagent_id
+                ),
+            );
+            let _ = handle.host.cancel_session(&sub.subagent_id).await;
+
+            let snap = self
+                .build_recovery_snapshot(
+                    &sub.captain_id,
+                    HostRole::Subagent,
+                    Some(sub.role),
+                    &sub.subagent_id,
+                    sub.external_session_id.clone(),
+                    &sub.task_description,
+                    sub.recent_tools.iter().cloned().collect(),
+                    attempt,
+                    &reason,
+                )
+                .await;
+            let snap_json = serde_json::to_string(&snap).ok();
+            if let Some(cp) = self.cp() {
+                let _ = cp
+                    .update_subagent_runtime(
+                        &sub.subagent_id,
+                        None,
+                        None,
+                        None,
+                        None,
+                        Some(Some(reason.clone())),
+                        None,
+                        Some(i64::from(attempt)),
+                        Some(snap_json),
+                    )
+                    .await;
+            }
+
+            if self
+                .sleep_with_shutdown(self.backoff_duration(attempt))
+                .await
+            {
+                clear_recovering();
+                return;
+            }
+            if self.is_project_paused_or_aborted(&sub.project_name) || !is_monitored_subagent() {
+                clear_recovering();
+                return;
+            }
+            let Some(cur_handle) = self.registry.subagent_host(&sub.captain_id) else {
+                clear_recovering();
+                return;
+            };
+            if !Arc::ptr_eq(&cur_handle, &orig_handle) {
+                clear_recovering();
+                return;
+            }
+            if !orig_handle.host.is_alive() {
+                clear_recovering();
+                self.notify_host_exited(
+                    &sub.captain_id,
+                    HostRole::Subagent,
+                    None,
+                    Some("subagent host died during Level-1 recovery backoff".into()),
+                )
+                .await;
+                return;
+            }
+
+            let recovery_prompt = Self::format_recovery_prompt(&snap);
+            let mut method = "resume";
+            let res = match orig_handle
+                .host
+                .resume_session(
+                    &sub.subagent_id,
+                    sub.external_session_id.as_deref(),
+                    &recovery_prompt,
+                )
+                .await
+            {
+                Ok(info) => Ok(info),
+                Err(resume_err) => {
+                    if !is_monitored_subagent()
+                        || !self
+                            .registry
+                            .subagent_host(&sub.captain_id)
+                            .is_some_and(|cur| Arc::ptr_eq(&cur, &orig_handle))
+                    {
+                        clear_recovering();
+                        return;
+                    }
+                    method = "cold_start";
+                    self.logs.append_line(
+                        &sub.captain_id,
+                        &format!(
+                            "cold-resume fallback for subagent {}: {resume_err}",
+                            sub.subagent_id
+                        ),
+                    );
+                    let cold_spec = SessionSpec {
+                        session_id: sub.subagent_id.clone(),
+                        role: HostRole::Subagent,
+                        subagent_role: Some(sub.role),
+                        model: sub
+                            .model
+                            .clone()
+                            .or_else(|| orig_handle.config.sub_model.clone()),
+                        system_prompt: subagent_system_prompt(
+                            sub.role,
+                            &sub.project_name,
+                            &sub.captain_id,
+                        ),
+                        initial_prompt: recovery_prompt,
+                        working_dir: orig_handle.config.working_dir.clone(),
+                        resume_from: sub.external_session_id.clone(),
+                    };
+                    orig_handle.host.start_session(&cold_spec).await
+                }
+            };
+
+            if !is_monitored_subagent()
+                || !self
+                    .registry
+                    .subagent_host(&sub.captain_id)
+                    .is_some_and(|cur| Arc::ptr_eq(&cur, &orig_handle))
+            {
+                clear_recovering();
+                return;
+            }
+
+            match res {
+                Ok(info) => {
+                    let now = now_ms();
+                    orig_handle.record_external_session(
+                        &sub.subagent_id,
+                        info.external_session_id.clone(),
+                    );
+                    if let Ok(mut guard) = self.subagent_sessions.write() {
+                        if let Some(entry) = guard.get_mut(&sub.subagent_id) {
+                            entry.external_session_id = info.external_session_id.clone();
+                            entry.last_heartbeat_ms = now;
+                            entry.last_recovery_ms = Some(now);
+                            entry.recovery_attempts = attempt;
+                            entry.recovering = false;
+                        }
+                    }
+                    if let Some(cp) = self.cp() {
+                        let updated = cp
+                            .update_subagent_runtime(
+                                &sub.subagent_id,
+                                Some("running"),
+                                Some(Some(info.session_id.clone())),
+                                Some(info.external_session_id.clone()),
+                                None,
+                                Some(None),
+                                Some(now),
+                                Some(i64::from(attempt)),
+                                None,
+                            )
+                            .await;
+                        if updated.is_ok_and(|u| u.status == "running") {
+                            cp.event_bus().publish(
+                                &sub.project_name,
+                                "session_resumed",
+                                Some(sub.captain_id.clone()),
+                                json!({
+                                    "role": "subagent",
+                                    "subagent_id": sub.subagent_id,
+                                    "session_id": info.session_id,
+                                    "attempt": attempt,
+                                    "method": method,
+                                    "active_exec_jobs": snap.active_exec_job_ids,
+                                }),
+                            );
+                        }
+                    }
+                    return;
+                }
+                Err(err) => {
+                    self.logs.append_line(
+                        &sub.captain_id,
+                        &format!(
+                            "watchdog subagent {} recovery attempt {attempt} failed: {err}",
+                            sub.subagent_id
+                        ),
+                    );
+                    sub.recovery_attempts = attempt;
+                    attempt += 1;
+                }
+            }
+        }
+
+        if self.is_project_paused_or_aborted(&sub.project_name)
+            || !is_monitored_subagent()
+            || !self
+                .registry
+                .subagent_host(&sub.captain_id)
+                .is_some_and(|cur| Arc::ptr_eq(&cur, &orig_handle))
+        {
+            clear_recovering();
+            return;
+        }
+
+        // Subagent retry exhaustion
+        self.deregister_subagent(&sub.subagent_id);
+        if let Some(sub_mgr) = self.subagents() {
+            sub_mgr.remove_active(&sub.subagent_id);
+        }
+        if let Some(exec) = self.exec() {
+            let _ = exec.kill_jobs_for_subagent(&sub.subagent_id).await;
+        }
+        if let Some(cp) = self.cp() {
+            let err_msg = format!("subagent exhausted {max_retries} recovery attempts: {reason}");
+            if let Ok(updated) = cp
+                .update_subagent_runtime(
+                    &sub.subagent_id,
+                    Some("failed"),
+                    None,
+                    None,
+                    None,
+                    Some(Some(err_msg.clone())),
+                    Some(now_ms()),
+                    Some(i64::from(max_retries)),
+                    None,
+                )
+                .await
+            {
+                if updated.status == "failed" {
+                    cp.event_bus().publish(
+                        &sub.project_name,
+                        "subagent_failed",
+                        Some(sub.captain_id.clone()),
+                        json!({
+                            "subagent_id": sub.subagent_id,
+                            "status": "failed",
+                            "error": err_msg,
+                        }),
+                    );
+                }
+            }
+        }
+    }
+
+    fn spawn_host_crash_recovery(&self, agent_id: String, role: HostRole, reason: String) {
+        let Some(wd) = self.self_arc() else {
+            return;
+        };
+        tokio::spawn(async move {
+            wd.run_host_crash_recovery(&agent_id, role, reason).await;
+            if let Ok(mut guard) = wd.host_recovering.write() {
+                guard.remove(&(agent_id, role));
+            }
+        });
+    }
+
+    async fn run_host_crash_recovery(&self, agent_id: &str, role: HostRole, reason: String) {
+        let max_retries = self.config.max_retries;
+        let Some(initial_slot) = self.registry.slot_state(agent_id) else {
+            return;
+        };
+        let mut attempt = 1u32;
+
+        while attempt <= max_retries {
+            if self.is_project_paused_or_aborted(&initial_slot.project_name) {
+                return;
+            }
+            let Some(slot) = self.registry.slot_state(agent_id) else {
+                return;
+            };
+            self.logs.append_line(
+                agent_id,
+                &format!(
+                    "watchdog host crash recovery attempt {attempt}/{max_retries} for agent {agent_id} role={} ({reason})",
+                    role.as_str()
+                ),
+            );
+            if self
+                .sleep_with_shutdown(self.backoff_duration(attempt))
+                .await
+            {
+                return;
+            }
+            if self.is_project_paused_or_aborted(&slot.project_name)
+                || self.registry.slot_state(agent_id).is_none()
+            {
+                return;
+            }
+
+            let Some(old_handle) = (match role {
+                HostRole::Captain => self.registry.captain_host(agent_id),
+                HostRole::Subagent => self.registry.subagent_host(agent_id),
+            }) else {
+                return;
+            };
+
+            let mut new_cfg: HostConfig = old_handle.config.clone();
+            if role == HostRole::Captain {
+                if let Some(cp) = self.cp() {
+                    let _ = cp.revoke_session_nonces(agent_id).await;
+                    if let Ok(nonce_val) = cp
+                        .mint_session_nonce(
+                            agent_id,
+                            &slot.project_name,
+                            "captain",
+                            slot.harness,
+                            86_400_000,
+                        )
+                        .await
+                    {
+                        if let Some(n) = nonce_val["nonce"].as_str() {
+                            new_cfg.session_nonce = Some(n.to_owned());
+                        }
+                    }
+                }
+            } else {
+                new_cfg.channel_env = BTreeMap::new();
+                new_cfg.session_nonce = None;
+            }
+            if let Err(err) = new_cfg.validate() {
+                self.logs.append_line(
+                    agent_id,
+                    &format!("host respawn config invalid for {agent_id}: {err}"),
+                );
+                attempt += 1;
+                continue;
+            }
+
+            let new_host = self.registry.create_host(slot.harness, role);
+            match new_host.start_host(&new_cfg).await {
+                Ok(info) => {
+                    let still_same_old = match role {
+                        HostRole::Captain => self
+                            .registry
+                            .captain_host(agent_id)
+                            .is_some_and(|cur| Arc::ptr_eq(&cur, &old_handle)),
+                        HostRole::Subagent => self
+                            .registry
+                            .subagent_host(agent_id)
+                            .is_some_and(|cur| Arc::ptr_eq(&cur, &old_handle)),
+                    };
+                    if !still_same_old || self.is_project_paused_or_aborted(&slot.project_name) {
+                        let _ = new_host.stop_host().await;
+                        return;
+                    }
+                    let new_handle = Arc::new(HostHandle::new(
+                        new_host.clone(),
+                        new_cfg,
+                        info,
+                        self.logs.clone(),
+                    ));
+                    self.registry
+                        .replace_host(agent_id, role, new_handle.clone());
+                    let new_pid = new_handle.pid().map(i64::from);
+                    let now = now_ms();
+
+                    if role == HostRole::Captain {
+                        if let Some(wd) = self.self_arc() {
+                            let jh = spawn_captain_event_listener_parts(
+                                agent_id.to_owned(),
+                                slot.project_name.clone(),
+                                new_handle.clone(),
+                                self.registry.clone(),
+                                wd,
+                                self.logs.clone(),
+                                self.cp(),
+                                self.subscribe_shutdown(),
+                            );
+                            self.track_listener_task(jh);
+                        }
+                        let mut persisted_sid = slot
+                            .captain_session_id
+                            .clone()
+                            .unwrap_or_else(|| format!("cap-{agent_id}-{now}"));
+                        let mut persisted_ext = slot.captain_external_session_id.clone();
+                        let mut task_desc = format!("Resume project '{}'", slot.project_name);
+                        if let Some(cp) = self.cp() {
+                            if let Ok(agent_rec) = cp.get_agent(agent_id).await {
+                                if let Some(hsid) = agent_rec.host_session_id {
+                                    persisted_sid = hsid;
+                                }
+                                if let Some(snap_raw) = agent_rec.recovery_snapshot_json {
+                                    if let Ok(parsed) =
+                                        serde_json::from_str::<RecoverySnapshot>(&snap_raw)
+                                    {
+                                        persisted_ext = parsed.external_session_id;
+                                        task_desc = parsed.task_description;
+                                    }
+                                }
+                            }
+                        }
+                        let snap = self
+                            .build_recovery_snapshot(
+                                agent_id,
+                                HostRole::Captain,
+                                None,
+                                &persisted_sid,
+                                persisted_ext.clone(),
+                                &task_desc,
+                                Vec::new(),
+                                attempt,
+                                &reason,
+                            )
+                            .await;
+                        let prompt = Self::format_recovery_prompt(&snap);
+                        let resume_res = match new_host
+                            .resume_session(&persisted_sid, persisted_ext.as_deref(), &prompt)
+                            .await
+                        {
+                            Ok(s) => Ok(s),
+                            Err(_) => {
+                                let cold = SessionSpec {
+                                    session_id: format!("cap-{agent_id}-host-{now}"),
+                                    role: HostRole::Captain,
+                                    subagent_role: None,
+                                    model: new_handle.config.model.clone(),
+                                    system_prompt: format!(
+                                        "Respawned Captain host for agent {agent_id} in project '{}'.",
+                                        slot.project_name
+                                    ),
+                                    initial_prompt: prompt,
+                                    working_dir: new_handle.config.working_dir.clone(),
+                                    resume_from: persisted_ext,
+                                };
+                                new_host.start_session(&cold).await
+                            }
+                        };
+                        match resume_res {
+                            Ok(sinfo) => {
+                                new_handle.record_external_session(
+                                    &sinfo.session_id,
+                                    sinfo.external_session_id.clone(),
+                                );
+                                self.registry.set_captain_session(
+                                    agent_id,
+                                    Some(sinfo.session_id.clone()),
+                                    sinfo.external_session_id.clone(),
+                                    true,
+                                );
+                                self.register_captain(
+                                    agent_id,
+                                    &slot.project_name,
+                                    &sinfo.session_id,
+                                    sinfo.external_session_id,
+                                    &task_desc,
+                                    slot.is_leader,
+                                );
+                                if let Some(cp) = self.cp() {
+                                    let _ = cp
+                                        .update_agent_host_runtime_if_active(
+                                            agent_id,
+                                            Some("running"),
+                                            Some(new_pid),
+                                            None,
+                                            Some(Some(sinfo.session_id)),
+                                            Some(None),
+                                            Some(i64::from(attempt)),
+                                            None,
+                                            Some(now),
+                                        )
+                                        .await;
+                                    cp.event_bus().publish(
+                                        &slot.project_name,
+                                        "host_resumed",
+                                        Some(agent_id.to_owned()),
+                                        json!({
+                                            "role": "captain",
+                                            "pid": new_pid,
+                                            "attempt": attempt,
+                                        }),
+                                    );
+                                }
+                                return;
+                            }
+                            Err(err) => {
+                                self.logs.append_line(
+                                    agent_id,
+                                    &format!("respawned captain session failed: {err}"),
+                                );
+                                let _ = new_handle.host.stop_host().await;
+                                attempt += 1;
+                                continue;
+                            }
+                        }
+                    } else {
+                        if let Some(sub_mgr) = self.subagents() {
+                            sub_mgr.spawn_subagent_event_listener(
+                                agent_id,
+                                new_handle.clone(),
+                                self.subscribe_shutdown(),
+                            );
+                        }
+                        let mut resumed_count = 0usize;
+                        if let Some(cp) = self.cp() {
+                            let _ = cp
+                                .update_agent_host_runtime(
+                                    agent_id,
+                                    None,
+                                    None,
+                                    Some(new_pid),
+                                    None,
+                                    None,
+                                    None,
+                                    None,
+                                    Some(now),
+                                )
+                                .await;
+                            if let Ok(list) = cp.list_subagents(Some(agent_id), None, None).await {
+                                for sub in list {
+                                    if !matches!(sub.status.as_str(), "queued" | "running") {
+                                        continue;
+                                    }
+                                    let sub_role = SubagentRole::parse(&sub.role)
+                                        .unwrap_or(SubagentRole::Worker);
+                                    let snap = self
+                                        .build_recovery_snapshot(
+                                            agent_id,
+                                            HostRole::Subagent,
+                                            Some(sub_role),
+                                            &sub.id,
+                                            sub.external_session_id.clone(),
+                                            &sub.prompt,
+                                            Vec::new(),
+                                            attempt,
+                                            &reason,
+                                        )
+                                        .await;
+                                    let prompt = Self::format_recovery_prompt(&snap);
+                                    let r = match new_host
+                                        .resume_session(
+                                            &sub.id,
+                                            sub.external_session_id.as_deref(),
+                                            &prompt,
+                                        )
+                                        .await
+                                    {
+                                        Ok(s) => Ok(s),
+                                        Err(_) => {
+                                            let spec = SessionSpec {
+                                                session_id: sub.id.clone(),
+                                                role: HostRole::Subagent,
+                                                subagent_role: Some(sub_role),
+                                                model: sub.model.clone().or_else(|| {
+                                                    new_handle.config.sub_model.clone()
+                                                }),
+                                                system_prompt: subagent_system_prompt(
+                                                    sub_role,
+                                                    &sub.project_name,
+                                                    agent_id,
+                                                ),
+                                                initial_prompt: prompt,
+                                                working_dir: new_handle.config.working_dir.clone(),
+                                                resume_from: sub.external_session_id.clone(),
+                                            };
+                                            new_host.start_session(&spec).await
+                                        }
+                                    };
+                                    if let Ok(sinfo) = r {
+                                        resumed_count += 1;
+                                        new_handle.record_external_session(
+                                            &sub.id,
+                                            sinfo.external_session_id.clone(),
+                                        );
+                                        self.register_subagent(
+                                            &sub.id,
+                                            agent_id,
+                                            &sub.project_name,
+                                            sub_role,
+                                            sub.model.clone(),
+                                            sinfo.external_session_id.clone(),
+                                            &sub.prompt,
+                                        );
+                                        let _ = cp
+                                            .update_subagent_runtime(
+                                                &sub.id,
+                                                Some("running"),
+                                                Some(Some(sinfo.session_id)),
+                                                Some(sinfo.external_session_id),
+                                                None,
+                                                Some(None),
+                                                Some(now_ms()),
+                                                Some(i64::from(attempt)),
+                                                None,
+                                            )
+                                            .await;
+                                    }
+                                }
+                            }
+                            cp.event_bus().publish(
+                                &slot.project_name,
+                                "host_resumed",
+                                Some(agent_id.to_owned()),
+                                json!({
+                                    "role": "subagent",
+                                    "pid": new_pid,
+                                    "attempt": attempt,
+                                    "resumed_subagents": resumed_count,
+                                }),
+                            );
+                        }
+                        return;
+                    }
+                }
+                Err(err) => {
+                    self.logs.append_line(
+                        agent_id,
+                        &format!(
+                            "watchdog host respawn attempt {attempt} failed for {agent_id} role={}: {err}",
+                            role.as_str()
+                        ),
+                    );
+                    attempt += 1;
+                }
+            }
+        }
+
+        // Level-2 exhaustion
+        if role == HostRole::Captain {
+            self.mark_agent_degraded(agent_id, &initial_slot.project_name, &reason)
+                .await;
+        } else if let Some(cp) = self.cp() {
+            let sub_mgr = self.subagents();
+            if let Ok(list) = cp.list_subagents(Some(agent_id), None, None).await {
+                for sub in list {
+                    if matches!(sub.status.as_str(), "queued" | "running") {
+                        self.deregister_subagent(&sub.id);
+                        if let Some(ref mgr) = sub_mgr {
+                            mgr.remove_active(&sub.id);
+                        }
+                        let _ = cp
+                            .update_subagent_runtime(
+                                &sub.id,
+                                Some("failed"),
+                                None,
+                                None,
+                                None,
+                                Some(Some(format!(
+                                    "subagent host exhausted {max_retries} respawn attempts: {reason}"
+                                ))),
+                                Some(now_ms()),
+                                Some(i64::from(max_retries)),
+                                None,
+                            )
+                            .await;
+                        cp.event_bus().publish(
+                            &sub.project_name,
+                            "subagent_failed",
+                            Some(agent_id.to_owned()),
+                            json!({
+                                "subagent_id": sub.id,
+                                "status": "failed",
+                                "error": reason,
+                            }),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    pub async fn check_tick(&self) {
+        let now = now_ms();
+        let stale_ms = self.config.stale_timeout.as_millis() as i64;
+        let throttle_ms = self.config.db_heartbeat_throttle.as_millis() as i64;
+
+        let cap_snapshot: Vec<MonitoredCaptain> = self
+            .captains
+            .read()
+            .map(|g| g.values().cloned().collect())
+            .unwrap_or_default();
+
+        for cap in cap_snapshot {
+            if self.is_project_paused_or_aborted(&cap.project_name) {
+                continue;
+            }
+            if let Some(handle) = self.registry.captain_host(&cap.agent_id) {
+                if !handle.host.is_alive() {
+                    self.notify_host_exited(
+                        &cap.agent_id,
+                        HostRole::Captain,
+                        None,
+                        Some("captain host !is_alive() detected by watchdog".into()),
+                    )
+                    .await;
+                    continue;
+                }
+            }
+            if let Some(sub_handle) = self.registry.subagent_host(&cap.agent_id) {
+                if !sub_handle.host.is_alive() {
+                    self.notify_host_exited(
+                        &cap.agent_id,
+                        HostRole::Subagent,
+                        None,
+                        Some("subagent host !is_alive() detected by watchdog".into()),
+                    )
+                    .await;
+                }
+            }
+
+            let mut effective_hb = cap.last_heartbeat_ms;
+            if let Some(exec) = self.exec() {
+                if let Some(exec_ms) = exec.latest_active_output_ms(&cap.agent_id, None) {
+                    if exec_ms > effective_hb {
+                        effective_hb = exec_ms;
+                        let mut should_flush = false;
+                        if let Ok(mut guard) = self.captains.write() {
+                            if let Some(entry) = guard.get_mut(&cap.agent_id) {
+                                entry.last_heartbeat_ms = exec_ms;
+                                if now.saturating_sub(entry.last_db_heartbeat_ms) >= throttle_ms {
+                                    entry.last_db_heartbeat_ms = now;
+                                    should_flush = true;
+                                }
+                            }
+                        }
+                        if should_flush {
+                            if let Some(cp) = self.cp() {
+                                let _ = cp.touch_heartbeat(&cap.agent_id, Some(exec_ms)).await;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if cap.turn_active && !cap.recovering && now.saturating_sub(effective_hb) > stale_ms {
+                let claimed = {
+                    let mut guard = self.captains.write().unwrap_or_else(|e| e.into_inner());
+                    guard.get_mut(&cap.agent_id).and_then(|entry| {
+                        if entry.recovering {
+                            None
+                        } else {
+                            entry.recovering = true;
+                            Some(entry.clone())
+                        }
+                    })
+                };
+                if let Some(claimed_cap) = claimed {
+                    self.spawn_captain_session_recovery(
+                        claimed_cap,
+                        format!(
+                            "captain session stalled for {}ms (> {}ms)",
+                            now.saturating_sub(effective_hb),
+                            stale_ms
+                        ),
+                    );
+                }
+            }
+        }
+
+        let sub_snapshot: Vec<MonitoredSubagent> = self
+            .subagent_sessions
+            .read()
+            .map(|g| g.values().cloned().collect())
+            .unwrap_or_default();
+
+        for sub in sub_snapshot {
+            if self.is_project_paused_or_aborted(&sub.project_name) {
+                continue;
+            }
+            if let Some(handle) = self.registry.subagent_host(&sub.captain_id) {
+                if !handle.host.is_alive() {
+                    self.notify_host_exited(
+                        &sub.captain_id,
+                        HostRole::Subagent,
+                        None,
+                        Some("subagent host !is_alive() detected by watchdog".into()),
+                    )
+                    .await;
+                    continue;
+                }
+            }
+
+            let mut effective_hb = sub.last_heartbeat_ms;
+            if let Some(exec) = self.exec() {
+                if let Some(exec_ms) =
+                    exec.latest_active_output_ms(&sub.captain_id, Some(&sub.subagent_id))
+                {
+                    if exec_ms > effective_hb {
+                        effective_hb = exec_ms;
+                        let mut should_flush = false;
+                        if let Ok(mut guard) = self.subagent_sessions.write() {
+                            if let Some(entry) = guard.get_mut(&sub.subagent_id) {
+                                entry.last_heartbeat_ms = exec_ms;
+                                if now.saturating_sub(entry.last_db_heartbeat_ms) >= throttle_ms {
+                                    entry.last_db_heartbeat_ms = now;
+                                    should_flush = true;
+                                }
+                            }
+                        }
+                        if should_flush {
+                            if let Some(cp) = self.cp() {
+                                let _ = cp
+                                    .update_subagent_runtime(
+                                        &sub.subagent_id,
+                                        None,
+                                        None,
+                                        None,
+                                        None,
+                                        None,
+                                        Some(exec_ms),
+                                        None,
+                                        None,
+                                    )
+                                    .await;
+                                let _ = cp.touch_heartbeat(&sub.captain_id, Some(exec_ms)).await;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if !sub.recovering && now.saturating_sub(effective_hb) > stale_ms {
+                let claimed = {
+                    let mut guard = self
+                        .subagent_sessions
+                        .write()
+                        .unwrap_or_else(|e| e.into_inner());
+                    guard.get_mut(&sub.subagent_id).and_then(|entry| {
+                        if entry.recovering {
+                            None
+                        } else {
+                            entry.recovering = true;
+                            Some(entry.clone())
+                        }
+                    })
+                };
+                if let Some(claimed_sub) = claimed {
+                    self.spawn_subagent_session_recovery(
+                        claimed_sub,
+                        format!(
+                            "subagent session stalled for {}ms (> {}ms)",
+                            now.saturating_sub(effective_hb),
+                            stale_ms
+                        ),
+                    );
+                }
+            }
+        }
+    }
+
+    pub async fn run_loop(self: Arc<Self>, mut shutdown_rx: watch::Receiver<bool>) {
+        let _ = self.self_arc.set(Arc::downgrade(&self));
+        if let Ok(mut guard) = self.fallback_shutdown_rx.write() {
+            *guard = Some(shutdown_rx.clone());
+        }
+        let mut interval = tokio::time::interval(self.config.tick_interval);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            if *shutdown_rx.borrow() {
+                break;
+            }
+            tokio::select! {
+                _ = shutdown_rx.changed() => {
+                    if *shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+                _ = interval.tick() => {
+                    self.check_tick().await;
+                }
+            }
+        }
+    }
+}

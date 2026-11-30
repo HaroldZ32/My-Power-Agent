@@ -1,0 +1,2877 @@
+use crate::control_plane::{ControlPlaneHandle, ProjectEvent};
+use crate::memory::config::{ensure_private_dir, validate_ai_agent_id};
+use crate::orchestrator::dsh::DshHost;
+use crate::orchestrator::exec::ExecManager;
+use crate::orchestrator::pi::PiHost;
+use crate::orchestrator::subagent::SubagentManager;
+use crate::orchestrator::watchdog::{Watchdog, WatchdogConfig};
+pub use crate::orchestrator::SubagentRole;
+use crate::orchestrator::{
+    validate_project_segment, HarnessKind, HireLaunchContext, HookFuture, ManagedPaths,
+    OrchestratorHooks,
+};
+use crate::store::SubagentRecord;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::fmt;
+use std::fs::{self, OpenOptions};
+use std::future::Future;
+use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock, RwLock as StdRwLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::process::Command;
+use tokio::sync::{broadcast, oneshot, watch, Mutex as AsyncMutex};
+
+pub type HostFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, HostError>> + Send + 'a>>;
+
+pub const SUBAGENT_STRIPPED_ENV_VARS: &[&str] = &[
+    "AGENT_CHANNEL_ID",
+    "AGENT_CHANNEL_TOKEN",
+    "AGENT_CHANNEL_CREDENTIALS_FILE",
+    "AGENT_CHANNEL_STATE_DIR",
+    "MPA_SESSION_NONCE",
+    "CHANNEL_ID",
+    "CHANNEL_TOKEN",
+    "CHANNEL_STATE_DIR",
+];
+
+pub(crate) fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as i64
+}
+
+pub fn is_host_mode_off_env() -> bool {
+    std::env::var("MPA_HOST_MODE")
+        .is_ok_and(|v| v.eq_ignore_ascii_case("off") || v == "0" || v.eq_ignore_ascii_case("false"))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum HostRole {
+    Captain,
+    Subagent,
+}
+
+impl HostRole {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Captain => "captain",
+            Self::Subagent => "subagent",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "captain" => Ok(Self::Captain),
+            "subagent" => Ok(Self::Subagent),
+            other => Err(format!(
+                "invalid host role '{other}'; expected captain or subagent"
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostCapabilities {
+    pub implemented: bool,
+    pub supports_multiplexing: bool,
+    pub supports_resume: bool,
+    pub supports_headless_fallback: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HostExecutionMode {
+    Multiplexed,
+    HeadlessFallback,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HostConfig {
+    pub harness: HarnessKind,
+    pub role: HostRole,
+    pub agent_id: String,
+    pub project: String,
+    pub working_dir: PathBuf,
+    pub state_dir: PathBuf,
+    pub data_dir: PathBuf,
+    pub model: Option<String>,
+    pub sub_model: Option<String>,
+    pub session_nonce: Option<String>,
+    pub daemon_api_base: Option<String>,
+    pub admin_socket: Option<PathBuf>,
+    pub admin_token: Option<String>,
+    pub mcp_bin: PathBuf,
+    pub exec_socket: Option<PathBuf>,
+    pub channel_env: BTreeMap<String, String>,
+}
+
+impl HostConfig {
+    pub fn validate(&self) -> Result<(), HostError> {
+        validate_ai_agent_id(&self.agent_id).map_err(HostError::InvalidConfig)?;
+        validate_project_segment(&self.project).map_err(HostError::InvalidConfig)?;
+        if self.role == HostRole::Subagent {
+            if !self.channel_env.is_empty() {
+                return Err(HostError::InvalidConfig(
+                    "subagent HostConfig must have empty channel_env".into(),
+                ));
+            }
+            if self.session_nonce.is_some() {
+                return Err(HostError::InvalidConfig(
+                    "subagent HostConfig must not carry session_nonce".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionSpec {
+    pub session_id: String,
+    pub role: HostRole,
+    pub subagent_role: Option<SubagentRole>,
+    pub model: Option<String>,
+    pub system_prompt: String,
+    pub initial_prompt: String,
+    pub working_dir: PathBuf,
+    pub resume_from: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum HostEvent {
+    Heartbeat {
+        session_id: String,
+        timestamp_ms: i64,
+    },
+    Delta {
+        session_id: String,
+        text: String,
+    },
+    ToolCall {
+        session_id: String,
+        tool_name: String,
+    },
+    Completed {
+        session_id: String,
+        output: String,
+        external_session_id: Option<String>,
+    },
+    Failed {
+        session_id: String,
+        error: String,
+        recoverable: bool,
+    },
+    HostExited {
+        code: Option<i32>,
+        error: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HostStartInfo {
+    pub pid: Option<u32>,
+    pub mode: HostExecutionMode,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionStartInfo {
+    pub session_id: String,
+    pub external_session_id: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub enum HostError {
+    InvalidConfig(String),
+    Unavailable(String),
+    SpawnFailed(String),
+    SessionNotFound(String),
+    HostStopped(String),
+    Protocol(String),
+    ExecutionFailed(String),
+}
+
+impl fmt::Display for HostError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidConfig(msg)
+            | Self::Unavailable(msg)
+            | Self::SpawnFailed(msg)
+            | Self::SessionNotFound(msg)
+            | Self::HostStopped(msg)
+            | Self::Protocol(msg)
+            | Self::ExecutionFailed(msg) => write!(f, "{msg}"),
+        }
+    }
+}
+
+impl std::error::Error for HostError {}
+
+impl From<HostError> for String {
+    fn from(err: HostError) -> Self {
+        err.to_string()
+    }
+}
+
+pub trait HarnessHost: Send + Sync {
+    fn kind(&self) -> HarnessKind;
+    fn capabilities(&self) -> HostCapabilities;
+    fn start_host<'a>(&'a self, config: &'a HostConfig) -> HostFuture<'a, HostStartInfo>;
+    fn start_session<'a>(&'a self, spec: &'a SessionSpec) -> HostFuture<'a, SessionStartInfo>;
+    fn resume_session<'a>(
+        &'a self,
+        session_id: &'a str,
+        external_id: Option<&'a str>,
+        prompt: &'a str,
+    ) -> HostFuture<'a, SessionStartInfo>;
+    fn send_prompt<'a>(&'a self, session_id: &'a str, prompt: &'a str) -> HostFuture<'a, ()>;
+    fn cancel_session<'a>(&'a self, session_id: &'a str) -> HostFuture<'a, ()>;
+    fn stop_host<'a>(&'a self) -> HostFuture<'a, ()>;
+    fn subscribe_events(&self) -> broadcast::Receiver<HostEvent>;
+    fn is_alive(&self) -> bool;
+    fn pid(&self) -> Option<u32>;
+}
+
+pub fn apply_subagent_env_isolation(
+    cmd: &mut Command,
+    exec_socket: Option<&Path>,
+    owner_agent_id: &str,
+    project_name: &str,
+    subagent_id: Option<&str>,
+) {
+    for key in SUBAGENT_STRIPPED_ENV_VARS {
+        cmd.env_remove(key);
+    }
+    if let Some(sock) = exec_socket {
+        cmd.env("MPA_EXEC_SOCKET", sock);
+    }
+    cmd.env("MPA_EXEC_OWNER_AGENT_ID", owner_agent_id);
+    cmd.env("MPA_EXEC_PROJECT_NAME", project_name);
+    if let Some(sid) = subagent_id {
+        cmd.env("MPA_EXEC_SUBAGENT_ID", sid);
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ApprovalDecision {
+    Allow,
+    Deny { reason: String },
+}
+
+impl ApprovalDecision {
+    pub fn is_allowed(&self) -> bool {
+        matches!(self, Self::Allow)
+    }
+}
+
+fn normalize_tool_name(raw: &str) -> String {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if let Some(stripped) = trimmed.strip_prefix("mcp__agent-channel__") {
+        return stripped.to_owned();
+    }
+    if let Some(stripped) = trimmed.strip_prefix("mcp__agent_channel__") {
+        return stripped.to_owned();
+    }
+    if let Some(stripped) = trimmed.strip_prefix("mcp__agent-channel-exec__") {
+        return stripped.to_owned();
+    }
+    if let Some(stripped) = trimmed.strip_prefix("agent-channel:") {
+        return stripped.to_owned();
+    }
+    if let Some(stripped) = trimmed.strip_prefix("agent-channel-exec:") {
+        return stripped.to_owned();
+    }
+    trimmed
+}
+
+pub fn evaluate_tool_approval(
+    role: HostRole,
+    subagent_role: Option<SubagentRole>,
+    tool_name: &str,
+) -> ApprovalDecision {
+    let tool = normalize_tool_name(tool_name);
+    let is_native_shell = matches!(
+        tool.as_str(),
+        "bash"
+            | "sh"
+            | "shell"
+            | "run_command"
+            | "exec_command"
+            | "pwsh"
+            | "powershell"
+            | "tool-bash"
+            | "tool-pwsh"
+            | "tool-jobs"
+            | "command_status"
+            | "send_command_input"
+            | "read_terminal"
+    );
+    let is_exec_mcp = matches!(
+        tool.as_str(),
+        "bash_start" | "bash_status" | "bash_output" | "bash_kill"
+    );
+    let is_file_write = matches!(
+        tool.as_str(),
+        "write"
+            | "write_file"
+            | "write_to_file"
+            | "edit"
+            | "edit_file"
+            | "replace_file_content"
+            | "multi_replace_file_content"
+            | "multi_edit"
+            | "apply_patch"
+            | "delete"
+            | "delete_file"
+            | "remove_file"
+    );
+    let is_file_read = matches!(
+        tool.as_str(),
+        "read"
+            | "read_file"
+            | "view_file"
+            | "view_file_outline"
+            | "view_code_item"
+            | "glob"
+            | "grep"
+            | "grep_search"
+            | "find_by_name"
+            | "list_dir"
+            | "ls"
+            | "cat"
+            | "rg"
+            | "tool-fs"
+            | "tool-fs-search"
+    );
+    let is_channel_mcp = matches!(
+        tool.as_str(),
+        "send"
+            | "receive"
+            | "inbox"
+            | "ack"
+            | "meeting_create"
+            | "meeting_ready"
+            | "meeting_summary"
+            | "meeting_status"
+            | "meeting_summaries"
+            | "memory_add"
+            | "memory_search"
+            | "memory_list"
+            | "memory_get"
+            | "memory_feedback"
+            | "memory_consolidate"
+            | "task_summarize"
+            | "skill_list"
+            | "skill_get"
+            | "skill_delete"
+            | "kb_upsert"
+            | "kb_search"
+            | "kb_list"
+            | "kb_get"
+            | "kb_delete"
+            | "project_info"
+            | "project_peers"
+            | "ask_human"
+            | "question_status"
+            | "mpa_git_status"
+            | "mpa_git_sync"
+            | "mpa_git_request_merge"
+            | "subagent_spawn"
+            | "subagent_status"
+            | "subagent_output"
+            | "subagent_cancel"
+            | "repo_git_status"
+            | "repo_git_log"
+            | "repo_tree"
+    );
+
+    match role {
+        HostRole::Captain => {
+            if is_native_shell || is_exec_mcp {
+                return ApprovalDecision::Deny {
+                    reason: format!("captain role forbids shell/exec tool '{tool_name}'"),
+                };
+            }
+            if is_file_read || is_file_write {
+                return ApprovalDecision::Deny {
+                    reason: format!(
+                        "captain role forbids native file tool '{tool_name}'; delegate to reader/worker subagent"
+                    ),
+                };
+            }
+            if is_channel_mcp {
+                return ApprovalDecision::Allow;
+            }
+            ApprovalDecision::Deny {
+                reason: format!("captain role permits only agent-channel/mpa-subagent/meta MCP tools (denied '{tool_name}')"),
+            }
+        }
+        HostRole::Subagent => {
+            if is_channel_mcp
+                && !matches!(
+                    tool.as_str(),
+                    "repo_git_status" | "repo_git_log" | "repo_tree"
+                )
+            {
+                return ApprovalDecision::Deny {
+                    reason: format!("subagent role forbids channel/captain tool '{tool_name}'"),
+                };
+            }
+            if is_native_shell {
+                return ApprovalDecision::Deny {
+                    reason: format!(
+                        "subagent role forbids synchronous shell tool '{tool_name}'; use mpa-exec bash_start"
+                    ),
+                };
+            }
+            let effective_role = subagent_role.unwrap_or(SubagentRole::Reader);
+            match effective_role {
+                SubagentRole::Reader | SubagentRole::Reviewer => {
+                    if is_file_write || matches!(tool.as_str(), "bash_start" | "bash_kill") {
+                        return ApprovalDecision::Deny {
+                            reason: format!(
+                                "subagent role '{}' forbids mutating tool '{tool_name}'",
+                                effective_role.as_str()
+                            ),
+                        };
+                    }
+                    if is_file_read
+                        || matches!(
+                            tool.as_str(),
+                            "bash_status"
+                                | "bash_output"
+                                | "repo_git_status"
+                                | "repo_git_log"
+                                | "repo_tree"
+                        )
+                    {
+                        ApprovalDecision::Allow
+                    } else {
+                        ApprovalDecision::Deny {
+                            reason: format!(
+                                "subagent role '{}' permits read-only tools only (denied '{tool_name}')",
+                                effective_role.as_str()
+                            ),
+                        }
+                    }
+                }
+                SubagentRole::Worker => {
+                    if is_file_read
+                        || is_file_write
+                        || is_exec_mcp
+                        || matches!(
+                            tool.as_str(),
+                            "repo_git_status" | "repo_git_log" | "repo_tree"
+                        )
+                    {
+                        ApprovalDecision::Allow
+                    } else {
+                        ApprovalDecision::Deny {
+                            reason: format!("worker subagent denied unknown tool '{tool_name}'"),
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+struct HeadlessChildHandle {
+    pgid: i32,
+    cancel_tx: Option<oneshot::Sender<()>>,
+}
+
+pub struct HeadlessFallback {
+    events: broadcast::Sender<HostEvent>,
+    children: Arc<AsyncMutex<HashMap<String, HeadlessChildHandle>>>,
+    alive: Arc<AtomicBool>,
+}
+
+impl HeadlessFallback {
+    pub fn new(events: broadcast::Sender<HostEvent>) -> Self {
+        Self {
+            events,
+            children: Arc::new(AsyncMutex::new(HashMap::new())),
+            alive: Arc::new(AtomicBool::new(true)),
+        }
+    }
+
+    pub async fn spawn_session_process(
+        &self,
+        config: &HostConfig,
+        session_id: &str,
+        program: &Path,
+        args: &[String],
+        extra_env: &[(String, String)],
+        stdin_payload: Option<Vec<u8>>,
+    ) -> Result<u32, HostError> {
+        config.validate()?;
+        let mut cmd = Command::new(program);
+        cmd.args(args)
+            .current_dir(&config.working_dir)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .stdin(if stdin_payload.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
+            .kill_on_drop(true)
+            .process_group(0);
+
+        if config.role == HostRole::Subagent {
+            apply_subagent_env_isolation(
+                &mut cmd,
+                config.exec_socket.as_deref(),
+                &config.agent_id,
+                &config.project,
+                Some(session_id),
+            );
+        } else {
+            for (k, v) in &config.channel_env {
+                cmd.env(k, v);
+            }
+            if let Some(ref nonce) = config.session_nonce {
+                cmd.env("MPA_SESSION_NONCE", nonce);
+            }
+            if let Some(ref base) = config.daemon_api_base {
+                cmd.env("MPA_DAEMON_API_BASE", base);
+            }
+            if let Some(ref sock) = config.admin_socket {
+                cmd.env("MPA_ADMIN_SOCKET", sock);
+            }
+        }
+        for (k, v) in extra_env {
+            cmd.env(k, v);
+        }
+
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| HostError::SpawnFailed(format!("headless spawn failed: {e}")))?;
+        let pid = child
+            .id()
+            .ok_or_else(|| HostError::SpawnFailed("headless child exited immediately".into()))?;
+        let pgid = i32::try_from(pid).unwrap_or(-1);
+
+        if let Some(payload) = stdin_payload {
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(&payload).await;
+                let _ = stdin.shutdown().await;
+            }
+        }
+
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+        let (cancel_tx, mut cancel_rx) = oneshot::channel();
+        {
+            let mut guard = self.children.lock().await;
+            guard.insert(
+                session_id.to_owned(),
+                HeadlessChildHandle {
+                    pgid,
+                    cancel_tx: Some(cancel_tx),
+                },
+            );
+        }
+
+        let events = self.events.clone();
+        let children = self.children.clone();
+        let sid = session_id.to_owned();
+        tokio::spawn(async move {
+            let collected = Arc::new(AsyncMutex::new(String::new()));
+            let out_task = stdout.map(|out| {
+                let events = events.clone();
+                let sid = sid.clone();
+                let collected = collected.clone();
+                tokio::spawn(async move {
+                    let mut lines = BufReader::new(out).lines();
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        {
+                            let mut buf = collected.lock().await;
+                            if !buf.is_empty() {
+                                buf.push('\n');
+                            }
+                            buf.push_str(&line);
+                        }
+                        let _ = events.send(HostEvent::Heartbeat {
+                            session_id: sid.clone(),
+                            timestamp_ms: now_ms(),
+                        });
+                        let _ = events.send(HostEvent::Delta {
+                            session_id: sid.clone(),
+                            text: line,
+                        });
+                    }
+                })
+            });
+            let err_task = stderr.map(|err| {
+                let events = events.clone();
+                let sid = sid.clone();
+                tokio::spawn(async move {
+                    let mut lines = BufReader::new(err).lines();
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        let _ = events.send(HostEvent::Heartbeat {
+                            session_id: sid.clone(),
+                            timestamp_ms: now_ms(),
+                        });
+                        let _ = events.send(HostEvent::Delta {
+                            session_id: sid.clone(),
+                            text: format!("[stderr] {line}"),
+                        });
+                    }
+                })
+            });
+
+            let status = tokio::select! {
+                res = child.wait() => Some(res),
+                _ = &mut cancel_rx => {
+                    if pgid > 1 {
+                        unsafe {
+                            libc::kill(-pgid, libc::SIGTERM);
+                        }
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        unsafe {
+                            if libc::kill(-pgid, 0) == 0 {
+                                libc::kill(-pgid, libc::SIGKILL);
+                            }
+                        }
+                    }
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                    None
+                }
+            };
+            if let Some(h) = out_task {
+                let _ = h.await;
+            }
+            if let Some(h) = err_task {
+                let _ = h.await;
+            }
+            {
+                let mut guard = children.lock().await;
+                guard.remove(&sid);
+            }
+            match status {
+                Some(Ok(exit)) if exit.success() => {
+                    let output = collected.lock().await.clone();
+                    let _ = events.send(HostEvent::Completed {
+                        session_id: sid,
+                        output,
+                        external_session_id: None,
+                    });
+                }
+                Some(Ok(exit)) => {
+                    let _ = events.send(HostEvent::Failed {
+                        session_id: sid,
+                        error: format!("headless process exited with code {:?}", exit.code()),
+                        recoverable: true,
+                    });
+                }
+                Some(Err(err)) => {
+                    let _ = events.send(HostEvent::Failed {
+                        session_id: sid,
+                        error: format!("headless process wait error: {err}"),
+                        recoverable: true,
+                    });
+                }
+                None => {
+                    let _ = events.send(HostEvent::Failed {
+                        session_id: sid,
+                        error: "headless session cancelled".into(),
+                        recoverable: false,
+                    });
+                }
+            }
+        });
+
+        Ok(pid)
+    }
+
+    pub async fn cancel_session(&self, session_id: &str) {
+        let handle = {
+            let mut guard = self.children.lock().await;
+            guard.remove(session_id)
+        };
+        if let Some(mut h) = handle {
+            if let Some(tx) = h.cancel_tx.take() {
+                let _ = tx.send(());
+            }
+            if h.pgid > 1 {
+                unsafe {
+                    libc::kill(-h.pgid, libc::SIGTERM);
+                }
+            }
+        }
+    }
+
+    pub async fn stop_all(&self) {
+        self.alive.store(false, Ordering::SeqCst);
+        let handles: Vec<HeadlessChildHandle> = {
+            let mut guard = self.children.lock().await;
+            guard.drain().map(|(_, v)| v).collect()
+        };
+        for mut h in handles {
+            if let Some(tx) = h.cancel_tx.take() {
+                let _ = tx.send(());
+            }
+            if h.pgid > 1 {
+                unsafe {
+                    libc::kill(-h.pgid, libc::SIGTERM);
+                }
+            }
+        }
+    }
+}
+
+struct UnimplementedHost {
+    kind: HarnessKind,
+    events: broadcast::Sender<HostEvent>,
+}
+
+impl UnimplementedHost {
+    fn new(kind: HarnessKind) -> Self {
+        let (events, _) = broadcast::channel(16);
+        Self { kind, events }
+    }
+}
+
+impl HarnessHost for UnimplementedHost {
+    fn kind(&self) -> HarnessKind {
+        self.kind
+    }
+
+    fn capabilities(&self) -> HostCapabilities {
+        HostCapabilities {
+            implemented: false,
+            supports_multiplexing: false,
+            supports_resume: false,
+            supports_headless_fallback: false,
+        }
+    }
+
+    fn start_host<'a>(&'a self, _config: &'a HostConfig) -> HostFuture<'a, HostStartInfo> {
+        Box::pin(async move {
+            Err(HostError::Unavailable(format!(
+                "harness '{}' host adapter is not yet implemented in M4.1",
+                self.kind.as_str()
+            )))
+        })
+    }
+
+    fn start_session<'a>(&'a self, _spec: &'a SessionSpec) -> HostFuture<'a, SessionStartInfo> {
+        Box::pin(async move {
+            Err(HostError::Unavailable(format!(
+                "harness '{}' host adapter is not yet implemented in M4.1",
+                self.kind.as_str()
+            )))
+        })
+    }
+
+    fn resume_session<'a>(
+        &'a self,
+        _session_id: &'a str,
+        _external_id: Option<&'a str>,
+        _prompt: &'a str,
+    ) -> HostFuture<'a, SessionStartInfo> {
+        Box::pin(async move {
+            Err(HostError::Unavailable(format!(
+                "harness '{}' host adapter is not yet implemented in M4.1",
+                self.kind.as_str()
+            )))
+        })
+    }
+
+    fn send_prompt<'a>(&'a self, _session_id: &'a str, _prompt: &'a str) -> HostFuture<'a, ()> {
+        Box::pin(async move {
+            Err(HostError::Unavailable(format!(
+                "harness '{}' host adapter is not yet implemented in M4.1",
+                self.kind.as_str()
+            )))
+        })
+    }
+
+    fn cancel_session<'a>(&'a self, _session_id: &'a str) -> HostFuture<'a, ()> {
+        Box::pin(async move { Ok(()) })
+    }
+
+    fn stop_host<'a>(&'a self) -> HostFuture<'a, ()> {
+        Box::pin(async move { Ok(()) })
+    }
+
+    fn subscribe_events(&self) -> broadcast::Receiver<HostEvent> {
+        self.events.subscribe()
+    }
+
+    fn is_alive(&self) -> bool {
+        false
+    }
+
+    fn pid(&self) -> Option<u32> {
+        None
+    }
+}
+
+pub type HostBuilderFn = Arc<dyn Fn(HostRole) -> Arc<dyn HarnessHost> + Send + Sync>;
+
+pub trait HostFactory: Send + Sync {
+    fn create(&self, kind: HarnessKind, role: HostRole) -> Arc<dyn HarnessHost>;
+    fn has_override(&self, kind: HarnessKind) -> bool;
+}
+
+#[derive(Default)]
+pub struct DefaultHostFactory {
+    overrides: StdRwLock<HashMap<HarnessKind, HostBuilderFn>>,
+}
+
+impl DefaultHostFactory {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn register_override(&self, kind: HarnessKind, builder: HostBuilderFn) {
+        if let Ok(mut guard) = self.overrides.write() {
+            guard.insert(kind, builder);
+        }
+    }
+
+    pub fn clear_overrides(&self) {
+        if let Ok(mut guard) = self.overrides.write() {
+            guard.clear();
+        }
+    }
+}
+
+impl HostFactory for DefaultHostFactory {
+    fn create(&self, kind: HarnessKind, role: HostRole) -> Arc<dyn HarnessHost> {
+        if let Ok(guard) = self.overrides.read() {
+            if let Some(builder) = guard.get(&kind) {
+                return builder(role);
+            }
+        }
+        match kind {
+            HarnessKind::Pi => Arc::new(PiHost::new(role)),
+            HarnessKind::Dsh => Arc::new(DshHost::new(role)),
+            HarnessKind::Codex | HarnessKind::Agy => Arc::new(UnimplementedHost::new(kind)),
+        }
+    }
+
+    fn has_override(&self, kind: HarnessKind) -> bool {
+        self.overrides
+            .read()
+            .map(|g| g.contains_key(&kind))
+            .unwrap_or(false)
+    }
+}
+
+const LOG_BUFFER_CAP: usize = 500;
+
+pub struct AgentLogStore {
+    paths: ManagedPaths,
+    write_lock: StdMutex<()>,
+    buffers: StdRwLock<HashMap<String, VecDeque<String>>>,
+}
+
+impl AgentLogStore {
+    pub fn new(paths: ManagedPaths) -> Self {
+        Self {
+            paths,
+            write_lock: StdMutex::new(()),
+            buffers: StdRwLock::new(HashMap::new()),
+        }
+    }
+
+    pub fn append_line(&self, agent_id: &str, message: &str) {
+        let ts = now_ms();
+        let line = format!("[{ts}] {message}");
+        if let Ok(mut bufs) = self.buffers.write() {
+            let q = bufs.entry(agent_id.to_owned()).or_default();
+            if q.len() >= LOG_BUFFER_CAP {
+                q.pop_front();
+            }
+            q.push_back(line.clone());
+        }
+        let Ok(log_path) = self.paths.agent_log_path(agent_id) else {
+            return;
+        };
+        let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(parent) = log_path.parent() {
+            if ensure_private_dir(parent).is_err() {
+                return;
+            }
+        }
+        if let Ok(mut file) = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .mode(0o600)
+            .open(&log_path)
+        {
+            let _ = writeln!(file, "{line}");
+        }
+    }
+
+    pub fn read_tail(&self, agent_id: &str, tail_lines: usize) -> Result<Vec<String>, String> {
+        validate_ai_agent_id(agent_id)?;
+        let log_path = self.paths.agent_log_path(agent_id)?;
+        match fs::read_to_string(&log_path) {
+            Ok(content) => {
+                let lines: Vec<String> = content.lines().map(str::to_owned).collect();
+                if tail_lines == 0 || lines.len() <= tail_lines {
+                    Ok(lines)
+                } else {
+                    Ok(lines[lines.len() - tail_lines..].to_vec())
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                let bufs = self
+                    .buffers
+                    .read()
+                    .map_err(|_| "agent log buffer poisoned".to_owned())?;
+                let lines: Vec<String> = bufs
+                    .get(agent_id)
+                    .map(|q| q.iter().cloned().collect())
+                    .unwrap_or_default();
+                if tail_lines == 0 || lines.len() <= tail_lines {
+                    Ok(lines)
+                } else {
+                    Ok(lines[lines.len() - tail_lines..].to_vec())
+                }
+            }
+            Err(err) => Err(format!(
+                "failed to read agent log '{}': {err}",
+                log_path.display()
+            )),
+        }
+    }
+}
+
+pub struct HostHandle {
+    pub host: Arc<dyn HarnessHost>,
+    pub config: HostConfig,
+    pub mode: StdRwLock<HostExecutionMode>,
+    pub pid: StdRwLock<Option<u32>>,
+    pub external_sessions: StdRwLock<HashMap<String, String>>,
+    logs: Arc<AgentLogStore>,
+}
+
+impl HostHandle {
+    pub fn new(
+        host: Arc<dyn HarnessHost>,
+        config: HostConfig,
+        info: HostStartInfo,
+        logs: Arc<AgentLogStore>,
+    ) -> Self {
+        Self {
+            host,
+            config,
+            mode: StdRwLock::new(info.mode),
+            pid: StdRwLock::new(info.pid),
+            external_sessions: StdRwLock::new(HashMap::new()),
+            logs,
+        }
+    }
+
+    pub fn pid(&self) -> Option<u32> {
+        self.host
+            .pid()
+            .or_else(|| self.pid.read().ok().and_then(|g| *g))
+    }
+
+    pub fn record_external_session(&self, session_id: &str, external_id: Option<String>) {
+        if let Some(ext) = external_id {
+            if let Ok(mut guard) = self.external_sessions.write() {
+                guard.insert(session_id.to_owned(), ext);
+            }
+        }
+    }
+
+    pub fn external_session_id(&self, session_id: &str) -> Option<String> {
+        self.external_sessions
+            .read()
+            .ok()
+            .and_then(|g| g.get(session_id).cloned())
+    }
+
+    pub fn log_line(&self, line: &str) {
+        self.logs.append_line(
+            &self.config.agent_id,
+            &format!("[{}] {line}", self.config.role.as_str()),
+        );
+    }
+}
+
+#[derive(Clone)]
+pub struct CaptainSlotState {
+    pub project_name: String,
+    pub harness: HarnessKind,
+    pub role_label: String,
+    pub is_leader: bool,
+    pub model: Option<String>,
+    pub sub_model: Option<String>,
+    pub workspace_path: PathBuf,
+    pub branch_name: String,
+    pub credentials_path: PathBuf,
+    pub memory_context_summary: Value,
+    pub captain_session_id: Option<String>,
+    pub captain_external_session_id: Option<String>,
+    pub captain_turn_active: bool,
+    pub paused: bool,
+    pub wakeup_queue: VecDeque<String>,
+}
+
+pub type DrainedAgentSlot = (String, Option<Arc<HostHandle>>, Option<Arc<HostHandle>>);
+
+struct AgentHostSlot {
+    captain: Option<Arc<HostHandle>>,
+    subagent: Option<Arc<HostHandle>>,
+    state: CaptainSlotState,
+}
+
+pub struct HostRegistry {
+    factory: Arc<DefaultHostFactory>,
+    logs: Arc<AgentLogStore>,
+    slots: StdRwLock<HashMap<String, AgentHostSlot>>,
+    host_mode_off: AtomicBool,
+}
+
+impl HostRegistry {
+    pub fn new(factory: Arc<DefaultHostFactory>, logs: Arc<AgentLogStore>) -> Self {
+        Self {
+            factory,
+            logs,
+            slots: StdRwLock::new(HashMap::new()),
+            host_mode_off: AtomicBool::new(false),
+        }
+    }
+
+    pub fn factory(&self) -> &Arc<DefaultHostFactory> {
+        &self.factory
+    }
+
+    pub fn register_override(&self, kind: HarnessKind, builder: HostBuilderFn) {
+        self.factory.register_override(kind, builder);
+    }
+
+    pub fn set_host_mode_off(&self, off: bool) {
+        self.host_mode_off.store(off, Ordering::SeqCst);
+    }
+
+    pub fn is_host_mode_off(&self) -> bool {
+        self.host_mode_off.load(Ordering::SeqCst) || is_host_mode_off_env()
+    }
+
+    pub fn logs(&self) -> &Arc<AgentLogStore> {
+        &self.logs
+    }
+
+    pub fn create_host(&self, kind: HarnessKind, role: HostRole) -> Arc<dyn HarnessHost> {
+        self.factory.create(kind, role)
+    }
+
+    pub fn insert_slot(
+        &self,
+        agent_id: &str,
+        captain: Arc<HostHandle>,
+        subagent: Arc<HostHandle>,
+        state: CaptainSlotState,
+    ) {
+        if let Ok(mut guard) = self.slots.write() {
+            guard.insert(
+                agent_id.to_owned(),
+                AgentHostSlot {
+                    captain: Some(captain),
+                    subagent: Some(subagent),
+                    state,
+                },
+            );
+        }
+    }
+
+    pub fn replace_host(&self, agent_id: &str, role: HostRole, handle: Arc<HostHandle>) {
+        if let Ok(mut guard) = self.slots.write() {
+            if let Some(slot) = guard.get_mut(agent_id) {
+                match role {
+                    HostRole::Captain => slot.captain = Some(handle),
+                    HostRole::Subagent => slot.subagent = Some(handle),
+                }
+            }
+        }
+    }
+
+    pub fn remove_slot(
+        &self,
+        agent_id: &str,
+    ) -> (Option<Arc<HostHandle>>, Option<Arc<HostHandle>>) {
+        if let Ok(mut guard) = self.slots.write() {
+            if let Some(slot) = guard.remove(agent_id) {
+                return (slot.captain, slot.subagent);
+            }
+        }
+        (None, None)
+    }
+
+    pub fn captain_host(&self, agent_id: &str) -> Option<Arc<HostHandle>> {
+        self.slots
+            .read()
+            .ok()
+            .and_then(|g| g.get(agent_id).and_then(|s| s.captain.clone()))
+    }
+
+    pub fn subagent_host(&self, agent_id: &str) -> Option<Arc<HostHandle>> {
+        self.slots
+            .read()
+            .ok()
+            .and_then(|g| g.get(agent_id).and_then(|s| s.subagent.clone()))
+    }
+
+    pub fn slot_state(&self, agent_id: &str) -> Option<CaptainSlotState> {
+        self.slots
+            .read()
+            .ok()
+            .and_then(|g| g.get(agent_id).map(|s| s.state.clone()))
+    }
+
+    pub fn is_captain_running(&self, agent_id: &str) -> bool {
+        self.captain_host(agent_id)
+            .is_some_and(|h| h.host.is_alive())
+    }
+
+    pub fn is_subagent_running(&self, agent_id: &str) -> bool {
+        self.subagent_host(agent_id)
+            .is_some_and(|h| h.host.is_alive())
+    }
+
+    pub fn is_any_host_registered(&self, agent_id: &str) -> bool {
+        self.slots
+            .read()
+            .ok()
+            .is_some_and(|g| g.contains_key(agent_id))
+    }
+
+    pub fn subagent_pid(&self, agent_id: &str) -> Option<u32> {
+        self.subagent_host(agent_id).and_then(|h| h.pid())
+    }
+
+    pub fn set_captain_session(
+        &self,
+        agent_id: &str,
+        session_id: Option<String>,
+        external_session_id: Option<String>,
+        turn_active: bool,
+    ) {
+        if let Ok(mut guard) = self.slots.write() {
+            if let Some(slot) = guard.get_mut(agent_id) {
+                if let Some(sid) = session_id {
+                    slot.state.captain_session_id = Some(sid);
+                }
+                if external_session_id.is_some() {
+                    slot.state.captain_external_session_id = external_session_id;
+                }
+                slot.state.captain_turn_active = turn_active;
+            }
+        }
+    }
+
+    pub fn enqueue_or_claim_captain_turn(&self, agent_id: &str, prompt: String) -> Option<String> {
+        let mut guard = self.slots.write().ok()?;
+        let slot = guard.get_mut(agent_id)?;
+        if slot.state.paused || slot.state.captain_turn_active {
+            if slot.state.wakeup_queue.len() >= 128 {
+                slot.state.wakeup_queue.pop_front();
+            }
+            slot.state.wakeup_queue.push_back(prompt);
+            return None;
+        }
+        slot.state.captain_turn_active = true;
+        if slot.state.wakeup_queue.is_empty() {
+            Some(prompt)
+        } else {
+            slot.state.wakeup_queue.push_back(prompt);
+            slot.state.wakeup_queue.pop_front()
+        }
+    }
+
+    pub fn requeue_captain_wakeup_front(&self, agent_id: &str, prompt: String) {
+        if let Ok(mut guard) = self.slots.write() {
+            if let Some(slot) = guard.get_mut(agent_id) {
+                if slot.state.wakeup_queue.len() >= 128 {
+                    slot.state.wakeup_queue.pop_back();
+                }
+                slot.state.wakeup_queue.push_front(prompt);
+                slot.state.captain_turn_active = false;
+            }
+        }
+    }
+
+    pub fn clear_captain_turn_active(&self, agent_id: &str) {
+        if let Ok(mut guard) = self.slots.write() {
+            if let Some(slot) = guard.get_mut(agent_id) {
+                slot.state.captain_turn_active = false;
+            }
+        }
+    }
+
+    pub fn pop_next_captain_wakeup_or_idle(&self, agent_id: &str) -> Option<String> {
+        let mut guard = self.slots.write().ok()?;
+        let slot = guard.get_mut(agent_id)?;
+        if slot.state.paused {
+            slot.state.captain_turn_active = false;
+            return None;
+        }
+        if let Some(next) = slot.state.wakeup_queue.pop_front() {
+            slot.state.captain_turn_active = true;
+            Some(next)
+        } else {
+            slot.state.captain_turn_active = false;
+            None
+        }
+    }
+
+    pub fn claim_next_idle_captain_wakeup(&self, agent_id: &str) -> Option<String> {
+        let mut guard = self.slots.write().ok()?;
+        let slot = guard.get_mut(agent_id)?;
+        if slot.state.paused || slot.state.captain_turn_active {
+            return None;
+        }
+        if let Some(next) = slot.state.wakeup_queue.pop_front() {
+            slot.state.captain_turn_active = true;
+            Some(next)
+        } else {
+            None
+        }
+    }
+
+    pub fn resume_project_with_buffered_wakeups(
+        &self,
+        project_name: &str,
+        buffered: Vec<(String, String)>,
+    ) -> Vec<String> {
+        let mut affected = Vec::new();
+        if let Ok(mut guard) = self.slots.write() {
+            for (agent_id, prompt) in buffered {
+                if let Some(slot) = guard.get_mut(&agent_id) {
+                    if slot.state.project_name == project_name
+                        && slot.captain.as_ref().is_some_and(|h| h.host.is_alive())
+                    {
+                        if slot.state.wakeup_queue.len() >= 128 {
+                            slot.state.wakeup_queue.pop_front();
+                        }
+                        slot.state.wakeup_queue.push_back(prompt);
+                    }
+                }
+            }
+            for (agent_id, slot) in guard.iter_mut() {
+                if slot.state.project_name == project_name {
+                    slot.state.paused = false;
+                    affected.push(agent_id.clone());
+                }
+            }
+        }
+        affected
+    }
+
+    pub fn set_project_paused(&self, project_name: &str, paused: bool) -> Vec<String> {
+        let mut affected = Vec::new();
+        if let Ok(mut guard) = self.slots.write() {
+            for (agent_id, slot) in guard.iter_mut() {
+                if slot.state.project_name == project_name {
+                    slot.state.paused = paused;
+                    affected.push(agent_id.clone());
+                }
+            }
+        }
+        affected
+    }
+
+    pub fn drain_project_agents(&self, project_name: &str) -> Vec<DrainedAgentSlot> {
+        let mut out = Vec::new();
+        if let Ok(mut guard) = self.slots.write() {
+            let keys: Vec<String> = guard
+                .iter()
+                .filter(|(_, slot)| slot.state.project_name == project_name)
+                .map(|(k, _)| k.clone())
+                .collect();
+            for key in keys {
+                if let Some(slot) = guard.remove(&key) {
+                    out.push((key, slot.captain, slot.subagent));
+                }
+            }
+        }
+        out
+    }
+
+    pub fn drain_all(&self) -> Vec<DrainedAgentSlot> {
+        let mut out = Vec::new();
+        if let Ok(mut guard) = self.slots.write() {
+            for (k, slot) in guard.drain() {
+                out.push((k, slot.captain, slot.subagent));
+            }
+        }
+        out
+    }
+
+    pub fn active_agent_ids(&self) -> Vec<String> {
+        self.slots
+            .read()
+            .map(|g| g.keys().cloned().collect())
+            .unwrap_or_default()
+    }
+}
+
+#[derive(Default)]
+struct PausedWakeupState {
+    paused_projects: HashSet<String>,
+    buffered: HashMap<String, Vec<(String, String)>>,
+}
+
+pub struct CaptainWakeupDispatcher {
+    registry: Arc<HostRegistry>,
+    logs: Arc<AgentLogStore>,
+    cp: StdRwLock<Option<ControlPlaneHandle>>,
+    watchdog: OnceLock<std::sync::Weak<Watchdog>>,
+    paused_state: StdMutex<PausedWakeupState>,
+}
+
+impl CaptainWakeupDispatcher {
+    pub fn new(registry: Arc<HostRegistry>, logs: Arc<AgentLogStore>) -> Self {
+        Self {
+            registry,
+            logs,
+            cp: StdRwLock::new(None),
+            watchdog: OnceLock::new(),
+            paused_state: StdMutex::new(PausedWakeupState::default()),
+        }
+    }
+
+    pub fn attach_control_plane(&self, cp: ControlPlaneHandle) {
+        if let Ok(mut guard) = self.cp.write() {
+            *guard = Some(cp);
+        }
+    }
+
+    pub fn attach_watchdog(&self, watchdog: Arc<Watchdog>) {
+        let _ = self.watchdog.set(Arc::downgrade(&watchdog));
+    }
+
+    pub fn clear_runtime_refs(&self) {
+        if let Ok(mut guard) = self.cp.write() {
+            *guard = None;
+        }
+    }
+
+    fn cp(&self) -> Option<ControlPlaneHandle> {
+        self.cp.read().ok().and_then(|g| g.clone())
+    }
+
+    fn watchdog(&self) -> Option<Arc<Watchdog>> {
+        self.watchdog.get().and_then(|w| w.upgrade())
+    }
+
+    pub fn on_project_paused(&self, project_name: &str) {
+        if let Ok(mut state) = self.paused_state.lock() {
+            state.paused_projects.insert(project_name.to_owned());
+        }
+    }
+
+    pub fn pause_project(&self, project_name: &str) -> Vec<String> {
+        if let Ok(mut state) = self.paused_state.lock() {
+            state.paused_projects.insert(project_name.to_owned());
+            return self.registry.set_project_paused(project_name, true);
+        }
+        self.registry.set_project_paused(project_name, true)
+    }
+
+    pub fn transfer_paused_buffer_and_unpause(&self, project_name: &str) -> Vec<String> {
+        if let Ok(mut state) = self.paused_state.lock() {
+            let buffered = state.buffered.remove(project_name).unwrap_or_default();
+            let affected = self
+                .registry
+                .resume_project_with_buffered_wakeups(project_name, buffered);
+            state.paused_projects.remove(project_name);
+            return affected;
+        }
+        self.registry.set_project_paused(project_name, false)
+    }
+
+    pub async fn drain_resumed_project(&self, project_name: &str) {
+        let wd = self.watchdog();
+        let cp = self.cp();
+        for agent_id in self.registry.active_agent_ids() {
+            let Some(state) = self.registry.slot_state(&agent_id) else {
+                continue;
+            };
+            if state.project_name != project_name || state.paused || state.captain_turn_active {
+                continue;
+            }
+            let Some(cur_handle) = self.registry.captain_host(&agent_id) else {
+                continue;
+            };
+            if !cur_handle.host.is_alive() {
+                continue;
+            }
+            let Some(session_id) = state.captain_session_id else {
+                continue;
+            };
+            if let Some(next) = self.registry.claim_next_idle_captain_wakeup(&agent_id) {
+                deliver_claimed_or_queued_captain_prompts(
+                    &self.registry,
+                    &self.logs,
+                    wd.as_ref(),
+                    cp.as_ref(),
+                    &agent_id,
+                    &cur_handle,
+                    &session_id,
+                    Some(next),
+                    false,
+                )
+                .await;
+            }
+        }
+    }
+
+    pub async fn on_project_resumed(&self, project_name: &str) {
+        self.transfer_paused_buffer_and_unpause(project_name);
+        self.drain_resumed_project(project_name).await;
+    }
+
+    pub fn clear_project_pause_state(&self, project_name: &str) {
+        if let Ok(mut state) = self.paused_state.lock() {
+            state.paused_projects.remove(project_name);
+            state.buffered.remove(project_name);
+        }
+    }
+
+    pub async fn on_project_aborted(&self, project_name: &str) {
+        self.clear_project_pause_state(project_name);
+    }
+
+    fn buffer_if_paused(&self, agent_id: &str, project_name: &str, prompt: &str) -> bool {
+        if let Ok(mut state) = self.paused_state.lock() {
+            if state.paused_projects.contains(project_name) {
+                let entries = state.buffered.entry(project_name.to_owned()).or_default();
+                if entries.len() < 256 {
+                    entries.push((agent_id.to_owned(), prompt.to_owned()));
+                }
+                return true;
+            }
+        }
+        false
+    }
+
+    fn buffer_or_enqueue_captain_turn(
+        &self,
+        agent_id: &str,
+        project_name: &str,
+        prompt: String,
+    ) -> Option<String> {
+        let mut state = self.paused_state.lock().ok()?;
+        if state.paused_projects.contains(project_name) {
+            let entries = state.buffered.entry(project_name.to_owned()).or_default();
+            if entries.len() < 256 {
+                entries.push((agent_id.to_owned(), prompt));
+            }
+            return None;
+        }
+        self.registry
+            .enqueue_or_claim_captain_turn(agent_id, prompt)
+    }
+
+    pub async fn deliver_prompt(&self, agent_id: &str, project_name: &str, prompt: String) {
+        let Some(initial_handle) = self.registry.captain_host(agent_id) else {
+            return;
+        };
+        if !initial_handle.host.is_alive() {
+            return;
+        }
+        if self.buffer_if_paused(agent_id, project_name, &prompt) {
+            return;
+        }
+        if let Some(cp) = self.cp() {
+            match cp.get_agent(agent_id).await {
+                Ok(agent) => {
+                    if matches!(
+                        agent.lifecycle_status.as_str(),
+                        "degraded" | "failed" | "stopped"
+                    ) {
+                        return;
+                    }
+                }
+                Err(_) => return,
+            }
+        }
+        let Some(handle) = self.registry.captain_host(agent_id) else {
+            return;
+        };
+        if !Arc::ptr_eq(&handle, &initial_handle) || !handle.host.is_alive() {
+            return;
+        }
+        let Some(to_send) = self.buffer_or_enqueue_captain_turn(agent_id, project_name, prompt)
+        else {
+            return;
+        };
+        let Some(cur_handle) = self.registry.captain_host(agent_id) else {
+            self.registry.clear_captain_turn_active(agent_id);
+            return;
+        };
+        if !Arc::ptr_eq(&cur_handle, &handle) || !cur_handle.host.is_alive() {
+            self.registry.clear_captain_turn_active(agent_id);
+            return;
+        }
+        let Some(session_id) = self
+            .registry
+            .slot_state(agent_id)
+            .and_then(|s| s.captain_session_id)
+        else {
+            self.registry.clear_captain_turn_active(agent_id);
+            return;
+        };
+
+        let wd = self.watchdog();
+        let cp = self.cp();
+        deliver_claimed_or_queued_captain_prompts(
+            &self.registry,
+            &self.logs,
+            wd.as_ref(),
+            cp.as_ref(),
+            agent_id,
+            &cur_handle,
+            &session_id,
+            Some(to_send),
+            false,
+        )
+        .await;
+    }
+
+    pub async fn handle_project_event(&self, ev: ProjectEvent) {
+        let mut dispatches: Vec<(String, String)> = Vec::new();
+        match ev.kind.as_str() {
+            "human_message" => {
+                if let Some(ref leader_id) = ev.agent_id {
+                    let text = ev.payload["payload"].to_string();
+                    dispatches.push((
+                        leader_id.clone(),
+                        format!(
+                            "New human message from ID 0 in project '{}': {text}\nCall `receive` to inspect and handle.",
+                            ev.project_name
+                        ),
+                    ));
+                }
+            }
+            "question_answered" => {
+                if let Some(ref leader_id) = ev.agent_id {
+                    let qid = ev.payload["question_id"].as_str().unwrap_or("");
+                    dispatches.push((
+                        leader_id.clone(),
+                        format!(
+                            "Human answered question '{qid}' in project '{}'. Call `receive` / `question_status` to process the answer.",
+                            ev.project_name
+                        ),
+                    ));
+                }
+            }
+            "agent_message" => {
+                let sender = ev.payload["sender"].as_str().unwrap_or("");
+                if let Some(targets) = ev.payload["targets"].as_array() {
+                    for target in targets {
+                        if let Some(tid) = target.as_str() {
+                            if tid != "0" && tid != sender {
+                                dispatches.push((
+                                    tid.to_owned(),
+                                    format!(
+                                        "New peer message from agent {sender} in project '{}'. Call `receive` to read and respond.",
+                                        ev.project_name
+                                    ),
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+            "meeting_created" => {
+                let creator = ev.payload["creator"].as_str().unwrap_or("");
+                let mid = ev.payload["meeting_id"].as_str().unwrap_or("");
+                if let Some(participants) = ev.payload["participants"].as_array() {
+                    for p in participants {
+                        if let Some(pid) = p.as_str() {
+                            if pid != "0" && pid != creator {
+                                dispatches.push((
+                                    pid.to_owned(),
+                                    format!(
+                                        "Meeting '{mid}' created by agent {creator} in project '{}'. Call `meeting_status` / `meeting_ready`.",
+                                        ev.project_name
+                                    ),
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+            "meeting_phase_changed" => {
+                let mid = ev.payload["meeting_id"].as_str().unwrap_or("");
+                let phase = ev.payload["phase"].as_str().unwrap_or("");
+                if let Some(participants) = ev.payload["participants"].as_array() {
+                    for p in participants {
+                        if let Some(pid) = p.as_str() {
+                            if pid != "0" {
+                                dispatches.push((
+                                    pid.to_owned(),
+                                    format!(
+                                        "Meeting '{mid}' transitioned to phase '{phase}' in project '{}'. Call `meeting_status` / `meeting_summaries`.",
+                                        ev.project_name
+                                    ),
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+            "subagent_completed" | "subagent_failed" => {
+                if let Some(ref captain_id) = ev.agent_id {
+                    let sid = ev.payload["subagent_id"].as_str().unwrap_or("");
+                    let status = ev.payload["status"].as_str().unwrap_or(ev.kind.as_str());
+                    dispatches.push((
+                        captain_id.clone(),
+                        format!(
+                            "Subagent '{sid}' finished with status '{status}' in project '{}'. Call `subagent_output` for details.",
+                            ev.project_name
+                        ),
+                    ));
+                }
+            }
+            _ => {}
+        }
+
+        for (agent_id, prompt) in dispatches {
+            self.deliver_prompt(&agent_id, &ev.project_name, prompt)
+                .await;
+        }
+    }
+
+    pub async fn run_loop(
+        self: Arc<Self>,
+        mut rx: broadcast::Receiver<ProjectEvent>,
+        mut shutdown_rx: watch::Receiver<bool>,
+    ) {
+        loop {
+            if *shutdown_rx.borrow() {
+                break;
+            }
+            tokio::select! {
+                _ = shutdown_rx.changed() => {
+                    if *shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+                res = rx.recv() => match res {
+                    Ok(ev) => {
+                        self.handle_project_event(ev).await;
+                    }
+                    Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                        if let Some(aid) = self.registry.active_agent_ids().first() {
+                            self.logs.append_line(aid, &format!("[wakeup] EventBus lagged by {skipped} events"));
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        }
+    }
+}
+
+pub struct LiveOrchestratorHooks {
+    paths: ManagedPaths,
+    logs: Arc<AgentLogStore>,
+    registry: Arc<HostRegistry>,
+    subagents: Arc<SubagentManager>,
+    watchdog: Arc<Watchdog>,
+    wakeups: Arc<CaptainWakeupDispatcher>,
+    cp: StdRwLock<Option<ControlPlaneHandle>>,
+    exec: StdRwLock<Option<Arc<ExecManager>>>,
+    started: AtomicBool,
+    internal_shutdown_tx: watch::Sender<bool>,
+    runtime_tasks: AsyncMutex<Vec<tokio::task::JoinHandle<()>>>,
+    listener_tasks: StdMutex<Vec<tokio::task::JoinHandle<()>>>,
+}
+
+impl Drop for LiveOrchestratorHooks {
+    fn drop(&mut self) {
+        let _ = self.internal_shutdown_tx.send(true);
+    }
+}
+
+impl LiveOrchestratorHooks {
+    pub fn new(paths: ManagedPaths) -> Arc<Self> {
+        Self::with_config(
+            paths,
+            Arc::new(DefaultHostFactory::new()),
+            WatchdogConfig::from_env(),
+        )
+    }
+
+    pub fn with_config(
+        paths: ManagedPaths,
+        factory: Arc<DefaultHostFactory>,
+        watchdog_config: WatchdogConfig,
+    ) -> Arc<Self> {
+        let logs = Arc::new(AgentLogStore::new(paths.clone()));
+        let registry = Arc::new(HostRegistry::new(factory, logs.clone()));
+        let subagents = Arc::new(SubagentManager::new(registry.clone(), logs.clone()));
+        let watchdog = Arc::new(Watchdog::new(
+            watchdog_config,
+            registry.clone(),
+            logs.clone(),
+        ));
+        let wakeups = Arc::new(CaptainWakeupDispatcher::new(registry.clone(), logs.clone()));
+
+        let (internal_shutdown_tx, _) = watch::channel(false);
+        subagents.attach_watchdog(watchdog.clone());
+        watchdog.attach_self(watchdog.clone());
+        watchdog.attach_subagent_manager(subagents.clone());
+        watchdog.attach_shutdown_tx(internal_shutdown_tx.clone());
+        wakeups.attach_watchdog(watchdog.clone());
+
+        Arc::new(Self {
+            paths,
+            logs,
+            registry,
+            subagents,
+            watchdog,
+            wakeups,
+            cp: StdRwLock::new(None),
+            exec: StdRwLock::new(None),
+            started: AtomicBool::new(false),
+            internal_shutdown_tx,
+            runtime_tasks: AsyncMutex::new(Vec::new()),
+            listener_tasks: StdMutex::new(Vec::new()),
+        })
+    }
+
+    fn cp(&self) -> Option<ControlPlaneHandle> {
+        self.cp.read().ok().and_then(|g| g.clone())
+    }
+
+    fn exec(&self) -> Option<Arc<ExecManager>> {
+        self.exec.read().ok().and_then(|g| g.clone())
+    }
+
+    pub fn registry(&self) -> &Arc<HostRegistry> {
+        &self.registry
+    }
+
+    pub fn subagents(&self) -> &Arc<SubagentManager> {
+        &self.subagents
+    }
+
+    pub fn watchdog(&self) -> &Arc<Watchdog> {
+        &self.watchdog
+    }
+
+    pub fn wakeups(&self) -> &Arc<CaptainWakeupDispatcher> {
+        &self.wakeups
+    }
+
+    pub fn logs(&self) -> &Arc<AgentLogStore> {
+        &self.logs
+    }
+
+    pub fn paths(&self) -> &ManagedPaths {
+        &self.paths
+    }
+
+    pub fn register_host_override(&self, kind: HarnessKind, builder: HostBuilderFn) {
+        self.registry.register_override(kind, builder);
+    }
+
+    pub fn set_host_mode_off(&self, off: bool) {
+        self.registry.set_host_mode_off(off);
+    }
+
+    fn build_host_configs(
+        &self,
+        ctx: &HireLaunchContext,
+        state_dir: &Path,
+        admin_token: Option<String>,
+    ) -> (HostConfig, HostConfig) {
+        let mcp_bin = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("agent-channel"));
+        let daemon_api_base = std::env::var("MPA_DAEMON_API_BASE")
+            .ok()
+            .filter(|v| !v.is_empty());
+        let admin_sock = state_dir.join("admin.sock");
+
+        let mut channel_env = BTreeMap::new();
+        channel_env.insert("AGENT_CHANNEL_ID".into(), ctx.agent_id.clone());
+        channel_env.insert(
+            "AGENT_CHANNEL_STATE_DIR".into(),
+            state_dir.display().to_string(),
+        );
+        channel_env.insert(
+            "AGENT_CHANNEL_CREDENTIALS_FILE".into(),
+            ctx.credentials_path.display().to_string(),
+        );
+        if let Ok(raw) = fs::read_to_string(&ctx.credentials_path) {
+            if let Ok(val) = serde_json::from_str::<Value>(&raw) {
+                if let Some(tok) = val["token"].as_str().filter(|s| !s.is_empty()) {
+                    channel_env.insert("AGENT_CHANNEL_TOKEN".into(), tok.to_owned());
+                }
+            }
+        }
+
+        let captain_cfg = HostConfig {
+            harness: ctx.harness,
+            role: HostRole::Captain,
+            agent_id: ctx.agent_id.clone(),
+            project: ctx.project_name.clone(),
+            working_dir: ctx.workspace_path.clone(),
+            state_dir: state_dir.to_path_buf(),
+            data_dir: self.paths.data_root.clone(),
+            model: ctx.model.clone(),
+            sub_model: ctx.sub_model.clone(),
+            session_nonce: Some(ctx.session_nonce.clone()),
+            daemon_api_base: daemon_api_base.clone(),
+            admin_socket: Some(admin_sock),
+            admin_token,
+            mcp_bin: mcp_bin.clone(),
+            exec_socket: None,
+            channel_env,
+        };
+
+        let subagent_cfg = HostConfig {
+            harness: ctx.harness,
+            role: HostRole::Subagent,
+            agent_id: ctx.agent_id.clone(),
+            project: ctx.project_name.clone(),
+            working_dir: ctx.workspace_path.clone(),
+            state_dir: state_dir.to_path_buf(),
+            data_dir: self.paths.data_root.clone(),
+            model: ctx.sub_model.clone(),
+            sub_model: ctx.sub_model.clone(),
+            session_nonce: None,
+            daemon_api_base: None,
+            admin_socket: None,
+            admin_token: None,
+            mcp_bin,
+            exec_socket: Some(state_dir.join(crate::orchestrator::exec::EXEC_SOCK_FILE)),
+            channel_env: BTreeMap::new(),
+        };
+
+        (captain_cfg, subagent_cfg)
+    }
+
+    fn build_captain_system_prompt(ctx: &HireLaunchContext) -> String {
+        format!(
+            "You are MPA Captain Agent ID {} in project '{}' (role='{}', is_leader={}, branch='{}').\n\
+             Direct file R/W and native shell tools are disabled for Captain; use `agent-channel`, `mpa-subagent` (`subagent_spawn`/`status`/`output`/`cancel`), and read-only metadata tools (`repo_git_status`, `repo_git_log`, `repo_tree`).\n\
+             Delegate code reading to `reader` subagents and code/test execution to `worker` subagents.\n\
+             MemOS hire context summary: {}",
+            ctx.agent_id,
+            ctx.project_name,
+            ctx.role,
+            ctx.is_leader,
+            ctx.branch_name,
+            ctx.memory_context_summary
+        )
+    }
+
+    fn spawn_captain_event_listener(
+        &self,
+        agent_id: String,
+        project_name: String,
+        handle: Arc<HostHandle>,
+    ) {
+        let jh = spawn_captain_event_listener_parts(
+            agent_id,
+            project_name,
+            handle,
+            self.registry.clone(),
+            self.watchdog.clone(),
+            self.logs.clone(),
+            self.cp(),
+            Some(self.internal_shutdown_tx.subscribe()),
+        );
+        if let Ok(mut guard) = self.listener_tasks.lock() {
+            guard.retain(|h| !h.is_finished());
+            guard.push(jh);
+        }
+    }
+
+    pub fn spawn_runtime_tasks(&self, external_shutdown: watch::Receiver<bool>) {
+        if self.started.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let (combined_tx, combined_rx) = watch::channel(false);
+        let mut int_rx = self.internal_shutdown_tx.subscribe();
+        let mut ext_rx = external_shutdown;
+        let mut handles = Vec::new();
+        handles.push(tokio::spawn(async move {
+            loop {
+                if *int_rx.borrow() || *ext_rx.borrow() {
+                    let _ = combined_tx.send(true);
+                    break;
+                }
+                tokio::select! {
+                    _ = int_rx.changed() => {
+                        if *int_rx.borrow() {
+                            let _ = combined_tx.send(true);
+                            break;
+                        }
+                    }
+                    _ = ext_rx.changed() => {
+                        if *ext_rx.borrow() {
+                            let _ = combined_tx.send(true);
+                            break;
+                        }
+                    }
+                }
+            }
+        }));
+
+        let wd = self.watchdog.clone();
+        let wd_rx = combined_rx.clone();
+        handles.push(tokio::spawn(async move {
+            wd.run_loop(wd_rx).await;
+        }));
+
+        if let Some(cp) = self.cp() {
+            let wakeups = self.wakeups.clone();
+            let ev_rx = cp.subscribe_events();
+            handles.push(tokio::spawn(async move {
+                wakeups.run_loop(ev_rx, combined_rx).await;
+            }));
+        }
+        if let Ok(mut guard) = self.runtime_tasks.try_lock() {
+            guard.extend(handles);
+        }
+    }
+
+    async fn launch_live_hosts_for_context(&self, ctx: &HireLaunchContext) -> Result<bool, String> {
+        if self.registry.is_host_mode_off() {
+            return Ok(false);
+        }
+        let captain_host = self.registry.create_host(ctx.harness, HostRole::Captain);
+        let subagent_host = self.registry.create_host(ctx.harness, HostRole::Subagent);
+        if !captain_host.capabilities().implemented || !subagent_host.capabilities().implemented {
+            return Ok(false);
+        }
+
+        let state_dir = self
+            .cp()
+            .map(|c| c.state_dir().to_path_buf())
+            .unwrap_or_else(|| self.paths.data_root.clone());
+        let admin_token = fs::read_to_string(state_dir.join("admin.token"))
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+
+        let (captain_cfg, subagent_cfg) = self.build_host_configs(ctx, &state_dir, admin_token);
+        captain_cfg.validate().map_err(|e| e.to_string())?;
+        subagent_cfg.validate().map_err(|e| e.to_string())?;
+
+        let captain_info = captain_host
+            .start_host(&captain_cfg)
+            .await
+            .map_err(|e| format!("failed to start captain host: {e}"))?;
+        let subagent_info = match subagent_host.start_host(&subagent_cfg).await {
+            Ok(info) => info,
+            Err(err) => {
+                let _ = captain_host.stop_host().await;
+                return Err(format!("failed to start subagent host: {err}"));
+            }
+        };
+
+        let captain_handle = Arc::new(HostHandle::new(
+            captain_host.clone(),
+            captain_cfg,
+            captain_info.clone(),
+            self.logs.clone(),
+        ));
+        let subagent_handle = Arc::new(HostHandle::new(
+            subagent_host.clone(),
+            subagent_cfg,
+            subagent_info.clone(),
+            self.logs.clone(),
+        ));
+
+        let captain_session_id = format!("cap-{}-{}", ctx.agent_id, now_ms());
+        let slot_state = CaptainSlotState {
+            project_name: ctx.project_name.clone(),
+            harness: ctx.harness,
+            role_label: ctx.role.clone(),
+            is_leader: ctx.is_leader,
+            model: ctx.model.clone(),
+            sub_model: ctx.sub_model.clone(),
+            workspace_path: ctx.workspace_path.clone(),
+            branch_name: ctx.branch_name.clone(),
+            credentials_path: ctx.credentials_path.clone(),
+            memory_context_summary: ctx.memory_context_summary.clone(),
+            captain_session_id: Some(captain_session_id.clone()),
+            captain_external_session_id: None,
+            captain_turn_active: true,
+            paused: false,
+            wakeup_queue: VecDeque::new(),
+        };
+
+        self.registry.insert_slot(
+            &ctx.agent_id,
+            captain_handle.clone(),
+            subagent_handle.clone(),
+            slot_state,
+        );
+
+        let initial_prompt = format!(
+            "You are hired as '{}' (leader={}) on project '{}'. Inspect project state via `project_info`/`project_peers` and await or process work.",
+            ctx.role, ctx.is_leader, ctx.project_name
+        );
+        let cap_spec = SessionSpec {
+            session_id: captain_session_id.clone(),
+            role: HostRole::Captain,
+            subagent_role: None,
+            model: ctx.model.clone(),
+            system_prompt: Self::build_captain_system_prompt(ctx),
+            initial_prompt: initial_prompt.clone(),
+            working_dir: ctx.workspace_path.clone(),
+            resume_from: None,
+        };
+
+        self.spawn_captain_event_listener(
+            ctx.agent_id.clone(),
+            ctx.project_name.clone(),
+            captain_handle.clone(),
+        );
+        self.subagents.spawn_subagent_event_listener(
+            &ctx.agent_id,
+            subagent_handle.clone(),
+            Some(self.internal_shutdown_tx.subscribe()),
+        );
+
+        let started_session = match captain_host.start_session(&cap_spec).await {
+            Ok(info) => info,
+            Err(err) => {
+                self.registry.remove_slot(&ctx.agent_id);
+                let _ = captain_host.stop_host().await;
+                let _ = subagent_host.stop_host().await;
+                return Err(format!("failed to start captain session: {err}"));
+            }
+        };
+
+        let slot_matches = self
+            .registry
+            .captain_host(&ctx.agent_id)
+            .is_some_and(|cur| Arc::ptr_eq(&cur, &captain_handle));
+        if !slot_matches {
+            return Ok(true);
+        }
+        let turn_still_active = self
+            .registry
+            .slot_state(&ctx.agent_id)
+            .is_some_and(|s| s.captain_turn_active);
+
+        captain_handle.record_external_session(
+            &started_session.session_id,
+            started_session.external_session_id.clone(),
+        );
+        self.registry.set_captain_session(
+            &ctx.agent_id,
+            Some(started_session.session_id.clone()),
+            started_session.external_session_id.clone(),
+            turn_still_active,
+        );
+
+        if let Some(cp) = self.cp() {
+            let cap_pid = captain_handle.pid().map(i64::from);
+            let sub_pid = subagent_handle.pid().map(i64::from);
+            let target_status = if turn_still_active { "running" } else { "idle" };
+            let _ = cp
+                .update_agent_host_runtime(
+                    &ctx.agent_id,
+                    Some(target_status),
+                    Some(cap_pid),
+                    Some(sub_pid),
+                    Some(Some(started_session.session_id.clone())),
+                    Some(None),
+                    Some(0),
+                    Some(None),
+                    Some(now_ms()),
+                )
+                .await;
+            let post_turn_active = self
+                .registry
+                .slot_state(&ctx.agent_id)
+                .is_some_and(|s| s.captain_turn_active);
+            if !post_turn_active && turn_still_active {
+                let _ = cp
+                    .update_agent_host_runtime_if_active(
+                        &ctx.agent_id,
+                        Some("idle"),
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                    )
+                    .await;
+            }
+        }
+
+        if self
+            .registry
+            .captain_host(&ctx.agent_id)
+            .is_some_and(|cur| Arc::ptr_eq(&cur, &captain_handle))
+        {
+            self.watchdog.register_captain(
+                &ctx.agent_id,
+                &ctx.project_name,
+                &started_session.session_id,
+                started_session.external_session_id.clone(),
+                &initial_prompt,
+                ctx.is_leader,
+            );
+            let final_turn_active = self
+                .registry
+                .slot_state(&ctx.agent_id)
+                .is_some_and(|s| s.captain_turn_active);
+            if !final_turn_active {
+                self.watchdog
+                    .set_captain_turn_active(&ctx.agent_id, false, None);
+            }
+        }
+
+        Ok(true)
+    }
+}
+
+impl OrchestratorHooks for LiveOrchestratorHooks {
+    fn attach_control_plane(&self, cp: ControlPlaneHandle) {
+        if let Ok(mut guard) = self.cp.write() {
+            *guard = Some(cp.clone());
+        }
+        self.subagents.attach_control_plane(cp.clone());
+        self.watchdog.attach_control_plane(cp.clone());
+        self.wakeups.attach_control_plane(cp);
+    }
+
+    fn attach_exec_manager(&self, exec: Arc<ExecManager>) {
+        if let Ok(mut guard) = self.exec.write() {
+            *guard = Some(exec.clone());
+        }
+        self.subagents.attach_exec_manager(exec.clone());
+        self.watchdog.attach_exec_manager(exec);
+    }
+
+    fn start_runtime(&self, shutdown_rx: watch::Receiver<bool>) {
+        self.spawn_runtime_tasks(shutdown_rx);
+    }
+
+    fn shutdown_runtime<'a>(&'a self) -> HookFuture<'a, ()> {
+        Box::pin(async move {
+            let _ = self.internal_shutdown_tx.send(true);
+            let drained = self.registry.drain_all();
+            for (agent_id, cap, sub) in drained {
+                self.watchdog.deregister_agent(&agent_id);
+                if let Some(h) = cap {
+                    let _ = h.host.stop_host().await;
+                }
+                if let Some(h) = sub {
+                    let _ = h.host.stop_host().await;
+                }
+            }
+            let tasks: Vec<tokio::task::JoinHandle<()>> = {
+                let mut guard = self.runtime_tasks.lock().await;
+                std::mem::take(&mut *guard)
+            };
+            for t in tasks {
+                let _ = t.await;
+            }
+            let cap_listeners: Vec<tokio::task::JoinHandle<()>> = {
+                let mut guard = self
+                    .listener_tasks
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                std::mem::take(&mut *guard)
+            };
+            for t in cap_listeners {
+                let _ = t.await;
+            }
+            self.watchdog.drain_listener_tasks().await;
+            self.subagents.drain_listener_tasks().await;
+            if let Ok(mut guard) = self.cp.write() {
+                *guard = None;
+            }
+            if let Ok(mut guard) = self.exec.write() {
+                *guard = None;
+            }
+            self.subagents.clear_runtime_refs();
+            self.watchdog.clear_runtime_refs();
+            self.wakeups.clear_runtime_refs();
+            Ok(())
+        })
+    }
+
+    fn on_agent_hired<'a>(&'a self, ctx: HireLaunchContext) -> HookFuture<'a, ()> {
+        Box::pin(async move {
+            self.logs.append_line(
+                &ctx.agent_id,
+                &format!(
+                    "hired agent {} into project {} (harness={} leader={} model={:?} sub_model={:?})",
+                    ctx.agent_id,
+                    ctx.project_name,
+                    ctx.harness.as_str(),
+                    ctx.is_leader,
+                    ctx.model,
+                    ctx.sub_model
+                ),
+            );
+            let launched = self.launch_live_hosts_for_context(&ctx).await?;
+            if launched {
+                self.logs.append_line(
+                    &ctx.agent_id,
+                    &format!(
+                        "started live captain+subagent hosts for agent {} (harness={})",
+                        ctx.agent_id,
+                        ctx.harness.as_str()
+                    ),
+                );
+            } else {
+                self.logs.append_line(
+                    &ctx.agent_id,
+                    &format!(
+                        "parked agent {} in offline/stub mode (harness={})",
+                        ctx.agent_id,
+                        ctx.harness.as_str()
+                    ),
+                );
+            }
+            Ok(())
+        })
+    }
+
+    fn on_agent_switched<'a>(
+        &'a self,
+        agent_id: &'a str,
+        harness: HarnessKind,
+        model: Option<&'a str>,
+        sub_model: Option<&'a str>,
+    ) -> HookFuture<'a, ()> {
+        Box::pin(async move {
+            self.logs.append_line(
+                agent_id,
+                &format!(
+                    "switched agent {agent_id} to harness={} model={model:?} sub_model={sub_model:?}",
+                    harness.as_str()
+                ),
+            );
+            let had_live = self.registry.is_any_host_registered(agent_id);
+            let prev_state = self.registry.slot_state(agent_id);
+            if had_live {
+                self.watchdog.deregister_agent(agent_id);
+                let (cap, sub) = self.registry.remove_slot(agent_id);
+                if let Some(h) = cap {
+                    let _ = h.host.stop_host().await;
+                }
+                if let Some(h) = sub {
+                    let _ = h.host.stop_host().await;
+                }
+            }
+
+            if let Some(cp) = self.cp() {
+                if let Ok(agent) = cp.get_agent(agent_id).await {
+                    if let Some(project_name) = agent.project_name.clone() {
+                        let new_harness = self.registry.create_host(harness, HostRole::Captain);
+                        if !self.registry.is_host_mode_off()
+                            && new_harness.capabilities().implemented
+                            && (had_live || self.registry.factory().has_override(harness))
+                        {
+                            let _ = cp.revoke_session_nonces(agent_id).await;
+                            let nonce_val = cp
+                                .mint_session_nonce(
+                                    agent_id,
+                                    &project_name,
+                                    "captain",
+                                    harness,
+                                    86_400_000,
+                                )
+                                .await
+                                .map_err(|e| e.to_string())?;
+                            let nonce = nonce_val["nonce"]
+                                .as_str()
+                                .ok_or_else(|| "missing minted nonce on switch".to_owned())?
+                                .to_owned();
+                            let launch_ctx = HireLaunchContext {
+                                agent_id: agent.id.clone(),
+                                project_name,
+                                harness,
+                                is_leader: agent.is_leader,
+                                role: agent.role.unwrap_or_default(),
+                                model: model.map(str::to_owned),
+                                sub_model: sub_model.map(str::to_owned),
+                                workspace_path: PathBuf::from(
+                                    agent.workspace_path.unwrap_or_default(),
+                                ),
+                                branch_name: agent.branch_name.unwrap_or_default(),
+                                session_nonce: nonce,
+                                credentials_path: PathBuf::from(agent.credentials_path),
+                                memory_context_summary: prev_state
+                                    .map(|s| s.memory_context_summary)
+                                    .unwrap_or(Value::Null),
+                            };
+                            let _ = self.launch_live_hosts_for_context(&launch_ctx).await?;
+                        } else if had_live {
+                            let _ = cp
+                                .update_agent_host_runtime(
+                                    agent_id,
+                                    Some("idle"),
+                                    Some(None),
+                                    Some(None),
+                                    Some(None),
+                                    None,
+                                    None,
+                                    None,
+                                    None,
+                                )
+                                .await;
+                        }
+                    }
+                }
+            }
+            Ok(())
+        })
+    }
+
+    fn on_agent_fired<'a>(
+        &'a self,
+        agent_id: &'a str,
+        project_name: &'a str,
+    ) -> HookFuture<'a, ()> {
+        Box::pin(async move {
+            self.watchdog.deregister_agent(agent_id);
+            let (cap, sub) = self.registry.remove_slot(agent_id);
+            if let Some(h) = cap {
+                let _ = h.host.stop_host().await;
+            }
+            if let Some(h) = sub {
+                let _ = h.host.stop_host().await;
+            }
+            if let Some(exec) = self.exec() {
+                let _ = exec.kill_jobs_for_agent(agent_id).await;
+            }
+            self.logs.append_line(
+                agent_id,
+                &format!("fired agent {agent_id} from project {project_name}"),
+            );
+            Ok(())
+        })
+    }
+
+    fn on_agent_restarted<'a>(&'a self, agent_id: &'a str) -> HookFuture<'a, ()> {
+        Box::pin(async move {
+            self.logs
+                .append_line(agent_id, &format!("restarted agent {agent_id}"));
+            let Some(cp) = self.cp() else {
+                return Ok(());
+            };
+            let agent = cp.get_agent(agent_id).await.map_err(|e| e.to_string())?;
+            let _ = cp.revoke_session_nonces(agent_id).await;
+            let Some(project_name) = agent.project_name.clone() else {
+                return Ok(());
+            };
+            let harness = agent
+                .harness
+                .as_deref()
+                .and_then(|h| HarnessKind::parse(h).ok())
+                .unwrap_or(HarnessKind::Pi);
+            let candidate = self.registry.create_host(harness, HostRole::Captain);
+            if self.registry.is_host_mode_off() || !candidate.capabilities().implemented {
+                if matches!(agent.lifecycle_status.as_str(), "degraded" | "failed") {
+                    let _ = cp
+                        .update_agent_host_runtime(
+                            agent_id,
+                            Some("idle"),
+                            None,
+                            None,
+                            None,
+                            Some(None),
+                            Some(0),
+                            None,
+                            Some(now_ms()),
+                        )
+                        .await;
+                }
+                return Ok(());
+            }
+
+            self.watchdog.deregister_agent(agent_id);
+            let (old_cap, old_sub) = self.registry.remove_slot(agent_id);
+            if let Some(h) = old_cap {
+                let _ = h.host.stop_host().await;
+            }
+            if let Some(h) = old_sub {
+                let _ = h.host.stop_host().await;
+            }
+
+            let nonce_val = cp
+                .mint_session_nonce(agent_id, &project_name, "captain", harness, 86_400_000)
+                .await
+                .map_err(|e| e.to_string())?;
+            let nonce = nonce_val["nonce"]
+                .as_str()
+                .ok_or_else(|| "missing minted nonce on restart".to_owned())?
+                .to_owned();
+            let mem_ctx = cp
+                .memory()
+                .on_agent_hire(agent_id)
+                .await
+                .ok()
+                .and_then(|s| serde_json::to_value(s).ok())
+                .unwrap_or(Value::Null);
+            let launch_ctx = HireLaunchContext {
+                agent_id: agent.id.clone(),
+                project_name: project_name.clone(),
+                harness,
+                is_leader: agent.is_leader,
+                role: agent.role.unwrap_or_default(),
+                model: agent.model.clone(),
+                sub_model: agent.sub_model.clone(),
+                workspace_path: PathBuf::from(agent.workspace_path.unwrap_or_default()),
+                branch_name: agent.branch_name.unwrap_or_default(),
+                session_nonce: nonce,
+                credentials_path: PathBuf::from(agent.credentials_path),
+                memory_context_summary: mem_ctx,
+            };
+            let _ = self.launch_live_hosts_for_context(&launch_ctx).await?;
+            cp.event_bus().publish(
+                project_name,
+                "agent_restarted",
+                Some(agent_id.to_owned()),
+                json!({ "agent_id": agent_id }),
+            );
+            Ok(())
+        })
+    }
+
+    fn on_project_paused(&self, project_name: &str) -> Result<(), String> {
+        self.watchdog.on_project_paused(project_name);
+        let affected = self.wakeups.pause_project(project_name);
+        for agent_id in affected {
+            self.logs.append_line(
+                &agent_id,
+                &format!("project '{project_name}' paused; suppressing watchdog stall checks"),
+            );
+        }
+        Ok(())
+    }
+
+    fn on_project_resumed(&self, project_name: &str) -> Result<(), String> {
+        let affected = self
+            .wakeups
+            .transfer_paused_buffer_and_unpause(project_name);
+        self.watchdog.on_project_resumed(project_name);
+        for agent_id in affected {
+            self.logs.append_line(
+                &agent_id,
+                &format!(
+                    "project '{project_name}' resumed; refreshing heartbeat & draining wakeups"
+                ),
+            );
+        }
+        let wakeups = self.wakeups.clone();
+        let proj = project_name.to_owned();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                wakeups.drain_resumed_project(&proj).await;
+            });
+        }
+        Ok(())
+    }
+
+    fn on_project_aborted(&self, project_name: &str) -> Result<(), String> {
+        self.watchdog.on_project_aborted(project_name);
+        self.wakeups.clear_project_pause_state(project_name);
+        let drained = self.registry.drain_project_agents(project_name);
+        let exec = self.exec();
+        let wakeups = self.wakeups.clone();
+        let logs = self.logs.clone();
+        let proj = project_name.to_owned();
+        for (agent_id, _, _) in &drained {
+            self.watchdog.deregister_agent(agent_id);
+            logs.append_line(
+                agent_id,
+                &format!("project '{project_name}' aborted; stopping hosts and exec jobs"),
+            );
+        }
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                wakeups.on_project_aborted(&proj).await;
+                for (agent_id, cap, sub) in drained {
+                    if let Some(h) = cap {
+                        let _ = h.host.stop_host().await;
+                    }
+                    if let Some(h) = sub {
+                        let _ = h.host.stop_host().await;
+                    }
+                    if let Some(ref e) = exec {
+                        let _ = e.kill_jobs_for_agent(&agent_id).await;
+                    }
+                }
+            });
+        }
+        Ok(())
+    }
+
+    fn is_host_running(&self, agent_id: &str) -> bool {
+        self.registry.is_captain_running(agent_id)
+    }
+
+    fn is_subagent_host_running(&self, agent_id: &str) -> bool {
+        self.registry.is_subagent_running(agent_id)
+    }
+
+    fn subagent_host_pid(&self, agent_id: &str) -> Option<u32> {
+        self.registry.subagent_pid(agent_id)
+    }
+
+    fn has_host_override(&self, harness: HarnessKind) -> bool {
+        self.registry.factory().has_override(harness)
+    }
+
+    fn dispatch_subagent<'a>(&'a self, rec: SubagentRecord) -> HookFuture<'a, SubagentRecord> {
+        Box::pin(async move {
+            self.subagents
+                .dispatch_spawned(rec)
+                .await
+                .map_err(|e| e.to_string())
+        })
+    }
+
+    fn cancel_subagent<'a>(
+        &'a self,
+        captain_id: &'a str,
+        subagent_id: &'a str,
+    ) -> HookFuture<'a, ()> {
+        Box::pin(async move {
+            self.subagents
+                .cancel_runtime(captain_id, subagent_id)
+                .await
+                .map_err(|e| e.to_string())
+        })
+    }
+
+    fn read_agent_logs(&self, agent_id: &str, tail_lines: usize) -> Result<Vec<String>, String> {
+        self.logs.read_tail(agent_id, tail_lines)
+    }
+}
+
+async fn mark_captain_idle_if_active(cp: Option<&ControlPlaneHandle>, agent_id: &str) {
+    if let Some(cp_handle) = cp {
+        if let Ok(rec) = cp_handle.get_agent(agent_id).await {
+            if matches!(rec.lifecycle_status.as_str(), "running" | "starting") {
+                let _ = cp_handle
+                    .update_agent_host_runtime_if_active(
+                        agent_id,
+                        Some("idle"),
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        Some(now_ms()),
+                    )
+                    .await;
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn deliver_claimed_or_queued_captain_prompts(
+    registry: &Arc<HostRegistry>,
+    logs: &Arc<AgentLogStore>,
+    watchdog: Option<&Arc<Watchdog>>,
+    cp: Option<&ControlPlaneHandle>,
+    agent_id: &str,
+    expected_handle: &Arc<HostHandle>,
+    session_id: &str,
+    mut current_prompt: Option<String>,
+    set_idle_on_drain: bool,
+) {
+    const MAX_DRAIN: usize = 129;
+
+    for _ in 0..MAX_DRAIN {
+        let Some(prompt) = current_prompt.take() else {
+            if let Some(wd) = watchdog {
+                wd.set_captain_turn_active(agent_id, false, None);
+            }
+            if set_idle_on_drain {
+                mark_captain_idle_if_active(cp, agent_id).await;
+            }
+            return;
+        };
+
+        let slot_paused = registry.slot_state(agent_id).is_some_and(|s| s.paused);
+        let mut db_inactive = false;
+        let mut db_paused = false;
+        if let Some(cp_handle) = cp {
+            match cp_handle.get_agent(agent_id).await {
+                Ok(rec) => {
+                    if matches!(
+                        rec.lifecycle_status.as_str(),
+                        "degraded" | "failed" | "stopped"
+                    ) {
+                        db_inactive = true;
+                    } else if rec.lifecycle_status == "paused" {
+                        db_paused = true;
+                    }
+                }
+                Err(_) => {
+                    db_inactive = true;
+                }
+            }
+        }
+        if slot_paused || db_paused {
+            registry.requeue_captain_wakeup_front(agent_id, prompt);
+            if let Some(wd) = watchdog {
+                wd.set_captain_turn_active(agent_id, false, None);
+            }
+            return;
+        }
+        let host_valid = !db_inactive
+            && registry
+                .captain_host(agent_id)
+                .is_some_and(|cur| Arc::ptr_eq(&cur, expected_handle) && cur.host.is_alive());
+        if !host_valid {
+            registry.clear_captain_turn_active(agent_id);
+            if let Some(wd) = watchdog {
+                wd.set_captain_turn_active(agent_id, false, None);
+            }
+            return;
+        }
+
+        logs.append_line(
+            agent_id,
+            &format!("[wakeup] delivering prompt to captain session {session_id}"),
+        );
+        if let Some(wd) = watchdog {
+            wd.set_captain_turn_active(agent_id, true, Some(prompt.clone()));
+        }
+        match expected_handle.host.send_prompt(session_id, &prompt).await {
+            Ok(()) => {
+                let turn_still_active = registry
+                    .slot_state(agent_id)
+                    .is_some_and(|s| s.captain_turn_active);
+                let host_still_valid = registry
+                    .captain_host(agent_id)
+                    .is_some_and(|cur| Arc::ptr_eq(&cur, expected_handle) && cur.host.is_alive());
+                if host_still_valid {
+                    if let Some(cp_handle) = cp {
+                        let next_st = if turn_still_active {
+                            Some("running")
+                        } else {
+                            None
+                        };
+                        let _ = cp_handle
+                            .update_agent_host_runtime_if_active(
+                                agent_id,
+                                next_st,
+                                None,
+                                None,
+                                None,
+                                None,
+                                None,
+                                None,
+                                Some(now_ms()),
+                            )
+                            .await;
+                    }
+                }
+                return;
+            }
+            Err(err) => {
+                logs.append_line(
+                    agent_id,
+                    &format!("[wakeup] send_prompt failed for {session_id}: {err}"),
+                );
+                let can_continue = registry.slot_state(agent_id).is_some_and(|s| !s.paused)
+                    && registry.captain_host(agent_id).is_some_and(|cur| {
+                        Arc::ptr_eq(&cur, expected_handle) && cur.host.is_alive()
+                    });
+                if !can_continue {
+                    registry.clear_captain_turn_active(agent_id);
+                    if let Some(wd) = watchdog {
+                        wd.set_captain_turn_active(agent_id, false, None);
+                    }
+                    return;
+                }
+                current_prompt = registry.pop_next_captain_wakeup_or_idle(agent_id);
+            }
+        }
+    }
+
+    if let Some(leftover) = current_prompt {
+        registry.requeue_captain_wakeup_front(agent_id, leftover);
+    } else {
+        registry.clear_captain_turn_active(agent_id);
+    }
+    if let Some(wd) = watchdog {
+        wd.set_captain_turn_active(agent_id, false, None);
+    }
+    if set_idle_on_drain {
+        mark_captain_idle_if_active(cp, agent_id).await;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn spawn_captain_event_listener_parts(
+    agent_id: String,
+    project_name: String,
+    handle: Arc<HostHandle>,
+    registry: Arc<HostRegistry>,
+    watchdog: Arc<Watchdog>,
+    logs: Arc<AgentLogStore>,
+    cp: Option<ControlPlaneHandle>,
+    mut shutdown_rx: Option<watch::Receiver<bool>>,
+) -> tokio::task::JoinHandle<()> {
+    let mut rx = handle.host.subscribe_events();
+    tokio::spawn(async move {
+        loop {
+            if shutdown_rx.as_ref().is_some_and(|r| *r.borrow()) {
+                break;
+            }
+            let ev_res = if let Some(ref mut srx) = shutdown_rx {
+                tokio::select! {
+                    _ = srx.changed() => {
+                        if *srx.borrow() {
+                            break;
+                        }
+                        continue;
+                    }
+                    ev = rx.recv() => ev,
+                }
+            } else {
+                rx.recv().await
+            };
+
+            match ev_res {
+                Ok(host_ev) => {
+                    watchdog
+                        .record_host_event(&agent_id, HostRole::Captain, &host_ev)
+                        .await;
+                    match &host_ev {
+                        HostEvent::Delta { session_id, text } => {
+                            logs.append_line(
+                                &agent_id,
+                                &format!("[captain][{session_id}] delta: {text}"),
+                            );
+                        }
+                        HostEvent::ToolCall {
+                            session_id,
+                            tool_name,
+                        } => {
+                            logs.append_line(
+                                &agent_id,
+                                &format!("[captain][{session_id}] tool_call: {tool_name}"),
+                            );
+                        }
+                        HostEvent::Completed {
+                            session_id,
+                            output,
+                            external_session_id,
+                        } => {
+                            logs.append_line(
+                                &agent_id,
+                                &format!(
+                                    "[captain][{session_id}] turn completed ({} bytes)",
+                                    output.len()
+                                ),
+                            );
+                            handle.record_external_session(session_id, external_session_id.clone());
+                            let is_current = registry
+                                .captain_host(&agent_id)
+                                .is_some_and(|cur| Arc::ptr_eq(&cur, &handle));
+                            if is_current {
+                                let next_prompt =
+                                    registry.pop_next_captain_wakeup_or_idle(&agent_id);
+                                deliver_claimed_or_queued_captain_prompts(
+                                    &registry,
+                                    &logs,
+                                    Some(&watchdog),
+                                    cp.as_ref(),
+                                    &agent_id,
+                                    &handle,
+                                    session_id,
+                                    next_prompt,
+                                    true,
+                                )
+                                .await;
+                            }
+                        }
+                        HostEvent::Failed {
+                            session_id,
+                            error,
+                            recoverable,
+                        } => {
+                            logs.append_line(
+                                &agent_id,
+                                &format!(
+                                    "[captain][{session_id}] failed (recoverable={recoverable}): {error}"
+                                ),
+                            );
+                            if *recoverable {
+                                watchdog
+                                    .notify_session_failed(
+                                        &agent_id,
+                                        HostRole::Captain,
+                                        session_id,
+                                        error,
+                                    )
+                                    .await;
+                            } else {
+                                watchdog
+                                    .mark_agent_degraded(&agent_id, &project_name, error)
+                                    .await;
+                            }
+                        }
+                        HostEvent::HostExited { code, error } => {
+                            logs.append_line(
+                                &agent_id,
+                                &format!("[captain] host exited code={code:?} error={error:?}"),
+                            );
+                            let is_current = registry
+                                .captain_host(&agent_id)
+                                .is_some_and(|cur| Arc::ptr_eq(&cur, &handle));
+                            if is_current {
+                                watchdog
+                                    .notify_host_exited(
+                                        &agent_id,
+                                        HostRole::Captain,
+                                        *code,
+                                        error.clone(),
+                                    )
+                                    .await;
+                            }
+                            break;
+                        }
+                        HostEvent::Heartbeat { .. } => {}
+                    }
+                }
+                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(broadcast::error::RecvError::Closed) => break,
+            }
+            if !registry
+                .captain_host(&agent_id)
+                .is_some_and(|cur| Arc::ptr_eq(&cur, &handle))
+            {
+                break;
+            }
+        }
+    })
+}

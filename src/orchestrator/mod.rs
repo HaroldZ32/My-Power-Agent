@@ -1,9 +1,22 @@
+pub mod dsh;
 pub mod exec;
 pub mod git;
+pub mod host;
+pub mod pi;
+pub mod subagent;
+pub mod watchdog;
 
+pub use dsh::DshHost;
 pub use git::*;
+pub use host::*;
+pub use pi::PiHost;
+pub use subagent::SubagentManager;
+pub use watchdog::{RecoverySnapshot, Watchdog, WatchdogConfig};
 
+use crate::control_plane::ControlPlaneHandle;
 use crate::memory::config::validate_ai_agent_id;
+use crate::orchestrator::exec::ExecManager;
+use crate::store::SubagentRecord;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -227,6 +240,12 @@ pub struct HireLaunchContext {
 pub type HookFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, String>> + Send + 'a>>;
 
 pub trait OrchestratorHooks: Send + Sync {
+    fn attach_control_plane(&self, _cp: ControlPlaneHandle) {}
+    fn attach_exec_manager(&self, _exec: Arc<ExecManager>) {}
+    fn start_runtime(&self, _shutdown_rx: tokio::sync::watch::Receiver<bool>) {}
+    fn shutdown_runtime<'a>(&'a self) -> HookFuture<'a, ()> {
+        Box::pin(async move { Ok(()) })
+    }
     fn on_agent_hired<'a>(&'a self, ctx: HireLaunchContext) -> HookFuture<'a, ()>;
     fn on_agent_switched<'a>(
         &'a self,
@@ -242,6 +261,25 @@ pub trait OrchestratorHooks: Send + Sync {
     fn on_project_resumed(&self, project_name: &str) -> Result<(), String>;
     fn on_project_aborted(&self, project_name: &str) -> Result<(), String>;
     fn is_host_running(&self, agent_id: &str) -> bool;
+    fn is_subagent_host_running(&self, _agent_id: &str) -> bool {
+        false
+    }
+    fn subagent_host_pid(&self, _agent_id: &str) -> Option<u32> {
+        None
+    }
+    fn has_host_override(&self, _harness: HarnessKind) -> bool {
+        false
+    }
+    fn dispatch_subagent<'a>(&'a self, rec: SubagentRecord) -> HookFuture<'a, SubagentRecord> {
+        Box::pin(async move { Ok(rec) })
+    }
+    fn cancel_subagent<'a>(
+        &'a self,
+        _captain_id: &'a str,
+        _subagent_id: &'a str,
+    ) -> HookFuture<'a, ()> {
+        Box::pin(async move { Ok(()) })
+    }
     fn read_agent_logs(&self, agent_id: &str, tail_lines: usize) -> Result<Vec<String>, String>;
 }
 
@@ -373,10 +411,8 @@ pub struct OrchestratorState {
 
 impl OrchestratorState {
     pub fn new(paths: ManagedPaths) -> Self {
-        Self {
-            paths,
-            hooks: Arc::new(SkeletonOrchestratorHooks::new()),
-        }
+        let hooks = LiveOrchestratorHooks::new(paths.clone());
+        Self { paths, hooks }
     }
 
     pub fn with_hooks(paths: ManagedPaths, hooks: Arc<dyn OrchestratorHooks>) -> Self {
