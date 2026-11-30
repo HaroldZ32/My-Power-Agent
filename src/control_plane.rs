@@ -931,6 +931,7 @@ impl ControlPlaneHandle {
     pub async fn restart_agent(&self, agent_id: &str) -> Result<AgentRecord, ControlError> {
         let _guard = self.lifecycle_lock.lock().await;
         validate_ai_agent_id(agent_id)?;
+        let _ = self.get_agent(agent_id).await?;
         self.orchestrator
             .hooks()
             .on_agent_restarted(agent_id)
@@ -939,11 +940,13 @@ impl ControlPlaneHandle {
         self.get_agent(agent_id).await
     }
 
-    pub fn agent_logs(
+    pub async fn agent_logs(
         &self,
         agent_id: &str,
         tail_lines: usize,
     ) -> Result<Vec<String>, ControlError> {
+        validate_ai_agent_id(agent_id)?;
+        let _ = self.get_agent(agent_id).await?;
         self.orchestrator
             .hooks()
             .read_agent_logs(agent_id, tail_lines)

@@ -15,6 +15,14 @@ path = "src/main.rs"
 name = "agent-memory-tui"
 path = "src/bin/agent-memory-tui.rs"
 
+[[bin]]
+name = "mpa_project"
+path = "src/bin/mpa_project.rs"
+
+[[bin]]
+name = "mpa_agent"
+path = "src/bin/mpa_agent.rs"
+
 [dependencies]
 axum = { version = "0.8", features = ["ws"] }
 crossterm = "0.29"

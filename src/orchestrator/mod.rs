@@ -119,12 +119,13 @@ pub fn validate_project_segment(project: &str) -> Result<(), String> {
         || project.len() > 64
         || project == "."
         || project == ".."
+        || project.starts_with('-')
         || !project
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
     {
         return Err(
-            "project name must be 1..=64 ASCII alphanumeric, '-', or '_' characters".into(),
+            "project name must be 1..=64 ASCII alphanumeric, '-', or '_' characters (cannot start with '-')".into(),
         );
     }
     Ok(())

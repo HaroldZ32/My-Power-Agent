@@ -16,7 +16,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::io::{self, BufRead, Write};
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt};
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::os::unix::net::UnixStream as BlockingStream;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock as StdRwLock};
@@ -285,6 +285,7 @@ async fn serve(
     capacity: i64,
     admin_http: Option<&str>,
     memory_dir: Option<PathBuf>,
+    data_dir: Option<PathBuf>,
 ) -> MainResult<()> {
     let static_roster = match roster_path {
         Some(path) => parse_roster(path)?,
@@ -357,8 +358,20 @@ async fn serve(
     ));
     let event_bus = EventBus::new(1024);
     let orchestrator = Arc::new(OrchestratorState::new(ManagedPaths::resolve(
-        directory, None,
+        directory,
+        data_dir.as_deref(),
     )));
+    let pid_path = directory.join("daemon.pid");
+    {
+        let mut pid_file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&pid_path)?;
+        writeln!(pid_file, "{}", std::process::id())?;
+        pid_file.sync_all()?;
+    }
     let (jobs, receiver) = mpsc::channel(MAX_CLIENTS);
     let control_plane = ControlPlaneHandle::new(
         directory.to_path_buf(),
@@ -454,6 +467,7 @@ async fn serve(
     worker_thread
         .join()
         .map_err(|_| "storage worker panicked")?;
+    let _ = fs::remove_file(&pid_path);
     let _ = fs::remove_file(&admin_sock_path);
     fs::remove_file(path)?;
     result?;
@@ -560,6 +574,7 @@ async fn run() -> MainResult<bool> {
             let mut capacity = 256;
             let mut admin_http = None;
             let mut memory_dir = None;
+            let mut data_dir = None;
             while let Some(flag) = args.next() {
                 match flag.as_str() {
                     "--roster" => roster = args.next().map(PathBuf::from),
@@ -571,6 +586,10 @@ async fn run() -> MainResult<bool> {
                         memory_dir = Some(PathBuf::from(
                             args.next().ok_or("missing --memory-dir path")?,
                         ))
+                    }
+                    "--data-dir" => {
+                        data_dir =
+                            Some(PathBuf::from(args.next().ok_or("missing --data-dir path")?))
                     }
                     _ => return Err(format!("unknown option: {flag}").into()),
                 }
@@ -584,6 +603,7 @@ async fn run() -> MainResult<bool> {
                 capacity,
                 admin_http.as_deref(),
                 memory_dir,
+                data_dir,
             )
             .await?;
             Ok(true)
@@ -645,7 +665,7 @@ async fn run() -> MainResult<bool> {
             call(&directory, &request)
         }
         Some("--help" | "-h") | None => {
-            println!("agent-channel [--state-dir DIR] serve [--roster FILE] [--capacity N] [--memory-dir DIR] [--admin-http 127.0.0.1:PORT]\nagent-channel [--state-dir DIR] admin-serve [--listen 127.0.0.1:PORT] [--memory-dir DIR]\nagent-channel [--state-dir DIR] tui [--memory-dir DIR] [--endpoint URL] [--token TOKEN] [--check]\nagent-channel [--state-dir DIR] call JSON|-\nagent-channel [--state-dir DIR] mcp");
+            println!("agent-channel [--state-dir DIR] serve [--roster FILE] [--capacity N] [--memory-dir DIR] [--data-dir DIR] [--admin-http 127.0.0.1:PORT]\nagent-channel [--state-dir DIR] admin-serve [--listen 127.0.0.1:PORT] [--memory-dir DIR]\nagent-channel [--state-dir DIR] tui [--memory-dir DIR] [--endpoint URL] [--token TOKEN] [--check]\nagent-channel [--state-dir DIR] call JSON|-\nagent-channel [--state-dir DIR] mcp");
             Ok(true)
         }
         Some(command) => Err(format!("unknown command: {command}").into()),

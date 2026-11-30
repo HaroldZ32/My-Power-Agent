@@ -1,4 +1,6 @@
-use crate::control_plane::{ControlPlaneHandle, EventBus};
+use crate::control_plane::{
+    ControlError, ControlPlaneHandle, EventBus, HireAgentRequest, ProjectEvent,
+};
 use crate::memory::config::{ensure_private_dir, ConfigUpdateRequest};
 use crate::memory::service::{
     ConfigTestRequest, ConversationMessage, MemoryService, SearchRequest,
@@ -6,21 +8,30 @@ use crate::memory::service::{
 use crate::memory::store::{
     FeedbackKind, MemoryError, MemoryStatus, MemoryTier, UpdateMemoryInput, UpsertKbDocument,
 };
+use crate::orchestrator::HarnessKind;
+use crate::store::mint_random_hex;
+use axum::extract::ws::{
+    rejection::WebSocketUpgradeRejection, Message, WebSocket, WebSocketUpgrade,
+};
 use axum::extract::{Path as AxumPath, Query, Request, State};
-use axum::http::{header, HeaderValue, Method, StatusCode};
+use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
+use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 use serde_json::{json, Value};
+use std::convert::Infallible;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 use subtle::ConstantTimeEq;
 use tokio::net::{TcpListener, UnixListener};
+use tokio::sync::broadcast;
 use tower_http::cors::{Any, CorsLayer};
 
 pub const ADMIN_SOCK_FILE: &str = "admin.sock";
@@ -33,32 +44,79 @@ pub struct AdminState {
     pub bearer_token: Option<Arc<String>>,
     pub control: Option<ControlPlaneHandle>,
     pub events: Option<EventBus>,
+    pub shutdown: Option<tokio::sync::watch::Receiver<bool>>,
 }
 
-struct ApiError(MemoryError);
+enum ApiError {
+    Memory(MemoryError),
+    Control(ControlError),
+    Unavailable(String),
+    BadRequest(String, String),
+}
 
 impl From<MemoryError> for ApiError {
     fn from(value: MemoryError) -> Self {
-        Self(value)
+        Self::Memory(value)
+    }
+}
+
+impl From<ControlError> for ApiError {
+    fn from(value: ControlError) -> Self {
+        Self::Control(value)
     }
 }
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        let status = match &self.0 {
-            MemoryError::Invalid(_) => StatusCode::BAD_REQUEST,
-            MemoryError::NotFound(_) => StatusCode::NOT_FOUND,
-            MemoryError::Conflict(_) => StatusCode::CONFLICT,
-            MemoryError::Config(_) => StatusCode::PRECONDITION_FAILED,
-            MemoryError::External(_) => StatusCode::BAD_GATEWAY,
-            MemoryError::Storage(_) => StatusCode::INTERNAL_SERVER_ERROR,
+        let (status, code, message) = match self {
+            Self::Memory(err) => {
+                let status = match &err {
+                    MemoryError::Invalid(_) => StatusCode::BAD_REQUEST,
+                    MemoryError::NotFound(_) => StatusCode::NOT_FOUND,
+                    MemoryError::Conflict(_) => StatusCode::CONFLICT,
+                    MemoryError::Config(_) => StatusCode::PRECONDITION_FAILED,
+                    MemoryError::External(_) => StatusCode::BAD_GATEWAY,
+                    MemoryError::Storage(_) => StatusCode::INTERNAL_SERVER_ERROR,
+                };
+                (status, err.code().to_owned(), err.to_string())
+            }
+            Self::Control(err) => {
+                let status = match &err {
+                    ControlError::Invalid(_) => StatusCode::BAD_REQUEST,
+                    ControlError::NotFound(_) => StatusCode::NOT_FOUND,
+                    ControlError::Conflict(_) => StatusCode::CONFLICT,
+                    ControlError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
+                };
+                (status, err.code().to_owned(), err.to_string())
+            }
+            Self::Unavailable(msg) => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "control_plane_unavailable".to_owned(),
+                msg,
+            ),
+            Self::BadRequest(code, msg) => (StatusCode::BAD_REQUEST, code, msg),
         };
         let body = json!({
             "ok": false,
-            "error": self.0.code(),
-            "message": self.0.to_string(),
+            "error": code,
+            "message": message,
         });
         (status, Json(body)).into_response()
+    }
+}
+
+fn require_control(state: &AdminState) -> Result<&ControlPlaneHandle, ApiError> {
+    state.control.as_ref().ok_or_else(|| {
+        ApiError::Unavailable("control plane is unavailable in standalone mode".into())
+    })
+}
+
+fn with_ok(mut val: Value) -> Value {
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert("ok".into(), json!(true));
+        val
+    } else {
+        json!({ "ok": true, "result": val })
     }
 }
 
@@ -139,12 +197,24 @@ pub fn build_router_with_control(
     control: Option<ControlPlaneHandle>,
     events: Option<EventBus>,
 ) -> Router {
+    build_router_inner(memory, mode, bearer_token, control, events, None)
+}
+
+fn build_router_inner(
+    memory: MemoryService,
+    mode: impl Into<String>,
+    bearer_token: Option<String>,
+    control: Option<ControlPlaneHandle>,
+    events: Option<EventBus>,
+    shutdown: Option<tokio::sync::watch::Receiver<bool>>,
+) -> Router {
     let state = AdminState {
         memory,
         mode: mode.into(),
         bearer_token: bearer_token.map(Arc::new),
         control,
         events,
+        shutdown,
     };
 
     let cors = CorsLayer::new()
@@ -217,6 +287,69 @@ pub fn build_router_with_control(
             get(get_kb_document).delete(delete_kb_document),
         )
         .route("/api/v1/search", post(search_all))
+        // Control plane: Projects
+        .route("/api/v1/projects", get(list_projects).post(create_project))
+        .route(
+            "/api/v1/projects/{name}",
+            get(get_project).delete(delete_project),
+        )
+        .route("/api/v1/projects/{name}/leader", post(set_project_leader))
+        .route("/api/v1/projects/{name}/pause", post(pause_project))
+        .route("/api/v1/projects/{name}/resume", post(resume_project))
+        .route("/api/v1/projects/{name}/abort", post(abort_project))
+        .route("/api/v1/projects/{name}/apply", post(apply_project_branch))
+        .route(
+            "/api/v1/projects/{name}/messages",
+            post(post_project_message),
+        )
+        .route(
+            "/api/v1/projects/{name}/questions",
+            get(list_project_questions),
+        )
+        .route(
+            "/api/v1/projects/{name}/questions/{qid}/answer",
+            post(answer_project_question),
+        )
+        .route("/api/v1/projects/{name}/events", get(project_events_stream))
+        // Control plane: Orchestrator agents, session nonces & reserved gateway
+        .route("/api/v1/orchestrator/agents", get(list_orchestrator_agents))
+        .route(
+            "/api/v1/orchestrator/agents/spawn",
+            post(spawn_orchestrator_agent),
+        )
+        .route(
+            "/api/v1/orchestrator/agents/{id}/hire",
+            post(hire_orchestrator_agent),
+        )
+        .route(
+            "/api/v1/orchestrator/agents/{id}/switch",
+            post(switch_orchestrator_agent),
+        )
+        .route(
+            "/api/v1/orchestrator/agents/{id}/fire",
+            post(fire_orchestrator_agent),
+        )
+        .route(
+            "/api/v1/orchestrator/agents/{id}/kill",
+            post(kill_orchestrator_agent),
+        )
+        .route(
+            "/api/v1/orchestrator/agents/{id}/restart",
+            post(restart_orchestrator_agent),
+        )
+        .route(
+            "/api/v1/orchestrator/agents/{id}/status",
+            get(get_orchestrator_agent_status),
+        )
+        .route(
+            "/api/v1/orchestrator/agents/{id}/logs",
+            get(get_orchestrator_agent_logs),
+        )
+        .route(
+            "/api/v1/orchestrator/sessions/verify",
+            post(verify_orchestrator_session),
+        )
+        .route("/api/v1/agents/{agent_id}/gateway", get(agent_gateway))
         .layer(middleware::from_fn_with_state(state.clone(), bearer_auth))
         .layer(cors)
         .with_state(state)
@@ -255,7 +388,14 @@ pub async fn serve_unix_with_control(
     events: Option<EventBus>,
     shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> io::Result<()> {
-    let app = build_router_with_control(memory, "live-unix", None, control, events);
+    let app = build_router_inner(
+        memory,
+        "live-unix",
+        None,
+        control,
+        events,
+        Some(shutdown.clone()),
+    );
     let mut rx = shutdown;
     axum::serve(listener, app)
         .with_graceful_shutdown(async move {
@@ -287,7 +427,14 @@ pub async fn serve_http_with_control(
     events: Option<EventBus>,
     shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> io::Result<()> {
-    let app = build_router_with_control(memory, mode, Some(bearer_token), control, events);
+    let app = build_router_inner(
+        memory,
+        mode,
+        Some(bearer_token),
+        control,
+        events,
+        Some(shutdown.clone()),
+    );
     let mut rx = shutdown;
     axum::serve(listener, app)
         .with_graceful_shutdown(async move {
@@ -308,6 +455,7 @@ async fn health(State(state): State<AdminState>) -> Json<Value> {
         "version": env!("CARGO_PKG_VERSION"),
         "api_version": "v1",
         "mode": state.mode,
+        "control_plane": state.control.is_some(),
         "state_dir": state.memory.state_dir().display().to_string(),
         "memory_data_dir": mem_dir.display().to_string(),
         "llm_enabled": cfg.llm.enabled,
@@ -859,4 +1007,689 @@ async fn search_all(
         "ok": true,
         "result": result,
     })))
+}
+
+// ---------------------------------------------------------------------------
+// M2.2 Control Plane REST, SSE & WebSocket Endpoints
+// ---------------------------------------------------------------------------
+
+fn wants_websocket(headers: &HeaderMap) -> bool {
+    headers
+        .get(header::UPGRADE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|raw| {
+            raw.split(',')
+                .any(|part| part.trim().eq_ignore_ascii_case("websocket"))
+        })
+}
+
+fn deserialize_double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: Deserializer<'de>,
+{
+    Deserialize::deserialize(deserializer).map(Some)
+}
+
+#[derive(Deserialize, Default)]
+struct ForceQuery {
+    force: Option<bool>,
+}
+
+#[derive(Deserialize, Default)]
+struct ForceBody {
+    force: Option<bool>,
+}
+
+async fn list_projects(State(state): State<AdminState>) -> Result<Json<Value>, ApiError> {
+    let control = require_control(&state)?;
+    let projects = control.list_projects().await?;
+    Ok(Json(json!({
+        "ok": true,
+        "projects": projects,
+    })))
+}
+
+#[derive(Deserialize)]
+struct CreateProjectBody {
+    name: String,
+    location: String,
+    #[serde(default)]
+    snapshot: bool,
+}
+
+async fn create_project(
+    State(state): State<AdminState>,
+    Json(body): Json<CreateProjectBody>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    let control = require_control(&state)?;
+    let project = control
+        .create_project(&body.name, Path::new(&body.location), body.snapshot)
+        .await?;
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({
+            "ok": true,
+            "project": project,
+        })),
+    ))
+}
+
+async fn get_project(
+    State(state): State<AdminState>,
+    AxumPath(name): AxumPath<String>,
+) -> Result<Json<Value>, ApiError> {
+    let control = require_control(&state)?;
+    let project = control.get_project(&name).await?;
+    let subagents = control.list_subagents(None, Some(&name), None).await?;
+    let exec_jobs = control.list_exec_jobs(None, Some(&name), None).await?;
+    let git_grants = control.list_git_grants(&name).await?;
+    Ok(Json(json!({
+        "ok": true,
+        "project": project,
+        "subagents": subagents,
+        "exec_jobs": exec_jobs,
+        "git_grants": git_grants,
+    })))
+}
+
+async fn delete_project(
+    State(state): State<AdminState>,
+    AxumPath(name): AxumPath<String>,
+    Query(query): Query<ForceQuery>,
+    body: Option<Json<ForceBody>>,
+) -> Result<Json<Value>, ApiError> {
+    let control = require_control(&state)?;
+    let force = query.force.unwrap_or(false) || body.and_then(|b| b.0.force).unwrap_or(false);
+    let res = control.delete_project(&name, force).await?;
+    Ok(Json(with_ok(res)))
+}
+
+#[derive(Deserialize)]
+struct SetLeaderBody {
+    #[serde(alias = "id")]
+    agent_id: String,
+}
+
+async fn set_project_leader(
+    State(state): State<AdminState>,
+    AxumPath(name): AxumPath<String>,
+    Json(body): Json<SetLeaderBody>,
+) -> Result<Json<Value>, ApiError> {
+    let control = require_control(&state)?;
+    let project = control.set_leader(&name, &body.agent_id).await?;
+    Ok(Json(json!({
+        "ok": true,
+        "project": project,
+    })))
+}
+
+async fn pause_project(
+    State(state): State<AdminState>,
+    AxumPath(name): AxumPath<String>,
+) -> Result<Json<Value>, ApiError> {
+    let control = require_control(&state)?;
+    let project = control.set_project_status(&name, "paused").await?;
+    Ok(Json(json!({
+        "ok": true,
+        "project": project,
+    })))
+}
+
+async fn resume_project(
+    State(state): State<AdminState>,
+    AxumPath(name): AxumPath<String>,
+) -> Result<Json<Value>, ApiError> {
+    let control = require_control(&state)?;
+    let project = control.set_project_status(&name, "active").await?;
+    Ok(Json(json!({
+        "ok": true,
+        "project": project,
+    })))
+}
+
+async fn abort_project(
+    State(state): State<AdminState>,
+    AxumPath(name): AxumPath<String>,
+) -> Result<Json<Value>, ApiError> {
+    let control = require_control(&state)?;
+    let project = control.set_project_status(&name, "aborted").await?;
+    Ok(Json(json!({
+        "ok": true,
+        "project": project,
+    })))
+}
+
+#[derive(Deserialize)]
+struct ApplyBranchBody {
+    branch: String,
+}
+
+async fn apply_project_branch(
+    State(state): State<AdminState>,
+    AxumPath(name): AxumPath<String>,
+    Json(body): Json<ApplyBranchBody>,
+) -> Result<Json<Value>, ApiError> {
+    let control = require_control(&state)?;
+    let res = control.apply_project_branch(&name, &body.branch).await?;
+    Ok(Json(with_ok(res)))
+}
+
+#[derive(Deserialize)]
+struct ProjectMessageBody {
+    request_id: Option<String>,
+    payload: Value,
+}
+
+async fn post_project_message(
+    State(state): State<AdminState>,
+    AxumPath(name): AxumPath<String>,
+    Json(body): Json<ProjectMessageBody>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    let control = require_control(&state)?;
+    let request_id = match body.request_id {
+        Some(r) => r,
+        None => {
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis();
+            let suffix = mint_random_hex(4).map_err(|e| {
+                ControlError::Internal(format!("failed to generate request_id: {e}"))
+            })?;
+            format!("human-{now}-{suffix}")
+        }
+    };
+    let res = control
+        .send_human_message(&name, &request_id, body.payload)
+        .await?;
+    Ok((StatusCode::CREATED, Json(with_ok(res))))
+}
+
+#[derive(Deserialize)]
+struct QuestionListQuery {
+    status: Option<String>,
+}
+
+async fn list_project_questions(
+    State(state): State<AdminState>,
+    AxumPath(name): AxumPath<String>,
+    Query(query): Query<QuestionListQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let control = require_control(&state)?;
+    let questions = control
+        .list_questions(&name, query.status.as_deref())
+        .await?;
+    Ok(Json(json!({
+        "ok": true,
+        "project_name": name,
+        "questions": questions,
+    })))
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum GitOnceInput {
+    Flag(bool),
+    Spec {
+        operation: Option<String>,
+        branch: Option<String>,
+    },
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum GitBranchInput {
+    Branch(String),
+    Spec {
+        operation: Option<String>,
+        branch: String,
+    },
+}
+
+#[derive(Deserialize)]
+struct AnswerQuestionBody {
+    #[serde(alias = "answer_text")]
+    answer: String,
+    grant_git_once: Option<GitOnceInput>,
+    grant_git_branch: Option<GitBranchInput>,
+    operation: Option<String>,
+}
+
+async fn answer_project_question(
+    State(state): State<AdminState>,
+    AxumPath((name, qid)): AxumPath<(String, String)>,
+    Json(body): Json<AnswerQuestionBody>,
+) -> Result<Json<Value>, ApiError> {
+    let control = require_control(&state)?;
+    let default_op = body
+        .operation
+        .unwrap_or_else(|| "merge_to_origin".to_owned());
+    let grant_git_once = match body.grant_git_once {
+        None | Some(GitOnceInput::Flag(false)) => None,
+        Some(GitOnceInput::Flag(true)) => Some((default_op.clone(), None)),
+        Some(GitOnceInput::Spec { operation, branch }) => {
+            Some((operation.unwrap_or_else(|| default_op.clone()), branch))
+        }
+    };
+    let grant_git_branch = match body.grant_git_branch {
+        None => None,
+        Some(GitBranchInput::Branch(branch)) => Some((default_op, branch)),
+        Some(GitBranchInput::Spec { operation, branch }) => {
+            Some((operation.unwrap_or(default_op), branch))
+        }
+    };
+    if grant_git_once.is_some() && grant_git_branch.is_some() {
+        return Err(ApiError::BadRequest(
+            "conflicting_git_grants".into(),
+            "cannot specify both grant_git_once and grant_git_branch".into(),
+        ));
+    }
+    let res = control
+        .answer_question(&name, &qid, &body.answer, grant_git_once, grant_git_branch)
+        .await?;
+    Ok(Json(with_ok(res)))
+}
+
+async fn wait_for_shutdown(rx: &mut Option<tokio::sync::watch::Receiver<bool>>) {
+    match rx {
+        Some(rx) => {
+            while !*rx.borrow() {
+                if rx.changed().await.is_err() {
+                    break;
+                }
+            }
+        }
+        None => std::future::pending::<()>().await,
+    }
+}
+
+async fn project_events_stream(
+    State(state): State<AdminState>,
+    AxumPath(name): AxumPath<String>,
+    headers: HeaderMap,
+    ws_upgrade: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
+) -> Result<Response, ApiError> {
+    let control = require_control(&state)?;
+    let _ = control.get_project(&name).await?;
+    let rx = state
+        .events
+        .as_ref()
+        .map(EventBus::subscribe)
+        .unwrap_or_else(|| control.subscribe_events());
+    let shutdown_rx = state.shutdown.clone();
+
+    match ws_upgrade {
+        Ok(ws) => Ok(ws
+            .on_upgrade(move |socket| handle_project_ws(socket, rx, name, shutdown_rx))
+            .into_response()),
+        Err(rej) => {
+            if wants_websocket(&headers) {
+                return Ok(rej.into_response());
+            }
+            let stream = futures_util::stream::unfold(
+                (rx, name, shutdown_rx),
+                |(mut rx, project_name, mut shutdown_rx)| async move {
+                    loop {
+                        tokio::select! {
+                            _ = wait_for_shutdown(&mut shutdown_rx) => return None,
+                            res = rx.recv() => match res {
+                                Ok(ev) => {
+                                    if ev.project_name != project_name {
+                                        continue;
+                                    }
+                                    let Ok(data) = serde_json::to_string(&ev) else {
+                                        continue;
+                                    };
+                                    let sse_ev = Event::default()
+                                        .id(ev.seq.to_string())
+                                        .event(ev.kind)
+                                        .data(data);
+                                    return Some((
+                                        Ok::<Event, Infallible>(sse_ev),
+                                        (rx, project_name, shutdown_rx),
+                                    ));
+                                }
+                                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                                Err(broadcast::error::RecvError::Closed) => return None,
+                            }
+                        }
+                    }
+                },
+            );
+            Ok(Sse::new(stream)
+                .keep_alive(KeepAlive::default())
+                .into_response())
+        }
+    }
+}
+
+async fn handle_project_ws(
+    mut socket: WebSocket,
+    mut rx: broadcast::Receiver<ProjectEvent>,
+    project_name: String,
+    mut shutdown_rx: Option<tokio::sync::watch::Receiver<bool>>,
+) {
+    loop {
+        tokio::select! {
+            _ = wait_for_shutdown(&mut shutdown_rx) => {
+                let _ = socket.send(Message::Close(None)).await;
+                break;
+            }
+            ev = rx.recv() => match ev {
+                Ok(ev) => {
+                    if ev.project_name != project_name {
+                        continue;
+                    }
+                    if let Ok(text) = serde_json::to_string(&ev) {
+                        if socket.send(Message::Text(text.into())).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(broadcast::error::RecvError::Closed) => break,
+            },
+            incoming = socket.recv() => match incoming {
+                Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
+                Some(Ok(Message::Ping(data))) => {
+                    if socket.send(Message::Pong(data)).await.is_err() {
+                        break;
+                    }
+                }
+                Some(Ok(_)) => {}
+            }
+        }
+    }
+}
+
+async fn list_orchestrator_agents(
+    State(state): State<AdminState>,
+) -> Result<Json<Value>, ApiError> {
+    let control = require_control(&state)?;
+    let agents = control.list_agents().await?;
+    Ok(Json(json!({
+        "ok": true,
+        "agents": agents,
+    })))
+}
+
+#[derive(Deserialize)]
+struct SpawnAgentBody {
+    id: String,
+    name: String,
+}
+
+async fn spawn_orchestrator_agent(
+    State(state): State<AdminState>,
+    Json(body): Json<SpawnAgentBody>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    let control = require_control(&state)?;
+    let res = control.spawn_agent(&body.id, &body.name).await?;
+    let val = serde_json::to_value(res)
+        .map_err(|e| ControlError::Internal(format!("serialize spawn result failed: {e}")))?;
+    Ok((StatusCode::CREATED, Json(with_ok(val))))
+}
+
+#[derive(Deserialize)]
+struct HireAgentBody {
+    #[serde(alias = "project")]
+    project_name: String,
+    harness: String,
+    #[serde(default, alias = "leader")]
+    is_leader: bool,
+    role: Option<String>,
+    model: Option<String>,
+    sub_model: Option<String>,
+}
+
+async fn hire_orchestrator_agent(
+    State(state): State<AdminState>,
+    AxumPath(id): AxumPath<String>,
+    Json(body): Json<HireAgentBody>,
+) -> Result<Json<Value>, ApiError> {
+    let control = require_control(&state)?;
+    let harness = HarnessKind::parse(&body.harness)
+        .map_err(|msg| ApiError::BadRequest("invalid_harness".into(), msg))?;
+    let role = body
+        .role
+        .filter(|r| !r.trim().is_empty())
+        .unwrap_or_else(|| {
+            if body.is_leader {
+                "leader".to_owned()
+            } else {
+                "peer".to_owned()
+            }
+        });
+    let res = control
+        .hire_agent(HireAgentRequest {
+            agent_id: id,
+            project_name: body.project_name,
+            harness,
+            is_leader: body.is_leader,
+            role,
+            model: body.model,
+            sub_model: body.sub_model,
+        })
+        .await?;
+    let val = serde_json::to_value(res)
+        .map_err(|e| ControlError::Internal(format!("serialize hire result failed: {e}")))?;
+    Ok(Json(with_ok(val)))
+}
+
+#[derive(Deserialize)]
+struct SwitchAgentBody {
+    harness: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    model: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    sub_model: Option<Option<String>>,
+}
+
+async fn switch_orchestrator_agent(
+    State(state): State<AdminState>,
+    AxumPath(id): AxumPath<String>,
+    Json(body): Json<SwitchAgentBody>,
+) -> Result<Json<Value>, ApiError> {
+    let control = require_control(&state)?;
+    let harness = body
+        .harness
+        .as_deref()
+        .map(HarnessKind::parse)
+        .transpose()
+        .map_err(|msg| ApiError::BadRequest("invalid_harness".into(), msg))?;
+    let model = body.model.map(|opt| opt.filter(|s| !s.trim().is_empty()));
+    let sub_model = body
+        .sub_model
+        .map(|opt| opt.filter(|s| !s.trim().is_empty()));
+    let agent = control.switch_agent(&id, harness, model, sub_model).await?;
+    Ok(Json(json!({
+        "ok": true,
+        "agent": agent,
+    })))
+}
+
+async fn fire_orchestrator_agent(
+    State(state): State<AdminState>,
+    AxumPath(id): AxumPath<String>,
+    Query(query): Query<ForceQuery>,
+    body: Option<Json<ForceBody>>,
+) -> Result<Json<Value>, ApiError> {
+    let control = require_control(&state)?;
+    let force = query.force.unwrap_or(false) || body.and_then(|b| b.0.force).unwrap_or(false);
+    let res = control.fire_agent(&id, force).await?;
+    let val = serde_json::to_value(res)
+        .map_err(|e| ControlError::Internal(format!("serialize fire result failed: {e}")))?;
+    Ok(Json(with_ok(val)))
+}
+
+#[derive(Deserialize, Default)]
+struct KillAgentBody {
+    confirm_id: Option<String>,
+}
+
+async fn kill_orchestrator_agent(
+    State(state): State<AdminState>,
+    AxumPath(id): AxumPath<String>,
+    body: Option<Json<KillAgentBody>>,
+) -> Result<Json<Value>, ApiError> {
+    let control = require_control(&state)?;
+    let confirm_id = body
+        .and_then(|b| b.0.confirm_id)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            ApiError::BadRequest(
+                "confirm_id_required".into(),
+                "confirm_id is required to kill an agent".into(),
+            )
+        })?;
+    let res = control.kill_agent(&id, &confirm_id).await?;
+    Ok(Json(with_ok(res)))
+}
+
+async fn restart_orchestrator_agent(
+    State(state): State<AdminState>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<Value>, ApiError> {
+    let control = require_control(&state)?;
+    let agent = control.restart_agent(&id).await?;
+    Ok(Json(json!({
+        "ok": true,
+        "agent": agent,
+    })))
+}
+
+async fn get_orchestrator_agent_status(
+    State(state): State<AdminState>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<Value>, ApiError> {
+    let control = require_control(&state)?;
+    let agent = control.get_agent(&id).await?;
+    let host_running = control.orchestrator().hooks().is_host_running(&id);
+    let subagents = control.list_subagents(Some(&id), None, None).await?;
+    let exec_jobs = control.list_exec_jobs(Some(&id), None, None).await?;
+    Ok(Json(json!({
+        "ok": true,
+        "agent": agent,
+        "host_running": host_running,
+        "subagents": subagents,
+        "exec_jobs": exec_jobs,
+    })))
+}
+
+#[derive(Deserialize)]
+struct LogsQuery {
+    tail: Option<usize>,
+}
+
+async fn get_orchestrator_agent_logs(
+    State(state): State<AdminState>,
+    AxumPath(id): AxumPath<String>,
+    Query(query): Query<LogsQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let control = require_control(&state)?;
+    let tail = query.tail.unwrap_or(100);
+    let lines = control.agent_logs(&id, tail).await?;
+    Ok(Json(json!({
+        "ok": true,
+        "agent_id": id,
+        "lines": lines,
+    })))
+}
+
+#[derive(Deserialize)]
+struct VerifySessionBody {
+    nonce: String,
+    agent_id: String,
+    project_name: Option<String>,
+    role: Option<String>,
+}
+
+async fn verify_orchestrator_session(
+    State(state): State<AdminState>,
+    Json(body): Json<VerifySessionBody>,
+) -> Result<Json<Value>, ApiError> {
+    let control = require_control(&state)?;
+    let res = control
+        .verify_and_consume_nonce(
+            &body.nonce,
+            &body.agent_id,
+            body.project_name.as_deref(),
+            body.role.as_deref(),
+        )
+        .await?;
+    Ok(Json(with_ok(res)))
+}
+
+async fn agent_gateway(
+    State(state): State<AdminState>,
+    AxumPath(agent_id): AxumPath<String>,
+    headers: HeaderMap,
+    ws_upgrade: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
+) -> Result<Response, ApiError> {
+    let control = require_control(&state)?;
+    let agent = control.get_agent(&agent_id).await?;
+    let host_running = control.orchestrator().hooks().is_host_running(&agent_id);
+    let mut shutdown_rx = state.shutdown.clone();
+
+    match ws_upgrade {
+        Ok(ws) => Ok(ws
+            .on_upgrade(move |mut socket| async move {
+                let ready = json!({
+                    "ok": true,
+                    "event": "gateway_ready",
+                    "gateway_status": "reserved",
+                    "agent_id": agent.id,
+                    "project_name": agent.project_name,
+                    "host_running": host_running,
+                })
+                .to_string();
+                if socket.send(Message::Text(ready.into())).await.is_err() {
+                    return;
+                }
+                loop {
+                    tokio::select! {
+                        _ = wait_for_shutdown(&mut shutdown_rx) => {
+                            let _ = socket.send(Message::Close(None)).await;
+                            break;
+                        }
+                        msg = socket.recv() => match msg {
+                            Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
+                            Some(Ok(Message::Ping(data))) => {
+                                if socket.send(Message::Pong(data)).await.is_err() {
+                                    break;
+                                }
+                            }
+                            Some(Ok(Message::Text(_))) | Some(Ok(Message::Binary(_))) => {
+                                let notice = json!({
+                                    "ok": false,
+                                    "error": "gateway_reserved",
+                                    "message": "external single-agent terminal gateway is reserved",
+                                })
+                                .to_string();
+                                if socket.send(Message::Text(notice.into())).await.is_err() {
+                                    break;
+                                }
+                            }
+                            Some(Ok(Message::Pong(_))) => {}
+                        }
+                    }
+                }
+            })
+            .into_response()),
+        Err(rej) => {
+            if wants_websocket(&headers) {
+                return Ok(rej.into_response());
+            }
+            Ok(Json(json!({
+                "ok": true,
+                "agent_id": agent.id,
+                "gateway_status": "reserved",
+                "websocket_supported": true,
+                "host_running": host_running,
+                "agent": agent,
+            }))
+            .into_response())
+        }
+    }
 }

@@ -1,7 +1,8 @@
-use agent_channel::admin_client::AdminClient;
+use agent_channel::admin::ADMIN_SOCK_FILE;
+use agent_channel::admin_client::{AdminClient, DaemonLaunchOptions};
 use agent_channel::control_plane::{
-    ControlPlaneHandle, EventBus, Events, HireAgentRequest, Roster, WorkerJob, WorkerOp,
-    WorkerReply,
+    ControlPlaneHandle, EventBus, Events, HireAgentRequest, ProjectEvent, Roster, WorkerJob,
+    WorkerOp, WorkerReply,
 };
 use agent_channel::memory::config::{
     validate_agent_id_segment, ConfigUpdateRequest, LlmConfigUpdate,
@@ -1662,4 +1663,1416 @@ async fn ask_human_and_send_human_message_are_idempotent() {
             .await
             .unwrap_err();
     assert_eq!(hm_bad.code(), "invalid_request_id");
+}
+
+// ---------------------------------------------------------------------------
+// M2.2 Integration Tests (/api/v1 REST, SSE, WebSocket, Gateway, Auto-Launch, CLIs)
+// ---------------------------------------------------------------------------
+
+const MPA_PROJECT_BIN: &str = env!("CARGO_BIN_EXE_mpa_project");
+const MPA_AGENT_BIN: &str = env!("CARGO_BIN_EXE_mpa_agent");
+
+struct HttpDaemonProcess {
+    child: Option<Child>,
+    http_url: String,
+    token: String,
+}
+
+impl HttpDaemonProcess {
+    fn spawn_serve(state_dir: &Path, memory_dir: &Path, data_dir: &Path) -> Self {
+        let mut child = Command::new(BIN)
+            .arg("--state-dir")
+            .arg(state_dir)
+            .arg("serve")
+            .arg("--memory-dir")
+            .arg(memory_dir)
+            .arg("--data-dir")
+            .arg(data_dir)
+            .arg("--admin-http")
+            .arg("127.0.0.1:0")
+            .env_remove("AGENT_MEMORY_DIR")
+            .env_remove("MPA_DATA_DIR")
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut line = String::new();
+        BufReader::new(child.stderr.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        assert!(line.starts_with("Listening"), "unexpected stderr: {line}");
+        let http_url = extract_field(&line, "admin_http=").expect("missing admin_http=");
+        let token_path = extract_field(&line, "admin_token=").expect("missing admin_token=");
+        let token = fs::read_to_string(token_path).unwrap().trim().to_owned();
+        Self {
+            child: Some(child),
+            http_url,
+            token,
+        }
+    }
+
+    fn spawn_admin_serve(state_dir: &Path, memory_dir: &Path) -> Self {
+        let mut child = Command::new(BIN)
+            .arg("--state-dir")
+            .arg(state_dir)
+            .arg("admin-serve")
+            .arg("--listen")
+            .arg("127.0.0.1:0")
+            .arg("--memory-dir")
+            .arg(memory_dir)
+            .env_remove("AGENT_MEMORY_DIR")
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut line = String::new();
+        BufReader::new(child.stderr.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        assert!(
+            line.contains("Admin API listening on http://"),
+            "unexpected stderr: {line}"
+        );
+        let addr_part = line
+            .split("Admin API listening on ")
+            .nth(1)
+            .unwrap()
+            .split(" and ")
+            .next()
+            .unwrap()
+            .trim()
+            .to_owned();
+        let token_path = line
+            .split("token: ")
+            .nth(1)
+            .unwrap()
+            .split(',')
+            .next()
+            .unwrap()
+            .trim()
+            .to_owned();
+        let token = fs::read_to_string(token_path).unwrap().trim().to_owned();
+        Self {
+            child: Some(child),
+            http_url: addr_part,
+            token,
+        }
+    }
+
+    fn stop(&mut self) {
+        if let Some(mut c) = self.child.take() {
+            unsafe {
+                libc::kill(c.id() as libc::pid_t, libc::SIGTERM);
+            }
+            let _ = c.wait();
+        }
+    }
+}
+
+impl Drop for HttpDaemonProcess {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+fn extract_field(line: &str, key: &str) -> Option<String> {
+    let start = line.find(key)? + key.len();
+    let rest = &line[start..];
+    let end = rest.find([',', ')']).unwrap_or(rest.len());
+    Some(rest[..end].trim().to_owned())
+}
+
+struct AutoLaunchedDaemonGuard {
+    state_dir: PathBuf,
+}
+
+impl AutoLaunchedDaemonGuard {
+    fn read_pid(&self) -> Option<i32> {
+        let raw = fs::read_to_string(self.state_dir.join("daemon.pid")).ok()?;
+        raw.trim().parse::<i32>().ok()
+    }
+
+    fn kill_if_alive(&self, sig: i32) {
+        if let Some(pid) = self.read_pid() {
+            if pid > 1 {
+                unsafe {
+                    libc::kill(pid, sig);
+                }
+                for _ in 0..40 {
+                    let alive = unsafe { libc::kill(pid, 0) } == 0;
+                    if !alive {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+            }
+        }
+    }
+}
+
+impl Drop for AutoLaunchedDaemonGuard {
+    fn drop(&mut self) {
+        self.kill_if_alive(libc::SIGTERM);
+    }
+}
+
+/// Minimal pure-Rust RFC 6455 WebSocket test client over `tokio::net::TcpStream`
+/// (requires zero external WebSocket crates in `Cargo.lock`).
+struct WsTestClient {
+    stream: tokio::net::TcpStream,
+    buf: Vec<u8>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum WsFrame {
+    Text(String),
+    Ping(Vec<u8>),
+    Pong(Vec<u8>),
+    Close,
+}
+
+impl WsTestClient {
+    async fn connect(http_base_url: &str, path: &str, bearer_token: Option<&str>) -> Self {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let host_port = http_base_url
+            .strip_prefix("http://")
+            .expect("expected http:// URL");
+        let mut stream = tokio::net::TcpStream::connect(host_port).await.unwrap();
+        let mut req = format!(
+            "GET {path} HTTP/1.1\r\n\
+             Host: {host_port}\r\n\
+             Upgrade: websocket\r\n\
+             Connection: Upgrade\r\n\
+             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+             Sec-WebSocket-Version: 13\r\n"
+        );
+        if let Some(tok) = bearer_token {
+            req.push_str(&format!("Authorization: Bearer {tok}\r\n"));
+        }
+        req.push_str("\r\n");
+        stream.write_all(req.as_bytes()).await.unwrap();
+
+        let mut buf = Vec::new();
+        let header_end = loop {
+            let mut chunk = [0u8; 1024];
+            let n = stream.read(&mut chunk).await.unwrap();
+            assert!(n > 0, "EOF before WebSocket handshake completed");
+            buf.extend_from_slice(&chunk[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos + 4;
+            }
+        };
+        let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
+        assert!(
+            head.starts_with("HTTP/1.1 101"),
+            "expected 101 Switching Protocols, got:\n{head}"
+        );
+        assert!(
+            head.contains("s3pPLMBiTxaQ9kYGzzhZRbK+xOo="),
+            "missing RFC 6455 Sec-WebSocket-Accept header in:\n{head}"
+        );
+        buf.drain(..header_end);
+        Self { stream, buf }
+    }
+
+    async fn read_exact_from_buf(&mut self, len: usize) -> Vec<u8> {
+        use tokio::io::AsyncReadExt;
+        while self.buf.len() < len {
+            let mut chunk = [0u8; 4096];
+            let n = self.stream.read(&mut chunk).await.unwrap();
+            assert!(n > 0, "unexpected WebSocket EOF");
+            self.buf.extend_from_slice(&chunk[..n]);
+        }
+        self.buf.drain(..len).collect()
+    }
+
+    async fn recv_frame(&mut self) -> WsFrame {
+        loop {
+            let hdr = self.read_exact_from_buf(2).await;
+            let opcode = hdr[0] & 0x0f;
+            let masked = (hdr[1] & 0x80) != 0;
+            let mut len = (hdr[1] & 0x7f) as usize;
+            if len == 126 {
+                let ext = self.read_exact_from_buf(2).await;
+                len = u16::from_be_bytes([ext[0], ext[1]]) as usize;
+            } else if len == 127 {
+                let ext = self.read_exact_from_buf(8).await;
+                len = u64::from_be_bytes(ext.try_into().unwrap()) as usize;
+            }
+            let mask_key = if masked {
+                Some(self.read_exact_from_buf(4).await)
+            } else {
+                None
+            };
+            let mut payload = self.read_exact_from_buf(len).await;
+            if let Some(mask) = mask_key {
+                for (i, b) in payload.iter_mut().enumerate() {
+                    *b ^= mask[i % 4];
+                }
+            }
+            match opcode {
+                0x1 => return WsFrame::Text(String::from_utf8(payload).unwrap()),
+                0x8 => return WsFrame::Close,
+                0x9 => return WsFrame::Ping(payload),
+                0xA => return WsFrame::Pong(payload),
+                _ => continue,
+            }
+        }
+    }
+
+    async fn send_masked_frame(&mut self, opcode: u8, payload: &[u8]) {
+        use tokio::io::AsyncWriteExt;
+        let mask = [0x12u8, 0x34, 0x56, 0x78];
+        let mut frame = Vec::with_capacity(payload.len() + 14);
+        frame.push(0x80 | opcode);
+        if payload.len() < 126 {
+            frame.push(0x80 | (payload.len() as u8));
+        } else if payload.len() <= u16::MAX as usize {
+            frame.push(0x80 | 126);
+            frame.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+        } else {
+            frame.push(0x80 | 127);
+            frame.extend_from_slice(&(payload.len() as u64).to_be_bytes());
+        }
+        frame.extend_from_slice(&mask);
+        for (i, b) in payload.iter().enumerate() {
+            frame.push(b ^ mask[i % 4]);
+        }
+        self.stream.write_all(&frame).await.unwrap();
+    }
+
+    async fn send_text(&mut self, text: &str) {
+        self.send_masked_frame(0x1, text.as_bytes()).await;
+    }
+
+    async fn send_ping(&mut self, data: &[u8]) {
+        self.send_masked_frame(0x9, data).await;
+    }
+
+    async fn send_close(&mut self) {
+        self.send_masked_frame(0x8, &[]).await;
+    }
+}
+
+fn run_cli_cmd(
+    bin: &str,
+    state_dir: &Path,
+    memory_dir: &Path,
+    data_dir: &Path,
+    args: &[&str],
+) -> std::process::Output {
+    Command::new(bin)
+        .arg("--state-dir")
+        .arg(state_dir)
+        .arg("--memory-dir")
+        .arg(memory_dir)
+        .arg("--data-dir")
+        .arg(data_dir)
+        .args(args)
+        .env("AGENT_CHANNEL_BIN", BIN)
+        .env_remove("AGENT_MEMORY_DIR")
+        .env_remove("MPA_DATA_DIR")
+        .output()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn standalone_admin_serve_returns_503_for_control_plane_routes() {
+    let ws = TempWorkspace::new("standalone-503");
+    let daemon = HttpDaemonProcess::spawn_admin_serve(&ws.state_dir(), &ws.memory_dir());
+    let http_client =
+        AdminClient::connect_http(&daemon.http_url, Some(daemon.token.clone())).unwrap();
+    let unix_client = AdminClient::connect_unix(ws.state_dir().join(ADMIN_SOCK_FILE));
+
+    let health = http_client.health().await.unwrap();
+    assert!(health.ok);
+    assert!(!health.control_plane);
+
+    let unix_health = unix_client.health().await.unwrap();
+    assert!(unix_health.ok);
+    assert!(!unix_health.control_plane);
+
+    for client in [&http_client, &unix_client] {
+        let err = client.list_projects().await.unwrap_err();
+        assert!(err.contains("HTTP 503"), "expected 503, got: {err}");
+
+        let err = client.list_orchestrator_agents().await.unwrap_err();
+        assert!(err.contains("HTTP 503"), "expected 503, got: {err}");
+
+        let err = client.get_agent_gateway("1").await.unwrap_err();
+        assert!(err.contains("HTTP 503"), "expected 503, got: {err}");
+
+        let err = match client.subscribe_project_events("demo").await {
+            Ok(_) => panic!("expected 503 from standalone SSE subscribe"),
+            Err(e) => e,
+        };
+        assert!(err.contains("HTTP 503"), "expected 503, got: {err}");
+    }
+}
+
+#[tokio::test]
+async fn http_and_uds_rest_control_plane_bearer_auth_and_full_lifecycle() {
+    let ws = TempWorkspace::new("rest-full");
+    let daemon = HttpDaemonProcess::spawn_serve(&ws.state_dir(), &ws.memory_dir(), &ws.data_dir());
+
+    // 1. Missing / wrong Bearer token rejected with 401
+    let no_auth = AdminClient::connect_http(&daemon.http_url, None).unwrap();
+    let err = no_auth.list_projects().await.unwrap_err();
+    assert!(err.contains("HTTP 401"), "expected 401, got: {err}");
+
+    let bad_auth = AdminClient::connect_http(&daemon.http_url, Some("wrong-token".into())).unwrap();
+    let err = bad_auth.list_orchestrator_agents().await.unwrap_err();
+    assert!(err.contains("HTTP 401"), "expected 401, got: {err}");
+
+    let http = AdminClient::connect_http(&daemon.http_url, Some(daemon.token.clone())).unwrap();
+    let unix = AdminClient::connect_unix(ws.state_dir().join(ADMIN_SOCK_FILE));
+
+    let health = http.health().await.unwrap();
+    assert!(health.ok && health.control_plane);
+    assert!(ws.state_dir().join("daemon.pid").exists());
+
+    // 2. Reject ID "0" and leading '-' project names
+    let zero_err = http
+        .spawn_orchestrator_agent("0", "Human")
+        .await
+        .unwrap_err();
+    assert!(
+        zero_err.contains("HTTP 400") && zero_err.contains("reserved_human_id"),
+        "got: {zero_err}"
+    );
+    let repo = ws.repo_dir("proj-rest");
+    let dash_err = http.create_project("-bad", &repo, false).await.unwrap_err();
+    assert!(dash_err.contains("HTTP 400"), "got: {dash_err}");
+
+    // 3. Spawn agents 1 & 2, create project, hire both
+    let sp1 = http
+        .spawn_orchestrator_agent("1", "LeaderOne")
+        .await
+        .unwrap();
+    assert_eq!(sp1.agent.id, "1");
+    let sp2 = unix.spawn_orchestrator_agent("2", "PeerTwo").await.unwrap();
+    assert_eq!(sp2.agent.id, "2");
+
+    let proj = http
+        .create_project("proj-rest", &repo, false)
+        .await
+        .unwrap();
+    assert_eq!(proj.name, "proj-rest");
+    assert_eq!(http.list_projects().await.unwrap().len(), 1);
+
+    let hire1 = http
+        .hire_orchestrator_agent(&HireAgentRequest {
+            agent_id: "1".into(),
+            project_name: "proj-rest".into(),
+            harness: HarnessKind::Codex,
+            is_leader: true,
+            role: "leader".into(),
+            model: Some("gpt-5".into()),
+            sub_model: Some("gpt-5-mini".into()),
+        })
+        .await
+        .unwrap();
+    assert!(hire1.agent.is_leader);
+    let hire2 = unix
+        .hire_orchestrator_agent(&HireAgentRequest {
+            agent_id: "2".into(),
+            project_name: "proj-rest".into(),
+            harness: HarnessKind::Pi,
+            is_leader: false,
+            role: "reviewer".into(),
+            model: None,
+            sub_model: None,
+        })
+        .await
+        .unwrap();
+    assert!(!hire2.agent.is_leader);
+
+    // 4. Verify & consume session nonce once (replay must fail)
+    let verified = http
+        .verify_session_nonce(
+            &hire1.session_nonce,
+            "1",
+            Some("proj-rest"),
+            Some("captain"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(verified["valid"], true);
+    let replay_err = http
+        .verify_session_nonce(
+            &hire1.session_nonce,
+            "1",
+            Some("proj-rest"),
+            Some("captain"),
+        )
+        .await
+        .unwrap_err();
+    assert!(replay_err.contains("HTTP 400"), "got: {replay_err}");
+
+    // 5. Switch agent: explicit null clears `model` while omitted `sub_model` stays unchanged
+    let switched = http
+        .switch_orchestrator_agent("1", Some(HarnessKind::Dsh), Some(None), None)
+        .await
+        .unwrap();
+    assert_eq!(switched.harness.as_deref(), Some("dsh"));
+    assert_eq!(switched.model, None);
+    assert_eq!(switched.sub_model.as_deref(), Some("gpt-5-mini"));
+
+    // 6. Restart & logs on unknown ID "999" return 404 cleanly (not 200 empty)
+    let rst_404 = http.restart_orchestrator_agent("999").await.unwrap_err();
+    assert!(rst_404.contains("HTTP 404"), "got: {rst_404}");
+    let log_404 = http
+        .get_orchestrator_agent_logs("999", 50)
+        .await
+        .unwrap_err();
+    assert!(log_404.contains("HTTP 404"), "got: {log_404}");
+
+    let restarted = unix.restart_orchestrator_agent("1").await.unwrap();
+    assert_eq!(restarted.id, "1");
+    let logs = unix.get_orchestrator_agent_logs("1", 50).await.unwrap();
+    assert!(logs.iter().any(|l| l.contains("restarted agent 1")));
+
+    // 7. Project lifecycle: pause/resume/set-leader/message (omitted request_id)/questions/answer/apply
+    let paused = http.pause_project("proj-rest").await.unwrap();
+    assert_eq!(paused.status, "paused");
+    let resumed = unix.resume_project("proj-rest").await.unwrap();
+    assert_eq!(resumed.status, "active");
+
+    let msg_res = http
+        .send_project_message("proj-rest", None, json!({"text": "Build feature X"}))
+        .await
+        .unwrap();
+    assert_eq!(msg_res["sender"], "0");
+    assert_eq!(msg_res["recipient"], "1");
+
+    // Leader asks human for git merge permission via channel.sock
+    let creds1: Value =
+        serde_json::from_str(&fs::read_to_string(&sp1.credentials_path).unwrap()).unwrap();
+    let tok1 = creds1["token"].as_str().unwrap();
+    let ask_res = channel_call(
+        &ws.state_dir().join("channel.sock"),
+        "1",
+        tok1,
+        json!({
+            "op": "mpa_git_request",
+            "operation": "merge_to_origin",
+            "branch": "mpa/agent-1",
+            "reason": "Ready to merge",
+        }),
+    );
+    assert_eq!(ask_res["ok"], true, "{ask_res}");
+    let qid = ask_res["question_id"].as_str().unwrap().to_owned();
+
+    let qs = unix
+        .list_project_questions("proj-rest", Some("pending"))
+        .await
+        .unwrap();
+    assert_eq!(qs.len(), 1);
+    assert_eq!(qs[0].id, qid);
+
+    // Reject conflicting grant_git_once + grant_git_branch simultaneously
+    let bad_answer = http
+        .answer_project_question(
+            "proj-rest",
+            &qid,
+            "Both",
+            Some(("merge_to_origin".into(), None)),
+            Some(("merge_to_origin".into(), "mpa/agent-1".into())),
+        )
+        .await
+        .unwrap_err();
+    assert!(bad_answer.contains("HTTP 400"), "got: {bad_answer}");
+
+    // Valid answer with once-grant
+    let ans = http
+        .answer_project_question(
+            "proj-rest",
+            &qid,
+            "Approved once",
+            Some(("merge_to_origin".into(), Some("mpa/agent-1".into()))),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(ans["question"]["status"], "answered");
+    assert_eq!(ans["git_grant"]["scope"], "once");
+
+    // Commit and push on agent-1 workspace, then apply via API
+    fs::write(hire1.workspace_path.join("api_file.txt"), "from api\n").unwrap();
+    assert!(Command::new("git")
+        .arg("-C")
+        .arg(&hire1.workspace_path)
+        .args(["add", "api_file.txt"])
+        .status()
+        .unwrap()
+        .success());
+    assert!(Command::new("git")
+        .arg("-C")
+        .arg(&hire1.workspace_path)
+        .args([
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@local",
+            "commit",
+            "-m",
+            "api feature",
+        ])
+        .status()
+        .unwrap()
+        .success());
+    assert!(Command::new("git")
+        .arg("-C")
+        .arg(&hire1.workspace_path)
+        .args(["push", "origin", "mpa/agent-1"])
+        .status()
+        .unwrap()
+        .success());
+
+    let applied = http
+        .apply_project_branch("proj-rest", "mpa/agent-1")
+        .await
+        .unwrap();
+    assert_eq!(applied["applied"], true);
+    assert_eq!(
+        fs::read_to_string(repo.join("api_file.txt")).unwrap(),
+        "from api\n"
+    );
+
+    let detail = http.get_project_detail("proj-rest").await.unwrap();
+    assert_eq!(detail.project.members.len(), 2);
+    assert_eq!(detail.git_grants.len(), 1);
+
+    // 8. Leader handoff, fire & kill guards, delete guards
+    let handed = http.set_project_leader("proj-rest", "2").await.unwrap();
+    assert_eq!(handed.leader_id.as_deref(), Some("2"));
+
+    let kill_hired = http.kill_orchestrator_agent("1", "1").await.unwrap_err();
+    assert!(kill_hired.contains("HTTP 409"), "got: {kill_hired}");
+
+    // Agent 1 pushed a branch not yet merged to origin/HEAD in hub.git -> non-forced fire returns 409
+    let fire1_blocked = http.fire_orchestrator_agent("1", false).await.unwrap_err();
+    assert!(
+        fire1_blocked.contains("HTTP 409") && fire1_blocked.contains("git_workspace_not_clean"),
+        "got: {fire1_blocked}"
+    );
+    let fired1 = http.fire_orchestrator_agent("1", true).await.unwrap();
+    assert!(fired1.fired);
+    let kill_mismatch = http.kill_orchestrator_agent("1", "2").await.unwrap_err();
+    assert!(kill_mismatch.contains("HTTP 400"), "got: {kill_mismatch}");
+    let killed1 = http.kill_orchestrator_agent("1", "1").await.unwrap();
+    assert_eq!(killed1["killed"], true);
+
+    // Project delete blocked while member 2 is still hired
+    let del_blocked = http.delete_project("proj-rest", false).await.unwrap_err();
+    assert!(del_blocked.contains("HTTP 409"), "got: {del_blocked}");
+
+    let aborted = http.abort_project("proj-rest").await.unwrap();
+    assert_eq!(aborted.status, "aborted");
+    let del_forced = http.delete_project("proj-rest", true).await.unwrap();
+    assert_eq!(del_forced["deleted"], true);
+}
+
+#[tokio::test]
+async fn sse_and_websocket_project_events_and_agent_gateway() {
+    let ws = TempWorkspace::new("events-ws-gw");
+    let daemon = HttpDaemonProcess::spawn_serve(&ws.state_dir(), &ws.memory_dir(), &ws.data_dir());
+    let http = AdminClient::connect_http(&daemon.http_url, Some(daemon.token.clone())).unwrap();
+    let unix = AdminClient::connect_unix(ws.state_dir().join(ADMIN_SOCK_FILE));
+
+    http.spawn_orchestrator_agent("1", "Alpha").await.unwrap();
+    http.spawn_orchestrator_agent("2", "Beta").await.unwrap();
+
+    let repo_a = ws.repo_dir("proj-a");
+    let repo_b = ws.repo_dir("proj-b");
+    http.create_project("proj-a", &repo_a, false).await.unwrap();
+    http.create_project("proj-b", &repo_b, false).await.unwrap();
+
+    http.hire_orchestrator_agent(&HireAgentRequest {
+        agent_id: "1".into(),
+        project_name: "proj-a".into(),
+        harness: HarnessKind::Codex,
+        is_leader: true,
+        role: "leader".into(),
+        model: None,
+        sub_model: None,
+    })
+    .await
+    .unwrap();
+    http.hire_orchestrator_agent(&HireAgentRequest {
+        agent_id: "2".into(),
+        project_name: "proj-b".into(),
+        harness: HarnessKind::Pi,
+        is_leader: true,
+        role: "leader".into(),
+        model: None,
+        sub_model: None,
+    })
+    .await
+    .unwrap();
+
+    // Missing project returns 404 on /events
+    let missing_sse = match http.subscribe_project_events("no-such-proj").await {
+        Ok(_) => panic!("expected 404 for unknown project"),
+        Err(e) => e,
+    };
+    assert!(missing_sse.contains("HTTP 404"), "got: {missing_sse}");
+
+    // Broken Upgrade: websocket request (missing Sec-WebSocket-Key) returns 400, not 200 SSE
+    let raw_client = reqwest::Client::new();
+    let bad_ws_resp = raw_client
+        .get(format!("{}/api/v1/projects/proj-a/events", daemon.http_url))
+        .bearer_auth(&daemon.token)
+        .header("Upgrade", "websocket")
+        .send()
+        .await
+        .unwrap();
+    assert!(
+        bad_ws_resp.status().is_client_error(),
+        "expected 4xx for malformed WS upgrade, got {}",
+        bad_ws_resp.status()
+    );
+
+    // Subscribe over HTTP SSE, UDS SSE, and HTTP WebSocket on proj-a
+    let mut sse_http = http.subscribe_project_events("proj-a").await.unwrap();
+    let mut sse_unix = unix.subscribe_project_events("proj-a").await.unwrap();
+    let mut ws_proj_a = WsTestClient::connect(
+        &daemon.http_url,
+        "/api/v1/projects/proj-a/events",
+        Some(&daemon.token),
+    )
+    .await;
+
+    // Emit an event on proj-b first (must NOT leak into proj-a streams)
+    http.send_project_message("proj-b", Some("msg-b-1"), json!({"text": "only b"}))
+        .await
+        .unwrap();
+    http.pause_project("proj-b").await.unwrap();
+
+    // Emit events on proj-a
+    http.send_project_message("proj-a", Some("msg-a-1"), json!({"text": "hello a"}))
+        .await
+        .unwrap();
+    http.pause_project("proj-a").await.unwrap();
+
+    async fn read_two_sse(
+        stream: &mut agent_channel::admin_client::ProjectEventStream,
+    ) -> Vec<ProjectEvent> {
+        let mut out = Vec::new();
+        for _ in 0..2 {
+            let ev = tokio::time::timeout(Duration::from_secs(5), stream.next_event())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            out.push(ev);
+        }
+        out
+    }
+
+    let http_evs = read_two_sse(&mut sse_http).await;
+    let unix_evs = read_two_sse(&mut sse_unix).await;
+    let mut ws_evs = Vec::new();
+    for _ in 0..2 {
+        let frame = tokio::time::timeout(Duration::from_secs(5), ws_proj_a.recv_frame())
+            .await
+            .unwrap();
+        let WsFrame::Text(txt) = frame else {
+            panic!("expected WS text frame, got {frame:?}");
+        };
+        ws_evs.push(serde_json::from_str::<ProjectEvent>(&txt).unwrap());
+    }
+
+    for evs in [&http_evs, &unix_evs, &ws_evs] {
+        assert!(evs.iter().all(|e| e.project_name == "proj-a"), "{evs:?}");
+        assert_eq!(evs[0].kind, "human_message");
+        assert_eq!(evs[1].kind, "project_status");
+    }
+    ws_proj_a.send_close().await;
+
+    // Reserved single-agent gateway HTTP JSON + error cases + WebSocket 101
+    let gw = http.get_agent_gateway("1").await.unwrap();
+    assert_eq!(gw["ok"], true);
+    assert_eq!(gw["agent_id"], "1");
+    assert_eq!(gw["gateway_status"], "reserved");
+    assert_eq!(gw["websocket_supported"], true);
+
+    let gw_zero = http.get_agent_gateway("0").await.unwrap_err();
+    assert!(gw_zero.contains("HTTP 400"), "got: {gw_zero}");
+    let gw_missing = http.get_agent_gateway("999").await.unwrap_err();
+    assert!(gw_missing.contains("HTTP 404"), "got: {gw_missing}");
+
+    let mut ws_gw = WsTestClient::connect(
+        &daemon.http_url,
+        "/api/v1/agents/1/gateway",
+        Some(&daemon.token),
+    )
+    .await;
+    let ready = ws_gw.recv_frame().await;
+    let WsFrame::Text(ready_txt) = ready else {
+        panic!("expected gateway_ready text frame, got {ready:?}");
+    };
+    let ready_json: Value = serde_json::from_str(&ready_txt).unwrap();
+    assert_eq!(ready_json["event"], "gateway_ready");
+    assert_eq!(ready_json["agent_id"], "1");
+
+    ws_gw.send_ping(b"hi").await;
+    assert_eq!(ws_gw.recv_frame().await, WsFrame::Pong(b"hi".to_vec()));
+
+    ws_gw.send_text("hello").await;
+    let WsFrame::Text(notice_txt) = ws_gw.recv_frame().await else {
+        panic!("expected gateway_reserved notice");
+    };
+    let notice: Value = serde_json::from_str(&notice_txt).unwrap();
+    assert_eq!(notice["error"], "gateway_reserved");
+    ws_gw.send_close().await;
+}
+
+#[tokio::test]
+async fn auto_daemon_launch_stale_socket_recovery_and_concurrent_race() {
+    // 1. --no-auto-launch fails cleanly when absent
+    let ws1 = TempWorkspace::new("autolaunch-1");
+    let _guard1 = AutoLaunchedDaemonGuard {
+        state_dir: ws1.state_dir(),
+    };
+    let no_launch_err = AdminClient::connect_or_launch(&DaemonLaunchOptions {
+        state_dir: ws1.state_dir(),
+        admin_socket: None,
+        memory_dir: Some(ws1.memory_dir()),
+        data_dir: Some(ws1.data_dir()),
+        auto_launch: false,
+    })
+    .await
+    .err()
+    .expect("expected error with auto_launch=false");
+    assert!(
+        no_launch_err.contains("--no-auto-launch"),
+        "{no_launch_err}"
+    );
+
+    let cli_no_launch = run_cli_cmd(
+        MPA_PROJECT_BIN,
+        &ws1.state_dir(),
+        &ws1.memory_dir(),
+        &ws1.data_dir(),
+        &["--no-auto-launch", "list"],
+    );
+    assert!(!cli_no_launch.status.success());
+
+    // 2. Cold auto-launch via AdminClient::connect_or_launch
+    let client = AdminClient::connect_or_launch(&DaemonLaunchOptions {
+        state_dir: ws1.state_dir(),
+        admin_socket: None,
+        memory_dir: Some(ws1.memory_dir()),
+        data_dir: Some(ws1.data_dir()),
+        auto_launch: true,
+    })
+    .await
+    .unwrap();
+    let health = client.health().await.unwrap();
+    assert!(health.ok && health.control_plane);
+    assert!(ws1.state_dir().join("admin.sock").exists());
+    assert!(ws1.state_dir().join("channel.sock").exists());
+    let pid1 = fs::read_to_string(ws1.state_dir().join("daemon.pid"))
+        .unwrap()
+        .trim()
+        .parse::<i32>()
+        .unwrap();
+    let pid_meta = fs::metadata(ws1.state_dir().join("daemon.pid")).unwrap();
+    assert_eq!(pid_meta.mode() & 0o077, 0);
+
+    // 3. Stale socket recovery after SIGKILL (admin.sock left behind)
+    unsafe {
+        libc::kill(pid1, libc::SIGKILL);
+    }
+    for _ in 0..40 {
+        if unsafe { libc::kill(pid1, 0) } != 0 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(ws1.state_dir().join("admin.sock").exists());
+
+    let recovered = run_cli_cmd(
+        MPA_PROJECT_BIN,
+        &ws1.state_dir(),
+        &ws1.memory_dir(),
+        &ws1.data_dir(),
+        &["list", "--json"],
+    );
+    assert!(
+        recovered.status.success(),
+        "stale socket recovery failed: {}",
+        String::from_utf8_lossy(&recovered.stderr)
+    );
+    let rec_json: Value = serde_json::from_slice(&recovered.stdout).unwrap();
+    assert_eq!(rec_json["ok"], true);
+    let pid2 = fs::read_to_string(ws1.state_dir().join("daemon.pid"))
+        .unwrap()
+        .trim()
+        .parse::<i32>()
+        .unwrap();
+    assert_ne!(pid1, pid2);
+
+    // 4. Concurrent auto-launch race: 4 simultaneous CLI invocations converge on 1 daemon
+    let ws2 = TempWorkspace::new("autolaunch-race");
+    let _guard2 = AutoLaunchedDaemonGuard {
+        state_dir: ws2.state_dir(),
+    };
+    let mut handles = Vec::new();
+    for _ in 0..4 {
+        let s = ws2.state_dir();
+        let m = ws2.memory_dir();
+        let d = ws2.data_dir();
+        handles.push(std::thread::spawn(move || {
+            run_cli_cmd(MPA_PROJECT_BIN, &s, &m, &d, &["list", "--json"])
+        }));
+    }
+    for h in handles {
+        let out = h.join().unwrap();
+        assert!(
+            out.status.success(),
+            "concurrent CLI failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let parsed: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(parsed["ok"], true);
+    }
+    let race_pid = fs::read_to_string(ws2.state_dir().join("daemon.pid"))
+        .unwrap()
+        .trim()
+        .parse::<i32>()
+        .unwrap();
+    assert!(unsafe { libc::kill(race_pid, 0) } == 0);
+}
+
+#[tokio::test]
+async fn compiled_mpa_project_and_mpa_agent_cli_e2e() {
+    let ws = TempWorkspace::new("cli-e2e");
+    let _guard = AutoLaunchedDaemonGuard {
+        state_dir: ws.state_dir(),
+    };
+
+    // 1. mpa_agent spawn rejects ID "0", succeeds for "1" & "2" (auto-launching daemon)
+    let spawn0 = run_cli_cmd(
+        MPA_AGENT_BIN,
+        &ws.state_dir(),
+        &ws.memory_dir(),
+        &ws.data_dir(),
+        &["spawn", "--id", "0", "--name", "Zero"],
+    );
+    assert!(!spawn0.status.success());
+
+    let spawn1 = run_cli_cmd(
+        MPA_AGENT_BIN,
+        &ws.state_dir(),
+        &ws.memory_dir(),
+        &ws.data_dir(),
+        &["--json", "spawn", "--id", "1", "--name", "Alice"],
+    );
+    assert!(
+        spawn1.status.success(),
+        "{}",
+        String::from_utf8_lossy(&spawn1.stderr)
+    );
+    let sp1_json: Value = serde_json::from_slice(&spawn1.stdout).unwrap();
+    let creds1_path = PathBuf::from(sp1_json["credentials_path"].as_str().unwrap());
+    assert!(creds1_path.exists());
+
+    let spawn2 = run_cli_cmd(
+        MPA_AGENT_BIN,
+        &ws.state_dir(),
+        &ws.memory_dir(),
+        &ws.data_dir(),
+        &["spawn", "--id", "2", "--name", "Bob", "--json"],
+    );
+    assert!(
+        spawn2.status.success(),
+        "{}",
+        String::from_utf8_lossy(&spawn2.stderr)
+    );
+    let sp2_json: Value = serde_json::from_slice(&spawn2.stdout).unwrap();
+    let creds2_path = PathBuf::from(sp2_json["credentials_path"].as_str().unwrap());
+    assert!(creds2_path.exists());
+
+    // 2. mpa_project new rejects dirty git repo without --snapshot, accepts with --snapshot
+    let repo = ws.repo_dir("cli-proj");
+    assert!(Command::new("git")
+        .arg("-C")
+        .arg(&repo)
+        .args(["init"])
+        .status()
+        .unwrap()
+        .success());
+    assert!(Command::new("git")
+        .arg("-C")
+        .arg(&repo)
+        .args(["add", "README.md"])
+        .status()
+        .unwrap()
+        .success());
+    assert!(Command::new("git")
+        .arg("-C")
+        .arg(&repo)
+        .args([
+            "-c",
+            "user.name=Init",
+            "-c",
+            "user.email=init@local",
+            "commit",
+            "-m",
+            "init",
+        ])
+        .status()
+        .unwrap()
+        .success());
+    fs::write(repo.join("dirty.txt"), "uncommitted\n").unwrap();
+
+    let repo_str = repo.display().to_string();
+    let new_dirty = run_cli_cmd(
+        MPA_PROJECT_BIN,
+        &ws.state_dir(),
+        &ws.memory_dir(),
+        &ws.data_dir(),
+        &["new", "--name", "cli-proj", "--location", &repo_str],
+    );
+    assert!(!new_dirty.status.success());
+
+    let new_snap = run_cli_cmd(
+        MPA_PROJECT_BIN,
+        &ws.state_dir(),
+        &ws.memory_dir(),
+        &ws.data_dir(),
+        &[
+            "new",
+            "--name",
+            "cli-proj",
+            "--location",
+            &repo_str,
+            "--snapshot",
+            "--json",
+        ],
+    );
+    assert!(
+        new_snap.status.success(),
+        "{}",
+        String::from_utf8_lossy(&new_snap.stderr)
+    );
+
+    // 3. Hire 1 (leader) & 2 (peer), seed memory files for purge check later
+    let hire1 = run_cli_cmd(
+        MPA_AGENT_BIN,
+        &ws.state_dir(),
+        &ws.memory_dir(),
+        &ws.data_dir(),
+        &[
+            "hire",
+            "--harness",
+            "codex",
+            "--id",
+            "1",
+            "--project",
+            "cli-proj",
+            "--leader",
+            "--model",
+            "gpt-5",
+            "--sub-model",
+            "gpt-5-mini",
+            "--json",
+        ],
+    );
+    assert!(
+        hire1.status.success(),
+        "{}",
+        String::from_utf8_lossy(&hire1.stderr)
+    );
+    let hire1_json: Value = serde_json::from_slice(&hire1.stdout).unwrap();
+    let ws1_path = PathBuf::from(hire1_json["workspace_path"].as_str().unwrap());
+
+    let hire2 = run_cli_cmd(
+        MPA_AGENT_BIN,
+        &ws.state_dir(),
+        &ws.memory_dir(),
+        &ws.data_dir(),
+        &[
+            "hire",
+            "--harness",
+            "dsh",
+            "--id",
+            "2",
+            "--project",
+            "cli-proj",
+            "--role",
+            "reviewer",
+        ],
+    );
+    assert!(
+        hire2.status.success(),
+        "{}",
+        String::from_utf8_lossy(&hire2.stderr)
+    );
+
+    // 4. Spawn `mpa_project watch --name cli-proj --json` child, send a message, verify live event
+    let mut watch_child = Command::new(MPA_PROJECT_BIN)
+        .arg("--state-dir")
+        .arg(ws.state_dir())
+        .arg("--memory-dir")
+        .arg(ws.memory_dir())
+        .arg("--data-dir")
+        .arg(ws.data_dir())
+        .args(["watch", "--name", "cli-proj", "--json"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut watch_reader = BufReader::new(watch_child.stdout.take().unwrap());
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    let send_out = run_cli_cmd(
+        MPA_PROJECT_BIN,
+        &ws.state_dir(),
+        &ws.memory_dir(),
+        &ws.data_dir(),
+        &[
+            "send",
+            "--name",
+            "cli-proj",
+            "Implement CLI feature",
+            "--json",
+        ],
+    );
+    assert!(
+        send_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&send_out.stderr)
+    );
+
+    let mut watch_line = String::new();
+    watch_reader.read_line(&mut watch_line).unwrap();
+    let watch_ev: ProjectEvent = serde_json::from_str(&watch_line).unwrap();
+    assert_eq!(watch_ev.project_name, "cli-proj");
+    assert_eq!(watch_ev.kind, "human_message");
+
+    unsafe {
+        libc::kill(watch_child.id() as libc::pid_t, libc::SIGTERM);
+    }
+    let watch_status = watch_child.wait().unwrap();
+    assert!(watch_status.success(), "watch failed: {watch_status}");
+
+    // 5. Status, pause, resume, set-leader, questions, answer (--grant-git-once must NOT swallow positional answer!), apply
+    for args in [
+        vec!["status", "--name", "cli-proj", "--json"],
+        vec!["pause", "--name", "cli-proj"],
+        vec!["resume", "--name", "cli-proj"],
+        vec!["set-leader", "--name", "cli-proj", "--id", "2"],
+        vec!["set-leader", "--name", "cli-proj", "--id", "1"],
+    ] {
+        let out = run_cli_cmd(
+            MPA_PROJECT_BIN,
+            &ws.state_dir(),
+            &ws.memory_dir(),
+            &ws.data_dir(),
+            &args,
+        );
+        assert!(
+            out.status.success(),
+            "failed {:?}: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    let creds1: Value = serde_json::from_str(&fs::read_to_string(&creds1_path).unwrap()).unwrap();
+    let tok1 = creds1["token"].as_str().unwrap();
+    let ask = channel_call(
+        &ws.state_dir().join("channel.sock"),
+        "1",
+        tok1,
+        json!({
+            "op": "mpa_git_request",
+            "operation": "merge_to_origin",
+            "branch": "mpa/agent-1",
+            "reason": "CLI merge check",
+        }),
+    );
+    assert_eq!(ask["ok"], true, "{ask}");
+    let qid = ask["question_id"].as_str().unwrap().to_owned();
+
+    let qs_out = run_cli_cmd(
+        MPA_PROJECT_BIN,
+        &ws.state_dir(),
+        &ws.memory_dir(),
+        &ws.data_dir(),
+        &[
+            "questions",
+            "--name",
+            "cli-proj",
+            "--status",
+            "pending",
+            "--json",
+        ],
+    );
+    assert!(qs_out.status.success());
+    let qs_json: Value = serde_json::from_slice(&qs_out.stdout).unwrap();
+    assert_eq!(qs_json["questions"].as_array().unwrap().len(), 1);
+
+    let ans_out = run_cli_cmd(
+        MPA_PROJECT_BIN,
+        &ws.state_dir(),
+        &ws.memory_dir(),
+        &ws.data_dir(),
+        &[
+            "answer",
+            "--name",
+            "cli-proj",
+            "--qid",
+            &qid,
+            "--grant-git-once",
+            "Approved merge",
+            "--json",
+        ],
+    );
+    assert!(
+        ans_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ans_out.stderr)
+    );
+    let ans_json: Value = serde_json::from_slice(&ans_out.stdout).unwrap();
+    assert_eq!(ans_json["question"]["answer_text"], "Approved merge");
+    assert_eq!(ans_json["git_grant"]["scope"], "once");
+
+    // Agent 1 commits & pushes cli.txt, then `mpa_project apply` merges it to origin repo
+    fs::write(ws1_path.join("cli.txt"), "cli work\n").unwrap();
+    assert!(Command::new("git")
+        .arg("-C")
+        .arg(&ws1_path)
+        .args(["add", "cli.txt"])
+        .status()
+        .unwrap()
+        .success());
+    assert!(Command::new("git")
+        .arg("-C")
+        .arg(&ws1_path)
+        .args([
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@local",
+            "commit",
+            "-m",
+            "cli commit",
+        ])
+        .status()
+        .unwrap()
+        .success());
+    assert!(Command::new("git")
+        .arg("-C")
+        .arg(&ws1_path)
+        .args(["push", "origin", "mpa/agent-1"])
+        .status()
+        .unwrap()
+        .success());
+
+    let apply_out = run_cli_cmd(
+        MPA_PROJECT_BIN,
+        &ws.state_dir(),
+        &ws.memory_dir(),
+        &ws.data_dir(),
+        &["apply", "--name", "cli-proj", "--branch", "mpa/agent-1"],
+    );
+    assert!(
+        apply_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&apply_out.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(repo.join("cli.txt")).unwrap(),
+        "cli work\n"
+    );
+
+    // 6. mpa_agent list, status, switch, restart, logs
+    for args in [
+        vec!["list", "--json"],
+        vec!["status", "--id", "1", "--json"],
+        vec![
+            "switch",
+            "--id",
+            "1",
+            "--harness",
+            "agy",
+            "--model",
+            "gemini-2.5-pro",
+            "--clear-sub-model",
+            "--json",
+        ],
+        vec!["restart", "--id", "1", "--json"],
+        vec!["logs", "--id", "1", "--tail", "50", "--json"],
+    ] {
+        let out = run_cli_cmd(
+            MPA_AGENT_BIN,
+            &ws.state_dir(),
+            &ws.memory_dir(),
+            &ws.data_dir(),
+            &args,
+        );
+        assert!(
+            out.status.success(),
+            "failed {:?}: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    // 7. Dirty workspace blocks `mpa_agent fire --id 1` without `--force`, succeeds with `--force`
+    fs::write(ws1_path.join("uncommitted.txt"), "dirty\n").unwrap();
+    let fire_blocked = run_cli_cmd(
+        MPA_AGENT_BIN,
+        &ws.state_dir(),
+        &ws.memory_dir(),
+        &ws.data_dir(),
+        &["fire", "--id", "1"],
+    );
+    assert!(!fire_blocked.status.success());
+
+    // Kill while still hired must fail cleanly before stdin confirmation
+    let kill_hired = run_cli_cmd(
+        MPA_AGENT_BIN,
+        &ws.state_dir(),
+        &ws.memory_dir(),
+        &ws.data_dir(),
+        &["kill", "--id", "1"],
+    );
+    assert!(!kill_hired.status.success());
+    assert!(
+        String::from_utf8_lossy(&kill_hired.stderr).contains("agent_still_hired"),
+        "{}",
+        String::from_utf8_lossy(&kill_hired.stderr)
+    );
+
+    let fire1_force = run_cli_cmd(
+        MPA_AGENT_BIN,
+        &ws.state_dir(),
+        &ws.memory_dir(),
+        &ws.data_dir(),
+        &["fire", "--id", "1", "--force"],
+    );
+    assert!(
+        fire1_force.status.success(),
+        "{}",
+        String::from_utf8_lossy(&fire1_force.stderr)
+    );
+
+    let fire2 = run_cli_cmd(
+        MPA_AGENT_BIN,
+        &ws.state_dir(),
+        &ws.memory_dir(),
+        &ws.data_dir(),
+        &["fire", "--id", "2"],
+    );
+    assert!(
+        fire2.status.success(),
+        "{}",
+        String::from_utf8_lossy(&fire2.stderr)
+    );
+
+    // 8. mpa_agent kill interactive double confirmation & physical MemOS purge
+    // Seed a memory for agent 1 and agent 2 so their MemOS directories exist on disk.
+    let creds2: Value = serde_json::from_str(&fs::read_to_string(&creds2_path).unwrap()).unwrap();
+    let tok2 = creds2["token"].as_str().unwrap();
+    for (aid, tok) in [("1", tok1), ("2", tok2)] {
+        let add_mem = channel_call(
+            &ws.state_dir().join("channel.sock"),
+            aid,
+            tok,
+            json!({
+                "op": "memory_add",
+                "tier": "L1",
+                "title": format!("Seed {aid}"),
+                "content": format!("Memory seed for agent {aid}"),
+            }),
+        );
+        assert_eq!(add_mem["ok"], true, "{add_mem}");
+    }
+    assert!(ws.memory_dir().join("agents").join("1").exists());
+    assert!(ws.memory_dir().join("agents").join("2").exists());
+
+    let run_kill_stdin = |id: &str, stdin_data: &str| {
+        let mut child = Command::new(MPA_AGENT_BIN)
+            .arg("--state-dir")
+            .arg(ws.state_dir())
+            .arg("--memory-dir")
+            .arg(ws.memory_dir())
+            .arg("--data-dir")
+            .arg(ws.data_dir())
+            .args(["kill", "--id", id])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(stdin_data.as_bytes())
+            .unwrap();
+        child.wait_with_output().unwrap()
+    };
+
+    // Mismatch on second line -> fails & preserves MemOS dir
+    let kill_mismatch = run_kill_stdin("1", "1\n2\n");
+    assert!(!kill_mismatch.status.success());
+    assert!(ws.memory_dir().join("agents").join("1").exists());
+
+    // Single-line EOF -> fails & preserves MemOS dir
+    let kill_eof = run_kill_stdin("1", "1\n");
+    assert!(!kill_eof.status.success());
+    assert!(ws.memory_dir().join("agents").join("1").exists());
+
+    // Matching double confirmation -> succeeds & physically removes creds + MemOS dir
+    let kill_ok = run_kill_stdin("1", "1\n1\n");
+    assert!(
+        kill_ok.status.success(),
+        "{}",
+        String::from_utf8_lossy(&kill_ok.stderr)
+    );
+    assert!(!creds1_path.exists());
+    assert!(!ws.memory_dir().join("agents").join("1").exists());
+
+    // Explicit --confirm-id 2 -> succeeds & physically removes creds + MemOS dir
+    let kill2_ok = run_cli_cmd(
+        MPA_AGENT_BIN,
+        &ws.state_dir(),
+        &ws.memory_dir(),
+        &ws.data_dir(),
+        &["kill", "--id", "2", "--confirm-id", "2", "--json"],
+    );
+    assert!(
+        kill2_ok.status.success(),
+        "{}",
+        String::from_utf8_lossy(&kill2_ok.stderr)
+    );
+    assert!(!creds2_path.exists());
+    assert!(!ws.memory_dir().join("agents").join("2").exists());
+
+    // 9. Abort & delete project
+    let abort_out = run_cli_cmd(
+        MPA_PROJECT_BIN,
+        &ws.state_dir(),
+        &ws.memory_dir(),
+        &ws.data_dir(),
+        &["abort", "--name", "cli-proj"],
+    );
+    assert!(abort_out.status.success());
+
+    let del_out = run_cli_cmd(
+        MPA_PROJECT_BIN,
+        &ws.state_dir(),
+        &ws.memory_dir(),
+        &ws.data_dir(),
+        &["delete", "--name", "cli-proj"],
+    );
+    assert!(
+        del_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&del_out.stderr)
+    );
 }
