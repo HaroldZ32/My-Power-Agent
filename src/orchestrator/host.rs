@@ -550,6 +550,9 @@ impl HeadlessFallback {
             if let Some(ref sock) = config.admin_socket {
                 cmd.env("MPA_ADMIN_SOCKET", sock);
             }
+            if let Some(ref token) = config.admin_token {
+                cmd.env("MPA_ADMIN_TOKEN", token);
+            }
         }
         for (k, v) in extra_env {
             cmd.env(k, v);
@@ -1708,6 +1711,32 @@ impl Drop for LiveOrchestratorHooks {
     }
 }
 
+pub(crate) fn resolve_agent_channel_binary() -> PathBuf {
+    if let Some(env_bin) = std::env::var_os("AGENT_CHANNEL_BIN").filter(|v| !v.is_empty()) {
+        return PathBuf::from(env_bin);
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if exe.file_stem().and_then(|s| s.to_str()) == Some("agent-channel") && exe.is_file() {
+            return exe;
+        }
+        if let Some(dir) = exe.parent() {
+            let sibling = dir.join("agent-channel");
+            if sibling.is_file() {
+                return sibling;
+            }
+            if dir.file_name().is_some_and(|n| n == "deps") {
+                if let Some(parent) = dir.parent() {
+                    let parent_bin = parent.join("agent-channel");
+                    if parent_bin.is_file() {
+                        return parent_bin;
+                    }
+                }
+            }
+        }
+    }
+    PathBuf::from("agent-channel")
+}
+
 impl LiveOrchestratorHooks {
     pub fn new(paths: ManagedPaths) -> Arc<Self> {
         Self::with_config(
@@ -1801,7 +1830,7 @@ impl LiveOrchestratorHooks {
         state_dir: &Path,
         admin_token: Option<String>,
     ) -> (HostConfig, HostConfig) {
-        let mcp_bin = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("agent-channel"));
+        let mcp_bin = resolve_agent_channel_binary();
         let daemon_api_base = std::env::var("MPA_DAEMON_API_BASE")
             .ok()
             .filter(|v| !v.is_empty());

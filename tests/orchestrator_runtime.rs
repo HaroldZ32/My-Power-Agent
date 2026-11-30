@@ -1726,10 +1726,11 @@ async fn headless_fallback_and_m4_1_stub_host_contracts() {
     use agent_channel::orchestrator::host::HeadlessFallback;
     use agent_channel::orchestrator::pi::PiHost;
 
-    // 1. M4.1 PiHost & DshHost stub contracts
+    // 1. M4.1 DshHost stub contract (PiHost is now implemented in M4.2)
     let pi = PiHost::new(HostRole::Captain);
     assert_eq!(pi.kind(), HarnessKind::Pi);
-    assert!(!pi.capabilities().implemented);
+    assert!(pi.capabilities().implemented);
+    assert!(pi.capabilities().supports_multiplexing);
     assert!(!pi.is_alive());
     assert!(pi.pid().is_none());
 
@@ -1740,7 +1741,7 @@ async fn headless_fallback_and_m4_1_stub_host_contracts() {
 
     let ws = TempWorkspace::new("headless");
     let cfg = HostConfig {
-        harness: HarnessKind::Pi,
+        harness: HarnessKind::Dsh,
         role: HostRole::Subagent,
         agent_id: "1".into(),
         project: "proj-hl".into(),
@@ -1757,10 +1758,6 @@ async fn headless_fallback_and_m4_1_stub_host_contracts() {
         exec_socket: Some(ws.state_dir().join("exec.sock")),
         channel_env: BTreeMap::new(),
     };
-    assert!(matches!(
-        pi.start_host(&cfg).await,
-        Err(HostError::Unavailable(_))
-    ));
     assert!(matches!(
         dsh.start_host(&cfg).await,
         Err(HostError::Unavailable(_))
@@ -2255,14 +2252,14 @@ async fn restart_revokes_session_nonce_in_offline_and_stub_mode_and_switch_refre
         .unwrap();
     assert_eq!(verify_off.status().as_u16(), 400);
 
-    // 2. Stub harness mode (PiHost implemented == false, host_mode_off == false)
+    // 2. Stub harness mode (DshHost implemented == false, host_mode_off == false)
     h.hooks.set_host_mode_off(false);
     h.cp.spawn_agent("2", "StubPeer").await.unwrap();
     let hired_stub =
         h.cp.hire_agent(HireAgentRequest {
             agent_id: "2".into(),
             project_name: "proj-rn".into(),
-            harness: HarnessKind::Pi,
+            harness: HarnessKind::Dsh,
             is_leader: false,
             role: "peer".into(),
             model: None,
@@ -2674,6 +2671,7 @@ async fn subagent_fast_completion_without_sleep_does_not_leak_watchdog() {
 #[tokio::test]
 async fn update_subagent_status_preserves_terminal_output_and_error() {
     let h = RuntimeTestHarness::start("sub-status-mono", WatchdogConfig::default(), false).await;
+    h.hooks.set_host_mode_off(true);
     init_git_repo(&h.ws.repo_dir());
     h.cp.create_project("proj-ssm", &h.ws.repo_dir(), false)
         .await

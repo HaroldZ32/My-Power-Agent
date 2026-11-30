@@ -98,6 +98,7 @@ impl DaemonGuard {
             .arg("127.0.0.1:0")
             .env_remove("AGENT_MEMORY_DIR")
             .env_remove("MPA_DATA_DIR")
+            .env("MPA_HOST_MODE", "off")
             .stderr(Stdio::piped());
         if let Some(p) = path_override {
             cmd.env("PATH", p);
