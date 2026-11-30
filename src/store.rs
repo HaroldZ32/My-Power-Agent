@@ -1,12 +1,40 @@
 use rusqlite::{params, Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::BTreeSet;
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+#[derive(Debug)]
 pub enum Error {
     Request(String),
+    Conflict(String),
+    NotFound(String),
     Storage(rusqlite::Error),
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Request(code) | Self::Conflict(code) | Self::NotFound(code) => {
+                write!(f, "{code}")
+            }
+            Self::Storage(err) => write!(f, "storage error: {err}"),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+impl Error {
+    pub fn code(&self) -> &str {
+        match self {
+            Self::Request(code) | Self::Conflict(code) | Self::NotFound(code) => code,
+            Self::Storage(_) => "storage_error",
+        }
+    }
 }
 
 impl From<rusqlite::Error> for Error {
@@ -19,6 +47,55 @@ pub type Result<T> = std::result::Result<T, Error>;
 
 pub fn invalid<T>(code: &str) -> Result<T> {
     Err(Error::Request(code.into()))
+}
+
+pub fn conflict<T>(code: &str) -> Result<T> {
+    Err(Error::Conflict(code.into()))
+}
+
+pub fn not_found<T>(code: &str) -> Result<T> {
+    Err(Error::NotFound(code.into()))
+}
+
+pub fn validate_ai_agent_id(id: &str) -> Result<()> {
+    if id == "0" || (!id.is_empty() && id.bytes().all(|b| b == b'0')) {
+        return invalid("reserved_human_id");
+    }
+    if crate::memory::config::validate_ai_agent_id(id).is_err() {
+        return invalid("invalid_agent_id");
+    }
+    Ok(())
+}
+
+pub fn validate_project_name(name: &str) -> Result<()> {
+    if crate::orchestrator::validate_project_segment(name).is_err() {
+        return invalid("invalid_project_name");
+    }
+    Ok(())
+}
+
+pub fn validate_git_branch(branch: &str) -> Result<()> {
+    if crate::orchestrator::validate_git_branch_name(branch).is_err() {
+        return invalid("invalid_branch_name");
+    }
+    Ok(())
+}
+
+pub fn sha256_bytes(raw: &str) -> [u8; 32] {
+    let digest = Sha256::digest(raw.as_bytes());
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&digest);
+    out
+}
+
+pub fn sha256_hex(raw: &str) -> String {
+    hex::encode(sha256_bytes(raw))
+}
+
+pub fn mint_random_hex(num_bytes: usize) -> Result<String> {
+    let mut buf = vec![0u8; num_bytes];
+    getrandom::fill(&mut buf).map_err(|_| Error::Request("csprng_unavailable".into()))?;
+    Ok(hex::encode(buf))
 }
 
 pub fn integer(value: Option<&Value>, min: i64, max: i64, error: &str) -> Result<i64> {
@@ -55,13 +132,350 @@ fn stored_json(s: String) -> rusqlite::Result<Value> {
     })
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentRecord {
+    pub id: String,
+    pub name: String,
+    pub credentials_path: String,
+    pub lifecycle_status: String,
+    pub harness: Option<String>,
+    pub model: Option<String>,
+    pub sub_model: Option<String>,
+    pub pid: Option<i64>,
+    pub host_session_id: Option<String>,
+    pub last_heartbeat_ms: Option<i64>,
+    pub last_error: Option<String>,
+    pub project_name: Option<String>,
+    pub is_leader: bool,
+    pub role: Option<String>,
+    pub workspace_path: Option<String>,
+    pub branch_name: Option<String>,
+    pub created_ms: i64,
+    pub updated_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProjectMemberRecord {
+    pub agent_id: String,
+    pub agent_name: String,
+    pub project_name: String,
+    pub role: String,
+    pub is_leader: bool,
+    pub harness: String,
+    pub model: Option<String>,
+    pub sub_model: Option<String>,
+    pub lifecycle_status: String,
+    pub last_heartbeat_ms: Option<i64>,
+    pub workspace_path: String,
+    pub branch_name: String,
+    pub hired_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProjectRecord {
+    pub name: String,
+    pub location: String,
+    pub hub_git_path: String,
+    pub status: String,
+    pub leader_id: Option<String>,
+    pub members: Vec<ProjectMemberRecord>,
+    pub pending_questions: i64,
+    pub created_ms: i64,
+    pub updated_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HumanQuestionRecord {
+    pub id: String,
+    pub project_name: String,
+    pub asked_by: String,
+    pub kind: String,
+    pub prompt: String,
+    pub options: Option<Value>,
+    pub metadata: Option<Value>,
+    pub status: String,
+    pub answer_text: Option<String>,
+    pub answered_by: Option<String>,
+    pub submission_id: Option<i64>,
+    pub created_ms: i64,
+    pub answered_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GitGrantRecord {
+    pub id: String,
+    pub project_name: String,
+    pub scope: String,
+    pub branch: Option<String>,
+    pub operation: String,
+    pub granted_by: String,
+    pub question_id: Option<String>,
+    pub used: bool,
+    pub revoked: bool,
+    pub created_ms: i64,
+    pub used_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SubagentRecord {
+    pub id: String,
+    pub captain_id: String,
+    pub project_name: String,
+    pub role: String,
+    pub model: Option<String>,
+    pub prompt: String,
+    pub status: String,
+    pub host_session_id: Option<String>,
+    pub output_summary: Option<String>,
+    pub error_text: Option<String>,
+    pub last_heartbeat_ms: i64,
+    pub created_ms: i64,
+    pub updated_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExecJobRecord {
+    pub id: String,
+    pub owner_agent_id: String,
+    pub subagent_id: Option<String>,
+    pub project_name: Option<String>,
+    pub pgid: Option<i64>,
+    pub pid: Option<i64>,
+    pub command: String,
+    pub cwd: String,
+    pub status: String,
+    pub exit_code: Option<i64>,
+    pub log_path: Option<String>,
+    pub last_output_ms: i64,
+    pub timeout_sec: i64,
+    pub created_ms: i64,
+    pub finished_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FireGuardStatus {
+    pub agent_id: String,
+    pub project_name: Option<String>,
+    pub workspace_path: Option<String>,
+    pub branch_name: Option<String>,
+    pub lifecycle_status: String,
+    pub active_subagents: i64,
+    pub active_exec_jobs: i64,
+    pub busy_reasons: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StoreEvent {
+    pub project_name: String,
+    pub kind: String,
+    pub agent_id: Option<String>,
+    pub payload: Value,
+}
+
+#[derive(Debug, Clone)]
+pub struct ControlOutcome {
+    pub value: Value,
+    pub wake: Option<(Wake, Vec<String>)>,
+    pub events: Vec<StoreEvent>,
+}
+
+impl ControlOutcome {
+    fn plain(value: Value) -> Self {
+        Self {
+            value,
+            wake: None,
+            events: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum ControlCommand {
+    SpawnAgent {
+        id: String,
+        name: String,
+        token_hash: String,
+        credentials_path: String,
+    },
+    GetAgent {
+        id: String,
+    },
+    ListAgents,
+    UpdateAgentRuntime {
+        id: String,
+        lifecycle_status: Option<String>,
+        pid: Option<Option<i64>>,
+        host_session_id: Option<Option<String>>,
+        last_error: Option<Option<String>>,
+    },
+    TouchHeartbeat {
+        id: String,
+        timestamp_ms: Option<i64>,
+    },
+    CheckFireGuards {
+        id: String,
+    },
+    FireAgent {
+        id: String,
+    },
+    KillAgent {
+        id: String,
+        confirm_id: String,
+    },
+    CreateProject {
+        name: String,
+        location: String,
+        hub_git_path: String,
+    },
+    GetProject {
+        name: String,
+    },
+    ListProjects,
+    SetProjectLeader {
+        project_name: String,
+        agent_id: String,
+    },
+    SetProjectStatus {
+        project_name: String,
+        status: String,
+    },
+    DeleteProject {
+        project_name: String,
+        force: bool,
+    },
+    HireAgent {
+        agent_id: String,
+        project_name: String,
+        harness: String,
+        is_leader: bool,
+        role: String,
+        model: Option<String>,
+        sub_model: Option<String>,
+        workspace_path: String,
+        branch_name: String,
+    },
+    RollbackHire {
+        agent_id: String,
+        project_name: String,
+        restored_leader_id: Option<String>,
+    },
+    SwitchAgent {
+        agent_id: String,
+        harness: Option<String>,
+        model: Option<Option<String>>,
+        sub_model: Option<Option<String>>,
+    },
+    SendHumanMessage {
+        project_name: String,
+        request_id: String,
+        payload: Value,
+    },
+    ListQuestions {
+        project_name: String,
+        status: Option<String>,
+    },
+    AnswerQuestion {
+        project_name: String,
+        question_id: String,
+        answer_text: String,
+        grant_git_once: Option<(String, Option<String>)>,
+        grant_git_branch: Option<(String, String)>,
+    },
+    CreateGitGrant {
+        id: String,
+        project_name: String,
+        scope: String,
+        branch: Option<String>,
+        operation: String,
+        question_id: Option<String>,
+    },
+    CheckGitGrant {
+        project_name: String,
+        operation: String,
+        branch: Option<String>,
+    },
+    ConsumeGitGrant {
+        project_name: String,
+        operation: String,
+        branch: Option<String>,
+    },
+    RevokeGitGrant {
+        project_name: String,
+        grant_id: String,
+    },
+    ListGitGrants {
+        project_name: String,
+    },
+    UpsertSubagent {
+        id: String,
+        captain_id: String,
+        project_name: String,
+        role: String,
+        model: Option<String>,
+        prompt: String,
+        status: String,
+        host_session_id: Option<String>,
+    },
+    UpdateSubagentStatus {
+        id: String,
+        status: String,
+        host_session_id: Option<String>,
+        output_summary: Option<String>,
+        error_text: Option<String>,
+    },
+    ListSubagents {
+        captain_id: Option<String>,
+        project_name: Option<String>,
+        status: Option<String>,
+    },
+    UpsertExecJob {
+        id: String,
+        owner_agent_id: String,
+        subagent_id: Option<String>,
+        project_name: Option<String>,
+        pgid: Option<i64>,
+        pid: Option<i64>,
+        command: String,
+        cwd: String,
+        timeout_sec: i64,
+        log_path: Option<String>,
+    },
+    UpdateExecJob {
+        id: String,
+        status: String,
+        exit_code: Option<i64>,
+        last_output_ms: Option<i64>,
+    },
+    ListExecJobs {
+        owner_agent_id: Option<String>,
+        project_name: Option<String>,
+        status: Option<String>,
+    },
+    MintSessionNonce {
+        agent_id: String,
+        project_name: String,
+        role: String,
+        harness: String,
+        ttl_ms: i64,
+    },
+    VerifyAndConsumeNonce {
+        nonce: String,
+        agent_id: String,
+        project_name: Option<String>,
+        role: Option<String>,
+    },
+    RevokeSessionNonces {
+        agent_id: String,
+    },
+}
+
 pub struct Store {
     db: Connection,
     capacity: i64,
     roster: BTreeSet<String>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Wake {
     Mail,
     Exchange,
@@ -69,10 +483,32 @@ pub enum Wake {
 }
 
 pub type Outcome = (Value, Option<(Wake, Vec<String>)>);
+pub type EventOutcome = (Value, Option<(Wake, Vec<String>)>, Vec<StoreEvent>);
+
+enum SenderScope {
+    LegacyRoster,
+    ManagedProject {
+        project_name: String,
+        is_leader: bool,
+    },
+}
+
+fn table_has_column(db: &Connection, table: &str, column: &str) -> rusqlite::Result<bool> {
+    let mut stmt = db.prepare(&format!("PRAGMA table_info({table})"))?;
+    let cols = stmt
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(cols.iter().any(|c| c == column))
+}
 
 impl Store {
-    pub fn open(path: &Path, capacity: i64, roster: BTreeSet<String>) -> rusqlite::Result<Self> {
+    pub fn open(
+        path: &Path,
+        capacity: i64,
+        mut roster: BTreeSet<String>,
+    ) -> rusqlite::Result<Self> {
         let db = Connection::open(path)?;
+        db.busy_timeout(std::time::Duration::from_secs(5))?;
         db.execute_batch(
             "PRAGMA journal_mode=WAL;
              PRAGMA synchronous=FULL;
@@ -99,6 +535,237 @@ impl Store {
              CREATE INDEX IF NOT EXISTS meeting_unready ON attendees(meeting) WHERE ready=0;
              CREATE INDEX IF NOT EXISTS meeting_unsubmitted ON attendees(meeting) WHERE summary IS NULL;",
         )?;
+
+        if !table_has_column(&db, "submissions", "project_name")? {
+            db.execute_batch("ALTER TABLE submissions ADD COLUMN project_name TEXT;")?;
+        }
+        if !table_has_column(&db, "meetings", "project_name")? {
+            db.execute_batch("ALTER TABLE meetings ADD COLUMN project_name TEXT;")?;
+        }
+
+        db.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_submissions_project ON submissions(project_name, id);
+             CREATE INDEX IF NOT EXISTS idx_meetings_project ON meetings(project_name);
+
+             CREATE TABLE IF NOT EXISTS agents (
+                 id TEXT PRIMARY KEY CHECK(
+                     length(id) BETWEEN 1 AND 18
+                     AND substr(id, 1, 1) BETWEEN '1' AND '9'
+                     AND id NOT GLOB '*[^0-9]*'
+                 ),
+                 name TEXT NOT NULL,
+                 token_hash TEXT NOT NULL UNIQUE,
+                 credentials_path TEXT NOT NULL,
+                 lifecycle_status TEXT NOT NULL DEFAULT 'idle' CHECK(
+                     lifecycle_status IN ('idle', 'starting', 'running', 'paused', 'degraded', 'failed', 'stopped')
+                 ),
+                 harness TEXT CHECK(harness IS NULL OR harness IN ('codex', 'dsh', 'agy', 'pi')),
+                 model TEXT,
+                 sub_model TEXT,
+                 pid INTEGER,
+                 host_session_id TEXT,
+                 last_heartbeat_ms INTEGER,
+                 last_error TEXT,
+                 created_ms INTEGER NOT NULL,
+                 updated_ms INTEGER NOT NULL
+             );
+
+             CREATE TABLE IF NOT EXISTS projects (
+                 name TEXT PRIMARY KEY,
+                 location TEXT NOT NULL,
+                 hub_git_path TEXT NOT NULL,
+                 status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active', 'paused', 'aborted', 'deleted')),
+                 leader_id TEXT REFERENCES agents(id) ON DELETE SET NULL,
+                 created_ms INTEGER NOT NULL,
+                 updated_ms INTEGER NOT NULL
+             );
+
+             CREATE TABLE IF NOT EXISTS project_members (
+                 agent_id TEXT PRIMARY KEY REFERENCES agents(id) ON DELETE CASCADE,
+                 project_name TEXT NOT NULL REFERENCES projects(name) ON DELETE CASCADE,
+                 role TEXT NOT NULL DEFAULT '',
+                 is_leader INTEGER NOT NULL DEFAULT 0 CHECK(is_leader IN (0, 1)),
+                 harness TEXT NOT NULL CHECK(harness IN ('codex', 'dsh', 'agy', 'pi')),
+                 model TEXT,
+                 sub_model TEXT,
+                 workspace_path TEXT NOT NULL,
+                 branch_name TEXT NOT NULL,
+                 hired_ms INTEGER NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS idx_project_members_project ON project_members(project_name);
+             CREATE UNIQUE INDEX IF NOT EXISTS idx_project_single_leader ON project_members(project_name) WHERE is_leader = 1;
+
+             CREATE TABLE IF NOT EXISTS human_questions (
+                 id TEXT PRIMARY KEY,
+                 project_name TEXT NOT NULL REFERENCES projects(name) ON DELETE CASCADE,
+                 asked_by TEXT NOT NULL,
+                 kind TEXT NOT NULL DEFAULT 'clarification' CHECK(kind IN ('clarification', 'decision', 'git_merge', 'git_push', 'alert')),
+                 prompt TEXT NOT NULL,
+                 options_json TEXT,
+                 metadata_json TEXT,
+                 status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending', 'answered', 'cancelled')),
+                 answer_text TEXT,
+                 answered_by TEXT,
+                 submission_id INTEGER REFERENCES submissions(id),
+                 created_ms INTEGER NOT NULL,
+                 answered_ms INTEGER
+             );
+             CREATE INDEX IF NOT EXISTS idx_human_questions_project_status ON human_questions(project_name, status, created_ms);
+
+             CREATE TABLE IF NOT EXISTS git_grants (
+                 id TEXT PRIMARY KEY,
+                 project_name TEXT NOT NULL REFERENCES projects(name) ON DELETE CASCADE,
+                 scope TEXT NOT NULL CHECK(scope IN ('once', 'branch')),
+                 branch TEXT,
+                 operation TEXT NOT NULL DEFAULT 'merge_to_origin' CHECK(operation IN ('merge_to_origin', 'push_remote', 'all')),
+                 granted_by TEXT NOT NULL DEFAULT '0',
+                 question_id TEXT REFERENCES human_questions(id) ON DELETE SET NULL,
+                 used INTEGER NOT NULL DEFAULT 0 CHECK(used IN (0, 1)),
+                 revoked INTEGER NOT NULL DEFAULT 0 CHECK(revoked IN (0, 1)),
+                 created_ms INTEGER NOT NULL,
+                 used_ms INTEGER
+             );
+             CREATE INDEX IF NOT EXISTS idx_git_grants_project ON git_grants(project_name, revoked, used);
+
+             CREATE TABLE IF NOT EXISTS subagents (
+                 id TEXT PRIMARY KEY,
+                 captain_id TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+                 project_name TEXT NOT NULL REFERENCES projects(name) ON DELETE CASCADE,
+                 role TEXT NOT NULL CHECK(role IN ('reader', 'reviewer', 'worker')),
+                 model TEXT,
+                 prompt TEXT NOT NULL,
+                 status TEXT NOT NULL DEFAULT 'queued' CHECK(status IN ('queued', 'running', 'completed', 'failed', 'cancelled')),
+                 host_session_id TEXT,
+                 output_summary TEXT,
+                 error_text TEXT,
+                 last_heartbeat_ms INTEGER NOT NULL,
+                 created_ms INTEGER NOT NULL,
+                 updated_ms INTEGER NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS idx_subagents_captain_status ON subagents(captain_id, status);
+
+             CREATE TABLE IF NOT EXISTS exec_jobs (
+                 id TEXT PRIMARY KEY,
+                 owner_agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+                 subagent_id TEXT REFERENCES subagents(id) ON DELETE SET NULL,
+                 project_name TEXT REFERENCES projects(name) ON DELETE CASCADE,
+                 pgid INTEGER,
+                 pid INTEGER,
+                 command TEXT NOT NULL,
+                 cwd TEXT NOT NULL,
+                 status TEXT NOT NULL DEFAULT 'running' CHECK(status IN ('running', 'completed', 'failed', 'killed', 'timed_out')),
+                 exit_code INTEGER,
+                 log_path TEXT,
+                 last_output_ms INTEGER NOT NULL,
+                 timeout_sec INTEGER NOT NULL,
+                 created_ms INTEGER NOT NULL,
+                 finished_ms INTEGER
+             );
+             CREATE INDEX IF NOT EXISTS idx_exec_jobs_owner_status ON exec_jobs(owner_agent_id, status);
+
+             CREATE TABLE IF NOT EXISTS session_nonces (
+                 nonce_hash TEXT PRIMARY KEY,
+                 agent_id TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+                 project_name TEXT NOT NULL REFERENCES projects(name) ON DELETE CASCADE,
+                 role TEXT NOT NULL DEFAULT 'captain' CHECK(role IN ('captain', 'subagent')),
+                 harness TEXT NOT NULL CHECK(harness IN ('codex', 'dsh', 'agy', 'pi')),
+                 issued_ms INTEGER NOT NULL,
+                 expires_ms INTEGER NOT NULL,
+                 consumed_ms INTEGER,
+                 revoked INTEGER NOT NULL DEFAULT 0 CHECK(revoked IN (0, 1))
+             );
+             CREATE INDEX IF NOT EXISTS idx_session_nonces_agent ON session_nonces(agent_id, revoked);",
+        )?;
+
+        let hq_sql: Option<String> = db
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type='table' AND name='human_questions'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if hq_sql
+            .as_deref()
+            .is_some_and(|s| s.contains("REFERENCES agents(id)"))
+        {
+            db.execute_batch(
+                "PRAGMA foreign_keys=OFF;
+                 BEGIN;
+                 CREATE TABLE human_questions_new (
+                     id TEXT PRIMARY KEY,
+                     project_name TEXT NOT NULL REFERENCES projects(name) ON DELETE CASCADE,
+                     asked_by TEXT NOT NULL,
+                     kind TEXT NOT NULL DEFAULT 'clarification' CHECK(kind IN ('clarification', 'decision', 'git_merge', 'git_push', 'alert')),
+                     prompt TEXT NOT NULL,
+                     options_json TEXT,
+                     metadata_json TEXT,
+                     status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending', 'answered', 'cancelled')),
+                     answer_text TEXT,
+                     answered_by TEXT,
+                     submission_id INTEGER REFERENCES submissions(id),
+                     created_ms INTEGER NOT NULL,
+                     answered_ms INTEGER
+                 );
+                 INSERT INTO human_questions_new
+                 SELECT id, project_name, asked_by, kind, prompt, options_json, metadata_json,
+                        status, answer_text, answered_by, submission_id, created_ms, answered_ms
+                 FROM human_questions;
+                 DROP TABLE human_questions;
+                 ALTER TABLE human_questions_new RENAME TO human_questions;
+                 CREATE INDEX IF NOT EXISTS idx_human_questions_project_status ON human_questions(project_name, status, created_ms);
+                 COMMIT;
+                 PRAGMA foreign_keys=ON;",
+            )?;
+        }
+
+        let gg_sql: Option<String> = db
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type='table' AND name='git_grants'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if gg_sql.as_deref().is_some_and(|s| {
+            s.contains("REFERENCES human_questions(id)") && !s.contains("ON DELETE SET NULL")
+        }) {
+            db.execute_batch(
+                "PRAGMA foreign_keys=OFF;
+                 BEGIN;
+                 CREATE TABLE git_grants_new (
+                     id TEXT PRIMARY KEY,
+                     project_name TEXT NOT NULL REFERENCES projects(name) ON DELETE CASCADE,
+                     scope TEXT NOT NULL CHECK(scope IN ('once', 'branch')),
+                     branch TEXT,
+                     operation TEXT NOT NULL DEFAULT 'merge_to_origin' CHECK(operation IN ('merge_to_origin', 'push_remote', 'all')),
+                     granted_by TEXT NOT NULL DEFAULT '0',
+                     question_id TEXT REFERENCES human_questions(id) ON DELETE SET NULL,
+                     used INTEGER NOT NULL DEFAULT 0 CHECK(used IN (0, 1)),
+                     revoked INTEGER NOT NULL DEFAULT 0 CHECK(revoked IN (0, 1)),
+                     created_ms INTEGER NOT NULL,
+                     used_ms INTEGER
+                 );
+                 INSERT INTO git_grants_new
+                 SELECT id, project_name, scope, branch, operation, granted_by, question_id,
+                        used, revoked, created_ms, used_ms
+                 FROM git_grants;
+                 DROP TABLE git_grants;
+                 ALTER TABLE git_grants_new RENAME TO git_grants;
+                 CREATE INDEX IF NOT EXISTS idx_git_grants_project ON git_grants(project_name, revoked, used);
+                 COMMIT;
+                 PRAGMA foreign_keys=ON;",
+            )?;
+        }
+
+        {
+            let mut stmt = db.prepare("SELECT id FROM agents ORDER BY id")?;
+            let persisted = stmt
+                .query_map([], |row| row.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            for id in persisted {
+                roster.insert(id);
+            }
+        }
+
         Ok(Self {
             db,
             capacity,
@@ -106,10 +773,37 @@ impl Store {
         })
     }
 
+    pub fn load_agent_auth(&self) -> rusqlite::Result<BTreeMap<String, [u8; 32]>> {
+        let mut stmt = self
+            .db
+            .prepare("SELECT id, token_hash FROM agents ORDER BY id")?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut out = BTreeMap::new();
+        for (id, hash_hex) in rows {
+            if let Ok(bytes) = hex::decode(&hash_hex) {
+                if bytes.len() == 32 {
+                    let mut arr = [0u8; 32];
+                    arr.copy_from_slice(&bytes);
+                    out.insert(id, arr);
+                }
+            }
+        }
+        Ok(out)
+    }
+
     pub fn execute(&mut self, agent: &str, req: &Value) -> Result<Outcome> {
+        let (val, wake, _) = self.execute_with_events(agent, req)?;
+        Ok((val, wake))
+    }
+
+    pub fn execute_with_events(&mut self, agent: &str, req: &Value) -> Result<EventOutcome> {
         match req["op"].as_str() {
             Some("send") => self.send(agent, req),
-            Some("receive") => Ok((self.receive(agent, req)?, None)),
+            Some("receive") => Ok((self.receive(agent, req)?, None, Vec::new())),
             Some("inbox") => {
                 let pending: i64 = self.db.query_row(
                     "SELECT count(*) FROM messages WHERE recipient=? AND read_ms IS NULL",
@@ -119,18 +813,52 @@ impl Store {
                 Ok((
                     json!({"agent_id": agent, "pending": pending, "capacity": self.capacity}),
                     None,
+                    Vec::new(),
                 ))
             }
-            Some("ack") => Ok((self.ack(agent, req)?, None)),
+            Some("ack") => Ok((self.ack(agent, req)?, None, Vec::new())),
             Some(
                 "meeting_create" | "meeting_ready" | "meeting_summary" | "meeting_status"
                 | "meeting_summaries",
             ) => self.meeting(agent, req),
+            Some("project_info") => Ok((self.op_project_info(agent)?, None, Vec::new())),
+            Some("project_peers") => Ok((self.op_project_peers(agent)?, None, Vec::new())),
+            Some("ask_human") => self.op_ask_human(agent, req),
+            Some("question_status") => Ok((self.op_question_status(agent, req)?, None, Vec::new())),
+            Some("mpa_git_grants") => Ok((self.op_mpa_git_grants(agent)?, None, Vec::new())),
+            Some("mpa_git_check") => Ok((self.op_mpa_git_check(agent, req)?, None, Vec::new())),
+            Some("mpa_git_consume") => self.op_mpa_git_consume(agent, req),
+            Some("mpa_git_request") => self.op_mpa_git_request(agent, req),
             _ => invalid("unknown_operation"),
         }
     }
 
-    fn send(&mut self, agent: &str, req: &Value) -> Result<Outcome> {
+    fn sender_scope(conn: &Connection, agent: &str) -> Result<SenderScope> {
+        let member = conn
+            .query_row(
+                "SELECT project_name, is_leader FROM project_members WHERE agent_id = ?1",
+                [agent],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)? != 0)),
+            )
+            .optional()?;
+        if let Some((project_name, is_leader)) = member {
+            return Ok(SenderScope::ManagedProject {
+                project_name,
+                is_leader,
+            });
+        }
+        let is_managed: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM agents) OR EXISTS(SELECT 1 FROM projects)",
+            [],
+            |row| row.get(0),
+        )?;
+        if is_managed {
+            return invalid("agent_not_in_project");
+        }
+        Ok(SenderScope::LegacyRoster)
+    }
+
+    fn send(&mut self, agent: &str, req: &Value) -> Result<EventOutcome> {
         let destination = name(req.get("to"), "unknown_recipient")?;
         let key = name(req.get("request_id"), "invalid_request_id")?;
         let content = payload(req.get("payload"))?;
@@ -169,19 +897,68 @@ impl Store {
                     Ok(json!({"id": r.get::<_, i64>(0)?, "recipient": r.get::<_, String>(1)?}))
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
-            return Ok((json!({"thread_id": thread, "messages": rows}), None));
+            return Ok((
+                json!({"thread_id": thread, "messages": rows}),
+                None,
+                Vec::new(),
+            ));
         }
-        let targets: Vec<String> = if destination == "*" {
-            self.roster
-                .iter()
-                .filter(|id| id.as_str() != agent)
-                .cloned()
-                .collect()
-        } else if destination != agent && self.roster.contains(destination) {
-            vec![destination.into()]
-        } else {
-            vec![]
+
+        let scope = Self::sender_scope(&tx, agent)?;
+        let (targets, project_name): (Vec<String>, Option<String>) = match &scope {
+            SenderScope::LegacyRoster => {
+                let list = if destination == "*" {
+                    self.roster
+                        .iter()
+                        .filter(|id| id.as_str() != agent)
+                        .cloned()
+                        .collect()
+                } else if destination != agent && self.roster.contains(destination) {
+                    vec![destination.into()]
+                } else {
+                    vec![]
+                };
+                (list, None)
+            }
+            SenderScope::ManagedProject {
+                project_name,
+                is_leader,
+            } => {
+                if destination == "0" {
+                    if !*is_leader {
+                        return invalid("only_leader_can_message_human");
+                    }
+                    (vec!["0".into()], Some(project_name.clone()))
+                } else if destination == "*" {
+                    let mut stmt = tx.prepare_cached(
+                        "SELECT agent_id FROM project_members
+                         WHERE project_name = ?1 AND agent_id != ?2
+                         ORDER BY agent_id",
+                    )?;
+                    let list = stmt
+                        .query_map(params![project_name, agent], |r| r.get::<_, String>(0))?
+                        .collect::<rusqlite::Result<Vec<_>>>()?;
+                    (list, Some(project_name.clone()))
+                } else if destination == agent {
+                    (vec![], Some(project_name.clone()))
+                } else {
+                    let exists: bool = tx.query_row(
+                        "SELECT EXISTS(
+                             SELECT 1 FROM project_members
+                             WHERE project_name = ?1 AND agent_id = ?2
+                         )",
+                        params![project_name, destination],
+                        |r| r.get(0),
+                    )?;
+                    if exists {
+                        (vec![destination.into()], Some(project_name.clone()))
+                    } else {
+                        (vec![], Some(project_name.clone()))
+                    }
+                }
+            }
         };
+
         if targets.is_empty() {
             return invalid("unknown_recipient");
         }
@@ -205,14 +982,20 @@ impl Store {
                 "SELECT 1 FROM messages WHERE recipient=? AND read_ms IS NULL LIMIT 1 OFFSET ?",
             )?;
             for target in &targets {
+                // Human ID "0" is consumed via REST/SSE/CLI and must never block Leader sends on capacity.
+                if target == "0" {
+                    continue;
+                }
                 if check.exists(params![target, self.capacity - 1])? {
                     return invalid(&format!("inbox_full:{target}"));
                 }
             }
         }
+        let ts = now_ms();
         tx.execute(
-            "INSERT INTO submissions(sender, request_id, destination, payload, reply_to, thread_id, created_ms)
-             VALUES (?, ?, ?, ?, ?, ?, ?)", params![agent, key, destination, content, reply, thread, now_ms()],
+            "INSERT INTO submissions(sender, request_id, destination, payload, reply_to, thread_id, created_ms, project_name)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            params![agent, key, destination, content, reply, thread, ts, project_name],
         )?;
         let id = tx.last_insert_rowid();
         let mut messages = Vec::with_capacity(targets.len());
@@ -225,9 +1008,32 @@ impl Store {
             }
         }
         tx.commit()?;
+
+        let mut events = Vec::new();
+        if let Some(proj) = project_name {
+            let kind = if destination == "0" {
+                "agent_message_to_human"
+            } else {
+                "agent_message"
+            };
+            events.push(StoreEvent {
+                project_name: proj,
+                kind: kind.into(),
+                agent_id: Some(agent.to_owned()),
+                payload: json!({
+                    "submission_id": id,
+                    "thread_id": thread.unwrap_or(id),
+                    "sender": agent,
+                    "to": destination,
+                    "targets": targets,
+                    "payload": serde_json::from_str::<Value>(&content).unwrap_or(Value::String(content)),
+                }),
+            });
+        }
         Ok((
             json!({"thread_id": thread.unwrap_or(id), "messages": messages}),
             Some((Wake::Mail, targets)),
+            events,
         ))
     }
 
@@ -279,50 +1085,73 @@ impl Store {
         Ok(json!({"acked": ids}))
     }
 
-    fn meeting(&mut self, agent: &str, req: &Value) -> Result<Outcome> {
+    fn meeting(&mut self, agent: &str, req: &Value) -> Result<EventOutcome> {
         let id = name(req.get("meeting_id"), "invalid_meeting_id")?;
         let op = req["op"].as_str().unwrap();
+        let mut meeting_project: Option<String> = None;
         let members = if op == "meeting_create" {
-            Some(self.participants(agent, req.get("participants"))?)
+            let (m, proj) = self.participants(agent, req.get("participants"))?;
+            meeting_project = proj;
+            Some(m)
         } else {
             None
         };
         let tx = self.db.transaction()?;
         let existing = tx
             .query_row(
-                "SELECT creator, revision FROM meetings WHERE id=?",
+                "SELECT creator, revision, project_name FROM meetings WHERE id=?",
                 [id],
-                |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, Option<String>>(2)?,
+                    ))
+                },
             )
             .optional()?;
         let mut wake = None;
         let mut revision;
+        let mut events = Vec::new();
         if let Some(members) = members {
-            if let Some((owner, previous)) = existing {
+            if let Some((owner, previous, prev_proj)) = existing {
                 let mut query = tx.prepare_cached("SELECT agent FROM attendees WHERE meeting=?")?;
                 let current = query
                     .query_map([id], |r| r.get::<_, String>(0))?
                     .collect::<rusqlite::Result<BTreeSet<_>>>()?;
-                if owner != agent || current != members {
+                if owner != agent || current != members || prev_proj != meeting_project {
                     return invalid("meeting_id_conflict");
                 }
                 revision = previous;
             } else {
                 tx.execute(
-                    "INSERT INTO meetings(id, creator) VALUES (?, ?)",
-                    params![id, agent],
+                    "INSERT INTO meetings(id, creator, project_name) VALUES (?, ?, ?)",
+                    params![id, agent, meeting_project],
                 )?;
                 let mut insert =
                     tx.prepare_cached("INSERT INTO attendees(meeting, agent) VALUES (?, ?)")?;
-                for member in members {
+                for member in &members {
                     insert.execute(params![id, member])?;
                 }
                 revision = 1;
+                if let Some(ref proj) = meeting_project {
+                    events.push(StoreEvent {
+                        project_name: proj.clone(),
+                        kind: "meeting_created".into(),
+                        agent_id: Some(agent.to_owned()),
+                        payload: json!({
+                            "meeting_id": id,
+                            "creator": agent,
+                            "participants": members,
+                        }),
+                    });
+                }
             }
         } else {
-            let Some((_, previous)) = existing else {
+            let Some((_, previous, existing_proj)) = existing else {
                 return invalid("unknown_meeting");
             };
+            meeting_project = existing_proj;
             revision = previous;
             let member = tx
                 .query_row(
@@ -418,39 +1247,1985 @@ impl Store {
             let agents = query
                 .query_map([id], |r| r.get::<_, String>(0))?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
+            if let Some(proj) = meeting_project {
+                events.push(StoreEvent {
+                    project_name: proj,
+                    kind: "meeting_phase_changed".into(),
+                    agent_id: Some(agent.to_owned()),
+                    payload: json!({
+                        "meeting_id": id,
+                        "phase": phase,
+                        "revision": revision,
+                    }),
+                });
+            }
             Some((event, agents))
         } else {
             None
         };
         tx.commit()?;
-        Ok((result, targets))
+        Ok((result, targets, events))
     }
 
-    fn participants(&self, agent: &str, input: Option<&Value>) -> Result<BTreeSet<String>> {
+    fn participants(
+        &self,
+        agent: &str,
+        input: Option<&Value>,
+    ) -> Result<(BTreeSet<String>, Option<String>)> {
+        let scope = Self::sender_scope(&self.db, agent)?;
+        let (pool, project_name): (BTreeSet<String>, Option<String>) = match scope {
+            SenderScope::LegacyRoster => (self.roster.clone(), None),
+            SenderScope::ManagedProject { project_name, .. } => {
+                let mut stmt = self.db.prepare_cached(
+                    "SELECT agent_id FROM project_members WHERE project_name = ?1 ORDER BY agent_id",
+                )?;
+                let members = stmt
+                    .query_map([&project_name], |r| r.get::<_, String>(0))?
+                    .collect::<rusqlite::Result<BTreeSet<_>>>()?;
+                (members, Some(project_name))
+            }
+        };
+
         let Some(input) = input else {
-            if self.roster.len() < 2 {
+            if pool.len() < 2 {
                 return invalid("invalid_participants");
             }
-            return Ok(self.roster.clone());
+            return Ok((pool, project_name));
         };
         let Some(ids) = input
             .as_array()
-            .filter(|ids| (2..=self.roster.len()).contains(&ids.len()))
+            .filter(|ids| (2..=pool.len()).contains(&ids.len()))
         else {
             return invalid("invalid_participants");
         };
         let mut members = BTreeSet::new();
         for value in ids {
             match value.as_str() {
-                Some(id) if self.roster.contains(id) && members.insert(id.to_owned()) => {}
+                Some(id) if id != "0" && pool.contains(id) && members.insert(id.to_owned()) => {}
                 _ => return invalid("invalid_participants"),
             }
         }
         if !members.contains(agent) {
             return invalid("invalid_participants");
         }
-        Ok(members)
+        Ok((members, project_name))
     }
+
+    fn op_project_info(&self, agent: &str) -> Result<Value> {
+        let SenderScope::ManagedProject {
+            project_name,
+            is_leader,
+        } = Self::sender_scope(&self.db, agent)?
+        else {
+            return invalid("agent_not_in_project");
+        };
+        let row = self.db.query_row(
+            "SELECT p.location, p.hub_git_path, p.status, p.leader_id,
+                    pm.role, pm.harness, pm.model, pm.sub_model, pm.workspace_path, pm.branch_name,
+                    (SELECT count(*) FROM project_members WHERE project_name = p.name)
+             FROM projects p
+             JOIN project_members pm ON pm.project_name = p.name AND pm.agent_id = ?1
+             WHERE p.name = ?2",
+            params![agent, project_name],
+            |r| {
+                Ok(json!({
+                    "project_name": project_name,
+                    "location": r.get::<_, String>(0)?,
+                    "hub_git_path": r.get::<_, String>(1)?,
+                    "status": r.get::<_, String>(2)?,
+                    "leader_id": r.get::<_, Option<String>>(3)?,
+                    "is_leader": is_leader,
+                    "role": r.get::<_, String>(4)?,
+                    "harness": r.get::<_, String>(5)?,
+                    "model": r.get::<_, Option<String>>(6)?,
+                    "sub_model": r.get::<_, Option<String>>(7)?,
+                    "workspace_path": r.get::<_, String>(8)?,
+                    "branch_name": r.get::<_, String>(9)?,
+                    "member_count": r.get::<_, i64>(10)?,
+                }))
+            },
+        )?;
+        Ok(row)
+    }
+
+    fn op_project_peers(&self, agent: &str) -> Result<Value> {
+        let SenderScope::ManagedProject { project_name, .. } = Self::sender_scope(&self.db, agent)?
+        else {
+            return invalid("agent_not_in_project");
+        };
+        let leader_id: Option<String> = self
+            .db
+            .query_row(
+                "SELECT leader_id FROM projects WHERE name = ?1",
+                [&project_name],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+        let mut stmt = self.db.prepare_cached(
+            "SELECT pm.agent_id, a.name, pm.role, pm.is_leader, pm.harness,
+                    a.lifecycle_status, a.last_heartbeat_ms, pm.branch_name
+             FROM project_members pm
+             JOIN agents a ON a.id = pm.agent_id
+             WHERE pm.project_name = ?1
+             ORDER BY pm.agent_id",
+        )?;
+        let peers = stmt
+            .query_map([&project_name], |r| {
+                Ok(json!({
+                    "agent_id": r.get::<_, String>(0)?,
+                    "name": r.get::<_, String>(1)?,
+                    "role": r.get::<_, String>(2)?,
+                    "is_leader": r.get::<_, i64>(3)? != 0,
+                    "harness": r.get::<_, String>(4)?,
+                    "lifecycle_status": r.get::<_, String>(5)?,
+                    "last_heartbeat_ms": r.get::<_, Option<i64>>(6)?,
+                    "branch_name": r.get::<_, String>(7)?,
+                }))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(json!({
+            "project_name": project_name,
+            "leader_id": leader_id,
+            "peers": peers,
+        }))
+    }
+
+    fn parse_optional_branch(req: &Value) -> Result<Option<&str>> {
+        match req.get("branch") {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::String(s)) => {
+                validate_git_branch(s)?;
+                Ok(Some(s.as_str()))
+            }
+            Some(_) => invalid("invalid_branch_name"),
+        }
+    }
+
+    fn op_ask_human(&mut self, agent: &str, req: &Value) -> Result<EventOutcome> {
+        let SenderScope::ManagedProject {
+            project_name,
+            is_leader,
+        } = Self::sender_scope(&self.db, agent)?
+        else {
+            return invalid("agent_not_in_project");
+        };
+        if !is_leader {
+            return invalid("only_leader_can_ask_human");
+        }
+        let prompt = req
+            .get("prompt")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && s.len() <= 16 * 1024)
+            .ok_or_else(|| Error::Request("invalid_prompt".into()))?;
+        let kind = req
+            .get("kind")
+            .and_then(Value::as_str)
+            .unwrap_or("clarification");
+        if !matches!(
+            kind,
+            "clarification" | "decision" | "git_merge" | "git_push" | "alert"
+        ) {
+            return invalid("invalid_question_kind");
+        }
+        let options_json = req
+            .get("options")
+            .filter(|v| !v.is_null())
+            .map(Value::to_string);
+        let metadata_json = req
+            .get("metadata")
+            .filter(|v| !v.is_null())
+            .map(Value::to_string);
+        let explicit_qid = match req.get("question_id") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) if !s.is_empty() && s.len() <= 128 => Some(s.clone()),
+            Some(_) => return invalid("invalid_question_id"),
+        };
+        let explicit_req_id = match req.get("request_id") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) if !s.is_empty() && s.len() <= 128 => Some(s.clone()),
+            Some(_) => return invalid("invalid_request_id"),
+        };
+        let qid = match explicit_qid.as_ref() {
+            Some(s) => s.clone(),
+            None => format!("q-{}-{}", now_ms(), mint_random_hex(4)?),
+        };
+        let req_id = explicit_req_id.unwrap_or_else(|| format!("ask-human:{qid}"));
+
+        let tx = self.db.transaction()?;
+        let prior = tx
+            .query_row(
+                "SELECT id, destination, project_name FROM submissions WHERE sender = ?1 AND request_id = ?2",
+                params![agent, req_id],
+                |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, Option<String>>(2)?,
+                    ))
+                },
+            )
+            .optional()?;
+        if let Some((sub_id, prev_dest, prev_proj)) = prior {
+            if prev_dest != "0" || prev_proj.as_deref() != Some(project_name.as_str()) {
+                return conflict("request_id_conflict");
+            }
+            let existing_q = tx
+                .query_row(
+                    "SELECT id, project_name, kind, prompt, options_json, metadata_json, status
+                     FROM human_questions WHERE submission_id = ?1",
+                    [sub_id],
+                    |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, String>(3)?,
+                            r.get::<_, Option<String>>(4)?,
+                            r.get::<_, Option<String>>(5)?,
+                            r.get::<_, String>(6)?,
+                        ))
+                    },
+                )
+                .optional()?;
+            let Some((eq_id, eq_proj, eq_kind, eq_prompt, eq_opts, eq_meta, eq_status)) =
+                existing_q
+            else {
+                return conflict("request_id_conflict");
+            };
+            if explicit_qid.as_deref().is_some_and(|q| q != eq_id)
+                || eq_proj != project_name
+                || eq_kind != kind
+                || eq_prompt != prompt
+                || eq_opts != options_json
+                || eq_meta != metadata_json
+            {
+                return conflict("request_id_conflict");
+            }
+            return Ok((
+                json!({
+                    "question_id": eq_id,
+                    "project_name": eq_proj,
+                    "status": eq_status,
+                    "submission_id": sub_id,
+                }),
+                None,
+                Vec::new(),
+            ));
+        }
+
+        if explicit_qid.is_some() {
+            let qid_exists: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM human_questions WHERE id = ?1)",
+                [&qid],
+                |r| r.get(0),
+            )?;
+            if qid_exists {
+                return conflict("question_id_conflict");
+            }
+        }
+
+        let msg_payload = json!({
+            "type": "ask_human",
+            "question_id": qid,
+            "project_name": project_name,
+            "kind": kind,
+            "prompt": prompt,
+            "options": req.get("options").cloned().unwrap_or(Value::Null),
+            "metadata": req.get("metadata").cloned().unwrap_or(Value::Null),
+        })
+        .to_string();
+
+        let now = now_ms();
+        tx.execute(
+            "INSERT INTO submissions(sender, request_id, destination, payload, reply_to, thread_id, created_ms, project_name)
+             VALUES (?1, ?2, '0', ?3, NULL, NULL, ?4, ?5)",
+            params![agent, req_id, msg_payload, now, project_name],
+        )?;
+        let submission_id = tx.last_insert_rowid();
+        tx.execute(
+            "INSERT INTO messages(submission, recipient) VALUES (?1, '0')",
+            [submission_id],
+        )?;
+        tx.execute(
+            "INSERT INTO human_questions(id, project_name, asked_by, kind, prompt, options_json, metadata_json, status, submission_id, created_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'pending', ?8, ?9)",
+            params![
+                qid,
+                project_name,
+                agent,
+                kind,
+                prompt,
+                options_json,
+                metadata_json,
+                submission_id,
+                now
+            ],
+        )?;
+        tx.commit()?;
+
+        let event = StoreEvent {
+            project_name: project_name.clone(),
+            kind: "human_question_created".into(),
+            agent_id: Some(agent.to_owned()),
+            payload: json!({
+                "question_id": qid,
+                "asked_by": agent,
+                "kind": kind,
+                "prompt": prompt,
+                "submission_id": submission_id,
+            }),
+        };
+        Ok((
+            json!({
+                "question_id": qid,
+                "project_name": project_name,
+                "status": "pending",
+                "submission_id": submission_id,
+            }),
+            None,
+            vec![event],
+        ))
+    }
+
+    fn op_question_status(&self, agent: &str, req: &Value) -> Result<Value> {
+        let SenderScope::ManagedProject { project_name, .. } = Self::sender_scope(&self.db, agent)?
+        else {
+            return invalid("agent_not_in_project");
+        };
+        if let Some(qid) = req.get("question_id").and_then(Value::as_str) {
+            let record = Self::query_question(&self.db, &project_name, qid)?
+                .ok_or_else(|| Error::NotFound("unknown_question".into()))?;
+            return Ok(json!({ "question": record }));
+        }
+        let status_filter = req.get("status").and_then(Value::as_str);
+        let questions = Self::query_questions(&self.db, &project_name, status_filter)?;
+        Ok(json!({ "project_name": project_name, "questions": questions }))
+    }
+
+    fn op_mpa_git_grants(&self, agent: &str) -> Result<Value> {
+        let SenderScope::ManagedProject { project_name, .. } = Self::sender_scope(&self.db, agent)?
+        else {
+            return invalid("agent_not_in_project");
+        };
+        let grants = Self::query_git_grants(&self.db, &project_name)?;
+        Ok(json!({ "project_name": project_name, "grants": grants }))
+    }
+
+    fn op_mpa_git_check(&self, agent: &str, req: &Value) -> Result<Value> {
+        let SenderScope::ManagedProject { project_name, .. } = Self::sender_scope(&self.db, agent)?
+        else {
+            return invalid("agent_not_in_project");
+        };
+        let operation = req
+            .get("operation")
+            .and_then(Value::as_str)
+            .unwrap_or("merge_to_origin");
+        let branch = Self::parse_optional_branch(req)?;
+        let found = Self::find_matching_git_grant(&self.db, &project_name, operation, branch)?;
+        Ok(json!({
+            "project_name": project_name,
+            "allowed": found.is_some(),
+            "grant": found,
+        }))
+    }
+
+    fn op_mpa_git_consume(&mut self, agent: &str, req: &Value) -> Result<EventOutcome> {
+        let SenderScope::ManagedProject { project_name, .. } = Self::sender_scope(&self.db, agent)?
+        else {
+            return invalid("agent_not_in_project");
+        };
+        let operation = req
+            .get("operation")
+            .and_then(Value::as_str)
+            .unwrap_or("merge_to_origin");
+        let branch = Self::parse_optional_branch(req)?;
+        let grant =
+            Self::consume_matching_git_grant(&mut self.db, &project_name, operation, branch)?;
+        let Some(grant) = grant else {
+            return invalid("git_grant_required");
+        };
+        Ok((
+            json!({ "project_name": project_name, "consumed": true, "grant": grant }),
+            None,
+            vec![StoreEvent {
+                project_name,
+                kind: "git_grant_consumed".into(),
+                agent_id: Some(agent.to_owned()),
+                payload: json!({ "grant_id": grant.id, "scope": grant.scope, "operation": operation, "branch": branch }),
+            }],
+        ))
+    }
+
+    fn op_mpa_git_request(&mut self, agent: &str, req: &Value) -> Result<EventOutcome> {
+        let operation = req
+            .get("operation")
+            .and_then(Value::as_str)
+            .unwrap_or("merge_to_origin");
+        let kind = match operation {
+            "merge_to_origin" => "git_merge",
+            "push_remote" => "git_push",
+            _ => return invalid("invalid_git_operation"),
+        };
+        let branch = Self::parse_optional_branch(req)?.unwrap_or("unknown");
+        let reason = req
+            .get("reason")
+            .and_then(Value::as_str)
+            .unwrap_or("Requesting permission to apply/push branch changes");
+        let wrapped = json!({
+            "op": "ask_human",
+            "kind": kind,
+            "prompt": format!("Git permission requested ({operation}) for branch '{branch}': {reason}"),
+            "metadata": {
+                "operation": operation,
+                "branch": branch,
+                "reason": reason,
+            },
+            "question_id": req.get("question_id").cloned().unwrap_or(Value::Null),
+            "request_id": req.get("request_id").cloned().unwrap_or(Value::Null),
+        });
+        self.op_ask_human(agent, &wrapped)
+    }
+
+    pub fn execute_control(&mut self, cmd: ControlCommand) -> Result<ControlOutcome> {
+        match cmd {
+            ControlCommand::SpawnAgent {
+                id,
+                name,
+                token_hash,
+                credentials_path,
+            } => {
+                validate_ai_agent_id(&id)?;
+                if name.trim().is_empty() || name.len() > 128 {
+                    return invalid("invalid_agent_name");
+                }
+                let now = now_ms();
+                let tx = self.db.transaction()?;
+                let exists: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM agents WHERE id = ?1)",
+                    [&id],
+                    |r| r.get(0),
+                )?;
+                if exists {
+                    return conflict("agent_id_already_exists");
+                }
+                tx.execute(
+                    "INSERT INTO agents(id, name, token_hash, credentials_path, lifecycle_status, created_ms, updated_ms)
+                     VALUES (?1, ?2, ?3, ?4, 'idle', ?5, ?5)",
+                    params![id, name.trim(), token_hash, credentials_path, now],
+                )?;
+                let rec = Self::query_agent(&tx, &id)?
+                    .ok_or_else(|| Error::NotFound("agent_not_found".into()))?;
+                tx.commit()?;
+                self.roster.insert(id.clone());
+                Ok(ControlOutcome {
+                    value: serde_json::to_value(&rec).unwrap_or(Value::Null),
+                    wake: None,
+                    events: vec![],
+                })
+            }
+            ControlCommand::GetAgent { id } => {
+                validate_ai_agent_id(&id)?;
+                let rec = Self::query_agent(&self.db, &id)?
+                    .ok_or_else(|| Error::NotFound("agent_not_found".into()))?;
+                Ok(ControlOutcome::plain(
+                    serde_json::to_value(rec).unwrap_or(Value::Null),
+                ))
+            }
+            ControlCommand::ListAgents => {
+                let list = Self::query_all_agents(&self.db)?;
+                Ok(ControlOutcome::plain(
+                    serde_json::to_value(list).unwrap_or(Value::Null),
+                ))
+            }
+            ControlCommand::UpdateAgentRuntime {
+                id,
+                lifecycle_status,
+                pid,
+                host_session_id,
+                last_error,
+            } => {
+                validate_ai_agent_id(&id)?;
+                let now = now_ms();
+                let tx = self.db.transaction()?;
+                let existing = Self::query_agent(&tx, &id)?
+                    .ok_or_else(|| Error::NotFound("agent_not_found".into()))?;
+                let next_status = lifecycle_status.unwrap_or(existing.lifecycle_status);
+                if crate::orchestrator::AgentLifecycleStatus::parse(&next_status).is_err() {
+                    return invalid("invalid_lifecycle_status");
+                }
+                let next_pid = pid.unwrap_or(existing.pid);
+                let next_sess = host_session_id.unwrap_or(existing.host_session_id);
+                let next_err = last_error.unwrap_or(existing.last_error);
+                tx.execute(
+                    "UPDATE agents SET lifecycle_status=?1, pid=?2, host_session_id=?3, last_error=?4, updated_ms=?5
+                     WHERE id=?6",
+                    params![next_status, next_pid, next_sess, next_err, now, id],
+                )?;
+                let updated = Self::query_agent(&tx, &id)?
+                    .ok_or_else(|| Error::NotFound("agent_not_found".into()))?;
+                tx.commit()?;
+                Ok(ControlOutcome::plain(
+                    serde_json::to_value(updated).unwrap_or(Value::Null),
+                ))
+            }
+            ControlCommand::TouchHeartbeat { id, timestamp_ms } => {
+                validate_ai_agent_id(&id)?;
+                let ts = timestamp_ms.unwrap_or_else(now_ms);
+                let changed = self.db.execute(
+                    "UPDATE agents SET last_heartbeat_ms=?1, updated_ms=?1 WHERE id=?2",
+                    params![ts, id],
+                )?;
+                if changed == 0 {
+                    return not_found("agent_not_found");
+                }
+                Ok(ControlOutcome::plain(
+                    json!({"id": id, "last_heartbeat_ms": ts}),
+                ))
+            }
+            ControlCommand::CheckFireGuards { id } => {
+                validate_ai_agent_id(&id)?;
+                let guard = Self::compute_fire_guards(&self.db, &id)?;
+                Ok(ControlOutcome::plain(
+                    serde_json::to_value(guard).unwrap_or(Value::Null),
+                ))
+            }
+            ControlCommand::FireAgent { id } => {
+                validate_ai_agent_id(&id)?;
+                let tx = self.db.transaction()?;
+                let guard = Self::compute_fire_guards(&tx, &id)?;
+                let Some(project_name) = guard.project_name.clone() else {
+                    return conflict("agent_not_hired");
+                };
+                if !guard.busy_reasons.is_empty() {
+                    return conflict(&guard.busy_reasons.join(","));
+                }
+                let now = now_ms();
+                tx.execute(
+                    "UPDATE projects SET leader_id = NULL, updated_ms = ?1
+                     WHERE name = ?2 AND leader_id = ?3",
+                    params![now, project_name, id],
+                )?;
+                tx.execute("DELETE FROM project_members WHERE agent_id = ?1", [&id])?;
+                tx.execute(
+                    "UPDATE session_nonces SET revoked = 1 WHERE agent_id = ?1 AND revoked = 0",
+                    [&id],
+                )?;
+                tx.execute(
+                    "UPDATE agents SET lifecycle_status = 'idle', pid = NULL, host_session_id = NULL, updated_ms = ?1
+                     WHERE id = ?2",
+                    params![now, id],
+                )?;
+                let rec = Self::query_agent(&tx, &id)?
+                    .ok_or_else(|| Error::NotFound("agent_not_found".into()))?;
+                tx.commit()?;
+                Ok(ControlOutcome {
+                    value: json!({
+                        "fired": true,
+                        "agent": rec,
+                        "project_name": project_name,
+                    }),
+                    wake: None,
+                    events: vec![StoreEvent {
+                        project_name,
+                        kind: "agent_fired".into(),
+                        agent_id: Some(id),
+                        payload: json!({ "status": "idle" }),
+                    }],
+                })
+            }
+            ControlCommand::KillAgent { id, confirm_id } => {
+                validate_ai_agent_id(&id)?;
+                if id != confirm_id {
+                    return invalid("confirm_id_mismatch");
+                }
+                let tx = self.db.transaction()?;
+                let agent = Self::query_agent(&tx, &id)?
+                    .ok_or_else(|| Error::NotFound("agent_not_found".into()))?;
+                if let Some(proj) = agent.project_name {
+                    return conflict(&format!("agent_still_hired:{proj}"));
+                }
+                tx.execute("DELETE FROM session_nonces WHERE agent_id = ?1", [&id])?;
+                tx.execute("DELETE FROM agents WHERE id = ?1", [&id])?;
+                tx.commit()?;
+                self.roster.remove(&id);
+                Ok(ControlOutcome::plain(json!({
+                    "killed": true,
+                    "agent_id": id,
+                })))
+            }
+            ControlCommand::CreateProject {
+                name,
+                location,
+                hub_git_path,
+            } => {
+                validate_project_name(&name)?;
+                let now = now_ms();
+                let tx = self.db.transaction()?;
+                let exists: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM projects WHERE name = ?1)",
+                    [&name],
+                    |r| r.get(0),
+                )?;
+                if exists {
+                    return conflict("project_already_exists");
+                }
+                tx.execute(
+                    "INSERT INTO projects(name, location, hub_git_path, status, created_ms, updated_ms)
+                     VALUES (?1, ?2, ?3, 'active', ?4, ?4)",
+                    params![name, location, hub_git_path, now],
+                )?;
+                let proj = Self::query_project(&tx, &name)?
+                    .ok_or_else(|| Error::NotFound("project_not_found".into()))?;
+                tx.commit()?;
+                Ok(ControlOutcome {
+                    value: serde_json::to_value(&proj).unwrap_or(Value::Null),
+                    wake: None,
+                    events: vec![StoreEvent {
+                        project_name: name,
+                        kind: "project_created".into(),
+                        agent_id: None,
+                        payload: json!({ "location": location }),
+                    }],
+                })
+            }
+            ControlCommand::GetProject { name } => {
+                validate_project_name(&name)?;
+                let proj = Self::query_project(&self.db, &name)?
+                    .ok_or_else(|| Error::NotFound("project_not_found".into()))?;
+                Ok(ControlOutcome::plain(
+                    serde_json::to_value(proj).unwrap_or(Value::Null),
+                ))
+            }
+            ControlCommand::ListProjects => {
+                let projects = Self::query_all_projects(&self.db)?;
+                Ok(ControlOutcome::plain(
+                    serde_json::to_value(projects).unwrap_or(Value::Null),
+                ))
+            }
+            ControlCommand::SetProjectLeader {
+                project_name,
+                agent_id,
+            } => {
+                validate_project_name(&project_name)?;
+                validate_ai_agent_id(&agent_id)?;
+                let now = now_ms();
+                let tx = self.db.transaction()?;
+                let proj = Self::query_project(&tx, &project_name)?
+                    .ok_or_else(|| Error::NotFound("project_not_found".into()))?;
+                if proj.status == "deleted" {
+                    return conflict("project_deleted");
+                }
+                let in_proj: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM project_members WHERE project_name = ?1 AND agent_id = ?2)",
+                    params![project_name, agent_id],
+                    |r| r.get(0),
+                )?;
+                if !in_proj {
+                    return invalid("agent_not_in_project");
+                }
+                tx.execute(
+                    "UPDATE project_members SET is_leader = 0 WHERE project_name = ?1 AND is_leader = 1",
+                    [&project_name],
+                )?;
+                tx.execute(
+                    "UPDATE project_members SET is_leader = 1 WHERE project_name = ?1 AND agent_id = ?2",
+                    params![project_name, agent_id],
+                )?;
+                tx.execute(
+                    "UPDATE projects SET leader_id = ?1, updated_ms = ?2 WHERE name = ?3",
+                    params![agent_id, now, project_name],
+                )?;
+                let updated = Self::query_project(&tx, &project_name)?
+                    .ok_or_else(|| Error::NotFound("project_not_found".into()))?;
+                tx.commit()?;
+                Ok(ControlOutcome {
+                    value: serde_json::to_value(&updated).unwrap_or(Value::Null),
+                    wake: None,
+                    events: vec![StoreEvent {
+                        project_name,
+                        kind: "leader_changed".into(),
+                        agent_id: Some(agent_id.clone()),
+                        payload: json!({ "leader_id": agent_id }),
+                    }],
+                })
+            }
+            ControlCommand::SetProjectStatus {
+                project_name,
+                status,
+            } => {
+                validate_project_name(&project_name)?;
+                if !matches!(status.as_str(), "active" | "paused" | "aborted" | "deleted") {
+                    return invalid("invalid_project_status");
+                }
+                let now = now_ms();
+                let changed = self.db.execute(
+                    "UPDATE projects SET status = ?1, updated_ms = ?2 WHERE name = ?3",
+                    params![status, now, project_name],
+                )?;
+                if changed == 0 {
+                    return not_found("project_not_found");
+                }
+                let proj = Self::query_project(&self.db, &project_name)?
+                    .ok_or_else(|| Error::NotFound("project_not_found".into()))?;
+                Ok(ControlOutcome {
+                    value: serde_json::to_value(&proj).unwrap_or(Value::Null),
+                    wake: None,
+                    events: vec![StoreEvent {
+                        project_name,
+                        kind: "project_status".into(),
+                        agent_id: None,
+                        payload: json!({ "status": status }),
+                    }],
+                })
+            }
+            ControlCommand::DeleteProject {
+                project_name,
+                force,
+            } => {
+                validate_project_name(&project_name)?;
+                let tx = self.db.transaction()?;
+                let proj = Self::query_project(&tx, &project_name)?
+                    .ok_or_else(|| Error::NotFound("project_not_found".into()))?;
+                if !proj.members.is_empty() && !force {
+                    return conflict("project_has_active_members");
+                }
+                let now = now_ms();
+                if !proj.members.is_empty() {
+                    tx.execute(
+                        "UPDATE agents SET lifecycle_status = 'idle', pid = NULL, host_session_id = NULL, updated_ms = ?1
+                         WHERE id IN (SELECT agent_id FROM project_members WHERE project_name = ?2)",
+                        params![now, project_name],
+                    )?;
+                }
+                tx.execute("DELETE FROM projects WHERE name = ?1", [&project_name])?;
+                tx.commit()?;
+                Ok(ControlOutcome {
+                    value: json!({ "deleted": true, "project_name": project_name }),
+                    wake: None,
+                    events: vec![StoreEvent {
+                        project_name,
+                        kind: "project_deleted".into(),
+                        agent_id: None,
+                        payload: json!({ "force": force }),
+                    }],
+                })
+            }
+            ControlCommand::HireAgent {
+                agent_id,
+                project_name,
+                harness,
+                is_leader,
+                role,
+                model,
+                sub_model,
+                workspace_path,
+                branch_name,
+            } => {
+                validate_ai_agent_id(&agent_id)?;
+                validate_project_name(&project_name)?;
+                if crate::orchestrator::HarnessKind::parse(&harness).is_err() {
+                    return invalid("invalid_harness");
+                }
+                let now = now_ms();
+                let tx = self.db.transaction()?;
+                let agent = Self::query_agent(&tx, &agent_id)?
+                    .ok_or_else(|| Error::NotFound("agent_not_found".into()))?;
+                if let Some(existing_proj) = agent.project_name {
+                    return conflict(&format!("agent_already_hired:{existing_proj}"));
+                }
+                let proj = Self::query_project(&tx, &project_name)?
+                    .ok_or_else(|| Error::NotFound("project_not_found".into()))?;
+                if proj.status == "deleted" || proj.status == "aborted" {
+                    return conflict("project_not_hireable");
+                }
+                if is_leader && proj.leader_id.is_some() {
+                    return conflict("project_already_has_leader");
+                }
+                tx.execute(
+                    "INSERT INTO project_members(agent_id, project_name, role, is_leader, harness, model, sub_model, workspace_path, branch_name, hired_ms)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                    params![
+                        agent_id,
+                        project_name,
+                        role,
+                        if is_leader { 1 } else { 0 },
+                        harness,
+                        model,
+                        sub_model,
+                        workspace_path,
+                        branch_name,
+                        now
+                    ],
+                )?;
+                if is_leader {
+                    tx.execute(
+                        "UPDATE projects SET leader_id = ?1, updated_ms = ?2 WHERE name = ?3",
+                        params![agent_id, now, project_name],
+                    )?;
+                }
+                tx.execute(
+                    "UPDATE agents SET lifecycle_status = 'starting', harness = ?1, model = ?2, sub_model = ?3, updated_ms = ?4
+                     WHERE id = ?5",
+                    params![harness, model, sub_model, now, agent_id],
+                )?;
+                let updated = Self::query_agent(&tx, &agent_id)?
+                    .ok_or_else(|| Error::NotFound("agent_not_found".into()))?;
+                tx.commit()?;
+                Ok(ControlOutcome {
+                    value: serde_json::to_value(&updated).unwrap_or(Value::Null),
+                    wake: None,
+                    events: vec![StoreEvent {
+                        project_name,
+                        kind: "agent_hired".into(),
+                        agent_id: Some(agent_id),
+                        payload: json!({
+                            "harness": harness,
+                            "is_leader": is_leader,
+                            "role": role,
+                            "branch_name": branch_name,
+                        }),
+                    }],
+                })
+            }
+            ControlCommand::RollbackHire {
+                agent_id,
+                project_name,
+                restored_leader_id,
+            } => {
+                validate_ai_agent_id(&agent_id)?;
+                validate_project_name(&project_name)?;
+                let now = now_ms();
+                let tx = self.db.transaction()?;
+                tx.execute(
+                    "DELETE FROM project_members WHERE agent_id = ?1 AND project_name = ?2",
+                    params![agent_id, project_name],
+                )?;
+                tx.execute(
+                    "UPDATE projects SET leader_id = ?1, updated_ms = ?2 WHERE name = ?3 AND leader_id = ?4",
+                    params![restored_leader_id, now, project_name, agent_id],
+                )?;
+                tx.execute(
+                    "UPDATE session_nonces SET revoked = 1 WHERE agent_id = ?1 AND revoked = 0",
+                    [&agent_id],
+                )?;
+                tx.execute(
+                    "UPDATE agents
+                     SET lifecycle_status = 'idle',
+                         harness = NULL,
+                         model = NULL,
+                         sub_model = NULL,
+                         pid = NULL,
+                         host_session_id = NULL,
+                         updated_ms = ?1
+                     WHERE id = ?2",
+                    params![now, agent_id],
+                )?;
+                let rec = Self::query_agent(&tx, &agent_id)?
+                    .ok_or_else(|| Error::NotFound("agent_not_found".into()))?;
+                tx.commit()?;
+                Ok(ControlOutcome::plain(
+                    serde_json::to_value(rec).unwrap_or(Value::Null),
+                ))
+            }
+            ControlCommand::SwitchAgent {
+                agent_id,
+                harness,
+                model,
+                sub_model,
+            } => {
+                validate_ai_agent_id(&agent_id)?;
+                if let Some(ref h) = harness {
+                    if crate::orchestrator::HarnessKind::parse(h).is_err() {
+                        return invalid("invalid_harness");
+                    }
+                }
+                let now = now_ms();
+                let tx = self.db.transaction()?;
+                let existing = Self::query_agent(&tx, &agent_id)?
+                    .ok_or_else(|| Error::NotFound("agent_not_found".into()))?;
+                let next_harness = harness.or(existing.harness.clone());
+                let next_model = model.unwrap_or(existing.model.clone());
+                let next_sub_model = sub_model.unwrap_or(existing.sub_model.clone());
+                tx.execute(
+                    "UPDATE agents SET harness = ?1, model = ?2, sub_model = ?3, updated_ms = ?4 WHERE id = ?5",
+                    params![next_harness, next_model, next_sub_model, now, agent_id],
+                )?;
+                if existing.project_name.is_some() {
+                    if let Some(ref h) = next_harness {
+                        tx.execute(
+                            "UPDATE project_members SET harness = ?1, model = ?2, sub_model = ?3 WHERE agent_id = ?4",
+                            params![h, next_model, next_sub_model, agent_id],
+                        )?;
+                    }
+                }
+                let updated = Self::query_agent(&tx, &agent_id)?
+                    .ok_or_else(|| Error::NotFound("agent_not_found".into()))?;
+                tx.commit()?;
+                let mut events = Vec::new();
+                if let Some(proj) = updated.project_name.clone() {
+                    events.push(StoreEvent {
+                        project_name: proj,
+                        kind: "agent_switched".into(),
+                        agent_id: Some(agent_id),
+                        payload: json!({
+                            "harness": updated.harness,
+                            "model": updated.model,
+                            "sub_model": updated.sub_model,
+                        }),
+                    });
+                }
+                Ok(ControlOutcome {
+                    value: serde_json::to_value(&updated).unwrap_or(Value::Null),
+                    wake: None,
+                    events,
+                })
+            }
+            ControlCommand::SendHumanMessage {
+                project_name,
+                request_id,
+                payload,
+            } => {
+                validate_project_name(&project_name)?;
+                if request_id.is_empty() || request_id.len() > 128 {
+                    return invalid("invalid_request_id");
+                }
+                let content = payload.to_string();
+                if content.len() > 32 * 1024 {
+                    return invalid("invalid_payload");
+                }
+                let tx = self.db.transaction()?;
+                let proj = Self::query_project(&tx, &project_name)?
+                    .ok_or_else(|| Error::NotFound("project_not_found".into()))?;
+                if proj.status == "deleted" {
+                    return conflict("project_deleted");
+                }
+                let Some(leader_id) = proj.leader_id.clone() else {
+                    return conflict("no_active_leader");
+                };
+                let prior = tx
+                    .query_row(
+                        "SELECT s.id, s.destination, s.payload, s.project_name,
+                                (SELECT m.id FROM messages m WHERE m.submission = s.id AND m.recipient = s.destination ORDER BY m.id LIMIT 1)
+                         FROM submissions s
+                         WHERE s.sender = '0' AND s.request_id = ?1",
+                        [&request_id],
+                        |r| {
+                            Ok((
+                                r.get::<_, i64>(0)?,
+                                r.get::<_, String>(1)?,
+                                r.get::<_, String>(2)?,
+                                r.get::<_, Option<String>>(3)?,
+                                r.get::<_, Option<i64>>(4)?,
+                            ))
+                        },
+                    )
+                    .optional()?;
+                if let Some((sub_id, prev_dest, prev_payload, prev_proj, prev_msg_id)) = prior {
+                    if prev_proj.as_deref() != Some(project_name.as_str())
+                        || prev_dest != leader_id
+                        || prev_payload != content
+                    {
+                        return conflict("request_id_conflict");
+                    }
+                    return Ok(ControlOutcome::plain(json!({
+                        "submission_id": sub_id,
+                        "message_id": prev_msg_id,
+                        "sender": "0",
+                        "recipient": prev_dest,
+                        "project_name": project_name,
+                    })));
+                }
+                let full: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM messages WHERE recipient=?1 AND read_ms IS NULL LIMIT 1 OFFSET ?2)",
+                    params![leader_id, self.capacity - 1],
+                    |r| r.get(0),
+                )?;
+                if full {
+                    return conflict(&format!("inbox_full:{leader_id}"));
+                }
+                let now = now_ms();
+                tx.execute(
+                    "INSERT INTO submissions(sender, request_id, destination, payload, reply_to, thread_id, created_ms, project_name)
+                     VALUES ('0', ?1, ?2, ?3, NULL, NULL, ?4, ?5)",
+                    params![request_id, leader_id, content, now, project_name],
+                )?;
+                let submission_id = tx.last_insert_rowid();
+                tx.execute(
+                    "INSERT INTO messages(submission, recipient) VALUES (?1, ?2)",
+                    params![submission_id, leader_id],
+                )?;
+                let msg_id = tx.last_insert_rowid();
+                tx.commit()?;
+                Ok(ControlOutcome {
+                    value: json!({
+                        "submission_id": submission_id,
+                        "message_id": msg_id,
+                        "sender": "0",
+                        "recipient": leader_id,
+                        "project_name": project_name,
+                    }),
+                    wake: Some((Wake::Mail, vec![leader_id.clone()])),
+                    events: vec![StoreEvent {
+                        project_name,
+                        kind: "human_message".into(),
+                        agent_id: Some(leader_id),
+                        payload: json!({
+                            "submission_id": submission_id,
+                            "message_id": msg_id,
+                            "sender": "0",
+                            "payload": payload,
+                        }),
+                    }],
+                })
+            }
+            ControlCommand::ListQuestions {
+                project_name,
+                status,
+            } => {
+                validate_project_name(&project_name)?;
+                let _ = Self::query_project(&self.db, &project_name)?
+                    .ok_or_else(|| Error::NotFound("project_not_found".into()))?;
+                let list = Self::query_questions(&self.db, &project_name, status.as_deref())?;
+                Ok(ControlOutcome::plain(
+                    serde_json::to_value(list).unwrap_or(Value::Null),
+                ))
+            }
+            ControlCommand::AnswerQuestion {
+                project_name,
+                question_id,
+                answer_text,
+                grant_git_once,
+                grant_git_branch,
+            } => {
+                validate_project_name(&project_name)?;
+                if answer_text.trim().is_empty() {
+                    return invalid("empty_answer");
+                }
+                let tx = self.db.transaction()?;
+                let q = Self::query_question(&tx, &project_name, &question_id)?
+                    .ok_or_else(|| Error::NotFound("question_not_found".into()))?;
+                if q.status != "pending" {
+                    return conflict("question_already_answered");
+                }
+                let proj = Self::query_project(&tx, &project_name)?
+                    .ok_or_else(|| Error::NotFound("project_not_found".into()))?;
+                let target_leader = proj.leader_id.clone().unwrap_or_else(|| q.asked_by.clone());
+                let now = now_ms();
+
+                let mut grant_created: Option<GitGrantRecord> = None;
+                if let Some((op, branch)) = grant_git_once {
+                    let gid = format!("grant-{}-{}", now, mint_random_hex(4)?);
+                    Self::insert_git_grant(
+                        &tx,
+                        &gid,
+                        &project_name,
+                        "once",
+                        branch.as_deref(),
+                        &op,
+                        Some(&question_id),
+                        now,
+                    )?;
+                    grant_created = Self::query_git_grant(&tx, &gid)?;
+                } else if let Some((op, branch)) = grant_git_branch {
+                    let gid = format!("grant-{}-{}", now, mint_random_hex(4)?);
+                    Self::insert_git_grant(
+                        &tx,
+                        &gid,
+                        &project_name,
+                        "branch",
+                        Some(&branch),
+                        &op,
+                        Some(&question_id),
+                        now,
+                    )?;
+                    grant_created = Self::query_git_grant(&tx, &gid)?;
+                }
+
+                let delivery_payload = json!({
+                    "type": "human_answer",
+                    "question_id": question_id,
+                    "answer": answer_text,
+                    "git_grant": grant_created,
+                })
+                .to_string();
+                let req_id = format!("answer:{question_id}:{now}");
+                tx.execute(
+                    "INSERT INTO submissions(sender, request_id, destination, payload, reply_to, thread_id, created_ms, project_name)
+                     VALUES ('0', ?1, ?2, ?3, NULL, NULL, ?4, ?5)",
+                    params![req_id, target_leader, delivery_payload, now, project_name],
+                )?;
+                let sub_id = tx.last_insert_rowid();
+                tx.execute(
+                    "INSERT INTO messages(submission, recipient) VALUES (?1, ?2)",
+                    params![sub_id, target_leader],
+                )?;
+                tx.execute(
+                    "UPDATE human_questions
+                     SET status = 'answered', answer_text = ?1, answered_by = '0', answered_ms = ?2
+                     WHERE id = ?3 AND project_name = ?4",
+                    params![answer_text, now, question_id, project_name],
+                )?;
+                let updated = Self::query_question(&tx, &project_name, &question_id)?
+                    .ok_or_else(|| Error::NotFound("question_not_found".into()))?;
+                tx.commit()?;
+
+                Ok(ControlOutcome {
+                    value: json!({
+                        "question": updated,
+                        "git_grant": grant_created,
+                        "delivered_to": target_leader,
+                        "submission_id": sub_id,
+                    }),
+                    wake: Some((Wake::Mail, vec![target_leader.clone()])),
+                    events: vec![StoreEvent {
+                        project_name,
+                        kind: "question_answered".into(),
+                        agent_id: Some(target_leader),
+                        payload: json!({
+                            "question_id": question_id,
+                            "answered_by": "0",
+                            "git_grant": grant_created,
+                        }),
+                    }],
+                })
+            }
+            ControlCommand::CreateGitGrant {
+                id,
+                project_name,
+                scope,
+                branch,
+                operation,
+                question_id,
+            } => {
+                validate_project_name(&project_name)?;
+                let now = now_ms();
+                let tx = self.db.transaction()?;
+                Self::insert_git_grant(
+                    &tx,
+                    &id,
+                    &project_name,
+                    &scope,
+                    branch.as_deref(),
+                    &operation,
+                    question_id.as_deref(),
+                    now,
+                )?;
+                let rec = Self::query_git_grant(&tx, &id)?
+                    .ok_or_else(|| Error::NotFound("grant_not_found".into()))?;
+                tx.commit()?;
+                Ok(ControlOutcome {
+                    value: serde_json::to_value(&rec).unwrap_or(Value::Null),
+                    wake: None,
+                    events: vec![StoreEvent {
+                        project_name,
+                        kind: "git_grant_created".into(),
+                        agent_id: None,
+                        payload: serde_json::to_value(&rec).unwrap_or(Value::Null),
+                    }],
+                })
+            }
+            ControlCommand::CheckGitGrant {
+                project_name,
+                operation,
+                branch,
+            } => {
+                validate_project_name(&project_name)?;
+                if let Some(ref b) = branch {
+                    validate_git_branch(b)?;
+                }
+                let found = Self::find_matching_git_grant(
+                    &self.db,
+                    &project_name,
+                    &operation,
+                    branch.as_deref(),
+                )?;
+                Ok(ControlOutcome::plain(json!({
+                    "allowed": found.is_some(),
+                    "grant": found,
+                })))
+            }
+            ControlCommand::ConsumeGitGrant {
+                project_name,
+                operation,
+                branch,
+            } => {
+                validate_project_name(&project_name)?;
+                if let Some(ref b) = branch {
+                    validate_git_branch(b)?;
+                }
+                let grant = Self::consume_matching_git_grant(
+                    &mut self.db,
+                    &project_name,
+                    &operation,
+                    branch.as_deref(),
+                )?;
+                let Some(grant) = grant else {
+                    return invalid("git_grant_required");
+                };
+                Ok(ControlOutcome {
+                    value: json!({ "consumed": true, "grant": grant }),
+                    wake: None,
+                    events: vec![StoreEvent {
+                        project_name,
+                        kind: "git_grant_consumed".into(),
+                        agent_id: None,
+                        payload: serde_json::to_value(&grant).unwrap_or(Value::Null),
+                    }],
+                })
+            }
+            ControlCommand::RevokeGitGrant {
+                project_name,
+                grant_id,
+            } => {
+                validate_project_name(&project_name)?;
+                let changed = self.db.execute(
+                    "UPDATE git_grants SET revoked = 1 WHERE id = ?1 AND project_name = ?2",
+                    params![grant_id, project_name],
+                )?;
+                if changed == 0 {
+                    return not_found("grant_not_found");
+                }
+                Ok(ControlOutcome::plain(
+                    json!({ "revoked": true, "id": grant_id }),
+                ))
+            }
+            ControlCommand::ListGitGrants { project_name } => {
+                validate_project_name(&project_name)?;
+                let grants = Self::query_git_grants(&self.db, &project_name)?;
+                Ok(ControlOutcome::plain(
+                    serde_json::to_value(grants).unwrap_or(Value::Null),
+                ))
+            }
+            ControlCommand::UpsertSubagent {
+                id,
+                captain_id,
+                project_name,
+                role,
+                model,
+                prompt,
+                status,
+                host_session_id,
+            } => {
+                validate_ai_agent_id(&captain_id)?;
+                validate_project_name(&project_name)?;
+                if crate::orchestrator::SubagentRole::parse(&role).is_err() {
+                    return invalid("invalid_subagent_role");
+                }
+                if !matches!(
+                    status.as_str(),
+                    "queued" | "running" | "completed" | "failed" | "cancelled"
+                ) {
+                    return invalid("invalid_subagent_status");
+                }
+                let now = now_ms();
+                self.db.execute(
+                    "INSERT INTO subagents(id, captain_id, project_name, role, model, prompt, status, host_session_id, last_heartbeat_ms, created_ms, updated_ms)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9, ?9)
+                     ON CONFLICT(id) DO UPDATE SET
+                        status = excluded.status,
+                        host_session_id = coalesce(excluded.host_session_id, subagents.host_session_id),
+                        last_heartbeat_ms = excluded.last_heartbeat_ms,
+                        updated_ms = excluded.updated_ms",
+                    params![id, captain_id, project_name, role, model, prompt, status, host_session_id, now],
+                )?;
+                let rec = Self::query_subagent(&self.db, &id)?
+                    .ok_or_else(|| Error::NotFound("subagent_not_found".into()))?;
+                Ok(ControlOutcome::plain(
+                    serde_json::to_value(rec).unwrap_or(Value::Null),
+                ))
+            }
+            ControlCommand::UpdateSubagentStatus {
+                id,
+                status,
+                host_session_id,
+                output_summary,
+                error_text,
+            } => {
+                if !matches!(
+                    status.as_str(),
+                    "queued" | "running" | "completed" | "failed" | "cancelled"
+                ) {
+                    return invalid("invalid_subagent_status");
+                }
+                let now = now_ms();
+                let changed = self.db.execute(
+                    "UPDATE subagents
+                     SET status = ?1,
+                         host_session_id = coalesce(?2, host_session_id),
+                         output_summary = coalesce(?3, output_summary),
+                         error_text = coalesce(?4, error_text),
+                         last_heartbeat_ms = ?5,
+                         updated_ms = ?5
+                     WHERE id = ?6",
+                    params![status, host_session_id, output_summary, error_text, now, id],
+                )?;
+                if changed == 0 {
+                    return not_found("subagent_not_found");
+                }
+                let rec = Self::query_subagent(&self.db, &id)?
+                    .ok_or_else(|| Error::NotFound("subagent_not_found".into()))?;
+                Ok(ControlOutcome::plain(
+                    serde_json::to_value(rec).unwrap_or(Value::Null),
+                ))
+            }
+            ControlCommand::ListSubagents {
+                captain_id,
+                project_name,
+                status,
+            } => {
+                let mut stmt = self.db.prepare(
+                    "SELECT id, captain_id, project_name, role, model, prompt, status, host_session_id,
+                            output_summary, error_text, last_heartbeat_ms, created_ms, updated_ms
+                     FROM subagents
+                     WHERE (?1 IS NULL OR captain_id = ?1)
+                       AND (?2 IS NULL OR project_name = ?2)
+                       AND (?3 IS NULL OR status = ?3)
+                     ORDER BY created_ms DESC",
+                )?;
+                let list = stmt
+                    .query_map(params![captain_id, project_name, status], row_to_subagent)?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                Ok(ControlOutcome::plain(
+                    serde_json::to_value(list).unwrap_or(Value::Null),
+                ))
+            }
+            ControlCommand::UpsertExecJob {
+                id,
+                owner_agent_id,
+                subagent_id,
+                project_name,
+                pgid,
+                pid,
+                command,
+                cwd,
+                timeout_sec,
+                log_path,
+            } => {
+                validate_ai_agent_id(&owner_agent_id)?;
+                if let Some(ref p) = project_name {
+                    validate_project_name(p)?;
+                }
+                let now = now_ms();
+                self.db.execute(
+                    "INSERT INTO exec_jobs(id, owner_agent_id, subagent_id, project_name, pgid, pid, command, cwd, status, log_path, last_output_ms, timeout_sec, created_ms)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'running', ?9, ?10, ?11, ?10)
+                     ON CONFLICT(id) DO UPDATE SET
+                        pgid = coalesce(excluded.pgid, exec_jobs.pgid),
+                        pid = coalesce(excluded.pid, exec_jobs.pid),
+                        last_output_ms = excluded.last_output_ms",
+                    params![
+                        id,
+                        owner_agent_id,
+                        subagent_id,
+                        project_name,
+                        pgid,
+                        pid,
+                        command,
+                        cwd,
+                        log_path,
+                        now,
+                        timeout_sec
+                    ],
+                )?;
+                let rec = Self::query_exec_job(&self.db, &id)?
+                    .ok_or_else(|| Error::NotFound("exec_job_not_found".into()))?;
+                Ok(ControlOutcome::plain(
+                    serde_json::to_value(rec).unwrap_or(Value::Null),
+                ))
+            }
+            ControlCommand::UpdateExecJob {
+                id,
+                status,
+                exit_code,
+                last_output_ms,
+            } => {
+                if !matches!(
+                    status.as_str(),
+                    "running" | "completed" | "failed" | "killed" | "timed_out"
+                ) {
+                    return invalid("invalid_exec_job_status");
+                }
+                let now = now_ms();
+                let finished_ms = if status == "running" { None } else { Some(now) };
+                let out_ms = last_output_ms.unwrap_or(now);
+                let changed = self.db.execute(
+                    "UPDATE exec_jobs
+                     SET status = ?1,
+                         exit_code = coalesce(?2, exit_code),
+                         last_output_ms = ?3,
+                         finished_ms = coalesce(?4, finished_ms)
+                     WHERE id = ?5",
+                    params![status, exit_code, out_ms, finished_ms, id],
+                )?;
+                if changed == 0 {
+                    return not_found("exec_job_not_found");
+                }
+                let rec = Self::query_exec_job(&self.db, &id)?
+                    .ok_or_else(|| Error::NotFound("exec_job_not_found".into()))?;
+                Ok(ControlOutcome::plain(
+                    serde_json::to_value(rec).unwrap_or(Value::Null),
+                ))
+            }
+            ControlCommand::ListExecJobs {
+                owner_agent_id,
+                project_name,
+                status,
+            } => {
+                let mut stmt = self.db.prepare(
+                    "SELECT id, owner_agent_id, subagent_id, project_name, pgid, pid, command, cwd,
+                            status, exit_code, log_path, last_output_ms, timeout_sec, created_ms, finished_ms
+                     FROM exec_jobs
+                     WHERE (?1 IS NULL OR owner_agent_id = ?1)
+                       AND (?2 IS NULL OR project_name = ?2)
+                       AND (?3 IS NULL OR status = ?3)
+                     ORDER BY created_ms DESC",
+                )?;
+                let list = stmt
+                    .query_map(
+                        params![owner_agent_id, project_name, status],
+                        row_to_exec_job,
+                    )?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                Ok(ControlOutcome::plain(
+                    serde_json::to_value(list).unwrap_or(Value::Null),
+                ))
+            }
+            ControlCommand::MintSessionNonce {
+                agent_id,
+                project_name,
+                role,
+                harness,
+                ttl_ms,
+            } => {
+                validate_ai_agent_id(&agent_id)?;
+                validate_project_name(&project_name)?;
+                if !matches!(role.as_str(), "captain" | "subagent") {
+                    return invalid("invalid_nonce_role");
+                }
+                if crate::orchestrator::HarnessKind::parse(&harness).is_err() {
+                    return invalid("invalid_harness");
+                }
+                let raw_nonce = mint_random_hex(32)?;
+                let nonce_hash = sha256_hex(&raw_nonce);
+                let now = now_ms();
+                let expires_ms = now.saturating_add(ttl_ms.max(1_000));
+                self.db.execute(
+                    "INSERT INTO session_nonces(nonce_hash, agent_id, project_name, role, harness, issued_ms, expires_ms)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    params![nonce_hash, agent_id, project_name, role, harness, now, expires_ms],
+                )?;
+                Ok(ControlOutcome::plain(json!({
+                    "nonce": raw_nonce,
+                    "agent_id": agent_id,
+                    "project_name": project_name,
+                    "role": role,
+                    "harness": harness,
+                    "issued_ms": now,
+                    "expires_ms": expires_ms,
+                })))
+            }
+            ControlCommand::VerifyAndConsumeNonce {
+                nonce,
+                agent_id,
+                project_name,
+                role,
+            } => {
+                validate_ai_agent_id(&agent_id)?;
+                let nonce_hash = sha256_hex(&nonce);
+                let now = now_ms();
+                let tx = self.db.transaction()?;
+                struct NonceRow {
+                    agent_id: String,
+                    project_name: String,
+                    role: String,
+                    harness: String,
+                    expires_ms: i64,
+                    consumed_ms: Option<i64>,
+                    revoked: i64,
+                }
+                let row = tx
+                    .query_row(
+                        "SELECT agent_id, project_name, role, harness, expires_ms, consumed_ms, revoked
+                         FROM session_nonces WHERE nonce_hash = ?1",
+                        [&nonce_hash],
+                        |r| {
+                            Ok(NonceRow {
+                                agent_id: r.get(0)?,
+                                project_name: r.get(1)?,
+                                role: r.get(2)?,
+                                harness: r.get(3)?,
+                                expires_ms: r.get(4)?,
+                                consumed_ms: r.get(5)?,
+                                revoked: r.get(6)?,
+                            })
+                        },
+                    )
+                    .optional()?;
+                let Some(NonceRow {
+                    agent_id: stored_agent,
+                    project_name: stored_project,
+                    role: stored_role,
+                    harness: stored_harness,
+                    expires_ms,
+                    consumed_ms,
+                    revoked,
+                }) = row
+                else {
+                    return invalid("invalid_session_nonce");
+                };
+                if revoked != 0
+                    || consumed_ms.is_some()
+                    || now > expires_ms
+                    || stored_agent != agent_id
+                    || project_name.as_deref().is_some_and(|p| p != stored_project)
+                    || role.as_deref().is_some_and(|r| r != stored_role)
+                {
+                    return invalid("invalid_session_nonce");
+                }
+                tx.execute(
+                    "UPDATE session_nonces SET consumed_ms = ?1 WHERE nonce_hash = ?2",
+                    params![now, nonce_hash],
+                )?;
+                tx.commit()?;
+                Ok(ControlOutcome::plain(json!({
+                    "valid": true,
+                    "agent_id": stored_agent,
+                    "project_name": stored_project,
+                    "role": stored_role,
+                    "harness": stored_harness,
+                    "consumed_ms": now,
+                })))
+            }
+            ControlCommand::RevokeSessionNonces { agent_id } => {
+                validate_ai_agent_id(&agent_id)?;
+                let count = self.db.execute(
+                    "UPDATE session_nonces SET revoked = 1 WHERE agent_id = ?1 AND revoked = 0",
+                    [&agent_id],
+                )?;
+                Ok(ControlOutcome::plain(json!({
+                    "agent_id": agent_id,
+                    "revoked_count": count,
+                })))
+            }
+        }
+    }
+
+    fn query_agent(conn: &Connection, id: &str) -> Result<Option<AgentRecord>> {
+        conn.query_row(
+            "SELECT a.id, a.name, a.credentials_path, a.lifecycle_status, a.harness,
+                    a.model, a.sub_model, a.pid, a.host_session_id, a.last_heartbeat_ms,
+                    a.last_error, pm.project_name, coalesce(pm.is_leader, 0), pm.role,
+                    pm.workspace_path, pm.branch_name, a.created_ms, a.updated_ms
+             FROM agents a
+             LEFT JOIN project_members pm ON pm.agent_id = a.id
+             WHERE a.id = ?1",
+            [id],
+            row_to_agent,
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    fn query_all_agents(conn: &Connection) -> Result<Vec<AgentRecord>> {
+        let mut stmt = conn.prepare(
+            "SELECT a.id, a.name, a.credentials_path, a.lifecycle_status, a.harness,
+                    a.model, a.sub_model, a.pid, a.host_session_id, a.last_heartbeat_ms,
+                    a.last_error, pm.project_name, coalesce(pm.is_leader, 0), pm.role,
+                    pm.workspace_path, pm.branch_name, a.created_ms, a.updated_ms
+             FROM agents a
+             LEFT JOIN project_members pm ON pm.agent_id = a.id
+             ORDER BY CAST(a.id AS INTEGER), a.id",
+        )?;
+        let rows = stmt
+            .query_map([], row_to_agent)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    fn query_project(conn: &Connection, name: &str) -> Result<Option<ProjectRecord>> {
+        let header = conn
+            .query_row(
+                "SELECT name, location, hub_git_path, status, leader_id, created_ms, updated_ms,
+                        (SELECT count(*) FROM human_questions WHERE project_name = projects.name AND status = 'pending')
+                 FROM projects WHERE name = ?1",
+                [name],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, Option<String>>(4)?,
+                        r.get::<_, i64>(5)?,
+                        r.get::<_, i64>(6)?,
+                        r.get::<_, i64>(7)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((
+            name,
+            location,
+            hub_git_path,
+            status,
+            leader_id,
+            created_ms,
+            updated_ms,
+            pending_questions,
+        )) = header
+        else {
+            return Ok(None);
+        };
+        let mut stmt = conn.prepare(
+            "SELECT pm.agent_id, a.name, pm.project_name, pm.role, pm.is_leader, pm.harness,
+                    pm.model, pm.sub_model, a.lifecycle_status, a.last_heartbeat_ms,
+                    pm.workspace_path, pm.branch_name, pm.hired_ms
+             FROM project_members pm
+             JOIN agents a ON a.id = pm.agent_id
+             WHERE pm.project_name = ?1
+             ORDER BY CAST(pm.agent_id AS INTEGER), pm.agent_id",
+        )?;
+        let members = stmt
+            .query_map([&name], |r| {
+                Ok(ProjectMemberRecord {
+                    agent_id: r.get(0)?,
+                    agent_name: r.get(1)?,
+                    project_name: r.get(2)?,
+                    role: r.get(3)?,
+                    is_leader: r.get::<_, i64>(4)? != 0,
+                    harness: r.get(5)?,
+                    model: r.get(6)?,
+                    sub_model: r.get(7)?,
+                    lifecycle_status: r.get(8)?,
+                    last_heartbeat_ms: r.get(9)?,
+                    workspace_path: r.get(10)?,
+                    branch_name: r.get(11)?,
+                    hired_ms: r.get(12)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(Some(ProjectRecord {
+            name,
+            location,
+            hub_git_path,
+            status,
+            leader_id,
+            members,
+            pending_questions,
+            created_ms,
+            updated_ms,
+        }))
+    }
+
+    fn query_all_projects(conn: &Connection) -> Result<Vec<ProjectRecord>> {
+        let mut stmt =
+            conn.prepare("SELECT name FROM projects ORDER BY created_ms ASC, name ASC")?;
+        let names = stmt
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut out = Vec::with_capacity(names.len());
+        for name in names {
+            if let Some(p) = Self::query_project(conn, &name)? {
+                out.push(p);
+            }
+        }
+        Ok(out)
+    }
+
+    fn compute_fire_guards(conn: &Connection, id: &str) -> Result<FireGuardStatus> {
+        let agent = Self::query_agent(conn, id)?
+            .ok_or_else(|| Error::NotFound("agent_not_found".into()))?;
+        let active_subagents: i64 = conn.query_row(
+            "SELECT count(*) FROM subagents WHERE captain_id = ?1 AND status IN ('queued', 'running')",
+            [id],
+            |r| r.get(0),
+        )?;
+        let active_exec_jobs: i64 = conn.query_row(
+            "SELECT count(*) FROM exec_jobs WHERE owner_agent_id = ?1 AND status = 'running'",
+            [id],
+            |r| r.get(0),
+        )?;
+        let mut busy_reasons = Vec::new();
+        if matches!(agent.lifecycle_status.as_str(), "starting" | "running") {
+            busy_reasons.push(format!("agent_lifecycle_{}", agent.lifecycle_status));
+        }
+        if active_subagents > 0 {
+            busy_reasons.push(format!("active_subagents:{active_subagents}"));
+        }
+        if active_exec_jobs > 0 {
+            busy_reasons.push(format!("active_exec_jobs:{active_exec_jobs}"));
+        }
+        Ok(FireGuardStatus {
+            agent_id: agent.id,
+            project_name: agent.project_name,
+            workspace_path: agent.workspace_path,
+            branch_name: agent.branch_name,
+            lifecycle_status: agent.lifecycle_status,
+            active_subagents,
+            active_exec_jobs,
+            busy_reasons,
+        })
+    }
+
+    fn query_question(
+        conn: &Connection,
+        project_name: &str,
+        qid: &str,
+    ) -> Result<Option<HumanQuestionRecord>> {
+        conn.query_row(
+            "SELECT id, project_name, asked_by, kind, prompt, options_json, metadata_json,
+                    status, answer_text, answered_by, submission_id, created_ms, answered_ms
+             FROM human_questions WHERE project_name = ?1 AND id = ?2",
+            params![project_name, qid],
+            row_to_question,
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    fn query_questions(
+        conn: &Connection,
+        project_name: &str,
+        status: Option<&str>,
+    ) -> Result<Vec<HumanQuestionRecord>> {
+        let mut stmt = conn.prepare(
+            "SELECT id, project_name, asked_by, kind, prompt, options_json, metadata_json,
+                    status, answer_text, answered_by, submission_id, created_ms, answered_ms
+             FROM human_questions
+             WHERE project_name = ?1 AND (?2 IS NULL OR status = ?2)
+             ORDER BY created_ms ASC",
+        )?;
+        let rows = stmt
+            .query_map(params![project_name, status], row_to_question)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn insert_git_grant(
+        conn: &Connection,
+        id: &str,
+        project_name: &str,
+        scope: &str,
+        branch: Option<&str>,
+        operation: &str,
+        question_id: Option<&str>,
+        now: i64,
+    ) -> Result<()> {
+        if !matches!(scope, "once" | "branch") {
+            return invalid("invalid_grant_scope");
+        }
+        if !matches!(operation, "merge_to_origin" | "push_remote" | "all") {
+            return invalid("invalid_grant_operation");
+        }
+        if scope == "branch" && branch.is_none_or(str::is_empty) {
+            return invalid("branch_required_for_branch_grant");
+        }
+        if let Some(b) = branch {
+            validate_git_branch(b)?;
+        }
+        conn.execute(
+            "INSERT INTO git_grants(id, project_name, scope, branch, operation, granted_by, question_id, created_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, '0', ?6, ?7)",
+            params![id, project_name, scope, branch, operation, question_id, now],
+        )?;
+        Ok(())
+    }
+
+    fn query_git_grant(conn: &Connection, id: &str) -> Result<Option<GitGrantRecord>> {
+        conn.query_row(
+            "SELECT id, project_name, scope, branch, operation, granted_by, question_id, used, revoked, created_ms, used_ms
+             FROM git_grants WHERE id = ?1",
+            [id],
+            row_to_git_grant,
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    fn query_git_grants(conn: &Connection, project_name: &str) -> Result<Vec<GitGrantRecord>> {
+        let mut stmt = conn.prepare(
+            "SELECT id, project_name, scope, branch, operation, granted_by, question_id, used, revoked, created_ms, used_ms
+             FROM git_grants WHERE project_name = ?1 ORDER BY created_ms DESC",
+        )?;
+        let rows = stmt
+            .query_map([project_name], row_to_git_grant)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    fn find_matching_git_grant(
+        conn: &Connection,
+        project_name: &str,
+        operation: &str,
+        branch: Option<&str>,
+    ) -> Result<Option<GitGrantRecord>> {
+        conn.query_row(
+            "SELECT id, project_name, scope, branch, operation, granted_by, question_id, used, revoked, created_ms, used_ms
+             FROM git_grants
+             WHERE project_name = ?1
+               AND revoked = 0
+               AND (scope = 'branch' OR used = 0)
+               AND (operation = ?2 OR operation = 'all')
+               AND (branch IS NULL OR branch = ?3)
+             ORDER BY CASE WHEN scope = 'once' THEN 0 ELSE 1 END, created_ms ASC
+             LIMIT 1",
+            params![project_name, operation, branch],
+            row_to_git_grant,
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    fn consume_matching_git_grant(
+        conn: &mut Connection,
+        project_name: &str,
+        operation: &str,
+        branch: Option<&str>,
+    ) -> Result<Option<GitGrantRecord>> {
+        let tx = conn.transaction()?;
+        let Some(mut grant) = Self::find_matching_git_grant(&tx, project_name, operation, branch)?
+        else {
+            return Ok(None);
+        };
+        if grant.scope == "once" {
+            let now = now_ms();
+            let updated = tx.execute(
+                "UPDATE git_grants SET used = 1, used_ms = ?1 WHERE id = ?2 AND used = 0 AND revoked = 0",
+                params![now, grant.id],
+            )?;
+            if updated == 0 {
+                return Ok(None);
+            }
+            grant.used = true;
+            grant.used_ms = Some(now);
+        }
+        tx.commit()?;
+        Ok(Some(grant))
+    }
+
+    fn query_subagent(conn: &Connection, id: &str) -> Result<Option<SubagentRecord>> {
+        conn.query_row(
+            "SELECT id, captain_id, project_name, role, model, prompt, status, host_session_id,
+                    output_summary, error_text, last_heartbeat_ms, created_ms, updated_ms
+             FROM subagents WHERE id = ?1",
+            [id],
+            row_to_subagent,
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    fn query_exec_job(conn: &Connection, id: &str) -> Result<Option<ExecJobRecord>> {
+        conn.query_row(
+            "SELECT id, owner_agent_id, subagent_id, project_name, pgid, pid, command, cwd,
+                    status, exit_code, log_path, last_output_ms, timeout_sec, created_ms, finished_ms
+             FROM exec_jobs WHERE id = ?1",
+            [id],
+            row_to_exec_job,
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+}
+
+fn row_to_agent(r: &rusqlite::Row<'_>) -> rusqlite::Result<AgentRecord> {
+    Ok(AgentRecord {
+        id: r.get(0)?,
+        name: r.get(1)?,
+        credentials_path: r.get(2)?,
+        lifecycle_status: r.get(3)?,
+        harness: r.get(4)?,
+        model: r.get(5)?,
+        sub_model: r.get(6)?,
+        pid: r.get(7)?,
+        host_session_id: r.get(8)?,
+        last_heartbeat_ms: r.get(9)?,
+        last_error: r.get(10)?,
+        project_name: r.get(11)?,
+        is_leader: r.get::<_, i64>(12)? != 0,
+        role: r.get(13)?,
+        workspace_path: r.get(14)?,
+        branch_name: r.get(15)?,
+        created_ms: r.get(16)?,
+        updated_ms: r.get(17)?,
+    })
+}
+
+fn row_to_question(r: &rusqlite::Row<'_>) -> rusqlite::Result<HumanQuestionRecord> {
+    let opts_raw: Option<String> = r.get(5)?;
+    let meta_raw: Option<String> = r.get(6)?;
+    Ok(HumanQuestionRecord {
+        id: r.get(0)?,
+        project_name: r.get(1)?,
+        asked_by: r.get(2)?,
+        kind: r.get(3)?,
+        prompt: r.get(4)?,
+        options: opts_raw.and_then(|s| serde_json::from_str(&s).ok()),
+        metadata: meta_raw.and_then(|s| serde_json::from_str(&s).ok()),
+        status: r.get(7)?,
+        answer_text: r.get(8)?,
+        answered_by: r.get(9)?,
+        submission_id: r.get(10)?,
+        created_ms: r.get(11)?,
+        answered_ms: r.get(12)?,
+    })
+}
+
+fn row_to_git_grant(r: &rusqlite::Row<'_>) -> rusqlite::Result<GitGrantRecord> {
+    Ok(GitGrantRecord {
+        id: r.get(0)?,
+        project_name: r.get(1)?,
+        scope: r.get(2)?,
+        branch: r.get(3)?,
+        operation: r.get(4)?,
+        granted_by: r.get(5)?,
+        question_id: r.get(6)?,
+        used: r.get::<_, i64>(7)? != 0,
+        revoked: r.get::<_, i64>(8)? != 0,
+        created_ms: r.get(9)?,
+        used_ms: r.get(10)?,
+    })
+}
+
+fn row_to_subagent(r: &rusqlite::Row<'_>) -> rusqlite::Result<SubagentRecord> {
+    Ok(SubagentRecord {
+        id: r.get(0)?,
+        captain_id: r.get(1)?,
+        project_name: r.get(2)?,
+        role: r.get(3)?,
+        model: r.get(4)?,
+        prompt: r.get(5)?,
+        status: r.get(6)?,
+        host_session_id: r.get(7)?,
+        output_summary: r.get(8)?,
+        error_text: r.get(9)?,
+        last_heartbeat_ms: r.get(10)?,
+        created_ms: r.get(11)?,
+        updated_ms: r.get(12)?,
+    })
+}
+
+fn row_to_exec_job(r: &rusqlite::Row<'_>) -> rusqlite::Result<ExecJobRecord> {
+    Ok(ExecJobRecord {
+        id: r.get(0)?,
+        owner_agent_id: r.get(1)?,
+        subagent_id: r.get(2)?,
+        project_name: r.get(3)?,
+        pgid: r.get(4)?,
+        pid: r.get(5)?,
+        command: r.get(6)?,
+        cwd: r.get(7)?,
+        status: r.get(8)?,
+        exit_code: r.get(9)?,
+        log_path: r.get(10)?,
+        last_output_ms: r.get(11)?,
+        timeout_sec: r.get(12)?,
+        created_ms: r.get(13)?,
+        finished_ms: r.get(14)?,
+    })
 }
 
 fn meeting_phase(db: &Connection, id: &str) -> Result<&'static str> {
@@ -465,4 +3240,79 @@ fn meeting_phase(db: &Connection, id: &str) -> Result<&'static str> {
         (false, true) => "exchange",
         (false, false) => "complete",
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct TempDir(std::path::PathBuf);
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let dir = std::env::temp_dir()
+                .join(format!("mpa-store-{label}-{}-{nanos}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn migrates_pre_m2_schema_and_reloads_agents() {
+        let dir = TempDir::new("migrate");
+        let db_path = dir.0.join("mailbox.sqlite3");
+
+        // Create pre-M2.1 4-table database without project_name
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE submissions (
+                     id INTEGER PRIMARY KEY, sender TEXT NOT NULL, request_id TEXT NOT NULL,
+                     destination TEXT NOT NULL, payload TEXT NOT NULL, reply_to INTEGER,
+                     thread_id INTEGER, created_ms INTEGER NOT NULL, UNIQUE(sender, request_id)
+                 );
+                 CREATE TABLE messages (
+                     id INTEGER PRIMARY KEY, submission INTEGER NOT NULL REFERENCES submissions(id),
+                     recipient TEXT NOT NULL, read_ms INTEGER
+                 );
+                 CREATE TABLE meetings (
+                     id TEXT PRIMARY KEY, creator TEXT NOT NULL, revision INTEGER NOT NULL DEFAULT 1
+                 );
+                 CREATE TABLE attendees (
+                     meeting TEXT NOT NULL REFERENCES meetings(id), agent TEXT NOT NULL,
+                     ready INTEGER NOT NULL DEFAULT 0, summary TEXT,
+                     PRIMARY KEY(meeting, agent)
+                 );",
+            )
+            .unwrap();
+        }
+
+        {
+            let mut store = Store::open(&db_path, 64, BTreeSet::new()).unwrap();
+            let tok = sha256_hex("secret-token-1");
+            store
+                .execute_control(ControlCommand::SpawnAgent {
+                    id: "1".into(),
+                    name: "Alice".into(),
+                    token_hash: tok,
+                    credentials_path: "/tmp/creds-1.json".into(),
+                })
+                .unwrap();
+        }
+
+        // Reopen and verify persisted agent auth and roster reload
+        let store = Store::open(&db_path, 64, BTreeSet::new()).unwrap();
+        let auth = store.load_agent_auth().unwrap();
+        assert_eq!(auth.get("1"), Some(&sha256_bytes("secret-token-1")));
+    }
 }

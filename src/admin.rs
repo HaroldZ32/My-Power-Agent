@@ -1,3 +1,4 @@
+use crate::control_plane::{ControlPlaneHandle, EventBus};
 use crate::memory::config::{ensure_private_dir, ConfigUpdateRequest};
 use crate::memory::service::{
     ConfigTestRequest, ConversationMessage, MemoryService, SearchRequest,
@@ -30,6 +31,8 @@ pub struct AdminState {
     pub memory: MemoryService,
     pub mode: String,
     pub bearer_token: Option<Arc<String>>,
+    pub control: Option<ControlPlaneHandle>,
+    pub events: Option<EventBus>,
 }
 
 struct ApiError(MemoryError);
@@ -126,10 +129,22 @@ pub fn build_router(
     mode: impl Into<String>,
     bearer_token: Option<String>,
 ) -> Router {
+    build_router_with_control(memory, mode, bearer_token, None, None)
+}
+
+pub fn build_router_with_control(
+    memory: MemoryService,
+    mode: impl Into<String>,
+    bearer_token: Option<String>,
+    control: Option<ControlPlaneHandle>,
+    events: Option<EventBus>,
+) -> Router {
     let state = AdminState {
         memory,
         mode: mode.into(),
         bearer_token: bearer_token.map(Arc::new),
+        control,
+        events,
     };
 
     let cors = CorsLayer::new()
@@ -230,7 +245,17 @@ pub async fn serve_unix(
     memory: MemoryService,
     shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> io::Result<()> {
-    let app = build_router(memory, "live-unix", None);
+    serve_unix_with_control(listener, memory, None, None, shutdown).await
+}
+
+pub async fn serve_unix_with_control(
+    listener: UnixListener,
+    memory: MemoryService,
+    control: Option<ControlPlaneHandle>,
+    events: Option<EventBus>,
+    shutdown: tokio::sync::watch::Receiver<bool>,
+) -> io::Result<()> {
+    let app = build_router_with_control(memory, "live-unix", None, control, events);
     let mut rx = shutdown;
     axum::serve(listener, app)
         .with_graceful_shutdown(async move {
@@ -250,7 +275,19 @@ pub async fn serve_http(
     mode: &str,
     shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> io::Result<()> {
-    let app = build_router(memory, mode, Some(bearer_token));
+    serve_http_with_control(listener, memory, bearer_token, mode, None, None, shutdown).await
+}
+
+pub async fn serve_http_with_control(
+    listener: TcpListener,
+    memory: MemoryService,
+    bearer_token: String,
+    mode: &str,
+    control: Option<ControlPlaneHandle>,
+    events: Option<EventBus>,
+    shutdown: tokio::sync::watch::Receiver<bool>,
+) -> io::Result<()> {
+    let app = build_router_with_control(memory, mode, Some(bearer_token), control, events);
     let mut rx = shutdown;
     axum::serve(listener, app)
         .with_graceful_shutdown(async move {

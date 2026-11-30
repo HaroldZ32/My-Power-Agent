@@ -101,18 +101,45 @@ pub fn expand_tilde(raw: &str) -> PathBuf {
 }
 
 pub fn validate_agent_id_segment(agent_id: &str) -> Result<(), String> {
-    let s = agent_id.trim();
-    if s.is_empty()
-        || s.len() > 128
-        || s == "."
-        || s == ".."
-        || !s
+    if agent_id.trim() != agent_id {
+        return Err("agent_id must not contain leading or trailing whitespace".into());
+    }
+    if agent_id == "0" || (!agent_id.is_empty() && agent_id.bytes().all(|b| b == b'0')) {
+        return Err("agent_id '0' is reserved for the human user and has no MemOS storage".into());
+    }
+    if !agent_id.is_empty()
+        && agent_id.bytes().all(|b| b.is_ascii_digit())
+        && agent_id.starts_with('0')
+    {
+        return Err("numeric agent_id must not have a leading zero".into());
+    }
+    if agent_id.is_empty()
+        || agent_id.len() > 128
+        || agent_id == "."
+        || agent_id == ".."
+        || !agent_id
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
     {
         return Err(
             "agent_id must be 1..=128 ASCII alphanumeric, '-', or '_' characters (no path separators)".into(),
         );
+    }
+    Ok(())
+}
+
+pub fn validate_ai_agent_id(agent_id: &str) -> Result<(), String> {
+    if agent_id == "0" || (!agent_id.is_empty() && agent_id.bytes().all(|b| b == b'0')) {
+        return Err(
+            "agent_id '0' is reserved for the human user and cannot be assigned to an AI agent"
+                .into(),
+        );
+    }
+    if !(1..=18).contains(&agent_id.len())
+        || agent_id.starts_with('0')
+        || !agent_id.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Err("agent_id must be a positive integer matching ^[1-9][0-9]{0,17}$".into());
     }
     Ok(())
 }
@@ -646,4 +673,27 @@ fn validate_url(field: &str, url: &str, required: bool) -> Result<(), String> {
         return Err(format!("{field} must start with http:// or https://"));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{validate_agent_id_segment, validate_ai_agent_id};
+
+    #[test]
+    fn rejects_zero_and_leading_zero_numeric_agent_ids() {
+        for bad in ["0", "00", "01", "007", " 1", "1 ", "../1", ""] {
+            assert!(
+                validate_agent_id_segment(bad).is_err(),
+                "validate_agent_id_segment should reject {bad:?}"
+            );
+        }
+        for good in ["1", "42", "alpha", "agent-1"] {
+            assert!(
+                validate_agent_id_segment(good).is_ok(),
+                "validate_agent_id_segment should accept {good:?}"
+            );
+        }
+        assert!(validate_ai_agent_id("01").is_err());
+        assert!(validate_ai_agent_id("1").is_ok());
+    }
 }

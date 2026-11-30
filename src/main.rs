@@ -1,11 +1,15 @@
 mod mcp;
-mod store;
 
 use agent_channel::admin::{
-    load_or_create_admin_token, prepare_admin_unix_listener, serve_http, serve_unix,
-    ADMIN_TOKEN_FILE,
+    load_or_create_admin_token, prepare_admin_unix_listener, serve_http, serve_http_with_control,
+    serve_unix, serve_unix_with_control, ADMIN_TOKEN_FILE,
+};
+use agent_channel::control_plane::{
+    ControlPlaneHandle, EventBus, Events, Roster, TokenDigest, WorkerJob, WorkerOp, WorkerReply,
 };
 use agent_channel::memory::service::{is_memory_op, MemoryService};
+use agent_channel::orchestrator::{ManagedPaths, OrchestratorState};
+use agent_channel::store::{sha256_bytes, Error, Store, Wake};
 use agent_channel::tui::{run_tui, TuiOptions};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -15,9 +19,8 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt};
 use std::os::unix::net::UnixStream as BlockingStream;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock as StdRwLock};
 use std::time::Duration;
-use store::{Error, Store, Wake};
 use subtle::ConstantTimeEq;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, UnixListener, UnixStream};
@@ -26,14 +29,7 @@ use tokio::sync::{mpsc, oneshot, watch, Semaphore};
 const FRAME: usize = 64 * 1024;
 const MAX_CLIENTS: usize = 2048;
 
-struct Job {
-    agent: String,
-    request: Arc<Value>,
-    response: oneshot::Sender<Value>,
-}
-
-type Events = BTreeMap<String, [watch::Sender<()>; 3]>;
-type Roster = BTreeMap<String, String>;
+type RawRoster = BTreeMap<String, String>;
 type MainResult<T> = Result<T, Box<dyn std::error::Error>>;
 
 fn failure(code: &str) -> Value {
@@ -45,33 +41,70 @@ fn success(mut value: Value) -> Value {
     value
 }
 
-fn worker(mut store: Store, mut jobs: mpsc::Receiver<Job>, events: &Events) {
+fn wake_targets(events: &Events, kind: Wake, targets: &[String]) {
+    if let Ok(guard) = events.read() {
+        for target in targets {
+            if let Some(watches) = guard.get(target) {
+                watches[kind as usize].send_replace(());
+            }
+        }
+    }
+}
+
+fn worker(
+    mut store: Store,
+    mut jobs: mpsc::Receiver<WorkerJob>,
+    events: Events,
+    event_bus: EventBus,
+) {
     while let Some(job) = jobs.blocking_recv() {
-        let result = match store.execute(&job.agent, &job.request) {
-            Ok((result, notification)) => {
-                if let Some((kind, targets)) = notification {
-                    for target in targets {
-                        if let Some(event) = events.get(&target) {
-                            event[kind as usize].send_replace(());
+        let reply = match job.kind {
+            WorkerOp::Channel { agent, request } => {
+                match store.execute_with_events(&agent, &request) {
+                    Ok((result, notification, store_events)) => {
+                        if let Some((kind, targets)) = notification {
+                            wake_targets(&events, kind, &targets);
                         }
+                        for ev in store_events {
+                            event_bus.publish_store_event(ev);
+                        }
+                        WorkerReply::Channel(success(result))
+                    }
+                    Err(Error::Request(code) | Error::Conflict(code) | Error::NotFound(code)) => {
+                        WorkerReply::Channel(failure(&code))
+                    }
+                    Err(Error::Storage(error)) => {
+                        eprintln!("mailbox storage error: {error}");
+                        WorkerReply::Channel(failure("storage_error"))
                     }
                 }
-                success(result)
             }
-            Err(Error::Request(code)) => failure(&code),
-            Err(Error::Storage(error)) => {
-                eprintln!("mailbox storage error: {error}");
-                failure("storage_error")
-            }
+            WorkerOp::Control(cmd) => match store.execute_control(cmd) {
+                Ok(outcome) => {
+                    if let Some((kind, targets)) = outcome.wake {
+                        wake_targets(&events, kind, &targets);
+                    }
+                    for ev in outcome.events {
+                        event_bus.publish_store_event(ev);
+                    }
+                    WorkerReply::Control(Ok(outcome.value))
+                }
+                Err(err) => {
+                    if matches!(err, Error::Storage(_)) {
+                        eprintln!("control plane storage error: {err}");
+                    }
+                    WorkerReply::Control(Err(err))
+                }
+            },
         };
-        let _ = job.response.send(result);
+        let _ = job.response.send(reply);
     }
 }
 
 struct Channel {
     roster: Roster,
-    events: Arc<Events>,
-    jobs: mpsc::Sender<Job>,
+    events: Events,
+    jobs: mpsc::Sender<WorkerJob>,
     memory: MemoryService,
 }
 
@@ -83,11 +116,14 @@ impl Channel {
         let Some(token) = request["token"].as_str() else {
             return failure("unauthorized");
         };
-        if !self
-            .roster
-            .get(agent)
-            .is_some_and(|key| bool::from(key.as_bytes().ct_eq(token.as_bytes())))
-        {
+        let provided_digest = sha256_bytes(token);
+        let authorized = match self.roster.read() {
+            Ok(guard) => guard
+                .get(agent)
+                .is_some_and(|expected| bool::from(expected.ct_eq(&provided_digest))),
+            Err(_) => return failure("storage_error"),
+        };
+        if !authorized {
             return failure("unauthorized");
         }
         if request["op"] == "whoami" {
@@ -130,7 +166,13 @@ impl Channel {
         };
         let until = until.map(str::to_owned);
         let agent = agent.to_owned();
-        let mut changes = self.events[&agent][event as usize].subscribe();
+        let mut changes = match self.events.read() {
+            Ok(guard) => match guard.get(&agent) {
+                Some(watches) => watches[event as usize].subscribe(),
+                None => return failure("unauthorized"),
+            },
+            Err(_) => return failure("storage_error"),
+        };
         let request = Arc::new(request);
         let deadline = tokio::time::Instant::now() + Duration::from_millis(wait);
         loop {
@@ -139,9 +181,11 @@ impl Channel {
             let (response, result) = oneshot::channel();
             if self
                 .jobs
-                .send(Job {
-                    agent: agent.clone(),
-                    request: request.clone(),
+                .send(WorkerJob {
+                    kind: WorkerOp::Channel {
+                        agent: agent.clone(),
+                        request: request.clone(),
+                    },
                     response,
                 })
                 .await
@@ -149,7 +193,7 @@ impl Channel {
             {
                 return failure("storage_error");
             }
-            let Ok(value) = result.await else {
+            let Ok(WorkerReply::Channel(value)) = result.await else {
                 return failure("storage_error");
             };
             let pending = match request["op"].as_str() {
@@ -165,11 +209,10 @@ impl Channel {
             if !pending || tokio::time::Instant::now() >= deadline {
                 return value;
             }
-            if tokio::time::timeout_at(deadline, changes.changed())
-                .await
-                .is_err()
-            {
-                return value;
+            match tokio::time::timeout_at(deadline, changes.changed()).await {
+                Ok(Ok(())) => {}
+                Ok(Err(_)) => return failure("unauthorized"),
+                Err(_) => return value,
             }
         }
     }
@@ -216,8 +259,8 @@ impl Channel {
     }
 }
 
-fn parse_roster(path: &Path) -> MainResult<Roster> {
-    let roster: Roster = serde_json::from_slice(&fs::read(path)?)?;
+fn parse_roster(path: &Path) -> MainResult<RawRoster> {
+    let roster: RawRoster = serde_json::from_slice(&fs::read(path)?)?;
     let tokens: BTreeSet<_> = roster.values().collect();
     if !(1..=1024).contains(&roster.len())
         || roster.len() != tokens.len()
@@ -238,12 +281,15 @@ fn parse_roster(path: &Path) -> MainResult<Roster> {
 
 async fn serve(
     directory: &Path,
-    roster_path: &Path,
+    roster_path: Option<&Path>,
     capacity: i64,
     admin_http: Option<&str>,
     memory_dir: Option<PathBuf>,
 ) -> MainResult<()> {
-    let roster = parse_roster(roster_path)?;
+    let static_roster = match roster_path {
+        Some(path) => parse_roster(path)?,
+        None => BTreeMap::new(),
+    };
     fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
@@ -274,13 +320,19 @@ async fn serve(
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.into()),
     }
-    let roster_ids: BTreeSet<String> = roster.keys().cloned().collect();
-    let store = Store::open(
-        &directory.join("mailbox.sqlite3"),
-        capacity,
-        roster_ids.clone(),
-    )?;
-    let memory = MemoryService::open(directory, memory_dir, roster_ids)?;
+
+    let static_ids: BTreeSet<String> = static_roster.keys().cloned().collect();
+    let store = Store::open(&directory.join("mailbox.sqlite3"), capacity, static_ids)?;
+
+    let mut auth_map: BTreeMap<String, TokenDigest> = BTreeMap::new();
+    for (id, token) in static_roster {
+        auth_map.insert(id, sha256_bytes(&token));
+    }
+    for (id, digest) in store.load_agent_auth()? {
+        auth_map.entry(id).or_insert(digest);
+    }
+    let roster_ids: BTreeSet<String> = auth_map.keys().cloned().collect();
+    let memory = MemoryService::open(directory, memory_dir, roster_ids.clone())?;
     let (admin_unix_listener, admin_sock_path) = prepare_admin_unix_listener(directory)?;
     let admin_http_binding = match admin_http {
         Some(addr) => {
@@ -296,37 +348,55 @@ async fn serve(
     let mut terminate = signal(SignalKind::terminate())?;
     let mut interrupt = signal(SignalKind::interrupt())?;
     let listener = UnixListener::bind(&path)?;
-    let events = Arc::new(
-        roster
-            .keys()
-            .cloned()
+    let roster: Roster = Arc::new(StdRwLock::new(auth_map));
+    let events: Events = Arc::new(StdRwLock::new(
+        roster_ids
+            .into_iter()
             .map(|id| (id, std::array::from_fn(|_| watch::channel(()).0)))
             .collect(),
-    );
+    ));
+    let event_bus = EventBus::new(1024);
+    let orchestrator = Arc::new(OrchestratorState::new(ManagedPaths::resolve(
+        directory, None,
+    )));
     let (jobs, receiver) = mpsc::channel(MAX_CLIENTS);
+    let control_plane = ControlPlaneHandle::new(
+        directory.to_path_buf(),
+        jobs.clone(),
+        roster.clone(),
+        events.clone(),
+        event_bus.clone(),
+        memory.clone(),
+        orchestrator,
+    );
     let channel = Arc::new(Channel {
         roster,
-        events,
+        events: events.clone(),
         jobs,
         memory: memory.clone(),
     });
-    let worker_events = channel.events.clone();
-    let worker_thread = std::thread::spawn(move || worker(store, receiver, &worker_events));
+    let worker_thread =
+        std::thread::spawn(move || worker(store, receiver, events, event_bus.clone()));
 
     let (admin_shutdown_tx, admin_shutdown_rx) = watch::channel(false);
     let scheduler_task = memory.spawn_scheduler(admin_shutdown_rx.clone());
     let admin_unix_task = {
         let mem = memory.clone();
+        let cp = control_plane.clone();
+        let eb = control_plane.event_bus().clone();
         let rx = admin_shutdown_rx.clone();
         tokio::spawn(async move {
-            let _ = serve_unix(admin_unix_listener, mem, rx).await;
+            let _ = serve_unix_with_control(admin_unix_listener, mem, Some(cp), Some(eb), rx).await;
         })
     };
     let admin_http_task = admin_http_binding.map(|(tcp, bound_addr, token)| {
         let mem = memory.clone();
+        let cp = control_plane.clone();
+        let eb = control_plane.event_bus().clone();
         let rx = admin_shutdown_rx.clone();
         let task = tokio::spawn(async move {
-            let _ = serve_http(tcp, mem, token, "live-http", rx).await;
+            let _ =
+                serve_http_with_control(tcp, mem, token, "live-http", Some(cp), Some(eb), rx).await;
         });
         (task, bound_addr)
     });
@@ -379,6 +449,7 @@ async fn serve(
     if let Some((task, _)) = admin_http_task {
         let _ = task.await;
     }
+    drop(control_plane);
     drop(channel);
     worker_thread
         .join()
@@ -509,7 +580,7 @@ async fn run() -> MainResult<bool> {
             }
             serve(
                 &directory,
-                &roster.ok_or("missing --roster file")?,
+                roster.as_deref(),
                 capacity,
                 admin_http.as_deref(),
                 memory_dir,
@@ -574,7 +645,7 @@ async fn run() -> MainResult<bool> {
             call(&directory, &request)
         }
         Some("--help" | "-h") | None => {
-            println!("agent-channel [--state-dir DIR] serve --roster FILE [--capacity N] [--memory-dir DIR] [--admin-http 127.0.0.1:PORT]\nagent-channel [--state-dir DIR] admin-serve [--listen 127.0.0.1:PORT] [--memory-dir DIR]\nagent-channel [--state-dir DIR] tui [--memory-dir DIR] [--endpoint URL] [--token TOKEN] [--check]\nagent-channel [--state-dir DIR] call JSON|-\nagent-channel [--state-dir DIR] mcp");
+            println!("agent-channel [--state-dir DIR] serve [--roster FILE] [--capacity N] [--memory-dir DIR] [--admin-http 127.0.0.1:PORT]\nagent-channel [--state-dir DIR] admin-serve [--listen 127.0.0.1:PORT] [--memory-dir DIR]\nagent-channel [--state-dir DIR] tui [--memory-dir DIR] [--endpoint URL] [--token TOKEN] [--check]\nagent-channel [--state-dir DIR] call JSON|-\nagent-channel [--state-dir DIR] mcp");
             Ok(true)
         }
         Some(command) => Err(format!("unknown command: {command}").into()),
