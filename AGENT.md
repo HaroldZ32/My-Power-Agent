@@ -9,14 +9,16 @@
 
 ## Git workflow
 
-| Branch | Purpose | Path to main |
+| Branch | Purpose | Path |
 | --- | --- | --- |
-| `feature/<slug>` | One coherent capability | Branch from `main` and open a PR |
-| `fix/<slug>` | One defect with a reproduction | Branch from `main` and open a PR |
-| `release/vX.Y.Z` | Version, compatibility checks, and release notes | Branch from `main` and open a PR |
-| `main` | Default branch and release baseline | Merge reviewed changes after CI |
+| `feature/<slug>` | One coherent capability | Branch from `develop` and open a PR to `develop` |
+| `fix/<slug>` | One defect with a reproduction | Branch from `develop` and open a PR to `develop` |
+| `hotfix/<slug>` | Urgent fix for a released version | Branch from `main`, open a PR to `main`, and merge back into `develop` |
+| `release/vX.Y.Z` | Version, compatibility checks, and release notes | Branch from `develop`, open a PR to `main`, and merge back into `develop` |
+| `develop` | Integration branch for reviewed daily changes | Receive PRs after CI |
+| `main` | Release baseline | Receive `release/vX.Y.Z` and `hotfix/<slug>` PRs after CI |
 
-Use kebab-case slugs and conventional commit subjects such as `feat(mcp): expose meeting tools`. Keep changes reviewable. When preparing a release, align the Cargo package, lockfile, and Codex manifest versions. Create the annotated release tag from the merged `main` commit. GitHub Actions prepares a draft release for review.
+Use kebab-case slugs and conventional commit subjects such as `feat(mcp): expose meeting tools`. Keep changes reviewable. When preparing a release, align the Cargo package, lockfile, and Codex manifest versions on `release/vX.Y.Z`, merge into `main`, create the annotated release tag from the merged `main` commit, and merge back into `develop`. GitHub Actions prepares a draft release for review.
 
 ## Channel invariants
 
