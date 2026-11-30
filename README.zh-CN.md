@@ -77,6 +77,50 @@ Tokio 处理套接字和事件等待，单独的 SQLite 写入线程使用 WAL �
 
 ## 工程与插件
 
+- [MemOS 通用管理接口文档（TUI / GUI 共享）](docs/memory-api.md)
 - [DSH、Codex 与 AGY 插件](docs/harnesses.md)
 - [GitHub 分支与发布流程](docs/github.md)
 - [Agent 工程指南](AGENT.md)
+
+## MemOS 持久化记忆系统与共享知识库
+
+参考 [MemTensor/MemOS](https://github.com/MemTensor/MemOS) 的分层记忆与自演化架构，守护进程内置原生 Rust 持久化记忆引擎。记忆数据默认存放在**工程目录之外**的 `~/.local/share/my-power-agent/memory`（支持通过 `--memory-dir`、`AGENT_MEMORY_DIR` 或 TUI / API 中的 `storage.data_dir` 自由配置并热切换），并在内部按 Agent ID 物理隔离存放：
+
+```text
+<memory-dir>/
+├── shared/kb.sqlite3              # 所有 Agent 共享的知识库
+├── agents/<agent_id>/
+│   ├── memory.sqlite3             # 该 Agent 独立的 L1/L2/L3、任务摘要、固化技能与反馈库
+│   └── skills/<slug>.md           # 自动导出的可复用技能文件
+└── logs/memos.jsonl               # MemScheduler 与演化审计日志
+```
+
+- **按 Agent ID 物理隔离的 L1 / L2 / L3、任务与技能：** 每个 Agent ID 通过固定凭据鉴权，只能访问自己的 **L1（Trace 情景记录）**、**L2（Policy 策略与偏好）**、**L3（World Model 世界模型）**、**Task Summary（对话边界与任务摘要）** 与 **Crystallized Skills（固化可复用技能）**；写入内置两阶段智能去重（Content-Hash + 语义相似度 + LLM `DUPLICATE/UPDATE/NEW` 裁决），检索支持三层融合（FTS5 + CJK 子串 + 余弦向量 RRF + **MMR 多样性重排**），并配有后台 **MemScheduler** 自动演化调度。
+- **全局共享知识库（Shared KB）：** 所有 Agent ID 共享同一套文档知识库，自动分块、FTS5 + 向量混合检索。
+- **独立 TUI 配置与通用外部管理接口（`/api/v1`）：**
+  - `agent-channel serve` 自动监听本地 `<state-dir>/admin.sock`，并可通过 `--admin-http 127.0.0.1:7788` 暴露带 Bearer Token 鉴权（`<state-dir>/admin.token`，权限 `0600`）与 CORS 的 HTTP REST API，供 TUI 及未来 GUI 统一对接；也可运行 `agent-channel admin-serve` 独立启动。
+  - 使用独立二进制 `agent-memory-tui`（或 `agent-channel tui`）配置记忆库存放路径、OpenAI 兼容 LLM/Embedding API（凭据以 `0600` 保存在 `<state-dir>/memory-config.json`）、去重/MMR/调度参数、执行实时连通性测试、按 Agent ID 浏览 L1/L2/L3/Skills/Tasks 与共享知识库。
+
+```bash
+# 启动独立 TUI 配置记忆库位置、LLM / Embedding API 并浏览管理
+target/release/agent-memory-tui --state-dir .agent-channel
+
+# 指定自定义记忆库目录并开启供未来 GUI 对接的本地 HTTP 管理接口
+target/release/agent-channel serve --roster roster.json --memory-dir ~/my-agent-memory --admin-http 127.0.0.1:7788
+```
+
+| 操作 | 作用域 | 请求字段 | 行为 |
+| --- | --- | --- | --- |
+| `memory_add` | 本 Agent ID | `content`，可选 `tier`（`l1`/`l2`/`l3`）、`title`、`tags`、`metadata`、`session_id`、`task_id`、`request_id`、`importance`、`source_ids`、`dedup` | 写入本 Agent 分层记忆（两阶段智能去重 + 自动向量化） |
+| `memory_add_messages` | 本 Agent ID | `messages`（`[{role,content}]`），可选 `session_id`、`task_id`、`tags`、`new_task` | 批量写入对话轮次到 L1，自动检测空闲间隔/任务边界 |
+| `memory_search` | 本 Agent ID + 可选 KB | `query`，可选 `scopes`（`skill`/`l1`/`l2`/`l3`/`kb`）、`tags`、`limit` | FTS5 + 向量 RRF + MMR 多样性混合检索 |
+| `memory_list` | 本 Agent ID | 可选 `tier`、`status`、`query`、`limit`、`offset` | 分页浏览本 Agent 记忆 |
+| `memory_get` | 本 Agent ID | `id` | 查看单条记忆详情、溯源链接与反馈记录 |
+| `memory_feedback` | 本 Agent ID | `id`、`kind`（`reinforce`/`correct`/`deprecate`），可选 `comment`、`updated_content`、`use_llm` | MemOS 反馈闭环（可选 LLM 自动纠偏） |
+| `memory_delete` | 本 Agent ID | `id` | 删除本 Agent 的单条记忆 |
+| `memory_consolidate` | 本 Agent ID | 可选 `direction`（`l1_to_l2`/`l2_to_l3`/`all`）、`mode`（`auto`/`llm`/`local`）、`max_items` | 触发 L1→L2→L3 分层记忆提炼 |
+| `task_list` | 本 Agent ID | 可选 `limit`、`offset` | 列出本 Agent 跟踪的任务与摘要 |
+| `task_summarize` | 本 Agent ID | `task_id`，可选 `mode`、`promote_to_l2`、`mark_completed` | 从 L1 轨迹生成结构化任务摘要并可选晋升为 L2 |
+| `skill_crystallize` | 本 Agent ID | 可选 `mode`（`auto`/`llm`/`local`）、`max_sources` | 从 L2/L3 提炼固化技能并导出到 `agents/<id>/skills/*.md` |
+| `skill_list` / `skill_get` / `skill_delete` | 本 Agent ID | `slug` / 分页参数 | 浏览、查看与删除本 Agent 的固化技能 |
+| `kb_upsert` / `kb_search` / `kb_list` / `kb_get` / `kb_delete` | 共享知识库 | `title`/`content`/`doc_id`/`query`/`tags` | 共享文档自动分块、混合检索与生命周期管理 |

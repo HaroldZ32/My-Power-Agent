@@ -1,0 +1,649 @@
+use serde::{Deserialize, Serialize};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Write};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+
+pub const CONFIG_FILE_NAME: &str = "memory-config.json";
+pub const ENV_MEMORY_DIR: &str = "AGENT_MEMORY_DIR";
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ProviderPreset {
+    pub id: String,
+    pub label: String,
+    pub base_url: String,
+    pub default_llm_model: String,
+    pub default_embedding_model: String,
+    pub requires_api_key: bool,
+}
+
+pub fn provider_presets() -> Vec<ProviderPreset> {
+    vec![
+        ProviderPreset {
+            id: "openai".into(),
+            label: "OpenAI".into(),
+            base_url: "https://api.openai.com/v1".into(),
+            default_llm_model: "gpt-4o-mini".into(),
+            default_embedding_model: "text-embedding-3-small".into(),
+            requires_api_key: true,
+        },
+        ProviderPreset {
+            id: "deepseek".into(),
+            label: "DeepSeek".into(),
+            base_url: "https://api.deepseek.com/v1".into(),
+            default_llm_model: "deepseek-chat".into(),
+            default_embedding_model: "".into(),
+            requires_api_key: true,
+        },
+        ProviderPreset {
+            id: "ollama".into(),
+            label: "Ollama (Local)".into(),
+            base_url: "http://127.0.0.1:11434/v1".into(),
+            default_llm_model: "qwen3:8b".into(),
+            default_embedding_model: "nomic-embed-text".into(),
+            requires_api_key: false,
+        },
+        ProviderPreset {
+            id: "openrouter".into(),
+            label: "OpenRouter".into(),
+            base_url: "https://openrouter.ai/api/v1".into(),
+            default_llm_model: "openai/gpt-4o-mini".into(),
+            default_embedding_model: "openai/text-embedding-3-small".into(),
+            requires_api_key: true,
+        },
+        ProviderPreset {
+            id: "siliconflow".into(),
+            label: "SiliconFlow".into(),
+            base_url: "https://api.siliconflow.cn/v1".into(),
+            default_llm_model: "Qwen/Qwen2.5-72B-Instruct".into(),
+            default_embedding_model: "BAAI/bge-m3".into(),
+            requires_api_key: true,
+        },
+        ProviderPreset {
+            id: "custom".into(),
+            label: "Custom OpenAI-Compatible".into(),
+            base_url: "http://127.0.0.1:8000/v1".into(),
+            default_llm_model: "default".into(),
+            default_embedding_model: "default".into(),
+            requires_api_key: false,
+        },
+    ]
+}
+
+/// Default persistent memory data root outside the project workspace:
+/// `$XDG_DATA_HOME/my-power-agent/memory` or `$HOME/.local/share/my-power-agent/memory`.
+pub fn default_memory_data_dir() -> PathBuf {
+    if let Some(xdg) = std::env::var_os("XDG_DATA_HOME").filter(|p| !p.is_empty()) {
+        return PathBuf::from(xdg).join("my-power-agent").join("memory");
+    }
+    if let Some(home) = std::env::var_os("HOME").filter(|p| !p.is_empty()) {
+        return PathBuf::from(home)
+            .join(".local")
+            .join("share")
+            .join("my-power-agent")
+            .join("memory");
+    }
+    std::env::temp_dir().join("my-power-agent-memory")
+}
+
+pub fn expand_tilde(raw: &str) -> PathBuf {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix("~/") {
+        if let Some(home) = std::env::var_os("HOME").filter(|p| !p.is_empty()) {
+            return PathBuf::from(home).join(rest);
+        }
+    } else if trimmed == "~" {
+        if let Some(home) = std::env::var_os("HOME").filter(|p| !p.is_empty()) {
+            return PathBuf::from(home);
+        }
+    }
+    PathBuf::from(trimmed)
+}
+
+pub fn validate_agent_id_segment(agent_id: &str) -> Result<(), String> {
+    let s = agent_id.trim();
+    if s.is_empty()
+        || s.len() > 128
+        || s == "."
+        || s == ".."
+        || !s
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    {
+        return Err(
+            "agent_id must be 1..=128 ASCII alphanumeric, '-', or '_' characters (no path separators)".into(),
+        );
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct StorageConfig {
+    /// Optional user-configured persistent memory root directory (outside the project directory).
+    /// When empty, defaults to `$XDG_DATA_HOME/my-power-agent/memory` or `~/.local/share/my-power-agent/memory`.
+    pub data_dir: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct LlmConfig {
+    pub enabled: bool,
+    pub provider: String,
+    pub base_url: String,
+    pub api_key: String,
+    pub model: String,
+    pub temperature: f32,
+    pub max_tokens: u32,
+    pub timeout_ms: u64,
+}
+
+impl Default for LlmConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            provider: "openai".into(),
+            base_url: "https://api.openai.com/v1".into(),
+            api_key: String::new(),
+            model: "gpt-4o-mini".into(),
+            temperature: 0.2,
+            max_tokens: 2048,
+            timeout_ms: 30_000,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct EmbeddingConfig {
+    pub enabled: bool,
+    pub provider: String,
+    pub base_url: String,
+    pub api_key: String,
+    pub model: String,
+    pub dimensions: Option<usize>,
+    pub timeout_ms: u64,
+}
+
+impl Default for EmbeddingConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            provider: "openai".into(),
+            base_url: "https://api.openai.com/v1".into(),
+            api_key: String::new(),
+            model: "text-embedding-3-small".into(),
+            dimensions: None,
+            timeout_ms: 15_000,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct ConsolidationConfig {
+    pub auto_l1_to_l2_threshold: usize,
+    pub auto_l2_to_l3_threshold: usize,
+    pub max_l1_per_batch: usize,
+    pub recency_decay_days: f64,
+    pub rrf_k: f64,
+    pub dedup_enabled: bool,
+    pub dedup_similarity_threshold: f64,
+    pub mmr_lambda: f64,
+    pub task_idle_gap_mins: u64,
+    pub scheduler_enabled: bool,
+    pub scheduler_interval_secs: u64,
+}
+
+impl Default for ConsolidationConfig {
+    fn default() -> Self {
+        Self {
+            auto_l1_to_l2_threshold: 8,
+            auto_l2_to_l3_threshold: 5,
+            max_l1_per_batch: 24,
+            recency_decay_days: 14.0,
+            rrf_k: 60.0,
+            dedup_enabled: true,
+            dedup_similarity_threshold: 0.80,
+            mmr_lambda: 0.70,
+            task_idle_gap_mins: 120,
+            scheduler_enabled: true,
+            scheduler_interval_secs: 300,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct MemoryConfig {
+    pub storage: StorageConfig,
+    pub llm: LlmConfig,
+    pub embedding: EmbeddingConfig,
+    pub consolidation: ConsolidationConfig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct MaskedStorageConfig {
+    pub data_dir: String,
+    pub resolved_data_dir: String,
+    pub overridden_by_cli_or_env: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct MaskedLlmConfig {
+    pub enabled: bool,
+    pub provider: String,
+    pub base_url: String,
+    pub api_key_set: bool,
+    pub api_key_preview: String,
+    pub model: String,
+    pub temperature: f32,
+    pub max_tokens: u32,
+    pub timeout_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct MaskedEmbeddingConfig {
+    pub enabled: bool,
+    pub provider: String,
+    pub base_url: String,
+    pub api_key_set: bool,
+    pub api_key_preview: String,
+    pub model: String,
+    pub dimensions: Option<usize>,
+    pub timeout_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct MaskedMemoryConfig {
+    pub storage: MaskedStorageConfig,
+    pub llm: MaskedLlmConfig,
+    pub embedding: MaskedEmbeddingConfig,
+    pub consolidation: ConsolidationConfig,
+    pub presets: Vec<ProviderPreset>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct StorageConfigUpdate {
+    pub data_dir: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct LlmConfigUpdate {
+    pub enabled: Option<bool>,
+    pub provider: Option<String>,
+    pub base_url: Option<String>,
+    pub api_key: Option<String>,
+    #[serde(default)]
+    pub clear_api_key: bool,
+    pub model: Option<String>,
+    pub temperature: Option<f32>,
+    pub max_tokens: Option<u32>,
+    pub timeout_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct EmbeddingConfigUpdate {
+    pub enabled: Option<bool>,
+    pub provider: Option<String>,
+    pub base_url: Option<String>,
+    pub api_key: Option<String>,
+    #[serde(default)]
+    pub clear_api_key: bool,
+    pub model: Option<String>,
+    pub dimensions: Option<Option<usize>>,
+    pub timeout_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ConsolidationConfigUpdate {
+    pub auto_l1_to_l2_threshold: Option<usize>,
+    pub auto_l2_to_l3_threshold: Option<usize>,
+    pub max_l1_per_batch: Option<usize>,
+    pub recency_decay_days: Option<f64>,
+    pub rrf_k: Option<f64>,
+    pub dedup_enabled: Option<bool>,
+    pub dedup_similarity_threshold: Option<f64>,
+    pub mmr_lambda: Option<f64>,
+    pub task_idle_gap_mins: Option<u64>,
+    pub scheduler_enabled: Option<bool>,
+    pub scheduler_interval_secs: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ConfigUpdateRequest {
+    pub storage: Option<StorageConfigUpdate>,
+    pub llm: Option<LlmConfigUpdate>,
+    pub embedding: Option<EmbeddingConfigUpdate>,
+    pub consolidation: Option<ConsolidationConfigUpdate>,
+}
+
+pub fn mask_secret(secret: &str) -> String {
+    let trimmed = secret.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let chars: Vec<char> = trimmed.chars().collect();
+    if chars.len() <= 8 {
+        return "****".into();
+    }
+    let prefix: String = chars[..4].iter().collect();
+    let suffix: String = chars[chars.len() - 4..].iter().collect();
+    format!("{prefix}...{suffix}")
+}
+
+impl MemoryConfig {
+    /// Resolve the active persistent memory storage directory.
+    /// Precedence: CLI `--memory-dir` > `AGENT_MEMORY_DIR` env > `config.storage.data_dir` > `~/.local/share/my-power-agent/memory`.
+    pub fn resolve_data_dir(&self, cli_override: Option<&Path>) -> (PathBuf, bool) {
+        if let Some(path) = cli_override {
+            return (path.to_path_buf(), true);
+        }
+        if let Some(env_dir) = std::env::var_os(ENV_MEMORY_DIR).filter(|p| !p.is_empty()) {
+            return (expand_tilde(&env_dir.to_string_lossy()), true);
+        }
+        if !self.storage.data_dir.trim().is_empty() {
+            return (expand_tilde(&self.storage.data_dir), false);
+        }
+        (default_memory_data_dir(), false)
+    }
+
+    pub fn masked(&self, cli_override: Option<&Path>) -> MaskedMemoryConfig {
+        let (resolved, overridden) = self.resolve_data_dir(cli_override);
+        MaskedMemoryConfig {
+            storage: MaskedStorageConfig {
+                data_dir: self.storage.data_dir.clone(),
+                resolved_data_dir: resolved.display().to_string(),
+                overridden_by_cli_or_env: overridden,
+            },
+            llm: MaskedLlmConfig {
+                enabled: self.llm.enabled,
+                provider: self.llm.provider.clone(),
+                base_url: self.llm.base_url.clone(),
+                api_key_set: !self.llm.api_key.trim().is_empty(),
+                api_key_preview: mask_secret(&self.llm.api_key),
+                model: self.llm.model.clone(),
+                temperature: self.llm.temperature,
+                max_tokens: self.llm.max_tokens,
+                timeout_ms: self.llm.timeout_ms,
+            },
+            embedding: MaskedEmbeddingConfig {
+                enabled: self.embedding.enabled,
+                provider: self.embedding.provider.clone(),
+                base_url: self.embedding.base_url.clone(),
+                api_key_set: !self.embedding.api_key.trim().is_empty(),
+                api_key_preview: mask_secret(&self.embedding.api_key),
+                model: self.embedding.model.clone(),
+                dimensions: self.embedding.dimensions,
+                timeout_ms: self.embedding.timeout_ms,
+            },
+            consolidation: self.consolidation.clone(),
+            presets: provider_presets(),
+        }
+    }
+
+    pub fn apply_update(&self, update: &ConfigUpdateRequest) -> Result<Self, String> {
+        let mut next = self.clone();
+        if let Some(storage) = &update.storage {
+            if let Some(dir) = &storage.data_dir {
+                next.storage.data_dir = dir.trim().to_owned();
+            }
+        }
+        if let Some(llm) = &update.llm {
+            if let Some(v) = llm.enabled {
+                next.llm.enabled = v;
+            }
+            if let Some(v) = &llm.provider {
+                next.llm.provider = v.trim().to_owned();
+            }
+            if let Some(v) = &llm.base_url {
+                next.llm.base_url = v.trim().trim_end_matches('/').to_owned();
+            }
+            if llm.clear_api_key {
+                next.llm.api_key.clear();
+            } else if let Some(v) = &llm.api_key {
+                let trimmed = v.trim();
+                if !trimmed.is_empty() {
+                    next.llm.api_key = trimmed.to_owned();
+                }
+            }
+            if let Some(v) = &llm.model {
+                next.llm.model = v.trim().to_owned();
+            }
+            if let Some(v) = llm.temperature {
+                next.llm.temperature = v;
+            }
+            if let Some(v) = llm.max_tokens {
+                next.llm.max_tokens = v;
+            }
+            if let Some(v) = llm.timeout_ms {
+                next.llm.timeout_ms = v;
+            }
+        }
+        if let Some(emb) = &update.embedding {
+            if let Some(v) = emb.enabled {
+                next.embedding.enabled = v;
+            }
+            if let Some(v) = &emb.provider {
+                next.embedding.provider = v.trim().to_owned();
+            }
+            if let Some(v) = &emb.base_url {
+                next.embedding.base_url = v.trim().trim_end_matches('/').to_owned();
+            }
+            if emb.clear_api_key {
+                next.embedding.api_key.clear();
+            } else if let Some(v) = &emb.api_key {
+                let trimmed = v.trim();
+                if !trimmed.is_empty() {
+                    next.embedding.api_key = trimmed.to_owned();
+                }
+            }
+            if let Some(v) = &emb.model {
+                next.embedding.model = v.trim().to_owned();
+            }
+            if let Some(v) = emb.dimensions {
+                next.embedding.dimensions = v;
+            }
+            if let Some(v) = emb.timeout_ms {
+                next.embedding.timeout_ms = v;
+            }
+        }
+        if let Some(cons) = &update.consolidation {
+            if let Some(v) = cons.auto_l1_to_l2_threshold {
+                next.consolidation.auto_l1_to_l2_threshold = v;
+            }
+            if let Some(v) = cons.auto_l2_to_l3_threshold {
+                next.consolidation.auto_l2_to_l3_threshold = v;
+            }
+            if let Some(v) = cons.max_l1_per_batch {
+                next.consolidation.max_l1_per_batch = v;
+            }
+            if let Some(v) = cons.recency_decay_days {
+                next.consolidation.recency_decay_days = v;
+            }
+            if let Some(v) = cons.rrf_k {
+                next.consolidation.rrf_k = v;
+            }
+            if let Some(v) = cons.dedup_enabled {
+                next.consolidation.dedup_enabled = v;
+            }
+            if let Some(v) = cons.dedup_similarity_threshold {
+                next.consolidation.dedup_similarity_threshold = v;
+            }
+            if let Some(v) = cons.mmr_lambda {
+                next.consolidation.mmr_lambda = v;
+            }
+            if let Some(v) = cons.task_idle_gap_mins {
+                next.consolidation.task_idle_gap_mins = v;
+            }
+            if let Some(v) = cons.scheduler_enabled {
+                next.consolidation.scheduler_enabled = v;
+            }
+            if let Some(v) = cons.scheduler_interval_secs {
+                next.consolidation.scheduler_interval_secs = v;
+            }
+        }
+        next.validate()?;
+        Ok(next)
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        if !self.storage.data_dir.trim().is_empty() {
+            let expanded = expand_tilde(&self.storage.data_dir);
+            if !expanded.is_absolute() {
+                return Err(
+                    "storage.data_dir must be an absolute path (or start with '~/') so memory is not tied to the working directory".into(),
+                );
+            }
+        }
+        validate_url("llm.base_url", &self.llm.base_url, self.llm.enabled)?;
+        if self.llm.enabled && self.llm.model.trim().is_empty() {
+            return Err("llm.model must not be empty when llm is enabled".into());
+        }
+        if !(0.0..=2.0).contains(&self.llm.temperature) || !self.llm.temperature.is_finite() {
+            return Err("llm.temperature must be between 0.0 and 2.0".into());
+        }
+        if !(64..=65_536).contains(&self.llm.max_tokens) {
+            return Err("llm.max_tokens must be between 64 and 65536".into());
+        }
+        if !(1_000..=300_000).contains(&self.llm.timeout_ms) {
+            return Err("llm.timeout_ms must be between 1000 and 300000".into());
+        }
+
+        validate_url(
+            "embedding.base_url",
+            &self.embedding.base_url,
+            self.embedding.enabled,
+        )?;
+        if self.embedding.enabled && self.embedding.model.trim().is_empty() {
+            return Err("embedding.model must not be empty when embedding is enabled".into());
+        }
+        if let Some(dim) = self.embedding.dimensions {
+            if !(1..=16_384).contains(&dim) {
+                return Err("embedding.dimensions must be between 1 and 16384".into());
+            }
+        }
+        if !(1_000..=300_000).contains(&self.embedding.timeout_ms) {
+            return Err("embedding.timeout_ms must be between 1000 and 300000".into());
+        }
+
+        if !(1..=1000).contains(&self.consolidation.auto_l1_to_l2_threshold) {
+            return Err("consolidation.auto_l1_to_l2_threshold must be between 1 and 1000".into());
+        }
+        if !(1..=1000).contains(&self.consolidation.auto_l2_to_l3_threshold) {
+            return Err("consolidation.auto_l2_to_l3_threshold must be between 1 and 1000".into());
+        }
+        if !(1..=200).contains(&self.consolidation.max_l1_per_batch) {
+            return Err("consolidation.max_l1_per_batch must be between 1 and 200".into());
+        }
+        if !self.consolidation.recency_decay_days.is_finite()
+            || self.consolidation.recency_decay_days <= 0.0
+            || self.consolidation.recency_decay_days > 3650.0
+        {
+            return Err("consolidation.recency_decay_days must be in (0, 3650]".into());
+        }
+        if !self.consolidation.rrf_k.is_finite()
+            || self.consolidation.rrf_k <= 0.0
+            || self.consolidation.rrf_k > 1000.0
+        {
+            return Err("consolidation.rrf_k must be in (0, 1000]".into());
+        }
+        if !self.consolidation.dedup_similarity_threshold.is_finite()
+            || !(0.50..=0.99).contains(&self.consolidation.dedup_similarity_threshold)
+        {
+            return Err(
+                "consolidation.dedup_similarity_threshold must be between 0.50 and 0.99".into(),
+            );
+        }
+        if !self.consolidation.mmr_lambda.is_finite()
+            || !(0.0..=1.0).contains(&self.consolidation.mmr_lambda)
+        {
+            return Err("consolidation.mmr_lambda must be between 0.0 and 1.0".into());
+        }
+        if !(1..=10_080).contains(&self.consolidation.task_idle_gap_mins) {
+            return Err("consolidation.task_idle_gap_mins must be between 1 and 10080".into());
+        }
+        if !(5..=86_400).contains(&self.consolidation.scheduler_interval_secs) {
+            return Err("consolidation.scheduler_interval_secs must be between 5 and 86400".into());
+        }
+        Ok(())
+    }
+
+    pub fn config_path(state_dir: &Path) -> PathBuf {
+        state_dir.join(CONFIG_FILE_NAME)
+    }
+
+    pub fn load_or_default(state_dir: &Path) -> io::Result<Self> {
+        let path = Self::config_path(state_dir);
+        let file = match File::open(&path) {
+            Ok(file) => file,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(err) => return Err(err),
+        };
+        let meta = file.metadata()?;
+        if !meta.is_file() || meta.uid() != unsafe { libc::geteuid() } || meta.mode() & 0o077 != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "memory-config.json must be a private regular file owned by current user (chmod 600)",
+            ));
+        }
+        let content = fs::read_to_string(&path)?;
+        let config: Self = serde_json::from_str(&content)
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+        config
+            .validate()
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+        Ok(config)
+    }
+
+    pub fn save_private(&self, state_dir: &Path) -> io::Result<()> {
+        self.validate()
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
+        ensure_private_dir(state_dir)?;
+        let path = Self::config_path(state_dir);
+        let tmp = state_dir.join(format!(".{CONFIG_FILE_NAME}.tmp.{}", std::process::id()));
+        let bytes = serde_json::to_vec_pretty(self)
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        file.write_all(&bytes)?;
+        file.write_all(b"\n")?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp, &path)?;
+        Ok(())
+    }
+}
+
+pub fn ensure_private_dir(dir: &Path) -> io::Result<()> {
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)?;
+    let meta = fs::symlink_metadata(dir)?;
+    if !meta.is_dir() || meta.uid() != unsafe { libc::geteuid() } || meta.mode() & 0o077 != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "directory must be owned by current user and private (chmod 700)",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_url(field: &str, url: &str, required: bool) -> Result<(), String> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        if required {
+            return Err(format!("{field} must not be empty when enabled"));
+        }
+        return Ok(());
+    }
+    if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
+        return Err(format!("{field} must start with http:// or https://"));
+    }
+    Ok(())
+}

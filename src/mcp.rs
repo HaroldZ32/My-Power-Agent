@@ -35,8 +35,22 @@ fn tools() -> Vec<Value> {
     let message = json!({"type":"integer","minimum":1});
     let name = json!({"type":"string","minLength":1,"maxLength":128});
     let limit = json!({"type":"integer","minimum":1,"maximum":32});
+    let mem_limit = json!({"type":"integer","minimum":1,"maximum":50});
     let wait = json!({"type":"integer","minimum":0,"maximum":60000});
     let meeting = json!({"meeting_id":name});
+    let tier = json!({"type":"string","enum":["l1","l2","l3"]});
+    let status = json!({"type":"string","enum":["active","superseded","archived"]});
+    let tags = json!({"type":"array","items":{"type":"string","minLength":1,"maxLength":64},"maxItems":32});
+    let scopes = json!({"type":"array","items":{"type":"string","enum":["skill","l1","l2","l3","kb"]},"minItems":1,"maxItems":5});
+    let conv_msg = json!({
+        "type":"object",
+        "required":["role","content"],
+        "properties":{
+            "role":{"type":"string","minLength":1,"maxLength":32},
+            "content":{"type":"string","minLength":1,"maxLength":16384}
+        },
+        "additionalProperties":false
+    });
     vec![
         tool("whoami", "Get this agent's fixed channel ID.", &[], json!({}), true),
         tool("inbox", "Count this agent's unacknowledged messages.", &[], json!({}), true),
@@ -55,6 +69,113 @@ fn tools() -> Vec<Value> {
             json!({"meeting_id":name,"payload":{}}), false),
         tool("meeting_summaries", "Read summaries published by participants. Use next_after_agent_id to get another page.", &["meeting_id"],
             json!({"meeting_id":name,"limit":limit,"after_agent_id":agent}), true),
+        tool("memory_add", "Persist a MemOS memory item scoped strictly to this agent ID in tier l1 (trace), l2 (policy), or l3 (world model) with 2-stage smart deduplication.", &["content"],
+            json!({
+                "tier": tier,
+                "title": {"type":"string","maxLength":256},
+                "content": {"type":"string","minLength":1,"maxLength":32768},
+                "tags": tags,
+                "metadata": {"type":"object"},
+                "session_id": {"type":"string","maxLength":128},
+                "task_id": {"type":"string","maxLength":128},
+                "request_id": name,
+                "importance": {"type":"number","minimum":0.0,"maximum":1.0},
+                "source_ids": {"type":"array","items":message,"maxItems":64},
+                "dedup": {"type":"boolean"}
+            }), false),
+        tool("memory_add_messages", "Ingest a batch of conversation messages into this agent's L1 traces with automatic task boundary detection.", &["messages"],
+            json!({
+                "session_id": {"type":"string","minLength":1,"maxLength":128},
+                "task_id": {"type":"string","minLength":1,"maxLength":128},
+                "messages": {"type":"array","items":conv_msg,"minItems":1,"maxItems":64},
+                "tags": tags,
+                "new_task": {"type":"boolean"}
+            }), false),
+        tool("memory_search", "Hybrid FTS5 + vector RRF + MMR diversity search across this agent's isolated skills/l1/l2/l3 memories and/or the shared knowledge base (kb).", &["query"],
+            json!({
+                "query": {"type":"string","minLength":1,"maxLength":1024},
+                "scopes": scopes,
+                "tags": tags,
+                "limit": mem_limit
+            }), true),
+        tool("memory_list", "List this agent's persistent memories filtered by tier (l1/l2/l3) and status.", &[],
+            json!({
+                "tier": tier,
+                "status": status,
+                "query": {"type":"string","maxLength":256},
+                "limit": mem_limit,
+                "offset": {"type":"integer","minimum":0}
+            }), true),
+        tool("memory_get", "Get full detail, provenance links, and feedback history for one of this agent's memories.", &["id"],
+            json!({"id": message}), true),
+        tool("memory_feedback", "Apply MemOS feedback (reinforce, correct, or deprecate) to one of this agent's memories.", &["id","kind"],
+            json!({
+                "id": message,
+                "kind": {"type":"string","enum":["reinforce","correct","deprecate"]},
+                "comment": {"type":"string","maxLength":2048},
+                "updated_content": {"type":"string","maxLength":32768},
+                "use_llm": {"type":"boolean"}
+            }), false),
+        tool("memory_delete", "Delete a persistent memory owned by this agent ID.", &["id"],
+            json!({"id": message}), false),
+        tool("memory_consolidate", "Trigger MemOS tiered consolidation (l1_to_l2, l2_to_l3, or all) for this agent ID using the configured LLM API or local digest mode.", &[],
+            json!({
+                "direction": {"type":"string","enum":["l1_to_l2","l2_to_l3","all"]},
+                "mode": {"type":"string","enum":["auto","llm","local"]},
+                "max_items": {"type":"integer","minimum":1,"maximum":200}
+            }), false),
+        tool("task_list", "List conversation tasks tracked for this agent ID.", &[],
+            json!({
+                "limit": mem_limit,
+                "offset": {"type":"integer","minimum":0}
+            }), true),
+        tool("task_summarize", "Compile a structured task summary (goal, key steps, outcome, artifacts) from a task's L1 traces and optionally promote to L2 policy.", &["task_id"],
+            json!({
+                "task_id": name,
+                "mode": {"type":"string","enum":["auto","llm","local"]},
+                "promote_to_l2": {"type":"boolean"},
+                "mark_completed": {"type":"boolean"}
+            }), false),
+        tool("skill_crystallize", "Crystallize validated L2/L3 memories into reusable procedural Skills saved in this agent's isolated DB and skills/*.md directory.", &[],
+            json!({
+                "mode": {"type":"string","enum":["auto","llm","local"]},
+                "max_sources": {"type":"integer","minimum":1,"maximum":100}
+            }), false),
+        tool("skill_list", "List crystallized procedural Skills owned by this agent ID.", &[],
+            json!({
+                "limit": mem_limit,
+                "offset": {"type":"integer","minimum":0}
+            }), true),
+        tool("skill_get", "Get full detail and procedure steps for a crystallized Skill owned by this agent ID.", &["slug"],
+            json!({"slug": name}), true),
+        tool("skill_delete", "Delete a crystallized Skill owned by this agent ID.", &["slug"],
+            json!({"slug": name}), false),
+        tool("kb_upsert", "Add or update a document in the shared knowledge base accessible by all agents.", &["title","content"],
+            json!({
+                "doc_id": name,
+                "title": {"type":"string","minLength":1,"maxLength":256},
+                "source": {"type":"string","maxLength":512},
+                "content": {"type":"string","minLength":1,"maxLength":49152},
+                "tags": tags,
+                "metadata": {"type":"object"}
+            }), false),
+        tool("kb_search", "Hybrid FTS5 + vector search over the shared knowledge base.", &["query"],
+            json!({
+                "query": {"type":"string","minLength":1,"maxLength":1024},
+                "tags": tags,
+                "limit": mem_limit
+            }), true),
+        tool("kb_list", "List documents in the shared knowledge base.", &[],
+            json!({
+                "tag": {"type":"string","maxLength":64},
+                "query": {"type":"string","maxLength":256},
+                "limit": mem_limit,
+                "offset": {"type":"integer","minimum":0}
+            }), true),
+        tool("kb_get", "Read a full document and its chunks from the shared knowledge base.", &["doc_id"],
+            json!({"doc_id": name}), true),
+        tool("kb_delete", "Delete a document from the shared knowledge base.", &["doc_id"],
+            json!({"doc_id": name}), false),
     ]
 }
 
