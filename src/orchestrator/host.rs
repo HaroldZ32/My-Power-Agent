@@ -1,5 +1,6 @@
 use crate::control_plane::{ControlPlaneHandle, ProjectEvent};
 use crate::memory::config::{ensure_private_dir, validate_ai_agent_id};
+use crate::orchestrator::agy::AgyHost;
 use crate::orchestrator::codex::CodexHost;
 use crate::orchestrator::dsh::DshHost;
 use crate::orchestrator::exec::ExecManager;
@@ -275,25 +276,66 @@ impl ApprovalDecision {
     }
 }
 
-fn normalize_tool_name(raw: &str) -> String {
+const EXEC_TOOL_PREFIXES: &[&str] = &[
+    "mcp__agent-channel-exec_agent-channel-exec__",
+    "mcp__agent_channel_exec_agent_channel_exec__",
+    "mcp__agent-channel-exec__",
+    "mcp__agent_channel_exec__",
+    "mcp__mpa_exec__",
+    "mcp__mpa-exec__",
+    "mcp_agent-channel-exec_agent-channel-exec_",
+    "mcp_agent_channel_exec_agent_channel_exec_",
+    "mcp_agent-channel-exec_",
+    "mcp_agent_channel_exec_",
+    "mcp_mpa_exec_",
+    "mcp_mpa-exec_",
+    "agent-channel-exec:",
+    "agent_channel_exec:",
+    "mpa_exec:",
+    "mpa-exec:",
+];
+
+const CHANNEL_TOOL_PREFIXES: &[&str] = &[
+    "mcp__agent-channel_agent-channel__",
+    "mcp__agent-channel_agent_channel__",
+    "mcp__agent_channel_agent_channel__",
+    "mcp__agent-channel__",
+    "mcp__agent_channel__",
+    "mcp__mpa_subagent__",
+    "mcp__mpa-subagent__",
+    "mcp_agent-channel_agent-channel_",
+    "mcp_agent-channel_agent_channel_",
+    "mcp_agent_channel_agent_channel_",
+    "mcp_agent-channel_",
+    "mcp_agent_channel_",
+    "mcp_mpa_subagent_",
+    "mcp_mpa-subagent_",
+    "agent-channel:",
+    "agent_channel:",
+    "mpa-subagent:",
+    "mpa_subagent:",
+];
+
+fn classify_tool_name(raw: &str) -> (String, bool, bool) {
     let trimmed = raw.trim().to_ascii_lowercase();
-    for prefix in [
-        "mcp__agent-channel__",
-        "mcp__agent_channel__",
-        "mcp__agent-channel-exec__",
-        "mcp__agent_channel_exec__",
-        "mcp__mpa_exec__",
-        "mcp__mpa-exec__",
-        "agent-channel:",
-        "agent-channel-exec:",
-        "mpa_exec:",
-        "mpa-exec:",
-    ] {
+    // Always check exec prefixes BEFORE channel prefixes so names such as
+    // `mcp_agent_channel_exec_bash_start` and `mcp_agent_channel_exec_whoami`
+    // are never misclassified as channel tools.
+    for prefix in EXEC_TOOL_PREFIXES {
         if let Some(stripped) = trimmed.strip_prefix(prefix) {
-            return stripped.to_owned();
+            return (stripped.to_owned(), true, false);
         }
     }
-    trimmed
+    for prefix in CHANNEL_TOOL_PREFIXES {
+        if let Some(stripped) = trimmed.strip_prefix(prefix) {
+            return (stripped.to_owned(), false, true);
+        }
+    }
+    (trimmed, false, false)
+}
+
+pub fn normalize_tool_name(raw: &str) -> String {
+    classify_tool_name(raw).0
 }
 
 pub fn evaluate_tool_approval(
@@ -301,13 +343,14 @@ pub fn evaluate_tool_approval(
     subagent_role: Option<SubagentRole>,
     tool_name: &str,
 ) -> ApprovalDecision {
-    let tool = normalize_tool_name(tool_name);
+    let (tool, is_exec_prefixed, is_channel_prefixed) = classify_tool_name(tool_name);
     let is_native_shell = matches!(
         tool.as_str(),
         "bash"
             | "sh"
             | "shell"
             | "shell_command"
+            | "shell_exec"
             | "local_shell"
             | "write_stdin"
             | "run_command"
@@ -338,7 +381,15 @@ pub fn evaluate_tool_approval(
             | "apply_patch"
             | "delete"
             | "delete_file"
+            | "delete_directory"
             | "remove_file"
+            | "move"
+            | "code_action"
+            | "file_change"
+            | "write_blob"
+            | "edit_notebook"
+            | "propose_code"
+            | "git_commit"
     );
     let is_file_read = matches!(
         tool.as_str(),
@@ -347,20 +398,31 @@ pub fn evaluate_tool_approval(
             | "view_file"
             | "view_file_outline"
             | "view_code_item"
+            | "view_content_chunk"
+            | "view_image"
+            | "read_image"
             | "glob"
             | "grep"
             | "grep_search"
+            | "find"
+            | "find_all_references"
             | "find_by_name"
+            | "code_search"
             | "list_dir"
+            | "list_directory"
             | "ls"
             | "cat"
             | "rg"
+            | "read_notebook"
+            | "read_resource"
+            | "list_resources"
             | "tool-fs"
             | "tool-fs-search"
     );
     let is_channel_mcp = matches!(
         tool.as_str(),
-        "send"
+        "whoami"
+            | "send"
             | "receive"
             | "inbox"
             | "ack"
@@ -370,12 +432,16 @@ pub fn evaluate_tool_approval(
             | "meeting_status"
             | "meeting_summaries"
             | "memory_add"
+            | "memory_add_messages"
             | "memory_search"
             | "memory_list"
             | "memory_get"
             | "memory_feedback"
+            | "memory_delete"
             | "memory_consolidate"
+            | "task_list"
             | "task_summarize"
+            | "skill_crystallize"
             | "skill_list"
             | "skill_get"
             | "skill_delete"
@@ -400,9 +466,15 @@ pub fn evaluate_tool_approval(
             | "repo_tree"
     );
 
+    let is_exec_read = matches!(tool.as_str(), "bash_status" | "bash_output");
+    let is_repo_meta = matches!(
+        tool.as_str(),
+        "repo_git_status" | "repo_git_log" | "repo_tree"
+    );
+
     match role {
         HostRole::Captain => {
-            if is_native_shell || is_exec_mcp {
+            if is_exec_prefixed || is_exec_mcp || is_native_shell {
                 return ApprovalDecision::Deny {
                     reason: format!("captain role forbids shell/exec tool '{tool_name}'"),
                 };
@@ -422,12 +494,7 @@ pub fn evaluate_tool_approval(
             }
         }
         HostRole::Subagent => {
-            if is_channel_mcp
-                && !matches!(
-                    tool.as_str(),
-                    "repo_git_status" | "repo_git_log" | "repo_tree"
-                )
-            {
+            if (is_channel_prefixed || is_channel_mcp) && !is_repo_meta {
                 return ApprovalDecision::Deny {
                     reason: format!("subagent role forbids channel/captain tool '{tool_name}'"),
                 };
@@ -450,16 +517,7 @@ pub fn evaluate_tool_approval(
                             ),
                         };
                     }
-                    if is_file_read
-                        || matches!(
-                            tool.as_str(),
-                            "bash_status"
-                                | "bash_output"
-                                | "repo_git_status"
-                                | "repo_git_log"
-                                | "repo_tree"
-                        )
-                    {
+                    if is_file_read || is_exec_read || is_repo_meta {
                         ApprovalDecision::Allow
                     } else {
                         ApprovalDecision::Deny {
@@ -471,14 +529,7 @@ pub fn evaluate_tool_approval(
                     }
                 }
                 SubagentRole::Worker => {
-                    if is_file_read
-                        || is_file_write
-                        || is_exec_mcp
-                        || matches!(
-                            tool.as_str(),
-                            "repo_git_status" | "repo_git_log" | "repo_tree"
-                        )
-                    {
+                    if is_file_read || is_file_write || is_exec_mcp || is_repo_meta {
                         ApprovalDecision::Allow
                     } else {
                         ApprovalDecision::Deny {
@@ -619,7 +670,16 @@ impl HeadlessFallback {
                 Some(session_id),
             );
         } else {
+            if config.role == HostRole::Captain && config.session_nonce.is_none() {
+                cmd.env_remove("MPA_SESSION_NONCE");
+            }
             for (k, v) in &config.channel_env {
+                if config.role == HostRole::Captain
+                    && config.session_nonce.is_none()
+                    && k == "MPA_SESSION_NONCE"
+                {
+                    continue;
+                }
                 cmd.env(k, v);
             }
             if let Some(ref nonce) = config.session_nonce {
@@ -982,94 +1042,6 @@ impl HeadlessFallback {
     }
 }
 
-struct UnimplementedHost {
-    kind: HarnessKind,
-    events: broadcast::Sender<HostEvent>,
-}
-
-impl UnimplementedHost {
-    fn new(kind: HarnessKind) -> Self {
-        let (events, _) = broadcast::channel(16);
-        Self { kind, events }
-    }
-}
-
-impl HarnessHost for UnimplementedHost {
-    fn kind(&self) -> HarnessKind {
-        self.kind
-    }
-
-    fn capabilities(&self) -> HostCapabilities {
-        HostCapabilities {
-            implemented: false,
-            supports_multiplexing: false,
-            supports_resume: false,
-            supports_headless_fallback: false,
-        }
-    }
-
-    fn start_host<'a>(&'a self, _config: &'a HostConfig) -> HostFuture<'a, HostStartInfo> {
-        Box::pin(async move {
-            Err(HostError::Unavailable(format!(
-                "harness '{}' host adapter is not yet implemented in M4.1",
-                self.kind.as_str()
-            )))
-        })
-    }
-
-    fn start_session<'a>(&'a self, _spec: &'a SessionSpec) -> HostFuture<'a, SessionStartInfo> {
-        Box::pin(async move {
-            Err(HostError::Unavailable(format!(
-                "harness '{}' host adapter is not yet implemented in M4.1",
-                self.kind.as_str()
-            )))
-        })
-    }
-
-    fn resume_session<'a>(
-        &'a self,
-        _session_id: &'a str,
-        _external_id: Option<&'a str>,
-        _prompt: &'a str,
-    ) -> HostFuture<'a, SessionStartInfo> {
-        Box::pin(async move {
-            Err(HostError::Unavailable(format!(
-                "harness '{}' host adapter is not yet implemented in M4.1",
-                self.kind.as_str()
-            )))
-        })
-    }
-
-    fn send_prompt<'a>(&'a self, _session_id: &'a str, _prompt: &'a str) -> HostFuture<'a, ()> {
-        Box::pin(async move {
-            Err(HostError::Unavailable(format!(
-                "harness '{}' host adapter is not yet implemented in M4.1",
-                self.kind.as_str()
-            )))
-        })
-    }
-
-    fn cancel_session<'a>(&'a self, _session_id: &'a str) -> HostFuture<'a, ()> {
-        Box::pin(async move { Ok(()) })
-    }
-
-    fn stop_host<'a>(&'a self) -> HostFuture<'a, ()> {
-        Box::pin(async move { Ok(()) })
-    }
-
-    fn subscribe_events(&self) -> broadcast::Receiver<HostEvent> {
-        self.events.subscribe()
-    }
-
-    fn is_alive(&self) -> bool {
-        false
-    }
-
-    fn pid(&self) -> Option<u32> {
-        None
-    }
-}
-
 pub type HostBuilderFn = Arc<dyn Fn(HostRole) -> Arc<dyn HarnessHost> + Send + Sync>;
 
 pub trait HostFactory: Send + Sync {
@@ -1111,7 +1083,7 @@ impl HostFactory for DefaultHostFactory {
             HarnessKind::Pi => Arc::new(PiHost::new(role)),
             HarnessKind::Dsh => Arc::new(DshHost::new(role)),
             HarnessKind::Codex => Arc::new(CodexHost::new(role)),
-            HarnessKind::Agy => Arc::new(UnimplementedHost::new(kind)),
+            HarnessKind::Agy => Arc::new(AgyHost::new(role)),
         }
     }
 

@@ -1720,14 +1720,103 @@ async fn offline_stub_compatibility_regression() {
     assert!(fired.fired);
 }
 
+struct TestStubHost {
+    kind: HarnessKind,
+    events: broadcast::Sender<HostEvent>,
+}
+
+impl TestStubHost {
+    fn new(kind: HarnessKind) -> Self {
+        let (events, _) = broadcast::channel(16);
+        Self { kind, events }
+    }
+}
+
+impl HarnessHost for TestStubHost {
+    fn kind(&self) -> HarnessKind {
+        self.kind
+    }
+
+    fn capabilities(&self) -> HostCapabilities {
+        HostCapabilities {
+            implemented: false,
+            supports_multiplexing: false,
+            supports_resume: false,
+            supports_headless_fallback: false,
+        }
+    }
+
+    fn start_host<'a>(&'a self, _config: &'a HostConfig) -> HostFuture<'a, HostStartInfo> {
+        Box::pin(async move {
+            Err(HostError::Unavailable(format!(
+                "harness '{}' test stub host is unimplemented",
+                self.kind.as_str()
+            )))
+        })
+    }
+
+    fn start_session<'a>(&'a self, _spec: &'a SessionSpec) -> HostFuture<'a, SessionStartInfo> {
+        Box::pin(async move {
+            Err(HostError::Unavailable(format!(
+                "harness '{}' test stub host is unimplemented",
+                self.kind.as_str()
+            )))
+        })
+    }
+
+    fn resume_session<'a>(
+        &'a self,
+        _session_id: &'a str,
+        _external_id: Option<&'a str>,
+        _prompt: &'a str,
+    ) -> HostFuture<'a, SessionStartInfo> {
+        Box::pin(async move {
+            Err(HostError::Unavailable(format!(
+                "harness '{}' test stub host is unimplemented",
+                self.kind.as_str()
+            )))
+        })
+    }
+
+    fn send_prompt<'a>(&'a self, _session_id: &'a str, _prompt: &'a str) -> HostFuture<'a, ()> {
+        Box::pin(async move {
+            Err(HostError::Unavailable(format!(
+                "harness '{}' test stub host is unimplemented",
+                self.kind.as_str()
+            )))
+        })
+    }
+
+    fn cancel_session<'a>(&'a self, _session_id: &'a str) -> HostFuture<'a, ()> {
+        Box::pin(async move { Ok(()) })
+    }
+
+    fn stop_host<'a>(&'a self) -> HostFuture<'a, ()> {
+        Box::pin(async move { Ok(()) })
+    }
+
+    fn subscribe_events(&self) -> broadcast::Receiver<HostEvent> {
+        self.events.subscribe()
+    }
+
+    fn is_alive(&self) -> bool {
+        false
+    }
+
+    fn pid(&self) -> Option<u32> {
+        None
+    }
+}
+
 #[tokio::test]
 async fn headless_fallback_and_m4_1_stub_host_contracts() {
+    use agent_channel::orchestrator::agy::AgyHost;
     use agent_channel::orchestrator::codex::CodexHost;
     use agent_channel::orchestrator::dsh::DshHost;
     use agent_channel::orchestrator::host::{HeadlessFallback, HostFactory};
     use agent_channel::orchestrator::pi::PiHost;
 
-    // 1. PiHost (M4.2), DshHost (M4.3), and CodexHost (M5.1) are implemented; Agy remains an UnimplementedHost stub
+    // 1. All 4 HarnessHosts (PiHost, DshHost, CodexHost, AgyHost) are implemented
     let pi = PiHost::new(HostRole::Captain);
     assert_eq!(pi.kind(), HarnessKind::Pi);
     assert!(pi.capabilities().implemented);
@@ -1753,8 +1842,19 @@ async fn headless_fallback_and_m4_1_stub_host_contracts() {
     assert!(!codex.is_alive());
     assert!(codex.pid().is_none());
 
-    let stub = DefaultHostFactory::new().create(HarnessKind::Agy, HostRole::Subagent);
-    assert_eq!(stub.kind(), HarnessKind::Agy);
+    let agy = DefaultHostFactory::new().create(HarnessKind::Agy, HostRole::Subagent);
+    assert_eq!(agy.kind(), HarnessKind::Agy);
+    assert!(agy.capabilities().implemented);
+    assert!(agy.capabilities().supports_multiplexing);
+    assert!(agy.capabilities().supports_resume);
+    assert!(agy.capabilities().supports_headless_fallback);
+    assert!(!agy.is_alive());
+    assert!(agy.pid().is_none());
+    let agy_direct = AgyHost::new(HostRole::Captain);
+    assert_eq!(agy_direct.kind(), HarnessKind::Agy);
+    assert!(agy_direct.capabilities().implemented);
+
+    let stub = TestStubHost::new(HarnessKind::Agy);
     assert!(!stub.capabilities().implemented);
     assert!(!stub.is_alive());
 
@@ -2275,8 +2375,12 @@ async fn restart_revokes_session_nonce_in_offline_and_stub_mode_and_switch_refre
         .unwrap();
     assert_eq!(verify_off.status().as_u16(), 400);
 
-    // 2. Stub harness mode (Agy UnimplementedHost implemented == false, host_mode_off == false)
+    // 2. Stub harness mode (TestStubHost implemented == false, host_mode_off == false)
     h.hooks.set_host_mode_off(false);
+    h.hooks.register_host_override(
+        HarnessKind::Agy,
+        Arc::new(|_| Arc::new(TestStubHost::new(HarnessKind::Agy))),
+    );
     h.cp.spawn_agent("2", "StubPeer").await.unwrap();
     let hired_stub =
         h.cp.hire_agent(HireAgentRequest {

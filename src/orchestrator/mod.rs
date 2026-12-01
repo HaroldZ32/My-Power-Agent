@@ -1,3 +1,4 @@
+pub mod agy;
 pub mod codex;
 pub mod dsh;
 pub mod exec;
@@ -7,6 +8,7 @@ pub mod pi;
 pub mod subagent;
 pub mod watchdog;
 
+pub use agy::AgyHost;
 pub use codex::CodexHost;
 pub use dsh::DshHost;
 pub use git::*;
@@ -492,6 +494,7 @@ fn find_harness_binary_with_overrides(
     home_var: Option<std::ffi::OsString>,
     pi_bin_override: Option<std::ffi::OsString>,
     codex_bin_override: Option<std::ffi::OsString>,
+    agy_bin_override: Option<std::ffi::OsString>,
 ) -> Result<PathBuf, String> {
     if harness == HarnessKind::Pi {
         if let Some(p) = pi_bin_override.filter(|v| !v.is_empty()) {
@@ -513,6 +516,18 @@ fn find_harness_binary_with_overrides(
             }
             return Err(format!(
                 "harness binary 'codex' from MPA_CODEX_BIN ('{}') not found or not executable",
+                pb.display()
+            ));
+        }
+    }
+    if harness == HarnessKind::Agy {
+        if let Some(p) = agy_bin_override.filter(|v| !v.is_empty()) {
+            let pb = PathBuf::from(p);
+            if is_executable_file(&pb) {
+                return Ok(pb);
+            }
+            return Err(format!(
+                "harness binary 'agy' from MPA_AGY_BIN ('{}') not found or not executable",
                 pb.display()
             ));
         }
@@ -546,6 +561,19 @@ fn find_harness_binary_with_overrides(
             }
         }
     }
+    if harness == HarnessKind::Agy {
+        if let Some(home) = home_var.as_ref().filter(|v| !v.is_empty()) {
+            let home_dir = PathBuf::from(home);
+            for candidate in [
+                home_dir.join(".local/bin/agy"),
+                home_dir.join(".npm-global/bin/agy"),
+            ] {
+                if is_executable_file(&candidate) {
+                    return Ok(candidate);
+                }
+            }
+        }
+    }
     Err(format!(
         "harness binary '{}' not found or not executable on PATH",
         harness.as_str()
@@ -559,7 +587,7 @@ fn find_harness_binary(
     home_var: Option<std::ffi::OsString>,
     pi_bin_override: Option<std::ffi::OsString>,
 ) -> Result<PathBuf, String> {
-    find_harness_binary_with_overrides(harness, path_var, home_var, pi_bin_override, None)
+    find_harness_binary_with_overrides(harness, path_var, home_var, pi_bin_override, None, None)
 }
 
 pub fn ensure_harness_binary_available(harness: HarnessKind) -> Result<PathBuf, String> {
@@ -569,6 +597,7 @@ pub fn ensure_harness_binary_available(harness: HarnessKind) -> Result<PathBuf, 
         std::env::var_os("HOME"),
         std::env::var_os("MPA_PI_BIN"),
         std::env::var_os("MPA_CODEX_BIN"),
+        std::env::var_os("MPA_AGY_BIN"),
     )
 }
 
