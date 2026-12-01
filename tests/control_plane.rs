@@ -4264,3 +4264,92 @@ async fn m3_2_tier2_switch_unhired_missing_binary_and_aborted_send() {
         "got: {send_aborted}"
     );
 }
+
+#[tokio::test]
+async fn non_leader_peer_cannot_consume_leader_git_grant() {
+    let h = InProcessHarness::new("g2-git-consume-auth", 16);
+    let repo = h._ws.repo_dir("repo-g2");
+    h.cp.create_project("p1", &repo, true).await.unwrap();
+    h.cp.spawn_agent("1", "Leader").await.unwrap();
+    h.cp.spawn_agent("2", "Peer").await.unwrap();
+    h.cp.hire_agent(HireAgentRequest {
+        agent_id: "1".into(),
+        project_name: "p1".into(),
+        harness: HarnessKind::Codex,
+        is_leader: true,
+        role: "leader".into(),
+        model: None,
+        sub_model: None,
+    })
+    .await
+    .unwrap();
+    h.cp.hire_agent(HireAgentRequest {
+        agent_id: "2".into(),
+        project_name: "p1".into(),
+        harness: HarnessKind::Codex,
+        is_leader: false,
+        role: "peer".into(),
+        model: None,
+        sub_model: None,
+    })
+    .await
+    .unwrap();
+
+    h.cp.create_git_grant(
+        "g1",
+        "p1",
+        "once",
+        Some("mpa/agent-1"),
+        "merge_to_origin",
+        None,
+    )
+    .await
+    .unwrap();
+
+    // Non-leader peer "2" MUST be rejected when trying to consume Leader's once grant
+    let peer_consume = h
+        .channel_op(
+            "2",
+            json!({
+                "op": "mpa_git_consume",
+                "operation": "merge_to_origin",
+                "branch": "mpa/agent-1",
+            }),
+        )
+        .await;
+    assert_eq!(peer_consume["ok"], false, "{peer_consume}");
+    assert_eq!(
+        peer_consume["error"], "only_leader_can_consume_git_grant",
+        "{peer_consume}"
+    );
+
+    // Leader's once grant MUST still be intact and unused
+    let leader_check = h
+        .channel_op(
+            "1",
+            json!({
+                "op": "mpa_git_check",
+                "operation": "merge_to_origin",
+                "branch": "mpa/agent-1",
+            }),
+        )
+        .await;
+    assert_eq!(leader_check["ok"], true, "{leader_check}");
+    assert_eq!(leader_check["allowed"], true, "{leader_check}");
+    assert_eq!(leader_check["grant"]["used"], false, "{leader_check}");
+
+    // Leader CAN consume the grant
+    let leader_consume = h
+        .channel_op(
+            "1",
+            json!({
+                "op": "mpa_git_consume",
+                "operation": "merge_to_origin",
+                "branch": "mpa/agent-1",
+            }),
+        )
+        .await;
+    assert_eq!(leader_consume["ok"], true, "{leader_consume}");
+    assert_eq!(leader_consume["consumed"], true, "{leader_consume}");
+    assert_eq!(leader_consume["grant"]["used"], true, "{leader_consume}");
+}

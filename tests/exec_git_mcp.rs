@@ -86,6 +86,16 @@ impl DaemonGuard {
         data_dir: &Path,
         path_override: Option<&std::ffi::OsStr>,
     ) -> Self {
+        Self::spawn_with_env(state_dir, memory_dir, data_dir, path_override, &[])
+    }
+
+    fn spawn_with_env(
+        state_dir: &Path,
+        memory_dir: &Path,
+        data_dir: &Path,
+        path_override: Option<&std::ffi::OsStr>,
+        extra_env: &[(&str, &str)],
+    ) -> Self {
         let mut cmd = Command::new(AGENT_CHANNEL_BIN);
         cmd.arg("--state-dir")
             .arg(state_dir)
@@ -103,15 +113,23 @@ impl DaemonGuard {
         if let Some(p) = path_override {
             cmd.env("PATH", p);
         }
+        for (k, v) in extra_env {
+            cmd.env(k, v);
+        }
         let mut child = cmd.spawn().unwrap();
         let mut line = String::new();
-        BufReader::new(child.stderr.take().unwrap())
-            .read_line(&mut line)
-            .unwrap();
+        let mut reader = BufReader::new(child.stderr.take().unwrap());
+        reader.read_line(&mut line).unwrap();
         assert!(
             line.starts_with("Listening"),
             "unexpected daemon banner: {line}"
         );
+        std::thread::spawn(move || {
+            let mut l = String::new();
+            while reader.read_line(&mut l).unwrap_or(0) > 0 {
+                l.clear();
+            }
+        });
         let exec_sock =
             PathBuf::from(extract_field(&line, "exec_sock=").expect("missing exec_sock="));
         Self {
@@ -1587,4 +1605,198 @@ fn exec_mcp_defaults_omitted_cwd_to_mpa_exec_default_cwd_when_set() {
         fs::canonicalize(output2.trim()).unwrap(),
         fs::canonicalize(&other_dir).unwrap()
     );
+}
+
+#[tokio::test]
+async fn daemon_hook_workspace_takes_precedence_over_mpa_exec_default_cwd() {
+    let ws = TempWorkspace::new("g4-hook-vs-default-cwd");
+    let zzz = ws.repo_dir("zzz-g4");
+    assert!(run_git_cmd(&zzz, &["init", "-b", "main"]).status.success());
+    git_commit_file(&zzz, "README.md", "# g4\n", "init");
+    let other_dir = ws.root.join("daemon-default-cwd");
+    fs::create_dir_all(&other_dir).unwrap();
+    let path_override = create_stub_harness_bin_dir(&ws.root, &["codex"]);
+
+    let daemon = DaemonGuard::spawn_with_env(
+        &ws.state_dir(),
+        &ws.memory_dir(),
+        &ws.data_dir(),
+        Some(&path_override),
+        &[("MPA_EXEC_DEFAULT_CWD", other_dir.to_str().unwrap())],
+    );
+    let exec_sock = daemon.exec_sock.clone();
+
+    assert!(run_cli(
+        MPA_PROJECT_BIN,
+        &ws.state_dir(),
+        &ws.memory_dir(),
+        &ws.data_dir(),
+        &["new", "--name", "p1", "--location", zzz.to_str().unwrap()],
+        Some(&path_override),
+    )
+    .status
+    .success());
+    assert!(run_cli(
+        MPA_AGENT_BIN,
+        &ws.state_dir(),
+        &ws.memory_dir(),
+        &ws.data_dir(),
+        &["spawn", "--name", "leader", "--id", "1"],
+        Some(&path_override),
+    )
+    .status
+    .success());
+    assert!(run_cli(
+        MPA_AGENT_BIN,
+        &ws.state_dir(),
+        &ws.memory_dir(),
+        &ws.data_dir(),
+        &[
+            "hire",
+            "--harness",
+            "codex",
+            "--id",
+            "1",
+            "--project",
+            "p1",
+            "--leader"
+        ],
+        Some(&path_override),
+    )
+    .status
+    .success());
+
+    let expected_agent_ws = ws.data_dir().join("workspaces/p1/agents/1");
+    assert!(expected_agent_ws.is_dir());
+
+    let client = ExecClient::connect_unix(&exec_sock).await.unwrap();
+
+    // 1. With owner_agent_id="1" & project_name="p1" & cwd=None, hook workspace MUST win over MPA_EXEC_DEFAULT_CWD
+    let start = tokio::time::timeout(
+        Duration::from_secs(5),
+        client.bash_start(BashStartRequest {
+            command: "pwd".into(),
+            cwd: None,
+            timeout_sec: Some(10),
+            owner_agent_id: Some("1".into()),
+            subagent_id: None,
+            project_name: Some("p1".into()),
+            session_id: None,
+        }),
+    )
+    .await
+    .expect("bash_start timed out")
+    .unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    let mut pwd_out = String::new();
+    while tokio::time::Instant::now() < deadline {
+        let st = client.bash_status(&start.job_id).await.unwrap();
+        if st.state != "running" {
+            pwd_out = client
+                .bash_output(&start.job_id, None, None)
+                .await
+                .unwrap()
+                .data;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert_eq!(
+        fs::canonicalize(pwd_out.trim()).unwrap(),
+        fs::canonicalize(&expected_agent_ws).unwrap(),
+        "MPA_EXEC_DEFAULT_CWD hijacked hired agent's workspace"
+    );
+
+    // 2. Without owner_agent_id (hook returns None), MPA_EXEC_DEFAULT_CWD fallback MUST still apply
+    let fallback = client
+        .bash_start(BashStartRequest {
+            command: "pwd".into(),
+            cwd: None,
+            timeout_sec: Some(10),
+            owner_agent_id: None,
+            subagent_id: None,
+            project_name: None,
+            session_id: None,
+        })
+        .await
+        .unwrap();
+    let deadline2 = tokio::time::Instant::now() + Duration::from_secs(3);
+    let mut pwd_fallback = String::new();
+    while tokio::time::Instant::now() < deadline2 {
+        let st = client.bash_status(&fallback.job_id).await.unwrap();
+        if st.state != "running" {
+            pwd_fallback = client
+                .bash_output(&fallback.job_id, None, None)
+                .await
+                .unwrap()
+                .data;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert_eq!(
+        fs::canonicalize(pwd_fallback.trim()).unwrap(),
+        fs::canonicalize(&other_dir).unwrap()
+    );
+}
+
+#[test]
+fn fs_read_mcp_handles_oversized_single_line_utf8_without_empty_or_eof_scan() {
+    let ws = TempWorkspace::new("fs-read-oversized-line");
+    let root = ws.root.join("workspace");
+    fs::create_dir_all(&root).unwrap();
+
+    // 1. >512 KiB single-line UTF-8 file with 4-byte emoji characters straddling the 512 KiB boundary
+    let mut big_line = "a".repeat(512 * 1024 - 1);
+    big_line.push_str(&"🦀".repeat(50_000));
+    fs::write(root.join("oneline.txt"), &big_line).unwrap();
+
+    // 2. Multi-line file whose line 2 exceeds 512 KiB
+    let mut multi = String::from("line1-ok\n");
+    multi.push_str(&"b".repeat(600 * 1024));
+    fs::write(root.join("multiline.txt"), &multi).unwrap();
+
+    let mut cmd = Command::new(AGENT_CHANNEL_BIN);
+    cmd.arg("fs-read-mcp")
+        .arg("--root")
+        .arg(&root)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped());
+    let mut mcp = McpClient::from_command(cmd);
+    mcp.initialize();
+
+    let r1 = mcp.call(
+        "read_file",
+        json!({"path": "oneline.txt", "start_line": 1, "end_line": 5}),
+    );
+    assert_eq!(r1["result"]["isError"], false, "{r1}");
+    let sc1 = tool_sc(&r1);
+    assert_eq!(sc1["truncated"], true, "{sc1}");
+    assert_eq!(sc1["end_line"], 1, "{sc1}");
+    let content1 = sc1["content"].as_str().unwrap();
+    assert!(
+        !content1.is_empty(),
+        "oversized line returned empty content"
+    );
+    assert!(
+        content1.len() <= 512 * 1024,
+        "content exceeded 512 KiB: {}",
+        content1.len()
+    );
+    assert!(
+        content1.len() >= 512 * 1024 - 3,
+        "expected full UTF-8-safe prefix up to 512 KiB, got {}",
+        content1.len()
+    );
+    assert!(content1.starts_with("aaaa"));
+
+    let r2 = mcp.call(
+        "read_file",
+        json!({"path": "multiline.txt", "start_line": 1, "end_line": 5}),
+    );
+    assert_eq!(r2["result"]["isError"], false, "{r2}");
+    let sc2 = tool_sc(&r2);
+    assert_eq!(sc2["truncated"], true, "{sc2}");
+    assert_eq!(sc2["end_line"], 1, "{sc2}");
+    assert_eq!(sc2["content"], "line1-ok\n");
 }

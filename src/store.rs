@@ -1767,10 +1767,16 @@ impl Store {
     }
 
     fn op_mpa_git_consume(&mut self, agent: &str, req: &Value) -> Result<EventOutcome> {
-        let SenderScope::ManagedProject { project_name, .. } = Self::sender_scope(&self.db, agent)?
+        let SenderScope::ManagedProject {
+            project_name,
+            is_leader,
+        } = Self::sender_scope(&self.db, agent)?
         else {
             return invalid("agent_not_in_project");
         };
+        if !is_leader {
+            return invalid("only_leader_can_consume_git_grant");
+        }
         let raw_operation = req
             .get("operation")
             .and_then(Value::as_str)

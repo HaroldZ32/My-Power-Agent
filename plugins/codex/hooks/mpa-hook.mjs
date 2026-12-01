@@ -17,6 +17,7 @@ const NATIVE_SHELL_TOOLS = new Set([
   "sh",
   "shell",
   "shell_command",
+  "shell_exec",
   "exec_command",
   "local_shell",
   "write_stdin",
@@ -43,7 +44,15 @@ const FILE_WRITE_TOOLS = new Set([
   "apply_patch",
   "delete",
   "delete_file",
+  "delete_directory",
   "remove_file",
+  "move",
+  "code_action",
+  "file_change",
+  "write_blob",
+  "edit_notebook",
+  "propose_code",
+  "git_commit",
 ]);
 
 const FILE_READ_TOOLS = new Set([
@@ -52,17 +61,24 @@ const FILE_READ_TOOLS = new Set([
   "view_file",
   "view_file_outline",
   "view_code_item",
+  "view_content_chunk",
   "view_image",
   "read_image",
   "glob",
   "grep",
   "grep_search",
   "find",
+  "find_all_references",
   "find_by_name",
+  "code_search",
   "list_dir",
+  "list_directory",
   "ls",
   "cat",
   "rg",
+  "read_notebook",
+  "read_resource",
+  "list_resources",
   "tool-fs",
   "tool-fs-search",
 ]);
@@ -94,12 +110,16 @@ const CHANNEL_MCP_TOOLS = new Set([
   "meeting_status",
   "meeting_summaries",
   "memory_add",
+  "memory_add_messages",
   "memory_search",
   "memory_list",
   "memory_get",
   "memory_feedback",
+  "memory_delete",
   "memory_consolidate",
+  "task_list",
   "task_summarize",
+  "skill_crystallize",
   "skill_list",
   "skill_get",
   "skill_delete",
@@ -125,28 +145,48 @@ const CHANNEL_MCP_TOOLS = new Set([
 ]);
 
 const EXEC_PREFIXES = [
+  "mcp__agent-channel-exec_agent-channel-exec__",
+  "mcp__agent_channel_exec_agent_channel_exec__",
+  "mcp__agent-channel-exec__",
+  "mcp__agent_channel_exec__",
   "mcp__mpa_exec__",
   "mcp__mpa-exec__",
-  "mcp__agent_channel_exec__",
-  "mcp__agent-channel-exec__",
-  "mpa_exec:",
-  "mpa-exec:",
+  "mcp_agent-channel-exec_agent-channel-exec_",
+  "mcp_agent_channel_exec_agent_channel_exec_",
+  "mcp_agent-channel-exec_",
+  "mcp_agent_channel_exec_",
+  "mcp_mpa_exec_",
+  "mcp_mpa-exec_",
   "agent-channel-exec:",
   "agent_channel_exec:",
+  "mpa_exec:",
+  "mpa-exec:",
 ];
 
 const READ_PREFIXES = [
   "mcp__mpa_read__",
   "mcp__mpa-read__",
+  "mcp_mpa_read_",
+  "mcp_mpa-read_",
   "mpa_read:",
   "mpa-read:",
 ];
 
 const CHANNEL_PREFIXES = [
-  "mcp__agent_channel__",
+  "mcp__agent-channel_agent-channel__",
+  "mcp__agent-channel_agent_channel__",
+  "mcp__agent_channel_agent_channel__",
   "mcp__agent-channel__",
+  "mcp__agent_channel__",
   "mcp__mpa_subagent__",
   "mcp__mpa-subagent__",
+  "mcp_agent-channel_agent-channel_",
+  "mcp_agent-channel_agent_channel_",
+  "mcp_agent_channel_agent_channel_",
+  "mcp_agent-channel_",
+  "mcp_agent_channel_",
+  "mcp_mpa_subagent_",
+  "mcp_mpa-subagent_",
   "agent-channel:",
   "agent_channel:",
   "mpa-subagent:",
@@ -227,6 +267,10 @@ function readCachedVerifiedNonce(codexHome, digest) {
   }
   const cachePath = path.join(codexHome, ".mpa-verified-nonce.json");
   try {
+    const st = lstatSync(cachePath);
+    if (st.isSymbolicLink() || !st.isFile()) {
+      return null;
+    }
     const raw = readFileSync(cachePath, "utf8");
     const parsed = JSON.parse(raw);
     if (
@@ -264,8 +308,9 @@ export function inspectRuntimeState(codexHome) {
     return { status: "missing", state: null, reason: null };
   }
   const statePath = path.join(codexHome, ".mpa-runtime-state.json");
+  let stat;
   try {
-    lstatSync(statePath);
+    stat = lstatSync(statePath);
   } catch (err) {
     if (err && typeof err === "object" && err.code === "ENOENT") {
       return { status: "missing", state: null, reason: null };
@@ -274,6 +319,14 @@ export function inspectRuntimeState(codexHome) {
       status: "invalid",
       state: null,
       reason: `unable to stat .mpa-runtime-state.json: ${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
+
+  if (stat.isSymbolicLink() || !stat.isFile()) {
+    return {
+      status: "invalid",
+      state: null,
+      reason: ".mpa-runtime-state.json must be a regular file (symlinks rejected)",
     };
   }
 
@@ -601,7 +654,10 @@ export async function resolveHookContext(input = {}, options = {}) {
       typeof runtimeState.session_roles === "object"
         ? normalizeSubagentRole(runtimeState.session_roles[sid])
         : null;
-    const envRole = normalizeSubagentRole(env?.MPA_SUBAGENT_ROLE);
+    const allowEnvSubRole = runtimeState.execution_mode === "headless";
+    const envRole = allowEnvSubRole
+      ? normalizeSubagentRole(env?.MPA_SUBAGENT_ROLE)
+      : null;
     const stateRole = normalizeSubagentRole(runtimeState.subagent_role);
     const effectiveSubRole = mappedRole ?? envRole ?? stateRole ?? "reader";
     return {
@@ -650,7 +706,8 @@ export function evaluateCodexToolPolicy(mode, subagentRole, toolName) {
   }
 
   const isExecPrefixed = hasPrefix(rawLower, EXEC_PREFIXES);
-  const isChannelPrefixed = hasPrefix(rawLower, CHANNEL_PREFIXES);
+  const isChannelPrefixed =
+    !isExecPrefixed && hasPrefix(rawLower, CHANNEL_PREFIXES);
 
   if (mode === "captain") {
     if (isExecPrefixed || EXEC_ALL_TOOLS.has(normalized)) {
@@ -671,7 +728,7 @@ export function evaluateCodexToolPolicy(mode, subagentRole, toolName) {
         reason: `Captain role forbids native file tool '${toolName}'; delegate to reader/worker subagent`,
       };
     }
-    if (CHANNEL_MCP_TOOLS.has(normalized) || isChannelPrefixed) {
+    if (CHANNEL_MCP_TOOLS.has(normalized)) {
       return { allow: true };
     }
     return {

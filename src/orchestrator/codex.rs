@@ -11,7 +11,7 @@ use hyper::body::Bytes;
 use hyper_util::rt::TokioIo;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -218,6 +218,7 @@ struct CodexSessionState {
     cancelled_by_host: bool,
     active_turn_id: Option<String>,
     cancelled_turn_ids: HashSet<String>,
+    completed_turn_ids: VecDeque<String>,
     headless_capture_done: Option<tokio::sync::watch::Receiver<bool>>,
     headless_capture_task: Option<Arc<tokio::task::AbortHandle>>,
 }
@@ -772,6 +773,7 @@ impl CodexHost {
             "verified": true,
             "harness": "codex",
             "role": self.role.as_str(),
+            "execution_mode": "app-server",
             "agent_id": cfg.agent_id,
             "project": cfg.project,
             "subagent_role": Value::Null,
@@ -926,6 +928,26 @@ impl CodexHost {
                 Value::String(subagent_role.as_str().to_owned()),
             );
         }
+        if let Ok(bytes) = serde_json::to_vec_pretty(&val) {
+            let _ = Self::write_private_atomic(runtime_state_path, &bytes, seq);
+        }
+    }
+
+    async fn set_runtime_execution_mode(
+        lock: &AsyncMutex<()>,
+        runtime_state_path: &Path,
+        execution_mode: &str,
+        req_seq: &AtomicU64,
+    ) {
+        let _guard = lock.lock().await;
+        let seq = req_seq.fetch_add(1, Ordering::Relaxed);
+        let Ok(raw) = fs::read_to_string(runtime_state_path) else {
+            return;
+        };
+        let Ok(mut val) = serde_json::from_str::<Value>(&raw) else {
+            return;
+        };
+        val["execution_mode"] = Value::String(execution_mode.to_owned());
         if let Ok(bytes) = serde_json::to_vec_pretty(&val) {
             let _ = Self::write_private_atomic(runtime_state_path, &bytes, seq);
         }
@@ -1401,9 +1423,10 @@ impl CodexHost {
             );
         } else {
             cmd.env_remove("MPA_SESSION_NONCE");
+            cmd.env_remove("MPA_SUBAGENT_ROLE");
             cmd.env("MPA_PROJECT_NAME", &config.project);
             for (k, v) in &config.channel_env {
-                if k != "MPA_SESSION_NONCE" {
+                if k != "MPA_SESSION_NONCE" && k != "MPA_SUBAGENT_ROLE" {
                     cmd.env(k, v);
                 }
             }
@@ -1651,15 +1674,18 @@ impl CodexHost {
                         if let Some(turn_id) =
                             params["turn"]["id"].as_str().filter(|s| !s.is_empty())
                         {
-                            let mut ignored = false;
+                            let mut accepted = false;
                             if let Some(st) = sessions_ref.lock().await.get_mut(&sid) {
-                                if st.cancelled_turn_ids.contains(turn_id) {
-                                    ignored = true;
-                                } else {
+                                if st.turn_active
+                                    && st.active_turn_id.is_none()
+                                    && !st.cancelled_turn_ids.contains(turn_id)
+                                    && !st.completed_turn_ids.iter().any(|t| t == turn_id)
+                                {
                                     st.active_turn_id = Some(turn_id.to_owned());
+                                    accepted = true;
                                 }
                             }
-                            if !ignored {
+                            if accepted {
                                 active_turns_ref
                                     .lock()
                                     .await
@@ -1709,6 +1735,12 @@ impl CodexHost {
                             let mut guard = sessions_ref.lock().await;
                             if let Some(st) = guard.get_mut(&sid) {
                                 if let Some(c_tid) = completed_turn_id {
+                                    if !st.completed_turn_ids.iter().any(|t| t == c_tid) {
+                                        if st.completed_turn_ids.len() >= 64 {
+                                            st.completed_turn_ids.pop_front();
+                                        }
+                                        st.completed_turn_ids.push_back(c_tid.to_owned());
+                                    }
                                     if st.cancelled_turn_ids.remove(c_tid)
                                         || st
                                             .active_turn_id
@@ -2003,7 +2035,10 @@ impl CodexHost {
                     let accepted = {
                         let mut guard = self.sessions.lock().await;
                         if let Some(st) = guard.get_mut(session_id) {
-                            if st.turn_active && !st.cancelled_turn_ids.contains(turn_id) {
+                            if st.turn_active
+                                && !st.cancelled_turn_ids.contains(turn_id)
+                                && !st.completed_turn_ids.iter().any(|t| t == turn_id)
+                            {
                                 st.active_turn_id = Some(turn_id.to_owned());
                                 true
                             } else {
@@ -2085,6 +2120,14 @@ impl CodexHost {
                 .await;
             }
         }
+
+        Self::set_runtime_execution_mode(
+            &self.runtime_state_lock,
+            runtime_state_path,
+            "headless",
+            &self.req_seq,
+        )
+        .await;
 
         if !self.is_alive() || !self.headless.is_alive() {
             if let Some(st) = self.sessions.lock().await.get_mut(session_id) {
@@ -2367,7 +2410,7 @@ impl HarnessHost for CodexHost {
                 *g = Some(hooks_json_path);
             }
             if let Ok(mut g) = self.runtime_state_path.write() {
-                *g = Some(runtime_state_path);
+                *g = Some(runtime_state_path.clone());
             }
 
             // Never retain consumed session_nonce for child processes.
@@ -2401,6 +2444,14 @@ impl HarnessHost for CodexHost {
                 ));
             }
             let _ = Self::resolve_abs_mcp_bin(&sanitized_cfg)?;
+
+            Self::set_runtime_execution_mode(
+                &self.runtime_state_lock,
+                &runtime_state_path,
+                "headless",
+                &self.req_seq,
+            )
+            .await;
 
             if let Ok(mut m) = self.mode.write() {
                 *m = Some(HostExecutionMode::HeadlessFallback);
@@ -2521,6 +2572,7 @@ impl HarnessHost for CodexHost {
                         cancelled_by_host: false,
                         active_turn_id: None,
                         cancelled_turn_ids: HashSet::new(),
+                        completed_turn_ids: VecDeque::new(),
                         headless_capture_done: None,
                         headless_capture_task: None,
                     },
@@ -2569,6 +2621,7 @@ impl HarnessHost for CodexHost {
                     cancelled_by_host: false,
                     active_turn_id: None,
                     cancelled_turn_ids: HashSet::new(),
+                    completed_turn_ids: VecDeque::new(),
                     headless_capture_done: None,
                     headless_capture_task: None,
                 },
@@ -2788,6 +2841,7 @@ impl HarnessHost for CodexHost {
                                 cancelled_by_host: false,
                                 active_turn_id: None,
                                 cancelled_turn_ids: HashSet::new(),
+                                completed_turn_ids: VecDeque::new(),
                                 headless_capture_done: None,
                                 headless_capture_task: None,
                             });
@@ -2830,6 +2884,7 @@ impl HarnessHost for CodexHost {
                             cancelled_by_host: false,
                             active_turn_id: None,
                             cancelled_turn_ids: HashSet::new(),
+                            completed_turn_ids: VecDeque::new(),
                             headless_capture_done: None,
                             headless_capture_task: None,
                         });

@@ -3543,3 +3543,326 @@ assert.equal(mod.evaluateCodexToolPolicy("subagent", "worker", "mcp__mpa_read__g
 
     sub_host.stop_host().await.unwrap();
 }
+
+#[tokio::test]
+async fn codex_hook_rejects_symlinks_gates_subagent_env_role_and_matches_tool_parity() {
+    let ws = TempWorkspace::new("codex-t5-g1");
+    let hook_mjs = manifest_dir().join("plugins/codex/hooks/mpa-hook.mjs");
+    let node_bin = find_node_bin();
+
+    // Create valid-target symlink for .mpa-runtime-state.json AND valid-target symlink for .mpa-verified-nonce.json
+    let sym_state_home = ws.root.join("sym-state-home");
+    fs::create_dir_all(&sym_state_home).unwrap();
+    let real_state = ws.root.join("external-state.json");
+    fs::write(
+        &real_state,
+        json!({
+            "version": 1,
+            "verified": true,
+            "harness": "codex",
+            "role": "subagent",
+            "execution_mode": "app-server",
+            "codex_home": sym_state_home.display().to_string(),
+            "session_roles": { "th-w": "worker" },
+        })
+        .to_string(),
+    )
+    .unwrap();
+    symlink(&real_state, sym_state_home.join(".mpa-runtime-state.json")).unwrap();
+
+    let sym_nonce_home = ws.root.join("sym-nonce-home");
+    fs::create_dir_all(&sym_nonce_home).unwrap();
+    let real_nonce_cache = ws.root.join("external-nonce.json");
+    // Precompute matching sha256("${nonce}\0${agentId}\0${projectName}\0captain") inside JS below
+    let script = r#"
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+
+const mod = await import(pathToFileURL(process.argv[1]).href);
+const root = process.argv[2];
+const symStateHome = process.argv[3];
+const symNonceHome = process.argv[4];
+const realNonceCache = process.argv[5];
+
+// 1a. Valid-target symlink .mpa-runtime-state.json MUST be rejected (status: "invalid" + PreToolUse deny)
+const inspected = mod.inspectRuntimeState(symStateHome);
+assert.equal(inspected.status, "invalid");
+assert.match(inspected.reason ?? "", /symlink|regular file/i);
+const symStateRes = await mod.handleHookInput(
+  { hook_event_name: "PreToolUse", session_id: "th-w", tool_name: "apply_patch" },
+  { env: { CODEX_HOME: symStateHome } }
+);
+assert.equal(symStateRes.hookSpecificOutput.permissionDecision, "deny");
+const symStateSs = await mod.handleHookInput(
+  { hook_event_name: "SessionStart" },
+  { env: { CODEX_HOME: symStateHome } }
+);
+assert.equal(symStateSs.hookSpecificOutput.hookEventName, "SessionStart");
+assert.match(symStateSs.hookSpecificOutput.additionalContext ?? "", /failed|symlinks rejected/i);
+
+// 1b. Valid-target symlink .mpa-verified-nonce.json MUST NOT satisfy nonce cache (falls through and denies)
+const digest = createHash("sha256").update(["forged-nonce", "1", "proj-g1", "captain"].join("\x00")).digest("hex");
+fs.writeFileSync(realNonceCache, JSON.stringify({
+  valid: true,
+  digest,
+  role: "captain",
+  agent_id: "1",
+  project_name: "proj-g1",
+  verified_at_ms: Date.now(),
+}));
+fs.symlinkSync(realNonceCache, path.join(symNonceHome, ".mpa-verified-nonce.json"));
+const symNonceRes = await mod.handleHookInput(
+  { hook_event_name: "PreToolUse", tool_name: "mcp__agent_channel__send" },
+  { env: { CODEX_HOME: symNonceHome, MPA_SESSION_NONCE: "forged-nonce", AGENT_CHANNEL_ID: "1", MPA_PROJECT_NAME: "proj-g1" } }
+);
+assert.equal(symNonceRes.hookSpecificOutput.permissionDecision, "deny");
+
+// 2. MPA_SUBAGENT_ROLE fallback gating: app-server / omitted MUST fail closed to reader; headless honors it
+const makeStateHome = (name, extra) => {
+  const dir = path.join(root, name);
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, ".mpa-runtime-state.json"), JSON.stringify({
+    version: 1,
+    verified: true,
+    harness: "codex",
+    role: "subagent",
+    codex_home: dir,
+    session_roles: { "th-r": "reader" },
+    ...extra,
+  }));
+  return dir;
+};
+
+const appServerHome = makeStateHome("app-server-home", { execution_mode: "app-server" });
+const appUnknownPatch = await mod.handleHookInput(
+  { hook_event_name: "PreToolUse", session_id: "unknown-thread", tool_name: "apply_patch" },
+  { env: { CODEX_HOME: appServerHome, MPA_SUBAGENT_ROLE: "worker" } }
+);
+assert.equal(appUnknownPatch.hookSpecificOutput.permissionDecision, "deny");
+const appUnknownRead = await mod.handleHookInput(
+  { hook_event_name: "PreToolUse", session_id: "unknown-thread", tool_name: "read_file" },
+  { env: { CODEX_HOME: appServerHome, MPA_SUBAGENT_ROLE: "worker" } }
+);
+assert.equal(appUnknownRead.hookSpecificOutput.permissionDecision, "allow");
+
+const omittedModeHome = makeStateHome("omitted-mode-home", {});
+const omittedUnknownPatch = await mod.handleHookInput(
+  { hook_event_name: "PreToolUse", session_id: "unknown-thread", tool_name: "apply_patch" },
+  { env: { CODEX_HOME: omittedModeHome, MPA_SUBAGENT_ROLE: "worker" } }
+);
+assert.equal(omittedUnknownPatch.hookSpecificOutput.permissionDecision, "deny");
+
+const headlessHome = makeStateHome("headless-home", { execution_mode: "headless" });
+const hlUnmappedPatch = await mod.handleHookInput(
+  { hook_event_name: "PreToolUse", session_id: "unknown-hl-thread", tool_name: "apply_patch" },
+  { env: { CODEX_HOME: headlessHome, MPA_SUBAGENT_ROLE: "worker" } }
+);
+assert.equal(hlUnmappedPatch.hookSpecificOutput.permissionDecision, "allow");
+const hlMappedReader = await mod.handleHookInput(
+  { hook_event_name: "PreToolUse", session_id: "th-r", tool_name: "apply_patch" },
+  { env: { CODEX_HOME: headlessHome, MPA_SUBAGENT_ROLE: "worker" } }
+);
+assert.equal(hlMappedReader.hookSpecificOutput.permissionDecision, "deny");
+
+// 3. Tool & prefix table parity with host.rs / agy
+assert.equal(mod.evaluateCodexToolPolicy("subagent", "reader", "mcp_mpa_read_read_file").allow, true);
+assert.equal(
+  mod.evaluateCodexToolPolicy("subagent", "reader", "mcp__agent_channel_exec_agent_channel_exec__bash_status").allow,
+  true
+);
+assert.equal(
+  mod.evaluateCodexToolPolicy("subagent", "reader", "mcp_agent_channel_exec_bash_start").allow,
+  false
+);
+assert.equal(mod.evaluateCodexToolPolicy("subagent", "worker", "file_change").allow, true);
+assert.equal(mod.evaluateCodexToolPolicy("subagent", "reader", "file_change").allow, false);
+for (const capTool of ["memory_add_messages", "memory_delete", "task_list", "skill_crystallize"]) {
+  assert.equal(
+    mod.evaluateCodexToolPolicy("captain", null, capTool).allow,
+    true,
+    `captain must allow ${capTool}`
+  );
+  assert.equal(
+    mod.evaluateCodexToolPolicy("captain", null, `mcp_agent_channel_${capTool}`).allow,
+    true,
+    `captain must allow mcp_agent_channel_${capTool}`
+  );
+}
+assert.equal(
+  mod.evaluateCodexToolPolicy("captain", null, "mcp__agent_channel__unknown_tool").allow,
+  false
+);
+"#;
+
+    let out = Command::new(&node_bin)
+        .args(["--input-type=module", "-e", script])
+        .arg(&hook_mjs)
+        .arg(&ws.root)
+        .arg(&sym_state_home)
+        .arg(&sym_nonce_home)
+        .arg(&real_nonce_cache)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "G1 Codex hook Tier-5 probe failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[tokio::test]
+async fn codex_host_ignores_late_turn_started_after_turn_completed() {
+    let _env_lock = ENV_LOCK.lock().await;
+    let mut env = EnvGuard::new();
+    let ws = TempWorkspace::new("codex-t5-g5");
+    init_git_repo(&ws.repo_dir());
+
+    let src_codex = ws.root.join("src-codex-home");
+    fs::create_dir_all(&src_codex).unwrap();
+    fs::write(src_codex.join("auth.json"), "{\"token\":\"ok\"}\n").unwrap();
+
+    let interrupt_log = ws.root.join("interrupts.jsonl");
+    let node_bin = find_node_bin();
+    let fake_bin = ws.root.join("bin");
+    fs::create_dir_all(&fake_bin).unwrap();
+    let fake_codex = fake_bin.join("codex");
+    write_executable(
+        &fake_codex,
+        &format!(
+            r#"#!{node_bin}
+import fs from "node:fs";
+import {{ createInterface }} from "node:readline";
+const logPath = {log_path};
+const rl = createInterface({{ input: process.stdin, crlfDelay: Infinity }});
+const emit = (o) => process.stdout.write(JSON.stringify(o) + "\n");
+let turnNo = 0;
+rl.on("line", (line) => {{
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {{
+    emit({{ id: msg.id, result: {{ userAgent: "mock-codex-g5" }} }});
+    return;
+  }}
+  if (msg.method === "initialized") return;
+  if (msg.method === "thread/start" || msg.method === "thread/resume") {{
+    emit({{ id: msg.id, result: {{ thread: {{ id: "thr-g5" }} }} }});
+    return;
+  }}
+  if (msg.method === "turn/start") {{
+    turnNo += 1;
+    const tid = `turn-${{turnNo}}`;
+    emit({{ id: msg.id, result: {{ turn: {{ id: tid }} }} }});
+    if (turnNo === 1) {{
+      // Complete turn-1 immediately, then emit a delayed/stale turn/started for turn-1
+      emit({{ method: "item/agentMessage/delta", params: {{ threadId: "thr-g5", delta: "fast-1" }} }});
+      emit({{ method: "turn/completed", params: {{ threadId: "thr-g5", turn: {{ id: tid, status: "completed" }} }} }});
+      setTimeout(() => {{
+        emit({{ method: "turn/started", params: {{ threadId: "thr-g5", turn: {{ id: tid }} }} }});
+      }}, 30);
+    }} else {{
+      // Stay in progress for turn-2 until turn/interrupt arrives
+      emit({{ method: "turn/started", params: {{ threadId: "thr-g5", turn: {{ id: tid }} }} }});
+      emit({{ method: "item/agentMessage/delta", params: {{ threadId: "thr-g5", delta: "active-2" }} }});
+    }}
+    return;
+  }}
+  if (msg.method === "turn/interrupt") {{
+    fs.appendFileSync(logPath, JSON.stringify(msg.params ?? {{}}) + "\n");
+    emit({{ id: msg.id, result: {{}} }});
+    emit({{ method: "turn/completed", params: {{ threadId: "thr-g5", turn: {{ id: msg.params?.turnId, status: "interrupted" }} }} }});
+    return;
+  }}
+}});
+"#,
+            log_path = serde_json::to_string(&interrupt_log.display().to_string()).unwrap(),
+        ),
+    );
+
+    env.set("MPA_CODEX_SOURCE_HOME", src_codex.to_str().unwrap());
+    env.set("MPA_CODEX_BIN", fake_codex.to_str().unwrap());
+    env.remove("MPA_FORCE_HEADLESS");
+
+    let host = CodexHost::new(HostRole::Subagent);
+    let mut rx = host.subscribe_events();
+    let cfg = HostConfig {
+        harness: HarnessKind::Codex,
+        role: HostRole::Subagent,
+        agent_id: "1".into(),
+        project: "proj-g5".into(),
+        working_dir: ws.repo_dir(),
+        state_dir: ws.state_dir(),
+        data_dir: ws.data_dir(),
+        model: None,
+        sub_model: None,
+        session_nonce: None,
+        daemon_api_base: None,
+        admin_socket: None,
+        admin_token: None,
+        mcp_bin: PathBuf::from(env!("CARGO_BIN_EXE_agent-channel")),
+        exec_socket: Some(ws.state_dir().join("exec.sock")),
+        channel_env: BTreeMap::new(),
+    };
+    let info = host.start_host(&cfg).await.unwrap();
+    assert_eq!(info.mode, HostExecutionMode::Multiplexed);
+
+    host.start_session(&SessionSpec {
+        session_id: "sub-g5".into(),
+        role: HostRole::Subagent,
+        subagent_role: Some(SubagentRole::Reader),
+        model: None,
+        system_prompt: "sys".into(),
+        initial_prompt: "turn 1".into(),
+        working_dir: ws.repo_dir(),
+        resume_from: None,
+    })
+    .await
+    .unwrap();
+
+    // Wait for turn-1 completion, then wait past the 30ms delayed turn/started(turn-1)
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    let mut got_fast_1 = false;
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(Ok(HostEvent::Completed { output, .. })) =
+            tokio::time::timeout(Duration::from_millis(100), rx.recv()).await
+        {
+            if output == "fast-1" {
+                got_fast_1 = true;
+                break;
+            }
+        }
+    }
+    assert!(got_fast_1, "expected turn-1 completion");
+    tokio::time::sleep(Duration::from_millis(90)).await;
+
+    // Calling cancel_session while idle MUST NOT send turn/interrupt for stale turn-1
+    host.cancel_session("sub-g5").await.unwrap();
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    let log_before = fs::read_to_string(&interrupt_log).unwrap_or_default();
+    assert!(
+        log_before.trim().is_empty(),
+        "stale turn/started resurrected turn-1 and triggered turn/interrupt: {log_before}"
+    );
+
+    // Starting turn-2 and cancelling it MUST interrupt turn-2 (never turn-1)
+    host.send_prompt("sub-g5", "turn 2").await.unwrap();
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    host.cancel_session("sub-g5").await.unwrap();
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    let log_after = fs::read_to_string(&interrupt_log).unwrap_or_default();
+    let lines: Vec<Value> = log_after
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(
+        lines.len(),
+        1,
+        "expected exactly one interrupt: {log_after}"
+    );
+    assert_eq!(lines[0]["turnId"], "turn-2");
+
+    host.stop_host().await.unwrap();
+}

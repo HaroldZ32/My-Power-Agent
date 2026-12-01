@@ -828,6 +828,40 @@ fn parse_optional_bound(
     }
 }
 
+fn read_bounded_line(
+    reader: &mut StdBufReader<File>,
+    buf: &mut Vec<u8>,
+    max_bytes: usize,
+) -> io::Result<(bool, bool)> {
+    buf.clear();
+    loop {
+        let avail = reader.fill_buf()?;
+        if avail.is_empty() {
+            return Ok((buf.is_empty(), false));
+        }
+        let remaining = max_bytes.saturating_sub(buf.len());
+        if remaining == 0 {
+            return Ok((false, true));
+        }
+        if let Some(pos) = avail.iter().position(|&b| b == b'\n') {
+            let take = (pos + 1).min(remaining);
+            buf.extend_from_slice(&avail[..take]);
+            reader.consume(take);
+            if take < pos + 1 {
+                return Ok((false, true));
+            }
+            return Ok((false, false));
+        }
+        let take = avail.len().min(remaining);
+        buf.extend_from_slice(&avail[..take]);
+        reader.consume(take);
+        if buf.len() >= max_bytes {
+            let more = !reader.fill_buf()?.is_empty();
+            return Ok((false, more));
+        }
+    }
+}
+
 fn fs_read_call(root: &FsReadRoot, name: &str, args: Value) -> Value {
     match name {
         "read_file" => {
@@ -881,42 +915,127 @@ fn fs_read_call(root: &FsReadRoot, name: &str, args: Value) -> Value {
             let mut reader = StdBufReader::new(file);
             let mut line_buf = Vec::new();
             let mut total_lines = 0usize;
+            let mut bytes_scanned_after_end = 0usize;
             let mut out = String::new();
             let mut truncated = false;
             let mut last_included_line = start_line.saturating_sub(1);
             loop {
-                line_buf.clear();
-                let n = match reader.read_until(b'\n', &mut line_buf) {
-                    Ok(n) => n,
-                    Err(e) => {
-                        return fs_read_error("io_error", format!("read '{rel}' failed: {e}"))
+                if total_lines + 1 < start_line {
+                    let mut saw_any = false;
+                    let mut saw_nl = false;
+                    loop {
+                        let avail = match reader.fill_buf() {
+                            Ok(b) => b,
+                            Err(e) => {
+                                return fs_read_error(
+                                    "io_error",
+                                    format!("read '{rel}' failed: {e}"),
+                                )
+                            }
+                        };
+                        if avail.is_empty() {
+                            break;
+                        }
+                        saw_any = true;
+                        if let Some(pos) = avail.iter().position(|&b| b == b'\n') {
+                            reader.consume(pos + 1);
+                            saw_nl = true;
+                            break;
+                        }
+                        let len = avail.len();
+                        reader.consume(len);
                     }
-                };
-                if n == 0 {
+                    if !saw_any {
+                        break;
+                    }
+                    total_lines += 1;
+                    if !saw_nl {
+                        break;
+                    }
+                    continue;
+                }
+                if end_line.is_some_and(|end| total_lines >= end) {
+                    let mut saw_any = false;
+                    let mut saw_nl = false;
+                    let mut exceeded_scan = false;
+                    loop {
+                        if bytes_scanned_after_end >= MAX_GREP_FILE_BYTES as usize {
+                            exceeded_scan = true;
+                            break;
+                        }
+                        let avail = match reader.fill_buf() {
+                            Ok(b) => b,
+                            Err(e) => {
+                                return fs_read_error(
+                                    "io_error",
+                                    format!("read '{rel}' failed: {e}"),
+                                )
+                            }
+                        };
+                        if avail.is_empty() {
+                            break;
+                        }
+                        saw_any = true;
+                        if let Some(pos) = avail.iter().position(|&b| b == b'\n') {
+                            bytes_scanned_after_end += pos + 1;
+                            reader.consume(pos + 1);
+                            saw_nl = true;
+                            break;
+                        }
+                        let len = avail.len();
+                        bytes_scanned_after_end += len;
+                        reader.consume(len);
+                    }
+                    if exceeded_scan || !saw_any {
+                        break;
+                    }
+                    total_lines += 1;
+                    if !saw_nl {
+                        break;
+                    }
+                    continue;
+                }
+
+                let remaining_budget = MAX_FS_READ_BYTES.saturating_sub(out.len());
+                let read_cap = remaining_budget.saturating_add(4);
+                let (hit_eof, hit_cap) =
+                    match read_bounded_line(&mut reader, &mut line_buf, read_cap) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            return fs_read_error("io_error", format!("read '{rel}' failed: {e}"))
+                        }
+                    };
+                if hit_eof {
                     break;
                 }
                 total_lines += 1;
-                if total_lines < start_line {
-                    continue;
-                }
-                if end_line.is_some_and(|end| total_lines > end) {
-                    continue;
-                }
-                if truncated {
-                    continue;
-                }
-                let Ok(text) = std::str::from_utf8(&line_buf) else {
-                    return fs_read_error(
-                        "binary_or_non_utf8_file",
-                        format!("'{rel}' is not valid UTF-8 text"),
-                    );
+                let valid_text = match std::str::from_utf8(&line_buf) {
+                    Ok(s) => s,
+                    Err(e) if hit_cap && e.error_len().is_none() && e.valid_up_to() > 0 => {
+                        std::str::from_utf8(&line_buf[..e.valid_up_to()]).unwrap()
+                    }
+                    Err(_) => {
+                        return fs_read_error(
+                            "binary_or_non_utf8_file",
+                            format!("'{rel}' is not valid UTF-8 text"),
+                        );
+                    }
                 };
-                if out.len() + text.len() > MAX_FS_READ_BYTES {
+                if !hit_cap && out.len() + valid_text.len() <= MAX_FS_READ_BYTES {
+                    out.push_str(valid_text);
+                    last_included_line = total_lines;
+                } else {
+                    if out.is_empty() {
+                        let mut cut = valid_text.len().min(MAX_FS_READ_BYTES);
+                        while cut > 0 && !valid_text.is_char_boundary(cut) {
+                            cut -= 1;
+                        }
+                        out.push_str(&valid_text[..cut]);
+                        last_included_line = total_lines;
+                    }
                     truncated = true;
-                    continue;
+                    break;
                 }
-                out.push_str(text);
-                last_included_line = total_lines;
             }
             json!({
                 "ok": true,

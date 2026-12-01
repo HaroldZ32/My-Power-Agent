@@ -111,9 +111,13 @@ struct MockBehavior {
     fail_cold_after_cancel: bool,
     fail_start_host: bool,
     fail_next_send_prompt: bool,
+    fail_next_send_prompt_session_not_found: bool,
     send_prompt_delay_ms: Option<u64>,
     auto_complete_initial: bool,
     auto_complete_prompts: bool,
+    sync_complete_on_send_prompt: bool,
+    on_send_prompt_hook: Option<Arc<dyn Fn() + Send + Sync>>,
+    on_resume_session_hook: Option<Arc<dyn Fn() + Send + Sync>>,
     subagent_start_session_delay_ms: Option<u64>,
     complete_subagent_during_start: bool,
     complete_subagent_no_sleep: bool,
@@ -332,7 +336,14 @@ impl HarnessHost for MockHarnessHost {
                 external_id.map(str::to_owned),
                 prompt.to_owned(),
             ));
-            if self.ctrl.behavior.lock().unwrap().fail_resume_session {
+            let (fail_resume, resume_hook) = {
+                let mut b = self.ctrl.behavior.lock().unwrap();
+                (b.fail_resume_session, b.on_resume_session_hook.take())
+            };
+            if let Some(hook) = resume_hook {
+                hook();
+            }
+            if fail_resume {
                 return Err(HostError::ExecutionFailed("injected resume failure".into()));
             }
             Ok(SessionStartInfo {
@@ -351,22 +362,51 @@ impl HarnessHost for MockHarnessHost {
             if let Some(ms) = delay_ms {
                 tokio::time::sleep(Duration::from_millis(ms)).await;
             }
-            let auto_complete = {
+            let (auto_complete, sync_complete, send_hook) = {
                 let mut b = self.ctrl.behavior.lock().unwrap();
+                let hook = b.on_send_prompt_hook.take();
+                if b.fail_next_send_prompt_session_not_found {
+                    b.fail_next_send_prompt_session_not_found = false;
+                    drop(b);
+                    if let Some(cb) = hook {
+                        cb();
+                    }
+                    return Err(HostError::SessionNotFound(
+                        "injected session not found".into(),
+                    ));
+                }
                 if b.fail_next_send_prompt {
                     b.fail_next_send_prompt = false;
+                    drop(b);
+                    if let Some(cb) = hook {
+                        cb();
+                    }
                     return Err(HostError::ExecutionFailed(
                         "injected transient send_prompt failure".into(),
                     ));
                 }
-                b.auto_complete_prompts
+                (
+                    b.auto_complete_prompts,
+                    b.sync_complete_on_send_prompt,
+                    hook,
+                )
             };
+            if let Some(cb) = send_hook {
+                cb();
+            }
             self.ctrl
                 .sent_prompts
                 .lock()
                 .unwrap()
                 .push((session_id.to_owned(), prompt.to_owned()));
-            if auto_complete {
+            if sync_complete {
+                let _ = self.events.send(HostEvent::Completed {
+                    session_id: session_id.to_owned(),
+                    output: "sync completed".into(),
+                    external_session_id: None,
+                });
+                tokio::task::yield_now().await;
+            } else if auto_complete {
                 let ev_tx = self.events.clone();
                 let sid = session_id.to_owned();
                 tokio::spawn(async move {
@@ -3656,4 +3696,188 @@ async fn prompts_and_subagent_isolation_enforce_workspace_and_default_cwd() {
     )
     .unwrap();
     assert!(dsh_patch.contains("MPA_EXEC_DEFAULT_CWD"));
+}
+
+#[tokio::test]
+async fn captain_wakeup_sync_completion_does_not_overwrite_idle_back_to_running() {
+    let h = RuntimeTestHarness::start("g3-sync-complete", WatchdogConfig::default(), false).await;
+    let ctrl = MockHostController::new();
+    {
+        let mut b = ctrl.behavior.lock().unwrap();
+        b.auto_complete_initial = true;
+        b.sync_complete_on_send_prompt = true;
+    }
+    h.hooks
+        .register_host_override(HarnessKind::Pi, ctrl.builder(HarnessKind::Pi));
+
+    init_git_repo(&h.ws.repo_dir());
+    h.cp.create_project("proj-g3a", &h.ws.repo_dir(), false)
+        .await
+        .unwrap();
+    h.cp.spawn_agent("1", "Cap").await.unwrap();
+    h.cp.hire_agent(HireAgentRequest {
+        agent_id: "1".into(),
+        project_name: "proj-g3a".into(),
+        harness: HarnessKind::Pi,
+        is_leader: true,
+        role: "leader".into(),
+        model: Some("m1".into()),
+        sub_model: Some("m2".into()),
+    })
+    .await
+    .unwrap();
+
+    // Wait for initial turn completion -> idle
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        if h.cp.get_agent("1").await.unwrap().lifecycle_status == "idle" {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for initial idle"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    for i in 0..5 {
+        h.cp.send_human_message(
+            "proj-g3a",
+            &format!("req-sync-{i}"),
+            json!({"text": format!("ping {i}")}),
+        )
+        .await
+        .unwrap();
+        let wait_dl = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let prompts = ctrl.sent_prompts.lock().unwrap().len();
+            let status = h.cp.get_agent("1").await.unwrap().lifecycle_status;
+            if prompts > i && status == "idle" {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < wait_dl,
+                "agent stuck in lifecycle_status={status} after synchronous completion on iter {i}"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn captain_wakeup_session_not_found_deferred_transitions_running_to_idle() {
+    for pause_on_resume in [false, true] {
+        let label = if pause_on_resume {
+            "g3-snf-resume-def"
+        } else {
+            "g3-snf-send-def"
+        };
+        let proj = if pause_on_resume {
+            "proj-g3b"
+        } else {
+            "proj-g3c"
+        };
+        let h = RuntimeTestHarness::start(label, WatchdogConfig::default(), false).await;
+        let ctrl = MockHostController::new();
+        {
+            let mut b = ctrl.behavior.lock().unwrap();
+            b.auto_complete_initial = true;
+            b.auto_complete_prompts = true;
+        }
+        h.hooks
+            .register_host_override(HarnessKind::Pi, ctrl.builder(HarnessKind::Pi));
+
+        init_git_repo(&h.ws.repo_dir());
+        h.cp.create_project(proj, &h.ws.repo_dir(), false)
+            .await
+            .unwrap();
+        h.cp.spawn_agent("1", "Cap").await.unwrap();
+        h.cp.hire_agent(HireAgentRequest {
+            agent_id: "1".into(),
+            project_name: proj.into(),
+            harness: HarnessKind::Pi,
+            is_leader: true,
+            role: "leader".into(),
+            model: Some("m1".into()),
+            sub_model: Some("m2".into()),
+        })
+        .await
+        .unwrap();
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            if h.cp.get_agent("1").await.unwrap().lifecycle_status == "idle" {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for initial idle"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        let hooks = h.hooks.clone();
+        let proj_owned = proj.to_owned();
+        let hook_fired = Arc::new(tokio::sync::Notify::new());
+        let hook_fired_tx = hook_fired.clone();
+        let hook_fn: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            let _ = hooks.on_project_paused(&proj_owned);
+            hook_fired_tx.notify_one();
+        });
+        {
+            let mut b = ctrl.behavior.lock().unwrap();
+            b.fail_next_send_prompt_session_not_found = true;
+            if pause_on_resume {
+                b.fail_resume_session = true;
+                b.on_resume_session_hook = Some(hook_fn);
+            } else {
+                b.on_send_prompt_hook = Some(hook_fn);
+            }
+        }
+
+        h.cp.send_human_message(proj, "req-snf", json!({"text": "deferred prompt"}))
+            .await
+            .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(2), hook_fired.notified())
+            .await
+            .expect("timed out waiting for SessionNotFound / pause hook to fire");
+
+        // Must transition back to "idle" instead of leaking "running" in SQLite
+        let idle_dl = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let st = h.cp.get_agent("1").await.unwrap().lifecycle_status;
+            if st == "idle" {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < idle_dl,
+                "lifecycle_status leaked as '{st}' after SessionNotFound -> Deferred (pause_on_resume={pause_on_resume})"
+            );
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+
+        // Unpause and ensure the deferred prompt is still queued and gets delivered cleanly
+        ctrl.behavior.lock().unwrap().fail_resume_session = false;
+        h.hooks.on_project_resumed(proj).unwrap();
+
+        let deliver_dl = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            let delivered = ctrl
+                .sent_prompts
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(_, p)| p.contains("deferred prompt"));
+            let st = h.cp.get_agent("1").await.unwrap().lifecycle_status;
+            if delivered && st == "idle" {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deliver_dl,
+                "deferred prompt did not deliver after resume (delivered={delivered}, status={st})"
+            );
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    }
 }

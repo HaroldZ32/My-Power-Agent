@@ -3859,10 +3859,15 @@ pub(crate) async fn deliver_claimed_or_queued_captain_prompts(
                 if host_still_valid {
                     if let Some(cp_handle) = cp {
                         if turn_still_active {
+                            let next_st = if marked_running {
+                                None
+                            } else {
+                                Some("running")
+                            };
                             let _ = cp_handle
                                 .update_agent_host_runtime_if_active(
                                     agent_id,
-                                    Some("running"),
+                                    next_st,
                                     None,
                                     None,
                                     None,
@@ -3911,6 +3916,9 @@ pub(crate) async fn deliver_claimed_or_queued_captain_prompts(
                             if let Some(wd) = watchdog {
                                 wd.set_captain_turn_active(agent_id, false, None);
                             }
+                            if marked_running {
+                                mark_captain_idle_if_active(cp, agent_id).await;
+                            }
                         }
                         return;
                     }
@@ -3954,6 +3962,9 @@ pub(crate) async fn deliver_claimed_or_queued_captain_prompts(
                                 if clear_watchdog_turn {
                                     if let Some(wd) = watchdog {
                                         wd.set_captain_turn_active(agent_id, false, None);
+                                    }
+                                    if marked_running {
+                                        mark_captain_idle_if_active(cp, agent_id).await;
                                     }
                                 }
                                 return;
@@ -4010,7 +4021,7 @@ pub(crate) async fn deliver_claimed_or_queued_captain_prompts(
                                 }
                             }
                             if let Some(cp_handle) = cp {
-                                let next_st = if turn_still_active {
+                                let next_st = if turn_still_active && !marked_running {
                                     Some("running")
                                 } else {
                                     None
@@ -4028,6 +4039,9 @@ pub(crate) async fn deliver_claimed_or_queued_captain_prompts(
                                         Some(now_ms()),
                                     )
                                     .await;
+                                if !turn_still_active && marked_running {
+                                    mark_captain_idle_if_active(Some(cp_handle), agent_id).await;
+                                }
                             }
                             return;
                         }

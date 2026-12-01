@@ -541,27 +541,29 @@ impl ExecManager {
         let cwd = match req.cwd {
             Some(path) => validate_cwd_dir(path)?,
             None => {
-                if let Some(env_cwd) =
-                    std::env::var_os("MPA_EXEC_DEFAULT_CWD").filter(|v| !v.is_empty())
-                {
-                    validate_cwd_dir(PathBuf::from(env_cwd))?
+                let hook_ws = if let Some(ref owner_id) = req.owner_agent_id {
+                    self.inner
+                        .hook
+                        .resolve_agent_workspace(owner_id, req.project_name.as_deref())
+                        .await
+                        .ok()
+                        .flatten()
+                        .filter(|p| p.is_dir())
                 } else {
-                    let hook_ws = if let Some(ref owner_id) = req.owner_agent_id {
-                        self.inner
-                            .hook
-                            .resolve_agent_workspace(owner_id, req.project_name.as_deref())
-                            .await
-                            .ok()
-                            .flatten()
-                            .filter(|p| p.is_dir())
-                    } else {
-                        None
-                    };
-                    match hook_ws {
-                        Some(ws) => ws,
-                        None => std::env::current_dir().map_err(|e| {
-                            ExecError::Io(format!("failed to determine current directory: {e}"))
-                        })?,
+                    None
+                };
+                match hook_ws {
+                    Some(ws) => ws,
+                    None => {
+                        if let Some(env_cwd) =
+                            std::env::var_os("MPA_EXEC_DEFAULT_CWD").filter(|v| !v.is_empty())
+                        {
+                            validate_cwd_dir(PathBuf::from(env_cwd))?
+                        } else {
+                            std::env::current_dir().map_err(|e| {
+                                ExecError::Io(format!("failed to determine current directory: {e}"))
+                            })?
+                        }
                     }
                 }
             }
