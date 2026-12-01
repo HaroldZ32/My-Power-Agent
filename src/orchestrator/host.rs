@@ -1,5 +1,6 @@
 use crate::control_plane::{ControlPlaneHandle, ProjectEvent};
 use crate::memory::config::{ensure_private_dir, validate_ai_agent_id};
+use crate::orchestrator::codex::CodexHost;
 use crate::orchestrator::dsh::DshHost;
 use crate::orchestrator::exec::ExecManager;
 use crate::orchestrator::pi::PiHost;
@@ -22,12 +23,12 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock, RwLock as StdRwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
-use tokio::sync::{broadcast, oneshot, watch, Mutex as AsyncMutex};
+use tokio::sync::{broadcast, mpsc, oneshot, watch, Mutex as AsyncMutex, RwLock as AsyncRwLock};
 
 pub type HostFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, HostError>> + Send + 'a>>;
 
@@ -276,20 +277,21 @@ impl ApprovalDecision {
 
 fn normalize_tool_name(raw: &str) -> String {
     let trimmed = raw.trim().to_ascii_lowercase();
-    if let Some(stripped) = trimmed.strip_prefix("mcp__agent-channel__") {
-        return stripped.to_owned();
-    }
-    if let Some(stripped) = trimmed.strip_prefix("mcp__agent_channel__") {
-        return stripped.to_owned();
-    }
-    if let Some(stripped) = trimmed.strip_prefix("mcp__agent-channel-exec__") {
-        return stripped.to_owned();
-    }
-    if let Some(stripped) = trimmed.strip_prefix("agent-channel:") {
-        return stripped.to_owned();
-    }
-    if let Some(stripped) = trimmed.strip_prefix("agent-channel-exec:") {
-        return stripped.to_owned();
+    for prefix in [
+        "mcp__agent-channel__",
+        "mcp__agent_channel__",
+        "mcp__agent-channel-exec__",
+        "mcp__agent_channel_exec__",
+        "mcp__mpa_exec__",
+        "mcp__mpa-exec__",
+        "agent-channel:",
+        "agent-channel-exec:",
+        "mpa_exec:",
+        "mpa-exec:",
+    ] {
+        if let Some(stripped) = trimmed.strip_prefix(prefix) {
+            return stripped.to_owned();
+        }
     }
     trimmed
 }
@@ -305,6 +307,9 @@ pub fn evaluate_tool_approval(
         "bash"
             | "sh"
             | "shell"
+            | "shell_command"
+            | "local_shell"
+            | "write_stdin"
             | "run_command"
             | "exec_command"
             | "pwsh"
@@ -487,6 +492,7 @@ pub fn evaluate_tool_approval(
 }
 
 struct HeadlessChildHandle {
+    seq: u64,
     pgid: i32,
     cancel_tx: Option<oneshot::Sender<()>>,
 }
@@ -494,7 +500,33 @@ struct HeadlessChildHandle {
 pub struct HeadlessFallback {
     events: broadcast::Sender<HostEvent>,
     children: Arc<AsyncMutex<HashMap<String, HeadlessChildHandle>>>,
+    active_pgids: Arc<StdMutex<HashSet<i32>>>,
     alive: Arc<AtomicBool>,
+    spawn_gate: Arc<AsyncRwLock<()>>,
+    next_seq: AtomicU64,
+}
+
+impl Drop for HeadlessFallback {
+    fn drop(&mut self) {
+        self.alive.store(false, Ordering::SeqCst);
+        if let Ok(mut guard) = self.children.try_lock() {
+            for (_, mut h) in guard.drain() {
+                if let Some(tx) = h.cancel_tx.take() {
+                    let _ = tx.send(());
+                }
+            }
+        }
+        if let Ok(mut pgids) = self.active_pgids.lock() {
+            for pgid in pgids.drain() {
+                if pgid > 1 {
+                    unsafe {
+                        libc::kill(-pgid, libc::SIGTERM);
+                        libc::kill(-pgid, libc::SIGKILL);
+                    }
+                }
+            }
+        }
+    }
 }
 
 impl HeadlessFallback {
@@ -502,8 +534,30 @@ impl HeadlessFallback {
         Self {
             events,
             children: Arc::new(AsyncMutex::new(HashMap::new())),
+            active_pgids: Arc::new(StdMutex::new(HashSet::new())),
             alive: Arc::new(AtomicBool::new(true)),
+            spawn_gate: Arc::new(AsyncRwLock::new(())),
+            next_seq: AtomicU64::new(0),
         }
+    }
+
+    pub fn mark_alive(&self) {
+        self.alive.store(true, Ordering::SeqCst);
+    }
+
+    pub fn is_alive(&self) -> bool {
+        self.alive.load(Ordering::SeqCst)
+    }
+
+    fn emit_event(
+        events: &broadcast::Sender<HostEvent>,
+        observer: Option<&mpsc::UnboundedSender<HostEvent>>,
+        ev: HostEvent,
+    ) {
+        if let Some(obs) = observer {
+            let _ = obs.send(ev.clone());
+        }
+        let _ = events.send(ev);
     }
 
     pub async fn spawn_session_process(
@@ -515,7 +569,34 @@ impl HeadlessFallback {
         extra_env: &[(String, String)],
         stdin_payload: Option<Vec<u8>>,
     ) -> Result<u32, HostError> {
+        self.spawn_session_process_with_observer(
+            config,
+            session_id,
+            program,
+            args,
+            extra_env,
+            stdin_payload,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn spawn_session_process_with_observer(
+        &self,
+        config: &HostConfig,
+        session_id: &str,
+        program: &Path,
+        args: &[String],
+        extra_env: &[(String, String)],
+        stdin_payload: Option<Vec<u8>>,
+        observer: Option<mpsc::UnboundedSender<HostEvent>>,
+    ) -> Result<u32, HostError> {
         config.validate()?;
+        if !self.alive.load(Ordering::SeqCst) {
+            return Err(HostError::HostStopped("headless fallback stopped".into()));
+        }
+
         let mut cmd = Command::new(program);
         cmd.args(args)
             .current_dir(&config.working_dir)
@@ -558,6 +639,11 @@ impl HeadlessFallback {
             cmd.env(k, v);
         }
 
+        let spawn_guard = self.spawn_gate.read().await;
+        if !self.alive.load(Ordering::SeqCst) {
+            return Err(HostError::HostStopped("headless fallback stopped".into()));
+        }
+
         let mut child = cmd
             .spawn()
             .map_err(|e| HostError::SpawnFailed(format!("headless spawn failed: {e}")))?;
@@ -565,6 +651,31 @@ impl HeadlessFallback {
             .id()
             .ok_or_else(|| HostError::SpawnFailed("headless child exited immediately".into()))?;
         let pgid = i32::try_from(pid).unwrap_or(-1);
+        if pgid > 1 {
+            if let Ok(mut pgids) = self.active_pgids.lock() {
+                pgids.insert(pgid);
+            }
+        }
+
+        if !self.alive.load(Ordering::SeqCst) {
+            drop(spawn_guard);
+            if pgid > 1 {
+                unsafe {
+                    libc::kill(-pgid, libc::SIGKILL);
+                }
+            }
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            if pgid > 1 {
+                if let Ok(mut pgids) = self.active_pgids.lock() {
+                    pgids.remove(&pgid);
+                }
+            }
+            return Err(HostError::HostStopped(
+                "headless fallback stopped during spawn".into(),
+            ));
+        }
+        drop(spawn_guard);
 
         if let Some(payload) = stdin_payload {
             if let Some(mut stdin) = child.stdin.take() {
@@ -576,11 +687,31 @@ impl HeadlessFallback {
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
         let (cancel_tx, mut cancel_rx) = oneshot::channel();
+        let my_seq = self.next_seq.fetch_add(1, Ordering::Relaxed) + 1;
         {
             let mut guard = self.children.lock().await;
+            if !self.alive.load(Ordering::SeqCst) {
+                drop(guard);
+                if pgid > 1 {
+                    unsafe {
+                        libc::kill(-pgid, libc::SIGKILL);
+                    }
+                }
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                if pgid > 1 {
+                    if let Ok(mut pgids) = self.active_pgids.lock() {
+                        pgids.remove(&pgid);
+                    }
+                }
+                return Err(HostError::HostStopped(
+                    "headless fallback stopped before session registration".into(),
+                ));
+            }
             guard.insert(
                 session_id.to_owned(),
                 HeadlessChildHandle {
+                    seq: my_seq,
                     pgid,
                     cancel_tx: Some(cancel_tx),
                 },
@@ -589,11 +720,13 @@ impl HeadlessFallback {
 
         let events = self.events.clone();
         let children = self.children.clone();
+        let active_pgids = self.active_pgids.clone();
         let sid = session_id.to_owned();
         tokio::spawn(async move {
             let collected = Arc::new(AsyncMutex::new(String::new()));
             let out_task = stdout.map(|out| {
                 let events = events.clone();
+                let obs = observer.clone();
                 let sid = sid.clone();
                 let collected = collected.clone();
                 tokio::spawn(async move {
@@ -606,31 +739,48 @@ impl HeadlessFallback {
                             }
                             buf.push_str(&line);
                         }
-                        let _ = events.send(HostEvent::Heartbeat {
-                            session_id: sid.clone(),
-                            timestamp_ms: now_ms(),
-                        });
-                        let _ = events.send(HostEvent::Delta {
-                            session_id: sid.clone(),
-                            text: line,
-                        });
+                        Self::emit_event(
+                            &events,
+                            obs.as_ref(),
+                            HostEvent::Heartbeat {
+                                session_id: sid.clone(),
+                                timestamp_ms: now_ms(),
+                            },
+                        );
+                        Self::emit_event(
+                            &events,
+                            obs.as_ref(),
+                            HostEvent::Delta {
+                                session_id: sid.clone(),
+                                text: line,
+                            },
+                        );
                     }
                 })
             });
             let err_task = stderr.map(|err| {
                 let events = events.clone();
+                let obs = observer.clone();
                 let sid = sid.clone();
                 tokio::spawn(async move {
                     let mut lines = BufReader::new(err).lines();
                     while let Ok(Some(line)) = lines.next_line().await {
-                        let _ = events.send(HostEvent::Heartbeat {
-                            session_id: sid.clone(),
-                            timestamp_ms: now_ms(),
-                        });
-                        let _ = events.send(HostEvent::Delta {
-                            session_id: sid.clone(),
-                            text: format!("[stderr] {line}"),
-                        });
+                        Self::emit_event(
+                            &events,
+                            obs.as_ref(),
+                            HostEvent::Heartbeat {
+                                session_id: sid.clone(),
+                                timestamp_ms: now_ms(),
+                            },
+                        );
+                        Self::emit_event(
+                            &events,
+                            obs.as_ref(),
+                            HostEvent::Delta {
+                                session_id: sid.clone(),
+                                text: format!("[stderr] {line}"),
+                            },
+                        );
                     }
                 })
             });
@@ -642,15 +792,32 @@ impl HeadlessFallback {
                         unsafe {
                             libc::kill(-pgid, libc::SIGTERM);
                         }
-                        tokio::time::sleep(Duration::from_millis(50)).await;
-                        unsafe {
-                            if libc::kill(-pgid, 0) == 0 {
+                        let deadline = tokio::time::Instant::now() + Duration::from_millis(50);
+                        while tokio::time::Instant::now() < deadline {
+                            if !crate::orchestrator::exec::has_live_pgid_member(pgid) {
+                                break;
+                            }
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                        }
+                        if crate::orchestrator::exec::has_live_pgid_member(pgid) {
+                            unsafe {
                                 libc::kill(-pgid, libc::SIGKILL);
                             }
                         }
                     }
                     let _ = child.kill().await;
                     let _ = child.wait().await;
+                    if pgid > 1 && crate::orchestrator::exec::has_live_pgid_member(pgid) {
+                        unsafe {
+                            libc::kill(-pgid, libc::SIGKILL);
+                        }
+                        for _ in 0..10 {
+                            if !crate::orchestrator::exec::has_live_pgid_member(pgid) {
+                                break;
+                            }
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                        }
+                    }
                     None
                 }
             };
@@ -660,39 +827,62 @@ impl HeadlessFallback {
             if let Some(h) = err_task {
                 let _ = h.await;
             }
+            if pgid > 1 {
+                if let Ok(mut pgids) = active_pgids.lock() {
+                    pgids.remove(&pgid);
+                }
+            }
             {
                 let mut guard = children.lock().await;
-                guard.remove(&sid);
+                if guard.get(&sid).is_some_and(|h| h.seq == my_seq) {
+                    guard.remove(&sid);
+                }
             }
             match status {
                 Some(Ok(exit)) if exit.success() => {
                     let output = collected.lock().await.clone();
-                    let _ = events.send(HostEvent::Completed {
-                        session_id: sid,
-                        output,
-                        external_session_id: None,
-                    });
+                    Self::emit_event(
+                        &events,
+                        observer.as_ref(),
+                        HostEvent::Completed {
+                            session_id: sid,
+                            output,
+                            external_session_id: None,
+                        },
+                    );
                 }
                 Some(Ok(exit)) => {
-                    let _ = events.send(HostEvent::Failed {
-                        session_id: sid,
-                        error: format!("headless process exited with code {:?}", exit.code()),
-                        recoverable: true,
-                    });
+                    Self::emit_event(
+                        &events,
+                        observer.as_ref(),
+                        HostEvent::Failed {
+                            session_id: sid,
+                            error: format!("headless process exited with code {:?}", exit.code()),
+                            recoverable: true,
+                        },
+                    );
                 }
                 Some(Err(err)) => {
-                    let _ = events.send(HostEvent::Failed {
-                        session_id: sid,
-                        error: format!("headless process wait error: {err}"),
-                        recoverable: true,
-                    });
+                    Self::emit_event(
+                        &events,
+                        observer.as_ref(),
+                        HostEvent::Failed {
+                            session_id: sid,
+                            error: format!("headless process wait error: {err}"),
+                            recoverable: true,
+                        },
+                    );
                 }
                 None => {
-                    let _ = events.send(HostEvent::Failed {
-                        session_id: sid,
-                        error: "headless session cancelled".into(),
-                        recoverable: false,
-                    });
+                    Self::emit_event(
+                        &events,
+                        observer.as_ref(),
+                        HostEvent::Failed {
+                            session_id: sid,
+                            error: "headless session cancelled".into(),
+                            recoverable: false,
+                        },
+                    );
                 }
             }
         });
@@ -719,18 +909,74 @@ impl HeadlessFallback {
 
     pub async fn stop_all(&self) {
         self.alive.store(false, Ordering::SeqCst);
+        let _spawn_barrier = self.spawn_gate.write().await;
+
         let handles: Vec<HeadlessChildHandle> = {
             let mut guard = self.children.lock().await;
             guard.drain().map(|(_, v)| v).collect()
         };
+        let mut pgid_set = HashSet::new();
         for mut h in handles {
             if let Some(tx) = h.cancel_tx.take() {
                 let _ = tx.send(());
             }
             if h.pgid > 1 {
-                unsafe {
-                    libc::kill(-h.pgid, libc::SIGTERM);
+                pgid_set.insert(h.pgid);
+            }
+        }
+        if let Ok(active) = self.active_pgids.lock() {
+            for &pgid in active.iter() {
+                if pgid > 1 {
+                    pgid_set.insert(pgid);
                 }
+            }
+        }
+        if pgid_set.is_empty() {
+            return;
+        }
+
+        let pgids: Vec<i32> = pgid_set.into_iter().collect();
+        for &pgid in &pgids {
+            unsafe {
+                libc::kill(-pgid, libc::SIGTERM);
+            }
+        }
+
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(50);
+        while tokio::time::Instant::now() < deadline {
+            if pgids
+                .iter()
+                .all(|&pgid| !crate::orchestrator::exec::has_live_pgid_member(pgid))
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        let mut killed_any = false;
+        for &pgid in &pgids {
+            if crate::orchestrator::exec::has_live_pgid_member(pgid) {
+                unsafe {
+                    libc::kill(-pgid, libc::SIGKILL);
+                }
+                killed_any = true;
+            }
+        }
+        if killed_any {
+            for _ in 0..20 {
+                if pgids
+                    .iter()
+                    .all(|&pgid| !crate::orchestrator::exec::has_live_pgid_member(pgid))
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+
+        if let Ok(mut active) = self.active_pgids.lock() {
+            for pgid in &pgids {
+                active.remove(pgid);
             }
         }
     }
@@ -864,7 +1110,8 @@ impl HostFactory for DefaultHostFactory {
         match kind {
             HarnessKind::Pi => Arc::new(PiHost::new(role)),
             HarnessKind::Dsh => Arc::new(DshHost::new(role)),
-            HarnessKind::Codex | HarnessKind::Agy => Arc::new(UnimplementedHost::new(kind)),
+            HarnessKind::Codex => Arc::new(CodexHost::new(role)),
+            HarnessKind::Agy => Arc::new(UnimplementedHost::new(kind)),
         }
     }
 

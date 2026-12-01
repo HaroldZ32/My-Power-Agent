@@ -1478,6 +1478,7 @@ impl HarnessHost for PiHost {
             if let Ok(mut m) = self.mode.write() {
                 *m = Some(HostExecutionMode::HeadlessFallback);
             }
+            self.headless.mark_alive();
             self.alive.store(true, Ordering::SeqCst);
             Ok(HostStartInfo {
                 pid: None,

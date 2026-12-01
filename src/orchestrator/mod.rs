@@ -1,3 +1,4 @@
+pub mod codex;
 pub mod dsh;
 pub mod exec;
 pub mod git;
@@ -6,6 +7,7 @@ pub mod pi;
 pub mod subagent;
 pub mod watchdog;
 
+pub use codex::CodexHost;
 pub use dsh::DshHost;
 pub use git::*;
 pub use host::*;
@@ -484,11 +486,12 @@ fn find_harness_binary_in_path(
     ))
 }
 
-fn find_harness_binary(
+fn find_harness_binary_with_overrides(
     harness: HarnessKind,
     path_var: Option<std::ffi::OsString>,
     home_var: Option<std::ffi::OsString>,
     pi_bin_override: Option<std::ffi::OsString>,
+    codex_bin_override: Option<std::ffi::OsString>,
 ) -> Result<PathBuf, String> {
     if harness == HarnessKind::Pi {
         if let Some(p) = pi_bin_override.filter(|v| !v.is_empty()) {
@@ -502,15 +505,40 @@ fn find_harness_binary(
             ));
         }
     }
+    if harness == HarnessKind::Codex {
+        if let Some(p) = codex_bin_override.filter(|v| !v.is_empty()) {
+            let pb = PathBuf::from(p);
+            if is_executable_file(&pb) {
+                return Ok(pb);
+            }
+            return Err(format!(
+                "harness binary 'codex' from MPA_CODEX_BIN ('{}') not found or not executable",
+                pb.display()
+            ));
+        }
+    }
     if let Ok(found) = find_harness_binary_in_path(harness, path_var) {
         return Ok(found);
     }
     if harness == HarnessKind::Pi {
-        if let Some(home) = home_var.filter(|v| !v.is_empty()) {
+        if let Some(home) = home_var.as_ref().filter(|v| !v.is_empty()) {
             let home_dir = PathBuf::from(home);
             for candidate in [
                 home_dir.join(".local/bin/pi"),
                 home_dir.join(".pi/agent/bin/pi"),
+            ] {
+                if is_executable_file(&candidate) {
+                    return Ok(candidate);
+                }
+            }
+        }
+    }
+    if harness == HarnessKind::Codex {
+        if let Some(home) = home_var.as_ref().filter(|v| !v.is_empty()) {
+            let home_dir = PathBuf::from(home);
+            for candidate in [
+                home_dir.join(".local/bin/codex"),
+                home_dir.join(".npm-global/bin/codex"),
             ] {
                 if is_executable_file(&candidate) {
                     return Ok(candidate);
@@ -524,12 +552,23 @@ fn find_harness_binary(
     ))
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
+fn find_harness_binary(
+    harness: HarnessKind,
+    path_var: Option<std::ffi::OsString>,
+    home_var: Option<std::ffi::OsString>,
+    pi_bin_override: Option<std::ffi::OsString>,
+) -> Result<PathBuf, String> {
+    find_harness_binary_with_overrides(harness, path_var, home_var, pi_bin_override, None)
+}
+
 pub fn ensure_harness_binary_available(harness: HarnessKind) -> Result<PathBuf, String> {
-    find_harness_binary(
+    find_harness_binary_with_overrides(
         harness,
         std::env::var_os("PATH"),
         std::env::var_os("HOME"),
         std::env::var_os("MPA_PI_BIN"),
+        std::env::var_os("MPA_CODEX_BIN"),
     )
 }
 
