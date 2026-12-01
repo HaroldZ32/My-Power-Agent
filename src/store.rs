@@ -2784,6 +2784,8 @@ impl Store {
                 let next_harness = harness.or(existing.harness.clone());
                 let next_model = model.unwrap_or(existing.model.clone());
                 let next_sub_model = sub_model.unwrap_or(existing.sub_model.clone());
+                let was_degraded_or_failed =
+                    matches!(existing.lifecycle_status.as_str(), "degraded" | "failed");
                 let next_status = if matches!(
                     existing.lifecycle_status.as_str(),
                     "degraded" | "failed" | "stopped"
@@ -2792,38 +2794,57 @@ impl Store {
                 } else {
                     existing.lifecycle_status.clone()
                 };
-                let next_err =
-                    if matches!(existing.lifecycle_status.as_str(), "degraded" | "failed") {
-                        None
-                    } else {
-                        existing.last_error.clone()
-                    };
-                let next_attempts =
-                    if matches!(existing.lifecycle_status.as_str(), "degraded" | "failed") {
-                        0
-                    } else {
-                        existing.recovery_attempts
-                    };
+                let next_err = if was_degraded_or_failed {
+                    None
+                } else {
+                    existing.last_error.clone()
+                };
+                let next_attempts = if was_degraded_or_failed {
+                    0
+                } else {
+                    existing.recovery_attempts
+                };
                 tx.execute(
                     "UPDATE session_nonces SET revoked = 1 WHERE agent_id = ?1 AND revoked = 0",
                     [&agent_id],
                 )?;
-                tx.execute(
-                    "UPDATE agents
-                     SET harness = ?1, model = ?2, sub_model = ?3, lifecycle_status = ?4,
-                         last_error = ?5, recovery_attempts = ?6, updated_ms = ?7
-                     WHERE id = ?8",
-                    params![
-                        next_harness,
-                        next_model,
-                        next_sub_model,
-                        next_status,
-                        next_err,
-                        next_attempts,
-                        now,
-                        agent_id
-                    ],
-                )?;
+                if was_degraded_or_failed {
+                    tx.execute(
+                        "UPDATE agents
+                         SET harness = ?1, model = ?2, sub_model = ?3, lifecycle_status = ?4,
+                             last_error = ?5, recovery_attempts = ?6,
+                             pid = NULL, subagent_pid = NULL, host_session_id = NULL,
+                             updated_ms = ?7
+                         WHERE id = ?8",
+                        params![
+                            next_harness,
+                            next_model,
+                            next_sub_model,
+                            next_status,
+                            next_err,
+                            next_attempts,
+                            now,
+                            agent_id
+                        ],
+                    )?;
+                } else {
+                    tx.execute(
+                        "UPDATE agents
+                         SET harness = ?1, model = ?2, sub_model = ?3, lifecycle_status = ?4,
+                             last_error = ?5, recovery_attempts = ?6, updated_ms = ?7
+                         WHERE id = ?8",
+                        params![
+                            next_harness,
+                            next_model,
+                            next_sub_model,
+                            next_status,
+                            next_err,
+                            next_attempts,
+                            now,
+                            agent_id
+                        ],
+                    )?;
+                }
                 if existing.project_name.is_some() {
                     if let Some(ref h) = next_harness {
                         tx.execute(
@@ -2845,11 +2866,15 @@ impl Store {
                             "harness": updated.harness,
                             "model": updated.model,
                             "sub_model": updated.sub_model,
+                            "was_degraded_or_failed": was_degraded_or_failed,
                         }),
                     });
                 }
                 Ok(ControlOutcome {
-                    value: serde_json::to_value(&updated).unwrap_or(Value::Null),
+                    value: json!({
+                        "agent": updated,
+                        "was_degraded_or_failed": was_degraded_or_failed,
+                    }),
                     wake: None,
                     events,
                 })

@@ -1708,6 +1708,7 @@ impl HttpDaemonProcess {
             .stderr(Stdio::piped());
         if let Some(p) = path_override {
             cmd.env("PATH", p);
+            cmd.env("HOME", state_dir);
         }
         let mut child = cmd.spawn().unwrap();
         let mut line = String::new();

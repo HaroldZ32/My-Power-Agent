@@ -911,17 +911,24 @@ impl ControlPlaneHandle {
                 sub_model,
             })
             .await?;
-        let agent: AgentRecord = serde_json::from_value(val)
+        let was_degraded_or_failed = val["was_degraded_or_failed"].as_bool().unwrap_or(false);
+        let agent_val = if val.get("agent").is_some() {
+            val["agent"].clone()
+        } else {
+            val
+        };
+        let agent: AgentRecord = serde_json::from_value(agent_val)
             .map_err(|e| ControlError::Internal(format!("invalid agent record: {e}")))?;
         if let Some(ref h_str) = agent.harness {
             if let Ok(kind) = HarnessKind::parse(h_str) {
                 self.orchestrator
                     .hooks()
-                    .on_agent_switched(
+                    .on_agent_switched_with_recovery(
                         agent_id,
                         kind,
                         agent.model.as_deref(),
                         agent.sub_model.as_deref(),
+                        was_degraded_or_failed,
                     )
                     .await
                     .map_err(ControlError::Internal)?;

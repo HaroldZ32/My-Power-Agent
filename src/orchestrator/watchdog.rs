@@ -38,39 +38,47 @@ impl Default for WatchdogConfig {
     }
 }
 
+fn read_positive_u64_env(keys: &[&str]) -> Option<u64> {
+    for key in keys {
+        if let Some(ms) = std::env::var(key)
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|&v| v > 0)
+        {
+            return Some(ms);
+        }
+    }
+    None
+}
+
 impl WatchdogConfig {
     pub fn from_env() -> Self {
         let mut cfg = Self::default();
-        if let Some(ms) = std::env::var("MPA_WATCHDOG_TICK_MS")
-            .ok()
-            .and_then(|v| v.parse::<u64>().ok())
-            .filter(|&v| v > 0)
-        {
+        if let Some(ms) = read_positive_u64_env(&["MPA_WATCHDOG_TICK_MS", "MPA_WATCHDOG_POLL_MS"]) {
             cfg.tick_interval = Duration::from_millis(ms);
         }
-        if let Some(ms) = std::env::var("MPA_WATCHDOG_STALE_TIMEOUT_MS")
-            .ok()
-            .and_then(|v| v.parse::<u64>().ok())
-            .filter(|&v| v > 0)
-        {
+        if let Some(ms) = read_positive_u64_env(&[
+            "MPA_WATCHDOG_STALE_TIMEOUT_MS",
+            "MPA_WATCHDOG_TIMEOUT_MS",
+            "MPA_WATCHDOG_STALL_MS",
+        ]) {
             cfg.stale_timeout = Duration::from_millis(ms);
         }
-        if let Some(ms) = std::env::var("MPA_WATCHDOG_BASE_BACKOFF_MS")
-            .ok()
-            .and_then(|v| v.parse::<u64>().ok())
-            .filter(|&v| v > 0)
-        {
+        if let Some(ms) = read_positive_u64_env(&[
+            "MPA_WATCHDOG_BASE_BACKOFF_MS",
+            "MPA_WATCHDOG_BACKOFF_BASE_MS",
+        ]) {
             cfg.base_backoff = Duration::from_millis(ms);
         }
         if let Some(retries) = std::env::var("MPA_WATCHDOG_MAX_RETRIES")
             .ok()
-            .and_then(|v| v.parse::<u32>().ok())
+            .and_then(|v| v.trim().parse::<u32>().ok())
         {
             cfg.max_retries = retries;
         }
         if let Some(ms) = std::env::var("MPA_WATCHDOG_HEALTHY_RESET_MS")
             .ok()
-            .and_then(|v| v.parse::<u64>().ok())
+            .and_then(|v| v.trim().parse::<u64>().ok())
             .filter(|&v| v > 0)
         {
             cfg.healthy_reset_window = Duration::from_millis(ms);
@@ -175,6 +183,7 @@ pub struct Watchdog {
     paused_projects: StdRwLock<HashSet<String>>,
     aborted_projects: StdRwLock<HashSet<String>>,
     host_recovering: StdRwLock<HashSet<(String, HostRole)>>,
+    host_recovery_history: StdRwLock<HashMap<(String, HostRole), (u32, i64)>>,
 }
 
 impl Watchdog {
@@ -199,6 +208,7 @@ impl Watchdog {
             paused_projects: StdRwLock::new(HashSet::new()),
             aborted_projects: StdRwLock::new(HashSet::new()),
             host_recovering: StdRwLock::new(HashSet::new()),
+            host_recovery_history: StdRwLock::new(HashMap::new()),
         }
     }
 
@@ -382,6 +392,10 @@ impl Watchdog {
             guard.retain(|_, v| v.captain_id != agent_id);
         }
         if let Ok(mut guard) = self.host_recovering.write() {
+            guard.remove(&(agent_id.to_owned(), HostRole::Captain));
+            guard.remove(&(agent_id.to_owned(), HostRole::Subagent));
+        }
+        if let Ok(mut guard) = self.host_recovery_history.write() {
             guard.remove(&(agent_id.to_owned(), HostRole::Captain));
             guard.remove(&(agent_id.to_owned(), HostRole::Subagent));
         }
@@ -725,9 +739,9 @@ impl Watchdog {
                 .update_agent_host_runtime(
                     agent_id,
                     Some("degraded"),
-                    None,
-                    None,
-                    None,
+                    Some(None),
+                    Some(None),
+                    Some(None),
                     Some(Some(reason.to_owned())),
                     Some(i64::from(self.config.max_retries)),
                     Some(snapshot_json),
@@ -1430,7 +1444,17 @@ impl Watchdog {
         let Some(initial_slot) = self.registry.slot_state(agent_id) else {
             return;
         };
-        let mut attempt = 1u32;
+        let reset_ms = self.config.healthy_reset_window.as_millis() as i64;
+        let now_start = now_ms();
+        let prior_attempts = self
+            .host_recovery_history
+            .read()
+            .ok()
+            .and_then(|g| g.get(&(agent_id.to_owned(), role)).copied())
+            .filter(|(_, last_ms)| now_start.saturating_sub(*last_ms) < reset_ms)
+            .map(|(attempts, _)| attempts)
+            .unwrap_or(0);
+        let mut attempt = prior_attempts.saturating_add(1);
 
         while attempt <= max_retries {
             if self.is_project_paused_or_aborted(&initial_slot.project_name) {
@@ -1616,6 +1640,18 @@ impl Watchdog {
                                     &task_desc,
                                     slot.is_leader,
                                 );
+                                if let Ok(mut guard) = self.captains.write() {
+                                    if let Some(entry) = guard.get_mut(agent_id) {
+                                        entry.recovery_attempts = attempt;
+                                        entry.last_recovery_ms = Some(now);
+                                    }
+                                }
+                                if let Ok(mut guard) = self.host_recovery_history.write() {
+                                    guard.insert(
+                                        (agent_id.to_owned(), HostRole::Captain),
+                                        (attempt, now),
+                                    );
+                                }
                                 if let Some(cp) = self.cp() {
                                     let _ = cp
                                         .update_agent_host_runtime_if_active(
@@ -1654,6 +1690,9 @@ impl Watchdog {
                             }
                         }
                     } else {
+                        if let Ok(mut guard) = self.host_recovery_history.write() {
+                            guard.insert((agent_id.to_owned(), HostRole::Subagent), (attempt, now));
+                        }
                         if let Some(sub_mgr) = self.subagents() {
                             sub_mgr.spawn_subagent_event_listener(
                                 agent_id,

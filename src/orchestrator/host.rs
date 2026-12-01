@@ -1713,25 +1713,42 @@ impl Drop for LiveOrchestratorHooks {
 
 pub(crate) fn resolve_agent_channel_binary() -> PathBuf {
     if let Some(env_bin) = std::env::var_os("AGENT_CHANNEL_BIN").filter(|v| !v.is_empty()) {
-        return PathBuf::from(env_bin);
+        let pb = PathBuf::from(env_bin);
+        if let Ok(canon) = fs::canonicalize(&pb) {
+            return canon;
+        }
+        if pb.is_relative() && pb.components().count() > 1 {
+            if let Ok(cwd) = std::env::current_dir() {
+                return cwd.join(pb);
+            }
+        }
+        return pb;
     }
     if let Ok(exe) = std::env::current_exe() {
         if exe.file_stem().and_then(|s| s.to_str()) == Some("agent-channel") && exe.is_file() {
-            return exe;
+            return fs::canonicalize(&exe).unwrap_or(exe);
         }
         if let Some(dir) = exe.parent() {
             let sibling = dir.join("agent-channel");
             if sibling.is_file() {
-                return sibling;
+                return fs::canonicalize(&sibling).unwrap_or(sibling);
             }
             if dir.file_name().is_some_and(|n| n == "deps") {
                 if let Some(parent) = dir.parent() {
                     let parent_bin = parent.join("agent-channel");
                     if parent_bin.is_file() {
-                        return parent_bin;
+                        return fs::canonicalize(&parent_bin).unwrap_or(parent_bin);
                     }
                 }
             }
+        }
+    }
+    for candidate in [
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/release/agent-channel"),
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/debug/agent-channel"),
+    ] {
+        if candidate.is_file() {
+            return fs::canonicalize(&candidate).unwrap_or(candidate);
         }
     }
     PathBuf::from("agent-channel")
@@ -1900,6 +1917,7 @@ impl LiveOrchestratorHooks {
             "You are MPA Captain Agent ID {} in project '{}' (role='{}', is_leader={}, branch='{}').\n\
              Direct file R/W and native shell tools are disabled for Captain; use `agent-channel`, `mpa-subagent` (`subagent_spawn`/`status`/`output`/`cancel`), and read-only metadata tools (`repo_git_status`, `repo_git_log`, `repo_tree`).\n\
              Delegate code reading to `reader` subagents and code/test execution to `worker` subagents.\n\
+             Turn & Wakeup Lifecycle: The Control Plane automatically wakes you with a new prompt whenever human messages, peer channel messages, meeting updates, question answers, or subagent completions arrive. Never poll or sleep-wait in a loop with `receive(wait_ms>0)` or `subagent_status`; after checking `inbox`/`receive(wait_ms=0)` and completing your current actions, end your turn immediately so you become idle and receive event-driven wakeups.\n\
              MemOS hire context summary: {}",
             ctx.agent_id,
             ctx.project_name,
@@ -2056,7 +2074,7 @@ impl LiveOrchestratorHooks {
         );
 
         let initial_prompt = format!(
-            "You are hired as '{}' (leader={}) on project '{}'. Inspect project state via `project_info`/`project_peers` and await or process work.",
+            "You are hired as '{}' (leader={}) on project '{}'. Inspect project state via `project_info`, `project_peers`, and `inbox` (do not block on `receive(wait_ms>0)`), then end your turn immediately to await event-driven wakeups.",
             ctx.role, ctx.is_leader, ctx.project_name
         );
         let cap_spec = SessionSpec {
@@ -2177,6 +2195,104 @@ impl LiveOrchestratorHooks {
 
         Ok(true)
     }
+    async fn handle_agent_switched(
+        &self,
+        agent_id: &str,
+        harness: HarnessKind,
+        model: Option<&str>,
+        sub_model: Option<&str>,
+        was_degraded_or_failed: bool,
+    ) -> Result<(), String> {
+        self.logs.append_line(
+            agent_id,
+            &format!(
+                "switched agent {agent_id} to harness={} model={model:?} sub_model={sub_model:?} was_degraded_or_failed={was_degraded_or_failed}",
+                harness.as_str()
+            ),
+        );
+        let had_live = self.registry.is_any_host_registered(agent_id);
+        let prev_state = self.registry.slot_state(agent_id);
+        if had_live {
+            self.watchdog.deregister_agent(agent_id);
+            let (cap, sub) = self.registry.remove_slot(agent_id);
+            if let Some(h) = cap {
+                let _ = h.host.stop_host().await;
+            }
+            if let Some(h) = sub {
+                let _ = h.host.stop_host().await;
+            }
+        }
+
+        if let Some(cp) = self.cp() {
+            if let Ok(agent) = cp.get_agent(agent_id).await {
+                if let Some(project_name) = agent.project_name.clone() {
+                    let new_harness = self.registry.create_host(harness, HostRole::Captain);
+                    if !self.registry.is_host_mode_off()
+                        && new_harness.capabilities().implemented
+                        && (had_live
+                            || was_degraded_or_failed
+                            || self.registry.factory().has_override(harness))
+                    {
+                        let _ = cp.revoke_session_nonces(agent_id).await;
+                        let nonce_val = cp
+                            .mint_session_nonce(
+                                agent_id,
+                                &project_name,
+                                "captain",
+                                harness,
+                                86_400_000,
+                            )
+                            .await
+                            .map_err(|e| e.to_string())?;
+                        let nonce = nonce_val["nonce"]
+                            .as_str()
+                            .ok_or_else(|| "missing minted nonce on switch".to_owned())?
+                            .to_owned();
+                        let memory_context_summary = match prev_state {
+                            Some(s) => s.memory_context_summary,
+                            None => cp
+                                .memory()
+                                .on_agent_hire(agent_id)
+                                .await
+                                .ok()
+                                .and_then(|s| serde_json::to_value(s).ok())
+                                .unwrap_or(Value::Null),
+                        };
+                        let launch_ctx = HireLaunchContext {
+                            agent_id: agent.id.clone(),
+                            project_name,
+                            harness,
+                            is_leader: agent.is_leader,
+                            role: agent.role.unwrap_or_default(),
+                            model: model.map(str::to_owned),
+                            sub_model: sub_model.map(str::to_owned),
+                            workspace_path: PathBuf::from(agent.workspace_path.unwrap_or_default()),
+                            branch_name: agent.branch_name.unwrap_or_default(),
+                            session_nonce: nonce,
+                            credentials_path: PathBuf::from(agent.credentials_path),
+                            memory_context_summary,
+                        };
+                        let _ = self.launch_live_hosts_for_context(&launch_ctx).await?;
+                    } else if had_live || was_degraded_or_failed {
+                        let _ = cp
+                            .update_agent_host_runtime(
+                                agent_id,
+                                Some("idle"),
+                                Some(None),
+                                Some(None),
+                                Some(None),
+                                None,
+                                None,
+                                None,
+                                None,
+                            )
+                            .await;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 impl OrchestratorHooks for LiveOrchestratorHooks {
@@ -2292,87 +2408,22 @@ impl OrchestratorHooks for LiveOrchestratorHooks {
         sub_model: Option<&'a str>,
     ) -> HookFuture<'a, ()> {
         Box::pin(async move {
-            self.logs.append_line(
-                agent_id,
-                &format!(
-                    "switched agent {agent_id} to harness={} model={model:?} sub_model={sub_model:?}",
-                    harness.as_str()
-                ),
-            );
-            let had_live = self.registry.is_any_host_registered(agent_id);
-            let prev_state = self.registry.slot_state(agent_id);
-            if had_live {
-                self.watchdog.deregister_agent(agent_id);
-                let (cap, sub) = self.registry.remove_slot(agent_id);
-                if let Some(h) = cap {
-                    let _ = h.host.stop_host().await;
-                }
-                if let Some(h) = sub {
-                    let _ = h.host.stop_host().await;
-                }
-            }
+            self.handle_agent_switched(agent_id, harness, model, sub_model, false)
+                .await
+        })
+    }
 
-            if let Some(cp) = self.cp() {
-                if let Ok(agent) = cp.get_agent(agent_id).await {
-                    if let Some(project_name) = agent.project_name.clone() {
-                        let new_harness = self.registry.create_host(harness, HostRole::Captain);
-                        if !self.registry.is_host_mode_off()
-                            && new_harness.capabilities().implemented
-                            && (had_live || self.registry.factory().has_override(harness))
-                        {
-                            let _ = cp.revoke_session_nonces(agent_id).await;
-                            let nonce_val = cp
-                                .mint_session_nonce(
-                                    agent_id,
-                                    &project_name,
-                                    "captain",
-                                    harness,
-                                    86_400_000,
-                                )
-                                .await
-                                .map_err(|e| e.to_string())?;
-                            let nonce = nonce_val["nonce"]
-                                .as_str()
-                                .ok_or_else(|| "missing minted nonce on switch".to_owned())?
-                                .to_owned();
-                            let launch_ctx = HireLaunchContext {
-                                agent_id: agent.id.clone(),
-                                project_name,
-                                harness,
-                                is_leader: agent.is_leader,
-                                role: agent.role.unwrap_or_default(),
-                                model: model.map(str::to_owned),
-                                sub_model: sub_model.map(str::to_owned),
-                                workspace_path: PathBuf::from(
-                                    agent.workspace_path.unwrap_or_default(),
-                                ),
-                                branch_name: agent.branch_name.unwrap_or_default(),
-                                session_nonce: nonce,
-                                credentials_path: PathBuf::from(agent.credentials_path),
-                                memory_context_summary: prev_state
-                                    .map(|s| s.memory_context_summary)
-                                    .unwrap_or(Value::Null),
-                            };
-                            let _ = self.launch_live_hosts_for_context(&launch_ctx).await?;
-                        } else if had_live {
-                            let _ = cp
-                                .update_agent_host_runtime(
-                                    agent_id,
-                                    Some("idle"),
-                                    Some(None),
-                                    Some(None),
-                                    Some(None),
-                                    None,
-                                    None,
-                                    None,
-                                    None,
-                                )
-                                .await;
-                        }
-                    }
-                }
-            }
-            Ok(())
+    fn on_agent_switched_with_recovery<'a>(
+        &'a self,
+        agent_id: &'a str,
+        harness: HarnessKind,
+        model: Option<&'a str>,
+        sub_model: Option<&'a str>,
+        was_degraded_or_failed: bool,
+    ) -> HookFuture<'a, ()> {
+        Box::pin(async move {
+            self.handle_agent_switched(agent_id, harness, model, sub_model, was_degraded_or_failed)
+                .await
         })
     }
 

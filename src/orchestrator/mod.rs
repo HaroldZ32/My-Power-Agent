@@ -254,6 +254,16 @@ pub trait OrchestratorHooks: Send + Sync {
         model: Option<&'a str>,
         sub_model: Option<&'a str>,
     ) -> HookFuture<'a, ()>;
+    fn on_agent_switched_with_recovery<'a>(
+        &'a self,
+        agent_id: &'a str,
+        harness: HarnessKind,
+        model: Option<&'a str>,
+        sub_model: Option<&'a str>,
+        _was_degraded_or_failed: bool,
+    ) -> HookFuture<'a, ()> {
+        self.on_agent_switched(agent_id, harness, model, sub_model)
+    }
     fn on_agent_fired<'a>(&'a self, agent_id: &'a str, project_name: &'a str)
         -> HookFuture<'a, ()>;
     fn on_agent_restarted<'a>(&'a self, agent_id: &'a str) -> HookFuture<'a, ()>;
@@ -474,8 +484,53 @@ fn find_harness_binary_in_path(
     ))
 }
 
+fn find_harness_binary(
+    harness: HarnessKind,
+    path_var: Option<std::ffi::OsString>,
+    home_var: Option<std::ffi::OsString>,
+    pi_bin_override: Option<std::ffi::OsString>,
+) -> Result<PathBuf, String> {
+    if harness == HarnessKind::Pi {
+        if let Some(p) = pi_bin_override.filter(|v| !v.is_empty()) {
+            let pb = PathBuf::from(p);
+            if is_executable_file(&pb) {
+                return Ok(pb);
+            }
+            return Err(format!(
+                "harness binary 'pi' from MPA_PI_BIN ('{}') not found or not executable",
+                pb.display()
+            ));
+        }
+    }
+    if let Ok(found) = find_harness_binary_in_path(harness, path_var) {
+        return Ok(found);
+    }
+    if harness == HarnessKind::Pi {
+        if let Some(home) = home_var.filter(|v| !v.is_empty()) {
+            let home_dir = PathBuf::from(home);
+            for candidate in [
+                home_dir.join(".local/bin/pi"),
+                home_dir.join(".pi/agent/bin/pi"),
+            ] {
+                if is_executable_file(&candidate) {
+                    return Ok(candidate);
+                }
+            }
+        }
+    }
+    Err(format!(
+        "harness binary '{}' not found or not executable on PATH",
+        harness.as_str()
+    ))
+}
+
 pub fn ensure_harness_binary_available(harness: HarnessKind) -> Result<PathBuf, String> {
-    find_harness_binary_in_path(harness, std::env::var_os("PATH"))
+    find_harness_binary(
+        harness,
+        std::env::var_os("PATH"),
+        std::env::var_os("HOME"),
+        std::env::var_os("MPA_PI_BIN"),
+    )
 }
 
 #[cfg(test)]
@@ -547,5 +602,51 @@ mod tests {
         let agy_link = bin_dir.join("agy");
         std::os::unix::fs::symlink("/nonexistent/missing-agy", &agy_link).unwrap();
         assert!(find_harness_binary_in_path(HarnessKind::Agy, path_val).is_err());
+    }
+
+    #[test]
+    fn pi_binary_probe_falls_back_to_home_local_and_pi_agent_bin() {
+        let dir = TempDir::new("pi-home-probe");
+        let empty_path = Some(dir.0.join("empty-bin").into_os_string());
+        std::fs::create_dir_all(dir.0.join("empty-bin")).unwrap();
+
+        let home_dir = dir.0.join("home");
+        let local_pi = home_dir.join(".local/bin/pi");
+        std::fs::create_dir_all(local_pi.parent().unwrap()).unwrap();
+        std::fs::write(&local_pi, "#!/bin/sh\nexit 0\n").unwrap();
+        let mut perms = std::fs::metadata(&local_pi).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&local_pi, perms).unwrap();
+
+        assert_eq!(
+            find_harness_binary(
+                HarnessKind::Pi,
+                empty_path.clone(),
+                Some(home_dir.clone().into_os_string()),
+                None,
+            )
+            .unwrap(),
+            local_pi
+        );
+
+        // Remove ~/.local/bin/pi and verify ~/.pi/agent/bin/pi fallback
+        std::fs::remove_file(&local_pi).unwrap();
+        let agent_pi = home_dir.join(".pi/agent/bin/pi");
+        std::fs::create_dir_all(agent_pi.parent().unwrap()).unwrap();
+        std::fs::write(&agent_pi, "#!/bin/sh\nexit 0\n").unwrap();
+        let mut perms = std::fs::metadata(&agent_pi).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&agent_pi, perms).unwrap();
+
+        assert_eq!(
+            find_harness_binary(
+                HarnessKind::Pi,
+                empty_path,
+                Some(home_dir.into_os_string()),
+                None,
+            )
+            .unwrap(),
+            agent_pi
+        );
     }
 }

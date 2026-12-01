@@ -11,9 +11,9 @@ use agent_channel::orchestrator::exec::{
 use agent_channel::orchestrator::git::repo_git_log;
 use agent_channel::orchestrator::host::{
     apply_subagent_env_isolation, evaluate_tool_approval, ApprovalDecision, DefaultHostFactory,
-    HarnessHost, HostCapabilities, HostConfig, HostError, HostEvent, HostExecutionMode, HostFuture,
-    HostRole, HostStartInfo, LiveOrchestratorHooks, SessionSpec, SessionStartInfo,
-    SUBAGENT_STRIPPED_ENV_VARS,
+    HarnessHost, HostCapabilities, HostConfig, HostError, HostEvent, HostExecutionMode,
+    HostFactory, HostFuture, HostRole, HostStartInfo, LiveOrchestratorHooks, SessionSpec,
+    SessionStartInfo, SUBAGENT_STRIPPED_ENV_VARS,
 };
 use agent_channel::orchestrator::watchdog::WatchdogConfig;
 use agent_channel::orchestrator::{
@@ -1891,8 +1891,12 @@ async fn degraded_leader_wakeup_does_not_resurrect_or_bypass_gate() {
     assert_eq!(nonce_err.code(), "invalid_session_nonce");
 
     let deg_rec = h.cp.get_agent("1").await.unwrap();
-    assert_eq!(deg_rec.host_session_id.as_deref(), Some(cap_sid.as_str()));
-    assert!(deg_rec.recovery_snapshot_json.is_some());
+    assert_eq!(deg_rec.pid, None);
+    assert_eq!(deg_rec.subagent_pid, None);
+    assert_eq!(deg_rec.host_session_id, None);
+    let snap: Value =
+        serde_json::from_str(deg_rec.recovery_snapshot_json.as_deref().unwrap()).unwrap();
+    assert_eq!(snap["session_id"].as_str(), Some(cap_sid.as_str()));
     assert!(hired1.workspace_path.exists());
 
     // Send human message and direct wakeup while degraded -> must stay "degraded"
@@ -3023,4 +3027,361 @@ async fn wakeup_pause_human_messages_resume_then_human_msg3_preserves_fifo() {
             "iteration {i}: expected strict FIFO API_MSG_2A < API_MSG_2B < API_MSG_3, got delivered={delivered:?}"
         );
     }
+}
+
+struct EnvRestoreGuard {
+    saved: Vec<(String, Option<std::ffi::OsString>)>,
+}
+
+impl EnvRestoreGuard {
+    fn new(keys: &[&str]) -> Self {
+        let saved = keys
+            .iter()
+            .map(|k| ((*k).to_owned(), std::env::var_os(k)))
+            .collect();
+        Self { saved }
+    }
+
+    fn set(&self, key: &str, val: &str) {
+        std::env::set_var(key, val);
+    }
+
+    fn remove(&self, key: &str) {
+        std::env::remove_var(key);
+    }
+}
+
+impl Drop for EnvRestoreGuard {
+    fn drop(&mut self) {
+        for (k, v) in self.saved.drain(..) {
+            if let Some(prev) = v {
+                std::env::set_var(&k, prev);
+            } else {
+                std::env::remove_var(&k);
+            }
+        }
+    }
+}
+
+static RUNTIME_ENV_LOCK: StdMutex<()> = StdMutex::new(());
+
+async fn acquire_async_env_lock() -> tokio::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+        .lock()
+        .await
+}
+
+#[test]
+fn watchdog_config_from_env_supports_legacy_aliases_and_canonical_precedence() {
+    let _lock = RUNTIME_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let env_guard = EnvRestoreGuard::new(&[
+        "MPA_WATCHDOG_TICK_MS",
+        "MPA_WATCHDOG_POLL_MS",
+        "MPA_WATCHDOG_STALE_TIMEOUT_MS",
+        "MPA_WATCHDOG_TIMEOUT_MS",
+        "MPA_WATCHDOG_STALL_MS",
+        "MPA_WATCHDOG_BASE_BACKOFF_MS",
+        "MPA_WATCHDOG_BACKOFF_BASE_MS",
+        "MPA_WATCHDOG_MAX_RETRIES",
+        "MPA_WATCHDOG_HEALTHY_RESET_MS",
+    ]);
+
+    for k in [
+        "MPA_WATCHDOG_TICK_MS",
+        "MPA_WATCHDOG_POLL_MS",
+        "MPA_WATCHDOG_STALE_TIMEOUT_MS",
+        "MPA_WATCHDOG_TIMEOUT_MS",
+        "MPA_WATCHDOG_STALL_MS",
+        "MPA_WATCHDOG_BASE_BACKOFF_MS",
+        "MPA_WATCHDOG_BACKOFF_BASE_MS",
+        "MPA_WATCHDOG_MAX_RETRIES",
+        "MPA_WATCHDOG_HEALTHY_RESET_MS",
+    ] {
+        env_guard.remove(k);
+    }
+
+    // 1. Legacy fallback aliases only (tier2_05 + tier3_exec_subagent_watchdog)
+    env_guard.set("MPA_WATCHDOG_POLL_MS", "350");
+    env_guard.set("MPA_WATCHDOG_STALL_MS", "3200");
+    env_guard.set("MPA_WATCHDOG_BACKOFF_BASE_MS", "250");
+    env_guard.set("MPA_WATCHDOG_MAX_RETRIES", "2");
+    let cfg_stall = WatchdogConfig::from_env();
+    assert_eq!(cfg_stall.tick_interval, Duration::from_millis(350));
+    assert_eq!(cfg_stall.stale_timeout, Duration::from_millis(3200));
+    assert_eq!(cfg_stall.base_backoff, Duration::from_millis(250));
+    assert_eq!(cfg_stall.max_retries, 2);
+
+    // 2. MPA_WATCHDOG_TIMEOUT_MS takes precedence over MPA_WATCHDOG_STALL_MS
+    env_guard.set("MPA_WATCHDOG_TIMEOUT_MS", "4500");
+    let cfg_timeout = WatchdogConfig::from_env();
+    assert_eq!(cfg_timeout.stale_timeout, Duration::from_millis(4500));
+
+    // 3. Canonical MPA_WATCHDOG_* keys win over all legacy aliases
+    env_guard.set("MPA_WATCHDOG_TICK_MS", "111");
+    env_guard.set("MPA_WATCHDOG_STALE_TIMEOUT_MS", "2222");
+    env_guard.set("MPA_WATCHDOG_BASE_BACKOFF_MS", "333");
+    let cfg_canonical = WatchdogConfig::from_env();
+    assert_eq!(cfg_canonical.tick_interval, Duration::from_millis(111));
+    assert_eq!(cfg_canonical.stale_timeout, Duration::from_millis(2222));
+    assert_eq!(cfg_canonical.base_backoff, Duration::from_millis(333));
+}
+
+#[tokio::test]
+async fn watchdog_mark_degraded_clears_runtime_and_switch_rescues_without_override() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let _lock = acquire_async_env_lock().await;
+    let env_guard = EnvRestoreGuard::new(&[
+        "MPA_FORCE_HEADLESS",
+        "MPA_DSH_BIN",
+        "MPA_DSH_SOURCE_HOME",
+        "MPA_DAEMON_API_BASE",
+        "AGENT_CHANNEL_BIN",
+    ]);
+
+    let h = RuntimeTestHarness::start("switch-rescue", WatchdogConfig::default(), true).await;
+    let ctrl = MockHostController::new();
+    {
+        let mut b = ctrl.behavior.lock().unwrap();
+        b.auto_complete_initial = true;
+    }
+    // Register override ONLY for Pi (Dsh has NO override, so has_override(Dsh) == false).
+    h.hooks
+        .register_host_override(HarnessKind::Pi, ctrl.builder(HarnessKind::Pi));
+
+    // Set up executable fake `dsh` + dummy `agent-channel` + empty DSH source home for non-override DshHost rescue.
+    let bin_dir = h.ws.root.join("fake-bins");
+    let empty_dsh_home = h.ws.root.join("empty-dsh-home");
+    fs::create_dir_all(&bin_dir).unwrap();
+    fs::create_dir_all(&empty_dsh_home).unwrap();
+    let fake_dsh = bin_dir.join("dsh");
+    fs::write(
+        &fake_dsh,
+        "#!/bin/sh\necho '{\"type\":\"text\",\"text\":\"ok\"}'\nexit 0\n",
+    )
+    .unwrap();
+    let mut perms = fs::metadata(&fake_dsh).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&fake_dsh, perms).unwrap();
+
+    let fake_ac = bin_dir.join("agent-channel");
+    fs::write(&fake_ac, "#!/bin/sh\nexit 0\n").unwrap();
+    let mut ac_perms = fs::metadata(&fake_ac).unwrap().permissions();
+    ac_perms.set_mode(0o755);
+    fs::set_permissions(&fake_ac, ac_perms).unwrap();
+
+    env_guard.set("MPA_FORCE_HEADLESS", "1");
+    env_guard.set("MPA_DSH_BIN", fake_dsh.to_str().unwrap());
+    env_guard.set("MPA_DSH_SOURCE_HOME", empty_dsh_home.to_str().unwrap());
+    env_guard.set("MPA_DAEMON_API_BASE", h.base_url.as_deref().unwrap());
+    env_guard.set("AGENT_CHANNEL_BIN", fake_ac.to_str().unwrap());
+
+    init_git_repo(&h.ws.repo_dir());
+    h.cp.create_project("proj-rescue", &h.ws.repo_dir(), false)
+        .await
+        .unwrap();
+    h.cp.spawn_agent("1", "Leader").await.unwrap();
+    h.cp.spawn_agent("2", "StoppedPeer").await.unwrap();
+
+    h.cp.hire_agent(HireAgentRequest {
+        agent_id: "1".into(),
+        project_name: "proj-rescue".into(),
+        harness: HarnessKind::Pi,
+        is_leader: true,
+        role: "leader".into(),
+        model: Some("m1".into()),
+        sub_model: Some("m2".into()),
+    })
+    .await
+    .unwrap();
+    h.cp.hire_agent(HireAgentRequest {
+        agent_id: "2".into(),
+        project_name: "proj-rescue".into(),
+        harness: HarnessKind::Pi,
+        is_leader: false,
+        role: "peer".into(),
+        model: Some("m1".into()),
+        sub_model: Some("m2".into()),
+    })
+    .await
+    .unwrap();
+
+    let pre_deg = h.cp.get_agent("1").await.unwrap();
+    assert!(pre_deg.pid.is_some());
+    assert!(pre_deg.subagent_pid.is_some());
+    assert!(pre_deg.host_session_id.is_some());
+
+    // Simulate agent 2 being intentionally stopped (slot removed + lifecycle_status = "stopped").
+    let (cap2, sub2) = h.hooks.registry().remove_slot("2");
+    if let Some(c) = cap2 {
+        let _ = c.host.stop_host().await;
+    }
+    if let Some(s) = sub2 {
+        let _ = s.host.stop_host().await;
+    }
+    h.cp.update_agent_host_runtime(
+        "2",
+        Some("stopped"),
+        Some(None),
+        Some(None),
+        Some(None),
+        None,
+        None,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+
+    // Mark Leader 1 degraded via Watchdog -> clears runtime PIDs/session_id and removes slot (`had_live == false`).
+    h.hooks
+        .watchdog()
+        .mark_agent_degraded("1", "proj-rescue", "simulated exhaustion")
+        .await;
+
+    let degraded = h.cp.get_agent("1").await.unwrap();
+    assert_eq!(degraded.lifecycle_status, "degraded");
+    assert_eq!(
+        degraded.pid, None,
+        "mark_agent_degraded must clear stale pid"
+    );
+    assert_eq!(
+        degraded.subagent_pid, None,
+        "mark_agent_degraded must clear stale subagent_pid"
+    );
+    assert_eq!(
+        degraded.host_session_id, None,
+        "mark_agent_degraded must clear stale host_session_id"
+    );
+    assert!(!h.hooks.is_host_running("1"));
+    assert!(!h.hooks.registry().factory().has_override(HarnessKind::Dsh));
+
+    // Rescue degraded Leader 1 via switch_agent to non-override Dsh (`had_live == false && has_override == false`).
+    let switched =
+        h.cp.switch_agent(
+            "1",
+            Some(HarnessKind::Dsh),
+            Some(Some("dsh-m".into())),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(switched.harness.as_deref(), Some("dsh"));
+    assert_eq!(switched.model.as_deref(), Some("dsh-m"));
+    assert!(
+        h.hooks.is_host_running("1"),
+        "switch_agent must relaunch live Captain+Subagent hosts when rescuing a degraded agent even without has_override"
+    );
+    assert!(switched.host_session_id.is_some());
+    assert_eq!(switched.last_error, None);
+    assert_eq!(switched.recovery_attempts, 0);
+
+    // Switching an intentionally stopped agent to non-override Dsh must NOT auto-launch hosts.
+    let switched_stopped =
+        h.cp.switch_agent("2", Some(HarnessKind::Dsh), None, None)
+            .await
+            .unwrap();
+    assert_eq!(switched_stopped.lifecycle_status, "idle");
+    assert!(
+        !h.hooks.is_host_running("2"),
+        "switch_agent must NOT auto-launch hosts for an intentionally stopped agent"
+    );
+}
+
+#[tokio::test]
+async fn watchdog_consecutive_host_crashes_exhaust_max_retries_and_degrade() {
+    let cfg = WatchdogConfig::default()
+        .with_tick_interval(Duration::from_millis(20))
+        .with_stale_timeout(Duration::from_secs(5))
+        .with_base_backoff(Duration::from_millis(15))
+        .with_max_retries(2)
+        .with_healthy_reset_window(Duration::from_secs(60));
+    let h = RuntimeTestHarness::start("l2-consec", cfg, false).await;
+    let ctrl = MockHostController::new();
+    {
+        let mut b = ctrl.behavior.lock().unwrap();
+        b.auto_complete_initial = true;
+    }
+    h.hooks
+        .register_host_override(HarnessKind::Pi, ctrl.builder(HarnessKind::Pi));
+
+    init_git_repo(&h.ws.repo_dir());
+    h.cp.create_project("proj-consec", &h.ws.repo_dir(), false)
+        .await
+        .unwrap();
+    h.cp.spawn_agent("1", "Leader").await.unwrap();
+    h.cp.hire_agent(HireAgentRequest {
+        agent_id: "1".into(),
+        project_name: "proj-consec".into(),
+        harness: HarnessKind::Pi,
+        is_leader: true,
+        role: "leader".into(),
+        model: Some("m1".into()),
+        sub_model: Some("m2".into()),
+    })
+    .await
+    .unwrap();
+
+    // Crash initial Captain + 2 successful respawns -> 3rd crash must exhaust max_retries=2 and mark degraded
+    for crash_num in 1..=3 {
+        let cur_cap = loop {
+            let captains: Vec<_> = ctrl
+                .hosts
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|mh| mh.last_role() == Some(HostRole::Captain) && mh.is_alive())
+                .cloned()
+                .collect();
+            if let Some(last) = captains.into_iter().last() {
+                break last;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        let prev_count = ctrl
+            .hosts
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|mh| mh.last_role() == Some(HostRole::Captain))
+            .count();
+        cur_cap.simulate_crash(Some(137), Some("SIGKILL"));
+
+        if crash_num <= 2 {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            loop {
+                let count = ctrl
+                    .hosts
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|mh| mh.last_role() == Some(HostRole::Captain))
+                    .count();
+                if count > prev_count {
+                    break;
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "expected respawn after crash #{crash_num}"
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+    }
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        if h.cp.get_agent("1").await.unwrap().lifecycle_status == "degraded" {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "consecutive host crashes must exhaust max_retries and mark agent degraded"
+        );
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+
+    let proj = h.cp.get_project("proj-consec").await.unwrap();
+    assert_eq!(proj.leader_id.as_deref(), Some("1"));
 }

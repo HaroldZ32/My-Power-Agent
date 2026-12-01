@@ -411,12 +411,28 @@ impl PiHost {
     }
 
     fn resolved_mcp_bin(config: &HostConfig) -> PathBuf {
-        if config.mcp_bin.file_stem().and_then(|s| s.to_str()) == Some("agent-channel")
+        let candidate = if config.mcp_bin.file_stem().and_then(|s| s.to_str())
+            == Some("agent-channel")
             || config.mcp_bin.is_file()
         {
-            return config.mcp_bin.clone();
+            config.mcp_bin.clone()
+        } else {
+            resolve_agent_channel_binary()
+        };
+        if candidate.is_relative() {
+            if let Ok(canon) = fs::canonicalize(&candidate) {
+                return canon;
+            }
+            if candidate.components().count() == 1 {
+                if let Some(found) = Self::find_in_path(&candidate.to_string_lossy()) {
+                    return fs::canonicalize(&found).unwrap_or(found);
+                }
+            }
+            if let Ok(cwd) = std::env::current_dir() {
+                return cwd.join(candidate);
+            }
         }
-        resolve_agent_channel_binary()
+        fs::canonicalize(&candidate).unwrap_or(candidate)
     }
 
     fn resolve_model<'a>(
@@ -525,10 +541,22 @@ impl PiHost {
         }
 
         let mut out_lines = BufReader::new(stdout).lines();
-        let ready_line = tokio::time::timeout(Duration::from_secs(15), out_lines.next_line())
-            .await
-            .map_err(|_| HostError::SpawnFailed("timed out waiting for pi host ready".into()))?
-            .map_err(|e| HostError::SpawnFailed(format!("pi host stdout error: {e}")))?;
+        let ready_line =
+            match tokio::time::timeout(Duration::from_secs(15), out_lines.next_line()).await {
+                Ok(Ok(line)) => line,
+                Ok(Err(e)) => {
+                    Self::kill_pgid(pgid).await;
+                    let _ = child.wait().await;
+                    return Err(HostError::SpawnFailed(format!("pi host stdout error: {e}")));
+                }
+                Err(_) => {
+                    Self::kill_pgid(pgid).await;
+                    let _ = child.wait().await;
+                    return Err(HostError::SpawnFailed(
+                        "timed out waiting for pi host ready".into(),
+                    ));
+                }
+            };
 
         let Some(first_line) = ready_line else {
             let _ = child.wait().await;
@@ -539,9 +567,16 @@ impl PiHost {
             )));
         };
 
-        let first_val: Value = serde_json::from_str(&first_line).map_err(|e| {
-            HostError::Protocol(format!("invalid pi host ready line '{first_line}': {e}"))
-        })?;
+        let first_val: Value = match serde_json::from_str(&first_line) {
+            Ok(val) => val,
+            Err(e) => {
+                Self::kill_pgid(pgid).await;
+                let _ = child.wait().await;
+                return Err(HostError::Protocol(format!(
+                    "invalid pi host ready line '{first_line}': {e}"
+                )));
+            }
+        };
         match first_val["type"].as_str() {
             Some("ready") => {}
             Some("startup_error") => {
