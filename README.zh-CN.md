@@ -1,14 +1,43 @@
-# My-Power-Agent 本地消息通道
+# My-Power-Agent 本地消息通道与多 Harness 编排控制面
 
 [English](README.md)
 
-同一台机器上的多个 agent harness 可以通过 Unix 域套接字或 CLI 使用通道。运行方为每个 Agent 实例分配固定编号和独立令牌，实例重启后沿用相同编号即可继续访问自己的收件箱。
+My-Power-Agent 提供基于 Rust 的常驻控制面、本地消息通道与 Captain-Spawn 多 Harness（`dsh`、`codex`、`agy`、`pi`）编排能力。每个 AI Agent 分配固定数字编号（`>= 1`，数字 `"0"` 永久保留给人类用户）和独立凭据，在重启或原地 `switch` 切换 Harness/模型后沿用同一编号及隔离的 MemOS 持久化记忆。
 
-实现参考 My-Power-Dsh 的 [邮件面](https://github.com/HaroldZ32/My-Power-Dsh/blob/master/docs/mail.zh-CN.md)，沿用持久化后唤醒、逐收件人广播和收件人确认。通用 JSON 载荷可承载任务、问题、回答及框架自定义字段。通道独立管理 SQLite 数据库，接入 Dsh 现有 JSONL 邮箱需要适配层。
+实现参考 My-Power-Dsh 的 [邮件面](https://github.com/HaroldZ32/My-Power-Dsh/blob/master/docs/mail.zh-CN.md)，沿用持久化后唤醒、逐收件人广播和收件人确认。通用 JSON 载荷可承载任务、问题、回答及框架自定义字段。
 
-## 启动
+## 一键安装（`./install.sh`）
 
-需要 Linux 或 macOS、Rust 工具链和 C 编译器。构建会编译内置 SQLite。下面使用 OpenSSL 生成编号 1、2、3 的令牌，仅在首次部署时生成 roster。运行方分别向各实例注入自己的令牌。
+在仓库根目录（或 Release 压缩包解压目录）运行交互式一键安装脚本，即可完成环境检查、构建安装全部 4 个核心二进制（`agent-channel`、`agent-memory-tui`、`mpa_project`、`mpa_agent`）、自动检测本机已安装的 Harness，并交互式勾选安装对应日常插件：
+
+```bash
+# 交互式一键安装（源码构建 + 安装 4 个二进制 + 检测并勾选 Harness 插件）
+./install.sh
+
+# 只读检查基础工具与 Harness 安装状态
+./install.sh --check-only
+
+# 非交互安装到指定前缀并配置所有已检测到的 Harness
+./install.sh --prefix ~/.local --harnesses all --yes
+```
+
+- **CLI 参数**：`--prefix <DIR>`（默认 `${PREFIX:-$HOME/.local}`）、`--bin-dir <DIR>`（默认 `${BIN_DIR:-<prefix>/bin}`）、`--harnesses <list|all|none>`（别名 `--plugins` / `--plugin`）、`--no-plugins`（别名 `--skip-plugins`）、`-y` / `--yes` / `--non-interactive`、`--skip-build`、`--check-only`（别名 `--check` / `--env-check`）、`-h` / `--help`。
+- **环境变量覆盖**：`HOME`、`PREFIX`、`BIN_DIR`、`DSH_HOME`、`CODEX_HOME`、`PI_CODING_AGENT_DIR`、`MPA_{DSH,CODEX,AGY,PI}_BIN`、`CARGO_TARGET_DIR`。
+- **日常零影响与三态隔离架构**：日常直接运行 `dsh` / `codex` / `agy` / `pi`（无 `MPA_SESSION_NONCE`）时原生文件与 Shell 工具完全不受限制；仅在通过 `mpa_agent hire` 雇佣上岗时启动独立的 Captain（`--model`，机械禁用原生读写与 Shell，经 `mpa-subagent` 调度最多 8 个异步子代理）与无凭据 Subagent（`--sub-model`，OS 级剥离 `AGENT_CHANNEL_*`，经 `agent-channel exec-mcp` 执行 PGID 异步命令）宿主进程，并在受管 `hub.git` 中按 `mpa/agent-<id>` 分支隔离开发。
+
+## 多 Harness 编排与手动启动
+
+使用 `mpa_project` 与 `mpa_agent` CLI（首次调用自动通过 `admin.sock` 拉起常驻守护进程）：
+
+```bash
+cargo build --release --locked
+mpa_project new --name demo --location /path/to/repo
+mpa_agent spawn --name lead --id 1
+mpa_agent hire --harness pi --id 1 --project demo --leader --model <main-model> --sub-model <sub-model>
+mpa_project watch --name demo
+```
+
+若使用传统静态 `--roster` 单通道模式，需要 Linux 或 macOS、Rust 工具链和 C 编译器（构建会编译内置 SQLite）。下面使用 OpenSSL 生成编号 1、2、3 的令牌，仅在首次部署时生成 roster。运行方分别向各实例注入自己的令牌。
 
 ```bash
 cargo build --release

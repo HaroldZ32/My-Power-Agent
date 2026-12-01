@@ -2,9 +2,42 @@
 
 四个插件调用同一个本地 `agent-channel mcp` 服务进程入口，访问同一个 Unix 套接字。每个 harness 进程绑定一个固定 Agent ID。为同一次协作启动两个实例时，分配不同编号即可互通。
 
-## 准备
+## 一键安装与环境检测（`./install.sh`）
 
-先按 [通道说明](../README.zh-CN.md) 启动守护进程。将发布包中的二进制加入 `PATH`，或从源码运行 `cargo install --path . --locked`。在启动各 harness 前设置绝对路径：
+推荐直接运行仓库根目录的交互式一键安装脚本（或解压 Release 包后直接运行包内的 `./install.sh`）：
+
+```sh
+# 交互式安装：检测环境并构建/安装 4 个二进制，再按编号或名称勾选已检测到的 Harness 插件
+./install.sh
+
+# 仅检测基础环境（cargo/rustc/cc/git/node/python3/jq/curl）与已安装的 Harness（只读，不修改磁盘）
+./install.sh --check-only
+
+# 非交互安装所有已检测到的 Harness 插件到指定前缀
+./install.sh --prefix ~/.local --harnesses all --yes
+
+# 跳过编译（使用 target/release 或 Release 包内已编译好的二进制）且不配置插件
+./install.sh --skip-build --no-plugins
+```
+
+常用 CLI 参数与环境变量覆盖：
+
+- **CLI 参数**：`--prefix <DIR>`（默认 `${PREFIX:-$HOME/.local}`）、`--bin-dir <DIR>`（默认 `${BIN_DIR:-<prefix>/bin}`）、`--harnesses <list|all|none>`（别名 `--plugins` / `--plugin`）、`--no-plugins`（别名 `--skip-plugins`）、`-y` / `--yes` / `--non-interactive`、`--skip-build`、`--check-only`（别名 `--check` / `--env-check`）、`-h` / `--help`。
+- **环境变量**：`HOME`、`PREFIX`、`BIN_DIR`、`DSH_HOME`（默认 `$HOME/.dsh`）、`CODEX_HOME`（默认 `$HOME/.codex`）、`PI_CODING_AGENT_DIR`（默认 `$HOME/.pi/agent`）、`MPA_{DSH,CODEX,AGY,PI}_BIN`、`CARGO_TARGET_DIR`。
+- **安装产物**：4 个 Rust 二进制（`agent-channel`、`agent-memory-tui`、`mpa_project`、`mpa_agent`，权限 `0755`）、`$HOME/.local/share/my-power-agent/plugins/` 运行时插件资产，以及所选 Harness 的日常模式幂等配置。
+
+## 日常模式 vs Captain-Spawn 三态隔离架构
+
+通过 `./install.sh` 安装插件后，日常直接在终端运行 `dsh` / `codex` / `agy` / `pi`（不带 `MPA_SESSION_NONCE`）**零影响**——所有原生文件读写与 Shell 工具保持正常可用，仅额外挂载 `agent_channel` MCP 工具。
+
+当通过 `mpa_project` 与 `mpa_agent` 启动 Captain-Spawn 多 Agent 编排团队时，控制面会为每个在职 Agent ID 隔离启动双 OS 宿主进程：
+
+1. **Captain 宿主（`--model`）**：注入一次性 `MPA_SESSION_NONCE` 与守护进程握手校验；机械禁用原生文件读写与 Shell 工具，仅保留 `agent-channel`、`mpa-subagent` 与只读 Git/目录元数据工具，强制通过 `subagent_spawn`（`reader`/`reviewer`/`worker`）委派重度操作。
+2. **Subagent 宿主（`--sub-model`）**：OS 进程级物理剥离所有 `AGENT_CHANNEL_*` 凭据，拦截原生同步 Bash，统一挂载无凭据 `agent-channel exec-mcp`（`bash_start` / `bash_status` / `bash_output` / `bash_kill`）以 PGID 进程组隔离运行异步命令；`reader`/`reviewer` 保持只读，`worker` 仅在受管工作区 `workspaces/<project>/agents/<id>`（`hub.git` 分支 `mpa/agent-<id>`）内读写。
+
+## 手动准备
+
+若不使用 `./install.sh`，也可先按 [通道说明](../README.zh-CN.md) 启动守护进程。将发布包中的二进制（`agent-channel`、`agent-memory-tui`、`mpa_project`、`mpa_agent`）加入 `PATH`，或从源码运行 `cargo build --release --locked` / `cargo install --path . --locked`。在手动启动单实例各 harness 前设置绝对路径：
 
 ```sh
 export AGENT_CHANNEL_STATE_DIR=/absolute/path/to/.agent-channel
@@ -61,7 +94,7 @@ pi -e ./plugins/pi
 [Pi 包清单](../plugins/pi/package.json)和[扩展入口](../plugins/pi/extensions/agent-channel.js)随源码提供，自动兼容两种 Pi 运行时：
 
 - **Pi 1.x（原生 MCP）：** 自动调用 `pi.registerMcpServer("agent_channel", ...)` 注册本地 `agent-channel mcp` 服务，可在会话内通过 `/mcp` 管理连接与暴露方式（默认遵循 Pi 的 MCP 暴露策略，或通过 `AGENT_CHANNEL_PI_EXPOSURE=direct|codemode|deferred|hidden` 指定；工具规范名为 `mcp__agent_channel__<tool>`）。
-- **Pi 0.x（旧版无原生 MCP）：** 自动回退为单个常驻 `agent-channel mcp` stdio 桥接进程，启动时通过 `tools/list` 动态注册全部 29 个 `mcp__agent_channel__*` 工具，并在 `session_shutdown` 时清理子进程。
+- **Pi 0.x（旧版无原生 MCP）：** 自动回退为单个常驻 `agent-channel mcp` stdio 桥接进程，启动时通过 `tools/list` 动态注册全部 43 个 `mcp__agent_channel__*` 工具，并在 `session_shutdown` 时清理子进程。
 
 支持通过 `AGENT_CHANNEL_BIN` 指定 `agent-channel` 绝对路径。若仅使用 Pi 1.x 原生 MCP 配置而不安装 Pi 包，也可运行：
 
