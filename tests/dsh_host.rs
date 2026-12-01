@@ -1974,3 +1974,271 @@ rl.on("line", (line) => {{
         "expected session/close on pre-resume, rollback, and stop_host; ops: {ops:?}"
     );
 }
+
+#[tokio::test]
+async fn dsh_host_headless_capture_ignores_broadcast_lag_and_aborts_stale_capture_task() {
+    let _lock = ENV_LOCK.lock().await;
+    let mut env_guard = EnvGuard::new();
+    let ws = TempWorkspace::new("dsh-hl-lag");
+    init_git_repo(&ws.repo_dir());
+
+    let mock_mcp = ws.root.join("mock-mcp");
+    write_executable(&mock_mcp, "#!/bin/sh\nexit 0\n");
+
+    let log_file = ws.root.join("dsh-hl-lag.jsonl");
+    let mock_dsh = ws.root.join("mock-dsh-hl-lag");
+    let mock_script = format!(
+        r#"#!/usr/bin/env node
+import {{ appendFileSync }} from "node:fs";
+const args = process.argv.slice(2);
+const sidIdx = args.indexOf("--session-id");
+const requestedSid = sidIdx >= 0 ? args[sidIdx + 1] : null;
+const prompt = args[args.length - 1] ?? "";
+appendFileSync({log_file:?}, JSON.stringify({{ requestedSid, prompt }}) + "\n");
+
+if (!requestedSid) {{
+  // Emit > 600 delta lines to overflow a 512-slot broadcast channel if broadcast were used.
+  for (let i = 0; i < 650; i++) {{
+    process.stdout.write(JSON.stringify({{ type: "text", text: `noise-${{i}}` }}) + "\n");
+  }}
+  const emittedSid = prompt.includes("second-start") ? "ext-lag-2" : "ext-lag-1";
+  process.stdout.write(JSON.stringify({{ type: "session", sessionId: emittedSid }}) + "\n");
+  process.stdout.write(JSON.stringify({{ type: "final", sessionId: emittedSid, text: "ok" }}) + "\n");
+}} else {{
+  process.stdout.write(JSON.stringify({{ type: "session", sessionId: requestedSid }}) + "\n");
+  process.stdout.write(JSON.stringify({{ type: "final", sessionId: requestedSid, text: "resumed" }}) + "\n");
+}}
+"#
+    );
+    write_executable(&mock_dsh, &mock_script);
+
+    env_guard.set("MPA_FORCE_HEADLESS", "1");
+    env_guard.set("MPA_DSH_BIN", mock_dsh.to_str().unwrap());
+
+    let host = DshHost::new(HostRole::Subagent);
+    let cfg = HostConfig {
+        harness: HarnessKind::Dsh,
+        role: HostRole::Subagent,
+        agent_id: "4".into(),
+        project: "proj-dsh-lag".into(),
+        working_dir: ws.repo_dir(),
+        state_dir: ws.state_dir(),
+        data_dir: ws.data_dir(),
+        model: None,
+        sub_model: None,
+        session_nonce: None,
+        daemon_api_base: None,
+        admin_socket: None,
+        admin_token: None,
+        mcp_bin: mock_mcp,
+        exec_socket: Some(ws.state_dir().join("exec.sock")),
+        channel_env: BTreeMap::new(),
+    };
+
+    host.start_host(&cfg).await.unwrap();
+    host.start_session(&SessionSpec {
+        session_id: "sub-lag-1".into(),
+        role: HostRole::Subagent,
+        subagent_role: Some(SubagentRole::Worker),
+        model: None,
+        system_prompt: String::new(),
+        initial_prompt: "first-start".into(),
+        working_dir: ws.repo_dir(),
+        resume_from: None,
+    })
+    .await
+    .unwrap();
+
+    // Two sequential resumes must both observe the captured external_session_id ("ext-lag-1"),
+    // proving dedicated observer channel survived >600-line burst and resume_session cloned watch rx.
+    let r1 = host
+        .resume_session("sub-lag-1", None, "resume-one")
+        .await
+        .unwrap();
+    assert_eq!(r1.external_session_id.as_deref(), Some("ext-lag-1"));
+    let r2 = host
+        .resume_session("sub-lag-1", None, "resume-two")
+        .await
+        .unwrap();
+    assert_eq!(r2.external_session_id.as_deref(), Some("ext-lag-1"));
+
+    // Replacing the session via start_session aborts prior capture task and captures the new ID.
+    host.start_session(&SessionSpec {
+        session_id: "sub-lag-1".into(),
+        role: HostRole::Subagent,
+        subagent_role: Some(SubagentRole::Worker),
+        model: None,
+        system_prompt: String::new(),
+        initial_prompt: "second-start".into(),
+        working_dir: ws.repo_dir(),
+        resume_from: None,
+    })
+    .await
+    .unwrap();
+    let r3 = host
+        .resume_session("sub-lag-1", None, "resume-three")
+        .await
+        .unwrap();
+    assert_eq!(r3.external_session_id.as_deref(), Some("ext-lag-2"));
+
+    host.stop_host().await.unwrap();
+}
+
+#[tokio::test]
+async fn dsh_host_start_session_with_non_empty_system_prompt_and_empty_initial_prompt_skips_turn() {
+    let _lock = ENV_LOCK.lock().await;
+    let mut env_guard = EnvGuard::new();
+    let ws = TempWorkspace::new("dsh-empty-init");
+    init_git_repo(&ws.repo_dir());
+
+    let mock_mcp = ws.root.join("bin/agent-channel");
+    write_executable(&mock_mcp, "#!/bin/sh\nexit 0\n");
+
+    let rpc_log = ws.root.join("dsh-empty-init-rpc.jsonl");
+    let mock_dsh = ws.root.join("bin/dsh");
+    let mock_code = format!(
+        r#"#!/usr/bin/env node
+import {{ appendFileSync }} from "node:fs";
+import {{ createInterface }} from "node:readline";
+
+const logFile = {rpc_log:?};
+function log(obj) {{
+  appendFileSync(logFile, JSON.stringify(obj) + "\n");
+}}
+function send(obj) {{
+  process.stdout.write(JSON.stringify(obj) + "\n");
+}}
+
+let seq = 0;
+const rl = createInterface({{ input: process.stdin, crlfDelay: Infinity }});
+rl.on("line", (line) => {{
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  log({{ op: msg.method ?? "reply", params: msg.params ?? null }});
+  if (msg.method === "initialize") {{
+    send({{ jsonrpc: "2.0", id: msg.id, result: {{ protocolVersion: 1 }} }});
+    return;
+  }}
+  if (msg.method === "session/new") {{
+    seq += 1;
+    send({{
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: {{ sessionId: `ext-empty-${{seq}}`, configOptions: [] }},
+    }});
+    return;
+  }}
+  if (msg.method === "session/prompt") {{
+    const text = msg.params?.prompt?.[0]?.text ?? "";
+    send({{
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {{
+        sessionId: msg.params.sessionId,
+        update: {{ sessionUpdate: "agent_message_chunk", content: {{ type: "text", text: `reply:${{text}}` }} }},
+      }},
+    }});
+    send({{ jsonrpc: "2.0", id: msg.id, result: {{ stopReason: "end_turn" }} }});
+    return;
+  }}
+  if (msg.method === "session/close") {{
+    send({{ jsonrpc: "2.0", id: msg.id, result: {{}} }});
+  }}
+}});
+"#
+    );
+    write_executable(&mock_dsh, &mock_code);
+
+    env_guard.remove("MPA_FORCE_HEADLESS");
+    env_guard.remove("MPA_HOST_MODE");
+    env_guard.set("MPA_DSH_BIN", mock_dsh.to_str().unwrap());
+
+    let host = DshHost::new(HostRole::Subagent);
+    let mut rx = host.subscribe_events();
+    let cfg = HostConfig {
+        harness: HarnessKind::Dsh,
+        role: HostRole::Subagent,
+        agent_id: "5".into(),
+        project: "proj-dsh-empty".into(),
+        working_dir: ws.repo_dir(),
+        state_dir: ws.state_dir(),
+        data_dir: ws.data_dir(),
+        model: None,
+        sub_model: None,
+        session_nonce: None,
+        daemon_api_base: None,
+        admin_socket: None,
+        admin_token: None,
+        mcp_bin: mock_mcp,
+        exec_socket: Some(ws.state_dir().join("exec.sock")),
+        channel_env: BTreeMap::new(),
+    };
+
+    host.start_host(&cfg).await.unwrap();
+    let started = host
+        .start_session(&SessionSpec {
+            session_id: "dsh-paused-init".into(),
+            role: HostRole::Subagent,
+            subagent_role: Some(SubagentRole::Reader),
+            model: None,
+            system_prompt: "Respawned host for agent 5 in project 'proj-dsh-empty'.".into(),
+            initial_prompt: String::new(),
+            working_dir: ws.repo_dir(),
+            resume_from: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(started.external_session_id.as_deref(), Some("ext-empty-1"));
+
+    // Allow any asynchronous tasks to run; zero Completed events and zero session/prompt RPCs may occur.
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    while let Ok(ev) = rx.try_recv() {
+        assert!(
+            !matches!(ev, HostEvent::Completed { .. }),
+            "DshHost::start_session must NOT emit Completed when initial_prompt is empty: {ev:?}"
+        );
+    }
+
+    let ops_before: Vec<Value> = fs::read_to_string(&rpc_log)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(
+        ops_before
+            .iter()
+            .filter(|v| v["op"] == "session/new")
+            .count(),
+        1
+    );
+    assert_eq!(
+        ops_before
+            .iter()
+            .filter(|v| v["op"] == "session/prompt")
+            .count(),
+        0,
+        "DshHost::start_session must NOT send session/prompt when initial_prompt is empty: {ops_before:?}"
+    );
+
+    // Session MUST be registered in self.sessions so subsequent send_prompt works cleanly.
+    host.send_prompt("dsh-paused-init", "wake after pause")
+        .await
+        .unwrap();
+    let completed = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if let Ok(HostEvent::Completed {
+                session_id, output, ..
+            }) = rx.recv().await
+            {
+                if session_id == "dsh-paused-init" {
+                    break output;
+                }
+            }
+        }
+    })
+    .await
+    .expect("expected Completed after follow-up send_prompt");
+    assert_eq!(completed, "reply:wake after pause");
+
+    host.stop_host().await.unwrap();
+}

@@ -486,6 +486,8 @@ impl ControlPlaneHandle {
                 recovery_snapshot_json,
                 last_heartbeat_ms,
                 preserve_inactive_status: false,
+                expected_project_name: None,
+                require_paused_status: false,
             })
             .await?;
         serde_json::from_value(val)
@@ -517,6 +519,42 @@ impl ControlPlaneHandle {
                 recovery_snapshot_json,
                 last_heartbeat_ms,
                 preserve_inactive_status: true,
+                expected_project_name: None,
+                require_paused_status: false,
+            })
+            .await?;
+        serde_json::from_value(val)
+            .map_err(|e| ControlError::Internal(format!("invalid agent record: {e}")))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn update_agent_host_runtime_if_paused(
+        &self,
+        id: &str,
+        expected_project_name: &str,
+        lifecycle_status: Option<&str>,
+        pid: Option<Option<i64>>,
+        subagent_pid: Option<Option<i64>>,
+        host_session_id: Option<Option<String>>,
+        last_error: Option<Option<String>>,
+        recovery_attempts: Option<i64>,
+        recovery_snapshot_json: Option<Option<String>>,
+        last_heartbeat_ms: Option<i64>,
+    ) -> Result<AgentRecord, ControlError> {
+        let val = self
+            .send_control(ControlCommand::UpdateAgentHostRuntime {
+                id: id.to_owned(),
+                lifecycle_status: lifecycle_status.map(str::to_owned),
+                pid,
+                subagent_pid,
+                host_session_id,
+                last_error,
+                recovery_attempts,
+                recovery_snapshot_json,
+                last_heartbeat_ms,
+                preserve_inactive_status: false,
+                expected_project_name: Some(expected_project_name.to_owned()),
+                require_paused_status: true,
             })
             .await?;
         serde_json::from_value(val)
@@ -599,6 +637,10 @@ impl ControlPlaneHandle {
                 agent_id: agent_id.to_owned(),
             })
             .await?;
+        self.orchestrator
+            .hooks()
+            .on_leader_changed(project_name, agent_id)
+            .map_err(ControlError::Internal)?;
         serde_json::from_value(val)
             .map_err(|e| ControlError::Internal(format!("invalid project record: {e}")))
     }
@@ -845,11 +887,16 @@ impl ControlPlaneHandle {
         }
 
         // In M2.1 skeleton mode (no real OS child host spawned yet), park lifecycle_status as 'idle'
-        // unless a real HarnessHost implementation reports a live running host.
+        // (or 'paused' if the project is currently paused) unless a real HarnessHost reports a live host.
+        let offline_status = if proj.status == "paused" {
+            "paused"
+        } else {
+            "idle"
+        };
         let final_agent: AgentRecord = if !self.orchestrator.hooks().is_host_running(&req.agent_id)
         {
             match self
-                .update_agent_runtime(&req.agent_id, Some("idle"), None, None, None)
+                .update_agent_runtime(&req.agent_id, Some(offline_status), None, None, None)
                 .await
             {
                 Ok(a) => a,
@@ -896,7 +943,13 @@ impl ControlPlaneHandle {
         if existing.project_name.is_none() {
             return Err(ControlError::Conflict("agent_not_hired".into()));
         }
-        if let Some(target_harness) = harness {
+        let effective_harness = harness.or_else(|| {
+            existing
+                .harness
+                .as_deref()
+                .and_then(|h| HarnessKind::parse(h).ok())
+        });
+        if let Some(target_harness) = effective_harness {
             if !self.orchestrator.hooks().has_host_override(target_harness) {
                 ensure_harness_binary_available(target_harness).map_err(|msg| {
                     ControlError::Invalid(format!("missing_harness_binary: {msg}"))
@@ -921,7 +974,8 @@ impl ControlPlaneHandle {
             .map_err(|e| ControlError::Internal(format!("invalid agent record: {e}")))?;
         if let Some(ref h_str) = agent.harness {
             if let Ok(kind) = HarnessKind::parse(h_str) {
-                self.orchestrator
+                if let Err(err) = self
+                    .orchestrator
                     .hooks()
                     .on_agent_switched_with_recovery(
                         agent_id,
@@ -931,7 +985,70 @@ impl ControlPlaneHandle {
                         was_degraded_or_failed,
                     )
                     .await
-                    .map_err(ControlError::Internal)?;
+                {
+                    if !self.orchestrator.hooks().is_host_running(agent_id) {
+                        if let Ok(cur) = self.get_agent(agent_id).await {
+                            if cur.lifecycle_status != "degraded" {
+                                let _ = self.revoke_session_nonces(agent_id).await;
+                                let _ = self
+                                    .update_agent_host_runtime(
+                                        agent_id,
+                                        Some("degraded"),
+                                        Some(None),
+                                        Some(None),
+                                        Some(None),
+                                        Some(Some(err.clone())),
+                                        None,
+                                        None,
+                                        None,
+                                    )
+                                    .await;
+                                if let Some(ref proj_name) = cur.project_name {
+                                    if cur.is_leader {
+                                        let _ = self
+                                            .record_human_alert(
+                                                proj_name,
+                                                agent_id,
+                                                &format!("CRITICAL: Project Leader (agent {agent_id}) failed during switch and is degraded: {err}"),
+                                                Some(json!({
+                                                    "severity": "critical",
+                                                    "priority": "high",
+                                                    "leader_blocked": true,
+                                                    "agent_id": agent_id,
+                                                    "reason": err,
+                                                })),
+                                            )
+                                            .await;
+                                        self.event_bus.publish(
+                                            proj_name,
+                                            "leader_degraded",
+                                            Some(agent_id.to_owned()),
+                                            json!({
+                                                "severity": "critical",
+                                                "priority": "high",
+                                                "leader_blocked": true,
+                                                "agent_id": agent_id,
+                                                "reason": err,
+                                            }),
+                                        );
+                                    } else {
+                                        self.event_bus.publish(
+                                            proj_name,
+                                            "agent_degraded",
+                                            Some(agent_id.to_owned()),
+                                            json!({
+                                                "severity": "high",
+                                                "agent_id": agent_id,
+                                                "reason": err,
+                                            }),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    return Err(ControlError::Internal(err));
+                }
             }
         }
         self.get_agent(agent_id).await
@@ -1041,7 +1158,16 @@ impl ControlPlaneHandle {
     pub async fn restart_agent(&self, agent_id: &str) -> Result<AgentRecord, ControlError> {
         let _guard = self.lifecycle_lock.lock().await;
         validate_ai_agent_id(agent_id)?;
-        let _ = self.get_agent(agent_id).await?;
+        let existing = self.get_agent(agent_id).await?;
+        if let Some(ref proj_name) = existing.project_name {
+            let proj = self.get_project(proj_name).await?;
+            if proj.status == "deleted" {
+                return Err(ControlError::Conflict("project_deleted".into()));
+            }
+            if proj.status == "aborted" {
+                return Err(ControlError::Conflict("project_aborted".into()));
+            }
+        }
         let _ = self.revoke_session_nonces(agent_id).await?;
         self.orchestrator
             .hooks()
@@ -1177,6 +1303,18 @@ impl ControlPlaneHandle {
     pub async fn revoke_session_nonces(&self, agent_id: &str) -> Result<Value, ControlError> {
         self.send_control(ControlCommand::RevokeSessionNonces {
             agent_id: agent_id.to_owned(),
+        })
+        .await
+    }
+
+    pub async fn revoke_session_nonce(
+        &self,
+        agent_id: &str,
+        nonce: &str,
+    ) -> Result<Value, ControlError> {
+        self.send_control(ControlCommand::RevokeSessionNonce {
+            agent_id: agent_id.to_owned(),
+            nonce: nonce.to_owned(),
         })
         .await
     }
@@ -1570,7 +1708,13 @@ impl ControlPlaneHandle {
             .hooks()
             .dispatch_subagent(rec)
             .await
-            .map_err(ControlError::Internal)?;
+            .map_err(|err| {
+                if err == "subagent_host_degraded" {
+                    ControlError::Conflict(err)
+                } else {
+                    ControlError::Internal(err)
+                }
+            })?;
         val["status"] = json!(dispatched.status);
         val["host_session_id"] = json!(dispatched.host_session_id);
         val["subagent"] = serde_json::to_value(&dispatched)
@@ -1621,6 +1765,21 @@ impl ControlPlaneHandle {
             .await
             .map_err(ControlError::Internal)?;
         Ok(val)
+    }
+
+    pub async fn cancel_agent_subagents(
+        &self,
+        captain_id: &str,
+        reason: Option<&str>,
+    ) -> Result<Vec<SubagentRecord>, ControlError> {
+        let val = self
+            .send_control(ControlCommand::CancelAgentSubagents {
+                captain_id: captain_id.to_owned(),
+                reason: reason.map(str::to_owned),
+            })
+            .await?;
+        serde_json::from_value(val)
+            .map_err(|e| ControlError::Internal(format!("invalid subagent list: {e}")))
     }
 
     pub async fn get_subagent(&self, id: &str) -> Result<SubagentRecord, ControlError> {

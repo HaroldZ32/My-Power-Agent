@@ -29,6 +29,7 @@ const VALID_REASONING_EFFORTS: &[&str] = &["off", "low", "high", "max"];
 const ACP_INIT_TIMEOUT: Duration = Duration::from_secs(15);
 const ACP_CONTROL_TIMEOUT: Duration = Duration::from_secs(30);
 const ACP_PROMPT_TIMEOUT: Duration = Duration::from_secs(3600);
+const DSH_CAPTURE_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct DshSessionMeta {
@@ -237,28 +238,7 @@ impl DshHost {
     }
 
     fn resolve_dsh_binary() -> Option<PathBuf> {
-        if let Some(p) = std::env::var_os("MPA_DSH_BIN").filter(|v| !v.is_empty()) {
-            let pb = PathBuf::from(p);
-            if Self::is_executable(&pb) {
-                return Some(pb);
-            }
-            return None;
-        }
-        if let Some(found) = Self::find_in_path("dsh") {
-            return Some(found);
-        }
-        if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
-            let home_dir = PathBuf::from(home);
-            for candidate in [
-                home_dir.join(".local/bin/dsh"),
-                home_dir.join(".dsh/bin/dsh"),
-            ] {
-                if Self::is_executable(&candidate) {
-                    return Some(candidate);
-                }
-            }
-        }
-        None
+        crate::orchestrator::ensure_harness_binary_available(HarnessKind::Dsh).ok()
     }
 
     fn resolve_plugin_file(env_key: &str, rel_path: &str) -> Option<PathBuf> {
@@ -1603,9 +1583,10 @@ impl DshHost {
             subagent_role,
         );
 
-        // Subscribe and install completion signal BEFORE spawning so zero Delta/Completed events are missed
-        // and resume_session/send_prompt deterministically awaits external_session_id capture.
-        let mut rx = self.events.subscribe();
+        // Subscribe via dedicated observer channel and install completion signal BEFORE spawning so zero
+        // Delta/Completed events are missed (even under broadcast lag) and resume_session/send_prompt
+        // deterministically awaits external_session_id capture.
+        let (obs_tx, mut obs_rx) = mpsc::unbounded_channel::<HostEvent>();
         let (capture_tx, capture_rx) = tokio::sync::watch::channel(false);
         let sessions_ref = self.sessions.clone();
         let meta_dir_buf = meta_dir.to_path_buf();
@@ -1630,8 +1611,8 @@ impl DshHost {
                 if intentional_stop.load(Ordering::SeqCst) {
                     break;
                 }
-                match rx.recv().await {
-                    Ok(HostEvent::Delta {
+                match obs_rx.recv().await {
+                    Some(HostEvent::Delta {
                         session_id: ev_sid,
                         text,
                     }) if ev_sid == sid_owned => {
@@ -1643,7 +1624,7 @@ impl DshHost {
                             }
                         }
                     }
-                    Ok(HostEvent::Completed {
+                    Some(HostEvent::Completed {
                         session_id: ev_sid,
                         output,
                         ..
@@ -1665,7 +1646,7 @@ impl DshHost {
                         }
                         break;
                     }
-                    Ok(HostEvent::Failed {
+                    Some(HostEvent::Failed {
                         session_id: ev_sid, ..
                     }) if ev_sid == sid_owned => {
                         if let Some(st) = sessions_ref.lock().await.get_mut(&sid_owned) {
@@ -1673,9 +1654,8 @@ impl DshHost {
                         }
                         break;
                     }
-                    Err(broadcast::error::RecvError::Closed) => break,
-                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                    _ => {}
+                    Some(_) => {}
+                    None => break,
                 }
             }
             let _ = capture_tx.send(true);
@@ -1704,13 +1684,14 @@ impl DshHost {
 
         if let Err(err) = self
             .headless
-            .spawn_session_process(
+            .spawn_session_process_with_observer(
                 &sanitized_cfg,
                 session_id,
                 &dsh_bin,
                 &args,
                 &extra_env,
                 None,
+                Some(obs_tx),
             )
             .await
         {
@@ -1975,9 +1956,9 @@ impl HarnessHost for DshHost {
                     return Err(err);
                 }
 
-                let full_prompt =
-                    Self::combine_system_and_prompt(&spec.system_prompt, &spec.initial_prompt);
-                if !full_prompt.trim().is_empty() {
+                if !spec.initial_prompt.trim().is_empty() {
+                    let full_prompt =
+                        Self::combine_system_and_prompt(&spec.system_prompt, &spec.initial_prompt);
                     self.spawn_acp_prompt(
                         stdin_tx,
                         pending,
@@ -2007,7 +1988,7 @@ impl HarnessHost for DshHost {
                 external_session_id: spec.resume_from.clone(),
             };
             Self::persist_session_meta(&meta_dir, &meta);
-            self.sessions.lock().await.insert(
+            if let Some(prev) = self.sessions.lock().await.insert(
                 spec.session_id.clone(),
                 DshSessionState {
                     meta,
@@ -2018,7 +1999,14 @@ impl HarnessHost for DshHost {
                     headless_capture_done: None,
                     headless_capture_task: None,
                 },
-            );
+            ) {
+                if let Some(h) = prev.prompt_task {
+                    h.abort();
+                }
+                if let Some(h) = prev.headless_capture_task {
+                    h.abort();
+                }
+            }
 
             let ext_id = self
                 .spawn_headless_dsh_session(HeadlessSessionArgs {
@@ -2069,22 +2057,35 @@ impl HarnessHost for DshHost {
                 .role_map_path()
                 .ok_or_else(|| HostError::HostStopped("dsh role_map_path missing".into()))?;
 
-            // Wait for any in-flight headless external_session_id capture before reading cached meta.
+            // Wait for any in-flight headless external_session_id capture without stripping the handle.
             let capture_rx = {
-                let mut guard = self.sessions.lock().await;
+                let guard = self.sessions.lock().await;
                 guard
-                    .get_mut(session_id)
-                    .and_then(|st| st.headless_capture_done.take())
+                    .get(session_id)
+                    .and_then(|st| st.headless_capture_done.clone())
             };
             if let Some(mut rx) = capture_rx {
-                let _ = rx.wait_for(|&done| done).await;
+                let _ =
+                    tokio::time::timeout(DSH_CAPTURE_WAIT_TIMEOUT, rx.wait_for(|&done| done)).await;
             }
 
+            let disk_meta = Self::load_session_meta(&meta_dir, session_id);
             let cached_meta = {
                 let guard = self.sessions.lock().await;
                 guard.get(session_id).map(|st| st.meta.clone())
             }
-            .or_else(|| Self::load_session_meta(&meta_dir, session_id));
+            .map(|mut mem| {
+                if mem.external_session_id.is_none() {
+                    if let Some(disk_ext) = disk_meta
+                        .as_ref()
+                        .and_then(|d| d.external_session_id.clone())
+                    {
+                        mem.external_session_id = Some(disk_ext);
+                    }
+                }
+                mem
+            })
+            .or(disk_meta);
 
             let effective_ext = external_id
                 .map(str::trim)

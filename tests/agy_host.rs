@@ -4675,3 +4675,235 @@ console.log("PREFIX_FAMILY_PARITY_OK");
 
     cp.shutdown().await;
 }
+
+#[test]
+fn agy_host_resolve_mcp_tool_string_skips_explicit_json_null_and_empty_keys() {
+    let tc1 = json!({
+        "name": "mcp_tool",
+        "args": {
+            "ServerName": null,
+            "serverName": "agent_channel",
+            "ToolName": null,
+            "toolName": "send"
+        }
+    });
+    assert_eq!(
+        AgyHost::resolve_mcp_tool_string(&tc1).as_deref(),
+        Some("mcp_agent_channel_send")
+    );
+    assert!(evaluate_tool_approval(HostRole::Captain, None, "mcp_agent_channel_send").is_allowed());
+
+    let tc2 = json!({
+        "name": "call_mcp_tool",
+        "rawInput": {
+            "ServerName": "   ",
+            "serverName": null,
+            "server": "mpa_exec",
+            "ToolName": "",
+            "toolName": null,
+            "tool": "bash_start"
+        }
+    });
+    assert_eq!(
+        AgyHost::resolve_mcp_tool_string(&tc2).as_deref(),
+        Some("mcp_mpa_exec_bash_start")
+    );
+    assert!(evaluate_tool_approval(
+        HostRole::Subagent,
+        Some(SubagentRole::Worker),
+        "mcp_mpa_exec_bash_start"
+    )
+    .is_allowed());
+    assert!(
+        !evaluate_tool_approval(HostRole::Captain, None, "mcp_mpa_exec_bash_start").is_allowed()
+    );
+
+    let tc3 = json!({
+        "name": "mcp_tool",
+        "input": {
+            "ServerName": 123,
+            "server": "agent_channel",
+            "ToolName": false,
+            "toolName": "whoami"
+        }
+    });
+    assert_eq!(
+        AgyHost::resolve_mcp_tool_string(&tc3).as_deref(),
+        Some("mcp_agent_channel_whoami")
+    );
+}
+
+#[tokio::test]
+async fn agy_host_start_session_empty_initial_prompt_skips_turn_without_system_prompt_append() {
+    let _env_lock = ENV_LOCK.lock().await;
+    let mut env = EnvGuard::new();
+    let ws = TempWorkspace::new("empty-init-no-append");
+    init_git_repo(&ws.repo_dir());
+
+    let node_bin = find_node_bin();
+    let mock_mcp = ws.root.join("bin/agent-channel");
+    write_executable(&mock_mcp, "#!/bin/sh\nexit 0\n");
+
+    let rpc_log = ws.root.join("agy-empty-init-rpc.jsonl");
+    let fake_agy = ws.root.join("bin/agy");
+    let rpc_log_json = serde_json::to_string(&rpc_log.display().to_string()).unwrap();
+    let script = format!(
+        r#"#!{node_bin}
+const fs = require("node:fs");
+const readline = require("node:readline");
+
+const rpcLog = {rpc_log_json};
+const log = (obj) => fs.appendFileSync(rpcLog, JSON.stringify(obj) + "\n");
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\n");
+
+let seq = 0;
+const rl = readline.createInterface({{ input: process.stdin, crlfDelay: Infinity }});
+rl.on("line", (line) => {{
+  const trimmed = line.trim();
+  if (!trimmed) return;
+  const msg = JSON.parse(trimmed);
+  log({{ op: msg.method ?? "reply", params: msg.params ?? null }});
+  if (msg.method === "initialize") {{
+    // Intentionally omit _meta.antigravity.systemPrompt.append (init_supports_system_prompt_append == false)
+    send({{
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: {{
+        protocolVersion: 1,
+        agentInfo: {{ name: "Antigravity ACP Server", version: "1.5.20" }},
+        agentCapabilities: {{
+          loadSession: true,
+          sessionCapabilities: {{ resume: {{}}, close: {{}}, load: {{}}, list: {{}} }},
+        }},
+      }},
+    }});
+    return;
+  }}
+  if (msg.method === "session/new") {{
+    seq += 1;
+    send({{
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: {{
+        sessionId: `agy-noapp-${{seq}}`,
+        models: {{ currentModelId: "gemini-4-neon-high" }},
+      }},
+    }});
+    return;
+  }}
+  if (msg.method === "session/prompt") {{
+    const text = msg.params?.prompt?.[0]?.text ?? "";
+    send({{
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {{
+        sessionId: msg.params.sessionId,
+        update: {{
+          sessionUpdate: "agent_message_chunk",
+          content: {{ type: "text", text: `reply:${{text}}` }},
+        }},
+      }},
+    }});
+    send({{ jsonrpc: "2.0", id: msg.id, result: {{ stopReason: "end_turn" }} }});
+    return;
+  }}
+  if (msg.method === "session/close") {{
+    send({{ jsonrpc: "2.0", id: msg.id, result: {{}} }});
+  }}
+}});
+"#
+    );
+    write_executable(&fake_agy, &script);
+
+    env.remove("MPA_FORCE_HEADLESS");
+    env.remove("MPA_HOST_MODE");
+    env.set("MPA_AGY_BIN", &fake_agy.display().to_string());
+
+    let host = AgyHost::new(HostRole::Subagent);
+    let mut rx = host.subscribe_events();
+    let cfg = HostConfig {
+        harness: HarnessKind::Agy,
+        role: HostRole::Subagent,
+        agent_id: "31".into(),
+        project: "proj-agy-empty".into(),
+        working_dir: ws.repo_dir(),
+        state_dir: ws.state_dir(),
+        data_dir: ws.data_dir(),
+        model: None,
+        sub_model: None,
+        session_nonce: None,
+        daemon_api_base: None,
+        admin_socket: None,
+        admin_token: None,
+        mcp_bin: mock_mcp,
+        exec_socket: Some(ws.state_dir().join("exec.sock")),
+        channel_env: BTreeMap::new(),
+    };
+
+    host.start_host(&cfg).await.unwrap();
+    let started = host
+        .start_session(&SessionSpec {
+            session_id: "agy-paused-init".into(),
+            role: HostRole::Subagent,
+            subagent_role: Some(SubagentRole::Reader),
+            model: None,
+            system_prompt: "Respawned host for agent 31 in project 'proj-agy-empty'.".into(),
+            initial_prompt: String::new(),
+            working_dir: ws.repo_dir(),
+            resume_from: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(started.external_session_id.as_deref(), Some("agy-noapp-1"));
+
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    while let Ok(ev) = rx.try_recv() {
+        assert!(
+            !matches!(ev, HostEvent::Completed { .. }),
+            "AgyHost::start_session must NOT emit Completed when initial_prompt is empty: {ev:?}"
+        );
+    }
+
+    let ops_before: Vec<Value> = fs::read_to_string(&rpc_log)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(
+        ops_before
+            .iter()
+            .filter(|v| v["op"] == "session/new")
+            .count(),
+        1
+    );
+    assert_eq!(
+        ops_before
+            .iter()
+            .filter(|v| v["op"] == "session/prompt")
+            .count(),
+        0,
+        "AgyHost::start_session must NOT send session/prompt when initial_prompt is empty (even with systemPrompt.append == false): {ops_before:?}"
+    );
+
+    // Session MUST be registered in self.sessions so subsequent send_prompt works cleanly.
+    host.send_prompt("agy-paused-init", "wake after pause")
+        .await
+        .unwrap();
+    let completed = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if let Ok(HostEvent::Completed {
+                session_id, output, ..
+            }) = rx.recv().await
+            {
+                if session_id == "agy-paused-init" {
+                    break output;
+                }
+            }
+        }
+    })
+    .await
+    .expect("expected Completed after follow-up send_prompt");
+    assert_eq!(completed, "reply:wake after pause");
+
+    host.stop_host().await.unwrap();
+}

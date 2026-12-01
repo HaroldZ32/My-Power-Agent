@@ -331,6 +331,8 @@ pub enum ControlCommand {
         recovery_snapshot_json: Option<Option<String>>,
         last_heartbeat_ms: Option<i64>,
         preserve_inactive_status: bool,
+        expected_project_name: Option<String>,
+        require_paused_status: bool,
     },
     TouchHeartbeat {
         id: String,
@@ -485,6 +487,10 @@ pub enum ControlCommand {
         captain_id: String,
         subagent_id: String,
     },
+    CancelAgentSubagents {
+        captain_id: String,
+        reason: Option<String>,
+    },
     GetSubagent {
         id: String,
     },
@@ -539,6 +545,10 @@ pub enum ControlCommand {
     },
     RevokeSessionNonces {
         agent_id: String,
+    },
+    RevokeSessionNonce {
+        agent_id: String,
+        nonce: String,
     },
     ResolveAgentWorkspace {
         id: String,
@@ -2257,19 +2267,35 @@ impl Store {
                 recovery_snapshot_json,
                 last_heartbeat_ms,
                 preserve_inactive_status,
+                expected_project_name,
+                require_paused_status,
             } => {
                 validate_ai_agent_id(&id)?;
                 let now = now_ms();
                 let tx = self.db.transaction()?;
                 let existing = Self::query_agent(&tx, &id)?
                     .ok_or_else(|| Error::NotFound("agent_not_found".into()))?;
-                let existing_is_inactive = matches!(
-                    existing.lifecycle_status.as_str(),
-                    "degraded" | "failed" | "stopped" | "paused"
-                );
+                if expected_project_name
+                    .as_deref()
+                    .is_some_and(|proj| existing.project_name.as_deref() != Some(proj))
+                    || (require_paused_status && existing.lifecycle_status != "paused")
+                {
+                    tx.commit()?;
+                    return Ok(ControlOutcome::plain(
+                        serde_json::to_value(existing).unwrap_or(Value::Null),
+                    ));
+                }
+                let existing_is_inactive = existing.project_name.is_none()
+                    || matches!(
+                        existing.lifecycle_status.as_str(),
+                        "degraded" | "failed" | "stopped" | "paused"
+                    );
                 let requested_active = lifecycle_status
                     .as_deref()
-                    .is_some_and(|st| matches!(st, "running" | "idle" | "starting"));
+                    .is_some_and(|st| matches!(st, "running" | "idle" | "starting"))
+                    || pid.as_ref().is_some_and(Option::is_some)
+                    || subagent_pid.as_ref().is_some_and(Option::is_some)
+                    || host_session_id.as_ref().is_some_and(Option::is_some);
                 let block_resurrection =
                     preserve_inactive_status && existing_is_inactive && requested_active;
                 let next_status = if block_resurrection {
@@ -2280,9 +2306,21 @@ impl Store {
                 if crate::orchestrator::AgentLifecycleStatus::parse(&next_status).is_err() {
                     return invalid("invalid_lifecycle_status");
                 }
-                let next_pid = pid.unwrap_or(existing.pid);
-                let next_sub_pid = subagent_pid.unwrap_or(existing.subagent_pid);
-                let next_sess = host_session_id.unwrap_or(existing.host_session_id);
+                let next_pid = if block_resurrection {
+                    existing.pid
+                } else {
+                    pid.unwrap_or(existing.pid)
+                };
+                let next_sub_pid = if block_resurrection {
+                    existing.subagent_pid
+                } else {
+                    subagent_pid.unwrap_or(existing.subagent_pid)
+                };
+                let next_sess = if block_resurrection {
+                    existing.host_session_id
+                } else {
+                    host_session_id.unwrap_or(existing.host_session_id)
+                };
                 let next_err = if block_resurrection {
                     existing.last_error
                 } else {
@@ -2490,6 +2528,9 @@ impl Store {
                 if proj.status == "deleted" {
                     return conflict("project_deleted");
                 }
+                if proj.status == "aborted" {
+                    return conflict("project_aborted");
+                }
                 let in_proj: bool = tx.query_row(
                     "SELECT EXISTS(SELECT 1 FROM project_members WHERE project_name = ?1 AND agent_id = ?2)",
                     params![project_name, agent_id],
@@ -2497,6 +2538,14 @@ impl Store {
                 )?;
                 if !in_proj {
                     return invalid("agent_not_in_project");
+                }
+                let target_agent = Self::query_agent(&tx, &agent_id)?
+                    .ok_or_else(|| Error::NotFound("agent_not_found".into()))?;
+                if matches!(
+                    target_agent.lifecycle_status.as_str(),
+                    "degraded" | "failed"
+                ) {
+                    return conflict("agent_degraded");
                 }
                 tx.execute(
                     "UPDATE project_members SET is_leader = 0 WHERE project_name = ?1 AND is_leader = 1",
@@ -2778,18 +2827,33 @@ impl Store {
                 let tx = self.db.transaction()?;
                 let existing = Self::query_agent(&tx, &agent_id)?
                     .ok_or_else(|| Error::NotFound("agent_not_found".into()))?;
-                if existing.project_name.is_none() {
+                let Some(ref proj_name) = existing.project_name else {
                     return conflict("agent_not_hired");
+                };
+                let proj = Self::query_project(&tx, proj_name)?
+                    .ok_or_else(|| Error::NotFound("project_not_found".into()))?;
+                if proj.status == "deleted" {
+                    return conflict("project_deleted");
+                }
+                if proj.status == "aborted" {
+                    return conflict("project_aborted");
                 }
                 let next_harness = harness.or(existing.harness.clone());
                 let next_model = model.unwrap_or(existing.model.clone());
                 let next_sub_model = sub_model.unwrap_or(existing.sub_model.clone());
                 let was_degraded_or_failed =
                     matches!(existing.lifecycle_status.as_str(), "degraded" | "failed");
-                let next_status = if matches!(
-                    existing.lifecycle_status.as_str(),
-                    "degraded" | "failed" | "stopped"
-                ) {
+                let was_stopped = existing.lifecycle_status == "stopped";
+                let next_status = if proj.status == "paused" {
+                    if matches!(
+                        existing.lifecycle_status.as_str(),
+                        "degraded" | "failed" | "stopped" | "paused"
+                    ) {
+                        "paused".to_owned()
+                    } else {
+                        existing.lifecycle_status.clone()
+                    }
+                } else if was_degraded_or_failed || was_stopped {
                     "idle".to_owned()
                 } else {
                     existing.lifecycle_status.clone()
@@ -2809,6 +2873,26 @@ impl Store {
                     [&agent_id],
                 )?;
                 if was_degraded_or_failed {
+                    tx.execute(
+                        "UPDATE agents
+                         SET harness = ?1, model = ?2, sub_model = ?3, lifecycle_status = ?4,
+                             last_error = ?5, recovery_attempts = ?6,
+                             recovery_snapshot_json = NULL,
+                             pid = NULL, subagent_pid = NULL, host_session_id = NULL,
+                             updated_ms = ?7
+                         WHERE id = ?8",
+                        params![
+                            next_harness,
+                            next_model,
+                            next_sub_model,
+                            next_status,
+                            next_err,
+                            next_attempts,
+                            now,
+                            agent_id
+                        ],
+                    )?;
+                } else if was_stopped {
                     tx.execute(
                         "UPDATE agents
                          SET harness = ?1, model = ?2, sub_model = ?3, lifecycle_status = ?4,
@@ -3477,6 +3561,52 @@ impl Store {
                     events,
                 })
             }
+            ControlCommand::CancelAgentSubagents { captain_id, reason } => {
+                validate_ai_agent_id(&captain_id)?;
+                let now = now_ms();
+                let tx = self.db.transaction()?;
+                let mut stmt = tx.prepare(
+                    "SELECT id, captain_id, project_name, role, model, prompt, status, host_session_id,
+                            external_session_id, output_summary, error_text, last_heartbeat_ms,
+                            recovery_attempts, recovery_snapshot_json, created_ms, updated_ms
+                     FROM subagents
+                     WHERE captain_id = ?1 AND status IN ('queued', 'running')
+                     ORDER BY created_ms ASC",
+                )?;
+                let active_list = stmt
+                    .query_map([&captain_id], row_to_subagent)?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                drop(stmt);
+                tx.execute(
+                    "UPDATE subagents
+                     SET status = 'cancelled',
+                         error_text = coalesce(error_text, ?1),
+                         updated_ms = ?2
+                     WHERE captain_id = ?3 AND status IN ('queued', 'running')",
+                    params![reason, now, captain_id],
+                )?;
+                let mut cancelled = Vec::with_capacity(active_list.len());
+                let mut events = Vec::with_capacity(active_list.len());
+                for sub in active_list {
+                    let rec = Self::query_subagent(&tx, &sub.id)?.unwrap_or(sub);
+                    events.push(StoreEvent {
+                        project_name: rec.project_name.clone(),
+                        kind: "subagent_cancelled".into(),
+                        agent_id: Some(captain_id.clone()),
+                        payload: json!({
+                            "subagent_id": rec.id,
+                            "status": rec.status,
+                        }),
+                    });
+                    cancelled.push(rec);
+                }
+                tx.commit()?;
+                Ok(ControlOutcome {
+                    value: serde_json::to_value(&cancelled).unwrap_or(Value::Null),
+                    wake: None,
+                    events,
+                })
+            }
             ControlCommand::GetSubagent { id } => {
                 let rec = Self::query_subagent(&self.db, &id)?
                     .ok_or_else(|| Error::NotFound("subagent_not_found".into()))?;
@@ -3769,6 +3899,18 @@ impl Store {
                 let count = self.db.execute(
                     "UPDATE session_nonces SET revoked = 1 WHERE agent_id = ?1 AND revoked = 0",
                     [&agent_id],
+                )?;
+                Ok(ControlOutcome::plain(json!({
+                    "agent_id": agent_id,
+                    "revoked_count": count,
+                })))
+            }
+            ControlCommand::RevokeSessionNonce { agent_id, nonce } => {
+                validate_ai_agent_id(&agent_id)?;
+                let nonce_hash = sha256_hex(&nonce);
+                let count = self.db.execute(
+                    "UPDATE session_nonces SET revoked = 1 WHERE agent_id = ?1 AND nonce_hash = ?2 AND revoked = 0",
+                    params![agent_id, nonce_hash],
                 )?;
                 Ok(ControlOutcome::plain(json!({
                     "agent_id": agent_id,

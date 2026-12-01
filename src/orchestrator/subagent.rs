@@ -109,6 +109,26 @@ impl SubagentManager {
         }
     }
 
+    pub fn cancel_for_agent(&self, captain_id: &str) -> Vec<String> {
+        let mut removed = Vec::new();
+        if let Ok(mut guard) = self.active.write() {
+            guard.retain(|sid, cap| {
+                if cap.as_str() == captain_id {
+                    removed.push(sid.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+        if let Some(wd) = self.watchdog() {
+            for sid in &removed {
+                wd.deregister_subagent(sid);
+            }
+        }
+        removed
+    }
+
     pub async fn drain_listener_tasks(&self) {
         let tasks: Vec<tokio::task::JoinHandle<()>> = {
             let mut guard = self
@@ -127,6 +147,44 @@ impl SubagentManager {
         rec: SubagentRecord,
     ) -> Result<SubagentRecord, ControlError> {
         let Some(handle) = self.registry.subagent_host(&rec.captain_id) else {
+            if self.registry.slot_state(&rec.captain_id).is_some()
+                && !self.registry.is_host_mode_off()
+            {
+                let err_msg = "subagent host is degraded/unavailable".to_owned();
+                self.logs.append_line(
+                    &rec.captain_id,
+                    &format!("[subagent][{}] dispatch rejected: {err_msg}", rec.id),
+                );
+                if let Some(cp) = self.cp() {
+                    let updated = cp
+                        .update_subagent_runtime(
+                            &rec.id,
+                            Some("failed"),
+                            None,
+                            None,
+                            None,
+                            Some(Some(err_msg.clone())),
+                            Some(now_ms()),
+                            None,
+                            None,
+                        )
+                        .await?;
+                    if updated.status == "failed" {
+                        cp.event_bus().publish(
+                            &rec.project_name,
+                            "subagent_failed",
+                            Some(rec.captain_id.clone()),
+                            json!({
+                                "subagent_id": rec.id,
+                                "role": rec.role,
+                                "status": "failed",
+                                "error": err_msg,
+                            }),
+                        );
+                    }
+                }
+                return Err(ControlError::Conflict("subagent_host_degraded".into()));
+            }
             return Ok(rec);
         };
         let role = SubagentRole::parse(&rec.role).map_err(ControlError::Invalid)?;

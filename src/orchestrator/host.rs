@@ -1246,8 +1246,44 @@ pub struct CaptainSlotState {
     pub captain_session_id: Option<String>,
     pub captain_external_session_id: Option<String>,
     pub captain_turn_active: bool,
+    pub captain_session_initializing: bool,
     pub paused: bool,
     pub wakeup_queue: VecDeque<String>,
+}
+
+pub(crate) enum CaptainWakeupRequeueResult {
+    Handoff {
+        handle: Arc<HostHandle>,
+        session_id: String,
+        prompt: String,
+    },
+    Deferred {
+        clear_watchdog_turn: bool,
+    },
+}
+
+pub(crate) enum CaptainSendCheckResult {
+    Ready(String),
+    Handoff {
+        handle: Arc<HostHandle>,
+        session_id: String,
+        prompt: String,
+    },
+    Deferred {
+        clear_watchdog_turn: bool,
+    },
+}
+
+pub(crate) enum CaptainFailureResolution {
+    ContinueSameHandle(Option<String>),
+    Handoff {
+        handle: Arc<HostHandle>,
+        session_id: String,
+        prompt: String,
+    },
+    Stop {
+        clear_watchdog_turn: bool,
+    },
 }
 
 pub type DrainedAgentSlot = (String, Option<Arc<HostHandle>>, Option<Arc<HostHandle>>);
@@ -1322,11 +1358,69 @@ impl HostRegistry {
         if let Ok(mut guard) = self.slots.write() {
             if let Some(slot) = guard.get_mut(agent_id) {
                 match role {
-                    HostRole::Captain => slot.captain = Some(handle),
+                    HostRole::Captain => {
+                        slot.captain = Some(handle);
+                        slot.state.captain_session_initializing = false;
+                    }
                     HostRole::Subagent => slot.subagent = Some(handle),
                 }
             }
         }
+    }
+
+    pub fn replace_host_if_matching(
+        &self,
+        agent_id: &str,
+        role: HostRole,
+        expected: &Arc<HostHandle>,
+        handle: Arc<HostHandle>,
+    ) -> bool {
+        if let Ok(mut guard) = self.slots.write() {
+            if let Some(slot) = guard.get_mut(agent_id) {
+                let is_match = match role {
+                    HostRole::Captain => slot
+                        .captain
+                        .as_ref()
+                        .is_some_and(|c| Arc::ptr_eq(c, expected)),
+                    HostRole::Subagent => slot
+                        .subagent
+                        .as_ref()
+                        .is_some_and(|c| Arc::ptr_eq(c, expected)),
+                };
+                if is_match {
+                    match role {
+                        HostRole::Captain => {
+                            slot.captain = Some(handle);
+                            slot.state.captain_session_initializing = true;
+                        }
+                        HostRole::Subagent => {
+                            slot.subagent = Some(handle);
+                        }
+                    }
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    pub fn clear_subagent_host_if_matching(
+        &self,
+        agent_id: &str,
+        expected: &Arc<HostHandle>,
+    ) -> Option<Arc<HostHandle>> {
+        if let Ok(mut guard) = self.slots.write() {
+            if let Some(slot) = guard.get_mut(agent_id) {
+                if slot
+                    .subagent
+                    .as_ref()
+                    .is_some_and(|c| Arc::ptr_eq(c, expected))
+                {
+                    return slot.subagent.take();
+                }
+            }
+        }
+        None
     }
 
     pub fn remove_slot(
@@ -1403,10 +1497,150 @@ impl HostRegistry {
         }
     }
 
+    pub fn set_captain_session_initializing(
+        &self,
+        agent_id: &str,
+        expected_handle: &Arc<HostHandle>,
+        initializing: bool,
+    ) {
+        if let Ok(mut guard) = self.slots.write() {
+            if let Some(slot) = guard.get_mut(agent_id) {
+                if slot
+                    .captain
+                    .as_ref()
+                    .is_some_and(|c| Arc::ptr_eq(c, expected_handle))
+                {
+                    slot.state.captain_session_initializing = initializing;
+                }
+            }
+        }
+    }
+
+    pub fn set_captain_session_if_matching(
+        &self,
+        agent_id: &str,
+        expected_handle: &Arc<HostHandle>,
+        session_id: Option<String>,
+        external_session_id: Option<String>,
+        turn_active: bool,
+        session_initializing: bool,
+    ) -> bool {
+        if let Ok(mut guard) = self.slots.write() {
+            if let Some(slot) = guard.get_mut(agent_id) {
+                if slot
+                    .captain
+                    .as_ref()
+                    .is_some_and(|c| Arc::ptr_eq(c, expected_handle))
+                {
+                    if let Some(sid) = session_id {
+                        slot.state.captain_session_id = Some(sid);
+                    }
+                    if external_session_id.is_some() {
+                        slot.state.captain_external_session_id = external_session_id;
+                    }
+                    slot.state.captain_turn_active = turn_active;
+                    slot.state.captain_session_initializing = session_initializing;
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    pub(crate) fn commit_captain_session_if_matching(
+        &self,
+        agent_id: &str,
+        expected_handle: &Arc<HostHandle>,
+        session_id: String,
+        external_session_id: Option<String>,
+    ) -> Option<bool> {
+        let mut guard = self.slots.write().ok()?;
+        let slot = guard.get_mut(agent_id)?;
+        if !slot
+            .captain
+            .as_ref()
+            .is_some_and(|c| Arc::ptr_eq(c, expected_handle))
+        {
+            return None;
+        }
+        slot.state.captain_session_id = Some(session_id);
+        if external_session_id.is_some() {
+            slot.state.captain_external_session_id = external_session_id;
+        }
+        slot.state.captain_session_initializing = false;
+        Some(slot.state.captain_turn_active)
+    }
+
+    pub(crate) fn commit_paused_captain_session_if_matching(
+        &self,
+        agent_id: &str,
+        expected_handle: &Arc<HostHandle>,
+        session_id: String,
+        external_session_id: Option<String>,
+    ) -> Option<bool> {
+        let mut guard = self.slots.write().ok()?;
+        let slot = guard.get_mut(agent_id)?;
+        if !slot
+            .captain
+            .as_ref()
+            .is_some_and(|c| Arc::ptr_eq(c, expected_handle))
+        {
+            return None;
+        }
+        slot.state.captain_session_id = Some(session_id);
+        if external_session_id.is_some() {
+            slot.state.captain_external_session_id = external_session_id;
+        }
+        slot.state.captain_session_initializing = false;
+        if slot.state.paused {
+            slot.state.captain_turn_active = false;
+        }
+        Some(slot.state.captain_turn_active)
+    }
+
+    pub fn clear_captain_session(&self, agent_id: &str) {
+        if let Ok(mut guard) = self.slots.write() {
+            if let Some(slot) = guard.get_mut(agent_id) {
+                slot.state.captain_session_id = None;
+                slot.state.captain_external_session_id = None;
+                slot.state.captain_turn_active = false;
+                slot.state.captain_session_initializing = false;
+            }
+        }
+    }
+
+    pub fn clear_captain_session_if_matching(
+        &self,
+        agent_id: &str,
+        expected_handle: &Arc<HostHandle>,
+    ) -> bool {
+        if let Ok(mut guard) = self.slots.write() {
+            if let Some(slot) = guard.get_mut(agent_id) {
+                if slot
+                    .captain
+                    .as_ref()
+                    .is_some_and(|c| Arc::ptr_eq(c, expected_handle))
+                {
+                    slot.state.captain_session_id = None;
+                    slot.state.captain_external_session_id = None;
+                    slot.state.captain_turn_active = false;
+                    slot.state.captain_session_initializing = false;
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     pub fn enqueue_or_claim_captain_turn(&self, agent_id: &str, prompt: String) -> Option<String> {
         let mut guard = self.slots.write().ok()?;
         let slot = guard.get_mut(agent_id)?;
-        if slot.state.paused || slot.state.captain_turn_active {
+        let host_alive = slot.captain.as_ref()?.host.is_alive();
+        if slot.state.paused
+            || slot.state.captain_turn_active
+            || slot.state.captain_session_initializing
+            || !host_alive
+        {
             if slot.state.wakeup_queue.len() >= 128 {
                 slot.state.wakeup_queue.pop_front();
             }
@@ -1422,6 +1656,40 @@ impl HostRegistry {
         }
     }
 
+    pub(crate) fn enqueue_or_claim_captain_turn_with_handle(
+        &self,
+        agent_id: &str,
+        prompt: String,
+    ) -> Option<(Arc<HostHandle>, String, String)> {
+        let mut guard = self.slots.write().ok()?;
+        let slot = guard.get_mut(agent_id)?;
+        let cur = slot.captain.as_ref()?.clone();
+        if slot.state.paused
+            || slot.state.captain_turn_active
+            || slot.state.captain_session_initializing
+            || !cur.host.is_alive()
+        {
+            if slot.state.wakeup_queue.len() >= 128 {
+                slot.state.wakeup_queue.pop_front();
+            }
+            slot.state.wakeup_queue.push_back(prompt);
+            return None;
+        }
+        slot.state.captain_turn_active = true;
+        let to_send = if slot.state.wakeup_queue.is_empty() {
+            prompt
+        } else {
+            slot.state.wakeup_queue.push_back(prompt);
+            slot.state.wakeup_queue.pop_front()?
+        };
+        let sid = slot
+            .state
+            .captain_session_id
+            .clone()
+            .unwrap_or_else(|| format!("cap-{agent_id}-missing-{}", now_ms()));
+        Some((cur, sid, to_send))
+    }
+
     pub fn requeue_captain_wakeup_front(&self, agent_id: &str, prompt: String) {
         if let Ok(mut guard) = self.slots.write() {
             if let Some(slot) = guard.get_mut(agent_id) {
@@ -1434,12 +1702,230 @@ impl HostRegistry {
         }
     }
 
+    fn requeue_or_handoff_slot(
+        agent_id: &str,
+        slot: &mut AgentHostSlot,
+        expected_handle: &Arc<HostHandle>,
+        prompt: String,
+        db_inactive: bool,
+        db_paused: bool,
+    ) -> CaptainWakeupRequeueResult {
+        let Some(cur) = slot.captain.as_ref().cloned() else {
+            slot.state.captain_turn_active = false;
+            return CaptainWakeupRequeueResult::Deferred {
+                clear_watchdog_turn: true,
+            };
+        };
+        if db_inactive {
+            if Arc::ptr_eq(&cur, expected_handle) {
+                slot.state.captain_turn_active = false;
+                return CaptainWakeupRequeueResult::Deferred {
+                    clear_watchdog_turn: true,
+                };
+            }
+            return CaptainWakeupRequeueResult::Deferred {
+                clear_watchdog_turn: false,
+            };
+        }
+        if !Arc::ptr_eq(&cur, expected_handle) {
+            if slot.state.wakeup_queue.len() >= 128 {
+                slot.state.wakeup_queue.pop_back();
+            }
+            slot.state.wakeup_queue.push_front(prompt);
+            if !db_paused
+                && !slot.state.paused
+                && !slot.state.captain_turn_active
+                && !slot.state.captain_session_initializing
+                && cur.host.is_alive()
+            {
+                if let Some(to_send) = slot.state.wakeup_queue.pop_front() {
+                    slot.state.captain_turn_active = true;
+                    let sid = slot
+                        .state
+                        .captain_session_id
+                        .clone()
+                        .unwrap_or_else(|| format!("cap-{agent_id}-missing-{}", now_ms()));
+                    return CaptainWakeupRequeueResult::Handoff {
+                        handle: cur,
+                        session_id: sid,
+                        prompt: to_send,
+                    };
+                }
+            }
+            return CaptainWakeupRequeueResult::Deferred {
+                clear_watchdog_turn: false,
+            };
+        }
+        if db_paused || slot.state.paused || !cur.host.is_alive() {
+            if slot.state.wakeup_queue.len() >= 128 {
+                slot.state.wakeup_queue.pop_back();
+            }
+            slot.state.wakeup_queue.push_front(prompt);
+            slot.state.captain_turn_active = false;
+            return CaptainWakeupRequeueResult::Deferred {
+                clear_watchdog_turn: true,
+            };
+        }
+        slot.state.captain_turn_active = false;
+        CaptainWakeupRequeueResult::Deferred {
+            clear_watchdog_turn: true,
+        }
+    }
+
+    pub(crate) fn requeue_or_handoff_captain_wakeup_if_valid(
+        &self,
+        agent_id: &str,
+        expected_handle: &Arc<HostHandle>,
+        prompt: String,
+        db_inactive: bool,
+        db_paused: bool,
+    ) -> CaptainWakeupRequeueResult {
+        let Ok(mut guard) = self.slots.write() else {
+            return CaptainWakeupRequeueResult::Deferred {
+                clear_watchdog_turn: true,
+            };
+        };
+        let Some(slot) = guard.get_mut(agent_id) else {
+            return CaptainWakeupRequeueResult::Deferred {
+                clear_watchdog_turn: true,
+            };
+        };
+        Self::requeue_or_handoff_slot(
+            agent_id,
+            slot,
+            expected_handle,
+            prompt,
+            db_inactive,
+            db_paused,
+        )
+    }
+
+    pub(crate) fn check_or_handoff_captain_send(
+        &self,
+        agent_id: &str,
+        expected_handle: &Arc<HostHandle>,
+        prompt: String,
+        db_inactive: bool,
+        db_paused: bool,
+    ) -> CaptainSendCheckResult {
+        let Ok(mut guard) = self.slots.write() else {
+            return CaptainSendCheckResult::Deferred {
+                clear_watchdog_turn: true,
+            };
+        };
+        let Some(slot) = guard.get_mut(agent_id) else {
+            return CaptainSendCheckResult::Deferred {
+                clear_watchdog_turn: true,
+            };
+        };
+        if !db_inactive
+            && !db_paused
+            && !slot.state.paused
+            && slot
+                .captain
+                .as_ref()
+                .is_some_and(|cur| Arc::ptr_eq(cur, expected_handle) && cur.host.is_alive())
+        {
+            return CaptainSendCheckResult::Ready(prompt);
+        }
+        match Self::requeue_or_handoff_slot(
+            agent_id,
+            slot,
+            expected_handle,
+            prompt,
+            db_inactive,
+            db_paused,
+        ) {
+            CaptainWakeupRequeueResult::Handoff {
+                handle,
+                session_id,
+                prompt,
+            } => CaptainSendCheckResult::Handoff {
+                handle,
+                session_id,
+                prompt,
+            },
+            CaptainWakeupRequeueResult::Deferred {
+                clear_watchdog_turn,
+            } => CaptainSendCheckResult::Deferred {
+                clear_watchdog_turn,
+            },
+        }
+    }
+
+    pub(crate) fn fail_or_handoff_captain_wakeup(
+        &self,
+        agent_id: &str,
+        expected_handle: &Arc<HostHandle>,
+        prompt: String,
+    ) -> CaptainFailureResolution {
+        let Ok(mut guard) = self.slots.write() else {
+            return CaptainFailureResolution::Stop {
+                clear_watchdog_turn: true,
+            };
+        };
+        let Some(slot) = guard.get_mut(agent_id) else {
+            return CaptainFailureResolution::Stop {
+                clear_watchdog_turn: true,
+            };
+        };
+        if !slot.state.paused
+            && slot
+                .captain
+                .as_ref()
+                .is_some_and(|cur| Arc::ptr_eq(cur, expected_handle) && cur.host.is_alive())
+        {
+            if let Some(next) = slot.state.wakeup_queue.pop_front() {
+                slot.state.captain_turn_active = true;
+                return CaptainFailureResolution::ContinueSameHandle(Some(next));
+            }
+            slot.state.captain_turn_active = false;
+            return CaptainFailureResolution::ContinueSameHandle(None);
+        }
+        match Self::requeue_or_handoff_slot(agent_id, slot, expected_handle, prompt, false, false) {
+            CaptainWakeupRequeueResult::Handoff {
+                handle,
+                session_id,
+                prompt,
+            } => CaptainFailureResolution::Handoff {
+                handle,
+                session_id,
+                prompt,
+            },
+            CaptainWakeupRequeueResult::Deferred {
+                clear_watchdog_turn,
+            } => CaptainFailureResolution::Stop {
+                clear_watchdog_turn,
+            },
+        }
+    }
+
     pub fn clear_captain_turn_active(&self, agent_id: &str) {
         if let Ok(mut guard) = self.slots.write() {
             if let Some(slot) = guard.get_mut(agent_id) {
                 slot.state.captain_turn_active = false;
             }
         }
+    }
+
+    pub fn clear_captain_turn_active_if_matching(
+        &self,
+        agent_id: &str,
+        expected_handle: &Arc<HostHandle>,
+    ) -> bool {
+        if let Ok(mut guard) = self.slots.write() {
+            if let Some(slot) = guard.get_mut(agent_id) {
+                if slot
+                    .captain
+                    .as_ref()
+                    .is_some_and(|cur| Arc::ptr_eq(cur, expected_handle))
+                {
+                    slot.state.captain_turn_active = false;
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     pub fn pop_next_captain_wakeup_or_idle(&self, agent_id: &str) -> Option<String> {
@@ -1458,10 +1944,45 @@ impl HostRegistry {
         }
     }
 
+    pub(crate) fn pop_next_captain_wakeup_or_idle_if_matching(
+        &self,
+        agent_id: &str,
+        expected_handle: &Arc<HostHandle>,
+    ) -> Option<Option<String>> {
+        let mut guard = self.slots.write().ok()?;
+        let slot = guard.get_mut(agent_id)?;
+        if !slot
+            .captain
+            .as_ref()
+            .is_some_and(|cur| Arc::ptr_eq(cur, expected_handle))
+        {
+            return None;
+        }
+        if slot.state.captain_session_initializing {
+            slot.state.captain_turn_active = false;
+            return None;
+        }
+        if slot.state.paused {
+            slot.state.captain_turn_active = false;
+            return Some(None);
+        }
+        if let Some(next) = slot.state.wakeup_queue.pop_front() {
+            slot.state.captain_turn_active = true;
+            Some(Some(next))
+        } else {
+            slot.state.captain_turn_active = false;
+            Some(None)
+        }
+    }
+
     pub fn claim_next_idle_captain_wakeup(&self, agent_id: &str) -> Option<String> {
         let mut guard = self.slots.write().ok()?;
         let slot = guard.get_mut(agent_id)?;
-        if slot.state.paused || slot.state.captain_turn_active {
+        if slot.state.paused
+            || slot.state.captain_turn_active
+            || slot.state.captain_session_initializing
+            || !slot.captain.as_ref().is_some_and(|c| c.host.is_alive())
+        {
             return None;
         }
         if let Some(next) = slot.state.wakeup_queue.pop_front() {
@@ -1470,6 +1991,34 @@ impl HostRegistry {
         } else {
             None
         }
+    }
+
+    pub(crate) fn claim_next_idle_captain_wakeup_with_handle(
+        &self,
+        agent_id: &str,
+        expected_project: Option<&str>,
+    ) -> Option<(Arc<HostHandle>, String, String)> {
+        let mut guard = self.slots.write().ok()?;
+        let slot = guard.get_mut(agent_id)?;
+        if expected_project.is_some_and(|p| slot.state.project_name != p)
+            || slot.state.paused
+            || slot.state.captain_turn_active
+            || slot.state.captain_session_initializing
+        {
+            return None;
+        }
+        let cur = slot.captain.as_ref()?.clone();
+        if !cur.host.is_alive() {
+            return None;
+        }
+        let next = slot.state.wakeup_queue.pop_front()?;
+        slot.state.captain_turn_active = true;
+        let sid = slot
+            .state
+            .captain_session_id
+            .clone()
+            .unwrap_or_else(|| format!("cap-{agent_id}-missing-{}", now_ms()));
+        Some((cur, sid, next))
     }
 
     pub fn resume_project_with_buffered_wakeups(
@@ -1481,9 +2030,7 @@ impl HostRegistry {
         if let Ok(mut guard) = self.slots.write() {
             for (agent_id, prompt) in buffered {
                 if let Some(slot) = guard.get_mut(&agent_id) {
-                    if slot.state.project_name == project_name
-                        && slot.captain.as_ref().is_some_and(|h| h.host.is_alive())
-                    {
+                    if slot.state.project_name == project_name && slot.captain.is_some() {
                         if slot.state.wakeup_queue.len() >= 128 {
                             slot.state.wakeup_queue.pop_front();
                         }
@@ -1507,6 +2054,19 @@ impl HostRegistry {
             for (agent_id, slot) in guard.iter_mut() {
                 if slot.state.project_name == project_name {
                     slot.state.paused = paused;
+                    affected.push(agent_id.clone());
+                }
+            }
+        }
+        affected
+    }
+
+    pub fn set_project_leader(&self, project_name: &str, new_leader_id: &str) -> Vec<String> {
+        let mut affected = Vec::new();
+        if let Ok(mut guard) = self.slots.write() {
+            for (agent_id, slot) in guard.iter_mut() {
+                if slot.state.project_name == project_name {
+                    slot.state.is_leader = agent_id == new_leader_id;
                     affected.push(agent_id.clone());
                 }
             }
@@ -1628,22 +2188,10 @@ impl CaptainWakeupDispatcher {
         let wd = self.watchdog();
         let cp = self.cp();
         for agent_id in self.registry.active_agent_ids() {
-            let Some(state) = self.registry.slot_state(&agent_id) else {
-                continue;
-            };
-            if state.project_name != project_name || state.paused || state.captain_turn_active {
-                continue;
-            }
-            let Some(cur_handle) = self.registry.captain_host(&agent_id) else {
-                continue;
-            };
-            if !cur_handle.host.is_alive() {
-                continue;
-            }
-            let Some(session_id) = state.captain_session_id else {
-                continue;
-            };
-            if let Some(next) = self.registry.claim_next_idle_captain_wakeup(&agent_id) {
+            if let Some((cur_handle, session_id, next)) = self
+                .registry
+                .claim_next_idle_captain_wakeup_with_handle(&agent_id, Some(project_name))
+            {
                 deliver_claimed_or_queued_captain_prompts(
                     &self.registry,
                     &self.logs,
@@ -1689,12 +2237,12 @@ impl CaptainWakeupDispatcher {
         false
     }
 
-    fn buffer_or_enqueue_captain_turn(
+    fn buffer_or_enqueue_captain_turn_with_handle(
         &self,
         agent_id: &str,
         project_name: &str,
         prompt: String,
-    ) -> Option<String> {
+    ) -> Option<(Arc<HostHandle>, String, String)> {
         let mut state = self.paused_state.lock().ok()?;
         if state.paused_projects.contains(project_name) {
             let entries = state.buffered.entry(project_name.to_owned()).or_default();
@@ -1704,17 +2252,11 @@ impl CaptainWakeupDispatcher {
             return None;
         }
         self.registry
-            .enqueue_or_claim_captain_turn(agent_id, prompt)
+            .enqueue_or_claim_captain_turn_with_handle(agent_id, prompt)
     }
 
     pub async fn deliver_prompt(&self, agent_id: &str, project_name: &str, prompt: String) {
-        let Some(initial_handle) = self.registry.captain_host(agent_id) else {
-            return;
-        };
-        if !initial_handle.host.is_alive() {
-            return;
-        }
-        if self.buffer_if_paused(agent_id, project_name, &prompt) {
+        if self.registry.captain_host(agent_id).is_none() {
             return;
         }
         if let Some(cp) = self.cp() {
@@ -1730,30 +2272,12 @@ impl CaptainWakeupDispatcher {
                 Err(_) => return,
             }
         }
-        let Some(handle) = self.registry.captain_host(agent_id) else {
-            return;
-        };
-        if !Arc::ptr_eq(&handle, &initial_handle) || !handle.host.is_alive() {
+        if self.buffer_if_paused(agent_id, project_name, &prompt) {
             return;
         }
-        let Some(to_send) = self.buffer_or_enqueue_captain_turn(agent_id, project_name, prompt)
+        let Some((cur_handle, session_id, to_send)) =
+            self.buffer_or_enqueue_captain_turn_with_handle(agent_id, project_name, prompt)
         else {
-            return;
-        };
-        let Some(cur_handle) = self.registry.captain_host(agent_id) else {
-            self.registry.clear_captain_turn_active(agent_id);
-            return;
-        };
-        if !Arc::ptr_eq(&cur_handle, &handle) || !cur_handle.host.is_alive() {
-            self.registry.clear_captain_turn_active(agent_id);
-            return;
-        }
-        let Some(session_id) = self
-            .registry
-            .slot_state(agent_id)
-            .and_then(|s| s.captain_session_id)
-        else {
-            self.registry.clear_captain_turn_active(agent_id);
             return;
         };
 
@@ -2266,6 +2790,14 @@ impl LiveOrchestratorHooks {
             self.logs.clone(),
         ));
 
+        let project_paused = if let Some(cp) = self.cp() {
+            cp.get_project(&ctx.project_name)
+                .await
+                .is_ok_and(|p| p.status == "paused")
+        } else {
+            false
+        };
+
         let captain_session_id = format!("cap-{}-{}", ctx.agent_id, now_ms());
         let slot_state = CaptainSlotState {
             project_name: ctx.project_name.clone(),
@@ -2281,7 +2813,8 @@ impl LiveOrchestratorHooks {
             captain_session_id: Some(captain_session_id.clone()),
             captain_external_session_id: None,
             captain_turn_active: true,
-            paused: false,
+            captain_session_initializing: false,
+            paused: project_paused,
             wakeup_queue: VecDeque::new(),
         };
 
@@ -2354,7 +2887,13 @@ impl LiveOrchestratorHooks {
         if let Some(cp) = self.cp() {
             let cap_pid = captain_handle.pid().map(i64::from);
             let sub_pid = subagent_handle.pid().map(i64::from);
-            let target_status = if turn_still_active { "running" } else { "idle" };
+            let target_status = if project_paused {
+                "paused"
+            } else if turn_still_active {
+                "running"
+            } else {
+                "idle"
+            };
             let _ = cp
                 .update_agent_host_runtime(
                     &ctx.agent_id,
@@ -2372,7 +2911,7 @@ impl LiveOrchestratorHooks {
                 .registry
                 .slot_state(&ctx.agent_id)
                 .is_some_and(|s| s.captain_turn_active);
-            if !post_turn_active && turn_still_active {
+            if !project_paused && !post_turn_active && turn_still_active {
                 let _ = cp
                     .update_agent_host_runtime_if_active(
                         &ctx.agent_id,
@@ -2414,6 +2953,87 @@ impl LiveOrchestratorHooks {
 
         Ok(true)
     }
+    async fn mark_switch_or_restart_failed(
+        &self,
+        cp: &ControlPlaneHandle,
+        agent_id: &str,
+        project_name: &str,
+        is_leader_hint: bool,
+        reason: &str,
+    ) {
+        let _ = cp.revoke_session_nonces(agent_id).await;
+        let _ = cp
+            .update_agent_host_runtime(
+                agent_id,
+                Some("degraded"),
+                Some(None),
+                Some(None),
+                Some(None),
+                Some(Some(reason.to_owned())),
+                None,
+                None,
+                None,
+            )
+            .await;
+        let is_leader = cp
+            .get_agent(agent_id)
+            .await
+            .map(|a| a.is_leader)
+            .unwrap_or(is_leader_hint);
+        if is_leader {
+            let alert_prompt = format!(
+                "CRITICAL: Project Leader (agent {agent_id}) failed during host switch/restart and is degraded: {reason}. Workspace & MemOS preserved. Use `restart`, `switch`, `set-leader`, or `abort`."
+            );
+            let _ = cp
+                .record_human_alert(
+                    project_name,
+                    agent_id,
+                    &alert_prompt,
+                    Some(json!({
+                        "severity": "critical",
+                        "priority": "high",
+                        "leader_blocked": true,
+                        "agent_id": agent_id,
+                        "reason": reason,
+                    })),
+                )
+                .await;
+            cp.event_bus().publish(
+                project_name,
+                "leader_degraded",
+                Some(agent_id.to_owned()),
+                json!({
+                    "severity": "critical",
+                    "priority": "high",
+                    "leader_blocked": true,
+                    "agent_id": agent_id,
+                    "reason": reason,
+                }),
+            );
+        } else {
+            cp.event_bus().publish(
+                project_name,
+                "agent_degraded",
+                Some(agent_id.to_owned()),
+                json!({
+                    "severity": "high",
+                    "agent_id": agent_id,
+                    "reason": reason,
+                }),
+            );
+        }
+    }
+
+    async fn cleanup_agent_subagents_and_exec(&self, agent_id: &str, reason: &str) {
+        self.subagents.cancel_for_agent(agent_id);
+        if let Some(exec) = self.exec() {
+            let _ = exec.kill_jobs_for_agent(agent_id).await;
+        }
+        if let Some(cp) = self.cp() {
+            let _ = cp.cancel_agent_subagents(agent_id, Some(reason)).await;
+        }
+    }
+
     async fn handle_agent_switched(
         &self,
         agent_id: &str,
@@ -2441,10 +3061,16 @@ impl LiveOrchestratorHooks {
                 let _ = h.host.stop_host().await;
             }
         }
+        self.cleanup_agent_subagents_and_exec(agent_id, "agent switched")
+            .await;
 
         if let Some(cp) = self.cp() {
             if let Ok(agent) = cp.get_agent(agent_id).await {
                 if let Some(project_name) = agent.project_name.clone() {
+                    let project_paused = cp
+                        .get_project(&project_name)
+                        .await
+                        .is_ok_and(|p| p.status == "paused");
                     let new_harness = self.registry.create_host(harness, HostRole::Captain);
                     if !self.registry.is_host_mode_off()
                         && new_harness.capabilities().implemented
@@ -2453,7 +3079,7 @@ impl LiveOrchestratorHooks {
                             || self.registry.factory().has_override(harness))
                     {
                         let _ = cp.revoke_session_nonces(agent_id).await;
-                        let nonce_val = cp
+                        let nonce = match cp
                             .mint_session_nonce(
                                 agent_id,
                                 &project_name,
@@ -2462,11 +3088,35 @@ impl LiveOrchestratorHooks {
                                 86_400_000,
                             )
                             .await
-                            .map_err(|e| e.to_string())?;
-                        let nonce = nonce_val["nonce"]
-                            .as_str()
-                            .ok_or_else(|| "missing minted nonce on switch".to_owned())?
-                            .to_owned();
+                        {
+                            Ok(val) => match val["nonce"].as_str() {
+                                Some(n) => n.to_owned(),
+                                None => {
+                                    let err = "missing minted nonce on switch".to_owned();
+                                    self.mark_switch_or_restart_failed(
+                                        &cp,
+                                        agent_id,
+                                        &project_name,
+                                        agent.is_leader,
+                                        &err,
+                                    )
+                                    .await;
+                                    return Err(err);
+                                }
+                            },
+                            Err(e) => {
+                                let err = e.to_string();
+                                self.mark_switch_or_restart_failed(
+                                    &cp,
+                                    agent_id,
+                                    &project_name,
+                                    agent.is_leader,
+                                    &err,
+                                )
+                                .await;
+                                return Err(err);
+                            }
+                        };
                         let memory_context_summary = match prev_state {
                             Some(s) => s.memory_context_summary,
                             None => cp
@@ -2479,7 +3129,7 @@ impl LiveOrchestratorHooks {
                         };
                         let launch_ctx = HireLaunchContext {
                             agent_id: agent.id.clone(),
-                            project_name,
+                            project_name: project_name.clone(),
                             harness,
                             is_leader: agent.is_leader,
                             role: agent.role.unwrap_or_default(),
@@ -2491,18 +3141,46 @@ impl LiveOrchestratorHooks {
                             credentials_path: PathBuf::from(agent.credentials_path),
                             memory_context_summary,
                         };
-                        let _ = self.launch_live_hosts_for_context(&launch_ctx).await?;
-                    } else if had_live || was_degraded_or_failed {
+                        if let Err(err) = self.launch_live_hosts_for_context(&launch_ctx).await {
+                            self.mark_switch_or_restart_failed(
+                                &cp,
+                                agent_id,
+                                &project_name,
+                                agent.is_leader,
+                                &err,
+                            )
+                            .await;
+                            return Err(err);
+                        }
+                    } else if had_live
+                        || was_degraded_or_failed
+                        || agent.pid.is_some()
+                        || agent.subagent_pid.is_some()
+                        || agent.host_session_id.is_some()
+                    {
+                        let target_status = if project_paused { "paused" } else { "idle" };
                         let _ = cp
                             .update_agent_host_runtime(
                                 agent_id,
-                                Some("idle"),
+                                Some(target_status),
                                 Some(None),
                                 Some(None),
                                 Some(None),
-                                None,
-                                None,
-                                None,
+                                if was_degraded_or_failed {
+                                    Some(None)
+                                } else {
+                                    None
+                                },
+                                if was_degraded_or_failed {
+                                    Some(0)
+                                } else {
+                                    None
+                                },
+                                if was_degraded_or_failed {
+                                    Some(None)
+                                } else {
+                                    None
+                                },
                                 None,
                             )
                             .await;
@@ -2653,6 +3331,7 @@ impl OrchestratorHooks for LiveOrchestratorHooks {
     ) -> HookFuture<'a, ()> {
         Box::pin(async move {
             self.watchdog.deregister_agent(agent_id);
+            self.subagents.cancel_for_agent(agent_id);
             let (cap, sub) = self.registry.remove_slot(agent_id);
             if let Some(h) = cap {
                 let _ = h.host.stop_host().await;
@@ -2679,34 +3358,22 @@ impl OrchestratorHooks for LiveOrchestratorHooks {
                 return Ok(());
             };
             let agent = cp.get_agent(agent_id).await.map_err(|e| e.to_string())?;
-            let _ = cp.revoke_session_nonces(agent_id).await;
             let Some(project_name) = agent.project_name.clone() else {
+                let _ = cp.revoke_session_nonces(agent_id).await;
                 return Ok(());
             };
-            let harness = agent
-                .harness
-                .as_deref()
-                .and_then(|h| HarnessKind::parse(h).ok())
-                .unwrap_or(HarnessKind::Pi);
-            let candidate = self.registry.create_host(harness, HostRole::Captain);
-            if self.registry.is_host_mode_off() || !candidate.capabilities().implemented {
-                if matches!(agent.lifecycle_status.as_str(), "degraded" | "failed") {
-                    let _ = cp
-                        .update_agent_host_runtime(
-                            agent_id,
-                            Some("idle"),
-                            None,
-                            None,
-                            None,
-                            Some(None),
-                            Some(0),
-                            None,
-                            Some(now_ms()),
-                        )
-                        .await;
-                }
-                return Ok(());
+            let proj = cp
+                .get_project(&project_name)
+                .await
+                .map_err(|e| e.to_string())?;
+            if proj.status == "deleted" {
+                return Err("project_deleted".to_owned());
             }
+            if proj.status == "aborted" {
+                return Err("project_aborted".to_owned());
+            }
+            let project_paused = proj.status == "paused";
+            let _ = cp.revoke_session_nonces(agent_id).await;
 
             self.watchdog.deregister_agent(agent_id);
             let (old_cap, old_sub) = self.registry.remove_slot(agent_id);
@@ -2716,15 +3383,85 @@ impl OrchestratorHooks for LiveOrchestratorHooks {
             if let Some(h) = old_sub {
                 let _ = h.host.stop_host().await;
             }
+            self.cleanup_agent_subagents_and_exec(agent_id, "agent restarted")
+                .await;
 
-            let nonce_val = cp
+            let harness = agent
+                .harness
+                .as_deref()
+                .and_then(|h| HarnessKind::parse(h).ok())
+                .unwrap_or(HarnessKind::Pi);
+            let candidate = self.registry.create_host(harness, HostRole::Captain);
+            if self.registry.is_host_mode_off() || !candidate.capabilities().implemented {
+                let was_degraded_or_failed =
+                    matches!(agent.lifecycle_status.as_str(), "degraded" | "failed");
+                if was_degraded_or_failed
+                    || agent.pid.is_some()
+                    || agent.subagent_pid.is_some()
+                    || agent.host_session_id.is_some()
+                {
+                    let target_status = if project_paused { "paused" } else { "idle" };
+                    let _ = cp
+                        .update_agent_host_runtime(
+                            agent_id,
+                            Some(target_status),
+                            Some(None),
+                            Some(None),
+                            Some(None),
+                            if was_degraded_or_failed {
+                                Some(None)
+                            } else {
+                                None
+                            },
+                            if was_degraded_or_failed {
+                                Some(0)
+                            } else {
+                                None
+                            },
+                            if was_degraded_or_failed {
+                                Some(None)
+                            } else {
+                                None
+                            },
+                            Some(now_ms()),
+                        )
+                        .await;
+                }
+                return Ok(());
+            }
+
+            let nonce = match cp
                 .mint_session_nonce(agent_id, &project_name, "captain", harness, 86_400_000)
                 .await
-                .map_err(|e| e.to_string())?;
-            let nonce = nonce_val["nonce"]
-                .as_str()
-                .ok_or_else(|| "missing minted nonce on restart".to_owned())?
-                .to_owned();
+            {
+                Ok(val) => match val["nonce"].as_str() {
+                    Some(n) => n.to_owned(),
+                    None => {
+                        let err = "missing minted nonce on restart".to_owned();
+                        self.mark_switch_or_restart_failed(
+                            &cp,
+                            agent_id,
+                            &project_name,
+                            agent.is_leader,
+                            &err,
+                        )
+                        .await;
+                        return Err(err);
+                    }
+                },
+                Err(e) => {
+                    let err = e.to_string();
+                    self.mark_switch_or_restart_failed(
+                        &cp,
+                        agent_id,
+                        &project_name,
+                        agent.is_leader,
+                        &err,
+                    )
+                    .await;
+                    return Err(err);
+                }
+            };
             let mem_ctx = cp
                 .memory()
                 .on_agent_hire(agent_id)
@@ -2746,7 +3483,17 @@ impl OrchestratorHooks for LiveOrchestratorHooks {
                 credentials_path: PathBuf::from(agent.credentials_path),
                 memory_context_summary: mem_ctx,
             };
-            let _ = self.launch_live_hosts_for_context(&launch_ctx).await?;
+            if let Err(err) = self.launch_live_hosts_for_context(&launch_ctx).await {
+                self.mark_switch_or_restart_failed(
+                    &cp,
+                    agent_id,
+                    &project_name,
+                    agent.is_leader,
+                    &err,
+                )
+                .await;
+                return Err(err);
+            }
             cp.event_bus().publish(
                 project_name,
                 "agent_restarted",
@@ -2802,6 +3549,7 @@ impl OrchestratorHooks for LiveOrchestratorHooks {
         let proj = project_name.to_owned();
         for (agent_id, _, _) in &drained {
             self.watchdog.deregister_agent(agent_id);
+            self.subagents.cancel_for_agent(agent_id);
             logs.append_line(
                 agent_id,
                 &format!("project '{project_name}' aborted; stopping hosts and exec jobs"),
@@ -2822,6 +3570,23 @@ impl OrchestratorHooks for LiveOrchestratorHooks {
                     }
                 }
             });
+        }
+        Ok(())
+    }
+
+    fn on_leader_changed(&self, project_name: &str, new_leader_id: &str) -> Result<(), String> {
+        let affected = self
+            .registry
+            .set_project_leader(project_name, new_leader_id);
+        self.watchdog.on_leader_changed(project_name, new_leader_id);
+        for agent_id in affected {
+            self.logs.append_line(
+                &agent_id,
+                &format!(
+                    "project '{project_name}' leader changed to {new_leader_id} (is_leader={})",
+                    agent_id == new_leader_id
+                ),
+            );
         }
         Ok(())
     }
@@ -2892,7 +3657,7 @@ async fn mark_captain_idle_if_active(cp: Option<&ControlPlaneHandle>, agent_id: 
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn deliver_claimed_or_queued_captain_prompts(
+pub(crate) async fn deliver_claimed_or_queued_captain_prompts(
     registry: &Arc<HostRegistry>,
     logs: &Arc<AgentLogStore>,
     watchdog: Option<&Arc<Watchdog>>,
@@ -2904,6 +3669,8 @@ async fn deliver_claimed_or_queued_captain_prompts(
     set_idle_on_drain: bool,
 ) {
     const MAX_DRAIN: usize = 129;
+    let mut expected_handle = expected_handle.clone();
+    let mut session_id = session_id.to_owned();
 
     for _ in 0..MAX_DRAIN {
         let Some(prompt) = current_prompt.take() else {
@@ -2916,7 +3683,6 @@ async fn deliver_claimed_or_queued_captain_prompts(
             return;
         };
 
-        let slot_paused = registry.slot_state(agent_id).is_some_and(|s| s.paused);
         let mut db_inactive = false;
         let mut db_paused = false;
         if let Some(cp_handle) = cp {
@@ -2936,24 +3702,35 @@ async fn deliver_claimed_or_queued_captain_prompts(
                 }
             }
         }
-        if slot_paused || db_paused {
-            registry.requeue_captain_wakeup_front(agent_id, prompt);
-            if let Some(wd) = watchdog {
-                wd.set_captain_turn_active(agent_id, false, None);
+        let prompt = match registry.check_or_handoff_captain_send(
+            agent_id,
+            &expected_handle,
+            prompt,
+            db_inactive,
+            db_paused,
+        ) {
+            CaptainSendCheckResult::Ready(p) => p,
+            CaptainSendCheckResult::Handoff {
+                handle,
+                session_id: next_sid,
+                prompt: next_prompt,
+            } => {
+                expected_handle = handle;
+                session_id = next_sid;
+                current_prompt = Some(next_prompt);
+                continue;
             }
-            return;
-        }
-        let host_valid = !db_inactive
-            && registry
-                .captain_host(agent_id)
-                .is_some_and(|cur| Arc::ptr_eq(&cur, expected_handle) && cur.host.is_alive());
-        if !host_valid {
-            registry.clear_captain_turn_active(agent_id);
-            if let Some(wd) = watchdog {
-                wd.set_captain_turn_active(agent_id, false, None);
+            CaptainSendCheckResult::Deferred {
+                clear_watchdog_turn,
+            } => {
+                if clear_watchdog_turn {
+                    if let Some(wd) = watchdog {
+                        wd.set_captain_turn_active(agent_id, false, None);
+                    }
+                }
+                return;
             }
-            return;
-        }
+        };
 
         logs.append_line(
             agent_id,
@@ -2962,14 +3739,14 @@ async fn deliver_claimed_or_queued_captain_prompts(
         if let Some(wd) = watchdog {
             wd.set_captain_turn_active(agent_id, true, Some(prompt.clone()));
         }
-        match expected_handle.host.send_prompt(session_id, &prompt).await {
+        match expected_handle.host.send_prompt(&session_id, &prompt).await {
             Ok(()) => {
                 let turn_still_active = registry
                     .slot_state(agent_id)
                     .is_some_and(|s| s.captain_turn_active);
                 let host_still_valid = registry
                     .captain_host(agent_id)
-                    .is_some_and(|cur| Arc::ptr_eq(&cur, expected_handle) && cur.host.is_alive());
+                    .is_some_and(|cur| Arc::ptr_eq(&cur, &expected_handle) && cur.host.is_alive());
                 if host_still_valid {
                     if let Some(cp_handle) = cp {
                         let next_st = if turn_still_active {
@@ -2994,36 +3771,280 @@ async fn deliver_claimed_or_queued_captain_prompts(
                 }
                 return;
             }
+            Err(HostError::SessionNotFound(err)) => {
+                logs.append_line(
+                    agent_id,
+                    &format!(
+                        "[wakeup] send_prompt hit SessionNotFound for {session_id}: {err}; attempting session recovery"
+                    ),
+                );
+                let prompt = match registry.check_or_handoff_captain_send(
+                    agent_id,
+                    &expected_handle,
+                    prompt,
+                    false,
+                    false,
+                ) {
+                    CaptainSendCheckResult::Ready(p) => p,
+                    CaptainSendCheckResult::Handoff {
+                        handle,
+                        session_id: next_sid,
+                        prompt: next_prompt,
+                    } => {
+                        expected_handle = handle;
+                        session_id = next_sid;
+                        current_prompt = Some(next_prompt);
+                        continue;
+                    }
+                    CaptainSendCheckResult::Deferred {
+                        clear_watchdog_turn,
+                    } => {
+                        if clear_watchdog_turn {
+                            if let Some(wd) = watchdog {
+                                wd.set_captain_turn_active(agent_id, false, None);
+                            }
+                        }
+                        return;
+                    }
+                };
+                let slot_state = registry.slot_state(agent_id);
+                let ext_id = expected_handle
+                    .external_session_id(&session_id)
+                    .or_else(|| {
+                        slot_state
+                            .as_ref()
+                            .and_then(|s| s.captain_external_session_id.clone())
+                    });
+                let recovered = match expected_handle
+                    .host
+                    .resume_session(&session_id, ext_id.as_deref(), &prompt)
+                    .await
+                {
+                    Ok(info) => Ok((prompt, info)),
+                    Err(_) => {
+                        let prompt = match registry.check_or_handoff_captain_send(
+                            agent_id,
+                            &expected_handle,
+                            prompt,
+                            false,
+                            false,
+                        ) {
+                            CaptainSendCheckResult::Ready(p) => p,
+                            CaptainSendCheckResult::Handoff {
+                                handle,
+                                session_id: next_sid,
+                                prompt: next_prompt,
+                            } => {
+                                expected_handle = handle;
+                                session_id = next_sid;
+                                current_prompt = Some(next_prompt);
+                                continue;
+                            }
+                            CaptainSendCheckResult::Deferred {
+                                clear_watchdog_turn,
+                            } => {
+                                if clear_watchdog_turn {
+                                    if let Some(wd) = watchdog {
+                                        wd.set_captain_turn_active(agent_id, false, None);
+                                    }
+                                }
+                                return;
+                            }
+                        };
+                        let project_name = slot_state
+                            .as_ref()
+                            .map(|s| s.project_name.clone())
+                            .unwrap_or_default();
+                        let cold_spec = SessionSpec {
+                            session_id: format!("cap-{agent_id}-wakeup-{}", now_ms()),
+                            role: HostRole::Captain,
+                            subagent_role: None,
+                            model: expected_handle.config.model.clone(),
+                            system_prompt: format!(
+                                "Recovered Captain session for agent {agent_id} in project '{project_name}'."
+                            ),
+                            initial_prompt: prompt.clone(),
+                            working_dir: expected_handle.config.working_dir.clone(),
+                            resume_from: ext_id,
+                        };
+                        match expected_handle.host.start_session(&cold_spec).await {
+                            Ok(info) => Ok((prompt, info)),
+                            Err(e) => Err((prompt, e)),
+                        }
+                    }
+                };
+                let failed_prompt = match recovered {
+                    Ok((prompt, sinfo)) => {
+                        expected_handle.record_external_session(
+                            &sinfo.session_id,
+                            sinfo.external_session_id.clone(),
+                        );
+                        if let Some(turn_still_active) = registry
+                            .commit_captain_session_if_matching(
+                                agent_id,
+                                &expected_handle,
+                                sinfo.session_id.clone(),
+                                sinfo.external_session_id.clone(),
+                            )
+                        {
+                            if let Some(wd) = watchdog {
+                                wd.update_captain_session(
+                                    agent_id,
+                                    &sinfo.session_id,
+                                    sinfo.external_session_id,
+                                    turn_still_active,
+                                );
+                                if turn_still_active {
+                                    wd.set_captain_turn_active(agent_id, true, Some(prompt));
+                                }
+                            }
+                            if let Some(cp_handle) = cp {
+                                let next_st = if turn_still_active {
+                                    Some("running")
+                                } else {
+                                    None
+                                };
+                                let _ = cp_handle
+                                    .update_agent_host_runtime_if_active(
+                                        agent_id,
+                                        next_st,
+                                        None,
+                                        None,
+                                        Some(Some(sinfo.session_id)),
+                                        None,
+                                        None,
+                                        None,
+                                        Some(now_ms()),
+                                    )
+                                    .await;
+                            }
+                            return;
+                        }
+                        match registry.requeue_or_handoff_captain_wakeup_if_valid(
+                            agent_id,
+                            &expected_handle,
+                            prompt,
+                            false,
+                            false,
+                        ) {
+                            CaptainWakeupRequeueResult::Handoff {
+                                handle,
+                                session_id: next_sid,
+                                prompt: next_prompt,
+                            } => {
+                                expected_handle = handle;
+                                session_id = next_sid;
+                                current_prompt = Some(next_prompt);
+                                continue;
+                            }
+                            CaptainWakeupRequeueResult::Deferred {
+                                clear_watchdog_turn,
+                            } => {
+                                if clear_watchdog_turn {
+                                    if let Some(wd) = watchdog {
+                                        wd.set_captain_turn_active(agent_id, false, None);
+                                    }
+                                }
+                                return;
+                            }
+                        }
+                    }
+                    Err((prompt, _)) => prompt,
+                };
+                match registry.fail_or_handoff_captain_wakeup(
+                    agent_id,
+                    &expected_handle,
+                    failed_prompt,
+                ) {
+                    CaptainFailureResolution::ContinueSameHandle(next_opt) => {
+                        current_prompt = next_opt;
+                    }
+                    CaptainFailureResolution::Handoff {
+                        handle,
+                        session_id: next_sid,
+                        prompt: next_prompt,
+                    } => {
+                        expected_handle = handle;
+                        session_id = next_sid;
+                        current_prompt = Some(next_prompt);
+                    }
+                    CaptainFailureResolution::Stop {
+                        clear_watchdog_turn,
+                    } => {
+                        if clear_watchdog_turn {
+                            if let Some(wd) = watchdog {
+                                wd.set_captain_turn_active(agent_id, false, None);
+                            }
+                        }
+                        return;
+                    }
+                }
+            }
             Err(err) => {
                 logs.append_line(
                     agent_id,
                     &format!("[wakeup] send_prompt failed for {session_id}: {err}"),
                 );
-                let can_continue = registry.slot_state(agent_id).is_some_and(|s| !s.paused)
-                    && registry.captain_host(agent_id).is_some_and(|cur| {
-                        Arc::ptr_eq(&cur, expected_handle) && cur.host.is_alive()
-                    });
-                if !can_continue {
-                    registry.clear_captain_turn_active(agent_id);
-                    if let Some(wd) = watchdog {
-                        wd.set_captain_turn_active(agent_id, false, None);
+                match registry.fail_or_handoff_captain_wakeup(agent_id, &expected_handle, prompt) {
+                    CaptainFailureResolution::ContinueSameHandle(next_opt) => {
+                        current_prompt = next_opt;
                     }
-                    return;
+                    CaptainFailureResolution::Handoff {
+                        handle,
+                        session_id: next_sid,
+                        prompt: next_prompt,
+                    } => {
+                        expected_handle = handle;
+                        session_id = next_sid;
+                        current_prompt = Some(next_prompt);
+                    }
+                    CaptainFailureResolution::Stop {
+                        clear_watchdog_turn,
+                    } => {
+                        if clear_watchdog_turn {
+                            if let Some(wd) = watchdog {
+                                wd.set_captain_turn_active(agent_id, false, None);
+                            }
+                        }
+                        return;
+                    }
                 }
-                current_prompt = registry.pop_next_captain_wakeup_or_idle(agent_id);
             }
         }
     }
 
     if let Some(leftover) = current_prompt {
-        registry.requeue_captain_wakeup_front(agent_id, leftover);
-    } else {
-        registry.clear_captain_turn_active(agent_id);
+        if let CaptainWakeupRequeueResult::Handoff { prompt: popped, .. } = registry
+            .requeue_or_handoff_captain_wakeup_if_valid(
+                agent_id,
+                &expected_handle,
+                leftover,
+                false,
+                false,
+            )
+        {
+            registry.requeue_captain_wakeup_front(agent_id, popped);
+            if let Some(wd) = watchdog {
+                wd.set_captain_turn_active(agent_id, false, None);
+            }
+        } else if registry
+            .captain_host(agent_id)
+            .is_some_and(|cur| Arc::ptr_eq(&cur, &expected_handle))
+        {
+            if let Some(wd) = watchdog {
+                wd.set_captain_turn_active(agent_id, false, None);
+            }
+        }
+    } else if registry.clear_captain_turn_active_if_matching(agent_id, &expected_handle) {
+        if let Some(wd) = watchdog {
+            wd.set_captain_turn_active(agent_id, false, None);
+        }
     }
-    if let Some(wd) = watchdog {
-        wd.set_captain_turn_active(agent_id, false, None);
-    }
-    if set_idle_on_drain {
+    if set_idle_on_drain
+        && registry
+            .captain_host(agent_id)
+            .is_some_and(|cur| Arc::ptr_eq(&cur, &expected_handle))
+    {
         mark_captain_idle_if_active(cp, agent_id).await;
     }
 }
@@ -3093,12 +4114,9 @@ pub(crate) fn spawn_captain_event_listener_parts(
                                 ),
                             );
                             handle.record_external_session(session_id, external_session_id.clone());
-                            let is_current = registry
-                                .captain_host(&agent_id)
-                                .is_some_and(|cur| Arc::ptr_eq(&cur, &handle));
-                            if is_current {
-                                let next_prompt =
-                                    registry.pop_next_captain_wakeup_or_idle(&agent_id);
+                            if let Some(next_prompt) = registry
+                                .pop_next_captain_wakeup_or_idle_if_matching(&agent_id, &handle)
+                            {
                                 deliver_claimed_or_queued_captain_prompts(
                                     &registry,
                                     &logs,
@@ -3173,4 +4191,282 @@ pub(crate) fn spawn_captain_event_listener_parts(
             }
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct DummyUnitHost {
+        alive: AtomicBool,
+        events: broadcast::Sender<HostEvent>,
+    }
+
+    impl DummyUnitHost {
+        fn new(alive: bool) -> Self {
+            let (events, _) = broadcast::channel(16);
+            Self {
+                alive: AtomicBool::new(alive),
+                events,
+            }
+        }
+    }
+
+    impl HarnessHost for DummyUnitHost {
+        fn kind(&self) -> HarnessKind {
+            HarnessKind::Codex
+        }
+
+        fn capabilities(&self) -> HostCapabilities {
+            HostCapabilities {
+                implemented: true,
+                supports_multiplexing: true,
+                supports_resume: true,
+                supports_headless_fallback: false,
+            }
+        }
+
+        fn start_host<'a>(&'a self, _config: &'a HostConfig) -> HostFuture<'a, HostStartInfo> {
+            Box::pin(async {
+                Ok(HostStartInfo {
+                    pid: Some(100),
+                    mode: HostExecutionMode::Multiplexed,
+                })
+            })
+        }
+
+        fn start_session<'a>(&'a self, spec: &'a SessionSpec) -> HostFuture<'a, SessionStartInfo> {
+            let sid = spec.session_id.clone();
+            Box::pin(async move {
+                Ok(SessionStartInfo {
+                    session_id: sid,
+                    external_session_id: None,
+                })
+            })
+        }
+
+        fn resume_session<'a>(
+            &'a self,
+            session_id: &'a str,
+            external_id: Option<&'a str>,
+            _prompt: &'a str,
+        ) -> HostFuture<'a, SessionStartInfo> {
+            let sid = session_id.to_owned();
+            let ext = external_id.map(str::to_owned);
+            Box::pin(async move {
+                Ok(SessionStartInfo {
+                    session_id: sid,
+                    external_session_id: ext,
+                })
+            })
+        }
+
+        fn send_prompt<'a>(&'a self, _session_id: &'a str, _prompt: &'a str) -> HostFuture<'a, ()> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn cancel_session<'a>(&'a self, _session_id: &'a str) -> HostFuture<'a, ()> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn stop_host<'a>(&'a self) -> HostFuture<'a, ()> {
+            Box::pin(async {
+                self.alive.store(false, Ordering::SeqCst);
+                Ok(())
+            })
+        }
+
+        fn subscribe_events(&self) -> broadcast::Receiver<HostEvent> {
+            self.events.subscribe()
+        }
+
+        fn is_alive(&self) -> bool {
+            self.alive.load(Ordering::SeqCst)
+        }
+
+        fn pid(&self) -> Option<u32> {
+            Some(100)
+        }
+    }
+
+    fn make_test_handle(logs: &Arc<AgentLogStore>, pid: u32, alive: bool) -> Arc<HostHandle> {
+        let base = std::env::temp_dir().join("mpa-host-unit-unused");
+        let cfg = HostConfig {
+            harness: HarnessKind::Codex,
+            role: HostRole::Captain,
+            agent_id: "1".into(),
+            project: "proj-unit".into(),
+            working_dir: base.clone(),
+            state_dir: base.clone(),
+            data_dir: base,
+            model: None,
+            sub_model: None,
+            session_nonce: Some("nonce".into()),
+            daemon_api_base: None,
+            admin_socket: None,
+            admin_token: None,
+            mcp_bin: PathBuf::from("/bin/true"),
+            exec_socket: None,
+            channel_env: BTreeMap::new(),
+        };
+        Arc::new(HostHandle::new(
+            Arc::new(DummyUnitHost::new(alive)),
+            cfg,
+            HostStartInfo {
+                pid: Some(pid),
+                mode: HostExecutionMode::Multiplexed,
+            },
+            logs.clone(),
+        ))
+    }
+
+    fn make_test_slot_state() -> CaptainSlotState {
+        let base = std::env::temp_dir().join("mpa-host-unit-unused");
+        CaptainSlotState {
+            project_name: "proj-unit".into(),
+            harness: HarnessKind::Codex,
+            role_label: "leader".into(),
+            is_leader: true,
+            model: None,
+            sub_model: None,
+            workspace_path: base.clone(),
+            branch_name: "mpa/agent-1".into(),
+            credentials_path: base.join("creds"),
+            memory_context_summary: Value::Null,
+            captain_session_id: Some("cap-1-init".into()),
+            captain_external_session_id: None,
+            captain_turn_active: true,
+            captain_session_initializing: false,
+            paused: false,
+            wakeup_queue: VecDeque::new(),
+        }
+    }
+
+    #[test]
+    fn requeue_or_handoff_db_inactive_does_not_clear_rescued_handle_turn() {
+        let base = std::env::temp_dir().join("mpa-host-unit-unused");
+        let logs = Arc::new(AgentLogStore::new(ManagedPaths::resolve(
+            &base.join("state"),
+            Some(&base.join("data")),
+        )));
+        let registry = HostRegistry::new(Arc::new(DefaultHostFactory::new()), logs.clone());
+        let old_handle = make_test_handle(&logs, 101, false);
+        let rescued_handle = make_test_handle(&logs, 102, true);
+        let sub_handle = make_test_handle(&logs, 201, true);
+
+        registry.insert_slot(
+            "1",
+            rescued_handle.clone(),
+            sub_handle,
+            make_test_slot_state(),
+        );
+
+        let res = registry.requeue_or_handoff_captain_wakeup_if_valid(
+            "1",
+            &old_handle,
+            "stale wakeup".into(),
+            true,
+            false,
+        );
+        assert!(matches!(
+            res,
+            CaptainWakeupRequeueResult::Deferred {
+                clear_watchdog_turn: false
+            }
+        ));
+        assert!(
+            registry.slot_state("1").unwrap().captain_turn_active,
+            "db_inactive for old_handle must not clear newly rescued handle's captain_turn_active"
+        );
+
+        let res_same = registry.requeue_or_handoff_captain_wakeup_if_valid(
+            "1",
+            &rescued_handle,
+            "matching inactive".into(),
+            true,
+            false,
+        );
+        assert!(matches!(
+            res_same,
+            CaptainWakeupRequeueResult::Deferred {
+                clear_watchdog_turn: true
+            }
+        ));
+        assert!(
+            !registry.slot_state("1").unwrap().captain_turn_active,
+            "db_inactive for current handle must clear captain_turn_active"
+        );
+    }
+
+    #[test]
+    fn pop_next_captain_wakeup_defers_while_session_initializing() {
+        let base = std::env::temp_dir().join("mpa-host-unit-unused");
+        let logs = Arc::new(AgentLogStore::new(ManagedPaths::resolve(
+            &base.join("state"),
+            Some(&base.join("data")),
+        )));
+        let registry = HostRegistry::new(Arc::new(DefaultHostFactory::new()), logs.clone());
+        let cap_handle = make_test_handle(&logs, 101, true);
+        let sub_handle = make_test_handle(&logs, 201, true);
+
+        let mut state = make_test_slot_state();
+        state.captain_turn_active = true;
+        state.captain_session_initializing = true;
+        state.wakeup_queue.push_back("QUEUED_WHILE_INIT".into());
+        registry.insert_slot("1", cap_handle.clone(), sub_handle, state);
+
+        let popped = registry.pop_next_captain_wakeup_or_idle_if_matching("1", &cap_handle);
+        assert!(popped.is_none());
+        let after = registry.slot_state("1").unwrap();
+        assert!(!after.captain_turn_active);
+        assert!(after.captain_session_initializing);
+        assert_eq!(after.wakeup_queue.len(), 1);
+    }
+
+    #[test]
+    fn commit_paused_captain_session_checks_live_paused_under_lock() {
+        let base = std::env::temp_dir().join("mpa-host-unit-unused");
+        let logs = Arc::new(AgentLogStore::new(ManagedPaths::resolve(
+            &base.join("state"),
+            Some(&base.join("data")),
+        )));
+        let registry = HostRegistry::new(Arc::new(DefaultHostFactory::new()), logs.clone());
+        let cap_handle = make_test_handle(&logs, 101, true);
+        let sub_handle = make_test_handle(&logs, 201, true);
+
+        let mut state = make_test_slot_state();
+        state.paused = true;
+        state.captain_turn_active = true;
+        state.captain_session_initializing = true;
+        registry.insert_slot("1", cap_handle.clone(), sub_handle, state);
+
+        let committed_paused = registry.commit_paused_captain_session_if_matching(
+            "1",
+            &cap_handle,
+            "sid-paused".into(),
+            None,
+        );
+        assert_eq!(committed_paused, Some(false));
+        let after_paused = registry.slot_state("1").unwrap();
+        assert!(!after_paused.captain_turn_active);
+        assert!(!after_paused.captain_session_initializing);
+        assert_eq!(
+            after_paused.captain_session_id.as_deref(),
+            Some("sid-paused")
+        );
+
+        // If project resumed before commit ran (slot.state.paused == false), active turn stays preserved.
+        registry.set_project_paused("proj-unit", false);
+        registry.set_captain_session_if_matching("1", &cap_handle, None, None, true, true);
+        let committed_resumed = registry.commit_paused_captain_session_if_matching(
+            "1",
+            &cap_handle,
+            "sid-resumed".into(),
+            None,
+        );
+        assert_eq!(committed_resumed, Some(true));
+        let after_resumed = registry.slot_state("1").unwrap();
+        assert!(after_resumed.captain_turn_active);
+        assert!(!after_resumed.captain_session_initializing);
+    }
 }

@@ -1,14 +1,16 @@
 use crate::control_plane::ControlPlaneHandle;
 use crate::orchestrator::exec::ExecManager;
 use crate::orchestrator::host::{
-    now_ms, spawn_captain_event_listener_parts, AgentLogStore, HostConfig, HostEvent, HostHandle,
-    HostRegistry, HostRole, SessionSpec,
+    deliver_claimed_or_queued_captain_prompts, now_ms, spawn_captain_event_listener_parts,
+    AgentLogStore, HostConfig, HostEvent, HostExecutionMode, HostHandle, HostRegistry, HostRole,
+    SessionSpec,
 };
 use crate::orchestrator::subagent::{subagent_system_prompt, SubagentManager};
 use crate::orchestrator::SubagentRole;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock, RwLock as StdRwLock};
 use std::time::Duration;
 use tokio::sync::watch;
@@ -182,7 +184,8 @@ pub struct Watchdog {
     subagent_sessions: StdRwLock<HashMap<String, MonitoredSubagent>>,
     paused_projects: StdRwLock<HashSet<String>>,
     aborted_projects: StdRwLock<HashSet<String>>,
-    host_recovering: StdRwLock<HashSet<(String, HostRole)>>,
+    host_recovering: StdRwLock<HashMap<(String, HostRole), u64>>,
+    host_recovery_gen: AtomicU64,
     host_recovery_history: StdRwLock<HashMap<(String, HostRole), (u32, i64)>>,
 }
 
@@ -207,7 +210,8 @@ impl Watchdog {
             subagent_sessions: StdRwLock::new(HashMap::new()),
             paused_projects: StdRwLock::new(HashSet::new()),
             aborted_projects: StdRwLock::new(HashSet::new()),
-            host_recovering: StdRwLock::new(HashSet::new()),
+            host_recovering: StdRwLock::new(HashMap::new()),
+            host_recovery_gen: AtomicU64::new(1),
             host_recovery_history: StdRwLock::new(HashMap::new()),
         }
     }
@@ -419,6 +423,27 @@ impl Watchdog {
         }
     }
 
+    pub fn update_captain_session(
+        &self,
+        agent_id: &str,
+        session_id: &str,
+        external_session_id: Option<String>,
+        turn_active: bool,
+    ) {
+        let now = now_ms();
+        if let Ok(mut guard) = self.captains.write() {
+            if let Some(cap) = guard.get_mut(agent_id) {
+                cap.session_id = session_id.to_owned();
+                if external_session_id.is_some() {
+                    cap.external_session_id = external_session_id;
+                }
+                cap.host_handle = self.registry.captain_host(agent_id);
+                cap.turn_active = turn_active;
+                cap.last_heartbeat_ms = now;
+            }
+        }
+    }
+
     pub fn on_project_paused(&self, project_name: &str) {
         if let Ok(mut guard) = self.paused_projects.write() {
             guard.insert(project_name.to_owned());
@@ -448,30 +473,69 @@ impl Watchdog {
                 }
             }
         }
-        if let Some(cp) = self.cp().clone() {
+        let cp_opt = self.cp();
+        let wd_opt = self.self_arc();
+        if cp_opt.is_some() || wd_opt.is_some() {
             let registry = self.registry.clone();
+            let proj_owned = project_name.to_owned();
             if let Ok(handle) = tokio::runtime::Handle::try_current() {
                 handle.spawn(async move {
                     for aid in agent_ids {
-                        let _ = cp.touch_heartbeat(&aid, Some(now)).await;
-                        if registry.is_captain_running(&aid) {
-                            let is_active = registry
-                                .slot_state(&aid)
-                                .is_some_and(|s| s.captain_turn_active);
-                            let next_st = if is_active { "running" } else { "idle" };
-                            let _ = cp
-                                .update_agent_host_runtime_if_active(
-                                    &aid,
-                                    Some(next_st),
-                                    None,
-                                    None,
-                                    None,
-                                    None,
-                                    None,
-                                    None,
-                                    Some(now),
-                                )
-                                .await;
+                        if let Some(ref cp) = cp_opt {
+                            let _ = cp.touch_heartbeat(&aid, Some(now)).await;
+                            if registry.is_captain_running(&aid) {
+                                let is_active = registry
+                                    .slot_state(&aid)
+                                    .is_some_and(|s| s.captain_turn_active);
+                                let next_st = if is_active { "running" } else { "idle" };
+                                let _ = cp
+                                    .update_agent_host_runtime_if_active(
+                                        &aid,
+                                        Some(next_st),
+                                        None,
+                                        None,
+                                        None,
+                                        None,
+                                        None,
+                                        None,
+                                        Some(now),
+                                    )
+                                    .await;
+                            }
+                        }
+                        if let Some(ref wd) = wd_opt {
+                            if !wd.is_project_paused_or_aborted(&proj_owned) {
+                                if registry
+                                    .captain_host(&aid)
+                                    .is_some_and(|h| !h.host.is_alive())
+                                {
+                                    wd.notify_host_exited(
+                                        &aid,
+                                        HostRole::Captain,
+                                        None,
+                                        Some(
+                                            "captain host !is_alive() detected on project resume"
+                                                .into(),
+                                        ),
+                                    )
+                                    .await;
+                                }
+                                if registry
+                                    .subagent_host(&aid)
+                                    .is_some_and(|h| !h.host.is_alive())
+                                {
+                                    wd.notify_host_exited(
+                                        &aid,
+                                        HostRole::Subagent,
+                                        None,
+                                        Some(
+                                            "subagent host !is_alive() detected on project resume"
+                                                .into(),
+                                        ),
+                                    )
+                                    .await;
+                                }
+                            }
                         }
                     }
                 });
@@ -494,18 +558,32 @@ impl Watchdog {
         }
     }
 
+    pub fn on_leader_changed(&self, project_name: &str, new_leader_id: &str) {
+        if let Ok(mut guard) = self.captains.write() {
+            for cap in guard.values_mut() {
+                if cap.project_name == project_name {
+                    cap.is_leader = cap.agent_id == new_leader_id;
+                }
+            }
+        }
+    }
+
+    fn is_project_paused(&self, project_name: &str) -> bool {
+        self.paused_projects
+            .read()
+            .map(|g| g.contains(project_name))
+            .unwrap_or(false)
+    }
+
+    fn is_project_aborted(&self, project_name: &str) -> bool {
+        self.aborted_projects
+            .read()
+            .map(|g| g.contains(project_name))
+            .unwrap_or(false)
+    }
+
     fn is_project_paused_or_aborted(&self, project_name: &str) -> bool {
-        let paused = self
-            .paused_projects
-            .read()
-            .map(|g| g.contains(project_name))
-            .unwrap_or(false);
-        let aborted = self
-            .aborted_projects
-            .read()
-            .map(|g| g.contains(project_name))
-            .unwrap_or(false);
-        paused || aborted
+        self.is_project_paused(project_name) || self.is_project_aborted(project_name)
     }
 
     pub async fn record_host_event(&self, agent_id: &str, role: HostRole, ev: &HostEvent) {
@@ -680,18 +758,27 @@ impl Watchdog {
         if self.is_project_paused_or_aborted(&slot_state.project_name) {
             return;
         }
-        let claimed = {
+        let Some(orig_handle) = (match role {
+            HostRole::Captain => self.registry.captain_host(agent_id),
+            HostRole::Subagent => self.registry.subagent_host(agent_id),
+        }) else {
+            return;
+        };
+        let gen = {
             let mut guard = self
                 .host_recovering
                 .write()
                 .unwrap_or_else(|e| e.into_inner());
-            guard.insert((agent_id.to_owned(), role))
+            let key = (agent_id.to_owned(), role);
+            if guard.contains_key(&key) {
+                return;
+            }
+            let next_gen = self.host_recovery_gen.fetch_add(1, Ordering::Relaxed);
+            guard.insert(key, next_gen);
+            next_gen
         };
-        if !claimed {
-            return;
-        }
         let reason = format!("host process exited (code={code:?}, error={error:?})");
-        self.spawn_host_crash_recovery(agent_id.to_owned(), role, reason);
+        self.spawn_host_crash_recovery(agent_id.to_owned(), role, reason, orig_handle, gen);
     }
 
     pub async fn mark_agent_degraded(&self, agent_id: &str, project_name: &str, reason: &str) {
@@ -702,6 +789,9 @@ impl Watchdog {
             .and_then(|g| g.get(agent_id).cloned());
         let is_leader = cap_snap.as_ref().is_some_and(|c| c.is_leader);
         self.deregister_agent(agent_id);
+        if let Some(sub_mgr) = self.subagents() {
+            sub_mgr.cancel_for_agent(agent_id);
+        }
         let (cap_handle, sub_handle) = self.registry.remove_slot(agent_id);
         if let Some(h) = cap_handle {
             let _ = h.host.stop_host().await;
@@ -734,6 +824,7 @@ impl Watchdog {
             &format!("agent {agent_id} marked degraded (is_leader={is_leader}): {reason}"),
         );
         if let Some(cp) = self.cp() {
+            let _ = cp.cancel_agent_subagents(agent_id, Some(reason)).await;
             let _ = cp.revoke_session_nonces(agent_id).await;
             let _ = cp
                 .update_agent_host_runtime(
@@ -1036,10 +1127,11 @@ impl Watchdog {
                 }
             };
 
-            if !self
-                .registry
-                .captain_host(&cap.agent_id)
-                .is_some_and(|cur| Arc::ptr_eq(&cur, &orig_handle))
+            if self.is_project_paused_or_aborted(&cap.project_name)
+                || !self
+                    .registry
+                    .captain_host(&cap.agent_id)
+                    .is_some_and(|cur| Arc::ptr_eq(&cur, &orig_handle))
             {
                 clear_recovering_if_same();
                 return;
@@ -1304,7 +1396,8 @@ impl Watchdog {
                 }
             };
 
-            if !is_monitored_subagent()
+            if self.is_project_paused_or_aborted(&sub.project_name)
+                || !is_monitored_subagent()
                 || !self
                     .registry
                     .subagent_host(&sub.captain_id)
@@ -1358,6 +1451,12 @@ impl Watchdog {
                                     "active_exec_jobs": snap.active_exec_job_ids,
                                 }),
                             );
+                        } else {
+                            self.deregister_subagent(&sub.subagent_id);
+                            if let Some(sub_mgr) = self.subagents() {
+                                sub_mgr.remove_active(&sub.subagent_id);
+                            }
+                            let _ = orig_handle.host.cancel_session(&sub.subagent_id).await;
                         }
                     }
                     return;
@@ -1427,23 +1526,206 @@ impl Watchdog {
         }
     }
 
-    fn spawn_host_crash_recovery(&self, agent_id: String, role: HostRole, reason: String) {
+    fn is_host_recovery_gen_current(&self, agent_id: &str, role: HostRole, gen: u64) -> bool {
+        self.host_recovering
+            .read()
+            .ok()
+            .is_some_and(|g| g.get(&(agent_id.to_owned(), role)) == Some(&gen))
+    }
+
+    fn is_host_recovery_current(
+        &self,
+        agent_id: &str,
+        role: HostRole,
+        gen: u64,
+        expected_handle: &Arc<HostHandle>,
+    ) -> bool {
+        if !self.is_host_recovery_gen_current(agent_id, role, gen) {
+            return false;
+        }
+        match role {
+            HostRole::Captain => self
+                .registry
+                .captain_host(agent_id)
+                .is_some_and(|cur| Arc::ptr_eq(&cur, expected_handle)),
+            HostRole::Subagent => self
+                .registry
+                .subagent_host(agent_id)
+                .is_some_and(|cur| Arc::ptr_eq(&cur, expected_handle)),
+        }
+    }
+
+    fn replace_host_if_current(
+        &self,
+        agent_id: &str,
+        role: HostRole,
+        gen: u64,
+        expected_handle: &Arc<HostHandle>,
+        new_handle: Arc<HostHandle>,
+    ) -> bool {
+        let Ok(guard) = self.host_recovering.read() else {
+            return false;
+        };
+        if guard.get(&(agent_id.to_owned(), role)) != Some(&gen) {
+            return false;
+        }
+        self.registry
+            .replace_host_if_matching(agent_id, role, expected_handle, new_handle)
+    }
+
+    async fn abort_superseded_host_recovery(&self, agent_id: &str, handle: &Arc<HostHandle>) {
+        self.registry
+            .set_captain_session_initializing(agent_id, handle, false);
+        let _ = handle.host.stop_host().await;
+        if let (Some(cp), Some(nonce)) = (self.cp(), handle.config.session_nonce.as_deref()) {
+            let _ = cp.revoke_session_nonce(agent_id, nonce).await;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn reconcile_paused_host_runtime(
+        &self,
+        cp: &ControlPlaneHandle,
+        agent_id: &str,
+        project_name: &str,
+        role: HostRole,
+        gen: u64,
+        expected_handle: &Arc<HostHandle>,
+        new_pid: Option<i64>,
+        captain_session_id: Option<String>,
+        attempt: u32,
+        now: i64,
+        recovery_turn_started: bool,
+    ) {
+        if role == HostRole::Captain
+            && !recovery_turn_started
+            && self.is_project_paused(project_name)
+        {
+            let cleared_turn = if let Some(ref sid) = captain_session_id {
+                self.registry.commit_paused_captain_session_if_matching(
+                    agent_id,
+                    expected_handle,
+                    sid.clone(),
+                    None,
+                ) == Some(false)
+            } else {
+                self.registry
+                    .clear_captain_turn_active_if_matching(agent_id, expected_handle)
+            };
+            if cleared_turn {
+                if let Ok(mut guard) = self.captains.write() {
+                    if let Some(entry) = guard.get_mut(agent_id) {
+                        entry.host_handle = Some(expected_handle.clone());
+                        if let Some(ref sid) = captain_session_id {
+                            entry.session_id = sid.clone();
+                        }
+                        entry.turn_active = false;
+                    }
+                }
+            }
+        }
+        if !self.is_host_recovery_current(agent_id, role, gen, expected_handle)
+            || self.is_project_aborted(project_name)
+        {
+            self.abort_superseded_host_recovery(agent_id, expected_handle)
+                .await;
+            return;
+        }
+        let Ok(agent_rec) = cp.get_agent(agent_id).await else {
+            return;
+        };
+        if !self.is_host_recovery_current(agent_id, role, gen, expected_handle)
+            || self.is_project_aborted(project_name)
+        {
+            self.abort_superseded_host_recovery(agent_id, expected_handle)
+                .await;
+            return;
+        }
+        if agent_rec.project_name.as_deref() != Some(project_name)
+            || matches!(
+                agent_rec.lifecycle_status.as_str(),
+                "degraded" | "failed" | "stopped"
+            )
+        {
+            return;
+        }
+        let (pid_arg, sub_pid_arg, sess_arg) = match role {
+            HostRole::Captain => (Some(new_pid), None, captain_session_id.map(Some)),
+            HostRole::Subagent => (None, Some(new_pid), None),
+        };
+        let _ = cp
+            .update_agent_host_runtime_if_paused(
+                agent_id,
+                project_name,
+                None,
+                pid_arg,
+                sub_pid_arg,
+                sess_arg,
+                Some(None),
+                Some(i64::from(attempt)),
+                None,
+                Some(now),
+            )
+            .await;
+        if !self.is_host_recovery_current(agent_id, role, gen, expected_handle)
+            || self.is_project_aborted(project_name)
+        {
+            if self.is_project_aborted(project_name) {
+                let _ = cp
+                    .update_agent_host_runtime(
+                        agent_id,
+                        Some("stopped"),
+                        Some(None),
+                        Some(None),
+                        Some(None),
+                        None,
+                        None,
+                        None,
+                        None,
+                    )
+                    .await;
+            }
+            self.abort_superseded_host_recovery(agent_id, expected_handle)
+                .await;
+        }
+    }
+
+    fn spawn_host_crash_recovery(
+        &self,
+        agent_id: String,
+        role: HostRole,
+        reason: String,
+        orig_handle: Arc<HostHandle>,
+        gen: u64,
+    ) {
         let Some(wd) = self.self_arc() else {
             return;
         };
         tokio::spawn(async move {
-            wd.run_host_crash_recovery(&agent_id, role, reason).await;
+            wd.run_host_crash_recovery(&agent_id, role, reason, orig_handle, gen)
+                .await;
             if let Ok(mut guard) = wd.host_recovering.write() {
-                guard.remove(&(agent_id, role));
+                let key = (agent_id, role);
+                if guard.get(&key) == Some(&gen) {
+                    guard.remove(&key);
+                }
             }
         });
     }
 
-    async fn run_host_crash_recovery(&self, agent_id: &str, role: HostRole, reason: String) {
+    async fn run_host_crash_recovery(
+        &self,
+        agent_id: &str,
+        role: HostRole,
+        reason: String,
+        orig_handle: Arc<HostHandle>,
+        gen: u64,
+    ) {
         let max_retries = self.config.max_retries;
         let Some(initial_slot) = self.registry.slot_state(agent_id) else {
             return;
         };
+        let mut expected_handle = orig_handle;
         let reset_ms = self.config.healthy_reset_window.as_millis() as i64;
         let now_start = now_ms();
         let prior_attempts = self
@@ -1457,7 +1739,9 @@ impl Watchdog {
         let mut attempt = prior_attempts.saturating_add(1);
 
         while attempt <= max_retries {
-            if self.is_project_paused_or_aborted(&initial_slot.project_name) {
+            if self.is_project_paused_or_aborted(&initial_slot.project_name)
+                || !self.is_host_recovery_current(agent_id, role, gen, &expected_handle)
+            {
                 return;
             }
             let Some(slot) = self.registry.slot_state(agent_id) else {
@@ -1478,6 +1762,7 @@ impl Watchdog {
             }
             if self.is_project_paused_or_aborted(&slot.project_name)
                 || self.registry.slot_state(agent_id).is_none()
+                || !self.is_host_recovery_current(agent_id, role, gen, &expected_handle)
             {
                 return;
             }
@@ -1488,11 +1773,26 @@ impl Watchdog {
             }) else {
                 return;
             };
+            if !Arc::ptr_eq(&old_handle, &expected_handle) {
+                return;
+            }
 
             let mut new_cfg: HostConfig = old_handle.config.clone();
             if role == HostRole::Captain {
+                if !self.is_host_recovery_current(agent_id, role, gen, &expected_handle)
+                    || self.is_project_paused_or_aborted(&slot.project_name)
+                {
+                    return;
+                }
                 if let Some(cp) = self.cp() {
-                    let _ = cp.revoke_session_nonces(agent_id).await;
+                    if let Some(old_nonce) = old_handle.config.session_nonce.as_deref() {
+                        let _ = cp.revoke_session_nonce(agent_id, old_nonce).await;
+                    }
+                    if !self.is_host_recovery_current(agent_id, role, gen, &expected_handle)
+                        || self.is_project_paused_or_aborted(&slot.project_name)
+                    {
+                        return;
+                    }
                     if let Ok(nonce_val) = cp
                         .mint_session_nonce(
                             agent_id,
@@ -1513,6 +1813,9 @@ impl Watchdog {
                 new_cfg.session_nonce = None;
             }
             if let Err(err) = new_cfg.validate() {
+                if let (Some(cp), Some(nonce)) = (self.cp(), new_cfg.session_nonce.as_deref()) {
+                    let _ = cp.revoke_session_nonce(agent_id, nonce).await;
+                }
                 self.logs.append_line(
                     agent_id,
                     &format!("host respawn config invalid for {agent_id}: {err}"),
@@ -1521,21 +1824,27 @@ impl Watchdog {
                 continue;
             }
 
+            if !self.is_host_recovery_current(agent_id, role, gen, &expected_handle)
+                || self.is_project_paused_or_aborted(&slot.project_name)
+            {
+                if let (Some(cp), Some(nonce)) = (self.cp(), new_cfg.session_nonce.as_deref()) {
+                    let _ = cp.revoke_session_nonce(agent_id, nonce).await;
+                }
+                return;
+            }
+
             let new_host = self.registry.create_host(slot.harness, role);
             match new_host.start_host(&new_cfg).await {
                 Ok(info) => {
-                    let still_same_old = match role {
-                        HostRole::Captain => self
-                            .registry
-                            .captain_host(agent_id)
-                            .is_some_and(|cur| Arc::ptr_eq(&cur, &old_handle)),
-                        HostRole::Subagent => self
-                            .registry
-                            .subagent_host(agent_id)
-                            .is_some_and(|cur| Arc::ptr_eq(&cur, &old_handle)),
-                    };
-                    if !still_same_old || self.is_project_paused_or_aborted(&slot.project_name) {
+                    if !self.is_host_recovery_current(agent_id, role, gen, &expected_handle)
+                        || self.is_project_paused_or_aborted(&slot.project_name)
+                    {
                         let _ = new_host.stop_host().await;
+                        if let (Some(cp), Some(nonce)) =
+                            (self.cp(), new_cfg.session_nonce.as_deref())
+                        {
+                            let _ = cp.revoke_session_nonce(agent_id, nonce).await;
+                        }
                         return;
                     }
                     let new_handle = Arc::new(HostHandle::new(
@@ -1544,8 +1853,19 @@ impl Watchdog {
                         info,
                         self.logs.clone(),
                     ));
-                    self.registry
-                        .replace_host(agent_id, role, new_handle.clone());
+                    if !self.replace_host_if_current(
+                        agent_id,
+                        role,
+                        gen,
+                        &expected_handle,
+                        new_handle.clone(),
+                    ) || self.is_project_aborted(&slot.project_name)
+                    {
+                        self.abort_superseded_host_recovery(agent_id, &new_handle)
+                            .await;
+                        return;
+                    }
+                    expected_handle = new_handle.clone();
                     let new_pid = new_handle.pid().map(i64::from);
                     let now = now_ms();
 
@@ -1563,14 +1883,32 @@ impl Watchdog {
                             );
                             self.track_listener_task(jh);
                         }
+                        if !self.is_host_recovery_current(agent_id, role, gen, &expected_handle)
+                            || self.is_project_aborted(&slot.project_name)
+                        {
+                            self.abort_superseded_host_recovery(agent_id, &new_handle)
+                                .await;
+                            return;
+                        }
                         let mut persisted_sid = slot
                             .captain_session_id
                             .clone()
                             .unwrap_or_else(|| format!("cap-{agent_id}-{now}"));
                         let mut persisted_ext = slot.captain_external_session_id.clone();
                         let mut task_desc = format!("Resume project '{}'", slot.project_name);
+                        let mut recent_tools: Vec<String> = self
+                            .captains
+                            .read()
+                            .ok()
+                            .and_then(|g| {
+                                g.get(agent_id)
+                                    .map(|c| c.recent_tools.iter().cloned().collect())
+                            })
+                            .unwrap_or_default();
+                        let mut cp_is_leader: Option<bool> = None;
                         if let Some(cp) = self.cp() {
                             if let Ok(agent_rec) = cp.get_agent(agent_id).await {
+                                cp_is_leader = Some(agent_rec.is_leader);
                                 if let Some(hsid) = agent_rec.host_session_id {
                                     persisted_sid = hsid;
                                 }
@@ -1580,9 +1918,19 @@ impl Watchdog {
                                     {
                                         persisted_ext = parsed.external_session_id;
                                         task_desc = parsed.task_description;
+                                        if recent_tools.is_empty() {
+                                            recent_tools = parsed.recent_tools;
+                                        }
                                     }
                                 }
                             }
+                        }
+                        if !self.is_host_recovery_current(agent_id, role, gen, &expected_handle)
+                            || self.is_project_aborted(&slot.project_name)
+                        {
+                            self.abort_superseded_host_recovery(agent_id, &new_handle)
+                                .await;
+                            return;
                         }
                         let snap = self
                             .build_recovery_snapshot(
@@ -1592,18 +1940,162 @@ impl Watchdog {
                                 &persisted_sid,
                                 persisted_ext.clone(),
                                 &task_desc,
-                                Vec::new(),
+                                recent_tools,
                                 attempt,
                                 &reason,
                             )
                             .await;
-                        let prompt = Self::format_recovery_prompt(&snap);
+                        if !self.is_host_recovery_current(agent_id, role, gen, &expected_handle)
+                            || self.is_project_aborted(&slot.project_name)
+                        {
+                            self.abort_superseded_host_recovery(agent_id, &new_handle)
+                                .await;
+                            return;
+                        }
+                        let is_multiplexed = new_handle
+                            .mode
+                            .read()
+                            .ok()
+                            .is_some_and(|m| *m == HostExecutionMode::Multiplexed);
+                        if self.is_project_paused(&slot.project_name) && !is_multiplexed {
+                            self.abort_superseded_host_recovery(agent_id, &new_handle)
+                                .await;
+                            if !self.is_host_recovery_current(agent_id, role, gen, &expected_handle)
+                                || self.is_project_aborted(&slot.project_name)
+                            {
+                                return;
+                            }
+                            self.registry
+                                .clear_captain_session_if_matching(agent_id, &new_handle);
+                            if let Some(cp) = self.cp() {
+                                self.reconcile_paused_host_runtime(
+                                    &cp,
+                                    agent_id,
+                                    &slot.project_name,
+                                    role,
+                                    gen,
+                                    &expected_handle,
+                                    None,
+                                    None,
+                                    attempt,
+                                    now,
+                                    false,
+                                )
+                                .await;
+                            }
+                            if self.is_host_recovery_current(agent_id, role, gen, &expected_handle)
+                                && !self.is_project_paused(&slot.project_name)
+                                && !self.is_project_aborted(&slot.project_name)
+                            {
+                                continue;
+                            }
+                            return;
+                        }
+                        let paused_before_session = self.is_project_paused(&slot.project_name);
+                        let mut recovery_turn_started = !paused_before_session;
+                        if paused_before_session {
+                            self.registry
+                                .clear_captain_turn_active_if_matching(agent_id, &new_handle);
+                        } else {
+                            self.registry.set_captain_session_if_matching(
+                                agent_id,
+                                &new_handle,
+                                None,
+                                None,
+                                true,
+                                true,
+                            );
+                        }
+                        let resume_prompt = if paused_before_session {
+                            String::new()
+                        } else {
+                            Self::format_recovery_prompt(&snap)
+                        };
                         let resume_res = match new_host
-                            .resume_session(&persisted_sid, persisted_ext.as_deref(), &prompt)
+                            .resume_session(
+                                &persisted_sid,
+                                persisted_ext.as_deref(),
+                                &resume_prompt,
+                            )
                             .await
                         {
                             Ok(s) => Ok(s),
                             Err(_) => {
+                                if !self.is_host_recovery_current(
+                                    agent_id,
+                                    role,
+                                    gen,
+                                    &expected_handle,
+                                ) || self.is_project_aborted(&slot.project_name)
+                                {
+                                    self.abort_superseded_host_recovery(agent_id, &new_handle)
+                                        .await;
+                                    return;
+                                }
+                                let paused_before_cold = self.is_project_paused(&slot.project_name);
+                                if paused_before_cold && !is_multiplexed {
+                                    self.abort_superseded_host_recovery(agent_id, &new_handle)
+                                        .await;
+                                    if !self.is_host_recovery_current(
+                                        agent_id,
+                                        role,
+                                        gen,
+                                        &expected_handle,
+                                    ) || self.is_project_aborted(&slot.project_name)
+                                    {
+                                        return;
+                                    }
+                                    self.registry
+                                        .clear_captain_session_if_matching(agent_id, &new_handle);
+                                    if let Some(cp) = self.cp() {
+                                        self.reconcile_paused_host_runtime(
+                                            &cp,
+                                            agent_id,
+                                            &slot.project_name,
+                                            role,
+                                            gen,
+                                            &expected_handle,
+                                            None,
+                                            None,
+                                            attempt,
+                                            now,
+                                            false,
+                                        )
+                                        .await;
+                                    }
+                                    if self.is_host_recovery_current(
+                                        agent_id,
+                                        role,
+                                        gen,
+                                        &expected_handle,
+                                    ) && !self.is_project_paused(&slot.project_name)
+                                        && !self.is_project_aborted(&slot.project_name)
+                                    {
+                                        continue;
+                                    }
+                                    return;
+                                }
+                                recovery_turn_started = !paused_before_cold;
+                                if paused_before_cold {
+                                    self.registry.clear_captain_turn_active_if_matching(
+                                        agent_id,
+                                        &new_handle,
+                                    );
+                                } else {
+                                    self.registry.set_captain_session_if_matching(
+                                        agent_id,
+                                        &new_handle,
+                                        None,
+                                        None,
+                                        true,
+                                        true,
+                                    );
+                                }
+                                let cold_prompt = if paused_before_cold {
+                                    String::new()
+                                } else {
+                                    Self::format_recovery_prompt(&snap)
+                                };
                                 let cold = SessionSpec {
                                     session_id: format!("cap-{agent_id}-host-{now}"),
                                     role: HostRole::Captain,
@@ -1613,7 +2105,7 @@ impl Watchdog {
                                         "Respawned Captain host for agent {agent_id} in project '{}'.",
                                         slot.project_name
                                     ),
-                                    initial_prompt: prompt,
+                                    initial_prompt: cold_prompt,
                                     working_dir: new_handle.config.working_dir.clone(),
                                     resume_from: persisted_ext,
                                 };
@@ -1622,24 +2114,91 @@ impl Watchdog {
                         };
                         match resume_res {
                             Ok(sinfo) => {
+                                if !self.is_host_recovery_current(
+                                    agent_id,
+                                    role,
+                                    gen,
+                                    &expected_handle,
+                                ) || self.is_project_aborted(&slot.project_name)
+                                {
+                                    self.abort_superseded_host_recovery(agent_id, &new_handle)
+                                        .await;
+                                    return;
+                                }
+                                let live_is_leader =
+                                    match self.registry.slot_state(agent_id).map(|s| s.is_leader) {
+                                        Some(v) => v,
+                                        None => {
+                                            if let Some(cp) = self.cp() {
+                                                let res = cp
+                                                    .get_agent(agent_id)
+                                                    .await
+                                                    .map(|a| a.is_leader)
+                                                    .unwrap_or_else(|_| {
+                                                        cp_is_leader.unwrap_or(slot.is_leader)
+                                                    });
+                                                if !self.is_host_recovery_current(
+                                                    agent_id,
+                                                    role,
+                                                    gen,
+                                                    &expected_handle,
+                                                ) || self.is_project_aborted(&slot.project_name)
+                                                {
+                                                    self.abort_superseded_host_recovery(
+                                                        agent_id,
+                                                        &new_handle,
+                                                    )
+                                                    .await;
+                                                    return;
+                                                }
+                                                res
+                                            } else {
+                                                cp_is_leader.unwrap_or(slot.is_leader)
+                                            }
+                                        }
+                                    };
+                                let paused_at_commit = self.is_project_paused(&slot.project_name);
                                 new_handle.record_external_session(
                                     &sinfo.session_id,
                                     sinfo.external_session_id.clone(),
                                 );
-                                self.registry.set_captain_session(
-                                    agent_id,
-                                    Some(sinfo.session_id.clone()),
-                                    sinfo.external_session_id.clone(),
-                                    true,
-                                );
+                                let committed_turn_active =
+                                    if paused_at_commit && !recovery_turn_started {
+                                        self.registry.commit_paused_captain_session_if_matching(
+                                            agent_id,
+                                            &new_handle,
+                                            sinfo.session_id.clone(),
+                                            sinfo.external_session_id.clone(),
+                                        )
+                                    } else {
+                                        self.registry.commit_captain_session_if_matching(
+                                            agent_id,
+                                            &new_handle,
+                                            sinfo.session_id.clone(),
+                                            sinfo.external_session_id.clone(),
+                                        )
+                                    };
+                                let Some(turn_active) = committed_turn_active else {
+                                    self.abort_superseded_host_recovery(agent_id, &new_handle)
+                                        .await;
+                                    return;
+                                };
                                 self.register_captain(
                                     agent_id,
                                     &slot.project_name,
                                     &sinfo.session_id,
                                     sinfo.external_session_id,
                                     &task_desc,
-                                    slot.is_leader,
+                                    live_is_leader,
                                 );
+                                let live_turn_active = turn_active
+                                    && self
+                                        .registry
+                                        .slot_state(agent_id)
+                                        .is_some_and(|s| s.captain_turn_active);
+                                if !live_turn_active {
+                                    self.set_captain_turn_active(agent_id, false, None);
+                                }
                                 if let Ok(mut guard) = self.captains.write() {
                                     if let Some(entry) = guard.get_mut(agent_id) {
                                         entry.recovery_attempts = attempt;
@@ -1653,19 +2212,157 @@ impl Watchdog {
                                     );
                                 }
                                 if let Some(cp) = self.cp() {
+                                    if self.is_project_paused(&slot.project_name) {
+                                        self.reconcile_paused_host_runtime(
+                                            &cp,
+                                            agent_id,
+                                            &slot.project_name,
+                                            role,
+                                            gen,
+                                            &expected_handle,
+                                            new_pid,
+                                            Some(sinfo.session_id.clone()),
+                                            attempt,
+                                            now,
+                                            recovery_turn_started,
+                                        )
+                                        .await;
+                                        if !self.is_host_recovery_current(
+                                            agent_id,
+                                            role,
+                                            gen,
+                                            &expected_handle,
+                                        ) || self.is_project_aborted(&slot.project_name)
+                                            || self.is_project_paused(&slot.project_name)
+                                        {
+                                            return;
+                                        }
+                                    }
+                                    let slot_turn_active = self
+                                        .registry
+                                        .slot_state(agent_id)
+                                        .is_some_and(|s| s.captain_turn_active);
+                                    if !slot_turn_active {
+                                        self.set_captain_turn_active(agent_id, false, None);
+                                    }
+                                    let pre_db_turn_active = !self
+                                        .is_project_paused(&slot.project_name)
+                                        && slot_turn_active;
+                                    let active_status = if pre_db_turn_active {
+                                        "running"
+                                    } else {
+                                        "idle"
+                                    };
                                     let _ = cp
                                         .update_agent_host_runtime_if_active(
                                             agent_id,
-                                            Some("running"),
+                                            Some(active_status),
                                             Some(new_pid),
                                             None,
-                                            Some(Some(sinfo.session_id)),
+                                            Some(Some(sinfo.session_id.clone())),
                                             Some(None),
                                             Some(i64::from(attempt)),
                                             None,
                                             Some(now),
                                         )
                                         .await;
+                                    if !self.is_host_recovery_current(
+                                        agent_id,
+                                        role,
+                                        gen,
+                                        &expected_handle,
+                                    ) || self.is_project_aborted(&slot.project_name)
+                                    {
+                                        self.abort_superseded_host_recovery(agent_id, &new_handle)
+                                            .await;
+                                        return;
+                                    }
+                                    if self.is_project_paused(&slot.project_name) {
+                                        self.reconcile_paused_host_runtime(
+                                            &cp,
+                                            agent_id,
+                                            &slot.project_name,
+                                            role,
+                                            gen,
+                                            &expected_handle,
+                                            new_pid,
+                                            Some(sinfo.session_id.clone()),
+                                            attempt,
+                                            now,
+                                            recovery_turn_started,
+                                        )
+                                        .await;
+                                        if !self.is_host_recovery_current(
+                                            agent_id,
+                                            role,
+                                            gen,
+                                            &expected_handle,
+                                        ) || self.is_project_aborted(&slot.project_name)
+                                            || self.is_project_paused(&slot.project_name)
+                                        {
+                                            return;
+                                        }
+                                    }
+                                    if pre_db_turn_active
+                                        && self
+                                            .registry
+                                            .slot_state(agent_id)
+                                            .is_some_and(|s| !s.captain_turn_active)
+                                    {
+                                        self.set_captain_turn_active(agent_id, false, None);
+                                        if self.registry.slot_state(agent_id).is_some_and(|s| {
+                                            !s.captain_turn_active
+                                                && !s.paused
+                                                && s.wakeup_queue.is_empty()
+                                        }) {
+                                            if let Ok(rec) = cp.get_agent(agent_id).await {
+                                                if rec.lifecycle_status == "running"
+                                                    && self.is_host_recovery_current(
+                                                        agent_id,
+                                                        role,
+                                                        gen,
+                                                        &expected_handle,
+                                                    )
+                                                    && !self.is_project_paused_or_aborted(
+                                                        &slot.project_name,
+                                                    )
+                                                    && self
+                                                        .registry
+                                                        .slot_state(agent_id)
+                                                        .is_some_and(|s| {
+                                                            !s.captain_turn_active
+                                                                && !s.paused
+                                                                && s.wakeup_queue.is_empty()
+                                                        })
+                                                {
+                                                    let _ = cp
+                                                        .update_agent_host_runtime_if_active(
+                                                            agent_id,
+                                                            Some("idle"),
+                                                            None,
+                                                            None,
+                                                            None,
+                                                            None,
+                                                            None,
+                                                            None,
+                                                            Some(now_ms()),
+                                                        )
+                                                        .await;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if !self.is_host_recovery_current(
+                                        agent_id,
+                                        role,
+                                        gen,
+                                        &expected_handle,
+                                    ) || self.is_project_aborted(&slot.project_name)
+                                    {
+                                        self.abort_superseded_host_recovery(agent_id, &new_handle)
+                                            .await;
+                                        return;
+                                    }
                                     cp.event_bus().publish(
                                         &slot.project_name,
                                         "host_resumed",
@@ -1677,22 +2374,106 @@ impl Watchdog {
                                         }),
                                     );
                                 }
+                                if !self.is_project_paused_or_aborted(&slot.project_name)
+                                    && self.is_host_recovery_current(
+                                        agent_id,
+                                        role,
+                                        gen,
+                                        &expected_handle,
+                                    )
+                                {
+                                    if let Some(next_prompt) =
+                                        self.registry.claim_next_idle_captain_wakeup(agent_id)
+                                    {
+                                        let wd_arc = self.self_arc();
+                                        let reg = self.registry.clone();
+                                        let logs = self.logs.clone();
+                                        let cp_opt = self.cp();
+                                        let aid_owned = agent_id.to_owned();
+                                        let h_clone = new_handle.clone();
+                                        let sid_owned = sinfo.session_id;
+                                        tokio::spawn(async move {
+                                            deliver_claimed_or_queued_captain_prompts(
+                                                &reg,
+                                                &logs,
+                                                wd_arc.as_ref(),
+                                                cp_opt.as_ref(),
+                                                &aid_owned,
+                                                &h_clone,
+                                                &sid_owned,
+                                                Some(next_prompt),
+                                                true,
+                                            )
+                                            .await;
+                                        });
+                                    }
+                                }
                                 return;
                             }
                             Err(err) => {
+                                self.abort_superseded_host_recovery(agent_id, &new_handle)
+                                    .await;
+                                if !self.is_host_recovery_current(
+                                    agent_id,
+                                    role,
+                                    gen,
+                                    &expected_handle,
+                                ) || self.is_project_aborted(&slot.project_name)
+                                {
+                                    return;
+                                }
+                                if self.is_project_paused(&slot.project_name) {
+                                    self.registry
+                                        .clear_captain_session_if_matching(agent_id, &new_handle);
+                                    if let Some(cp) = self.cp() {
+                                        let _ = cp
+                                            .update_agent_host_runtime_if_paused(
+                                                agent_id,
+                                                &slot.project_name,
+                                                None,
+                                                Some(None),
+                                                None,
+                                                Some(None),
+                                                Some(Some(format!(
+                                                    "paused recovery session failed: {err}"
+                                                ))),
+                                                Some(i64::from(attempt)),
+                                                None,
+                                                Some(now),
+                                            )
+                                            .await;
+                                    }
+                                    if self.is_host_recovery_current(
+                                        agent_id,
+                                        role,
+                                        gen,
+                                        &expected_handle,
+                                    ) && !self.is_project_paused(&slot.project_name)
+                                        && !self.is_project_aborted(&slot.project_name)
+                                    {
+                                        self.logs.append_line(
+                                            agent_id,
+                                            &format!(
+                                                "project '{}' resumed during paused captain recovery cleanup; continuing recovery immediately",
+                                                slot.project_name
+                                            ),
+                                        );
+                                        attempt += 1;
+                                        continue;
+                                    }
+                                    return;
+                                }
+                                self.registry
+                                    .clear_captain_turn_active_if_matching(agent_id, &new_handle);
                                 self.logs.append_line(
                                     agent_id,
                                     &format!("respawned captain session failed: {err}"),
                                 );
-                                let _ = new_handle.host.stop_host().await;
                                 attempt += 1;
                                 continue;
                             }
                         }
                     } else {
-                        if let Ok(mut guard) = self.host_recovery_history.write() {
-                            guard.insert((agent_id.to_owned(), HostRole::Subagent), (attempt, now));
-                        }
                         if let Some(sub_mgr) = self.subagents() {
                             sub_mgr.spawn_subagent_event_listener(
                                 agent_id,
@@ -1700,28 +2481,68 @@ impl Watchdog {
                                 self.subscribe_shutdown(),
                             );
                         }
-                        let mut resumed_count = 0usize;
-                        if let Some(cp) = self.cp() {
-                            let _ = cp
-                                .update_agent_host_runtime(
+                        if self.is_project_paused(&slot.project_name) {
+                            if let Some(cp) = self.cp() {
+                                self.reconcile_paused_host_runtime(
+                                    &cp,
                                     agent_id,
+                                    &slot.project_name,
+                                    role,
+                                    gen,
+                                    &expected_handle,
+                                    new_pid,
                                     None,
-                                    None,
-                                    Some(new_pid),
-                                    None,
-                                    None,
-                                    None,
-                                    None,
-                                    Some(now),
+                                    attempt,
+                                    now,
+                                    false,
                                 )
                                 .await;
+                            }
+                            return;
+                        }
+                        let mut resumed_count = 0usize;
+                        if let Some(cp) = self.cp() {
                             if let Ok(list) = cp.list_subagents(Some(agent_id), None, None).await {
+                                if !self.is_host_recovery_current(
+                                    agent_id,
+                                    role,
+                                    gen,
+                                    &expected_handle,
+                                ) || self.is_project_aborted(&slot.project_name)
+                                {
+                                    self.abort_superseded_host_recovery(agent_id, &new_handle)
+                                        .await;
+                                    return;
+                                }
                                 for sub in list {
                                     if !matches!(sub.status.as_str(), "queued" | "running") {
                                         continue;
                                     }
+                                    if !self.is_host_recovery_current(
+                                        agent_id,
+                                        role,
+                                        gen,
+                                        &expected_handle,
+                                    ) || self.is_project_aborted(&slot.project_name)
+                                    {
+                                        self.abort_superseded_host_recovery(agent_id, &new_handle)
+                                            .await;
+                                        return;
+                                    }
+                                    if self.is_project_paused(&slot.project_name) {
+                                        break;
+                                    }
                                     let sub_role = SubagentRole::parse(&sub.role)
                                         .unwrap_or(SubagentRole::Worker);
+                                    let sub_recent_tools: Vec<String> = self
+                                        .subagent_sessions
+                                        .read()
+                                        .ok()
+                                        .and_then(|g| {
+                                            g.get(&sub.id)
+                                                .map(|s| s.recent_tools.iter().cloned().collect())
+                                        })
+                                        .unwrap_or_default();
                                     let snap = self
                                         .build_recovery_snapshot(
                                             agent_id,
@@ -1730,11 +2551,25 @@ impl Watchdog {
                                             &sub.id,
                                             sub.external_session_id.clone(),
                                             &sub.prompt,
-                                            Vec::new(),
+                                            sub_recent_tools,
                                             attempt,
                                             &reason,
                                         )
                                         .await;
+                                    if !self.is_host_recovery_current(
+                                        agent_id,
+                                        role,
+                                        gen,
+                                        &expected_handle,
+                                    ) || self.is_project_aborted(&slot.project_name)
+                                    {
+                                        self.abort_superseded_host_recovery(agent_id, &new_handle)
+                                            .await;
+                                        return;
+                                    }
+                                    if self.is_project_paused(&slot.project_name) {
+                                        break;
+                                    }
                                     let prompt = Self::format_recovery_prompt(&snap);
                                     let r = match new_host
                                         .resume_session(
@@ -1746,6 +2581,23 @@ impl Watchdog {
                                     {
                                         Ok(s) => Ok(s),
                                         Err(_) => {
+                                            if !self.is_host_recovery_current(
+                                                agent_id,
+                                                role,
+                                                gen,
+                                                &expected_handle,
+                                            ) || self.is_project_aborted(&slot.project_name)
+                                            {
+                                                self.abort_superseded_host_recovery(
+                                                    agent_id,
+                                                    &new_handle,
+                                                )
+                                                .await;
+                                                return;
+                                            }
+                                            if self.is_project_paused(&slot.project_name) {
+                                                break;
+                                            }
                                             let spec = SessionSpec {
                                                 session_id: sub.id.clone(),
                                                 role: HostRole::Subagent,
@@ -1765,36 +2617,179 @@ impl Watchdog {
                                             new_host.start_session(&spec).await
                                         }
                                     };
+                                    if !self.is_host_recovery_current(
+                                        agent_id,
+                                        role,
+                                        gen,
+                                        &expected_handle,
+                                    ) || self.is_project_aborted(&slot.project_name)
+                                    {
+                                        self.abort_superseded_host_recovery(agent_id, &new_handle)
+                                            .await;
+                                        return;
+                                    }
                                     if let Ok(sinfo) = r {
-                                        resumed_count += 1;
-                                        new_handle.record_external_session(
-                                            &sub.id,
-                                            sinfo.external_session_id.clone(),
-                                        );
-                                        self.register_subagent(
-                                            &sub.id,
-                                            agent_id,
-                                            &sub.project_name,
-                                            sub_role,
-                                            sub.model.clone(),
-                                            sinfo.external_session_id.clone(),
-                                            &sub.prompt,
-                                        );
-                                        let _ = cp
+                                        if let Ok(updated) = cp
                                             .update_subagent_runtime(
                                                 &sub.id,
                                                 Some("running"),
-                                                Some(Some(sinfo.session_id)),
-                                                Some(sinfo.external_session_id),
+                                                Some(Some(sinfo.session_id.clone())),
+                                                Some(sinfo.external_session_id.clone()),
                                                 None,
                                                 Some(None),
                                                 Some(now_ms()),
                                                 Some(i64::from(attempt)),
                                                 None,
                                             )
-                                            .await;
+                                            .await
+                                        {
+                                            if !self.is_host_recovery_current(
+                                                agent_id,
+                                                role,
+                                                gen,
+                                                &expected_handle,
+                                            ) || self.is_project_aborted(&slot.project_name)
+                                            {
+                                                self.abort_superseded_host_recovery(
+                                                    agent_id,
+                                                    &new_handle,
+                                                )
+                                                .await;
+                                                return;
+                                            }
+                                            if updated.status == "running" {
+                                                resumed_count += 1;
+                                                new_handle.record_external_session(
+                                                    &sub.id,
+                                                    sinfo.external_session_id.clone(),
+                                                );
+                                                self.register_subagent(
+                                                    &sub.id,
+                                                    agent_id,
+                                                    &sub.project_name,
+                                                    sub_role,
+                                                    sub.model.clone(),
+                                                    sinfo.external_session_id.clone(),
+                                                    &sub.prompt,
+                                                );
+                                                if let Ok(latest) = cp.get_subagent(&sub.id).await {
+                                                    if !self.is_host_recovery_current(
+                                                        agent_id,
+                                                        role,
+                                                        gen,
+                                                        &expected_handle,
+                                                    ) || self
+                                                        .is_project_aborted(&slot.project_name)
+                                                    {
+                                                        self.abort_superseded_host_recovery(
+                                                            agent_id,
+                                                            &new_handle,
+                                                        )
+                                                        .await;
+                                                        return;
+                                                    }
+                                                    if latest.status != "running" {
+                                                        self.deregister_subagent(&sub.id);
+                                                        if let Some(sub_mgr) = self.subagents() {
+                                                            sub_mgr.remove_active(&sub.id);
+                                                        }
+                                                        let _ =
+                                                            new_host.cancel_session(&sub.id).await;
+                                                        if latest.status == "cancelled" {
+                                                            if let Some(exec) = self.exec() {
+                                                                let _ = exec
+                                                                    .kill_jobs_for_subagent(&sub.id)
+                                                                    .await;
+                                                            }
+                                                        }
+                                                        resumed_count =
+                                                            resumed_count.saturating_sub(1);
+                                                    }
+                                                }
+                                            } else {
+                                                self.deregister_subagent(&sub.id);
+                                                if let Some(sub_mgr) = self.subagents() {
+                                                    sub_mgr.remove_active(&sub.id);
+                                                }
+                                                let _ = new_host.cancel_session(&sub.id).await;
+                                                if updated.status == "cancelled" {
+                                                    if let Some(exec) = self.exec() {
+                                                        let _ = exec
+                                                            .kill_jobs_for_subagent(&sub.id)
+                                                            .await;
+                                                    }
+                                                }
+                                            }
+                                        }
                                     }
                                 }
+                            }
+                            if !self.is_host_recovery_current(agent_id, role, gen, &expected_handle)
+                                || self.is_project_aborted(&slot.project_name)
+                            {
+                                self.abort_superseded_host_recovery(agent_id, &new_handle)
+                                    .await;
+                                return;
+                            }
+                            if let Ok(mut guard) = self.host_recovery_history.write() {
+                                guard.insert(
+                                    (agent_id.to_owned(), HostRole::Subagent),
+                                    (attempt, now),
+                                );
+                            }
+                            if self.is_project_paused(&slot.project_name) {
+                                self.reconcile_paused_host_runtime(
+                                    &cp,
+                                    agent_id,
+                                    &slot.project_name,
+                                    role,
+                                    gen,
+                                    &expected_handle,
+                                    new_pid,
+                                    None,
+                                    attempt,
+                                    now,
+                                    false,
+                                )
+                                .await;
+                                return;
+                            }
+                            let _ = cp
+                                .update_agent_host_runtime_if_active(
+                                    agent_id,
+                                    None,
+                                    None,
+                                    Some(new_pid),
+                                    None,
+                                    None,
+                                    None,
+                                    None,
+                                    Some(now),
+                                )
+                                .await;
+                            if !self.is_host_recovery_current(agent_id, role, gen, &expected_handle)
+                                || self.is_project_aborted(&slot.project_name)
+                            {
+                                self.abort_superseded_host_recovery(agent_id, &new_handle)
+                                    .await;
+                                return;
+                            }
+                            if self.is_project_paused(&slot.project_name) {
+                                self.reconcile_paused_host_runtime(
+                                    &cp,
+                                    agent_id,
+                                    &slot.project_name,
+                                    role,
+                                    gen,
+                                    &expected_handle,
+                                    new_pid,
+                                    None,
+                                    attempt,
+                                    now,
+                                    false,
+                                )
+                                .await;
+                                return;
                             }
                             cp.event_bus().publish(
                                 &slot.project_name,
@@ -1807,11 +2802,16 @@ impl Watchdog {
                                     "resumed_subagents": resumed_count,
                                 }),
                             );
+                        } else if let Ok(mut guard) = self.host_recovery_history.write() {
+                            guard.insert((agent_id.to_owned(), HostRole::Subagent), (attempt, now));
                         }
                         return;
                     }
                 }
                 Err(err) => {
+                    if let (Some(cp), Some(nonce)) = (self.cp(), new_cfg.session_nonce.as_deref()) {
+                        let _ = cp.revoke_session_nonce(agent_id, nonce).await;
+                    }
                     self.logs.append_line(
                         agent_id,
                         &format!(
@@ -1825,44 +2825,130 @@ impl Watchdog {
         }
 
         // Level-2 exhaustion
+        if self.is_project_paused_or_aborted(&initial_slot.project_name)
+            || !self.is_host_recovery_current(agent_id, role, gen, &expected_handle)
+        {
+            return;
+        }
         if role == HostRole::Captain {
             self.mark_agent_degraded(agent_id, &initial_slot.project_name, &reason)
                 .await;
-        } else if let Some(cp) = self.cp() {
-            let sub_mgr = self.subagents();
-            if let Ok(list) = cp.list_subagents(Some(agent_id), None, None).await {
-                for sub in list {
-                    if matches!(sub.status.as_str(), "queued" | "running") {
-                        self.deregister_subagent(&sub.id);
-                        if let Some(ref mgr) = sub_mgr {
-                            mgr.remove_active(&sub.id);
+        } else {
+            let err_msg =
+                format!("subagent host exhausted {max_retries} respawn attempts: {reason}");
+            self.logs.append_line(agent_id, &err_msg);
+            if let Some(cp) = self.cp() {
+                let sub_mgr = self.subagents();
+                if let Ok(list) = cp.list_subagents(Some(agent_id), None, None).await {
+                    if self.is_project_paused_or_aborted(&initial_slot.project_name)
+                        || !self.is_host_recovery_current(agent_id, role, gen, &expected_handle)
+                    {
+                        return;
+                    }
+                    for sub in list {
+                        if matches!(sub.status.as_str(), "queued" | "running") {
+                            self.deregister_subagent(&sub.id);
+                            if let Some(ref mgr) = sub_mgr {
+                                mgr.remove_active(&sub.id);
+                            }
+                            if let Some(exec) = self.exec() {
+                                let _ = exec.kill_jobs_for_subagent(&sub.id).await;
+                            }
+                            if let Ok(updated) = cp
+                                .update_subagent_runtime(
+                                    &sub.id,
+                                    Some("failed"),
+                                    None,
+                                    None,
+                                    None,
+                                    Some(Some(err_msg.clone())),
+                                    Some(now_ms()),
+                                    Some(i64::from(max_retries)),
+                                    None,
+                                )
+                                .await
+                            {
+                                if updated.status == "failed" {
+                                    cp.event_bus().publish(
+                                        &sub.project_name,
+                                        "subagent_failed",
+                                        Some(agent_id.to_owned()),
+                                        json!({
+                                            "subagent_id": sub.id,
+                                            "status": "failed",
+                                            "error": reason,
+                                        }),
+                                    );
+                                }
+                            }
                         }
-                        let _ = cp
-                            .update_subagent_runtime(
-                                &sub.id,
-                                Some("failed"),
-                                None,
-                                None,
-                                None,
-                                Some(Some(format!(
-                                    "subagent host exhausted {max_retries} respawn attempts: {reason}"
-                                ))),
-                                Some(now_ms()),
-                                Some(i64::from(max_retries)),
-                                None,
-                            )
-                            .await;
+                    }
+                }
+                if self.is_project_paused_or_aborted(&initial_slot.project_name)
+                    || !self.is_host_recovery_current(agent_id, role, gen, &expected_handle)
+                {
+                    return;
+                }
+                let removed = self
+                    .registry
+                    .clear_subagent_host_if_matching(agent_id, &expected_handle);
+                if let Ok(mut guard) = self.host_recovery_history.write() {
+                    guard.remove(&(agent_id.to_owned(), HostRole::Subagent));
+                }
+                if self.is_host_recovery_gen_current(agent_id, role, gen)
+                    && self.registry.slot_state(agent_id).is_some()
+                    && self.registry.subagent_host(agent_id).is_none()
+                    && !self.is_project_paused_or_aborted(&initial_slot.project_name)
+                {
+                    let _ = cp
+                        .update_agent_host_runtime_if_active(
+                            agent_id,
+                            None,
+                            None,
+                            Some(None),
+                            None,
+                            Some(Some(err_msg.clone())),
+                            None,
+                            None,
+                            None,
+                        )
+                        .await;
+                    if self.is_host_recovery_gen_current(agent_id, role, gen)
+                        && self.registry.slot_state(agent_id).is_some()
+                        && self.registry.subagent_host(agent_id).is_none()
+                        && !self.is_project_paused_or_aborted(&initial_slot.project_name)
+                    {
                         cp.event_bus().publish(
-                            &sub.project_name,
-                            "subagent_failed",
+                            &initial_slot.project_name,
+                            "subagent_host_degraded",
                             Some(agent_id.to_owned()),
                             json!({
-                                "subagent_id": sub.id,
-                                "status": "failed",
-                                "error": reason,
+                                "severity": "high",
+                                "agent_id": agent_id,
+                                "role": "subagent",
+                                "max_retries": max_retries,
+                                "reason": err_msg,
                             }),
                         );
                     }
+                }
+                if let Some(h) = removed {
+                    let _ = h.host.stop_host().await;
+                }
+            } else {
+                if let Some(sub_mgr) = self.subagents() {
+                    sub_mgr.cancel_for_agent(agent_id);
+                } else if let Ok(mut guard) = self.subagent_sessions.write() {
+                    guard.retain(|_, v| v.captain_id != agent_id);
+                }
+                if let Ok(mut guard) = self.host_recovery_history.write() {
+                    guard.remove(&(agent_id.to_owned(), HostRole::Subagent));
+                }
+                if let Some(h) = self
+                    .registry
+                    .clear_subagent_host_if_matching(agent_id, &expected_handle)
+                {
+                    let _ = h.host.stop_host().await;
                 }
             }
         }

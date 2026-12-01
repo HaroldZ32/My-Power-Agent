@@ -1031,7 +1031,7 @@ impl AgyHost {
         )
     }
 
-    fn resolve_mcp_tool_string(tool_call: &Value) -> Option<String> {
+    pub fn resolve_mcp_tool_string(tool_call: &Value) -> Option<String> {
         let raw_name = tool_call["name"]
             .as_str()
             .or_else(|| tool_call["toolName"].as_str())
@@ -1045,20 +1045,19 @@ impl AgyHost {
                 .or_else(|| tool_call.get("rawInput").and_then(Value::as_object))
                 .or_else(|| tool_call.get("input").and_then(Value::as_object))
             {
-                let server = args_obj
-                    .get("ServerName")
-                    .or_else(|| args_obj.get("serverName"))
-                    .or_else(|| args_obj.get("server"))
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty());
-                let tool = args_obj
-                    .get("ToolName")
-                    .or_else(|| args_obj.get("toolName"))
-                    .or_else(|| args_obj.get("tool"))
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty());
+                let str_field = |key: &str| {
+                    args_obj
+                        .get(key)
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                };
+                let server = str_field("ServerName")
+                    .or_else(|| str_field("serverName"))
+                    .or_else(|| str_field("server"));
+                let tool = str_field("ToolName")
+                    .or_else(|| str_field("toolName"))
+                    .or_else(|| str_field("tool"));
                 if let (Some(s), Some(t)) = (server, tool) {
                     return Some(format!("mcp_{s}_{t}"));
                 }
@@ -2265,20 +2264,16 @@ impl HarnessHost for AgyHost {
                     return Err(err);
                 }
 
-                let prompt_text = if self
-                    .init_supports_system_prompt_append
-                    .load(Ordering::SeqCst)
-                {
-                    if spec.initial_prompt.trim().is_empty() {
-                        String::new()
-                    } else {
+                if !spec.initial_prompt.trim().is_empty() {
+                    let prompt_text = if self
+                        .init_supports_system_prompt_append
+                        .load(Ordering::SeqCst)
+                    {
                         spec.initial_prompt.clone()
-                    }
-                } else {
-                    Self::combine_system_and_prompt(&spec.system_prompt, &spec.initial_prompt)
-                };
+                    } else {
+                        Self::combine_system_and_prompt(&spec.system_prompt, &spec.initial_prompt)
+                    };
 
-                if !prompt_text.trim().is_empty() {
                     self.spawn_acp_prompt(
                         stdin_tx,
                         pending,

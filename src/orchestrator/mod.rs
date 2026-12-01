@@ -274,6 +274,9 @@ pub trait OrchestratorHooks: Send + Sync {
     fn on_project_paused(&self, project_name: &str) -> Result<(), String>;
     fn on_project_resumed(&self, project_name: &str) -> Result<(), String>;
     fn on_project_aborted(&self, project_name: &str) -> Result<(), String>;
+    fn on_leader_changed(&self, _project_name: &str, _new_leader_id: &str) -> Result<(), String> {
+        Ok(())
+    }
     fn is_host_running(&self, agent_id: &str) -> bool;
     fn is_subagent_host_running(&self, _agent_id: &str) -> bool {
         false
@@ -488,6 +491,57 @@ fn find_harness_binary_in_path(
     ))
 }
 
+fn parse_nvm_node_semver(dir_name: &str) -> Option<(u64, u64, u64)> {
+    let trimmed = dir_name.trim().trim_start_matches(['v', 'V']);
+    let core = trimmed.split(['-', '+']).next()?;
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse::<u64>().ok()?;
+    let minor = parts
+        .next()
+        .and_then(|p| p.parse::<u64>().ok())
+        .unwrap_or(0);
+    let patch = parts
+        .next()
+        .and_then(|p| p.parse::<u64>().ok())
+        .unwrap_or(0);
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((major, minor, patch))
+}
+
+fn find_nvm_dsh_candidate(home_dir: &Path) -> Option<PathBuf> {
+    struct NvmNodeDir {
+        semver: Option<(u64, u64, u64)>,
+        name: String,
+        path: PathBuf,
+    }
+    let nvm_root = home_dir.join(".nvm/versions/node");
+    let entries = std::fs::read_dir(&nvm_root).ok()?;
+    let mut dirs: Vec<NvmNodeDir> = entries
+        .filter_map(|e| e.ok().map(|ent| ent.path()))
+        .filter(|p| p.is_dir())
+        .map(|path| {
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let semver = parse_nvm_node_semver(&name);
+            NvmNodeDir { semver, name, path }
+        })
+        .collect();
+    // Prefer highest numeric semver (major, minor, patch) descending.
+    dirs.sort_by(|a, b| (b.semver, &b.name).cmp(&(a.semver, &a.name)));
+    for entry in dirs {
+        let candidate = entry.path.join("bin/dsh");
+        if is_executable_file(&candidate) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
 fn find_harness_binary_with_overrides(
     harness: HarnessKind,
     path_var: Option<std::ffi::OsString>,
@@ -495,6 +549,7 @@ fn find_harness_binary_with_overrides(
     pi_bin_override: Option<std::ffi::OsString>,
     codex_bin_override: Option<std::ffi::OsString>,
     agy_bin_override: Option<std::ffi::OsString>,
+    dsh_bin_override: Option<std::ffi::OsString>,
 ) -> Result<PathBuf, String> {
     if harness == HarnessKind::Pi {
         if let Some(p) = pi_bin_override.filter(|v| !v.is_empty()) {
@@ -528,6 +583,18 @@ fn find_harness_binary_with_overrides(
             }
             return Err(format!(
                 "harness binary 'agy' from MPA_AGY_BIN ('{}') not found or not executable",
+                pb.display()
+            ));
+        }
+    }
+    if harness == HarnessKind::Dsh {
+        if let Some(p) = dsh_bin_override.filter(|v| !v.is_empty()) {
+            let pb = PathBuf::from(p);
+            if is_executable_file(&pb) {
+                return Ok(pb);
+            }
+            return Err(format!(
+                "harness binary 'dsh' from MPA_DSH_BIN ('{}') not found or not executable",
                 pb.display()
             ));
         }
@@ -574,6 +641,23 @@ fn find_harness_binary_with_overrides(
             }
         }
     }
+    if harness == HarnessKind::Dsh {
+        if let Some(home) = home_var.as_ref().filter(|v| !v.is_empty()) {
+            let home_dir = PathBuf::from(home);
+            for candidate in [
+                home_dir.join(".local/bin/dsh"),
+                home_dir.join(".dsh/bin/dsh"),
+                home_dir.join(".npm-global/bin/dsh"),
+            ] {
+                if is_executable_file(&candidate) {
+                    return Ok(candidate);
+                }
+            }
+            if let Some(nvm_dsh) = find_nvm_dsh_candidate(&home_dir) {
+                return Ok(nvm_dsh);
+            }
+        }
+    }
     Err(format!(
         "harness binary '{}' not found or not executable on PATH",
         harness.as_str()
@@ -587,7 +671,15 @@ fn find_harness_binary(
     home_var: Option<std::ffi::OsString>,
     pi_bin_override: Option<std::ffi::OsString>,
 ) -> Result<PathBuf, String> {
-    find_harness_binary_with_overrides(harness, path_var, home_var, pi_bin_override, None, None)
+    find_harness_binary_with_overrides(
+        harness,
+        path_var,
+        home_var,
+        pi_bin_override,
+        None,
+        None,
+        None,
+    )
 }
 
 pub fn ensure_harness_binary_available(harness: HarnessKind) -> Result<PathBuf, String> {
@@ -598,6 +690,7 @@ pub fn ensure_harness_binary_available(harness: HarnessKind) -> Result<PathBuf, 
         std::env::var_os("MPA_PI_BIN"),
         std::env::var_os("MPA_CODEX_BIN"),
         std::env::var_os("MPA_AGY_BIN"),
+        std::env::var_os("MPA_DSH_BIN"),
     )
 }
 
@@ -716,5 +809,74 @@ mod tests {
             .unwrap(),
             agent_pi
         );
+    }
+
+    #[test]
+    fn dsh_binary_probe_checks_override_and_nvm_fallback() {
+        let dir = TempDir::new("dsh-nvm-probe");
+        let empty_path = Some(dir.0.join("empty-bin").into_os_string());
+        std::fs::create_dir_all(dir.0.join("empty-bin")).unwrap();
+
+        let home_dir = dir.0.join("home");
+        let nvm_v9 = home_dir.join(".nvm/versions/node/v9.11.2/bin/dsh");
+        let nvm_old = home_dir.join(".nvm/versions/node/v20.10.0/bin/dsh");
+        let nvm_v24_3 = home_dir.join(".nvm/versions/node/v24.3.0/bin/dsh");
+        let nvm_new = home_dir.join(".nvm/versions/node/v24.21.0/bin/dsh");
+        for p in [&nvm_v9, &nvm_old, &nvm_v24_3, &nvm_new] {
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, "#!/bin/sh\nexit 0\n").unwrap();
+            let mut perms = std::fs::metadata(p).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(p, perms).unwrap();
+        }
+
+        // Prefers highest numeric semver nvm node version (v24.21.0 beats v9.11.2 and v24.3.0).
+        assert_eq!(
+            find_harness_binary_with_overrides(
+                HarnessKind::Dsh,
+                empty_path.clone(),
+                Some(home_dir.clone().into_os_string()),
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap(),
+            nvm_new
+        );
+
+        // MPA_DSH_BIN override takes precedence.
+        let override_dsh = dir.0.join("custom-dsh");
+        std::fs::write(&override_dsh, "#!/bin/sh\nexit 0\n").unwrap();
+        let mut perms = std::fs::metadata(&override_dsh).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&override_dsh, perms).unwrap();
+        assert_eq!(
+            find_harness_binary_with_overrides(
+                HarnessKind::Dsh,
+                empty_path.clone(),
+                Some(home_dir.clone().into_os_string()),
+                None,
+                None,
+                None,
+                Some(override_dsh.clone().into_os_string()),
+            )
+            .unwrap(),
+            override_dsh
+        );
+
+        // Non-executable MPA_DSH_BIN fails closed.
+        let bad_dsh = dir.0.join("bad-dsh");
+        std::fs::write(&bad_dsh, "#!/bin/sh\nexit 0\n").unwrap();
+        assert!(find_harness_binary_with_overrides(
+            HarnessKind::Dsh,
+            empty_path,
+            Some(home_dir.into_os_string()),
+            None,
+            None,
+            None,
+            Some(bad_dsh.into_os_string()),
+        )
+        .is_err());
     }
 }
