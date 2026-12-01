@@ -8,24 +8,42 @@ use crate::orchestrator::SubagentRole;
 use crate::store::SubagentRecord;
 use serde_json::json;
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::{Arc, Mutex as StdMutex, OnceLock, RwLock as StdRwLock};
 use tokio::sync::{broadcast, watch};
 
-pub fn subagent_system_prompt(role: SubagentRole, project_name: &str, captain_id: &str) -> String {
+pub fn subagent_system_prompt(
+    role: SubagentRole,
+    project_name: &str,
+    captain_id: &str,
+    workspace_path: &Path,
+    branch_name: &str,
+) -> String {
+    let ws = workspace_path.display();
     match role {
         SubagentRole::Reader => format!(
             "You are an isolated MPA Reader subagent for Captain {captain_id} in project '{project_name}'.\n\
+             Assigned workspace: '{ws}', branch: '{branch_name}'.\n\
+             Workspace isolation: operate ONLY inside '{ws}'. Never read, inspect, `cd` into, or modify any external repository path (including the original project location ZZZ).\n\
              Role constraints: READ-ONLY codebase inspection and concise summary return. \
-             Do not modify files, do not run shell/bash commands, and note that agent-channel credentials are physically stripped."
+             File writes, native shell, `bash_start`, and `bash_kill` are disabled; use only read-only file inspection tools (`read`/`grep`/`find`/`ls` or `mpa_read`) and `bash_status`/`bash_output` if checking an existing job. \
+             Never retry blocked tools; finish immediately with your findings. Agent-channel credentials are physically stripped."
         ),
         SubagentRole::Reviewer => format!(
             "You are an isolated MPA Reviewer subagent for Captain {captain_id} in project '{project_name}'.\n\
+             Assigned workspace: '{ws}', branch: '{branch_name}'.\n\
+             Workspace isolation: operate ONLY inside '{ws}'. Never read, inspect, `cd` into, or modify any external repository path (including the original project location ZZZ).\n\
              Role constraints: READ-ONLY code/design review and risk analysis. \
-             Do not modify workspace files, do not run mutating shell commands, and note that agent-channel credentials are physically stripped."
+             `bash_start`, `bash_kill`, native shell, and file-write tools are disabled; use only read-only file inspection tools (`read`/`grep`/`find`/`ls` or `mpa_read`) and `bash_status`/`bash_output` on an existing `job_id`. \
+             Never attempt to run `./test.sh` or any command; if asked to run commands without a `job_id`, perform static code/diff inspection and state that command execution requires a `worker` subagent, then finish immediately without retrying blocked tools. \
+             Agent-channel credentials are physically stripped."
         ),
         SubagentRole::Worker => format!(
             "You are an isolated MPA Worker subagent for Captain {captain_id} in project '{project_name}'.\n\
-             Role constraints: File read/write in the assigned workspace is enabled; synchronous native Bash is disabled — use `exec-mcp` (`bash_start`/`bash_status`/`bash_output`/`bash_kill`) for all shell commands. \
+             Assigned workspace: '{ws}', branch: '{branch_name}'.\n\
+             Workspace isolation: operate ONLY inside '{ws}'. Never read, inspect, `cd` into, or modify any external repository path (including the original project location ZZZ).\n\
+             Role constraints: File read/write in the assigned workspace '{ws}' is enabled (use `read`/`write`/`edit`/`mpa_read` as available); synchronous native Bash is disabled — use `exec-mcp` (`bash_start`/`bash_status`/`bash_output`/`bash_kill`) for all shell commands. \
+             Pass `cwd='{ws}'` (or omit `cwd`, which defaults to '{ws}') to `bash_start`, and push git commits only to `origin` branch '{branch_name}' (never push to external remotes or touch ZZZ). \
              Agent-channel credentials are physically stripped."
         ),
     }
@@ -192,12 +210,23 @@ impl SubagentManager {
             .model
             .clone()
             .or_else(|| handle.config.sub_model.clone());
+        let branch_name = self
+            .registry
+            .slot_state(&rec.captain_id)
+            .map(|s| s.branch_name)
+            .unwrap_or_else(|| format!("mpa/agent-{}", rec.captain_id));
         let spec = SessionSpec {
             session_id: rec.id.clone(),
             role: HostRole::Subagent,
             subagent_role: Some(role),
             model: resolved_model,
-            system_prompt: subagent_system_prompt(role, &rec.project_name, &rec.captain_id),
+            system_prompt: subagent_system_prompt(
+                role,
+                &rec.project_name,
+                &rec.captain_id,
+                &handle.config.working_dir,
+                &branch_name,
+            ),
             initial_prompt: rec.prompt.clone(),
             working_dir: handle.config.working_dir.clone(),
             resume_from: None,

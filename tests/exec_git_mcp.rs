@@ -1433,3 +1433,158 @@ fn mcp_repo_metadata_tools_read_only_and_path_traversal_guards() {
         true
     );
 }
+
+#[test]
+fn fs_read_mcp_is_credential_free_and_strictly_root_confined() {
+    let ws = TempWorkspace::new("fs-read-mcp");
+    let root = ws.root.join("workspace");
+    let zzz = ws.root.join("zzz-protected");
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::create_dir_all(root.join(".git")).unwrap();
+    fs::create_dir_all(&zzz).unwrap();
+    fs::write(root.join("src/lib.rs"), "line1\npub fn hello() {}\nline3\n").unwrap();
+    fs::write(root.join(".git/config"), "[core]\n\tbare = false\n").unwrap();
+    let secret = zzz.join("secret.txt");
+    fs::write(&secret, "TOP_SECRET_ZZZ\n").unwrap();
+    std::os::unix::fs::symlink(&secret, root.join("escape_file_link")).unwrap();
+    std::os::unix::fs::symlink(&zzz, root.join("escape_dir_link")).unwrap();
+
+    // Spawn fs-read-mcp WITHOUT any AGENT_CHANNEL_* credentials (and with poisoned creds ignored).
+    let mut cmd = Command::new(AGENT_CHANNEL_BIN);
+    cmd.arg("fs-read-mcp")
+        .arg("--root")
+        .arg(&root)
+        .env_remove("AGENT_CHANNEL_ID")
+        .env_remove("AGENT_CHANNEL_TOKEN")
+        .env_remove("AGENT_CHANNEL_CREDENTIALS_FILE")
+        .env_remove("AGENT_CHANNEL_STATE_DIR")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped());
+    let mut mcp = McpClient::from_command(cmd);
+    mcp.initialize();
+
+    let list_resp = mcp.request("tools/list", json!({}));
+    let tool_names: BTreeSet<String> = list_resp["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(
+        tool_names,
+        ["find_by_name", "grep_search", "list_dir", "read_file"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect()
+    );
+
+    // Valid read_file with line range
+    let rf = mcp.call(
+        "read_file",
+        json!({"path": "src/lib.rs", "start_line": 2, "end_line": 2}),
+    );
+    assert_eq!(rf["result"]["isError"], false);
+    assert_eq!(tool_sc(&rf)["content"], "pub fn hello() {}\n");
+    assert_eq!(tool_sc(&rf)["total_lines"], 3);
+
+    // Valid list_dir skips .git and does not descend into symlinks
+    let ld = mcp.call("list_dir", json!({"max_depth": 3}));
+    assert_eq!(ld["result"]["isError"], false);
+    let entries = tool_sc(&ld)["entries"].as_array().unwrap();
+    assert!(entries.iter().any(|e| e["path"] == "src/lib.rs"));
+    assert!(entries.iter().all(|e| e["name"] != ".git"));
+    assert!(!entries
+        .iter()
+        .any(|e| e["path"].as_str().unwrap_or("").contains("secret.txt")));
+
+    // Valid grep_search & find_by_name
+    let gs = mcp.call("grep_search", json!({"pattern": "hello"}));
+    assert_eq!(gs["result"]["isError"], false);
+    assert_eq!(tool_sc(&gs)["matches"].as_array().unwrap().len(), 1);
+    assert_eq!(tool_sc(&gs)["matches"][0]["path"], "src/lib.rs");
+
+    let fb = mcp.call("find_by_name", json!({"pattern": "*.rs"}));
+    assert_eq!(fb["result"]["isError"], false);
+    assert_eq!(tool_sc(&fb)["matches"].as_array().unwrap().len(), 1);
+    assert_eq!(tool_sc(&fb)["matches"][0]["path"], "src/lib.rs");
+
+    // Traversal, absolute path outside root, and symlink escape to ZZZ MUST be rejected
+    for bad in [
+        "../zzz-protected/secret.txt",
+        secret.to_str().unwrap(),
+        "escape_file_link",
+        "escape_dir_link/secret.txt",
+    ] {
+        let r = mcp.call("read_file", json!({"path": bad}));
+        assert_eq!(
+            r["result"]["isError"], true,
+            "expected read_file({bad}) to fail"
+        );
+        assert_eq!(tool_sc(&r)["error"], "path_outside_workspace");
+
+        let g = mcp.call("grep_search", json!({"pattern": "TOP_SECRET", "path": bad}));
+        assert_eq!(
+            g["result"]["isError"], true,
+            "expected grep_search({bad}) to fail"
+        );
+    }
+}
+
+#[test]
+fn exec_mcp_defaults_omitted_cwd_to_mpa_exec_default_cwd_when_set() {
+    let ws = TempWorkspace::new("exec-default-cwd");
+    let target_dir = ws.root.join("agent-ws");
+    let other_dir = ws.root.join("other-dir");
+    fs::create_dir_all(&target_dir).unwrap();
+    fs::create_dir_all(&other_dir).unwrap();
+
+    let mut mcp = McpClient::spawn_exec(
+        None,
+        None,
+        &[("MPA_EXEC_DEFAULT_CWD", target_dir.to_str().unwrap())],
+    );
+    mcp.initialize();
+
+    let start = mcp.call("bash_start", json!({"command": "pwd"}));
+    assert_eq!(start["result"]["isError"], false);
+    let job_id = tool_sc(&start)["job_id"].as_str().unwrap().to_owned();
+
+    let mut output = String::new();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        let st = mcp.call("bash_status", json!({"job_id": job_id}));
+        if tool_sc(&st)["state"] != "running" {
+            let out = mcp.call("bash_output", json!({"job_id": job_id}));
+            output = tool_sc(&out)["output"].as_str().unwrap().to_owned();
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(
+        fs::canonicalize(output.trim()).unwrap(),
+        fs::canonicalize(&target_dir).unwrap()
+    );
+
+    // Explicit cwd still overrides MPA_EXEC_DEFAULT_CWD
+    let start2 = mcp.call(
+        "bash_start",
+        json!({"command": "pwd", "cwd": other_dir.to_str().unwrap()}),
+    );
+    assert_eq!(start2["result"]["isError"], false);
+    let job_id2 = tool_sc(&start2)["job_id"].as_str().unwrap().to_owned();
+    let mut output2 = String::new();
+    let deadline2 = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline2 {
+        let st = mcp.call("bash_status", json!({"job_id": job_id2}));
+        if tool_sc(&st)["state"] != "running" {
+            let out = mcp.call("bash_output", json!({"job_id": job_id2}));
+            output2 = tool_sc(&out)["output"].as_str().unwrap().to_owned();
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(
+        fs::canonicalize(output2.trim()).unwrap(),
+        fs::canonicalize(&other_dir).unwrap()
+    );
+}

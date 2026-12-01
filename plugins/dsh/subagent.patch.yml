@@ -50,5 +50,6 @@
           MPA_EXEC_OWNER_AGENT_ID: !!js 'process.env.MPA_EXEC_OWNER_AGENT_ID || ""'
           MPA_EXEC_PROJECT_NAME: !!js 'process.env.MPA_EXEC_PROJECT_NAME || ""'
           MPA_EXEC_SUBAGENT_ID: !!js 'process.env.MPA_EXEC_SUBAGENT_ID || ""'
+          MPA_EXEC_DEFAULT_CWD: !!js 'process.env.MPA_EXEC_DEFAULT_CWD || ""'
         startupTimeoutMs: 10000
         toolCallTimeoutMs: 75000

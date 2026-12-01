@@ -62,6 +62,10 @@ export const SUBAGENT_READER_BLOCKED_TOOLS = [
   "mcp__agent_channel__*",
   "mcp__agent-channel__*",
   "mcp__mpa_subagent__*",
+  "mcp__agent_channel_exec__bash_start",
+  "mcp__agent_channel_exec__bash_kill",
+  "mcp__agent-channel-exec__bash_start",
+  "mcp__agent-channel-exec__bash_kill",
   "*__bash_start",
   "*__bash_kill",
 ];
@@ -116,6 +120,7 @@ const EXEC_FORWARDED_ENV_KEYS = [
   "MPA_EXEC_OWNER_AGENT_ID",
   "MPA_EXEC_PROJECT_NAME",
   "MPA_EXEC_SUBAGENT_ID",
+  "MPA_EXEC_DEFAULT_CWD",
 ];
 
 const VALID_EXPOSURES = new Set(["direct", "codemode", "deferred", "hidden"]);
@@ -339,7 +344,7 @@ export function evaluatePiToolPolicy(role, subagentRole, toolName) {
     if (isFileWrite || tool === "bash_start" || tool === "bash_kill") {
       return {
         allow: false,
-        reason: `subagent role '${effectiveRole}' forbids mutating tool '${toolName}'`,
+        reason: `subagent role '${effectiveRole}' forbids mutating tool '${toolName}'; bash_start/bash_kill/writes are disabled — do NOT retry; finish with read-only tools or report that a worker subagent is required`,
       };
     }
     if (
@@ -425,6 +430,9 @@ export function buildExecServerConfig(env = process.env, overrides = {}) {
   }
   if (typeof overrides.subagentId === "string" && overrides.subagentId.length > 0) {
     execEnv.MPA_EXEC_SUBAGENT_ID = overrides.subagentId;
+  }
+  if (typeof overrides.defaultCwd === "string" && overrides.defaultCwd.length > 0) {
+    execEnv.MPA_EXEC_DEFAULT_CWD = overrides.defaultCwd;
   }
   for (const stripped of SUBAGENT_STRIPPED_ENV_VARS) {
     delete execEnv[stripped];
@@ -1006,6 +1014,7 @@ export function createMpaExtensionFactory(options = {}) {
         ownerAgentId: options.ownerAgentId,
         projectName: options.projectName,
         subagentId: options.subagentId,
+        defaultCwd: options.defaultCwd,
       });
 
       if (typeof pi?.registerMcpServer === "function") {

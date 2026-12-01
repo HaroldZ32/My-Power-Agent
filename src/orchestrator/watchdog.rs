@@ -3,7 +3,7 @@ use crate::orchestrator::exec::ExecManager;
 use crate::orchestrator::host::{
     deliver_claimed_or_queued_captain_prompts, now_ms, spawn_captain_event_listener_parts,
     AgentLogStore, HostConfig, HostEvent, HostExecutionMode, HostHandle, HostRegistry, HostRole,
-    SessionSpec,
+    LiveOrchestratorHooks, SessionSpec,
 };
 use crate::orchestrator::subagent::{subagent_system_prompt, SubagentManager};
 use crate::orchestrator::SubagentRole;
@@ -1115,9 +1115,11 @@ impl Watchdog {
                         role: HostRole::Captain,
                         subagent_role: None,
                         model: orig_handle.config.model.clone(),
-                        system_prompt: format!(
-                            "Recovered Captain session for agent {} in project '{}'.",
-                            cap.agent_id, cap.project_name
+                        system_prompt: LiveOrchestratorHooks::recovered_captain_system_prompt(
+                            &self.registry,
+                            &cap.agent_id,
+                            &cap.project_name,
+                            &orig_handle.config.working_dir,
                         ),
                         initial_prompt: recovery_prompt,
                         working_dir: orig_handle.config.working_dir.clone(),
@@ -1375,6 +1377,11 @@ impl Watchdog {
                             sub.subagent_id
                         ),
                     );
+                    let branch_name = self
+                        .registry
+                        .slot_state(&sub.captain_id)
+                        .map(|s| s.branch_name)
+                        .unwrap_or_else(|| format!("mpa/agent-{}", sub.captain_id));
                     let cold_spec = SessionSpec {
                         session_id: sub.subagent_id.clone(),
                         role: HostRole::Subagent,
@@ -1387,6 +1394,8 @@ impl Watchdog {
                             sub.role,
                             &sub.project_name,
                             &sub.captain_id,
+                            &orig_handle.config.working_dir,
+                            &branch_name,
                         ),
                         initial_prompt: recovery_prompt,
                         working_dir: orig_handle.config.working_dir.clone(),
@@ -2101,10 +2110,13 @@ impl Watchdog {
                                     role: HostRole::Captain,
                                     subagent_role: None,
                                     model: new_handle.config.model.clone(),
-                                    system_prompt: format!(
-                                        "Respawned Captain host for agent {agent_id} in project '{}'.",
-                                        slot.project_name
-                                    ),
+                                    system_prompt:
+                                        LiveOrchestratorHooks::recovered_captain_system_prompt(
+                                            &self.registry,
+                                            agent_id,
+                                            &slot.project_name,
+                                            &new_handle.config.working_dir,
+                                        ),
                                     initial_prompt: cold_prompt,
                                     working_dir: new_handle.config.working_dir.clone(),
                                     resume_from: persisted_ext,
@@ -2598,6 +2610,11 @@ impl Watchdog {
                                             if self.is_project_paused(&slot.project_name) {
                                                 break;
                                             }
+                                            let branch_name = self
+                                                .registry
+                                                .slot_state(agent_id)
+                                                .map(|s| s.branch_name)
+                                                .unwrap_or_else(|| format!("mpa/agent-{agent_id}"));
                                             let spec = SessionSpec {
                                                 session_id: sub.id.clone(),
                                                 role: HostRole::Subagent,
@@ -2609,6 +2626,8 @@ impl Watchdog {
                                                     sub_role,
                                                     &sub.project_name,
                                                     agent_id,
+                                                    &new_handle.config.working_dir,
+                                                    &branch_name,
                                                 ),
                                                 initial_prompt: prompt,
                                                 working_dir: new_handle.config.working_dir.clone(),

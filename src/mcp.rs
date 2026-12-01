@@ -5,10 +5,11 @@ use agent_channel::orchestrator::exec::{
 };
 use agent_channel::orchestrator::ManagedPaths;
 use serde_json::{json, Value};
-use std::fs::File;
-use std::io::{self, Read};
+use std::collections::VecDeque;
+use std::fs::{self, File};
+use std::io::{self, BufRead, BufReader as StdBufReader, Read};
 use std::os::unix::fs::MetadataExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{self as async_io, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -181,7 +182,7 @@ fn tools() -> Vec<Value> {
             json!({"doc_id": name}), true),
         tool("kb_delete", "Delete a document from the shared knowledge base.", &["doc_id"],
             json!({"doc_id": name}), false),
-        tool("project_info", "Get the current managed project, role, workspace, and leader metadata for this agent.", &[],
+        tool("project_info", "Get the current managed project, role, assigned workspace_path, branch_name, and leader metadata for this agent. Always operate inside workspace_path on branch_name; NEVER read or modify location (protected original repository).", &[],
             json!({}), true),
         tool("project_peers", "List peer AI members in this agent's current managed project (excluding human ID 0).", &[],
             json!({}), true),
@@ -289,6 +290,57 @@ fn exec_tools() -> Vec<Value> {
     ]
 }
 
+fn fs_read_tools() -> Vec<Value> {
+    let path_str = json!({"type":"string","minLength":1,"maxLength":4096});
+    vec![
+        tool(
+            "read_file",
+            "Read a UTF-8 file strictly inside the assigned workspace root (optional 1-based inclusive line range).",
+            &["path"],
+            json!({
+                "path": path_str,
+                "start_line": {"type":"integer","minimum":1},
+                "end_line": {"type":"integer","minimum":1}
+            }),
+            true,
+        ),
+        tool(
+            "list_dir",
+            "List directory entries strictly inside the assigned workspace root without following symlinks.",
+            &[],
+            json!({
+                "path": path_str,
+                "max_depth": {"type":"integer","minimum":1,"maximum":8},
+                "max_entries": {"type":"integer","minimum":1,"maximum":500}
+            }),
+            true,
+        ),
+        tool(
+            "grep_search",
+            "Search UTF-8 files for a literal text pattern strictly inside the assigned workspace root.",
+            &["pattern"],
+            json!({
+                "pattern": {"type":"string","minLength":1,"maxLength":1024},
+                "path": path_str,
+                "case_insensitive": {"type":"boolean"},
+                "max_matches": {"type":"integer","minimum":1,"maximum":500}
+            }),
+            true,
+        ),
+        tool(
+            "find_by_name",
+            "Find files and directories matching a glob or substring pattern strictly inside the assigned workspace root.",
+            &["pattern"],
+            json!({
+                "pattern": {"type":"string","minLength":1,"maxLength":512},
+                "path": path_str,
+                "max_results": {"type":"integer","minimum":1,"maximum":500}
+            }),
+            true,
+        ),
+    ]
+}
+
 struct Client {
     socket: PathBuf,
     agent: Option<String>,
@@ -355,6 +407,7 @@ async fn reply(output: &Output, value: Value) -> io::Result<()> {
 enum McpBackend {
     Channel(Arc<Client>),
     Exec(Arc<ExecClient>),
+    FsRead(Arc<FsReadRoot>),
 }
 
 impl McpBackend {
@@ -362,6 +415,15 @@ impl McpBackend {
         match self {
             Self::Channel(client) => client.call(name, args).await,
             Self::Exec(exec_client) => exec_call(exec_client, name, args).await,
+            Self::FsRead(root) => {
+                let root = root.clone();
+                let name = name.to_owned();
+                tokio::task::spawn_blocking(move || fs_read_call(&root, &name, args))
+                    .await
+                    .unwrap_or_else(|e| {
+                        fs_read_error("fs_read_internal_error", format!("task failed: {e}"))
+                    })
+            }
         }
     }
 }
@@ -414,7 +476,9 @@ async fn exec_call(exec_client: &ExecClient, name: &str, args: Value) -> Value {
                 ));
             }
             let cwd = match args.get("cwd") {
-                None | Some(Value::Null) => None,
+                None | Some(Value::Null) => std::env::var_os("MPA_EXEC_DEFAULT_CWD")
+                    .filter(|v| !v.is_empty())
+                    .map(PathBuf::from),
                 Some(Value::String(s)) if !s.is_empty() && s.len() <= 4096 && !s.contains('\0') => {
                     Some(PathBuf::from(s))
                 }
@@ -600,6 +664,555 @@ pub async fn serve_exec(state_dir: &Path) -> MainResult<()> {
     .await;
     let _ = exec_client.shutdown_session().await;
     res
+}
+
+const MAX_FS_READ_BYTES: usize = 512 * 1024;
+const MAX_GREP_FILE_BYTES: u64 = 2 * 1024 * 1024;
+
+#[derive(Debug, Clone)]
+struct FsReadRoot {
+    canonical_root: PathBuf,
+}
+
+impl FsReadRoot {
+    fn new(root: &Path) -> MainResult<Self> {
+        let canon = fs::canonicalize(root)?;
+        let meta = fs::metadata(&canon)?;
+        if !meta.is_dir() {
+            return Err(format!("fs-read-mcp root '{}' is not a directory", root.display()).into());
+        }
+        Ok(Self {
+            canonical_root: canon,
+        })
+    }
+
+    fn rel_display(&self, canon: &Path) -> String {
+        let rel = canon
+            .strip_prefix(&self.canonical_root)
+            .unwrap_or(canon)
+            .components()
+            .filter_map(|c| match c {
+                Component::Normal(s) => Some(s.to_string_lossy().into_owned()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("/");
+        if rel.is_empty() {
+            ".".to_owned()
+        } else {
+            rel
+        }
+    }
+
+    fn resolve_path(&self, raw_opt: Option<&str>) -> Result<(PathBuf, String), Value> {
+        let Some(raw) = raw_opt
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != ".")
+        else {
+            return Ok((self.canonical_root.clone(), ".".to_owned()));
+        };
+        if raw.len() > 4096 || raw.contains('\0') {
+            return Err(fs_read_error(
+                "invalid_path",
+                "path must be 1..=4096 bytes without NUL",
+            ));
+        }
+        let raw_path = Path::new(raw);
+        if raw_path
+            .components()
+            .any(|c| matches!(c, Component::ParentDir))
+        {
+            return Err(fs_read_error(
+                "path_outside_workspace",
+                format!("path traversal is forbidden: '{raw}'"),
+            ));
+        }
+        let candidate = if raw_path.is_absolute() {
+            raw_path.to_path_buf()
+        } else {
+            self.canonical_root.join(raw_path)
+        };
+        if fs::symlink_metadata(&candidate).is_err() {
+            return Err(fs_read_error(
+                "path_not_found",
+                format!("path not found: '{raw}'"),
+            ));
+        }
+        let canon = fs::canonicalize(&candidate).map_err(|e| {
+            fs_read_error("invalid_path", format!("cannot resolve path '{raw}': {e}"))
+        })?;
+        if !canon.starts_with(&self.canonical_root) {
+            return Err(fs_read_error(
+                "path_outside_workspace",
+                format!("path escapes workspace root: '{raw}'"),
+            ));
+        }
+        let rel = self.rel_display(&canon);
+        Ok((canon, rel))
+    }
+}
+
+fn fs_read_error(code: &str, message: impl Into<String>) -> Value {
+    json!({
+        "ok": false,
+        "error": code,
+        "message": message.into(),
+    })
+}
+
+fn glob_matches(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let (mut star_p, mut star_t) = (None, 0usize);
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_p = Some(pi);
+            pi += 1;
+            star_t = ti;
+        } else if let Some(sp) = star_p {
+            pi = sp + 1;
+            star_t += 1;
+            ti = star_t;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+fn match_name_pattern(pattern: &str, rel_path: &str, file_name: &str) -> bool {
+    if pattern.contains('*') || pattern.contains('?') {
+        if pattern.contains('/') {
+            glob_matches(pattern, rel_path)
+        } else {
+            glob_matches(pattern, file_name)
+        }
+    } else {
+        let needle = pattern.to_lowercase();
+        file_name.to_lowercase().contains(&needle) || rel_path.to_lowercase().contains(&needle)
+    }
+}
+
+fn parse_optional_bound(
+    args: &Value,
+    key: &str,
+    default: usize,
+    min: usize,
+    max: usize,
+) -> Result<usize, Value> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(default),
+        Some(v) => {
+            let Some(n) = v.as_u64() else {
+                return Err(fs_read_error(
+                    "invalid_argument",
+                    format!("{key} must be an integer"),
+                ));
+            };
+            let n = usize::try_from(n).unwrap_or(usize::MAX);
+            if n < min || n > max {
+                return Err(fs_read_error(
+                    "invalid_argument",
+                    format!("{key} must be between {min} and {max}"),
+                ));
+            }
+            Ok(n)
+        }
+    }
+}
+
+fn fs_read_call(root: &FsReadRoot, name: &str, args: Value) -> Value {
+    match name {
+        "read_file" => {
+            let Some(raw_path) = args.get("path").and_then(Value::as_str) else {
+                return fs_read_error("invalid_argument", "path must be a non-empty string");
+            };
+            let (canon, rel) = match root.resolve_path(Some(raw_path)) {
+                Ok(v) => v,
+                Err(err) => return err,
+            };
+            let meta = match fs::metadata(&canon) {
+                Ok(m) => m,
+                Err(e) => return fs_read_error("io_error", format!("stat '{rel}' failed: {e}")),
+            };
+            if !meta.is_file() {
+                return fs_read_error("not_a_file", format!("'{rel}' is not a regular file"));
+            }
+            let start_line = match args.get("start_line") {
+                None | Some(Value::Null) => 1usize,
+                Some(v) => match v.as_u64().and_then(|n| usize::try_from(n).ok()) {
+                    Some(n) if n >= 1 => n,
+                    _ => {
+                        return fs_read_error(
+                            "invalid_argument",
+                            "start_line must be an integer >= 1",
+                        )
+                    }
+                },
+            };
+            let end_line = match args.get("end_line") {
+                None | Some(Value::Null) => None,
+                Some(v) => match v.as_u64().and_then(|n| usize::try_from(n).ok()) {
+                    Some(n) if n >= 1 => Some(n),
+                    _ => {
+                        return fs_read_error(
+                            "invalid_argument",
+                            "end_line must be an integer >= 1",
+                        )
+                    }
+                },
+            };
+            if let Some(end) = end_line {
+                if end < start_line {
+                    return fs_read_error("invalid_argument", "end_line must be >= start_line");
+                }
+            }
+            let file = match File::open(&canon) {
+                Ok(f) => f,
+                Err(e) => return fs_read_error("io_error", format!("open '{rel}' failed: {e}")),
+            };
+            let mut reader = StdBufReader::new(file);
+            let mut line_buf = Vec::new();
+            let mut total_lines = 0usize;
+            let mut out = String::new();
+            let mut truncated = false;
+            let mut last_included_line = start_line.saturating_sub(1);
+            loop {
+                line_buf.clear();
+                let n = match reader.read_until(b'\n', &mut line_buf) {
+                    Ok(n) => n,
+                    Err(e) => {
+                        return fs_read_error("io_error", format!("read '{rel}' failed: {e}"))
+                    }
+                };
+                if n == 0 {
+                    break;
+                }
+                total_lines += 1;
+                if total_lines < start_line {
+                    continue;
+                }
+                if end_line.is_some_and(|end| total_lines > end) {
+                    continue;
+                }
+                if truncated {
+                    continue;
+                }
+                let Ok(text) = std::str::from_utf8(&line_buf) else {
+                    return fs_read_error(
+                        "binary_or_non_utf8_file",
+                        format!("'{rel}' is not valid UTF-8 text"),
+                    );
+                };
+                if out.len() + text.len() > MAX_FS_READ_BYTES {
+                    truncated = true;
+                    continue;
+                }
+                out.push_str(text);
+                last_included_line = total_lines;
+            }
+            json!({
+                "ok": true,
+                "path": rel,
+                "start_line": start_line,
+                "end_line": last_included_line,
+                "total_lines": total_lines,
+                "content": out,
+                "truncated": truncated,
+            })
+        }
+        "list_dir" => {
+            let raw_path = match args.get("path") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(s)) => Some(s.as_str()),
+                Some(_) => return fs_read_error("invalid_argument", "path must be a string"),
+            };
+            let max_depth = match parse_optional_bound(&args, "max_depth", 2, 1, 8) {
+                Ok(v) => v,
+                Err(e) => return e,
+            };
+            let max_entries = match parse_optional_bound(&args, "max_entries", 200, 1, 500) {
+                Ok(v) => v,
+                Err(e) => return e,
+            };
+            let (canon, rel) = match root.resolve_path(raw_path) {
+                Ok(v) => v,
+                Err(err) => return err,
+            };
+            if !canon.is_dir() {
+                return fs_read_error("not_a_directory", format!("'{rel}' is not a directory"));
+            }
+            let mut entries = Vec::new();
+            let mut truncated = false;
+            let mut queue = VecDeque::new();
+            queue.push_back((canon, 0usize));
+            while let Some((dir, depth)) = queue.pop_front() {
+                let read_dir = match fs::read_dir(&dir) {
+                    Ok(rd) => rd,
+                    Err(e) => return fs_read_error("io_error", format!("read_dir failed: {e}")),
+                };
+                let mut children = Vec::new();
+                for item in read_dir {
+                    let Ok(item) = item else { continue };
+                    let cname = item.file_name().to_string_lossy().into_owned();
+                    if cname == ".git" {
+                        continue;
+                    }
+                    children.push((cname, item.path()));
+                }
+                children.sort_by(|a, b| a.0.cmp(&b.0));
+                for (cname, child_path) in children {
+                    if entries.len() >= max_entries {
+                        truncated = true;
+                        break;
+                    }
+                    let Ok(meta) = fs::symlink_metadata(&child_path) else {
+                        continue;
+                    };
+                    let ft = meta.file_type();
+                    let kind = if ft.is_symlink() {
+                        "symlink"
+                    } else if ft.is_dir() {
+                        "dir"
+                    } else if ft.is_file() {
+                        "file"
+                    } else {
+                        "other"
+                    };
+                    let child_rel = root.rel_display(&child_path);
+                    let size_bytes = if kind == "file" {
+                        Some(meta.len())
+                    } else {
+                        None
+                    };
+                    entries.push(json!({
+                        "path": child_rel,
+                        "name": cname,
+                        "kind": kind,
+                        "depth": depth + 1,
+                        "size_bytes": size_bytes,
+                    }));
+                    if kind == "dir" && depth + 1 < max_depth {
+                        queue.push_back((child_path, depth + 1));
+                    }
+                }
+                if truncated {
+                    break;
+                }
+            }
+            json!({
+                "ok": true,
+                "path": rel,
+                "entries": entries,
+                "truncated": truncated,
+            })
+        }
+        "grep_search" => {
+            let Some(pattern) = args.get("pattern").and_then(Value::as_str) else {
+                return fs_read_error("invalid_argument", "pattern must be a non-empty string");
+            };
+            if pattern.is_empty() {
+                return fs_read_error("invalid_argument", "pattern must not be empty");
+            }
+            let raw_path = match args.get("path") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(s)) => Some(s.as_str()),
+                Some(_) => return fs_read_error("invalid_argument", "path must be a string"),
+            };
+            let case_insensitive = args
+                .get("case_insensitive")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let max_matches = match parse_optional_bound(&args, "max_matches", 100, 1, 500) {
+                Ok(v) => v,
+                Err(e) => return e,
+            };
+            let (canon, rel) = match root.resolve_path(raw_path) {
+                Ok(v) => v,
+                Err(err) => return err,
+            };
+            let needle = if case_insensitive {
+                pattern.to_lowercase()
+            } else {
+                pattern.to_owned()
+            };
+            let mut matches = Vec::new();
+            let mut truncated = false;
+            let mut stack = vec![canon];
+            while let Some(cur) = stack.pop() {
+                if truncated {
+                    break;
+                }
+                let Ok(meta) = fs::symlink_metadata(&cur) else {
+                    continue;
+                };
+                if meta.file_type().is_symlink() {
+                    continue;
+                }
+                if meta.is_dir() {
+                    let Ok(rd) = fs::read_dir(&cur) else { continue };
+                    let mut children = Vec::new();
+                    for item in rd.flatten() {
+                        let cname = item.file_name().to_string_lossy().into_owned();
+                        if cname == ".git" {
+                            continue;
+                        }
+                        children.push((cname, item.path()));
+                    }
+                    children.sort_by(|a, b| b.0.cmp(&a.0));
+                    for (_, p) in children {
+                        stack.push(p);
+                    }
+                    continue;
+                }
+                if !meta.is_file() || meta.len() > MAX_GREP_FILE_BYTES {
+                    continue;
+                }
+                let Ok(file) = File::open(&cur) else { continue };
+                let file_rel = root.rel_display(&cur);
+                let mut reader = StdBufReader::new(file);
+                let mut line_buf = Vec::new();
+                let mut line_no = 0usize;
+                loop {
+                    line_buf.clear();
+                    let Ok(n) = reader.read_until(b'\n', &mut line_buf) else {
+                        break;
+                    };
+                    if n == 0 {
+                        break;
+                    }
+                    line_no += 1;
+                    let Ok(line_str) = std::str::from_utf8(&line_buf) else {
+                        break;
+                    };
+                    let trimmed = line_str.trim_end_matches(&['\r', '\n'][..]);
+                    let hit = if case_insensitive {
+                        trimmed.to_lowercase().contains(&needle)
+                    } else {
+                        trimmed.contains(&needle)
+                    };
+                    if hit {
+                        if matches.len() >= max_matches {
+                            truncated = true;
+                            break;
+                        }
+                        let preview: String = trimmed.chars().take(512).collect();
+                        matches.push(json!({
+                            "path": file_rel,
+                            "line": line_no,
+                            "text": preview,
+                        }));
+                    }
+                }
+            }
+            json!({
+                "ok": true,
+                "path": rel,
+                "pattern": pattern,
+                "matches": matches,
+                "truncated": truncated,
+            })
+        }
+        "find_by_name" => {
+            let Some(pattern) = args.get("pattern").and_then(Value::as_str) else {
+                return fs_read_error("invalid_argument", "pattern must be a non-empty string");
+            };
+            if pattern.is_empty() {
+                return fs_read_error("invalid_argument", "pattern must not be empty");
+            }
+            let raw_path = match args.get("path") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(s)) => Some(s.as_str()),
+                Some(_) => return fs_read_error("invalid_argument", "path must be a string"),
+            };
+            let max_results = match parse_optional_bound(&args, "max_results", 100, 1, 500) {
+                Ok(v) => v,
+                Err(e) => return e,
+            };
+            let (canon, rel) = match root.resolve_path(raw_path) {
+                Ok(v) => v,
+                Err(err) => return err,
+            };
+            if !canon.is_dir() {
+                return fs_read_error("not_a_directory", format!("'{rel}' is not a directory"));
+            }
+            let mut matches = Vec::new();
+            let mut truncated = false;
+            let mut queue = VecDeque::new();
+            queue.push_back(canon);
+            while let Some(dir) = queue.pop_front() {
+                let Ok(rd) = fs::read_dir(&dir) else { continue };
+                let mut children = Vec::new();
+                for item in rd.flatten() {
+                    let cname = item.file_name().to_string_lossy().into_owned();
+                    if cname == ".git" {
+                        continue;
+                    }
+                    children.push((cname, item.path()));
+                }
+                children.sort_by(|a, b| a.0.cmp(&b.0));
+                for (cname, child_path) in children {
+                    let Ok(meta) = fs::symlink_metadata(&child_path) else {
+                        continue;
+                    };
+                    let ft = meta.file_type();
+                    if ft.is_symlink() {
+                        continue;
+                    }
+                    let kind = if ft.is_dir() {
+                        "dir"
+                    } else if ft.is_file() {
+                        "file"
+                    } else {
+                        "other"
+                    };
+                    let child_rel = root.rel_display(&child_path);
+                    if match_name_pattern(pattern, &child_rel, &cname) {
+                        if matches.len() >= max_results {
+                            truncated = true;
+                            break;
+                        }
+                        let size_bytes = if kind == "file" {
+                            Some(meta.len())
+                        } else {
+                            None
+                        };
+                        matches.push(json!({
+                            "path": child_rel,
+                            "kind": kind,
+                            "size_bytes": size_bytes,
+                        }));
+                    }
+                    if kind == "dir" {
+                        queue.push_back(child_path);
+                    }
+                }
+                if truncated {
+                    break;
+                }
+            }
+            json!({
+                "ok": true,
+                "path": rel,
+                "pattern": pattern,
+                "matches": matches,
+                "truncated": truncated,
+            })
+        }
+        _ => fs_read_error("unknown_tool", format!("unknown fs-read tool '{name}'")),
+    }
+}
+
+pub async fn serve_fs_read(root: &Path) -> MainResult<()> {
+    let root = Arc::new(FsReadRoot::new(root)?);
+    serve_rpc_stdio("mpa-read", fs_read_tools(), McpBackend::FsRead(root)).await
 }
 
 async fn serve_rpc_stdio(

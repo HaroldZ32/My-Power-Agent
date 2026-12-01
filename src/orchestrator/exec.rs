@@ -206,6 +206,13 @@ pub trait ExecPersistenceHook: Send + Sync {
         last_output_ms: i64,
     ) -> ExecHookFuture<'a, ()>;
     fn on_job_finished<'a>(&'a self, info: ExecJobFinishInfo) -> ExecHookFuture<'a, ()>;
+    fn resolve_agent_workspace<'a>(
+        &'a self,
+        _owner_agent_id: &'a str,
+        _project_name: Option<&'a str>,
+    ) -> ExecHookFuture<'a, Option<PathBuf>> {
+        Box::pin(async { Ok(None) })
+    }
 }
 
 #[derive(Debug, Default)]
@@ -309,6 +316,27 @@ impl ExecPersistenceHook for ControlPlaneExecHook {
                 .touch_heartbeat(owner_id, Some(info.finished_ms))
                 .await;
             Ok(())
+        })
+    }
+
+    fn resolve_agent_workspace<'a>(
+        &'a self,
+        owner_agent_id: &'a str,
+        project_name: Option<&'a str>,
+    ) -> ExecHookFuture<'a, Option<PathBuf>> {
+        Box::pin(async move {
+            let Ok(agent) = self.cp.get_agent(owner_agent_id).await else {
+                return Ok(None);
+            };
+            if let Some(expected_proj) = project_name {
+                if agent.project_name.as_deref() != Some(expected_proj) {
+                    return Ok(None);
+                }
+            }
+            Ok(agent
+                .workspace_path
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from))
         })
     }
 }
@@ -493,30 +521,50 @@ impl ExecManager {
             validate_ai_agent_id(owner_id).map_err(ExecError::Invalid)?;
         }
 
+        let validate_cwd_dir = |path: PathBuf| -> Result<PathBuf, ExecError> {
+            if path.as_os_str().is_empty() {
+                return Err(ExecError::Invalid("cwd must not be empty".into()));
+            }
+            match fs::metadata(&path) {
+                Ok(meta) if meta.is_dir() => Ok(path),
+                Ok(_) => Err(ExecError::Invalid(format!(
+                    "cwd '{}' is not a directory",
+                    path.display()
+                ))),
+                Err(e) => Err(ExecError::Invalid(format!(
+                    "cwd '{}' is invalid: {e}",
+                    path.display()
+                ))),
+            }
+        };
+
         let cwd = match req.cwd {
-            Some(path) => {
-                if path.as_os_str().is_empty() {
-                    return Err(ExecError::Invalid("cwd must not be empty".into()));
-                }
-                match fs::metadata(&path) {
-                    Ok(meta) if meta.is_dir() => path,
-                    Ok(_) => {
-                        return Err(ExecError::Invalid(format!(
-                            "cwd '{}' is not a directory",
-                            path.display()
-                        )))
-                    }
-                    Err(e) => {
-                        return Err(ExecError::Invalid(format!(
-                            "cwd '{}' is invalid: {e}",
-                            path.display()
-                        )))
+            Some(path) => validate_cwd_dir(path)?,
+            None => {
+                if let Some(env_cwd) =
+                    std::env::var_os("MPA_EXEC_DEFAULT_CWD").filter(|v| !v.is_empty())
+                {
+                    validate_cwd_dir(PathBuf::from(env_cwd))?
+                } else {
+                    let hook_ws = if let Some(ref owner_id) = req.owner_agent_id {
+                        self.inner
+                            .hook
+                            .resolve_agent_workspace(owner_id, req.project_name.as_deref())
+                            .await
+                            .ok()
+                            .flatten()
+                            .filter(|p| p.is_dir())
+                    } else {
+                        None
+                    };
+                    match hook_ws {
+                        Some(ws) => ws,
+                        None => std::env::current_dir().map_err(|e| {
+                            ExecError::Io(format!("failed to determine current directory: {e}"))
+                        })?,
                     }
                 }
             }
-            None => std::env::current_dir().map_err(|e| {
-                ExecError::Io(format!("failed to determine current directory: {e}"))
-            })?,
         };
 
         let mut cmd = Command::new("bash");

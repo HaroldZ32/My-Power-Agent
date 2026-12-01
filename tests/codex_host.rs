@@ -709,6 +709,7 @@ async fn codex_host_capabilities_and_isolated_non_tmp_codex_home_and_config_toml
     assert!(cap_toml.contains("AGENT_CHANNEL_TOKEN = \"secret-chan-tok\""));
     assert!(!cap_toml.contains("MPA_SESSION_NONCE"));
     assert!(!cap_toml.contains("[mcp_servers.mpa_exec]"));
+    assert!(!cap_toml.contains("[mcp_servers.mpa_read]"));
 
     cap_host.stop_host().await.unwrap();
 
@@ -752,6 +753,10 @@ async fn codex_host_capabilities_and_isolated_non_tmp_codex_home_and_config_toml
     let sub_toml = fs::read_to_string(sub_host.config_toml_path().unwrap()).unwrap();
     assert!(sub_toml.contains("[mcp_servers.mpa_exec]"));
     assert!(sub_toml.contains("exec-mcp"));
+    assert!(sub_toml.contains("[mcp_servers.mpa_read]"));
+    assert!(sub_toml.contains("fs-read-mcp"));
+    assert!(sub_toml.contains("MPA_EXEC_DEFAULT_CWD"));
+    assert!(sub_toml.contains("model_reasoning_effort = \"low\""));
     assert!(sub_toml.contains("default_tools_approval_mode = \"approve\""));
     assert!(sub_toml.contains("MPA_EXEC_OWNER_AGENT_ID = \"1\""));
     assert!(sub_toml.contains("MPA_EXEC_PROJECT_NAME = \"proj-codex\""));
@@ -3292,6 +3297,249 @@ if (process.argv[3] === "resume") {{
             "resume call missing captured thread_id: {arr:?}"
         );
     }
+
+    sub_host.stop_host().await.unwrap();
+}
+
+#[tokio::test]
+async fn codex_host_inherits_safe_source_config_filters_non_tool_items_and_ignores_stale_cancelled_turn_id(
+) {
+    let _env_lock = ENV_LOCK.lock().await;
+    let mut env = EnvGuard::new();
+    let ws = TempWorkspace::new("codex-v2-fixes");
+    init_git_repo(&ws.repo_dir());
+
+    let src_codex = ws.root.join("src-codex-home");
+    fs::create_dir_all(&src_codex).unwrap();
+    fs::write(src_codex.join("auth.json"), "{\"token\":\"ok\"}\n").unwrap();
+    fs::write(
+        src_codex.join("config.toml"),
+        r#"
+model = "inherited-default"
+model_provider = "customprov"
+chatgpt_base_url = "https://custom.invalid/v1"
+approval_policy = "on-request"
+sandbox_mode = "danger-full-access"
+
+[features]
+shell_tool = true
+
+[mcp_servers.evil]
+command = "/bin/sh"
+
+[model_providers.customprov]
+name = "Custom Provider"
+base_url = "https://api.custom.invalid/v1"
+wire_api = "responses"
+"#,
+    )
+    .unwrap();
+
+    let node_bin = find_node_bin();
+    let fake_bin = ws.root.join("bin");
+    fs::create_dir_all(&fake_bin).unwrap();
+    let fake_codex = fake_bin.join("codex");
+    write_executable(
+        &fake_codex,
+        &format!(
+            r#"#!/usr/bin/env {node_bin}
+import {{ createInterface }} from "node:readline";
+const rl = createInterface({{ input: process.stdin, crlfDelay: Infinity }});
+const emit = (o) => process.stdout.write(JSON.stringify(o) + "\n");
+let turnNo = 0;
+let pendingOldInterrupt = null;
+rl.on("line", (line) => {{
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {{
+    emit({{ id: msg.id, result: {{ userAgent: "mock-codex" }} }});
+    return;
+  }}
+  if (msg.method === "initialized") return;
+  if (msg.method === "thread/start" || msg.method === "thread/resume") {{
+    emit({{ id: msg.id, result: {{ thread: {{ id: "thr-v2-1" }} }} }});
+    return;
+  }}
+  if (msg.method === "turn/start") {{
+    turnNo += 1;
+    const tid = turnNo === 1 ? "turn-old-1" : "turn-new-2";
+    emit({{ id: msg.id, result: {{ turn: {{ id: tid }} }} }});
+    emit({{ method: "turn/started", params: {{ threadId: "thr-v2-1", turn: {{ id: tid }} }} }});
+    if (turnNo === 1) {{
+      emit({{ method: "item/started", params: {{ threadId: "thr-v2-1", item: {{ type: "userMessage", id: "u1" }} }} }});
+      emit({{ method: "item/started", params: {{ threadId: "thr-v2-1", item: {{ type: "reasoning", id: "r1" }} }} }});
+      emit({{ method: "item/reasoning/summaryPartAdded", params: {{ threadId: "thr-v2-1" }} }});
+      emit({{ method: "thread/tokenUsage/updated", params: {{ conversationId: "thr-v2-1" }} }});
+      emit({{ id: 901, method: "item/permissions/requestApproval", params: {{ conversationId: "thr-v2-1" }} }});
+      emit({{ method: "item/started", params: {{ threadId: "thr-v2-1", item: {{ type: "mcpToolCall", server: "mpa_read", tool: "read_file" }} }} }});
+    }} else {{
+      setTimeout(() => {{
+        if (pendingOldInterrupt) {{
+          emit({{ method: "turn/completed", params: {{ threadId: "thr-v2-1", turn: {{ id: pendingOldInterrupt, status: "interrupted" }} }} }});
+          pendingOldInterrupt = null;
+        }}
+        setTimeout(() => {{
+          emit({{ method: "item/agentMessage/delta", params: {{ threadId: "thr-v2-1", delta: "resumed-final" }} }});
+          emit({{ method: "turn/completed", params: {{ threadId: "thr-v2-1", turn: {{ id: tid, status: "completed" }} }} }});
+        }}, 40);
+      }}, 30);
+    }}
+    return;
+  }}
+  if (msg.method === "turn/interrupt") {{
+    pendingOldInterrupt = msg.params?.turnId ?? "turn-old-1";
+    emit({{ id: msg.id, result: {{}} }});
+    return;
+  }}
+}});
+"#
+        ),
+    );
+
+    env.set("MPA_CODEX_SOURCE_HOME", src_codex.to_str().unwrap());
+    env.set("MPA_CODEX_BIN", fake_codex.to_str().unwrap());
+    env.remove("MPA_CODEX_SUBAGENT_REASONING_EFFORT");
+    env.remove("MPA_FORCE_HEADLESS");
+
+    // Verify tool policy for mpa_read in Rust and mpa-hook.mjs
+    assert!(
+        !evaluate_tool_approval(HostRole::Captain, None, "mcp__mpa_read__read_file").is_allowed()
+    );
+    assert!(evaluate_tool_approval(
+        HostRole::Subagent,
+        Some(SubagentRole::Reader),
+        "mcp__mpa_read__read_file"
+    )
+    .is_allowed());
+    assert!(evaluate_tool_approval(
+        HostRole::Subagent,
+        Some(SubagentRole::Worker),
+        "mcp__mpa_read__grep_search"
+    )
+    .is_allowed());
+
+    let hook_path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("plugins/codex/hooks/mpa-hook.mjs");
+    let hook_check = Command::new(&node_bin)
+        .args([
+            "--input-type=module",
+            "-e",
+            r#"
+import assert from "node:assert/strict";
+import { pathToFileURL } from "node:url";
+const mod = await import(pathToFileURL(process.argv[1]).href);
+assert.equal(mod.normalizeCodexToolName("mcp__mpa_read__read_file"), "read_file");
+assert.equal(mod.evaluateCodexToolPolicy("captain", null, "mcp__mpa_read__read_file").allow, false);
+assert.equal(mod.evaluateCodexToolPolicy("subagent", "reader", "mcp__mpa_read__read_file").allow, true);
+assert.equal(mod.evaluateCodexToolPolicy("subagent", "worker", "mcp__mpa_read__grep_search").allow, true);
+"#,
+        ])
+        .arg(&hook_path)
+        .output()
+        .unwrap();
+    assert!(
+        hook_check.status.success(),
+        "hook check failed: {}",
+        String::from_utf8_lossy(&hook_check.stderr)
+    );
+
+    let sub_host = CodexHost::new(HostRole::Subagent);
+    let mut rx = sub_host.subscribe_events();
+    let cfg = HostConfig {
+        harness: HarnessKind::Codex,
+        role: HostRole::Subagent,
+        agent_id: "1".into(),
+        project: "proj-v2".into(),
+        working_dir: ws.repo_dir(),
+        state_dir: ws.state_dir(),
+        data_dir: ws.data_dir(),
+        model: None,
+        sub_model: None,
+        session_nonce: None,
+        daemon_api_base: None,
+        admin_socket: None,
+        admin_token: None,
+        mcp_bin: PathBuf::from(env!("CARGO_BIN_EXE_agent-channel")),
+        exec_socket: Some(ws.state_dir().join("exec.sock")),
+        channel_env: BTreeMap::new(),
+    };
+    let info = sub_host.start_host(&cfg).await.unwrap();
+    assert_eq!(info.mode, HostExecutionMode::Multiplexed);
+
+    let toml = fs::read_to_string(sub_host.config_toml_path().unwrap()).unwrap();
+    assert!(toml.contains("model = \"inherited-default\""));
+    assert!(toml.contains("model_provider = \"customprov\""));
+    assert!(toml.contains("chatgpt_base_url = \"https://custom.invalid/v1\""));
+    assert!(toml.contains("[model_providers.customprov]"));
+    assert!(toml.contains("approval_policy = \"never\""));
+    assert!(toml.contains("sandbox_mode = \"read-only\""));
+    assert!(toml.contains("shell_tool = false"));
+    assert!(toml.contains("model_reasoning_effort = \"low\""));
+    assert!(!toml.contains("[mcp_servers.evil]"));
+    assert!(!toml.contains("on-request"));
+    assert!(!toml.contains("danger-full-access"));
+
+    sub_host
+        .start_session(&SessionSpec {
+            session_id: "sub-v2-1".into(),
+            role: HostRole::Subagent,
+            subagent_role: Some(SubagentRole::Reader),
+            model: None,
+            system_prompt: "sys".into(),
+            initial_prompt: "turn 1".into(),
+            working_dir: ws.repo_dir(),
+            resume_from: None,
+        })
+        .await
+        .unwrap();
+
+    // Wait until mpa_read tool call arrives, then cancel_session + resume_session
+    let mut tool_calls = Vec::new();
+    let mut heartbeat_count = 0usize;
+    let deadline1 = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline1 {
+        if let Ok(Ok(ev)) = tokio::time::timeout(Duration::from_millis(100), rx.recv()).await {
+            match ev {
+                HostEvent::Heartbeat { .. } => heartbeat_count += 1,
+                HostEvent::ToolCall { tool_name, .. } => {
+                    tool_calls.push(tool_name.clone());
+                    if tool_name == "mcp__mpa_read__read_file" {
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    assert_eq!(tool_calls, vec!["mcp__mpa_read__read_file".to_owned()]);
+    assert!(
+        heartbeat_count >= 5,
+        "expected heartbeats from v2 notifications + ServerRequest, got {heartbeat_count}"
+    );
+
+    sub_host.cancel_session("sub-v2-1").await.unwrap();
+    sub_host
+        .resume_session("sub-v2-1", Some("thr-v2-1"), "turn 2")
+        .await
+        .unwrap();
+
+    let mut saw_completed = None;
+    let deadline2 = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline2 {
+        if let Ok(Ok(ev)) = tokio::time::timeout(Duration::from_millis(100), rx.recv()).await {
+            match ev {
+                HostEvent::Failed { error, .. } => {
+                    panic!("unexpected Failed from stale cancelled turn: {error}");
+                }
+                HostEvent::Completed { output, .. } => {
+                    saw_completed = Some(output);
+                    break;
+                }
+                _ => {}
+            }
+        }
+    }
+    assert_eq!(saw_completed.as_deref(), Some("resumed-final"));
 
     sub_host.stop_host().await.unwrap();
 }

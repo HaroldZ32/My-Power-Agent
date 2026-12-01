@@ -1,6 +1,6 @@
 use crate::memory::config::ensure_private_dir;
 use crate::orchestrator::host::{
-    apply_subagent_env_isolation, now_ms, resolve_agent_channel_binary, HarnessHost,
+    apply_subagent_env_isolation_with_cwd, now_ms, resolve_agent_channel_binary, HarnessHost,
     HostCapabilities, HostConfig, HostError, HostEvent, HostExecutionMode, HostFuture, HostRole,
     HostStartInfo, SessionSpec, SessionStartInfo, SUBAGENT_STRIPPED_ENV_VARS,
 };
@@ -695,10 +695,12 @@ impl DshHost {
                 }])
             }
             HostRole::Subagent => {
+                let abs_cwd = Self::abs_working_dir(&cfg.working_dir);
                 let mut env_arr = vec![
                     json!({ "name": "MPA_EXEC_OWNER_AGENT_ID", "value": cfg.agent_id }),
                     json!({ "name": "MPA_EXEC_PROJECT_NAME", "value": cfg.project }),
                     json!({ "name": "MPA_EXEC_SUBAGENT_ID", "value": session_id }),
+                    json!({ "name": "MPA_EXEC_DEFAULT_CWD", "value": abs_cwd.display().to_string() }),
                 ];
                 if let Some(ref sock) = cfg.exec_socket {
                     env_arr.push(json!({
@@ -1162,12 +1164,14 @@ impl DshHost {
         cmd.env("MPA_STATE_DIR", &config.state_dir);
 
         if config.role == HostRole::Subagent {
-            apply_subagent_env_isolation(
+            let abs_cwd = Self::abs_working_dir(&config.working_dir);
+            apply_subagent_env_isolation_with_cwd(
                 &mut cmd,
                 config.exec_socket.as_deref(),
                 &config.agent_id,
                 &config.project,
                 None,
+                Some(&abs_cwd),
             );
             cmd.env("MPA_DSH_ROLE_MAP_FILE", role_map_path);
             cmd.env("MPA_DSH_GUARD_MAP", role_map_path);

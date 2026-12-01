@@ -1303,3 +1303,174 @@ process.stdout.write(JSON.stringify({ type: "ready", pid: process.pid }) + "\n")
     assert!(error.unwrap_or_default().contains("simulated crash"));
     assert!(!host.is_alive());
 }
+
+#[tokio::test]
+async fn pi_host_resolves_sdk_under_isolated_home_and_enforces_reviewer_and_default_cwd() {
+    let _lock = ENV_LOCK.lock().await;
+    let mut env_guard = EnvGuard::new();
+    let ws = TempWorkspace::new("isolated-home-sdk");
+    init_git_repo(&ws.repo_dir());
+
+    let host_script = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("plugins/pi/host.mjs");
+    let ext_path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("plugins/pi/extensions/agent-channel.js");
+
+    // 1. Verify reviewer non-retry denial message + defaultCwd -> MPA_EXEC_DEFAULT_CWD in agent-channel.js
+    let js_test = ws.root.join("check_pi_ext.mjs");
+    fs::write(
+        &js_test,
+        format!(
+            r#"import assert from "node:assert/strict";
+import {{ pathToFileURL }} from "node:url";
+const mod = await import(pathToFileURL({ext:?}).href);
+const d = mod.evaluatePiToolPolicy("subagent", "reviewer", "mcp__agent_channel_exec__bash_start");
+assert.equal(d.allow, false);
+assert.ok(d.reason.startsWith("subagent role 'reviewer' forbids mutating tool 'mcp__agent_channel_exec__bash_start'"));
+assert.ok(d.reason.includes("do NOT retry"));
+const execCfg = mod.buildExecServerConfig({{}}, {{
+  command: "/bin/agent-channel",
+  stateDir: "/tmp/state",
+  defaultCwd: "/tmp/agent-ws",
+}});
+assert.equal(execCfg.env.MPA_EXEC_DEFAULT_CWD, "/tmp/agent-ws");
+"#,
+            ext = ext_path.to_str().unwrap()
+        ),
+    )
+    .unwrap();
+    let js_out = Command::new("node").arg(&js_test).output().unwrap();
+    assert!(
+        js_out.status.success(),
+        "agent-channel.js check failed: {}",
+        String::from_utf8_lossy(&js_out.stderr)
+    );
+
+    // 2. Build a fake Pi installation under source_home/.pi/agent/install/releases/1.7.0
+    //    and symlink isolated_local_bin/pi -> source_home/.pi/agent/bin/pi.
+    let isolated_home = ws.root.join("isolated-home");
+    let source_agent_dir = ws.root.join("source-home/.pi/agent");
+    let sdk_pkg = source_agent_dir
+        .join("install/releases/1.7.0/node_modules/@earendil-works/pi-coding-agent/dist");
+    let mcp_pkg =
+        source_agent_dir.join("install/releases/1.7.0/node_modules/@earendil-works/pi-mcp/dist");
+    fs::create_dir_all(&sdk_pkg).unwrap();
+    fs::create_dir_all(&mcp_pkg).unwrap();
+    fs::create_dir_all(source_agent_dir.join("bin")).unwrap();
+    fs::create_dir_all(isolated_home.join(".local/bin")).unwrap();
+
+    fs::write(source_agent_dir.join("install/current-version"), "1.7.0\n").unwrap();
+    fs::write(
+        sdk_pkg.join("index.js"),
+        r#"export class ModelRuntime { static async create() { return {}; } }
+export class DefaultResourceLoader { constructor() {} async reload() {} }
+export const SettingsManager = { create() { return {}; } };
+export const SessionManager = { inMemory() { return {}; } };
+export function createMcpExtension() { return () => {}; }
+export async function createAgentSession() { return { session: { subscribe() { return () => {}; }, bindExtensions: async () => {} } }; }
+"#,
+    )
+    .unwrap();
+    fs::write(
+        mcp_pkg.join("index.js"),
+        "export const version = '0.1.0';\n",
+    )
+    .unwrap();
+
+    let real_pi_bin = source_agent_dir.join("bin/pi");
+    fs::write(&real_pi_bin, "#!/bin/sh\nexit 0\n").unwrap();
+    fs::set_permissions(&real_pi_bin, fs::Permissions::from_mode(0o755)).unwrap();
+    let symlink_pi = isolated_home.join(".local/bin/pi");
+    std::os::unix::fs::symlink(&real_pi_bin, &symlink_pi).unwrap();
+
+    let node_bin = std::env::var_os("PATH")
+        .and_then(|pv| {
+            std::env::split_paths(&pv)
+                .map(|d| d.join("node"))
+                .find(|p| p.is_file())
+        })
+        .unwrap_or_else(|| PathBuf::from("node"));
+    let node_only_path = node_bin
+        .parent()
+        .map(|p| format!("{}:/usr/bin:/bin", p.display()))
+        .unwrap_or_else(|| "/usr/bin:/bin".to_owned());
+
+    // Case A: Resolve via MPA_PI_SOURCE_AGENT_DIR with isolated HOME and MPA_PI_SDK_PATH unset
+    let out_a = Command::new(&node_bin)
+        .arg(&host_script)
+        .env("HOME", &isolated_home)
+        .env("MPA_PI_SOURCE_AGENT_DIR", &source_agent_dir)
+        .env_remove("MPA_PI_SDK_PATH")
+        .env_remove("PI_CODING_AGENT_SDK_PATH")
+        .env_remove("PI_PACKAGE_DIR")
+        .env_remove("MPA_PI_BIN")
+        .env_remove("PI_BIN")
+        .env("PATH", &node_only_path)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    let stdout_a = String::from_utf8_lossy(&out_a.stdout);
+    assert!(
+        stdout_a.contains("\"type\":\"ready\""),
+        "expected host.mjs ready via MPA_PI_SOURCE_AGENT_DIR, got stdout={stdout_a} stderr={}",
+        String::from_utf8_lossy(&out_a.stderr)
+    );
+
+    // Case B: Resolve via MPA_PI_BIN symlink -> ../install/current-version (MPA_PI_SOURCE_AGENT_DIR unset)
+    let out_b = Command::new(&node_bin)
+        .arg(&host_script)
+        .env("HOME", &isolated_home)
+        .env("MPA_PI_BIN", &symlink_pi)
+        .env_remove("MPA_PI_SOURCE_AGENT_DIR")
+        .env_remove("MPA_PI_SDK_PATH")
+        .env_remove("PI_CODING_AGENT_SDK_PATH")
+        .env_remove("PI_PACKAGE_DIR")
+        .env_remove("PI_BIN")
+        .env("PATH", &node_only_path)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    let stdout_b = String::from_utf8_lossy(&out_b.stdout);
+    assert!(
+        stdout_b.contains("\"type\":\"ready\""),
+        "expected host.mjs ready via MPA_PI_BIN symlink ../install/current-version, got stdout={stdout_b} stderr={}",
+        String::from_utf8_lossy(&out_b.stderr)
+    );
+
+    // Case C: End-to-end PiHost::start_host in Multiplexed mode under isolated HOME with MPA_PI_SDK_PATH unset
+    env_guard.set("HOME", isolated_home.to_str().unwrap());
+    env_guard.set("PATH", &node_only_path);
+    env_guard.set(
+        "MPA_PI_SOURCE_AGENT_DIR",
+        source_agent_dir.to_str().unwrap(),
+    );
+    env_guard.set("MPA_PI_BIN", symlink_pi.to_str().unwrap());
+    env_guard.remove("MPA_PI_SDK_PATH");
+    env_guard.remove("PI_CODING_AGENT_SDK_PATH");
+    env_guard.remove("PI_PACKAGE_DIR");
+    env_guard.remove("MPA_PI_HOST_SCRIPT");
+    env_guard.remove("MPA_FORCE_HEADLESS");
+
+    let pi_host = PiHost::new(HostRole::Subagent);
+    let cfg = HostConfig {
+        harness: HarnessKind::Pi,
+        role: HostRole::Subagent,
+        agent_id: "1".into(),
+        project: "proj-iso-sdk".into(),
+        working_dir: ws.repo_dir(),
+        state_dir: ws.state_dir(),
+        data_dir: ws.data_dir(),
+        model: None,
+        sub_model: None,
+        session_nonce: None,
+        daemon_api_base: None,
+        admin_socket: None,
+        admin_token: None,
+        mcp_bin: PathBuf::from(env!("CARGO_BIN_EXE_agent-channel")),
+        exec_socket: Some(ws.state_dir().join("exec.sock")),
+        channel_env: BTreeMap::new(),
+    };
+    let start_info = pi_host.start_host(&cfg).await.unwrap();
+    assert_eq!(start_info.mode, HostExecutionMode::Multiplexed);
+    assert!(start_info.pid.is_some());
+    pi_host.stop_host().await.unwrap();
+}

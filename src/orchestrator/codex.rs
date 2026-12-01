@@ -1,6 +1,6 @@
 use crate::memory::config::ensure_private_dir;
 use crate::orchestrator::host::{
-    apply_subagent_env_isolation, now_ms, resolve_agent_channel_binary, HarnessHost,
+    apply_subagent_env_isolation_with_cwd, now_ms, resolve_agent_channel_binary, HarnessHost,
     HostCapabilities, HostConfig, HostError, HostEvent, HostExecutionMode, HostFuture, HostRole,
     HostStartInfo, SessionSpec, SessionStartInfo, SUBAGENT_STRIPPED_ENV_VARS,
 };
@@ -11,7 +11,7 @@ use hyper::body::Bytes;
 use hyper_util::rt::TokioIo;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -31,6 +31,174 @@ const CODEX_INTERRUPT_TIMEOUT: Duration = Duration::from_secs(2);
 const CODEX_CAPTURE_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
 static PRIVATE_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
 
+#[derive(Debug, Default, Clone)]
+struct InheritedCodexConfig {
+    top_level: BTreeMap<String, String>,
+    model_providers_sections: Vec<(String, Vec<(String, String)>)>,
+}
+
+fn strip_toml_comment(line: &str) -> &str {
+    let bytes = line.as_bytes();
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+    for (i, &b) in bytes.iter().enumerate() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if in_double {
+            if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_double = false;
+            }
+            continue;
+        }
+        if in_single {
+            if b == b'\'' {
+                in_single = false;
+            }
+            continue;
+        }
+        if b == b'"' {
+            in_double = true;
+        } else if b == b'\'' {
+            in_single = true;
+        } else if b == b'#' {
+            return &line[..i];
+        }
+    }
+    line
+}
+
+fn is_single_line_toml_value(val: &str) -> bool {
+    let trimmed = val.trim();
+    if trimmed.is_empty() || trimmed.starts_with("\"\"\"") || trimmed.starts_with("'''") {
+        return false;
+    }
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+    let mut brackets = 0i32;
+    let mut braces = 0i32;
+    for ch in trimmed.chars() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if in_double {
+            if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_double = false;
+            }
+            continue;
+        }
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_double = true,
+            '\'' => in_single = true,
+            '[' => brackets += 1,
+            ']' => brackets -= 1,
+            '{' => braces += 1,
+            '}' => braces -= 1,
+            _ => {}
+        }
+    }
+    !in_double && !in_single && brackets == 0 && braces == 0
+}
+
+fn parse_safe_source_codex_config(raw: &str) -> InheritedCodexConfig {
+    const SAFE_TOP_KEYS: &[&str] = &[
+        "model",
+        "model_provider",
+        "chatgpt_base_url",
+        "model_reasoning_effort",
+        "model_reasoning_summary",
+        "model_verbosity",
+        "model_context_window",
+        "model_auto_compact_token_limit",
+    ];
+
+    let mut out = InheritedCodexConfig::default();
+    let mut active_provider_idx: Option<usize> = None;
+    let mut in_top_level = true;
+    let mut skipping_multiline: Option<&'static str> = None;
+
+    for raw_line in raw.lines() {
+        if let Some(end_delim) = skipping_multiline {
+            if raw_line.contains(end_delim) {
+                skipping_multiline = None;
+            }
+            continue;
+        }
+        let trimmed = strip_toml_comment(raw_line).trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.starts_with("[[") {
+            in_top_level = false;
+            active_provider_idx = None;
+            continue;
+        }
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            in_top_level = false;
+            let header = trimmed[1..trimmed.len() - 1].trim();
+            if header.starts_with("model_providers.") && header.len() > "model_providers.".len() {
+                if let Some(pos) = out
+                    .model_providers_sections
+                    .iter()
+                    .position(|(h, _)| h == header)
+                {
+                    active_provider_idx = Some(pos);
+                } else {
+                    out.model_providers_sections
+                        .push((header.to_owned(), Vec::new()));
+                    active_provider_idx = Some(out.model_providers_sections.len() - 1);
+                }
+            } else {
+                active_provider_idx = None;
+            }
+            continue;
+        }
+        let Some((k_raw, v_raw)) = trimmed.split_once('=') else {
+            continue;
+        };
+        let key = k_raw.trim();
+        let val = v_raw.trim();
+        if key.is_empty() || val.is_empty() {
+            continue;
+        }
+        if val.starts_with("\"\"\"") && !val[3..].contains("\"\"\"") {
+            skipping_multiline = Some("\"\"\"");
+            continue;
+        }
+        if val.starts_with("'''") && !val[3..].contains("'''") {
+            skipping_multiline = Some("'''");
+            continue;
+        }
+        if !is_single_line_toml_value(val) {
+            continue;
+        }
+        if in_top_level {
+            if SAFE_TOP_KEYS.contains(&key) {
+                out.top_level.insert(key.to_owned(), val.to_owned());
+            }
+        } else if let Some(idx) = active_provider_idx {
+            out.model_providers_sections[idx]
+                .1
+                .push((key.to_owned(), val.to_owned()));
+        }
+    }
+    out
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct CodexSessionMeta {
     session_id: String,
@@ -48,6 +216,8 @@ struct CodexSessionState {
     turn_buffer: String,
     turn_active: bool,
     cancelled_by_host: bool,
+    active_turn_id: Option<String>,
+    cancelled_turn_ids: HashSet<String>,
     headless_capture_done: Option<tokio::sync::watch::Receiver<bool>>,
     headless_capture_task: Option<Arc<tokio::task::AbortHandle>>,
 }
@@ -460,16 +630,57 @@ impl CodexHost {
         format!("'{escaped}'")
     }
 
-    fn render_config_toml(&self, cfg: &HostConfig, abs_mcp_bin: &Path) -> String {
+    fn render_config_toml(
+        &self,
+        cfg: &HostConfig,
+        abs_mcp_bin: &Path,
+        inherited: &InheritedCodexConfig,
+    ) -> String {
         let mut out = String::new();
         out.push_str("approval_policy = \"never\"\n");
         out.push_str("sandbox_mode = \"read-only\"\n");
         if let Some(model) = self.resolve_model(None, cfg) {
             out.push_str(&format!("model = {}\n", Self::toml_escape(model)));
+        } else if let Some(inherited_model) = inherited.top_level.get("model") {
+            out.push_str(&format!("model = {inherited_model}\n"));
         }
+
+        let subagent_effort_override = if self.role == HostRole::Subagent {
+            std::env::var("MPA_CODEX_SUBAGENT_REASONING_EFFORT")
+                .ok()
+                .map(|v| v.trim().to_owned())
+                .filter(|v| !v.is_empty())
+        } else {
+            None
+        };
+        if let Some(ref effort) = subagent_effort_override {
+            out.push_str(&format!(
+                "model_reasoning_effort = {}\n",
+                Self::toml_escape(effort)
+            ));
+        } else if let Some(inherited_effort) = inherited.top_level.get("model_reasoning_effort") {
+            out.push_str(&format!("model_reasoning_effort = {inherited_effort}\n"));
+        } else if self.role == HostRole::Subagent {
+            out.push_str("model_reasoning_effort = \"low\"\n");
+        }
+
+        for (k, v) in &inherited.top_level {
+            if matches!(k.as_str(), "model" | "model_reasoning_effort") {
+                continue;
+            }
+            out.push_str(&format!("{k} = {v}\n"));
+        }
+
         out.push_str("\n[features]\n");
         out.push_str("shell_tool = false\n");
         out.push_str("view_image = false\n");
+
+        for (section_header, entries) in &inherited.model_providers_sections {
+            out.push_str(&format!("\n[{section_header}]\n"));
+            for (k, v) in entries {
+                out.push_str(&format!("{k} = {v}\n"));
+            }
+        }
 
         match self.role {
             HostRole::Captain => {
@@ -501,6 +712,7 @@ impl CodexHost {
             }
             HostRole::Subagent => {
                 let abs_state_dir = Self::abs_path(&cfg.state_dir);
+                let abs_working_dir = Self::abs_path(&cfg.working_dir);
                 out.push_str("\n[mcp_servers.mpa_exec]\n");
                 out.push_str(&format!(
                     "command = {}\n",
@@ -521,6 +733,10 @@ impl CodexHost {
                     "MPA_EXEC_PROJECT_NAME = {}\n",
                     Self::toml_escape(&cfg.project)
                 ));
+                out.push_str(&format!(
+                    "MPA_EXEC_DEFAULT_CWD = {}\n",
+                    Self::toml_escape(&abs_working_dir.display().to_string())
+                ));
                 if let Some(ref sock) = cfg.exec_socket {
                     let abs_sock = Self::abs_path(sock);
                     out.push_str(&format!(
@@ -528,6 +744,18 @@ impl CodexHost {
                         Self::toml_escape(&abs_sock.display().to_string())
                     ));
                 }
+
+                out.push_str("\n[mcp_servers.mpa_read]\n");
+                out.push_str(&format!(
+                    "command = {}\n",
+                    Self::toml_escape(&abs_mcp_bin.display().to_string())
+                ));
+                out.push_str(&format!(
+                    "args = [\"fs-read-mcp\", \"--root\", {}]\n",
+                    Self::toml_escape(&abs_working_dir.display().to_string())
+                ));
+                out.push_str("tool_timeout_sec = 30\n");
+                out.push_str("default_tools_approval_mode = \"approve\"\n");
             }
         }
         out
@@ -595,9 +823,10 @@ impl CodexHost {
         ensure_private_dir(&codex_home).map_err(|e| HostError::SpawnFailed(e.to_string()))?;
         ensure_private_dir(&meta_dir).map_err(|e| HostError::SpawnFailed(e.to_string()))?;
 
-        // Copy auth.json (0600) from source Codex home; remove stale target auth.json if absent.
+        // Copy auth.json (0600) and safe model/provider defaults from source Codex home.
         let target_auth = codex_home.join("auth.json");
         let mut copied_auth = false;
+        let mut inherited_cfg = InheritedCodexConfig::default();
         if let Some(src_home) = Self::source_codex_home(&codex_home) {
             let src_auth = src_home.join("auth.json");
             if src_auth.is_file() {
@@ -607,13 +836,19 @@ impl CodexHost {
                 Self::write_private_file(&target_auth, &bytes)?;
                 copied_auth = true;
             }
+            let src_config = src_home.join("config.toml");
+            if src_config.is_file() {
+                if let Ok(raw_cfg) = fs::read_to_string(&src_config) {
+                    inherited_cfg = parse_safe_source_codex_config(&raw_cfg);
+                }
+            }
         }
         if !copied_auth && fs::symlink_metadata(&target_auth).is_ok() {
             let _ = fs::remove_file(&target_auth);
         }
 
         let abs_mcp_bin = Self::resolve_abs_mcp_bin(config)?;
-        let config_toml = self.render_config_toml(config, &abs_mcp_bin);
+        let config_toml = self.render_config_toml(config, &abs_mcp_bin, &inherited_cfg);
         Self::write_private_file(&config_toml_path, config_toml.as_bytes())?;
 
         let runtime_state = self.build_runtime_state_json(config, &codex_home, &BTreeMap::new());
@@ -1080,28 +1315,31 @@ impl CodexHost {
         }
     }
 
-    fn extract_tool_name(item: &Value) -> String {
+    fn extract_tool_call_name(item: &Value) -> Option<String> {
         match item["type"].as_str().unwrap_or("") {
             "mcpToolCall" => {
                 let server = item["server"].as_str().unwrap_or("").trim();
                 let tool = item["tool"].as_str().unwrap_or("tool").trim();
-                if server.is_empty() {
+                Some(if server.is_empty() {
                     tool.to_owned()
                 } else {
                     format!("mcp__{server}__{tool}")
-                }
+                })
             }
-            "dynamicToolCall" => item["tool"]
-                .as_str()
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or("dynamicToolCall")
-                .to_owned(),
-            other if !other.is_empty() => other.to_owned(),
-            _ => item["name"]
-                .as_str()
-                .or_else(|| item["tool"].as_str())
-                .unwrap_or("item")
-                .to_owned(),
+            "dynamicToolCall" => Some(
+                item["tool"]
+                    .as_str()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or("dynamicToolCall")
+                    .to_owned(),
+            ),
+            "commandExecution"
+            | "fileChange"
+            | "webSearch"
+            | "imageView"
+            | "collabAgentToolCall" => Some(item["type"].as_str().unwrap_or("tool").to_owned()),
+            "userMessage" | "agentMessage" | "reasoning" | "plan" | "contextCompaction" => None,
+            _ => None,
         }
     }
 
@@ -1152,12 +1390,14 @@ impl CodexHost {
         cmd.env("MPA_STATE_DIR", &config.state_dir);
 
         if config.role == HostRole::Subagent {
-            apply_subagent_env_isolation(
+            let abs_working_dir = Self::abs_path(&config.working_dir);
+            apply_subagent_env_isolation_with_cwd(
                 &mut cmd,
                 config.exec_socket.as_deref(),
                 &config.agent_id,
                 &config.project,
                 None,
+                Some(&abs_working_dir),
             );
         } else {
             cmd.env_remove("MPA_SESSION_NONCE");
@@ -1190,9 +1430,14 @@ impl CodexHost {
         let stderr_tail = Arc::new(AsyncMutex::new(String::new()));
         if let Some(err_stream) = stderr {
             let tail_clone = stderr_tail.clone();
+            let err_role = config.role.as_str();
+            let err_agent_id = config.agent_id.clone();
             tokio::spawn(async move {
                 let mut lines = BufReader::new(err_stream).lines();
                 while let Ok(Some(line)) = lines.next_line().await {
+                    if !line.trim().is_empty() {
+                        eprintln!("[codex][{err_role}:{err_agent_id}] stderr: {line}");
+                    }
                     let mut buf = tail_clone.lock().await;
                     if buf.len() > 4096 {
                         let mut cut = buf.len() - 2048;
@@ -1277,7 +1522,17 @@ impl CodexHost {
                     let params = &val["params"];
                     let thread_id = params["threadId"]
                         .as_str()
+                        .or_else(|| params["thread"]["id"].as_str())
                         .or_else(|| params["conversationId"].as_str());
+                    if let Some(tid) = thread_id.map(str::trim).filter(|s| !s.is_empty()) {
+                        let sid_opt = thread_to_mpa_ref.lock().await.get(tid).cloned();
+                        if let Some(sid) = sid_opt {
+                            let _ = events.send(HostEvent::Heartbeat {
+                                session_id: sid,
+                                timestamp_ms: now_ms(),
+                            });
+                        }
+                    }
                     let (eff_role, eff_sub_role) = Self::resolve_roles_for_thread(
                         host_role,
                         thread_id,
@@ -1300,8 +1555,15 @@ impl CodexHost {
                 let params = &val["params"];
                 let thread_id = params["threadId"]
                     .as_str()
-                    .or_else(|| params["thread"]["id"].as_str());
+                    .or_else(|| params["thread"]["id"].as_str())
+                    .or_else(|| params["conversationId"].as_str());
                 let Some(tid) = thread_id else {
+                    if method == "error" {
+                        eprintln!(
+                            "[codex][{}] error notification (no threadId): {val}",
+                            host_role.as_str()
+                        );
+                    }
                     continue;
                 };
                 let sid_opt = {
@@ -1331,11 +1593,16 @@ impl CodexHost {
                     }
                     "item/reasoning/textDelta"
                     | "item/reasoning/summaryTextDelta"
+                    | "item/reasoning/summaryPartAdded"
                     | "item/commandExecution/outputDelta"
                     | "item/fileChange/outputDelta"
                     | "item/mcpToolCall/progress"
                     | "thread/started"
-                    | "thread/status/changed"
+                    | "thread/tokenUsage/updated"
+                    | "turn/diff/updated"
+                    | "turn/plan/updated"
+                    | "rawResponseItem/completed"
+                    | "modelRerouted"
                     | "hook/started"
                     | "hook/completed" => {
                         let _ = events.send(HostEvent::Heartbeat {
@@ -1343,14 +1610,61 @@ impl CodexHost {
                             timestamp_ms: now_ms(),
                         });
                     }
+                    "thread/status/changed" => {
+                        if params["status"]["type"].as_str() == Some("systemError") {
+                            let err_msg = params["status"]["error"]["message"]
+                                .as_str()
+                                .or_else(|| params["error"]["message"].as_str())
+                                .unwrap_or("codex thread systemError")
+                                .to_owned();
+                            eprintln!(
+                                "[codex][{sid}] thread/status/changed systemError: {err_msg}"
+                            );
+                            active_turns_ref.lock().await.remove(&sid);
+                            let cancelled = {
+                                let mut guard = sessions_ref.lock().await;
+                                if let Some(st) = guard.get_mut(&sid) {
+                                    st.turn_active = false;
+                                    st.active_turn_id = None;
+                                    let c = st.cancelled_by_host;
+                                    st.cancelled_by_host = false;
+                                    c
+                                } else {
+                                    false
+                                }
+                            };
+                            if !cancelled && !intentional_stop.load(Ordering::SeqCst) {
+                                let _ = events.send(HostEvent::Failed {
+                                    session_id: sid,
+                                    error: err_msg,
+                                    recoverable: true,
+                                });
+                            }
+                        } else {
+                            let _ = events.send(HostEvent::Heartbeat {
+                                session_id: sid,
+                                timestamp_ms: now_ms(),
+                            });
+                        }
+                    }
                     "turn/started" => {
                         if let Some(turn_id) =
                             params["turn"]["id"].as_str().filter(|s| !s.is_empty())
                         {
-                            active_turns_ref
-                                .lock()
-                                .await
-                                .insert(sid.clone(), turn_id.to_owned());
+                            let mut ignored = false;
+                            if let Some(st) = sessions_ref.lock().await.get_mut(&sid) {
+                                if st.cancelled_turn_ids.contains(turn_id) {
+                                    ignored = true;
+                                } else {
+                                    st.active_turn_id = Some(turn_id.to_owned());
+                                }
+                            }
+                            if !ignored {
+                                active_turns_ref
+                                    .lock()
+                                    .await
+                                    .insert(sid.clone(), turn_id.to_owned());
+                            }
                         }
                         let _ = events.send(HostEvent::Heartbeat {
                             session_id: sid,
@@ -1362,11 +1676,12 @@ impl CodexHost {
                             session_id: sid.clone(),
                             timestamp_ms: now_ms(),
                         });
-                        let tool_name = Self::extract_tool_name(&params["item"]);
-                        let _ = events.send(HostEvent::ToolCall {
-                            session_id: sid,
-                            tool_name,
-                        });
+                        if let Some(tool_name) = Self::extract_tool_call_name(&params["item"]) {
+                            let _ = events.send(HostEvent::ToolCall {
+                                session_id: sid,
+                                tool_name,
+                            });
+                        }
                     }
                     "item/completed" => {
                         let _ = events.send(HostEvent::Heartbeat {
@@ -1386,19 +1701,46 @@ impl CodexHost {
                         }
                     }
                     "turn/completed" => {
-                        active_turns_ref.lock().await.remove(&sid);
-                        let (output, was_cancelled, meta_to_persist) = {
+                        let completed_turn_id = params["turn"]["id"]
+                            .as_str()
+                            .or_else(|| params["turnId"].as_str())
+                            .filter(|s| !s.is_empty());
+                        let (skip_stale_cancelled, output, was_cancelled, meta_to_persist) = {
                             let mut guard = sessions_ref.lock().await;
                             if let Some(st) = guard.get_mut(&sid) {
-                                st.turn_active = false;
-                                let cancelled = st.cancelled_by_host;
-                                st.cancelled_by_host = false;
-                                let buf = std::mem::take(&mut st.turn_buffer);
-                                (buf, cancelled, Some(st.meta.clone()))
+                                if let Some(c_tid) = completed_turn_id {
+                                    if st.cancelled_turn_ids.remove(c_tid)
+                                        || st
+                                            .active_turn_id
+                                            .as_deref()
+                                            .is_some_and(|a_tid| a_tid != c_tid)
+                                    {
+                                        (true, String::new(), true, None)
+                                    } else {
+                                        st.turn_active = false;
+                                        st.active_turn_id = None;
+                                        let cancelled = st.cancelled_by_host;
+                                        st.cancelled_by_host = false;
+                                        let buf = std::mem::take(&mut st.turn_buffer);
+                                        (false, buf, cancelled, Some(st.meta.clone()))
+                                    }
+                                } else {
+                                    st.turn_active = false;
+                                    st.active_turn_id = None;
+                                    let cancelled = st.cancelled_by_host;
+                                    st.cancelled_by_host = false;
+                                    let buf = std::mem::take(&mut st.turn_buffer);
+                                    (false, buf, cancelled, Some(st.meta.clone()))
+                                }
                             } else {
-                                (String::new(), false, None)
+                                (false, String::new(), false, None)
                             }
                         };
+
+                        if skip_stale_cancelled {
+                            continue;
+                        }
+                        active_turns_ref.lock().await.remove(&sid);
 
                         if was_cancelled || intentional_stop.load(Ordering::SeqCst) {
                             continue;
@@ -1444,6 +1786,10 @@ impl CodexHost {
                         }
                     }
                     "error" => {
+                        eprintln!(
+                            "[codex][{sid}] error notification (willRetry={:?}): {val}",
+                            params["willRetry"].as_bool()
+                        );
                         let _ = events.send(HostEvent::Heartbeat {
                             session_id: sid.clone(),
                             timestamp_ms: now_ms(),
@@ -1453,10 +1799,12 @@ impl CodexHost {
                                 .as_str()
                                 .unwrap_or("codex turn error")
                                 .to_owned();
+                            active_turns_ref.lock().await.remove(&sid);
                             let cancelled = {
                                 let mut guard = sessions_ref.lock().await;
                                 if let Some(st) = guard.get_mut(&sid) {
                                     st.turn_active = false;
+                                    st.active_turn_id = None;
                                     let c = st.cancelled_by_host;
                                     st.cancelled_by_host = false;
                                     c
@@ -1624,6 +1972,7 @@ impl CodexHost {
                 st.turn_buffer.clear();
                 st.turn_active = true;
                 st.cancelled_by_host = false;
+                st.active_turn_id = None;
             }
         }
 
@@ -1651,13 +2000,20 @@ impl CodexHost {
                     .or_else(|| val["turnId"].as_str())
                     .filter(|s| !s.is_empty())
                 {
-                    let still_active = self
-                        .sessions
-                        .lock()
-                        .await
-                        .get(session_id)
-                        .is_some_and(|st| st.turn_active);
-                    if still_active {
+                    let accepted = {
+                        let mut guard = self.sessions.lock().await;
+                        if let Some(st) = guard.get_mut(session_id) {
+                            if st.turn_active && !st.cancelled_turn_ids.contains(turn_id) {
+                                st.active_turn_id = Some(turn_id.to_owned());
+                                true
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        }
+                    };
+                    if accepted {
                         self.active_turns
                             .lock()
                             .await
@@ -2163,6 +2519,8 @@ impl HarnessHost for CodexHost {
                         turn_buffer: String::new(),
                         turn_active: false,
                         cancelled_by_host: false,
+                        active_turn_id: None,
+                        cancelled_turn_ids: HashSet::new(),
                         headless_capture_done: None,
                         headless_capture_task: None,
                     },
@@ -2209,6 +2567,8 @@ impl HarnessHost for CodexHost {
                     turn_buffer: String::new(),
                     turn_active: true,
                     cancelled_by_host: false,
+                    active_turn_id: None,
+                    cancelled_turn_ids: HashSet::new(),
                     headless_capture_done: None,
                     headless_capture_task: None,
                 },
@@ -2426,6 +2786,8 @@ impl HarnessHost for CodexHost {
                                 turn_buffer: String::new(),
                                 turn_active: false,
                                 cancelled_by_host: false,
+                                active_turn_id: None,
+                                cancelled_turn_ids: HashSet::new(),
                                 headless_capture_done: None,
                                 headless_capture_task: None,
                             });
@@ -2466,6 +2828,8 @@ impl HarnessHost for CodexHost {
                             turn_buffer: String::new(),
                             turn_active: true,
                             cancelled_by_host: false,
+                            active_turn_id: None,
+                            cancelled_turn_ids: HashSet::new(),
                             headless_capture_done: None,
                             headless_capture_task: None,
                         });
@@ -2534,17 +2898,27 @@ impl HarnessHost for CodexHost {
         Box::pin(async move {
             let mode = self.mode.read().ok().and_then(|g| *g);
             if mode == Some(HostExecutionMode::Multiplexed) {
-                let thread_id = {
+                let turn_from_map = self.active_turns.lock().await.remove(session_id);
+                let (thread_id, turn_from_state) = {
                     let mut guard = self.sessions.lock().await;
                     if let Some(st) = guard.get_mut(session_id) {
                         st.cancelled_by_host = true;
                         st.turn_active = false;
-                        st.meta.external_session_id.clone()
+                        let t = st.active_turn_id.take();
+                        (st.meta.external_session_id.clone(), t)
                     } else {
-                        None
+                        (None, None)
                     }
                 };
-                let turn_id = self.active_turns.lock().await.remove(session_id);
+                let turn_id = turn_from_state.or(turn_from_map);
+                if let Some(ref t) = turn_id {
+                    if let Some(st) = self.sessions.lock().await.get_mut(session_id) {
+                        if st.cancelled_turn_ids.len() >= 64 {
+                            st.cancelled_turn_ids.clear();
+                        }
+                        st.cancelled_turn_ids.insert(t.clone());
+                    }
+                }
                 if let (Some(tid), Some(turn)) = (thread_id, turn_id) {
                     let rpc_opt = {
                         let guard = self.app_server.lock().await;

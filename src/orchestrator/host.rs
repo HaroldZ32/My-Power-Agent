@@ -251,6 +251,24 @@ pub fn apply_subagent_env_isolation(
     project_name: &str,
     subagent_id: Option<&str>,
 ) {
+    apply_subagent_env_isolation_with_cwd(
+        cmd,
+        exec_socket,
+        owner_agent_id,
+        project_name,
+        subagent_id,
+        None,
+    );
+}
+
+pub fn apply_subagent_env_isolation_with_cwd(
+    cmd: &mut Command,
+    exec_socket: Option<&Path>,
+    owner_agent_id: &str,
+    project_name: &str,
+    subagent_id: Option<&str>,
+    default_cwd: Option<&Path>,
+) {
     for key in SUBAGENT_STRIPPED_ENV_VARS {
         cmd.env_remove(key);
     }
@@ -261,6 +279,9 @@ pub fn apply_subagent_env_isolation(
     cmd.env("MPA_EXEC_PROJECT_NAME", project_name);
     if let Some(sid) = subagent_id {
         cmd.env("MPA_EXEC_SUBAGENT_ID", sid);
+    }
+    if let Some(cwd) = default_cwd.filter(|p| !p.as_os_str().is_empty()) {
+        cmd.env("MPA_EXEC_DEFAULT_CWD", cwd);
     }
 }
 
@@ -295,6 +316,15 @@ const EXEC_TOOL_PREFIXES: &[&str] = &[
     "mpa-exec:",
 ];
 
+const READ_TOOL_PREFIXES: &[&str] = &[
+    "mcp__mpa_read__",
+    "mcp__mpa-read__",
+    "mcp_mpa_read_",
+    "mcp_mpa-read_",
+    "mpa_read:",
+    "mpa-read:",
+];
+
 const CHANNEL_TOOL_PREFIXES: &[&str] = &[
     "mcp__agent-channel_agent-channel__",
     "mcp__agent-channel_agent_channel__",
@@ -318,12 +348,17 @@ const CHANNEL_TOOL_PREFIXES: &[&str] = &[
 
 fn classify_tool_name(raw: &str) -> (String, bool, bool) {
     let trimmed = raw.trim().to_ascii_lowercase();
-    // Always check exec prefixes BEFORE channel prefixes so names such as
-    // `mcp_agent_channel_exec_bash_start` and `mcp_agent_channel_exec_whoami`
+    // Always check exec and read prefixes BEFORE channel prefixes so names such as
+    // `mcp_agent_channel_exec_bash_start` and `mcp__mpa_read__read_file`
     // are never misclassified as channel tools.
     for prefix in EXEC_TOOL_PREFIXES {
         if let Some(stripped) = trimmed.strip_prefix(prefix) {
             return (stripped.to_owned(), true, false);
+        }
+    }
+    for prefix in READ_TOOL_PREFIXES {
+        if let Some(stripped) = trimmed.strip_prefix(prefix) {
+            return (stripped.to_owned(), false, false);
         }
     }
     for prefix in CHANNEL_TOOL_PREFIXES {
@@ -662,12 +697,13 @@ impl HeadlessFallback {
             .process_group(0);
 
         if config.role == HostRole::Subagent {
-            apply_subagent_env_isolation(
+            apply_subagent_env_isolation_with_cwd(
                 &mut cmd,
                 config.exec_socket.as_deref(),
                 &config.agent_id,
                 &config.project,
                 Some(session_id),
+                Some(&config.working_dir),
             );
         } else {
             if config.role == HostRole::Captain && config.session_nonce.is_none() {
@@ -2655,19 +2691,68 @@ impl LiveOrchestratorHooks {
         (captain_cfg, subagent_cfg)
     }
 
-    fn build_captain_system_prompt(ctx: &HireLaunchContext) -> String {
+    pub(crate) fn captain_system_prompt(
+        agent_id: &str,
+        project_name: &str,
+        role_label: &str,
+        is_leader: bool,
+        workspace_path: &Path,
+        branch_name: &str,
+        memory_context_summary: Option<&Value>,
+    ) -> String {
+        let ws_display = workspace_path.display();
+        let mem_line = match memory_context_summary {
+            Some(summary) => format!("\nMemOS hire context summary: {summary}"),
+            None => String::new(),
+        };
         format!(
-            "You are MPA Captain Agent ID {} in project '{}' (role='{}', is_leader={}, branch='{}').\n\
+            "You are MPA Captain Agent ID {agent_id} in project '{project_name}' (role='{role_label}', is_leader={is_leader}, workspace_path='{ws_display}', branch='{branch_name}').\n\
+             Strict Workspace & Git Isolation: Your ONLY assigned working directory is '{ws_display}' on branch '{branch_name}'. NEVER read, inspect, `cd` into, or modify `project_info.location` (the protected original repository ZZZ), and NEVER pass `project_info.location` to subagents or `bash_start`. All `reader`, `reviewer`, and `worker` subagent work, commits, and pushes MUST stay strictly inside '{ws_display}' and push only to `origin` (`hub.git`) branch '{branch_name}'. Always include workspace_path='{ws_display}' and branch='{branch_name}' when calling `subagent_spawn`.\n\
              Direct file R/W and native shell tools are disabled for Captain; use `agent-channel`, `mpa-subagent` (`subagent_spawn`/`status`/`output`/`cancel`), and read-only metadata tools (`repo_git_status`, `repo_git_log`, `repo_tree`).\n\
-             Delegate code reading to `reader` subagents and code/test execution to `worker` subagents.\n\
-             Turn & Wakeup Lifecycle: The Control Plane automatically wakes you with a new prompt whenever human messages, peer channel messages, meeting updates, question answers, or subagent completions arrive. Never poll or sleep-wait in a loop with `receive(wait_ms>0)` or `subagent_status`; after checking `inbox`/`receive(wait_ms=0)` and completing your current actions, end your turn immediately so you become idle and receive event-driven wakeups.\n\
-             MemOS hire context summary: {}",
-            ctx.agent_id,
-            ctx.project_name,
-            ctx.role,
+             Subagent Role Permissions: `reader` and `reviewer` subagents are strictly read-only (`read`/`grep`/`find`/`ls` or `mpa_read`, plus `bash_status`/`bash_output` only — `bash_start`, `bash_kill`, and file writes are disabled). Only `worker` subagents can edit files and execute shell commands or tests via `exec-mcp` (`bash_start`/`bash_status`/`bash_output`/`bash_kill`). Delegate code reading to `reader`, code/test execution and diff generation to `worker` (instructing `worker` to include `job_id` and test/command output in its summary), and never instruct `reader` or `reviewer` to run `./test.sh` or `bash_start` — have `reviewer` inspect files read-only and review `worker`'s diff/output (or check an existing `job_id` with `bash_status`/`bash_output`).\n\
+             Turn & Wakeup Lifecycle: The Control Plane automatically wakes you with a new prompt whenever human messages, peer channel messages, meeting updates, question answers, or subagent completions arrive. Never poll or sleep-wait in a loop with `receive(wait_ms>0)` or `subagent_status`; after checking `inbox`/`receive(wait_ms=0)` and completing your current actions, end your turn immediately so you become idle and receive event-driven wakeups.{mem_line}"
+        )
+    }
+
+    pub(crate) fn recovered_captain_system_prompt(
+        registry: &HostRegistry,
+        agent_id: &str,
+        fallback_project: &str,
+        fallback_workspace: &Path,
+    ) -> String {
+        if let Some(slot) = registry.slot_state(agent_id) {
+            Self::captain_system_prompt(
+                agent_id,
+                &slot.project_name,
+                &slot.role_label,
+                slot.is_leader,
+                &slot.workspace_path,
+                &slot.branch_name,
+                Some(&slot.memory_context_summary),
+            )
+        } else {
+            let branch = format!("mpa/agent-{agent_id}");
+            Self::captain_system_prompt(
+                agent_id,
+                fallback_project,
+                "agent",
+                false,
+                fallback_workspace,
+                &branch,
+                None,
+            )
+        }
+    }
+
+    fn build_captain_system_prompt(ctx: &HireLaunchContext) -> String {
+        Self::captain_system_prompt(
+            &ctx.agent_id,
+            &ctx.project_name,
+            &ctx.role,
             ctx.is_leader,
-            ctx.branch_name,
-            ctx.memory_context_summary
+            &ctx.workspace_path,
+            &ctx.branch_name,
+            Some(&ctx.memory_context_summary),
         )
     }
 
@@ -2826,8 +2911,12 @@ impl LiveOrchestratorHooks {
         );
 
         let initial_prompt = format!(
-            "You are hired as '{}' (leader={}) on project '{}'. Inspect project state via `project_info`, `project_peers`, and `inbox` (do not block on `receive(wait_ms>0)`), then end your turn immediately to await event-driven wakeups.",
-            ctx.role, ctx.is_leader, ctx.project_name
+            "You are hired as '{}' (leader={}) on project '{}'. Work strictly in your assigned workspace '{}' on branch '{}'; never touch `project_info.location` (ZZZ). Inspect project state via `project_info`, `project_peers`, and `inbox` (do not block on `receive(wait_ms>0)`), then end your turn immediately to await event-driven wakeups.",
+            ctx.role,
+            ctx.is_leader,
+            ctx.project_name,
+            ctx.workspace_path.display(),
+            ctx.branch_name,
         );
         let cap_spec = SessionSpec {
             session_id: captain_session_id.clone(),
@@ -3671,13 +3760,14 @@ pub(crate) async fn deliver_claimed_or_queued_captain_prompts(
     const MAX_DRAIN: usize = 129;
     let mut expected_handle = expected_handle.clone();
     let mut session_id = session_id.to_owned();
+    let mut marked_running = false;
 
     for _ in 0..MAX_DRAIN {
         let Some(prompt) = current_prompt.take() else {
             if let Some(wd) = watchdog {
                 wd.set_captain_turn_active(agent_id, false, None);
             }
-            if set_idle_on_drain {
+            if set_idle_on_drain || marked_running {
                 mark_captain_idle_if_active(cp, agent_id).await;
             }
             return;
@@ -3727,6 +3817,9 @@ pub(crate) async fn deliver_claimed_or_queued_captain_prompts(
                     if let Some(wd) = watchdog {
                         wd.set_captain_turn_active(agent_id, false, None);
                     }
+                    if marked_running {
+                        mark_captain_idle_if_active(cp, agent_id).await;
+                    }
                 }
                 return;
             }
@@ -3739,6 +3832,22 @@ pub(crate) async fn deliver_claimed_or_queued_captain_prompts(
         if let Some(wd) = watchdog {
             wd.set_captain_turn_active(agent_id, true, Some(prompt.clone()));
         }
+        if let Some(cp_handle) = cp {
+            let _ = cp_handle
+                .update_agent_host_runtime_if_active(
+                    agent_id,
+                    Some("running"),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some(now_ms()),
+                )
+                .await;
+            marked_running = true;
+        }
         match expected_handle.host.send_prompt(&session_id, &prompt).await {
             Ok(()) => {
                 let turn_still_active = registry
@@ -3749,24 +3858,23 @@ pub(crate) async fn deliver_claimed_or_queued_captain_prompts(
                     .is_some_and(|cur| Arc::ptr_eq(&cur, &expected_handle) && cur.host.is_alive());
                 if host_still_valid {
                     if let Some(cp_handle) = cp {
-                        let next_st = if turn_still_active {
-                            Some("running")
+                        if turn_still_active {
+                            let _ = cp_handle
+                                .update_agent_host_runtime_if_active(
+                                    agent_id,
+                                    Some("running"),
+                                    None,
+                                    None,
+                                    None,
+                                    None,
+                                    None,
+                                    None,
+                                    Some(now_ms()),
+                                )
+                                .await;
                         } else {
-                            None
-                        };
-                        let _ = cp_handle
-                            .update_agent_host_runtime_if_active(
-                                agent_id,
-                                next_st,
-                                None,
-                                None,
-                                None,
-                                None,
-                                None,
-                                None,
-                                Some(now_ms()),
-                            )
-                            .await;
+                            mark_captain_idle_if_active(Some(cp_handle), agent_id).await;
+                        }
                     }
                 }
                 return;
@@ -3860,8 +3968,11 @@ pub(crate) async fn deliver_claimed_or_queued_captain_prompts(
                             role: HostRole::Captain,
                             subagent_role: None,
                             model: expected_handle.config.model.clone(),
-                            system_prompt: format!(
-                                "Recovered Captain session for agent {agent_id} in project '{project_name}'."
+                            system_prompt: LiveOrchestratorHooks::recovered_captain_system_prompt(
+                                registry,
+                                agent_id,
+                                &project_name,
+                                &expected_handle.config.working_dir,
                             ),
                             initial_prompt: prompt.clone(),
                             working_dir: expected_handle.config.working_dir.clone(),
@@ -3944,6 +4055,9 @@ pub(crate) async fn deliver_claimed_or_queued_captain_prompts(
                                     if let Some(wd) = watchdog {
                                         wd.set_captain_turn_active(agent_id, false, None);
                                     }
+                                    if marked_running {
+                                        mark_captain_idle_if_active(cp, agent_id).await;
+                                    }
                                 }
                                 return;
                             }
@@ -3975,6 +4089,7 @@ pub(crate) async fn deliver_claimed_or_queued_captain_prompts(
                             if let Some(wd) = watchdog {
                                 wd.set_captain_turn_active(agent_id, false, None);
                             }
+                            mark_captain_idle_if_active(cp, agent_id).await;
                         }
                         return;
                     }
@@ -4005,6 +4120,7 @@ pub(crate) async fn deliver_claimed_or_queued_captain_prompts(
                             if let Some(wd) = watchdog {
                                 wd.set_captain_turn_active(agent_id, false, None);
                             }
+                            mark_captain_idle_if_active(cp, agent_id).await;
                         }
                         return;
                     }

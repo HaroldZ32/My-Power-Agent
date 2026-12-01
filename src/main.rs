@@ -888,6 +888,22 @@ async fn run() -> MainResult<bool> {
             mcp::serve_exec(&directory).await?;
             Ok(true)
         }
+        Some("fs-read-mcp") => {
+            let mut root = std::env::var_os("MPA_READ_ROOT")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from);
+            while let Some(flag) = args.next() {
+                match flag.as_str() {
+                    "--root" => {
+                        root = Some(PathBuf::from(args.next().ok_or("missing --root path")?));
+                    }
+                    _ => return Err(format!("unknown option: {flag}").into()),
+                }
+            }
+            let root = root.ok_or("fs-read-mcp requires --root DIR or MPA_READ_ROOT")?;
+            mcp::serve_fs_read(&root).await?;
+            Ok(true)
+        }
         Some("call") => {
             let request = args.next().ok_or("missing JSON request")?;
             if args.next().is_some() {
@@ -896,7 +912,7 @@ async fn run() -> MainResult<bool> {
             call(&directory, &request)
         }
         Some("--help" | "-h") | None => {
-            println!("agent-channel [--state-dir DIR] serve [--roster FILE] [--capacity N] [--memory-dir DIR] [--data-dir DIR] [--admin-http 127.0.0.1:PORT]\nagent-channel [--state-dir DIR] admin-serve [--listen 127.0.0.1:PORT] [--memory-dir DIR]\nagent-channel [--state-dir DIR] tui [--memory-dir DIR] [--endpoint URL] [--token TOKEN] [--check]\nagent-channel [--state-dir DIR] call JSON|-\nagent-channel [--state-dir DIR] mcp\nagent-channel [--state-dir DIR] exec-mcp");
+            println!("agent-channel [--state-dir DIR] serve [--roster FILE] [--capacity N] [--memory-dir DIR] [--data-dir DIR] [--admin-http 127.0.0.1:PORT]\nagent-channel [--state-dir DIR] admin-serve [--listen 127.0.0.1:PORT] [--memory-dir DIR]\nagent-channel [--state-dir DIR] tui [--memory-dir DIR] [--endpoint URL] [--token TOKEN] [--check]\nagent-channel [--state-dir DIR] call JSON|-\nagent-channel [--state-dir DIR] mcp\nagent-channel [--state-dir DIR] exec-mcp\nagent-channel fs-read-mcp --root DIR");
             Ok(true)
         }
         Some(command) => Err(format!("unknown command: {command}").into()),

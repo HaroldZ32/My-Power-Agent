@@ -1,8 +1,9 @@
 use crate::memory::config::ensure_private_dir;
 use crate::orchestrator::host::{
-    apply_subagent_env_isolation, evaluate_tool_approval, now_ms, resolve_agent_channel_binary,
-    HarnessHost, HostCapabilities, HostConfig, HostError, HostEvent, HostExecutionMode, HostFuture,
-    HostRole, HostStartInfo, SessionSpec, SessionStartInfo, SUBAGENT_STRIPPED_ENV_VARS,
+    apply_subagent_env_isolation_with_cwd, evaluate_tool_approval, now_ms,
+    resolve_agent_channel_binary, HarnessHost, HostCapabilities, HostConfig, HostError, HostEvent,
+    HostExecutionMode, HostFuture, HostRole, HostStartInfo, SessionSpec, SessionStartInfo,
+    SUBAGENT_STRIPPED_ENV_VARS,
 };
 use crate::orchestrator::{HarnessKind, SubagentRole};
 use http::{Method, Request};
@@ -471,6 +472,7 @@ impl AgyHost {
             }
             HostRole::Subagent => {
                 let abs_state_dir = Self::abs_path(&cfg.state_dir);
+                let abs_working_dir = Self::abs_path(&cfg.working_dir);
                 let mut env_map = serde_json::Map::new();
                 env_map.insert(
                     "MPA_EXEC_OWNER_AGENT_ID".into(),
@@ -479,6 +481,10 @@ impl AgyHost {
                 env_map.insert(
                     "MPA_EXEC_PROJECT_NAME".into(),
                     Value::String(cfg.project.clone()),
+                );
+                env_map.insert(
+                    "MPA_EXEC_DEFAULT_CWD".into(),
+                    Value::String(abs_working_dir.display().to_string()),
                 );
                 if let Some(ref sock) = cfg.exec_socket {
                     let abs_sock = Self::abs_path(sock);
@@ -1421,12 +1427,14 @@ impl AgyHost {
         cmd.env_remove("MPA_SUBAGENT_ROLE");
 
         if config.role == HostRole::Subagent {
-            apply_subagent_env_isolation(
+            let abs_working_dir = Self::abs_path(&config.working_dir);
+            apply_subagent_env_isolation_with_cwd(
                 &mut cmd,
                 config.exec_socket.as_deref(),
                 &config.agent_id,
                 &config.project,
                 None,
+                Some(&abs_working_dir),
             );
         } else {
             cmd.env_remove("MPA_SESSION_NONCE");

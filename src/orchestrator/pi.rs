@@ -1,6 +1,6 @@
 use crate::memory::config::ensure_private_dir;
 use crate::orchestrator::host::{
-    apply_subagent_env_isolation, now_ms, resolve_agent_channel_binary, HarnessHost,
+    apply_subagent_env_isolation_with_cwd, now_ms, resolve_agent_channel_binary, HarnessHost,
     HostCapabilities, HostConfig, HostError, HostEvent, HostExecutionMode, HostFuture, HostRole,
     HostStartInfo, SessionSpec, SessionStartInfo,
 };
@@ -23,7 +23,7 @@ use tokio::sync::{broadcast, mpsc, oneshot, Mutex as AsyncMutex};
 const CAPTAIN_EXCLUDE_TOOLS_CSV: &str = "read,write,edit,bash,powershell,grep,find,ls,codemode,tool_search,list_mcp_resources,list_mcp_resource_templates,read_mcp_resource,mcp__agent_channel_exec__*,mcp__agent-channel-exec__*";
 const READER_TOOLS_CSV: &str =
     "read,grep,find,ls,mcp__agent_channel_exec__bash_status,mcp__agent_channel_exec__bash_output";
-const READER_EXCLUDE_TOOLS_CSV: &str = "write,edit,bash,powershell,codemode,tool_search,list_mcp_resources,list_mcp_resource_templates,read_mcp_resource,mcp__agent_channel__*,mcp__agent-channel__*,mcp__mpa_subagent__*,*__bash_start,*__bash_kill";
+const READER_EXCLUDE_TOOLS_CSV: &str = "write,edit,bash,powershell,codemode,tool_search,list_mcp_resources,list_mcp_resource_templates,read_mcp_resource,mcp__agent_channel__*,mcp__agent-channel__*,mcp__mpa_subagent__*,mcp__agent_channel_exec__bash_start,mcp__agent_channel_exec__bash_kill,mcp__agent-channel-exec__bash_start,mcp__agent-channel-exec__bash_kill,*__bash_start,*__bash_kill";
 const WORKER_TOOLS_CSV: &str = "read,edit,write,grep,find,ls,mcp__agent_channel_exec__*";
 const WORKER_EXCLUDE_TOOLS_CSV: &str = "bash,powershell,codemode,tool_search,list_mcp_resources,list_mcp_resource_templates,read_mcp_resource,mcp__agent_channel__*,mcp__agent-channel__*,mcp__mpa_subagent__*";
 
@@ -471,14 +471,33 @@ impl PiHost {
         cmd.env("MPA_ROLE", config.role.as_str());
         cmd.env("AGENT_CHANNEL_BIN", &mcp_bin);
         cmd.env("MPA_STATE_DIR", &config.state_dir);
+        if std::env::var_os("MPA_PI_SOURCE_AGENT_DIR")
+            .filter(|v| !v.is_empty())
+            .is_none()
+        {
+            if let Some(src_dir) = Self::source_agent_dir() {
+                cmd.env("MPA_PI_SOURCE_AGENT_DIR", src_dir);
+            }
+        }
+        if std::env::var_os("MPA_PI_BIN")
+            .filter(|v| !v.is_empty())
+            .is_none()
+        {
+            if let Some(pi_bin) = Self::resolve_pi_binary() {
+                cmd.env("MPA_PI_BIN", pi_bin);
+            }
+        }
 
         if config.role == HostRole::Subagent {
-            apply_subagent_env_isolation(
+            let abs_working_dir = fs::canonicalize(&config.working_dir)
+                .unwrap_or_else(|_| config.working_dir.clone());
+            apply_subagent_env_isolation_with_cwd(
                 &mut cmd,
                 config.exec_socket.as_deref(),
                 &config.agent_id,
                 &config.project,
                 None,
+                Some(&abs_working_dir),
             );
         } else {
             for (k, v) in &config.channel_env {
@@ -987,12 +1006,15 @@ impl PiHost {
             .process_group(0);
 
         if self.role == HostRole::Subagent {
-            apply_subagent_env_isolation(
+            let abs_working_dir =
+                fs::canonicalize(&cfg.working_dir).unwrap_or_else(|_| cfg.working_dir.clone());
+            apply_subagent_env_isolation_with_cwd(
                 &mut cmd,
                 cfg.exec_socket.as_deref(),
                 &cfg.agent_id,
                 &cfg.project,
                 Some(session_id),
+                Some(&abs_working_dir),
             );
         } else {
             for (k, v) in &cfg.channel_env {

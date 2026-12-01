@@ -135,6 +135,13 @@ const EXEC_PREFIXES = [
   "agent_channel_exec:",
 ];
 
+const READ_PREFIXES = [
+  "mcp__mpa_read__",
+  "mcp__mpa-read__",
+  "mpa_read:",
+  "mpa-read:",
+];
+
 const CHANNEL_PREFIXES = [
   "mcp__agent_channel__",
   "mcp__agent-channel__",
@@ -149,6 +156,11 @@ const CHANNEL_PREFIXES = [
 export function normalizeCodexToolName(rawName) {
   const trimmed = String(rawName ?? "").trim().toLowerCase();
   for (const prefix of EXEC_PREFIXES) {
+    if (trimmed.startsWith(prefix)) {
+      return trimmed.slice(prefix.length);
+    }
+  }
+  for (const prefix of READ_PREFIXES) {
     if (trimmed.startsWith(prefix)) {
       return trimmed.slice(prefix.length);
     }

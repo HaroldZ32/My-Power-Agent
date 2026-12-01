@@ -91,31 +91,8 @@ function resolvePiCodingAgentEntry() {
   }
 
   const home = os.homedir();
-  const piCandidates = [
-    process.env.MPA_PI_BIN,
-    process.env.PI_BIN,
-    findExecutableInPath("pi"),
-    path.join(home, ".local", "bin", "pi"),
-    path.join(home, ".pi", "agent", "bin", "pi"),
-  ].filter(Boolean);
-
-  for (const binPath of piCandidates) {
-    if (!existsSync(binPath)) continue;
-    try {
-      const real = realpathSync(binPath);
-      const fromReal = walkUpForPackage(path.dirname(real), relEntry);
-      if (fromReal) return fromReal;
-    } catch {
-      // Ignore broken symlinks.
-    }
-  }
-
-  const piAgentRoots = [
-    path.join(home, ".pi", "agent"),
-    process.env.PI_CODING_AGENT_DIR,
-  ].filter(Boolean);
-
-  for (const root of piAgentRoots) {
+  const resolveFromPiAgentRoot = (root) => {
+    if (!root) return null;
     const verFile = path.join(root, "install", "current-version");
     if (existsSync(verFile)) {
       try {
@@ -137,6 +114,41 @@ function resolvePiCodingAgentEntry() {
     }
     const direct = path.join(root, "node_modules", relEntry);
     if (existsSync(direct)) return direct;
+    return null;
+  };
+
+  const piCandidates = [
+    process.env.MPA_PI_BIN,
+    process.env.PI_BIN,
+    findExecutableInPath("pi"),
+    path.join(home, ".local", "bin", "pi"),
+    path.join(home, ".pi", "agent", "bin", "pi"),
+  ].filter(Boolean);
+
+  for (const binPath of piCandidates) {
+    if (!existsSync(binPath)) continue;
+    try {
+      const real = realpathSync(binPath);
+      const fromReal = walkUpForPackage(path.dirname(real), relEntry);
+      if (fromReal) return fromReal;
+      const fromParentRoot = resolveFromPiAgentRoot(path.resolve(path.dirname(real), ".."));
+      if (fromParentRoot) return fromParentRoot;
+      const fromBinDirRoot = resolveFromPiAgentRoot(path.dirname(real));
+      if (fromBinDirRoot) return fromBinDirRoot;
+    } catch {
+      // Ignore broken symlinks.
+    }
+  }
+
+  const piAgentRoots = [
+    process.env.MPA_PI_SOURCE_AGENT_DIR,
+    path.join(home, ".pi", "agent"),
+    process.env.PI_CODING_AGENT_DIR,
+  ].filter(Boolean);
+
+  for (const root of piAgentRoots) {
+    const resolved = resolveFromPiAgentRoot(root);
+    if (resolved) return resolved;
   }
 
   const nodeGlobalCandidate = path.resolve(
@@ -451,6 +463,7 @@ async function createAndBindSession({
     ownerAgentId: initState.agentId,
     projectName: initState.project,
     subagentId: sessionId,
+    defaultCwd: cwd,
     channelEnv: initState.channelEnv,
     mcpBin: initState.mcpBin,
     env: process.env,

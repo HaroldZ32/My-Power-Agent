@@ -10,11 +10,12 @@ use agent_channel::orchestrator::exec::{
 };
 use agent_channel::orchestrator::git::repo_git_log;
 use agent_channel::orchestrator::host::{
-    apply_subagent_env_isolation, evaluate_tool_approval, ApprovalDecision, DefaultHostFactory,
-    HarnessHost, HostCapabilities, HostConfig, HostError, HostEvent, HostExecutionMode,
-    HostFactory, HostFuture, HostRole, HostStartInfo, LiveOrchestratorHooks, SessionSpec,
-    SessionStartInfo, SUBAGENT_STRIPPED_ENV_VARS,
+    apply_subagent_env_isolation, apply_subagent_env_isolation_with_cwd, evaluate_tool_approval,
+    ApprovalDecision, DefaultHostFactory, HarnessHost, HostCapabilities, HostConfig, HostError,
+    HostEvent, HostExecutionMode, HostFactory, HostFuture, HostRole, HostStartInfo,
+    LiveOrchestratorHooks, SessionSpec, SessionStartInfo, SUBAGENT_STRIPPED_ENV_VARS,
 };
+use agent_channel::orchestrator::subagent::subagent_system_prompt;
 use agent_channel::orchestrator::watchdog::WatchdogConfig;
 use agent_channel::orchestrator::{
     HarnessKind, ManagedPaths, OrchestratorHooks, OrchestratorState, SubagentRole,
@@ -1223,6 +1224,7 @@ async fn watchdog_leader_exhaustion_alert_and_peer_human_gate() {
         .unwrap();
     h.cp.spawn_agent("1", "Leader").await.unwrap();
     h.cp.spawn_agent("2", "Peer").await.unwrap();
+    ctrl.behavior.lock().unwrap().auto_complete_initial = true;
     let hired1 =
         h.cp.hire_agent(HireAgentRequest {
             agent_id: "1".into(),
@@ -1246,6 +1248,32 @@ async fn watchdog_leader_exhaustion_alert_and_peer_human_gate() {
     })
     .await
     .unwrap();
+
+    // Ensure both Captain initial turns finish and become idle before injecting failures,
+    // so Peer "2" does not enter watchdog recovery alongside Leader "1".
+    let idle_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        let a1_idle = h.cp.get_agent("1").await.unwrap().lifecycle_status == "idle"
+            && !h
+                .hooks
+                .registry()
+                .slot_state("1")
+                .is_some_and(|s| s.captain_turn_active);
+        let a2_idle = h.cp.get_agent("2").await.unwrap().lifecycle_status == "idle"
+            && !h
+                .hooks
+                .registry()
+                .slot_state("2")
+                .is_some_and(|s| s.captain_turn_active);
+        if a1_idle && a2_idle {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < idle_deadline,
+            "timed out waiting for initial Captain turns to become idle"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 
     // While Leader is healthy, Peer "2" gets only_leader_can_*
     let peer_ask_healthy = h
@@ -1283,15 +1311,14 @@ async fn watchdog_leader_exhaustion_alert_and_peer_human_gate() {
     let mut eb_rx = h.cp.subscribe_events();
     {
         let mut b = ctrl.behavior.lock().unwrap();
+        b.auto_complete_initial = false;
         b.fail_resume_session = true;
         b.fail_cold_after_cancel = true;
     }
-    let cap_host1 = h.hooks.registry().captain_host("1").unwrap();
-    cap_host1
-        .host
-        .send_prompt(hired1.agent.host_session_id.as_deref().unwrap(), "stuck")
-        .await
-        .unwrap();
+    h.hooks
+        .wakeups()
+        .deliver_prompt("1", "proj-deg", "stuck".into())
+        .await;
     // Wait for stale + 2 retries exhaustion
     let mut saw_leader_degraded = false;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
@@ -3498,4 +3525,135 @@ async fn watchdog_consecutive_host_crashes_exhaust_max_retries_and_degrade() {
 
     let proj = h.cp.get_project("proj-consec").await.unwrap();
     assert_eq!(proj.leader_id.as_deref(), Some("1"));
+}
+
+#[tokio::test]
+async fn prompts_and_subagent_isolation_enforce_workspace_and_default_cwd() {
+    let h = RuntimeTestHarness::start("iso-cwd", WatchdogConfig::default(), false).await;
+    let ctrl = MockHostController::new();
+    ctrl.behavior.lock().unwrap().auto_complete_initial = true;
+    h.hooks
+        .register_host_override(HarnessKind::Dsh, ctrl.builder(HarnessKind::Dsh));
+    init_git_repo(&h.ws.repo_dir());
+    h.cp.create_project("proj-iso-cwd", &h.ws.repo_dir(), false)
+        .await
+        .unwrap();
+    h.cp.spawn_agent("1", "AgentOne").await.unwrap();
+    let hired =
+        h.cp.hire_agent(HireAgentRequest {
+            agent_id: "1".into(),
+            project_name: "proj-iso-cwd".into(),
+            harness: HarnessKind::Dsh,
+            is_leader: true,
+            role: "leader".into(),
+            model: None,
+            sub_model: None,
+        })
+        .await
+        .unwrap();
+
+    // 0. Captain system prompt & initial prompt include workspace_path, branch_name, and ZZZ prohibition
+    {
+        let sessions = ctrl.started_sessions.lock().unwrap();
+        let cap_spec = sessions
+            .first()
+            .expect("expected hired Captain SessionSpec");
+        assert!(cap_spec
+            .system_prompt
+            .contains(&hired.workspace_path.display().to_string()));
+        assert!(cap_spec.system_prompt.contains("mpa/agent-1"));
+        assert!(cap_spec.system_prompt.contains("ZZZ"));
+        assert!(cap_spec.system_prompt.contains("bash_start"));
+        assert!(cap_spec
+            .initial_prompt
+            .contains(&hired.workspace_path.display().to_string()));
+    }
+
+    // 1. Subagent prompts include workspace_path, branch_name, ZZZ prohibition, and reviewer non-exec guidance
+    let branch = "mpa/agent-1";
+    for role in [
+        SubagentRole::Reader,
+        SubagentRole::Reviewer,
+        SubagentRole::Worker,
+    ] {
+        let p = subagent_system_prompt(role, "proj-iso-cwd", "1", &hired.workspace_path, branch);
+        assert!(
+            p.contains(&hired.workspace_path.display().to_string()),
+            "missing workspace_path in {role:?} prompt: {p}"
+        );
+        assert!(p.contains(branch), "missing branch in {role:?} prompt: {p}");
+        assert!(
+            p.contains("ZZZ"),
+            "missing ZZZ prohibition in {role:?} prompt: {p}"
+        );
+        if role == SubagentRole::Reviewer {
+            assert!(p.contains("bash_start"));
+            assert!(p.contains("./test.sh"));
+        }
+    }
+
+    // 2. apply_subagent_env_isolation_with_cwd sets MPA_EXEC_DEFAULT_CWD and strips channel creds
+    let mut cmd = tokio::process::Command::new("env");
+    for k in SUBAGENT_STRIPPED_ENV_VARS {
+        cmd.env(k, "POISONED");
+    }
+    apply_subagent_env_isolation_with_cwd(
+        &mut cmd,
+        Some(&h.ws.state_dir().join("exec.sock")),
+        "1",
+        "proj-iso-cwd",
+        Some("sub-1"),
+        Some(&hired.workspace_path),
+    );
+    let env_out = cmd.output().await.unwrap();
+    assert!(env_out.status.success());
+    let env_txt = String::from_utf8_lossy(&env_out.stdout);
+    for k in SUBAGENT_STRIPPED_ENV_VARS {
+        assert!(!env_txt.lines().any(|l| l.starts_with(&format!("{k}="))));
+    }
+    assert!(env_txt.contains(&format!(
+        "MPA_EXEC_DEFAULT_CWD={}",
+        hired.workspace_path.display()
+    )));
+
+    // 3. ExecManager::bash_start with ControlPlaneExecHook resolves hired agent workspace when cwd is None
+    let res = h
+        .exec
+        .bash_start(BashStartRequest {
+            command: "pwd".into(),
+            cwd: None,
+            timeout_sec: Some(10),
+            owner_agent_id: Some("1".into()),
+            subagent_id: Some("sub-1".into()),
+            project_name: Some("proj-iso-cwd".into()),
+            session_id: None,
+        })
+        .await
+        .unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    let mut pwd_out = String::new();
+    while tokio::time::Instant::now() < deadline {
+        let st = h.exec.bash_status(&res.job_id).await.unwrap();
+        if st.state != "running" {
+            pwd_out = h
+                .exec
+                .bash_output(&res.job_id, None, None)
+                .await
+                .unwrap()
+                .data;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        fs::canonicalize(pwd_out.trim()).unwrap(),
+        fs::canonicalize(&hired.workspace_path).unwrap()
+    );
+
+    // 4. DSH subagent.patch.yml forwards MPA_EXEC_DEFAULT_CWD
+    let dsh_patch = fs::read_to_string(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("plugins/dsh/subagent.patch.yml"),
+    )
+    .unwrap();
+    assert!(dsh_patch.contains("MPA_EXEC_DEFAULT_CWD"));
 }
