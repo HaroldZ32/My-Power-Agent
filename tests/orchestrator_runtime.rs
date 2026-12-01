@@ -1723,10 +1723,10 @@ async fn offline_stub_compatibility_regression() {
 #[tokio::test]
 async fn headless_fallback_and_m4_1_stub_host_contracts() {
     use agent_channel::orchestrator::dsh::DshHost;
-    use agent_channel::orchestrator::host::HeadlessFallback;
+    use agent_channel::orchestrator::host::{HeadlessFallback, HostFactory};
     use agent_channel::orchestrator::pi::PiHost;
 
-    // 1. M4.1 DshHost stub contract (PiHost is now implemented in M4.2)
+    // 1. PiHost (M4.2) and DshHost (M4.3) are implemented; Codex remains an M4.1 UnimplementedHost stub
     let pi = PiHost::new(HostRole::Captain);
     assert_eq!(pi.kind(), HarnessKind::Pi);
     assert!(pi.capabilities().implemented);
@@ -1736,12 +1736,21 @@ async fn headless_fallback_and_m4_1_stub_host_contracts() {
 
     let dsh = DshHost::new(HostRole::Subagent);
     assert_eq!(dsh.kind(), HarnessKind::Dsh);
-    assert!(!dsh.capabilities().implemented);
+    assert!(dsh.capabilities().implemented);
+    assert!(dsh.capabilities().supports_multiplexing);
+    assert!(dsh.capabilities().supports_resume);
+    assert!(dsh.capabilities().supports_headless_fallback);
     assert!(!dsh.is_alive());
+    assert!(dsh.pid().is_none());
+
+    let stub = DefaultHostFactory::new().create(HarnessKind::Codex, HostRole::Subagent);
+    assert_eq!(stub.kind(), HarnessKind::Codex);
+    assert!(!stub.capabilities().implemented);
+    assert!(!stub.is_alive());
 
     let ws = TempWorkspace::new("headless");
     let cfg = HostConfig {
-        harness: HarnessKind::Dsh,
+        harness: HarnessKind::Codex,
         role: HostRole::Subagent,
         agent_id: "1".into(),
         project: "proj-hl".into(),
@@ -1759,7 +1768,7 @@ async fn headless_fallback_and_m4_1_stub_host_contracts() {
         channel_env: BTreeMap::new(),
     };
     assert!(matches!(
-        dsh.start_host(&cfg).await,
+        stub.start_host(&cfg).await,
         Err(HostError::Unavailable(_))
     ));
 
@@ -2252,14 +2261,14 @@ async fn restart_revokes_session_nonce_in_offline_and_stub_mode_and_switch_refre
         .unwrap();
     assert_eq!(verify_off.status().as_u16(), 400);
 
-    // 2. Stub harness mode (DshHost implemented == false, host_mode_off == false)
+    // 2. Stub harness mode (Codex UnimplementedHost implemented == false, host_mode_off == false)
     h.hooks.set_host_mode_off(false);
     h.cp.spawn_agent("2", "StubPeer").await.unwrap();
     let hired_stub =
         h.cp.hire_agent(HireAgentRequest {
             agent_id: "2".into(),
             project_name: "proj-rn".into(),
-            harness: HarnessKind::Dsh,
+            harness: HarnessKind::Codex,
             is_leader: false,
             role: "peer".into(),
             model: None,
