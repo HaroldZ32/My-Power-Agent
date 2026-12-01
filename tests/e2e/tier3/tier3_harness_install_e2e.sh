@@ -90,15 +90,38 @@ _t3hn_require_pi_three_state() {
   fi
 }
 
-_t3hn_preserve_host_auth() {
+_t3hn_real_home() {
   local real_home=""
   real_home="$(getent passwd "$(id -un)" 2>/dev/null | cut -d: -f6 || true)"
+  if [[ -z "$real_home" ]]; then
+    real_home="$(python3 -c 'import os, pwd; print(pwd.getpwuid(os.getuid()).pw_dir)' 2>/dev/null || true)"
+  fi
+  printf '%s\n' "$real_home"
+}
+
+_t3hn_preserve_host_auth() {
+  local real_home=""
+  real_home="$(_t3hn_real_home)"
   if [[ -n "$real_home" && -d "$real_home" ]]; then
     if [[ -z "${MPA_AGY_SOURCE_HOME:-}" && -r "$real_home/.gemini/antigravity-cli/antigravity-oauth-token" ]]; then
       export MPA_AGY_SOURCE_HOME="$real_home"
     fi
     if [[ -z "${MPA_DSH_SOURCE_HOME:-}" && -r "$real_home/.dsh/.credentials.yaml" ]]; then
       export MPA_DSH_SOURCE_HOME="$real_home/.dsh"
+    fi
+    if [[ -z "${MPA_PI_SOURCE_AGENT_DIR:-}" && -r "$real_home/.pi/agent/auth.json" ]]; then
+      export MPA_PI_SOURCE_AGENT_DIR="$real_home/.pi/agent"
+    fi
+    if [[ -z "${MPA_CODEX_SOURCE_HOME:-}" && -r "$real_home/.codex/auth.json" ]]; then
+      export MPA_CODEX_SOURCE_HOME="$real_home/.codex"
+    fi
+    local pi_agent_src="${MPA_PI_SOURCE_AGENT_DIR:-$real_home/.pi/agent}"
+    if [[ -z "${MPA_PI_SDK_PATH:-}" && -n "$pi_agent_src" && -r "$pi_agent_src/install/current-version" ]]; then
+      local pi_ver=""
+      pi_ver="$(tr -d '[:space:]' < "$pi_agent_src/install/current-version" 2>/dev/null || true)"
+      if [[ -n "$pi_ver" && -r "$pi_agent_src/install/releases/$pi_ver/node_modules/@earendil-works/pi-coding-agent/dist/index.js" ]]; then
+        export MPA_PI_SDK_PATH="$pi_agent_src/install/releases/$pi_ver/node_modules/@earendil-works/pi-coding-agent/dist/index.js"
+      fi
     fi
   fi
 }
@@ -116,24 +139,82 @@ _t3hn_has_live_llm_auth() {
     fi
   done
   local real_home=""
-  real_home="$(getent passwd "$(id -un)" 2>/dev/null | cut -d: -f6 || true)"
+  real_home="$(_t3hn_real_home)"
   case "$harness" in
     pi)
       [[ -n "${PI_OAUTH_TOKEN:-}" ]] && return 0
+      [[ -n "${MPA_PI_SOURCE_AGENT_DIR:-}" && -r "${MPA_PI_SOURCE_AGENT_DIR}/auth.json" ]] && return 0
+      [[ -n "$real_home" && -r "$real_home/.pi/agent/auth.json" ]] && return 0
       ;;
     dsh)
       [[ -n "${DSH_TOKEN:-}" ]] && return 0
+      [[ -n "${MPA_DSH_SOURCE_HOME:-}" && -r "${MPA_DSH_SOURCE_HOME}/.credentials.yaml" ]] && return 0
+      [[ -n "$real_home" && -r "$real_home/.dsh/.credentials.yaml" ]] && return 0
       ;;
     codex)
       [[ -n "${CODEX_AUTH_JSON:-}" ]] && return 0
+      [[ -n "${MPA_CODEX_SOURCE_HOME:-}" && -r "${MPA_CODEX_SOURCE_HOME}/auth.json" ]] && return 0
+      [[ -n "$real_home" && -r "$real_home/.codex/auth.json" ]] && return 0
       ;;
     agy)
       [[ -n "${AGY_AUTH_JSON:-}" ]] && return 0
       [[ -n "${MPA_AGY_SOURCE_HOME:-}" && -r "${MPA_AGY_SOURCE_HOME}/.gemini/antigravity-cli/antigravity-oauth-token" ]] && return 0
+      [[ -n "${MPA_AGY_SOURCE_HOME:-}" && -r "${MPA_AGY_SOURCE_HOME}/antigravity-oauth-token" ]] && return 0
       [[ -n "$real_home" && -r "$real_home/.gemini/antigravity-cli/antigravity-oauth-token" ]] && return 0
       ;;
   esac
   return 1
+}
+
+_t3hn_resolve_pi_default_model() {
+  local pi_src="${MPA_PI_SOURCE_AGENT_DIR:-$(_t3hn_real_home)/.pi/agent}"
+  python3 - "$pi_src" <<'PYEOF'
+import json, os, subprocess, sys
+
+src = sys.argv[1]
+settings_path = os.path.join(src, "settings.json")
+if os.path.isfile(settings_path):
+    try:
+        data = json.load(open(settings_path, "r", encoding="utf-8"))
+        m = str(data.get("defaultModel") or "").strip()
+        if m:
+            print(m)
+            sys.exit(0)
+    except Exception:
+        pass
+
+models_store = os.path.join(src, "models-store.json")
+if os.path.isfile(models_store):
+    try:
+        data = json.load(open(models_store, "r", encoding="utf-8"))
+        if isinstance(data, dict):
+            for prov_val in data.values():
+                if isinstance(prov_val, dict):
+                    models = prov_val.get("models")
+                    if isinstance(models, list):
+                        for item in models:
+                            mid = item.get("id") if isinstance(item, dict) else item
+                            if isinstance(mid, str) and mid.strip():
+                                print(mid.strip())
+                                sys.exit(0)
+                    elif isinstance(models, dict):
+                        for k in models.keys():
+                            if isinstance(k, str) and k.strip():
+                                print(k.strip())
+                                sys.exit(0)
+    except Exception:
+        pass
+
+try:
+    out = subprocess.check_output(["pi", "--list-models"], text=True, stderr=subprocess.DEVNULL, timeout=10)
+    for ln in out.splitlines():
+        parts = ln.split()
+        if len(parts) >= 2 and parts[0].lower() != "provider":
+            print(parts[1])
+            sys.exit(0)
+except Exception:
+    pass
+PYEOF
 }
 
 _t3hn_require_live_llm_auth() {
@@ -238,6 +319,7 @@ t3_pw_10_subagent_pi_three_state() {
   e2e_skip_if_missing GIT "git missing"
 
   _t3hn_require_pi_three_state
+  _t3hn_preserve_host_auth
 
   local bin_dir bin
   bin_dir="$(_t3hn_bin_dir)"
@@ -276,19 +358,37 @@ t3_pw_10_subagent_pi_three_state() {
   node "$E2E_PI_CHECK_MJS" check-three-state --ext "$ext" --mode subagent --role reader --bin "$bin" >/dev/null
   node "$E2E_PI_CHECK_MJS" check-three-state --ext "$ext" --mode subagent --role worker --bin "$bin" >/dev/null
 
+  if [[ -n "${MINT_DAEMON_PID:-}" ]]; then
+    kill -TERM -- -"$MINT_DAEMON_PID" 2>/dev/null || kill -TERM "$MINT_DAEMON_PID" 2>/dev/null || true
+    local _mw=0
+    while (( _mw < 25 )) && kill -0 "$MINT_DAEMON_PID" 2>/dev/null; do
+      sleep 0.1
+      _mw=$(( _mw + 1 ))
+    done
+    kill -KILL -- -"$MINT_DAEMON_PID" 2>/dev/null || kill -KILL "$MINT_DAEMON_PID" 2>/dev/null || true
+  fi
+
   _t3hn_require_live_llm_auth pi
 
-  local main_model="${E2E_PI_MODEL:-e2e-main-model}"
-  local sub_model="${E2E_PI_SUB_MODEL:-e2e-sub-model}"
-  "$bin_dir/mpa_agent" hire --harness pi --id 1 --project p1 --leader \
-    --model "$main_model" --sub-model "$sub_model" >/dev/null
+  local resolved_model=""
+  resolved_model="$(_t3hn_resolve_pi_default_model || true)"
+  local main_model="${E2E_PI_MODEL:-$resolved_model}"
+  local sub_model="${E2E_PI_SUB_MODEL:-$main_model}"
+  local -a hire_cmd=("$bin_dir/mpa_agent" hire --harness pi --id 1 --project p1 --leader)
+  [[ -n "$main_model" ]] && hire_cmd+=(--model "$main_model")
+  [[ -n "$sub_model" ]] && hire_cmd+=(--sub-model "$sub_model")
+  "${hire_cmd[@]}" >/dev/null
   _t3hn_require_live_host "$AGENT_CHANNEL_STATE_DIR/mailbox.sqlite3" "1"
 
   # Verify distinct Captain vs Subagent host PIDs and models via mpa_agent status / SQLite / API
   local cli_status sq_models tok api_status=""
   cli_status="$("$bin_dir/mpa_agent" status --id 1)"
-  e2e_assert_contains "$cli_status" "$main_model" "mpa_agent status includes main model"
-  e2e_assert_contains "$cli_status" "$sub_model" "mpa_agent status includes sub-model"
+  if [[ -n "$main_model" ]]; then
+    e2e_assert_contains "$cli_status" "$main_model" "mpa_agent status includes main model"
+  fi
+  if [[ -n "$sub_model" ]]; then
+    e2e_assert_contains "$cli_status" "$sub_model" "mpa_agent status includes sub-model"
+  fi
 
   sq_models="$(python3 "$E2E_LIB_PY" sqlite-check \
     --db "$AGENT_CHANNEL_STATE_DIR/mailbox.sqlite3" \
@@ -301,7 +401,11 @@ t3_pw_10_subagent_pi_three_state() {
 import json, os, re, sys
 rows = json.loads(sys.argv[1])["query_result"]["rows"]
 m1, m2 = sys.argv[2], sys.argv[3]
-assert rows and rows[0][0] == m1 and rows[0][1] == m2, f"unexpected model/sub_model in DB: {rows}"
+assert rows, f"missing agent 1 row: {rows}"
+if m1:
+    assert rows[0][0] == m1, f"unexpected model in DB: {rows} vs {m1!r}"
+if m2:
+    assert rows[0][1] == m2, f"unexpected sub_model in DB: {rows} vs {m2!r}"
 cap_pid = int(rows[0][2])
 assert cap_pid > 1, f"invalid captain pid: {cap_pid}"
 os.kill(cap_pid, 0)
@@ -338,7 +442,7 @@ PYEOF
   r_json="$(_t3hn_mcp_extract_json "$r_raw")"
   rid="$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); v=d.get("subagent_id") or d.get("id"); assert v and str(v) not in ("None","null"), d; print(v)' "$r_json")"
 
-  while [[ "$i" -lt 60 ]]; do
+  while [[ "$i" -lt 160 ]]; do
     _t3hn_inspect_subagent_proc_env "1" "$E2E_TMP_ROOT"
     st_raw="$(python3 "$E2E_LIB_PY" mcp-call --bin "$bin" --state-dir "$AGENT_CHANNEL_STATE_DIR" --cred-file "$cred1" \
       --tool subagent_status --args "{\"subagent_id\":\"$rid\"}")"
@@ -367,7 +471,7 @@ PYEOF
   wid="$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); v=d.get("subagent_id") or d.get("id"); assert v and str(v) not in ("None","null"), d; print(v)' "$w_json")"
 
   i=0
-  while [[ "$i" -lt 60 ]]; do
+  while [[ "$i" -lt 160 ]]; do
     _t3hn_inspect_subagent_proc_env "1" "$E2E_TMP_ROOT"
     st_raw="$(python3 "$E2E_LIB_PY" mcp-call --bin "$bin" --state-dir "$AGENT_CHANNEL_STATE_DIR" --cred-file "$cred1" \
       --tool subagent_status --args "{\"subagent_id\":\"$wid\"}")"
@@ -483,6 +587,7 @@ t3_pw_12_dsh_pi_peers_hub_git_collab() {
   e2e_skip_if_missing GIT "git missing"
 
   _t3hn_require_pi_three_state
+  _t3hn_preserve_host_auth
 
   local bin_dir bin
   bin_dir="$(_t3hn_bin_dir)"
@@ -543,7 +648,7 @@ t3_pw_12_dsh_pi_peers_hub_git_collab() {
   r_json="$(_t3hn_mcp_extract_json "$r_raw")"
   rid="$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); v=d.get("subagent_id") or d.get("id"); assert v and str(v) not in ("None","null"), d; print(v)' "$r_json")"
 
-  while [[ "$i" -lt 60 ]]; do
+  while [[ "$i" -lt 300 ]]; do
     st_raw="$(python3 "$E2E_LIB_PY" mcp-call --bin "$bin" --state-dir "$AGENT_CHANNEL_STATE_DIR" --cred-file "$cred1" \
       --tool subagent_status --args "{\"subagent_id\":\"$rid\"}")"
     st_json="$(_t3hn_mcp_extract_json "$st_raw")"

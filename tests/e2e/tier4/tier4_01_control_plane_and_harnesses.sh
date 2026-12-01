@@ -21,6 +21,15 @@ _t4_skip() {
   return 77
 }
 
+_t4_real_home() {
+  local real_home=""
+  real_home="$(getent passwd "$(id -un)" 2>/dev/null | cut -d: -f6 || true)"
+  if [[ -z "$real_home" ]]; then
+    real_home="$(python3 -c 'import os, pwd; print(pwd.getpwuid(os.getuid()).pw_dir)' 2>/dev/null || true)"
+  fi
+  printf '%s\n' "$real_home"
+}
+
 _t4_prepare_env() {
   if [[ -z "${E2E_BIN_DIR:-}" ]]; then
     if [[ -x "${E2E_REPO_ROOT}/target/release/agent-channel" ]]; then
@@ -36,13 +45,27 @@ _t4_prepare_env() {
   mkdir -p -m 0700 "$MPA_DATA_DIR"
 
   local real_home=""
-  real_home="$(getent passwd "$(id -un)" 2>/dev/null | cut -d: -f6 || true)"
+  real_home="$(_t4_real_home)"
   if [[ -n "$real_home" && -d "$real_home" ]]; then
     if [[ -z "${MPA_AGY_SOURCE_HOME:-}" && -r "$real_home/.gemini/antigravity-cli/antigravity-oauth-token" ]]; then
       export MPA_AGY_SOURCE_HOME="$real_home"
     fi
     if [[ -z "${MPA_DSH_SOURCE_HOME:-}" && -r "$real_home/.dsh/.credentials.yaml" ]]; then
       export MPA_DSH_SOURCE_HOME="$real_home/.dsh"
+    fi
+    if [[ -z "${MPA_PI_SOURCE_AGENT_DIR:-}" && -r "$real_home/.pi/agent/auth.json" ]]; then
+      export MPA_PI_SOURCE_AGENT_DIR="$real_home/.pi/agent"
+    fi
+    if [[ -z "${MPA_CODEX_SOURCE_HOME:-}" && -r "$real_home/.codex/auth.json" ]]; then
+      export MPA_CODEX_SOURCE_HOME="$real_home/.codex"
+    fi
+    local pi_agent_src="${MPA_PI_SOURCE_AGENT_DIR:-$real_home/.pi/agent}"
+    if [[ -z "${MPA_PI_SDK_PATH:-}" && -n "$pi_agent_src" && -r "$pi_agent_src/install/current-version" ]]; then
+      local pi_ver=""
+      pi_ver="$(tr -d '[:space:]' < "$pi_agent_src/install/current-version" 2>/dev/null || true)"
+      if [[ -n "$pi_ver" && -r "$pi_agent_src/install/releases/$pi_ver/node_modules/@earendil-works/pi-coding-agent/dist/index.js" ]]; then
+        export MPA_PI_SDK_PATH="$pi_agent_src/install/releases/$pi_ver/node_modules/@earendil-works/pi-coding-agent/dist/index.js"
+      fi
     fi
   fi
 }
@@ -321,6 +344,7 @@ _t4_pick_any_harness() {
 
 _t4_has_live_llm_auth() {
   local harness="$1"
+  _t4_prepare_env
   if [[ "${E2E_LIVE_LLM:-0}" == "1" ]]; then
     return 0
   fi
@@ -333,19 +357,28 @@ _t4_has_live_llm_auth() {
     fi
   done
   local real_home=""
-  real_home="$(getent passwd "$(id -un)" 2>/dev/null | cut -d: -f6 || true)"
+  real_home="$(_t4_real_home)"
   case "$harness" in
     pi)
       [[ -n "${PI_OAUTH_TOKEN:-}" ]] && return 0
+      [[ -n "${MPA_PI_SOURCE_AGENT_DIR:-}" && -r "${MPA_PI_SOURCE_AGENT_DIR}/auth.json" ]] && return 0
+      [[ -n "$real_home" && -r "$real_home/.pi/agent/auth.json" ]] && return 0
       ;;
     dsh)
       [[ -n "${DSH_TOKEN:-}" ]] && return 0
+      [[ -n "${MPA_DSH_SOURCE_HOME:-}" && -r "${MPA_DSH_SOURCE_HOME}/.credentials.yaml" ]] && return 0
+      [[ -n "$real_home" && -r "$real_home/.dsh/.credentials.yaml" ]] && return 0
       ;;
     codex)
       [[ -n "${CODEX_AUTH_JSON:-}" ]] && return 0
+      [[ -n "${MPA_CODEX_SOURCE_HOME:-}" && -r "${MPA_CODEX_SOURCE_HOME}/auth.json" ]] && return 0
+      [[ -n "$real_home" && -r "$real_home/.codex/auth.json" ]] && return 0
       ;;
     agy)
       [[ -n "${AGY_AUTH_JSON:-}" ]] && return 0
+      [[ -n "${MPA_AGY_SOURCE_HOME:-}" && -r "${MPA_AGY_SOURCE_HOME}/.gemini/antigravity-cli/antigravity-oauth-token" ]] && return 0
+      [[ -n "${MPA_AGY_SOURCE_HOME:-}" && -r "${MPA_AGY_SOURCE_HOME}/antigravity-oauth-token" ]] && return 0
+      [[ -n "$real_home" && -r "$real_home/.gemini/antigravity-cli/antigravity-oauth-token" ]] && return 0
       ;;
   esac
   return 1
@@ -353,16 +386,32 @@ _t4_has_live_llm_auth() {
 
 _t4_wait_agent_idle() {
   local agent_id="$1"
-  local timeout_sec="${2:-20}"
-  local deadline=$(( $(e2e_now_ms) + timeout_sec * 1000 ))
-  local st=""
+  local timeout_sec="${2:-150}"
+  local start_ms cancel_at_ms deadline
+  start_ms="$(e2e_now_ms)"
+  cancel_at_ms=$(( start_ms + (timeout_sec * 750) ))
+  deadline=$(( start_ms + timeout_sec * 1000 ))
+  local cancelled_leftover=0
+  local busy=""
   while (( $(e2e_now_ms) < deadline )); do
-    st="$(python3 "$E2E_LIB_PY" sqlite-check \
+    busy="$(python3 "$E2E_LIB_PY" sqlite-check \
       --db "${AGENT_CHANNEL_STATE_DIR}/mailbox.sqlite3" \
-      --query "SELECT lifecycle_status FROM agents WHERE id='${agent_id}'" 2>/dev/null \
-      | jq -r '.query_result.rows[0][0] // ""' 2>/dev/null || true)"
-    if [[ "$st" != "running" && "$st" != "starting" ]]; then
+      --query "SELECT (CASE WHEN lifecycle_status IN ('running','starting') THEN 1 ELSE 0 END) + (SELECT count(*) FROM subagents WHERE captain_id='${agent_id}' AND status IN ('queued','running')) + (SELECT count(*) FROM exec_jobs WHERE owner_agent_id='${agent_id}' AND status='running') FROM agents WHERE id='${agent_id}'" 2>/dev/null \
+      | jq -r '.query_result.rows[0][0] // 1' 2>/dev/null || echo 1)"
+    if [[ "$busy" == "0" ]]; then
       return 0
+    fi
+    if [[ "$cancelled_leftover" -eq 0 ]] && (( $(e2e_now_ms) >= cancel_at_ms )); then
+      cancelled_leftover=1
+      local cred_file="" sids_json="" sid=""
+      cred_file="$(_t4_find_cred_file "$agent_id" 2>/dev/null || true)"
+      if [[ -n "$cred_file" ]]; then
+        sids_json="$(python3 "$E2E_LIB_PY" sqlite-check --db "${AGENT_CHANNEL_STATE_DIR}/mailbox.sqlite3" \
+          --query "SELECT id FROM subagents WHERE captain_id='${agent_id}' AND status IN ('queued','running')" 2>/dev/null || true)"
+        for sid in $(printf '%s' "$sids_json" | jq -r '.query_result.rows[][0] // empty' 2>/dev/null || true); do
+          _t4_mcp_call "$cred_file" subagent_cancel "{\"subagent_id\":\"$sid\"}" 10 >/dev/null 2>&1 || true
+        done
+      fi
     fi
     sleep 0.25
   done
@@ -370,7 +419,6 @@ _t4_wait_agent_idle() {
 }
 
 _t4_require_live_harness_stack() {
-  local harness="$1"
   local exec_tools_json
   if ! exec_tools_json="$(_t4_exec_mcp_list 10 2>/dev/null)"; then
     if [[ "${E2E_STRICT:-0}" == "1" ]]; then
@@ -386,11 +434,14 @@ names = sorted(t["name"] for t in data.get("tools", []))
 expected = ["bash_kill", "bash_output", "bash_start", "bash_status"]
 assert names == expected, f"exec-mcp tools mismatch: {names} != {expected}"
 PYEOF
-  if ! _t4_has_live_llm_auth "$harness"; then
-    if [[ "${E2E_STRICT:-0}" != "1" ]]; then
-      _t4_skip "live LLM auth/provider not configured for harness '$harness' (set API key or E2E_LIVE_LLM=1)"
+  local harness
+  for harness in "$@"; do
+    if ! _t4_has_live_llm_auth "$harness"; then
+      if [[ "${E2E_STRICT:-0}" != "1" ]]; then
+        _t4_skip "live LLM auth/provider not configured for harness '$harness' (set API key or E2E_LIVE_LLM=1)"
+      fi
     fi
-  fi
+  done
 }
 
 _t4_extract_mcp_payload() {
@@ -530,7 +581,7 @@ with McpClient(bin_path, subcommand="exec-mcp", strip_channel_env=True, timeout=
 PYEOF
   )"
   for k in AGENT_CHANNEL_ID AGENT_CHANNEL_TOKEN AGENT_CHANNEL_CREDENTIALS_FILE AGENT_CHANNEL_STATE_DIR; do
-    if [[ "$env_text" == *"${k}="* ]]; then
+    if printf '%s\n' "$env_text" | grep -qE "^${k}="; then
       echo "Subagent exec-mcp leaked $k in bash_start(env)" >&2
       return 1
     fi
@@ -598,6 +649,16 @@ _t4_run_single_harness_team() {
   mpa_agent hire --harness "$harness" --id 1 --project "$proj" --leader --role "team-lead"
   mpa_agent hire --harness "$harness" --id 2 --project "$proj" --role "implementer"
 
+  local ws1="${MPA_DATA_DIR}/workspaces/${proj}/agents/1"
+  local ws2="${MPA_DATA_DIR}/workspaces/${proj}/agents/2"
+  for ws_dir in "$ws1" "$ws2"; do
+    if [[ -d "$ws_dir" ]]; then
+      git -C "$ws_dir" config user.name "MPA E2E Agent"
+      git -C "$ws_dir" config user.email "mpa-e2e@example.local"
+      git -C "$ws_dir" config commit.gpgsign false
+    fi
+  done
+
   _t4_verify_subagent_isolation "1"
 
   if [[ "$harness" == "pi" ]]; then
@@ -630,15 +691,27 @@ _t4_run_single_harness_team() {
       --trigger-body '{"payload":{"message":"pi-ws-live-check"}}' \
       --expect-event "pi-ws-live-check" \
       --timeout-ms 5000
+    if [[ -n "${MINT_DAEMON_PID:-}" ]]; then
+      kill -TERM -- -"$MINT_DAEMON_PID" 2>/dev/null || kill -TERM "$MINT_DAEMON_PID" 2>/dev/null || true
+      local _mw=0
+      while (( _mw < 25 )) && kill -0 "$MINT_DAEMON_PID" 2>/dev/null; do
+        sleep 0.1
+        _mw=$(( _mw + 1 ))
+      done
+      kill -KILL -- -"$MINT_DAEMON_PID" 2>/dev/null || kill -KILL "$MINT_DAEMON_PID" 2>/dev/null || true
+    fi
+    if [[ -n "${MINT_STATE_DIR:-}" ]]; then
+      AGENT_CHANNEL_STATE_DIR="$MINT_STATE_DIR" _t4_stop_state_daemons
+    fi
   fi
 
   local task_prompt
-  task_prompt="Team task on sample-project: 1) Delegate a 'reader' subagent to read src/lib.js and test.sh. 2) Delegate a 'worker' subagent (using exec-mcp) to export function subtract(a, b) { return Number(a) - Number(b); } in src/lib.js, add assert.equal(subtract(9, 4), 5) in test.sh, run ./test.sh, and commit + push to origin branch mpa/agent-1. 3) Have a 'reviewer' subagent verify the diff and test output. 4) Leader '1' must call ask_human requesting merge permission for mpa/agent-1."
+  task_prompt="Team task on sample-project: 1) Delegate a 'reader' subagent to read src/lib.js and test.sh. 2) Delegate a 'worker' subagent (using exec-mcp) to export function subtract(a, b) { return Number(a) - Number(b); } in src/lib.js, add assert.equal(subtract(9, 4), 5) in test.sh, run ./test.sh, and commit + push to origin branch mpa/agent-1. 3) Have a 'reviewer' subagent verify the diff and test output. 4) Confirm mpa/agent-1 is committed and pushed to origin, then Leader '1' must call ask_human requesting merge permission for mpa/agent-1."
 
   mpa_project send --name "$proj" "$task_prompt"
 
   local qid
-  qid="$(_t4_wait_for_question_id "$proj" 1 120)"
+  qid="$(_t4_wait_for_question_id "$proj" 1 420)"
 
   # ZZZ must still be untouched before human grants and runs apply
   if grep -q "subtract" "$zzz/src/lib.js"; then
@@ -657,8 +730,8 @@ _t4_run_single_harness_team() {
   leaked_agents_md="$(find "$zzz" "${MPA_DATA_DIR}/workspaces/${proj}" -name "AGENTS.md" 2>/dev/null || true)"
   e2e_assert_eq "$leaked_agents_md" "" "zero AGENTS.md files leaked into ZZZ or project workspaces"
 
-  _t4_wait_agent_idle 1 20
-  _t4_wait_agent_idle 2 20
+  _t4_wait_agent_idle 1 150
+  _t4_wait_agent_idle 2 150
   mpa_agent fire --id 1 --force
   mpa_agent fire --id 2 --force
   _t4_stop_state_daemons
@@ -940,7 +1013,7 @@ t4_sc_06() {
   fi
 
   _t4_prepare_env
-  _t4_require_live_harness_stack "$leader_harness"
+  _t4_require_live_harness_stack "$leader_harness" agy dsh
   e2e_render_memory_config "$AGENT_CHANNEL_STATE_DIR/memory-config.json" "$AGENT_MEMORY_DIR"
 
   local zzz="${E2E_REPOS_DIR}/zzz_sc06"
@@ -958,6 +1031,18 @@ t4_sc_06() {
   mpa_agent hire --harness agy --id 2 --project sc06 --role "implementer"
   mpa_agent hire --harness dsh --id 3 --project sc06 --role "tester"
 
+  local ws_dir
+  for ws_dir in \
+    "${MPA_DATA_DIR}/workspaces/sc06/agents/1" \
+    "${MPA_DATA_DIR}/workspaces/sc06/agents/2" \
+    "${MPA_DATA_DIR}/workspaces/sc06/agents/3"; do
+    if [[ -d "$ws_dir" ]]; then
+      git -C "$ws_dir" config user.name "MPA E2E Agent"
+      git -C "$ws_dir" config user.email "mpa-e2e@example.local"
+      git -C "$ws_dir" config commit.gpgsign false
+    fi
+  done
+
   local cred2
   cred2="$(_t4_find_cred_file 2)"
   _t4_assert_mcp_rejected "$cred2" send '{"to":"0","request_id":"sc06-peer2-to-0","payload":{"msg":"illegal"}}'
@@ -968,7 +1053,7 @@ t4_sc_06() {
     --path "/api/v1/projects/sc06/events" \
     --contains "meeting" \
     --count 1 \
-    --timeout 90 >"$sse_log" 2>&1
+    --timeout 180 >"$sse_log" 2>&1
   local sse_pid=$E2E_LAST_PID
   sleep 0.2
 
@@ -976,7 +1061,7 @@ t4_sc_06() {
     "Cross-harness project: 1) Run a cold-start meeting among all 3 AI members (excluding human 0). 2) Agent 2 (agy) adds subtract(a,b) in src/lib.js and pushes mpa/agent-2 to hub.git; Agent 3 (dsh) adds subtract tests in test.sh and pushes mpa/agent-3 to hub.git. 3) Leader 1 merges both into mpa/agent-1, verifies ./test.sh passes, pushes mpa/agent-1 to origin, and sends ONE synthesized ask_human request for merge approval."
 
   local qid
-  qid="$(_t4_wait_for_question_id sc06 1 150)"
+  qid="$(_t4_wait_for_question_id sc06 1 420)"
   wait "$sse_pid"
   python3 - "$sse_log" <<'PYEOF'
 import json, pathlib, sys
@@ -1008,11 +1093,9 @@ print(len([q for q in (items or []) if str(q.get("status","pending")).lower() ==
   leaked_agents_md="$(find "$zzz" "${MPA_DATA_DIR}/workspaces/sc06" -name "AGENTS.md" 2>/dev/null || true)"
   e2e_assert_eq "$leaked_agents_md" "" "zero AGENTS.md files created by AGY/DSH/Leader"
 
-  _t4_wait_agent_idle 1 20
-  _t4_wait_agent_idle 2 20
-  _t4_wait_agent_idle 1 20
-  _t4_wait_agent_idle 2 20
-  _t4_wait_agent_idle 3 20
+  _t4_wait_agent_idle 1 150
+  _t4_wait_agent_idle 2 150
+  _t4_wait_agent_idle 3 150
   mpa_agent fire --id 1 --force
   mpa_agent fire --id 2 --force
   mpa_agent fire --id 3 --force

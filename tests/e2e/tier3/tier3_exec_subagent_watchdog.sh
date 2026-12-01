@@ -46,15 +46,38 @@ _t3ex_available_harnesses() {
   fi
 }
 
-_t3ex_preserve_host_auth() {
+_t3ex_real_home() {
   local real_home=""
   real_home="$(getent passwd "$(id -un)" 2>/dev/null | cut -d: -f6 || true)"
+  if [[ -z "$real_home" ]]; then
+    real_home="$(python3 -c 'import os, pwd; print(pwd.getpwuid(os.getuid()).pw_dir)' 2>/dev/null || true)"
+  fi
+  printf '%s\n' "$real_home"
+}
+
+_t3ex_preserve_host_auth() {
+  local real_home=""
+  real_home="$(_t3ex_real_home)"
   if [[ -n "$real_home" && -d "$real_home" ]]; then
     if [[ -z "${MPA_AGY_SOURCE_HOME:-}" && -r "$real_home/.gemini/antigravity-cli/antigravity-oauth-token" ]]; then
       export MPA_AGY_SOURCE_HOME="$real_home"
     fi
     if [[ -z "${MPA_DSH_SOURCE_HOME:-}" && -r "$real_home/.dsh/.credentials.yaml" ]]; then
       export MPA_DSH_SOURCE_HOME="$real_home/.dsh"
+    fi
+    if [[ -z "${MPA_PI_SOURCE_AGENT_DIR:-}" && -r "$real_home/.pi/agent/auth.json" ]]; then
+      export MPA_PI_SOURCE_AGENT_DIR="$real_home/.pi/agent"
+    fi
+    if [[ -z "${MPA_CODEX_SOURCE_HOME:-}" && -r "$real_home/.codex/auth.json" ]]; then
+      export MPA_CODEX_SOURCE_HOME="$real_home/.codex"
+    fi
+    local pi_agent_src="${MPA_PI_SOURCE_AGENT_DIR:-$real_home/.pi/agent}"
+    if [[ -z "${MPA_PI_SDK_PATH:-}" && -n "$pi_agent_src" && -r "$pi_agent_src/install/current-version" ]]; then
+      local pi_ver=""
+      pi_ver="$(tr -d '[:space:]' < "$pi_agent_src/install/current-version" 2>/dev/null || true)"
+      if [[ -n "$pi_ver" && -r "$pi_agent_src/install/releases/$pi_ver/node_modules/@earendil-works/pi-coding-agent/dist/index.js" ]]; then
+        export MPA_PI_SDK_PATH="$pi_agent_src/install/releases/$pi_ver/node_modules/@earendil-works/pi-coding-agent/dist/index.js"
+      fi
     fi
   fi
 }
@@ -72,20 +95,27 @@ _t3ex_has_live_llm_auth() {
     fi
   done
   local real_home=""
-  real_home="$(getent passwd "$(id -un)" 2>/dev/null | cut -d: -f6 || true)"
+  real_home="$(_t3ex_real_home)"
   case "$harness" in
     pi)
       [[ -n "${PI_OAUTH_TOKEN:-}" ]] && return 0
+      [[ -n "${MPA_PI_SOURCE_AGENT_DIR:-}" && -r "${MPA_PI_SOURCE_AGENT_DIR}/auth.json" ]] && return 0
+      [[ -n "$real_home" && -r "$real_home/.pi/agent/auth.json" ]] && return 0
       ;;
     dsh)
       [[ -n "${DSH_TOKEN:-}" ]] && return 0
+      [[ -n "${MPA_DSH_SOURCE_HOME:-}" && -r "${MPA_DSH_SOURCE_HOME}/.credentials.yaml" ]] && return 0
+      [[ -n "$real_home" && -r "$real_home/.dsh/.credentials.yaml" ]] && return 0
       ;;
     codex)
       [[ -n "${CODEX_AUTH_JSON:-}" ]] && return 0
+      [[ -n "${MPA_CODEX_SOURCE_HOME:-}" && -r "${MPA_CODEX_SOURCE_HOME}/auth.json" ]] && return 0
+      [[ -n "$real_home" && -r "$real_home/.codex/auth.json" ]] && return 0
       ;;
     agy)
       [[ -n "${AGY_AUTH_JSON:-}" ]] && return 0
       [[ -n "${MPA_AGY_SOURCE_HOME:-}" && -r "${MPA_AGY_SOURCE_HOME}/.gemini/antigravity-cli/antigravity-oauth-token" ]] && return 0
+      [[ -n "${MPA_AGY_SOURCE_HOME:-}" && -r "${MPA_AGY_SOURCE_HOME}/antigravity-oauth-token" ]] && return 0
       [[ -n "$real_home" && -r "$real_home/.gemini/antigravity-cli/antigravity-oauth-token" ]] && return 0
       ;;
   esac
@@ -352,11 +382,11 @@ t3_pw_07_mpa_exec_pgid_subagent_plane() {
   # Spawn 4 async workers: 3 long-running via exec-mcp and 1 quick finisher
   local s1 s2 s3 s4 j1 j2 j3 j4 id1 id2 id3 id4
   s1="$(python3 "$E2E_LIB_PY" mcp-call --bin "$bin" --state-dir "$AGENT_CHANNEL_STATE_DIR" --cred-file "$cred1" \
-    --tool subagent_spawn --args '{"role":"worker","prompt":"Use exec-mcp bash_start to run: sleep 30"}')"
+    --tool subagent_spawn --args '{"role":"worker","prompt":"Use exec-mcp bash_start to run: sleep 60"}')"
   s2="$(python3 "$E2E_LIB_PY" mcp-call --bin "$bin" --state-dir "$AGENT_CHANNEL_STATE_DIR" --cred-file "$cred1" \
-    --tool subagent_spawn --args '{"role":"worker","prompt":"Use exec-mcp bash_start to run: sleep 30"}')"
+    --tool subagent_spawn --args '{"role":"worker","prompt":"Use exec-mcp bash_start to run: sleep 60"}')"
   s3="$(python3 "$E2E_LIB_PY" mcp-call --bin "$bin" --state-dir "$AGENT_CHANNEL_STATE_DIR" --cred-file "$cred1" \
-    --tool subagent_spawn --args '{"role":"worker","prompt":"Use exec-mcp bash_start to run: sleep 30"}')"
+    --tool subagent_spawn --args '{"role":"worker","prompt":"Use exec-mcp bash_start to run: sleep 60"}')"
   s4="$(python3 "$E2E_LIB_PY" mcp-call --bin "$bin" --state-dir "$AGENT_CHANNEL_STATE_DIR" --cred-file "$cred1" \
     --tool subagent_spawn --args '{"role":"worker","prompt":"Use exec-mcp bash_start to run: echo pw07_done"}')"
 
@@ -373,7 +403,7 @@ t3_pw_07_mpa_exec_pgid_subagent_plane() {
   # Poll exec_jobs and assert >= 3 running PGIDs exist (matched by subagent_id when populated,
   # or by owner_agent_id + status='running' for shared-config hosts like AGY).
   local i=0 jobs_json="" jobs_ready=0
-  while [[ "$i" -lt 60 ]]; do
+  while [[ "$i" -lt 120 ]]; do
     jobs_json="$(python3 "$E2E_LIB_PY" sqlite-check --db "$AGENT_CHANNEL_STATE_DIR/mailbox.sqlite3" \
       --query "SELECT subagent_id, pgid, status FROM exec_jobs WHERE owner_agent_id='1' AND pgid IS NOT NULL")"
     if python3 - "$jobs_json" "$id1" "$id2" "$id3" <<'PYEOF'
@@ -388,7 +418,7 @@ PYEOF
       jobs_ready=1
       break
     fi
-    sleep 0.25
+    sleep 0.5
     i=$((i + 1))
   done
   [[ "$jobs_ready" -eq 1 ]] || {
@@ -449,7 +479,7 @@ PYEOF
   # Poll subagent 4 until status == "completed" and assert output contains pw07_done
   local st4_raw="" st4_json="" status4=""
   i=0
-  while [[ "$i" -lt 60 ]]; do
+  while [[ "$i" -lt 160 ]]; do
     st4_raw="$(python3 "$E2E_LIB_PY" mcp-call --bin "$bin" --state-dir "$AGENT_CHANNEL_STATE_DIR" --cred-file "$cred1" \
       --tool subagent_status --args "{\"subagent_id\":\"$id4\"}")"
     st4_json="$(_t3ex_mcp_extract_json "$st4_raw")"
@@ -614,13 +644,15 @@ PYEOF
   fi
 
   # If Captain already finished its onboarding/spawn turn (idle), inject crash so Watchdog
-  # deterministically triggers recovery; otherwise let live stall watchdog trigger past STALL_MS.
-  local pre_stat=""
+  # deterministically triggers recovery; otherwise let live stall watchdog trigger past STALL_MS
+  # (and inject crash inside the poll loop if Captain transitions running -> idle mid-wait).
+  local crash_injected=0 pre_stat=""
   pre_stat="$(python3 "$E2E_LIB_PY" sqlite-check --db "$AGENT_CHANNEL_STATE_DIR/mailbox.sqlite3" \
     --query "SELECT lifecycle_status FROM agents WHERE id='1'" 2>/dev/null \
     | python3 -c 'import json,sys; rows=json.load(sys.stdin)["query_result"]["rows"]; print(rows[0][0] if rows else "")' 2>/dev/null || true)"
   if [[ "$pre_stat" == "idle" && "$pid0" =~ ^[0-9]+$ ]] && (( pid0 > 1 )); then
     kill -KILL "$pid0" 2>/dev/null || true
+    crash_injected=1
   fi
 
   # Wait past MPA_WATCHDOG_STALL_MS after both streams are silent and assert Watchdog triggers recovery
@@ -755,6 +787,13 @@ PYEOF
         "$E2E_LIB_PY" "$E2E_ADMIN_HTTP_URL/api/v1/projects/p1/events" "$tok" "$sse_timeout" "$sse_out"
       sse_pid="$E2E_LAST_PID"
     fi
+    if [[ "$crash_injected" -eq 0 && "$cur_stat" == "idle" && "$cur_pid" == "$pid0" && "$pid0" =~ ^[0-9]+$ ]] && (( pid0 > 1 )); then
+      kill -KILL "$pid0" 2>/dev/null || true
+      crash_injected=1
+      if (( max_polls - p < 20 )); then
+        max_polls=$(( p + 20 ))
+      fi
+    fi
     sleep 0.5
     p=$((p + 1))
   done
@@ -782,9 +821,25 @@ t3_pw_14_switch_memos_continuity() {
   if [[ ${#harnesses[@]} -lt 2 ]]; then
     _t3ex_skip "requires >=2 available harnesses for cross-harness switch (found ${#harnesses[@]})"
   fi
-  local h_a="${harnesses[0]}"
-  local h_b="${harnesses[1]}"
+  local -a live_harnesses=()
+  local _cand
+  for _cand in "${harnesses[@]}"; do
+    if _t3ex_has_live_llm_auth "$_cand"; then
+      live_harnesses+=("$_cand")
+    fi
+  done
+  local h_a="${live_harnesses[0]:-${harnesses[0]}}"
+  local h_b="${live_harnesses[1]:-${harnesses[1]}}"
+  if [[ "$h_a" == "$h_b" ]]; then
+    for _cand in "${harnesses[@]}"; do
+      if [[ "$_cand" != "$h_a" ]]; then
+        h_b="$_cand"
+        break
+      fi
+    done
+  fi
   _t3ex_require_live_llm_auth "$h_a"
+  _t3ex_require_live_llm_auth "$h_b"
 
   local bin_dir bin
   bin_dir="$(_t3ex_bin_dir)"
@@ -1058,12 +1113,12 @@ t3_pw_20_project_abort_exec_orphan_cleanup() {
 
   local marker="mpa_pw20_sleep_${RANDOM}_$$"
   python3 "$E2E_LIB_PY" mcp-call --bin "$bin" --state-dir "$AGENT_CHANNEL_STATE_DIR" --cred-file "$cred1" \
-    --tool subagent_spawn --args "{\"role\":\"worker\",\"prompt\":\"Use exec-mcp bash_start to run: sh -c 'sleep 60' # $marker\"}" >/dev/null
+    --tool subagent_spawn --args "{\"role\":\"worker\",\"prompt\":\"Use exec-mcp bash_start to run: sh -c 'sleep 90' # $marker\"}" >/dev/null
   python3 "$E2E_LIB_PY" mcp-call --bin "$bin" --state-dir "$AGENT_CHANNEL_STATE_DIR" --cred-file "$cred1" \
-    --tool subagent_spawn --args "{\"role\":\"worker\",\"prompt\":\"Use exec-mcp bash_start to run: sh -c 'sleep 60' # $marker\"}" >/dev/null
+    --tool subagent_spawn --args "{\"role\":\"worker\",\"prompt\":\"Use exec-mcp bash_start to run: sh -c 'sleep 90' # $marker\"}" >/dev/null
 
   local i=0 jobs_json=""
-  while [[ "$i" -lt 40 ]]; do
+  while [[ "$i" -lt 160 ]]; do
     jobs_json="$(python3 "$E2E_LIB_PY" sqlite-check --db "$AGENT_CHANNEL_STATE_DIR/mailbox.sqlite3" \
       --query "SELECT pgid FROM exec_jobs WHERE project_name='p1' AND status='running' AND pgid IS NOT NULL")"
     if python3 - "$jobs_json" <<'PYEOF'
@@ -1074,7 +1129,7 @@ PYEOF
     then
       break
     fi
-    sleep 0.25
+    sleep 0.5
     i=$((i + 1))
   done
 

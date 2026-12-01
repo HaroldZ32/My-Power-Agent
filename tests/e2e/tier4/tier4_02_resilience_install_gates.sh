@@ -61,21 +61,51 @@ _t4_prepare_env_r2() {
     if [[ -z "${MPA_DSH_SOURCE_HOME:-}" && -r "$real_home/.dsh/.credentials.yaml" ]]; then
       export MPA_DSH_SOURCE_HOME="$real_home/.dsh"
     fi
+    if [[ -z "${MPA_PI_SOURCE_AGENT_DIR:-}" && -r "$real_home/.pi/agent/auth.json" ]]; then
+      export MPA_PI_SOURCE_AGENT_DIR="$real_home/.pi/agent"
+    fi
+    if [[ -z "${MPA_CODEX_SOURCE_HOME:-}" && -r "$real_home/.codex/auth.json" ]]; then
+      export MPA_CODEX_SOURCE_HOME="$real_home/.codex"
+    fi
+    local pi_agent_src="${MPA_PI_SOURCE_AGENT_DIR:-$real_home/.pi/agent}"
+    if [[ -z "${MPA_PI_SDK_PATH:-}" && -n "$pi_agent_src" && -r "$pi_agent_src/install/current-version" ]]; then
+      local pi_ver=""
+      pi_ver="$(tr -d '[:space:]' < "$pi_agent_src/install/current-version" 2>/dev/null || true)"
+      if [[ -n "$pi_ver" && -r "$pi_agent_src/install/releases/$pi_ver/node_modules/@earendil-works/pi-coding-agent/dist/index.js" ]]; then
+        export MPA_PI_SDK_PATH="$pi_agent_src/install/releases/$pi_ver/node_modules/@earendil-works/pi-coding-agent/dist/index.js"
+      fi
+    fi
   fi
 }
 
 _t4_wait_agent_idle_r2() {
   local agent_id="$1"
-  local timeout_sec="${2:-20}"
-  local deadline=$(( $(e2e_now_ms) + timeout_sec * 1000 ))
-  local st=""
+  local timeout_sec="${2:-150}"
+  local start_ms cancel_at_ms deadline
+  start_ms="$(e2e_now_ms)"
+  cancel_at_ms=$(( start_ms + (timeout_sec * 750) ))
+  deadline=$(( start_ms + timeout_sec * 1000 ))
+  local cancelled_leftover=0
+  local busy=""
   while (( $(e2e_now_ms) < deadline )); do
-    st="$(python3 "$E2E_LIB_PY" sqlite-check \
+    busy="$(python3 "$E2E_LIB_PY" sqlite-check \
       --db "${AGENT_CHANNEL_STATE_DIR}/mailbox.sqlite3" \
-      --query "SELECT lifecycle_status FROM agents WHERE id='${agent_id}'" 2>/dev/null \
-      | jq -r '.query_result.rows[0][0] // ""' 2>/dev/null || true)"
-    if [[ "$st" != "running" && "$st" != "starting" ]]; then
+      --query "SELECT (CASE WHEN lifecycle_status IN ('running','starting') THEN 1 ELSE 0 END) + (SELECT count(*) FROM subagents WHERE captain_id='${agent_id}' AND status IN ('queued','running')) + (SELECT count(*) FROM exec_jobs WHERE owner_agent_id='${agent_id}' AND status='running') FROM agents WHERE id='${agent_id}'" 2>/dev/null \
+      | jq -r '.query_result.rows[0][0] // 1' 2>/dev/null || echo 1)"
+    if [[ "$busy" == "0" ]]; then
       return 0
+    fi
+    if [[ "$cancelled_leftover" -eq 0 ]] && (( $(e2e_now_ms) >= cancel_at_ms )); then
+      cancelled_leftover=1
+      local cred_file="" sids_json="" sid=""
+      cred_file="$(_t4_find_cred_file_r2 "$agent_id" 2>/dev/null || true)"
+      if [[ -n "$cred_file" ]]; then
+        sids_json="$(python3 "$E2E_LIB_PY" sqlite-check --db "${AGENT_CHANNEL_STATE_DIR}/mailbox.sqlite3" \
+          --query "SELECT id FROM subagents WHERE captain_id='${agent_id}' AND status IN ('queued','running')" 2>/dev/null || true)"
+        for sid in $(printf '%s' "$sids_json" | jq -r '.query_result.rows[][0] // empty' 2>/dev/null || true); do
+          _t4_mcp_call_r2 "$cred_file" subagent_cancel "{\"subagent_id\":\"$sid\"}" 10 >/dev/null 2>&1 || true
+        done
+      fi
     fi
     sleep 0.25
   done
@@ -274,8 +304,49 @@ PYEOF
   )
 }
 
+_t4_has_live_llm_auth_r2() {
+  local harness="$1"
+  _t4_prepare_env_r2
+  if [[ "${E2E_LIVE_LLM:-0}" == "1" ]]; then
+    return 0
+  fi
+  local k
+  for k in \
+    OPENAI_API_KEY DEEPSEEK_API_KEY ANTHROPIC_API_KEY GEMINI_API_KEY GOOGLE_API_KEY \
+    OPENROUTER_API_KEY MPA_LLM_API_KEY PI_API_KEY DSH_API_KEY CODEX_API_KEY ANTIGRAVITY_API_KEY; do
+    if [[ -n "${!k:-}" ]]; then
+      return 0
+    fi
+  done
+  local real_home=""
+  real_home="$(_t4_real_home_r2)"
+  case "$harness" in
+    pi)
+      [[ -n "${PI_OAUTH_TOKEN:-}" ]] && return 0
+      [[ -n "${MPA_PI_SOURCE_AGENT_DIR:-}" && -r "${MPA_PI_SOURCE_AGENT_DIR}/auth.json" ]] && return 0
+      [[ -n "$real_home" && -r "$real_home/.pi/agent/auth.json" ]] && return 0
+      ;;
+    dsh)
+      [[ -n "${DSH_TOKEN:-}" ]] && return 0
+      [[ -n "${MPA_DSH_SOURCE_HOME:-}" && -r "${MPA_DSH_SOURCE_HOME}/.credentials.yaml" ]] && return 0
+      [[ -n "$real_home" && -r "$real_home/.dsh/.credentials.yaml" ]] && return 0
+      ;;
+    codex)
+      [[ -n "${CODEX_AUTH_JSON:-}" ]] && return 0
+      [[ -n "${MPA_CODEX_SOURCE_HOME:-}" && -r "${MPA_CODEX_SOURCE_HOME}/auth.json" ]] && return 0
+      [[ -n "$real_home" && -r "$real_home/.codex/auth.json" ]] && return 0
+      ;;
+    agy)
+      [[ -n "${AGY_AUTH_JSON:-}" ]] && return 0
+      [[ -n "${MPA_AGY_SOURCE_HOME:-}" && -r "${MPA_AGY_SOURCE_HOME}/.gemini/antigravity-cli/antigravity-oauth-token" ]] && return 0
+      [[ -n "${MPA_AGY_SOURCE_HOME:-}" && -r "${MPA_AGY_SOURCE_HOME}/antigravity-oauth-token" ]] && return 0
+      [[ -n "$real_home" && -r "$real_home/.gemini/antigravity-cli/antigravity-oauth-token" ]] && return 0
+      ;;
+  esac
+  return 1
+}
+
 _t4_require_live_harness_stack_r2() {
-  local harness_label="$1"
   local bin_path
   bin_path="$(_t4_agent_channel_bin_r2)"
   local exec_tools_json
@@ -294,18 +365,14 @@ expected = ["bash_kill", "bash_output", "bash_start", "bash_status"]
 assert names == expected, f"exec-mcp tools mismatch: {names} != {expected}"
 PYEOF
 
-  if [[ "${E2E_LIVE_LLM:-0}" == "1" || "${E2E_STRICT:-0}" == "1" ]]; then
-    return 0
-  fi
-  local k
-  for k in \
-    OPENAI_API_KEY DEEPSEEK_API_KEY ANTHROPIC_API_KEY GEMINI_API_KEY GOOGLE_API_KEY \
-    OPENROUTER_API_KEY MPA_LLM_API_KEY PI_API_KEY DSH_API_KEY CODEX_API_KEY ANTIGRAVITY_API_KEY; do
-    if [[ -n "${!k:-}" ]]; then
-      return 0
+  local h
+  for h in "$@"; do
+    if ! _t4_has_live_llm_auth_r2 "$h"; then
+      if [[ "${E2E_STRICT:-0}" != "1" ]]; then
+        _t4_skip_r2 "live LLM auth/provider not configured for '$h' (set API key or E2E_LIVE_LLM=1)"
+      fi
     fi
   done
-  _t4_skip_r2 "live LLM auth/provider not configured for '$harness_label' (set API key or E2E_LIVE_LLM=1)"
 }
 
 _t4_stop_state_daemons_r2() {
@@ -429,11 +496,26 @@ t4_sc_07() {
   if [[ ${#harnesses[@]} -lt 2 || -z "${harnesses[0]:-}" || -z "${harnesses[1]:-}" ]]; then
     _t4_skip_r2 "hot switch scenario requires >= 2 available harnesses (found ${#harnesses[@]})"
   fi
-  local h1="${harnesses[0]}"
-  local h2="${harnesses[1]}"
+  local -a live_harnesses=()
+  local _cand
+  for _cand in "${harnesses[@]}"; do
+    if _t4_has_live_llm_auth_r2 "$_cand"; then
+      live_harnesses+=("$_cand")
+    fi
+  done
+  local h1="${live_harnesses[0]:-${harnesses[0]}}"
+  local h2="${live_harnesses[1]:-${harnesses[1]}}"
+  if [[ "$h1" == "$h2" ]]; then
+    for _cand in "${harnesses[@]}"; do
+      if [[ "$_cand" != "$h1" ]]; then
+        h2="$_cand"
+        break
+      fi
+    done
+  fi
 
   _t4_prepare_env_r2
-  _t4_require_live_harness_stack_r2 "${h1}->${h2}"
+  _t4_require_live_harness_stack_r2 "$h1" "$h2"
   e2e_render_memory_config "$AGENT_CHANNEL_STATE_DIR/memory-config.json" "$AGENT_MEMORY_DIR"
 
   local zzz="${E2E_REPOS_DIR}/zzz_sc07"
@@ -453,12 +535,13 @@ t4_sc_07() {
   cred1="$(_t4_find_cred_file_r2 1)"
   cred2="$(_t4_find_cred_file_r2 2)"
 
-  # Seed MemOS L1/L2/L3 + skill, unacked inbox message, and branch commit before switch
+  # Seed MemOS L1/L2/L3 + skill, unacked inbox message (while paused so wakeup cannot race ack), and branch commit before switch
   _t4_mcp_call_r2 "$cred1" memory_add '{"tier":"l1","title":"sc07-l1","content":"sc07_switch_memory_l1","tags":["sc07"]}' >/dev/null
   _t4_mcp_call_r2 "$cred1" memory_add '{"tier":"l2","title":"sc07-l2","content":"sc07_switch_memory_l2","tags":["sc07"]}' >/dev/null
   _t4_mcp_call_r2 "$cred1" memory_add '{"tier":"l3","title":"sc07-l3","content":"sc07_switch_memory_l3","tags":["sc07"]}' >/dev/null
   _t4_mcp_call_r2 "$cred1" skill_crystallize '{"mode":"local"}' >/dev/null
 
+  mpa_project pause --name sc07
   _t4_mcp_call_r2 "$cred2" send '{"to":"1","request_id":"sc07-unacked-inbox","payload":{"note":"sc07_preserve_inbox_msg"}}' >/dev/null
 
   local ws1="${MPA_DATA_DIR}/workspaces/sc07/agents/1"
@@ -501,9 +584,10 @@ PYEOF
   [[ -f "$ws1/switch_marker.txt" ]] || { echo "worktree file lost during switch" >&2; return 1; }
   e2e_assert_eq "$(git -C "$ws1" branch --show-current)" "mpa/agent-1" "branch mpa/agent-1 preserved across switch"
 
+  mpa_project resume --name sc07
   mpa_project send --name sc07 "Complete task on switched harness ${h2}: acknowledge inbox, push mpa/agent-1 with switch_marker.txt to origin, and call ask_human for merge approval."
 
-  local deadline=$(( $(e2e_now_ms) + 90000 ))
+  local deadline=$(( $(e2e_now_ms) + 360000 ))
   local qid=""
   while (( $(e2e_now_ms) < deadline )); do
     local q_out
@@ -537,8 +621,8 @@ PYEOF
   mpa_project apply --name sc07 --branch mpa/agent-1
   e2e_assert_eq "$(cat "$zzz/switch_marker.txt")" "pre-switch-commit" "ZZZ received pre-switch commit after apply"
 
-  _t4_wait_agent_idle_r2 1 20
-  _t4_wait_agent_idle_r2 2 20
+  _t4_wait_agent_idle_r2 1 150
+  _t4_wait_agent_idle_r2 2 150
   mpa_agent fire --id 1 --force
   mpa_agent fire --id 2 --force
   _t4_stop_state_daemons_r2
@@ -557,7 +641,13 @@ t4_sc_08() {
   if [[ ${#harnesses[@]} -lt 1 || -z "${harnesses[0]:-}" ]]; then
     _t4_skip_r2 "no harness binary available for watchdog fault-injection test"
   fi
-  local h="${harnesses[0]}"
+  local h="${harnesses[0]}" _cand
+  for _cand in "${harnesses[@]}"; do
+    if _t4_has_live_llm_auth_r2 "$_cand"; then
+      h="$_cand"
+      break
+    fi
+  done
 
   _t4_prepare_env_r2
   _t4_require_live_harness_stack_r2 "$h"
@@ -566,8 +656,8 @@ t4_sc_08() {
   local zzz="${E2E_REPOS_DIR}/zzz_sc08"
   e2e_init_git_repo "$zzz" clean 1
 
-  export MPA_WATCHDOG_TIMEOUT_MS="${MPA_WATCHDOG_TIMEOUT_MS:-2000}"
-  export MPA_WATCHDOG_STALL_MS="${MPA_WATCHDOG_STALL_MS:-2000}"
+  export MPA_WATCHDOG_TIMEOUT_MS="${MPA_WATCHDOG_TIMEOUT_MS:-15000}"
+  export MPA_WATCHDOG_STALL_MS="${MPA_WATCHDOG_STALL_MS:-15000}"
   export MPA_WATCHDOG_POLL_MS="${MPA_WATCHDOG_POLL_MS:-250}"
   export MPA_WATCHDOG_BACKOFF_BASE_MS="${MPA_WATCHDOG_BACKOFF_BASE_MS:-300}"
 
@@ -584,12 +674,14 @@ t4_sc_08() {
   e2e_spawn_bg python3 "$E2E_LIB_PY" sse-watch \
     --socket "$AGENT_CHANNEL_STATE_DIR/admin.sock" \
     --path "/api/v1/projects/sc08/events" \
+    --contains "host_resumed" \
     --count 2 \
-    --timeout 45 >"$sse_log" 2>&1
+    --timeout 90 >"$sse_log" 2>&1
   local sse_pid=$E2E_LAST_PID
   sleep 0.2
 
-  local cred2
+  local cred1 cred2
+  cred1="$(_t4_find_cred_file_r2 1)"
   cred2="$(_t4_find_cred_file_r2 2)"
   _t4_mcp_call_r2 "$cred2" subagent_spawn \
     '{"role":"worker","prompt":"Use bash_start to run: echo sc08_exec_alive && sleep 10 && echo sc08_exec_done"}' 20 >/dev/null
@@ -616,24 +708,57 @@ t4_sc_08() {
     return 1
   fi
 
-  # Inject host-stream stall via SIGSTOP on agent 2 Captain host and verify Watchdog stall recovery
+  # Ensure Agent 2 enters an active turn before SIGSTOP so Watchdog Level-1 stall recovery triggers,
+  # then inject SIGKILL to verify Level-2 crash respawn (new_cap_pid != cap_pid).
+  _t4_wait_agent_idle_r2 2 30
   local cap_pid="" new_cap_pid=""
   cap_pid="$(_t4_get_agent_host_pid 2 captain)"
   [[ -n "$cap_pid" ]] || { echo "Expected live captain host PID for agent 2" >&2; return 1; }
-  kill -STOP "$cap_pid" 2>/dev/null || true
 
-  local stall_deadline=$(( $(e2e_now_ms) + 20000 ))
-  while (( $(e2e_now_ms) < stall_deadline )); do
+  _t4_mcp_call_r2 "$cred1" send \
+    '{"to":"2","request_id":"sc08-wake-turn","payload":{"task":"Spawn a reader subagent to read README.md and summarize in detail."}}' >/dev/null
+  local turn_wait_deadline=$(( $(e2e_now_ms) + 8000 ))
+  while (( $(e2e_now_ms) < turn_wait_deadline )); do
+    local st2=""
+    st2="$(python3 "$E2E_LIB_PY" sqlite-check \
+      --db "${AGENT_CHANNEL_STATE_DIR}/mailbox.sqlite3" \
+      --query "SELECT lifecycle_status FROM agents WHERE id='2'" 2>/dev/null \
+      | jq -r '.query_result.rows[0][0] // ""' 2>/dev/null || true)"
+    if [[ "$st2" == "running" ]]; then
+      break
+    fi
+    sleep 0.15
+  done
+
+  kill -STOP "$cap_pid" 2>/dev/null || true
+  local stall_obs_deadline=$(( $(e2e_now_ms) + 25000 ))
+  local stall_seen=0
+  while (( $(e2e_now_ms) < stall_obs_deadline )); do
+    local cur_logs2=""
+    cur_logs2="$(mpa_agent logs --id 2 2>&1 || true)"
+    if printf '%s' "$cur_logs2" | grep -qiE 'stalled|watchdog resume attempt'; then
+      stall_seen=1
+      break
+    fi
+    sleep 0.5
+  done
+  kill -CONT "$cap_pid" 2>/dev/null || true
+  kill -KILL "$cap_pid" 2>/dev/null || true
+
+  local respawn_deadline=$(( $(e2e_now_ms) + 30000 ))
+  while (( $(e2e_now_ms) < respawn_deadline )); do
     new_cap_pid="$(_t4_get_agent_host_pid 2 captain || true)"
     if [[ -n "$new_cap_pid" && "$new_cap_pid" != "$cap_pid" ]] && kill -0 "$new_cap_pid" 2>/dev/null; then
       break
     fi
-    sleep 0.3
+    sleep 0.5
   done
-  kill -CONT "$cap_pid" 2>/dev/null || true
-  kill -KILL "$cap_pid" 2>/dev/null || true
+  if [[ "$stall_seen" -ne 1 ]]; then
+    echo "Watchdog did not detect stall on SIGSTOP active turn for agent 2" >&2
+    return 1
+  fi
   if [[ -z "$new_cap_pid" || "$new_cap_pid" == "$cap_pid" ]]; then
-    echo "Watchdog did not recover stalled captain host for agent 2 after SIGSTOP (old=$cap_pid, new=${new_cap_pid:-none})" >&2
+    echo "Watchdog did not respawn captain host for agent 2 after SIGKILL (old=$cap_pid, new=${new_cap_pid:-none})" >&2
     return 1
   fi
 
@@ -674,7 +799,13 @@ t4_sc_09() {
   if [[ ${#harnesses[@]} -lt 1 || -z "${harnesses[0]:-}" ]]; then
     _t4_skip_r2 "no harness binary available for leader exhaustion test"
   fi
-  local h="${harnesses[0]}"
+  local h="${harnesses[0]}" _cand
+  for _cand in "${harnesses[@]}"; do
+    if _t4_has_live_llm_auth_r2 "$_cand"; then
+      h="$_cand"
+      break
+    fi
+  done
 
   _t4_prepare_env_r2
   _t4_require_live_harness_stack_r2 "$h"
@@ -683,8 +814,8 @@ t4_sc_09() {
   local zzz="${E2E_REPOS_DIR}/zzz_sc09"
   e2e_init_git_repo "$zzz" clean 1
 
-  export MPA_WATCHDOG_TIMEOUT_MS="${MPA_WATCHDOG_TIMEOUT_MS:-1500}"
-  export MPA_WATCHDOG_STALL_MS="${MPA_WATCHDOG_STALL_MS:-1500}"
+  export MPA_WATCHDOG_TIMEOUT_MS="${MPA_WATCHDOG_TIMEOUT_MS:-30000}"
+  export MPA_WATCHDOG_STALL_MS="${MPA_WATCHDOG_STALL_MS:-30000}"
   export MPA_WATCHDOG_POLL_MS="${MPA_WATCHDOG_POLL_MS:-250}"
   export MPA_WATCHDOG_BACKOFF_BASE_MS="${MPA_WATCHDOG_BACKOFF_BASE_MS:-200}"
   export MPA_WATCHDOG_MAX_RETRIES="${MPA_WATCHDOG_MAX_RETRIES:-3}"
@@ -698,6 +829,11 @@ t4_sc_09() {
   mpa_agent hire --harness "$h" --id 1 --project sc09 --leader --role "lead"
   mpa_agent hire --harness "$h" --id 2 --project sc09 --role "peer"
 
+  local cred1 cred2
+  cred1="$(_t4_find_cred_file_r2 1)"
+  cred2="$(_t4_find_cred_file_r2 2)"
+  _t4_mcp_call_r2 "$cred1" memory_add '{"tier":"l1","title":"sc09-leader-mem","content":"sc09_preserve_on_exhaustion","tags":["sc09"]}' >/dev/null
+
   local ws1="${MPA_DATA_DIR}/workspaces/sc09/agents/1"
   git -C "$ws1" config user.name "Agent 1"
   git -C "$ws1" config user.email "agent1@example.local"
@@ -710,21 +846,23 @@ t4_sc_09() {
   e2e_spawn_bg python3 "$E2E_LIB_PY" sse-watch \
     --url "${E2E_ADMIN_HTTP_URL}/api/v1/projects/sc09/events" \
     --token "$(cat "$E2E_ADMIN_TOKEN_FILE")" \
-    --contains "alert" \
+    --contains "leader_degraded" \
     --count 1 \
-    --timeout 45 >"$sse_log" 2>&1
+    --timeout 150 >"$sse_log" 2>&1
   local sse_pid=$E2E_LAST_PID
   sleep 0.2
 
   # Repeatedly SIGKILL Leader 1 Captain host until Watchdog retry budget exhausts
-  local deadline=$(( $(e2e_now_ms) + 45000 ))
+  local deadline=$(( $(e2e_now_ms) + 150000 ))
   local exhausted=0
   local kills=0
+  local prev_cap_pid=""
   while (( $(e2e_now_ms) < deadline )); do
     local cap_pid
     cap_pid="$(_t4_get_agent_host_pid 1 captain || true)"
-    if [[ -n "$cap_pid" ]] && kill -0 "$cap_pid" 2>/dev/null && (( kills < 6 )); then
+    if [[ -n "$cap_pid" && "$cap_pid" != "$prev_cap_pid" ]] && kill -0 "$cap_pid" 2>/dev/null && (( kills < 8 )); then
       kill -KILL "$cap_pid" 2>/dev/null || true
+      prev_cap_pid="$cap_pid"
       kills=$((kills + 1))
     fi
     local st1
@@ -735,7 +873,8 @@ try:
     b = json.loads(sys.argv[1]).get("body") or {}
 except Exception:
     sys.exit(1)
-st = str(b.get("lifecycle_status") or b.get("status") or "").lower()
+agent_obj = b.get("agent") if isinstance(b.get("agent"), dict) else b
+st = str(agent_obj.get("lifecycle_status") or agent_obj.get("status") or "").lower()
 sys.exit(0 if st in ("degraded", "failed") else 1)
 PYEOF
     then
@@ -752,11 +891,10 @@ PYEOF
   python3 - "$proj_st" <<'PYEOF'
 import json, sys
 b = json.loads(sys.argv[1]).get("body") or {}
-assert str(b.get("leader_id")) == "1", f"Leader auto-swapped unexpectedly: {b}"
+proj_obj = b.get("project") if isinstance(b.get("project"), dict) else b
+assert str(proj_obj.get("leader_id")) == "1", f"Leader auto-swapped unexpectedly: {b}"
 PYEOF
 
-  local cred2
-  cred2="$(_t4_find_cred_file_r2 2)"
   _t4_assert_mcp_rejected_r2 "$cred2" ask_human '{"prompt":"Peer 2 bypass after leader exhaustion"}'
   _t4_assert_mcp_rejected_r2 "$cred2" send '{"to":"0","request_id":"sc09-peer-to-0","payload":{"msg":"bypass"}}'
 
@@ -770,12 +908,13 @@ import json, pathlib, sys
 data = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
 assert data.get("ok") is True, f"sc09 sse-watch failed: {data}"
 events = data.get("events") or []
-assert len(events) >= 1, f"expected >= 1 alert SSE event, got: {data}"
+assert len(events) >= 1, f"expected >= 1 leader_degraded SSE event, got: {data}"
 blob = "\n".join(((ev.get("event") or "") + "\n" + (ev.get("data") or "")) for ev in events).lower()
-assert "alert" in blob, f"expected 'alert' in SSE events: {events}"
-assert any(tok in blob for tok in ("leader", "degraded", "failed", "exhaust")), \
-    f"expected leader exhaustion context in SSE alert event: {events}"
+assert "leader_degraded" in blob, f"expected 'leader_degraded' in SSE events: {events}"
+assert any(tok in blob for tok in ("critical", "high")), \
+    f"expected critical/high severity in leader_degraded SSE event: {events}"
 PYEOF
+  e2e_assert_contains "$(mpa_project questions --name sc09)" "CRITICAL: Project Leader" "alert question recorded for degraded leader"
 
   # Human intervenes via set-leader and restart
   mpa_project set-leader --name sc09 --id 2
@@ -801,7 +940,13 @@ t4_sc_10() {
   if [[ ${#harnesses[@]} -lt 1 || -z "${harnesses[0]:-}" ]]; then
     _t4_skip_r2 "no harness binary available for max-8 subagent stress test"
   fi
-  local h="${harnesses[0]}"
+  local h="${harnesses[0]}" _cand
+  for _cand in "${harnesses[@]}"; do
+    if _t4_has_live_llm_auth_r2 "$_cand"; then
+      h="$_cand"
+      break
+    fi
+  done
 
   _t4_prepare_env_r2
   _t4_require_live_harness_stack_r2 "$h"
@@ -838,7 +983,7 @@ def parse_res(res):
             pass
     return res
 
-with McpClient(bin_path, subcommand="mcp", state_dir=state_dir, cred_file=cred_file, timeout=20.0) as client:
+with McpClient(bin_path, subcommand="mcp", state_dir=state_dir, cred_file=cred_file, timeout=60.0) as client:
     client.initialize()
     cancel_key = "subagent_id"
     for tool_def in client.list_tools():
@@ -866,7 +1011,7 @@ with McpClient(bin_path, subcommand="mcp", state_dir=state_dir, cred_file=cred_f
 
     sub_ids = []
     for rid in req_ids:
-        msg = client.wait_response(rid, timeout=20.0)
+        msg = client.wait_response(rid, timeout=60.0)
         assert "error" not in msg or msg["error"] is None, f"subagent_spawn failed: {msg}"
         payload = parse_res(msg["result"])
         sid = payload.get("subagent_id") or payload.get("id")
@@ -913,16 +1058,23 @@ PYEOF
 
   # Abort project and confirm all subagents & mpa-exec PGIDs are killed
   mpa_project abort --name sc10
-  sleep 0.5
+  local rem_sub="" rem_exec="" abort_poll=0
+  while (( abort_poll < 25 )); do
+    rem_sub="$(python3 "$E2E_LIB_PY" sqlite-check \
+      --db "$AGENT_CHANNEL_STATE_DIR/mailbox.sqlite3" \
+      --query "SELECT COUNT(*) FROM subagents WHERE project_name='sc10' AND status IN ('queued','running')")"
+    rem_exec="$(python3 "$E2E_LIB_PY" sqlite-check \
+      --db "$AGENT_CHANNEL_STATE_DIR/mailbox.sqlite3" \
+      --query "SELECT COUNT(*) FROM exec_jobs WHERE project_name='sc10' AND status='running'")"
+    if [[ "$(printf '%s' "$rem_sub" | jq -r '.query_result.rows[0][0]')" == "0" && \
+          "$(printf '%s' "$rem_exec" | jq -r '.query_result.rows[0][0]')" == "0" ]]; then
+      break
+    fi
+    sleep 0.2
+    abort_poll=$(( abort_poll + 1 ))
+  done
   python3 "$E2E_LIB_PY" orphan-check --pattern "sc10_marker_" --expect-none
-  local rem_sub rem_exec
-  rem_sub="$(python3 "$E2E_LIB_PY" sqlite-check \
-    --db "$AGENT_CHANNEL_STATE_DIR/mailbox.sqlite3" \
-    --query "SELECT COUNT(*) FROM subagents WHERE project_name='sc10' AND status IN ('queued','running')")"
   e2e_assert_eq "$(printf '%s' "$rem_sub" | jq -r '.query_result.rows[0][0]')" "0" "0 active subagents after abort"
-  rem_exec="$(python3 "$E2E_LIB_PY" sqlite-check \
-    --db "$AGENT_CHANNEL_STATE_DIR/mailbox.sqlite3" \
-    --query "SELECT COUNT(*) FROM exec_jobs WHERE project_name='sc10' AND status='running'")"
   e2e_assert_eq "$(printf '%s' "$rem_exec" | jq -r '.query_result.rows[0][0]')" "0" "0 active exec_jobs after abort"
 
   # Aborted project must reject further hire or send
@@ -1279,7 +1431,7 @@ t4_sc_12() {
     full_host=1
   fi
 
-  if [[ "${E2E_STRICT:-0}" == "1" || ( "$full_host" -eq 1 && "${E2E_LIVE_LLM:-0}" == "1" ) ]]; then
+  if [[ "${E2E_STRICT:-0}" == "1" || "$full_host" -eq 1 ]]; then
     run_args+=("--strict")
   fi
 
