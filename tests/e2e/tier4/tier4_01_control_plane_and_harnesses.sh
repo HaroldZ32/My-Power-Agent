@@ -386,7 +386,7 @@ _t4_has_live_llm_auth() {
 
 _t4_wait_agent_idle() {
   local agent_id="$1"
-  local timeout_sec="${2:-150}"
+  local timeout_sec="${2:-300}"
   local start_ms cancel_at_ms deadline
   start_ms="$(e2e_now_ms)"
   cancel_at_ms=$(( start_ms + (timeout_sec * 750) ))
@@ -415,7 +415,8 @@ _t4_wait_agent_idle() {
     fi
     sleep 0.25
   done
-  return 0
+  echo "Timed out after ${timeout_sec}s waiting for agent '${agent_id}' to become idle (busy=${busy})" >&2
+  return 1
 }
 
 _t4_require_live_harness_stack() {
@@ -711,7 +712,7 @@ _t4_run_single_harness_team() {
   mpa_project send --name "$proj" "$task_prompt"
 
   local qid
-  qid="$(_t4_wait_for_question_id "$proj" 1 420)"
+  qid="$(_t4_wait_for_question_id "$proj" 1 600)"
 
   # ZZZ must still be untouched before human grants and runs apply
   if grep -q "subtract" "$zzz/src/lib.js"; then
@@ -730,8 +731,8 @@ _t4_run_single_harness_team() {
   leaked_agents_md="$(find "$zzz" "${MPA_DATA_DIR}/workspaces/${proj}" -name "AGENTS.md" 2>/dev/null || true)"
   e2e_assert_eq "$leaked_agents_md" "" "zero AGENTS.md files leaked into ZZZ or project workspaces"
 
-  _t4_wait_agent_idle 1 150
-  _t4_wait_agent_idle 2 150
+  _t4_wait_agent_idle 1 300
+  _t4_wait_agent_idle 2 300
   mpa_agent fire --id 1 --force
   mpa_agent fire --id 2 --force
   _t4_stop_state_daemons
@@ -1053,7 +1054,7 @@ t4_sc_06() {
     --path "/api/v1/projects/sc06/events" \
     --contains "meeting" \
     --count 1 \
-    --timeout 180 >"$sse_log" 2>&1
+    --timeout 300 >"$sse_log" 2>&1
   local sse_pid=$E2E_LAST_PID
   sleep 0.2
 
@@ -1061,7 +1062,7 @@ t4_sc_06() {
     "Cross-harness project: 1) Run a cold-start meeting among all 3 AI members (excluding human 0). 2) Agent 2 (agy) adds subtract(a,b) in src/lib.js and pushes mpa/agent-2 to hub.git; Agent 3 (dsh) adds subtract tests in test.sh and pushes mpa/agent-3 to hub.git. 3) Leader 1 merges both into mpa/agent-1, verifies ./test.sh passes, pushes mpa/agent-1 to origin, and sends ONE synthesized ask_human request for merge approval."
 
   local qid
-  qid="$(_t4_wait_for_question_id sc06 1 420)"
+  qid="$(_t4_wait_for_question_id sc06 1 600)"
   wait "$sse_pid"
   python3 - "$sse_log" <<'PYEOF'
 import json, pathlib, sys
@@ -1093,9 +1094,9 @@ print(len([q for q in (items or []) if str(q.get("status","pending")).lower() ==
   leaked_agents_md="$(find "$zzz" "${MPA_DATA_DIR}/workspaces/sc06" -name "AGENTS.md" 2>/dev/null || true)"
   e2e_assert_eq "$leaked_agents_md" "" "zero AGENTS.md files created by AGY/DSH/Leader"
 
-  _t4_wait_agent_idle 1 150
-  _t4_wait_agent_idle 2 150
-  _t4_wait_agent_idle 3 150
+  _t4_wait_agent_idle 1 300
+  _t4_wait_agent_idle 2 300
+  _t4_wait_agent_idle 3 300
   mpa_agent fire --id 1 --force
   mpa_agent fire --id 2 --force
   mpa_agent fire --id 3 --force

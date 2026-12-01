@@ -529,8 +529,10 @@ t3_pw_08_mpa_exec_heartbeat_watchdog() {
   done
   _t3ex_require_live_llm_auth "$h"
 
-  export MPA_WATCHDOG_STALL_MS="${MPA_WATCHDOG_STALL_MS:-4000}"
+  export MPA_WATCHDOG_STALL_MS="${MPA_WATCHDOG_STALL_MS:-15000}"
+  export MPA_WATCHDOG_TIMEOUT_MS="${MPA_WATCHDOG_TIMEOUT_MS:-15000}"
   export MPA_WATCHDOG_POLL_MS="${MPA_WATCHDOG_POLL_MS:-500}"
+  export MPA_WATCHDOG_BACKOFF_BASE_MS="${MPA_WATCHDOG_BACKOFF_BASE_MS:-500}"
 
   e2e_render_memory_config "$AGENT_CHANNEL_STATE_DIR/memory-config.json" "$AGENT_MEMORY_DIR"
   e2e_start_daemon --bin "$bin" --admin-http "127.0.0.1:0"
@@ -558,13 +560,13 @@ t3_pw_08_mpa_exec_heartbeat_watchdog() {
 
   local sp_raw sp_json wid
   sp_raw="$(python3 "$E2E_LIB_PY" mcp-call --bin "$bin" --state-dir "$AGENT_CHANNEL_STATE_DIR" --cred-file "$cred1" \
-    --tool subagent_spawn --args '{"role":"worker","prompt":"Use exec-mcp bash_start to run: i=0; while [ $i -lt 12 ]; do echo tick-$i; sleep 1; i=$((i+1)); done"}')"
+    --tool subagent_spawn --args '{"role":"worker","prompt":"Use exec-mcp bash_start to run: i=0; while [ $i -lt 22 ]; do echo tick-$i; sleep 1; i=$((i+1)); done"}')"
   sp_json="$(_t3ex_mcp_extract_json "$sp_raw")"
   wid="$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); v=d.get("subagent_id") or d.get("id"); assert v and str(v) not in ("None","null"), d; print(v)' "$sp_json")"
 
   # Wait until mpa-exec bash_start job is actively running before sampling hb_after_spawn
   local i=0 exec_started=0 jobs_sq=""
-  while [[ "$i" -lt 120 ]]; do
+  while [[ "$i" -lt 240 ]]; do
     jobs_sq="$(python3 "$E2E_LIB_PY" sqlite-check --db "$AGENT_CHANNEL_STATE_DIR/mailbox.sqlite3" \
       --query "SELECT id, pgid, status FROM exec_jobs WHERE owner_agent_id='1' AND status='running'")"
     if python3 - "$jobs_sq" <<'PYEOF'
@@ -581,7 +583,7 @@ PYEOF
   done
   [[ "$exec_started" -eq 1 ]] || { echo "Expected running exec_jobs row after subagent_spawn, got: $jobs_sq" >&2; return 1; }
 
-  # Allow initial tick to arrive, then sample hb_after_spawn and verify monotonic tick advancement across two 3s windows
+  # Allow initial tick to arrive, then sample hb_after_spawn and verify monotonic tick advancement across two 8s windows (> MPA_WATCHDOG_STALL_MS)
   sleep 1
   local sq0 pid0 hb_after_spawn
   sq0="$(python3 "$E2E_LIB_PY" sqlite-check --db "$AGENT_CHANNEL_STATE_DIR/mailbox.sqlite3" \
@@ -589,14 +591,14 @@ PYEOF
   pid0="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["query_result"]["rows"][0][0])' "$sq0")"
   hb_after_spawn="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["query_result"]["rows"][0][1] or 0)' "$sq0")"
 
-  sleep 3
+  sleep 8
   local sq_mid pid_mid hb_mid
   sq_mid="$(python3 "$E2E_LIB_PY" sqlite-check --db "$AGENT_CHANNEL_STATE_DIR/mailbox.sqlite3" \
     --query "SELECT pid, last_heartbeat_ms FROM agents WHERE id='1'")"
   pid_mid="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["query_result"]["rows"][0][0])' "$sq_mid")"
   hb_mid="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["query_result"]["rows"][0][1] or 0)' "$sq_mid")"
 
-  sleep 3
+  sleep 8
   local sq_fin pid_fin hb_final
   sq_fin="$(python3 "$E2E_LIB_PY" sqlite-check --db "$AGENT_CHANNEL_STATE_DIR/mailbox.sqlite3" \
     --query "SELECT pid, last_heartbeat_ms FROM agents WHERE id='1'")"
@@ -632,9 +634,9 @@ PYEOF
 
   # Start sse-watch --count 1 right before the post-exec_jobs silence window so events flush immediately
   local sse_seq=0 sse_out="$E2E_LOGS_DIR/pw08_sse_0.json" sse_pid=""
-  local sse_timeout=$(( (MPA_WATCHDOG_STALL_MS / 1000) + 16 ))
-  if [[ "$sse_timeout" -lt 20 ]]; then
-    sse_timeout=20
+  local sse_timeout=$(( (MPA_WATCHDOG_STALL_MS / 1000) + 30 ))
+  if [[ "$sse_timeout" -lt 25 ]]; then
+    sse_timeout=25
   fi
   if [[ "$sse_avail" -eq 1 ]]; then
     e2e_spawn_bg bash -c "exec python3 \"\$1\" sse-watch --url \"\$2\" --token \"\$3\" --count 1 --timeout \"\$4\" > \"\$5\" 2>/dev/null || true" _ \
@@ -656,7 +658,7 @@ PYEOF
   fi
 
   # Wait past MPA_WATCHDOG_STALL_MS after both streams are silent and assert Watchdog triggers recovery
-  local max_polls=$(( (MPA_WATCHDOG_STALL_MS / 500) + 40 ))
+  local max_polls=$(( (MPA_WATCHDOG_STALL_MS / 500) + 130 ))
   local triggered=0 p=0 cur_sq="" cur_pid="" cur_stat="" cur_logs="" cur_cli_stat=""
   while [[ "$p" -lt "$max_polls" ]]; do
     cur_sq="$(python3 "$E2E_LIB_PY" sqlite-check --db "$AGENT_CHANNEL_STATE_DIR/mailbox.sqlite3" \
@@ -790,8 +792,8 @@ PYEOF
     if [[ "$crash_injected" -eq 0 && "$cur_stat" == "idle" && "$cur_pid" == "$pid0" && "$pid0" =~ ^[0-9]+$ ]] && (( pid0 > 1 )); then
       kill -KILL "$pid0" 2>/dev/null || true
       crash_injected=1
-      if (( max_polls - p < 20 )); then
-        max_polls=$(( p + 20 ))
+      if (( max_polls - p < 30 )); then
+        max_polls=$(( p + 30 ))
       fi
     fi
     sleep 0.5

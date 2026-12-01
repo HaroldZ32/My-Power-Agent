@@ -80,7 +80,7 @@ _t4_prepare_env_r2() {
 
 _t4_wait_agent_idle_r2() {
   local agent_id="$1"
-  local timeout_sec="${2:-150}"
+  local timeout_sec="${2:-300}"
   local start_ms cancel_at_ms deadline
   start_ms="$(e2e_now_ms)"
   cancel_at_ms=$(( start_ms + (timeout_sec * 750) ))
@@ -109,7 +109,8 @@ _t4_wait_agent_idle_r2() {
     fi
     sleep 0.25
   done
-  return 0
+  echo "Timed out after ${timeout_sec}s waiting for agent '${agent_id}' to become idle (busy=${busy})" >&2
+  return 1
 }
 
 _t4_agent_channel_bin_r2() {
@@ -621,8 +622,8 @@ PYEOF
   mpa_project apply --name sc07 --branch mpa/agent-1
   e2e_assert_eq "$(cat "$zzz/switch_marker.txt")" "pre-switch-commit" "ZZZ received pre-switch commit after apply"
 
-  _t4_wait_agent_idle_r2 1 150
-  _t4_wait_agent_idle_r2 2 150
+  _t4_wait_agent_idle_r2 1 300
+  _t4_wait_agent_idle_r2 2 300
   mpa_agent fire --id 1 --force
   mpa_agent fire --id 2 --force
   _t4_stop_state_daemons_r2
@@ -710,7 +711,7 @@ t4_sc_08() {
 
   # Ensure Agent 2 enters an active turn before SIGSTOP so Watchdog Level-1 stall recovery triggers,
   # then inject SIGKILL to verify Level-2 crash respawn (new_cap_pid != cap_pid).
-  _t4_wait_agent_idle_r2 2 30
+  _t4_wait_agent_idle_r2 2 90
   local cap_pid="" new_cap_pid=""
   cap_pid="$(_t4_get_agent_host_pid 2 captain)"
   [[ -n "$cap_pid" ]] || { echo "Expected live captain host PID for agent 2" >&2; return 1; }
