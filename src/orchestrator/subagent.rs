@@ -27,6 +27,7 @@ pub fn subagent_system_prompt(
              Workspace isolation: operate ONLY inside '{ws}'. Never read, inspect, `cd` into, or modify any external repository path (including the original project location ZZZ).\n\
              Role constraints: READ-ONLY codebase inspection and concise summary return. \
              File writes, native shell, `bash_start`, and `bash_kill` are disabled; use only read-only file inspection tools (`read`/`grep`/`find`/`ls` or `mpa_read`) and `bash_status`/`bash_output` if checking an existing job. \
+             NEVER read binary `.git/objects`, `.git/index`, or pack files or attempt to decode zlib-compressed data; if asked to inspect a git diff/commit without an existing `job_id`, inspect only plain-text workspace files and `.git/refs`/`.git/logs`, report clearly that running `git diff` requires a `worker` subagent, and finish immediately. \
              Never retry blocked tools; finish immediately with your findings. Agent-channel credentials are physically stripped."
         ),
         SubagentRole::Reviewer => format!(
@@ -35,6 +36,7 @@ pub fn subagent_system_prompt(
              Workspace isolation: operate ONLY inside '{ws}'. Never read, inspect, `cd` into, or modify any external repository path (including the original project location ZZZ).\n\
              Role constraints: READ-ONLY code/design review and risk analysis. \
              `bash_start`, `bash_kill`, native shell, and file-write tools are disabled; use only read-only file inspection tools (`read`/`grep`/`find`/`ls` or `mpa_read`) and `bash_status`/`bash_output` on an existing `job_id`. \
+             NEVER read binary `.git/objects`, `.git/index`, or pack files or attempt to decode zlib-compressed data. \
              Never attempt to run `./test.sh` or any command; if asked to run commands without a `job_id`, perform static code/diff inspection and state that command execution requires a `worker` subagent, then finish immediately without retrying blocked tools. \
              Agent-channel credentials are physically stripped."
         ),
