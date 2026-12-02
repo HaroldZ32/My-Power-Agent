@@ -400,6 +400,9 @@ impl PiHost {
             return;
         }
         unsafe {
+            if libc::kill(-pgid, 0) != 0 {
+                return;
+            }
             libc::kill(-pgid, libc::SIGTERM);
         }
         tokio::time::sleep(Duration::from_millis(120)).await;
@@ -716,14 +719,17 @@ impl PiHost {
                     _ => {}
                 }
             }
+            pending_reader.lock().await.clear();
         });
 
         let alive_flag = self.alive.clone();
+        self.alive.store(true, Ordering::SeqCst);
         let stop_flag = self.intentional_stop.clone();
         let pid_ref = self.pid.clone();
         let pgid_ref = self.pgid.clone();
         let events_exit = self.events.clone();
         let stderr_exit = stderr_tail.clone();
+        let pending_exit = pending.clone();
         let waiter_task = tokio::spawn(async move {
             let status = child.wait().await;
             alive_flag.store(false, Ordering::SeqCst);
@@ -733,7 +739,10 @@ impl PiHost {
             if let Ok(mut g) = pgid_ref.write() {
                 *g = None;
             }
+            pending_exit.lock().await.clear();
             if !stop_flag.load(Ordering::SeqCst) {
+                Self::kill_pgid(pgid).await;
+                pending_exit.lock().await.clear();
                 let code = status.as_ref().ok().and_then(|s| s.code());
                 let err_detail = stderr_exit.lock().await.clone();
                 let error = match status {
@@ -764,12 +773,13 @@ impl PiHost {
             waiter_task,
         };
         *self.multiplexed.lock().await = Some(handle);
-        self.alive.store(true, Ordering::SeqCst);
-        if let Ok(mut g) = self.pid.write() {
-            *g = Some(pid);
-        }
-        if let Ok(mut g) = self.pgid.write() {
-            *g = Some(pgid);
+        if self.alive.load(Ordering::SeqCst) {
+            if let Ok(mut g) = self.pid.write() {
+                *g = Some(pid);
+            }
+            if let Ok(mut g) = self.pgid.write() {
+                *g = Some(pgid);
+            }
         }
 
         let init_payload = json!({
@@ -842,7 +852,15 @@ impl PiHost {
             .map_err(|e| HostError::Protocol(format!("serialize command failed: {e}")))?;
 
         let (tx, rx) = oneshot::channel();
-        pending.lock().await.insert(req_id.clone(), tx);
+        {
+            let mut map = pending.lock().await;
+            if !self.alive.load(Ordering::SeqCst) {
+                return Err(HostError::HostStopped(
+                    "pi host exited before sending command".into(),
+                ));
+            }
+            map.insert(req_id.clone(), tx);
+        }
 
         if stdin_tx.send(line).await.is_err() {
             pending.lock().await.remove(&req_id);
@@ -1901,27 +1919,30 @@ impl HarnessHost for PiHost {
     fn stop_host<'a>(&'a self) -> HostFuture<'a, ()> {
         Box::pin(async move {
             self.intentional_stop.store(true, Ordering::SeqCst);
-            self.alive.store(false, Ordering::SeqCst);
 
             let mx_opt = self.multiplexed.lock().await.take();
             if let Some(mx) = mx_opt {
-                let shutdown_req = json!({
-                    "id": self.next_req_id(),
-                    "type": "shutdown",
-                });
-                let _ = self
-                    .send_mx_command(
-                        &mx.stdin_tx,
-                        &mx.pending,
-                        shutdown_req,
-                        Duration::from_secs(2),
-                    )
-                    .await;
+                if self.alive.load(Ordering::SeqCst) {
+                    let shutdown_req = json!({
+                        "id": self.next_req_id(),
+                        "type": "shutdown",
+                    });
+                    let _ = self
+                        .send_mx_command(
+                            &mx.stdin_tx,
+                            &mx.pending,
+                            shutdown_req,
+                            Duration::from_secs(2),
+                        )
+                        .await;
+                }
+                self.alive.store(false, Ordering::SeqCst);
                 Self::kill_pgid(mx.pgid).await;
                 mx.writer_task.abort();
                 mx.reader_task.abort();
                 mx.waiter_task.abort();
             }
+            self.alive.store(false, Ordering::SeqCst);
 
             let rpc_list: Vec<RpcSessionHandle> = {
                 let mut guard = self.rpc_sessions.lock().await;

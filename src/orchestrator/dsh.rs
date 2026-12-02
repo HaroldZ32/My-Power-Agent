@@ -463,6 +463,9 @@ impl DshHost {
             return;
         }
         unsafe {
+            if libc::kill(-pgid, 0) != 0 {
+                return;
+            }
             libc::kill(-pgid, libc::SIGTERM);
         }
         tokio::time::sleep(Duration::from_millis(120)).await;
@@ -759,7 +762,15 @@ impl DshHost {
             .map_err(|e| HostError::Protocol(format!("serialize ACP request failed: {e}")))?;
 
         let (tx, rx) = oneshot::channel();
-        pending.lock().await.insert(id_key.clone(), tx);
+        {
+            let mut map = pending.lock().await;
+            if !self.alive.load(Ordering::SeqCst) {
+                return Err(HostError::HostStopped(format!(
+                    "dsh acp host exited before {method}"
+                )));
+            }
+            map.insert(id_key.clone(), tx);
+        }
 
         if stdin_tx.send(line).await.is_err() {
             pending.lock().await.remove(&id_key);
@@ -1380,11 +1391,13 @@ impl DshHost {
         });
 
         let alive_flag = self.alive.clone();
+        self.alive.store(true, Ordering::SeqCst);
         let stop_flag = self.intentional_stop.clone();
         let pid_ref = self.pid.clone();
         let pgid_ref = self.pgid.clone();
         let events_exit = self.events.clone();
         let stderr_exit = stderr_tail.clone();
+        let pending_exit = pending.clone();
         let waiter_task = tokio::spawn(async move {
             let status = child.wait().await;
             alive_flag.store(false, Ordering::SeqCst);
@@ -1394,7 +1407,20 @@ impl DshHost {
             if let Ok(mut g) = pgid_ref.write() {
                 *g = None;
             }
+            {
+                let mut drained = pending_exit.lock().await;
+                for (_, tx) in drained.drain() {
+                    let _ = tx.send(Err(HostError::HostStopped("dsh acp host exited".into())));
+                }
+            }
             if !stop_flag.load(Ordering::SeqCst) {
+                Self::kill_pgid(pgid).await;
+                {
+                    let mut drained = pending_exit.lock().await;
+                    for (_, tx) in drained.drain() {
+                        let _ = tx.send(Err(HostError::HostStopped("dsh acp host exited".into())));
+                    }
+                }
                 let code = status.as_ref().ok().and_then(|s| s.code());
                 let err_detail = stderr_exit.lock().await.clone();
                 let error = match status {
@@ -1425,12 +1451,13 @@ impl DshHost {
             waiter_task,
         };
         *self.acp.lock().await = Some(handle);
-        self.alive.store(true, Ordering::SeqCst);
-        if let Ok(mut g) = self.pid.write() {
-            *g = Some(pid);
-        }
-        if let Ok(mut g) = self.pgid.write() {
-            *g = Some(pgid);
+        if self.alive.load(Ordering::SeqCst) {
+            if let Ok(mut g) = self.pid.write() {
+                *g = Some(pid);
+            }
+            if let Ok(mut g) = self.pgid.write() {
+                *g = Some(pgid);
+            }
         }
 
         let init_res = self
@@ -2415,7 +2442,6 @@ impl HarnessHost for DshHost {
     fn stop_host<'a>(&'a self) -> HostFuture<'a, ()> {
         Box::pin(async move {
             self.intentional_stop.store(true, Ordering::SeqCst);
-            self.alive.store(false, Ordering::SeqCst);
 
             let acp_opt = self.acp.lock().await.take();
             if let Some(acp) = acp_opt {
@@ -2423,17 +2449,20 @@ impl HarnessHost for DshHost {
                     let mut guard = self.active_ext_sessions.lock().await;
                     guard.drain().collect()
                 };
-                for ext_id in active_exts {
-                    let _ = self
-                        .send_acp_request(
-                            &acp.stdin_tx,
-                            &acp.pending,
-                            "session/close",
-                            json!({ "sessionId": ext_id }),
-                            Duration::from_millis(300),
-                        )
-                        .await;
+                if self.alive.load(Ordering::SeqCst) {
+                    for ext_id in active_exts {
+                        let _ = self
+                            .send_acp_request(
+                                &acp.stdin_tx,
+                                &acp.pending,
+                                "session/close",
+                                json!({ "sessionId": ext_id }),
+                                Duration::from_millis(300),
+                            )
+                            .await;
+                    }
                 }
+                self.alive.store(false, Ordering::SeqCst);
                 drop(acp.stdin_tx);
                 Self::kill_pgid(acp.pgid).await;
                 acp.writer_task.abort();
@@ -2446,6 +2475,7 @@ impl HarnessHost for DshHost {
                     }
                 }
             }
+            self.alive.store(false, Ordering::SeqCst);
 
             {
                 let mut guard = self.sessions.lock().await;

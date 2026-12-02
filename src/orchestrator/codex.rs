@@ -958,6 +958,9 @@ impl CodexHost {
             return;
         }
         unsafe {
+            if libc::kill(-pgid, 0) != 0 {
+                return;
+            }
             libc::kill(-pgid, libc::SIGTERM);
         }
         tokio::time::sleep(Duration::from_millis(120)).await;
@@ -1217,7 +1220,15 @@ impl CodexHost {
             .map_err(|e| HostError::Protocol(format!("serialize codex request failed: {e}")))?;
 
         let (tx, rx) = oneshot::channel();
-        pending.lock().await.insert(id_key.clone(), tx);
+        {
+            let mut map = pending.lock().await;
+            if !self.alive.load(Ordering::SeqCst) {
+                return Err(HostError::HostStopped(format!(
+                    "codex app-server exited before {method}"
+                )));
+            }
+            map.insert(id_key.clone(), tx);
+        }
 
         if stdin_tx.send(line).await.is_err() {
             pending.lock().await.remove(&id_key);
@@ -1866,6 +1877,7 @@ impl CodexHost {
         });
 
         let alive_flag = self.alive.clone();
+        self.alive.store(true, Ordering::SeqCst);
         let stop_flag = self.intentional_stop.clone();
         let initialized = Arc::new(AtomicBool::new(false));
         let initialized_exit = initialized.clone();
@@ -1873,6 +1885,7 @@ impl CodexHost {
         let pgid_ref = self.pgid.clone();
         let events_exit = self.events.clone();
         let stderr_exit = stderr_tail.clone();
+        let pending_exit = pending.clone();
         let waiter_task = tokio::spawn(async move {
             let status = child.wait().await;
             alive_flag.store(false, Ordering::SeqCst);
@@ -1882,25 +1895,44 @@ impl CodexHost {
             if let Ok(mut g) = pgid_ref.write() {
                 *g = None;
             }
-            if initialized_exit.load(Ordering::SeqCst) && !stop_flag.load(Ordering::SeqCst) {
-                let code = status.as_ref().ok().and_then(|s| s.code());
-                let err_detail = stderr_exit.lock().await.clone();
-                let error = match status {
-                    Ok(s) if s.success() => {
-                        if err_detail.is_empty() {
-                            Some("codex app-server exited unexpectedly".into())
-                        } else {
-                            Some(err_detail)
-                        }
+            {
+                let mut drained = pending_exit.lock().await;
+                for (_, tx) in drained.drain() {
+                    let _ = tx.send(Err(HostError::HostStopped(
+                        "codex app-server exited".into(),
+                    )));
+                }
+            }
+            if !stop_flag.load(Ordering::SeqCst) {
+                Self::kill_pgid(pgid).await;
+                {
+                    let mut drained = pending_exit.lock().await;
+                    for (_, tx) in drained.drain() {
+                        let _ = tx.send(Err(HostError::HostStopped(
+                            "codex app-server exited".into(),
+                        )));
                     }
-                    Ok(s) => Some(if err_detail.is_empty() {
-                        format!("codex app-server exited with status {s}")
-                    } else {
-                        err_detail
-                    }),
-                    Err(e) => Some(format!("codex app-server wait failed: {e}")),
-                };
-                let _ = events_exit.send(HostEvent::HostExited { code, error });
+                }
+                if initialized_exit.load(Ordering::SeqCst) {
+                    let code = status.as_ref().ok().and_then(|s| s.code());
+                    let err_detail = stderr_exit.lock().await.clone();
+                    let error = match status {
+                        Ok(s) if s.success() => {
+                            if err_detail.is_empty() {
+                                Some("codex app-server exited unexpectedly".into())
+                            } else {
+                                Some(err_detail)
+                            }
+                        }
+                        Ok(s) => Some(if err_detail.is_empty() {
+                            format!("codex app-server exited with status {s}")
+                        } else {
+                            err_detail
+                        }),
+                        Err(e) => Some(format!("codex app-server wait failed: {e}")),
+                    };
+                    let _ = events_exit.send(HostEvent::HostExited { code, error });
+                }
             }
         });
 
@@ -1913,12 +1945,13 @@ impl CodexHost {
             waiter_task,
         };
         *self.app_server.lock().await = Some(handle);
-        self.alive.store(true, Ordering::SeqCst);
-        if let Ok(mut g) = self.pid.write() {
-            *g = Some(pid);
-        }
-        if let Ok(mut g) = self.pgid.write() {
-            *g = Some(pgid);
+        if self.alive.load(Ordering::SeqCst) {
+            if let Ok(mut g) = self.pid.write() {
+                *g = Some(pid);
+            }
+            if let Ok(mut g) = self.pgid.write() {
+                *g = Some(pgid);
+            }
         }
 
         let init_res = self

@@ -5069,3 +5069,139 @@ rl.on("line", (line) => {{
     );
     assert!(!host.is_alive());
 }
+
+#[tokio::test]
+async fn agy_host_sigkill_before_session_new_with_stdout_holder_fails_fast() {
+    let _env_lock = ENV_LOCK.lock().await;
+    let mut env = EnvGuard::new();
+    let cp = AgyTestControlPlane::start("sigkill-before-session-new").await;
+    init_git_repo(&cp.ws.repo_dir());
+
+    let mock_mcp = cp.ws.root.join("bin/agent-channel");
+    write_executable(&mock_mcp, "#!/bin/sh\nexit 0\n");
+
+    let holder_pid_file = cp.ws.root.join("holder.pid");
+    let node_bin = find_node_bin();
+    let fake_agy = cp.ws.root.join("bin/agy");
+    let script = format!(
+        r#"#!{node_bin}
+import {{ spawn }} from "node:child_process";
+import {{ writeFileSync }} from "node:fs";
+import {{ createInterface }} from "node:readline";
+
+const holder = spawn("sleep", ["30"], {{
+  detached: true,
+  stdio: ["ignore", "inherit", "ignore"],
+}});
+writeFileSync({holder_pid_json}, String(holder.pid));
+holder.unref();
+
+function send(obj) {{
+  process.stdout.write(JSON.stringify(obj) + "\n");
+}}
+
+const rl = createInterface({{ input: process.stdin, crlfDelay: Infinity }});
+rl.on("line", (line) => {{
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {{
+    send({{
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: {{
+        protocolVersion: 1,
+        agentCapabilities: {{ _meta: {{ antigravity: {{ systemPrompt: {{ append: true }} }} }} }},
+      }},
+    }});
+  }}
+}});
+"#,
+        holder_pid_json = serde_json::to_string(&holder_pid_file.display().to_string()).unwrap(),
+    );
+    write_executable(&fake_agy, &script);
+
+    env.remove("MPA_FORCE_HEADLESS");
+    env.remove("MPA_HOST_MODE");
+    env.set("MPA_AGY_BIN", &fake_agy.display().to_string());
+
+    cp.cp.spawn_agent("33", "AgyFastFailCap").await.unwrap();
+    cp.cp
+        .create_project("proj-agy-fastfail", &cp.ws.repo_dir(), false)
+        .await
+        .unwrap();
+    let nonce = cp
+        .cp
+        .mint_session_nonce(
+            "33",
+            "proj-agy-fastfail",
+            "captain",
+            HarnessKind::Agy,
+            60_000,
+        )
+        .await
+        .unwrap()["nonce"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let host = AgyHost::new(HostRole::Captain);
+    let cfg = HostConfig {
+        harness: HarnessKind::Agy,
+        role: HostRole::Captain,
+        agent_id: "33".into(),
+        project: "proj-agy-fastfail".into(),
+        working_dir: cp.ws.repo_dir(),
+        state_dir: cp.ws.state_dir(),
+        data_dir: cp.ws.data_dir(),
+        model: None,
+        sub_model: None,
+        session_nonce: Some(nonce),
+        daemon_api_base: None,
+        admin_socket: Some(cp.ws.state_dir().join("admin.sock")),
+        admin_token: None,
+        mcp_bin: mock_mcp,
+        exec_socket: None,
+        channel_env: BTreeMap::new(),
+    };
+
+    let info = host.start_host(&cfg).await.unwrap();
+    let pid = info.pid.expect("expected live agy pid");
+
+    unsafe {
+        libc::kill(pid as libc::pid_t, libc::SIGKILL);
+    }
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    let started = tokio::time::Instant::now();
+    let res = tokio::time::timeout(
+        Duration::from_secs(3),
+        host.start_session(&SessionSpec {
+            session_id: "agy-fastfail-sess".into(),
+            role: HostRole::Captain,
+            subagent_role: None,
+            model: None,
+            system_prompt: "test".into(),
+            initial_prompt: "should fail fast".into(),
+            working_dir: cp.ws.repo_dir(),
+            resume_from: None,
+        }),
+    )
+    .await
+    .expect("start_session must fail fast rather than waiting for 30s control timeout");
+
+    if let Ok(raw_holder) = std::fs::read_to_string(&holder_pid_file) {
+        if let Ok(hpid) = raw_holder.trim().parse::<libc::pid_t>() {
+            if hpid > 1 {
+                unsafe {
+                    libc::kill(hpid, libc::SIGKILL);
+                }
+            }
+        }
+    }
+
+    assert!(
+        matches!(res, Err(HostError::HostStopped(_))),
+        "expected Err(HostError::HostStopped) after SIGKILL before session/new, got {res:?} in {:?}",
+        started.elapsed()
+    );
+}
