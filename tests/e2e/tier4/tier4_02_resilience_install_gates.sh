@@ -1376,8 +1376,8 @@ EOF
   }
 
   # Real user $HOME must remain completely untouched
-  # Narrow .gemini check to AGY plugin/config paths so live Antigravity CLI runtime dirs
-  # (e.g. antigravity-cli/{bin,brain,scratch,tasks,sessions,logs,cache,tmp}) do not false-fail.
+  # Narrow .gemini to AGY plugin/config paths and prune live .dsh runtime dirs so
+  # concurrent interactive Antigravity / DSH sessions do not false-fail.
   if [[ -n "$real_home" && -d "$real_home" && "$real_home" != "$HOME" ]]; then
     local p touched=""
     for p in \
@@ -1395,7 +1395,11 @@ EOF
       "$real_home/.gemini/antigravity-cli/plugins" \
       "$real_home/.gemini/antigravity-cli/extensions"; do
       if [[ -e "$p" ]]; then
-        touched="$(find "$p" -newer "$marker" -print -quit 2>/dev/null || true)"
+        if [[ "$p" == "$real_home/.dsh" ]]; then
+          touched="$(find "$p" \( -path "$p/sessions" -o -path "$p/storages" -o -path "$p/cache" \) -prune -o -newer "$marker" -print -quit 2>/dev/null || true)"
+        else
+          touched="$(find "$p" -newer "$marker" -print -quit 2>/dev/null || true)"
+        fi
         [[ -z "$touched" ]] || { echo "Real home modified during isolated install: $touched" >&2; return 1; }
       fi
     done
