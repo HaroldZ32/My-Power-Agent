@@ -146,6 +146,31 @@ e2e_track_pgid() {
   fi
 }
 
+_e2e_track_setsid_pgid() {
+  local pid="${1:-}"
+  [[ -n "$pid" ]] || return 1
+  local self_pgid self_pgid_num="" pgid="" i=0
+  self_pgid="$(ps -o pgid= -p "$$" 2>/dev/null | tr -d ' ' || true)"
+  if [[ -n "$self_pgid" && "$self_pgid" =~ ^[0-9]+$ ]]; then
+    self_pgid_num="$(( 10#$self_pgid ))"
+  fi
+  while (( i < 200 )); do
+    pgid="$(ps -o pgid= -p "$pid" 2>/dev/null | tr -d ' ' || true)"
+    if [[ -n "$pgid" && "$pgid" =~ ^[0-9]+$ ]]; then
+      pgid="$(( 10#$pgid ))"
+      if (( pgid > 1 )) && [[ -z "$self_pgid_num" || "$pgid" -ne "$self_pgid_num" ]]; then
+        break
+      fi
+    fi
+    if ! kill -0 "$pid" 2>/dev/null; then
+      break
+    fi
+    sleep 0.01
+    i=$(( i + 1 ))
+  done
+  e2e_track_pgid "$pid" "$pid"
+}
+
 e2e_spawn_bg() {
   [[ $# -ge 1 ]] || { echo "e2e_spawn_bg: missing command" >&2; return 1; }
   if command -v setsid >/dev/null 2>&1; then
@@ -154,7 +179,7 @@ e2e_spawn_bg() {
     python3 -c 'import os, sys; os.setsid(); os.execvp(sys.argv[1], sys.argv[1:])' "$@" &
   fi
   E2E_LAST_PID=$!
-  e2e_track_pgid "$E2E_LAST_PID" "$E2E_LAST_PID" || return 1
+  _e2e_track_setsid_pgid "$E2E_LAST_PID" || return 1
 }
 
 e2e_cleanup() {
@@ -310,7 +335,7 @@ e2e_start_daemon() {
     python3 -c 'import os, sys; os.setsid(); os.execvp(sys.argv[1], sys.argv[1:])' "${cmd[@]}" >"$log_file" 2>&1 &
   fi
   E2E_LAST_PID=$!
-  e2e_track_pgid "$E2E_LAST_PID" "$E2E_LAST_PID" || return 1
+  _e2e_track_setsid_pgid "$E2E_LAST_PID" || return 1
   E2E_DAEMON_PID="$E2E_LAST_PID"
   E2E_DAEMON_LOG="$log_file"
 }
@@ -723,7 +748,7 @@ e2e_mint_session_nonce() {
         >"$mint_log" 2>&1 &
     fi
     mint_pid=$!
-    e2e_track_pgid "$mint_pid" "$mint_pid"
+    _e2e_track_setsid_pgid "$mint_pid" || return 1
 
     local waited=0
     while (( waited < 100 )); do
