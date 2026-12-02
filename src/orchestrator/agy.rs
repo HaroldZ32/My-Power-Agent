@@ -1289,7 +1289,15 @@ impl AgyHost {
             .map_err(|e| HostError::Protocol(format!("serialize session/prompt failed: {e}")))?;
 
         let (tx, rx) = oneshot::channel();
-        pending.lock().await.insert(req_key.clone(), tx);
+        {
+            let mut map = pending.lock().await;
+            if !self.alive.load(Ordering::SeqCst) {
+                return Err(HostError::HostStopped(
+                    "agy acp host exited before session/prompt".into(),
+                ));
+            }
+            map.insert(req_key.clone(), tx);
+        }
 
         {
             let mut guard = self.sessions.lock().await;
@@ -2839,5 +2847,30 @@ impl HarnessHost for AgyHost {
 
     fn pid(&self) -> Option<u32> {
         self.pid.read().ok().and_then(|g| *g)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn spawn_acp_prompt_rejects_when_host_not_alive_without_leaking_pending() {
+        let host = AgyHost::new(HostRole::Captain);
+        assert!(!host.is_alive());
+        let (stdin_tx, _stdin_rx) = mpsc::channel::<String>(8);
+        let pending: Arc<PendingMap> = Arc::new(AsyncMutex::new(HashMap::new()));
+        let err = host
+            .spawn_acp_prompt(
+                stdin_tx,
+                pending.clone(),
+                "cap-1".into(),
+                "ext-1".into(),
+                "hello".into(),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, HostError::HostStopped(_)));
+        assert!(pending.lock().await.is_empty());
     }
 }

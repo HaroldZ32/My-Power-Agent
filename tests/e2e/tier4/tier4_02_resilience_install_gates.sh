@@ -691,7 +691,7 @@ PYEOF
   mpa_project resume --name sc07
   mpa_project send --name sc07 "Complete task on switched harness ${h2}: acknowledge inbox, push mpa/agent-1 with switch_marker.txt to origin, and call ask_human for merge approval."
 
-  local deadline=$(( $(e2e_now_ms) + 360000 ))
+  local deadline=$(( $(e2e_now_ms) + 600000 ))
   local qid=""
   while (( $(e2e_now_ms) < deadline )); do
     local q_out
@@ -717,9 +717,32 @@ PYEOF
     if [[ "${E2E_STRICT:-0}" != "1" ]] && printf '%s' "$logs1" | grep -qiE 'unauthorized|invalid api key|authentication failed|not logged in|api_key.*missing|401 Unauthorized'; then
       _t4_skip_r2 "live harness authentication unavailable for agent 1 after switch"
     fi
+    local st1
+    st1="$(python3 "$E2E_LIB_PY" uds-http --socket "$AGENT_CHANNEL_STATE_DIR/admin.sock" /api/v1/orchestrator/agents/1/status 2>/dev/null || true)"
+    if python3 - "$st1" <<'PYEOF'
+import json, sys
+try:
+    b = json.loads(sys.argv[1]).get("body") or {}
+except Exception:
+    sys.exit(1)
+agent_obj = b.get("agent") if isinstance(b.get("agent"), dict) else b
+st = str(agent_obj.get("lifecycle_status") or agent_obj.get("status") or "").lower()
+sys.exit(0 if st in ("degraded", "failed", "stopped") else 1)
+PYEOF
+    then
+      echo "Agent 1 entered terminal/degraded state while waiting for ask_human after hot switch" >&2
+      mpa_agent status --id 1 >&2 || true
+      mpa_agent logs --id 1 >&2 || true
+      return 1
+    fi
     sleep 1
   done
-  [[ -n "$qid" ]] || { echo "Timed out waiting for ask_human after hot switch" >&2; return 1; }
+  if [[ -z "$qid" ]]; then
+    echo "Timed out waiting for ask_human after hot switch" >&2
+    mpa_agent status --id 1 >&2 || true
+    mpa_agent logs --id 1 >&2 || true
+    return 1
+  fi
 
   mpa_project answer --name sc07 --qid "$qid" --grant-git-once "Approved post-switch merge"
   mpa_project apply --name sc07 --branch mpa/agent-1

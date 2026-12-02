@@ -483,6 +483,8 @@ impl Watchdog {
                     for aid in agent_ids {
                         if let Some(ref cp) = cp_opt {
                             let _ = cp.touch_heartbeat(&aid, Some(now)).await;
+                            let db_lock = registry.runtime_db_lock(&aid);
+                            let _db_guard = db_lock.lock().await;
                             if registry.is_captain_running(&aid) {
                                 let is_active = registry
                                     .slot_state(&aid)

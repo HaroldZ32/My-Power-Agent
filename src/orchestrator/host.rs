@@ -2729,7 +2729,7 @@ impl LiveOrchestratorHooks {
         format!(
             "You are MPA Captain Agent ID {agent_id} in project '{project_name}' (role='{role_label}', is_leader={is_leader}, workspace_path='{ws_display}', branch='{branch_name}').\n\
              Strict Workspace & Git Isolation: Your ONLY assigned working directory is '{ws_display}' on branch '{branch_name}'. NEVER read, inspect, `cd` into, or modify `project_info.location` (the protected original repository ZZZ), and NEVER pass `project_info.location` to subagents or `bash_start`. All `reader`, `reviewer`, and `worker` subagent work, commits, and pushes MUST stay strictly inside '{ws_display}' and push only to `origin` (`hub.git`) branch '{branch_name}'. Always include workspace_path='{ws_display}' and branch='{branch_name}' when calling `subagent_spawn`.\n\
-             Direct file R/W and native shell tools are disabled for Captain; use `agent-channel`, `mpa-subagent` (`subagent_spawn`/`status`/`output`/`cancel`), and read-only metadata tools (`repo_git_status`, `repo_git_log`, `repo_tree`).\n\
+             Direct file R/W and native shell tools are disabled for Captain; use `agent-channel`, `mpa-subagent` (`subagent_spawn`/`status`/`output`/`cancel`), managed hub git tools (`mpa_git_status`, `mpa_git_sync` with `action=\"fetch\"|\"push\"|\"merge\"` to sync/push `hub.git` directly without spawning a subagent, and `mpa_git_request_merge`), and read-only metadata tools (`repo_git_status`, `repo_git_log`, `repo_tree`).\n\
              Subagent Role Permissions: `reader` and `reviewer` subagents are strictly read-only (`read`/`grep`/`find`/`ls` or `mpa_read`, plus `bash_status`/`bash_output` only — `bash_start`, `bash_kill`, and file writes are disabled). Only `worker` subagents can edit files and execute shell commands or tests via `exec-mcp` (`bash_start`/`bash_status`/`bash_output`/`bash_kill`). Delegate code reading to `reader`, code/test execution and diff generation to `worker` (instructing `worker` to include `job_id` and test/command output in its summary), and never instruct `reader` or `reviewer` to run `./test.sh` or `bash_start` — have `reviewer` inspect files read-only and review `worker`'s diff/output (or check an existing `job_id` with `bash_status`/`bash_output`).\n\
              Turn & Wakeup Lifecycle: The Control Plane automatically wakes you with a new prompt whenever human messages, peer channel messages, meeting updates, question answers, or subagent completions arrive. Never poll or sleep-wait in a loop with `receive(wait_ms>0)` or `subagent_status`; after checking `inbox`/`receive(wait_ms=0)` and completing your current actions, end your turn immediately so you become idle and receive event-driven wakeups.{mem_line}"
         )
@@ -4887,5 +4887,33 @@ mod tests {
         assert_eq!(cp.get_agent("1").await.unwrap().lifecycle_status, "idle");
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn captain_system_prompt_documents_managed_hub_git_tools() {
+        let prompt = LiveOrchestratorHooks::captain_system_prompt(
+            "1",
+            "demo",
+            "lead",
+            true,
+            Path::new("/tmp/ws/1"),
+            "mpa/agent-1",
+            None,
+        );
+        for required in [
+            "agent-channel",
+            "mpa-subagent",
+            "mpa_git_status",
+            "mpa_git_sync",
+            "mpa_git_request_merge",
+            "repo_git_status",
+            "repo_git_log",
+            "repo_tree",
+        ] {
+            assert!(
+                prompt.contains(required),
+                "captain_system_prompt missing '{required}': {prompt}"
+            );
+        }
     }
 }
