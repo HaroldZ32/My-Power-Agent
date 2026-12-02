@@ -78,6 +78,109 @@ _t4_prepare_env_r2() {
   fi
 }
 
+_t4_wait_project_idle_r2() {
+  local proj="$1"
+  local timeout_sec="${2:-300}"
+  local start_ms cancel_at_ms deadline
+  start_ms="$(e2e_now_ms)"
+  cancel_at_ms=$(( start_ms + (timeout_sec * 750) ))
+  deadline=$(( start_ms + timeout_sec * 1000 ))
+  local cancelled_leftover=0
+  local settle_streak=0
+  local last_diag=""
+  while (( $(e2e_now_ms) < deadline )); do
+    last_diag="$(python3 - "$AGENT_CHANNEL_STATE_DIR/mailbox.sqlite3" "$AGENT_CHANNEL_STATE_DIR/admin.sock" "$E2E_LIB_DIR" "$proj" <<'PYEOF' 2>/dev/null || echo "BUSY:probe_error"
+import json, sqlite3, sys
+sys.path.insert(0, sys.argv[3])
+from e2e_lib import uds_request
+
+db_path, sock_path, _, proj = sys.argv[1:5]
+conn = sqlite3.connect(db_path, timeout=5.0)
+try:
+    rows = conn.execute(
+        "SELECT a.id, a.lifecycle_status FROM project_members pm JOIN agents a ON a.id = pm.agent_id WHERE pm.project_name = ? ORDER BY a.id",
+        (proj,),
+    ).fetchall()
+    if not rows:
+        print("IDLE")
+        sys.exit(0)
+    busy_reasons = []
+    for aid, db_status in rows:
+        if db_status in ("running", "starting"):
+            busy_reasons.append(f"agent={aid}:db_status={db_status}")
+        sub_cnt = conn.execute(
+            "SELECT count(*) FROM subagents WHERE captain_id = ? AND status IN ('queued', 'running')",
+            (aid,),
+        ).fetchone()[0]
+        if sub_cnt > 0:
+            busy_reasons.append(f"agent={aid}:db_subagents={sub_cnt}")
+        exec_cnt = conn.execute(
+            "SELECT count(*) FROM exec_jobs WHERE owner_agent_id = ? AND status = 'running'",
+            (aid,),
+        ).fetchone()[0]
+        if exec_cnt > 0:
+            busy_reasons.append(f"agent={aid}:db_exec_jobs={exec_cnt}")
+        status_code, body = uds_request(
+            sock_path,
+            "GET",
+            f"/api/v1/orchestrator/agents/{aid}/status",
+            timeout=5.0,
+        )
+        if status_code != 200 or not isinstance(body, dict):
+            busy_reasons.append(f"agent={aid}:status_http={status_code}")
+            continue
+        ag_status = ((body.get("agent") or {}).get("lifecycle_status")) or ""
+        if ag_status in ("running", "starting"):
+            busy_reasons.append(f"agent={aid}:api_status={ag_status}")
+        if body.get("turn_active") is True:
+            busy_reasons.append(f"agent={aid}:turn_active=true")
+        qlen = int(body.get("wakeup_queue_len") or 0)
+        if qlen > 0:
+            busy_reasons.append(f"agent={aid}:wakeup_queue_len={qlen}")
+        api_subs = [s for s in (body.get("subagents") or []) if s.get("status") in ("queued", "running")]
+        if api_subs:
+            busy_reasons.append(f"agent={aid}:api_subagents={len(api_subs)}")
+        api_execs = [e for e in (body.get("exec_jobs") or []) if e.get("status") == "running"]
+        if api_execs:
+            busy_reasons.append(f"agent={aid}:api_exec_jobs={len(api_execs)}")
+    if busy_reasons:
+        print("BUSY:" + ",".join(busy_reasons))
+    else:
+        print("IDLE")
+except Exception as exc:
+    print(f"BUSY:probe_exc={exc}")
+finally:
+    conn.close()
+PYEOF
+)"
+    if [[ "$last_diag" == "IDLE" ]]; then
+      settle_streak=$(( settle_streak + 1 ))
+      if (( settle_streak >= 3 )); then
+        return 0
+      fi
+      sleep 1
+      continue
+    fi
+    settle_streak=0
+    if [[ "$cancelled_leftover" -eq 0 ]] && (( $(e2e_now_ms) >= cancel_at_ms )); then
+      cancelled_leftover=1
+      local pair_rows="" aid="" sid="" cred_file=""
+      pair_rows="$(python3 "$E2E_LIB_PY" sqlite-check --db "${AGENT_CHANNEL_STATE_DIR}/mailbox.sqlite3" \
+        --query "SELECT captain_id, id FROM subagents WHERE project_name='${proj}' AND status IN ('queued','running')" 2>/dev/null || true)"
+      while IFS=$'\t' read -r aid sid; do
+        [[ -n "$aid" && -n "$sid" ]] || continue
+        cred_file="$(_t4_find_cred_file_r2 "$aid" 2>/dev/null || true)"
+        if [[ -n "$cred_file" ]]; then
+          _t4_mcp_call_r2 "$cred_file" subagent_cancel "{\"subagent_id\":\"$sid\"}" 10 >/dev/null 2>&1 || true
+        fi
+      done < <(printf '%s' "$pair_rows" | jq -r '.query_result.rows[]? | "\(.[0])\t\(.[1])"' 2>/dev/null || true)
+    fi
+    sleep 0.5
+  done
+  echo "Timed out after ${timeout_sec}s waiting for project '${proj}' to become settled idle (${last_diag})" >&2
+  return 1
+}
+
 _t4_wait_agent_idle_r2() {
   local agent_id="$1"
   local timeout_sec="${2:-300}"
@@ -622,8 +725,7 @@ PYEOF
   mpa_project apply --name sc07 --branch mpa/agent-1
   e2e_assert_eq "$(cat "$zzz/switch_marker.txt")" "pre-switch-commit" "ZZZ received pre-switch commit after apply"
 
-  _t4_wait_agent_idle_r2 1 300
-  _t4_wait_agent_idle_r2 2 300
+  _t4_wait_project_idle_r2 sc07 300
   mpa_agent fire --id 1 --force
   mpa_agent fire --id 2 --force
   _t4_stop_state_daemons_r2

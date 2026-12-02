@@ -2,8 +2,8 @@ use crate::control_plane::ControlPlaneHandle;
 use crate::orchestrator::exec::ExecManager;
 use crate::orchestrator::host::{
     deliver_claimed_or_queued_captain_prompts, now_ms, spawn_captain_event_listener_parts,
-    AgentLogStore, HostConfig, HostEvent, HostExecutionMode, HostHandle, HostRegistry, HostRole,
-    LiveOrchestratorHooks, SessionSpec,
+    AgentLogStore, HostConfig, HostError, HostEvent, HostExecutionMode, HostHandle, HostRegistry,
+    HostRole, LiveOrchestratorHooks, SessionSpec,
 };
 use crate::orchestrator::subagent::{subagent_system_prompt, SubagentManager};
 use crate::orchestrator::SubagentRole;
@@ -1017,7 +1017,30 @@ impl Watchdog {
                     cap.session_id
                 ),
             );
-            let _ = handle.host.cancel_session(&cap.session_id).await;
+            if let Err(HostError::HostStopped(_)) =
+                handle.host.cancel_session(&cap.session_id).await
+            {
+                clear_recovering_if_same();
+                self.notify_host_exited(
+                    &cap.agent_id,
+                    HostRole::Captain,
+                    None,
+                    Some("host died during Level-1 cancel_session".into()),
+                )
+                .await;
+                return;
+            }
+            if !handle.host.is_alive() {
+                clear_recovering_if_same();
+                self.notify_host_exited(
+                    &cap.agent_id,
+                    HostRole::Captain,
+                    None,
+                    Some("host died during Level-1 recovery".into()),
+                )
+                .await;
+                return;
+            }
 
             let snap = self
                 .build_recovery_snapshot(
@@ -1093,6 +1116,27 @@ impl Watchdog {
             {
                 Ok(info) => Ok(info),
                 Err(resume_err) => {
+                    if matches!(resume_err, HostError::HostStopped(_))
+                        || !orig_handle.host.is_alive()
+                    {
+                        clear_recovering_if_same();
+                        if self
+                            .registry
+                            .captain_host(&cap.agent_id)
+                            .is_some_and(|cur| Arc::ptr_eq(&cur, &orig_handle))
+                        {
+                            self.notify_host_exited(
+                                &cap.agent_id,
+                                HostRole::Captain,
+                                None,
+                                Some(format!(
+                                    "host died during Level-1 resume_session: {resume_err}"
+                                )),
+                            )
+                            .await;
+                        }
+                        return;
+                    }
                     if !self
                         .registry
                         .captain_host(&cap.agent_id)
@@ -1192,6 +1236,23 @@ impl Watchdog {
                     return;
                 }
                 Err(err) => {
+                    if matches!(err, HostError::HostStopped(_)) || !orig_handle.host.is_alive() {
+                        clear_recovering_if_same();
+                        if self
+                            .registry
+                            .captain_host(&cap.agent_id)
+                            .is_some_and(|cur| Arc::ptr_eq(&cur, &orig_handle))
+                        {
+                            self.notify_host_exited(
+                                &cap.agent_id,
+                                HostRole::Captain,
+                                None,
+                                Some(format!("host died during Level-1 recovery: {err}")),
+                            )
+                            .await;
+                        }
+                        return;
+                    }
                     self.logs.append_line(
                         &cap.agent_id,
                         &format!(
@@ -1211,6 +1272,17 @@ impl Watchdog {
                 .is_some_and(|cur| Arc::ptr_eq(&cur, &orig_handle))
         {
             clear_recovering_if_same();
+            return;
+        }
+        if !orig_handle.host.is_alive() {
+            clear_recovering_if_same();
+            self.notify_host_exited(
+                &cap.agent_id,
+                HostRole::Captain,
+                None,
+                Some("host died before Level-1 exhaustion".into()),
+            )
+            .await;
             return;
         }
 
@@ -1284,7 +1356,30 @@ impl Watchdog {
                     sub.subagent_id
                 ),
             );
-            let _ = handle.host.cancel_session(&sub.subagent_id).await;
+            if let Err(HostError::HostStopped(_)) =
+                handle.host.cancel_session(&sub.subagent_id).await
+            {
+                clear_recovering();
+                self.notify_host_exited(
+                    &sub.captain_id,
+                    HostRole::Subagent,
+                    None,
+                    Some("subagent host died during Level-1 cancel_session".into()),
+                )
+                .await;
+                return;
+            }
+            if !handle.host.is_alive() {
+                clear_recovering();
+                self.notify_host_exited(
+                    &sub.captain_id,
+                    HostRole::Subagent,
+                    None,
+                    Some("subagent host died during Level-1 recovery".into()),
+                )
+                .await;
+                return;
+            }
 
             let snap = self
                 .build_recovery_snapshot(
@@ -1360,6 +1455,27 @@ impl Watchdog {
             {
                 Ok(info) => Ok(info),
                 Err(resume_err) => {
+                    if matches!(resume_err, HostError::HostStopped(_))
+                        || !orig_handle.host.is_alive()
+                    {
+                        clear_recovering();
+                        if self
+                            .registry
+                            .subagent_host(&sub.captain_id)
+                            .is_some_and(|cur| Arc::ptr_eq(&cur, &orig_handle))
+                        {
+                            self.notify_host_exited(
+                                &sub.captain_id,
+                                HostRole::Subagent,
+                                None,
+                                Some(format!(
+                                    "subagent host died during Level-1 resume_session: {resume_err}"
+                                )),
+                            )
+                            .await;
+                        }
+                        return;
+                    }
                     if !is_monitored_subagent()
                         || !self
                             .registry
@@ -1471,6 +1587,23 @@ impl Watchdog {
                     return;
                 }
                 Err(err) => {
+                    if matches!(err, HostError::HostStopped(_)) || !orig_handle.host.is_alive() {
+                        clear_recovering();
+                        if self
+                            .registry
+                            .subagent_host(&sub.captain_id)
+                            .is_some_and(|cur| Arc::ptr_eq(&cur, &orig_handle))
+                        {
+                            self.notify_host_exited(
+                                &sub.captain_id,
+                                HostRole::Subagent,
+                                None,
+                                Some(format!("subagent host died during Level-1 recovery: {err}")),
+                            )
+                            .await;
+                        }
+                        return;
+                    }
                     self.logs.append_line(
                         &sub.captain_id,
                         &format!(
@@ -1492,6 +1625,17 @@ impl Watchdog {
                 .is_some_and(|cur| Arc::ptr_eq(&cur, &orig_handle))
         {
             clear_recovering();
+            return;
+        }
+        if !orig_handle.host.is_alive() {
+            clear_recovering();
+            self.notify_host_exited(
+                &sub.captain_id,
+                HostRole::Subagent,
+                None,
+                Some("subagent host died before Level-1 exhaustion".into()),
+            )
+            .await;
             return;
         }
 
@@ -1877,6 +2021,36 @@ impl Watchdog {
                     expected_handle = new_handle.clone();
                     let new_pid = new_handle.pid().map(i64::from);
                     let now = now_ms();
+                    if !self.is_project_paused(&slot.project_name)
+                        && !self.is_project_aborted(&slot.project_name)
+                    {
+                        if let Some(cp) = self.cp() {
+                            let (pid_arg, sub_pid_arg) = match role {
+                                HostRole::Captain => (Some(new_pid), None),
+                                HostRole::Subagent => (None, Some(new_pid)),
+                            };
+                            let _ = cp
+                                .update_agent_host_runtime_if_active(
+                                    agent_id,
+                                    None,
+                                    pid_arg,
+                                    sub_pid_arg,
+                                    None,
+                                    None,
+                                    None,
+                                    None,
+                                    Some(now),
+                                )
+                                .await;
+                        }
+                        if !self.is_host_recovery_current(agent_id, role, gen, &expected_handle)
+                            || self.is_project_aborted(&slot.project_name)
+                        {
+                            self.abort_superseded_host_recovery(agent_id, &new_handle)
+                                .await;
+                            return;
+                        }
+                    }
 
                     if role == HostRole::Captain {
                         if let Some(wd) = self.self_arc() {

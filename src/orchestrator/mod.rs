@@ -281,8 +281,17 @@ pub trait OrchestratorHooks: Send + Sync {
     fn is_subagent_host_running(&self, _agent_id: &str) -> bool {
         false
     }
+    fn captain_host_pid(&self, _agent_id: &str) -> Option<u32> {
+        None
+    }
     fn subagent_host_pid(&self, _agent_id: &str) -> Option<u32> {
         None
+    }
+    fn captain_turn_active(&self, _agent_id: &str) -> bool {
+        false
+    }
+    fn captain_wakeup_queue_len(&self, _agent_id: &str) -> usize {
+        0
     }
     fn has_host_override(&self, _harness: HarnessKind) -> bool {
         false

@@ -3881,3 +3881,164 @@ async fn captain_wakeup_session_not_found_deferred_transitions_running_to_idle()
         }
     }
 }
+
+#[tokio::test]
+async fn sigkill_mid_captain_session_recovery_yields_to_host_respawn_without_degrading() {
+    let cfg = WatchdogConfig::default()
+        .with_tick_interval(Duration::from_millis(20))
+        .with_stale_timeout(Duration::from_millis(80))
+        .with_base_backoff(Duration::from_millis(200))
+        .with_max_retries(3);
+    let h = RuntimeTestHarness::start("sigkill-mid-l1", cfg, true).await;
+    let ctrl = MockHostController::new();
+    h.hooks
+        .register_host_override(HarnessKind::Dsh, ctrl.builder(HarnessKind::Dsh));
+
+    init_git_repo(&h.ws.repo_dir());
+    h.cp.create_project("proj-l1-kill", &h.ws.repo_dir(), false)
+        .await
+        .unwrap();
+    h.cp.spawn_agent("1", "Cap").await.unwrap();
+    h.cp.hire_agent(HireAgentRequest {
+        agent_id: "1".into(),
+        project_name: "proj-l1-kill".into(),
+        harness: HarnessKind::Dsh,
+        is_leader: true,
+        role: "leader".into(),
+        model: Some("m1".into()),
+        sub_model: Some("m2".into()),
+    })
+    .await
+    .unwrap();
+
+    let orig_cap = ctrl.latest_host(HostRole::Captain).unwrap();
+    let orig_handle = h.hooks.registry().captain_host("1").unwrap();
+
+    // Wait for Level-1 stall recovery (SIGSTOP equivalent: no heartbeat, turn stays active)
+    let stall_dl = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let logs = h.hooks.read_agent_logs("1", 50).unwrap_or_default();
+        if logs
+            .iter()
+            .any(|l| l.contains("watchdog resume attempt 1/3"))
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < stall_dl,
+            "watchdog did not enter Level-1 recovery; logs={logs:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+
+    // Inject SIGKILL mid-Level-1 recovery
+    orig_cap.simulate_crash(Some(137), Some("SIGKILL"));
+
+    // Watchdog must yield Level-1 recovery and respawn a new Captain host PID without mark_agent_degraded
+    let respawn_dl = tokio::time::Instant::now() + Duration::from_secs(5);
+    let new_pid = loop {
+        let rec = h.cp.get_agent("1").await.unwrap();
+        assert_ne!(
+            rec.lifecycle_status, "degraded",
+            "agent must NOT be marked degraded when host dies mid-Level-1 recovery"
+        );
+        if let Some(cur) = h.hooks.registry().captain_host("1") {
+            if !Arc::ptr_eq(&cur, &orig_handle) && cur.host.is_alive() {
+                if let Some(pid) = cur.pid() {
+                    if rec.pid == Some(i64::from(pid)) {
+                        break pid;
+                    }
+                }
+            }
+        }
+        assert!(
+            tokio::time::Instant::now() < respawn_dl,
+            "timed out waiting for Level-2 captain respawn; rec={rec:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert_ne!(new_pid, orig_cap.mock_pid);
+
+    // Also verify /api/v1/orchestrator/agents/1/status exposes live captain_pid, turn_active, wakeup_queue_len
+    let base_url = h.base_url.as_ref().unwrap();
+    let token = fs::read_to_string(h.ws.state_dir().join("admin.token"))
+        .unwrap()
+        .trim()
+        .to_owned();
+    let status_json: Value = reqwest::Client::new()
+        .get(format!("{base_url}/api/v1/orchestrator/agents/1/status"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(status_json["captain_pid"], json!(i64::from(new_pid)));
+    assert!(status_json["turn_active"].is_boolean());
+    assert!(status_json["wakeup_queue_len"].is_u64());
+}
+
+#[tokio::test]
+async fn host_failed_non_recoverable_when_dead_delegates_to_host_exited_respawn() {
+    let cfg = WatchdogConfig::default()
+        .with_tick_interval(Duration::from_millis(25))
+        .with_base_backoff(Duration::from_millis(20));
+    let h = RuntimeTestHarness::start("dead-failed-respawn", cfg, false).await;
+    let ctrl = MockHostController::new();
+    {
+        let mut b = ctrl.behavior.lock().unwrap();
+        b.auto_complete_initial = true;
+    }
+    h.hooks
+        .register_host_override(HarnessKind::Agy, ctrl.builder(HarnessKind::Agy));
+
+    init_git_repo(&h.ws.repo_dir());
+    h.cp.create_project("proj-dead-fail", &h.ws.repo_dir(), false)
+        .await
+        .unwrap();
+    h.cp.spawn_agent("1", "Cap").await.unwrap();
+    let hired =
+        h.cp.hire_agent(HireAgentRequest {
+            agent_id: "1".into(),
+            project_name: "proj-dead-fail".into(),
+            harness: HarnessKind::Agy,
+            is_leader: true,
+            role: "leader".into(),
+            model: Some("m1".into()),
+            sub_model: Some("m2".into()),
+        })
+        .await
+        .unwrap();
+
+    let orig_cap = ctrl.latest_host(HostRole::Captain).unwrap();
+    let orig_handle = h.hooks.registry().captain_host("1").unwrap();
+    let cap_sid = hired.agent.host_session_id.unwrap();
+
+    // Mark host dead WITHOUT emitting HostExited, then emit HostEvent::Failed { recoverable: false }
+    orig_cap.alive.store(false, Ordering::SeqCst);
+    orig_cap.emit(HostEvent::Failed {
+        session_id: cap_sid,
+        error: "agy acp closed during session/prompt".into(),
+        recoverable: false,
+    });
+
+    let dl = tokio::time::Instant::now() + Duration::from_secs(4);
+    let new_pid = loop {
+        let rec = h.cp.get_agent("1").await.unwrap();
+        assert_ne!(
+            rec.lifecycle_status, "degraded",
+            "dead host emitting Failed(recoverable=false) must delegate to HostExited respawn, not mark_agent_degraded"
+        );
+        if let Some(cur) = h.hooks.registry().captain_host("1") {
+            if !Arc::ptr_eq(&cur, &orig_handle) && cur.host.is_alive() {
+                if let Some(pid) = cur.pid() {
+                    break pid;
+                }
+            }
+        }
+        assert!(tokio::time::Instant::now() < dl);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert_ne!(new_pid, orig_cap.mock_pid);
+}

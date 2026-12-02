@@ -1334,6 +1334,7 @@ pub struct HostRegistry {
     factory: Arc<DefaultHostFactory>,
     logs: Arc<AgentLogStore>,
     slots: StdRwLock<HashMap<String, AgentHostSlot>>,
+    runtime_db_locks: StdRwLock<HashMap<String, Arc<AsyncMutex<()>>>>,
     host_mode_off: AtomicBool,
 }
 
@@ -1343,8 +1344,24 @@ impl HostRegistry {
             factory,
             logs,
             slots: StdRwLock::new(HashMap::new()),
+            runtime_db_locks: StdRwLock::new(HashMap::new()),
             host_mode_off: AtomicBool::new(false),
         }
+    }
+
+    pub(crate) fn runtime_db_lock(&self, agent_id: &str) -> Arc<AsyncMutex<()>> {
+        if let Ok(guard) = self.runtime_db_locks.read() {
+            if let Some(lock) = guard.get(agent_id) {
+                return lock.clone();
+            }
+        }
+        if let Ok(mut guard) = self.runtime_db_locks.write() {
+            return guard
+                .entry(agent_id.to_owned())
+                .or_insert_with(|| Arc::new(AsyncMutex::new(())))
+                .clone();
+        }
+        Arc::new(AsyncMutex::new(()))
     }
 
     pub fn factory(&self) -> &Arc<DefaultHostFactory> {
@@ -1507,6 +1524,10 @@ impl HostRegistry {
             .read()
             .ok()
             .is_some_and(|g| g.contains_key(agent_id))
+    }
+
+    pub fn captain_pid(&self, agent_id: &str) -> Option<u32> {
+        self.captain_host(agent_id).and_then(|h| h.pid())
     }
 
     pub fn subagent_pid(&self, agent_id: &str) -> Option<u32> {
@@ -3001,19 +3022,7 @@ impl LiveOrchestratorHooks {
                 .slot_state(&ctx.agent_id)
                 .is_some_and(|s| s.captain_turn_active);
             if !project_paused && !post_turn_active && turn_still_active {
-                let _ = cp
-                    .update_agent_host_runtime_if_active(
-                        &ctx.agent_id,
-                        Some("idle"),
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
-                    )
-                    .await;
+                mark_captain_idle_if_active(&self.registry, Some(&cp), &ctx.agent_id).await;
             }
         }
 
@@ -3688,8 +3697,24 @@ impl OrchestratorHooks for LiveOrchestratorHooks {
         self.registry.is_subagent_running(agent_id)
     }
 
+    fn captain_host_pid(&self, agent_id: &str) -> Option<u32> {
+        self.registry.captain_pid(agent_id)
+    }
+
     fn subagent_host_pid(&self, agent_id: &str) -> Option<u32> {
         self.registry.subagent_pid(agent_id)
+    }
+
+    fn captain_turn_active(&self, agent_id: &str) -> bool {
+        self.registry
+            .slot_state(agent_id)
+            .is_some_and(|s| s.captain_turn_active)
+    }
+
+    fn captain_wakeup_queue_len(&self, agent_id: &str) -> usize {
+        self.registry
+            .slot_state(agent_id)
+            .map_or(0, |s| s.wakeup_queue.len())
     }
 
     fn has_host_override(&self, harness: HarnessKind) -> bool {
@@ -3723,10 +3748,33 @@ impl OrchestratorHooks for LiveOrchestratorHooks {
     }
 }
 
-async fn mark_captain_idle_if_active(cp: Option<&ControlPlaneHandle>, agent_id: &str) {
+async fn mark_captain_idle_if_active_inner(
+    registry: &HostRegistry,
+    cp: Option<&ControlPlaneHandle>,
+    agent_id: &str,
+    allow_when_paused_or_dead: bool,
+) {
+    let is_quiesced = || {
+        registry.slot_state(agent_id).is_some_and(|s| {
+            !s.captain_turn_active
+                && (if allow_when_paused_or_dead {
+                    s.paused || s.wakeup_queue.is_empty() || !registry.is_captain_running(agent_id)
+                } else {
+                    !s.paused && s.wakeup_queue.is_empty()
+                })
+        })
+    };
+    if !is_quiesced() {
+        return;
+    }
     if let Some(cp_handle) = cp {
+        let db_lock = registry.runtime_db_lock(agent_id);
+        let _db_guard = db_lock.lock().await;
+        if !is_quiesced() {
+            return;
+        }
         if let Ok(rec) = cp_handle.get_agent(agent_id).await {
-            if matches!(rec.lifecycle_status.as_str(), "running" | "starting") {
+            if matches!(rec.lifecycle_status.as_str(), "running" | "starting") && is_quiesced() {
                 let _ = cp_handle
                     .update_agent_host_runtime_if_active(
                         agent_id,
@@ -3743,6 +3791,22 @@ async fn mark_captain_idle_if_active(cp: Option<&ControlPlaneHandle>, agent_id: 
             }
         }
     }
+}
+
+async fn mark_captain_idle_if_active(
+    registry: &HostRegistry,
+    cp: Option<&ControlPlaneHandle>,
+    agent_id: &str,
+) {
+    mark_captain_idle_if_active_inner(registry, cp, agent_id, false).await;
+}
+
+async fn mark_captain_idle_on_defer_if_active(
+    registry: &HostRegistry,
+    cp: Option<&ControlPlaneHandle>,
+    agent_id: &str,
+) {
+    mark_captain_idle_if_active_inner(registry, cp, agent_id, true).await;
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3768,7 +3832,7 @@ pub(crate) async fn deliver_claimed_or_queued_captain_prompts(
                 wd.set_captain_turn_active(agent_id, false, None);
             }
             if set_idle_on_drain || marked_running {
-                mark_captain_idle_if_active(cp, agent_id).await;
+                mark_captain_idle_if_active(registry, cp, agent_id).await;
             }
             return;
         };
@@ -3818,7 +3882,7 @@ pub(crate) async fn deliver_claimed_or_queued_captain_prompts(
                         wd.set_captain_turn_active(agent_id, false, None);
                     }
                     if marked_running {
-                        mark_captain_idle_if_active(cp, agent_id).await;
+                        mark_captain_idle_on_defer_if_active(registry, cp, agent_id).await;
                     }
                 }
                 return;
@@ -3833,20 +3897,27 @@ pub(crate) async fn deliver_claimed_or_queued_captain_prompts(
             wd.set_captain_turn_active(agent_id, true, Some(prompt.clone()));
         }
         if let Some(cp_handle) = cp {
-            let _ = cp_handle
-                .update_agent_host_runtime_if_active(
-                    agent_id,
-                    Some("running"),
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    Some(now_ms()),
-                )
-                .await;
-            marked_running = true;
+            let db_lock = registry.runtime_db_lock(agent_id);
+            let _db_guard = db_lock.lock().await;
+            if registry
+                .slot_state(agent_id)
+                .is_some_and(|s| s.captain_turn_active && !s.paused)
+            {
+                let _ = cp_handle
+                    .update_agent_host_runtime_if_active(
+                        agent_id,
+                        Some("running"),
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        Some(now_ms()),
+                    )
+                    .await;
+                marked_running = true;
+            }
         }
         match expected_handle.host.send_prompt(&session_id, &prompt).await {
             Ok(()) => {
@@ -3859,26 +3930,37 @@ pub(crate) async fn deliver_claimed_or_queued_captain_prompts(
                 if host_still_valid {
                     if let Some(cp_handle) = cp {
                         if turn_still_active {
-                            let next_st = if marked_running {
-                                None
+                            let db_lock = registry.runtime_db_lock(agent_id);
+                            let _db_guard = db_lock.lock().await;
+                            let still_active_now = registry
+                                .slot_state(agent_id)
+                                .is_some_and(|s| s.captain_turn_active && !s.paused);
+                            if still_active_now {
+                                let next_st = if marked_running {
+                                    None
+                                } else {
+                                    Some("running")
+                                };
+                                let _ = cp_handle
+                                    .update_agent_host_runtime_if_active(
+                                        agent_id,
+                                        next_st,
+                                        None,
+                                        None,
+                                        None,
+                                        None,
+                                        None,
+                                        None,
+                                        Some(now_ms()),
+                                    )
+                                    .await;
                             } else {
-                                Some("running")
-                            };
-                            let _ = cp_handle
-                                .update_agent_host_runtime_if_active(
-                                    agent_id,
-                                    next_st,
-                                    None,
-                                    None,
-                                    None,
-                                    None,
-                                    None,
-                                    None,
-                                    Some(now_ms()),
-                                )
-                                .await;
+                                drop(_db_guard);
+                                mark_captain_idle_if_active(registry, Some(cp_handle), agent_id)
+                                    .await;
+                            }
                         } else {
-                            mark_captain_idle_if_active(Some(cp_handle), agent_id).await;
+                            mark_captain_idle_if_active(registry, Some(cp_handle), agent_id).await;
                         }
                     }
                 }
@@ -3917,7 +3999,7 @@ pub(crate) async fn deliver_claimed_or_queued_captain_prompts(
                                 wd.set_captain_turn_active(agent_id, false, None);
                             }
                             if marked_running {
-                                mark_captain_idle_if_active(cp, agent_id).await;
+                                mark_captain_idle_on_defer_if_active(registry, cp, agent_id).await;
                             }
                         }
                         return;
@@ -3964,7 +4046,10 @@ pub(crate) async fn deliver_claimed_or_queued_captain_prompts(
                                         wd.set_captain_turn_active(agent_id, false, None);
                                     }
                                     if marked_running {
-                                        mark_captain_idle_if_active(cp, agent_id).await;
+                                        mark_captain_idle_on_defer_if_active(
+                                            registry, cp, agent_id,
+                                        )
+                                        .await;
                                     }
                                 }
                                 return;
@@ -4021,26 +4106,35 @@ pub(crate) async fn deliver_claimed_or_queued_captain_prompts(
                                 }
                             }
                             if let Some(cp_handle) = cp {
-                                let next_st = if turn_still_active && !marked_running {
-                                    Some("running")
-                                } else {
-                                    None
-                                };
-                                let _ = cp_handle
-                                    .update_agent_host_runtime_if_active(
+                                {
+                                    let db_lock = registry.runtime_db_lock(agent_id);
+                                    let _db_guard = db_lock.lock().await;
+                                    let next_st = if turn_still_active && !marked_running {
+                                        Some("running")
+                                    } else {
+                                        None
+                                    };
+                                    let _ = cp_handle
+                                        .update_agent_host_runtime_if_active(
+                                            agent_id,
+                                            next_st,
+                                            None,
+                                            None,
+                                            Some(Some(sinfo.session_id)),
+                                            None,
+                                            None,
+                                            None,
+                                            Some(now_ms()),
+                                        )
+                                        .await;
+                                }
+                                if !turn_still_active && marked_running {
+                                    mark_captain_idle_if_active(
+                                        registry,
+                                        Some(cp_handle),
                                         agent_id,
-                                        next_st,
-                                        None,
-                                        None,
-                                        Some(Some(sinfo.session_id)),
-                                        None,
-                                        None,
-                                        None,
-                                        Some(now_ms()),
                                     )
                                     .await;
-                                if !turn_still_active && marked_running {
-                                    mark_captain_idle_if_active(Some(cp_handle), agent_id).await;
                                 }
                             }
                             return;
@@ -4070,7 +4164,10 @@ pub(crate) async fn deliver_claimed_or_queued_captain_prompts(
                                         wd.set_captain_turn_active(agent_id, false, None);
                                     }
                                     if marked_running {
-                                        mark_captain_idle_if_active(cp, agent_id).await;
+                                        mark_captain_idle_on_defer_if_active(
+                                            registry, cp, agent_id,
+                                        )
+                                        .await;
                                     }
                                 }
                                 return;
@@ -4103,7 +4200,7 @@ pub(crate) async fn deliver_claimed_or_queued_captain_prompts(
                             if let Some(wd) = watchdog {
                                 wd.set_captain_turn_active(agent_id, false, None);
                             }
-                            mark_captain_idle_if_active(cp, agent_id).await;
+                            mark_captain_idle_on_defer_if_active(registry, cp, agent_id).await;
                         }
                         return;
                     }
@@ -4134,7 +4231,7 @@ pub(crate) async fn deliver_claimed_or_queued_captain_prompts(
                             if let Some(wd) = watchdog {
                                 wd.set_captain_turn_active(agent_id, false, None);
                             }
-                            mark_captain_idle_if_active(cp, agent_id).await;
+                            mark_captain_idle_on_defer_if_active(registry, cp, agent_id).await;
                         }
                         return;
                     }
@@ -4175,7 +4272,7 @@ pub(crate) async fn deliver_claimed_or_queued_captain_prompts(
             .captain_host(agent_id)
             .is_some_and(|cur| Arc::ptr_eq(&cur, &expected_handle))
     {
-        mark_captain_idle_if_active(cp, agent_id).await;
+        mark_captain_idle_if_active(registry, cp, agent_id).await;
     }
 }
 
@@ -4282,9 +4379,25 @@ pub(crate) fn spawn_captain_event_listener_parts(
                                     )
                                     .await;
                             } else {
-                                watchdog
-                                    .mark_agent_degraded(&agent_id, &project_name, error)
-                                    .await;
+                                let is_current = registry
+                                    .captain_host(&agent_id)
+                                    .is_some_and(|cur| Arc::ptr_eq(&cur, &handle));
+                                if is_current {
+                                    if !handle.host.is_alive() {
+                                        watchdog
+                                            .notify_host_exited(
+                                                &agent_id,
+                                                HostRole::Captain,
+                                                None,
+                                                Some(error.clone()),
+                                            )
+                                            .await;
+                                    } else {
+                                        watchdog
+                                            .mark_agent_degraded(&agent_id, &project_name, error)
+                                            .await;
+                                    }
+                                }
                             }
                         }
                         HostEvent::HostExited { code, error } => {
@@ -4598,5 +4711,181 @@ mod tests {
         let after_resumed = registry.slot_state("1").unwrap();
         assert!(after_resumed.captain_turn_active);
         assert!(!after_resumed.captain_session_initializing);
+    }
+
+    #[tokio::test]
+    async fn mark_captain_idle_if_active_respects_registry_turn_active_queue_and_paused() {
+        use crate::control_plane::{EventBus, WorkerJob, WorkerOp, WorkerReply};
+        use crate::memory::service::MemoryService;
+        use crate::store::{Error as StoreError, Store};
+        use std::collections::BTreeSet;
+        use std::os::unix::fs::DirBuilderExt;
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "mpa-host-idle-guard-{}-{nanos:x}",
+            std::process::id()
+        ));
+        let state_dir = root.join("state");
+        let memory_dir = root.join("memory");
+        let data_dir = root.join("data");
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&state_dir)
+            .unwrap();
+
+        let store = Store::open(&state_dir.join("mailbox.sqlite3"), 64, BTreeSet::new()).unwrap();
+        let memory = MemoryService::open(&state_dir, Some(memory_dir), BTreeSet::new()).unwrap();
+        let roster = Arc::new(StdRwLock::new(BTreeMap::new()));
+        let events: crate::control_plane::Events = Arc::new(StdRwLock::new(BTreeMap::new()));
+        let event_bus = EventBus::new(128);
+        let paths = ManagedPaths::resolve(&state_dir, Some(&data_dir));
+        let hooks = LiveOrchestratorHooks::with_config(
+            paths.clone(),
+            Arc::new(DefaultHostFactory::new()),
+            WatchdogConfig::default(),
+        );
+        hooks.set_host_mode_off(true);
+        let orchestrator = Arc::new(crate::orchestrator::OrchestratorState::with_hooks(
+            paths.clone(),
+            hooks.clone(),
+        ));
+        let (jobs_tx, mut rx) = mpsc::channel::<WorkerJob>(64);
+        let cp = ControlPlaneHandle::new(
+            state_dir,
+            jobs_tx,
+            roster,
+            events.clone(),
+            event_bus.clone(),
+            memory,
+            orchestrator,
+        );
+        std::thread::spawn(move || {
+            let mut store = store;
+            while let Some(job) = rx.blocking_recv() {
+                let reply = match job.kind {
+                    WorkerOp::Channel { agent, request } => {
+                        match store.execute_with_events(&agent, &request) {
+                            Ok((mut val, _, _)) => {
+                                val["ok"] = true.into();
+                                WorkerReply::Channel(val)
+                            }
+                            Err(
+                                StoreError::Request(c)
+                                | StoreError::Conflict(c)
+                                | StoreError::NotFound(c),
+                            ) => WorkerReply::Channel(json!({"ok": false, "error": c})),
+                            Err(StoreError::Storage(e)) => {
+                                WorkerReply::Channel(json!({"ok": false, "error": e.to_string()}))
+                            }
+                        }
+                    }
+                    WorkerOp::Control(cmd) => {
+                        WorkerReply::Control(store.execute_control(cmd).map(|o| o.value))
+                    }
+                };
+                let _ = job.response.send(reply);
+            }
+        });
+
+        let repo_dir = root.join("repo");
+        fs::create_dir_all(&repo_dir).unwrap();
+        let git_ok = std::process::Command::new("git")
+            .args(["init", "-b", "main"])
+            .current_dir(&repo_dir)
+            .status()
+            .unwrap()
+            .success();
+        assert!(git_ok);
+        std::process::Command::new("git")
+            .args(["config", "user.email", "test@example.com"])
+            .current_dir(&repo_dir)
+            .status()
+            .unwrap();
+        std::process::Command::new("git")
+            .args(["config", "user.name", "Test User"])
+            .current_dir(&repo_dir)
+            .status()
+            .unwrap();
+        fs::write(repo_dir.join("README.md"), "# Unit Repo\n").unwrap();
+        std::process::Command::new("git")
+            .args(["add", "README.md"])
+            .current_dir(&repo_dir)
+            .status()
+            .unwrap();
+        std::process::Command::new("git")
+            .args(["commit", "-m", "init"])
+            .current_dir(&repo_dir)
+            .status()
+            .unwrap();
+
+        cp.create_project("proj-unit", &repo_dir, false)
+            .await
+            .unwrap();
+        cp.spawn_agent("1", "Cap").await.unwrap();
+        cp.hire_agent(crate::control_plane::HireAgentRequest {
+            agent_id: "1".into(),
+            project_name: "proj-unit".into(),
+            harness: HarnessKind::Codex,
+            is_leader: true,
+            role: "leader".into(),
+            model: None,
+            sub_model: None,
+        })
+        .await
+        .unwrap();
+        cp.update_agent_host_runtime(
+            "1",
+            Some("running"),
+            Some(Some(1234)),
+            None,
+            Some(Some("cap-1-init".into())),
+            None,
+            None,
+            None,
+            Some(now_ms()),
+        )
+        .await
+        .unwrap();
+
+        let logs = Arc::new(AgentLogStore::new(paths));
+        let registry = HostRegistry::new(Arc::new(DefaultHostFactory::new()), logs.clone());
+        let cap_handle = make_test_handle(&logs, 1234, true);
+        let sub_handle = make_test_handle(&logs, 1235, true);
+
+        // 1. captain_turn_active == true -> must NOT overwrite "running" with "idle"
+        let mut state = make_test_slot_state();
+        state.captain_turn_active = true;
+        state.paused = false;
+        registry.insert_slot("1", cap_handle.clone(), sub_handle, state);
+        mark_captain_idle_if_active(&registry, Some(&cp), "1").await;
+        assert_eq!(cp.get_agent("1").await.unwrap().lifecycle_status, "running");
+
+        // 2. captain_turn_active == false, wakeup_queue non-empty -> must NOT overwrite to "idle"
+        registry.clear_captain_turn_active_if_matching("1", &cap_handle);
+        registry.requeue_captain_wakeup_front("1", "queued prompt".into());
+        mark_captain_idle_if_active(&registry, Some(&cp), "1").await;
+        assert_eq!(cp.get_agent("1").await.unwrap().lifecycle_status, "running");
+
+        // 3. wakeup_queue empty, paused == true -> must NOT overwrite to "idle"
+        assert_eq!(
+            registry.pop_next_captain_wakeup_or_idle("1").as_deref(),
+            Some("queued prompt")
+        );
+        registry.clear_captain_turn_active_if_matching("1", &cap_handle);
+        registry.set_project_paused("proj-unit", true);
+        mark_captain_idle_if_active(&registry, Some(&cp), "1").await;
+        assert_eq!(cp.get_agent("1").await.unwrap().lifecycle_status, "running");
+
+        // 4. !captain_turn_active && !paused && wakeup_queue.is_empty() -> transitions to "idle"
+        registry.set_project_paused("proj-unit", false);
+        mark_captain_idle_if_active(&registry, Some(&cp), "1").await;
+        assert_eq!(cp.get_agent("1").await.unwrap().lifecycle_status, "idle");
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

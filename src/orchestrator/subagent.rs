@@ -598,49 +598,67 @@ impl SubagentManager {
                                         .await;
                                     }
                                 } else {
-                                    if let Ok(mut guard) = active.write() {
-                                        guard.remove(session_id);
-                                    }
-                                    if let Some(ref wd) = watchdog {
-                                        wd.deregister_subagent(session_id);
-                                    }
-                                    if let Some(ref exec_mgr) = exec {
-                                        let _ = exec_mgr.kill_jobs_for_subagent(session_id).await;
-                                    }
-                                    if let Some(ref cp_handle) = cp {
-                                        if let Ok(updated) = cp_handle
-                                            .update_subagent_runtime(
-                                                session_id,
-                                                Some("failed"),
-                                                None,
-                                                None,
-                                                None,
-                                                Some(Some(error.clone())),
-                                                Some(now_ms()),
-                                                None,
-                                                None,
-                                            )
-                                            .await
-                                        {
-                                            if updated.status == "failed" {
-                                                cp_handle.event_bus().publish(
-                                                    &updated.project_name,
-                                                    "subagent_failed",
-                                                    Some(captain_id.clone()),
-                                                    json!({
-                                                        "subagent_id": updated.id,
-                                                        "role": updated.role,
-                                                        "status": "failed",
-                                                        "error": error,
-                                                    }),
-                                                );
+                                    let is_current = registry
+                                        .subagent_host(&captain_id)
+                                        .is_some_and(|cur| Arc::ptr_eq(&cur, &handle));
+                                    if !handle.host.is_alive() {
+                                        if is_current {
+                                            if let Some(ref wd) = watchdog {
+                                                wd.notify_host_exited(
+                                                    &captain_id,
+                                                    HostRole::Subagent,
+                                                    None,
+                                                    Some(error.clone()),
+                                                )
+                                                .await;
                                             }
                                         }
+                                    } else if is_current {
                                         if let Ok(mut guard) = active.write() {
                                             guard.remove(session_id);
                                         }
                                         if let Some(ref wd) = watchdog {
                                             wd.deregister_subagent(session_id);
+                                        }
+                                        if let Some(ref exec_mgr) = exec {
+                                            let _ =
+                                                exec_mgr.kill_jobs_for_subagent(session_id).await;
+                                        }
+                                        if let Some(ref cp_handle) = cp {
+                                            if let Ok(updated) = cp_handle
+                                                .update_subagent_runtime(
+                                                    session_id,
+                                                    Some("failed"),
+                                                    None,
+                                                    None,
+                                                    None,
+                                                    Some(Some(error.clone())),
+                                                    Some(now_ms()),
+                                                    None,
+                                                    None,
+                                                )
+                                                .await
+                                            {
+                                                if updated.status == "failed" {
+                                                    cp_handle.event_bus().publish(
+                                                        &updated.project_name,
+                                                        "subagent_failed",
+                                                        Some(captain_id.clone()),
+                                                        json!({
+                                                            "subagent_id": updated.id,
+                                                            "role": updated.role,
+                                                            "status": "failed",
+                                                            "error": error,
+                                                        }),
+                                                    );
+                                                }
+                                            }
+                                            if let Ok(mut guard) = active.write() {
+                                                guard.remove(session_id);
+                                            }
+                                            if let Some(ref wd) = watchdog {
+                                                wd.deregister_subagent(session_id);
+                                            }
                                         }
                                     }
                                 }

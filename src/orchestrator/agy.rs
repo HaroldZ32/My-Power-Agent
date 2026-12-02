@@ -1377,11 +1377,13 @@ impl AgyHost {
                     }
                 }
                 Err(err) => {
-                    let recoverable = !matches!(err, HostError::HostStopped(_));
+                    if matches!(err, HostError::HostStopped(_)) {
+                        return;
+                    }
                     let _ = events.send(HostEvent::Failed {
                         session_id: task_sid,
                         error: err.to_string(),
-                        recoverable,
+                        recoverable: true,
                     });
                 }
             }

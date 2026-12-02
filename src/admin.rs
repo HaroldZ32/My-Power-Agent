@@ -1568,15 +1568,26 @@ async fn get_orchestrator_agent_status(
 ) -> Result<Json<Value>, ApiError> {
     let control = require_control(&state)?;
     let agent = control.get_agent(&id).await?;
-    let host_running = control.orchestrator().hooks().is_host_running(&id);
-    let subagent_running = control.orchestrator().hooks().is_subagent_host_running(&id);
-    let subagent_pid = agent.subagent_pid.or_else(|| {
-        control
-            .orchestrator()
-            .hooks()
+    let hooks = control.orchestrator().hooks();
+    let host_running = hooks.is_host_running(&id);
+    let subagent_running = hooks.is_subagent_host_running(&id);
+    let captain_pid = if host_running {
+        hooks.captain_host_pid(&id).map(i64::from).or(agent.pid)
+    } else {
+        agent.pid
+    };
+    let subagent_pid = if subagent_running {
+        hooks
             .subagent_host_pid(&id)
             .map(i64::from)
-    });
+            .or(agent.subagent_pid)
+    } else {
+        agent
+            .subagent_pid
+            .or_else(|| hooks.subagent_host_pid(&id).map(i64::from))
+    };
+    let turn_active = hooks.captain_turn_active(&id);
+    let wakeup_queue_len = hooks.captain_wakeup_queue_len(&id);
     let subagents = control.list_subagents(Some(&id), None, None).await?;
     let exec_jobs = control.list_exec_jobs(Some(&id), None, None).await?;
     Ok(Json(json!({
@@ -1584,8 +1595,10 @@ async fn get_orchestrator_agent_status(
         "agent": agent,
         "host_running": host_running,
         "last_heartbeat_ms": agent.last_heartbeat_ms,
-        "captain_pid": agent.pid,
+        "captain_pid": captain_pid,
         "subagent_pid": subagent_pid,
+        "turn_active": turn_active,
+        "wakeup_queue_len": wakeup_queue_len,
         "subagent_host": {
             "pid": subagent_pid,
             "running": subagent_running,

@@ -2242,3 +2242,159 @@ rl.on("line", (line) => {{
 
     host.stop_host().await.unwrap();
 }
+
+#[tokio::test]
+async fn dsh_host_sigkill_during_prompt_emits_host_exited_without_non_recoverable_failed() {
+    let _lock = ENV_LOCK.lock().await;
+    let mut env_guard = EnvGuard::new();
+    let h = DshTestControlPlane::start("sigkill-prompt").await;
+    init_git_repo(&h.ws.repo_dir());
+
+    let mock_mcp = h.ws.root.join("bin/agent-channel");
+    write_executable(&mock_mcp, "#!/bin/sh\nexit 0\n");
+
+    let mock_dsh = h.ws.root.join("bin/dsh");
+    let mock_code = r#"#!/usr/bin/env node
+import { createInterface } from "node:readline";
+
+function send(obj) {
+  process.stdout.write(JSON.stringify(obj) + "\n");
+}
+
+const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    send({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: { protocolVersion: 1, agentCapabilities: {} },
+    });
+    return;
+  }
+  if (msg.method === "session/new") {
+    send({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: { sessionId: "ext-dsh-kill-1" },
+    });
+    return;
+  }
+  if (msg.method === "session/prompt") {
+    // Emit delta chunk so test knows session/prompt is actively in flight, then hang until SIGKILL
+    send({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId: msg.params.sessionId,
+        update: {
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "in-flight" },
+        },
+      },
+    });
+    return;
+  }
+});
+"#;
+    write_executable(&mock_dsh, mock_code);
+
+    env_guard.remove("MPA_FORCE_HEADLESS");
+    env_guard.remove("MPA_HOST_MODE");
+    env_guard.set("MPA_DSH_BIN", mock_dsh.to_str().unwrap());
+
+    h.cp.spawn_agent("6", "DshKillCap").await.unwrap();
+    h.cp.create_project("proj-dsh-kill", &h.ws.repo_dir(), false)
+        .await
+        .unwrap();
+    let nonce =
+        h.cp.mint_session_nonce("6", "proj-dsh-kill", "captain", HarnessKind::Dsh, 60_000)
+            .await
+            .unwrap()["nonce"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+    let host = DshHost::new(HostRole::Captain);
+    let mut rx = host.subscribe_events();
+    let cfg = HostConfig {
+        harness: HarnessKind::Dsh,
+        role: HostRole::Captain,
+        agent_id: "6".into(),
+        project: "proj-dsh-kill".into(),
+        working_dir: h.ws.repo_dir(),
+        state_dir: h.ws.state_dir(),
+        data_dir: h.ws.data_dir(),
+        model: None,
+        sub_model: None,
+        session_nonce: Some(nonce),
+        daemon_api_base: None,
+        admin_socket: Some(h.ws.state_dir().join("admin.sock")),
+        admin_token: None,
+        mcp_bin: mock_mcp,
+        exec_socket: None,
+        channel_env: BTreeMap::new(),
+    };
+
+    let info = host.start_host(&cfg).await.unwrap();
+    let pid = info.pid.expect("expected live dsh pid");
+    host.start_session(&SessionSpec {
+        session_id: "dsh-kill-sess".into(),
+        role: HostRole::Captain,
+        subagent_role: None,
+        model: None,
+        system_prompt: "test".into(),
+        initial_prompt: "hang during prompt".into(),
+        working_dir: h.ws.repo_dir(),
+        resume_from: None,
+    })
+    .await
+    .unwrap();
+
+    // Wait until session/prompt is actively in flight
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if let Ok(HostEvent::Delta { session_id, text }) = rx.recv().await {
+                if session_id == "dsh-kill-sess" && text == "in-flight" {
+                    break;
+                }
+            }
+        }
+    })
+    .await
+    .expect("expected Delta confirming session/prompt is in flight");
+
+    unsafe {
+        libc::kill(pid as libc::pid_t, libc::SIGKILL);
+    }
+
+    let mut saw_host_exited = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline {
+        match tokio::time::timeout(Duration::from_millis(150), rx.recv()).await {
+            Ok(Ok(HostEvent::Failed {
+                recoverable: false,
+                error,
+                ..
+            })) => {
+                panic!("unexpected non-recoverable HostEvent::Failed on SIGKILL: {error}");
+            }
+            Ok(Ok(HostEvent::HostExited { .. })) => {
+                saw_host_exited = true;
+            }
+            Ok(Ok(_)) => {}
+            Ok(Err(_)) => break,
+            Err(_) => {
+                if saw_host_exited {
+                    break;
+                }
+            }
+        }
+    }
+    assert!(
+        saw_host_exited,
+        "expected HostEvent::HostExited after SIGKILL during session/prompt"
+    );
+    assert!(!host.is_alive());
+}
