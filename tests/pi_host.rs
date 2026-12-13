@@ -461,6 +461,8 @@ rl.on("line", async (line) => {{
     log({{ op: "send_prompt", session_id: msg.session_id, prompt: msg.prompt }});
     emit({{ type: "response", id: msg.id, command: "send_prompt", ok: true, session_id: msg.session_id }});
     setTimeout(() => {{
+      emit({{ type: "event", event: "tool_call", session_id: msg.session_id, toolCallId:"p1", tool_name:"inspect" }});
+      emit({{ type: "event", event: "tool_result", session_id: msg.session_id, toolCallId:"p1", tool_name:"inspect", isError:false, result:"visible result" }});
       emit({{ type: "event", event: "delta", session_id: msg.session_id, text: "wakeup-ack" }});
       emit({{ type: "event", event: "completed", session_id: msg.session_id, output: "wakeup-ack", external_session_id: sessions.get(msg.session_id)?.extId ?? null }});
     }}, 30);
@@ -558,6 +560,25 @@ emit({{ type: "ready", pid: process.pid }});
         }
     }
     assert!(saw_wakeup_completed, "expected wakeup-ack Completed event");
+
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while h.hooks.captain_turn_active("1") {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let mem = h.cp.memory();
+    mem.flush_captures().await.unwrap();
+    let tasks = mem.list_tasks("1".into(), 5, 0).await.unwrap().0;
+    let page = mem
+        .episode_page("1".into(), tasks[0].task_id.clone(), 0, 5)
+        .await
+        .unwrap();
+    let trace = &page.traces[0].metadata["trace"];
+    assert_eq!(trace["action"], "Check status");
+    assert_eq!(trace["steps"][0]["call_id"], "p1");
+    assert_eq!(trace["steps"][0]["observation"], "visible result");
 
     // Test resume_session and cancel_session directly on Captain PiHost
     let sid = hired.agent.host_session_id.clone().unwrap();

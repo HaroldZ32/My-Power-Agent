@@ -1724,12 +1724,20 @@ impl CodexHost {
                         });
                         if let Some(tool_name) = Self::extract_tool_call_name(&params["item"]) {
                             let _ = events.send(HostEvent::ToolCall {
+                                call_id: super::turn_memory::call_id(&params["item"]),
                                 session_id: sid,
                                 tool_name,
                             });
                         }
                     }
                     "item/completed" => {
+                        if let Some(name) = Self::extract_tool_call_name(&params["item"]) {
+                            if let Some(step) =
+                                super::turn_memory::tool_update(&sid, &params["item"], Some(&name))
+                            {
+                                let _ = events.send(step);
+                            }
+                        }
                         let _ = events.send(HostEvent::Heartbeat {
                             session_id: sid.clone(),
                             timestamp_ms: now_ms(),

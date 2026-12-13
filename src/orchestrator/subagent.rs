@@ -248,12 +248,12 @@ impl SubagentManager {
             ),
         );
 
-        match handle.host.start_session(&spec).await {
+        match handle.start_session(&spec).await {
             Ok(info) => {
                 if let Some(cp) = self.cp() {
                     if let Ok(current) = cp.get_subagent(&rec.id).await {
                         if current.status == "cancelled" {
-                            let _ = handle.host.cancel_session(&spec.session_id).await;
+                            let _ = handle.cancel_session(&spec.session_id).await;
                             if let Some(exec) = self.exec() {
                                 let _ = exec.kill_jobs_for_subagent(&rec.id).await;
                             }
@@ -281,7 +281,7 @@ impl SubagentManager {
                         )
                         .await?;
                     if updated.status == "cancelled" {
-                        let _ = handle.host.cancel_session(&spec.session_id).await;
+                        let _ = handle.cancel_session(&spec.session_id).await;
                         if let Some(exec) = self.exec() {
                             let _ = exec.kill_jobs_for_subagent(&rec.id).await;
                         }
@@ -310,7 +310,7 @@ impl SubagentManager {
                                 wd.deregister_subagent(&rec.id);
                             }
                             self.remove_active(&rec.id);
-                            let _ = handle.host.cancel_session(&spec.session_id).await;
+                            let _ = handle.cancel_session(&spec.session_id).await;
                             if let Some(exec) = self.exec() {
                                 let _ = exec.kill_jobs_for_subagent(&rec.id).await;
                             }
@@ -403,7 +403,7 @@ impl SubagentManager {
             }
         }
         if let Some(handle) = self.registry.subagent_host(captain_id) {
-            let _ = handle.host.cancel_session(subagent_id).await;
+            let _ = handle.cancel_session(subagent_id).await;
         }
         self.logs
             .append_line(captain_id, &format!("[subagent][{subagent_id}] cancelled"));
@@ -446,6 +446,7 @@ impl SubagentManager {
                 };
                 match ev_res {
                     Ok(host_ev) => {
+                        handle.observe_turn(&host_ev);
                         if let Some(ref wd) = watchdog {
                             wd.record_host_event(&captain_id, HostRole::Subagent, &host_ev)
                                 .await;
@@ -508,9 +509,11 @@ impl SubagentManager {
                                     }
                                 }
                             }
+                            HostEvent::ToolUpdate { .. } => {}
                             HostEvent::ToolCall {
                                 session_id,
                                 tool_name,
+                                ..
                             } => {
                                 logs.append_line(
                                     &captain_id,

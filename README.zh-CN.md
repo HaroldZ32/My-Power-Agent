@@ -128,6 +128,10 @@ Tokio 处理套接字和事件等待，单独的 SQLite 写入线程使用 WAL �
 
 - **按 Agent ID 物理隔离的 L1 / L2 / L3、任务与技能：** 每个 Agent ID 通过固定凭据鉴权，只能访问自己的 **L1（Trace 情景记录）**、**L2（Policy 策略与偏好）**、**L3（World Model 世界模型）**、**Task Summary（对话边界与任务摘要）** 与 **Crystallized Skills（固化可复用技能）**；写入内置两阶段智能去重（Content-Hash + 语义相似度 + LLM `DUPLICATE/UPDATE/NEW` 裁决），检索支持三层融合（FTS5 + CJK 子串 + 余弦向量 RRF + **MMR 多样性重排**），并配有后台 **MemScheduler** 自动演化调度。
 - **全局共享知识库（Shared KB）：** 所有 Agent ID 共享同一套文档知识库，自动分块、FTS5 + 向量混合检索。
+- **托管会话自动记忆（M2）** 通过 `mpa_agent hire` 启动的 dsh、Codex、agy 和 Pi 默认按轮召回并异步写入记忆。主 Agent 可召回自己的记忆、技能和共享 KB，子 Agent 只能召回共享 KB。TUI 可分别关闭自动召回和采集。已启用 Embedding 时，过滤后的查询和轨迹会发送给配置的服务。敏感任务建议关闭采集。日常独立插件会话仍通过 MCP 显式读写。
+- **任务轨迹（M3）** 按 Agent 和项目组织 Episode，跨宿主切换或重启后继续。每轮保留任务、工具状态与结果摘要、回复和来源。TUI 切到 Tasks 后按 Enter 查看，按 `[` 和 `]` 翻页。MCP 使用 `task_list` 传入 `task_id` 回放。详见[划分规则、配置及存储限制](docs/memory-api.md#managed-turns-and-episodes)。
+- **向量维护** 支持通过 [管理接口](docs/memory-api.md#embedding-maintenance) 按 Agent 记忆、技能或共享 KB 分批补建向量。升级前曾在关闭 Embedding 时编辑过记忆，或在相同模型名下更换了模型时，建议使用 `rebuild`。仅补齐缺失向量或处理模型名、配置维度变化时可使用 `repair`。两种模式都会把所选文本发送给已配置的 Embedding 服务。
+- **技能统计** 历史搜索命中保留在 `retrieval_count`。`usage_count` 仅统计通过[管理接口](docs/memory-api.md#skill-counters)主动上报的使用记录，同一技能下重复的 `request_id` 只计一次。
 - **独立 TUI 配置与通用外部管理接口（`/api/v1`）：**
   - `agent-channel serve` 自动监听本地 `<state-dir>/admin.sock`，并可通过 `--admin-http 127.0.0.1:7788` 暴露带 Bearer Token 鉴权（`<state-dir>/admin.token`，权限 `0600`）与 CORS 的 HTTP REST API，供 TUI 及未来 GUI 统一对接；也可运行 `agent-channel admin-serve` 独立启动。
   - 使用独立二进制 `agent-memory-tui`（或 `agent-channel tui`）配置记忆库存放路径、OpenAI 兼容 LLM/Embedding API（凭据以 `0600` 保存在 `<state-dir>/memory-config.json`）、去重/MMR/调度参数、执行实时连通性测试、按 Agent ID 浏览 L1/L2/L3/Skills/Tasks 与共享知识库。

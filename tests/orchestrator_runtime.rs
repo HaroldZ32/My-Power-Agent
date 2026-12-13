@@ -1190,6 +1190,7 @@ async fn watchdog_two_level_recovery_backoff_resume_and_cold_fallback() {
     let cap_host = ctrl.latest_host(HostRole::Captain).unwrap();
     let cap_sid = hired.agent.host_session_id.clone().unwrap();
     cap_host.emit(HostEvent::ToolCall {
+        call_id: None,
         session_id: cap_sid.clone(),
         tool_name: "subagent_spawn".into(),
     });
@@ -4070,4 +4071,252 @@ async fn host_failed_non_recoverable_when_dead_delegates_to_host_exited_respawn(
         tokio::time::sleep(Duration::from_millis(20)).await;
     };
     assert_ne!(new_pid, orig_cap.mock_pid);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn automatic_turn_memory_across_harnesses_and_subagents() {
+    let h = RuntimeTestHarness::start("mem-turns", WatchdogConfig::default(), true).await;
+    let ctrl = MockHostController::new();
+    ctrl.behavior.lock().unwrap().auto_complete_initial = true;
+    let kinds = [
+        HarnessKind::Dsh,
+        HarnessKind::Codex,
+        HarnessKind::Agy,
+        HarnessKind::Pi,
+    ];
+    for kind in kinds {
+        h.hooks.register_host_override(kind, ctrl.builder(kind));
+    }
+    init_git_repo(&h.ws.repo_dir());
+    h.cp.create_project("turns", &h.ws.repo_dir(), false)
+        .await
+        .unwrap();
+    h.cp.spawn_agent("1", "Captain").await.unwrap();
+    h.cp.spawn_agent("2", "Peer").await.unwrap();
+    h.cp.hire_agent(HireAgentRequest {
+        agent_id: "1".into(),
+        project_name: "turns".into(),
+        harness: kinds[0],
+        is_leader: false,
+        role: "member".into(),
+        model: Some("model".into()),
+        sub_model: Some("sub".into()),
+    })
+    .await
+    .unwrap();
+    let mem = h.cp.memory();
+    let idle = || async {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while h.hooks.captain_turn_active("1") {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        mem.flush_captures().await.unwrap();
+    };
+    idle().await;
+    mem.execute_agent_op(
+        "2",
+        &json!({"op":"memory_add","content":"quasar peer-only"}),
+    )
+    .await
+    .unwrap();
+    mem.execute_agent_op(
+        "1",
+        &json!({"op":"memory_add","content":"quasar private-note"}),
+    )
+    .await
+    .unwrap();
+    mem.execute_agent_op(
+        "1",
+        &json!({"op":"kb_upsert","title":"quasar","content":"shared-guide"}),
+    )
+    .await
+    .unwrap();
+    for (i, kind) in kinds.iter().enumerate() {
+        if i > 0 {
+            h.cp.switch_agent("1", Some(*kind), None, None)
+                .await
+                .unwrap();
+            idle().await;
+        }
+        let prompt = if i == 0 {
+            "investigate quasar migration errors"
+        } else {
+            "continue quasar"
+        };
+        h.hooks
+            .wakeups()
+            .deliver_prompt("1", "turns", prompt.into())
+            .await;
+        let (sid, wire) = ctrl.sent_prompts.lock().unwrap().last().unwrap().clone();
+        assert!(
+            wire.contains("private-note")
+                && wire.contains("shared-guide")
+                && !wire.contains("peer-only"),
+            "{wire}"
+        );
+        if i > 0 {
+            assert!(wire.contains("evidence-0"), "{wire}");
+        }
+        let host = ctrl.latest_host(HostRole::Captain).unwrap();
+        for call in ["c1", "c2"] {
+            host.emit(HostEvent::ToolCall {
+                call_id: Some(call.into()),
+                session_id: sid.clone(),
+                tool_name: "build".into(),
+            });
+        }
+        host.emit(HostEvent::ToolUpdate {
+            session_id: sid.clone(),
+            tool_name: "build".into(),
+            call_id: Some("c2".into()),
+            status: "completed".into(),
+            observation: "second finished first".into(),
+        });
+        host.emit(HostEvent::ToolUpdate {
+            session_id: sid.clone(),
+            tool_name: "build".into(),
+            call_id: Some("c1".into()),
+            status: "failed".into(),
+            observation: "exit code 3".into(),
+        });
+        host.emit(HostEvent::Completed {
+            session_id: sid,
+            output: format!("evidence-{i}\nAuthorization: Bearer do-not-store"),
+            external_session_id: None,
+        });
+        idle().await;
+    }
+    let (tasks, total) = mem.list_tasks("1".into(), 50, 0).await.unwrap();
+    assert_eq!(total, 1, "{tasks:?}");
+    let id = &tasks[0].task_id;
+    let page = h
+        .http_client
+        .as_ref()
+        .unwrap()
+        .episode_page("1", id, 0, 2)
+        .await
+        .unwrap();
+    assert_eq!(page.traces.len(), 2);
+    assert_eq!(page.episode.message_count, 8);
+    let page2 = mem
+        .execute_agent_op(
+            "1",
+            &json!({"op":"task_list","task_id":id,"after_id":page.next_after_id.unwrap()}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(page2["traces"].as_array().unwrap().len(), 2);
+    assert_eq!(page2["traces"][1]["metadata"]["trace"]["harness"], "pi");
+    assert!(mem
+        .episode_page("2".into(), id.clone(), 0, 2)
+        .await
+        .is_err());
+    let trace = &page.traces[0];
+    assert_eq!(
+        trace.metadata["trace"]["steps"][0]["observation"],
+        "exit code 3"
+    );
+    assert_eq!(
+        trace.metadata["trace"]["steps"][1]["observation"],
+        "second finished first"
+    );
+    assert!(!trace.content.contains("do-not-store") && !trace.content.contains("private-note"));
+    assert!(!trace.metadata.to_string().contains("do-not-store"));
+    h.cp.restart_agent("1").await.unwrap();
+    idle().await;
+    ctrl.behavior.lock().unwrap().sync_complete_on_send_prompt = true;
+    h.hooks
+        .wakeups()
+        .deliver_prompt("1", "turns", "new task: quasar".into())
+        .await;
+    idle().await;
+    assert!(ctrl
+        .sent_prompts
+        .lock()
+        .unwrap()
+        .last()
+        .unwrap()
+        .1
+        .contains("evidence-0"));
+    assert_eq!(
+        mem.episode_page("1".into(), id.clone(), 0, 5)
+            .await
+            .unwrap()
+            .episode
+            .status,
+        "completed"
+    );
+
+    let sub =
+        h.cp.subagent_spawn("1", "reader", "quasar", None)
+            .await
+            .unwrap();
+    let sid = sub["subagent_id"].as_str().unwrap();
+    let spec = ctrl
+        .started_sessions
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|s| s.session_id == sid)
+        .unwrap()
+        .clone();
+    assert!(spec.initial_prompt.contains("shared-guide"));
+    assert!(
+        !spec.initial_prompt.contains("private-note")
+            && !spec.initial_prompt.contains("evidence-0")
+    );
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while h.cp.subagent_output("1", sid).await.unwrap()["status"] != "completed" {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    mem.flush_captures().await.unwrap();
+    let (tasks, _) = mem.list_tasks("1".into(), 50, 0).await.unwrap();
+    let sub_task = tasks.iter().find(|t| t.session_id.ends_with(sid)).unwrap();
+    assert_eq!(sub_task.status, "completed");
+    let page = mem
+        .episode_page("1".into(), sub_task.task_id.clone(), 0, 10)
+        .await
+        .unwrap();
+    assert_eq!(page.traces[0].metadata["trace"]["role"], "reader");
+    assert!(page.traces[0].metadata["parent_episode_id"].is_string());
+    ctrl.behavior.lock().unwrap().auto_complete_initial = false;
+    let pending =
+        h.cp.subagent_spawn("1", "reader", "quasar cancel", None)
+            .await
+            .unwrap();
+    let pending_id = pending["subagent_id"].as_str().unwrap();
+    h.cp.subagent_cancel("1", pending_id).await.unwrap();
+    mem.flush_captures().await.unwrap();
+    let (tasks, count) = mem.list_tasks("1".into(), 50, 0).await.unwrap();
+    assert_eq!(
+        tasks
+            .iter()
+            .find(|t| t.session_id.ends_with(pending_id))
+            .unwrap()
+            .outcome,
+        "cancelled"
+    );
+    mem.update_config(
+        serde_json::from_value(json!({"consolidation":{"auto_capture":false,"auto_recall":false}}))
+            .unwrap(),
+    )
+    .await
+    .unwrap();
+    h.hooks
+        .wakeups()
+        .deliver_prompt("1", "turns", "new task: quasar disabled".into())
+        .await;
+    idle().await;
+    assert_eq!(
+        ctrl.sent_prompts.lock().unwrap().last().unwrap().1,
+        "new task: quasar disabled"
+    );
+    assert_eq!(mem.list_tasks("1".into(), 50, 0).await.unwrap().1, count);
+    h.cp.shutdown_runtime().await;
 }

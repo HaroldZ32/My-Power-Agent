@@ -218,34 +218,48 @@ impl LlmClient {
             .as_array()
             .ok_or_else(|| MemoryError::External("Embedding response missing data array".into()))?;
 
-        let mut indexed: Vec<(usize, Vec<f32>)> = Vec::with_capacity(data.len());
-        for (fallback_idx, item) in data.iter().enumerate() {
-            let index = item["index"]
-                .as_u64()
-                .map(|v| v as usize)
-                .unwrap_or(fallback_idx);
-            let vec_vals = item["embedding"].as_array().ok_or_else(|| {
-                MemoryError::External("Embedding entry missing numeric vector".into())
-            })?;
-            let mut vec = Vec::with_capacity(vec_vals.len());
-            for v in vec_vals {
-                let Some(num) = v.as_f64() else {
-                    return Err(MemoryError::External(
-                        "Embedding vector contains non-numeric element".into(),
-                    ));
-                };
-                vec.push(num as f32);
-            }
-            indexed.push((index, vec));
-        }
-        indexed.sort_by_key(|(idx, _)| *idx);
-        let vectors: Vec<Vec<f32>> = indexed.into_iter().map(|(_, v)| v).collect();
-        if vectors.len() != texts.len() {
+        if data.len() != texts.len() {
             return Err(MemoryError::External(format!(
                 "Embedding count mismatch: expected {}, got {}",
                 texts.len(),
-                vectors.len()
+                data.len()
             )));
+        }
+        let mut vectors = vec![Vec::new(); texts.len()];
+        let mut dimensions = cfg.dimensions;
+        for (fallback, item) in data.iter().enumerate() {
+            let index = match item.get("index") {
+                None => fallback,
+                Some(value) => value
+                    .as_u64()
+                    .and_then(|i| usize::try_from(i).ok())
+                    .ok_or_else(|| MemoryError::External("Invalid embedding index".into()))?,
+            };
+            let vector = vectors
+                .get_mut(index)
+                .filter(|v| v.is_empty())
+                .ok_or_else(|| {
+                    MemoryError::External("Duplicate or out-of-range embedding index".into())
+                })?;
+            let values = item["embedding"].as_array().ok_or_else(|| {
+                MemoryError::External("Embedding entry missing numeric vector".into())
+            })?;
+            if values.is_empty() || values.len() != *dimensions.get_or_insert(values.len()) {
+                return Err(MemoryError::External(
+                    "Empty or mismatched embedding dimensions".into(),
+                ));
+            }
+            for value in values {
+                let number = value
+                    .as_f64()
+                    .map(|n| n as f32)
+                    .filter(|n| n.is_finite())
+                    .ok_or_else(|| MemoryError::External("Invalid embedding element".into()))?;
+                vector.push(number);
+            }
+            if vector.iter().all(|x| *x == 0.0) {
+                return Err(MemoryError::External("Zero embedding vector".into()));
+            }
         }
         Ok(vectors)
     }
