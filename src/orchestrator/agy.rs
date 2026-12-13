@@ -1427,11 +1427,13 @@ impl AgyHost {
             .ok_or_else(|| HostError::Unavailable("agy binary not found".into()))?;
 
         let mut cmd = Command::new(&agy_bin);
-        // CRITICAL: pass relative --gemini-dir .gemini and --app-data-dir antigravity-cli
-        // with HOME=<agy_home>. Passing an absolute --app-data-dir fails session/new!
+        // CRITICAL: pass absolute --gemini-dir <agy_home>/.gemini (agy 1.5.30+ requires an
+        // absolute path) and relative --app-data-dir antigravity-cli with HOME=<agy_home>.
+        // Passing an absolute --app-data-dir fails session/new!
+        let gemini_dir = Self::abs_path(agy_home).join(".gemini");
         cmd.arg("acp")
             .arg("--gemini-dir")
-            .arg(".gemini")
+            .arg(&gemini_dir)
             .arg("--app-data-dir")
             .arg("antigravity-cli")
             .arg("--dangerously-skip-permissions")
@@ -1899,17 +1901,16 @@ impl AgyHost {
             return Err(HostError::HostStopped("agy host stopped".into()));
         }
 
-        // CRITICAL: `agy -p=...` rejects `--gemini-dir`, `--app-data-dir`, and `--disable-telemetry`.
+        // CRITICAL: `agy -p=...` rejects `--gemini-dir`, `--app-data-dir`, `--disable-telemetry`,
+        // and `--settings '{"telemetryEnabled":false}'` (telemetry has no settings.json key in
+        // agy CLI; unknown settings exit non-zero immediately).
         // Use `-p=<prompt>` (with `=` so prompts starting with `-` are never misparsed) +
-        // `--output-format stream-json --dangerously-skip-permissions --settings '{"telemetryEnabled":false}'`
-        // + isolated HOME=<agy_home>.
+        // `--output-format stream-json --dangerously-skip-permissions` + isolated HOME=<agy_home>.
         let mut args = vec![
             format!("-p={prompt}"),
             "--output-format".to_owned(),
             "stream-json".to_owned(),
             "--dangerously-skip-permissions".to_owned(),
-            "--settings".to_owned(),
-            r#"{"telemetryEnabled":false}"#.to_owned(),
         ];
         if let Some(ext) = resume_target.map(str::trim).filter(|s| !s.is_empty()) {
             args.push("--resume".to_owned());

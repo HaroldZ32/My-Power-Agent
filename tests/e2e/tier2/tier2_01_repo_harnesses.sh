@@ -1395,7 +1395,10 @@ SHIM_EOF
   local launch_txt
   launch_txt="$(cat "$cap_log")"
   e2e_assert_contains "$launch_txt" "--app-data-dir antigravity-cli" "AGY must receive relative --app-data-dir antigravity-cli"
-  e2e_assert_contains "$launch_txt" "--gemini-dir .gemini" "AGY must receive relative --gemini-dir .gemini"
+  if ! grep -qE -- '--gemini-dir /[^ ]*/\.gemini( |$)' "$cap_log"; then
+    echo "AGY must receive absolute isolated --gemini-dir <agy_home>/.gemini: $launch_txt" >&2
+    return 1
+  fi
   if grep -qE -- '--app-data-dir[= ]+/' "$cap_log"; then
     echo "AGY passed forbidden absolute --app-data-dir path: $launch_txt" >&2
     return 1

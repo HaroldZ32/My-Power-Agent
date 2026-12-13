@@ -688,7 +688,7 @@ JSEOF
     die "python3, node, or jq is required to update AGY mcp_config.json"
   fi
 
-  chmod 0644 "$tmp"
+  chmod 0600 "$tmp"
   mv -f -- "$tmp" "$mcp_path"
 }
 
@@ -820,16 +820,16 @@ configure_agy() {
   fi
 
   if [[ "$native_ok" -eq 1 ]]; then
+    json_upsert_agy_mcp "$plugin_dest/mcp_config.json" "$agent_bin"
     printf '  [x] agy:   installed via agy plugin install into %s\n' "$plugin_dest"
     return 0
   fi
 
   atomic_install_file "$plugin_src/agy/plugin.json" "$plugin_dest/plugin.json" 0644
-  atomic_install_file "$plugin_src/agy/mcp_config.json" "$plugin_dest/mcp_config.json" 0644
   atomic_install_file "$plugin_src/agy/hooks.json" "$plugin_dest/hooks.json" 0644
   atomic_install_file "$plugin_src/agy/mpa-hook.mjs" "$plugin_dest/mpa-hook.mjs" 0755
-  json_upsert_agy_mcp "$gemini_dir/config/mcp_config.json" "$agent_bin"
-  printf '  [x] agy:   configured plugin in %s and %s\n' "$plugin_dest" "$gemini_dir/config/mcp_config.json"
+  json_upsert_agy_mcp "$plugin_dest/mcp_config.json" "$agent_bin"
+  printf '  [x] agy:   configured plugin in %s\n' "$plugin_dest"
 }
 
 configure_pi() {

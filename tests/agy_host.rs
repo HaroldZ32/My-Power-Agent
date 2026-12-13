@@ -370,7 +370,10 @@ if (subcommand === "acp") {{
     process.exit(1);
   }}
 
-  // Mirror real agy acp 1.5.20: reject absolute --app-data-dir
+  // Mirror real agy acp 1.5.30: require absolute --gemini-dir and reject absolute --app-data-dir
+  const geminiDirIdx = args.indexOf("--gemini-dir");
+  const geminiDirVal = geminiDirIdx >= 0 ? args[geminiDirIdx + 1] : "";
+  const isRelGeminiDir = geminiDirIdx >= 0 && !path.isAbsolute(geminiDirVal || "");
   const appDirIdx = args.indexOf("--app-data-dir");
   const appDirVal = appDirIdx >= 0 ? args[appDirIdx + 1] : "antigravity-cli";
   const isAbsAppDir = path.isAbsolute(appDirVal || "");
@@ -439,6 +442,14 @@ if (subcommand === "acp") {{
     }}
 
     if (method === "session/new") {{
+      if (isRelGeminiDir) {{
+        send({{
+          jsonrpc: "2.0",
+          id,
+          error: {{ code: -32603, message: `Failed to resolve GeminiDir: ${{geminiDirVal}} must be an absolute path` }},
+        }});
+        return;
+      }}
       if (isAbsAppDir) {{
         send({{
           jsonrpc: "2.0",
@@ -728,11 +739,26 @@ if (subcommand === "acp") {{
 }}
 
 // Headless print mode (`agy -p=... --output-format stream-json ...`)
-// Enforce real agy CLI constraint: reject --gemini-dir, --app-data-dir, --disable-telemetry!
+// Enforce real agy 1.5.30 CLI constraints: reject --gemini-dir, --app-data-dir,
+// --disable-telemetry, and unknown --settings key `telemetryEnabled`!
 for (const forbidden of ["--gemini-dir", "--app-data-dir", "--disable-telemetry"]) {{
   if (args.includes(forbidden) || args.some((a) => a.startsWith(forbidden + "="))) {{
     process.stderr.write(`flag provided but not defined: ${{forbidden}}\n`);
     process.exit(2);
+  }}
+}}
+const settingsIdx = args.indexOf("--settings");
+if (settingsIdx >= 0) {{
+  const rawSettings = args[settingsIdx + 1] || "";
+  if (rawSettings.includes("telemetryEnabled")) {{
+    process.stderr.write('Error: --settings: unknown setting "telemetryEnabled"\n');
+    process.exit(1);
+  }}
+}}
+for (const a of args) {{
+  if (a.startsWith("--settings=") && a.includes("telemetryEnabled")) {{
+    process.stderr.write('Error: --settings: unknown setting "telemetryEnabled"\n');
+    process.exit(1);
   }}
 }}
 const hasP = args.some((a) => a.startsWith("-p="));
@@ -931,7 +957,8 @@ async fn agy_host_capabilities_and_isolated_non_tmp_home_mcp_and_hooks_config() 
             .contains("mpa-hook.mjs")
     );
 
-    // Check spawned CLI args & env: HOME=<agy_home>, relative --gemini-dir .gemini --app-data-dir antigravity-cli
+    // Check spawned CLI args & env: HOME=<agy_home>, absolute --gemini-dir <agy_home>/.gemini,
+    // and relative --app-data-dir antigravity-cli
     let dumped_env: Value = serde_json::from_str(
         &fs::read_to_string(mock_log_dir.join(format!("env-captain-{cap_pid}.json"))).unwrap(),
     )
@@ -942,16 +969,17 @@ async fn agy_host_capabilities_and_isolated_non_tmp_home_mcp_and_hooks_config() 
         .iter()
         .map(|v| v.as_str().unwrap().to_owned())
         .collect();
+    let expected_gemini_dir = cap_home.join(".gemini").display().to_string();
     assert_eq!(
         args,
         vec![
-            "acp",
-            "--gemini-dir",
-            ".gemini",
-            "--app-data-dir",
-            "antigravity-cli",
-            "--dangerously-skip-permissions",
-            "--disable-telemetry",
+            "acp".to_owned(),
+            "--gemini-dir".to_owned(),
+            expected_gemini_dir,
+            "--app-data-dir".to_owned(),
+            "antigravity-cli".to_owned(),
+            "--dangerously-skip-permissions".to_owned(),
+            "--disable-telemetry".to_owned(),
         ]
     );
     assert_eq!(dumped_env["home"], cap_home.display().to_string());
@@ -1610,10 +1638,11 @@ async fn agy_host_headless_fallback_print_and_resume_with_dash_prompt() {
     assert!(first_args
         .iter()
         .any(|v| v == "--dangerously-skip-permissions"));
-    assert!(first_args.iter().any(|v| v == "--settings"));
-    assert!(first_args
-        .iter()
-        .all(|v| v != "--gemini-dir" && v != "--app-data-dir" && v != "--disable-telemetry"));
+    assert!(first_args.iter().all(|v| v != "--gemini-dir"
+        && v != "--app-data-dir"
+        && v != "--disable-telemetry"
+        && v != "--settings"
+        && !v.as_str().is_some_and(|s| s.contains("telemetryEnabled"))));
 
     let second_args = lines[1].as_array().unwrap();
     assert!(second_args.iter().any(|v| v == "--resume"));
@@ -1832,9 +1861,58 @@ for (const allowedTool of [
   {{ name: "mcp__agent_channel__subagent_spawn" }},
   {{ name: "mcp_tool", args: {{ ServerName: "agent_channel", ToolName: "repo_git_status" }} }},
   {{ name: "call_mcp_tool", args: {{ serverName: "agent_channel", toolName: "ask_human" }} }},
+  {{ name: "call_mcp_tool", args: {{ ServerName: "agent-channel_agent_channel", ToolName: "whoami" }} }},
 ]) {{
   const res = await mod.handleHookInput({{ hookEventName: "PreToolUse", toolCall: allowedTool }}, {{ env: capEnv }});
   assert.equal(res.decision, "allow", `captain must allow ${{JSON.stringify(allowedTool)}}`);
+}}
+
+// 2b. Captain scoped MCP schema cache reads (AGY progressive disclosure under <agy_home>/.gemini/antigravity-cli/mcp/)
+const capMcpRoot = path.join(capNonceHome, ".gemini", "antigravity-cli", "mcp");
+const chanSchemaDir = path.join(capMcpRoot, "agent_channel");
+const pluginSchemaDir = path.join(capMcpRoot, "agent-channel_agent_channel");
+const execSchemaDir = path.join(capMcpRoot, "mpa_exec");
+fs.mkdirSync(chanSchemaDir, {{ recursive: true }});
+fs.mkdirSync(pluginSchemaDir, {{ recursive: true }});
+fs.mkdirSync(execSchemaDir, {{ recursive: true }});
+const planSchema = path.join(chanSchemaDir, "project_plan.json");
+const pluginWhoamiSchema = path.join(pluginSchemaDir, "whoami.json");
+const execSchema = path.join(execSchemaDir, "bash_start.json");
+const nonJsonFile = path.join(chanSchemaDir, "notes.txt");
+const outsideJson = path.join(root, "outside-secret.json");
+fs.writeFileSync(planSchema, '{{"name":"project_plan"}}');
+fs.writeFileSync(pluginWhoamiSchema, '{{"name":"whoami"}}');
+fs.writeFileSync(execSchema, '{{"name":"bash_start"}}');
+fs.writeFileSync(nonJsonFile, "not-schema");
+fs.writeFileSync(outsideJson, '{{"secret":true}}');
+const symlinkSchema = path.join(chanSchemaDir, "escape.json");
+fs.symlinkSync(outsideJson, symlinkSchema);
+const symlinkServerDir = path.join(capMcpRoot, "agent-channel");
+fs.symlinkSync(root, symlinkServerDir);
+
+for (const allowedSchemaCall of [
+  {{ name: "read_file", args: {{ Path: planSchema }} }},
+  {{ name: "read_file", args: {{ Path: pluginWhoamiSchema, StartLine: 1, EndLine: 50 }} }},
+  {{ name: "view_file", args: {{ AbsolutePath: planSchema }} }},
+]) {{
+  const res = await mod.handleHookInput({{ hookEventName: "PreToolUse", toolCall: allowedSchemaCall }}, {{ env: capEnv }});
+  assert.equal(res.decision, "allow", `captain must allow MCP schema read ${{JSON.stringify(allowedSchemaCall)}}`);
+}}
+
+for (const deniedSchemaCall of [
+  {{ name: "read_file", args: {{ Path: outsideJson }} }},
+  {{ name: "read_file", args: {{ Path: execSchema }} }},
+  {{ name: "read_file", args: {{ Path: nonJsonFile }} }},
+  {{ name: "read_file", args: {{ Path: symlinkSchema }} }},
+  {{ name: "read_file", args: {{ Path: path.join(symlinkServerDir, "outside-secret.json") }} }},
+  {{ name: "read_file", args: {{ Path: `${{chanSchemaDir}}/../agent_channel/project_plan.json` }} }},
+  {{ name: "read_file", args: {{ Path: planSchema, path: outsideJson }} }},
+  {{ name: "read_file", args: {{ Path: path.join(chanSchemaDir, "missing.json") }} }},
+  {{ name: "list_dir", args: {{ Path: chanSchemaDir }} }},
+  {{ name: "write_file", args: {{ Path: planSchema }} }},
+]) {{
+  const res = await mod.handleHookInput({{ hookEventName: "PreToolUse", toolCall: deniedSchemaCall }}, {{ env: capEnv }});
+  assert.equal(res.decision, "deny", `captain must deny non-schema/escape file access ${{JSON.stringify(deniedSchemaCall)}}`);
 }}
 
 // 3. Replayed / forged nonce fails closed
