@@ -30,4 +30,9 @@ jobs:
       - name: Lint
         run: cargo +stable clippy --locked --release --all-targets -- -D warnings
       - name: Test channel and MCP
+        env:
+          # Keep test socket paths within macOS sockaddr_un limits.
+          TMPDIR: ${{ runner.os == 'macOS' && '/private/tmp' || '/tmp' }}
+          # Cargo 1.100 can run integration tests outside target/release/deps.
+          AGENT_CHANNEL_BIN: ${{ github.workspace }}/target/release/agent-channel
         run: cargo +stable test --locked --release
