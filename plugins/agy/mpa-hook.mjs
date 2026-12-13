@@ -5,6 +5,7 @@ import {
   lstatSync,
   mkdirSync,
   readFileSync,
+  realpathSync,
   renameSync,
   writeFileSync,
 } from "node:fs";
@@ -252,6 +253,134 @@ export function normalizeSubagentRole(rawRole) {
     return norm;
   }
   return null;
+}
+
+const CAPTAIN_MCP_SCHEMA_READ_TOOLS = new Set(["read_file", "view_file"]);
+
+const CAPTAIN_MCP_SCHEMA_SERVERS = new Set([
+  "agent_channel",
+  "agent-channel",
+  "agent-channel_agent_channel",
+  "agent-channel_agent-channel",
+  "agent_channel_agent_channel",
+  "mpa_subagent",
+  "mpa-subagent",
+]);
+
+const MCP_SCHEMA_PATH_KEYS = [
+  "Path",
+  "AbsolutePath",
+  "path",
+  "file_path",
+  "filePath",
+];
+
+function extractSingleSchemaReadPath(toolArgs) {
+  if (!isPlainObject(toolArgs)) {
+    return null;
+  }
+  let candidate = null;
+  for (const key of MCP_SCHEMA_PATH_KEYS) {
+    if (!Object.prototype.hasOwnProperty.call(toolArgs, key)) {
+      continue;
+    }
+    const raw = toolArgs[key];
+    if (typeof raw !== "string" || !raw.trim()) {
+      return null;
+    }
+    const trimmed = raw.trim();
+    if (candidate !== null && candidate !== trimmed) {
+      return null;
+    }
+    candidate = trimmed;
+  }
+  return candidate;
+}
+
+export function isAllowedCaptainMcpSchemaRead(agyHome, toolArgs) {
+  if (typeof agyHome !== "string" || !agyHome.trim()) {
+    return false;
+  }
+  const rawPath = extractSingleSchemaReadPath(toolArgs);
+  if (
+    !rawPath ||
+    rawPath.includes("\0") ||
+    !path.isAbsolute(rawPath) ||
+    !rawPath.endsWith(".json")
+  ) {
+    return false;
+  }
+  if (rawPath.split(/[\\/]/).some((seg) => seg === "." || seg === "..")) {
+    return false;
+  }
+
+  let realAgyHome;
+  let absAgyHome;
+  try {
+    absAgyHome = path.resolve(agyHome);
+    realAgyHome = realpathSync(absAgyHome);
+  } catch {
+    return false;
+  }
+
+  const resolvedTarget = path.resolve(rawPath);
+  let relFromHome = null;
+  for (const base of [realAgyHome, absAgyHome]) {
+    const rel = path.relative(base, resolvedTarget);
+    if (rel && !rel.startsWith("..") && !path.isAbsolute(rel)) {
+      relFromHome = rel;
+      break;
+    }
+  }
+  if (!relFromHome) {
+    return false;
+  }
+
+  const parts = relFromHome.split(path.sep);
+  if (
+    parts.length !== 5 ||
+    parts[0] !== ".gemini" ||
+    parts[1] !== "antigravity-cli" ||
+    parts[2] !== "mcp"
+  ) {
+    return false;
+  }
+
+  const serverDir = parts[3];
+  const fileName = parts[4];
+  if (
+    !CAPTAIN_MCP_SCHEMA_SERVERS.has(serverDir.toLowerCase()) ||
+    !fileName.endsWith(".json") ||
+    fileName === ".json" ||
+    fileName === "." ||
+    fileName === ".."
+  ) {
+    return false;
+  }
+
+  let cur = realAgyHome;
+  for (const seg of parts.slice(0, 4)) {
+    cur = path.join(cur, seg);
+    try {
+      const st = lstatSync(cur);
+      if (st.isSymbolicLink() || !st.isDirectory()) {
+        return false;
+      }
+    } catch {
+      return false;
+    }
+  }
+
+  const finalPath = path.join(cur, fileName);
+  try {
+    const st = lstatSync(finalPath);
+    if (st.isSymbolicLink() || !st.isFile()) {
+      return false;
+    }
+    return realpathSync(resolvedTarget) === finalPath;
+  } catch {
+    return false;
+  }
 }
 
 export function resolveAgyHome(env = process.env) {
@@ -604,6 +733,7 @@ export async function resolveHookContext(input = {}, options = {}) {
     return {
       mode: "invalid_state",
       subagentRole: null,
+      agyHome,
       error: stateCheck.reason,
     };
   }
@@ -624,6 +754,7 @@ export async function resolveHookContext(input = {}, options = {}) {
           cached.role === "subagent"
             ? normalizeSubagentRole(env?.MPA_SUBAGENT_ROLE) ?? "reader"
             : null,
+        agyHome,
         error: null,
       };
     }
@@ -650,12 +781,14 @@ export async function resolveHookContext(input = {}, options = {}) {
       return {
         mode: verifiedRole,
         subagentRole: null,
+        agyHome,
         error: null,
       };
     } catch (err) {
       return {
         mode: "invalid_nonce",
         subagentRole: null,
+        agyHome,
         error: err instanceof Error ? err.message : String(err),
       };
     }
@@ -667,6 +800,7 @@ export async function resolveHookContext(input = {}, options = {}) {
       return {
         mode: runtimeState.native_member === true ? "member" : "captain",
         subagentRole: null,
+        agyHome,
         error: null,
       };
     }
@@ -691,6 +825,7 @@ export async function resolveHookContext(input = {}, options = {}) {
     return {
       mode: "subagent",
       subagentRole: effectiveSubRole,
+      agyHome,
       error: null,
     };
   }
@@ -700,6 +835,7 @@ export async function resolveHookContext(input = {}, options = {}) {
   return {
     mode: "daily",
     subagentRole: null,
+    agyHome,
     error: null,
   };
 }
@@ -709,6 +845,7 @@ export function evaluateAgyToolPolicy(
   subagentRole,
   toolName,
   toolArgs = null,
+  options = {},
 ) {
   const rawLower = resolveToolRawString(toolName, toolArgs);
   const normalized = normalizeAgyToolName(toolName, toolArgs);
@@ -753,6 +890,12 @@ export function evaluateAgyToolPolicy(
         allow: false,
         reason: `Captain role forbids native shell tool '${toolName}'`,
       };
+    }
+    if (
+      CAPTAIN_MCP_SCHEMA_READ_TOOLS.has(normalized) &&
+      isAllowedCaptainMcpSchemaRead(options?.agyHome ?? "", toolArgs)
+    ) {
+      return { allow: true };
     }
     if (FILE_READ_TOOLS.has(normalized) || FILE_WRITE_TOOLS.has(normalized)) {
       return {
@@ -942,6 +1085,7 @@ export async function handleHookInput(input = {}, options = {}) {
       ctx.subagentRole,
       toolName,
       toolArgs,
+      { agyHome: ctx.agyHome },
     );
     if (verdict.allow) {
       return buildPreToolUseAllow();

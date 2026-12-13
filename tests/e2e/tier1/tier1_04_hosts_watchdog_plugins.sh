@@ -1260,7 +1260,10 @@ test_t1_f16_04_agy_captain_subagent_hooks() {
   cap_pid="$(printf '%s' "$api_status" | jq -r '.body.pid // .body.captain_pid // 0')"
   [[ "$cap_pid" =~ ^[0-9]+$ ]] && (( cap_pid > 0 ))
   cmdline="$(tr '\0' ' ' < "/proc/${cap_pid}/cmdline" 2>/dev/null || true)"
-  e2e_assert_contains "$cmdline" "--gemini-dir .gemini" "AGY uses relative --gemini-dir"
+  if ! grep -qE -- '--gemini-dir /[^ ]*/\.gemini( |$)' <<< "$cmdline"; then
+    echo "AGY must use absolute isolated --gemini-dir <agy_home>/.gemini: $cmdline" >&2
+    return 1
+  fi
   e2e_assert_contains "$cmdline" "--app-data-dir antigravity-cli" "AGY uses relative --app-data-dir"
 
   if find "$MPA_DATA_DIR" -name "AGENTS.md" 2>/dev/null | grep -q .; then
