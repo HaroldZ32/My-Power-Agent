@@ -856,7 +856,7 @@ rl.on("line", (line) => {{
     assert!(events.iter().any(|e| {
         e["op"] == "spawn"
             && e["role"] == "captain"
-            && e["permMode"] == "danger-full-access"
+            && e["permMode"] == "read-only"
             && e["telemetry"] == "1"
             && e["nonceInEnv"].is_null()
     }));
@@ -1420,7 +1420,7 @@ async fn dsh_plugin_yaml_and_guard_plugin_node_tests() {
         "tool-goal",
         "tool-todo",
         "tool-skill",
-        "tool-working-directory",
+        "tool-plugin-manager",
         "mcp-resources",
     ] {
         assert!(
@@ -1429,6 +1429,10 @@ async fn dsh_plugin_yaml_and_guard_plugin_node_tests() {
         );
     }
     assert!(captain_raw.contains("id: mcp-agent-channel"));
+    assert!(captain_raw.contains("id: mpa-leader-guard"));
+    let member = fs::read_to_string(manifest_dir().join("plugins/dsh/member.patch.yml")).unwrap();
+    assert!(member.contains("id: mcp-agent-channel"));
+    assert!(!member.contains("disabled: true"));
     assert!(subagent_raw.contains("id: mpa-dsh-guard"));
     assert!(subagent_raw.contains("id: mcp-agent-channel-exec"));
     assert!(!subagent_raw.contains("id: tool-fs\n"));
@@ -1617,6 +1621,12 @@ function callGuard(sessionId, toolName, args = {{}}) {{
     agent: sessionId ? {{ session: {{ id: sessionId }} }} : undefined,
   }});
 }}
+
+const leaderGuard = mod.createGuardFn({{leader:true}});
+for (const name of ["write","edit","subagent","bash","unknown_tool","mcp__agent_channel_exec__bash_start"]) {{
+  assert.equal(typeof leaderGuard({{name}}), "string");
+}}
+assert.equal(leaderGuard({{name:"mcp__agent_channel__project_plan"}}), undefined);
 
 // Reader session: allows read-only FS + bash_status/output, blocks write/edit/bash/bash_start/channel
 for (const okTool of ["read", "read_image", "glob", "grep", "find", "ls", "read_file", "mcp__agent_channel_exec__bash_status", "mcp__agent_channel_exec__bash_output"]) {{

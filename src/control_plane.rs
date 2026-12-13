@@ -631,16 +631,49 @@ impl ControlPlaneHandle {
         agent_id: &str,
     ) -> Result<ProjectRecord, ControlError> {
         let _guard = self.lifecycle_lock.lock().await;
-        let val = self
+        let before = self.get_project(project_name).await?;
+        let hooks = self.orchestrator.hooks();
+        let changing = before.leader_id.as_deref() != Some(agent_id);
+        let eligible = changing
+            && matches!(before.status.as_str(), "active" | "paused")
+            && before.members.iter().any(|m| {
+                m.agent_id == agent_id
+                    && !matches!(m.lifecycle_status.as_str(), "degraded" | "failed")
+            });
+        let restart_target = eligible
+            && hooks
+                .prepare_promotion(agent_id)
+                .await
+                .map_err(ControlError::Internal)?;
+        let result = self
             .send_control(ControlCommand::SetProjectLeader {
                 project_name: project_name.to_owned(),
                 agent_id: agent_id.to_owned(),
             })
-            .await?;
-        self.orchestrator
-            .hooks()
-            .on_leader_changed(project_name, agent_id)
-            .map_err(ControlError::Internal)?;
+            .await;
+        if result.is_ok() {
+            hooks
+                .on_leader_changed(project_name, agent_id)
+                .map_err(ControlError::Internal)?;
+        }
+        // Start fresh sessions with the persisted role even if the transaction
+        // failed. A resumed thread would retain its old instructions and tools.
+        let promoted = if restart_target {
+            hooks.on_agent_restarted(agent_id).await
+        } else {
+            Ok(())
+        };
+        let val = result?;
+        if let Some(previous) = before
+            .leader_id
+            .filter(|id| changing && hooks.is_host_running(id))
+        {
+            hooks
+                .on_agent_restarted(&previous)
+                .await
+                .map_err(ControlError::Internal)?;
+        }
+        promoted.map_err(ControlError::Internal)?;
         serde_json::from_value(val)
             .map_err(|e| ControlError::Internal(format!("invalid project record: {e}")))
     }

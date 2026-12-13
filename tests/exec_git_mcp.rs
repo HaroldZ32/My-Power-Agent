@@ -1067,7 +1067,7 @@ fn mcp_project_human_and_server_discover_contracts() {
         .as_array()
         .unwrap()
         .clone();
-    assert_eq!(tools.len(), 43);
+    assert_eq!(tools.len(), 45);
     let tool_names: BTreeSet<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
     assert!(!tool_names.contains("bash_start"));
     assert!(!tool_names.contains("bash_output"));
@@ -1103,6 +1103,97 @@ fn mcp_project_human_and_server_discover_contracts() {
         .collect();
     assert_eq!(peer_ids, vec!["1", "2"]);
     assert!(!peer_ids.contains(&"0"));
+
+    // The authenticated identity and stored PLAN determine each assignment.
+    let mut save = json!({"action":"save","revision":0,"tasks":[
+        {"id":"a","owner":"2","scope":"src/lib.rs#parse","outcome":"Handle empty input","depends_on":[],"acceptance":"Empty input returns an error"},
+        {"id":"b","owner":"2","scope":"tests/parse.rs#empty","outcome":"Cover empty input","depends_on":["a"],"acceptance":"Regression test passes"}
+    ]});
+    assert_eq!(
+        tool_sc(&mcp2.call("project_plan", save.clone()))["error"],
+        "only_leader_can_manage_plan"
+    );
+    for bad_owner in ["1", "3"] {
+        save["tasks"][0]["owner"] = json!(bad_owner);
+        assert_eq!(
+            tool_sc(&mcp1.call("project_plan", save.clone()))["error"],
+            "task_owner_must_be_project_member"
+        );
+    }
+    save["tasks"][0]["owner"] = json!("2");
+    let mut bad = save.clone();
+    bad["tasks"][0]["depends_on"] = json!(["b"]);
+    assert_eq!(
+        tool_sc(&mcp1.call("project_plan", bad))["error"],
+        "dependency_must_precede_task"
+    );
+    let mut bad = save.clone();
+    bad["tasks"][1]["depends_on"] = json!([]);
+    bad["tasks"][1]["scope"] = bad["tasks"][0]["scope"].clone();
+    assert_eq!(
+        tool_sc(&mcp1.call("project_plan", bad))["error"],
+        "unordered_task_scope"
+    );
+    let mut bad = save.clone();
+    bad["tasks"][1]["acceptance"] = json!(" ");
+    assert_eq!(
+        tool_sc(&mcp1.call("project_plan", bad))["error"],
+        "invalid_atomic_task"
+    );
+    assert_eq!(
+        tool_sc(&mcp1.call("project_plan", save.clone()))["revision"],
+        1
+    );
+    assert_eq!(
+        tool_sc(&mcp2.call("project_plan", json!({"action":"read"})))["tasks"],
+        save["tasks"]
+    );
+    assert_eq!(
+        tool_sc(&mcp1.call("project_plan", save))["error"],
+        "stale_plan_revision"
+    );
+    let assign = json!({"revision":1,"task_id":"a"});
+    let blocked = json!({"revision":1,"task_id":"b"});
+    let fabricated = json!({"to":"2","request_id":"manual","payload":{
+        "kind":"project_assignment","revision":1,"task":{"id":"b"}
+    }});
+    assert_eq!(
+        tool_sc(&mcp1.call("send", fabricated))["error"],
+        "use_project_assign"
+    );
+    assert_eq!(
+        tool_sc(&mcp2.call("project_assign", assign.clone()))["error"],
+        "only_leader_can_manage_plan"
+    );
+    assert_eq!(
+        tool_sc(&mcp1.call("project_assign", blocked.clone()))["error"],
+        "task_dependencies_pending"
+    );
+    let accept = json!({"action":"accept","revision":1,"task_id":"a","evidence":"Reviewed empty-input result"});
+    assert_eq!(
+        tool_sc(&mcp1.call("project_plan", accept.clone()))["error"],
+        "task_not_assigned"
+    );
+    let first = mcp1.call("project_assign", assign.clone());
+    assert_eq!(tool_sc(&first)["messages"][0]["recipient"], "2");
+    assert_eq!(
+        tool_sc(&first),
+        tool_sc(&mcp1.call("project_assign", assign))
+    );
+    let mail = mcp2.call("receive", json!({}));
+    let messages = tool_sc(&mail)["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 1);
+    assert_eq!(messages[0]["payload"]["task"]["id"], "a");
+    assert_eq!(tool_sc(&mcp1.call("project_plan", accept))["ok"], true);
+    assert_eq!(tool_sc(&mcp1.call("project_assign", blocked))["ok"], true);
+    assert_eq!(
+        tool_sc(&mcp1.call("subagent_spawn", json!({"role":"worker","prompt":"write"})))["error"],
+        "leader_cannot_spawn_worker"
+    );
+    assert_eq!(
+        tool_sc(&mcp2.call("subagent_spawn", json!({"role":"reader","prompt":"read"})))["error"],
+        "managed_subagents_disabled"
+    );
 
     // Non-leader rejected on ask_human and direct send to "0"
     let bad_ask = mcp2.call("ask_human", json!({"prompt": "peer ask"}));
@@ -1202,7 +1293,8 @@ fn mcp_subagent_lifecycle_and_max_8_concurrent_limit() {
             "1",
             "--project",
             "p1",
-            "--leader"
+            "--sub-model",
+            "sm"
         ],
         Some(&path_override),
     )
@@ -1659,7 +1751,8 @@ async fn daemon_hook_workspace_takes_precedence_over_mpa_exec_default_cwd() {
             "1",
             "--project",
             "p1",
-            "--leader"
+            "--role",
+            "member"
         ],
         Some(&path_override),
     )

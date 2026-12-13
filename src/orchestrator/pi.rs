@@ -1012,7 +1012,9 @@ impl PiHost {
             args.push("--append-system-prompt".into());
             args.push(system_prompt.to_owned());
         }
-        args.extend(Self::build_headless_tool_args(self.role, subagent_role));
+        if !cfg.native_member() {
+            args.extend(Self::build_headless_tool_args(self.role, subagent_role));
+        }
 
         let mut cmd = Command::new(&pi_bin);
         cmd.args(&args)
@@ -1440,7 +1442,9 @@ impl PiHost {
             args.push("--append-system-prompt".into());
             args.push(system_prompt.to_owned());
         }
-        args.extend(Self::build_headless_tool_args(self.role, subagent_role));
+        if !cfg.native_member() {
+            args.extend(Self::build_headless_tool_args(self.role, subagent_role));
+        }
         args.push("-p".into());
         if prompt.starts_with('-') {
             args.push("--".into());

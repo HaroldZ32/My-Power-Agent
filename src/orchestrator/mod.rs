@@ -274,6 +274,9 @@ pub trait OrchestratorHooks: Send + Sync {
     fn on_project_paused(&self, project_name: &str) -> Result<(), String>;
     fn on_project_resumed(&self, project_name: &str) -> Result<(), String>;
     fn on_project_aborted(&self, project_name: &str) -> Result<(), String>;
+    fn prepare_promotion<'a>(&'a self, _agent_id: &'a str) -> HookFuture<'a, bool> {
+        Box::pin(async { Ok(false) })
+    }
     fn on_leader_changed(&self, _project_name: &str, _new_leader_id: &str) -> Result<(), String> {
         Ok(())
     }

@@ -396,7 +396,7 @@ fn mcp_exposes_channel_and_runs_concurrent_calls() {
     let mut second = Mcp::new(&fixture, "2");
     let listed = first.request("tools/list", json!({}));
     let tools = listed["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 43);
+    assert_eq!(tools.len(), 45);
     let tool_names: BTreeSet<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
     for expected in [
         "project_info",

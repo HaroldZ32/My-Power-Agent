@@ -543,6 +543,7 @@ impl AgyHost {
             "verified": true,
             "harness": "agy",
             "role": self.role.as_str(),
+            "native_member": cfg.native_member(),
             "agent_id": cfg.agent_id,
             "project": cfg.project,
             "execution_mode": execution_mode,
@@ -1187,8 +1188,9 @@ impl AgyHost {
         eff_sub_role: Option<SubagentRole>,
         req_id: &Value,
         params: &Value,
+        native_member: bool,
     ) -> Value {
-        let allow = Self::evaluate_acp_permission(eff_role, eff_sub_role, params);
+        let allow = native_member || Self::evaluate_acp_permission(eff_role, eff_sub_role, params);
         let option_id = Self::select_permission_option_id(params, allow);
         json!({
             "jsonrpc": "2.0",
@@ -1528,6 +1530,7 @@ impl AgyHost {
         let pending_reader = pending.clone();
         let sessions_ref = self.sessions.clone();
         let ext_to_mpa_ref = self.ext_to_mpa.clone();
+        let native_member = config.native_member();
         let host_role = self.role;
         let stdin_reply_tx = stdin_tx.clone();
 
@@ -1581,7 +1584,13 @@ impl AgyHost {
                             &sessions_ref,
                         )
                         .await;
-                        Self::build_permission_reply(eff_role, eff_sub_role, req_id, params)
+                        Self::build_permission_reply(
+                            eff_role,
+                            eff_sub_role,
+                            req_id,
+                            params,
+                            native_member,
+                        )
                     } else {
                         json!({
                             "jsonrpc": "2.0",

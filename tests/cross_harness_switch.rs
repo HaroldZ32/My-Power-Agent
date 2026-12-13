@@ -1061,13 +1061,16 @@ async fn cross_harness_hot_switch_all_four_preserves_state_and_rotates_nonces() 
             "hop {idx}: expected previous Captain + Subagent hosts stopped"
         );
         let cap_handle = h.hooks.registry().captain_host("1").unwrap();
-        let sub_handle = h.hooks.registry().subagent_host("1").unwrap();
+        let sub_handle = h.hooks.registry().subagent_host("1");
         assert_eq!(cap_handle.config.harness, target_harness);
         assert_eq!(cap_handle.config.model, expected_model);
         assert_eq!(cap_handle.config.sub_model, expected_sub);
-        assert_eq!(sub_handle.config.harness, target_harness);
-        assert_eq!(sub_handle.config.model, expected_sub);
-        assert_eq!(sub_handle.config.sub_model, expected_sub);
+        assert_eq!(sub_handle.is_some(), expected_sub.is_some());
+        if let Some(sub_handle) = sub_handle {
+            assert_eq!(sub_handle.config.harness, target_harness);
+            assert_eq!(sub_handle.config.model, expected_sub);
+            assert_eq!(sub_handle.config.sub_model, expected_sub);
+        }
 
         // Previous nonce is revoked (fails verification); new nonce verifies once and rejects replay.
         let prev_err = http
@@ -1174,10 +1177,10 @@ async fn hot_switch_and_restart_clean_up_subagents_and_exec_jobs() {
             agent_id: "1".into(),
             project_name: "proj-clean".into(),
             harness: HarnessKind::Codex,
-            is_leader: true,
-            role: "leader".into(),
+            is_leader: false,
+            role: "member".into(),
             model: None,
-            sub_model: None,
+            sub_model: Some("sm".into()),
         })
         .await
         .unwrap();
@@ -1680,8 +1683,8 @@ async fn watchdog_sigkill_recovery_resume_and_cold_resume_fallback() {
             agent_id: "1".into(),
             project_name: "proj-kill".into(),
             harness: HarnessKind::Codex,
-            is_leader: true,
-            role: "leader".into(),
+            is_leader: false,
+            role: "member".into(),
             model: None,
             sub_model: None,
         })
@@ -1967,15 +1970,16 @@ async fn leader_retry_exhaustion_sse_alert_peer_blocking_and_all_four_rescues() 
     assert_eq!(peer_now_leader_send["ok"], true, "{peer_now_leader_send}");
 
     // Rescue 4: `abort` project -> stops all hosts, revokes nonces, kills exec_jobs, sets project aborted.
+    h.cp.restart_agent("1").await.unwrap();
     let job_abort = h
         .exec
         .bash_start(BashStartRequest {
             command: "sleep 60".into(),
             cwd: Some(PathBuf::from(
-                h.cp.get_agent("2").await.unwrap().workspace_path.unwrap(),
+                h.cp.get_agent("1").await.unwrap().workspace_path.unwrap(),
             )),
             timeout_sec: Some(120),
-            owner_agent_id: Some("2".into()),
+            owner_agent_id: Some("1".into()),
             subagent_id: None,
             project_name: Some("proj-rescue4".into()),
             session_id: None,
@@ -2028,10 +2032,10 @@ async fn watchdog_post_replace_host_resume_race_with_switch_and_restart_captain_
         agent_id: "1".into(),
         project_name: "proj-post-race".into(),
         harness: HarnessKind::Codex,
-        is_leader: true,
-        role: "leader".into(),
+        is_leader: false,
+        role: "member".into(),
         model: None,
-        sub_model: None,
+        sub_model: Some("sm".into()),
     })
     .await
     .unwrap();
@@ -2376,9 +2380,6 @@ async fn watchdog_set_leader_race_preserves_promoted_is_leader() {
     .await
     .unwrap();
 
-    let http = h.http_client.as_ref().unwrap();
-    let mut sse = http.subscribe_project_events("proj-sl-race").await.unwrap();
-
     let (gate, mut entered, release) =
         ResumeGate::new(Some(HarnessKind::Agy), Some(HostRole::Captain));
     ctrl.behavior.lock().unwrap().resume_gate = Some(gate);
@@ -2400,28 +2401,22 @@ async fn watchdog_set_leader_race_preserves_promoted_is_leader() {
     ctrl.behavior.lock().unwrap().resume_gate = None;
     let _ = release.send(true);
 
-    // Wait for host_resumed on agent "2".
-    let mut saw_resumed = false;
-    let d_res = tokio::time::Instant::now() + Duration::from_secs(4);
-    while tokio::time::Instant::now() < d_res {
-        if let Ok(Ok(Some(ev))) =
-            tokio::time::timeout(Duration::from_millis(80), sse.next_event()).await
-        {
-            if ev.kind == "host_resumed" && ev.agent_id.as_deref() == Some("2") {
-                saw_resumed = true;
-                break;
-            }
-        }
-    }
-    assert!(saw_resumed, "expected host_resumed for agent 2");
-    assert!(
-        h.hooks.registry().slot_state("2").unwrap().is_leader,
-        "registry slot_state must keep is_leader=true after recovery"
-    );
+    // A role change retires the writable replacement and starts a restricted
+    // session. The old resume must never reclaim the promoted slot.
+    let promoted = h.hooks.registry().captain_host("2").unwrap();
+    assert!(!promoted.config.native_member());
+    assert!(h
+        .hooks
+        .registry()
+        .captain_host("1")
+        .unwrap()
+        .config
+        .native_member());
+    assert!(h.hooks.registry().slot_state("2").unwrap().is_leader);
     assert!(h.cp.get_agent("2").await.unwrap().is_leader);
 
-    // Exhaust remaining retries on agent "2" and confirm Watchdog itself logged is_leader=true!
-    for _ in 1..=2 {
+    // A fresh session receives a fresh watchdog retry budget.
+    for _ in 1..=3 {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
         let target = loop {
             if let Some(mh) = ctrl.latest_alive_host(HarnessKind::Agy, HostRole::Captain) {
@@ -2585,10 +2580,10 @@ async fn watchdog_subagent_host_exhaustion_bounds_respawns_no_infinite_loop() {
         agent_id: "1".into(),
         project_name: "proj-sub-exhaust".into(),
         harness: HarnessKind::Codex,
-        is_leader: true,
-        role: "leader".into(),
+        is_leader: false,
+        role: "member".into(),
         model: None,
-        sub_model: None,
+        sub_model: Some("sm".into()),
     })
     .await
     .unwrap();
@@ -2707,10 +2702,10 @@ async fn watchdog_subagent_cancel_during_resume_does_not_resurrect_ghost_session
         agent_id: "1".into(),
         project_name: "proj-sub-cancel".into(),
         harness: HarnessKind::Codex,
-        is_leader: true,
-        role: "leader".into(),
+        is_leader: false,
+        role: "member".into(),
         model: None,
-        sub_model: None,
+        sub_model: Some("sm".into()),
     })
     .await
     .unwrap();
@@ -2847,7 +2842,7 @@ async fn watchdog_pause_during_post_replace_host_resume_keeps_slot_and_db_consis
         is_leader: true,
         role: "leader".into(),
         model: None,
-        sub_model: None,
+        sub_model: Some("sm".into()),
     })
     .await
     .unwrap();
@@ -3040,10 +3035,10 @@ async fn subagent_spawn_after_subagent_host_degraded_fails_cleanly_and_does_not_
         agent_id: "1".into(),
         project_name: "proj-sub-deg".into(),
         harness: HarnessKind::Codex,
-        is_leader: true,
-        role: "leader".into(),
+        is_leader: false,
+        role: "member".into(),
         model: None,
-        sub_model: None,
+        sub_model: Some("sm".into()),
     })
     .await
     .unwrap();

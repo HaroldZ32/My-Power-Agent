@@ -130,6 +130,8 @@ const CHANNEL_MCP_TOOLS = new Set([
   "kb_delete",
   "project_info",
   "project_peers",
+  "project_plan",
+  "project_assign",
   "ask_human",
   "question_status",
   "mpa_git_status",
@@ -639,7 +641,7 @@ export async function resolveHookContext(input = {}, options = {}) {
     const runtimeState = stateCheck.state;
     if (runtimeState.role === "captain") {
       return {
-        mode: "captain",
+        mode: runtimeState.native_member === true ? "member" : "captain",
         subagentRole: null,
         error: null,
       };
@@ -701,7 +703,7 @@ export function evaluateCodexToolPolicy(mode, subagentRole, toolName) {
     };
   }
 
-  if (mode === "daily") {
+  if (mode === "daily" || mode === "member") {
     return { allow: true };
   }
 
@@ -725,7 +727,7 @@ export function evaluateCodexToolPolicy(mode, subagentRole, toolName) {
     if (FILE_READ_TOOLS.has(normalized) || FILE_WRITE_TOOLS.has(normalized)) {
       return {
         allow: false,
-        reason: `Captain role forbids native file tool '${toolName}'; delegate to reader/worker subagent`,
+        reason: `Captain role forbids native file tool '${toolName}'`,
       };
     }
     if (CHANNEL_MCP_TOOLS.has(normalized)) {
@@ -841,7 +843,7 @@ export async function handleHookInput(input = {}, options = {}) {
     : "";
   const ctx = await resolveHookContext(inputIsObject ? input : {}, options);
 
-  if (ctx.mode === "daily") {
+  if (ctx.mode === "daily" || ctx.mode === "member") {
     return {};
   }
 
@@ -864,7 +866,7 @@ export async function handleHookInput(input = {}, options = {}) {
     }
     if (ctx.mode === "captain") {
       return buildSessionStartOutput(
-        "MPA Captain isolation active: native file R/W and shell tools are disabled; delegate code exploration/editing to `mpa-subagent` and communicate via `agent-channel`.",
+        "MPA project Leader. Write the PLAN with project_plan and assign one atomic task at a time with project_assign. Never write code or execute commands.",
       );
     }
     if (ctx.mode === "subagent") {

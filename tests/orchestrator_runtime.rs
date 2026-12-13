@@ -713,6 +713,28 @@ async fn host_config_captain_vs_subagent_credential_isolation() {
         Some(h.cp.exec_socket_path().as_path())
     );
 
+    // Even an explicit sub-model or cwd cannot grant a Leader a write path.
+    assert!(!cap_cfg.native_member());
+    assert_eq!(cap_cfg.channel_env["MPA_PROJECT_ROLE"], "leader");
+    assert_eq!(
+        h.cp.subagent_spawn("1", "worker", "write", None)
+            .await
+            .unwrap_err()
+            .code(),
+        "leader_cannot_spawn_worker"
+    );
+    let denied = h
+        .exec
+        .bash_start(BashStartRequest {
+            command: "pwd".into(),
+            owner_agent_id: Some("1".into()),
+            cwd: Some(hired.workspace_path.clone()),
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert!(denied.to_string().contains("project_leader_cannot_execute"));
+
     // HostConfig::validate rejects credentials or nonce on Subagent
     let mut bad_sub = sub_cfg.clone();
     bad_sub
@@ -935,8 +957,8 @@ async fn subagent_manager_roles_cap8_dual_model_and_cancel() {
         agent_id: "1".into(),
         project_name: "proj-sub".into(),
         harness: HarnessKind::Pi,
-        is_leader: true,
-        role: "leader".into(),
+        is_leader: false,
+        role: "member".into(),
         model: Some("cap-strong".into()),
         sub_model: Some("sub-default-weak".into()),
     })
@@ -1057,8 +1079,8 @@ async fn dual_source_watchdog_heartbeat_from_host_and_exec() {
             agent_id: "1".into(),
             project_name: "proj-hb".into(),
             harness: HarnessKind::Pi,
-            is_leader: true,
-            role: "leader".into(),
+            is_leader: false,
+            role: "member".into(),
             model: Some("m1".into()),
             sub_model: Some("m2".into()),
         })
@@ -1141,8 +1163,8 @@ async fn watchdog_two_level_recovery_backoff_resume_and_cold_fallback() {
             agent_id: "1".into(),
             project_name: "proj-rec".into(),
             harness: HarnessKind::Pi,
-            is_leader: true,
-            role: "leader".into(),
+            is_leader: false,
+            role: "member".into(),
             model: Some("m1".into()),
             sub_model: Some("m2".into()),
         })
@@ -1503,8 +1525,8 @@ async fn watchdog_respects_project_paused_and_abort_cleans_all() {
             agent_id: "1".into(),
             project_name: "proj-pa".into(),
             harness: HarnessKind::Pi,
-            is_leader: true,
-            role: "leader".into(),
+            is_leader: false,
+            role: "member".into(),
             model: Some("m1".into()),
             sub_model: Some("m2".into()),
         })
@@ -1764,7 +1786,7 @@ async fn offline_stub_compatibility_regression() {
             is_leader: true,
             role: "leader".into(),
             model: None,
-            sub_model: None,
+            sub_model: Some("sm".into()),
         })
         .await
         .unwrap();
@@ -2509,8 +2531,8 @@ async fn subagent_cancel_during_in_flight_start_session_cancels_and_skips_watchd
         agent_id: "1".into(),
         project_name: "proj-scr".into(),
         harness: HarnessKind::Pi,
-        is_leader: true,
-        role: "leader".into(),
+        is_leader: false,
+        role: "member".into(),
         model: Some("m1".into()),
         sub_model: Some("m2".into()),
     })
@@ -2743,8 +2765,8 @@ async fn shutdown_runtime_after_l2_respawn_exits_without_deadlock() {
         agent_id: "1".into(),
         project_name: "proj-term".into(),
         harness: HarnessKind::Pi,
-        is_leader: true,
-        role: "leader".into(),
+        is_leader: false,
+        role: "member".into(),
         model: Some("m1".into()),
         sub_model: Some("m2".into()),
     })
@@ -3584,8 +3606,8 @@ async fn prompts_and_subagent_isolation_enforce_workspace_and_default_cwd() {
             agent_id: "1".into(),
             project_name: "proj-iso-cwd".into(),
             harness: HarnessKind::Dsh,
-            is_leader: true,
-            role: "leader".into(),
+            is_leader: false,
+            role: "member".into(),
             model: None,
             sub_model: None,
         })
@@ -3603,7 +3625,9 @@ async fn prompts_and_subagent_isolation_enforce_workspace_and_default_cwd() {
             .contains(&hired.workspace_path.display().to_string()));
         assert!(cap_spec.system_prompt.contains("mpa/agent-1"));
         assert!(cap_spec.system_prompt.contains("ZZZ"));
-        assert!(cap_spec.system_prompt.contains("bash_start"));
+        assert!(cap_spec.system_prompt.contains("native tools directly"));
+        assert!(!cap_spec.system_prompt.contains("subagent_spawn"));
+        assert!(!h.hooks.is_subagent_host_running("1"));
         assert!(cap_spec
             .initial_prompt
             .contains(&hired.workspace_path.display().to_string()));

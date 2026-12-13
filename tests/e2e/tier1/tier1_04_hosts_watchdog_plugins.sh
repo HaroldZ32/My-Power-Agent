@@ -346,7 +346,7 @@ test_t1_f13_03_concurrent_roles_subagent_spawn() {
 
   _t1_04_setup_project_and_daemon p1
   mpa_agent spawn --name cap1 --id 1 >/dev/null
-  mpa_agent hire --harness "$_T1_04_HARNESS" --id 1 --project p1 --leader >/dev/null
+  mpa_agent hire --harness "$_T1_04_HARNESS" --id 1 --project p1 --role member --sub-model e2e-sub-model >/dev/null
 
   local cred_file
   cred_file="$(_t1_04_cred_file_for_agent 1)"
@@ -431,7 +431,7 @@ test_t1_f13_04_max_eight_concurrent_subagents() {
 
   _t1_04_setup_project_and_daemon p1
   mpa_agent spawn --name cap1 --id 1 >/dev/null
-  mpa_agent hire --harness "$_T1_04_HARNESS" --id 1 --project p1 --leader >/dev/null
+  mpa_agent hire --harness "$_T1_04_HARNESS" --id 1 --project p1 --role member --sub-model e2e-sub-model >/dev/null
 
   local cred_file
   cred_file="$(_t1_04_cred_file_for_agent 1)"
@@ -499,7 +499,7 @@ test_t1_f13_05_subagent_cancel_and_pgid_cleanup() {
 
   _t1_04_setup_project_and_daemon p1
   mpa_agent spawn --name cap1 --id 1 >/dev/null
-  mpa_agent hire --harness "$_T1_04_HARNESS" --id 1 --project p1 --leader >/dev/null
+  mpa_agent hire --harness "$_T1_04_HARNESS" --id 1 --project p1 --role member --sub-model e2e-sub-model >/dev/null
 
   local cred_file
   cred_file="$(_t1_04_cred_file_for_agent 1)"
@@ -566,7 +566,7 @@ test_t1_f14_01_exec_output_advances_heartbeat() {
 
   _t1_04_setup_project_and_daemon p1
   mpa_agent spawn --name cap1 --id 1 >/dev/null
-  mpa_agent hire --harness "$_T1_04_HARNESS" --id 1 --project p1 --leader >/dev/null
+  mpa_agent hire --harness "$_T1_04_HARNESS" --id 1 --project p1 --role member --sub-model e2e-sub-model >/dev/null
 
   local cred_file
   cred_file="$(_t1_04_cred_file_for_agent 1)"
@@ -654,7 +654,7 @@ test_t1_f14_03_watchdog_resume_preserves_context_and_bash() {
   mpa_agent spawn --name cap1 --id 1 >/dev/null
   mpa_agent spawn --name peer2 --id 2 >/dev/null
   mpa_agent hire --harness "$_T1_04_HARNESS" --id 1 --project p1 --leader >/dev/null
-  mpa_agent hire --harness "$_T1_04_HARNESS" --id 2 --project p1 >/dev/null
+  mpa_agent hire --harness "$_T1_04_HARNESS" --id 2 --project p1 --sub-model e2e-sub-model >/dev/null
   _t1_04_require_live_host 2
 
   local cred2
@@ -1046,7 +1046,7 @@ test_t1_f15_05_dsh_captain_subagent_and_guard() {
 
   _t1_04_setup_project_and_daemon p1
   mpa_agent spawn --name dsh1 --id 1 >/dev/null
-  mpa_agent hire --harness dsh --id 1 --project p1 --leader >/dev/null
+  mpa_agent hire --harness dsh --id 1 --project p1 --role member --sub-model e2e-sub-model >/dev/null
 
   local cred1
   cred1="$(_t1_04_cred_file_for_agent 1)"
@@ -1284,7 +1284,7 @@ test_t1_f16_05_codex_agy_subagent_reader_vs_worker() {
 
   _t1_04_setup_project_and_daemon p1
   mpa_agent spawn --name cap1 --id 1 >/dev/null
-  mpa_agent hire --harness "$chosen" --id 1 --project p1 --leader >/dev/null
+  mpa_agent hire --harness "$chosen" --id 1 --project p1 --role member --sub-model e2e-sub-model >/dev/null
 
   local cred1
   cred1="$(_t1_04_cred_file_for_agent 1)"

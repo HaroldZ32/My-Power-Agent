@@ -26,14 +26,53 @@
 - **环境变量**：`HOME`、`PREFIX`、`BIN_DIR`、`DSH_HOME`（默认 `$HOME/.dsh`）、`CODEX_HOME`（默认 `$HOME/.codex`）、`PI_CODING_AGENT_DIR`（默认 `$HOME/.pi/agent`）、`MPA_{DSH,CODEX,AGY,PI}_BIN`、`CARGO_TARGET_DIR`。
 - **安装产物**：4 个 Rust 二进制（`agent-channel`、`agent-memory-tui`、`mpa_project`、`mpa_agent`，权限 `0755`）、`$HOME/.local/share/my-power-agent/plugins/` 运行时插件资产，以及所选 Harness 的日常模式幂等配置。
 
-## 日常模式 vs Captain-Spawn 三态隔离架构
+## 项目分工与原子任务
 
-通过 `./install.sh` 安装插件后，日常直接在终端运行 `dsh` / `codex` / `agy` / `pi`（不带 `MPA_SESSION_NONCE`）**零影响**——所有原生文件读写与 Shell 工具保持正常可用，仅额外挂载 `agent_channel` MCP 工具。
+直接运行 `dsh`、`codex`、`agy` 或 `pi` 时，插件只挂载通道。通过 `mpa_agent hire` 启动的每个项目成员默认只有一个宿主。普通成员可直接使用 Harness 的读写、Shell 和原生委派工具，在 `workspaces/<project>/agents/<id>` 的 `mpa/agent-<id>` 分支工作，推送到项目的 `hub.git`。禁止访问原始仓库 `project_info.location`。
 
-当通过 `mpa_project` 与 `mpa_agent` 启动 Captain-Spawn 多 Agent 编排团队时，控制面会为每个在职 Agent ID 隔离启动双 OS 宿主进程：
+项目权限以 `--leader` 和 `mpa_project set-leader` 为准，`--role` 只是说明。Leader 负责规划、派单、审查和申请合并，不能编写源码、脚本、测试或补丁。Leader 宿主禁用原生文件工具和命令执行，守护进程拒绝以 Leader 身份发起执行任务或启动 worker。交接时会先停止新 Leader 的旧宿主，再按新身份重新启动相关在线会话。未读消息、工作区和项目 PLAN 保留。
 
-1. **Captain 宿主（`--model`）**：注入一次性 `MPA_SESSION_NONCE` 与守护进程握手校验；机械禁用原生文件读写与 Shell 工具，仅保留 `agent-channel`、`mpa-subagent` 与只读 Git/目录元数据工具，强制通过 `subagent_spawn`（`reader`/`reviewer`/`worker`）委派重度操作。
-2. **Subagent 宿主（`--sub-model`）**：OS 进程级物理剥离所有 `AGENT_CHANNEL_*` 凭据，拦截原生同步 Bash，统一挂载无凭据 `agent-channel exec-mcp`（`bash_start` / `bash_status` / `bash_output` / `bash_kill`）以 PGID 进程组隔离运行异步命令；`reader`/`reviewer` 保持只读，`worker` 仅在受管工作区 `workspaces/<project>/agents/<id>`（`hub.git` 分支 `mpa/agent-<id>`）内读写。
+### 编写 PLAN 和派单
+
+PLAN 由守护进程保存在项目的 SQLite 记录中，成员通过 `project_plan` 读取。Leader 无需仓库写权限。先用 `project_peers` 核实人选，用 `project_plan` 的 `read` 操作取得当前版本，初始版本为 0。
+
+参考 MPD cellwork，每项任务只有一个可独立验收的结果。能分别验收、重试或回滚的内容继续拆分。下面是一个把实现与回归测试分开的 `project_plan` 调用。
+
+```json
+{
+  "action": "save",
+  "revision": 0,
+  "tasks": [
+    {
+      "id": "parse-empty",
+      "owner": "2",
+      "outcome": "拒绝空输入",
+      "scope": "src/lib.rs#parse",
+      "depends_on": [],
+      "acceptance": "空输入返回规定的解析错误"
+    },
+    {
+      "id": "test-empty",
+      "owner": "2",
+      "outcome": "补充空输入回归测试",
+      "scope": "tests/parse.rs#empty",
+      "depends_on": ["parse-empty"],
+      "acceptance": "该测试在修复前失败，在修复后通过"
+    }
+  ]
+}
+```
+
+1. 只有 Leader 能保存整份计划。每版最多 128 项，整次请求需在 64 KiB 以内。每项都要显式列出依赖，只能引用前面的任务，且不能重复。相同 `scope` 的任务必须有依赖顺序。不同范围的就绪任务可并行。每次保存会递增版本并重置验收记录。
+2. Leader 调用 `project_assign`，传入 `{"revision":1,"task_id":"parse-empty"}`。每次只发送一项，收件人和验收条件取自 PLAN，同一 Leader 重试会复用消息。受管项目保留 `project_assignment` 消息类型，普通 `send` 不能用它派单。没有可用成员时，先通过 `ask_human` 请求增派成员。
+3. 成员核对版本、负责人和范围，用 `send` 回报证据。Leader 独立核验后调用 `project_plan`，传入 `{"action":"accept","revision":1,"task_id":"parse-empty","evidence":"已核对空输入的错误类型和输出"}`。完成后才可派发 `test-empty`。任务过大或范围变化时先重拆并保存新版本。
+4. 由成员集成和推送成果。Leader 使用 `mpa_git_request_merge` 显式指定已审查的成员分支，例如 `mpa/agent-2`，等待人工授权。
+
+守护进程校验结构、身份、依赖、版本及相同范围的写入顺序。自然语言描述是否只含一个目标、两个范围是否实际重叠、证据是否充分，仍需 Leader 和成员审查。
+
+### 可选的隔离子代理
+
+指定 `--sub-model MODEL` 才会启动额外宿主并在受管会话中显示 `subagent_*` 工具。普通成员可选择 reader、reviewer 或 worker，Leader 仅可使用只读 reader 和 reviewer。额外宿主不携带通道凭据，worker 通过 `exec-mcp` 执行异步命令。已有项目若配置了子模型，可用 `mpa_agent switch --id 2 --clear-sub-model` 关闭。切换会重启该成员，请先处理进行中的工作。
 
 ## 手动准备
 
@@ -94,7 +133,7 @@ pi -e ./plugins/pi
 [Pi 包清单](../plugins/pi/package.json)和[扩展入口](../plugins/pi/extensions/agent-channel.js)随源码提供，自动兼容两种 Pi 运行时：
 
 - **Pi 1.x（原生 MCP）：** 自动调用 `pi.registerMcpServer("agent_channel", ...)` 注册本地 `agent-channel mcp` 服务，可在会话内通过 `/mcp` 管理连接与暴露方式（默认遵循 Pi 的 MCP 暴露策略，或通过 `AGENT_CHANNEL_PI_EXPOSURE=direct|codemode|deferred|hidden` 指定；工具规范名为 `mcp__agent_channel__<tool>`）。
-- **Pi 0.x（旧版无原生 MCP）：** 自动回退为单个常驻 `agent-channel mcp` stdio 桥接进程，启动时通过 `tools/list` 动态注册全部 43 个 `mcp__agent_channel__*` 工具，并在 `session_shutdown` 时清理子进程。
+- **Pi 0.x（旧版无原生 MCP）：** 自动回退为单个常驻 `agent-channel mcp` stdio 桥接进程，启动时通过 `tools/list` 动态注册全部 45 个 `mcp__agent_channel__*` 工具，并在 `session_shutdown` 时清理子进程。
 
 支持通过 `AGENT_CHANNEL_BIN` 指定 `agent-channel` 绝对路径。若仅使用 Pi 1.x 原生 MCP 配置而不安装 Pi 包，也可运行：
 

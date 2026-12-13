@@ -2,7 +2,7 @@
 
 [English](README.md)
 
-My-Power-Agent 提供基于 Rust 的常驻控制面、本地消息通道与 Captain-Spawn 多 Harness（`dsh`、`codex`、`agy`、`pi`）编排能力。每个 AI Agent 分配固定数字编号（`>= 1`，数字 `"0"` 永久保留给人类用户）和独立凭据，在重启或原地 `switch` 切换 Harness/模型后沿用同一编号及隔离的 MemOS 持久化记忆。
+My-Power-Agent 提供基于 Rust 的常驻控制面、本地消息通道与多 Harness（`dsh`、`codex`、`agy`、`pi`）编排能力。每个 AI Agent 分配固定数字编号（`>= 1`，数字 `"0"` 永久保留给人类用户）和独立凭据，在重启或原地 `switch` 切换 Harness/模型后沿用同一编号及隔离的 MemOS 持久化记忆。
 
 实现参考 My-Power-Dsh 的 [邮件面](https://github.com/HaroldZ32/My-Power-Dsh/blob/master/docs/mail.zh-CN.md)，沿用持久化后唤醒、逐收件人广播和收件人确认。通用 JSON 载荷可承载任务、问题、回答及框架自定义字段。
 
@@ -23,7 +23,7 @@ My-Power-Agent 提供基于 Rust 的常驻控制面、本地消息通道与 Capt
 
 - **CLI 参数**：`--prefix <DIR>`（默认 `${PREFIX:-$HOME/.local}`）、`--bin-dir <DIR>`（默认 `${BIN_DIR:-<prefix>/bin}`）、`--harnesses <list|all|none>`（别名 `--plugins` / `--plugin`）、`--no-plugins`（别名 `--skip-plugins`）、`-y` / `--yes` / `--non-interactive`、`--skip-build`、`--check-only`（别名 `--check` / `--env-check`）、`-h` / `--help`。
 - **环境变量覆盖**：`HOME`、`PREFIX`、`BIN_DIR`、`DSH_HOME`、`CODEX_HOME`、`PI_CODING_AGENT_DIR`、`MPA_{DSH,CODEX,AGY,PI}_BIN`、`CARGO_TARGET_DIR`。
-- **日常零影响与三态隔离架构**：日常直接运行 `dsh` / `codex` / `agy` / `pi`（无 `MPA_SESSION_NONCE`）时原生文件与 Shell 工具完全不受限制；仅在通过 `mpa_agent hire` 雇佣上岗时启动独立的 Captain（`--model`，机械禁用原生读写与 Shell，经 `mpa-subagent` 调度最多 8 个异步子代理）与无凭据 Subagent（`--sub-model`，OS 级剥离 `AGENT_CHANNEL_*`，经 `agent-channel exec-mcp` 执行 PGID 异步命令）宿主进程，并在受管 `hub.git` 中按 `mpa/agent-<id>` 分支隔离开发。
+- **项目权限**　普通成员可在自己的受管工作区直接使用 Harness 原生工具。Leader 只负责写 PLAN、逐项派单、审查证据和申请合并，禁止编写代码。默认只启动一个宿主，显式传入 `--sub-model` 可开启可选的隔离子代理。详见[项目分工与原子任务](docs/harnesses.md#项目分工与原子任务)。
 
 ## 多 Harness 编排与手动启动
 
@@ -33,7 +33,9 @@ My-Power-Agent 提供基于 Rust 的常驻控制面、本地消息通道与 Capt
 cargo build --release --locked
 mpa_project new --name demo --location /path/to/repo
 mpa_agent spawn --name lead --id 1
-mpa_agent hire --harness pi --id 1 --project demo --leader --model <main-model> --sub-model <sub-model>
+mpa_agent hire --harness pi --id 1 --project demo --leader
+mpa_agent spawn --name implementer --id 2
+mpa_agent hire --harness codex --id 2 --project demo
 mpa_project watch --name demo
 ```
 

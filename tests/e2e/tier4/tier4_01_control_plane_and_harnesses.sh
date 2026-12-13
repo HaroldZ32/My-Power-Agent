@@ -751,7 +751,7 @@ _t4_run_single_harness_team() {
   mpa_agent spawn --name "peer_${harness}" --id 2
 
   mpa_agent hire --harness "$harness" --id 1 --project "$proj" --leader --role "team-lead"
-  mpa_agent hire --harness "$harness" --id 2 --project "$proj" --role "implementer"
+  mpa_agent hire --harness "$harness" --id 2 --project "$proj" --role "implementer" --sub-model="${E2E_SUB_MODEL:-}"
 
   local ws1="${MPA_DATA_DIR}/workspaces/${proj}/agents/1"
   local ws2="${MPA_DATA_DIR}/workspaces/${proj}/agents/2"
@@ -763,7 +763,7 @@ _t4_run_single_harness_team() {
     fi
   done
 
-  _t4_verify_subagent_isolation "1"
+  _t4_verify_subagent_isolation "2"
 
   if [[ "$harness" == "pi" ]]; then
     local pi_ext="${E2E_REPO_ROOT}/plugins/pi/extensions/agent-channel.js"
@@ -810,7 +810,7 @@ _t4_run_single_harness_team() {
   fi
 
   local task_prompt
-  task_prompt="Team task on sample-project: 1) Delegate a 'reader' subagent to read src/lib.js and test.sh. 2) Delegate a 'worker' subagent (using exec-mcp) to export function subtract(a, b) { return Number(a) - Number(b); } in src/lib.js, add assert.equal(subtract(9, 4), 5) in test.sh, run ./test.sh, and commit + push to origin branch mpa/agent-1. 3) Have a 'reviewer' subagent verify the diff and test output. 4) Confirm mpa/agent-1 is committed and pushed to origin, then Leader '1' must call ask_human requesting merge permission for mpa/agent-1."
+  task_prompt="Leader 1, save a PLAN and dispatch one atomic task at a time to member 2. The required outcomes are numeric subtraction in src/lib.js, coverage of subtract(9,4) returning 5 in test.sh, passing ./test.sh and a published mpa/agent-2 branch. Review evidence for each task before accepting it. Request merge approval for mpa/agent-2 via mpa_git_request_merge."
 
   mpa_project send --name "$proj" "$task_prompt"
 
@@ -824,7 +824,7 @@ _t4_run_single_harness_team() {
   fi
 
   mpa_project answer --name "$proj" --qid "$qid" --grant-git-once "Approved for merge to ZZZ"
-  mpa_project apply --name "$proj" --branch "mpa/agent-1"
+  mpa_project apply --name "$proj" --branch "mpa/agent-2"
 
   e2e_assert_contains "$(cat "$zzz/src/lib.js")" "subtract" "ZZZ src/lib.js updated via apply"
   "$zzz/test.sh"
@@ -1161,9 +1161,9 @@ t4_sc_06() {
   sleep 0.2
 
   mpa_project send --name sc06 \
-    "Cross-harness project: 1) Run a cold-start meeting among all 3 AI members (excluding human 0). 2) Agent 2 (agy) adds subtract(a,b) in src/lib.js and pushes mpa/agent-2 to hub.git; Agent 3 (dsh) adds subtract tests in test.sh and pushes mpa/agent-3 to hub.git. 3) Leader 1 merges both into mpa/agent-1, verifies ./test.sh passes, pushes mpa/agent-1 to origin, and sends ONE synthesized ask_human request for merge approval."
+    "Start a meeting with the three project members. Leader 1 saves an atomic PLAN and dispatches one task per call. Agent 2 implements numeric subtraction and publishes mpa/agent-2. Agent 3 integrates that branch, adds coverage in test.sh, runs ./test.sh and publishes mpa/agent-3. Leader 1 reviews evidence and requests merge approval once for mpa/agent-3 via mpa_git_request_merge."
 
-  # 3 live LLM harnesses (cold-start meeting + reader/worker/reviewer subagents + merge) routinely take ~470-560s.
+  # Allow time for the meeting, atomic assignments, implementation and review.
   local qid
   qid="$(_t4_wait_for_question_id sc06 1 900)"
   wait "$sse_pid"
@@ -1188,7 +1188,7 @@ print(len([q for q in (items or []) if str(q.get("status","pending")).lower() ==
   e2e_assert_eq "$q_count" "1" "only Leader 1 submits synthesized ask_human question"
 
   mpa_project answer --name sc06 --qid "$qid" --grant-git-once "Approved cross-harness merge"
-  mpa_project apply --name sc06 --branch mpa/agent-1
+  mpa_project apply --name sc06 --branch mpa/agent-3
 
   e2e_assert_contains "$(cat "$zzz/src/lib.js")" "subtract" "ZZZ src/lib.js updated by cross-harness team"
   "$zzz/test.sh"

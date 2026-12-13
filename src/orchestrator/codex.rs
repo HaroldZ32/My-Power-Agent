@@ -639,7 +639,10 @@ impl CodexHost {
     ) -> String {
         let mut out = String::new();
         out.push_str("approval_policy = \"never\"\n");
-        out.push_str("sandbox_mode = \"read-only\"\n");
+        out.push_str(&format!(
+            "sandbox_mode = \"{}\"\n",
+            self.sandbox_for_session(cfg, None)
+        ));
         if let Some(model) = self.resolve_model(None, cfg) {
             out.push_str(&format!("model = {}\n", Self::toml_escape(model)));
         } else if let Some(inherited_model) = inherited.top_level.get("model") {
@@ -673,8 +676,8 @@ impl CodexHost {
         }
 
         out.push_str("\n[features]\n");
-        out.push_str("shell_tool = false\n");
-        out.push_str("view_image = false\n");
+        out.push_str(&format!("shell_tool = {}\n", cfg.native_member()));
+        out.push_str(&format!("view_image = {}\n", cfg.native_member()));
 
         for (section_header, entries) in &inherited.model_providers_sections {
             out.push_str(&format!("\n[{section_header}]\n"));
@@ -773,6 +776,7 @@ impl CodexHost {
             "verified": true,
             "harness": "codex",
             "role": self.role.as_str(),
+            "native_member": cfg.native_member(),
             "execution_mode": "app-server",
             "agent_id": cfg.agent_id,
             "project": cfg.project,
@@ -985,8 +989,13 @@ impl CodexHost {
             .filter(|m| !m.trim().is_empty())
     }
 
-    fn sandbox_for_session(&self, subagent_role: Option<SubagentRole>) -> &'static str {
+    fn sandbox_for_session(
+        &self,
+        cfg: &HostConfig,
+        subagent_role: Option<SubagentRole>,
+    ) -> &'static str {
         match self.role {
+            HostRole::Captain if cfg.native_member() => "workspace-write",
             HostRole::Captain => "read-only",
             HostRole::Subagent => match subagent_role.unwrap_or(SubagentRole::Reader) {
                 SubagentRole::Worker => "workspace-write",
@@ -2130,7 +2139,7 @@ impl CodexHost {
         let codex_bin = Self::resolve_codex_binary()
             .ok_or_else(|| HostError::Unavailable("codex binary not found".into()))?;
 
-        let sandbox_mode = self.sandbox_for_session(subagent_role);
+        let sandbox_mode = self.sandbox_for_session(cfg, subagent_role);
         let effective_sub_role = subagent_role.unwrap_or(SubagentRole::Reader);
 
         if self.role == HostRole::Subagent {
@@ -2178,9 +2187,9 @@ impl CodexHost {
                 "--json".to_owned(),
                 "--skip-git-repo-check".to_owned(),
                 "-c".to_owned(),
-                "features.shell_tool=false".to_owned(),
+                format!("features.shell_tool={}", cfg.native_member()),
                 "-c".to_owned(),
-                "features.view_image=false".to_owned(),
+                format!("features.view_image={}", cfg.native_member()),
                 "-c".to_owned(),
                 "approval_policy=\"never\"".to_owned(),
                 "-c".to_owned(),
@@ -2206,9 +2215,9 @@ impl CodexHost {
                 "-s".to_owned(),
                 sandbox_mode.to_owned(),
                 "-c".to_owned(),
-                "features.shell_tool=false".to_owned(),
+                format!("features.shell_tool={}", cfg.native_member()),
                 "-c".to_owned(),
-                "features.view_image=false".to_owned(),
+                format!("features.view_image={}", cfg.native_member()),
                 "-c".to_owned(),
                 "approval_policy=\"never\"".to_owned(),
             ]);
@@ -2537,7 +2546,7 @@ impl HarnessHost for CodexHost {
                 .resolve_model(spec.model.as_deref(), &cfg)
                 .map(str::to_owned);
             let abs_cwd = Self::abs_path(&spec.working_dir);
-            let sandbox = self.sandbox_for_session(spec.subagent_role);
+            let sandbox = self.sandbox_for_session(&cfg, spec.subagent_role);
 
             let mode = self.mode.read().ok().and_then(|g| *g);
             if mode == Some(HostExecutionMode::Multiplexed) {
@@ -2555,8 +2564,8 @@ impl HarnessHost for CodexHost {
                     "sandbox": sandbox,
                     "developerInstructions": spec.system_prompt,
                     "config": {
-                        "features.shell_tool": false,
-                        "features.view_image": false,
+                        "features.shell_tool": cfg.native_member(),
+                        "features.view_image": cfg.native_member(),
                     },
                 });
                 if let Some(ref m) = resolved_model {
@@ -2772,7 +2781,7 @@ impl HarnessHost for CodexHost {
                 .as_ref()
                 .map(|m| m.system_prompt.clone())
                 .unwrap_or_default();
-            let sandbox = self.sandbox_for_session(sub_role);
+            let sandbox = self.sandbox_for_session(&cfg, sub_role);
 
             let mode = self.mode.read().ok().and_then(|g| *g);
             if mode == Some(HostExecutionMode::Multiplexed) {
@@ -2792,8 +2801,8 @@ impl HarnessHost for CodexHost {
                         "sandbox": sandbox,
                         "developerInstructions": system_prompt,
                         "config": {
-                            "features.shell_tool": false,
-                            "features.view_image": false,
+                            "features.shell_tool": cfg.native_member(),
+                            "features.view_image": cfg.native_member(),
                         },
                     });
                     if let Some(ref m) = model_owned {
@@ -2821,8 +2830,8 @@ impl HarnessHost for CodexHost {
                         "sandbox": sandbox,
                         "developerInstructions": system_prompt,
                         "config": {
-                            "features.shell_tool": false,
-                            "features.view_image": false,
+                            "features.shell_tool": cfg.native_member(),
+                            "features.view_image": cfg.native_member(),
                         },
                     });
                     if let Some(ref m) = model_owned {

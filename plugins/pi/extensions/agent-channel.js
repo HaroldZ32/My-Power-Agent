@@ -109,6 +109,8 @@ function readPackageVersion() {
 export const EXTENSION_VERSION = readPackageVersion();
 
 const FORWARDED_ENV_KEYS = [
+  "MPA_PROJECT_ROLE",
+  "MPA_MANAGED_SUBAGENTS",
   "AGENT_CHANNEL_STATE_DIR",
   "AGENT_CHANNEL_CREDENTIALS_FILE",
   "AGENT_CHANNEL_ID",
@@ -220,6 +222,8 @@ const CHANNEL_MCP_TOOLS = new Set([
   "kb_delete",
   "project_info",
   "project_peers",
+  "project_plan",
+  "project_assign",
   "ask_human",
   "question_status",
   "mpa_git_status",
@@ -294,7 +298,7 @@ export function evaluatePiToolPolicy(role, subagentRole, toolName) {
     if (isFileRead || isFileWrite) {
       return {
         allow: false,
-        reason: `captain role forbids native file tool '${toolName}'; delegate to reader/worker subagent`,
+        reason: `captain role forbids native file tool '${toolName}'`,
       };
     }
     if (
@@ -1056,6 +1060,7 @@ export function createMpaExtensionFactory(options = {}) {
           role: "captain",
           harness: "pi",
         });
+        if (env === process.env) delete process.env.MPA_ADMIN_TOKEN;
       }
 
       const serverConfig = buildServerConfig(env, {
@@ -1088,7 +1093,9 @@ export function createMpaExtensionFactory(options = {}) {
         );
       }
 
-      installPolicyGuards(pi, "captain", null);
+      if ((options.channelEnv ?? env)?.MPA_PROJECT_ROLE !== "member") {
+        installPolicyGuards(pi, "captain", null);
+      }
       return;
     }
 

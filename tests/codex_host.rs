@@ -1525,7 +1525,7 @@ const capEnv = {{
 }};
 const ssOut = await mod.handleHookInput({{ hook_event_name: "SessionStart" }}, {{ env: capEnv }});
 assert.equal(ssOut.hookSpecificOutput.hookEventName, "SessionStart");
-assert.ok(ssOut.hookSpecificOutput.additionalContext.includes("Captain"));
+assert.ok(ssOut.hookSpecificOutput.additionalContext.includes("project_plan"));
 
 for (const denied of ["Bash", "shell_command", "local_shell", "apply_patch", "read_file", "mcp__mpa_exec__bash_start"]) {{
   const res = await mod.handleHookInput({{ hook_event_name: "PreToolUse", tool_name: denied }}, {{ env: capEnv }});
@@ -1553,6 +1553,16 @@ const forgedRes = await mod.handleHookInput(
 );
 assert.equal(forgedRes.hookSpecificOutput.permissionDecision, "deny");
 assert.ok(forgedRes.hookSpecificOutput.permissionDecisionReason.length > 0);
+
+const memberHome = path.join(root, "member-runtime");
+fs.mkdirSync(memberHome, {{recursive:true}});
+fs.writeFileSync(path.join(memberHome,".mpa-runtime-state.json"),JSON.stringify({{
+  version:1, verified:true, harness:"codex", codex_home:memberHome, role:"captain", native_member:true,
+}}));
+for (const name of ["apply_patch", "write_file", "bash", "run_command", "invoke_subagent"]) {{
+  const result = await mod.handleHookInput({{ hook_event_name:"PreToolUse", tool_name:name }}, {{env:{{ CODEX_HOME:memberHome }}}});
+  assert.deepEqual(result, {{}});
+}}
 
 // 4. Isolated runtime state for Subagent (reader/reviewer/unset fail-closed vs worker)
 const subHome = path.join(root, "sub-runtime-home");

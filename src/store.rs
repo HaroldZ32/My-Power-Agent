@@ -1,3 +1,4 @@
+mod plan;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -666,6 +667,11 @@ impl Store {
                  updated_ms INTEGER NOT NULL
              );
 
+             CREATE TABLE IF NOT EXISTS project_plans (
+                 project_name TEXT PRIMARY KEY REFERENCES projects(name) ON DELETE CASCADE,
+                 plan TEXT NOT NULL
+             );
+
              CREATE TABLE IF NOT EXISTS project_members (
                  agent_id TEXT PRIMARY KEY REFERENCES agents(id) ON DELETE CASCADE,
                  project_name TEXT NOT NULL REFERENCES projects(name) ON DELETE CASCADE,
@@ -911,6 +917,15 @@ impl Store {
 
     pub fn execute_with_events(&mut self, agent: &str, req: &Value) -> Result<EventOutcome> {
         match req["op"].as_str() {
+            Some("send")
+                if req["payload"]["kind"] == "project_assignment"
+                    && matches!(
+                        Self::sender_scope(&self.db, agent)?,
+                        SenderScope::ManagedProject { .. }
+                    ) =>
+            {
+                invalid("use_project_assign")
+            }
             Some("send") => self.send(agent, req),
             Some("receive") => Ok((self.receive(agent, req)?, None, Vec::new())),
             Some("inbox") => {
@@ -930,6 +945,7 @@ impl Store {
                 "meeting_create" | "meeting_ready" | "meeting_summary" | "meeting_status"
                 | "meeting_summaries",
             ) => self.meeting(agent, req),
+            Some("project_plan" | "project_assign") => self.project_plan(agent, req),
             Some("project_info") => Ok((self.op_project_info(agent)?, None, Vec::new())),
             Some("project_peers") => Ok((self.op_project_peers(agent)?, None, Vec::new())),
             Some("ask_human") => self.op_ask_human(agent, req),
@@ -1971,10 +1987,16 @@ impl Store {
         };
 
         let tx = self.db.transaction()?;
-        let SenderScope::ManagedProject { project_name, .. } = Self::sender_scope(&tx, agent)?
+        let SenderScope::ManagedProject {
+            project_name,
+            is_leader,
+        } = Self::sender_scope(&tx, agent)?
         else {
             return invalid("agent_not_in_project");
         };
+        if is_leader && role == crate::orchestrator::SubagentRole::Worker {
+            return invalid("leader_cannot_spawn_worker");
+        }
         let (proj_status, member_sub_model): (String, Option<String>) = tx.query_row(
             "SELECT p.status, pm.sub_model
              FROM projects p
@@ -1985,6 +2007,9 @@ impl Store {
         )?;
         if proj_status != "active" {
             return conflict("project_not_active");
+        }
+        if member_sub_model.is_none() {
+            return invalid("managed_subagents_disabled");
         }
         let active_count: i64 = tx.query_row(
             "SELECT count(*) FROM subagents

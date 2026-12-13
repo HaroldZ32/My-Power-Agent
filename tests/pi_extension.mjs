@@ -107,9 +107,9 @@ const agent1 = await initLegacyInstance(cred1Path);
 const agent2 = await initLegacyInstance(cred2Path);
 
 try {
-  // All 43 tools discovered dynamically from Rust MCP server.
-  assert.equal(agent1.tools.size, 43);
-  assert.equal(agent2.tools.size, 43);
+  // All 45 tools discovered dynamically from Rust MCP server.
+  assert.equal(agent1.tools.size, 45);
+  assert.equal(agent2.tools.size, 45);
   assert.ok(agent1.tools.has("mcp__agent_channel__whoami"));
   assert.ok(agent1.tools.has("mcp__agent_channel__memory_search"));
   assert.ok(agent1.tools.has("mcp__agent_channel__kb_upsert"));

@@ -279,8 +279,19 @@ impl DshHost {
         None
     }
 
-    fn resolve_role_patch(&self) -> Option<PathBuf> {
+    fn permission_mode(cfg: &HostConfig) -> &'static str {
+        match cfg.role {
+            HostRole::Captain if cfg.native_member() => "workspace-write",
+            HostRole::Captain => "read-only",
+            HostRole::Subagent => "danger-full-access",
+        }
+    }
+
+    fn resolve_role_patch(&self, cfg: &HostConfig) -> Option<PathBuf> {
         match self.role {
+            HostRole::Captain if cfg.native_member() => {
+                Self::resolve_plugin_file("MPA_DSH_MEMBER_PATCH", "plugins/dsh/member.patch.yml")
+            }
             HostRole::Captain => {
                 Self::resolve_plugin_file("MPA_DSH_CAPTAIN_PATCH", "plugins/dsh/captain.patch.yml")
             }
@@ -1150,7 +1161,7 @@ impl DshHost {
     ) -> Result<HostStartInfo, HostError> {
         let dsh_bin = Self::resolve_dsh_binary()
             .ok_or_else(|| HostError::Unavailable("dsh binary not found".into()))?;
-        let role_patch = self.resolve_role_patch().ok_or_else(|| {
+        let role_patch = self.resolve_role_patch(config).ok_or_else(|| {
             HostError::Unavailable(format!(
                 "DSH {} patch overlay not found",
                 config.role.as_str()
@@ -1177,7 +1188,7 @@ impl DshHost {
             .process_group(0);
 
         cmd.env("DSH_HOME", dsh_home);
-        cmd.env("DSH_PERMISSION_MODE", "danger-full-access");
+        cmd.env("DSH_PERMISSION_MODE", Self::permission_mode(config));
         cmd.env("DSH_TELEMETRY_DISABLED", "1");
         cmd.env("MPA_ROLE", config.role.as_str());
         cmd.env("MPA_DSH_HOST_MODE", "acp");
@@ -1533,7 +1544,10 @@ impl DshHost {
     ) -> Vec<(String, String)> {
         let mut env = vec![
             ("DSH_HOME".into(), dsh_home.display().to_string()),
-            ("DSH_PERMISSION_MODE".into(), "danger-full-access".into()),
+            (
+                "DSH_PERMISSION_MODE".into(),
+                Self::permission_mode(cfg).into(),
+            ),
             ("DSH_TELEMETRY_DISABLED".into(), "1".into()),
             ("MPA_ROLE".into(), self.role.as_str().into()),
             ("MPA_DSH_HOST_MODE".into(), "headless".into()),
@@ -1582,7 +1596,7 @@ impl DshHost {
         } = args;
         let dsh_bin = Self::resolve_dsh_binary()
             .ok_or_else(|| HostError::Unavailable("dsh binary not found".into()))?;
-        let role_patch = self.resolve_role_patch().ok_or_else(|| {
+        let role_patch = self.resolve_role_patch(cfg).ok_or_else(|| {
             HostError::Unavailable(format!(
                 "DSH {} patch overlay not found",
                 self.role.as_str()
@@ -1610,7 +1624,7 @@ impl DshHost {
         args.push("--approval-policy".into());
         args.push("never".into());
         args.push("--permission-mode".into());
-        args.push("danger-full-access".into());
+        args.push(Self::permission_mode(cfg).into());
         if prompt.starts_with('-') {
             args.push("--".into());
         }
@@ -1837,7 +1851,7 @@ impl HarnessHost for DshHost {
                     "dsh CLI binary not found for HeadlessFallback".into(),
                 ));
             }
-            if self.resolve_role_patch().is_none() {
+            if self.resolve_role_patch(config).is_none() {
                 return Err(HostError::Unavailable(format!(
                     "DSH {} patch overlay not found for HeadlessFallback",
                     self.role.as_str()

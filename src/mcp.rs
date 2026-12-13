@@ -182,6 +182,26 @@ fn tools() -> Vec<Value> {
             json!({"doc_id": name}), true),
         tool("kb_delete", "Delete a document from the shared knowledge base.", &["doc_id"],
             json!({"doc_id": name}), false),
+        tool("project_plan", "Read the shared PLAN. Leader only: save a complete revision in dependency order with one independently verifiable outcome per task, or accept an assigned task after independent review. Supply current revision for save/accept (initially 0). Saving resets acceptances.", &["action"],
+            json!({
+                "action":{"type":"string","enum":["read","save","accept"]},
+                "revision":{"type":"integer","minimum":0},
+                "task_id":name,
+                "evidence":{"type":"string","minLength":1,"maxLength":1024},
+                "tasks":{"type":"array","minItems":1,"maxItems":128,"items":{
+                    "type":"object","additionalProperties":false,
+                    "required":["id","owner","outcome","scope","depends_on","acceptance"],
+                    "properties":{
+                        "id":name,"owner":agent,
+                        "outcome":{"type":"string","description":"One change only, no code."},
+                        "scope":{"type":"string","description":"One precise target, e.g. file and symbol."},
+                        "depends_on":{"type":"array","uniqueItems":true,"items":name},
+                        "acceptance":{"type":"string","description":"One observable pass/fail criterion."}
+                    }
+                }}
+            }), false),
+        tool("project_assign", "Leader only. Send one ready atomic task from the current PLAN to its non-leader owner. Dependencies require acceptance first. Retries reuse the same message.", &["revision","task_id"],
+            json!({"revision":{"type":"integer","minimum":1},"task_id":name}), false),
         tool("project_info", "Get the current managed project, role, assigned workspace_path, branch_name, and leader metadata for this agent. Always operate inside workspace_path on branch_name; NEVER read or modify location (protected original repository).", &[],
             json!({}), true),
         tool("project_peers", "List peer AI members in this agent's current managed project (excluding human ID 0).", &[],
@@ -651,7 +671,22 @@ pub async fn serve(directory: &Path) -> MainResult<()> {
         agent,
         token,
     });
-    serve_rpc_stdio("agent-channel", tools(), McpBackend::Channel(client)).await
+    let mut available = tools();
+    if std::env::var("MPA_MANAGED_SUBAGENTS").as_deref() == Ok("0") {
+        available.retain(|t| {
+            !t["name"]
+                .as_str()
+                .is_some_and(|s| s.starts_with("subagent_"))
+        });
+    }
+    if std::env::var("MPA_PROJECT_ROLE").as_deref() == Ok("leader") {
+        available.retain(|t| t["name"] != "mpa_git_sync");
+        if let Some(spawn) = available.iter_mut().find(|t| t["name"] == "subagent_spawn") {
+            spawn["inputSchema"]["properties"]["role"]["enum"] = json!(["reader", "reviewer"]);
+            spawn["description"] = json!("Optional read-only inspection or review.");
+        }
+    }
+    serve_rpc_stdio("agent-channel", available, McpBackend::Channel(client)).await
 }
 
 pub async fn serve_exec(state_dir: &Path) -> MainResult<()> {

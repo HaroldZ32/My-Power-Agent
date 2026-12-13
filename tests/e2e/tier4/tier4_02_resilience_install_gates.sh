@@ -794,7 +794,7 @@ t4_sc_08() {
   mpa_agent spawn --name lead1 --id 1
   mpa_agent spawn --name worker2 --id 2
   mpa_agent hire --harness "$h" --id 1 --project sc08 --leader --role "lead"
-  mpa_agent hire --harness "$h" --id 2 --project sc08 --role "worker"
+  mpa_agent hire --harness "$h" --id 2 --project sc08 --role "worker" --sub-model="${E2E_SUB_MODEL:-}"
 
   local sse_log="$E2E_LOGS_DIR/sc08_sse.log"
   e2e_spawn_bg python3 "$E2E_LIB_PY" sse-watch \
@@ -1086,7 +1086,7 @@ t4_sc_10() {
 
   mpa_project new --name sc10 --location "$zzz"
   mpa_agent spawn --name captain1 --id 1
-  mpa_agent hire --harness "$h" --id 1 --project sc10 --leader --role "lead"
+  mpa_agent hire --harness "$h" --id 1 --project sc10 --role "member" --sub-model="${E2E_SUB_MODEL:-}"
 
   local cred1 bin_path
   cred1="$(_t4_find_cred_file_r2 1)"

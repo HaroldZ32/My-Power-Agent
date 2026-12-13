@@ -30,11 +30,17 @@
   disabled: true
 - id: tool-skill
   disabled: true
-- id: tool-working-directory
+- id: tool-plugin-manager
   disabled: true
 - id: mcp-resources
   disabled: true
 - insert:
+    - id: mpa-leader-guard
+      name: ./guard-plugin.mjs
+      inject:
+        - tools
+      config:
+        leader: true
     - id: mcp-agent-channel
       name: '@deepseek-ai/dsh-mcp-client'
       disabled: !!js "ctx.get('profileContext')?.name === 'acp'"
@@ -45,6 +51,8 @@
         args:
           - mcp
         env:
+          MPA_PROJECT_ROLE: !!js 'process.env.MPA_PROJECT_ROLE || "leader"'
+          MPA_MANAGED_SUBAGENTS: !!js 'process.env.MPA_MANAGED_SUBAGENTS || "0"'
           AGENT_CHANNEL_ID: !!js 'process.env.AGENT_CHANNEL_ID || ""'
           AGENT_CHANNEL_TOKEN: !!js 'process.env.AGENT_CHANNEL_TOKEN || ""'
           AGENT_CHANNEL_STATE_DIR: !!js 'process.env.AGENT_CHANNEL_STATE_DIR || ""'

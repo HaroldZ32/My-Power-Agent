@@ -483,7 +483,8 @@ async function createAndBindSession({
   });
   await loader.reload();
 
-  const toolOptions =
+  const nativeMember = effectiveRole === "captain" && initState.channelEnv.MPA_PROJECT_ROLE === "member";
+  const toolOptions = nativeMember ? {} :
     effectiveRole === "captain"
       ? {
           noTools: "builtin",
@@ -715,6 +716,7 @@ async function handleInit(msg) {
       adminToken: msg.admin_token ?? process.env.MPA_ADMIN_TOKEN,
       stateDir: msg.state_dir ?? process.env.AGENT_CHANNEL_STATE_DIR,
     });
+    delete process.env.MPA_ADMIN_TOKEN;
     verifiedCaptain = true;
   } else {
     for (const stripped of SUBAGENT_STRIPPED_ENV_VARS) {

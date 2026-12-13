@@ -2,7 +2,7 @@
 
 [简体中文](README.zh-CN.md)
 
-My-Power-Agent is a local Rust control plane, message channel, and multi-harness Captain-Spawn orchestrator for `dsh`, `codex`, `agy`, and `pi`. Each AI agent has a fixed numeric ID (`>= 1`, while ID `"0"` is permanently reserved for the human operator), its own credential, isolated MemOS persistent memory, and a durable inbox. Clients can manage projects and agents via `mpa_project`, `mpa_agent`, `/api/v1` REST + SSE/WebSocket, Unix socket, or MCP.
+My-Power-Agent is a local Rust control plane, message channel, and multi-harness orchestrator for `dsh`, `codex`, `agy`, and `pi`. Each AI agent has a fixed numeric ID (`>= 1`, while ID `"0"` is permanently reserved for the human operator), its own credential, isolated MemOS persistent memory, and a durable inbox. Clients can manage projects and agents via `mpa_project`, `mpa_agent`, `/api/v1` REST + SSE/WebSocket, Unix socket, or MCP.
 
 ## One-click installer (`./install.sh`)
 
@@ -21,7 +21,7 @@ Run the interactive installer from the repository root (or from an extracted rel
 
 - **CLI flags:** `--prefix <DIR>` (default `${PREFIX:-$HOME/.local}`), `--bin-dir <DIR>` (default `${BIN_DIR:-<prefix>/bin}`), `--harnesses <list|all|none>` (aliases `--plugins`, `--plugin`), `--no-plugins` (`--skip-plugins`), `-y` / `--yes` / `--non-interactive`, `--skip-build`, `--check-only` (`--check`, `--env-check`), `-h` / `--help`.
 - **Environment overrides:** `HOME`, `PREFIX`, `BIN_DIR`, `DSH_HOME`, `CODEX_HOME`, `PI_CODING_AGENT_DIR`, `MPA_{DSH,CODEX,AGY,PI}_BIN`, `CARGO_TARGET_DIR`.
-- **Daily mode vs. Captain/Subagent 3-state isolation:** Running `dsh`, `codex`, `agy`, or `pi` directly in daily work (without `MPA_SESSION_NONCE`) leaves native file and shell tools 100% untouched. When hired via `mpa_agent hire`, each agent runs separate Captain (`--model`, native R/W + Shell blocked, delegates via `mpa-subagent`) and credential-stripped Subagent (`--sub-model`, async `agent-channel exec-mcp` PGID bash) host processes with isolated `hub.git` worktrees (`mpa/agent-<id>`).
+- **Project roles** — Members use native harness tools directly in their assigned workspaces. The Leader writes the shared PLAN, assigns one independently verifiable task at a time, reviews evidence and requests merges. Leaders cannot write code. Each agent starts with one host by default. Pass `--sub-model` to opt into isolated subagents. See [project roles and atomic tasks](docs/harnesses.md#项目分工与原子任务).
 
 ## Manual build & orchestrator quick start
 
@@ -33,7 +33,9 @@ cargo build --release --locked
 # Managed multi-harness project & agent lifecycle (auto-launches daemon via admin.sock)
 mpa_project new --name demo --location /path/to/repo
 mpa_agent spawn --name lead --id 1
-mpa_agent hire --harness pi --id 1 --project demo --leader --model <main-model> --sub-model <sub-model>
+mpa_agent hire --harness pi --id 1 --project demo --leader
+mpa_agent spawn --name implementer --id 2
+mpa_agent hire --harness codex --id 2 --project demo
 mpa_project watch --name demo
 ```
 

@@ -1110,6 +1110,15 @@ await withEnv({{
   assert.equal(m.handlers.has("tool_call"), false);
 }});
 
+const member = makeMockPi();
+await mod.createMpaExtensionFactory({{
+  mode: "captain", preverifiedCaptain:true,
+  channelEnv: {{MPA_PROJECT_ROLE:"member",MPA_MANAGED_SUBAGENTS:"0"}}
+}})(member.api);
+assert.equal(member.mcp[0].cfg.env.MPA_PROJECT_ROLE, "member");
+assert.equal(member.excluded.size,0);
+assert.equal(member.handlers.has("tool_call"),false);
+
 // 2. Captain mode: valid nonce verifies ONCE, blocks native tools, allows agent_channel & mpa_subagent
 await withEnv({{
   MPA_ROLE: "captain",

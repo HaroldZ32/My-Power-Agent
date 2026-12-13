@@ -1786,7 +1786,7 @@ const capEnv = {{
 }};
 const ssOut = await mod.handleHookInput({{ hookEventName: "SessionStart" }}, {{ env: capEnv }});
 assert.ok(Array.isArray(ssOut.injectSteps));
-assert.ok(ssOut.injectSteps[0].systemMessage.systemMessage.includes("Captain"));
+assert.ok(ssOut.injectSteps[0].systemMessage.systemMessage.includes("project_plan"));
 
 for (const deniedTool of [
   {{ name: "run_command" }},
@@ -1846,6 +1846,16 @@ const replayRes = await mod.handleHookInput(
 );
 assert.equal(replayRes.decision, "deny");
 assert.ok(replayRes.reason.length > 0);
+
+const memberHome = path.join(root, "member-runtime");
+fs.mkdirSync(memberHome, {{recursive:true}});
+fs.writeFileSync(path.join(memberHome,".mpa-runtime-state.json"),JSON.stringify({{
+  version:1, verified:true, harness:"agy", agy_home:memberHome, role:"captain", native_member:true, session_roles:{{}},
+}}));
+for (const name of ["apply_patch", "write_file", "bash", "run_command", "invoke_subagent"]) {{
+  const result = await mod.handleHookInput({{ hookEventName:"PreToolUse", toolCall:{{ name }} }}, {{env:{{ MPA_AGY_HOME:memberHome }}}});
+  assert.deepEqual(result, {{}});
+}}
 
 // 4. Subagent runtime state keyed by conversationId / conversation_id / session_id
 const subHome = path.join(root, "sub-runtime-home");

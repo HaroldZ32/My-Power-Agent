@@ -251,7 +251,13 @@ export function evaluateDshToolPolicy(role, toolName) {
 export function createGuardFn(options = {}) {
   return function mpaDshGuard(exec) {
     const toolName = exec?.name ?? "";
-    const _toolArgs = exec?.arguments;
+    // DSH 0.3 dropped tool-working-directory and added new native tools.
+    // Restrict leaders by namespace even when the profile gains other tools.
+    if (options.leader === true) {
+      return toolName.startsWith("mcp__agent_channel__")
+        ? undefined
+        : "Project Leader can only plan, coordinate and review.";
+    }
     const sessionId = exec?.agent?.session?.id ?? exec?.agent?.id ?? null;
     const role = resolveSessionRole(sessionId, options);
     const verdict = evaluateDshToolPolicy(role, toolName);

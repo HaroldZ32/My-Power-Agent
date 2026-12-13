@@ -1163,9 +1163,7 @@ impl Watchdog {
                         model: orig_handle.config.model.clone(),
                         system_prompt: LiveOrchestratorHooks::recovered_captain_system_prompt(
                             &self.registry,
-                            &cap.agent_id,
-                            &cap.project_name,
-                            &orig_handle.config.working_dir,
+                            &orig_handle.config,
                         ),
                         initial_prompt: recovery_prompt,
                         working_dir: orig_handle.config.working_dir.clone(),
@@ -2289,9 +2287,7 @@ impl Watchdog {
                                     system_prompt:
                                         LiveOrchestratorHooks::recovered_captain_system_prompt(
                                             &self.registry,
-                                            agent_id,
-                                            &slot.project_name,
-                                            &new_handle.config.working_dir,
+                                            &new_handle.config,
                                         ),
                                     initial_prompt: cold_prompt,
                                     working_dir: new_handle.config.working_dir.clone(),

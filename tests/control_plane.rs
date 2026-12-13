@@ -3424,8 +3424,8 @@ async fn daemon_exec_sock_persistence_heartbeat_fire_guard_and_reconcile() {
         agent_id: "1".into(),
         project_name: "exec-proj".into(),
         harness: HarnessKind::Codex,
-        is_leader: true,
-        role: "leader".into(),
+        is_leader: false,
+        role: "member".into(),
         model: None,
         sub_model: None,
     })
