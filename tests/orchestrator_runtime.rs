@@ -2702,21 +2702,26 @@ async fn watchdog_l1_sleeping_aborts_cleanly_on_l2_host_respawn() {
     }
 
     // While Level-1 is sleeping in backoff, simulate HostExited crash -> Level-2 respawns cap_host2
+    let mut events = h.cp.event_bus().subscribe();
     cap_host1.simulate_crash(Some(137), Some("SIGKILL"));
 
-    let deadline2 = tokio::time::Instant::now() + Duration::from_secs(2);
-    let cap_host2 = loop {
-        if let Some(cur) = ctrl.latest_host(HostRole::Captain) {
-            if !Arc::ptr_eq(&cur, &cap_host1) && cur.is_alive() {
-                break cur;
+    // A live process can still be waiting for its session and event listener.
+    // Sending Completed before registration would make the new turn go stale.
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let event = events.recv().await.unwrap();
+            if event.kind == "host_resumed"
+                && event.agent_id.as_deref() == Some("1")
+                && event.payload["role"] == "captain"
+            {
+                break;
             }
         }
-        assert!(
-            tokio::time::Instant::now() < deadline2,
-            "Level-2 never respawned Captain host"
-        );
-        tokio::time::sleep(Duration::from_millis(15)).await;
-    };
+    })
+    .await
+    .expect("Level-2 never resumed Captain host");
+    let cap_host2 = ctrl.latest_host(HostRole::Captain).unwrap();
+    assert!(!Arc::ptr_eq(&cap_host2, &cap_host1) && cap_host2.is_alive());
 
     // Keep cap_host2 healthy (idle) by completing its resumed turn so only stale L1 could touch it
     let cap2_sid = h
@@ -2724,7 +2729,7 @@ async fn watchdog_l1_sleeping_aborts_cleanly_on_l2_host_respawn() {
         .registry()
         .slot_state("1")
         .and_then(|s| s.captain_session_id)
-        .unwrap_or_else(|| cap_sid.clone());
+        .expect("resumed Captain must have a registered session");
     cap_host2.emit(HostEvent::Completed {
         session_id: cap2_sid,
         output: "respawned turn finished".into(),
