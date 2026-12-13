@@ -784,10 +784,11 @@ impl ExecManager {
 
         let avail = rt.buf.len() - start_idx;
         let copy_len = avail.min(raw_limit.saturating_add(4));
-        let mut window = Vec::with_capacity(copy_len);
-        for idx in start_idx..(start_idx + copy_len) {
-            window.push(rt.buf[idx]);
-        }
+        let window: Vec<u8> = rt
+            .buf
+            .range(start_idx..start_idx + copy_len)
+            .copied()
+            .collect();
         let streams_closed = rt.streams_closed;
         let total_bytes = rt.total_bytes;
         drop(rt);
