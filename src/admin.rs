@@ -5,6 +5,7 @@ use crate::memory::config::{ensure_private_dir, ConfigUpdateRequest};
 use crate::memory::service::{
     ConfigTestRequest, ConversationMessage, MemoryService, SearchRequest,
 };
+use crate::memory::store::embeddings::EmbeddingRequest;
 use crate::memory::store::{
     FeedbackKind, MemoryError, MemoryStatus, MemoryTier, UpdateMemoryInput, UpsertKbDocument,
 };
@@ -238,6 +239,7 @@ fn build_router_inner(
         .route("/api/v1/health", get(health))
         .route("/api/v1/config", get(get_config).put(put_config))
         .route("/api/v1/config/test", post(test_config))
+        .route("/api/v1/embeddings/rebuild", post(rebuild_embeddings))
         .route("/api/v1/stats", get(get_stats))
         .route("/api/v1/scheduler", get(get_scheduler_status))
         .route("/api/v1/scheduler/run", post(run_scheduler))
@@ -265,6 +267,11 @@ fn build_router_inner(
             post(consolidate_agent_memories),
         )
         .route("/api/v1/agents/{agent_id}/tasks", get(list_agent_tasks))
+        .route("/api/v1/agents/{agent_id}/episodes", get(list_agent_tasks))
+        .route(
+            "/api/v1/agents/{agent_id}/episodes/{task_id}",
+            get(get_episode),
+        )
         .route(
             "/api/v1/agents/{agent_id}/tasks/{task_id}/summarize",
             post(summarize_agent_task),
@@ -277,6 +284,10 @@ fn build_router_inner(
         .route(
             "/api/v1/agents/{agent_id}/skills/{slug}",
             get(get_agent_skill).delete(delete_agent_skill),
+        )
+        .route(
+            "/api/v1/agents/{agent_id}/skills/{slug}/use",
+            post(record_agent_skill_use),
         )
         .route(
             "/api/v1/kb/documents",
@@ -464,6 +475,14 @@ async fn health(State(state): State<AdminState>) -> Json<Value> {
         "embedding_enabled": cfg.embedding.enabled,
         "embedding_model": cfg.embedding.model,
     }))
+}
+
+async fn rebuild_embeddings(
+    State(state): State<AdminState>,
+    Json(request): Json<EmbeddingRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let report = state.memory.rebuild_embeddings(request).await?;
+    Ok(Json(json!({"ok": true, "report": report})))
 }
 
 async fn get_scheduler_status(State(state): State<AdminState>) -> Json<Value> {
@@ -690,6 +709,29 @@ struct PageQuery {
     offset: Option<usize>,
 }
 
+#[derive(Deserialize)]
+struct EpisodeQuery {
+    after_id: Option<i64>,
+    limit: Option<usize>,
+}
+
+async fn get_episode(
+    State(state): State<AdminState>,
+    AxumPath((agent_id, task_id)): AxumPath<(String, String)>,
+    Query(query): Query<EpisodeQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let page = state
+        .memory
+        .episode_page(
+            agent_id,
+            task_id,
+            query.after_id.unwrap_or(0),
+            query.limit.unwrap_or(10),
+        )
+        .await?;
+    Ok(Json(json!({"ok":true,"page":page})))
+}
+
 async fn list_agent_tasks(
     State(state): State<AdminState>,
     AxumPath(agent_id): AxumPath<String>,
@@ -796,6 +838,23 @@ async fn get_agent_skill(
         "ok": true,
         "skill": skill,
     })))
+}
+
+#[derive(Deserialize)]
+struct SkillUseBody {
+    request_id: String,
+}
+
+async fn record_agent_skill_use(
+    State(state): State<AdminState>,
+    AxumPath((agent_id, slug)): AxumPath<(String, String)>,
+    Json(body): Json<SkillUseBody>,
+) -> Result<Json<Value>, ApiError> {
+    let skill = state
+        .memory
+        .record_skill_use(agent_id, slug, body.request_id)
+        .await?;
+    Ok(Json(json!({"ok": true, "skill": skill})))
 }
 
 async fn delete_agent_skill(

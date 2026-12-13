@@ -598,10 +598,13 @@ impl Watchdog {
                 session_id,
                 timestamp_ms,
             } => (session_id.as_str(), (*timestamp_ms).max(now), None),
-            HostEvent::Delta { session_id, .. } => (session_id.as_str(), now, None),
+            HostEvent::Delta { session_id, .. } | HostEvent::ToolUpdate { session_id, .. } => {
+                (session_id.as_str(), now, None)
+            }
             HostEvent::ToolCall {
                 session_id,
                 tool_name,
+                ..
             } => (session_id.as_str(), now, Some(tool_name.as_str())),
             HostEvent::Completed { .. }
             | HostEvent::Failed { .. }
@@ -796,10 +799,10 @@ impl Watchdog {
         }
         let (cap_handle, sub_handle) = self.registry.remove_slot(agent_id);
         if let Some(h) = cap_handle {
-            let _ = h.host.stop_host().await;
+            let _ = h.stop_host().await;
         }
         if let Some(h) = sub_handle {
-            let _ = h.host.stop_host().await;
+            let _ = h.stop_host().await;
         }
         let snapshot = self
             .build_recovery_snapshot(
@@ -1019,9 +1022,7 @@ impl Watchdog {
                     cap.session_id
                 ),
             );
-            if let Err(HostError::HostStopped(_)) =
-                handle.host.cancel_session(&cap.session_id).await
-            {
+            if let Err(HostError::HostStopped(_)) = handle.cancel_session(&cap.session_id).await {
                 clear_recovering_if_same();
                 self.notify_host_exited(
                     &cap.agent_id,
@@ -1108,7 +1109,6 @@ impl Watchdog {
             let recovery_prompt = Self::format_recovery_prompt(&snap);
             let mut method = "resume";
             let res = match orig_handle
-                .host
                 .resume_session(
                     &cap.session_id,
                     cap.external_session_id.as_deref(),
@@ -1169,7 +1169,7 @@ impl Watchdog {
                         working_dir: orig_handle.config.working_dir.clone(),
                         resume_from: cap.external_session_id.clone(),
                     };
-                    orig_handle.host.start_session(&cold_spec).await
+                    orig_handle.start_session(&cold_spec).await
                 }
             };
 
@@ -1356,9 +1356,7 @@ impl Watchdog {
                     sub.subagent_id
                 ),
             );
-            if let Err(HostError::HostStopped(_)) =
-                handle.host.cancel_session(&sub.subagent_id).await
-            {
+            if let Err(HostError::HostStopped(_)) = handle.cancel_session(&sub.subagent_id).await {
                 clear_recovering();
                 self.notify_host_exited(
                     &sub.captain_id,
@@ -1445,7 +1443,6 @@ impl Watchdog {
             let recovery_prompt = Self::format_recovery_prompt(&snap);
             let mut method = "resume";
             let res = match orig_handle
-                .host
                 .resume_session(
                     &sub.subagent_id,
                     sub.external_session_id.as_deref(),
@@ -1517,7 +1514,7 @@ impl Watchdog {
                         working_dir: orig_handle.config.working_dir.clone(),
                         resume_from: sub.external_session_id.clone(),
                     };
-                    orig_handle.host.start_session(&cold_spec).await
+                    orig_handle.start_session(&cold_spec).await
                 }
             };
 
@@ -1581,7 +1578,7 @@ impl Watchdog {
                             if let Some(sub_mgr) = self.subagents() {
                                 sub_mgr.remove_active(&sub.subagent_id);
                             }
-                            let _ = orig_handle.host.cancel_session(&sub.subagent_id).await;
+                            let _ = orig_handle.cancel_session(&sub.subagent_id).await;
                         }
                     }
                     return;
@@ -1729,7 +1726,7 @@ impl Watchdog {
     async fn abort_superseded_host_recovery(&self, agent_id: &str, handle: &Arc<HostHandle>) {
         self.registry
             .set_captain_session_initializing(agent_id, handle, false);
-        let _ = handle.host.stop_host().await;
+        let _ = handle.stop_host().await;
         if let (Some(cp), Some(nonce)) = (self.cp(), handle.config.session_nonce.as_deref()) {
             let _ = cp.revoke_session_nonce(agent_id, nonce).await;
         }
@@ -2000,12 +1997,10 @@ impl Watchdog {
                         }
                         return;
                     }
-                    let new_handle = Arc::new(HostHandle::new(
-                        new_host.clone(),
-                        new_cfg,
-                        info,
-                        self.logs.clone(),
-                    ));
+                    let new_handle = Arc::new(
+                        HostHandle::new(new_host.clone(), new_cfg, info, self.logs.clone())
+                            .with_memory(self.cp().map(|cp| cp.memory().clone())),
+                    );
                     if !self.replace_host_if_current(
                         agent_id,
                         role,
@@ -2194,7 +2189,7 @@ impl Watchdog {
                         } else {
                             Self::format_recovery_prompt(&snap)
                         };
-                        let resume_res = match new_host
+                        let resume_res = match new_handle
                             .resume_session(
                                 &persisted_sid,
                                 persisted_ext.as_deref(),
@@ -2293,7 +2288,7 @@ impl Watchdog {
                                     working_dir: new_handle.config.working_dir.clone(),
                                     resume_from: persisted_ext,
                                 };
-                                new_host.start_session(&cold).await
+                                new_handle.start_session(&cold).await
                             }
                         };
                         match resume_res {
@@ -2755,7 +2750,7 @@ impl Watchdog {
                                         break;
                                     }
                                     let prompt = Self::format_recovery_prompt(&snap);
-                                    let r = match new_host
+                                    let r = match new_handle
                                         .resume_session(
                                             &sub.id,
                                             sub.external_session_id.as_deref(),
@@ -2805,7 +2800,7 @@ impl Watchdog {
                                                 working_dir: new_handle.config.working_dir.clone(),
                                                 resume_from: sub.external_session_id.clone(),
                                             };
-                                            new_host.start_session(&spec).await
+                                            new_handle.start_session(&spec).await
                                         }
                                     };
                                     if !self.is_host_recovery_current(
@@ -2884,8 +2879,9 @@ impl Watchdog {
                                                         if let Some(sub_mgr) = self.subagents() {
                                                             sub_mgr.remove_active(&sub.id);
                                                         }
-                                                        let _ =
-                                                            new_host.cancel_session(&sub.id).await;
+                                                        let _ = new_handle
+                                                            .cancel_session(&sub.id)
+                                                            .await;
                                                         if latest.status == "cancelled" {
                                                             if let Some(exec) = self.exec() {
                                                                 let _ = exec
@@ -2902,7 +2898,7 @@ impl Watchdog {
                                                 if let Some(sub_mgr) = self.subagents() {
                                                     sub_mgr.remove_active(&sub.id);
                                                 }
-                                                let _ = new_host.cancel_session(&sub.id).await;
+                                                let _ = new_handle.cancel_session(&sub.id).await;
                                                 if updated.status == "cancelled" {
                                                     if let Some(exec) = self.exec() {
                                                         let _ = exec
@@ -3124,7 +3120,7 @@ impl Watchdog {
                     }
                 }
                 if let Some(h) = removed {
-                    let _ = h.host.stop_host().await;
+                    let _ = h.stop_host().await;
                 }
             } else {
                 if let Some(sub_mgr) = self.subagents() {
@@ -3139,7 +3135,7 @@ impl Watchdog {
                     .registry
                     .clear_subagent_host_if_matching(agent_id, &expected_handle)
                 {
-                    let _ = h.host.stop_host().await;
+                    let _ = h.stop_host().await;
                 }
             }
         }

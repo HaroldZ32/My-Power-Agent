@@ -571,12 +571,28 @@ async function createAndBindSession({
         type: "event",
         event: "tool_call",
         session_id: sessionId,
+        toolCallId: ev.toolCallId,
         tool_name: String(ev.toolName ?? ""),
       });
       return;
     }
     if (ev.type === "tool_execution_update" || ev.type === "tool_execution_end") {
       emitHeartbeat(true);
+      if (ev.type === "tool_execution_end") {
+        const content = ev.result?.content;
+        const text = Array.isArray(content)
+          ? content.find((part) => part?.type === "text")?.text
+          : undefined;
+        writeJsonLine({
+          type: "event",
+          event: "tool_result",
+          session_id: sessionId,
+          toolCallId: ev.toolCallId,
+          tool_name: String(ev.toolName ?? ""),
+          isError: ev.isError === true,
+          result: typeof text === "string" ? text.slice(0, 384) : "",
+        });
+      }
       return;
     }
     if (ev.type === "agent_settled") {

@@ -1373,10 +1373,17 @@ impl DshHost {
                                 });
                             }
                         }
-                        "agent_thought_chunk"
-                        | "tool_call_update"
-                        | "usage_update"
-                        | "config_option_update" => {
+                        "tool_call_update" => {
+                            if let Some(step) = super::turn_memory::tool_update(&sid, update, None)
+                            {
+                                let _ = events.send(step);
+                            }
+                            let _ = events.send(HostEvent::Heartbeat {
+                                session_id: sid,
+                                timestamp_ms: now_ms(),
+                            });
+                        }
+                        "agent_thought_chunk" | "usage_update" | "config_option_update" => {
                             let _ = events.send(HostEvent::Heartbeat {
                                 session_id: sid,
                                 timestamp_ms: now_ms(),
@@ -1393,9 +1400,20 @@ impl DshHost {
                                 .unwrap_or("tool")
                                 .to_owned();
                             let _ = events.send(HostEvent::ToolCall {
-                                session_id: sid,
+                                call_id: super::turn_memory::call_id(update),
+                                session_id: sid.clone(),
                                 tool_name,
                             });
+                            if matches!(
+                                update["status"].as_str(),
+                                Some("completed" | "failed" | "cancelled")
+                            ) {
+                                if let Some(step) =
+                                    super::turn_memory::tool_update(&sid, update, None)
+                                {
+                                    let _ = events.send(step);
+                                }
+                            }
                         }
                         _ => {}
                     }
