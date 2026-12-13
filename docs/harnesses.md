@@ -2,9 +2,81 @@
 
 四个插件调用同一个本地 `agent-channel mcp` 服务进程入口，访问同一个 Unix 套接字。每个 harness 进程绑定一个固定 Agent ID。为同一次协作启动两个实例时，分配不同编号即可互通。
 
-## 准备
+## 一键安装与环境检测（`./install.sh`）
 
-先按 [通道说明](../README.zh-CN.md) 启动守护进程。将发布包中的二进制加入 `PATH`，或从源码运行 `cargo install --path . --locked`。在启动各 harness 前设置绝对路径：
+推荐直接运行仓库根目录的交互式一键安装脚本（或解压 Release 包后直接运行包内的 `./install.sh`）：
+
+```sh
+# 交互式安装：检测环境并构建/安装 4 个二进制，再按编号或名称勾选已检测到的 Harness 插件
+./install.sh
+
+# 仅检测基础环境（cargo/rustc/cc/git/node/python3/jq/curl）与已安装的 Harness（只读，不修改磁盘）
+./install.sh --check-only
+
+# 非交互安装所有已检测到的 Harness 插件到指定前缀
+./install.sh --prefix ~/.local --harnesses all --yes
+
+# 跳过编译（使用 target/release 或 Release 包内已编译好的二进制）且不配置插件
+./install.sh --skip-build --no-plugins
+```
+
+常用 CLI 参数与环境变量覆盖：
+
+- **CLI 参数**：`--prefix <DIR>`（默认 `${PREFIX:-$HOME/.local}`）、`--bin-dir <DIR>`（默认 `${BIN_DIR:-<prefix>/bin}`）、`--harnesses <list|all|none>`（别名 `--plugins` / `--plugin`）、`--no-plugins`（别名 `--skip-plugins`）、`-y` / `--yes` / `--non-interactive`、`--skip-build`、`--check-only`（别名 `--check` / `--env-check`）、`-h` / `--help`。
+- **环境变量**：`HOME`、`PREFIX`、`BIN_DIR`、`DSH_HOME`（默认 `$HOME/.dsh`）、`CODEX_HOME`（默认 `$HOME/.codex`）、`PI_CODING_AGENT_DIR`（默认 `$HOME/.pi/agent`）、`MPA_{DSH,CODEX,AGY,PI}_BIN`、`CARGO_TARGET_DIR`。
+- **安装产物**：4 个 Rust 二进制（`agent-channel`、`agent-memory-tui`、`mpa_project`、`mpa_agent`，权限 `0755`）、`$HOME/.local/share/my-power-agent/plugins/` 运行时插件资产，以及所选 Harness 的日常模式幂等配置。
+
+## 项目分工与原子任务
+
+直接运行 `dsh`、`codex`、`agy` 或 `pi` 时，插件只挂载通道。通过 `mpa_agent hire` 启动的每个项目成员默认只有一个宿主。普通成员可直接使用 Harness 的读写、Shell 和原生委派工具，在 `workspaces/<project>/agents/<id>` 的 `mpa/agent-<id>` 分支工作，推送到项目的 `hub.git`。禁止访问原始仓库 `project_info.location`。
+
+项目权限以 `--leader` 和 `mpa_project set-leader` 为准，`--role` 只是说明。Leader 负责规划、派单、审查和申请合并，不能编写源码、脚本、测试或补丁。Leader 宿主禁用原生文件工具和命令执行，守护进程拒绝以 Leader 身份发起执行任务或启动 worker。交接时会先停止新 Leader 的旧宿主，再按新身份重新启动相关在线会话。未读消息、工作区和项目 PLAN 保留。
+
+### 编写 PLAN 和派单
+
+PLAN 由守护进程保存在项目的 SQLite 记录中，成员通过 `project_plan` 读取。Leader 无需仓库写权限。先用 `project_peers` 核实人选，用 `project_plan` 的 `read` 操作取得当前版本，初始版本为 0。
+
+参考 MPD cellwork，每项任务只有一个可独立验收的结果。能分别验收、重试或回滚的内容继续拆分。下面是一个把实现与回归测试分开的 `project_plan` 调用。
+
+```json
+{
+  "action": "save",
+  "revision": 0,
+  "tasks": [
+    {
+      "id": "parse-empty",
+      "owner": "2",
+      "outcome": "拒绝空输入",
+      "scope": "src/lib.rs#parse",
+      "depends_on": [],
+      "acceptance": "空输入返回规定的解析错误"
+    },
+    {
+      "id": "test-empty",
+      "owner": "2",
+      "outcome": "补充空输入回归测试",
+      "scope": "tests/parse.rs#empty",
+      "depends_on": ["parse-empty"],
+      "acceptance": "该测试在修复前失败，在修复后通过"
+    }
+  ]
+}
+```
+
+1. 只有 Leader 能保存整份计划。每版最多 128 项，整次请求需在 64 KiB 以内。每项都要显式列出依赖，只能引用前面的任务，且不能重复。相同 `scope` 的任务必须有依赖顺序。不同范围的就绪任务可并行。每次保存会递增版本并重置验收记录。
+2. Leader 调用 `project_assign`，传入 `{"revision":1,"task_id":"parse-empty"}`。每次只发送一项，收件人和验收条件取自 PLAN，同一 Leader 重试会复用消息。受管项目保留 `project_assignment` 消息类型，普通 `send` 不能用它派单。没有可用成员时，先通过 `ask_human` 请求增派成员。
+3. 成员核对版本、负责人和范围，用 `send` 回报证据。Leader 独立核验后调用 `project_plan`，传入 `{"action":"accept","revision":1,"task_id":"parse-empty","evidence":"已核对空输入的错误类型和输出"}`。完成后才可派发 `test-empty`。任务过大或范围变化时先重拆并保存新版本。
+4. 由成员集成和推送成果。Leader 使用 `mpa_git_request_merge` 显式指定已审查的成员分支，例如 `mpa/agent-2`，等待人工授权。
+
+守护进程校验结构、身份、依赖、版本及相同范围的写入顺序。自然语言描述是否只含一个目标、两个范围是否实际重叠、证据是否充分，仍需 Leader 和成员审查。
+
+### 可选的隔离子代理
+
+指定 `--sub-model MODEL` 才会启动额外宿主并在受管会话中显示 `subagent_*` 工具。普通成员可选择 reader、reviewer 或 worker，Leader 仅可使用只读 reader 和 reviewer。额外宿主不携带通道凭据，worker 通过 `exec-mcp` 执行异步命令。已有项目若配置了子模型，可用 `mpa_agent switch --id 2 --clear-sub-model` 关闭。切换会重启该成员，请先处理进行中的工作。
+
+## 手动准备
+
+若不使用 `./install.sh`，也可先按 [通道说明](../README.zh-CN.md) 启动守护进程。将发布包中的二进制（`agent-channel`、`agent-memory-tui`、`mpa_project`、`mpa_agent`）加入 `PATH`，或从源码运行 `cargo build --release --locked` / `cargo install --path . --locked`。在手动启动单实例各 harness 前设置绝对路径：
 
 ```sh
 export AGENT_CHANNEL_STATE_DIR=/absolute/path/to/.agent-channel
@@ -61,7 +133,7 @@ pi -e ./plugins/pi
 [Pi 包清单](../plugins/pi/package.json)和[扩展入口](../plugins/pi/extensions/agent-channel.js)随源码提供，自动兼容两种 Pi 运行时：
 
 - **Pi 1.x（原生 MCP）：** 自动调用 `pi.registerMcpServer("agent_channel", ...)` 注册本地 `agent-channel mcp` 服务，可在会话内通过 `/mcp` 管理连接与暴露方式（默认遵循 Pi 的 MCP 暴露策略，或通过 `AGENT_CHANNEL_PI_EXPOSURE=direct|codemode|deferred|hidden` 指定；工具规范名为 `mcp__agent_channel__<tool>`）。
-- **Pi 0.x（旧版无原生 MCP）：** 自动回退为单个常驻 `agent-channel mcp` stdio 桥接进程，启动时通过 `tools/list` 动态注册全部 29 个 `mcp__agent_channel__*` 工具，并在 `session_shutdown` 时清理子进程。
+- **Pi 0.x（旧版无原生 MCP）：** 自动回退为单个常驻 `agent-channel mcp` stdio 桥接进程，启动时通过 `tools/list` 动态注册全部 45 个 `mcp__agent_channel__*` 工具，并在 `session_shutdown` 时清理子进程。
 
 支持通过 `AGENT_CHANNEL_BIN` 指定 `agent-channel` 绝对路径。若仅使用 Pi 1.x 原生 MCP 配置而不安装 Pi 包，也可运行：
 

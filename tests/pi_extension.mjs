@@ -107,12 +107,17 @@ const agent1 = await initLegacyInstance(cred1Path);
 const agent2 = await initLegacyInstance(cred2Path);
 
 try {
-  // All 29 tools discovered dynamically from Rust MCP server.
-  assert.equal(agent1.tools.size, 29);
-  assert.equal(agent2.tools.size, 29);
+  // All 45 tools discovered dynamically from Rust MCP server.
+  assert.equal(agent1.tools.size, 45);
+  assert.equal(agent2.tools.size, 45);
   assert.ok(agent1.tools.has("mcp__agent_channel__whoami"));
   assert.ok(agent1.tools.has("mcp__agent_channel__memory_search"));
   assert.ok(agent1.tools.has("mcp__agent_channel__kb_upsert"));
+  assert.ok(agent1.tools.has("mcp__agent_channel__project_info"));
+  assert.ok(agent1.tools.has("mcp__agent_channel__subagent_status"));
+  assert.ok(agent1.tools.has("mcp__agent_channel__mpa_git_status"));
+  assert.ok(agent1.tools.has("mcp__agent_channel__repo_tree"));
+  assert.ok(!agent1.tools.has("mcp__agent_channel__bash_start"));
 
   // Identity verification.
   const who1 = await agent1.tools

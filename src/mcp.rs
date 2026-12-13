@@ -1,9 +1,15 @@
 use crate::{failure, MainResult, FRAME};
+use agent_channel::orchestrator::exec::{
+    estimate_mcp_tools_call_frame_bytes, BashStartRequest, ExecClient, ExecError, ExecManager,
+    EXEC_SOCK_FILE, MAX_TIMEOUT_SEC,
+};
+use agent_channel::orchestrator::ManagedPaths;
 use serde_json::{json, Value};
-use std::fs::File;
-use std::io::{self, Read};
+use std::collections::VecDeque;
+use std::fs::{self, File};
+use std::io::{self, BufRead, BufReader as StdBufReader, Read};
 use std::os::unix::fs::MetadataExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{self as async_io, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -176,6 +182,182 @@ fn tools() -> Vec<Value> {
             json!({"doc_id": name}), true),
         tool("kb_delete", "Delete a document from the shared knowledge base.", &["doc_id"],
             json!({"doc_id": name}), false),
+        tool("project_plan", "Read the shared PLAN. Leader only: save a complete revision in dependency order with one independently verifiable outcome per task, or accept an assigned task after independent review. Supply current revision for save/accept (initially 0). Saving resets acceptances.", &["action"],
+            json!({
+                "action":{"type":"string","enum":["read","save","accept"]},
+                "revision":{"type":"integer","minimum":0},
+                "task_id":name,
+                "evidence":{"type":"string","minLength":1,"maxLength":1024},
+                "tasks":{"type":"array","minItems":1,"maxItems":128,"items":{
+                    "type":"object","additionalProperties":false,
+                    "required":["id","owner","outcome","scope","depends_on","acceptance"],
+                    "properties":{
+                        "id":name,"owner":agent,
+                        "outcome":{"type":"string","description":"One change only, no code."},
+                        "scope":{"type":"string","description":"One precise target, e.g. file and symbol."},
+                        "depends_on":{"type":"array","uniqueItems":true,"items":name},
+                        "acceptance":{"type":"string","description":"One observable pass/fail criterion."}
+                    }
+                }}
+            }), false),
+        tool("project_assign", "Leader only. Send one ready atomic task from the current PLAN to its non-leader owner. Dependencies require acceptance first. Retries reuse the same message.", &["revision","task_id"],
+            json!({"revision":{"type":"integer","minimum":1},"task_id":name}), false),
+        tool("project_info", "Get the current managed project, role, assigned workspace_path, branch_name, and leader metadata for this agent. Always operate inside workspace_path on branch_name; NEVER read or modify location (protected original repository).", &[],
+            json!({}), true),
+        tool("project_peers", "List peer AI members in this agent's current managed project (excluding human ID 0).", &[],
+            json!({}), true),
+        tool("ask_human", "Send a structured question or approval request to the human user (ID 0). Only the project Leader may call this.", &["prompt"],
+            json!({
+                "prompt": {"type":"string","minLength":1,"maxLength":16384},
+                "kind": {"type":"string","enum":["clarification","decision","git_merge","git_push","alert"]},
+                "options": {"type":"array","maxItems":32},
+                "metadata": {"type":"object"},
+                "question_id": name,
+                "request_id": name
+            }), false),
+        tool("question_status", "Inspect the status and answer of a specific human question or list questions for this project.", &[],
+            json!({
+                "question_id": name,
+                "status": {"type":"string","enum":["pending","answered","cancelled","all"]}
+            }), true),
+        tool("mpa_git_status", "Inspect git branch, dirty state, hub.git ahead/behind counts, and active merge grants for this agent's workspace.", &[],
+            json!({}), true),
+        tool("mpa_git_sync", "Fetch, push, or merge branches with the project's local bare hub.git repository.", &["action"],
+            json!({
+                "action": {"type":"string","enum":["fetch","push","merge"]},
+                "branch": {"type":"string","minLength":1,"maxLength":256},
+                "target_branch": {"type":"string","minLength":1,"maxLength":256}
+            }), false),
+        tool("mpa_git_request_merge", "Request human approval to merge a hub.git branch back into the original project repository. Only the project Leader may call this.", &["summary"],
+            json!({
+                "summary": {"type":"string","minLength":1,"maxLength":16384},
+                "branch": {"type":"string","minLength":1,"maxLength":256},
+                "blocking": {"type":"boolean"},
+                "request_id": name,
+                "question_id": name
+            }), false),
+        tool("subagent_spawn", "Spawn an isolated asynchronous subagent (reader, reviewer, or worker; max 8 active per Captain).", &["role","prompt"],
+            json!({
+                "role": {"type":"string","enum":["reader","reviewer","worker"]},
+                "prompt": {"type":"string","minLength":1,"maxLength":32768},
+                "model": {"type":"string","minLength":1,"maxLength":128}
+            }), false),
+        tool("subagent_status", "Check status for a specific subagent or list all subagents owned by this Captain.", &[],
+            json!({
+                "subagent_id": name,
+                "status": {"type":"string","enum":["queued","running","completed","failed","cancelled"]}
+            }), true),
+        tool("subagent_output", "Read the output summary and error state of a subagent owned by this Captain.", &["subagent_id"],
+            json!({"subagent_id": name}), true),
+        tool("subagent_cancel", "Cancel a queued or running subagent owned by this Captain.", &["subagent_id"],
+            json!({"subagent_id": name}), false),
+        tool("repo_git_status", "Read-only git status scoped to this agent's managed workspace.", &[],
+            json!({"path":{"type":"string","minLength":1,"maxLength":4096}}), true),
+        tool("repo_git_log", "Read-only git commit metadata log scoped to this agent's managed workspace.", &[],
+            json!({
+                "limit": {"type":"integer","minimum":1,"maximum":50},
+                "branch": {"type":"string","minLength":1,"maxLength":256},
+                "path": {"type":"string","minLength":1,"maxLength":4096}
+            }), true),
+        tool("repo_tree", "Read-only directory tree metadata scoped to this agent's managed workspace (does not follow symlinks or read file contents).", &[],
+            json!({
+                "path": {"type":"string","minLength":1,"maxLength":4096},
+                "max_depth": {"type":"integer","minimum":1,"maximum":8},
+                "max_entries": {"type":"integer","minimum":1,"maximum":500}
+            }), true),
+    ]
+}
+
+fn exec_tools() -> Vec<Value> {
+    let job_id = json!({"type":"string","minLength":1,"maxLength":128});
+    vec![
+        tool(
+            "bash_start",
+            "Start an asynchronous bash command in an isolated process group.",
+            &["command"],
+            json!({
+                "command": {"type":"string","minLength":1,"maxLength":32768},
+                "cwd": {"type":"string","minLength":1,"maxLength":4096},
+                "timeout_sec": {"type":"integer","minimum":1,"maximum":MAX_TIMEOUT_SEC}
+            }),
+            false,
+        ),
+        tool(
+            "bash_status",
+            "Check status, exit code, PGID, and output heartbeat timestamp of an async bash job.",
+            &["job_id"],
+            json!({"job_id": job_id}),
+            true,
+        ),
+        tool(
+            "bash_output",
+            "Read incremental UTF-8 output chunks from an async bash job by byte offset and limit.",
+            &["job_id"],
+            json!({
+                "job_id": job_id,
+                "offset": {"type":"integer","minimum":0},
+                "limit": {"type":"integer","minimum":1}
+            }),
+            true,
+        ),
+        tool(
+            "bash_kill",
+            "Terminate an async bash job and its entire process group.",
+            &["job_id"],
+            json!({"job_id": job_id}),
+            false,
+        ),
+    ]
+}
+
+fn fs_read_tools() -> Vec<Value> {
+    let path_str = json!({"type":"string","minLength":1,"maxLength":4096});
+    vec![
+        tool(
+            "read_file",
+            "Read a UTF-8 file strictly inside the assigned workspace root (optional 1-based inclusive line range).",
+            &["path"],
+            json!({
+                "path": path_str,
+                "start_line": {"type":"integer","minimum":1},
+                "end_line": {"type":"integer","minimum":1}
+            }),
+            true,
+        ),
+        tool(
+            "list_dir",
+            "List directory entries strictly inside the assigned workspace root without following symlinks.",
+            &[],
+            json!({
+                "path": path_str,
+                "max_depth": {"type":"integer","minimum":1,"maximum":8},
+                "max_entries": {"type":"integer","minimum":1,"maximum":500}
+            }),
+            true,
+        ),
+        tool(
+            "grep_search",
+            "Search UTF-8 files for a literal text pattern strictly inside the assigned workspace root.",
+            &["pattern"],
+            json!({
+                "pattern": {"type":"string","minLength":1,"maxLength":1024},
+                "path": path_str,
+                "case_insensitive": {"type":"boolean"},
+                "max_matches": {"type":"integer","minimum":1,"maximum":500}
+            }),
+            true,
+        ),
+        tool(
+            "find_by_name",
+            "Find files and directories matching a glob or substring pattern strictly inside the assigned workspace root.",
+            &["pattern"],
+            json!({
+                "pattern": {"type":"string","minLength":1,"maxLength":512},
+                "path": path_str,
+                "max_results": {"type":"integer","minimum":1,"maximum":500}
+            }),
+            true,
+        ),
     ]
 }
 
@@ -241,6 +423,247 @@ async fn reply(output: &Output, value: Value) -> io::Result<()> {
     out.flush().await
 }
 
+#[derive(Clone)]
+enum McpBackend {
+    Channel(Arc<Client>),
+    Exec(Arc<ExecClient>),
+    FsRead(Arc<FsReadRoot>),
+}
+
+impl McpBackend {
+    async fn call(&self, name: &str, args: Value) -> Value {
+        match self {
+            Self::Channel(client) => client.call(name, args).await,
+            Self::Exec(exec_client) => exec_call(exec_client, name, args).await,
+            Self::FsRead(root) => {
+                let root = root.clone();
+                let name = name.to_owned();
+                tokio::task::spawn_blocking(move || fs_read_call(&root, &name, args))
+                    .await
+                    .unwrap_or_else(|e| {
+                        fs_read_error("fs_read_internal_error", format!("task failed: {e}"))
+                    })
+            }
+        }
+    }
+}
+
+fn exec_error(err: ExecError) -> Value {
+    json!({
+        "ok": false,
+        "error": err.code(),
+        "message": err.to_string(),
+    })
+}
+
+fn exec_ok<T: serde::Serialize>(res: T) -> Value {
+    match serde_json::to_value(res) {
+        Ok(mut val) => {
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert("ok".into(), json!(true));
+            }
+            val
+        }
+        Err(e) => exec_error(ExecError::Internal(format!("serialization error: {e}"))),
+    }
+}
+
+fn parse_exec_job_id(args: &Value) -> Result<&str, Value> {
+    let Some(id) = args.get("job_id").and_then(Value::as_str) else {
+        return Err(exec_error(ExecError::Invalid(
+            "job_id must be a non-empty string".into(),
+        )));
+    };
+    if id.is_empty() || id.len() > 128 || id.contains('\0') {
+        return Err(exec_error(ExecError::Invalid(
+            "job_id must be 1..=128 characters without NUL".into(),
+        )));
+    }
+    Ok(id)
+}
+
+async fn exec_call(exec_client: &ExecClient, name: &str, args: Value) -> Value {
+    match name {
+        "bash_start" => {
+            let Some(command) = args.get("command").and_then(Value::as_str) else {
+                return exec_error(ExecError::Invalid(
+                    "command must be a non-empty string".into(),
+                ));
+            };
+            if command.trim().is_empty() || command.len() > 32 * 1024 || command.contains('\0') {
+                return exec_error(ExecError::Invalid(
+                    "command must be 1..=32768 non-whitespace characters without NUL".into(),
+                ));
+            }
+            let cwd = match args.get("cwd") {
+                None | Some(Value::Null) => std::env::var_os("MPA_EXEC_DEFAULT_CWD")
+                    .filter(|v| !v.is_empty())
+                    .map(PathBuf::from),
+                Some(Value::String(s)) if !s.is_empty() && s.len() <= 4096 && !s.contains('\0') => {
+                    Some(PathBuf::from(s))
+                }
+                Some(_) => {
+                    return exec_error(ExecError::Invalid("cwd must be a valid path string".into()))
+                }
+            };
+            let timeout_sec = match args.get("timeout_sec") {
+                None | Some(Value::Null) => None,
+                Some(v) => {
+                    let Some(n) = v.as_u64() else {
+                        return exec_error(ExecError::Invalid(
+                            "timeout_sec must be a positive integer".into(),
+                        ));
+                    };
+                    if n == 0 || n > MAX_TIMEOUT_SEC {
+                        return exec_error(ExecError::Invalid(format!(
+                            "timeout_sec must be between 1 and {MAX_TIMEOUT_SEC}"
+                        )));
+                    }
+                    Some(n)
+                }
+            };
+            let owner_agent_id = std::env::var("MPA_EXEC_OWNER_AGENT_ID")
+                .ok()
+                .filter(|v| !v.is_empty());
+            let subagent_id = std::env::var("MPA_EXEC_SUBAGENT_ID")
+                .ok()
+                .filter(|v| !v.is_empty());
+            let project_name = std::env::var("MPA_EXEC_PROJECT_NAME")
+                .ok()
+                .filter(|v| !v.is_empty());
+
+            match exec_client
+                .bash_start(BashStartRequest {
+                    command: command.to_owned(),
+                    cwd,
+                    timeout_sec,
+                    owner_agent_id,
+                    subagent_id,
+                    project_name,
+                    session_id: None,
+                })
+                .await
+            {
+                Ok(res) => exec_ok(res),
+                Err(err) => exec_error(err),
+            }
+        }
+        "bash_status" => {
+            let job_id = match parse_exec_job_id(&args) {
+                Ok(id) => id,
+                Err(err) => return err,
+            };
+            match exec_client.bash_status(job_id).await {
+                Ok(res) => exec_ok(res),
+                Err(err) => exec_error(err),
+            }
+        }
+        "bash_output" => {
+            let job_id = match parse_exec_job_id(&args) {
+                Ok(id) => id,
+                Err(err) => return err,
+            };
+            let offset = match args.get("offset") {
+                None | Some(Value::Null) => None,
+                Some(v) => {
+                    let Some(n) = v.as_u64() else {
+                        return exec_error(ExecError::Invalid(
+                            "offset must be a non-negative integer".into(),
+                        ));
+                    };
+                    Some(n)
+                }
+            };
+            let mut req_limit = match args.get("limit") {
+                None | Some(Value::Null) => None,
+                Some(v) => {
+                    let Some(n) = v.as_u64() else {
+                        return exec_error(ExecError::Invalid(
+                            "limit must be a positive integer".into(),
+                        ));
+                    };
+                    if n == 0 {
+                        return exec_error(ExecError::Invalid("limit must be at least 1".into()));
+                    }
+                    Some(usize::try_from(n).unwrap_or(usize::MAX))
+                }
+            };
+            let mut frame_shrunk = false;
+            let budget = (MAX_RESPONSE as usize).saturating_sub(4096);
+            loop {
+                let res = match exec_client.bash_output(job_id, offset, req_limit).await {
+                    Ok(r) => r,
+                    Err(err) => return exec_error(err),
+                };
+                let mut val = match serde_json::to_value(&res) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        return exec_error(ExecError::Internal(format!("serialization error: {e}")))
+                    }
+                };
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert("ok".into(), json!(true));
+                    obj.insert("output".into(), Value::String(res.data.clone()));
+                    if frame_shrunk {
+                        obj.insert("truncated".into(), json!(true));
+                    }
+                }
+                let frame_bytes = estimate_mcp_tools_call_frame_bytes(&val);
+                if frame_bytes <= budget || res.data.is_empty() {
+                    return val;
+                }
+                let prev_limit = req_limit.unwrap_or(usize::MAX);
+                if prev_limit <= 1 {
+                    return val;
+                }
+                frame_shrunk = true;
+                let cur_bytes = res.data.len();
+                let proportional =
+                    cur_bytes.saturating_mul(budget.saturating_sub(1024)) / frame_bytes.max(1);
+                let next_limit = proportional
+                    .min(cur_bytes.saturating_sub(1))
+                    .min(prev_limit.saturating_sub(1))
+                    .max(1);
+                req_limit = Some(next_limit);
+            }
+        }
+        "bash_kill" => {
+            let job_id = match parse_exec_job_id(&args) {
+                Ok(id) => id,
+                Err(err) => return err,
+            };
+            match exec_client.bash_kill(job_id).await {
+                Ok(res) => exec_ok(res),
+                Err(err) => exec_error(err),
+            }
+        }
+        _ => exec_error(ExecError::Invalid(format!("unknown exec tool '{name}'"))),
+    }
+}
+
+async fn resolve_exec_client(state_dir: &Path) -> MainResult<Arc<ExecClient>> {
+    if let Some(explicit) = std::env::var_os("MPA_EXEC_SOCKET").filter(|v| !v.is_empty()) {
+        let client = ExecClient::connect_unix(PathBuf::from(explicit)).await?;
+        return Ok(Arc::new(client));
+    }
+    let candidates = [
+        state_dir.join(EXEC_SOCK_FILE),
+        ManagedPaths::resolve(state_dir, None)
+            .data_root
+            .join(EXEC_SOCK_FILE),
+    ];
+    for candidate in candidates {
+        if candidate.exists() {
+            if let Ok(client) = ExecClient::connect_unix(&candidate).await {
+                return Ok(Arc::new(client));
+            }
+        }
+    }
+    Ok(Arc::new(ExecClient::in_process(Arc::new(
+        ExecManager::new(),
+    ))))
+}
+
 pub async fn serve(directory: &Path) -> MainResult<()> {
     let (agent, token) = credentials()?;
     let client = Arc::new(Client {
@@ -248,8 +671,710 @@ pub async fn serve(directory: &Path) -> MainResult<()> {
         agent,
         token,
     });
+    let mut available = tools();
+    if std::env::var("MPA_MANAGED_SUBAGENTS").as_deref() == Ok("0") {
+        available.retain(|t| {
+            !t["name"]
+                .as_str()
+                .is_some_and(|s| s.starts_with("subagent_"))
+        });
+    }
+    if std::env::var("MPA_PROJECT_ROLE").as_deref() == Ok("leader") {
+        available.retain(|t| t["name"] != "mpa_git_sync");
+        if let Some(spawn) = available.iter_mut().find(|t| t["name"] == "subagent_spawn") {
+            spawn["inputSchema"]["properties"]["role"]["enum"] = json!(["reader", "reviewer"]);
+            spawn["description"] = json!("Optional read-only inspection or review.");
+        }
+    }
+    serve_rpc_stdio("agent-channel", available, McpBackend::Channel(client)).await
+}
+
+pub async fn serve_exec(state_dir: &Path) -> MainResult<()> {
+    let exec_client = resolve_exec_client(state_dir).await?;
+    let res = serve_rpc_stdio(
+        "agent-channel-exec",
+        exec_tools(),
+        McpBackend::Exec(exec_client.clone()),
+    )
+    .await;
+    let _ = exec_client.shutdown_session().await;
+    res
+}
+
+const MAX_FS_READ_BYTES: usize = 512 * 1024;
+const MAX_GREP_FILE_BYTES: u64 = 2 * 1024 * 1024;
+
+#[derive(Debug, Clone)]
+struct FsReadRoot {
+    canonical_root: PathBuf,
+}
+
+impl FsReadRoot {
+    fn new(root: &Path) -> MainResult<Self> {
+        let canon = fs::canonicalize(root)?;
+        let meta = fs::metadata(&canon)?;
+        if !meta.is_dir() {
+            return Err(format!("fs-read-mcp root '{}' is not a directory", root.display()).into());
+        }
+        Ok(Self {
+            canonical_root: canon,
+        })
+    }
+
+    fn rel_display(&self, canon: &Path) -> String {
+        let rel = canon
+            .strip_prefix(&self.canonical_root)
+            .unwrap_or(canon)
+            .components()
+            .filter_map(|c| match c {
+                Component::Normal(s) => Some(s.to_string_lossy().into_owned()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("/");
+        if rel.is_empty() {
+            ".".to_owned()
+        } else {
+            rel
+        }
+    }
+
+    fn resolve_path(&self, raw_opt: Option<&str>) -> Result<(PathBuf, String), Value> {
+        let Some(raw) = raw_opt
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != ".")
+        else {
+            return Ok((self.canonical_root.clone(), ".".to_owned()));
+        };
+        if raw.len() > 4096 || raw.contains('\0') {
+            return Err(fs_read_error(
+                "invalid_path",
+                "path must be 1..=4096 bytes without NUL",
+            ));
+        }
+        let raw_path = Path::new(raw);
+        if raw_path
+            .components()
+            .any(|c| matches!(c, Component::ParentDir))
+        {
+            return Err(fs_read_error(
+                "path_outside_workspace",
+                format!("path traversal is forbidden: '{raw}'"),
+            ));
+        }
+        let candidate = if raw_path.is_absolute() {
+            raw_path.to_path_buf()
+        } else {
+            self.canonical_root.join(raw_path)
+        };
+        if fs::symlink_metadata(&candidate).is_err() {
+            return Err(fs_read_error(
+                "path_not_found",
+                format!("path not found: '{raw}'"),
+            ));
+        }
+        let canon = fs::canonicalize(&candidate).map_err(|e| {
+            fs_read_error("invalid_path", format!("cannot resolve path '{raw}': {e}"))
+        })?;
+        if !canon.starts_with(&self.canonical_root) {
+            return Err(fs_read_error(
+                "path_outside_workspace",
+                format!("path escapes workspace root: '{raw}'"),
+            ));
+        }
+        let rel = self.rel_display(&canon);
+        Ok((canon, rel))
+    }
+}
+
+fn fs_read_error(code: &str, message: impl Into<String>) -> Value {
+    json!({
+        "ok": false,
+        "error": code,
+        "message": message.into(),
+    })
+}
+
+fn glob_matches(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let (mut star_p, mut star_t) = (None, 0usize);
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_p = Some(pi);
+            pi += 1;
+            star_t = ti;
+        } else if let Some(sp) = star_p {
+            pi = sp + 1;
+            star_t += 1;
+            ti = star_t;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+fn match_name_pattern(pattern: &str, rel_path: &str, file_name: &str) -> bool {
+    if pattern.contains('*') || pattern.contains('?') {
+        if pattern.contains('/') {
+            glob_matches(pattern, rel_path)
+        } else {
+            glob_matches(pattern, file_name)
+        }
+    } else {
+        let needle = pattern.to_lowercase();
+        file_name.to_lowercase().contains(&needle) || rel_path.to_lowercase().contains(&needle)
+    }
+}
+
+fn parse_optional_bound(
+    args: &Value,
+    key: &str,
+    default: usize,
+    min: usize,
+    max: usize,
+) -> Result<usize, Value> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(default),
+        Some(v) => {
+            let Some(n) = v.as_u64() else {
+                return Err(fs_read_error(
+                    "invalid_argument",
+                    format!("{key} must be an integer"),
+                ));
+            };
+            let n = usize::try_from(n).unwrap_or(usize::MAX);
+            if n < min || n > max {
+                return Err(fs_read_error(
+                    "invalid_argument",
+                    format!("{key} must be between {min} and {max}"),
+                ));
+            }
+            Ok(n)
+        }
+    }
+}
+
+fn read_bounded_line(
+    reader: &mut StdBufReader<File>,
+    buf: &mut Vec<u8>,
+    max_bytes: usize,
+) -> io::Result<(bool, bool)> {
+    buf.clear();
+    loop {
+        let avail = reader.fill_buf()?;
+        if avail.is_empty() {
+            return Ok((buf.is_empty(), false));
+        }
+        let remaining = max_bytes.saturating_sub(buf.len());
+        if remaining == 0 {
+            return Ok((false, true));
+        }
+        if let Some(pos) = avail.iter().position(|&b| b == b'\n') {
+            let take = (pos + 1).min(remaining);
+            buf.extend_from_slice(&avail[..take]);
+            reader.consume(take);
+            if take < pos + 1 {
+                return Ok((false, true));
+            }
+            return Ok((false, false));
+        }
+        let take = avail.len().min(remaining);
+        buf.extend_from_slice(&avail[..take]);
+        reader.consume(take);
+        if buf.len() >= max_bytes {
+            let more = !reader.fill_buf()?.is_empty();
+            return Ok((false, more));
+        }
+    }
+}
+
+fn fs_read_call(root: &FsReadRoot, name: &str, args: Value) -> Value {
+    match name {
+        "read_file" => {
+            let Some(raw_path) = args.get("path").and_then(Value::as_str) else {
+                return fs_read_error("invalid_argument", "path must be a non-empty string");
+            };
+            let (canon, rel) = match root.resolve_path(Some(raw_path)) {
+                Ok(v) => v,
+                Err(err) => return err,
+            };
+            let meta = match fs::metadata(&canon) {
+                Ok(m) => m,
+                Err(e) => return fs_read_error("io_error", format!("stat '{rel}' failed: {e}")),
+            };
+            if !meta.is_file() {
+                return fs_read_error("not_a_file", format!("'{rel}' is not a regular file"));
+            }
+            let start_line = match args.get("start_line") {
+                None | Some(Value::Null) => 1usize,
+                Some(v) => match v.as_u64().and_then(|n| usize::try_from(n).ok()) {
+                    Some(n) if n >= 1 => n,
+                    _ => {
+                        return fs_read_error(
+                            "invalid_argument",
+                            "start_line must be an integer >= 1",
+                        )
+                    }
+                },
+            };
+            let end_line = match args.get("end_line") {
+                None | Some(Value::Null) => None,
+                Some(v) => match v.as_u64().and_then(|n| usize::try_from(n).ok()) {
+                    Some(n) if n >= 1 => Some(n),
+                    _ => {
+                        return fs_read_error(
+                            "invalid_argument",
+                            "end_line must be an integer >= 1",
+                        )
+                    }
+                },
+            };
+            if let Some(end) = end_line {
+                if end < start_line {
+                    return fs_read_error("invalid_argument", "end_line must be >= start_line");
+                }
+            }
+            let file = match File::open(&canon) {
+                Ok(f) => f,
+                Err(e) => return fs_read_error("io_error", format!("open '{rel}' failed: {e}")),
+            };
+            let mut reader = StdBufReader::new(file);
+            let mut line_buf = Vec::new();
+            let mut total_lines = 0usize;
+            let mut bytes_scanned_after_end = 0usize;
+            let mut out = String::new();
+            let mut truncated = false;
+            let mut last_included_line = start_line.saturating_sub(1);
+            loop {
+                if total_lines + 1 < start_line {
+                    let mut saw_any = false;
+                    let mut saw_nl = false;
+                    loop {
+                        let avail = match reader.fill_buf() {
+                            Ok(b) => b,
+                            Err(e) => {
+                                return fs_read_error(
+                                    "io_error",
+                                    format!("read '{rel}' failed: {e}"),
+                                )
+                            }
+                        };
+                        if avail.is_empty() {
+                            break;
+                        }
+                        saw_any = true;
+                        if let Some(pos) = avail.iter().position(|&b| b == b'\n') {
+                            reader.consume(pos + 1);
+                            saw_nl = true;
+                            break;
+                        }
+                        let len = avail.len();
+                        reader.consume(len);
+                    }
+                    if !saw_any {
+                        break;
+                    }
+                    total_lines += 1;
+                    if !saw_nl {
+                        break;
+                    }
+                    continue;
+                }
+                if end_line.is_some_and(|end| total_lines >= end) {
+                    let mut saw_any = false;
+                    let mut saw_nl = false;
+                    let mut exceeded_scan = false;
+                    loop {
+                        if bytes_scanned_after_end >= MAX_GREP_FILE_BYTES as usize {
+                            exceeded_scan = true;
+                            break;
+                        }
+                        let avail = match reader.fill_buf() {
+                            Ok(b) => b,
+                            Err(e) => {
+                                return fs_read_error(
+                                    "io_error",
+                                    format!("read '{rel}' failed: {e}"),
+                                )
+                            }
+                        };
+                        if avail.is_empty() {
+                            break;
+                        }
+                        saw_any = true;
+                        if let Some(pos) = avail.iter().position(|&b| b == b'\n') {
+                            bytes_scanned_after_end += pos + 1;
+                            reader.consume(pos + 1);
+                            saw_nl = true;
+                            break;
+                        }
+                        let len = avail.len();
+                        bytes_scanned_after_end += len;
+                        reader.consume(len);
+                    }
+                    if exceeded_scan || !saw_any {
+                        break;
+                    }
+                    total_lines += 1;
+                    if !saw_nl {
+                        break;
+                    }
+                    continue;
+                }
+
+                let remaining_budget = MAX_FS_READ_BYTES.saturating_sub(out.len());
+                let read_cap = remaining_budget.saturating_add(4);
+                let (hit_eof, hit_cap) =
+                    match read_bounded_line(&mut reader, &mut line_buf, read_cap) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            return fs_read_error("io_error", format!("read '{rel}' failed: {e}"))
+                        }
+                    };
+                if hit_eof {
+                    break;
+                }
+                total_lines += 1;
+                let valid_text = match std::str::from_utf8(&line_buf) {
+                    Ok(s) => s,
+                    Err(e) if hit_cap && e.error_len().is_none() && e.valid_up_to() > 0 => {
+                        std::str::from_utf8(&line_buf[..e.valid_up_to()]).unwrap()
+                    }
+                    Err(_) => {
+                        return fs_read_error(
+                            "binary_or_non_utf8_file",
+                            format!("'{rel}' is not valid UTF-8 text"),
+                        );
+                    }
+                };
+                if !hit_cap && out.len() + valid_text.len() <= MAX_FS_READ_BYTES {
+                    out.push_str(valid_text);
+                    last_included_line = total_lines;
+                } else {
+                    if out.is_empty() {
+                        let mut cut = valid_text.len().min(MAX_FS_READ_BYTES);
+                        while cut > 0 && !valid_text.is_char_boundary(cut) {
+                            cut -= 1;
+                        }
+                        out.push_str(&valid_text[..cut]);
+                        last_included_line = total_lines;
+                    }
+                    truncated = true;
+                    break;
+                }
+            }
+            json!({
+                "ok": true,
+                "path": rel,
+                "start_line": start_line,
+                "end_line": last_included_line,
+                "total_lines": total_lines,
+                "content": out,
+                "truncated": truncated,
+            })
+        }
+        "list_dir" => {
+            let raw_path = match args.get("path") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(s)) => Some(s.as_str()),
+                Some(_) => return fs_read_error("invalid_argument", "path must be a string"),
+            };
+            let max_depth = match parse_optional_bound(&args, "max_depth", 2, 1, 8) {
+                Ok(v) => v,
+                Err(e) => return e,
+            };
+            let max_entries = match parse_optional_bound(&args, "max_entries", 200, 1, 500) {
+                Ok(v) => v,
+                Err(e) => return e,
+            };
+            let (canon, rel) = match root.resolve_path(raw_path) {
+                Ok(v) => v,
+                Err(err) => return err,
+            };
+            if !canon.is_dir() {
+                return fs_read_error("not_a_directory", format!("'{rel}' is not a directory"));
+            }
+            let mut entries = Vec::new();
+            let mut truncated = false;
+            let mut queue = VecDeque::new();
+            queue.push_back((canon, 0usize));
+            while let Some((dir, depth)) = queue.pop_front() {
+                let read_dir = match fs::read_dir(&dir) {
+                    Ok(rd) => rd,
+                    Err(e) => return fs_read_error("io_error", format!("read_dir failed: {e}")),
+                };
+                let mut children = Vec::new();
+                for item in read_dir {
+                    let Ok(item) = item else { continue };
+                    let cname = item.file_name().to_string_lossy().into_owned();
+                    if cname == ".git" {
+                        continue;
+                    }
+                    children.push((cname, item.path()));
+                }
+                children.sort_by(|a, b| a.0.cmp(&b.0));
+                for (cname, child_path) in children {
+                    if entries.len() >= max_entries {
+                        truncated = true;
+                        break;
+                    }
+                    let Ok(meta) = fs::symlink_metadata(&child_path) else {
+                        continue;
+                    };
+                    let ft = meta.file_type();
+                    let kind = if ft.is_symlink() {
+                        "symlink"
+                    } else if ft.is_dir() {
+                        "dir"
+                    } else if ft.is_file() {
+                        "file"
+                    } else {
+                        "other"
+                    };
+                    let child_rel = root.rel_display(&child_path);
+                    let size_bytes = if kind == "file" {
+                        Some(meta.len())
+                    } else {
+                        None
+                    };
+                    entries.push(json!({
+                        "path": child_rel,
+                        "name": cname,
+                        "kind": kind,
+                        "depth": depth + 1,
+                        "size_bytes": size_bytes,
+                    }));
+                    if kind == "dir" && depth + 1 < max_depth {
+                        queue.push_back((child_path, depth + 1));
+                    }
+                }
+                if truncated {
+                    break;
+                }
+            }
+            json!({
+                "ok": true,
+                "path": rel,
+                "entries": entries,
+                "truncated": truncated,
+            })
+        }
+        "grep_search" => {
+            let Some(pattern) = args.get("pattern").and_then(Value::as_str) else {
+                return fs_read_error("invalid_argument", "pattern must be a non-empty string");
+            };
+            if pattern.is_empty() {
+                return fs_read_error("invalid_argument", "pattern must not be empty");
+            }
+            let raw_path = match args.get("path") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(s)) => Some(s.as_str()),
+                Some(_) => return fs_read_error("invalid_argument", "path must be a string"),
+            };
+            let case_insensitive = args
+                .get("case_insensitive")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let max_matches = match parse_optional_bound(&args, "max_matches", 100, 1, 500) {
+                Ok(v) => v,
+                Err(e) => return e,
+            };
+            let (canon, rel) = match root.resolve_path(raw_path) {
+                Ok(v) => v,
+                Err(err) => return err,
+            };
+            let needle = if case_insensitive {
+                pattern.to_lowercase()
+            } else {
+                pattern.to_owned()
+            };
+            let mut matches = Vec::new();
+            let mut truncated = false;
+            let mut stack = vec![canon];
+            while let Some(cur) = stack.pop() {
+                if truncated {
+                    break;
+                }
+                let Ok(meta) = fs::symlink_metadata(&cur) else {
+                    continue;
+                };
+                if meta.file_type().is_symlink() {
+                    continue;
+                }
+                if meta.is_dir() {
+                    let Ok(rd) = fs::read_dir(&cur) else { continue };
+                    let mut children = Vec::new();
+                    for item in rd.flatten() {
+                        let cname = item.file_name().to_string_lossy().into_owned();
+                        if cname == ".git" {
+                            continue;
+                        }
+                        children.push((cname, item.path()));
+                    }
+                    children.sort_by(|a, b| b.0.cmp(&a.0));
+                    for (_, p) in children {
+                        stack.push(p);
+                    }
+                    continue;
+                }
+                if !meta.is_file() || meta.len() > MAX_GREP_FILE_BYTES {
+                    continue;
+                }
+                let Ok(file) = File::open(&cur) else { continue };
+                let file_rel = root.rel_display(&cur);
+                let mut reader = StdBufReader::new(file);
+                let mut line_buf = Vec::new();
+                let mut line_no = 0usize;
+                loop {
+                    line_buf.clear();
+                    let Ok(n) = reader.read_until(b'\n', &mut line_buf) else {
+                        break;
+                    };
+                    if n == 0 {
+                        break;
+                    }
+                    line_no += 1;
+                    let Ok(line_str) = std::str::from_utf8(&line_buf) else {
+                        break;
+                    };
+                    let trimmed = line_str.trim_end_matches(&['\r', '\n'][..]);
+                    let hit = if case_insensitive {
+                        trimmed.to_lowercase().contains(&needle)
+                    } else {
+                        trimmed.contains(&needle)
+                    };
+                    if hit {
+                        if matches.len() >= max_matches {
+                            truncated = true;
+                            break;
+                        }
+                        let preview: String = trimmed.chars().take(512).collect();
+                        matches.push(json!({
+                            "path": file_rel,
+                            "line": line_no,
+                            "text": preview,
+                        }));
+                    }
+                }
+            }
+            json!({
+                "ok": true,
+                "path": rel,
+                "pattern": pattern,
+                "matches": matches,
+                "truncated": truncated,
+            })
+        }
+        "find_by_name" => {
+            let Some(pattern) = args.get("pattern").and_then(Value::as_str) else {
+                return fs_read_error("invalid_argument", "pattern must be a non-empty string");
+            };
+            if pattern.is_empty() {
+                return fs_read_error("invalid_argument", "pattern must not be empty");
+            }
+            let raw_path = match args.get("path") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(s)) => Some(s.as_str()),
+                Some(_) => return fs_read_error("invalid_argument", "path must be a string"),
+            };
+            let max_results = match parse_optional_bound(&args, "max_results", 100, 1, 500) {
+                Ok(v) => v,
+                Err(e) => return e,
+            };
+            let (canon, rel) = match root.resolve_path(raw_path) {
+                Ok(v) => v,
+                Err(err) => return err,
+            };
+            if !canon.is_dir() {
+                return fs_read_error("not_a_directory", format!("'{rel}' is not a directory"));
+            }
+            let mut matches = Vec::new();
+            let mut truncated = false;
+            let mut queue = VecDeque::new();
+            queue.push_back(canon);
+            while let Some(dir) = queue.pop_front() {
+                let Ok(rd) = fs::read_dir(&dir) else { continue };
+                let mut children = Vec::new();
+                for item in rd.flatten() {
+                    let cname = item.file_name().to_string_lossy().into_owned();
+                    if cname == ".git" {
+                        continue;
+                    }
+                    children.push((cname, item.path()));
+                }
+                children.sort_by(|a, b| a.0.cmp(&b.0));
+                for (cname, child_path) in children {
+                    let Ok(meta) = fs::symlink_metadata(&child_path) else {
+                        continue;
+                    };
+                    let ft = meta.file_type();
+                    if ft.is_symlink() {
+                        continue;
+                    }
+                    let kind = if ft.is_dir() {
+                        "dir"
+                    } else if ft.is_file() {
+                        "file"
+                    } else {
+                        "other"
+                    };
+                    let child_rel = root.rel_display(&child_path);
+                    if match_name_pattern(pattern, &child_rel, &cname) {
+                        if matches.len() >= max_results {
+                            truncated = true;
+                            break;
+                        }
+                        let size_bytes = if kind == "file" {
+                            Some(meta.len())
+                        } else {
+                            None
+                        };
+                        matches.push(json!({
+                            "path": child_rel,
+                            "kind": kind,
+                            "size_bytes": size_bytes,
+                        }));
+                    }
+                    if kind == "dir" {
+                        queue.push_back(child_path);
+                    }
+                }
+                if truncated {
+                    break;
+                }
+            }
+            json!({
+                "ok": true,
+                "path": rel,
+                "pattern": pattern,
+                "matches": matches,
+                "truncated": truncated,
+            })
+        }
+        _ => fs_read_error("unknown_tool", format!("unknown fs-read tool '{name}'")),
+    }
+}
+
+pub async fn serve_fs_read(root: &Path) -> MainResult<()> {
+    let root = Arc::new(FsReadRoot::new(root)?);
+    serve_rpc_stdio("mpa-read", fs_read_tools(), McpBackend::FsRead(root)).await
+}
+
+async fn serve_rpc_stdio(
+    server_name: &str,
+    tools: Vec<Value>,
+    backend: McpBackend,
+) -> MainResult<()> {
     let output = Arc::new(Mutex::new(async_io::stdout()));
-    let tools = tools();
     let mut input = BufReader::new(async_io::stdin());
     let mut frame = Vec::new();
     let mut tasks = JoinSet::new();
@@ -303,7 +1428,7 @@ pub async fn serve(directory: &Path) -> MainResult<()> {
                 rpc_result(
                     id,
                     json!({"protocolVersion":version, "capabilities":{"tools":{}},
-                    "serverInfo":{"name":"agent-channel","version":env!("CARGO_PKG_VERSION")}}),
+                    "serverInfo":{"name":server_name,"version":env!("CARGO_PKG_VERSION")}}),
                 )
             }
             "ping" => rpc_result(id, json!({})),
@@ -340,10 +1465,10 @@ pub async fn serve(directory: &Path) -> MainResult<()> {
                     .await?;
                     continue;
                 };
-                let (name, client, output) = (name.to_owned(), client.clone(), output.clone());
+                let (name, backend, output) = (name.to_owned(), backend.clone(), output.clone());
                 tasks.spawn(async move {
                     let _permit = permit;
-                    let result = client.call(&name, args).await;
+                    let result = backend.call(&name, args).await;
                     let response = rpc_result(
                         id,
                         json!({

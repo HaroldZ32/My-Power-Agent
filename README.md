@@ -2,18 +2,50 @@
 
 [简体中文](README.zh-CN.md)
 
-My-Power-Agent is a local Rust message channel for agent harnesses. Each agent has a fixed ID, its own credential, and a durable inbox. Clients can send, query, and acknowledge messages through a Unix socket, CLI, or MCP. A meeting opens summary exchange only after all of its participants report ready.
+My-Power-Agent is a local Rust control plane, message channel, and multi-harness orchestrator for `dsh`, `codex`, `agy`, and `pi`. Each AI agent has a fixed numeric ID (`>= 1`, while ID `"0"` is permanently reserved for the human operator), its own credential, isolated MemOS persistent memory, and a durable inbox. Clients can manage projects and agents via `mpa_project`, `mpa_agent`, `/api/v1` REST + SSE/WebSocket, Unix socket, or MCP.
 
-## Get started
+## One-click installer (`./install.sh`)
 
-Build with Rust and a C compiler on Linux or macOS. Create a private roster JSON mapping numeric strings to unique tokens of at least 32 characters. See the [full setup and protocol reference](README.zh-CN.md) for a roster-generation example and request fields.
+Run the interactive installer from the repository root (or from an extracted release archive) to check prerequisites, build/install all 4 Rust binaries (`agent-channel`, `agent-memory-tui`, `mpa_project`, `mpa_agent`), detect installed harnesses (`dsh`, `codex`, `agy`, `pi`), and configure plugins idempotently:
+
+```sh
+# Interactive install (builds from source, installs 4 binaries, lets you pick detected harnesses)
+./install.sh
+
+# Read-only environment and harness detection
+./install.sh --check-only
+
+# Non-interactive install to a custom prefix for all detected harnesses
+./install.sh --prefix ~/.local --harnesses all --yes
+```
+
+- **CLI flags:** `--prefix <DIR>` (default `${PREFIX:-$HOME/.local}`), `--bin-dir <DIR>` (default `${BIN_DIR:-<prefix>/bin}`), `--harnesses <list|all|none>` (aliases `--plugins`, `--plugin`), `--no-plugins` (`--skip-plugins`), `-y` / `--yes` / `--non-interactive`, `--skip-build`, `--check-only` (`--check`, `--env-check`), `-h` / `--help`.
+- **Environment overrides:** `HOME`, `PREFIX`, `BIN_DIR`, `DSH_HOME`, `CODEX_HOME`, `PI_CODING_AGENT_DIR`, `MPA_{DSH,CODEX,AGY,PI}_BIN`, `CARGO_TARGET_DIR`.
+- **Project roles** — Members use native harness tools directly in their assigned workspaces. The Leader writes the shared PLAN, assigns one independently verifiable task at a time, reviews evidence and requests merges. Leaders cannot write code. Each agent starts with one host by default. Pass `--sub-model` to opt into isolated subagents. See [project roles and atomic tasks](docs/harnesses.md#项目分工与原子任务).
+
+## Manual build & orchestrator quick start
+
+Build manually with Rust and a C compiler on Linux or macOS:
 
 ```sh
 cargo build --release --locked
+
+# Managed multi-harness project & agent lifecycle (auto-launches daemon via admin.sock)
+mpa_project new --name demo --location /path/to/repo
+mpa_agent spawn --name lead --id 1
+mpa_agent hire --harness pi --id 1 --project demo --leader
+mpa_agent spawn --name implementer --id 2
+mpa_agent hire --harness codex --id 2 --project demo
+mpa_project watch --name demo
+```
+
+For legacy static-roster single-channel usage:
+
+```sh
 target/release/agent-channel serve --roster roster.json
 ```
 
-Each harness needs the same state directory and its own credential. See [DSH, Codex, AGY, and Pi setup](docs/harnesses.md) for plugin installation and tool calls.
+Each harness needs the same state directory and its own credential. See [DSH, Codex, AGY, and Pi setup](docs/harnesses.md) for plugin installation and tool calls, and the [full setup and protocol reference](README.zh-CN.md) for roster-generation and protocol details.
 
 ## Delivery and meetings
 

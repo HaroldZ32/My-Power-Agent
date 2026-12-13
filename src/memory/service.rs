@@ -1,5 +1,6 @@
 use crate::memory::config::{
-    ensure_private_dir, ConfigUpdateRequest, MaskedMemoryConfig, MemoryConfig,
+    ensure_private_dir, validate_agent_id_segment, validate_ai_agent_id, ConfigUpdateRequest,
+    MaskedMemoryConfig, MemoryConfig,
 };
 use crate::memory::llm::{
     ConnectivityTestResult, CrystallizedSkillDraft, DedupDecision, DistilledMemory, LlmClient,
@@ -13,9 +14,9 @@ use crate::memory::store::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock as StdRwLock};
 use std::time::Duration;
 use tokio::sync::{watch, RwLock};
 
@@ -149,6 +150,41 @@ pub struct SearchResponse {
     pub hits: Vec<SearchHit>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HireContextSummary {
+    pub agent_id: String,
+    pub has_existing_memory: bool,
+    pub l2_total: i64,
+    pub l3_total: i64,
+    pub skills_total: i64,
+    pub l2_memories: Vec<MemoryItem>,
+    pub l3_memories: Vec<MemoryItem>,
+    pub skills: Vec<SkillItem>,
+    pub formatted_prompt_context: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FireSummary {
+    pub agent_id: String,
+    pub mode: String,
+    pub tasks_summarized: usize,
+    pub summarized_task_ids: Vec<String>,
+    pub l1_consumed: usize,
+    pub l2_created: usize,
+    pub l2_consumed: usize,
+    pub l3_created: usize,
+    pub memory_preserved: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
+}
+
+#[derive(Debug, Default)]
+struct RosterState {
+    active: BTreeSet<String>,
+    generations: HashMap<String, u64>,
+    purged: HashSet<String>,
+}
+
 #[derive(Clone)]
 pub struct MemoryService {
     state_dir: PathBuf,
@@ -157,7 +193,7 @@ pub struct MemoryService {
     config: Arc<RwLock<MemoryConfig>>,
     scheduler_state: Arc<RwLock<(u64, Option<i64>, String)>>,
     llm: LlmClient,
-    roster: Arc<BTreeSet<String>>,
+    roster: Arc<StdRwLock<RosterState>>,
 }
 
 impl MemoryService {
@@ -166,10 +202,19 @@ impl MemoryService {
         memory_dir_override: Option<PathBuf>,
         roster: BTreeSet<String>,
     ) -> Result<Self, Box<dyn std::error::Error>> {
+        for id in &roster {
+            validate_ai_agent_id(id).map_err(MemoryError::Invalid)?;
+        }
         ensure_private_dir(state_dir)?;
         let config = MemoryConfig::load_or_default(state_dir)?;
         let (data_dir, _) = config.resolve_data_dir(memory_dir_override.as_deref());
         let storage = MemoryStorageManager::open(data_dir)?;
+        let generations = roster.iter().map(|id| (id.clone(), 1u64)).collect();
+        let roster_state = RosterState {
+            active: roster,
+            generations,
+            purged: HashSet::new(),
+        };
         Ok(Self {
             state_dir: state_dir.to_path_buf(),
             memory_dir_override,
@@ -177,8 +222,62 @@ impl MemoryService {
             config: Arc::new(RwLock::new(config)),
             scheduler_state: Arc::new(RwLock::new((0, None, "idle".into()))),
             llm: LlmClient::new(),
-            roster: Arc::new(roster),
+            roster: Arc::new(StdRwLock::new(roster_state)),
         })
+    }
+
+    pub fn register_agent(&self, agent_id: &str) -> MemoryResult<bool> {
+        validate_ai_agent_id(agent_id).map_err(MemoryError::Invalid)?;
+        let mut guard = self
+            .roster
+            .write()
+            .map_err(|_| MemoryError::External("memory roster lock poisoned".into()))?;
+        guard.purged.remove(agent_id);
+        let inserted = guard.active.insert(agent_id.to_owned());
+        if inserted {
+            let entry = guard.generations.entry(agent_id.to_owned()).or_insert(0);
+            *entry += 1;
+        }
+        Ok(inserted)
+    }
+
+    pub fn unregister_agent(&self, agent_id: &str) -> MemoryResult<bool> {
+        validate_ai_agent_id(agent_id).map_err(MemoryError::Invalid)?;
+        let mut guard = self
+            .roster
+            .write()
+            .map_err(|_| MemoryError::External("memory roster lock poisoned".into()))?;
+        Ok(guard.active.remove(agent_id))
+    }
+
+    pub fn is_registered_agent(&self, agent_id: &str) -> MemoryResult<bool> {
+        validate_ai_agent_id(agent_id).map_err(MemoryError::Invalid)?;
+        let guard = self
+            .roster
+            .read()
+            .map_err(|_| MemoryError::External("memory roster lock poisoned".into()))?;
+        Ok(guard.active.contains(agent_id) && !guard.purged.contains(agent_id))
+    }
+
+    pub fn roster_snapshot(&self) -> MemoryResult<BTreeSet<String>> {
+        let guard = self
+            .roster
+            .read()
+            .map_err(|_| MemoryError::External("memory roster lock poisoned".into()))?;
+        Ok(guard.active.clone())
+    }
+
+    fn agent_generation(&self, agent_id: &str) -> MemoryResult<u64> {
+        let guard = self
+            .roster
+            .read()
+            .map_err(|_| MemoryError::External("memory roster lock poisoned".into()))?;
+        if guard.purged.contains(agent_id) {
+            return Err(MemoryError::NotFound(format!(
+                "agent '{agent_id}' memory was purged"
+            )));
+        }
+        Ok(guard.generations.get(agent_id).copied().unwrap_or(0))
     }
 
     pub fn state_dir(&self) -> &Path {
@@ -265,6 +364,48 @@ impl MemoryService {
         .map_err(|err| MemoryError::External(format!("memory worker task failed: {err}")))?
     }
 
+    async fn with_agent_storage<T, F>(
+        &self,
+        agent_id: &str,
+        expected_gen: Option<u64>,
+        f: F,
+    ) -> MemoryResult<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut MemoryStorageManager) -> MemoryResult<T> + Send + 'static,
+    {
+        validate_agent_id_segment(agent_id).map_err(MemoryError::Invalid)?;
+        let storage = self.storage.clone();
+        let roster = self.roster.clone();
+        let aid = agent_id.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let mut guard = storage
+                .lock()
+                .map_err(|_| MemoryError::External("memory storage mutex poisoned".into()))?;
+            {
+                let rg = roster
+                    .read()
+                    .map_err(|_| MemoryError::External("memory roster lock poisoned".into()))?;
+                if rg.purged.contains(&aid) {
+                    return Err(MemoryError::NotFound(format!(
+                        "agent '{aid}' memory was purged"
+                    )));
+                }
+                if let Some(expected) = expected_gen {
+                    let current = rg.generations.get(&aid).copied().unwrap_or(0);
+                    if current != expected {
+                        return Err(MemoryError::NotFound(format!(
+                            "agent '{aid}' memory generation invalidated by purge"
+                        )));
+                    }
+                }
+            }
+            f(&mut guard)
+        })
+        .await
+        .map_err(|err| MemoryError::External(format!("memory worker task failed: {err}")))?
+    }
+
     async fn try_embed_one(&self, text: &str) -> (Option<EmbeddedVector>, Option<String>) {
         let emb_cfg = self.config.read().await.embedding.clone();
         if !emb_cfg.enabled {
@@ -300,8 +441,248 @@ impl MemoryService {
     }
 
     pub async fn stats(&self) -> MemoryResult<MemoryStats> {
-        let roster = (*self.roster).clone();
-        self.with_storage(move |m| m.stats(&roster)).await
+        let (roster, purged) = {
+            let guard = self
+                .roster
+                .read()
+                .map_err(|_| MemoryError::External("memory roster lock poisoned".into()))?;
+            (guard.active.clone(), guard.purged.clone())
+        };
+        self.with_storage(move |m| m.stats(&roster, &purged)).await
+    }
+
+    pub async fn purge_agent_memory(&self, agent_id: &str) -> MemoryResult<bool> {
+        validate_ai_agent_id(agent_id).map_err(MemoryError::Invalid)?;
+        {
+            let mut guard = self
+                .roster
+                .write()
+                .map_err(|_| MemoryError::External("memory roster lock poisoned".into()))?;
+            guard.active.remove(agent_id);
+            guard.purged.insert(agent_id.to_owned());
+            let entry = guard.generations.entry(agent_id.to_owned()).or_insert(0);
+            *entry += 1;
+        }
+        let aid = agent_id.to_owned();
+        self.with_storage(move |m| m.purge_agent_memory(&aid)).await
+    }
+
+    pub async fn on_agent_hire(&self, agent_id: &str) -> MemoryResult<HireContextSummary> {
+        validate_ai_agent_id(agent_id).map_err(MemoryError::Invalid)?;
+        let expected_gen = self.agent_generation(agent_id)?;
+        let in_roster = self.is_registered_agent(agent_id)?;
+        let aid = agent_id.to_owned();
+        self.with_agent_storage(agent_id, Some(expected_gen), move |m| {
+            if !m.has_agent_db(&aid)? {
+                m.append_log(
+                    "agent_hire",
+                    json!({"agent_id": aid, "has_existing_memory": false}),
+                );
+                return Ok(HireContextSummary {
+                    agent_id: aid,
+                    has_existing_memory: false,
+                    l2_total: 0,
+                    l3_total: 0,
+                    skills_total: 0,
+                    l2_memories: Vec::new(),
+                    l3_memories: Vec::new(),
+                    skills: Vec::new(),
+                    formatted_prompt_context: String::new(),
+                });
+            }
+            let store = m.agent_mut(&aid)?;
+            let l2_memories = store.top_tier_memories(MemoryTier::L2, 20)?;
+            let l3_memories = store.top_tier_memories(MemoryTier::L3, 20)?;
+            let (skills, skills_total) = store.list_skills(20, 0)?;
+            let (stats, _) = store.agent_stats(in_roster)?;
+            let l2_total = stats.l2_count;
+            let l3_total = stats.l3_count;
+
+            let mut ctx = String::new();
+            if !l3_memories.is_empty() {
+                ctx.push_str("## Long-Term World Model (L3)\n");
+                for item in &l3_memories {
+                    ctx.push_str(&format!("- **{}**: {}\n", item.title, item.content));
+                }
+                ctx.push('\n');
+            }
+            if !l2_memories.is_empty() {
+                ctx.push_str("## Working Policies & Experience (L2)\n");
+                for item in &l2_memories {
+                    ctx.push_str(&format!("- **{}**: {}\n", item.title, item.content));
+                }
+                ctx.push('\n');
+            }
+            if !skills.is_empty() {
+                ctx.push_str("## Crystallized Skills\n");
+                for skill in &skills {
+                    ctx.push_str(&format!(
+                        "- **{}** (`{}`): {}\n",
+                        skill.name, skill.slug, skill.description
+                    ));
+                    if !skill.invocation_guide.is_empty() {
+                        ctx.push_str(&format!("  - Guide: {}\n", skill.invocation_guide));
+                    }
+                    if !skill.procedure.is_empty() {
+                        ctx.push_str(&format!("  - Steps: {}\n", skill.procedure.join(" -> ")));
+                    }
+                }
+            }
+            m.append_log(
+                "agent_hire",
+                json!({
+                    "agent_id": aid,
+                    "has_existing_memory": true,
+                    "l2_total": l2_total,
+                    "l3_total": l3_total,
+                    "skills_total": skills_total,
+                }),
+            );
+            Ok(HireContextSummary {
+                agent_id: aid,
+                has_existing_memory: true,
+                l2_total,
+                l3_total,
+                skills_total,
+                l2_memories,
+                l3_memories,
+                skills,
+                formatted_prompt_context: ctx.trim_end().to_owned(),
+            })
+        })
+        .await
+    }
+
+    pub async fn on_agent_fire(&self, agent_id: &str) -> MemoryResult<FireSummary> {
+        validate_ai_agent_id(agent_id).map_err(MemoryError::Invalid)?;
+        let expected_gen = self.agent_generation(agent_id)?;
+        let aid = agent_id.to_owned();
+        let has_db = self
+            .with_agent_storage(agent_id, Some(expected_gen), move |m| m.has_agent_db(&aid))
+            .await?;
+        if !has_db {
+            return Ok(FireSummary {
+                agent_id: agent_id.to_owned(),
+                mode: "none".into(),
+                tasks_summarized: 0,
+                summarized_task_ids: Vec::new(),
+                l1_consumed: 0,
+                l2_created: 0,
+                l2_consumed: 0,
+                l3_created: 0,
+                memory_preserved: true,
+                warning: None,
+            });
+        }
+
+        let cfg = self.config.read().await.clone();
+        let preferred_mode = if cfg.llm.enabled { "llm" } else { "local" };
+        let mut effective_mode = preferred_mode.to_owned();
+        let mut warnings: Vec<String> = Vec::new();
+
+        let aid_tasks = agent_id.to_owned();
+        let open_tasks = self
+            .with_agent_storage(agent_id, Some(expected_gen), move |m| {
+                m.agent_mut(&aid_tasks)?.list_open_tasks(50)
+            })
+            .await?;
+
+        let mut summarized_task_ids = Vec::new();
+        for task in open_tasks {
+            let aid_tr = agent_id.to_owned();
+            let tid_tr = task.task_id.clone();
+            let traces = self
+                .with_agent_storage(agent_id, Some(expected_gen), move |m| {
+                    m.agent_mut(&aid_tr)?.task_traces(&tid_tr, 100)
+                })
+                .await?;
+            if traces.is_empty() {
+                let aid_done = agent_id.to_owned();
+                let tid_done = task.task_id.clone();
+                self.with_agent_storage(agent_id, Some(expected_gen), move |m| {
+                    let _ = m
+                        .agent_mut(&aid_done)?
+                        .mark_task_completed_empty(&tid_done)?;
+                    Ok(())
+                })
+                .await?;
+                continue;
+            }
+            match self
+                .summarize_task(
+                    agent_id.to_owned(),
+                    task.task_id.clone(),
+                    preferred_mode,
+                    true,
+                    true,
+                )
+                .await
+            {
+                Ok(out) => {
+                    effective_mode = out.mode;
+                    summarized_task_ids.push(task.task_id);
+                }
+                Err(MemoryError::External(err)) if preferred_mode == "llm" => {
+                    warnings.push(format!("LLM task summary fallback to local: {err}"));
+                    let out = self
+                        .summarize_task(
+                            agent_id.to_owned(),
+                            task.task_id.clone(),
+                            "local",
+                            true,
+                            true,
+                        )
+                        .await?;
+                    effective_mode = out.mode;
+                    summarized_task_ids.push(task.task_id);
+                }
+                Err(err) => return Err(err),
+            }
+        }
+
+        let cons = match self
+            .consolidate(agent_id.to_owned(), "all", preferred_mode, None)
+            .await
+        {
+            Ok(rep) => rep,
+            Err(MemoryError::External(err)) if preferred_mode == "llm" => {
+                warnings.push(format!("LLM consolidation fallback to local: {err}"));
+                let rep = self
+                    .consolidate(agent_id.to_owned(), "all", "local", None)
+                    .await?;
+                effective_mode = rep.mode.clone();
+                rep
+            }
+            Err(err) => return Err(err),
+        };
+        if !cons.mode.is_empty() {
+            effective_mode = cons.mode.clone();
+        }
+
+        let summary = FireSummary {
+            agent_id: agent_id.to_owned(),
+            mode: effective_mode,
+            tasks_summarized: summarized_task_ids.len(),
+            summarized_task_ids,
+            l1_consumed: cons.l1_consumed,
+            l2_created: cons.l2_created.len(),
+            l2_consumed: cons.l2_consumed,
+            l3_created: cons.l3_created.len(),
+            memory_preserved: true,
+            warning: if warnings.is_empty() {
+                None
+            } else {
+                Some(warnings.join("; "))
+            },
+        };
+        let log_detail = serde_json::to_value(&summary).unwrap_or_else(|_| json!({}));
+        let _ = self
+            .with_storage(move |m| {
+                m.append_log("agent_fire", log_detail);
+                Ok(())
+            })
+            .await;
+        Ok(summary)
     }
 
     pub async fn scheduler_status(&self) -> SchedulerStatus {
@@ -435,6 +816,8 @@ impl MemoryService {
         source_ids: Vec<i64>,
         dedup_override: Option<bool>,
     ) -> MemoryResult<AddMemoryOutcome> {
+        validate_agent_id_segment(&agent_id).map_err(MemoryError::Invalid)?;
+        let expected_gen = self.agent_generation(&agent_id)?;
         let cfg = self.config.read().await.clone();
         let dedup_enabled =
             dedup_override.unwrap_or(cfg.consolidation.dedup_enabled) && request_id.is_none();
@@ -445,7 +828,7 @@ impl MemoryService {
             let t_clone = title.clone();
             let c_clone = content.clone();
             let exact = self
-                .with_storage(move |m| {
+                .with_agent_storage(&agent_id, Some(expected_gen), move |m| {
                     m.agent_mut(&aid)?
                         .find_exact_duplicate(tier, &t_clone, &c_clone)
                 })
@@ -474,7 +857,7 @@ impl MemoryService {
             let q_vec = embedding.as_ref().map(|(v, _)| v.clone());
             let threshold = cfg.consolidation.dedup_similarity_threshold;
             let similar = self
-                .with_storage(move |m| {
+                .with_agent_storage(&agent_id, Some(expected_gen), move |m| {
                     m.agent_mut(&aid)?.find_similar_memories(
                         tier,
                         &t_clone,
@@ -521,7 +904,7 @@ impl MemoryService {
                             let (merged_emb, emb_warn) = self.try_embed_one(&merged_text).await;
                             let aid = agent_id.clone();
                             let updated = self
-                                .with_storage(move |m| {
+                                .with_agent_storage(&agent_id, Some(expected_gen), move |m| {
                                     let res = m.agent_mut(&aid)?.update_memory(
                                         existing_id,
                                         UpdateMemoryInput {
@@ -555,7 +938,7 @@ impl MemoryService {
 
         let aid = agent_id.clone();
         let item = self
-            .with_storage(move |m| {
+            .with_agent_storage(&agent_id, Some(expected_gen), move |m| {
                 m.agent_mut(&aid)?.add_memory(NewMemory {
                     agent_id: aid.clone(),
                     tier,
@@ -588,6 +971,8 @@ impl MemoryService {
         tags: Vec<String>,
         new_task: bool,
     ) -> MemoryResult<AddMessagesOutcome> {
+        validate_agent_id_segment(&agent_id).map_err(MemoryError::Invalid)?;
+        let expected_gen = self.agent_generation(&agent_id)?;
         if messages.is_empty() {
             return Err(MemoryError::Invalid("messages must not be empty".into()));
         }
@@ -596,7 +981,7 @@ impl MemoryService {
         let sess = session_id.clone();
         let explicit = explicit_task_id.clone();
         let (task_id, is_new_task) = self
-            .with_storage(move |m| {
+            .with_agent_storage(&agent_id, Some(expected_gen), move |m| {
                 m.agent_mut(&aid)?.resolve_or_create_task(
                     &sess,
                     explicit.as_deref(),
@@ -641,7 +1026,7 @@ impl MemoryService {
 
         let aid_inc = agent_id.clone();
         let tid_inc = task_id.clone();
-        self.with_storage(move |m| {
+        self.with_agent_storage(&agent_id, Some(expected_gen), move |m| {
             m.agent_mut(&aid_inc)?
                 .increment_task_messages(&tid_inc, ingested_count as i64)
         })
@@ -664,8 +1049,12 @@ impl MemoryService {
         limit: usize,
         offset: usize,
     ) -> MemoryResult<(Vec<TaskRecord>, i64)> {
-        self.with_storage(move |m| m.agent_mut(&agent_id)?.list_tasks(limit, offset))
-            .await
+        validate_agent_id_segment(&agent_id).map_err(MemoryError::Invalid)?;
+        let aid = agent_id.clone();
+        self.with_agent_storage(&agent_id, None, move |m| {
+            m.agent_mut(&aid)?.list_tasks(limit, offset)
+        })
+        .await
     }
 
     pub async fn summarize_task(
@@ -676,6 +1065,8 @@ impl MemoryService {
         promote_to_l2: bool,
         mark_completed: bool,
     ) -> MemoryResult<TaskSummarizeOutcome> {
+        validate_agent_id_segment(&agent_id).map_err(MemoryError::Invalid)?;
+        let expected_gen = self.agent_generation(&agent_id)?;
         let mode = mode.trim().to_ascii_lowercase();
         if !matches!(mode.as_str(), "auto" | "llm" | "local") {
             return Err(MemoryError::Invalid(
@@ -699,7 +1090,9 @@ impl MemoryService {
         let aid = agent_id.clone();
         let tid = task_id.clone();
         let traces = self
-            .with_storage(move |m| m.agent_mut(&aid)?.task_traces(&tid, 100))
+            .with_agent_storage(&agent_id, Some(expected_gen), move |m| {
+                m.agent_mut(&aid)?.task_traces(&tid, 100)
+            })
             .await?;
         if traces.is_empty() {
             return Err(MemoryError::NotFound(format!(
@@ -717,7 +1110,7 @@ impl MemoryService {
         let tid_up = task_id.clone();
         let d_clone = draft.clone();
         let task = self
-            .with_storage(move |m| {
+            .with_agent_storage(&agent_id, Some(expected_gen), move |m| {
                 m.agent_mut(&aid_up)?.update_task_summary(
                     &tid_up,
                     &d_clone.title,
@@ -781,15 +1174,19 @@ impl MemoryService {
         limit: usize,
         offset: usize,
     ) -> MemoryResult<(Vec<MemoryItem>, i64)> {
-        self.with_storage(move |m| {
-            m.agent_mut(&agent_id)?
+        validate_agent_id_segment(&agent_id).map_err(MemoryError::Invalid)?;
+        let aid = agent_id.clone();
+        self.with_agent_storage(&agent_id, None, move |m| {
+            m.agent_mut(&aid)?
                 .list_memories(tier, status, query.as_deref(), limit, offset)
         })
         .await
     }
 
     pub async fn get_memory(&self, agent_id: String, id: i64) -> MemoryResult<MemoryDetail> {
-        self.with_storage(move |m| m.agent_mut(&agent_id)?.get_memory(id))
+        validate_agent_id_segment(&agent_id).map_err(MemoryError::Invalid)?;
+        let aid = agent_id.clone();
+        self.with_agent_storage(&agent_id, None, move |m| m.agent_mut(&aid)?.get_memory(id))
             .await
     }
 
@@ -799,6 +1196,8 @@ impl MemoryService {
         id: i64,
         mut input: UpdateMemoryInput,
     ) -> MemoryResult<MemoryItem> {
+        validate_agent_id_segment(&agent_id).map_err(MemoryError::Invalid)?;
+        let expected_gen = self.agent_generation(&agent_id)?;
         if input.content.is_some() || input.title.is_some() {
             let existing = self.get_memory(agent_id.clone(), id).await?;
             let next_title = input
@@ -819,13 +1218,20 @@ impl MemoryService {
             let (emb, _) = self.try_embed_one(&embed_text).await;
             input.embedding = emb;
         }
-        self.with_storage(move |m| m.agent_mut(&agent_id)?.update_memory(id, input))
-            .await
+        let aid = agent_id.clone();
+        self.with_agent_storage(&agent_id, Some(expected_gen), move |m| {
+            m.agent_mut(&aid)?.update_memory(id, input)
+        })
+        .await
     }
 
     pub async fn delete_memory(&self, agent_id: String, id: i64) -> MemoryResult<bool> {
-        self.with_storage(move |m| m.agent_mut(&agent_id)?.delete_memory(id))
-            .await
+        validate_agent_id_segment(&agent_id).map_err(MemoryError::Invalid)?;
+        let aid = agent_id.clone();
+        self.with_agent_storage(&agent_id, None, move |m| {
+            m.agent_mut(&aid)?.delete_memory(id)
+        })
+        .await
     }
 
     pub async fn feedback_memory(
@@ -837,6 +1243,8 @@ impl MemoryService {
         mut updated_content: Option<String>,
         use_llm: bool,
     ) -> MemoryResult<MemoryDetail> {
+        validate_agent_id_segment(&agent_id).map_err(MemoryError::Invalid)?;
+        let expected_gen = self.agent_generation(&agent_id)?;
         let existing = self.get_memory(agent_id.clone(), id).await?;
         if kind == FeedbackKind::Correct
             && updated_content
@@ -866,8 +1274,9 @@ impl MemoryService {
         } else {
             None
         };
-        self.with_storage(move |m| {
-            m.agent_mut(&agent_id)?.apply_feedback(
+        let aid = agent_id.clone();
+        self.with_agent_storage(&agent_id, Some(expected_gen), move |m| {
+            m.agent_mut(&aid)?.apply_feedback(
                 id,
                 kind,
                 &comment,
@@ -885,6 +1294,8 @@ impl MemoryService {
         mode: &str,
         max_items: Option<usize>,
     ) -> MemoryResult<ConsolidationReport> {
+        validate_agent_id_segment(&agent_id).map_err(MemoryError::Invalid)?;
+        let expected_gen = self.agent_generation(&agent_id)?;
         let direction = direction.trim().to_ascii_lowercase();
         if !matches!(direction.as_str(), "l1_to_l2" | "l2_to_l3" | "all") {
             return Err(MemoryError::Invalid(
@@ -931,7 +1342,7 @@ impl MemoryService {
         if matches!(direction.as_str(), "l1_to_l2" | "all") {
             let aid = agent_id.clone();
             let traces = self
-                .with_storage(move |m| {
+                .with_agent_storage(&agent_id, Some(expected_gen), move |m| {
                     m.agent_mut(&aid)?
                         .unconsolidated_memories(MemoryTier::L1, batch_limit)
                 })
@@ -964,7 +1375,7 @@ impl MemoryService {
                         .memory;
                     let aid_mark = agent_id.clone();
                     let target_id = created.id;
-                    self.with_storage(move |m| {
+                    self.with_agent_storage(&agent_id, Some(expected_gen), move |m| {
                         m.agent_mut(&aid_mark)?
                             .mark_consolidated(&src_ids, target_id)
                     })
@@ -977,7 +1388,7 @@ impl MemoryService {
         if matches!(direction.as_str(), "l2_to_l3" | "all") {
             let aid = agent_id.clone();
             let policies = self
-                .with_storage(move |m| {
+                .with_agent_storage(&agent_id, Some(expected_gen), move |m| {
                     m.agent_mut(&aid)?
                         .unconsolidated_memories(MemoryTier::L2, batch_limit)
                 })
@@ -1010,7 +1421,7 @@ impl MemoryService {
                         .memory;
                     let aid_mark = agent_id.clone();
                     let target_id = created.id;
-                    self.with_storage(move |m| {
+                    self.with_agent_storage(&agent_id, Some(expected_gen), move |m| {
                         m.agent_mut(&aid_mark)?
                             .mark_consolidated(&src_ids, target_id)
                     })
@@ -1045,6 +1456,8 @@ impl MemoryService {
         mode: &str,
         max_sources: Option<usize>,
     ) -> MemoryResult<SkillCrystallizeReport> {
+        validate_agent_id_segment(&agent_id).map_err(MemoryError::Invalid)?;
+        let expected_gen = self.agent_generation(&agent_id)?;
         let mode = mode.trim().to_ascii_lowercase();
         if !matches!(mode.as_str(), "auto" | "llm" | "local") {
             return Err(MemoryError::Invalid(
@@ -1068,7 +1481,9 @@ impl MemoryService {
         let limit = max_sources.unwrap_or(20).clamp(1, 100);
         let aid = agent_id.clone();
         let sources = self
-            .with_storage(move |m| m.agent_mut(&aid)?.high_tier_memories_for_skills(limit))
+            .with_agent_storage(&agent_id, Some(expected_gen), move |m| {
+                m.agent_mut(&aid)?.high_tier_memories_for_skills(limit)
+            })
             .await?;
         if sources.is_empty() {
             return Ok(SkillCrystallizeReport {
@@ -1098,7 +1513,7 @@ impl MemoryService {
             let (emb, _) = self.try_embed_one(&embed_text).await;
             let aid_s = agent_id.clone();
             let skill = self
-                .with_storage(move |m| {
+                .with_agent_storage(&agent_id, Some(expected_gen), move |m| {
                     m.agent_mut(&aid_s)?.upsert_skill(UpsertSkillInput {
                         slug: draft.slug,
                         name: draft.name,
@@ -1145,18 +1560,30 @@ impl MemoryService {
         limit: usize,
         offset: usize,
     ) -> MemoryResult<(Vec<SkillItem>, i64)> {
-        self.with_storage(move |m| m.agent_mut(&agent_id)?.list_skills(limit, offset))
-            .await
+        validate_agent_id_segment(&agent_id).map_err(MemoryError::Invalid)?;
+        let aid = agent_id.clone();
+        self.with_agent_storage(&agent_id, None, move |m| {
+            m.agent_mut(&aid)?.list_skills(limit, offset)
+        })
+        .await
     }
 
     pub async fn get_skill(&self, agent_id: String, slug: String) -> MemoryResult<SkillItem> {
-        self.with_storage(move |m| m.agent_mut(&agent_id)?.get_skill(&slug))
-            .await
+        validate_agent_id_segment(&agent_id).map_err(MemoryError::Invalid)?;
+        let aid = agent_id.clone();
+        self.with_agent_storage(&agent_id, None, move |m| {
+            m.agent_mut(&aid)?.get_skill(&slug)
+        })
+        .await
     }
 
     pub async fn delete_skill(&self, agent_id: String, slug: String) -> MemoryResult<bool> {
-        self.with_storage(move |m| m.agent_mut(&agent_id)?.delete_skill(&slug))
-            .await
+        validate_agent_id_segment(&agent_id).map_err(MemoryError::Invalid)?;
+        let aid = agent_id.clone();
+        self.with_agent_storage(&agent_id, None, move |m| {
+            m.agent_mut(&aid)?.delete_skill(&slug)
+        })
+        .await
     }
 
     pub async fn upsert_kb_document(
@@ -1249,7 +1676,14 @@ impl MemoryService {
                 "agent_id is required when searching skill, l1, l2, or l3".into(),
             ));
         }
+        if let Some(ref aid) = req.agent_id {
+            validate_agent_id_segment(aid).map_err(MemoryError::Invalid)?;
+        }
 
+        let expected_gen = match req.agent_id.as_deref() {
+            Some(aid) => Some((aid.to_owned(), self.agent_generation(aid)?)),
+            None => None,
+        };
         let (q_emb, emb_warning) = self.try_embed_one(&query).await;
         let embedding_used = q_emb.is_some();
         let q_vec = q_emb.map(|(v, _)| v);
@@ -1263,23 +1697,44 @@ impl MemoryService {
         };
         let query_clone = query.clone();
         let mmr_lambda = cfg.mmr_lambda;
-        let hits = self
-            .with_storage(move |m| {
-                m.hybrid_search(
-                    agent_id.as_deref(),
-                    &query_clone,
-                    q_vec.as_deref(),
-                    &tiers,
-                    include_skills,
-                    include_kb,
-                    tags.as_deref(),
-                    limit,
-                    cfg.rrf_k,
-                    cfg.recency_decay_days,
-                    mmr_lambda,
-                )
-            })
-            .await?;
+        let hits = match expected_gen {
+            Some((aid, gen_val)) if !tiers.is_empty() || include_skills => {
+                self.with_agent_storage(&aid, Some(gen_val), move |m| {
+                    m.hybrid_search(
+                        agent_id.as_deref(),
+                        &query_clone,
+                        q_vec.as_deref(),
+                        &tiers,
+                        include_skills,
+                        include_kb,
+                        tags.as_deref(),
+                        limit,
+                        cfg.rrf_k,
+                        cfg.recency_decay_days,
+                        mmr_lambda,
+                    )
+                })
+                .await?
+            }
+            _ => {
+                self.with_storage(move |m| {
+                    m.hybrid_search(
+                        agent_id.as_deref(),
+                        &query_clone,
+                        q_vec.as_deref(),
+                        &tiers,
+                        include_skills,
+                        include_kb,
+                        tags.as_deref(),
+                        limit,
+                        cfg.rrf_k,
+                        cfg.recency_decay_days,
+                        mmr_lambda,
+                    )
+                })
+                .await?
+            }
+        };
 
         Ok(SearchResponse {
             query,
@@ -1292,6 +1747,12 @@ impl MemoryService {
     }
 
     pub async fn execute_agent_op(&self, agent_id: &str, req: &Value) -> MemoryResult<Value> {
+        validate_ai_agent_id(agent_id).map_err(MemoryError::Invalid)?;
+        if !self.is_registered_agent(agent_id)? {
+            return Err(MemoryError::NotFound(format!(
+                "agent '{agent_id}' is not registered in active roster"
+            )));
+        }
         match req["op"].as_str() {
             Some("memory_add") => {
                 let tier = match req.get("tier").and_then(Value::as_str) {

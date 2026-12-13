@@ -48,9 +48,11 @@ jobs:
           set -euo pipefail
           cargo +stable build --locked --release
           mkdir -p dist/package
-          cp target/release/agent-channel target/release/agent-memory-tui LICENSE README.md README.zh-CN.md dist/package/
+          cp target/release/agent-channel target/release/agent-memory-tui target/release/mpa_project target/release/mpa_agent install.sh LICENSE README.md README.zh-CN.md dist/package/
+          chmod 0755 dist/package/install.sh
           cp -R plugins docs .claude-plugin dist/package/
           cp AGENT.md AGENTS.md dist/package/
+          dist/package/install.sh --help >/dev/null
           asset="agent-channel-$TAG-$(uname -s)-$(uname -m).tar.gz"
           tar -C dist/package -czf "dist/$asset" .
           (cd dist && shasum -a 256 "$asset" > "$asset.sha256")

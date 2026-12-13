@@ -1,4 +1,4 @@
-use crate::memory::config::{ensure_private_dir, validate_agent_id_segment};
+use crate::memory::config::{ensure_private_dir, validate_agent_id_segment, validate_ai_agent_id};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -786,6 +786,35 @@ impl MemoryStorageManager {
         Ok(self.agents.get_mut(agent_id).unwrap())
     }
 
+    pub fn has_agent_db(&self, agent_id: &str) -> MemoryResult<bool> {
+        validate_agent_id_segment(agent_id).map_err(MemoryError::Invalid)?;
+        let dir = self.data_dir.join("agents").join(agent_id);
+        Ok(self.agents.contains_key(agent_id) || dir.join(AGENT_DB_FILE).exists())
+    }
+
+    pub fn purge_agent_memory(&mut self, agent_id: &str) -> MemoryResult<bool> {
+        validate_ai_agent_id(agent_id).map_err(MemoryError::Invalid)?;
+        validate_agent_id_segment(agent_id).map_err(MemoryError::Invalid)?;
+        if let Some(store) = self.agents.remove(agent_id) {
+            store.close()?;
+        }
+        let dir = self.data_dir.join("agents").join(agent_id);
+        let existed = dir.exists();
+        if existed {
+            fs::remove_dir_all(&dir).map_err(|e| {
+                MemoryError::Config(format!(
+                    "failed to purge agent memory directory '{}': {e}",
+                    dir.display()
+                ))
+            })?;
+        }
+        self.append_log(
+            "agent_purged",
+            json!({"agent_id": agent_id, "existed": existed}),
+        );
+        Ok(existed)
+    }
+
     pub fn discover_agent_ids(&self) -> Vec<String> {
         let mut ids = BTreeSet::new();
         for id in self.agents.keys() {
@@ -915,13 +944,21 @@ impl MemoryStorageManager {
         Ok(hits)
     }
 
-    pub fn stats(&mut self, roster: &BTreeSet<String>) -> MemoryResult<MemoryStats> {
+    pub fn stats(
+        &mut self,
+        roster: &BTreeSet<String>,
+        purged: &HashSet<String>,
+    ) -> MemoryResult<MemoryStats> {
         let mut all_ids = BTreeSet::new();
         for id in roster {
-            all_ids.insert(id.clone());
+            if validate_agent_id_segment(id).is_ok() && !purged.contains(id) {
+                all_ids.insert(id.clone());
+            }
         }
         for id in self.discover_agent_ids() {
-            all_ids.insert(id);
+            if !purged.contains(&id) {
+                all_ids.insert(id);
+            }
         }
 
         let mut agents = Vec::with_capacity(all_ids.len());
@@ -991,6 +1028,7 @@ pub struct AgentMemoryStore {
 
 impl AgentMemoryStore {
     pub fn open(agent_id: String, agent_dir: PathBuf) -> MemoryResult<Self> {
+        validate_agent_id_segment(&agent_id).map_err(MemoryError::Invalid)?;
         ensure_private_dir(&agent_dir).map_err(|e| MemoryError::Config(e.to_string()))?;
         ensure_private_dir(&agent_dir.join("skills"))
             .map_err(|e| MemoryError::Config(e.to_string()))?;
@@ -1878,6 +1916,57 @@ impl AgentMemoryStore {
         Ok((rows, total))
     }
 
+    pub fn list_open_tasks(&self, limit: usize) -> MemoryResult<Vec<TaskRecord>> {
+        let mut stmt = self.db.prepare_cached(
+            "SELECT task_id, agent_id, session_id, title, goal, summary, key_steps,
+                    outcome, artifacts, message_count, status, started_ms, updated_ms
+             FROM tasks
+             WHERE status='open'
+             ORDER BY updated_ms DESC
+             LIMIT ?",
+        )?;
+        let rows = stmt
+            .query_map([limit.clamp(1, 200) as i64], row_to_task)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    pub fn mark_task_completed_empty(&mut self, task_id: &str) -> MemoryResult<TaskRecord> {
+        let now = now_ms();
+        let updated = self.db.execute(
+            "UPDATE tasks SET status='completed', updated_ms=? WHERE task_id=?",
+            params![now, task_id],
+        )?;
+        if updated == 0 {
+            return Err(MemoryError::NotFound(format!("task '{task_id}' not found")));
+        }
+        self.get_task(task_id)
+    }
+
+    pub fn top_tier_memories(
+        &self,
+        tier: MemoryTier,
+        limit: usize,
+    ) -> MemoryResult<Vec<MemoryItem>> {
+        let mut stmt = self.db.prepare_cached(
+            "SELECT id, agent_id, tier, title, content, tags, metadata, session_id, task_id,
+                    request_id, importance, value_score, access_count, status,
+                    consolidated_into, embedding IS NOT NULL, embedding_model,
+                    created_ms, updated_ms, last_accessed_ms
+             FROM memories
+             WHERE tier=? AND status='active'
+             ORDER BY value_score DESC, importance DESC, updated_ms DESC
+             LIMIT ?",
+        )?;
+        let rows = stmt
+            .query_map(
+                params![tier.as_str(), limit.clamp(1, 200) as i64],
+                row_to_memory,
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
     pub fn upsert_skill(&mut self, input: UpsertSkillInput) -> MemoryResult<SkillItem> {
         let slug = sanitize_slug(&input.slug);
         let name = input.name.trim();
@@ -2460,6 +2549,15 @@ impl AgentMemoryStore {
             },
             embedded_memories,
         ))
+    }
+
+    pub fn close(self) -> MemoryResult<()> {
+        let _ = self.db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+        if let Err((conn, err)) = self.db.close() {
+            drop(conn);
+            return Err(MemoryError::Storage(err));
+        }
+        Ok(())
     }
 }
 

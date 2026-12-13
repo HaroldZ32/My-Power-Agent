@@ -1,23 +1,29 @@
 mod mcp;
-mod store;
 
 use agent_channel::admin::{
-    load_or_create_admin_token, prepare_admin_unix_listener, serve_http, serve_unix,
-    ADMIN_TOKEN_FILE,
+    load_or_create_admin_token, prepare_admin_unix_listener, serve_http, serve_http_with_control,
+    serve_unix, serve_unix_with_control, ADMIN_TOKEN_FILE,
+};
+use agent_channel::control_plane::{
+    ControlPlaneHandle, EventBus, Events, Roster, TokenDigest, WorkerJob, WorkerOp, WorkerReply,
 };
 use agent_channel::memory::service::{is_memory_op, MemoryService};
+use agent_channel::orchestrator::exec::{
+    prepare_exec_unix_listener, serve_exec_connection, ControlPlaneExecHook, ExecManager,
+};
+use agent_channel::orchestrator::{GitSyncAction, ManagedPaths, OrchestratorState};
+use agent_channel::store::{sha256_bytes, Error, Store, Wake};
 use agent_channel::tui::{run_tui, TuiOptions};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::io::{self, BufRead, Write};
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt};
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::os::unix::net::UnixStream as BlockingStream;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock as StdRwLock};
 use std::time::Duration;
-use store::{Error, Store, Wake};
 use subtle::ConstantTimeEq;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, UnixListener, UnixStream};
@@ -26,14 +32,7 @@ use tokio::sync::{mpsc, oneshot, watch, Semaphore};
 const FRAME: usize = 64 * 1024;
 const MAX_CLIENTS: usize = 2048;
 
-struct Job {
-    agent: String,
-    request: Arc<Value>,
-    response: oneshot::Sender<Value>,
-}
-
-type Events = BTreeMap<String, [watch::Sender<()>; 3]>;
-type Roster = BTreeMap<String, String>;
+type RawRoster = BTreeMap<String, String>;
 type MainResult<T> = Result<T, Box<dyn std::error::Error>>;
 
 fn failure(code: &str) -> Value {
@@ -45,34 +44,103 @@ fn success(mut value: Value) -> Value {
     value
 }
 
-fn worker(mut store: Store, mut jobs: mpsc::Receiver<Job>, events: &Events) {
+fn wake_targets(events: &Events, kind: Wake, targets: &[String]) {
+    if let Ok(guard) = events.read() {
+        for target in targets {
+            if let Some(watches) = guard.get(target) {
+                watches[kind as usize].send_replace(());
+            }
+        }
+    }
+}
+
+fn worker(
+    mut store: Store,
+    mut jobs: mpsc::Receiver<WorkerJob>,
+    events: Events,
+    event_bus: EventBus,
+) {
     while let Some(job) = jobs.blocking_recv() {
-        let result = match store.execute(&job.agent, &job.request) {
-            Ok((result, notification)) => {
-                if let Some((kind, targets)) = notification {
-                    for target in targets {
-                        if let Some(event) = events.get(&target) {
-                            event[kind as usize].send_replace(());
+        let reply = match job.kind {
+            WorkerOp::Channel { agent, request } => {
+                match store.execute_with_events(&agent, &request) {
+                    Ok((result, notification, store_events)) => {
+                        if let Some((kind, targets)) = notification {
+                            wake_targets(&events, kind, &targets);
                         }
+                        for ev in store_events {
+                            event_bus.publish_store_event(ev);
+                        }
+                        WorkerReply::Channel(success(result))
+                    }
+                    Err(Error::Request(code) | Error::Conflict(code) | Error::NotFound(code)) => {
+                        WorkerReply::Channel(failure(&code))
+                    }
+                    Err(Error::Storage(error)) => {
+                        eprintln!("mailbox storage error: {error}");
+                        WorkerReply::Channel(failure("storage_error"))
                     }
                 }
-                success(result)
             }
-            Err(Error::Request(code)) => failure(&code),
-            Err(Error::Storage(error)) => {
-                eprintln!("mailbox storage error: {error}");
-                failure("storage_error")
-            }
+            WorkerOp::Control(cmd) => match store.execute_control(cmd) {
+                Ok(outcome) => {
+                    if let Some((kind, targets)) = outcome.wake {
+                        wake_targets(&events, kind, &targets);
+                    }
+                    for ev in outcome.events {
+                        event_bus.publish_store_event(ev);
+                    }
+                    WorkerReply::Control(Ok(outcome.value))
+                }
+                Err(err) => {
+                    if matches!(err, Error::Storage(_)) {
+                        eprintln!("control plane storage error: {err}");
+                    }
+                    WorkerReply::Control(Err(err))
+                }
+            },
         };
-        let _ = job.response.send(result);
+        let _ = job.response.send(reply);
     }
 }
 
 struct Channel {
     roster: Roster,
-    events: Arc<Events>,
-    jobs: mpsc::Sender<Job>,
+    events: Events,
+    jobs: mpsc::Sender<WorkerJob>,
     memory: MemoryService,
+    control: ControlPlaneHandle,
+}
+
+fn control_error_value(err: agent_channel::control_plane::ControlError) -> Value {
+    json!({
+        "ok": false,
+        "error": err.code(),
+        "message": err.to_string(),
+    })
+}
+
+fn optional_str_arg<'a>(request: &'a Value, key: &str) -> Result<Option<&'a str>, &'static str> {
+    match request.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s.as_str())),
+        Some(_) => Err("invalid_argument"),
+    }
+}
+
+fn optional_positive_usize_arg(request: &Value, key: &str) -> Result<Option<usize>, &'static str> {
+    match request.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => {
+            let Some(n) = v.as_u64() else {
+                return Err("invalid_argument");
+            };
+            if n == 0 {
+                return Err("invalid_argument");
+            }
+            usize::try_from(n).map(Some).map_err(|_| "invalid_argument")
+        }
+    }
 }
 
 impl Channel {
@@ -83,11 +151,14 @@ impl Channel {
         let Some(token) = request["token"].as_str() else {
             return failure("unauthorized");
         };
-        if !self
-            .roster
-            .get(agent)
-            .is_some_and(|key| bool::from(key.as_bytes().ct_eq(token.as_bytes())))
-        {
+        let provided_digest = sha256_bytes(token);
+        let authorized = match self.roster.read() {
+            Ok(guard) => guard
+                .get(agent)
+                .is_some_and(|expected| bool::from(expected.ct_eq(&provided_digest))),
+            Err(_) => return failure("storage_error"),
+        };
+        if !authorized {
             return failure("unauthorized");
         }
         if request["op"] == "whoami" {
@@ -103,6 +174,162 @@ impl Channel {
                         "message": err.to_string(),
                     }),
                 };
+            }
+            match op {
+                "mpa_git_status" => {
+                    return match self.control.mpa_git_status(agent).await {
+                        Ok(report) => match serde_json::to_value(report) {
+                            Ok(val) => success(val),
+                            Err(_) => failure("storage_error"),
+                        },
+                        Err(err) => control_error_value(err),
+                    };
+                }
+                "mpa_git_sync" => {
+                    let Some(action_raw) = request.get("action").and_then(Value::as_str) else {
+                        return failure("invalid_git_sync_action");
+                    };
+                    let Ok(action) = GitSyncAction::parse(action_raw) else {
+                        return failure("invalid_git_sync_action");
+                    };
+                    let target_branch = match (
+                        optional_str_arg(&request, "target_branch"),
+                        optional_str_arg(&request, "branch"),
+                    ) {
+                        (Ok(Some(tb)), Ok(Some(b))) if tb != b => {
+                            return failure("invalid_branch_name")
+                        }
+                        (Ok(Some(tb)), Ok(_)) => Some(tb),
+                        (Ok(None), Ok(Some(b))) => Some(b),
+                        (Ok(None), Ok(None)) => None,
+                        _ => return failure("invalid_branch_name"),
+                    };
+                    return match self
+                        .control
+                        .mpa_git_sync(agent, action, target_branch)
+                        .await
+                    {
+                        Ok(res) => match serde_json::to_value(res) {
+                            Ok(val) => success(val),
+                            Err(_) => failure("storage_error"),
+                        },
+                        Err(err) => control_error_value(err),
+                    };
+                }
+                "repo_git_status" => {
+                    let Ok(path) = optional_str_arg(&request, "path") else {
+                        return failure("invalid_repo_path");
+                    };
+                    return match self.control.repo_git_status(agent, path).await {
+                        Ok(val) => success(val),
+                        Err(err) => control_error_value(err),
+                    };
+                }
+                "repo_git_log" => {
+                    let Ok(limit) = optional_positive_usize_arg(&request, "limit") else {
+                        return failure("invalid_limit");
+                    };
+                    let Ok(branch) = optional_str_arg(&request, "branch") else {
+                        return failure("invalid_branch_name");
+                    };
+                    let Ok(path) = optional_str_arg(&request, "path") else {
+                        return failure("invalid_repo_path");
+                    };
+                    return match self.control.repo_git_log(agent, limit, branch, path).await {
+                        Ok(val) => success(val),
+                        Err(err) => control_error_value(err),
+                    };
+                }
+                "repo_tree" => {
+                    let Ok(path) = optional_str_arg(&request, "path") else {
+                        return failure("invalid_repo_path");
+                    };
+                    let Ok(max_depth) = optional_positive_usize_arg(&request, "max_depth") else {
+                        return failure("invalid_max_depth");
+                    };
+                    let Ok(max_entries) = optional_positive_usize_arg(&request, "max_entries")
+                    else {
+                        return failure("invalid_max_entries");
+                    };
+                    return match self
+                        .control
+                        .repo_tree(agent, path, max_depth, max_entries)
+                        .await
+                    {
+                        Ok(val) => success(val),
+                        Err(err) => control_error_value(err),
+                    };
+                }
+                "subagent_spawn" => {
+                    let Some(role) = request.get("role").and_then(Value::as_str) else {
+                        return failure("invalid_subagent_role");
+                    };
+                    let Some(prompt) = request.get("prompt").and_then(Value::as_str) else {
+                        return failure("invalid_prompt");
+                    };
+                    let Ok(model) = optional_str_arg(&request, "model") else {
+                        return failure("invalid_model");
+                    };
+                    return match self
+                        .control
+                        .subagent_spawn(agent, role, prompt, model)
+                        .await
+                    {
+                        Ok(val) => success(val),
+                        Err(err) => control_error_value(err),
+                    };
+                }
+                "subagent_status" => {
+                    let subagent_id = match (
+                        optional_str_arg(&request, "subagent_id"),
+                        optional_str_arg(&request, "id"),
+                    ) {
+                        (Ok(Some(sid)), _) => Some(sid),
+                        (Ok(None), Ok(Some(id))) => Some(id),
+                        (Ok(None), Ok(None)) => None,
+                        _ => return failure("invalid_subagent_id"),
+                    };
+                    let Ok(status) = optional_str_arg(&request, "status") else {
+                        return failure("invalid_subagent_status");
+                    };
+                    return match self
+                        .control
+                        .subagent_status(agent, subagent_id, status)
+                        .await
+                    {
+                        Ok(val) => success(val),
+                        Err(err) => control_error_value(err),
+                    };
+                }
+                "subagent_output" => {
+                    let subagent_id = match (
+                        optional_str_arg(&request, "subagent_id"),
+                        optional_str_arg(&request, "id"),
+                    ) {
+                        (Ok(Some(sid)), _) => sid,
+                        (Ok(None), Ok(Some(id))) => id,
+                        _ => return failure("invalid_subagent_id"),
+                    };
+                    return match self.control.subagent_output(agent, subagent_id).await {
+                        Ok(val) => success(val),
+                        Err(err) => control_error_value(err),
+                    };
+                }
+                "subagent_cancel" => {
+                    let subagent_id = match (
+                        optional_str_arg(&request, "subagent_id"),
+                        optional_str_arg(&request, "id"),
+                    ) {
+                        (Ok(Some(sid)), _) => sid,
+                        (Ok(None), Ok(Some(id))) => id,
+                        _ => return failure("invalid_subagent_id"),
+                    };
+                    return match self.control.subagent_cancel(agent, subagent_id).await {
+                        Ok(val) => success(val),
+                        Err(err) => control_error_value(err),
+                    };
+                }
+                _ => {}
             }
         }
         let can_wait = matches!(request["op"].as_str(), Some("receive" | "meeting_status"));
@@ -130,7 +357,13 @@ impl Channel {
         };
         let until = until.map(str::to_owned);
         let agent = agent.to_owned();
-        let mut changes = self.events[&agent][event as usize].subscribe();
+        let mut changes = match self.events.read() {
+            Ok(guard) => match guard.get(&agent) {
+                Some(watches) => watches[event as usize].subscribe(),
+                None => return failure("unauthorized"),
+            },
+            Err(_) => return failure("storage_error"),
+        };
         let request = Arc::new(request);
         let deadline = tokio::time::Instant::now() + Duration::from_millis(wait);
         loop {
@@ -139,9 +372,11 @@ impl Channel {
             let (response, result) = oneshot::channel();
             if self
                 .jobs
-                .send(Job {
-                    agent: agent.clone(),
-                    request: request.clone(),
+                .send(WorkerJob {
+                    kind: WorkerOp::Channel {
+                        agent: agent.clone(),
+                        request: request.clone(),
+                    },
                     response,
                 })
                 .await
@@ -149,7 +384,7 @@ impl Channel {
             {
                 return failure("storage_error");
             }
-            let Ok(value) = result.await else {
+            let Ok(WorkerReply::Channel(value)) = result.await else {
                 return failure("storage_error");
             };
             let pending = match request["op"].as_str() {
@@ -165,11 +400,10 @@ impl Channel {
             if !pending || tokio::time::Instant::now() >= deadline {
                 return value;
             }
-            if tokio::time::timeout_at(deadline, changes.changed())
-                .await
-                .is_err()
-            {
-                return value;
+            match tokio::time::timeout_at(deadline, changes.changed()).await {
+                Ok(Ok(())) => {}
+                Ok(Err(_)) => return failure("unauthorized"),
+                Err(_) => return value,
             }
         }
     }
@@ -216,8 +450,8 @@ impl Channel {
     }
 }
 
-fn parse_roster(path: &Path) -> MainResult<Roster> {
-    let roster: Roster = serde_json::from_slice(&fs::read(path)?)?;
+fn parse_roster(path: &Path) -> MainResult<RawRoster> {
+    let roster: RawRoster = serde_json::from_slice(&fs::read(path)?)?;
     let tokens: BTreeSet<_> = roster.values().collect();
     if !(1..=1024).contains(&roster.len())
         || roster.len() != tokens.len()
@@ -238,12 +472,16 @@ fn parse_roster(path: &Path) -> MainResult<Roster> {
 
 async fn serve(
     directory: &Path,
-    roster_path: &Path,
+    roster_path: Option<&Path>,
     capacity: i64,
     admin_http: Option<&str>,
     memory_dir: Option<PathBuf>,
+    data_dir: Option<PathBuf>,
 ) -> MainResult<()> {
-    let roster = parse_roster(roster_path)?;
+    let static_roster = match roster_path {
+        Some(path) => parse_roster(path)?,
+        None => BTreeMap::new(),
+    };
     fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
@@ -274,14 +512,21 @@ async fn serve(
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.into()),
     }
-    let roster_ids: BTreeSet<String> = roster.keys().cloned().collect();
-    let store = Store::open(
-        &directory.join("mailbox.sqlite3"),
-        capacity,
-        roster_ids.clone(),
-    )?;
-    let memory = MemoryService::open(directory, memory_dir, roster_ids)?;
+
+    let static_ids: BTreeSet<String> = static_roster.keys().cloned().collect();
+    let store = Store::open(&directory.join("mailbox.sqlite3"), capacity, static_ids)?;
+
+    let mut auth_map: BTreeMap<String, TokenDigest> = BTreeMap::new();
+    for (id, token) in static_roster {
+        auth_map.insert(id, sha256_bytes(&token));
+    }
+    for (id, digest) in store.load_agent_auth()? {
+        auth_map.entry(id).or_insert(digest);
+    }
+    let roster_ids: BTreeSet<String> = auth_map.keys().cloned().collect();
+    let memory = MemoryService::open(directory, memory_dir, roster_ids.clone())?;
     let (admin_unix_listener, admin_sock_path) = prepare_admin_unix_listener(directory)?;
+    let (exec_unix_listener, exec_sock_path) = prepare_exec_unix_listener(directory)?;
     let admin_http_binding = match admin_http {
         Some(addr) => {
             let token = load_or_create_admin_token(directory)?;
@@ -296,57 +541,100 @@ async fn serve(
     let mut terminate = signal(SignalKind::terminate())?;
     let mut interrupt = signal(SignalKind::interrupt())?;
     let listener = UnixListener::bind(&path)?;
-    let events = Arc::new(
-        roster
-            .keys()
-            .cloned()
+    let roster: Roster = Arc::new(StdRwLock::new(auth_map));
+    let events: Events = Arc::new(StdRwLock::new(
+        roster_ids
+            .into_iter()
             .map(|id| (id, std::array::from_fn(|_| watch::channel(()).0)))
             .collect(),
-    );
+    ));
+    let event_bus = EventBus::new(4096);
+    let orchestrator = Arc::new(OrchestratorState::new(ManagedPaths::resolve(
+        directory,
+        data_dir.as_deref(),
+    )));
+    let pid_path = directory.join("daemon.pid");
+    {
+        let mut pid_file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&pid_path)?;
+        writeln!(pid_file, "{}", std::process::id())?;
+        pid_file.sync_all()?;
+    }
     let (jobs, receiver) = mpsc::channel(MAX_CLIENTS);
+    let control_plane = ControlPlaneHandle::new(
+        directory.to_path_buf(),
+        jobs.clone(),
+        roster.clone(),
+        events.clone(),
+        event_bus.clone(),
+        memory.clone(),
+        orchestrator,
+    );
     let channel = Arc::new(Channel {
         roster,
-        events,
+        events: events.clone(),
         jobs,
         memory: memory.clone(),
+        control: control_plane.clone(),
     });
-    let worker_events = channel.events.clone();
-    let worker_thread = std::thread::spawn(move || worker(store, receiver, &worker_events));
+    let worker_thread =
+        std::thread::spawn(move || worker(store, receiver, events, event_bus.clone()));
+
+    if let Err(err) = control_plane.reconcile_stale_exec_jobs().await {
+        eprintln!("warning: failed to reconcile stale exec_jobs: {err}");
+    }
+    let exec_manager = Arc::new(ExecManager::with_hook(Arc::new(ControlPlaneExecHook::new(
+        control_plane.clone(),
+    ))));
 
     let (admin_shutdown_tx, admin_shutdown_rx) = watch::channel(false);
+    control_plane.attach_exec_manager(exec_manager.clone());
+    control_plane.start_runtime(admin_shutdown_rx.clone());
     let scheduler_task = memory.spawn_scheduler(admin_shutdown_rx.clone());
     let admin_unix_task = {
         let mem = memory.clone();
+        let cp = control_plane.clone();
+        let eb = control_plane.event_bus().clone();
         let rx = admin_shutdown_rx.clone();
         tokio::spawn(async move {
-            let _ = serve_unix(admin_unix_listener, mem, rx).await;
+            let _ = serve_unix_with_control(admin_unix_listener, mem, Some(cp), Some(eb), rx).await;
         })
     };
     let admin_http_task = admin_http_binding.map(|(tcp, bound_addr, token)| {
         let mem = memory.clone();
+        let cp = control_plane.clone();
+        let eb = control_plane.event_bus().clone();
         let rx = admin_shutdown_rx.clone();
         let task = tokio::spawn(async move {
-            let _ = serve_http(tcp, mem, token, "live-http", rx).await;
+            let _ =
+                serve_http_with_control(tcp, mem, token, "live-http", Some(cp), Some(eb), rx).await;
         });
         (task, bound_addr)
     });
 
     let limit = Arc::new(Semaphore::new(MAX_CLIENTS));
     let mut clients = tokio::task::JoinSet::new();
+    let mut exec_clients = tokio::task::JoinSet::new();
     let resolved_mem_dir = memory.resolved_memory_dir().await;
     if let Some((_, ref bound_addr)) = admin_http_task {
         eprintln!(
-            "Listening on {} (admin_sock={}, memory_dir={}, admin_http=http://{bound_addr}, admin_token={})",
+            "Listening on {} (admin_sock={}, exec_sock={}, memory_dir={}, admin_http=http://{bound_addr}, admin_token={})",
             path.display(),
             admin_sock_path.display(),
+            exec_sock_path.display(),
             resolved_mem_dir.display(),
             directory.join(ADMIN_TOKEN_FILE).display()
         );
     } else {
         eprintln!(
-            "Listening on {} (admin_sock={}, memory_dir={})",
+            "Listening on {} (admin_sock={}, exec_sock={}, memory_dir={})",
             path.display(),
             admin_sock_path.display(),
+            exec_sock_path.display(),
             resolved_mem_dir.display()
         );
     }
@@ -355,6 +643,7 @@ async fn serve(
             _ = interrupt.recv() => break Ok(()),
             _ = terminate.recv() => break Ok(()),
             _ = clients.join_next(), if !clients.is_empty() => {}
+            _ = exec_clients.join_next(), if !exec_clients.is_empty() => {}
             accepted = listener.accept() => match accepted {
                 Ok((stream, _)) => {
                     if let Ok(permit) = limit.clone().try_acquire_owned() {
@@ -368,22 +657,45 @@ async fn serve(
                     }
                 }
                 Err(error) => break Err(error),
+            },
+            accepted = exec_unix_listener.accept() => match accepted {
+                Ok((stream, _)) => {
+                    if let Ok(permit) = limit.clone().try_acquire_owned() {
+                        let mgr = exec_manager.clone();
+                        let rx = admin_shutdown_rx.clone();
+                        exec_clients.spawn(async move {
+                            let _permit = permit;
+                            let _ = serve_exec_connection(stream, mgr, rx).await;
+                        });
+                    } else {
+                        let _ = stream.try_write(b"{\"ok\":false,\"error\":\"busy\"}\n");
+                    }
+                }
+                Err(error) => break Err(error),
             }
         }
     };
     let _ = admin_shutdown_tx.send(true);
     drop(listener);
+    drop(exec_unix_listener);
+    exec_manager.shutdown_all().await;
     clients.shutdown().await;
+    exec_clients.shutdown().await;
     let _ = scheduler_task.await;
     let _ = admin_unix_task.await;
     if let Some((task, _)) = admin_http_task {
         let _ = task.await;
     }
+    control_plane.shutdown_runtime().await;
+    drop(exec_manager);
+    drop(control_plane);
     drop(channel);
     worker_thread
         .join()
         .map_err(|_| "storage worker panicked")?;
+    let _ = fs::remove_file(&pid_path);
     let _ = fs::remove_file(&admin_sock_path);
+    let _ = fs::remove_file(&exec_sock_path);
     fs::remove_file(path)?;
     result?;
     Ok(())
@@ -489,6 +801,7 @@ async fn run() -> MainResult<bool> {
             let mut capacity = 256;
             let mut admin_http = None;
             let mut memory_dir = None;
+            let mut data_dir = None;
             while let Some(flag) = args.next() {
                 match flag.as_str() {
                     "--roster" => roster = args.next().map(PathBuf::from),
@@ -501,6 +814,10 @@ async fn run() -> MainResult<bool> {
                             args.next().ok_or("missing --memory-dir path")?,
                         ))
                     }
+                    "--data-dir" => {
+                        data_dir =
+                            Some(PathBuf::from(args.next().ok_or("missing --data-dir path")?))
+                    }
                     _ => return Err(format!("unknown option: {flag}").into()),
                 }
             }
@@ -509,10 +826,11 @@ async fn run() -> MainResult<bool> {
             }
             serve(
                 &directory,
-                &roster.ok_or("missing --roster file")?,
+                roster.as_deref(),
                 capacity,
                 admin_http.as_deref(),
                 memory_dir,
+                data_dir,
             )
             .await?;
             Ok(true)
@@ -566,6 +884,26 @@ async fn run() -> MainResult<bool> {
             mcp::serve(&directory).await?;
             Ok(true)
         }
+        Some("exec-mcp") if args.next().is_none() => {
+            mcp::serve_exec(&directory).await?;
+            Ok(true)
+        }
+        Some("fs-read-mcp") => {
+            let mut root = std::env::var_os("MPA_READ_ROOT")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from);
+            while let Some(flag) = args.next() {
+                match flag.as_str() {
+                    "--root" => {
+                        root = Some(PathBuf::from(args.next().ok_or("missing --root path")?));
+                    }
+                    _ => return Err(format!("unknown option: {flag}").into()),
+                }
+            }
+            let root = root.ok_or("fs-read-mcp requires --root DIR or MPA_READ_ROOT")?;
+            mcp::serve_fs_read(&root).await?;
+            Ok(true)
+        }
         Some("call") => {
             let request = args.next().ok_or("missing JSON request")?;
             if args.next().is_some() {
@@ -574,7 +912,7 @@ async fn run() -> MainResult<bool> {
             call(&directory, &request)
         }
         Some("--help" | "-h") | None => {
-            println!("agent-channel [--state-dir DIR] serve --roster FILE [--capacity N] [--memory-dir DIR] [--admin-http 127.0.0.1:PORT]\nagent-channel [--state-dir DIR] admin-serve [--listen 127.0.0.1:PORT] [--memory-dir DIR]\nagent-channel [--state-dir DIR] tui [--memory-dir DIR] [--endpoint URL] [--token TOKEN] [--check]\nagent-channel [--state-dir DIR] call JSON|-\nagent-channel [--state-dir DIR] mcp");
+            println!("agent-channel [--state-dir DIR] serve [--roster FILE] [--capacity N] [--memory-dir DIR] [--data-dir DIR] [--admin-http 127.0.0.1:PORT]\nagent-channel [--state-dir DIR] admin-serve [--listen 127.0.0.1:PORT] [--memory-dir DIR]\nagent-channel [--state-dir DIR] tui [--memory-dir DIR] [--endpoint URL] [--token TOKEN] [--check]\nagent-channel [--state-dir DIR] call JSON|-\nagent-channel [--state-dir DIR] mcp\nagent-channel [--state-dir DIR] exec-mcp\nagent-channel fs-read-mcp --root DIR");
             Ok(true)
         }
         Some(command) => Err(format!("unknown command: {command}").into()),

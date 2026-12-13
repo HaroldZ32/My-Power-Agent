@@ -1,0 +1,37 @@
+{
+  "storage": {
+    "data_dir": "relative/invalid/memory/path"
+  },
+  "llm": {
+    "enabled": true,
+    "provider": "openai",
+    "base_url": "ftp://invalid-scheme.local/v1",
+    "api_key": "sk-invalid-fixture-placeholder",
+    "model": "",
+    "temperature": 5.0,
+    "max_tokens": 8,
+    "timeout_ms": 100
+  },
+  "embedding": {
+    "enabled": true,
+    "provider": "openai",
+    "base_url": "not-a-url",
+    "api_key": "",
+    "model": "",
+    "dimensions": 0,
+    "timeout_ms": 500
+  },
+  "consolidation": {
+    "auto_l1_to_l2_threshold": 0,
+    "auto_l2_to_l3_threshold": 2000,
+    "max_l1_per_batch": 0,
+    "recency_decay_days": -1.0,
+    "rrf_k": 0.0,
+    "dedup_enabled": true,
+    "dedup_similarity_threshold": 0.1,
+    "mmr_lambda": 1.5,
+    "task_idle_gap_mins": 0,
+    "scheduler_enabled": false,
+    "scheduler_interval_secs": 1
+  }
+}

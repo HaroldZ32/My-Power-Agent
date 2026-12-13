@@ -1,0 +1,61 @@
+- id: tool-fs
+  disabled: true
+- id: tool-fs-search
+  disabled: true
+- id: tool-bash
+  disabled: true
+- id: tool-pwsh
+  disabled: true
+- id: tool-jobs
+  disabled: true
+- id: tool-subagent
+  disabled: true
+- id: tool-subagent-fork
+  disabled: true
+- id: tool-subagent-control
+  disabled: true
+- id: tool-workflow
+  disabled: true
+- id: tool-agent-team
+  disabled: true
+- id: tool-web
+  disabled: true
+- id: user-questions
+  disabled: true
+- id: plan-mode
+  disabled: true
+- id: tool-goal
+  disabled: true
+- id: tool-todo
+  disabled: true
+- id: tool-skill
+  disabled: true
+- id: tool-plugin-manager
+  disabled: true
+- id: mcp-resources
+  disabled: true
+- insert:
+    - id: mpa-leader-guard
+      name: ./guard-plugin.mjs
+      inject:
+        - tools
+      config:
+        leader: true
+    - id: mcp-agent-channel
+      name: '@deepseek-ai/dsh-mcp-client'
+      disabled: !!js "ctx.get('profileContext')?.name === 'acp'"
+      config:
+        serverName: agent_channel
+        transport: stdio
+        command: !!js 'process.env.AGENT_CHANNEL_BIN || "agent-channel"'
+        args:
+          - mcp
+        env:
+          MPA_PROJECT_ROLE: !!js 'process.env.MPA_PROJECT_ROLE || "leader"'
+          MPA_MANAGED_SUBAGENTS: !!js 'process.env.MPA_MANAGED_SUBAGENTS || "0"'
+          AGENT_CHANNEL_ID: !!js 'process.env.AGENT_CHANNEL_ID || ""'
+          AGENT_CHANNEL_TOKEN: !!js 'process.env.AGENT_CHANNEL_TOKEN || ""'
+          AGENT_CHANNEL_STATE_DIR: !!js 'process.env.AGENT_CHANNEL_STATE_DIR || ""'
+          AGENT_CHANNEL_CREDENTIALS_FILE: !!js 'process.env.AGENT_CHANNEL_CREDENTIALS_FILE || ""'
+        startupTimeoutMs: 10000
+        toolCallTimeoutMs: 75000
