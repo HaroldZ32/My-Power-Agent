@@ -1,0 +1,129 @@
+# 工单、按需执行和项目指挥台
+
+**工单（Work Order）** 由 MPA 守护进程保存。用户 0 给项目 Leader 下目标，Leader 给项目成员下子单。Agent 换宿主、下线或换项目时，队列仍保留。每次执行只取一张工单，宿主内部的 Goal 和 TODO 仍由宿主管理。
+
+## 第一次运行
+
+使用安装好的四个二进制文件、一个有初始提交的干净 Git 仓库和已配置的宿主。下例假设使用新状态目录、空闲的 Agent ID 和新项目。在两个终端中使用相同的 `AGENT_CHANNEL_STATE_DIR`。先在终端一启动守护进程，只有使用网页时才需要 HTTP 端口。
+
+```bash
+export AGENT_CHANNEL_STATE_DIR="$HOME/.local/state/mpa-demo"
+agent-channel --state-dir "$AGENT_CHANNEL_STATE_DIR" serve --admin-http 127.0.0.1:8790
+```
+
+在终端二配置项目。完成 `spawn` 后，按需职位使用 `join`，常驻职位使用 `hire`。不要给按需运行的 Agent 额外启动独立宿主。
+
+```bash
+export AGENT_CHANNEL_STATE_DIR="$HOME/.local/state/mpa-demo"
+mpa_project new --name demo --location /path/to/repo
+mpa_agent spawn --name lead --id 71
+mpa_agent spawn --name engineer --id 72
+mpa_project work --name demo '{"action":"enable","version":0,"request_id":"init"}'
+mpa_project work --name demo '{"action":"join","agent":"71","harness":"codex","version":1,"request_id":"a71"}'
+mpa_project work --name demo '{"action":"join","agent":"72","harness":"codex","version":2,"request_id":"a72"}'
+mpa_project work --name demo '{"action":"leader","agent":"71","version":3,"request_id":"lead"}'
+mpa_project work --name demo '{"action":"create","outcome":"修复空输入错误并补回归测试","scope":"parser","acceptance":"给出提交和测试结果","version":4,"request_id":"parse"}'
+mpa_project queue --name demo
+mpa_project work --name demo '{"action":"automatic","on":true,"version":5,"request_id":"go"}'
+```
+
+最后一步允许调用实际模型并在托管工作区执行任务，可能产生费用。设置 `MPA_HOST_MODE=off` 会关闭自动执行器。运行期间可以查队列、原始证据和等待原因。
+
+```bash
+mpa_project work --name demo '{"action":"list"}'
+mpa_project work --name demo '{"action":"history","after":0}'
+mpa_project director '{"action":"projects","agent":"71"}'
+mpa_project director '{"action":"inbox","project":"demo"}'
+```
+
+## 工单操作
+
+`mpa_project work --name demo JSON` 等价于向 `/api/v1/projects/demo/work` 发 POST 请求。写入传入列表顶部的 `version` 和自己生成的唯一 `request_id`。领取和收尾也会变更版本。断线时原样重试，改动请求内容要换 ID。遇到 `stale_work_version` 时先刷新并核对目标。保留前缀 `internal:` 供守护进程使用。
+
+| 操作 | 字段和效果 |
+|---|---|
+| `create` | `outcome`、`scope`、`acceptance` 必填。用户工单自动归 Leader。Leader 创建子单还要给出 `parent` 和成员 `owner` |
+| `draft:true`、`publish` | 草稿暂不执行。用 `publish` 加 `id` 发布 |
+| `depends_on` | 创建时填写已有同级工单 ID 数组。仅 `ACCEPTED` 解锁。相同写入范围的未结子单须有依赖顺序 |
+| `hold`、`release`、`approve` | 创建时可带 `hold:true` 和 `approval:true`。用工单 ID 解除手动锁或由用户通过审批。各锁独立 |
+| `move` | `id`、`position`，从 1 开始的项目内位置。调度时跳过锁定项，不打断当前执行 |
+| `start`、`wait`、`submit` | 负责人领取、等待答复或提交。等待需 `note`，提交需 `evidence`，代码交付应另附完整 `commit` |
+| `answer`、`accept`、`rework` | `id` 和 `note`。答复等待项、验收或退回。Leader 审成员，用户审 Leader。换任后不能自验，用户可接手复核 |
+| `revise` | `id`、新 `outcome` 和 `acceptance`。列出重新打开的工单及下游，历史保留。不覆盖正在执行的工单。修改范围和依赖请取消后重新发单 |
+| `retry`、`cancel`、`reassign` | 失败后确认工作区才重试。取消不解锁下游。成员工单改派需新 `owner` |
+| `automatic`、`priority` | `on:false` 停止新领取。项目 `priority` 从 0 到 100，值大优先，同级按最近领取记录轮转 |
+| `join`、`leader`、`leave` | `agent` 为正整数字符串。加入或更新任职需 `harness`，可带 `model`。交接前先停止新领取并等活动 Run 结束，卸任后才能离开 |
+
+例如，用户验收已提交的目标工单时，用实际 ID 和最新版本替换示例值。
+
+```bash
+mpa_project work --name demo '{"action":"accept","id":"WO-替换","note":"复核测试通过","version":16,"request_id":"review-1"}'
+```
+
+## 秘书、总经理和设备
+
+`mpa_project director JSON` 对应 `POST /api/v1/director`。本机管理接口可以直接下单。自然语言使用临时的 Codex 只读会话，可用 `MPA_CODEX_BIN` 指定可执行文件。该模式忽略用户配置和仓库规则，需要 Codex 默认登录方式可用。项目工单、最近报告、请示和同角色最近对话会进入模型上下文。每个守护进程只同时处理一条秘书请求，独立的总经理可以并行工作。两者都不持有 0 号 Agent 凭据。
+
+```bash
+mpa_project director '{"action":"ask","project":"demo","text":"汇总阻塞项，列出证据","request_id":"summary-1"}'
+mpa_project director '{"action":"ask","project":"demo","text":"请给 Leader 新建一张补充使用文档的工单，验收标准是包含可运行的例子","request_id":"docs-1"}'
+mpa_project director '{"action":"inbox","project":"demo","after":0,"after_entry":0,"after_report":0}'
+```
+
+检查返回的提案原文和版本后，使用实际的 `seq` 作决定。拒绝用 `approve:false`。同一决定可重试，已处理的提案不能反向操作。秘书可以拟定工单操作及对常驻 Leader 请示的文字答复，不能授予 Git 权限。原始报告、决策和工作记录的分页游标分别是最后一条报告的 `id`、条目的 `seq` 和 `history.cursor`，每页各 50 项。
+
+```bash
+mpa_project director '{"action":"decide","project":"demo","seq":2,"approve":true}'
+```
+
+总经理使用单独的空闲 Agent。先查询当前任期 `epoch`，任免时必须匹配。授权到期时间为 Unix 毫秒。下面的示例使用一天有效期，任期从 0 开始。
+
+```bash
+mpa_agent spawn --id 73 --name manager
+mpa_project director '{"action":"manager"}'
+until_ms=$(( ($(date +%s) + 86400) * 1000 ))
+mpa_project director "{\"action\":\"appoint\",\"agent\":\"73\",\"epoch\":0,\"projects\":[\"demo\"],\"expires_ms\":$until_ms,\"level\":1,\"watch\":true}"
+mpa_project director '{"action":"advise","project":"demo","request_id":"review-week","text":"检查依赖和排期风险"}'
+mpa_project director '{"action":"dismiss","epoch":1}'
+```
+
+L0 只记录判断，L1 默认等待确认。L2 只允许在授权项目内移动已就绪工单。任免会撤销旧任期的待批提案。`watch:true` 在阻塞情况变化时请求分析。L3 未开放。
+
+网页通过同一守护进程的 `/desk` 接入。先在服务端生成限项目的设备令牌。令牌仅返回一次，请通过私密渠道传递。设备只能收件、询问秘书和决定本项目提案，不能获取完整管理权限。
+
+```bash
+mpa_project director '{"action":"pair","project":"demo","label":"laptop"}'
+```
+
+在客户端执行 `ssh -N -L 8790:127.0.0.1:8790 user@server`，打开 `http://127.0.0.1:8790/desk`，填写项目名和设备令牌。刷新可补读。服务端执行以下命令撤销设备，或用同一标签重新配对。保持 HTTP 仅监听回环地址。
+
+```bash
+mpa_project director '{"action":"unpair","project":"demo","label":"laptop"}'
+```
+
+## 按需协作和恢复
+
+- Leader 用结构化结果派单并休眠。子单提交、提问或失败会唤醒父单。批量操作在一次事务内校验，任何一项不合法都不会部分生效。例子中的 `ref` 只在本次批次内有效。
+- 每个 Agent 全局只有一个活动 Run。项目 A 的 Leader 可同时任职项目 B 的成员。分别 `join` 并指定职位，使用 `director` 的 `projects` 查询。工作区在各自项目的 `workspaces/<project>/agents/<id>`，分支为 `mpa/agent-<id>`。提供 commit 时检查分支可达性，下游找不到已验收的版本会等待。代码合并仍需人工授权。
+- 每次执行创建新的宿主会话。结果先写入工单库，再按自动采集设置将脱敏结果存入 `<memory-dir>/work/<project>/<created_ms>/<id>`，最后关停宿主并提交状态。启用自动召回时只带入同项目本人最近四条记录。不要在证据中填写凭据。旧私有记忆不自动共享。
+- 用户可用 `mpa_project director '{"action":"share_skill","project":"demo","agent":"71","slug":"review","content":"列出每项验收条件及对应证据"}'` 将通用经验保存一份，跨项目复用。使用 `remove_skill` 删除。仅向每次执行提供按名称排序的前八条。
+- `pause` 阻止新领取，正在执行的任务可以收尾。`resume` 重新选单。`abort` 取消未完成工作。超时或未留下结果的中断执行会标记为 `FAILED`。已保存的交付在重启时按 Run ID 补收尾。若记忆写入重试失败或无法确认宿主退出，查看守护进程日志，修复存储或确认旧进程退出后再重启。
+- 按需运行只开放本次授权的身份、项目、成员和计划读取。协作用工单结果、提问和答复。常驻模式的通用邮箱、会议、子 Agent、完整记忆和 Git MCP 工具仍走原接口。工作区和工具限制依赖所选宿主的执行环境，使用可信的宿主和工作区。
+
+```json
+{
+  "action": "wait",
+  "note": "等待实现和测试",
+  "actions": [
+    {"action":"create","ref":"fix","owner":"72","outcome":"空输入返回空结果","scope":"parser","acceptance":"记录实现提交"},
+    {"action":"create","owner":"72","outcome":"覆盖空输入","scope":"tests","acceptance":"新用例通过","depends_on":["fix"]},
+    {"action":"create","owner":"72","outcome":"记录参数约定","scope":"docs","acceptance":"给出调用示例"}
+  ]
+}
+```
+
+## 常驻项目兼容
+
+旧项目继续使用 [PLAN 与派单](harnesses.md#编写-plan-和派单)。`queue` 中 `orders` 为 PLAN 派单快照，`workflow` 为外置工单。不会自动重发旧消息。常驻 Agent 可通过 `project_plan` 调用 `{"action":"work","request":{"action":"list"}}`，写入操作放在同一个 `request` 中。避免在两套接口重复布置同一任务。
+
+迁往按需模式前先收尾已有执行、保存工作区、核对未验收派单，再解除常驻聘用。项目没有常驻成员和运行中工单后才能 `enable`，随后逐个 `join` 并指定 Leader。旧 PLAN 保留供核对，未完成的旧派单不会自动转为可执行目标。`automatic` 可随时关闭。常驻聘用命令和列表仅反映常驻身份。

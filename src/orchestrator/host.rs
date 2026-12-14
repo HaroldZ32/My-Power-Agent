@@ -2384,6 +2384,12 @@ impl CaptainWakeupDispatcher {
     pub async fn handle_project_event(&self, ev: ProjectEvent) {
         let mut dispatches: Vec<(String, String)> = Vec::new();
         match ev.kind.as_str() {
+            "work_inbox" => {
+                if let Some(id) = &ev.agent_id {
+                    dispatches.push((id.clone(),format!(
+                        r#"Work changed in project '{}'. Inspect project_plan {{"action":"work","request":{{"action":"list"}}}}. Only start your own READY order. Use that same tool with request fields action, id, current version and fresh request_id to start, submit (evidence) or wait (note). Leader: create child orders with parent, owner, outcome, scope and acceptance. Review submitted children with accept or rework and a note. Refresh after writes. Do not duplicate orders via project_assign."#,ev.project_name)));
+                }
+            }
             "human_message" => {
                 if let Some(ref leader_id) = ev.agent_id {
                     let text = ev.payload["payload"].to_string();

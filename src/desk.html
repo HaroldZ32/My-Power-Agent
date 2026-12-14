@@ -1,0 +1,150 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>MPA · 项目指挥台</title>
+<style>
+*{box-sizing:border-box}body{margin:0;color:#152e33;background:#f3f6f5;font:15px/1.6 system-ui,sans-serif}main{width:min(1100px,94%);margin:auto}
+header,.row{display:flex;align-items:center;gap:12px;flex-wrap:wrap}header{padding:25px 0;justify-content:space-between}
+h1,h2,p{margin:0}h1{font-size:23px}h2{font-size:16px;margin-bottom:12px}
+b{color:#087361}input,button,textarea{border:1px solid #c8d6d4;border-radius:7px;font:inherit;padding:8px 12px;max-width:100%;background:white;color:inherit}
+input{width:150px}textarea{flex:1;resize:vertical;min-width:180px}button{cursor:pointer}button.primary{background:#086758;color:white;border-color:#086758}button:disabled{opacity:.55;cursor:wait}button:hover{border-color:#086758}
+section{background:white;border:1px solid #dae5e2;border-radius:12px;padding:20px;margin-bottom:16px}article{padding:14px 0;border-top:1px solid #e3ebe9;overflow-wrap:anywhere}article:last-child{padding-bottom:0}
+small,summary,#status{color:#516969}summary{cursor:pointer}pre{font:13px/1.5 monospace;overflow-wrap:anywhere;white-space:pre-wrap;background:#f3f6f5;padding:12px;border-radius:8px}
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:16px}.grid>div{min-width:0}#status{min-height:40px}.alert{color:#ad351d!important}
+@media(max-width:730px){.grid{display:block}header{padding:16px 0}section{padding:15px}input{flex:1;min-width:110px}.row{gap:7px}}
+</style>
+<main>
+<header>
+<h1><b>MPA</b> · 项目指挥台</h1>
+<form id="connect" class="row">
+<input id="project" required aria-label="项目名称" placeholder="项目名称" pattern="[A-Za-z0-9_][A-Za-z0-9_-]*">
+<input id="token" required type="password" aria-label="设备令牌" placeholder="设备令牌" autocomplete="off">
+<button>连接 / 刷新</button>
+</form>
+</header>
+<section>
+<form id="ask" class="row">
+<textarea id="message" rows="2" required maxlength="1200" aria-label="给秘书的指令" placeholder="询问项目进度，或让秘书拟一张工单…"></textarea>
+<button class="primary">发送给秘书</button>
+</form>
+</section>
+<p id="status" role="status">输入项目名称和已配对的设备令牌。令牌仅在本页使用。</p>
+<div class="grid">
+<div>
+<section><h2>工单队列</h2><div id="orders">等待连接</div></section>
+<section><h2>原始报告和请示</h2><div id="reports">等待连接</div></section>
+</div>
+<div>
+<section><h2>提案与决策</h2><div id="entries">等待连接</div></section>
+<section><h2>操作记录</h2><div id="history">等待连接</div></section>
+</div>
+</div>
+</main>
+<script>
+const el=id=>document.getElementById(id)
+function node(tag,text,parent,cls=''){
+  const item=document.createElement(tag)
+  item.textContent=text
+  item.className=cls
+  parent.appendChild(item)
+  return item
+}
+const pretty=value=>JSON.stringify(value,null,2)
+function details(parent,title,value){
+  const box=node('details','',parent)
+  node('summary',title,box)
+  node('pre',pretty(value),box)
+}
+function list(id,items,draw){
+  const host=el(id)
+  host.replaceChildren()
+  if(!items.length)node('small','暂无记录',host)
+  for(const item of items)draw(node('article','',host),item)
+}
+function render(data){
+  list('orders',data.board.orders,(row,o)=>{
+    const closing=data.board.active_runs?.some(r=>r.order_id===o.id&&r.closing)
+    node('b',(closing?'正在收尾':o.state)+' · Agent '+o.owner,row)
+    node('p',o.outcome,row)
+    if(o.blockers.length)node('small','等待 '+o.blockers.join(' / '),row)
+    if(o.note)node('p',o.note,row)
+    if(o.result)node('p',o.result,row)
+    details(row,o.id,o)
+  })
+  list('reports',[...data.questions,...data.reports.reverse()],(row,r)=>{
+    node('b',r.prompt?'待答复 · '+r.agent:'报告 · '+r.sender,row)
+    node('p',r.prompt||pretty(r.payload),row)
+    details(row,'查看原文',r)
+  })
+  list('entries',data.entries.reverse(),(row,item)=>{
+    node('small','#'+item.seq+' · '+item.author+' · '+item.status,row)
+    node('p',item.input.text,row)
+    node('b',item.reply.summary,row)
+    if(item.reply.operation)node('pre',pretty(item.reply.operation),row)
+    if(item.status==='pending'){
+      const group=node('div','',row,'row')
+      for(const approve of [true,false]){
+        const stale=approve && item.version!==data.board.version
+        const btn=node('button',stale?'版本已变更':approve?'批准此操作':'拒绝',group,approve?'primary':'')
+        btn.disabled=stale
+        btn.onclick=()=>run({action:'decide',seq:item.seq,approve})
+      }
+    }
+  })
+  list('history',data.history.events.reverse(),(row,item)=>{
+    node('small',new Date(item.created_ms).toLocaleString(),row)
+    details(row,'#'+item.seq+' · '+item.actor+' · '+(item.request.action||'结果'),item)
+  })
+}
+let pending=null
+async function request(params){
+  const response=await fetch('/api/v1/director',{method:'POST',headers:{'Content-Type':'application/json',Authorization:'Bearer '+el('token').value},body:JSON.stringify({...params,project:el('project').value})})
+  const data=await response.json()
+  if(!response.ok||!data.ok)throw Error(data.message||data.error||'请求失败')
+  return data
+}
+let busy=false
+async function run(op){
+  if(busy)return
+  busy=true
+  const status=el('status')
+  status.className=''
+  status.textContent='正在处理…'
+  const controls=[...document.querySelectorAll('input,textarea,button:enabled')]
+  controls.forEach(n=>n.disabled=true)
+  try{
+    if(op){
+      await request(op)
+      if(op.action==='ask'){pending=null;el('message').value=''}
+    }
+    const data=await request({action:'inbox'})
+    let page=data
+    for(let i=0;i<100 && (page.entries.length===50||page.reports.length===50||page.history.events.length===50);i++){
+      page=await request({action:'inbox',after_entry:data.entries.at(-1)?.seq||0,after_report:data.reports.at(-1)?.id||0,after:data.history.cursor||0})
+      data.entries.push(...page.entries)
+      data.reports.push(...page.reports)
+      data.history.events.push(...page.history.events)
+      if(page.history.cursor)data.history.cursor=page.history.cursor
+    }
+    render(data)
+    status.textContent=data.board.project+' · v'+data.board.version+' · '+(data.board.automatic?'自动调度':'手动调度')+' · '+new Date().toLocaleTimeString()
+  }catch(err){status.textContent=err.message;status.className='alert'}
+  finally{busy=false;controls.forEach(n=>n.disabled=false)}
+}
+el('connect').onsubmit=e=>{e.preventDefault();run()}
+for(const key of ['token','project'])el(key).oninput=()=>{
+  pending=null
+  for(const name of ['orders','entries','reports','history'])el(name).textContent='等待连接'
+}
+el('ask').onsubmit=e=>{
+  e.preventDefault()
+  if(!el('connect').reportValidity())return
+  const text=el('message').value.trim()
+  if(!text)return
+  if(pending?.text!==text)pending={action:'ask',text,request_id:crypto.randomUUID()}
+  run(pending)
+}
+</script>
+</html>

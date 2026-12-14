@@ -589,6 +589,26 @@ pub fn init_bare_hub(location: &Path, hub_git: &Path) -> Result<(), String> {
     Ok(())
 }
 
+pub(super) fn prepare_work_workspace(
+    hub: &Path,
+    workspace: &Path,
+    branch: &str,
+) -> Result<(), String> {
+    if !workspace.exists() {
+        return clone_agent_workspace(hub, workspace, branch);
+    }
+    verify_origin_matches_hub(workspace, hub)?;
+    let current = run_git(&["branch", "--show-current"], Some(workspace))?;
+    if !current.status.success() || String::from_utf8_lossy(&current.stdout).trim() != branch {
+        return Err("unexpected work branch".into());
+    }
+    let fetched = run_git(&["fetch", "origin"], Some(workspace))?;
+    if !fetched.status.success() {
+        return Err("could not fetch work hub".into());
+    }
+    Ok(())
+}
+
 pub fn clone_agent_workspace(hub_git: &Path, workspace: &Path, branch: &str) -> Result<(), String> {
     validate_git_branch_name(branch)?;
     if let Some(parent) = workspace.parent() {

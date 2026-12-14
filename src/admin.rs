@@ -83,6 +83,9 @@ impl IntoResponse for ApiError {
             }
             Self::Control(err) => {
                 let status = match &err {
+                    ControlError::Invalid(code) if code == "device_not_authorized" => {
+                        StatusCode::UNAUTHORIZED
+                    }
                     ControlError::Invalid(_) => StatusCode::BAD_REQUEST,
                     ControlError::NotFound(_) => StatusCode::NOT_FOUND,
                     ControlError::Conflict(_) => StatusCode::CONFLICT,
@@ -156,7 +159,7 @@ pub fn load_or_create_admin_token(state_dir: &Path) -> io::Result<String> {
     Ok(token)
 }
 
-async fn bearer_auth(State(state): State<AdminState>, req: Request, next: Next) -> Response {
+async fn bearer_auth(State(state): State<AdminState>, mut req: Request, next: Next) -> Response {
     if req.method() == Method::OPTIONS {
         return next.run(req).await;
     }
@@ -171,6 +174,11 @@ async fn bearer_auth(State(state): State<AdminState>, req: Request, next: Next) 
         .map(str::trim);
     match provided {
         Some(tok) if bool::from(tok.as_bytes().ct_eq(expected.as_bytes())) => next.run(req).await,
+        Some(tok) if req.uri().path() == "/api/v1/director" && req.method() == Method::POST => {
+            let digest = crate::store::sha256_hex(tok);
+            req.extensions_mut().insert(Device(digest));
+            next.run(req).await
+        }
         _ => (
             StatusCode::UNAUTHORIZED,
             Json(json!({
@@ -299,6 +307,7 @@ fn build_router_inner(
         )
         .route("/api/v1/search", post(search_all))
         // Control plane: Projects
+        .route("/api/v1/director", post(director_request))
         .route("/api/v1/projects", get(list_projects).post(create_project))
         .route(
             "/api/v1/projects/{name}",
@@ -308,6 +317,7 @@ fn build_router_inner(
             "/api/v1/projects/{name}/work-queue",
             get(project_work_queue),
         )
+        .route("/api/v1/projects/{name}/work", post(work_request))
         .route("/api/v1/projects/{name}/leader", post(set_project_leader))
         .route("/api/v1/projects/{name}/pause", post(pause_project))
         .route("/api/v1/projects/{name}/resume", post(resume_project))
@@ -367,6 +377,11 @@ fn build_router_inner(
         .route("/api/v1/agents/{agent_id}/gateway", get(agent_gateway))
         .layer(middleware::from_fn_with_state(state.clone(), bearer_auth))
         .layer(cors)
+        .route("/desk",get(|| async {(
+            [(header::CACHE_CONTROL,"no-store"),(header::X_FRAME_OPTIONS,"DENY"),
+            (header::CONTENT_SECURITY_POLICY,"default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; form-action 'none'")],
+            axum::response::Html(include_str!("desk.html"))
+        )}))
         .with_state(state)
 }
 
@@ -1138,6 +1153,30 @@ async fn create_project(
     ))
 }
 
+#[derive(Clone)]
+struct Device(String);
+
+async fn director_request(
+    State(state): State<AdminState>,
+    device: Option<axum::Extension<Device>>,
+    Json(request): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    let cp = require_control(&state)?;
+    let digest = device.map(|axum::Extension(Device(digest))| digest);
+    let result = cp.director_request(request, digest).await?;
+    Ok(Json(with_ok(result)))
+}
+
+async fn work_request(
+    State(state): State<AdminState>,
+    AxumPath(project): AxumPath<String>,
+    Json(request): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    let result = require_control(&state)?
+        .work(crate::store::WorkCommand::User { project, request })
+        .await?;
+    Ok(Json(with_ok(result)))
+}
 async fn project_work_queue(
     State(state): State<AdminState>,
     AxumPath(name): AxumPath<String>,

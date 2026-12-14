@@ -2,7 +2,7 @@
 //! Assignments use the same durable, idempotent mailbox path as ordinary mail.
 use super::*;
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Task {
     pub(super) id: String,
@@ -95,6 +95,10 @@ impl Store {
         else {
             return invalid("agent_not_in_project");
         };
+        if req["op"] == "project_plan" && req["action"] == "work" {
+            let out = self.work_request(&project_name, agent, &req["request"])?;
+            return Ok((out.value, out.wake, out.events));
+        }
         if req["op"] == "project_plan" && req["action"] == "queue" {
             let owner = (!is_leader).then_some(agent);
             return Ok((self.work_queue(&project_name, owner)?, None, vec![]));
@@ -133,11 +137,24 @@ impl Store {
             let tasks = req
                 .get("tasks")
                 .ok_or_else(|| Error::Request("missing_tasks".into()))?;
-            plan.tasks = serde_json::from_value(tasks.clone())
+            let revised: Vec<Task> = serde_json::from_value(tasks.clone())
                 .map_err(|_| Error::Request("invalid_atomic_task".into()))?;
-            validate_tasks(&plan.tasks, &members)?;
+            validate_tasks(&revised, &members)?;
+            // Validation gives topological order. Keep an acceptance only if
+            // both the task and every transitive prerequisite are unchanged.
+            let mut kept = BTreeMap::new();
+            for task in &revised {
+                if plan.tasks.contains(task)
+                    && task.depends_on.iter().all(|id| kept.contains_key(id))
+                {
+                    if let Some(evidence) = plan.accepted.get(&task.id) {
+                        kept.insert(task.id.clone(), evidence.clone());
+                    }
+                }
+            }
+            plan.accepted = kept;
+            plan.tasks = revised;
             plan.revision += 1;
-            plan.accepted.clear();
         } else {
             let id = name(req.get("task_id"), "invalid_task_id")?;
             let Some(task) = plan.tasks.iter().find(|t| t.id == id) else {

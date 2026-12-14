@@ -28,6 +28,8 @@ fn print_help() {
          SUBCOMMANDS:\n\
            new --name YYY --location ZZZ [--snapshot]\n\
            list\n\
+           director JSON\n\
+           work --name YYY JSON\n\
            queue --name YYY\n\
            status --name YYY\n\
            set-leader --name YYY --id XXX\n\
@@ -66,6 +68,22 @@ async fn run(raw_args: &[String]) -> Result<(), String> {
     match subcmd {
         "new" => cmd_new(&global, sub_args).await,
         "list" => cmd_list(&global, sub_args).await,
+        "director" if sub_args.len() == 1 => {
+            let request =
+                serde_json::from_str(&sub_args[0]).map_err(|e| format!("invalid JSON: {e}"))?;
+            print_json(&global.connect_client().await?.director(request).await?)
+        }
+        "work" if sub_args.len() == 3 && sub_args[0] == "--name" => {
+            let request =
+                serde_json::from_str(&sub_args[2]).map_err(|e| format!("invalid JSON: {e}"))?;
+            print_json(
+                &global
+                    .connect_client()
+                    .await?
+                    .work(&sub_args[1], request)
+                    .await?,
+            )
+        }
         "queue" => cmd_queue(&global, sub_args).await,
         "status" => cmd_status(&global, sub_args).await,
         "set-leader" => cmd_set_leader(&global, sub_args).await,
@@ -257,6 +275,26 @@ async fn cmd_queue(global: &GlobalCliOptions, args: &[String]) -> Result<(), Str
         queue.revision,
         queue.orders.len()
     );
+    if let Some(items) = queue.workflow["orders"]
+        .as_array()
+        .filter(|a| !a.is_empty())
+    {
+        println!(
+            "Workflow v{} · {} orders",
+            queue.workflow["version"],
+            items.len()
+        );
+        for item in items {
+            println!(
+                "{} [{}] Agent {} · {}  {}",
+                item["id"].as_str().unwrap_or_default(),
+                item["state"].as_str().unwrap_or_default(),
+                item["owner"].as_str().unwrap_or_default(),
+                item["outcome"],
+                item["blockers"]
+            );
+        }
+    }
     for order in queue.orders {
         println!(
             "{}. {} [{}] {} · Agent {} · {}",

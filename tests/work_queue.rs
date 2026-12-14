@@ -263,3 +263,473 @@ fn old_binary_acceptance_without_revision_bump_is_reconciled() {
     assert_eq!(after["orders"][0]["evidence"], "reviewed on old daemon");
     assert_eq!(after["orders"][1]["status"], "READY");
 }
+
+use agent_channel::store::WorkCommand as W;
+fn internal(s: &mut Store, cmd: W) -> Value {
+    s.execute_control(ControlCommand::Work(cmd)).unwrap().value
+}
+fn user(s: &mut Store, p: &str, r: Value) -> Value {
+    internal(
+        s,
+        W::User {
+            project: p.into(),
+            request: r,
+        },
+    )
+}
+fn write(s: &mut Store, p: &str, mut r: Value) -> Value {
+    r["version"] = user(s, p, json!({"action":"list"}))["version"].clone();
+    r["request_id"] = json!(mint_random_hex(8).unwrap());
+    user(s, p, r)
+}
+fn automatic(s: &mut Store, p: &str) {
+    s.execute_control(ControlCommand::CreateProject {
+        name: p.into(),
+        location: "/tmp".into(),
+        hub_git_path: "/unused".into(),
+    })
+    .unwrap();
+    write(s, p, json!({"action":"enable"}));
+    for id in ["1", "2"] {
+        if s.execute_control(ControlCommand::GetAgent { id: id.into() })
+            .is_err()
+        {
+            s.execute_control(ControlCommand::SpawnAgent {
+                id: id.into(),
+                name: id.into(),
+                token_hash: sha256_hex(id),
+                credentials_path: "/unused".into(),
+            })
+            .unwrap();
+        }
+        write(s, p, json!({"action":"join","agent":id,"harness":"codex"}));
+    }
+    write(s, p, json!({"action":"leader","agent":"1"}));
+    write(s, p, json!({"action":"automatic","on":true}));
+}
+fn complete(s: &mut Store, job: &Value, result: Value) -> Value {
+    let run = job["run"].as_str().unwrap().to_owned();
+    internal(
+        s,
+        W::Stage {
+            run: run.clone(),
+            result,
+        },
+    );
+    internal(s, W::Finish { run })
+}
+fn goal() -> Value {
+    json!({"action":"create","outcome":"parse","scope":"parser","acceptance":"verified"})
+}
+
+#[test]
+fn hierarchy_permissions_and_idempotency() {
+    let f = Fixture::new();
+    let mut s = f.open();
+    let mut r = goal();
+    r["request_id"] = json!("g");
+    r["version"] = json!(0);
+    let g = user(&mut s, "demo", r.clone());
+    assert_eq!(g, user(&mut s, "demo", r.clone()));
+    r["request_id"] = json!("g2");
+    assert!(s
+        .execute_control(ControlCommand::Work(W::User {
+            project: "demo".into(),
+            request: r.clone()
+        }))
+        .is_err());
+    let mcp = |q: Value| json!({"op":"project_plan","action":"work","request":q});
+    r["version"] = json!(1);
+    assert_eq!(
+        s.execute("1", &mcp(r.clone())).unwrap_err().code(),
+        "only_user_can_issue_goal"
+    );
+    r["parent"] = g["id"].clone();
+    r["owner"] = json!("2");
+    r["hold"] = json!(true);
+    r["approval"] = json!(true);
+    assert!(s.execute("2", &mcp(r.clone())).is_err());
+    let child = s.execute("1", &mcp(r)).unwrap().0["id"].clone();
+    let start = |v: u64| mcp(json!({"action":"start","id":child,"request_id":"start","version":v}));
+    assert!(s.execute("2", &start(2)).is_err());
+    write(&mut s, "demo", json!({"action":"release","id":child}));
+    assert!(s.execute("2", &start(3)).is_err());
+    write(&mut s, "demo", json!({"action":"approve","id":child}));
+    s.execute("2", &start(4)).unwrap();
+    s.execute("2",&mcp(json!({"action":"submit","id":child,"version":5,"request_id":"sub","evidence":"tested"}))).unwrap();
+    let review =
+        mcp(json!({"action":"rework","id":child,"version":6,"request_id":"review","note":"retry"}));
+    assert!(s.execute("2", &review).is_err());
+    s.execute("1", &review).unwrap();
+    assert_eq!(
+        user(&mut s, "demo", json!({"action":"list"}))["orders"][1]["state"],
+        "READY"
+    );
+}
+#[test]
+fn scheduled_work_survives_offline_review_and_honors_dependencies() {
+    let f = Fixture::new();
+    let db = f.db();
+    db.execute("DELETE FROM project_members", []).unwrap();
+    let mut s = f.open();
+    automatic(&mut s, "a");
+    let mut held = goal();
+    held["hold"] = json!(true);
+    write(&mut s, "a", held);
+    let root = write(&mut s, "a", goal());
+    let job = internal(&mut s, W::Next);
+    assert_eq!(job["order"]["id"], root["id"]);
+    assert_eq!(internal(&mut s, W::Next), Value::Null);
+    let r = complete(
+        &mut s,
+        &job,
+        json!({"action":"wait","note":"children","actions":[
+            {"action":"create","owner":"2","scope":"a","outcome":"impl","acceptance":"test","ref":"a"},
+            {"action":"create","owner":"2","scope":"b","outcome":"test","acceptance":"test","depends_on":["a"]}
+        ]}),
+    );
+    assert_eq!(r["state"], "WAITING", "{r}");
+    let first = internal(&mut s, W::Next);
+    assert_eq!(first["order"]["scope"], "a");
+    let run = first["run"].as_str().unwrap().to_owned();
+    internal(
+        &mut s,
+        W::Stage {
+            run: run.clone(),
+            result: json!({"action":"submit","evidence":"commit A"}),
+        },
+    );
+    assert_eq!(
+        user(&mut s, "a", json!({"action":"list"}))["active_runs"][0]["closing"],
+        true
+    );
+    drop(s);
+    let mut s = f.open();
+    assert_eq!(
+        internal(&mut s, W::Recover)[0]["reply"]["evidence"],
+        "commit A"
+    );
+    internal(&mut s, W::Finish { run });
+    let leader = internal(&mut s, W::Next);
+    assert_eq!(leader["owner"], "1");
+    assert_eq!(internal(&mut s, W::Next), Value::Null);
+    complete(
+        &mut s,
+        &leader,
+        json!({"action":"wait","note":"tests","actions":[{"action":"accept","id":first["order"]["id"],"note":"approved"}]}),
+    );
+    let second = internal(&mut s, W::Next);
+    assert_eq!(second["order"]["scope"], "b");
+    assert_eq!(second["dependencies"][0]["result"], "commit A");
+    complete(
+        &mut s,
+        &second,
+        json!({"action":"submit","evidence":"passed"}),
+    );
+    let lead = internal(&mut s, W::Next);
+    let done = complete(
+        &mut s,
+        &lead,
+        json!({"action":"submit","evidence":"all done","actions":[{"action":"accept","id":second["order"]["id"],"note":"ok"}]}),
+    );
+    assert_eq!(done["state"], "SUBMITTED");
+    write(
+        &mut s,
+        "a",
+        json!({"action":"accept","id":root["id"],"note":"approved"}),
+    );
+    assert!(internal(&mut s, W::Next).is_null());
+}
+#[test]
+fn globally_exclusive_and_fair_across_projects() {
+    let f = Fixture::new();
+    f.db().execute("DELETE FROM project_members", []).unwrap();
+    let mut s = f.open();
+    for p in ["a", "b"] {
+        automatic(&mut s, p);
+        write(&mut s, p, goal());
+        write(&mut s, p, goal());
+    }
+    let a = internal(&mut s, W::Next);
+    assert_eq!(a["project"], "a");
+    assert!(internal(&mut s, W::Next).is_null());
+    complete(&mut s, &a, json!({"action":"submit","evidence":"done"}));
+    let b = internal(&mut s, W::Next);
+    assert_eq!(b["project"], "b");
+    let lost = internal(&mut s, W::Recover);
+    assert!(lost[0]["reply"]["error"].is_string());
+    let r = internal(
+        &mut s,
+        W::Finish {
+            run: b["run"].as_str().unwrap().into(),
+        },
+    );
+    assert_eq!(r["state"], "FAILED");
+    assert_eq!(internal(&mut s, W::Next)["project"], "a");
+}
+
+fn proposal(s: &mut Store, request: &Value, op: Value) -> W {
+    let mut generated = internal(
+        s,
+        W::Director {
+            device: None,
+            request: request.clone(),
+            generated: None,
+        },
+    );
+    generated["version"] = generated["context"]["version"].clone();
+    generated["reply"] = json!({"summary":"recommendation","operation":op});
+    W::Director {
+        device: None,
+        request: request.clone(),
+        generated: Some(generated),
+    }
+}
+fn direct(r: Value) -> W {
+    W::Director {
+        device: None,
+        request: r,
+        generated: None,
+    }
+}
+#[test]
+fn human_retains_authority_over_independent_adviser_and_devices() {
+    let f = Fixture::new();
+    let mut s = f.open();
+    s.execute_control(ControlCommand::SpawnAgent {
+        id: "4".into(),
+        token_hash: sha256_hex("4"),
+        name: "adviser".into(),
+        credentials_path: "/unused".into(),
+    })
+    .unwrap();
+    let ask = json!({"action":"ask","request_id":"ask","project":"demo","text":"issue goal"});
+    let command = proposal(&mut s, &ask, goal());
+    let draft = internal(&mut s, command);
+    assert_eq!(draft["status"], "pending");
+    let decision =
+        direct(json!({"action":"decide","seq":draft["seq"],"project":"demo","approve":true}));
+    let accepted = internal(&mut s, decision.clone());
+    assert_eq!(accepted["status"], "approved");
+    assert_eq!(internal(&mut s, decision), accepted);
+    assert!(s
+        .execute_control(ControlCommand::Work(direct(
+            json!({"action":"decide","project":"demo","approve":false,"seq":draft["seq"]})
+        )))
+        .is_err());
+    let id = accepted["applied"]["id"].clone();
+    let policy = |epoch, level| {
+        direct(
+            json!({"action":"appoint","agent":"4","projects":["demo"],"epoch":epoch,"level":level,"expires_ms":4102444800000i64}),
+        )
+    };
+    internal(&mut s, policy(0, 1));
+    let mut advise =
+        json!({"action":"advise","project":"demo","text":"recommend","request_id":"advise"});
+    let op = json!({"action":"move","id":id,"position":1});
+    let command = proposal(&mut s, &advise, op.clone());
+    let pending = internal(&mut s, command);
+    assert_eq!(pending["status"], "pending");
+    internal(&mut s, direct(json!({"action":"dismiss","epoch":1})));
+    assert!(s
+        .execute_control(ControlCommand::Work(direct(
+            json!({"action":"decide","project":"demo","approve":true,"seq":pending["seq"]})
+        )))
+        .is_err());
+    internal(&mut s, policy(2, 2));
+    advise["request_id"] = json!("new");
+    let command = proposal(&mut s, &advise, op);
+    assert_eq!(internal(&mut s, command)["status"], "delegated");
+    advise["request_id"] = json!("denied");
+    let command = proposal(&mut s, &advise, json!({"action":"cancel","id":id}));
+    assert_eq!(internal(&mut s, command)["status"], "pending");
+    let token = internal(
+        &mut s,
+        direct(json!({"action":"pair","project":"demo","label":"desktop"})),
+    );
+    let check = W::Director {
+        request: json!({"action":"inbox","project":"demo"}),
+        generated: None,
+        device: Some(sha256_hex(token["token"].as_str().unwrap())),
+    };
+    assert_eq!(internal(&mut s, check.clone())["board"]["project"], "demo");
+    internal(
+        &mut s,
+        direct(json!({"action":"unpair","project":"demo","label":"desktop"})),
+    );
+    assert!(s.execute_control(ControlCommand::Work(check)).is_err());
+}
+
+#[test]
+fn plan_acceptance_survives_reordering_but_not_changed_prerequisites() {
+    let f = Fixture::new();
+    let mut s = f.open();
+    let save = |revision, tasks: Value| json!({"op":"project_plan","action":"save","revision":revision,"tasks":tasks});
+    s.execute("1", &save(0, tasks())).unwrap();
+    for id in ["base", "api", "test", "docs"] {
+        s.execute(
+            "1",
+            &json!({"op":"project_assign","revision":1,"task_id":id}),
+        )
+        .unwrap();
+        s.execute("1",&json!({"op":"project_plan","action":"accept","revision":1,"task_id":id,"evidence":format!("reviewed {id}")})).unwrap();
+    }
+    let mut revised = tasks();
+    revised.as_array_mut().unwrap().rotate_right(1);
+    let saved = s.execute("1", &save(1, revised.clone())).unwrap().0;
+    assert_eq!(saved["accepted"].as_object().unwrap().len(), 4);
+    revised[1]["outcome"] = json!("different");
+    let changed = s.execute("1", &save(2, revised)).unwrap().0;
+    assert_eq!(changed["accepted"], json!({"docs":"reviewed docs"}));
+    assert_eq!(queue(&mut s)["orders"][3]["status"], "LOCKED");
+}
+
+#[test]
+fn priorities_do_not_preempt_and_pausing_preserves_delivery() {
+    let f = Fixture::new();
+    f.db().execute("DELETE FROM project_members", []).unwrap();
+    let mut s = f.open();
+    for p in ["a", "b"] {
+        automatic(&mut s, p);
+        write(&mut s, p, goal());
+        write(&mut s, p, goal());
+    }
+    write(&mut s, "b", json!({"action":"priority","priority":3}));
+    let job = internal(&mut s, W::Next);
+    assert_eq!(job["project"], "b");
+    write(&mut s, "a", json!({"action":"priority","priority":4}));
+    assert!(internal(&mut s, W::Next).is_null());
+    let status = |p: &str, status: &str| ControlCommand::SetProjectStatus {
+        project_name: p.into(),
+        status: status.into(),
+    };
+    s.execute_control(status("b", "paused")).unwrap();
+    let done = complete(
+        &mut s,
+        &job,
+        json!({"action":"submit","evidence":"delivered"}),
+    );
+    assert_eq!(done["state"], "SUBMITTED");
+    let job = internal(&mut s, W::Next);
+    assert_eq!(job["project"], "a");
+    s.execute_control(status("a", "aborted")).unwrap();
+    let done = complete(&mut s, &job, json!({"action":"submit","evidence":"late"}));
+    assert_eq!(done["state"], "CANCELLED");
+    assert!(user(&mut s, "a", json!({"action":"list"}))["orders"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|o| o["state"] == "CANCELLED"));
+    assert!(internal(&mut s, W::Next).is_null());
+    s.execute_control(status("b", "active")).unwrap();
+    assert_eq!(internal(&mut s, W::Next)["project"], "b");
+}
+
+#[test]
+fn shared_agent_switches_role_without_inheriting_project_context() {
+    let f = Fixture::new();
+    f.db().execute("DELETE FROM project_members", []).unwrap();
+    let mut s = f.open();
+    automatic(&mut s, "a");
+    automatic(&mut s, "b");
+    write(&mut s, "b", json!({"action":"leader","agent":"2"}));
+    internal(
+        &mut s,
+        direct(
+            json!({"action":"share_skill","project":"a","agent":"1","slug":"testing","content":"general skill"}),
+        ),
+    );
+    write(&mut s, "a", goal());
+    let a = internal(&mut s, W::Next);
+    assert_eq!(a["leader"], true);
+    complete(
+        &mut s,
+        &a,
+        json!({"action":"submit","evidence":"private to a"}),
+    );
+    write(&mut s, "b", goal());
+    let b = internal(&mut s, W::Next);
+    complete(
+        &mut s,
+        &b,
+        json!({"action":"wait","note":"review","actions":[{"action":"create","owner":"1","outcome":"check","scope":"t","acceptance":"verified"}]}),
+    );
+    let member = internal(&mut s, W::Next);
+    assert_eq!(member["owner"], "1");
+    assert_eq!(member["leader"], false);
+    assert_eq!(member["skills"], a["skills"]);
+    assert_eq!(member["skills"][0]["content"], "general skill");
+    assert!(!member.to_string().contains("private to a"));
+    assert_eq!(member["board"]["orders"].as_array().unwrap().len(), 1);
+    let failed = complete(
+        &mut s,
+        &member,
+        json!({"action":"submit","evidence":"fake","actions":[{"action":"accept","id":member["order_id"],"note":"invalid"}]}),
+    );
+    assert_eq!(failed["state"], "FAILED");
+}
+
+#[test]
+fn secretary_proposes_plain_text_answer_with_no_git_authority() {
+    let f = Fixture::new();
+    let mut s = f.open();
+    let q = s
+        .execute(
+            "1",
+            &json!({"op":"ask_human","prompt":"Which branch?","request_id":"question"}),
+        )
+        .unwrap()
+        .0;
+    let ask =
+        json!({"action":"ask","project":"demo","request_id":"answer","text":"please use main"});
+    let ctx = internal(&mut s, direct(ask.clone()));
+    assert_eq!(ctx["questions"][0]["id"], q["question_id"]);
+    let proposed = proposal(
+        &mut s,
+        &ask,
+        json!({"action":"answer_question","id":q["question_id"],"note":"main","grant_git_once":true}),
+    );
+    let seq = internal(&mut s, proposed)["seq"].clone();
+    let decide = direct(json!({"action":"decide","project":"demo","approve":true,"seq":seq}));
+    let out = s
+        .execute_control(ControlCommand::Work(decide.clone()))
+        .unwrap();
+    assert_eq!(out.value["applied"]["delivered_to"], "1");
+    assert!(out.value["applied"]["git_grant"].is_null());
+    assert!(out.wake.is_some());
+    let replay = s.execute_control(ControlCommand::Work(decide)).unwrap();
+    assert_eq!(replay.value, out.value);
+    assert!(replay.wake.is_none() && replay.events.is_empty());
+}
+
+#[test]
+fn revising_a_goal_invalidates_only_affected_deliveries() {
+    let f = Fixture::new();
+    f.db().execute("DELETE FROM project_members", []).unwrap();
+    let mut s = f.open();
+    automatic(&mut s, "a");
+    let first = write(&mut s, "a", goal());
+    let mut dependent = goal();
+    dependent["depends_on"] = json!([first["id"]]);
+    write(&mut s, "a", dependent);
+    write(&mut s, "a", goal());
+    for _ in 0..3 {
+        let job = internal(&mut s, W::Next);
+        complete(&mut s, &job, json!({"action":"submit","evidence":"done"}));
+        write(
+            &mut s,
+            "a",
+            json!({"action":"accept","id":job["order_id"],"note":"ok"}),
+        );
+    }
+    let revised = write(
+        &mut s,
+        "a",
+        json!({"action":"revise","id":first["id"],"outcome":"fix","acceptance":"retest"}),
+    );
+    assert_eq!(revised["affected"].as_array().unwrap().len(), 2);
+    let orders = user(&mut s, "a", json!({"action":"list"}))["orders"].clone();
+    assert_eq!(orders[0]["state"], "READY");
+    assert_eq!(orders[1]["state"], "LOCKED");
+    assert_eq!(orders[2]["state"], "ACCEPTED");
+}

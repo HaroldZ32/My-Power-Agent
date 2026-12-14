@@ -159,6 +159,17 @@ impl Channel {
             Err(_) => return failure("storage_error"),
         };
         if !authorized {
+            if let Some(mut response) =
+                self.control
+                    .scoped_run_call(agent, &provided_digest, &request)
+            {
+                if response["ok"] != false {
+                    response["ok"] = json!(true);
+                }
+                return response;
+            }
+        }
+        if !authorized {
             return failure("unauthorized");
         }
         if request["op"] == "whoami" {
@@ -594,6 +605,16 @@ async fn serve(
     let (admin_shutdown_tx, admin_shutdown_rx) = watch::channel(false);
     control_plane.attach_exec_manager(exec_manager.clone());
     control_plane.start_runtime(admin_shutdown_rx.clone());
+    let manager_watch = {
+        let cp = control_plane.clone();
+        let stop = admin_shutdown_rx.clone();
+        tokio::spawn(async move { cp.manager_watch(stop).await })
+    };
+    let work_task = {
+        let cp = control_plane.clone();
+        let stop = admin_shutdown_rx.clone();
+        tokio::spawn(async move { cp.run_work_scheduler(stop).await })
+    };
     let scheduler_task = memory.spawn_scheduler(admin_shutdown_rx.clone());
     let admin_unix_task = {
         let mem = memory.clone();
@@ -681,6 +702,8 @@ async fn serve(
     exec_manager.shutdown_all().await;
     clients.shutdown().await;
     exec_clients.shutdown().await;
+    let _ = manager_watch.await;
+    let _ = work_task.await;
     let _ = scheduler_task.await;
     let _ = admin_unix_task.await;
     if let Some((task, _)) = admin_http_task {

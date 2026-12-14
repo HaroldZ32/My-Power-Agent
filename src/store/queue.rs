@@ -8,6 +8,8 @@ pub struct WorkQueue {
     pub project_name: String,
     pub revision: i64,
     pub orders: Vec<WorkOrder>,
+    #[serde(default)]
+    pub workflow: Value,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -233,7 +235,10 @@ impl Store {
                 submission_id,
             });
         }
+        let workflow =
+            super::work::Board::load(&self.db, &project)?.view(&project, owner.unwrap_or("0"));
         Ok(json!(WorkQueue {
+            workflow,
             project_name: name.to_owned(),
             revision: plan.revision,
             orders

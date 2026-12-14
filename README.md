@@ -42,6 +42,8 @@ mpa_project watch --name demo
 
 Use `mpa_project --json queue --name demo` to inspect work order IDs, pending dependencies, assignment receipts, and acceptance evidence. A `READY` task still needs a Leader assignment.
 
+See the [work order and project desk guide](docs/workflows.md) for on-demand hosts, shared Agents, the Secretary and the optional Manager.
+
 For legacy static-roster single-channel usage:
 
 ```sh

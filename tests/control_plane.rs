@@ -2125,6 +2125,42 @@ async fn http_and_uds_rest_control_plane_bearer_auth_and_full_lifecycle() {
     assert_eq!(queue.revision, 0);
     assert!(queue.orders.is_empty());
 
+    let desk = reqwest::get(format!("{}/desk", daemon.http_url.trim_end_matches('/')))
+        .await
+        .unwrap();
+    assert!(desk.status().is_success());
+    assert!(desk.text().await.unwrap().contains("项目指挥台"));
+    let paired = unix
+        .director(json!({"action":"pair","project":"proj-rest","label":"tablet"}))
+        .await
+        .unwrap();
+    let device = AdminClient::connect_http(
+        &daemon.http_url,
+        Some(paired["token"].as_str().unwrap().to_owned()),
+    )
+    .unwrap();
+    let inbox = json!({"action":"inbox","project":"proj-rest"});
+    assert_eq!(
+        device.director(inbox.clone()).await.unwrap()["board"]["project"],
+        "proj-rest"
+    );
+    assert!(device
+        .director(json!({"action":"inbox","project":"other"}))
+        .await
+        .is_err());
+    assert!(device
+        .work("proj-rest", json!({"action":"list"}))
+        .await
+        .is_err());
+    assert!(device
+        .director(json!({"action":"pair","project":"proj-rest","label":"other"}))
+        .await
+        .is_err());
+    unix.director(json!({"action":"unpair","project":"proj-rest","label":"tablet"}))
+        .await
+        .unwrap();
+    assert!(device.director(inbox).await.is_err());
+
     let hire1 = http
         .hire_orchestrator_agent(&HireAgentRequest {
             agent_id: "1".into(),
