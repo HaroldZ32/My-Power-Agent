@@ -18,7 +18,7 @@ cd mpa-release
 export PATH="$HOME/.local/bin:$PATH"
 ```
 
-发布页有上述完整包后，也可用以下命令在线安装。脚本下载对应平台的预编译包，检查 SHA-256，失败时会停止。系统需要 `sh`、`curl`、`tar`、`sha256sum` 或 `shasum` 等基础工具。
+也可用以下命令在线安装。脚本下载对应平台最新的预编译包，检查 SHA-256，失败时会停止。系统需要 `sh`、`curl`、`tar`、`sha256sum` 或 `shasum` 等基础工具。
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/HaroldZ32/My-Power-Agent/main/install.sh | sh

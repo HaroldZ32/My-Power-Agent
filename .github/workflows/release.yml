@@ -3,6 +3,12 @@ name: Release
 on:
   push:
     tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing annotated release tag (vX.Y.Z)
+        required: true
+        type: string
 
 permissions:
   contents: read
@@ -10,24 +16,35 @@ permissions:
 jobs:
   validate-tag:
     runs-on: ubuntu-latest
+    outputs:
+      commit: ${{ steps.validate.outputs.commit }}
+      tag_object: ${{ steps.validate.outputs.tag_object }}
     steps:
       - uses: actions/checkout@v4
         with:
+          # An implicit checkout of a tag push can replace its tag object with the event SHA.
+          ref: refs/tags/${{ inputs.tag || github.ref_name }}
           fetch-depth: 0
       - name: Check tag provenance and versions
+        id: validate
         env:
-          TAG: ${{ github.ref_name }}
+          TAG: ${{ inputs.tag || github.ref_name }}
         shell: bash
         run: |
           set -euo pipefail
           [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
           [[ "$(git cat-file -t "refs/tags/$TAG")" == tag ]]
-          git merge-base --is-ancestor "refs/tags/$TAG" origin/main
+          commit="$(git rev-parse "refs/tags/$TAG^{commit}")"
+          [[ "$(git rev-parse HEAD)" == "$commit" ]]
+          [[ "$GITHUB_EVENT_NAME" != push || "$GITHUB_SHA" == "$commit" ]]
+          git merge-base --is-ancestor "$commit" origin/main
           cargo_version="$(cargo metadata --no-deps --locked --format-version 1 | jq -er '.packages[] | select(.name == "agent-channel").version')"
           codex_version="$(jq -er .version plugins/codex/.codex-plugin/plugin.json)"
           agy_version="$(jq -er .version plugins/agy/plugin.json)"
           pi_version="$(jq -er .version plugins/pi/package.json)"
           [[ "$TAG" == "v$cargo_version" && "$TAG" == "v$codex_version" && "$TAG" == "v$agy_version" && "$TAG" == "v$pi_version" ]]
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+          echo "tag_object=$(git rev-parse "refs/tags/$TAG")" >> "$GITHUB_OUTPUT"
 
   package:
     needs: validate-tag
@@ -38,7 +55,14 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.validate-tag.outputs.commit }}
+      - name: Install Rust
+        run: rustup toolchain install stable --profile minimal
       - name: Test release build
+        env:
+          TMPDIR: ${{ runner.os == 'macOS' && '/private/tmp' || '/tmp' }}
+          AGENT_CHANNEL_BIN: ${{ github.workspace }}/target/release/agent-channel
         run: cargo +stable test --locked --release
       - name: Build and package
         shell: bash
@@ -74,7 +98,7 @@ jobs:
           path: dist/*.tar.gz*
 
   draft:
-    needs: package
+    needs: [validate-tag, package]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -88,10 +112,12 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          TAG: ${{ github.ref_name }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+          TAG_OBJECT: ${{ needs.validate-tag.outputs.tag_object }}
         shell: bash
         run: |
           set -euo pipefail
+          [[ "$(gh api "repos/$GH_REPO/git/ref/tags/$TAG" --jq .object.sha)" == "$TAG_OBJECT" ]]
           if gh release view "$TAG" --json isDraft > release.json 2>/dev/null; then
             jq -e '.isDraft == true' release.json >/dev/null
             gh release upload "$TAG" dist/* --clobber
