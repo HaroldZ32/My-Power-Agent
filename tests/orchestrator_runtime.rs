@@ -1665,8 +1665,19 @@ async fn captain_wakeup_delivery_on_human_message_channel_and_answer() {
     .await
     .unwrap();
 
-    // Wait for initial Captain turns to complete
-    tokio::time::sleep(Duration::from_millis(80)).await;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while ["1", "2"].iter().any(|id| {
+            h.hooks
+                .registry()
+                .slot_state(id)
+                .unwrap()
+                .captain_turn_active
+        }) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("initial Captain turns did not complete");
 
     // 1. Human message -> Leader "1"
     h.cp.send_human_message("proj-wake", "req-h1", json!({"text": "Start sprint"}))
@@ -1700,26 +1711,29 @@ async fn captain_wakeup_delivery_on_human_message_channel_and_answer() {
         .await;
     assert_eq!(m_res["ok"], true);
 
-    tokio::time::sleep(Duration::from_millis(160)).await;
-    let prompts = ctrl.sent_prompts.lock().unwrap().clone();
-    assert!(
-        prompts.iter().any(|(_, p)| p.contains("human message")),
-        "missing human_message wakeup in {prompts:?}"
-    );
-    assert!(
-        prompts
-            .iter()
-            .any(|(_, p)| p.contains("peer message from agent 2")),
-        "missing agent_message wakeup in {prompts:?}"
-    );
-    assert!(
-        prompts.iter().any(|(_, p)| p.contains("q-wake-1")),
-        "missing question_answered wakeup in {prompts:?}"
-    );
-    assert!(
-        prompts.iter().any(|(_, p)| p.contains("m-wake-1")),
-        "missing meeting_created wakeup in {prompts:?}"
-    );
+    // The Leader handles three wakeups serially. Under load the peer's
+    // meeting notification can arrive before the Leader drains its queue.
+    let expected = [
+        "human message",
+        "peer message from agent 2",
+        "q-wake-1",
+        "m-wake-1",
+    ];
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        {
+            let prompts = ctrl.sent_prompts.lock().unwrap();
+            let missing = expected
+                .iter()
+                .find(|&&text| !prompts.iter().any(|(_, prompt)| prompt.contains(text)));
+            let Some(missing) = missing else { break };
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "missing wakeup {missing:?} in {prompts:?}"
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
 }
 
 #[tokio::test]
