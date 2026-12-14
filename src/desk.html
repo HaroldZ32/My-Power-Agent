@@ -34,10 +34,12 @@ small,summary,#status{color:#516969}summary{cursor:pointer}pre{font:13px/1.5 mon
 <div class="grid">
 <div>
 <section><h2>工单队列</h2><div id="orders">等待连接</div></section>
+<section><h2>跨项目问题</h2><div id="issues">等待连接</div></section>
 <section><h2>原始报告和请示</h2><div id="reports">等待连接</div></section>
 </div>
 <div>
 <section><h2>提案与决策</h2><div id="entries">等待连接</div></section>
+<section><h2>项目知识审核</h2><div id="knowledge">等待连接</div></section>
 <section><h2>操作记录</h2><div id="history">等待连接</div></section>
 </div>
 </div>
@@ -73,6 +75,22 @@ function render(data){
     if(o.result)node('p',o.result,row)
     details(row,o.id,o)
   })
+  list('issues',data.board.issues||[],(row,v)=>{
+    const next={caller:'调用方',provider:'提供方',0:'0 号协调',closed:'已结束'}
+    node('b',v.state+' · 第 '+v.round+' 轮',row)
+    node('p',v.actual||'关系已失效或未授权回执',row)
+    node('small','下一步 · '+(next[v.next]||v.next),row)
+    if(v.release)node('p',v.release.version+' · '+v.release.digest,row)
+    details(row,v.id,v)
+  })
+  list('knowledge',[...(data.reviews?.PENDING||[]),...(data.reviews?.NEEDS_REVIEW||[])],(row,d)=>{
+    node('b',d.entry.title+' · v'+d.revision,row)
+    node('small',' · '+d.state+' · Agent '+d.author,row)
+    if(d.current)node('p','原文　'+d.current.content,row)
+    node('p',d.entry.content,row)
+    node('small',d.reason||d.entry.basis,row)
+    details(row,'查看修订和来源',d)
+  })
   list('reports',[...data.questions,...data.reports.reverse()],(row,r)=>{
     node('b',r.prompt?'待答复 · '+r.agent:'报告 · '+r.sender,row)
     node('p',r.prompt||pretty(r.payload),row)
@@ -86,9 +104,10 @@ function render(data){
     if(item.status==='pending'){
       const group=node('div','',row,'row')
       for(const approve of [true,false]){
+        const scoped=approve && item.reply.operation?.action==='issue.authorize'
         const stale=approve && item.version!==data.board.version
-        const btn=node('button',stale?'版本已变更':approve?'批准此操作':'拒绝',group,approve?'primary':'')
-        btn.disabled=stale
+        const btn=node('button',scoped?'需跨项目审批':stale?'版本已变更':approve?'批准此操作':'拒绝',group,approve?'primary':'')
+        btn.disabled=stale||scoped
         btn.onclick=()=>run({action:'decide',seq:item.seq,approve})
       }
     }
@@ -136,7 +155,7 @@ async function run(op){
 el('connect').onsubmit=e=>{e.preventDefault();run()}
 for(const key of ['token','project'])el(key).oninput=()=>{
   pending=null
-  for(const name of ['orders','entries','reports','history'])el(name).textContent='等待连接'
+  for(const name of ['orders','entries','reports','history','issues','knowledge'])el(name).textContent='等待连接'
 }
 el('ask').onsubmit=e=>{
   e.preventDefault()

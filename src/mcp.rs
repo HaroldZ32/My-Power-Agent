@@ -697,6 +697,12 @@ pub async fn serve(directory: &Path) -> MainResult<()> {
                 Some("whoami" | "project_info" | "project_peers" | "project_plan")
             ) || (member && t["name"] == "mpa_git_sync")
         });
+        let id = json!({"type":"string","minLength":1,"maxLength":128});
+        available.extend([
+            tool("project_kb_search","Search approved knowledge of the current Run project. References only.",&[],json!({"relation":id,"query":{"type":"string","maxLength":1024},"module":id,"kind":id,"path":id,"state":id,"limit":{"type":"integer","minimum":1,"maximum":32},"offset":{"type":"integer","minimum":0}}),true),
+            tool("project_kb_get","Get a current project knowledge entry.",&["id"],json!({"relation":id,"id":id}),true),
+            tool("project_kb_history","Review accessible revisions of a project entry.",&["id"],json!({"relation":id,"id":id,"revision":{"type":"integer","minimum":1},"offset":{"type":"integer","minimum":0}}),true)
+        ]);
         if let Some(push) = available.iter_mut().find(|t| t["name"] == "mpa_git_sync") {
             push["inputSchema"] = json!({"type":"object","required":["action"],"additionalProperties":false,
                 "properties":{"action":{"type":"string","enum":["push"]},

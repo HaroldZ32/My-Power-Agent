@@ -44,6 +44,8 @@ mpa_project watch --name demo
 
 使用[外置工单和项目指挥台](docs/workflows.md)可启用按需宿主、多项目任职、秘书与可选总经理。
 
+参阅[项目知识与交接使用指南](docs/project-knowledge.zh-CN.md)和 [M10–M16 开发计划](docs/roadmap-m10-m16.zh-CN.md)。
+
 若使用传统静态 `--roster` 单通道模式，需要 Linux 或 macOS、Rust 工具链和 C 编译器（构建会编译内置 SQLite）。下面使用 OpenSSL 生成编号 1、2、3 的令牌，仅在首次部署时生成 roster。运行方分别向各实例注入自己的令牌。
 
 ```bash

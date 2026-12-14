@@ -1955,6 +1955,11 @@ for line in sys.stdin:
         assert call(op="whoami")["agent_id"]=="61"
         info=call(op="project_info")
         assert info["project_name"]=="cold" and info["is_leader"]
+        found=call(op="project_kb_search",query="callback")["items"]
+        assert len(found)==1
+        key=found[0]["id"]
+        assert call(op="project_kb_get",id=key)["items"][0]["entry"]["content"]=="once"
+        assert call(op="project_kb_history",id=key)["items"][0]["revision"]==1
         assert call(op="project_plan",action="queue")["project"]=="cold"
         assert call(op="project_plan",action="save")["error"]=="run_operation_denied"
         assert call(op="memory_list")["error"]=="run_operation_denied"
@@ -2028,6 +2033,11 @@ for line in sys.stdin:
     write(json!({"action":"enable"}));
     write(json!({"action":"join","agent":"61","harness":"codex"}));
     write(json!({"action":"leader","agent":"61"}));
+    let seed = json!({"action":"seed","entry":{"kind":"overview","title":"callback","content":"once","basis":"verified"},"request_id":"seed","version":3});
+    cli(
+        MPA_PROJECT_BIN,
+        &["knowledge", "--name", "cold", &seed.to_string()],
+    );
     for i in 1..=2 {
         let ask = json!({"action":"ask","project":"cold","text":format!("goal-{i}"),"request_id":format!("goal-{i}")});
         let proposal = director(ask.clone());

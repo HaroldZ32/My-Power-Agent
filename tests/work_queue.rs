@@ -750,3 +750,6 @@ fn leader_cannot_claim_a_commit_without_an_accepted_child() {
     assert_eq!(finished["state"], "FAILED");
     assert_eq!(finished["error"], "commit_not_from_accepted_child");
 }
+
+#[path = "work_queue/projects.rs"]
+mod projects;

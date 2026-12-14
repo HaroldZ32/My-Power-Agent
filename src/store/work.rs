@@ -2,6 +2,10 @@
 //! The caller identity is supplied by the transport, never taken from JSON.
 use super::*;
 mod director;
+mod issue;
+mod knowledge;
+pub(super) use knowledge::flush_index;
+mod relation;
 
 #[derive(Debug, Clone)]
 pub enum WorkCommand {
@@ -17,6 +21,11 @@ pub enum WorkCommand {
 
     User {
         project: String,
+        request: Value,
+    },
+    Knowledge {
+        run: String,
+        actor: String,
         request: Value,
     },
     Next,
@@ -69,10 +78,27 @@ struct Order {
     run: Option<String>,
     #[serde(default)]
     pending: bool,
+    #[serde(default)]
+    delivery_run: Option<String>,
+    #[serde(default)]
+    handover: Option<Value>,
+    #[serde(default)]
+    issues: BTreeSet<String>,
+    #[serde(default)]
+    issue_wait: bool,
+    #[serde(default)]
+    verifying: Option<Value>,
+    #[serde(default)]
+    observed: Value,
+    #[serde(skip)]
+    verification_blocked: bool,
 }
 
 pub(super) fn initialize(db: &Connection) -> rusqlite::Result<()> {
     director::initialize(db)?;
+    knowledge::initialize(db)?;
+    relation::initialize(db)?;
+    issue::initialize(db)?;
     db.execute_batch(
         "CREATE TABLE IF NOT EXISTS work_boards(
             project TEXT PRIMARY KEY REFERENCES projects(name) ON DELETE CASCADE,
@@ -89,7 +115,14 @@ pub(super) fn initialize(db: &Connection) -> rusqlite::Result<()> {
             result TEXT, ended_ms INTEGER);
          CREATE UNIQUE INDEX IF NOT EXISTS work_active ON work_runs(owner) WHERE ended_ms IS NULL;
          CREATE INDEX IF NOT EXISTS work_history ON work_log(project,seq);
-         CREATE INDEX IF NOT EXISTS work_rotation ON work_runs(owner,project,started_ms);",
+         CREATE INDEX IF NOT EXISTS work_rotation ON work_runs(owner,project,started_ms);
+         CREATE TRIGGER IF NOT EXISTS preserve_issue_locks BEFORE UPDATE ON work_boards
+         WHEN EXISTS(SELECT 1 FROM json_each(old.body,'$.orders') o, json_each(o.value,'$.issues') i
+             JOIN project_issues v ON v.id=i.value
+             WHERE json_extract(v.body,'$.state') NOT IN ('RESOLVED','RISK_ACCEPTED')
+             AND NOT EXISTS(SELECT 1 FROM json_each(new.body,'$.orders') n,json_each(n.value,'$.issues') j
+                 WHERE json_extract(n.value,'$.id')=json_extract(o.value,'$.id') AND j.value=i.value))
+         BEGIN SELECT RAISE(ABORT,'unresolved_issue_lock'); END;",
     )
 }
 
@@ -138,6 +171,9 @@ impl Board {
                 .collect();
         }
         for o in &mut board.orders {
+            if o.verifying.is_some() && !matches!(o.state.as_str(), "CANCELLED" | "ACCEPTED") {
+                o.verification_blocked = issue::verification(db, &project.name, o)?.is_none();
+            }
             if o.parent.is_none() && !matches!(o.state.as_str(), "ACCEPTED" | "CANCELLED") {
                 o.owner = board.leader.clone().unwrap_or_default();
             }
@@ -180,7 +216,10 @@ impl Board {
         self.leader.as_deref() == Some(actor)
     }
     fn blockers(&self, o: &Order, project: &ProjectRecord) -> Vec<String> {
-        let mut b = vec![];
+        let mut b: Vec<_> = o.issues.iter().map(|id| format!("issue:{id}")).collect();
+        if o.verification_blocked {
+            b.push("verification_requires_coordination".into());
+        }
         if project.status != "active" {
             b.push(format!("project_{}", project.status));
         }
@@ -271,6 +310,12 @@ impl Board {
                 }))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
+        let scope = knowledge::uid(db, &p.name)?;
+        view["instance"] = json!(scope);
+        if self.enabled {
+            view["issues"] = json!(issue::list(db, &scope)?);
+            view["relations"] = json!(relation::list(db, &scope)?);
+        }
         view["active_runs"] = json!(runs);
         Ok(view)
     }
@@ -324,7 +369,7 @@ impl Board {
             }
             (owner.to_owned(), Some(pid.to_owned()))
         } else {
-            if actor != "0" || r.get("owner").is_some() {
+            if (actor != "0" && !actor.starts_with("manager:")) || r.get("owner").is_some() {
                 return invalid("only_user_can_issue_goal");
             }
             (leader, None)
@@ -381,6 +426,13 @@ impl Board {
             version: 1,
             run: None,
             pending: false,
+            delivery_run: None,
+            handover: None,
+            issues: BTreeSet::new(),
+            issue_wait: false,
+            verifying: None,
+            observed: Value::Null,
+            verification_blocked: false,
         });
         Ok(id)
     }
@@ -491,6 +543,17 @@ impl Board {
                             self.leader = None;
                         }
                         self.seats.remove(id);
+                        let mut roots = BTreeSet::new();
+                        for o in &self.orders {
+                            if o.owner == id
+                                && !matches!(o.state.as_str(), "ACCEPTED" | "CANCELLED")
+                            {
+                                roots.extend(o.parent.clone());
+                            }
+                        }
+                        for root in roots {
+                            self.wake_parent(&root);
+                        }
                     } else {
                         self.leader = Some(id.into());
                         for o in &mut self.orders {
@@ -533,6 +596,9 @@ impl Board {
         let owner = actor == o.owner;
         if o.run.is_some() {
             return conflict("active_work_run");
+        }
+        if !o.issues.is_empty() && matches!(op, "accept" | "answer") {
+            return conflict("issue_locked");
         }
         if op == "revise" && manager {
             return self.revise(i, r);
@@ -584,7 +650,22 @@ impl Board {
             "approve" if user && o.state == "READY" => o.approval = false,
             "start" if owner && o.state == "READY" => o.state = "RUNNING".into(),
             "submit" if owner && o.state == "RUNNING" => {
-                o.state = "SUBMITTED".into();
+                if o.verifying.is_some() {
+                    let v = &r["observed"];
+                    field(v, "version")?;
+                    field(v, "digest")?;
+                    if !v["passed"].is_boolean() {
+                        return invalid("verification_result_required");
+                    }
+                    o.observed =
+                        json!({"version":v["version"],"digest":v["digest"],"passed":v["passed"]});
+                }
+                o.state = if o.issues.is_empty() {
+                    "SUBMITTED"
+                } else {
+                    "READY"
+                }
+                .into();
                 o.result = Some(field(r, "evidence")?.into());
                 o.commit = match r.get("commit") {
                     None | Some(Value::Null) => None,
@@ -623,6 +704,12 @@ impl Board {
                 }
             }
             "reassign" if manager && o.parent.is_some() && o.state != "RUNNING" => {
+                if o.handover.is_none() {
+                    o.handover = Some(
+                        json!({"author":o.owner,"progress":o.result,"commit":o.commit,"blocker":o.note,
+                        "remaining":"Unknown. Inspect the prior workspace and verify any unsynced changes before resuming."}),
+                    );
+                }
                 o.owner = field(r, "owner")?.into();
                 o.state = "READY".into();
                 o.result = None;
@@ -684,6 +771,49 @@ impl Store {
             return invalid("agent_not_in_project");
         }
         let action = field(req, "action")?;
+        if action.starts_with("issue.") || action.starts_with("relation.") {
+            if actor != "0" || !b.enabled {
+                return invalid("requires_work_project");
+            }
+            let scope = knowledge::uid(&tx, project)?;
+            if action == "issue.history" {
+                return Ok(ControlOutcome::plain(issue::history(&tx, &scope, req)?));
+            }
+            if action == "issue.list" {
+                return Ok(ControlOutcome::plain(
+                    json!({"items":issue::list(&tx,&scope)?,"version":b.version}),
+                ));
+            }
+            if action == "relation.list" {
+                return Ok(ControlOutcome::plain(
+                    json!({"items":relation::list(&tx,&scope)?,"version":b.version}),
+                ));
+            }
+            if p.status != "active"
+                && !matches!(action, "issue.cancel" | "issue.risk" | "relation.revoke")
+            {
+                return conflict("project_not_active");
+            }
+        }
+        if action.starts_with("knowledge.") {
+            if actor != "0" || !b.enabled {
+                return invalid("requires_work_project");
+            }
+            if matches!(
+                action,
+                "knowledge.search" | "knowledge.get" | "knowledge.history"
+            ) {
+                return Ok(ControlOutcome::plain(knowledge::read(
+                    &tx, &p, &b, actor, req,
+                )?));
+            }
+            if action == "knowledge.preview" {
+                let o = &b.orders[b.index(field(req, "id")?)?];
+                return Ok(ControlOutcome::plain(knowledge::briefing(
+                    &tx, &p, &b, o, false,
+                )?));
+            }
+        }
         if action == "list" {
             let view = if actor == "0" {
                 b.user_view(&tx, &p)?
@@ -728,12 +858,33 @@ impl Store {
             return invalid("only_leader_can_delegate");
         }
         let before = b.resident_targets(&p);
-        let mut result = b.apply(&p, actor, req)?;
+        let mut result = if action.starts_with("knowledge.") {
+            knowledge::edit(&tx, &p, &b, actor, req)?
+        } else if action.starts_with("relation.") {
+            relation::edit(&tx, &p, actor, req)?
+        } else if action.starts_with("issue.") {
+            issue::edit(&tx, &p, &mut b, actor, req, None)?
+        } else {
+            b.apply(&p, actor, req)?
+        };
+        knowledge::after_action(&tx, &p, &b, req)?;
+        if action == "revise" && issue::cyclic(&tx, &p, &b)? {
+            return conflict("circular_wait");
+        }
+        if matches!(action, "leave" | "leader") {
+            tx.execute(
+                "DELETE FROM kb_seen WHERE uid=? AND owner=?",
+                params![knowledge::uid(&tx, project)?, field(req, "agent")?],
+            )?;
+        }
         b.version += 1;
         result["version"] = json!(b.version);
         b.save(&tx, project)?;
         log(&tx, project, actor, key, req, &result)?;
         tx.commit()?;
+        if matches!(action, "knowledge.seed" | "knowledge.reindex") {
+            flush_index(&self.db);
+        }
         Ok(b.notify(&p, before, result))
     }
 
@@ -806,9 +957,14 @@ impl Store {
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             rows
         };
-        let result = json!({"order_id":o.id,"skills":skills,"created_ms":p.created_ms,"run":run,"project":p.name,"hub":p.hub_git_path,"owner":o.owner,
+        let knowledge = knowledge::briefing(&tx, &p, &b, o, true)?;
+        let mut result = json!({"knowledge":knowledge,"memory_key":knowledge::memory_key(&tx,&p.name)?,"order_id":o.id,"skills":skills,"created_ms":p.created_ms,"run":run,"project":p.name,"hub":p.hub_git_path,"owner":o.owner,
             "seat":b.seats[&o.owner],"leader":b.leader(&o.owner),"order":o,"dependencies":dependencies,
             "board":b.view(&p,&o.owner)});
+        if o.verifying.is_some() {
+            result["order"]["verifying"] = issue::verification(&tx, &p.name, o)?
+                .ok_or_else(|| Error::Conflict("verification_requires_coordination".into()))?;
+        }
         log(
             &tx,
             &p.name,
@@ -842,7 +998,17 @@ impl Store {
         if p.status == "paused" {
             completion_project.status = "active".into();
         }
-        let decision = candidate.complete(&completion_project, &actor, &id, &reply);
+        tx.execute_batch("SAVEPOINT completion")?;
+        let decision = candidate
+            .complete(&tx, &completion_project, &actor, &id, &reply)
+            .and_then(|()| knowledge::capture(&tx, &p, &mut candidate.orders[i], run, &reply));
+        if let Err(e @ Error::Storage(_)) = decision {
+            return Err(e);
+        }
+        if decision.is_err() {
+            tx.execute_batch("ROLLBACK TO completion")?;
+        }
+        tx.execute_batch("RELEASE completion")?;
         let mut res = match decision {
             Ok(()) => {
                 b = candidate;
@@ -877,15 +1043,22 @@ impl Store {
             "UPDATE work_runs SET ended_ms=? WHERE id=?",
             params![now_ms(), run],
         )?;
+        let mut audit = reply.clone();
+        if let Some(fields) = audit.as_object_mut() {
+            fields.remove("handoff");
+        }
         log(
             &tx,
             &project,
             &actor,
             &format!("internal:finish-{run}"),
-            &reply,
+            &audit,
             &res,
         )?;
         tx.commit()?;
+        if reply.get("knowledge").is_some() {
+            flush_index(&self.db);
+        }
         Ok(changed(&project, res))
     }
 
@@ -901,6 +1074,33 @@ impl Store {
                 device,
             } => self.director(&request, generated, device.as_deref()),
             WorkCommand::User { project, request } => self.work_request(&project, "0", &request),
+            WorkCommand::Knowledge {
+                run,
+                actor,
+                request,
+            } => {
+                let project:String=self.db.query_row("SELECT project FROM work_runs WHERE id=? AND owner=? AND result IS NULL AND ended_ms IS NULL",
+                    params![run,actor],|row|row.get(0)).optional()?.ok_or_else(||Error::Conflict("stale_run".into()))?;
+                let p = Self::query_project(&self.db, &project)?
+                    .ok_or_else(|| Error::NotFound("project_not_found".into()))?;
+                let b = Board::load(&self.db, &p)?;
+                if !b.enabled
+                    || !b.seats.contains_key(&actor)
+                    || !matches!(p.status.as_str(), "active" | "paused")
+                {
+                    return conflict("stale_run");
+                }
+                let mut r = request;
+                r["action"] = match field(&r, "op")? {
+                    "project_kb_search" => json!("knowledge.search"),
+                    "project_kb_get" => json!("knowledge.get"),
+                    "project_kb_history" => json!("knowledge.history"),
+                    _ => return invalid("run_operation_denied"),
+                };
+                Ok(ControlOutcome::plain(knowledge::read(
+                    &self.db, &p, &b, &actor, &r,
+                )?))
+            }
             WorkCommand::Next => self.next_work(),
             WorkCommand::Active { run } => {
                 let active: bool = self.db.query_row(
@@ -927,13 +1127,13 @@ impl Store {
                     [json!({"error":"interrupted; inspect workspace before retry"}).to_string()],
                 )?;
                 let mut stmt = self.db.prepare(
-                    "SELECT id,owner,project,result,(SELECT created_ms FROM projects WHERE name=project),order_id FROM work_runs WHERE ended_ms IS NULL",
+                    "SELECT id,owner,project,result,(SELECT created_ms FROM projects WHERE name=project),order_id,(SELECT memory_key FROM project_instances i WHERE i.project=work_runs.project) FROM work_runs WHERE ended_ms IS NULL",
                 )?;
                 let rows = stmt
                     .query_map([], |r| {
                         Ok(
                             json!({"run":r.get::<_,String>(0)?,"owner":r.get::<_,String>(1)?,
-                    "project":r.get::<_,String>(2)?,"reply":stored_json(r.get(3)?)?,"created_ms":r.get::<_,i64>(4)?,"order_id":r.get::<_,String>(5)?}),
+                    "project":r.get::<_,String>(2)?,"reply":stored_json(r.get(3)?)?,"created_ms":r.get::<_,i64>(4)?,"order_id":r.get::<_,String>(5)?,"memory_key":r.get::<_,String>(6)?}),
                         )
                     })?
                     .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -946,18 +1146,48 @@ impl Store {
 impl Board {
     // The host can act only on this Run and its own children. Reject the
     // entire batch on any invalid operation, including attempts to self-review.
-    fn complete(&mut self, p: &ProjectRecord, actor: &str, id: &str, reply: &Value) -> Result<()> {
+    fn complete(
+        &mut self,
+        db: &Connection,
+        p: &ProjectRecord,
+        actor: &str,
+        id: &str,
+        reply: &Value,
+    ) -> Result<()> {
         if reply.get("actions").is_some_and(|a| !a.is_array()) {
             return invalid("invalid_leader_actions");
         }
         if let Some(actions) = reply["actions"].as_array() {
-            if (!self.leader(actor) && !actions.is_empty()) || actions.len() > 128 {
+            if (!self.leader(actor)
+                && actions.iter().any(|a| {
+                    !matches!(
+                        a["action"].as_str(),
+                        Some("knowledge.submit" | "knowledge.flag")
+                    )
+                }))
+                || actions.len() > 128
+            {
                 return invalid("invalid_leader_actions");
             }
             let mut refs = BTreeMap::new();
             for a in actions {
                 let mut a = a.clone();
                 let op = field(&a, "action")?.to_owned();
+                if op.starts_with("issue.") {
+                    if let Some(target) = a["order"].as_str().and_then(|k| refs.get(k)) {
+                        a["order"] = Value::clone(target);
+                    }
+                    issue::edit(db, p, self, actor, &a, Some(id))?;
+                    continue;
+                }
+                if op == "relation.publish" {
+                    relation::edit(db, p, actor, &a)?;
+                    continue;
+                }
+                if op.starts_with("knowledge.") {
+                    knowledge::edit(db, p, self, actor, &a)?;
+                    continue;
+                }
                 if op == "create" {
                     a["parent"] = json!(id);
                     if let Some(deps) = a.get_mut("depends_on").and_then(Value::as_array_mut) {
@@ -988,6 +1218,10 @@ impl Board {
                     }
                 }
                 let res = self.apply(p, actor, &a)?;
+                knowledge::after_action(db, p, self, &a)?;
+                if op == "revise" && issue::cyclic(db, p, self)? {
+                    return conflict("circular_wait");
+                }
                 if let Some(k) = a["ref"].as_str() {
                     if k.starts_with("WO-")
                         || refs.insert(k.to_owned(), res["id"].clone()).is_some()
