@@ -1288,7 +1288,7 @@ async fn watchdog_two_level_recovery_backoff_resume_and_cold_fallback() {
 async fn watchdog_leader_exhaustion_alert_and_peer_human_gate() {
     let cfg = WatchdogConfig::default()
         .with_tick_interval(Duration::from_millis(25))
-        .with_stale_timeout(Duration::from_millis(100))
+        .with_stale_timeout(Duration::from_millis(750))
         .with_base_backoff(Duration::from_millis(15))
         .with_max_retries(2);
     let h = RuntimeTestHarness::start("leader-deg", cfg, false).await;
@@ -1302,56 +1302,55 @@ async fn watchdog_leader_exhaustion_alert_and_peer_human_gate() {
         .unwrap();
     h.cp.spawn_agent("1", "Leader").await.unwrap();
     h.cp.spawn_agent("2", "Peer").await.unwrap();
-    ctrl.behavior.lock().unwrap().auto_complete_initial = true;
-    let hired1 =
-        h.cp.hire_agent(HireAgentRequest {
-            agent_id: "1".into(),
-            project_name: "proj-deg".into(),
-            harness: HarnessKind::Pi,
-            is_leader: true,
-            role: "leader".into(),
-            model: Some("m1".into()),
-            sub_model: Some("m2".into()),
-        })
-        .await
-        .unwrap();
-    h.cp.hire_agent(HireAgentRequest {
-        agent_id: "2".into(),
-        project_name: "proj-deg".into(),
-        harness: HarnessKind::Pi,
-        is_leader: false,
-        role: "peer".into(),
-        model: Some("m1".into()),
-        sub_model: Some("m2".into()),
-    })
-    .await
-    .unwrap();
-
-    // Ensure both Captain initial turns finish and become idle before injecting failures,
-    // so Peer "2" does not enter watchdog recovery alongside Leader "1".
-    let idle_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-    loop {
-        let a1_idle = h.cp.get_agent("1").await.unwrap().lifecycle_status == "idle"
-            && !h
+    // Finish each initial turn after its session is registered. Hiring the
+    // peer can run Git long enough to stall a still-active leader on CI.
+    async fn hire_idle(
+        h: &RuntimeTestHarness,
+        ctrl: &MockHostController,
+        id: &str,
+        is_leader: bool,
+    ) -> PathBuf {
+        let hired =
+            h.cp.hire_agent(HireAgentRequest {
+                agent_id: id.into(),
+                project_name: "proj-deg".into(),
+                harness: HarnessKind::Pi,
+                is_leader,
+                role: if is_leader { "leader" } else { "peer" }.into(),
+                model: Some("m1".into()),
+                sub_model: Some("m2".into()),
+            })
+            .await
+            .unwrap();
+        let sid = hired.agent.host_session_id.unwrap();
+        ctrl.latest_host(HostRole::Captain)
+            .unwrap()
+            .emit(HostEvent::Completed {
+                external_session_id: Some(format!("ext-{sid}")),
+                session_id: sid,
+                output: "initial completed".into(),
+            });
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            let status = h.cp.get_agent(id).await.unwrap().lifecycle_status;
+            let idle = h
                 .hooks
                 .registry()
-                .slot_state("1")
-                .is_some_and(|s| s.captain_turn_active);
-        let a2_idle = h.cp.get_agent("2").await.unwrap().lifecycle_status == "idle"
-            && !h
-                .hooks
-                .registry()
-                .slot_state("2")
-                .is_some_and(|s| s.captain_turn_active);
-        if a1_idle && a2_idle {
-            break;
+                .slot_state(id)
+                .is_some_and(|s| !s.captain_turn_active);
+            if status == "idle" && idle {
+                return hired.workspace_path;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "Captain {id} did not finish initialization ({status}, idle slot: {idle})"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        assert!(
-            tokio::time::Instant::now() < idle_deadline,
-            "timed out waiting for initial Captain turns to become idle"
-        );
-        tokio::time::sleep(Duration::from_millis(10)).await;
     }
+    let leader_workspace = hire_idle(&h, &ctrl, "1", true).await;
+    hire_idle(&h, &ctrl, "2", false).await;
+    assert!(ctrl.resumed_calls.lock().unwrap().is_empty());
 
     // While Leader is healthy, Peer "2" gets only_leader_can_*
     let peer_ask_healthy = h
@@ -1389,7 +1388,6 @@ async fn watchdog_leader_exhaustion_alert_and_peer_human_gate() {
     let mut eb_rx = h.cp.subscribe_events();
     {
         let mut b = ctrl.behavior.lock().unwrap();
-        b.auto_complete_initial = false;
         b.fail_resume_session = true;
         b.fail_cold_after_cancel = true;
     }
@@ -1399,7 +1397,7 @@ async fn watchdog_leader_exhaustion_alert_and_peer_human_gate() {
         .await;
     // Wait for stale + 2 retries exhaustion
     let mut saw_leader_degraded = false;
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
     while tokio::time::Instant::now() < deadline {
         match tokio::time::timeout(Duration::from_millis(100), eb_rx.recv()).await {
             Ok(Ok(ProjectEvent { kind, payload, .. })) if kind == "leader_degraded" => {
@@ -1423,7 +1421,7 @@ async fn watchdog_leader_exhaustion_alert_and_peer_human_gate() {
     let proj_after = h.cp.get_project("proj-deg").await.unwrap();
     assert_eq!(proj_after.leader_id.as_deref(), Some("1"));
     // Git worktree & MemOS preserved
-    assert!(hired1.workspace_path.exists());
+    assert!(leader_workspace.exists());
     assert!(h.ws.memory_dir().join("agents/1/memory.sqlite3").exists());
     let mem_search =
         h.cp.memory()
