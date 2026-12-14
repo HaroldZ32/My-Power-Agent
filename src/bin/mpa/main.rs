@@ -3,7 +3,7 @@ mod install;
 
 use agent_channel::{
     admin_client::AdminClient,
-    cli_common::{on_path, use_runtime, GlobalCliOptions, TOOLS},
+    cli_common::{on_path, use_runtime, GlobalCliOptions},
     orchestrator::{
         ensure_harness_binary_available, inspect_git_workspace, is_host_mode_off_env, HarnessKind,
     },
@@ -31,8 +31,7 @@ fn guide() {
     println!(
         r#"My-Power-Agent · 在要协作的 Git 仓库里运行
 
-  mpa demo               在当前目录新建 mpa-demo 示例，完成组队并排入第一张任务
-  mpa pi                 打开 Pi，输入 /login 登录模型服务
+  mpa demo               在当前目录新建 mpa-demo 示例和本地工单队列，无需 AI 工具
   mpa git status         使用 Git 查看工作区
 
   1  mpa doctor          检查仓库、Git 和可用的 AI 工具
@@ -153,7 +152,8 @@ fn doctor(opts: &GlobalCliOptions) -> Result<()> {
         if let Err(err) = &repo {
             println!("提示  {err}");
         }
-        return Err(NO_TOOL.into());
+        println!("本地模式 · 可以运行 mpa demo 试用项目和队列。{NO_TOOL}");
+        return repo;
     }
     repo?;
     println!("下一步  新项目请选一个工具执行上面的 mpa init 命令。已有项目请运行 mpa status。");
@@ -311,27 +311,16 @@ fn show(name: &str, board: &Value) {
                 println!("  如需答复  mpa answer {id} \"答复内容\"")
             }
             "FAILED" => {
-                if board["seats"][text(&order["owner"])]["harness"] == "pi" {
-                    println!("  用 mpa pi 检查 /login 和 /model 设置。");
-                }
                 println!("  检查工作区后重试  mpa retry {id}");
             }
             _ => {}
         }
     }
     if board["leader"].is_null() {
-        println!("请运行 mpa init 完成组队。");
+        println!("本地队列已就绪，尚未组队。运行 mpa doctor 查看可用工具，再用 mpa init 组队。");
     } else if auto {
         println!("停止领取新任务  mpa stop");
     } else if orders.iter().any(|o| o["state"] == "READY") {
-        if board["seats"]
-            .as_object()
-            .unwrap()
-            .values()
-            .any(|s| s["harness"] == "pi")
-        {
-            println!("首次使用 Pi 请运行 mpa pi，用 /login 登录并用 /model 选择模型。");
-        }
         println!("{COST}\n  mpa start");
     } else if orders.is_empty()
         || orders
@@ -380,11 +369,16 @@ async fn project(args: &[&str], opts: &GlobalCliOptions) -> Result<()> {
         }
         println!("项目已存在，沿用原有团队。");
     } else {
+        if args[0] == "status" {
+            show(&name, &board);
+            return Ok(());
+        }
+        if board["leader"].is_null() && matches!(args[0], "task" | "start") {
+            return Err(
+                "项目尚未组队。请先用 mpa doctor 查看可用工具，再用 mpa init 组队。".into(),
+            );
+        }
         let request = match args {
-            ["status"] => {
-                show(&name, &board);
-                return Ok(());
-            }
             ["task", outcome] => {
                 json!({"action":"create","outcome":outcome,"scope":"project","acceptance":"满足任务中列出的要求，提供可复核的依据、验证结果及未解决的问题。"})
             }
@@ -408,11 +402,6 @@ async fn project(args: &[&str], opts: &GlobalCliOptions) -> Result<()> {
 
 async fn demo() -> Result<()> {
     // Only initialise a freshly created directory. Never snapshot the user's files.
-    let kind = if detected().contains(&HarnessKind::Pi) {
-        HarnessKind::Pi
-    } else {
-        choose(None)?
-    };
     if !on_path("git") {
         return Err("示例需要 Git，请使用包含运行环境的 Linux 发布包。".into());
     }
@@ -451,35 +440,18 @@ async fn demo() -> Result<()> {
     )
     .map_err(|e| e.to_string())?;
     agent_channel::orchestrator::ensure_project_git_ready(&root, true)?;
-    env::set_current_dir(&root).map_err(|e| e.to_string())?;
-    project(&["init", kind.as_str()], &opts).await?;
-    project(
-        &[
-            "task",
-            "只读查看 README.md，引用文件中的一句原文，说明这个示例的用途。",
-        ],
-        &opts,
-    )
-    .await?;
-    println!("示例已就绪，未调用模型。下一步\n  cd mpa-demo\n  mpa status");
+    let client = opts.connect_client().await?;
+    let name = project_name(&root, &client.list_projects().await?);
+    client.create_project(&name, &root, false).await?;
+    let mut board = read_board(&client, &name).await?;
+    edit(&client, &name, &mut board, json!({"action":"enable"})).await?;
+    println!("本地项目 {name} 和工单队列已创建。未绑定 AI 工具。下一步\n  cd mpa-demo\n  mpa status\n  mpa doctor");
     Ok(())
 }
 
 async fn run(args: &[&str]) -> Result<()> {
     match args {
         ["demo"] => demo().await?,
-        ["pi", tail @ ..] => {
-            let path = ensure_harness_binary_available(HarnessKind::Pi)?;
-            let mut cmd = match env::var_os("MPA_NODE_BIN") {
-                Some(node) if path == home()?.join(TOOLS).join("bin/pi") => {
-                    let mut cmd = Command::new(node);
-                    cmd.arg(path);
-                    cmd
-                }
-                _ => Command::new(path),
-            };
-            return Err(cmd.args(tail).exec().to_string());
-        }
         ["git", tail @ ..] => return Err(Command::new("git").args(tail).exec().to_string()),
         [] | ["--help" | "-h" | "help"] => guide(),
         ["--version" | "-V"] => println!("mpa {}", env!("CARGO_PKG_VERSION")),

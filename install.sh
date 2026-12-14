@@ -39,7 +39,7 @@ check_only() {
       printf '[ ] %s not found\n' "$tool"
     fi
   done
-  echo 'Linux x86_64 release includes Git, Node and Pi. No Rust, python3 or jq required.'
+  echo 'Linux x86_64 release includes Git and Node. AI clients are installed separately. No Rust, python3 or jq required.'
 }
 
 download() {

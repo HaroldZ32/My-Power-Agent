@@ -6,7 +6,7 @@ Give a team a goal in plain language. A leader delegates work, members work in t
 
 ## Install
 
-The **Linux x86_64** release includes Git for local repositories, Node and Pi. It runs on a clean Debian 12 slim or Ubuntu 24.04 image without a compiler, package manager, Python or a preinstalled AI client. The macOS package requires Git and a configured AI client.
+The **Linux x86_64** release includes Git for local repositories and Node. It runs on a clean Debian 12 slim or Ubuntu 24.04 image without a compiler, package manager, Python or a preinstalled AI client. The macOS package requires Git and the appropriate runtime. All AI clients are installed separately by the user.
 
 Download the binary archive for your platform from [Releases](https://github.com/HaroldZ32/My-Power-Agent/releases). On Linux, run the following from your downloads directory.
 
@@ -36,11 +36,19 @@ cd mpa-demo
 mpa status
 ```
 
-The demo creates a new sample repository and queues a read-only request about its README. Look for two agents and a **READY** order with a `WO-` ID. If the directory already exists, enter it and run `mpa status`.
+The demo creates a sample repository, starts the local service and sets up an empty queue. No AI client is selected. If the directory already exists, enter it and run `mpa status`.
 
-## Run the task
+## Connect your own AI client
 
-Open `mpa pi` and enter `/login` to connect your model provider. Use `/model` to choose a model and Ctrl+S to save the default. Exit with `/quit`. Skip this step if Pi is already configured.
+Install and sign in to one of `codex`, `dsh`, `agy` or `pi`. Run `mpa doctor` to see which clients are available. With a single client you can use the commands below. With several, specify your choice, for example `mpa init codex`.
+
+```sh
+mpa init
+mpa task "Read README.md and explain the sample with one exact quote. Leave all files unchanged."
+mpa status
+```
+
+Look for two agents and a **READY** order with a `WO-` ID.
 
 **Starting execution sends task context to your provider and may incur charges.** This setting also applies to future tasks until you run `mpa stop`. Only enable it in trusted projects.
 

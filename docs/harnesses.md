@@ -20,7 +20,7 @@
 ./install.sh --from-source --no-plugins
 ```
 
-`./install.sh` 从源码目录运行时默认下载预编译包。在解压目录中直接使用同目录下的二进制文件。安装器不再调用 Python、Node 或 jq 编辑配置。Linux 完整包把托管项目使用的 Git、Node 和 Pi 放到 `~/.local/share/my-power-agent/tools`，不会在全局路径安装这些命令。用 `mpa git` 和 `mpa pi` 调用它们。
+`./install.sh` 从源码目录运行时默认下载预编译包。在解压目录中直接使用同目录下的二进制文件。安装器不再调用 Python、Node 或 jq 编辑配置。Linux 完整包把托管项目使用的 Git 和 Node 放到 `~/.local/share/my-power-agent/tools/base`，不会在全局路径安装这些命令。用 `mpa git` 调用本地 Git。包中仅提供各客户端的适配插件，客户端本身由用户安装和登录。
 
 常用 CLI 参数与环境变量覆盖：
 

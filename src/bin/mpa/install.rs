@@ -278,24 +278,20 @@ fn copy_tree(src: &Path, dest: &Path) -> io::Result<()> {
 fn runtime(src: &Path, home: &Path) -> io::Result<()> {
     let dir = home.join(TOOLS);
     let bin = dir.join("bin");
-    for path in [
-        "bin/git",
-        "bin/node",
-        "node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js",
-    ] {
-        if !executable(&src.join(path)) {
-            return Err(io::Error::other(format!("missing runtime/{path}")));
+    for name in ["git", "node"] {
+        let path = src.join("bin").join(name);
+        if !executable(&path) {
+            return Err(io::Error::other(format!("missing runtime/bin/{name}")));
         }
+        write_file(&bin.join(name), fs::File::open(path)?, 0o755)?;
     }
-    copy_tree(src, &dir)?;
-    for (name, target) in [
-        ("git-upload-pack", "git"),
-        ("git-receive-pack", "git"),
-        (
-            "pi",
-            "../node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js",
-        ),
-    ] {
+    let certs = "ca-certificates.crt";
+    write_file(&dir.join(certs), fs::File::open(src.join(certs))?, 0o644)?;
+    for path in ["licenses", "templates"] {
+        copy_tree(&src.join(path), &dir.join(path))?;
+    }
+    for name in ["git-upload-pack", "git-receive-pack"] {
+        let target = "git";
         let link = bin.join(name);
         if fs::read_link(&link).as_deref().ok() != Some(Path::new(target)) {
             std::os::unix::fs::symlink(target, &link)?;
@@ -316,7 +312,7 @@ fn install(prefix: &Path, bin: &Path, home: &Path) -> io::Result<()> {
         }
     }
     let runtime_dir = src.join("runtime");
-    if runtime_dir.join("package.json").is_file() {
+    if runtime_dir.join("bin/git").is_file() {
         runtime(&runtime_dir, home)?;
     }
     for name in BINS {
@@ -399,10 +395,9 @@ pub fn run(mut args: &[&str]) -> super::Result<()> {
         })?;
         println!("已配置 {} 日常插件", tool.as_str());
     }
-    if home.join(TOOLS).join("bin/pi").is_file() {
-        println!("已内置 Git、Node 和 Pi。无需账号即可试用\n  mpa demo\n  cd mpa-demo\n  mpa status\n执行真实任务前运行 mpa pi，用 /login 登录，用 /model 选择模型。");
-    } else if tools.is_empty() {
-        println!("尚未检测到 AI 工具，请先安装并登录 codex、dsh、agy 或 pi 中的一个。");
+    println!("无需 AI 工具即可试用本地项目\n  mpa demo\n  cd mpa-demo\n  mpa status");
+    if tools.is_empty() {
+        println!("执行 AI 任务时，请自行安装并登录 codex、dsh、agy 或 pi 中的一个。");
     }
     println!(
         "已有 Git 仓库可进入仓库运行 mpa doctor，再按提示运行 mpa init。运行 mpa 查看完整用法。"

@@ -155,7 +155,7 @@ pub fn require_flag<'a>(val: Option<&'a str>, flag: &str) -> Result<&'a str, Str
         .ok_or_else(|| format!("missing required option {flag}"))
 }
 
-pub const TOOLS: &str = ".local/share/my-power-agent/tools";
+pub const TOOLS: &str = ".local/share/my-power-agent/tools/base";
 pub fn executable(path: &Path) -> bool {
     path.metadata()
         .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
@@ -187,9 +187,6 @@ pub fn use_runtime() -> Result<(), String> {
     }
     if !on_path("git") {
         env::set_var("GIT_TEMPLATE_DIR", runtime.join("templates"));
-    }
-    if !on_path("pi") && env::var_os("MPA_NODE_BIN").is_none() {
-        env::set_var("MPA_NODE_BIN", bin.join("node"));
     }
     let old = env::var_os("PATH").unwrap_or_default();
     let paths = env::split_paths(&old).chain([bin]);

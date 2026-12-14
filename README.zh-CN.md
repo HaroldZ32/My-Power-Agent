@@ -6,7 +6,7 @@
 
 ## 安装
 
-**Linux x86_64 完整包**已在 Debian 12 slim 和 Ubuntu 24.04 空容器验证。包含 Git、Node、Pi 和本地服务，普通用户即可安装。无需预装编译器、包管理器、Python、Git 或 AI 客户端。macOS 包提供 MPA 程序和插件，需自行准备 Git 和可用的 AI 工具。
+**Linux x86_64 完整包**已在 Debian 12 slim 和 Ubuntu 24.04 空容器验证。包含本地服务、Git 和 Node，普通用户即可安装。macOS 包需自行准备 Git 和相应运行环境。**所有平台均由你自行选择和安装 AI 客户端。** 安装和试用本地项目无需 AI 客户端或账号。
 
 在[发布页](https://github.com/HaroldZ32/My-Power-Agent/releases)选择对应系统的二进制包。以 Linux 为例，进入下载目录执行以下命令。若已解压，直接从 `./mpa install` 开始。
 
@@ -29,22 +29,31 @@ export PATH="$HOME/.local/bin:$PATH"
 
 ## 先试一下，不用账号
 
-在有写权限的目录执行。命令会新建 `mpa-demo` 和一份示例 README，创建负责人和成员，排入一张只读任务。已有同名目录会保留。
+在有写权限的目录执行。命令会创建 `mpa-demo` 示例仓库、启动本地服务并建立一个空工单队列。已有同名目录会保留。
 
 ```sh
 cd "$HOME"
 mpa demo
 cd mpa-demo
 mpa status
+mpa doctor
 ```
 
-看到两名 Agent、`WO-…` 编号和 **READY**，就说明本地服务、项目和工单已就绪。此时还没请求模型。下次直接进入 `~/mpa-demo` 运行 `mpa status`。
+看到“本地队列已就绪”就说明项目已经能用了。此时没有绑定任何 AI 客户端。下次直接进入 `~/mpa-demo` 运行 `mpa status`。
 
-## 让 AI 执行第一张任务
+## 接入你自己的 AI 客户端
 
-1. 在示例目录运行 `mpa pi`，输入 `/login` 登录模型服务，再用 `/model` 选模型，按 Ctrl+S 保存默认选择。输入 `/quit` 回到终端。已有可用 Pi 配置可跳过。
-2. 核对 `mpa status` 中的任务。**执行会把任务和相关上下文交给模型服务，可能产生费用。** 只在可信的项目中开启。开启后，新任务也会自动执行。
-3. 按下面的命令启动并查看进度。可以随时再运行 `mpa status`。
+1. 自行安装并登录 `codex`、`dsh`、`agy` 或 `pi` 中任意一个。已有可用客户端可跳过。
+2. 在示例目录运行 `mpa doctor`。按输出选择组队命令，只有一个客户端时可以直接运行 `mpa init`。安装器不会下载或默认指定任何 AI 客户端。
+3. 创建第一张任务并检查队列。
+
+```sh
+mpa init
+mpa task "只读查看 README.md，引用文件中的一句原文，说明这个示例的用途。"
+mpa status
+```
+
+看到两名 Agent 和 `READY` 工单后，由你决定是否启动。**执行会把任务和相关上下文交给模型服务，可能产生费用。** 只在可信的项目中开启。开启后，新任务也会自动执行。
 
 ```sh
 mpa start

@@ -10,22 +10,43 @@ if [ -n "${MPA_RELEASE_URL:-}" ]; then
 else
   mkdir release
   tar -xzf /dist/agent-channel-Linux-x86_64.tar.gz -C release
+  test ! -e release/runtime/node_modules
+  test "$(ls release/runtime/bin)" = "$(printf 'git\nnode')"
   ./release/mpa install
 fi
 export PATH="$HOME/.local/bin:$PATH"
 mpa git --version
-mpa pi --version
+tools=$HOME/.local/share/my-power-agent/tools/base
+for tool in pi dsh agy codex; do
+  test ! -e "$tools/bin/$tool"
+  test ! -e "$HOME/.local/bin/$tool"
+done
+test ! -e "$tools/node_modules"
+test ! -e "$HOME/.pi"
 mpa demo
 cd mpa-demo
-mpa doctor
-mpa status | grep READY
+mpa status | grep '本地队列已就绪'
 test -z "$(mpa git status --porcelain)"
+if [ -z "${MPA_PI_BIN:-}" ]; then
+  mpa doctor | grep '本地模式'
+  if mpa init >/tmp/init.log 2>&1; then exit 1; fi
+  grep '未找到 AI 工具' /tmp/init.log
+  if mpa start; then exit 1; fi
+  mpa status | grep '自动执行已关闭'
+  exit 0
+fi
+
+# Optional test with a separately mounted Pi installation and loopback provider.
+"$tools/bin/node" "$MPA_PI_BIN" --version
+mpa doctor
+mpa init pi
+mpa task "Verify the leader identity" | grep READY
 leader=$(mpa status | awk '/负责人 #/ {print substr($2,2)}')
 test -n "$leader"
 mkdir -p "$HOME/.pi/agent"
 echo '{"providers":{"test":{"baseUrl":"http://127.0.0.1:8787/v1","api":"openai-completions","apiKey":"test","models":[{"id":"fixture"}]}}}' > "$HOME/.pi/agent/models.json"
 echo '{"defaultProvider":"test","defaultModel":"fixture"}' > "$HOME/.pi/agent/settings.json"
-"$HOME/.local/share/my-power-agent/tools/bin/node" /test/provider.mjs "$leader" &
+"$tools/bin/node" /test/provider.mjs "$leader" &
 sleep 1
 mpa start
 i=0
