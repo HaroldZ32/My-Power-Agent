@@ -253,6 +253,7 @@ impl ControlPlaneHandle {
 
     pub async fn shutdown_runtime(&self) {
         let _ = self.orchestrator.hooks().shutdown_runtime().await;
+        self.memory.drain_automatic().await;
     }
 
     pub fn state_dir(&self) -> &Path {
@@ -736,12 +737,12 @@ impl ControlPlaneHandle {
         if force && !proj.members.is_empty() {
             for member in &proj.members {
                 let _ = self.revoke_session_nonces(&member.agent_id).await;
-                let _ = self.memory.on_agent_fire(&member.agent_id).await;
                 self.orchestrator
                     .hooks()
                     .on_agent_fired(&member.agent_id, project_name)
                     .await
                     .map_err(ControlError::Internal)?;
+                let _ = self.memory.on_agent_fire(&member.agent_id).await;
             }
         }
         let res = self

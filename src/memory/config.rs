@@ -218,6 +218,10 @@ pub struct ConsolidationConfig {
     pub dedup_similarity_threshold: f64,
     pub mmr_lambda: f64,
     pub task_idle_gap_mins: u64,
+    pub auto_capture: bool,
+    pub auto_recall: bool,
+    pub recall_timeout_ms: u64,
+    pub recall_max_chars: usize,
     pub scheduler_enabled: bool,
     pub scheduler_interval_secs: u64,
 }
@@ -234,6 +238,10 @@ impl Default for ConsolidationConfig {
             dedup_similarity_threshold: 0.80,
             mmr_lambda: 0.70,
             task_idle_gap_mins: 120,
+            auto_capture: true,
+            auto_recall: true,
+            recall_timeout_ms: 750,
+            recall_max_chars: 3000,
             scheduler_enabled: true,
             scheduler_interval_secs: 300,
         }
@@ -333,6 +341,10 @@ pub struct ConsolidationConfigUpdate {
     pub dedup_similarity_threshold: Option<f64>,
     pub mmr_lambda: Option<f64>,
     pub task_idle_gap_mins: Option<u64>,
+    pub auto_capture: Option<bool>,
+    pub auto_recall: Option<bool>,
+    pub recall_timeout_ms: Option<u64>,
+    pub recall_max_chars: Option<usize>,
     pub scheduler_enabled: Option<bool>,
     pub scheduler_interval_secs: Option<u64>,
 }
@@ -503,6 +515,18 @@ impl MemoryConfig {
             if let Some(v) = cons.task_idle_gap_mins {
                 next.consolidation.task_idle_gap_mins = v;
             }
+            if let Some(v) = cons.auto_capture {
+                next.consolidation.auto_capture = v;
+            }
+            if let Some(v) = cons.auto_recall {
+                next.consolidation.auto_recall = v;
+            }
+            if let Some(v) = cons.recall_timeout_ms {
+                next.consolidation.recall_timeout_ms = v;
+            }
+            if let Some(v) = cons.recall_max_chars {
+                next.consolidation.recall_max_chars = v;
+            }
             if let Some(v) = cons.scheduler_enabled {
                 next.consolidation.scheduler_enabled = v;
             }
@@ -554,6 +578,12 @@ impl MemoryConfig {
             return Err("embedding.timeout_ms must be between 1000 and 300000".into());
         }
 
+        if !(25..=3000).contains(&self.consolidation.recall_timeout_ms) {
+            return Err("recall_timeout_ms must be in 25..=3000".into());
+        }
+        if !(256..=16000).contains(&self.consolidation.recall_max_chars) {
+            return Err("recall_max_chars must be in 256..=16000".into());
+        }
         if !(1..=1000).contains(&self.consolidation.auto_l1_to_l2_threshold) {
             return Err("consolidation.auto_l1_to_l2_threshold must be between 1 and 1000".into());
         }

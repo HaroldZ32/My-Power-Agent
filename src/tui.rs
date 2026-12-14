@@ -164,6 +164,8 @@ enum ConfigField {
     DedupThreshold,
     MmrLambda,
     TaskIdleGapMins,
+    AutoCapture,
+    AutoRecall,
     SchedulerEnabled,
     SchedulerIntervalSecs,
     AutoL1ToL2,
@@ -174,7 +176,7 @@ enum ConfigField {
 }
 
 impl ConfigField {
-    const ALL: [ConfigField; 27] = [
+    const ALL: [ConfigField; 29] = [
         ConfigField::StorageDataDir,
         ConfigField::LlmEnabled,
         ConfigField::LlmProvider,
@@ -195,6 +197,8 @@ impl ConfigField {
         ConfigField::DedupThreshold,
         ConfigField::MmrLambda,
         ConfigField::TaskIdleGapMins,
+        ConfigField::AutoCapture,
+        ConfigField::AutoRecall,
         ConfigField::SchedulerEnabled,
         ConfigField::SchedulerIntervalSecs,
         ConfigField::AutoL1ToL2,
@@ -226,6 +230,8 @@ impl ConfigField {
             Self::DedupThreshold => "Dedup Sim Threshold",
             Self::MmrLambda => "MMR Lambda (0..1)",
             Self::TaskIdleGapMins => "Task Idle Gap (min)",
+            Self::AutoCapture => "Managed turn capture",
+            Self::AutoRecall => "Managed turn recall",
             Self::SchedulerEnabled => "MemScheduler Enabled",
             Self::SchedulerIntervalSecs => "Scheduler Interval (s)",
             Self::AutoL1ToL2 => "Auto L1->L2 Threshold",
@@ -273,6 +279,8 @@ struct ConfigForm {
     dedup_threshold: String,
     mmr_lambda: String,
     task_idle_gap_mins: String,
+    auto_capture: bool,
+    auto_recall: bool,
     scheduler_enabled: bool,
     scheduler_interval_secs: String,
     auto_l1_to_l2: String,
@@ -322,6 +330,8 @@ impl ConfigForm {
             dedup_threshold: format!("{:.2}", cfg.consolidation.dedup_similarity_threshold),
             mmr_lambda: format!("{:.2}", cfg.consolidation.mmr_lambda),
             task_idle_gap_mins: cfg.consolidation.task_idle_gap_mins.to_string(),
+            auto_capture: cfg.consolidation.auto_capture,
+            auto_recall: cfg.consolidation.auto_recall,
             scheduler_enabled: cfg.consolidation.scheduler_enabled,
             scheduler_interval_secs: cfg.consolidation.scheduler_interval_secs.to_string(),
             auto_l1_to_l2: cfg.consolidation.auto_l1_to_l2_threshold.to_string(),
@@ -417,6 +427,20 @@ impl ConfigForm {
             ConfigField::DedupThreshold => self.dedup_threshold.clone(),
             ConfigField::MmrLambda => self.mmr_lambda.clone(),
             ConfigField::TaskIdleGapMins => self.task_idle_gap_mins.clone(),
+            ConfigField::AutoCapture => {
+                if self.auto_capture {
+                    "[x] Enabled".into()
+                } else {
+                    "[ ] Disabled".into()
+                }
+            }
+            ConfigField::AutoRecall => {
+                if self.auto_recall {
+                    "[x] Enabled".into()
+                } else {
+                    "[ ] Disabled".into()
+                }
+            }
             ConfigField::SchedulerEnabled => {
                 if self.scheduler_enabled {
                     "[x] Enabled".into()
@@ -461,6 +485,8 @@ impl ConfigForm {
             ConfigField::LlmEnabled
             | ConfigField::EmbEnabled
             | ConfigField::DedupEnabled
+            | ConfigField::AutoCapture
+            | ConfigField::AutoRecall
             | ConfigField::SchedulerEnabled => String::new(),
         }
     }
@@ -499,6 +525,8 @@ impl ConfigForm {
             ConfigField::LlmEnabled
             | ConfigField::EmbEnabled
             | ConfigField::DedupEnabled
+            | ConfigField::AutoCapture
+            | ConfigField::AutoRecall
             | ConfigField::SchedulerEnabled => {}
         }
         self.dirty = true;
@@ -660,8 +688,11 @@ impl ConfigForm {
                 dedup_similarity_threshold: Some(dedup_threshold),
                 mmr_lambda: Some(mmr_lambda),
                 task_idle_gap_mins: Some(task_idle_gap_mins),
+                auto_capture: Some(self.auto_capture),
+                auto_recall: Some(self.auto_recall),
                 scheduler_enabled: Some(self.scheduler_enabled),
                 scheduler_interval_secs: Some(scheduler_interval_secs),
+                ..Default::default()
             }),
         })
     }
@@ -692,6 +723,12 @@ enum InputModal {
     },
 }
 
+struct Timeline {
+    page: crate::memory::store::episodes::EpisodePage,
+    cursors: Vec<i64>,
+    scroll: u16,
+}
+
 struct App {
     client: AdminClient,
     tab: Tab,
@@ -709,6 +746,7 @@ struct App {
     memories: Vec<MemoryItem>,
     skills: Vec<SkillItem>,
     tasks: Vec<TaskRecord>,
+    timeline: Option<Timeline>,
     mem_idx: usize,
 
     kb_docs: Vec<KbDocument>,
@@ -748,6 +786,7 @@ impl App {
             memories: Vec::new(),
             skills: Vec::new(),
             tasks: Vec::new(),
+            timeline: None,
             mem_idx: 0,
             kb_docs: Vec::new(),
             kb_idx: 0,
@@ -809,6 +848,7 @@ impl App {
     }
 
     async fn refresh_memories(&mut self) {
+        self.timeline = None;
         let Some(agent_id) = self.selected_agent_id() else {
             self.memories.clear();
             self.skills.clear();
@@ -1062,6 +1102,14 @@ impl App {
                     self.config_form.dedup_enabled = !self.config_form.dedup_enabled;
                     self.config_form.dirty = true;
                 }
+                ConfigField::AutoCapture => {
+                    self.config_form.auto_capture = !self.config_form.auto_capture;
+                    self.config_form.dirty = true;
+                }
+                ConfigField::AutoRecall => {
+                    self.config_form.auto_recall = !self.config_form.auto_recall;
+                    self.config_form.dirty = true;
+                }
                 ConfigField::SchedulerEnabled => {
                     self.config_form.scheduler_enabled = !self.config_form.scheduler_enabled;
                     self.config_form.dirty = true;
@@ -1125,6 +1173,14 @@ impl App {
                     self.config_form.dedup_enabled = !self.config_form.dedup_enabled;
                     self.config_form.dirty = true;
                 }
+                ConfigField::AutoCapture => {
+                    self.config_form.auto_capture = !self.config_form.auto_capture;
+                    self.config_form.dirty = true;
+                }
+                ConfigField::AutoRecall => {
+                    self.config_form.auto_recall = !self.config_form.auto_recall;
+                    self.config_form.dirty = true;
+                }
                 ConfigField::SchedulerEnabled => {
                     self.config_form.scheduler_enabled = !self.config_form.scheduler_enabled;
                     self.config_form.dirty = true;
@@ -1145,8 +1201,63 @@ impl App {
         }
     }
 
+    async fn show_timeline(&mut self, cursors: Vec<i64>) {
+        let (Some(aid), Some(task)) = (self.selected_agent_id(), self.tasks.get(self.mem_idx))
+        else {
+            return;
+        };
+        if task.agent_id != aid {
+            return;
+        }
+        let after = cursors.last().copied().unwrap_or_default();
+        match self
+            .client
+            .episode_page(&aid, &task.task_id, after, 5)
+            .await
+        {
+            Ok(page) => {
+                self.timeline = Some(Timeline {
+                    page,
+                    cursors,
+                    scroll: 0,
+                });
+                self.set_status(
+                    "↑/↓ scroll   [/] previous/next page   Esc close timeline",
+                    false,
+                );
+            }
+            Err(e) => self.set_status(format!("Failed to read episode: {e}"), true),
+        }
+    }
+
     async fn handle_memories_key(&mut self, key: KeyEvent) {
+        if let Some(view) = &mut self.timeline {
+            match key.code {
+                KeyCode::Esc | KeyCode::Enter => self.timeline = None,
+                KeyCode::Up | KeyCode::Char('k') => view.scroll = view.scroll.saturating_sub(1),
+                KeyCode::Down | KeyCode::Char('j') => view.scroll = view.scroll.saturating_add(1),
+                KeyCode::PageDown => view.scroll = view.scroll.saturating_add(10),
+                KeyCode::PageUp => view.scroll = view.scroll.saturating_sub(10),
+                KeyCode::Char(']') => {
+                    if let Some(after) = view.page.next_after_id {
+                        let mut cursors = view.cursors.clone();
+                        cursors.push(after);
+                        self.show_timeline(cursors).await;
+                    }
+                }
+                KeyCode::Char('[') if !view.cursors.is_empty() => {
+                    let mut cursors = view.cursors.clone();
+                    cursors.pop();
+                    self.show_timeline(cursors).await;
+                }
+                _ => {}
+            }
+            return;
+        }
         match key.code {
+            KeyCode::Enter if self.tier_filter == TierFilter::Tasks => {
+                self.show_timeline(vec![]).await
+            }
             KeyCode::Left | KeyCode::Char('h') => self.mem_focus_right = false,
             KeyCode::Right | KeyCode::Char('l') => self.mem_focus_right = true,
             KeyCode::Up | KeyCode::Char('k') => {
@@ -1835,8 +1946,8 @@ impl App {
                                 .add_modifier(Modifier::BOLD),
                         )),
                         Line::from(format!(
-                            "Slug: {} | Quality: {:.2} | Uses: {}",
-                            s.slug, s.quality_score, s.usage_count
+                            "Slug: {} | Quality: {:.2} | Search hits: {} | Reported uses: {}",
+                            s.slug, s.quality_score, s.retrieval_count, s.usage_count
                         )),
                         Line::from(format!("File: {}", s.skill_file)),
                         Line::from(format!("Tags: {}", s.tags.join(", "))),
@@ -1862,8 +1973,38 @@ impl App {
                 }
             }
             TierFilter::Tasks => {
-                if let Some(t) = self.tasks.get(self.mem_idx) {
+                if let Some(view) = &self.timeline {
+                    let mut out = vec![Line::from(format!(
+                        "Episode {} • page {}{}",
+                        view.page.episode.task_id,
+                        view.cursors.len() + 1,
+                        if view.page.next_after_id.is_some() {
+                            "  ] next"
+                        } else {
+                            "  (end)"
+                        }
+                    ))];
+                    for item in &view.page.traces {
+                        let trace = &item.metadata["trace"];
+                        let harness = trace["harness"].as_str().unwrap_or("messages");
+                        let status = trace["status"].as_str().unwrap_or_default();
+                        out.push(Line::from(Span::styled(
+                            format!(
+                                "#{}  {}  {}  {}",
+                                item.id,
+                                harness,
+                                status,
+                                item.session_id.as_deref().unwrap_or_default()
+                            ),
+                            Style::default().fg(Color::Yellow),
+                        )));
+                        out.extend(item.content.lines().map(Line::from));
+                        out.push(Line::from(""));
+                    }
+                    out
+                } else if let Some(t) = self.tasks.get(self.mem_idx) {
                     let mut out = vec![
+                        Line::from("Enter to replay L1 traces"),
                         Line::from(Span::styled(
                             format!("Task '{}' [{}] — Agent {}", t.task_id, t.status, t.agent_id),
                             Style::default()
@@ -1932,6 +2073,7 @@ impl App {
             }
         };
         let detail = Paragraph::new(detail_lines)
+            .scroll((self.timeline.as_ref().map_or(0, |v| v.scroll), 0))
             .block(
                 Block::default()
                     .borders(Borders::ALL)

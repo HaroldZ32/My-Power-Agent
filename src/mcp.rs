@@ -130,8 +130,10 @@ fn tools() -> Vec<Value> {
                 "mode": {"type":"string","enum":["auto","llm","local"]},
                 "max_items": {"type":"integer","minimum":1,"maximum":200}
             }), false),
-        tool("task_list", "List conversation tasks tracked for this agent ID.", &[],
+        tool("task_list", "List this agent's episodes, or pass task_id to replay ordered L1 traces. Use next_after_id as after_id for the next page.", &[],
             json!({
+                "task_id": name,
+                "after_id":{"type":"integer","minimum":0},
                 "limit": mem_limit,
                 "offset": {"type":"integer","minimum":0}
             }), true),

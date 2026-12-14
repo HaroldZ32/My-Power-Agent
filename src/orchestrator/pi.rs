@@ -678,9 +678,19 @@ impl PiHost {
                                     text,
                                 });
                             }
+                            "tool_result" | "tool_execution_end" => {
+                                if let Some(step) = super::turn_memory::tool_update(
+                                    &sid,
+                                    &val,
+                                    val["tool_name"].as_str(),
+                                ) {
+                                    let _ = events.send(step);
+                                }
+                            }
                             "tool_call" => {
                                 let tool_name = val["tool_name"].as_str().unwrap_or("").to_owned();
                                 let _ = events.send(HostEvent::ToolCall {
+                                    call_id: super::turn_memory::call_id(&val),
                                     session_id: sid,
                                     tool_name,
                                 });
@@ -1259,6 +1269,11 @@ impl PiHost {
                             }
                         }
                     }
+                    Some("tool_execution_end") => {
+                        if let Some(step) = super::turn_memory::tool_update(&sid, &val, None) {
+                            let _ = events.send(step);
+                        }
+                    }
                     Some("tool_execution_start") => {
                         let _ = events.send(HostEvent::Heartbeat {
                             session_id: sid.clone(),
@@ -1266,6 +1281,7 @@ impl PiHost {
                         });
                         let tool_name = val["toolName"].as_str().unwrap_or("").to_owned();
                         let _ = events.send(HostEvent::ToolCall {
+                            call_id: super::turn_memory::call_id(&val),
                             session_id: sid.clone(),
                             tool_name,
                         });

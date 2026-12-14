@@ -5,6 +5,7 @@ use agent_channel::memory::config::{
     StorageConfigUpdate, CONFIG_FILE_NAME,
 };
 use agent_channel::memory::service::{ConfigTestRequest, SearchRequest};
+use agent_channel::memory::store::embeddings::{EmbeddingMode, EmbeddingRequest, EmbeddingScope};
 use agent_channel::memory::store::{AGENT_DB_FILE, SHARED_KB_DB_FILE};
 use axum::routing::post;
 use axum::{Json, Router};
@@ -502,7 +503,7 @@ async fn start_mock_openai_server() -> (String, tokio::task::JoinHandle<()>) {
         } else {
             vec![body["input"].as_str().unwrap_or("").to_owned()]
         };
-        let data: Vec<Value> = inputs
+        let mut data: Vec<Value> = inputs
             .iter()
             .enumerate()
             .map(|(i, text)| {
@@ -524,6 +525,10 @@ async fn start_mock_openai_server() -> (String, tokio::task::JoinHandle<()>) {
                 json!({"object": "embedding", "index": i, "embedding": vec})
             })
             .collect();
+        if body["model"] == "duplicate-index" && data.len() > 1 {
+            data[1]["index"] = 0.into();
+        }
+        data.reverse();
         Json(json!({
             "object": "list",
             "data": data,
@@ -711,6 +716,23 @@ async fn admin_api_full_memos_llm_dedup_skills_scheduler_and_storage_switch() {
         .iter()
         .any(|h| h["scope"] == "skill" && h["id"] == "resilient-rpc-retry"));
 
+    let fetched = fixture.call("1", json!({"op":"skill_get", "slug":skill.slug}));
+    assert_eq!(fetched["skill"]["retrieval_count"], 1);
+    assert_eq!(fetched["skill"]["usage_count"], 0);
+    assert_eq!(fetched["skill"]["updated_ms"], skill.updated_ms);
+    for _ in 0..2 {
+        let request_id = "attempt-1";
+        let used = http_client
+            .record_skill_use("1", &skill.slug, request_id)
+            .await
+            .unwrap();
+        assert_eq!((used.retrieval_count, used.usage_count), (1, 1));
+    }
+    assert!(http_client
+        .record_skill_use("2", &skill.slug, "attempt-1")
+        .await
+        .is_err());
+
     // 7. Upsert shared KB doc & test semantic vector search
     let kb = fixture.call(
         "2",
@@ -745,6 +767,18 @@ async fn admin_api_full_memos_llm_dedup_skills_scheduler_and_storage_switch() {
     assert_eq!(semantic.hits[0].scope, "kb");
     assert_eq!(semantic.hits[0].doc_id.as_deref(), Some("physics-note"));
 
+    // The mock would merge this into memory 1 if dedup compared cross-model vectors.
+    set_embedding(&http_client, &mock_base_url, "other-model", true, 4).await;
+    let distinct = fixture.call(
+        "1",
+        json!({"op":"memory_add", "content":"idempotent queues"}),
+    );
+    assert_eq!(distinct["dedup_action"], "created", "{distinct}");
+    http_client
+        .delete_memory("1", distinct["memory"]["id"].as_i64().unwrap())
+        .await
+        .unwrap();
+
     // Verify audit log written to custom_mem_dir/logs/memos.jsonl
     let log_content = fs::read_to_string(custom_mem_dir.join("logs").join("memos.jsonl")).unwrap();
     assert!(log_content.contains("scheduler_pass"));
@@ -760,6 +794,234 @@ async fn admin_api_full_memos_llm_dedup_skills_scheduler_and_storage_switch() {
     assert_eq!(a1.skill_count, 1);
 
     mock_handle.abort();
+}
+
+async fn set_embedding(client: &AdminClient, url: &str, model: &str, enabled: bool, dim: usize) {
+    client
+        .update_config(&ConfigUpdateRequest {
+            embedding: Some(EmbeddingConfigUpdate {
+                enabled: Some(enabled),
+                provider: Some("custom".into()),
+                base_url: Some(url.into()),
+                model: Some(model.into()),
+                dimensions: Some(Some(dim)),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn text_edits_invalidate_vectors_but_metadata_and_feedback_preserve_them() {
+    let (url, mock) = start_mock_openai_server().await;
+    let fixture = MemoryFixture::new(true, true);
+    let client = AdminClient::connect_unix(fixture.state_dir().join(ADMIN_SOCK_FILE));
+    set_embedding(&client, &url, "a", true, 4).await;
+    let add = fixture.call("1", json!({"op":"memory_add", "content":"qubit"}));
+    assert_eq!(add["memory"]["has_embedding"], true);
+    let id = add["memory"]["id"].as_i64().unwrap();
+    let patch = |body: Value| {
+        let request = reqwest::Client::new()
+            .patch(format!(
+                "{}/api/v1/agents/1/memories/{id}",
+                fixture.admin_http_url.as_ref().unwrap()
+            ))
+            .bearer_auth(fixture.admin_token())
+            .json(&body);
+        async move {
+            request
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json::<Value>()
+                .await
+                .unwrap()
+        }
+    };
+    set_embedding(&client, &url, "a", false, 4).await;
+    assert_eq!(
+        patch(json!({"tags":["fruit"]})).await["memory"]["has_embedding"],
+        true
+    );
+    fixture.call(
+        "1",
+        json!({"op":"memory_feedback","id":id,"kind":"reinforce"}),
+    );
+    assert!(client.get_memory("1", id).await.unwrap().item.has_embedding);
+    let edited = patch(json!({"content":"oranges"})).await;
+    assert_eq!(edited["memory"]["has_embedding"], false);
+    assert!(edited["memory"]["embedding_model"].is_null());
+    set_embedding(&client, &url, "a", true, 4).await;
+    let hits = fixture.call("1", json!({"op":"memory_search","query":"qubit"}));
+    assert_eq!(hits["hits"], json!([]));
+    let hits = fixture.call("1", json!({"op":"memory_search","query":"oranges"}));
+    assert_eq!(hits["hits"][0]["content"], "oranges");
+    assert!(hits["hits"][0]["vector_score"].is_null());
+
+    let edited = patch(json!({"title":"retry"})).await;
+    assert_eq!(edited["memory"]["has_embedding"], true);
+    // The mock always returns four dimensions. A bad response must clear an outdated vector.
+    set_embedding(&client, &url, "a", true, 5).await;
+    let feedback = fixture.call(
+        "1",
+        json!({"op":"memory_feedback","id":id,
+        "kind":"correct","updated_content":"mangoes"}),
+    );
+    assert_eq!(feedback["ok"], true, "{feedback}");
+    let corrected = client.get_memory("1", id).await.unwrap().item;
+    assert_eq!(corrected.content, "mangoes");
+    assert!(!corrected.has_embedding);
+    assert!(corrected.embedding_model.is_none());
+    mock.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn embedding_maintenance_respects_model_scope_pagination_and_batch_integrity() {
+    let (url, mock) = start_mock_openai_server().await;
+    let fixture = MemoryFixture::new(false, true);
+    let client = AdminClient::connect_unix(fixture.state_dir().join(ADMIN_SOCK_FILE));
+    set_embedding(&client, &url, "a", true, 4).await;
+    for (agent, content) in [("1", "qubit"), ("1", "retry"), ("2", "qubit")] {
+        let added = fixture.call(
+            agent,
+            json!({"op":"memory_add","tier":"l2","content":content}),
+        );
+        assert_eq!(added["memory"]["has_embedding"], true, "{added}");
+    }
+    let skill = client.crystallize_skills("1", "local").await.unwrap();
+    assert!(skill.skills[0].has_embedding);
+    let kb = fixture.call(
+        "1",
+        json!({"op":"kb_upsert","title":"physics","content":"qubit"}),
+    );
+    assert_eq!(kb["document"]["has_embeddings"], true);
+    let search = |query: &str| fixture.call("1", json!({"op":"memory_search","query":query}));
+    assert!(search("superposition")["hits"].as_array().unwrap().len() >= 2);
+    set_embedding(&client, &url, "b", true, 4).await;
+    assert_eq!(search("superposition")["hits"], json!([]));
+    let lexical = search("qubit");
+    let hits = lexical["hits"].as_array().unwrap();
+    assert!(hits.len() >= 2 && hits.iter().all(|hit| hit["vector_score"].is_null()));
+
+    let mut req = EmbeddingRequest {
+        scope: EmbeddingScope::Memory,
+        mode: EmbeddingMode::Repair,
+        agent_id: Some("1".into()),
+        after_id: 0,
+        limit: Some(1),
+    };
+    let first = client.rebuild_embeddings(&req).await.unwrap();
+    assert_eq!((first.updated, first.done), (1, false));
+    req.after_id = first.next_after_id;
+    let second = client.rebuild_embeddings(&req).await.unwrap();
+    assert_eq!((second.updated, second.done), (1, true));
+    req.after_id = 0;
+    assert_eq!(client.rebuild_embeddings(&req).await.unwrap().processed, 0);
+    assert_eq!(
+        client
+            .get_memory("2", 1)
+            .await
+            .unwrap()
+            .item
+            .embedding_model
+            .as_deref(),
+        Some("a")
+    );
+    req.mode = EmbeddingMode::Rebuild;
+    req.limit = Some(5);
+    set_embedding(&client, &url, "duplicate-index", true, 4).await;
+    assert!(client.rebuild_embeddings(&req).await.is_err());
+    assert_eq!(
+        client
+            .get_memory("1", 1)
+            .await
+            .unwrap()
+            .item
+            .embedding_model
+            .as_deref(),
+        Some("b")
+    );
+    set_embedding(&client, &url, "b", true, 4).await;
+    assert_eq!(client.rebuild_embeddings(&req).await.unwrap().updated, 2);
+    let semantic = search("superposition");
+    assert_eq!(semantic["hits"].as_array().unwrap().len(), 1);
+    assert_eq!(semantic["hits"][0]["content"], "qubit");
+
+    req.mode = EmbeddingMode::Repair;
+    req.scope = EmbeddingScope::Skill;
+    assert_eq!(client.rebuild_embeddings(&req).await.unwrap().updated, 1);
+    req.scope = EmbeddingScope::Kb;
+    assert!(client.rebuild_embeddings(&req).await.is_err());
+    req.agent_id = None;
+    assert_eq!(client.rebuild_embeddings(&req).await.unwrap().updated, 1);
+    assert!(search("superposition")["hits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|h| h["scope"] == "kb"));
+    req.scope = EmbeddingScope::Memory;
+    assert!(client.rebuild_embeddings(&req).await.is_err());
+    mock.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn slow_repair_never_overwrites_a_newer_edit() {
+    let fixture = MemoryFixture::new(false, true);
+    let client = AdminClient::connect_unix(fixture.state_dir().join(ADMIN_SOCK_FILE));
+    let old = fixture.call("1", json!({"op":"memory_add","content":"before"}));
+    assert_eq!(old["memory"]["has_embedding"], false);
+    let started = std::sync::Arc::new(tokio::sync::Notify::new());
+    let resume = std::sync::Arc::new(tokio::sync::Notify::new());
+    let signals = (started.clone(), resume.clone());
+    let app = Router::new().route(
+        "/v1/embeddings",
+        post(move |Json(body): Json<Value>| {
+            let (started, resume) = signals.clone();
+            async move {
+                if body["input"][0] == "before" {
+                    started.notify_one();
+                    resume.notified().await;
+                }
+                Json(json!({"data":[{"index":0, "embedding":[1,0,0,0]}]}))
+            }
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let mock = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    set_embedding(&client, &url, "a", true, 4).await;
+    let req = EmbeddingRequest {
+        scope: EmbeddingScope::Memory,
+        mode: EmbeddingMode::Repair,
+        agent_id: Some("1".into()),
+        after_id: 0,
+        limit: None,
+    };
+    let (repair, ()) = tokio::join!(client.rebuild_embeddings(&req), async {
+        tokio::time::timeout(Duration::from_secs(5), started.notified())
+            .await
+            .unwrap();
+        let edit = fixture.call(
+            "1",
+            json!({"op":"memory_feedback", "id":1, "kind":"correct","updated_content":"after"}),
+        );
+        assert_eq!(edit["ok"], true, "{edit}");
+        resume.notify_one();
+    });
+    let report = repair.unwrap();
+    assert_eq!(
+        (report.processed, report.updated, report.skipped),
+        (1, 0, 1)
+    );
+    assert_eq!(
+        client.get_memory("1", 1).await.unwrap().item.content,
+        "after"
+    );
+    mock.abort();
 }
 
 struct McpClient {
@@ -862,6 +1124,19 @@ fn mcp_memory_skills_tasks_and_tui_check() {
         }),
     );
     assert_eq!(msgs["isError"], false, "{msgs}");
+    let task = &msgs["structuredContent"]["task_id"];
+    assert!(task.is_string(), "{msgs}");
+    let timeline = a1.call("task_list", json!({"task_id":task,"limit":1}));
+    let row = &timeline["structuredContent"]["traces"][0];
+    assert_eq!(
+        row["metadata"]["steps"][1]["role"], "assistant",
+        "{timeline}"
+    );
+    assert_eq!(row["task_id"], *task);
+    assert_eq!(
+        a2.call("task_list", json!({"task_id":task}))["isError"],
+        true
+    );
 
     let cons = a1.call(
         "memory_consolidate",

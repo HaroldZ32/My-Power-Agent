@@ -1700,6 +1700,7 @@ async fn watchdog_sigkill_recovery_resume_and_cold_resume_fallback() {
     // Emit a tool call so recent_tools has recorded history, and start an active exec_job.
     let sid = hired.agent.host_session_id.clone().unwrap();
     cap_host.emit(HostEvent::ToolCall {
+        call_id: None,
         session_id: sid.clone(),
         tool_name: "subagent_spawn".into(),
     });

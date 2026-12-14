@@ -6,6 +6,7 @@ use crate::memory::llm::{
     ConnectivityTestResult, CrystallizedSkillDraft, DedupDecision, DistilledMemory, LlmClient,
     TaskSummaryDraft,
 };
+use crate::memory::store::embeddings::{EmbeddingReport, EmbeddingRequest};
 use crate::memory::store::{
     chunk_text, now_ms, sanitize_slug, ChunkWithEmbedding, EmbeddedVector, FeedbackKind,
     KbDocument, KbDocumentDetail, MemoryDetail, MemoryError, MemoryItem, MemoryResult, MemoryStats,
@@ -19,6 +20,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock as StdRwLock};
 use std::time::Duration;
 use tokio::sync::{watch, RwLock};
+
+pub(crate) mod automatic;
 
 pub const MEMORY_OPS: &[&str] = &[
     "memory_add",
@@ -194,6 +197,8 @@ pub struct MemoryService {
     scheduler_state: Arc<RwLock<(u64, Option<i64>, String)>>,
     llm: LlmClient,
     roster: Arc<StdRwLock<RosterState>>,
+    captures: automatic::Queue,
+    vector_jobs: automatic::Queue,
 }
 
 impl MemoryService {
@@ -223,6 +228,8 @@ impl MemoryService {
             scheduler_state: Arc::new(RwLock::new((0, None, "idle".into()))),
             llm: LlmClient::new(),
             roster: Arc::new(StdRwLock::new(roster_state)),
+            captures: Default::default(),
+            vector_jobs: Default::default(),
         })
     }
 
@@ -440,6 +447,70 @@ impl MemoryService {
         }
     }
 
+    pub async fn rebuild_embeddings(
+        &self,
+        request: EmbeddingRequest,
+    ) -> MemoryResult<EmbeddingReport> {
+        let limit = request.batch_limit()?;
+        let agent = request
+            .agent_id
+            .as_deref()
+            .map(|id| {
+                validate_ai_agent_id(id).map_err(MemoryError::Invalid)?;
+                self.agent_generation(id)
+                    .map(|generation| (id.to_owned(), generation))
+            })
+            .transpose()?;
+        let cfg = self.config.read().await;
+        if !cfg.embedding.enabled {
+            return Err(MemoryError::Config("Embedding API is disabled".into()));
+        }
+        let embedding = cfg.embedding.clone();
+        let storage = cfg.storage.clone();
+        let read_request = request.clone();
+        let read_config = embedding.clone();
+        let read = move |m: &mut MemoryStorageManager| read_request.load_batch(m, &read_config);
+        let mut rows = match &agent {
+            Some((id, generation)) => self.with_agent_storage(id, Some(*generation), read).await?,
+            None => self.with_storage(read).await?,
+        };
+        drop(cfg);
+        let done = rows.len() <= limit;
+        rows.truncate(limit);
+        let processed = rows.len();
+        let next_after_id = rows.last().map_or(request.after_id, |r| r.0);
+        let updated = if rows.is_empty() {
+            0
+        } else {
+            // No storage or configuration locks during model calls.
+            let inputs: Vec<_> = rows.iter().map(|(_, text)| text.clone()).collect();
+            let vectors = self.llm.embed_texts(&embedding, &inputs).await?;
+            let current = self.config.read().await;
+            if current.embedding != embedding || current.storage != storage {
+                return Err(MemoryError::Conflict(
+                    "embedding or storage config changed during rebuild".into(),
+                ));
+            }
+            let write = move |m: &mut MemoryStorageManager| {
+                request.save_batch(m, &embedding.model, &rows, &vectors)
+            };
+            match &agent {
+                Some((id, generation)) => {
+                    self.with_agent_storage(id, Some(*generation), write)
+                        .await?
+                }
+                None => self.with_storage(write).await?,
+            }
+        };
+        Ok(EmbeddingReport {
+            processed,
+            updated,
+            skipped: processed - updated,
+            next_after_id,
+            done,
+        })
+    }
+
     pub async fn stats(&self) -> MemoryResult<MemoryStats> {
         let (roster, purged) = {
             let guard = self
@@ -555,6 +626,12 @@ impl MemoryService {
 
     pub async fn on_agent_fire(&self, agent_id: &str) -> MemoryResult<FireSummary> {
         validate_ai_agent_id(agent_id).map_err(MemoryError::Invalid)?;
+        if let Err(err) = self.flush_captures().await {
+            eprintln!(
+                "memory capture flush failed before fire for {agent_id}: {}",
+                err.code()
+            );
+        }
         let expected_gen = self.agent_generation(agent_id)?;
         let aid = agent_id.to_owned();
         let has_db = self
@@ -843,7 +920,7 @@ impl MemoryService {
         }
 
         let embed_text = if title.trim().is_empty() {
-            content.clone()
+            content.trim().to_owned()
         } else {
             format!("{}\n{}", title.trim(), content.trim())
         };
@@ -854,7 +931,7 @@ impl MemoryService {
             let aid = agent_id.clone();
             let t_clone = title.clone();
             let c_clone = content.clone();
-            let q_vec = embedding.as_ref().map(|(v, _)| v.clone());
+            let q_vec = embedding.clone();
             let threshold = cfg.consolidation.dedup_similarity_threshold;
             let similar = self
                 .with_agent_storage(&agent_id, Some(expected_gen), move |m| {
@@ -862,7 +939,7 @@ impl MemoryService {
                         tier,
                         &t_clone,
                         &c_clone,
-                        q_vec.as_deref(),
+                        q_vec.as_ref(),
                         threshold,
                         3,
                     )
@@ -897,7 +974,7 @@ impl MemoryService {
                             merged_tags,
                         } => {
                             let merged_text = if merged_title.trim().is_empty() {
-                                merged_content.clone()
+                                merged_content.trim().to_owned()
                             } else {
                                 format!("{}\n{}", merged_title.trim(), merged_content.trim())
                             };
@@ -905,7 +982,11 @@ impl MemoryService {
                             let aid = agent_id.clone();
                             let updated = self
                                 .with_agent_storage(&agent_id, Some(expected_gen), move |m| {
-                                    let res = m.agent_mut(&aid)?.update_memory(
+                                    let store = m.agent_mut(&aid)?;
+                                    if let Some((original, _)) = similar.iter().find(|(item, _)| item.id == existing_id) {
+                                        store.check_memory_text(original)?;
+                                    }
+                                    let res = store.update_memory(
                                         existing_id,
                                         UpdateMemoryInput {
                                             title: Some(merged_title),
@@ -976,21 +1057,6 @@ impl MemoryService {
         if messages.is_empty() {
             return Err(MemoryError::Invalid("messages must not be empty".into()));
         }
-        let idle_gap_mins = self.config.read().await.consolidation.task_idle_gap_mins;
-        let aid = agent_id.clone();
-        let sess = session_id.clone();
-        let explicit = explicit_task_id.clone();
-        let (task_id, is_new_task) = self
-            .with_agent_storage(&agent_id, Some(expected_gen), move |m| {
-                m.agent_mut(&aid)?.resolve_or_create_task(
-                    &sess,
-                    explicit.as_deref(),
-                    idle_gap_mins,
-                    new_task,
-                )
-            })
-            .await?;
-
         let ingested_count = messages.len();
         let mut lines = Vec::with_capacity(ingested_count);
         for msg in &messages {
@@ -1006,6 +1072,36 @@ impl MemoryService {
             ));
         }
         let content = lines.join("\n");
+        let subject = messages
+            .iter()
+            .find(|m| m.role == "user")
+            .map(|m| m.content.trim().to_owned())
+            .unwrap_or_default();
+        let mut trace = json!({
+            "source":"messages", "turn_messages":ingested_count,
+            "action":automatic::clean(&subject,1024),
+            "observation":messages.iter().rev().find(|m|m.role=="assistant").map(|m|automatic::clean(&m.content,1536)),
+            "reflection":messages.iter().rev().find(|m|m.role=="reflection").map(|m|automatic::clean(&m.content,512)),
+            "steps":messages.iter().take(16).map(|m|json!({"role":automatic::clean(&m.role,32),"observation":automatic::clean(&m.content,100)})).collect::<Vec<_>>(),
+            "omitted_steps":messages.len().saturating_sub(16),
+        });
+        let idle_gap_mins = self.config.read().await.consolidation.task_idle_gap_mins;
+        let aid = agent_id.clone();
+        let sess = session_id.clone();
+        let explicit = explicit_task_id.clone();
+        let (task_id, is_new_task) = self
+            .with_agent_storage(&agent_id, Some(expected_gen), move |m| {
+                m.agent_mut(&aid)?.resolve_message_task(
+                    &sess,
+                    explicit.as_deref(),
+                    idle_gap_mins,
+                    new_task,
+                    &subject,
+                )
+            })
+            .await?;
+
+        trace["episode_id"] = json!(task_id);
         let title = format!("Conversation turn ({session_id} / {task_id})");
         let outcome = self
             .add_memory(
@@ -1014,13 +1110,14 @@ impl MemoryService {
                 title,
                 content,
                 tags,
-                json!({"turn_messages": ingested_count}),
+                trace,
                 Some(session_id.clone()),
                 Some(task_id.clone()),
                 None,
                 0.55,
                 Vec::new(),
-                None,
+                // Repeated actions are distinct steps, including across episodes.
+                Some(false),
             )
             .await?;
 
@@ -1198,7 +1295,7 @@ impl MemoryService {
     ) -> MemoryResult<MemoryItem> {
         validate_agent_id_segment(&agent_id).map_err(MemoryError::Invalid)?;
         let expected_gen = self.agent_generation(&agent_id)?;
-        if input.content.is_some() || input.title.is_some() {
+        let original = if input.content.is_some() || input.title.is_some() {
             let existing = self.get_memory(agent_id.clone(), id).await?;
             let next_title = input
                 .title
@@ -1217,10 +1314,17 @@ impl MemoryService {
             };
             let (emb, _) = self.try_embed_one(&embed_text).await;
             input.embedding = emb;
-        }
+            Some(existing.item)
+        } else {
+            None
+        };
         let aid = agent_id.clone();
         self.with_agent_storage(&agent_id, Some(expected_gen), move |m| {
-            m.agent_mut(&aid)?.update_memory(id, input)
+            let store = m.agent_mut(&aid)?;
+            if let Some(item) = original {
+                store.check_memory_text(&item)?;
+            }
+            store.update_memory(id, input)
         })
         .await
     }
@@ -1264,9 +1368,13 @@ impl MemoryService {
                 updated_content = Some(refined);
             }
         }
-        let updated_embedding = if let Some(ref content) = updated_content {
+        let updated_embedding = if let Some(content) = updated_content
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             let text = if existing.item.title.is_empty() {
-                content.clone()
+                content.to_owned()
             } else {
                 format!("{}\n{}", existing.item.title, content)
             };
@@ -1276,13 +1384,11 @@ impl MemoryService {
         };
         let aid = agent_id.clone();
         self.with_agent_storage(&agent_id, Some(expected_gen), move |m| {
-            m.agent_mut(&aid)?.apply_feedback(
-                id,
-                kind,
-                &comment,
-                updated_content,
-                updated_embedding,
-            )
+            let store = m.agent_mut(&aid)?;
+            if updated_content.is_some() {
+                store.check_memory_text(&existing.item)?;
+            }
+            store.apply_feedback(id, kind, &comment, updated_content, updated_embedding)
         })
         .await
     }
@@ -1508,7 +1614,9 @@ impl MemoryService {
         for draft in drafts {
             let embed_text = format!(
                 "{}\n{}\n{}",
-                draft.name, draft.description, draft.invocation_guide
+                draft.name.trim(),
+                draft.description.trim(),
+                draft.invocation_guide.trim()
             );
             let (emb, _) = self.try_embed_one(&embed_text).await;
             let aid_s = agent_id.clone();
@@ -1573,6 +1681,20 @@ impl MemoryService {
         let aid = agent_id.clone();
         self.with_agent_storage(&agent_id, None, move |m| {
             m.agent_mut(&aid)?.get_skill(&slug)
+        })
+        .await
+    }
+
+    pub async fn record_skill_use(
+        &self,
+        agent_id: String,
+        slug: String,
+        request_id: String,
+    ) -> MemoryResult<SkillItem> {
+        validate_ai_agent_id(&agent_id).map_err(MemoryError::Invalid)?;
+        let aid = agent_id.clone();
+        self.with_agent_storage(&agent_id, None, move |m| {
+            m.agent_mut(&aid)?.record_skill_use(&slug, &request_id)
         })
         .await
     }
@@ -1684,9 +1806,8 @@ impl MemoryService {
             Some(aid) => Some((aid.to_owned(), self.agent_generation(aid)?)),
             None => None,
         };
-        let (q_emb, emb_warning) = self.try_embed_one(&query).await;
-        let embedding_used = q_emb.is_some();
-        let q_vec = q_emb.map(|(v, _)| v);
+        let (q_vec, emb_warning) = self.try_embed_one(&query).await;
+        let embedding_used = q_vec.is_some();
         let cfg = self.config.read().await.consolidation.clone();
         let limit = req.limit.unwrap_or(10).clamp(1, 50);
         let agent_id = req.agent_id.clone();
@@ -1703,7 +1824,7 @@ impl MemoryService {
                     m.hybrid_search(
                         agent_id.as_deref(),
                         &query_clone,
-                        q_vec.as_deref(),
+                        q_vec.as_ref(),
                         &tiers,
                         include_skills,
                         include_kb,
@@ -1721,7 +1842,7 @@ impl MemoryService {
                     m.hybrid_search(
                         agent_id.as_deref(),
                         &query_clone,
-                        q_vec.as_deref(),
+                        q_vec.as_ref(),
                         &tiers,
                         include_skills,
                         include_kb,
@@ -1968,6 +2089,20 @@ impl MemoryService {
                 Ok(serde_json::to_value(report).unwrap_or_else(|_| json!({})))
             }
             Some("task_list") => {
+                if let Some(task) = req.get("task_id").and_then(Value::as_str) {
+                    let page = self
+                        .episode_page(
+                            agent_id.to_owned(),
+                            task.to_owned(),
+                            req.get("after_id").and_then(Value::as_i64).unwrap_or(0),
+                            req.get("limit")
+                                .and_then(Value::as_u64)
+                                .unwrap_or(10)
+                                .min(20) as usize,
+                        )
+                        .await?;
+                    return Ok(json!(page));
+                }
                 let limit = req
                     .get("limit")
                     .and_then(Value::as_u64)

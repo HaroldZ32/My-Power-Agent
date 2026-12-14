@@ -7,6 +7,7 @@ use crate::memory::service::{
     ConfigTestRequest, ConfigTestResponse, ConsolidationReport, MemoryService, SchedulerRunReport,
     SchedulerStatus, SearchRequest, SearchResponse, SkillCrystallizeReport,
 };
+use crate::memory::store::embeddings::{EmbeddingReport, EmbeddingRequest};
 use crate::memory::store::{
     KbDocument, KbDocumentDetail, MemoryDetail, MemoryItem, MemoryStats, MemoryStatus, MemoryTier,
     SkillItem, TaskRecord,
@@ -465,6 +466,16 @@ impl AdminClient {
         parse_value(val)
     }
 
+    pub async fn rebuild_embeddings(
+        &self,
+        req: &EmbeddingRequest,
+    ) -> Result<EmbeddingReport, String> {
+        let val = self
+            .request_json(Method::POST, "/api/v1/embeddings/rebuild", Some(json!(req)))
+            .await?;
+        parse_value(val["report"].clone())
+    }
+
     pub async fn stats(&self) -> Result<MemoryStats, String> {
         let val = self
             .request_json(Method::GET, "/api/v1/stats", None)
@@ -518,6 +529,23 @@ impl AdminClient {
         parse_value(val["report"].clone())
     }
 
+    pub async fn record_skill_use(
+        &self,
+        agent_id: &str,
+        slug: &str,
+        request_id: &str,
+    ) -> Result<SkillItem, String> {
+        let path = format!(
+            "/api/v1/agents/{}/skills/{}/use",
+            url_encode(agent_id),
+            url_encode(slug)
+        );
+        let val = self
+            .request_json(Method::POST, &path, Some(json!({"request_id": request_id})))
+            .await?;
+        parse_value(val["skill"].clone())
+    }
+
     pub async fn delete_skill(&self, agent_id: &str, slug: &str) -> Result<(), String> {
         let path = format!(
             "/api/v1/agents/{}/skills/{}",
@@ -526,6 +554,22 @@ impl AdminClient {
         );
         let _ = self.request_json(Method::DELETE, &path, None).await?;
         Ok(())
+    }
+
+    pub async fn episode_page(
+        &self,
+        agent_id: &str,
+        task_id: &str,
+        after_id: i64,
+        limit: usize,
+    ) -> Result<crate::memory::store::episodes::EpisodePage, String> {
+        let path = format!(
+            "/api/v1/agents/{}/episodes/{}?after_id={after_id}&limit={limit}",
+            url_encode(agent_id),
+            url_encode(task_id)
+        );
+        let val = self.request_json(Method::GET, &path, None).await?;
+        parse_value(val["page"].clone())
     }
 
     pub async fn list_tasks(
