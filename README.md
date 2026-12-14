@@ -18,7 +18,7 @@ cd mpa-release
 export PATH="$HOME/.local/bin:$PATH"
 ```
 
-Once a matching release is published, the online installer downloads the archive and verifies its SHA-256 checksum. It uses standard shell utilities, curl, tar and sha256sum or shasum.
+The online installer downloads the latest archive for your platform and verifies its SHA-256 checksum. It uses standard shell utilities, curl, tar and sha256sum or shasum.
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/HaroldZ32/My-Power-Agent/main/install.sh | sh
