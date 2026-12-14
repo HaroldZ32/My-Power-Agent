@@ -14,3 +14,5 @@
 CI 检查 Linux 和 macOS 上的格式、Clippy 和端到端测试。PR 模板要求填写变更、验证和兼容性记录。分支前缀用于实际任务分支。
 
 发布时在 `release/vX.Y.Z` 分支同步 `Cargo.toml`、`Cargo.lock`、`plugins/codex/.codex-plugin/plugin.json`、`plugins/agy/plugin.json` 和 `plugins/pi/package.json` 的版本。合并发布 PR 到 `main` 后，从对应的 `main` 提交创建并推送带注释的 `vX.Y.Z` 标签，再将发布提交回合并到 `develop`。Release 工作流会验证标签及版本，构建 Linux 和 macOS 的二进制与插件配置包，生成 SHA-256 校验文件并创建 GitHub Release 草稿。审阅草稿后再发布。
+
+如果构建失败且发布工作流已在 `main` 修复，可用 `gh workflow run release.yml --ref main -f tag=vX.Y.Z` 重建未发布的草稿。工作流校验原标签，按标签对应的提交构建，上传前再次核对标签对象。无需删除或移动标签。
