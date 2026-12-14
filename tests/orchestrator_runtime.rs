@@ -1059,9 +1059,12 @@ async fn subagent_manager_roles_cap8_dual_model_and_cancel() {
 
 #[tokio::test]
 async fn dual_source_watchdog_heartbeat_from_host_and_exec() {
+    // Allow scheduling jitter on shared runners. Exercise each source for
+    // two full stale windows, including an interval without any host events.
+    let stale = Duration::from_millis(600);
     let cfg = WatchdogConfig::default()
         .with_tick_interval(Duration::from_millis(30))
-        .with_stale_timeout(Duration::from_millis(220))
+        .with_stale_timeout(stale)
         .with_base_backoff(Duration::from_millis(20))
         .with_db_heartbeat_throttle(Duration::from_millis(25));
     let h = RuntimeTestHarness::start("hb", cfg, false).await;
@@ -1092,8 +1095,8 @@ async fn dual_source_watchdog_heartbeat_from_host_and_exec() {
     let hb0 = hired.agent.last_heartbeat_ms.unwrap_or(0);
 
     // Case A: HostEvent::Delta keeps heartbeat fresh across > 2 * stale_timeout
-    for _ in 0..8 {
-        tokio::time::sleep(Duration::from_millis(55)).await;
+    for _ in 0..12 {
+        tokio::time::sleep(stale / 6).await;
         cap_host.emit(HostEvent::Delta {
             session_id: cap_sid.clone(),
             text: "working...".into(),
@@ -1112,8 +1115,7 @@ async fn dual_source_watchdog_heartbeat_from_host_and_exec() {
     let job = h
         .exec
         .bash_start(BashStartRequest {
-            command: "i=0; while [ $i -lt 12 ]; do echo tick-$i; sleep 0.04; i=$((i+1)); done"
-                .into(),
+            command: "while :; do echo tick; sleep 0.08; done".into(),
             cwd: Some(h.ws.root.clone()),
             timeout_sec: Some(15),
             owner_agent_id: Some("1".into()),
@@ -1123,7 +1125,20 @@ async fn dual_source_watchdog_heartbeat_from_host_and_exec() {
         })
         .await
         .unwrap();
-    tokio::time::sleep(Duration::from_millis(350)).await;
+    // A job's startup alone updates the DB heartbeat. Wait for actual
+    // output spanning the observation window before checking the watchdog.
+    let status = tokio::time::timeout(Duration::from_secs(6), async {
+        loop {
+            let status = h.exec.bash_status(&job.job_id).await.unwrap();
+            assert_eq!(status.state, "running", "{status:?}");
+            if status.last_output_ms - status.started_ms >= (2 * stale).as_millis() as i64 {
+                break status;
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    })
+    .await
+    .expect("exec did not produce sustained output");
     let hb2 =
         h.cp.get_agent("1")
             .await
@@ -1131,8 +1146,8 @@ async fn dual_source_watchdog_heartbeat_from_host_and_exec() {
             .last_heartbeat_ms
             .unwrap();
     assert!(
-        hb2 > hb1,
-        "expected exec output to advance heartbeat ({hb2} > {hb1})"
+        hb2 > hb1 && hb2 - status.started_ms >= stale.as_millis() as i64,
+        "expected heartbeat from sustained exec output ({hb1} -> {hb2}, {status:?})"
     );
     assert!(
         ctrl.resumed_calls.lock().unwrap().is_empty(),
