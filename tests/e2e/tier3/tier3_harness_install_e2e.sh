@@ -776,13 +776,13 @@ t3_pw_16_install_sh_binaries_auto_daemon() {
   local help_out=""
   help_out="$(bash "$E2E_REPO_ROOT/install.sh" --help 2>&1 || true)"
   if [[ "$help_out" == *"--no-plugins"* ]]; then
-    bash "$E2E_REPO_ROOT/install.sh" --prefix "$tmp_prefix" --no-plugins >/dev/null
+    bash "$E2E_REPO_ROOT/install.sh" --from-source --prefix "$tmp_prefix" --no-plugins >/dev/null
   else
-    bash "$E2E_REPO_ROOT/install.sh" --prefix "$tmp_prefix" <<< $'\n' >/dev/null
+    bash "$E2E_REPO_ROOT/install.sh" --from-source --prefix "$tmp_prefix" <<< $'\n' >/dev/null
   fi
 
   local b
-  for b in agent-channel agent-memory-tui mpa_project mpa_agent; do
+  for b in mpa agent-channel agent-memory-tui mpa_project mpa_agent; do
     [[ -f "$tmp_prefix/bin/$b" && -x "$tmp_prefix/bin/$b" ]] || {
       echo "Expected executable installed binary: $tmp_prefix/bin/$b" >&2
       return 1
@@ -847,7 +847,7 @@ PYEOF
 
   local help_out=""
   help_out="$(bash "$E2E_REPO_ROOT/install.sh" --help 2>&1 || true)"
-  local -a inst_cmd=(bash "$E2E_REPO_ROOT/install.sh" --prefix "$tmp_prefix")
+  local -a inst_cmd=(bash "$E2E_REPO_ROOT/install.sh" --from-source --prefix "$tmp_prefix")
   if [[ "$help_out" == *"--yes"* ]]; then
     inst_cmd+=(--yes)
   elif [[ "$help_out" == *"--non-interactive"* ]]; then
@@ -1132,9 +1132,9 @@ PYEOF
   local help_out=""
   help_out="$(bash "$E2E_REPO_ROOT/install.sh" --help 2>&1 || true)"
   if [[ "$help_out" == *"--no-plugins"* ]]; then
-    bash "$E2E_REPO_ROOT/install.sh" --prefix "$tmp_prefix" --no-plugins >/dev/null
+    bash "$E2E_REPO_ROOT/install.sh" --from-source --prefix "$tmp_prefix" --no-plugins >/dev/null
   else
-    bash "$E2E_REPO_ROOT/install.sh" --prefix "$tmp_prefix" <<< $'\n' >/dev/null
+    bash "$E2E_REPO_ROOT/install.sh" --from-source --prefix "$tmp_prefix" <<< $'\n' >/dev/null
   fi
 
   # Check plugin manifests align with Cargo.toml semver
@@ -1232,7 +1232,7 @@ e2e_register_test "T3-PW-10" "3" "F13,F15" "t3_pw_10_subagent_pi_three_state" "S
 e2e_register_test "T3-PW-11" "3" "F13,F16" "t3_pw_11_subagent_agy_codex_three_state" "Subagent plane x AGY/Codex 3-state plugins (non-interactive + /proc env strip)"
 e2e_register_test "T3-PW-12" "3" "F15,F11" "t3_pw_12_dsh_pi_peers_hub_git_collab" "DSH + Pi peers collaborate via hub.git and channel without touching ZZZ"
 e2e_register_test "T3-PW-13" "3" "F16,F05" "t3_pw_13_agy_codex_captain_id0_meeting_escalation" "AGY/Codex Captain meeting escalation excluding ID 0 to Leader ask_human"
-e2e_register_test "T3-PW-16" "3" "F18,F03" "t3_pw_16_install_sh_binaries_auto_daemon" "install.sh installs 4 binaries into isolated prefix with auto-daemon launch"
+e2e_register_test "T3-PW-16" "3" "F18,F03" "t3_pw_16_install_sh_binaries_auto_daemon" "install.sh installs 5 binaries into isolated prefix with auto-daemon launch"
 e2e_register_test "T3-PW-17" "3" "F18,F02" "t3_pw_17_install_sh_plugins_daily_zero_impact" "install.sh plugin setup retains 100% daily zero-impact without nonce"
 e2e_register_test "T3-PW-19" "3" "F01,F18" "t3_pw_19_version_alignment_install_packaging" "Cargo.toml semver matches installed binaries and plugin manifests"
 e2e_register_test "T3-PW-21" "3" "F12,F15" "t3_pw_21_pi_check_three_state_and_http_ws" "pi_check.mjs 3-state extension & Node 24 HTTP/WS stream against live daemon"

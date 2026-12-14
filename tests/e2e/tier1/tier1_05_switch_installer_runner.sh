@@ -482,14 +482,14 @@ test_t1_f18_01() {
   non_int_flag="$(_f18_detect_flag "$help_out" --non-interactive --yes -y || true)"
   no_plug_flag="$(_f18_detect_flag "$help_out" --no-plugins --skip-plugins || true)"
 
-  local -a cmd=("$E2E_REPO_ROOT/install.sh" --prefix "$prefix")
+  local -a cmd=("$E2E_REPO_ROOT/install.sh" --from-source --prefix "$prefix")
   [[ -n "$non_int_flag" ]] && cmd+=("$non_int_flag")
   [[ -n "$no_plug_flag" ]] && cmd+=("$no_plug_flag")
 
   printf '\n\n\n\n' | "${cmd[@]}"
 
   local bin
-  for bin in agent-channel agent-memory-tui mpa_project mpa_agent; do
+  for bin in mpa agent-channel agent-memory-tui mpa_project mpa_agent; do
     [[ -f "$prefix/bin/$bin" && -x "$prefix/bin/$bin" ]] || {
       echo "Missing or non-executable installed binary: $prefix/bin/$bin" >&2
       return 1
@@ -556,7 +556,7 @@ test_t1_f18_03() {
   plugins_flag="$(_f18_detect_flag "$help_out" --plugins --plugin || true)"
   non_int_flag="$(_f18_detect_flag "$help_out" --non-interactive --yes -y || true)"
 
-  local -a cmd=("$E2E_REPO_ROOT/install.sh" --prefix "$prefix")
+  local -a cmd=("$E2E_REPO_ROOT/install.sh" --from-source --prefix "$prefix")
   [[ -n "$non_int_flag" ]] && cmd+=("$non_int_flag")
   if [[ -n "$plugins_flag" ]]; then
     cmd+=("$plugins_flag" "pi")
@@ -614,7 +614,7 @@ test_t1_f18_05() {
   plugins_flag="$(_f18_detect_flag "$help_out" --plugins --plugin || true)"
   non_int_flag="$(_f18_detect_flag "$help_out" --non-interactive --yes -y || true)"
 
-  local -a cmd=("$E2E_REPO_ROOT/install.sh" --prefix "$prefix")
+  local -a cmd=("$E2E_REPO_ROOT/install.sh" --from-source --prefix "$prefix")
   [[ -n "$non_int_flag" ]] && cmd+=("$non_int_flag")
   [[ -n "$plugins_flag" ]] && cmd+=("$plugins_flag" "pi")
 
@@ -904,7 +904,7 @@ e2e_register_test "T1-F17-03" "1" "F17" "test_t1_f17_03" "mpa_agent switch prese
 e2e_register_test "T1-F17-04" "1" "F17" "test_t1_f17_04" "Cross-harness peer messaging and meeting summary round-trip"
 e2e_register_test "T1-F17-05" "1" "F17" "test_t1_f17_05" "Leader rescue via restart, switch, and set-leader preserves state"
 
-e2e_register_test "T1-F18-01" "1" "F18" "test_t1_f18_01" "install.sh --prefix installs all 4 binaries into prefix/bin"
+e2e_register_test "T1-F18-01" "1" "F18" "test_t1_f18_01" "install.sh --prefix installs all 5 binaries into prefix/bin"
 e2e_register_test "T1-F18-02" "1" "F18" "test_t1_f18_02" "install.sh accurately detects available vs absent harnesses on mock PATH"
 e2e_register_test "T1-F18-03" "1" "F18" "test_t1_f18_03" "install.sh selectively configures Pi plugin in isolated HOME only"
 e2e_register_test "T1-F18-04" "1" "F18" "test_t1_f18_04" "install.sh env-check mode prints prerequisite diagnostics"

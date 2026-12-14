@@ -1661,7 +1661,7 @@ test_t2_f18_01() {
 
   local out="" rc=0
   set +e
-  out="$(timeout 60 "$E2E_REPO_ROOT/install.sh" --prefix "$target_prefix" </dev/null 2>&1)"
+  out="$(timeout 60 "$E2E_REPO_ROOT/install.sh" --from-source --prefix "$target_prefix" </dev/null 2>&1)"
   rc=$?
   set -e
 
@@ -1724,7 +1724,7 @@ EOF
   local prefix="$E2E_TMP_ROOT/prefix"
   local out="" rc=0
   set +e
-  out="$(printf '99\nabc\n' | timeout 180 env PATH="${mock_bin}:${clean_bin}" "$E2E_REPO_ROOT/install.sh" --prefix "$prefix" 2>&1)"
+  out="$(printf '99\nabc\n' | timeout 180 env PATH="${mock_bin}:${clean_bin}" "$E2E_REPO_ROOT/install.sh" --from-source --prefix "$prefix" 2>&1)"
   rc=$?
   set -e
 
@@ -1789,10 +1789,10 @@ test_t2_f18_03() {
 
   local prefix="$E2E_TMP_ROOT/prefix"
   local out=""
-  out="$(PATH="$clean_bin" "$E2E_REPO_ROOT/install.sh" --prefix "$prefix" </dev/null 2>&1)"
+  out="$(PATH="$clean_bin" "$E2E_REPO_ROOT/install.sh" --from-source --prefix "$prefix" </dev/null 2>&1)"
 
   local bin
-  for bin in agent-channel agent-memory-tui mpa_project mpa_agent; do
+  for bin in mpa agent-channel agent-memory-tui mpa_project mpa_agent; do
     [[ -f "$prefix/bin/$bin" && -x "$prefix/bin/$bin" ]] || {
       echo "Missing or non-executable binary in minimal PATH install: $prefix/bin/$bin" >&2
       return 1
@@ -1821,7 +1821,7 @@ test_t2_f18_04() {
 
   local prefix="$E2E_TMP_ROOT/prefix"
   local out=""
-  out="$(PATH="${broken_bin}:${clean_bin}" "$E2E_REPO_ROOT/install.sh" --prefix "$prefix" </dev/null 2>&1)"
+  out="$(PATH="${broken_bin}:${clean_bin}" "$E2E_REPO_ROOT/install.sh" --from-source --prefix "$prefix" </dev/null 2>&1)"
 
   [[ ! -e "$HOME/.codex" ]] || { echo "Broken symlink codex unexpectedly triggered Codex config in $HOME/.codex" >&2; return 1; }
   if [[ -n "$(find "$CODEX_HOME" -type f 2>/dev/null || true)" ]]; then
@@ -1844,7 +1844,7 @@ test_t2_f18_05() {
   local prefix="$E2E_TMP_ROOT/prefix"
   local out="" rc=0
   set +e
-  out="$(env -u CARGO -u RUSTC -u RUSTUP_HOME -u CARGO_HOME PATH="$nocargo_bin" "$E2E_REPO_ROOT/install.sh" --prefix "$prefix" </dev/null 2>&1)"
+  out="$(env -u CARGO -u RUSTC -u RUSTUP_HOME -u CARGO_HOME PATH="$nocargo_bin" "$E2E_REPO_ROOT/install.sh" --from-source --prefix "$prefix" </dev/null 2>&1)"
   rc=$?
   set -e
 
@@ -2184,7 +2184,7 @@ e2e_register_test "T2-F17-05" "2" "F17" test_t2_f17_05 "mpa_agent switch to miss
 
 e2e_register_test "T2-F18-01" "2" "F18" test_t2_f18_01 "install.sh --prefix on unwritable directory fails non-zero before modifying files"
 e2e_register_test "T2-F18-02" "2" "F18" test_t2_f18_02 "install.sh handles invalid interactive menu input gracefully without corruption"
-e2e_register_test "T2-F18-03" "2" "F18" test_t2_f18_03 "install.sh on minimal PATH with zero harnesses installs 4 binaries and exits 0"
+e2e_register_test "T2-F18-03" "2" "F18" test_t2_f18_03 "install.sh on minimal PATH with zero harnesses installs 5 binaries and exits 0"
 e2e_register_test "T2-F18-04" "2" "F18" test_t2_f18_04 "install.sh treats broken codex symlink as not installed without crashing"
 e2e_register_test "T2-F18-05" "2" "F18" test_t2_f18_05 "install.sh fails prerequisite check early when cargo/rustc is missing"
 

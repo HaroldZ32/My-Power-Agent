@@ -4,9 +4,20 @@
 
 换人、知识审核、定向共享和跨项目复验见[项目知识与交接](project-knowledge.zh-CN.md)。
 
-## 第一次运行
+## 从 mpa 进入高级操作
 
-使用安装好的四个二进制文件、一个有初始提交的干净 Git 仓库和已配置的宿主。下例假设使用新状态目录、空闲的 Agent ID 和新项目。在两个终端中使用相同的 `AGENT_CHANNEL_STATE_DIR`。先在终端一启动守护进程，只有使用网页时才需要 HTTP 端口。
+第一次使用请跟随[安装与示例](../README.zh-CN.md)。用 `mpa init` 建好的团队已经完成了下面的建项目、创建身份、任职和指定 Leader。无需重复操作。要查看这些项目的详细记录，使用同一状态目录。
+
+```sh
+export AGENT_CHANNEL_STATE_DIR="$HOME/.local/state/my-power-agent"
+mpa_project list
+```
+
+若之前设置过自定义目录，请保留原值。`mpa_agent list` 的常驻职位和按需团队分开记录。按需成员请查看 `mpa status`，或用 `mpa_project work --name 项目名 '{"action":"list"}'` 查看 `seats`。
+
+## 手动配置独立项目和网页服务
+
+以下示例适用于需要自己指定 Agent 编号、宿主和 HTTP 端口的用户。请准备安装好的程序、一个有初始提交的干净 Git 仓库和已配置的宿主。下例假设使用新状态目录、空闲的 Agent ID 和新项目。在两个终端中使用相同的 `AGENT_CHANNEL_STATE_DIR`。先在终端一启动守护进程，只有使用网页时才需要 HTTP 端口。
 
 ```bash
 export AGENT_CHANNEL_STATE_DIR="$HOME/.local/state/mpa-demo"

@@ -1,8 +1,8 @@
 use crate::admin::ADMIN_TOKEN_FILE;
 use crate::admin_client::{AdminClient, DaemonLaunchOptions};
 use serde::Serialize;
-use std::fs;
 use std::path::{Path, PathBuf};
+use std::{env, fs, os::unix::fs::PermissionsExt};
 
 #[derive(Debug, Clone)]
 pub struct GlobalCliOptions {
@@ -153,4 +153,43 @@ pub fn print_json<T: Serialize>(value: &T) -> Result<(), String> {
 pub fn require_flag<'a>(val: Option<&'a str>, flag: &str) -> Result<&'a str, String> {
     val.filter(|s| !s.trim().is_empty())
         .ok_or_else(|| format!("missing required option {flag}"))
+}
+
+pub const TOOLS: &str = ".local/share/my-power-agent/tools/base";
+pub fn executable(path: &Path) -> bool {
+    path.metadata()
+        .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+}
+
+pub fn on_path(name: &str) -> bool {
+    env::split_paths(&env::var_os("PATH").unwrap_or_default())
+        .any(|dir| executable(&dir.join(name)))
+}
+
+/// Resolve the optional Linux bundle before launching children. The caller
+/// must run this once at process startup, before creating worker threads.
+pub fn use_runtime() -> Result<(), String> {
+    let Some(home) = non_empty_env_path("HOME") else {
+        return Ok(());
+    };
+    let runtime = home.join(TOOLS);
+    let bin = runtime.join("bin");
+    if !bin.is_dir() || env::split_paths(&env::var_os("PATH").unwrap_or_default()).any(|p| p == bin)
+    {
+        return Ok(());
+    }
+    if env::var_os("SSL_CERT_FILE").is_none()
+        && env::var_os("SSL_CERT_DIR").is_none()
+        && !Path::new("/etc/ssl/certs/ca-certificates.crt").exists()
+        && !Path::new("/etc/pki/tls/certs/ca-bundle.crt").exists()
+    {
+        env::set_var("SSL_CERT_FILE", runtime.join("ca-certificates.crt"));
+    }
+    if !on_path("git") {
+        env::set_var("GIT_TEMPLATE_DIR", runtime.join("templates"));
+    }
+    let old = env::var_os("PATH").unwrap_or_default();
+    let paths = env::split_paths(&old).chain([bin]);
+    env::set_var("PATH", env::join_paths(paths).map_err(|e| e.to_string())?);
+    Ok(())
 }

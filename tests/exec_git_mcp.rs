@@ -2059,6 +2059,28 @@ for line in sys.stdin:
         assert!(begin.elapsed() < Duration::from_secs(15), "{board}");
         std::thread::sleep(Duration::from_millis(80));
     }
+    // The short CLI must show the actual evidence and use the latest
+    // version for human review, including projects created by mpa_project.
+    let review = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_mpa"))
+            .env_clear()
+            .env("PATH", &path)
+            .env("HOME", &home)
+            .env("AGENT_CHANNEL_STATE_DIR", ws.state_dir())
+            .current_dir(ws.root.join("repos/sample"))
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let status = review(&["status"]);
+    assert!(status.contains("process-") && status.contains("mpa accept"));
+    let id = status
+        .split_whitespace()
+        .find(|s| s.starts_with("WO-"))
+        .unwrap();
+    assert!(review(&["accept", id, "checked"]).contains("ACCEPTED"));
     let inbox = director(json!({"action":"inbox","project":"cold"}));
     assert_eq!(inbox["entries"].as_array().unwrap().len(), 2);
     let dir = fs::read_dir(ws.memory_dir().join("work/cold"))
@@ -2076,4 +2098,91 @@ for line in sys.stdin:
         assert!(m.task_id.as_deref().unwrap().starts_with("WO-"));
         assert_eq!(m.metadata["order"], m.task_id.unwrap());
     }
+}
+
+#[test]
+fn mpa_first_run_from_installed_binaries_without_shell_helpers() {
+    let ws = TempWorkspace::new("first");
+    let repo = ws.repo_dir("sample repo");
+    let home = ws.root.join("empty home");
+    let bin = home.join(".local/bin");
+    let install = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_mpa"))
+            .env_clear()
+            .env("HOME", &home)
+            .env("PATH", "")
+            .env("MPA_PI_BIN", AGENT_CHANNEL_BIN)
+            .env("MPA_AGY_BIN", AGENT_CHANNEL_BIN)
+            .arg("install")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let instructions = install(&[]);
+    for hint in ["export PATH=", "mpa doctor", "mpa init", "mpa 查看完整用法"] {
+        assert!(instructions.contains(hint), "{instructions}");
+    }
+    assert!(!home.join(".pi").exists());
+    assert!(!home.join(".gemini").exists());
+    assert!(home
+        .join(".local/share/my-power-agent/plugins/pi/host.mjs")
+        .is_file());
+    let settings = home.join(".pi/agent/settings.json");
+    fs::create_dir_all(settings.parent().unwrap()).unwrap();
+    fs::write(&settings, r#"{"theme":"keep","packages":["other"]}"#).unwrap();
+    for _ in 0..2 {
+        install(&["--harnesses", "pi,agy"]);
+        let pi: Value = serde_json::from_slice(&fs::read(&settings).unwrap()).unwrap();
+        assert_eq!(pi["theme"], "keep");
+        assert_eq!(pi["packages"][0], "other");
+        assert_eq!(pi["packages"].as_array().unwrap().len(), 2);
+        let agy: Value = serde_json::from_slice(
+            &fs::read(home.join(".gemini/config/plugins/agent-channel/mcp_config.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            agy["mcpServers"]["agent_channel"]["command"],
+            json!(bin.join("agent-channel"))
+        );
+    }
+    assert!(run_git_cmd(&repo, &["init"]).status.success());
+    git_commit_file(&repo, "README.md", "# sample", "init");
+    let _daemon = DaemonGuard::spawn(&ws.state_dir(), &ws.memory_dir(), &ws.data_dir(), None);
+    let cli = |args: &[&str], ok: bool| {
+        let out = Command::new(bin.join("mpa"))
+            .env_clear()
+            .env("HOME", &home)
+            .env("AGENT_CHANNEL_STATE_DIR", ws.state_dir())
+            .env("PATH", std::env::var_os("PATH").unwrap())
+            .env("MPA_CODEX_BIN", AGENT_CHANNEL_BIN)
+            .env("MPA_PI_BIN", "/missing")
+            .env("MPA_DSH_BIN", "/missing")
+            .env("MPA_AGY_BIN", "/missing")
+            .current_dir(&repo)
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.success(), ok, "{args:?} {out:?}");
+        String::from_utf8(if ok { out.stdout } else { out.stderr }).unwrap()
+    };
+    assert!(cli(&[], true).contains("mpa init"));
+    assert!(cli(&["doctor"], true).contains("mpa init codex"));
+    fs::write(repo.join("local.txt"), "private").unwrap();
+    assert!(cli(&["init"], false).contains("git status"));
+    fs::remove_file(repo.join("local.txt")).unwrap();
+    assert!(cli(&["init"], true).contains("mpa task"));
+    let before = cli(&["status"], true);
+    assert!(before.contains("sample-repo"));
+    assert_eq!(before.matches("codex").count(), 2);
+    cli(&["init"], true);
+    assert_eq!(cli(&["status"], true), before);
+    let output = cli(&["task", "检查启动命令"], true);
+    assert!(output.contains("READY") && output.contains("mpa start"));
+    assert!(cli(&["start"], true).contains("mpa stop"));
+    assert!(cli(&["stop"], true).contains("mpa start"));
+    assert!(run_git_cmd(&repo, &["status", "--porcelain"])
+        .stdout
+        .is_empty());
 }
