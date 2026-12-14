@@ -30,6 +30,7 @@ fn print_help() {
            list\n\
            director JSON\n\
            work --name YYY JSON\n\
+           knowledge|relation|issue --name YYY JSON\n\
            queue --name YYY\n\
            status --name YYY\n\
            set-leader --name YYY --id XXX\n\
@@ -73,9 +74,15 @@ async fn run(raw_args: &[String]) -> Result<(), String> {
                 serde_json::from_str(&sub_args[0]).map_err(|e| format!("invalid JSON: {e}"))?;
             print_json(&global.connect_client().await?.director(request).await?)
         }
-        "work" if sub_args.len() == 3 && sub_args[0] == "--name" => {
-            let request =
+        "work" | "knowledge" | "relation" | "issue"
+            if sub_args.len() == 3 && sub_args[0] == "--name" =>
+        {
+            let mut request: serde_json::Value =
                 serde_json::from_str(&sub_args[2]).map_err(|e| format!("invalid JSON: {e}"))?;
+            if subcmd != "work" {
+                let action = request["action"].as_str().ok_or("action required")?;
+                request["action"] = json!(format!("{subcmd}.{action}"));
+            }
             print_json(
                 &global
                     .connect_client()

@@ -2743,6 +2743,7 @@ impl Store {
                 }
                 tx.execute("DELETE FROM projects WHERE name = ?1", [&project_name])?;
                 tx.commit()?;
+                work::flush_index(&self.db);
                 Ok(ControlOutcome {
                     value: json!({ "deleted": true, "project_name": project_name }),
                     wake: None,

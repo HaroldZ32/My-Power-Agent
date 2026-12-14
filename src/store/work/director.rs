@@ -25,8 +25,8 @@ fn appointment(db: &Connection) -> Result<Value> {
         Ok(json!({"epoch":r.get::<_,i64>(0)?,"agent":r.get::<_,Option<String>>(1)?,"policy":stored_json(r.get(2)?)?})))?)
 }
 
-fn check_scope(policy: &Value, project: &ProjectRecord) -> Result<()> {
-    if policy["projects"][&project.name] != project.created_ms
+fn check_scope(db: &Connection, policy: &Value, project: &ProjectRecord) -> Result<()> {
+    if policy["projects"][&project.name] != knowledge::uid(db, &project.name)?
         || policy["expires_ms"].as_i64().unwrap_or_default() <= now_ms()
     {
         return conflict("manager_not_authorized");
@@ -114,6 +114,7 @@ fn execute_proposal(
         if !matches!(
             action,
             "create"
+                | "issue.authorize"
                 | "move"
                 | "hold"
                 | "release"
@@ -133,14 +134,26 @@ fn execute_proposal(
             if m["epoch"] != epoch || m["agent"] != author {
                 return conflict("appointment_changed");
             }
-            check_scope(&m["policy"], p)?;
-            if auto && (m["policy"]["level"] != 2 || action != "move" || !can_delegate(b, p, op)) {
+            check_scope(tx, &m["policy"], p)?;
+            if auto
+                && !((m["policy"]["level"] == 2 && action == "move" && can_delegate(b, p, op))
+                    || (m["policy"]["level"] == 3 && action == "issue.authorize"))
+            {
                 return conflict("outside_delegation");
             }
         } else if auto {
             return invalid("secretary_cannot_approve");
         }
-        if action == "answer_question" {
+        if action == "issue.authorize" {
+            if !b.enabled || p.status != "active" {
+                return conflict("project_not_active");
+            }
+            result["applied"] = if auto {
+                issue::delegate(tx, p, b, &author, op, &appointment(tx)?["policy"])?
+            } else {
+                issue::edit(tx, p, b, "0", op, None)?
+            };
+        } else if action == "answer_question" {
             if author != "secretary" || p.status != "active" || b.enabled {
                 return invalid("unsupported_proposal");
             }
@@ -157,6 +170,7 @@ fn execute_proposal(
             delivery = Some(outcome);
         } else {
             result["applied"] = b.apply(p, "0", op)?;
+            knowledge::after_action(tx, p, b, op)?;
         }
         b.version += 1;
         b.save(tx, &p.name)?;
@@ -238,7 +252,7 @@ impl Store {
                 if record.project_name.is_some() || has_seat(&tx, agent)? && m["agent"] != agent {
                     return conflict("manager_requires_free_agent");
                 }
-                let level = integer(req.get("level").or(Some(&json!(1))), 0, 2, "invalid_level")?;
+                let level = integer(req.get("level").or(Some(&json!(1))), 0, 3, "invalid_level")?;
                 let mut projects = json!({});
                 for item in req["projects"]
                     .as_array()
@@ -247,7 +261,7 @@ impl Store {
                 {
                     let p = Self::query_project(&tx, item.as_str().unwrap_or(""))?
                         .ok_or_else(|| Error::NotFound("project_not_found".into()))?;
-                    projects[p.name] = json!(p.created_ms);
+                    projects[&p.name] = json!(knowledge::uid(&tx, &p.name)?);
                 }
                 let until = integer(
                     req.get("expires_ms"),
@@ -257,6 +271,21 @@ impl Store {
                 )?;
                 policy = json!({"level":level,"projects":projects,"expires_ms":until,"watch":flag(req,"watch")?});
                 id = Some(agent);
+                if level == 3 {
+                    let grant = &req["delegation"];
+                    let provider = field(grant, "provider")?;
+                    let scope = field(&policy["projects"], provider)?;
+                    let link = relation::live(&tx, field(grant, "relation")?, scope)?;
+                    if link["to"] != scope
+                        || policy["projects"][field(&link, "caller")?] != link["from"]
+                        || !relation::enabled(&link, "report")
+                        || !relation::enabled(&link, "receipt")
+                    {
+                        return conflict("outside_delegation");
+                    }
+                    policy["delegation"] = json!({"relation":link["id"],"provider":provider,"category":field(grant,"category")?,
+                        "remaining":integer(grant.get("quota"),1,100,"invalid_quota")?});
+                }
             }
             tx.execute(
                 "UPDATE director_manager SET epoch=epoch+1,agent=?,policy=?",
@@ -318,7 +347,7 @@ impl Store {
                 let mut questions=tx.prepare("SELECT id,asked_by,prompt,kind FROM human_questions WHERE project_name=? AND status='pending' ORDER BY created_ms LIMIT 100")?;
                 let pending=questions.query_map([project],|r|Ok(json!({"id":r.get::<_,String>(0)?,"agent":r.get::<_,String>(1)?,"prompt":r.get::<_,String>(2)?,"kind":r.get::<_,String>(3)?})))?.collect::<rusqlite::Result<Vec<_>>>()?;
                 ControlOutcome::plain(
-                    json!({"board":b.user_view(&tx,&p)?,"reports":reports,"questions":pending,"history":history(&tx,project,req)?,
+                    json!({"board":b.user_view(&tx,&p)?,"reviews":knowledge::review_queue(&tx,&p,&b,"0")?,"reports":reports,"questions":pending,"history":history(&tx,project,req)?,
                     "entries":feed(&tx,project,req["after_entry"].as_i64().unwrap_or(0))?}),
                 )
             }
@@ -327,6 +356,7 @@ impl Store {
                 let yes = req["approve"]
                     .as_bool()
                     .ok_or_else(|| Error::Request("approve_required".into()))?;
+                if yes && device.is_some() && tx.query_row("SELECT EXISTS(SELECT 1 FROM director_entries WHERE seq=? AND json_extract(reply,'$.operation.action')='issue.authorize')",[seq],|row|row.get::<_,bool>(0))?{return invalid("device_not_authorized");}
                 execute_proposal(&tx, &p, &mut b, seq, yes, false)?
             }
             "ask" | "advise" => {
@@ -334,7 +364,7 @@ impl Store {
                 field(req, "text")?;
                 let manager = action == "advise";
                 let author = if manager {
-                    check_scope(&m["policy"], &p)?;
+                    check_scope(&tx, &m["policy"], &p)?;
                     m["agent"]
                         .as_str()
                         .ok_or_else(|| Error::Conflict("manager_not_appointed".into()))?
@@ -364,10 +394,11 @@ impl Store {
                         })?
                         .collect::<rusqlite::Result<Vec<_>>>()?;
                     return Ok(ControlOutcome::plain(
-                        json!({"reports":reports,"questions":questions,"context":b.view(&p,"0"),"past":past,"author":author,"epoch":m["epoch"],"created_ms":p.created_ms}),
+                        json!({"reports":reports,"questions":questions,"context":b.user_view(&tx,&p)?,"instance":knowledge::uid(&tx,project)?,"past":past,"author":author,"epoch":m["epoch"],"created_ms":p.created_ms}),
                     ));
                 };
-                if gen["created_ms"] != p.created_ms
+                if gen["instance"] != knowledge::uid(&tx, project)?
+                    || gen["created_ms"] != p.created_ms
                     || gen["version"] != b.version
                     || gen["author"] != author
                     || (manager && gen["epoch"] != m["epoch"])
@@ -386,7 +417,10 @@ impl Store {
                 tx.execute("INSERT INTO director_entries(project,author,epoch,version,request_id,input,reply,status,created_ms) VALUES(?,?,?,?,?,?,?,?,?)",
                     params![project,author,m["epoch"].as_i64(),b.version as i64,key,req.to_string(),reply.to_string(),status,now_ms()])?;
                 let seq = tx.last_insert_rowid();
-                if manager && m["policy"]["level"] == 2 && can_delegate(&b, &p, &reply["operation"])
+                if manager
+                    && ((m["policy"]["level"] == 2 && can_delegate(&b, &p, &reply["operation"]))
+                        || (m["policy"]["level"] == 3
+                            && reply["operation"]["action"] == "issue.authorize"))
                 {
                     execute_proposal(&tx, &p, &mut b, seq, true, true)?
                 } else {
