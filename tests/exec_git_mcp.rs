@@ -1079,6 +1079,11 @@ fn mcp_project_human_and_server_discover_contracts() {
     let u_peers = mcp3.call("project_peers", json!({}));
     assert_eq!(u_peers["result"]["isError"], true);
     assert_eq!(tool_sc(&u_peers)["error"], "agent_not_in_project");
+    let queue = json!({"action":"queue"});
+    assert_eq!(
+        tool_sc(&mcp3.call("project_plan", queue.clone()))["error"],
+        "agent_not_in_project"
+    );
 
     let mut mcp1 = McpClient::spawn_channel(
         &ws.state_dir(),
@@ -1176,6 +1181,26 @@ fn mcp_project_human_and_server_discover_contracts() {
     );
     let first = mcp1.call("project_assign", assign.clone());
     assert_eq!(tool_sc(&first)["messages"][0]["recipient"], "2");
+    let member_queue = mcp2.call("project_plan", queue.clone());
+    let orders = &tool_sc(&member_queue)["orders"];
+    assert_eq!(orders[0]["status"], "NEEDS_REVIEW");
+    assert_eq!(orders[1]["status"], "LOCKED");
+    assert_eq!(orders[1]["pending_dependencies"], json!(["a"]));
+    let output = run_cli(
+        MPA_PROJECT_BIN,
+        &ws.state_dir(),
+        &ws.memory_dir(),
+        &ws.data_dir(),
+        &["--json", "queue", "--name", "p1"],
+        Some(&path_override),
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let cli: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(cli["queue"]["orders"], *orders);
     assert_eq!(
         tool_sc(&first),
         tool_sc(&mcp1.call("project_assign", assign))
@@ -1185,6 +1210,12 @@ fn mcp_project_human_and_server_discover_contracts() {
     assert_eq!(messages.len(), 1);
     assert_eq!(messages[0]["payload"]["task"]["id"], "a");
     assert_eq!(tool_sc(&mcp1.call("project_plan", accept))["ok"], true);
+    let reviewed = mcp1.call("project_plan", queue);
+    let current = &tool_sc(&reviewed)["orders"];
+    assert_eq!(current[0]["work_order_id"], orders[0]["work_order_id"]);
+    assert_eq!(current[0]["status"], "ACCEPTED");
+    assert_eq!(current[1]["status"], "READY");
+    assert_eq!(current[1]["pending_dependencies"], json!([]));
     assert_eq!(tool_sc(&mcp1.call("project_assign", blocked))["ok"], true);
     assert_eq!(
         tool_sc(&mcp1.call("subagent_spawn", json!({"role":"worker","prompt":"write"})))["error"],

@@ -715,6 +715,12 @@ impl AdminClient {
         parse_value(val["project"].clone())
     }
 
+    pub async fn work_queue(&self, name: &str) -> Result<crate::store::WorkQueue, String> {
+        let path = format!("/api/v1/projects/{}/work-queue", url_encode(name));
+        let val = self.request_json(Method::GET, &path, None).await?;
+        parse_value(val["queue"].clone())
+    }
+
     pub async fn get_project_detail(&self, name: &str) -> Result<ProjectDetail, String> {
         let path = format!("/api/v1/projects/{}", url_encode(name));
         let val = self.request_json(Method::GET, &path, None).await?;

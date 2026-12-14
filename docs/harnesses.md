@@ -64,11 +64,33 @@ PLAN 由守护进程保存在项目的 SQLite 记录中，成员通过 `project_
 ```
 
 1. 只有 Leader 能保存整份计划。每版最多 128 项，整次请求需在 64 KiB 以内。每项都要显式列出依赖，只能引用前面的任务，且不能重复。相同 `scope` 的任务必须有依赖顺序。不同范围的就绪任务可并行。每次保存会递增版本并重置验收记录。
-2. Leader 调用 `project_assign`，传入 `{"revision":1,"task_id":"parse-empty"}`。每次只发送一项，收件人和验收条件取自 PLAN，同一 Leader 重试会复用消息。受管项目保留 `project_assignment` 消息类型，普通 `send` 不能用它派单。没有可用成员时，先通过 `ask_human` 请求增派成员。
+2. Leader 调用 `project_assign`，传入 `{"revision":1,"task_id":"parse-empty"}`。每次只发送一项，收件人和验收条件取自 PLAN。同一版本同一任务重试会复用消息，换任后的 Leader 也可沿用原派单并验收。受管项目保留 `project_assignment` 消息类型，普通 `send` 不能用它派单。没有可用成员时，先通过 `ask_human` 请求增派成员。
 3. 成员核对版本、负责人和范围，用 `send` 回报证据。Leader 独立核验后调用 `project_plan`，传入 `{"action":"accept","revision":1,"task_id":"parse-empty","evidence":"已核对空输入的错误类型和输出"}`。完成后才可派发 `test-empty`。任务过大或范围变化时先重拆并保存新版本。
 4. 由成员集成和推送成果。Leader 使用 `mpa_git_request_merge` 显式指定已审查的成员分支，例如 `mpa/agent-2`，等待人工授权。
 
 守护进程校验结构、身份、依赖、版本及相同范围的写入顺序。自然语言描述是否只含一个目标、两个范围是否实际重叠、证据是否充分，仍需 Leader 和成员审查。
+
+### 查看工单队列
+
+用户可以通过 CLI 或管理 API 查看项目当前版本的工单。以下命令假定项目名为 `demo`。
+
+```sh
+mpa_project queue --name demo
+mpa_project --json queue --name demo
+```
+
+管理 API 的 `GET /api/v1/projects/{name}/work-queue` 与 CLI 的 JSON 输出都在 `queue` 下返回 `project_name`、`revision` 和按 PLAN 顺序排列的 `orders`。没有 PLAN 时版本为 0，队列为空。
+
+受管 Agent 调用 MCP 工具 `project_plan`，传入 `{"action":"queue"}`。结果直接包含上述三个字段。Leader 查看整个项目，成员只看分配给自己的条目，位置沿用项目顺序。原有的 `read` 仍可读取共享 PLAN。
+
+| 状态 | 说明 |
+|---|---|
+| `READY` | 具备派单条件，仍需 Leader 调用 `project_assign` |
+| `LOCKED` | 查看 `blockers` 中的项目、负责人或依赖问题，`pending_dependencies` 列出未验收的前置任务 ID |
+| `NEEDS_REVIEW` | 已派未验收，`assigned_by` 与 `submission_id` 指向原派单。仅凭消息无法判断执行进度，需核对交付 |
+| `ACCEPTED` | 已验收，`evidence` 保存验收证据 |
+
+守护进程升级时自动为现存 PLAN 补建工单记录，不派单、不确认邮件、不启动执行。相同项目中相同 `task_id` 的 `work_order_id` 跨版本保持稳定，全新任务请使用新 ID。历史快照保留各版任务和验收证据。当前版仍遵循原 PLAN 换版后重新验收的规则。查询队列不会自动执行任何工单。
 
 ### 可选的隔离子代理
 

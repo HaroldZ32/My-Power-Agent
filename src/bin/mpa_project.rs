@@ -28,6 +28,7 @@ fn print_help() {
          SUBCOMMANDS:\n\
            new --name YYY --location ZZZ [--snapshot]\n\
            list\n\
+           queue --name YYY\n\
            status --name YYY\n\
            set-leader --name YYY --id XXX\n\
            pause --name YYY\n\
@@ -65,6 +66,7 @@ async fn run(raw_args: &[String]) -> Result<(), String> {
     match subcmd {
         "new" => cmd_new(&global, sub_args).await,
         "list" => cmd_list(&global, sub_args).await,
+        "queue" => cmd_queue(&global, sub_args).await,
         "status" => cmd_status(&global, sub_args).await,
         "set-leader" => cmd_set_leader(&global, sub_args).await,
         "pause" => cmd_lifecycle(&global, sub_args, "pause").await,
@@ -241,6 +243,47 @@ fn parse_name_only(args: &[String], cmd: &str) -> Result<String, String> {
         i += 1;
     }
     require_flag(name.as_deref(), "--name").map(str::to_owned)
+}
+
+async fn cmd_queue(global: &GlobalCliOptions, args: &[String]) -> Result<(), String> {
+    let name = parse_name_only(args, "queue")?;
+    let queue = global.connect_client().await?.work_queue(&name).await?;
+    if global.json {
+        return print_json(&json!({"ok":true,"queue":queue}));
+    }
+    println!(
+        "{} · PLAN r{} · {} work orders",
+        queue.project_name,
+        queue.revision,
+        queue.orders.len()
+    );
+    for order in queue.orders {
+        println!(
+            "{}. {} [{}] {} · Agent {} · {}",
+            order.position,
+            order.work_order_id,
+            order.status.as_str(),
+            order.task_id,
+            order.owner,
+            order.outcome
+        );
+        if !order.blockers.is_empty() {
+            println!("   Blocked by: {}", order.blockers.join(", "));
+        }
+        if !order.pending_dependencies.is_empty() {
+            println!(
+                "   Awaiting acceptance: {}",
+                order.pending_dependencies.join(", ")
+            );
+        }
+        if let Some(sender) = order.assigned_by {
+            println!("   Assigned by: Agent {sender}");
+        }
+        if let Some(evidence) = order.evidence {
+            println!("   Evidence: {evidence}");
+        }
+    }
+    Ok(())
 }
 
 async fn cmd_status(global: &GlobalCliOptions, args: &[String]) -> Result<(), String> {

@@ -36,8 +36,11 @@ mpa_agent spawn --name lead --id 1
 mpa_agent hire --harness pi --id 1 --project demo --leader
 mpa_agent spawn --name implementer --id 2
 mpa_agent hire --harness codex --id 2 --project demo
+mpa_project queue --name demo
 mpa_project watch --name demo
 ```
+
+Use `mpa_project --json queue --name demo` to inspect work order IDs, pending dependencies, assignment receipts, and acceptance evidence. A `READY` task still needs a Leader assignment.
 
 For legacy static-roster single-channel usage:
 

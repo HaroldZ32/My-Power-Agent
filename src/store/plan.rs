@@ -4,20 +4,20 @@ use super::*;
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Task {
-    id: String,
-    owner: String,
-    outcome: String,
-    scope: String,
-    depends_on: Vec<String>,
-    acceptance: String,
+pub(super) struct Task {
+    pub(super) id: String,
+    pub(super) owner: String,
+    pub(super) outcome: String,
+    pub(super) scope: String,
+    pub(super) depends_on: Vec<String>,
+    pub(super) acceptance: String,
 }
 
 #[derive(Default, Serialize, Deserialize)]
-struct Plan {
-    revision: i64,
-    tasks: Vec<Task>,
-    accepted: BTreeMap<String, String>,
+pub(super) struct Plan {
+    pub(super) revision: i64,
+    pub(super) tasks: Vec<Task>,
+    pub(super) accepted: BTreeMap<String, String>,
 }
 
 fn single_line(text: &str) -> bool {
@@ -72,15 +72,8 @@ fn validate_tasks(tasks: &[Task], members: &BTreeSet<String>) -> Result<()> {
 }
 
 impl Store {
-    pub(super) fn project_plan(&mut self, agent: &str, req: &Value) -> Result<EventOutcome> {
-        let SenderScope::ManagedProject {
-            project_name,
-            is_leader,
-        } = Self::sender_scope(&self.db, agent)?
-        else {
-            return invalid("agent_not_in_project");
-        };
-        let mut plan: Plan = self
+    pub(super) fn load_plan(&self, project_name: &str) -> Result<Plan> {
+        Ok(self
             .db
             .query_row(
                 "SELECT plan FROM project_plans WHERE project_name = ?1",
@@ -91,7 +84,22 @@ impl Store {
             .map(|s| serde_json::from_str(&s))
             .transpose()
             .map_err(|_| Error::Request("invalid_stored_plan".into()))?
-            .unwrap_or_default();
+            .unwrap_or_default())
+    }
+
+    pub(super) fn project_plan(&mut self, agent: &str, req: &Value) -> Result<EventOutcome> {
+        let SenderScope::ManagedProject {
+            project_name,
+            is_leader,
+        } = Self::sender_scope(&self.db, agent)?
+        else {
+            return invalid("agent_not_in_project");
+        };
+        if req["op"] == "project_plan" && req["action"] == "queue" {
+            let owner = (!is_leader).then_some(agent);
+            return Ok((self.work_queue(&project_name, owner)?, None, vec![]));
+        }
+        let mut plan = self.load_plan(&project_name)?;
         let action = if req["op"] == "project_assign" {
             "assign"
         } else {
@@ -117,9 +125,9 @@ impl Store {
         }
         let members: BTreeSet<_> = project
             .members
-            .into_iter()
+            .iter()
             .filter(|m| !m.is_leader)
-            .map(|m| m.agent_id)
+            .map(|m| m.agent_id.clone())
             .collect();
         if action == "save" {
             let tasks = req
@@ -145,17 +153,15 @@ impl Store {
             {
                 return conflict("task_dependencies_pending");
             }
-            let request_id = format!(
-                "plan-{}",
-                sha256_hex(
-                    &json!([project_name, project.created_ms, plan.revision, id]).to_string()
-                )
-            );
-            let assignment =
-                json!({"kind":"project_assignment","revision":plan.revision,"task":task});
+            let (request_id, assignment) = task.assignment(&project, plan.revision);
+            let receipt =
+                self.plan_receipt(&project_name, &task.owner, &request_id, &assignment)?;
             if action == "assign" {
                 if plan.accepted.contains_key(id) {
                     return conflict("task_already_accepted");
+                }
+                if let Some((submission_id, _)) = receipt {
+                    return Self::mail_receipt(&self.db, submission_id, submission_id);
                 }
                 return self.send(
                     agent,
@@ -169,22 +175,31 @@ impl Store {
                 .as_str()
                 .filter(|s| single_line(s))
                 .ok_or_else(|| Error::Request("invalid_acceptance_evidence".into()))?;
-            let sent: bool = self.db.query_row(
-                "SELECT EXISTS(SELECT 1 FROM submissions
-                 WHERE sender=? AND request_id=? AND destination=? AND project_name=? AND payload=?)",
-                params![agent, request_id, task.owner, project_name, assignment.to_string()],
-                |r| r.get(0),
-            )?;
-            if !sent {
+            if receipt.is_none() {
                 return conflict("task_not_assigned");
             }
             plan.accepted.insert(id.to_owned(), evidence.to_owned());
         }
-        self.db.execute(
+        let tx = self.db.transaction()?;
+        if action == "save" {
+            plan.record_revision(&tx, &project_name)?;
+        } else {
+            let id = name(req.get("task_id"), "invalid_task_id")?;
+            let changed = tx.execute(
+                "UPDATE work_order_versions SET evidence=? WHERE revision=? AND order_id=(
+                 SELECT id FROM work_orders WHERE project_name=? AND task_id=?)",
+                params![plan.accepted[id], plan.revision, project_name, id],
+            )?;
+            if changed != 1 {
+                return conflict("missing_work_order_version");
+            }
+        }
+        tx.execute(
             "INSERT INTO project_plans(project_name,plan) VALUES (?1,?2)
              ON CONFLICT(project_name) DO UPDATE SET plan=excluded.plan",
             params![project_name, json!(plan).to_string()],
         )?;
+        tx.commit()?;
         Ok((json!(plan), None, vec![]))
     }
 }

@@ -1,4 +1,6 @@
 mod plan;
+mod queue;
+pub use queue::{WorkOrder, WorkQueue, WorkStatus};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -357,6 +359,9 @@ pub enum ControlCommand {
     GetProject {
         name: String,
     },
+    GetWorkQueue {
+        name: String,
+    },
     ListProjects,
     SetProjectLeader {
         project_name: String,
@@ -594,7 +599,7 @@ impl Store {
         capacity: i64,
         mut roster: BTreeSet<String>,
     ) -> rusqlite::Result<Self> {
-        let db = Connection::open(path)?;
+        let mut db = Connection::open(path)?;
         db.busy_timeout(std::time::Duration::from_secs(5))?;
         db.execute_batch(
             "PRAGMA journal_mode=WAL;
@@ -881,6 +886,7 @@ impl Store {
             }
         }
 
+        queue::initialize(&mut db)?;
         Ok(Self {
             db,
             capacity,
@@ -1001,6 +1007,21 @@ impl Store {
         Ok(SenderScope::LegacyRoster)
     }
 
+    fn mail_receipt(db: &Connection, id: i64, thread: i64) -> Result<EventOutcome> {
+        let mut query =
+            db.prepare_cached("SELECT id, recipient FROM messages WHERE submission=? ORDER BY id")?;
+        let rows = query
+            .query_map([id], |r| {
+                Ok(json!({"id": r.get::<_, i64>(0)?, "recipient": r.get::<_, String>(1)?}))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok((
+            json!({"thread_id": thread, "messages": rows}),
+            None,
+            Vec::new(),
+        ))
+    }
+
     fn send(&mut self, agent: &str, req: &Value) -> Result<EventOutcome> {
         let destination = name(req.get("to"), "unknown_recipient")?;
         let key = name(req.get("request_id"), "invalid_request_id")?;
@@ -1032,19 +1053,7 @@ impl Store {
             {
                 return invalid("request_id_conflict");
             }
-            let mut query = tx.prepare_cached(
-                "SELECT id, recipient FROM messages WHERE submission=? ORDER BY id",
-            )?;
-            let rows = query
-                .query_map([id], |r| {
-                    Ok(json!({"id": r.get::<_, i64>(0)?, "recipient": r.get::<_, String>(1)?}))
-                })?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            return Ok((
-                json!({"thread_id": thread, "messages": rows}),
-                None,
-                Vec::new(),
-            ));
+            return Self::mail_receipt(&tx, id, thread);
         }
 
         let scope = Self::sender_scope(&tx, agent)?;
@@ -2539,6 +2548,9 @@ impl Store {
                 Ok(ControlOutcome::plain(
                     serde_json::to_value(proj).unwrap_or(Value::Null),
                 ))
+            }
+            ControlCommand::GetWorkQueue { name } => {
+                Ok(ControlOutcome::plain(self.work_queue(&name, None)?))
             }
             ControlCommand::ListProjects => {
                 let projects = Self::query_all_projects(&self.db)?;

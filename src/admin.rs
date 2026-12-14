@@ -293,6 +293,10 @@ fn build_router_inner(
             "/api/v1/projects/{name}",
             get(get_project).delete(delete_project),
         )
+        .route(
+            "/api/v1/projects/{name}/work-queue",
+            get(project_work_queue),
+        )
         .route("/api/v1/projects/{name}/leader", post(set_project_leader))
         .route("/api/v1/projects/{name}/pause", post(pause_project))
         .route("/api/v1/projects/{name}/resume", post(resume_project))
@@ -1073,6 +1077,14 @@ async fn create_project(
             "project": project,
         })),
     ))
+}
+
+async fn project_work_queue(
+    State(state): State<AdminState>,
+    AxumPath(name): AxumPath<String>,
+) -> Result<Json<Value>, ApiError> {
+    let queue = require_control(&state)?.work_queue(&name).await?;
+    Ok(Json(json!({"ok":true,"queue":queue})))
 }
 
 async fn get_project(

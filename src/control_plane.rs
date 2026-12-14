@@ -619,6 +619,13 @@ impl ControlPlaneHandle {
             .map_err(|e| ControlError::Internal(format!("invalid project record: {e}")))
     }
 
+    pub async fn work_queue(&self, name: &str) -> Result<Value, ControlError> {
+        self.send_control(ControlCommand::GetWorkQueue {
+            name: name.to_owned(),
+        })
+        .await
+    }
+
     pub async fn list_projects(&self) -> Result<Vec<ProjectRecord>, ControlError> {
         let val = self.send_control(ControlCommand::ListProjects).await?;
         serde_json::from_value(val)

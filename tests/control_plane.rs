@@ -2110,6 +2110,20 @@ async fn http_and_uds_rest_control_plane_bearer_auth_and_full_lifecycle() {
         .unwrap();
     assert_eq!(proj.name, "proj-rest");
     assert_eq!(http.list_projects().await.unwrap().len(), 1);
+    assert!(no_auth
+        .work_queue("proj-rest")
+        .await
+        .unwrap_err()
+        .contains("401"));
+    assert!(http
+        .work_queue("missing")
+        .await
+        .unwrap_err()
+        .contains("404"));
+    let queue = http.work_queue("proj-rest").await.unwrap();
+    assert_eq!(queue.project_name, "proj-rest");
+    assert_eq!(queue.revision, 0);
+    assert!(queue.orders.is_empty());
 
     let hire1 = http
         .hire_orchestrator_agent(&HireAgentRequest {

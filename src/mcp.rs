@@ -182,9 +182,9 @@ fn tools() -> Vec<Value> {
             json!({"doc_id": name}), true),
         tool("kb_delete", "Delete a document from the shared knowledge base.", &["doc_id"],
             json!({"doc_id": name}), false),
-        tool("project_plan", "Read the shared PLAN. Leader only: save a complete revision in dependency order with one independently verifiable outcome per task, or accept an assigned task after independent review. Supply current revision for save/accept (initially 0). Saving resets acceptances.", &["action"],
+        tool("project_plan", "Read the shared PLAN. Use queue for a read-only view of your work orders (Leader: entire project), blockers and original dispatch receipts. READY means eligible for assignment, not permission to start. Leader only: save a complete revision in dependency order with one independently verifiable outcome per task, or accept an assigned task after independent review. Supply current revision for save/accept (initially 0). Saving resets acceptances.", &["action"],
             json!({
-                "action":{"type":"string","enum":["read","save","accept"]},
+                "action":{"type":"string","enum":["read","queue","save","accept"]},
                 "revision":{"type":"integer","minimum":0},
                 "task_id":name,
                 "evidence":{"type":"string","minLength":1,"maxLength":1024},
