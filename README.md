@@ -2,55 +2,76 @@
 
 [简体中文](README.zh-CN.md)
 
-My-Power-Agent is a local Rust control plane, message channel, and multi-harness orchestrator for `dsh`, `codex`, `agy`, and `pi`. Each AI agent has a fixed numeric ID (`>= 1`, while ID `"0"` is permanently reserved for the human operator), its own credential, isolated MemOS persistent memory, and a durable inbox. Clients can manage projects and agents via `mpa_project`, `mpa_agent`, `/api/v1` REST + SSE/WebSocket, Unix socket, or MCP.
+Give a team a goal in plain language. A leader delegates work, members work in their own checkouts, and you review the evidence before accepting a delivery. The local service keeps the queue when you close your terminal.
 
-## One-click installer (`./install.sh`)
+## Install
 
-Run the interactive installer from the repository root (or from an extracted release archive) to check prerequisites, build/install all 4 Rust binaries (`agent-channel`, `agent-memory-tui`, `mpa_project`, `mpa_agent`), detect installed harnesses (`dsh`, `codex`, `agy`, `pi`), and configure plugins idempotently:
+The **Linux x86_64** release includes Git for local repositories, Node and Pi. It runs on a clean Debian 12 slim or Ubuntu 24.04 image without a compiler, package manager, Python or a preinstalled AI client. The macOS package requires Git and a configured AI client.
 
-```sh
-# Interactive install (builds from source, installs 4 binaries, lets you pick detected harnesses)
-./install.sh
-
-# Read-only environment and harness detection
-./install.sh --check-only
-
-# Non-interactive install to a custom prefix for all detected harnesses
-./install.sh --prefix ~/.local --harnesses all --yes
-```
-
-- **CLI flags:** `--prefix <DIR>` (default `${PREFIX:-$HOME/.local}`), `--bin-dir <DIR>` (default `${BIN_DIR:-<prefix>/bin}`), `--harnesses <list|all|none>` (aliases `--plugins`, `--plugin`), `--no-plugins` (`--skip-plugins`), `-y` / `--yes` / `--non-interactive`, `--skip-build`, `--check-only` (`--check`, `--env-check`), `-h` / `--help`.
-- **Environment overrides:** `HOME`, `PREFIX`, `BIN_DIR`, `DSH_HOME`, `CODEX_HOME`, `PI_CODING_AGENT_DIR`, `MPA_{DSH,CODEX,AGY,PI}_BIN`, `CARGO_TARGET_DIR`.
-- **Project roles** — Members use native harness tools directly in their assigned workspaces. The Leader writes the shared PLAN, assigns one independently verifiable task at a time, reviews evidence and requests merges. Leaders cannot write code. Each agent starts with one host by default. Pass `--sub-model` to opt into isolated subagents. See [project roles and atomic tasks](docs/harnesses.md#项目分工与原子任务).
-
-## Manual build & orchestrator quick start
-
-Build manually with Rust and a C compiler on Linux or macOS:
+Download the binary archive for your platform from [Releases](https://github.com/HaroldZ32/My-Power-Agent/releases). On Linux, run the following from your downloads directory.
 
 ```sh
-cargo build --release --locked
-
-# Managed multi-harness project & agent lifecycle (auto-launches daemon via admin.sock)
-mpa_project new --name demo --location /path/to/repo
-mpa_agent spawn --name lead --id 1
-mpa_agent hire --harness pi --id 1 --project demo --leader
-mpa_agent spawn --name implementer --id 2
-mpa_agent hire --harness codex --id 2 --project demo
-mpa_project queue --name demo
-mpa_project watch --name demo
+mkdir -p mpa-release
+tar -xzf agent-channel-Linux-x86_64.tar.gz -C mpa-release
+cd mpa-release
+./mpa install
+export PATH="$HOME/.local/bin:$PATH"
 ```
 
-Use `mpa_project --json queue --name demo` to inspect work order IDs, pending dependencies, assignment receipts, and acceptance evidence. A `READY` task still needs a Leader assignment.
-
-See the [work order and project desk guide](docs/workflows.md) for on-demand hosts, shared Agents, the Secretary and the optional Manager.
-
-For legacy static-roster single-channel usage:
+Once a matching release is published, the online installer downloads the archive and verifies its SHA-256 checksum. It uses standard shell utilities, curl, tar and sha256sum or shasum.
 
 ```sh
-target/release/agent-channel serve --roster roster.json
+curl -fsSL https://raw.githubusercontent.com/HaroldZ32/My-Power-Agent/main/install.sh | sh
+export PATH="$HOME/.local/bin:$PATH"
 ```
 
-Each harness needs the same state directory and its own credential. See [DSH, Codex, AGY, and Pi setup](docs/harnesses.md) for plugin installation and tool calls, and the [full setup and protocol reference](README.zh-CN.md) for roster-generation and protocol details.
+Add the export line to your shell profile if needed. The installer leaves your shell profile and daily AI client configuration alone by default.
+
+## Try the queue without a model account
+
+```sh
+cd "$HOME"
+mpa demo
+cd mpa-demo
+mpa status
+```
+
+The demo creates a new sample repository and queues a read-only request about its README. Look for two agents and a **READY** order with a `WO-` ID. If the directory already exists, enter it and run `mpa status`.
+
+## Run the task
+
+Open `mpa pi` and enter `/login` to connect your model provider. Use `/model` to choose a model and Ctrl+S to save the default. Exit with `/quit`. Skip this step if Pi is already configured.
+
+**Starting execution sends task context to your provider and may incur charges.** This setting also applies to future tasks until you run `mpa stop`. Only enable it in trusted projects.
+
+```sh
+mpa start
+mpa status
+```
+
+- **RUNNING** means an agent has started. Run `mpa status` again for updates.
+- **WAITING** or **LOCKED** shows a question or dependency. If the leader needs your input, use `mpa answer ID "your answer"`.
+- **SUBMITTED** includes evidence. Check the README quote, then copy the suggested `mpa accept` or `mpa rework` command with the actual ID. Acceptance does not merge code.
+- **FAILED** includes a reason. Check provider access and the workspace before using `mpa retry ID`.
+
+For a single trial, run `mpa stop` once the leader submits. In-flight tasks can finish. You can still review and accept submissions.
+
+## Bring your own project
+
+In a clean Git checkout with an initial commit, run the following.
+
+```sh
+mpa doctor
+mpa init
+mpa task "List the startup commands and cite the files that document them. Do not change any files."
+mpa status
+```
+
+If several tools are available, pick one with `mpa init pi`, `mpa init codex`, `mpa init agy` or `mpa init dsh`. The check detects executables only. Sign in before starting work. Running init again keeps your existing team. Run `mpa start` when the queue looks right.
+
+The short commands identify projects by Git root and keep state under `~/.local/state/my-power-agent` by default. See `daemon.log` there for startup failures. To use the advanced CLIs against the same daemon, set `export AGENT_CHANNEL_STATE_DIR="$HOME/.local/state/my-power-agent"` or keep your existing absolute override. Run `mpa_project list` to see project names.
+
+See [plugin setup and resident teams](docs/harnesses.md), [work orders and the project desk](docs/workflows.md) and the [channel protocol](README.zh-CN.md). Developers can build explicitly with `./install.sh --from-source`.
 
 ## Delivery and meetings
 

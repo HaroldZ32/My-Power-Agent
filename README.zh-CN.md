@@ -1,50 +1,87 @@
-# My-Power-Agent 本地消息通道与多 Harness 编排控制面
+# My-Power-Agent
 
 [English](README.md)
 
-My-Power-Agent 提供基于 Rust 的常驻控制面、本地消息通道与多 Harness（`dsh`、`codex`、`agy`、`pi`）编排能力。每个 AI Agent 分配固定数字编号（`>= 1`，数字 `"0"` 永久保留给人类用户）和独立凭据，在重启或原地 `switch` 切换 Harness/模型后沿用同一编号及隔离的 MemOS 持久化记忆。
+你用一句话描述目标，负责人拆分任务，成员在独立工作区执行。用 `mpa status` 看进度和交付依据，最后由你验收。任务保存在本机，关掉终端也能回来继续看。
 
-实现参考 My-Power-Dsh 的 [邮件面](https://github.com/HaroldZ32/My-Power-Dsh/blob/master/docs/mail.zh-CN.md)，沿用持久化后唤醒、逐收件人广播和收件人确认。通用 JSON 载荷可承载任务、问题、回答及框架自定义字段。
+## 安装
 
-## 一键安装（`./install.sh`）
+**Linux x86_64 完整包**已在 Debian 12 slim 和 Ubuntu 24.04 空容器验证。包含 Git、Node、Pi 和本地服务，普通用户即可安装。无需预装编译器、包管理器、Python、Git 或 AI 客户端。macOS 包提供 MPA 程序和插件，需自行准备 Git 和可用的 AI 工具。
 
-在仓库根目录（或 Release 压缩包解压目录）运行交互式一键安装脚本，即可完成环境检查、构建安装全部 4 个核心二进制（`agent-channel`、`agent-memory-tui`、`mpa_project`、`mpa_agent`）、自动检测本机已安装的 Harness，并交互式勾选安装对应日常插件：
+在[发布页](https://github.com/HaroldZ32/My-Power-Agent/releases)选择对应系统的二进制包。以 Linux 为例，进入下载目录执行以下命令。若已解压，直接从 `./mpa install` 开始。
 
-```bash
-# 交互式一键安装（源码构建 + 安装 4 个二进制 + 检测并勾选 Harness 插件）
-./install.sh
-
-# 只读检查基础工具与 Harness 安装状态
-./install.sh --check-only
-
-# 非交互安装到指定前缀并配置所有已检测到的 Harness
-./install.sh --prefix ~/.local --harnesses all --yes
+```sh
+mkdir -p mpa-release
+tar -xzf agent-channel-Linux-x86_64.tar.gz -C mpa-release
+cd mpa-release
+./mpa install
+export PATH="$HOME/.local/bin:$PATH"
 ```
 
-- **CLI 参数**：`--prefix <DIR>`（默认 `${PREFIX:-$HOME/.local}`）、`--bin-dir <DIR>`（默认 `${BIN_DIR:-<prefix>/bin}`）、`--harnesses <list|all|none>`（别名 `--plugins` / `--plugin`）、`--no-plugins`（别名 `--skip-plugins`）、`-y` / `--yes` / `--non-interactive`、`--skip-build`、`--check-only`（别名 `--check` / `--env-check`）、`-h` / `--help`。
-- **环境变量覆盖**：`HOME`、`PREFIX`、`BIN_DIR`、`DSH_HOME`、`CODEX_HOME`、`PI_CODING_AGENT_DIR`、`MPA_{DSH,CODEX,AGY,PI}_BIN`、`CARGO_TARGET_DIR`。
-- **项目权限**　普通成员可在自己的受管工作区直接使用 Harness 原生工具。Leader 只负责写 PLAN、逐项派单、审查证据和申请合并，禁止编写代码。默认只启动一个宿主，显式传入 `--sub-model` 可开启可选的隔离子代理。详见[项目分工与原子任务](docs/harnesses.md#项目分工与原子任务)。
+发布页有上述完整包后，也可用以下命令在线安装。脚本下载对应平台的预编译包，检查 SHA-256，失败时会停止。系统需要 `sh`、`curl`、`tar`、`sha256sum` 或 `shasum` 等基础工具。
 
-## 多 Harness 编排与手动启动
-
-使用 `mpa_project` 与 `mpa_agent` CLI（首次调用自动通过 `admin.sock` 拉起常驻守护进程）：
-
-```bash
-cargo build --release --locked
-mpa_project new --name demo --location /path/to/repo
-mpa_agent spawn --name lead --id 1
-mpa_agent hire --harness pi --id 1 --project demo --leader
-mpa_agent spawn --name implementer --id 2
-mpa_agent hire --harness codex --id 2 --project demo
-mpa_project queue --name demo
-mpa_project watch --name demo
+```sh
+curl -fsSL https://raw.githubusercontent.com/HaroldZ32/My-Power-Agent/main/install.sh | sh
+export PATH="$HOME/.local/bin:$PATH"
 ```
 
-查看[工单队列](docs/harnesses.md#查看工单队列)可核对当前 PLAN 的派单状态、依赖和验收证据。
+安装器不会改 shell 启动文件。新终端找不到 `mpa` 时，把上面的 `export` 行加入 `~/.bashrc` 或 `~/.zshrc`。随时运行 `mpa` 查看常用命令。
 
-使用[外置工单和项目指挥台](docs/workflows.md)可启用按需宿主、多项目任职、秘书与可选总经理。
+## 先试一下，不用账号
 
-参阅[项目知识与交接使用指南](docs/project-knowledge.zh-CN.md)和 [M10–M16 开发计划](docs/roadmap-m10-m16.zh-CN.md)。
+在有写权限的目录执行。命令会新建 `mpa-demo` 和一份示例 README，创建负责人和成员，排入一张只读任务。已有同名目录会保留。
+
+```sh
+cd "$HOME"
+mpa demo
+cd mpa-demo
+mpa status
+```
+
+看到两名 Agent、`WO-…` 编号和 **READY**，就说明本地服务、项目和工单已就绪。此时还没请求模型。下次直接进入 `~/mpa-demo` 运行 `mpa status`。
+
+## 让 AI 执行第一张任务
+
+1. 在示例目录运行 `mpa pi`，输入 `/login` 登录模型服务，再用 `/model` 选模型，按 Ctrl+S 保存默认选择。输入 `/quit` 回到终端。已有可用 Pi 配置可跳过。
+2. 核对 `mpa status` 中的任务。**执行会把任务和相关上下文交给模型服务，可能产生费用。** 只在可信的项目中开启。开启后，新任务也会自动执行。
+3. 按下面的命令启动并查看进度。可以随时再运行 `mpa status`。
+
+```sh
+mpa start
+mpa status
+```
+
+| 看到的状态 | 接下来做什么 |
+| --- | --- |
+| `READY` / `RUNNING` | 等待领取或执行。自动执行关闭时用 `mpa start` 开启 |
+| `LOCKED` / `WAITING` | 查看等待条件和 `note`。负责人可能在等成员交付。确需你答复时，复制界面给出的 `mpa answer` 命令 |
+| `SUBMITTED` | 核对 `result`，示例应引用 README 原文。按提示复制带真实编号的 `mpa accept` 或 `mpa rework` 命令 |
+| `FAILED` | 查看失败原因，检查登录、模型选择和工作区，再用 `mpa retry` 重试 |
+| `ACCEPTED` | 验收完成。代码合并仍需单独授权 |
+
+只想试一单时，等负责人提交后执行 `mpa stop`。这会停止领取新任务，已开始的任务可以收尾。此后仍可验收。
+
+## 用自己的项目
+
+进入有初始提交、没有未提交改动的本地 Git 仓库，运行以下命令。Linux 完整包可用 `mpa git status` 检查工作区。
+
+```sh
+mpa doctor
+mpa init
+mpa task "只读检查项目，列出启动命令和每条命令的文件依据，不要修改代码"
+mpa status
+```
+
+`mpa doctor` 只检查本地环境，不验证登录。检测到多个工具时，用 `mpa init pi`、`mpa init codex`、`mpa init dsh` 或 `mpa init agy` 选一个已登录的工具。再次初始化已有团队会保留成员和工单。核对任务后再运行 `mpa start`。
+
+- 默认状态目录为 `~/.local/state/my-power-agent`，服务日志是其中的 `daemon.log`。运行时、记忆和托管工作区默认位于 `~/.local/share/my-power-agent` 下。内置 Git 用于本地项目，访问远程仓库时请使用完整 Git 客户端。
+- `mpa` 按 Git 根目录找项目。使用旧命令管理同一服务时，先运行 `export AGENT_CHANNEL_STATE_DIR="$HOME/.local/state/my-power-agent"`，然后用 `mpa_project list` 查看项目名。已有自定义状态目录的用户请沿用原绝对路径。
+- [日常插件与常驻团队](docs/harnesses.md)适用于想在独立 AI 会话中接入通道的用户。按需团队无需手动安装插件、编写 roster 或管理令牌。
+- [进阶工单与项目指挥台](docs/workflows.md)介绍跨项目协作、审批和网页入口。另见[项目知识与交接](docs/project-knowledge.zh-CN.md)和[开发计划](docs/roadmap-m10-m16.zh-CN.md)。
+
+## 进阶用法 · 静态消息通道
+
+以下内容供自行接入客户端的开发者参考。编号 0 留给人类，AI 使用固定正整数编号和独立凭据。消息投递参考 My-Power-Dsh 的[邮件面](https://github.com/HaroldZ32/My-Power-Dsh/blob/master/docs/mail.zh-CN.md)。
 
 若使用传统静态 `--roster` 单通道模式，需要 Linux 或 macOS、Rust 工具链和 C 编译器（构建会编译内置 SQLite）。下面使用 OpenSSL 生成编号 1、2、3 的令牌，仅在首次部署时生成 roster。运行方分别向各实例注入自己的令牌。
 

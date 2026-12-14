@@ -943,8 +943,16 @@ async fn run() -> MainResult<bool> {
     }
 }
 
+fn main() -> std::process::ExitCode {
+    if let Err(error) = agent_channel::cli_common::use_runtime() {
+        eprintln!("agent-channel: {error}");
+        return std::process::ExitCode::FAILURE;
+    }
+    serve_cli()
+}
+
 #[tokio::main(flavor = "multi_thread", worker_threads = 2)]
-async fn main() -> std::process::ExitCode {
+async fn serve_cli() -> std::process::ExitCode {
     match run().await {
         Ok(true) => std::process::ExitCode::SUCCESS,
         Ok(false) => std::process::ExitCode::FAILURE,

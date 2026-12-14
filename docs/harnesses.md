@@ -2,29 +2,31 @@
 
 四个插件调用同一个本地 `agent-channel mcp` 服务进程入口，访问同一个 Unix 套接字。每个 harness 进程绑定一个固定 Agent ID。为同一次协作启动两个实例时，分配不同编号即可互通。
 
-## 一键安装与环境检测（`./install.sh`）
+## 安装与可选插件
 
-推荐直接运行仓库根目录的交互式一键安装脚本（或解压 Release 包后直接运行包内的 `./install.sh`）：
+第一次使用请看[安装与试用](../README.zh-CN.md)。`mpa init` 启动的团队使用随包提供的运行文件。只有要在普通客户端会话里手动调用通道时，才需要配置下面的日常插件。它们会写入所选客户端的个人配置，使用通道前还需按下文提供身份。
 
 ```sh
-# 交互式安装：检测环境并构建/安装 4 个二进制，再按编号或名称勾选已检测到的 Harness 插件
-./install.sh
+# 在发布包解压目录中选择日常插件，回车跳过
+./mpa install --interactive
 
-# 仅检测基础环境（cargo/rustc/cc/git/node/python3/jq/curl）与已安装的 Harness（只读，不修改磁盘）
+# 只配置本机已经安装的 Codex 和 Pi 客户端
+./mpa install --harnesses codex,pi
+
+# 只检查 PATH 和指定的客户端路径
 ./install.sh --check-only
 
-# 非交互安装所有已检测到的 Harness 插件到指定前缀
-./install.sh --prefix ~/.local --harnesses all --yes
-
-# 跳过编译（使用 target/release 或 Release 包内已编译好的二进制）且不配置插件
-./install.sh --skip-build --no-plugins
+# 开发者在源码仓库中构建，需要 Rust 和 C 编译器。已有编译产物可用 --skip-build
+./install.sh --from-source --no-plugins
 ```
+
+`./install.sh` 从源码目录运行时默认下载预编译包。在解压目录中直接使用同目录下的二进制文件。安装器不再调用 Python、Node 或 jq 编辑配置。Linux 完整包把托管项目使用的 Git、Node 和 Pi 放到 `~/.local/share/my-power-agent/tools`，不会在全局路径安装这些命令。用 `mpa git` 和 `mpa pi` 调用它们。
 
 常用 CLI 参数与环境变量覆盖：
 
 - **CLI 参数**：`--prefix <DIR>`（默认 `${PREFIX:-$HOME/.local}`）、`--bin-dir <DIR>`（默认 `${BIN_DIR:-<prefix>/bin}`）、`--harnesses <list|all|none>`（别名 `--plugins` / `--plugin`）、`--no-plugins`（别名 `--skip-plugins`）、`-y` / `--yes` / `--non-interactive`、`--skip-build`、`--check-only`（别名 `--check` / `--env-check`）、`-h` / `--help`。
 - **环境变量**：`HOME`、`PREFIX`、`BIN_DIR`、`DSH_HOME`（默认 `$HOME/.dsh`）、`CODEX_HOME`（默认 `$HOME/.codex`）、`PI_CODING_AGENT_DIR`（默认 `$HOME/.pi/agent`）、`MPA_{DSH,CODEX,AGY,PI}_BIN`、`CARGO_TARGET_DIR`。
-- **安装产物**：4 个 Rust 二进制（`agent-channel`、`agent-memory-tui`、`mpa_project`、`mpa_agent`，权限 `0755`）、`$HOME/.local/share/my-power-agent/plugins/` 运行时插件资产，以及所选 Harness 的日常模式幂等配置。
+- **安装产物**：5 个 Rust 二进制（`mpa`、`agent-channel`、`agent-memory-tui`、`mpa_project`、`mpa_agent`，权限 `0755`）、`$HOME/.local/share/my-power-agent/plugins/` 运行时插件资产，以及所选 Harness 的日常模式幂等配置。
 
 ## 项目分工与原子任务
 
@@ -98,7 +100,7 @@ mpa_project --json queue --name demo
 
 ## 手动准备
 
-若不使用 `./install.sh`，也可先按 [通道说明](../README.zh-CN.md) 启动守护进程。将发布包中的二进制（`agent-channel`、`agent-memory-tui`、`mpa_project`、`mpa_agent`）加入 `PATH`，或从源码运行 `cargo build --release --locked` / `cargo install --path . --locked`。在手动启动单实例各 harness 前设置绝对路径：
+若不使用 `./install.sh`，也可先按 [通道说明](../README.zh-CN.md) 启动守护进程。将发布包中的二进制（`mpa`、`agent-channel`、`agent-memory-tui`、`mpa_project`、`mpa_agent`）加入 `PATH`，或从源码运行 `cargo build --release --locked` / `cargo install --path . --locked`。在手动启动单实例各 harness 前设置绝对路径：
 
 ```sh
 export AGENT_CHANNEL_STATE_DIR=/absolute/path/to/.agent-channel

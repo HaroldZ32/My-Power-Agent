@@ -42,20 +42,32 @@ jobs:
         run: cargo +stable test --locked --release
       - name: Build and package
         shell: bash
-        env:
-          TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
-          cargo +stable build --locked --release
           mkdir -p dist/package
-          cp target/release/agent-channel target/release/agent-memory-tui target/release/mpa_project target/release/mpa_agent install.sh LICENSE README.md README.zh-CN.md dist/package/
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            RUSTFLAGS="-C target-feature=+crt-static" cargo +stable build --locked --release --bins --target x86_64-unknown-linux-gnu
+            bin=target/x86_64-unknown-linux-gnu/release
+            packaging/linux-runtime.sh dist/package
+          else
+            cargo +stable build --locked --release --bins
+            bin=target/release
+          fi
+          cp "$bin"/{mpa,agent-channel,agent-memory-tui,mpa_project,mpa_agent} install.sh LICENSE README.md README.zh-CN.md dist/package/
           chmod 0755 dist/package/install.sh
           cp -R plugins docs .claude-plugin dist/package/
           cp AGENT.md AGENTS.md dist/package/
           dist/package/install.sh --help >/dev/null
-          asset="agent-channel-$TAG-$(uname -s)-$(uname -m).tar.gz"
+          asset="agent-channel-$(uname -s)-$(uname -m).tar.gz"
           tar -C dist/package -czf "dist/$asset" .
           (cd dist && shasum -a 256 "$asset" > "$asset.sha256")
+          HOME="$(mktemp -d)" MPA_RELEASE_URL="file://$PWD/dist" sh -s < install.sh
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            for image in debian:bookworm-slim ubuntu:24.04; do
+              docker run --rm --network none --user 10001:10001 -e HOME=/tmp/home -w /tmp \
+                -v "$PWD/dist:/dist:ro" -v "$PWD/tests/portable:/test:ro" "$image" sh /test/check.sh
+            done
+          fi
       - uses: actions/upload-artifact@v4
         with:
           name: agent-channel-${{ matrix.os }}
