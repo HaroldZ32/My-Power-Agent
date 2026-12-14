@@ -1158,9 +1158,26 @@ async fn dual_source_watchdog_heartbeat_from_host_and_exec() {
 
 #[tokio::test]
 async fn watchdog_two_level_recovery_backoff_resume_and_cold_fallback() {
+    async fn wait_for_recovery(
+        events: &mut broadcast::Receiver<ProjectEvent>,
+        kind: &str,
+        role: &str,
+    ) {
+        tokio::time::timeout(Duration::from_secs(4), async {
+            loop {
+                let event = events.recv().await.unwrap();
+                if event.kind == kind && event.payload["role"] == role {
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("missing {kind} for {role}"));
+    }
+
     let cfg = WatchdogConfig::default()
         .with_tick_interval(Duration::from_millis(25))
-        .with_stale_timeout(Duration::from_millis(140))
+        .with_stale_timeout(Duration::from_millis(600))
         .with_base_backoff(Duration::from_millis(25))
         .with_max_retries(3);
     let h = RuntimeTestHarness::start("rec", cfg, false).await;
@@ -1202,6 +1219,7 @@ async fn watchdog_two_level_recovery_backoff_resume_and_cold_fallback() {
         .unwrap();
 
     // Level 1a: Silence Captain -> Watchdog cancels and calls resume_session with active bash_id
+    let mut events = h.cp.subscribe_events();
     let cap_host = ctrl.latest_host(HostRole::Captain).unwrap();
     let cap_sid = hired.agent.host_session_id.clone().unwrap();
     cap_host.emit(HostEvent::ToolCall {
@@ -1209,7 +1227,7 @@ async fn watchdog_two_level_recovery_backoff_resume_and_cold_fallback() {
         session_id: cap_sid.clone(),
         tool_name: "subagent_spawn".into(),
     });
-    tokio::time::sleep(Duration::from_millis(280)).await;
+    wait_for_recovery(&mut events, "session_resumed", "captain").await;
     {
         let resumed = ctrl.resumed_calls.lock().unwrap();
         assert!(
@@ -1230,7 +1248,7 @@ async fn watchdog_two_level_recovery_backoff_resume_and_cold_fallback() {
         error: "session wedged".into(),
         recoverable: true,
     });
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    wait_for_recovery(&mut events, "session_resumed", "captain").await;
     {
         let sessions = ctrl.started_sessions.lock().unwrap();
         assert!(
@@ -1265,7 +1283,7 @@ async fn watchdog_two_level_recovery_backoff_resume_and_cold_fallback() {
     let resumed_before_l2 = ctrl.resumed_calls.lock().unwrap().len();
     sub_host1.simulate_crash(Some(137), Some("SIGKILL"));
 
-    tokio::time::sleep(Duration::from_millis(250)).await;
+    wait_for_recovery(&mut events, "host_resumed", "subagent").await;
     let sub_host2 = ctrl.latest_host(HostRole::Subagent).unwrap();
     assert!(
         !Arc::ptr_eq(&sub_host1, &sub_host2),
@@ -2214,7 +2232,20 @@ async fn wakeup_probe2a_completed_drain_delivers_msg2_without_msg3() {
         output: "initial done".into(),
         external_session_id: None,
     });
-    tokio::time::sleep(Duration::from_millis(120)).await;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let slot = h.hooks.registry().slot_state("1").unwrap();
+            if !slot.captain_turn_active
+                && slot.wakeup_queue.is_empty()
+                && h.cp.get_agent("1").await.unwrap().lifecycle_status == "idle"
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("Captain did not finish draining queued prompts");
 
     let delivered: Vec<String> = ctrl
         .sent_prompts
