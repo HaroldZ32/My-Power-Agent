@@ -1,0 +1,199 @@
+# MemOS Universal Memory Management API (`/api/v1`)
+
+`agent-channel` exposes a language-agnostic local HTTP/JSON management API for the MemOS persistent memory engine. Both the independent TUI (`agent-memory-tui`) and future GUI clients (Web, Tauri, Electron, native desktop) connect to this exact same interface.
+
+## Storage Layout (Outside Project Workspace)
+
+By default, persistent memories are stored **outside the repository/working directory** under `$XDG_DATA_HOME/my-power-agent/memory` (or `~/.local/share/my-power-agent/memory`). Users can override this location via:
+
+1. CLI flag `--memory-dir /absolute/path/to/memory`
+2. Environment variable `AGENT_MEMORY_DIR=/absolute/path/to/memory`
+3. Persistent config `storage.data_dir` (editable live in `agent-memory-tui` or `PUT /api/v1/config`)
+
+Inside the configured `<memory-dir>`, shared knowledge and per-Agent memories are physically separated:
+
+```text
+<memory-dir>/
+├── shared/
+│   └── kb.sqlite3              # Shared Knowledge Base (all Agent IDs)
+├── agents/
+│   ├── 1/
+│   │   ├── memory.sqlite3      # Agent 1 isolated L1/L2/L3, tasks, skills, feedback, links
+│   │   └── skills/*.md         # Agent 1 crystallized reusable skill files
+│   └── 2/
+│       ├── memory.sqlite3      # Agent 2 isolated L1/L2/L3, tasks, skills, feedback, links
+│       └── skills/*.md         # Agent 2 crystallized reusable skill files
+└── logs/
+    └── memos.jsonl             # Append-only MemScheduler & evolution audit log
+```
+
+## Transports & Security
+
+1. **Local Unix Domain Socket (Always Enabled in `serve`):**
+   - Path: `<state-dir>/admin.sock` (`chmod 0700` state directory).
+   - Speaks standard HTTP/1.1 + JSON (`curl --unix-socket .agent-channel/admin.sock http://localhost/api/v1/health`).
+
+2. **Loopback HTTP REST Server (GUI-Ready):**
+   - Enable on the main daemon:
+     ```bash
+     agent-channel serve --roster roster.json --admin-http 127.0.0.1:7788
+     ```
+   - Or run standalone without a channel roster:
+     ```bash
+     agent-channel admin-serve --listen 127.0.0.1:7788 --memory-dir ~/.local/share/my-power-agent/memory
+     ```
+   - Protected by a 32-byte hex Bearer token automatically generated at `<state-dir>/admin.token` (`chmod 0600`).
+   - CORS headers are enabled for local Web/Tauri/Electron GUI clients.
+
+3. **Secret Handling:**
+   - LLM and Embedding API keys live in `<state-dir>/memory-config.json` (`chmod 0600`).
+   - `GET /api/v1/config` **never** returns plaintext API keys — only `api_key_set: bool` and `api_key_preview`.
+
+## Endpoints
+
+### System, Storage & Configuration
+
+| Method | Path | Description |
+| --- | --- | --- |
+| `GET` | `/api/v1/health` | Version, API version (`v1`), mode, `state_dir`, resolved `memory_data_dir`, LLM/Embedding status |
+| `GET` | `/api/v1/config` | Masked `storage`, `llm`, `embedding`, `consolidation` (dedup/MMR/scheduler) config + presets |
+| `PUT` | `/api/v1/config` | Validate, hot-switch `storage.data_dir` if changed, persist (`0600`), and hot-reload |
+| `POST` | `/api/v1/config/test` | Live LLM and/or Embedding connectivity test (supports unsaved `draft` overrides) |
+| `POST` | `/api/v1/embeddings/rebuild` | Repair missing or incompatible embeddings, or re-embed one bounded batch |
+| `GET` | `/api/v1/stats` | Storage paths, per-agent L1/L2/L3/Skill/Task counts, shared KB & vector embedding coverage |
+| `GET` | `/api/v1/scheduler` | `MemScheduler` background status (`enabled`, `interval_secs`, `runs_completed`, `last_summary`) |
+| `POST` | `/api/v1/scheduler/run` | Trigger an immediate `MemScheduler` consolidation pass (`{"allow_local": false}`) |
+| `GET` | `/api/v1/agents` | List known Agent IDs with per-tier counts and isolated storage directory paths |
+
+### Per-Agent L1 / L2 / L3 Memories, Conversations, Tasks & Skills
+
+| Method | Path | Description |
+| --- | --- | --- |
+| `GET` | `/api/v1/agents/{agent_id}/memories` | Paginated list (`?tier=l1\|l2\|l3&status=active\|superseded\|archived&q=...`) |
+| `POST` | `/api/v1/agents/{agent_id}/memories` | Add L1/L2/L3 memory with 2-stage smart dedup (`created` \| `duplicate` \| `updated`) |
+| `POST` | `/api/v1/agents/{agent_id}/messages` | Batch-ingest conversation turns into L1 with idle-gap, explicit and topic boundaries |
+| `GET` | `/api/v1/agents/{agent_id}/memories/{id}` | Full item with provenance links (`sources`, `derived`) and `feedback` history |
+| `PATCH` | `/api/v1/agents/{agent_id}/memories/{id}` | Update memory content, tags, metadata, importance, or status |
+| `POST` | `/api/v1/agents/{agent_id}/memories/{id}/feedback` | MemOS feedback (`reinforce`, `correct`, `deprecate`) with optional LLM rewrite |
+| `DELETE` | `/api/v1/agents/{agent_id}/memories/{id}` | Delete a memory item |
+| `POST` | `/api/v1/agents/{agent_id}/consolidate` | Trigger `l1_to_l2`, `l2_to_l3`, or `all` distillation (`mode`: `auto` \| `llm` \| `local`) |
+| `GET` | `/api/v1/agents/{agent_id}/tasks` | List tracked tasks and compiled summaries for this agent |
+| `GET` | `/api/v1/agents/{agent_id}/episodes` | Same paginated `tasks` and `total` as the tasks endpoint |
+| `GET` | `/api/v1/agents/{agent_id}/episodes/{task_id}` | Read the episode and its L1 timeline with `after_id` and `limit` |
+| `POST` | `/api/v1/agents/{agent_id}/tasks/{task_id}/summarize` | Compile structured task summary (goal, key steps, outcome, artifacts) and optionally promote to L2 |
+| `GET` | `/api/v1/agents/{agent_id}/skills` | List crystallized procedural Skills for this agent |
+| `POST` | `/api/v1/agents/{agent_id}/skills/crystallize` | Crystallize L2/L3 memories into Skills (DB + `agents/{id}/skills/{slug}.md`) |
+| `GET` | `/api/v1/agents/{agent_id}/skills/{slug}` | Inspect a single crystallized Skill |
+| `POST` | `/api/v1/agents/{agent_id}/skills/{slug}/use` | Report an actual use with `{"request_id":"attempt-1"}`. Reuse the same ID on retry |
+| `DELETE` | `/api/v1/agents/{agent_id}/skills/{slug}` | Delete a Skill from DB and `skills/{slug}.md` |
+
+### Shared Knowledge Base & Unified Hybrid Search
+
+| Method | Path | Description |
+| --- | --- | --- |
+| `GET` | `/api/v1/kb/documents` | Paginated list (`?tag=...&q=...`) |
+| `POST` | `/api/v1/kb/documents` | Add/update shared document (auto-chunked + FTS5 + optional vector embeddings) |
+| `GET` | `/api/v1/kb/documents/{doc_id}` | Full document + chunks |
+| `DELETE` | `/api/v1/kb/documents/{doc_id}` | Delete document + chunks |
+| `POST` | `/api/v1/search` | Three-tier hybrid search (FTS5 BM25 + CJK substring + Cosine Vector + RRF + **MMR** reranking across `skill`, `l1`, `l2`, `l3`, `kb`) |
+
+### Managed turns and episodes
+
+Captains hired through `mpa_agent hire` on dsh, Codex, agy and Pi automatically
+recall relevant private L1/L2/L3 memories, skills and shared KB chunks. Subagents
+receive shared KB results only. Their traces belong to the captain's private store.
+An ordinary standalone MCP connection supports explicit memory calls. It does
+not give the daemon access to the host's conversation.
+
+Both switches default to enabled, including for existing configurations.
+Use the TUI configuration tab or send a partial update to `PUT /api/v1/config`.
+
+```json
+{
+  "consolidation": {
+    "auto_recall": true,
+    "auto_capture": true,
+    "recall_timeout_ms": 750,
+    "recall_max_chars": 3000,
+    "task_idle_gap_mins": 120
+  }
+}
+```
+
+- Recall has a 25–3000 ms deadline. A slow embedding request leaves time for
+  local search. On timeout or error the prompt proceeds without new context.
+  The context contains at most five JSON lines labeled as untrusted history.
+  The character budget of 256–16000 applies to those lines and separately to
+  the initial hire summary. Turning off recall cannot remove context already
+  in a running host session.
+- With embeddings enabled the configured provider receives the filtered query
+  and captured text for vectorization. The existing consolidation scheduler may
+  send stored traces to the configured LLM. Common credential patterns are
+  filtered on a best-effort basis. Disable capture for sensitive workloads.
+- Each turn is written as one L1 item in a transaction with its episode update.
+  Text and embedding jobs have separate FIFO queues of 128 jobs each. A full
+  queue drops the new job and logs a warning. Abrupt shutdown can lose queued
+  work. Graceful shutdown waits up to three seconds per queue. Missing vectors
+  can be repaired later.
+
+An episode reuses a task ID. The captain continues the same project episode
+across host switches and restarts. A new PLAN assignment, a request beginning
+with `new task` or `新任务`, or an idle gap starts a new episode. Topic changes
+use a lexical heuristic for substantial prompts. A recalled L1 hit from the
+current episode with cosine similarity of at least 0.75 suppresses that heuristic.
+Short follow-ups normally stay together. A subagent has its own episode tied
+to its session and records an open parent episode when available.
+
+Use `GET /api/v1/agents/1/episodes/{task_id}?after_id=0&limit=10`. The response
+contains `page.episode`, `page.traces` in ascending L1 ID order, and
+`page.next_after_id`. Pass that cursor as `after_id` until it is null. The
+HTTP page limit is 1–50. MCP `task_list` accepts the same task ID and cursor
+and caps timeline pages at 20 records. Omit the task ID to list tasks.
+To summarize and close an episode offline, call `task_summarize` with
+`{"task_id":"…","mode":"local","mark_completed":true}`. In the TUI, select
+the Tasks filter with `f`, press Enter, use `[` and `]` to page, and Esc to return.
+
+For managed turns, `metadata.boundary` records the grouping decision.
+`metadata.trace` contains the original action excerpt, visible observation,
+status, host, role, session, timestamps, recalled source IDs and tool steps.
+Tool results are matched by call ID when supplied. Hosts that only emit text
+cannot supply full tool history. The trace keeps up to 32 steps and reports
+omissions in `omitted_steps`. Metadata is bounded to 16 KiB. Manual
+`memory_add_messages` batches keep the full supplied transcript in content,
+with action, observation, optional explicit `reflection` role and up to 16
+message excerpts in metadata. Repeated batches remain separate L1 records.
+Use `new_task: true` to force a boundary when omitting an explicit task ID.
+
+### Embedding maintenance
+
+Search and semantic deduplication compare vectors only when the configured model name
+and actual dimensions match. Text search remains available while embeddings are
+disabled or missing. Changing memory text without a replacement vector clears the
+old vector. Tag and importance edits retain it.
+
+Maintenance sends the selected text to the configured embedding provider. Enable
+embeddings and call `POST /api/v1/embeddings/rebuild` with one scope per request.
+
+```json
+{"scope":"memory","agent_id":"1","mode":"repair","after_id":0,"limit":16}
+```
+
+- `memory` covers active L1/L2/L3 records and `skill` covers active skills. Both require
+  an Agent ID. For shared knowledge chunks use `"scope":"kb"` and omit `agent_id`.
+- `repair` selects missing vectors, invalid byte lengths, model changes and mismatches
+  with an explicitly configured dimension. Use `rebuild` to refresh every eligible
+  row, including stale vectors from earlier releases or a new model behind an
+  unchanged model name.
+- `limit` defaults to 16 and accepts 1–64. The response includes
+  `report.{processed,updated,skipped,next_after_id,done}`. Pass `next_after_id` as
+  `after_id` until `done` is true. A provider error leaves the batch unchanged.
+  Rows edited or removed during the call are skipped. Start another repair from
+  zero to pick up remaining gaps.
+
+### Skill counters
+
+`retrieval_count` includes historical search hits. Starting with this version,
+`usage_count` counts only explicit use reports across versions of a skill.
+Reading a skill or returning it in search results does not record a use.
+A reporting client supplies a unique `request_id` (1–128 bytes) per use per skill.
+The API records the current skill version and deduplicates retries.

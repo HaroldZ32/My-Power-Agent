@@ -1,14 +1,98 @@
-# My-Power-Agent 本地消息通道
+# My-Power-Agent
 
 [English](README.md)
 
-同一台机器上的多个 agent harness 可以通过 Unix 域套接字或 CLI 使用通道。运行方为每个 Agent 实例分配固定编号和独立令牌，实例重启后沿用相同编号即可继续访问自己的收件箱。
+你用一句话描述目标，负责人拆分任务，成员在独立工作区执行。用 `mpa status` 看进度和交付依据，最后由你验收。任务保存在本机，关掉终端也能回来继续看。
 
-实现参考 My-Power-Dsh 的 [邮件面](https://github.com/HaroldZ32/My-Power-Dsh/blob/master/docs/mail.zh-CN.md)，沿用持久化后唤醒、逐收件人广播和收件人确认。通用 JSON 载荷可承载任务、问题、回答及框架自定义字段。通道独立管理 SQLite 数据库，接入 Dsh 现有 JSONL 邮箱需要适配层。
+## 安装
 
-## 启动
+**Linux x86_64 完整包**已在 Debian 12 slim 和 Ubuntu 24.04 空容器验证。包含本地服务、Git 和 Node，普通用户即可安装。macOS 包需自行准备 Git 和相应运行环境。**所有平台均由你自行选择和安装 AI 客户端。** 安装和试用本地项目无需 AI 客户端或账号。
 
-需要 Linux 或 macOS、Rust 工具链和 C 编译器。构建会编译内置 SQLite。下面使用 OpenSSL 生成编号 1、2、3 的令牌，仅在首次部署时生成 roster。运行方分别向各实例注入自己的令牌。
+在[发布页](https://github.com/HaroldZ32/My-Power-Agent/releases)选择对应系统的二进制包。以 Linux 为例，进入下载目录执行以下命令。若已解压，直接从 `./mpa install` 开始。
+
+```sh
+mkdir -p mpa-release
+tar -xzf agent-channel-Linux-x86_64.tar.gz -C mpa-release
+cd mpa-release
+./mpa install
+export PATH="$HOME/.local/bin:$PATH"
+```
+
+也可用以下命令在线安装。脚本下载对应平台最新的预编译包，检查 SHA-256，失败时会停止。系统需要 `sh`、`curl`、`tar`、`sha256sum` 或 `shasum` 等基础工具。
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/HaroldZ32/My-Power-Agent/main/install.sh | sh
+export PATH="$HOME/.local/bin:$PATH"
+```
+
+安装器不会改 shell 启动文件。新终端找不到 `mpa` 时，把上面的 `export` 行加入 `~/.bashrc` 或 `~/.zshrc`。随时运行 `mpa` 查看常用命令。
+
+## 先试一下，不用账号
+
+在有写权限的目录执行。命令会创建 `mpa-demo` 示例仓库、启动本地服务并建立一个空工单队列。已有同名目录会保留。
+
+```sh
+cd "$HOME"
+mpa demo
+cd mpa-demo
+mpa status
+mpa doctor
+```
+
+看到“本地队列已就绪”就说明项目已经能用了。此时没有绑定任何 AI 客户端。下次直接进入 `~/mpa-demo` 运行 `mpa status`。
+
+## 接入你自己的 AI 客户端
+
+1. 自行安装并登录 `codex`、`dsh`、`agy` 或 `pi` 中任意一个。已有可用客户端可跳过。
+2. 在示例目录运行 `mpa doctor`。按输出选择组队命令，只有一个客户端时可以直接运行 `mpa init`。安装器不会下载或默认指定任何 AI 客户端。
+3. 创建第一张任务并检查队列。
+
+```sh
+mpa init
+mpa task "只读查看 README.md，引用文件中的一句原文，说明这个示例的用途。"
+mpa status
+```
+
+看到两名 Agent 和 `READY` 工单后，由你决定是否启动。**执行会把任务和相关上下文交给模型服务，可能产生费用。** 只在可信的项目中开启。开启后，新任务也会自动执行。
+
+```sh
+mpa start
+mpa status
+```
+
+| 看到的状态 | 接下来做什么 |
+| --- | --- |
+| `READY` / `RUNNING` | 等待领取或执行。自动执行关闭时用 `mpa start` 开启 |
+| `LOCKED` / `WAITING` | 查看等待条件和 `note`。负责人可能在等成员交付。确需你答复时，复制界面给出的 `mpa answer` 命令 |
+| `SUBMITTED` | 核对 `result`，示例应引用 README 原文。按提示复制带真实编号的 `mpa accept` 或 `mpa rework` 命令 |
+| `FAILED` | 查看失败原因，检查登录、模型选择和工作区，再用 `mpa retry` 重试 |
+| `ACCEPTED` | 验收完成。代码合并仍需单独授权 |
+
+只想试一单时，等负责人提交后执行 `mpa stop`。这会停止领取新任务，已开始的任务可以收尾。此后仍可验收。
+
+## 用自己的项目
+
+进入有初始提交、没有未提交改动的本地 Git 仓库，运行以下命令。Linux 完整包可用 `mpa git status` 检查工作区。
+
+```sh
+mpa doctor
+mpa init
+mpa task "只读检查项目，列出启动命令和每条命令的文件依据，不要修改代码"
+mpa status
+```
+
+`mpa doctor` 只检查本地环境，不验证登录。检测到多个工具时，用 `mpa init pi`、`mpa init codex`、`mpa init dsh` 或 `mpa init agy` 选一个已登录的工具。再次初始化已有团队会保留成员和工单。核对任务后再运行 `mpa start`。
+
+- 默认状态目录为 `~/.local/state/my-power-agent`，服务日志是其中的 `daemon.log`。运行时、记忆和托管工作区默认位于 `~/.local/share/my-power-agent` 下。内置 Git 用于本地项目，访问远程仓库时请使用完整 Git 客户端。
+- `mpa` 按 Git 根目录找项目。使用旧命令管理同一服务时，先运行 `export AGENT_CHANNEL_STATE_DIR="$HOME/.local/state/my-power-agent"`，然后用 `mpa_project list` 查看项目名。已有自定义状态目录的用户请沿用原绝对路径。
+- [日常插件与常驻团队](docs/harnesses.md)适用于想在独立 AI 会话中接入通道的用户。按需团队无需手动安装插件、编写 roster 或管理令牌。
+- [进阶工单与项目指挥台](docs/workflows.md)介绍跨项目协作、审批和网页入口。另见[项目知识与交接](docs/project-knowledge.zh-CN.md)和[开发计划](docs/roadmap-m10-m16.zh-CN.md)。
+
+## 进阶用法 · 静态消息通道
+
+以下内容供自行接入客户端的开发者参考。编号 0 留给人类，AI 使用固定正整数编号和独立凭据。消息投递参考 My-Power-Dsh 的[邮件面](https://github.com/HaroldZ32/My-Power-Dsh/blob/master/docs/mail.zh-CN.md)。
+
+若使用传统静态 `--roster` 单通道模式，需要 Linux 或 macOS、Rust 工具链和 C 编译器（构建会编译内置 SQLite）。下面使用 OpenSSL 生成编号 1、2、3 的令牌，仅在首次部署时生成 roster。运行方分别向各实例注入自己的令牌。
 
 ```bash
 cargo build --release
@@ -77,6 +161,54 @@ Tokio 处理套接字和事件等待，单独的 SQLite 写入线程使用 WAL �
 
 ## 工程与插件
 
-- [DSH 和 Codex 插件](docs/harnesses.md)
+- [MemOS 通用管理接口文档（TUI / GUI 共享）](docs/memory-api.md)
+- [DSH、Codex、AGY 与 Pi 插件](docs/harnesses.md)
 - [GitHub 分支与发布流程](docs/github.md)
 - [Agent 工程指南](AGENT.md)
+
+## MemOS 持久化记忆系统与共享知识库
+
+参考 [MemTensor/MemOS](https://github.com/MemTensor/MemOS) 的分层记忆与自演化架构，守护进程内置原生 Rust 持久化记忆引擎。记忆数据默认存放在**工程目录之外**的 `~/.local/share/my-power-agent/memory`（支持通过 `--memory-dir`、`AGENT_MEMORY_DIR` 或 TUI / API 中的 `storage.data_dir` 自由配置并热切换），并在内部按 Agent ID 物理隔离存放：
+
+```text
+<memory-dir>/
+├── shared/kb.sqlite3              # 所有 Agent 共享的知识库
+├── agents/<agent_id>/
+│   ├── memory.sqlite3             # 该 Agent 独立的 L1/L2/L3、任务摘要、固化技能与反馈库
+│   └── skills/<slug>.md           # 自动导出的可复用技能文件
+└── logs/memos.jsonl               # MemScheduler 与演化审计日志
+```
+
+- **按 Agent ID 物理隔离的 L1 / L2 / L3、任务与技能：** 每个 Agent ID 通过固定凭据鉴权，只能访问自己的 **L1（Trace 情景记录）**、**L2（Policy 策略与偏好）**、**L3（World Model 世界模型）**、**Task Summary（对话边界与任务摘要）** 与 **Crystallized Skills（固化可复用技能）**；写入内置两阶段智能去重（Content-Hash + 语义相似度 + LLM `DUPLICATE/UPDATE/NEW` 裁决），检索支持三层融合（FTS5 + CJK 子串 + 余弦向量 RRF + **MMR 多样性重排**），并配有后台 **MemScheduler** 自动演化调度。
+- **全局共享知识库（Shared KB）：** 所有 Agent ID 共享同一套文档知识库，自动分块、FTS5 + 向量混合检索。
+- **托管会话自动记忆（M2）** 通过 `mpa_agent hire` 启动的 dsh、Codex、agy 和 Pi 默认按轮召回并异步写入记忆。主 Agent 可召回自己的记忆、技能和共享 KB，子 Agent 只能召回共享 KB。TUI 可分别关闭自动召回和采集。已启用 Embedding 时，过滤后的查询和轨迹会发送给配置的服务。敏感任务建议关闭采集。日常独立插件会话仍通过 MCP 显式读写。
+- **任务轨迹（M3）** 按 Agent 和项目组织 Episode，跨宿主切换或重启后继续。每轮保留任务、工具状态与结果摘要、回复和来源。TUI 切到 Tasks 后按 Enter 查看，按 `[` 和 `]` 翻页。MCP 使用 `task_list` 传入 `task_id` 回放。详见[划分规则、配置及存储限制](docs/memory-api.md#managed-turns-and-episodes)。
+- **向量维护** 支持通过 [管理接口](docs/memory-api.md#embedding-maintenance) 按 Agent 记忆、技能或共享 KB 分批补建向量。升级前曾在关闭 Embedding 时编辑过记忆，或在相同模型名下更换了模型时，建议使用 `rebuild`。仅补齐缺失向量或处理模型名、配置维度变化时可使用 `repair`。两种模式都会把所选文本发送给已配置的 Embedding 服务。
+- **技能统计** 历史搜索命中保留在 `retrieval_count`。`usage_count` 仅统计通过[管理接口](docs/memory-api.md#skill-counters)主动上报的使用记录，同一技能下重复的 `request_id` 只计一次。
+- **独立 TUI 配置与通用外部管理接口（`/api/v1`）：**
+  - `agent-channel serve` 自动监听本地 `<state-dir>/admin.sock`，并可通过 `--admin-http 127.0.0.1:7788` 暴露带 Bearer Token 鉴权（`<state-dir>/admin.token`，权限 `0600`）与 CORS 的 HTTP REST API，供 TUI 及未来 GUI 统一对接；也可运行 `agent-channel admin-serve` 独立启动。
+  - 使用独立二进制 `agent-memory-tui`（或 `agent-channel tui`）配置记忆库存放路径、OpenAI 兼容 LLM/Embedding API（凭据以 `0600` 保存在 `<state-dir>/memory-config.json`）、去重/MMR/调度参数、执行实时连通性测试、按 Agent ID 浏览 L1/L2/L3/Skills/Tasks 与共享知识库。
+
+```bash
+# 启动独立 TUI 配置记忆库位置、LLM / Embedding API 并浏览管理
+target/release/agent-memory-tui --state-dir .agent-channel
+
+# 指定自定义记忆库目录并开启供未来 GUI 对接的本地 HTTP 管理接口
+target/release/agent-channel serve --roster roster.json --memory-dir ~/my-agent-memory --admin-http 127.0.0.1:7788
+```
+
+| 操作 | 作用域 | 请求字段 | 行为 |
+| --- | --- | --- | --- |
+| `memory_add` | 本 Agent ID | `content`，可选 `tier`（`l1`/`l2`/`l3`）、`title`、`tags`、`metadata`、`session_id`、`task_id`、`request_id`、`importance`、`source_ids`、`dedup` | 写入本 Agent 分层记忆（两阶段智能去重 + 自动向量化） |
+| `memory_add_messages` | 本 Agent ID | `messages`（`[{role,content}]`），可选 `session_id`、`task_id`、`tags`、`new_task` | 批量写入对话轮次到 L1，自动检测空闲间隔/任务边界 |
+| `memory_search` | 本 Agent ID + 可选 KB | `query`，可选 `scopes`（`skill`/`l1`/`l2`/`l3`/`kb`）、`tags`、`limit` | FTS5 + 向量 RRF + MMR 多样性混合检索 |
+| `memory_list` | 本 Agent ID | 可选 `tier`、`status`、`query`、`limit`、`offset` | 分页浏览本 Agent 记忆 |
+| `memory_get` | 本 Agent ID | `id` | 查看单条记忆详情、溯源链接与反馈记录 |
+| `memory_feedback` | 本 Agent ID | `id`、`kind`（`reinforce`/`correct`/`deprecate`），可选 `comment`、`updated_content`、`use_llm` | MemOS 反馈闭环（可选 LLM 自动纠偏） |
+| `memory_delete` | 本 Agent ID | `id` | 删除本 Agent 的单条记忆 |
+| `memory_consolidate` | 本 Agent ID | 可选 `direction`（`l1_to_l2`/`l2_to_l3`/`all`）、`mode`（`auto`/`llm`/`local`）、`max_items` | 触发 L1→L2→L3 分层记忆提炼 |
+| `task_list` | 本 Agent ID | 可选 `limit`、`offset` | 列出本 Agent 跟踪的任务与摘要 |
+| `task_summarize` | 本 Agent ID | `task_id`，可选 `mode`、`promote_to_l2`、`mark_completed` | 从 L1 轨迹生成结构化任务摘要并可选晋升为 L2 |
+| `skill_crystallize` | 本 Agent ID | 可选 `mode`（`auto`/`llm`/`local`）、`max_sources` | 从 L2/L3 提炼固化技能并导出到 `agents/<id>/skills/*.md` |
+| `skill_list` / `skill_get` / `skill_delete` | 本 Agent ID | `slug` / 分页参数 | 浏览、查看与删除本 Agent 的固化技能 |
+| `kb_upsert` / `kb_search` / `kb_list` / `kb_get` / `kb_delete` | 共享知识库 | `title`/`content`/`doc_id`/`query`/`tags` | 共享文档自动分块、混合检索与生命周期管理 |

@@ -1,0 +1,1383 @@
+use crate::admin::{build_router, ADMIN_SOCK_FILE};
+use crate::control_plane::{
+    FireAgentResult, HireAgentRequest, HireAgentResult, ProjectEvent, SpawnAgentResult,
+};
+use crate::memory::config::{ensure_private_dir, ConfigUpdateRequest, MaskedMemoryConfig};
+use crate::memory::service::{
+    ConfigTestRequest, ConfigTestResponse, ConsolidationReport, MemoryService, SchedulerRunReport,
+    SchedulerStatus, SearchRequest, SearchResponse, SkillCrystallizeReport,
+};
+use crate::memory::store::embeddings::{EmbeddingReport, EmbeddingRequest};
+use crate::memory::store::{
+    KbDocument, KbDocumentDetail, MemoryDetail, MemoryItem, MemoryStats, MemoryStatus, MemoryTier,
+    SkillItem, TaskRecord,
+};
+use crate::orchestrator::HarnessKind;
+use crate::store::{
+    AgentRecord, ExecJobRecord, GitGrantRecord, HumanQuestionRecord, ProjectRecord, SubagentRecord,
+};
+use axum::body::Body;
+use axum::Router;
+use http::{Method, Request};
+use http_body_util::{BodyExt, Full};
+use hyper::body::Bytes;
+use hyper_util::rt::TokioIo;
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Map, Value};
+use std::collections::BTreeSet;
+use std::fs::{File, OpenOptions};
+use std::io::Read as _;
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+use tokio::net::UnixStream;
+use tower::ServiceExt;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HealthInfo {
+    pub ok: bool,
+    pub version: String,
+    pub api_version: String,
+    pub mode: String,
+    #[serde(default)]
+    pub control_plane: bool,
+    pub state_dir: String,
+    pub memory_data_dir: String,
+    pub llm_enabled: bool,
+    pub llm_provider: String,
+    pub llm_model: String,
+    pub embedding_enabled: bool,
+    pub embedding_model: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProjectDetail {
+    pub project: ProjectRecord,
+    #[serde(default)]
+    pub subagents: Vec<SubagentRecord>,
+    #[serde(default)]
+    pub exec_jobs: Vec<ExecJobRecord>,
+    #[serde(default)]
+    pub git_grants: Vec<GitGrantRecord>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentStatusDetail {
+    pub agent: AgentRecord,
+    #[serde(default)]
+    pub host_running: bool,
+    #[serde(default)]
+    pub subagents: Vec<SubagentRecord>,
+    #[serde(default)]
+    pub exec_jobs: Vec<ExecJobRecord>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct DaemonLaunchOptions {
+    pub state_dir: PathBuf,
+    pub admin_socket: Option<PathBuf>,
+    pub memory_dir: Option<PathBuf>,
+    pub data_dir: Option<PathBuf>,
+    pub auto_launch: bool,
+}
+
+#[derive(Clone)]
+enum Transport {
+    Http {
+        base_url: String,
+        token: Option<String>,
+        client: reqwest::Client,
+        stream_client: reqwest::Client,
+    },
+    Unix {
+        socket_path: PathBuf,
+    },
+    Standalone {
+        router: Router,
+        state_dir: PathBuf,
+    },
+}
+
+#[derive(Clone)]
+pub struct AdminClient {
+    transport: Transport,
+}
+
+impl AdminClient {
+    pub fn connect_http(
+        base_url: impl Into<String>,
+        token: Option<String>,
+    ) -> Result<Self, String> {
+        let base_url = base_url.into().trim().trim_end_matches('/').to_owned();
+        if !(base_url.starts_with("http://") || base_url.starts_with("https://")) {
+            return Err("endpoint must start with http:// or https://".into());
+        }
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(60))
+            .build()
+            .map_err(|err| err.to_string())?;
+        let stream_client = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .build()
+            .map_err(|err| err.to_string())?;
+        Ok(Self {
+            transport: Transport::Http {
+                base_url,
+                token: token.filter(|t| !t.trim().is_empty()),
+                client,
+                stream_client,
+            },
+        })
+    }
+
+    pub fn connect_unix(socket_path: PathBuf) -> Self {
+        Self {
+            transport: Transport::Unix { socket_path },
+        }
+    }
+
+    pub async fn ensure_daemon_running(opts: &DaemonLaunchOptions) -> Result<Self, String> {
+        Self::connect_or_launch(opts).await
+    }
+
+    /// Connect to a live control-plane daemon over UDS, launching `agent-channel serve`
+    /// in managed mode if absent and `opts.auto_launch` is true.
+    pub async fn connect_or_launch(opts: &DaemonLaunchOptions) -> Result<Self, String> {
+        let default_sock = opts.state_dir.join(ADMIN_SOCK_FILE);
+        let sock = opts
+            .admin_socket
+            .clone()
+            .unwrap_or_else(|| default_sock.clone());
+
+        if let Ok(client) = probe_unix_daemon(&sock).await {
+            return Ok(client);
+        }
+
+        if !opts.auto_launch {
+            return Err(format!(
+                "control plane daemon is not running at {} (--no-auto-launch set)",
+                sock.display()
+            ));
+        }
+
+        if opts
+            .admin_socket
+            .as_ref()
+            .is_some_and(|p| p != &default_sock)
+        {
+            return Err(format!(
+                "daemon is not running at custom socket {}; auto-launch only manages {}",
+                sock.display(),
+                default_sock.display()
+            ));
+        }
+
+        ensure_private_dir(&opts.state_dir).map_err(|e| {
+            format!(
+                "failed to prepare state directory {}: {e}",
+                opts.state_dir.display()
+            )
+        })?;
+
+        let launch_lock_path = opts.state_dir.join("daemon-launch.lock");
+        let _launch_lock = acquire_launch_lock(&launch_lock_path).await?;
+
+        if let Ok(client) = probe_unix_daemon(&sock).await {
+            return Ok(client);
+        }
+
+        let bin = resolve_agent_channel_binary();
+        let log_path = opts.state_dir.join("daemon.log");
+        let log_file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .mode(0o600)
+            .open(&log_path)
+            .map_err(|e| format!("failed to open {}: {e}", log_path.display()))?;
+        let stderr_file = log_file
+            .try_clone()
+            .map_err(|e| format!("failed to clone daemon log handle: {e}"))?;
+
+        let mut cmd = Command::new(&bin);
+        cmd.arg("--state-dir").arg(&opts.state_dir).arg("serve");
+        if let Some(ref mem_dir) = opts.memory_dir {
+            cmd.arg("--memory-dir").arg(mem_dir);
+        }
+        if let Some(ref data_dir) = opts.data_dir {
+            cmd.arg("--data-dir").arg(data_dir);
+            cmd.env("MPA_DATA_DIR", data_dir);
+        }
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::from(log_file))
+            .stderr(Stdio::from(stderr_file));
+
+        // Detach child into its own process group so terminal SIGINT (e.g. during `watch`)
+        // does not kill the background control-plane daemon.
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        }
+
+        let mut child = cmd.spawn().map_err(|e| {
+            format!(
+                "failed to launch control plane daemon '{}': {e}",
+                bin.display()
+            )
+        })?;
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Ok(client) = probe_unix_daemon(&sock).await {
+                return Ok(client);
+            }
+            if let Some(status) = child
+                .try_wait()
+                .map_err(|e| format!("failed to poll launched daemon status: {e}"))?
+            {
+                if let Ok(client) = probe_unix_daemon(&sock).await {
+                    return Ok(client);
+                }
+                let log_tail = read_log_tail(&log_path, 2048);
+                return Err(format!(
+                    "auto-launched daemon exited early with {status}; log: {log_tail}"
+                ));
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                let log_tail = read_log_tail(&log_path, 2048);
+                return Err(format!(
+                    "timed out waiting for control plane daemon at {}; log: {log_tail}",
+                    sock.display()
+                ));
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+
+    /// Connect to a running daemon's `<state-dir>/admin.sock` if alive; otherwise open
+    /// a standalone in-process router against `<state-dir>` speaking the exact same `/api/v1/...` API.
+    pub async fn connect_auto(
+        state_dir: &Path,
+        memory_dir_override: Option<PathBuf>,
+    ) -> Result<Self, String> {
+        let sock = state_dir.join(ADMIN_SOCK_FILE);
+        if sock.exists() && UnixStream::connect(&sock).await.is_ok() {
+            return Ok(Self::connect_unix(sock));
+        }
+        let memory = MemoryService::open(state_dir, memory_dir_override, BTreeSet::new())
+            .map_err(|e| e.to_string())?;
+        let router = build_router(memory, "standalone", None);
+        Ok(Self {
+            transport: Transport::Standalone {
+                router,
+                state_dir: state_dir.to_path_buf(),
+            },
+        })
+    }
+
+    pub fn transport_label(&self) -> String {
+        match &self.transport {
+            Transport::Http { base_url, .. } => format!("HTTP ({base_url})"),
+            Transport::Unix { socket_path } => format!("Live UDS ({})", socket_path.display()),
+            Transport::Standalone { state_dir, .. } => {
+                format!("Standalone ({})", state_dir.display())
+            }
+        }
+    }
+
+    async fn request_json(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<Value>,
+    ) -> Result<Value, String> {
+        match &self.transport {
+            Transport::Http {
+                base_url,
+                token,
+                client,
+                ..
+            } => {
+                let url = format!("{base_url}{path}");
+                let req_method = reqwest::Method::from_bytes(method.as_str().as_bytes())
+                    .map_err(|e| e.to_string())?;
+                let mut builder = client.request(req_method, &url);
+                if path == "/api/v1/director" {
+                    builder = builder.timeout(Duration::from_secs(150));
+                }
+                if let Some(tok) = token {
+                    builder = builder.bearer_auth(tok);
+                }
+                if let Some(json_body) = body {
+                    builder = builder.json(&json_body);
+                }
+                let resp = builder
+                    .send()
+                    .await
+                    .map_err(|e| format!("HTTP error: {e}"))?;
+                let status = resp.status();
+                let text = resp
+                    .text()
+                    .await
+                    .map_err(|e| format!("Failed to read HTTP response: {e}"))?;
+                let parsed: Value = serde_json::from_str(&text).unwrap_or_else(
+                    |_| json!({"ok": false, "error": "invalid_json", "message": text}),
+                );
+                if !status.is_success() {
+                    let msg = parsed["message"]
+                        .as_str()
+                        .or_else(|| parsed["error"].as_str())
+                        .unwrap_or("request failed");
+                    return Err(format!("HTTP {}: {msg}", status.as_u16()));
+                }
+                Ok(parsed)
+            }
+            Transport::Unix { socket_path } => {
+                let stream = UnixStream::connect(socket_path)
+                    .await
+                    .map_err(|e| format!("failed to connect to {}: {e}", socket_path.display()))?;
+                let io = TokioIo::new(stream);
+                let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
+                    .await
+                    .map_err(|e| format!("UDS HTTP handshake failed: {e}"))?;
+                tokio::spawn(async move {
+                    let _ = conn.await;
+                });
+
+                let bytes = match body {
+                    Some(v) => Bytes::from(v.to_string()),
+                    None => Bytes::new(),
+                };
+                let mut builder = Request::builder()
+                    .method(method)
+                    .uri(path)
+                    .header("host", "localhost")
+                    .header("accept", "application/json");
+                if !bytes.is_empty() {
+                    builder = builder.header("content-type", "application/json");
+                }
+                let req = builder
+                    .body(Full::new(bytes))
+                    .map_err(|e| format!("failed to build request: {e}"))?;
+                let resp = sender
+                    .send_request(req)
+                    .await
+                    .map_err(|e| format!("UDS request failed: {e}"))?;
+                let status = resp.status();
+                let raw = resp
+                    .into_body()
+                    .collect()
+                    .await
+                    .map_err(|e| format!("failed to read UDS response: {e}"))?
+                    .to_bytes();
+                let parsed: Value = serde_json::from_slice(&raw).unwrap_or_else(|_| {
+                    json!({
+                        "ok": false,
+                        "error": "invalid_json",
+                        "message": String::from_utf8_lossy(&raw).to_string()
+                    })
+                });
+                if !status.is_success() {
+                    let msg = parsed["message"]
+                        .as_str()
+                        .or_else(|| parsed["error"].as_str())
+                        .unwrap_or("request failed");
+                    return Err(format!("HTTP {}: {msg}", status.as_u16()));
+                }
+                Ok(parsed)
+            }
+            Transport::Standalone { router, .. } => {
+                let mut builder = Request::builder()
+                    .method(method)
+                    .uri(path)
+                    .header("accept", "application/json");
+                let req_body = match body {
+                    Some(v) => {
+                        builder = builder.header("content-type", "application/json");
+                        Body::from(v.to_string())
+                    }
+                    None => Body::empty(),
+                };
+                let req = builder
+                    .body(req_body)
+                    .map_err(|e| format!("failed to build standalone request: {e}"))?;
+                let resp = router
+                    .clone()
+                    .oneshot(req)
+                    .await
+                    .map_err(|e| format!("standalone router error: {e}"))?;
+                let status = resp.status();
+                let raw = resp
+                    .into_body()
+                    .collect()
+                    .await
+                    .map_err(|e| format!("failed to read standalone response: {e}"))?
+                    .to_bytes();
+                let parsed: Value = serde_json::from_slice(&raw).unwrap_or_else(|_| {
+                    json!({
+                        "ok": false,
+                        "error": "invalid_json",
+                        "message": String::from_utf8_lossy(&raw).to_string()
+                    })
+                });
+                if !status.is_success() {
+                    let msg = parsed["message"]
+                        .as_str()
+                        .or_else(|| parsed["error"].as_str())
+                        .unwrap_or("request failed");
+                    return Err(format!("HTTP {}: {msg}", status.as_u16()));
+                }
+                Ok(parsed)
+            }
+        }
+    }
+
+    pub async fn health(&self) -> Result<HealthInfo, String> {
+        let val = self
+            .request_json(Method::GET, "/api/v1/health", None)
+            .await?;
+        parse_value(val)
+    }
+
+    pub async fn get_config(&self) -> Result<MaskedMemoryConfig, String> {
+        let val = self
+            .request_json(Method::GET, "/api/v1/config", None)
+            .await?;
+        parse_value(val["config"].clone())
+    }
+
+    pub async fn update_config(
+        &self,
+        update: &ConfigUpdateRequest,
+    ) -> Result<MaskedMemoryConfig, String> {
+        let body = serde_json::to_value(update).map_err(|e| e.to_string())?;
+        let val = self
+            .request_json(Method::PUT, "/api/v1/config", Some(body))
+            .await?;
+        parse_value(val["config"].clone())
+    }
+
+    pub async fn test_config(&self, req: &ConfigTestRequest) -> Result<ConfigTestResponse, String> {
+        let body = serde_json::to_value(req).map_err(|e| e.to_string())?;
+        let val = self
+            .request_json(Method::POST, "/api/v1/config/test", Some(body))
+            .await?;
+        parse_value(val)
+    }
+
+    pub async fn rebuild_embeddings(
+        &self,
+        req: &EmbeddingRequest,
+    ) -> Result<EmbeddingReport, String> {
+        let val = self
+            .request_json(Method::POST, "/api/v1/embeddings/rebuild", Some(json!(req)))
+            .await?;
+        parse_value(val["report"].clone())
+    }
+
+    pub async fn stats(&self) -> Result<MemoryStats, String> {
+        let val = self
+            .request_json(Method::GET, "/api/v1/stats", None)
+            .await?;
+        parse_value(val["stats"].clone())
+    }
+
+    pub async fn scheduler_status(&self) -> Result<SchedulerStatus, String> {
+        let val = self
+            .request_json(Method::GET, "/api/v1/scheduler", None)
+            .await?;
+        parse_value(val["scheduler"].clone())
+    }
+
+    pub async fn run_scheduler(&self, allow_local: bool) -> Result<SchedulerRunReport, String> {
+        let val = self
+            .request_json(
+                Method::POST,
+                "/api/v1/scheduler/run",
+                Some(json!({"allow_local": allow_local})),
+            )
+            .await?;
+        parse_value(val["report"].clone())
+    }
+
+    pub async fn list_skills(
+        &self,
+        agent_id: &str,
+        limit: usize,
+        offset: usize,
+    ) -> Result<(Vec<SkillItem>, i64), String> {
+        let path = format!(
+            "/api/v1/agents/{}/skills?limit={limit}&offset={offset}",
+            url_encode(agent_id)
+        );
+        let val = self.request_json(Method::GET, &path, None).await?;
+        let total = val["total"].as_i64().unwrap_or(0);
+        let skills: Vec<SkillItem> = parse_value(val["skills"].clone())?;
+        Ok((skills, total))
+    }
+
+    pub async fn crystallize_skills(
+        &self,
+        agent_id: &str,
+        mode: &str,
+    ) -> Result<SkillCrystallizeReport, String> {
+        let path = format!("/api/v1/agents/{}/skills/crystallize", url_encode(agent_id));
+        let val = self
+            .request_json(Method::POST, &path, Some(json!({"mode": mode})))
+            .await?;
+        parse_value(val["report"].clone())
+    }
+
+    pub async fn record_skill_use(
+        &self,
+        agent_id: &str,
+        slug: &str,
+        request_id: &str,
+    ) -> Result<SkillItem, String> {
+        let path = format!(
+            "/api/v1/agents/{}/skills/{}/use",
+            url_encode(agent_id),
+            url_encode(slug)
+        );
+        let val = self
+            .request_json(Method::POST, &path, Some(json!({"request_id": request_id})))
+            .await?;
+        parse_value(val["skill"].clone())
+    }
+
+    pub async fn delete_skill(&self, agent_id: &str, slug: &str) -> Result<(), String> {
+        let path = format!(
+            "/api/v1/agents/{}/skills/{}",
+            url_encode(agent_id),
+            url_encode(slug)
+        );
+        let _ = self.request_json(Method::DELETE, &path, None).await?;
+        Ok(())
+    }
+
+    pub async fn episode_page(
+        &self,
+        agent_id: &str,
+        task_id: &str,
+        after_id: i64,
+        limit: usize,
+    ) -> Result<crate::memory::store::episodes::EpisodePage, String> {
+        let path = format!(
+            "/api/v1/agents/{}/episodes/{}?after_id={after_id}&limit={limit}",
+            url_encode(agent_id),
+            url_encode(task_id)
+        );
+        let val = self.request_json(Method::GET, &path, None).await?;
+        parse_value(val["page"].clone())
+    }
+
+    pub async fn list_tasks(
+        &self,
+        agent_id: &str,
+        limit: usize,
+        offset: usize,
+    ) -> Result<(Vec<TaskRecord>, i64), String> {
+        let path = format!(
+            "/api/v1/agents/{}/tasks?limit={limit}&offset={offset}",
+            url_encode(agent_id)
+        );
+        let val = self.request_json(Method::GET, &path, None).await?;
+        let total = val["total"].as_i64().unwrap_or(0);
+        let tasks: Vec<TaskRecord> = parse_value(val["tasks"].clone())?;
+        Ok((tasks, total))
+    }
+
+    pub async fn list_memories(
+        &self,
+        agent_id: &str,
+        tier: Option<MemoryTier>,
+        status: Option<MemoryStatus>,
+        query: Option<&str>,
+        limit: usize,
+        offset: usize,
+    ) -> Result<(Vec<MemoryItem>, i64), String> {
+        let mut qs = vec![format!("limit={limit}"), format!("offset={offset}")];
+        if let Some(t) = tier {
+            qs.push(format!("tier={}", t.as_str()));
+        }
+        if let Some(s) = status {
+            qs.push(format!("status={}", s.as_str()));
+        }
+        if let Some(q) = query.filter(|s| !s.trim().is_empty()) {
+            qs.push(format!("q={}", url_encode(q)));
+        }
+        let path = format!(
+            "/api/v1/agents/{}/memories?{}",
+            url_encode(agent_id),
+            qs.join("&")
+        );
+        let val = self.request_json(Method::GET, &path, None).await?;
+        let total = val["total"].as_i64().unwrap_or(0);
+        let memories: Vec<MemoryItem> = parse_value(val["memories"].clone())?;
+        Ok((memories, total))
+    }
+
+    pub async fn get_memory(&self, agent_id: &str, id: i64) -> Result<MemoryDetail, String> {
+        let path = format!("/api/v1/agents/{}/memories/{id}", url_encode(agent_id));
+        let val = self.request_json(Method::GET, &path, None).await?;
+        parse_value(val["detail"].clone())
+    }
+
+    pub async fn add_memory(
+        &self,
+        agent_id: &str,
+        tier: MemoryTier,
+        title: &str,
+        content: &str,
+        tags: Vec<String>,
+        importance: f64,
+    ) -> Result<MemoryItem, String> {
+        let path = format!("/api/v1/agents/{}/memories", url_encode(agent_id));
+        let body = json!({
+            "tier": tier.as_str(),
+            "title": title,
+            "content": content,
+            "tags": tags,
+            "importance": importance,
+        });
+        let val = self.request_json(Method::POST, &path, Some(body)).await?;
+        parse_value(val["memory"].clone())
+    }
+
+    pub async fn delete_memory(&self, agent_id: &str, id: i64) -> Result<(), String> {
+        let path = format!("/api/v1/agents/{}/memories/{id}", url_encode(agent_id));
+        let _ = self.request_json(Method::DELETE, &path, None).await?;
+        Ok(())
+    }
+
+    pub async fn consolidate(
+        &self,
+        agent_id: &str,
+        direction: &str,
+        mode: &str,
+    ) -> Result<ConsolidationReport, String> {
+        let path = format!("/api/v1/agents/{}/consolidate", url_encode(agent_id));
+        let body = json!({
+            "direction": direction,
+            "mode": mode,
+        });
+        let val = self.request_json(Method::POST, &path, Some(body)).await?;
+        parse_value(val["report"].clone())
+    }
+
+    pub async fn list_kb_documents(
+        &self,
+        query: Option<&str>,
+        limit: usize,
+        offset: usize,
+    ) -> Result<(Vec<KbDocument>, i64), String> {
+        let mut qs = vec![format!("limit={limit}"), format!("offset={offset}")];
+        if let Some(q) = query.filter(|s| !s.trim().is_empty()) {
+            qs.push(format!("q={}", url_encode(q)));
+        }
+        let path = format!("/api/v1/kb/documents?{}", qs.join("&"));
+        let val = self.request_json(Method::GET, &path, None).await?;
+        let total = val["total"].as_i64().unwrap_or(0);
+        let docs: Vec<KbDocument> = parse_value(val["documents"].clone())?;
+        Ok((docs, total))
+    }
+
+    pub async fn get_kb_document(&self, doc_id: &str) -> Result<KbDocumentDetail, String> {
+        let path = format!("/api/v1/kb/documents/{}", url_encode(doc_id));
+        let val = self.request_json(Method::GET, &path, None).await?;
+        parse_value(val["detail"].clone())
+    }
+
+    pub async fn upsert_kb_document(
+        &self,
+        doc_id: Option<&str>,
+        title: &str,
+        source: &str,
+        content: &str,
+        tags: Vec<String>,
+    ) -> Result<KbDocument, String> {
+        let body = json!({
+            "doc_id": doc_id,
+            "title": title,
+            "source": source,
+            "content": content,
+            "tags": tags,
+            "created_by": "admin-tui",
+        });
+        let val = self
+            .request_json(Method::POST, "/api/v1/kb/documents", Some(body))
+            .await?;
+        parse_value(val["document"].clone())
+    }
+
+    pub async fn delete_kb_document(&self, doc_id: &str) -> Result<(), String> {
+        let path = format!("/api/v1/kb/documents/{}", url_encode(doc_id));
+        let _ = self.request_json(Method::DELETE, &path, None).await?;
+        Ok(())
+    }
+
+    pub async fn search(&self, req: &SearchRequest) -> Result<SearchResponse, String> {
+        let body = serde_json::to_value(req).map_err(|e| e.to_string())?;
+        let val = self
+            .request_json(Method::POST, "/api/v1/search", Some(body))
+            .await?;
+        parse_value(val["result"].clone())
+    }
+
+    // -----------------------------------------------------------------------
+    // M2.2 Control Plane APIs (Projects, Agents, Nonces, Gateway, SSE)
+    // -----------------------------------------------------------------------
+
+    pub async fn list_projects(&self) -> Result<Vec<ProjectRecord>, String> {
+        let val = self
+            .request_json(Method::GET, "/api/v1/projects", None)
+            .await?;
+        parse_value(val["projects"].clone())
+    }
+
+    pub async fn create_project(
+        &self,
+        name: &str,
+        location: &Path,
+        snapshot: bool,
+    ) -> Result<ProjectRecord, String> {
+        let body = json!({
+            "name": name,
+            "location": location.display().to_string(),
+            "snapshot": snapshot,
+        });
+        let val = self
+            .request_json(Method::POST, "/api/v1/projects", Some(body))
+            .await?;
+        parse_value(val["project"].clone())
+    }
+
+    pub async fn get_project(&self, name: &str) -> Result<ProjectRecord, String> {
+        let path = format!("/api/v1/projects/{}", url_encode(name));
+        let val = self.request_json(Method::GET, &path, None).await?;
+        parse_value(val["project"].clone())
+    }
+
+    pub async fn director(&self, request: Value) -> Result<Value, String> {
+        self.request_json(Method::POST, "/api/v1/director", Some(request))
+            .await
+    }
+    pub async fn work(&self, name: &str, request: Value) -> Result<Value, String> {
+        self.request_json(
+            Method::POST,
+            &format!("/api/v1/projects/{}/work", url_encode(name)),
+            Some(request),
+        )
+        .await
+    }
+    pub async fn work_queue(&self, name: &str) -> Result<crate::store::WorkQueue, String> {
+        let path = format!("/api/v1/projects/{}/work-queue", url_encode(name));
+        let val = self.request_json(Method::GET, &path, None).await?;
+        parse_value(val["queue"].clone())
+    }
+
+    pub async fn get_project_detail(&self, name: &str) -> Result<ProjectDetail, String> {
+        let path = format!("/api/v1/projects/{}", url_encode(name));
+        let val = self.request_json(Method::GET, &path, None).await?;
+        parse_value(val)
+    }
+
+    pub async fn delete_project(&self, name: &str, force: bool) -> Result<Value, String> {
+        let path = format!("/api/v1/projects/{}?force={force}", url_encode(name));
+        self.request_json(Method::DELETE, &path, None).await
+    }
+
+    pub async fn set_project_leader(
+        &self,
+        name: &str,
+        agent_id: &str,
+    ) -> Result<ProjectRecord, String> {
+        let path = format!("/api/v1/projects/{}/leader", url_encode(name));
+        let val = self
+            .request_json(Method::POST, &path, Some(json!({ "agent_id": agent_id })))
+            .await?;
+        parse_value(val["project"].clone())
+    }
+
+    pub async fn pause_project(&self, name: &str) -> Result<ProjectRecord, String> {
+        let path = format!("/api/v1/projects/{}/pause", url_encode(name));
+        let val = self.request_json(Method::POST, &path, None).await?;
+        parse_value(val["project"].clone())
+    }
+
+    pub async fn resume_project(&self, name: &str) -> Result<ProjectRecord, String> {
+        let path = format!("/api/v1/projects/{}/resume", url_encode(name));
+        let val = self.request_json(Method::POST, &path, None).await?;
+        parse_value(val["project"].clone())
+    }
+
+    pub async fn abort_project(&self, name: &str) -> Result<ProjectRecord, String> {
+        let path = format!("/api/v1/projects/{}/abort", url_encode(name));
+        let val = self.request_json(Method::POST, &path, None).await?;
+        parse_value(val["project"].clone())
+    }
+
+    pub async fn apply_project_branch(&self, name: &str, branch: &str) -> Result<Value, String> {
+        let path = format!("/api/v1/projects/{}/apply", url_encode(name));
+        self.request_json(Method::POST, &path, Some(json!({ "branch": branch })))
+            .await
+    }
+
+    pub async fn send_project_message(
+        &self,
+        name: &str,
+        request_id: Option<&str>,
+        payload: Value,
+    ) -> Result<Value, String> {
+        let path = format!("/api/v1/projects/{}/messages", url_encode(name));
+        let mut map = Map::new();
+        if let Some(rid) = request_id {
+            map.insert("request_id".into(), json!(rid));
+        }
+        map.insert("payload".into(), payload);
+        self.request_json(Method::POST, &path, Some(Value::Object(map)))
+            .await
+    }
+
+    pub async fn list_project_questions(
+        &self,
+        name: &str,
+        status: Option<&str>,
+    ) -> Result<Vec<HumanQuestionRecord>, String> {
+        let path = match status
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"))
+        {
+            Some(s) => format!(
+                "/api/v1/projects/{}/questions?status={}",
+                url_encode(name),
+                url_encode(s)
+            ),
+            None => format!("/api/v1/projects/{}/questions", url_encode(name)),
+        };
+        let val = self.request_json(Method::GET, &path, None).await?;
+        parse_value(val["questions"].clone())
+    }
+
+    pub async fn answer_project_question(
+        &self,
+        name: &str,
+        qid: &str,
+        answer_text: &str,
+        grant_git_once: Option<(String, Option<String>)>,
+        grant_git_branch: Option<(String, String)>,
+    ) -> Result<Value, String> {
+        let path = format!(
+            "/api/v1/projects/{}/questions/{}/answer",
+            url_encode(name),
+            url_encode(qid)
+        );
+        let mut map = Map::new();
+        map.insert("answer".into(), json!(answer_text));
+        if let Some((op, branch)) = grant_git_once {
+            map.insert(
+                "grant_git_once".into(),
+                json!({ "operation": op, "branch": branch }),
+            );
+        }
+        if let Some((op, branch)) = grant_git_branch {
+            map.insert(
+                "grant_git_branch".into(),
+                json!({ "operation": op, "branch": branch }),
+            );
+        }
+        self.request_json(Method::POST, &path, Some(Value::Object(map)))
+            .await
+    }
+
+    pub async fn subscribe_project_events(
+        &self,
+        project_name: &str,
+    ) -> Result<ProjectEventStream, String> {
+        let path = format!("/api/v1/projects/{}/events", url_encode(project_name));
+        match &self.transport {
+            Transport::Http {
+                base_url,
+                token,
+                stream_client,
+                ..
+            } => {
+                let url = format!("{base_url}{path}");
+                let mut builder = stream_client
+                    .get(&url)
+                    .header("accept", "text/event-stream");
+                if let Some(tok) = token {
+                    builder = builder.bearer_auth(tok);
+                }
+                let resp = builder
+                    .send()
+                    .await
+                    .map_err(|e| format!("SSE connect failed: {e}"))?;
+                let status = resp.status();
+                if !status.is_success() {
+                    let raw = resp
+                        .bytes()
+                        .await
+                        .map_err(|e| format!("Failed to read HTTP response: {e}"))?;
+                    return Err(format_http_error(status.as_u16(), &raw));
+                }
+                Ok(ProjectEventStream::from_http(resp))
+            }
+            Transport::Unix { socket_path } => {
+                let stream = UnixStream::connect(socket_path)
+                    .await
+                    .map_err(|e| format!("failed to connect to {}: {e}", socket_path.display()))?;
+                let io = TokioIo::new(stream);
+                let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
+                    .await
+                    .map_err(|e| format!("UDS SSE handshake failed: {e}"))?;
+                let conn_task = tokio::spawn(async move {
+                    let _ = conn.await;
+                });
+                let req = Request::builder()
+                    .method(Method::GET)
+                    .uri(&path)
+                    .header("host", "localhost")
+                    .header("accept", "text/event-stream")
+                    .body(Full::new(Bytes::new()))
+                    .map_err(|e| format!("failed to build SSE request: {e}"))?;
+                let resp = sender
+                    .send_request(req)
+                    .await
+                    .map_err(|e| format!("UDS SSE request failed: {e}"))?;
+                let status = resp.status();
+                if !status.is_success() {
+                    let raw = resp
+                        .into_body()
+                        .collect()
+                        .await
+                        .map_err(|e| format!("failed to read UDS response: {e}"))?
+                        .to_bytes();
+                    return Err(format_http_error(status.as_u16(), &raw));
+                }
+                Ok(ProjectEventStream::from_unix(resp.into_body(), conn_task))
+            }
+            Transport::Standalone { .. } => {
+                Err("HTTP 503: control plane is unavailable in standalone mode".into())
+            }
+        }
+    }
+
+    pub async fn list_orchestrator_agents(&self) -> Result<Vec<AgentRecord>, String> {
+        let val = self
+            .request_json(Method::GET, "/api/v1/orchestrator/agents", None)
+            .await?;
+        parse_value(val["agents"].clone())
+    }
+
+    pub async fn spawn_orchestrator_agent(
+        &self,
+        id: &str,
+        name: &str,
+    ) -> Result<SpawnAgentResult, String> {
+        let val = self
+            .request_json(
+                Method::POST,
+                "/api/v1/orchestrator/agents/spawn",
+                Some(json!({ "id": id, "name": name })),
+            )
+            .await?;
+        parse_value(val)
+    }
+
+    pub async fn hire_orchestrator_agent(
+        &self,
+        req: &HireAgentRequest,
+    ) -> Result<HireAgentResult, String> {
+        let path = format!(
+            "/api/v1/orchestrator/agents/{}/hire",
+            url_encode(&req.agent_id)
+        );
+        let body = json!({
+            "project_name": req.project_name,
+            "harness": req.harness.as_str(),
+            "is_leader": req.is_leader,
+            "role": req.role,
+            "model": req.model,
+            "sub_model": req.sub_model,
+        });
+        let val = self.request_json(Method::POST, &path, Some(body)).await?;
+        parse_value(val)
+    }
+
+    pub async fn switch_orchestrator_agent(
+        &self,
+        id: &str,
+        harness: Option<HarnessKind>,
+        model: Option<Option<String>>,
+        sub_model: Option<Option<String>>,
+    ) -> Result<AgentRecord, String> {
+        let path = format!("/api/v1/orchestrator/agents/{}/switch", url_encode(id));
+        let mut map = Map::new();
+        if let Some(h) = harness {
+            map.insert("harness".into(), json!(h.as_str()));
+        }
+        if let Some(m) = model {
+            map.insert(
+                "model".into(),
+                match m {
+                    Some(v) => json!(v),
+                    None => Value::Null,
+                },
+            );
+        }
+        if let Some(sm) = sub_model {
+            map.insert(
+                "sub_model".into(),
+                match sm {
+                    Some(v) => json!(v),
+                    None => Value::Null,
+                },
+            );
+        }
+        let val = self
+            .request_json(Method::POST, &path, Some(Value::Object(map)))
+            .await?;
+        parse_value(val["agent"].clone())
+    }
+
+    pub async fn fire_orchestrator_agent(
+        &self,
+        id: &str,
+        force: bool,
+    ) -> Result<FireAgentResult, String> {
+        let path = format!(
+            "/api/v1/orchestrator/agents/{}/fire?force={force}",
+            url_encode(id)
+        );
+        let val = self
+            .request_json(Method::POST, &path, Some(json!({ "force": force })))
+            .await?;
+        parse_value(val)
+    }
+
+    pub async fn kill_orchestrator_agent(
+        &self,
+        id: &str,
+        confirm_id: &str,
+    ) -> Result<Value, String> {
+        let path = format!("/api/v1/orchestrator/agents/{}/kill", url_encode(id));
+        self.request_json(
+            Method::POST,
+            &path,
+            Some(json!({ "confirm_id": confirm_id })),
+        )
+        .await
+    }
+
+    pub async fn restart_orchestrator_agent(&self, id: &str) -> Result<AgentRecord, String> {
+        let path = format!("/api/v1/orchestrator/agents/{}/restart", url_encode(id));
+        let val = self.request_json(Method::POST, &path, None).await?;
+        parse_value(val["agent"].clone())
+    }
+
+    pub async fn get_orchestrator_agent_status(
+        &self,
+        id: &str,
+    ) -> Result<AgentStatusDetail, String> {
+        let path = format!("/api/v1/orchestrator/agents/{}/status", url_encode(id));
+        let val = self.request_json(Method::GET, &path, None).await?;
+        parse_value(val)
+    }
+
+    pub async fn get_orchestrator_agent_logs(
+        &self,
+        id: &str,
+        tail: usize,
+    ) -> Result<Vec<String>, String> {
+        let path = format!(
+            "/api/v1/orchestrator/agents/{}/logs?tail={tail}",
+            url_encode(id)
+        );
+        let val = self.request_json(Method::GET, &path, None).await?;
+        parse_value(val["lines"].clone())
+    }
+
+    pub async fn verify_session_nonce(
+        &self,
+        nonce: &str,
+        agent_id: &str,
+        project_name: Option<&str>,
+        role: Option<&str>,
+    ) -> Result<Value, String> {
+        let mut map = Map::new();
+        map.insert("nonce".into(), json!(nonce));
+        map.insert("agent_id".into(), json!(agent_id));
+        if let Some(p) = project_name {
+            map.insert("project_name".into(), json!(p));
+        }
+        if let Some(r) = role {
+            map.insert("role".into(), json!(r));
+        }
+        self.request_json(
+            Method::POST,
+            "/api/v1/orchestrator/sessions/verify",
+            Some(Value::Object(map)),
+        )
+        .await
+    }
+
+    pub async fn get_agent_gateway(&self, id: &str) -> Result<Value, String> {
+        let path = format!("/api/v1/agents/{}/gateway", url_encode(id));
+        self.request_json(Method::GET, &path, None).await
+    }
+}
+
+enum SseStreamTransport {
+    Http(reqwest::Response),
+    Unix {
+        body: hyper::body::Incoming,
+        conn_task: tokio::task::JoinHandle<()>,
+    },
+}
+
+pub struct ProjectEventStream {
+    transport: SseStreamTransport,
+    buf: Vec<u8>,
+    event_name: Option<String>,
+    data_lines: Vec<String>,
+    eof: bool,
+}
+
+impl Drop for ProjectEventStream {
+    fn drop(&mut self) {
+        if let SseStreamTransport::Unix { conn_task, .. } = &self.transport {
+            conn_task.abort();
+        }
+    }
+}
+
+impl ProjectEventStream {
+    fn from_http(resp: reqwest::Response) -> Self {
+        Self {
+            transport: SseStreamTransport::Http(resp),
+            buf: Vec::new(),
+            event_name: None,
+            data_lines: Vec::new(),
+            eof: false,
+        }
+    }
+
+    fn from_unix(body: hyper::body::Incoming, conn_task: tokio::task::JoinHandle<()>) -> Self {
+        Self {
+            transport: SseStreamTransport::Unix { body, conn_task },
+            buf: Vec::new(),
+            event_name: None,
+            data_lines: Vec::new(),
+            eof: false,
+        }
+    }
+
+    fn pop_line(&mut self) -> Option<String> {
+        let pos = self.buf.iter().position(|&b| b == b'\n')?;
+        let mut line: Vec<u8> = self.buf.drain(..=pos).collect();
+        if line.ends_with(b"\n") {
+            line.pop();
+        }
+        if line.ends_with(b"\r") {
+            line.pop();
+        }
+        Some(String::from_utf8_lossy(&line).into_owned())
+    }
+
+    fn flush_event(&mut self) -> Result<Option<ProjectEvent>, String> {
+        let ev_name = self.event_name.take();
+        if self.data_lines.is_empty() {
+            return Ok(None);
+        }
+        let joined = self.data_lines.join("\n");
+        self.data_lines.clear();
+        if matches!(ev_name.as_deref(), Some("ping" | "lagged")) {
+            return Ok(None);
+        }
+        let ev: ProjectEvent = serde_json::from_str(&joined)
+            .map_err(|e| format!("invalid SSE ProjectEvent JSON: {e}"))?;
+        Ok(Some(ev))
+    }
+
+    pub async fn next_event(&mut self) -> Result<Option<ProjectEvent>, String> {
+        loop {
+            while let Some(line) = self.pop_line() {
+                if line.is_empty() {
+                    if let Some(ev) = self.flush_event()? {
+                        return Ok(Some(ev));
+                    }
+                    continue;
+                }
+                if line.starts_with(':') {
+                    continue;
+                }
+                if let Some(rest) = line.strip_prefix("event:") {
+                    self.event_name = Some(rest.strip_prefix(' ').unwrap_or(rest).to_owned());
+                } else if let Some(rest) = line.strip_prefix("data:") {
+                    self.data_lines
+                        .push(rest.strip_prefix(' ').unwrap_or(rest).to_owned());
+                }
+            }
+
+            if self.eof {
+                if let Some(ev) = self.flush_event()? {
+                    return Ok(Some(ev));
+                }
+                return Ok(None);
+            }
+
+            match &mut self.transport {
+                SseStreamTransport::Http(resp) => match resp.chunk().await {
+                    Ok(Some(chunk)) => self.buf.extend_from_slice(&chunk),
+                    Ok(None) => self.eof = true,
+                    Err(e) => return Err(format!("SSE read error: {e}")),
+                },
+                SseStreamTransport::Unix { body, .. } => loop {
+                    match body.frame().await {
+                        Some(Ok(frame)) => {
+                            if let Ok(data) = frame.into_data() {
+                                if !data.is_empty() {
+                                    self.buf.extend_from_slice(&data);
+                                    break;
+                                }
+                            }
+                        }
+                        Some(Err(e)) => return Err(format!("SSE UDS read error: {e}")),
+                        None => {
+                            self.eof = true;
+                            break;
+                        }
+                    }
+                },
+            }
+        }
+    }
+}
+
+async fn probe_unix_daemon(sock: &Path) -> Result<AdminClient, String> {
+    if !sock.exists() {
+        return Err(format!("socket {} does not exist", sock.display()));
+    }
+    let stream = tokio::time::timeout(Duration::from_secs(1), UnixStream::connect(sock))
+        .await
+        .map_err(|_| format!("timed out connecting to {}", sock.display()))?
+        .map_err(|e| format!("failed to connect to {}: {e}", sock.display()))?;
+    drop(stream);
+
+    let client = AdminClient::connect_unix(sock.to_path_buf());
+    let health = tokio::time::timeout(Duration::from_secs(2), client.health())
+        .await
+        .map_err(|_| format!("timed out querying health at {}", sock.display()))??;
+    if !health.ok {
+        return Err("daemon health returned ok=false".into());
+    }
+    if !health.control_plane {
+        return Err(format!(
+            "socket {} is running without control plane",
+            sock.display()
+        ));
+    }
+    Ok(client)
+}
+
+async fn acquire_launch_lock(path: &Path) -> Result<File, String> {
+    let file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(path)
+        .map_err(|e| format!("failed to open {}: {e}", path.display()))?;
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if rc == 0 {
+            return Ok(file);
+        }
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() != Some(libc::EWOULDBLOCK)
+            && err.kind() != std::io::ErrorKind::WouldBlock
+        {
+            return Err(format!("failed to lock {}: {err}", path.display()));
+        }
+        if Instant::now() >= deadline {
+            return Err(format!("timed out waiting for {}", path.display()));
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+fn resolve_agent_channel_binary() -> PathBuf {
+    if let Some(env_bin) = std::env::var_os("AGENT_CHANNEL_BIN").filter(|v| !v.is_empty()) {
+        return PathBuf::from(env_bin);
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let sibling = dir.join("agent-channel");
+            if sibling.is_file() {
+                return sibling;
+            }
+            if dir.file_name().is_some_and(|n| n == "deps") {
+                if let Some(parent) = dir.parent() {
+                    let parent_bin = parent.join("agent-channel");
+                    if parent_bin.is_file() {
+                        return parent_bin;
+                    }
+                }
+            }
+        }
+    }
+    PathBuf::from("agent-channel")
+}
+
+fn read_log_tail(path: &Path, max_bytes: usize) -> String {
+    let Ok(mut file) = File::open(path) else {
+        return "<no daemon log>".into();
+    };
+    let mut raw = Vec::new();
+    if file.read_to_end(&mut raw).is_err() {
+        return "<unreadable daemon log>".into();
+    }
+    let slice = if raw.len() > max_bytes {
+        &raw[raw.len() - max_bytes..]
+    } else {
+        &raw[..]
+    };
+    String::from_utf8_lossy(slice).trim().to_owned()
+}
+
+fn format_http_error(status: u16, raw: &[u8]) -> String {
+    let parsed: Value = serde_json::from_slice(raw).unwrap_or_else(|_| {
+        json!({
+            "ok": false,
+            "error": "invalid_json",
+            "message": String::from_utf8_lossy(raw).to_string()
+        })
+    });
+    let msg = parsed["message"]
+        .as_str()
+        .or_else(|| parsed["error"].as_str())
+        .unwrap_or("request failed");
+    format!("HTTP {status}: {msg}")
+}
+
+fn parse_value<T: DeserializeOwned>(val: Value) -> Result<T, String> {
+    serde_json::from_value(val).map_err(|e| format!("response parse error: {e}"))
+}
+
+fn url_encode(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for byte in raw.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}

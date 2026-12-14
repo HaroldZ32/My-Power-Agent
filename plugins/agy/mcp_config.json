@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "agent_channel": {
+      "command": "agent-channel",
+      "args": ["mcp"],
+      "timeoutSeconds": 75
+    }
+  }
+}
