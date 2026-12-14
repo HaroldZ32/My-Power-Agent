@@ -424,13 +424,13 @@ fn scheduled_work_survives_offline_review_and_honors_dependencies() {
     complete(
         &mut s,
         &second,
-        json!({"action":"submit","evidence":"passed"}),
+        json!({"action":"submit","evidence":"passed","commit":"a".repeat(40)}),
     );
     let lead = internal(&mut s, W::Next);
     let done = complete(
         &mut s,
         &lead,
-        json!({"action":"submit","evidence":"all done","actions":[{"action":"accept","id":second["order"]["id"],"note":"ok"}]}),
+        json!({"action":"submit","evidence":"all done","commit":"a".repeat(40),"actions":[{"action":"accept","id":second["order"]["id"],"note":"ok"}]}),
     );
     assert_eq!(done["state"], "SUBMITTED");
     write(
@@ -732,4 +732,21 @@ fn revising_a_goal_invalidates_only_affected_deliveries() {
     assert_eq!(orders[0]["state"], "READY");
     assert_eq!(orders[1]["state"], "LOCKED");
     assert_eq!(orders[2]["state"], "ACCEPTED");
+}
+
+#[test]
+fn leader_cannot_claim_a_commit_without_an_accepted_child() {
+    let f = Fixture::new();
+    f.db().execute("DELETE FROM project_members", []).unwrap();
+    let mut s = f.open();
+    automatic(&mut s, "a");
+    write(&mut s, "a", goal());
+    let job = internal(&mut s, W::Next);
+    let finished = complete(
+        &mut s,
+        &job,
+        json!({"action":"submit","evidence":"other branch","commit":"b".repeat(40)}),
+    );
+    assert_eq!(finished["state"], "FAILED");
+    assert_eq!(finished["error"], "commit_not_from_accepted_child");
 }

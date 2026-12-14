@@ -159,9 +159,10 @@ impl Channel {
             Err(_) => return failure("storage_error"),
         };
         if !authorized {
-            if let Some(mut response) =
-                self.control
-                    .scoped_run_call(agent, &provided_digest, &request)
+            if let Some(mut response) = self
+                .control
+                .scoped_run_call(agent, &provided_digest, &request)
+                .await
             {
                 if response["ok"] != false {
                     response["ok"] = json!(true);

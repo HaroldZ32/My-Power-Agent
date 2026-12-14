@@ -1958,9 +1958,13 @@ for line in sys.stdin:
         assert call(op="project_plan",action="queue")["project"]=="cold"
         assert call(op="project_plan",action="save")["error"]=="run_operation_denied"
         assert call(op="memory_list")["error"]=="run_operation_denied"
+        assert call(op="mpa_git_sync",action="push")["error"]=="run_operation_denied"
         emit(id=r["id"],result={"turn":{"id":"t","status":"inProgress"}})
         msg={"threadId":"thread","turn":{"id":"t","status":"inProgress"}}
         emit(method="turn/started",params=msg)
+        emit(method="item/agentMessage/delta",params={"threadId":"thread","turnId":"t","delta":"Checking the queue."})
+        emit(method="item/completed",params={"threadId":"thread","turnId":"t","item":{"type":"agentMessage","phase":"commentary","text":"Checking the queue."}})
+        emit(method="item/started",params={"threadId":"thread","turnId":"t","item":{"type":"agentMessage","phase":"final_answer"}})
         text=json.dumps(dict(action="submit",evidence="process-"+str(os.getpid())))
         emit(method="item/agentMessage/delta",params={"threadId":"thread","turnId":"t","delta":text})
         msg["turn"]["status"]="completed"

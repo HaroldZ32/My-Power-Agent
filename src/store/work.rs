@@ -1001,6 +1001,20 @@ impl Board {
         if !matches!(op, "submit" | "wait") {
             return invalid("expected_submit_or_wait");
         }
+        if self.leader(actor) && op == "submit" {
+            if let Some(sha) = reply["commit"].as_str() {
+                if !self.orders.iter().any(|child| {
+                    child.parent.as_deref() == Some(id)
+                        && child.state == "ACCEPTED"
+                        && child
+                            .commit
+                            .as_deref()
+                            .is_some_and(|s| s.eq_ignore_ascii_case(sha))
+                }) {
+                    return conflict("commit_not_from_accepted_child");
+                }
+            }
+        }
         let mut r = reply.clone();
         r["id"] = json!(id);
         self.apply(p, actor, &r)?;

@@ -215,7 +215,7 @@ pub struct ControlPlaneHandle {
     orchestrator: Arc<OrchestratorState>,
     pub(crate) secretary_lock: Arc<Mutex<()>>,
     pub(crate) manager_lock: Arc<Mutex<()>>,
-    pub(crate) run_tokens: Arc<StdRwLock<BTreeMap<TokenDigest, Value>>>,
+    pub(crate) run_tokens: Arc<tokio::sync::RwLock<BTreeMap<TokenDigest, Value>>>,
     lifecycle_lock: Arc<Mutex<()>>,
 }
 

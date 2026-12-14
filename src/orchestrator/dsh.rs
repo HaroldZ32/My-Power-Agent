@@ -1279,6 +1279,10 @@ impl DshHost {
         let sessions_ref = self.sessions.clone();
         let ext_to_mpa_ref = self.ext_to_mpa.clone();
         let stdin_reply_tx = stdin_tx.clone();
+        let work_run = config
+            .channel_env
+            .get("MPA_WORK_RUN")
+            .is_some_and(|v| v == "1");
         let reader_task = tokio::spawn(async move {
             let mut out_lines = BufReader::new(stdout).lines();
             while let Ok(Some(line)) = out_lines.next_line().await {
@@ -1390,6 +1394,13 @@ impl DshHost {
                             });
                         }
                         "tool_call" => {
+                            // ACP streams progress and the final result as identical
+                            // chunks. Only post-tool text can be a work delivery.
+                            if work_run {
+                                if let Some(st) = sessions_ref.lock().await.get_mut(&sid) {
+                                    st.turn_buffer.clear();
+                                }
+                            }
                             let _ = events.send(HostEvent::Heartbeat {
                                 session_id: sid.clone(),
                                 timestamp_ms: now_ms(),

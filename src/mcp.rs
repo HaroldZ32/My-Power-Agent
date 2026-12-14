@@ -690,12 +690,19 @@ pub async fn serve(directory: &Path) -> MainResult<()> {
         }
     }
     if std::env::var("MPA_WORK_RUN").as_deref() == Ok("1") {
+        let member = std::env::var("MPA_PROJECT_ROLE").as_deref() == Ok("member");
         available.retain(|t| {
             matches!(
                 t["name"].as_str(),
                 Some("whoami" | "project_info" | "project_peers" | "project_plan")
-            )
+            ) || (member && t["name"] == "mpa_git_sync")
         });
+        if let Some(push) = available.iter_mut().find(|t| t["name"] == "mpa_git_sync") {
+            push["inputSchema"] = json!({"type":"object","required":["action"],"additionalProperties":false,
+                "properties":{"action":{"type":"string","enum":["push"]},
+                "paths":{"type":"array","minItems":1,"maxItems":32,"items":{"type":"string","minLength":1,"maxLength":4096}}}});
+            push["description"]=json!("Publish the assigned branch to the local project hub. Optionally commit only the listed existing workspace files first. Omit paths when already committed or retrying a push. No external remote, branch selection, force push or merge.");
+        }
         if let Some(plan) = available.iter_mut().find(|t| t["name"] == "project_plan") {
             plan["inputSchema"] = json!({"type":"object","required":["action"],"additionalProperties":false,
                 "properties":{"action":{"enum":["read","queue"]}}});
