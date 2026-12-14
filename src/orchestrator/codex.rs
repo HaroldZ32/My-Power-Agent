@@ -1718,6 +1718,13 @@ impl CodexHost {
                         });
                     }
                     "item/started" => {
+                        // A turn can contain progress messages before the final answer.
+                        // Stream all deltas, but only keep the last assistant message.
+                        if params["item"]["type"] == "agentMessage" {
+                            if let Some(st) = sessions_ref.lock().await.get_mut(&sid) {
+                                st.turn_buffer.clear();
+                            }
+                        }
                         let _ = events.send(HostEvent::Heartbeat {
                             session_id: sid.clone(),
                             timestamp_ms: now_ms(),
@@ -1746,9 +1753,7 @@ impl CodexHost {
                             if let Some(text) = params["item"]["text"].as_str() {
                                 if !text.is_empty() {
                                     if let Some(st) = sessions_ref.lock().await.get_mut(&sid) {
-                                        if st.turn_buffer.is_empty() {
-                                            st.turn_buffer = text.to_owned();
-                                        }
+                                        st.turn_buffer = text.to_owned();
                                     }
                                 }
                             }

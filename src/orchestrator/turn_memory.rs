@@ -72,7 +72,7 @@ fn subject(prompt: &str) -> String {
     prompt.to_owned()
 }
 
-fn final_text(output: &str) -> String {
+pub(super) fn final_text(output: &str) -> String {
     let mut reply = String::new();
     let mut protocol = false;
     for line in output

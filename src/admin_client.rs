@@ -306,6 +306,9 @@ impl AdminClient {
                 let req_method = reqwest::Method::from_bytes(method.as_str().as_bytes())
                     .map_err(|e| e.to_string())?;
                 let mut builder = client.request(req_method, &url);
+                if path == "/api/v1/director" {
+                    builder = builder.timeout(Duration::from_secs(150));
+                }
                 if let Some(tok) = token {
                     builder = builder.bearer_auth(tok);
                 }
@@ -757,6 +760,24 @@ impl AdminClient {
         let path = format!("/api/v1/projects/{}", url_encode(name));
         let val = self.request_json(Method::GET, &path, None).await?;
         parse_value(val["project"].clone())
+    }
+
+    pub async fn director(&self, request: Value) -> Result<Value, String> {
+        self.request_json(Method::POST, "/api/v1/director", Some(request))
+            .await
+    }
+    pub async fn work(&self, name: &str, request: Value) -> Result<Value, String> {
+        self.request_json(
+            Method::POST,
+            &format!("/api/v1/projects/{}/work", url_encode(name)),
+            Some(request),
+        )
+        .await
+    }
+    pub async fn work_queue(&self, name: &str) -> Result<crate::store::WorkQueue, String> {
+        let path = format!("/api/v1/projects/{}/work-queue", url_encode(name));
+        let val = self.request_json(Method::GET, &path, None).await?;
+        parse_value(val["queue"].clone())
     }
 
     pub async fn get_project_detail(&self, name: &str) -> Result<ProjectDetail, String> {

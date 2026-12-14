@@ -1,4 +1,8 @@
 mod plan;
+mod work;
+pub use work::WorkCommand;
+mod queue;
+pub use queue::{WorkOrder, WorkQueue, WorkStatus};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -357,6 +361,10 @@ pub enum ControlCommand {
     GetProject {
         name: String,
     },
+    Work(WorkCommand),
+    GetWorkQueue {
+        name: String,
+    },
     ListProjects,
     SetProjectLeader {
         project_name: String,
@@ -594,7 +602,7 @@ impl Store {
         capacity: i64,
         mut roster: BTreeSet<String>,
     ) -> rusqlite::Result<Self> {
-        let db = Connection::open(path)?;
+        let mut db = Connection::open(path)?;
         db.busy_timeout(std::time::Duration::from_secs(5))?;
         db.execute_batch(
             "PRAGMA journal_mode=WAL;
@@ -881,6 +889,8 @@ impl Store {
             }
         }
 
+        work::initialize(&db)?;
+        queue::initialize(&mut db)?;
         Ok(Self {
             db,
             capacity,
@@ -1001,6 +1011,21 @@ impl Store {
         Ok(SenderScope::LegacyRoster)
     }
 
+    fn mail_receipt(db: &Connection, id: i64, thread: i64) -> Result<EventOutcome> {
+        let mut query =
+            db.prepare_cached("SELECT id, recipient FROM messages WHERE submission=? ORDER BY id")?;
+        let rows = query
+            .query_map([id], |r| {
+                Ok(json!({"id": r.get::<_, i64>(0)?, "recipient": r.get::<_, String>(1)?}))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok((
+            json!({"thread_id": thread, "messages": rows}),
+            None,
+            Vec::new(),
+        ))
+    }
+
     fn send(&mut self, agent: &str, req: &Value) -> Result<EventOutcome> {
         let destination = name(req.get("to"), "unknown_recipient")?;
         let key = name(req.get("request_id"), "invalid_request_id")?;
@@ -1032,19 +1057,7 @@ impl Store {
             {
                 return invalid("request_id_conflict");
             }
-            let mut query = tx.prepare_cached(
-                "SELECT id, recipient FROM messages WHERE submission=? ORDER BY id",
-            )?;
-            let rows = query
-                .query_map([id], |r| {
-                    Ok(json!({"id": r.get::<_, i64>(0)?, "recipient": r.get::<_, String>(1)?}))
-                })?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            return Ok((
-                json!({"thread_id": thread, "messages": rows}),
-                None,
-                Vec::new(),
-            ));
+            return Self::mail_receipt(&tx, id, thread);
         }
 
         let scope = Self::sender_scope(&tx, agent)?;
@@ -2488,6 +2501,9 @@ impl Store {
                 if let Some(proj) = agent.project_name {
                     return conflict(&format!("agent_still_hired:{proj}"));
                 }
+                if work::has_seat(&tx, &id)? {
+                    return conflict("agent_has_work_seat");
+                }
                 tx.execute("DELETE FROM session_nonces WHERE agent_id = ?1", [&id])?;
                 tx.execute("DELETE FROM agents WHERE id = ?1", [&id])?;
                 tx.commit()?;
@@ -2539,6 +2555,10 @@ impl Store {
                 Ok(ControlOutcome::plain(
                     serde_json::to_value(proj).unwrap_or(Value::Null),
                 ))
+            }
+            ControlCommand::Work(command) => self.work_control(command),
+            ControlCommand::GetWorkQueue { name } => {
+                Ok(ControlOutcome::plain(self.work_queue(&name, None)?))
             }
             ControlCommand::ListProjects => {
                 let projects = Self::query_all_projects(&self.db)?;
@@ -2592,6 +2612,7 @@ impl Store {
                 )?;
                 let updated = Self::query_project(&tx, &project_name)?
                     .ok_or_else(|| Error::NotFound("project_not_found".into()))?;
+                work::Board::on_status(&tx, &updated)?;
                 tx.commit()?;
                 Ok(ControlOutcome {
                     value: serde_json::to_value(&updated).unwrap_or(Value::Null),
@@ -2671,6 +2692,7 @@ impl Store {
                 }
                 let proj = Self::query_project(&tx, &project_name)?
                     .ok_or_else(|| Error::NotFound("project_not_found".into()))?;
+                work::Board::on_status(&tx, &proj)?;
                 tx.commit()?;
                 Ok(ControlOutcome {
                     value: serde_json::to_value(&proj).unwrap_or(Value::Null),
@@ -2691,6 +2713,16 @@ impl Store {
                 let tx = self.db.transaction()?;
                 let proj = Self::query_project(&tx, &project_name)?
                     .ok_or_else(|| Error::NotFound("project_not_found".into()))?;
+                if tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM work_runs WHERE project=? AND ended_ms IS NULL)",
+                    [&project_name],
+                    |r| r.get::<_, bool>(0),
+                )? {
+                    return conflict("active_work_run");
+                }
+                if !force && tx.query_row("SELECT EXISTS(SELECT 1 FROM work_boards WHERE project=? AND json_extract(body,'$.enabled'))",[&project_name],|r|r.get::<_,bool>(0))? {
+                    return conflict("project_has_work_board");
+                }
                 if !proj.members.is_empty() && !force {
                     return conflict("project_has_active_members");
                 }
@@ -2742,6 +2774,7 @@ impl Store {
                 let tx = self.db.transaction()?;
                 let agent = Self::query_agent(&tx, &agent_id)?
                     .ok_or_else(|| Error::NotFound("agent_not_found".into()))?;
+                work::check_resident(&tx, &agent_id, &project_name)?;
                 if let Some(existing_proj) = agent.project_name {
                     return conflict(&format!("agent_already_hired:{existing_proj}"));
                 }
@@ -3114,97 +3147,17 @@ impl Store {
                 grant_git_once,
                 grant_git_branch,
             } => {
-                validate_project_name(&project_name)?;
-                if answer_text.trim().is_empty() {
-                    return invalid("empty_answer");
-                }
                 let tx = self.db.transaction()?;
-                let q = Self::query_question(&tx, &project_name, &question_id)?
-                    .ok_or_else(|| Error::NotFound("question_not_found".into()))?;
-                if q.status != "pending" {
-                    return conflict("question_already_answered");
-                }
-                let proj = Self::query_project(&tx, &project_name)?
-                    .ok_or_else(|| Error::NotFound("project_not_found".into()))?;
-                let target_leader = proj.leader_id.clone().unwrap_or_else(|| q.asked_by.clone());
-                let now = now_ms();
-
-                let mut grant_created: Option<GitGrantRecord> = None;
-                if let Some((op, branch)) = grant_git_once {
-                    let gid = format!("grant-{}-{}", now, mint_random_hex(4)?);
-                    Self::insert_git_grant(
-                        &tx,
-                        &gid,
-                        &project_name,
-                        "once",
-                        branch.as_deref(),
-                        &op,
-                        Some(&question_id),
-                        now,
-                    )?;
-                    grant_created = Self::query_git_grant(&tx, &gid)?;
-                } else if let Some((op, branch)) = grant_git_branch {
-                    let gid = format!("grant-{}-{}", now, mint_random_hex(4)?);
-                    Self::insert_git_grant(
-                        &tx,
-                        &gid,
-                        &project_name,
-                        "branch",
-                        Some(&branch),
-                        &op,
-                        Some(&question_id),
-                        now,
-                    )?;
-                    grant_created = Self::query_git_grant(&tx, &gid)?;
-                }
-
-                let delivery_payload = json!({
-                    "type": "human_answer",
-                    "question_id": question_id,
-                    "answer": answer_text,
-                    "git_grant": grant_created,
-                })
-                .to_string();
-                let req_id = format!("answer:{question_id}:{now}");
-                tx.execute(
-                    "INSERT INTO submissions(sender, request_id, destination, payload, reply_to, thread_id, created_ms, project_name)
-                     VALUES ('0', ?1, ?2, ?3, NULL, NULL, ?4, ?5)",
-                    params![req_id, target_leader, delivery_payload, now, project_name],
+                let result = Self::answer_question_tx(
+                    &tx,
+                    project_name,
+                    question_id,
+                    answer_text,
+                    grant_git_once,
+                    grant_git_branch,
                 )?;
-                let sub_id = tx.last_insert_rowid();
-                tx.execute(
-                    "INSERT INTO messages(submission, recipient) VALUES (?1, ?2)",
-                    params![sub_id, target_leader],
-                )?;
-                tx.execute(
-                    "UPDATE human_questions
-                     SET status = 'answered', answer_text = ?1, answered_by = '0', answered_ms = ?2
-                     WHERE id = ?3 AND project_name = ?4",
-                    params![answer_text, now, question_id, project_name],
-                )?;
-                let updated = Self::query_question(&tx, &project_name, &question_id)?
-                    .ok_or_else(|| Error::NotFound("question_not_found".into()))?;
                 tx.commit()?;
-
-                Ok(ControlOutcome {
-                    value: json!({
-                        "question": updated,
-                        "git_grant": grant_created,
-                        "delivered_to": target_leader,
-                        "submission_id": sub_id,
-                    }),
-                    wake: Some((Wake::Mail, vec![target_leader.clone()])),
-                    events: vec![StoreEvent {
-                        project_name,
-                        kind: "question_answered".into(),
-                        agent_id: Some(target_leader),
-                        payload: json!({
-                            "question_id": question_id,
-                            "answered_by": "0",
-                            "git_grant": grant_created,
-                        }),
-                    }],
-                })
+                Ok(result)
             }
             ControlCommand::CreateGitGrant {
                 id,
@@ -4135,6 +4088,106 @@ impl Store {
             active_subagents,
             active_exec_jobs,
             busy_reasons,
+        })
+    }
+
+    fn answer_question_tx(
+        tx: &Connection,
+        project_name: String,
+        question_id: String,
+        answer_text: String,
+        grant_git_once: Option<(String, Option<String>)>,
+        grant_git_branch: Option<(String, String)>,
+    ) -> Result<ControlOutcome> {
+        validate_project_name(&project_name)?;
+        if answer_text.trim().is_empty() {
+            return invalid("empty_answer");
+        }
+
+        let q = Self::query_question(tx, &project_name, &question_id)?
+            .ok_or_else(|| Error::NotFound("question_not_found".into()))?;
+        if q.status != "pending" {
+            return conflict("question_already_answered");
+        }
+        let proj = Self::query_project(tx, &project_name)?
+            .ok_or_else(|| Error::NotFound("project_not_found".into()))?;
+        let target_leader = proj.leader_id.clone().unwrap_or_else(|| q.asked_by.clone());
+        let now = now_ms();
+
+        let mut grant_created: Option<GitGrantRecord> = None;
+        if let Some((op, branch)) = grant_git_once {
+            let gid = format!("grant-{}-{}", now, mint_random_hex(4)?);
+            Self::insert_git_grant(
+                tx,
+                &gid,
+                &project_name,
+                "once",
+                branch.as_deref(),
+                &op,
+                Some(&question_id),
+                now,
+            )?;
+            grant_created = Self::query_git_grant(tx, &gid)?;
+        } else if let Some((op, branch)) = grant_git_branch {
+            let gid = format!("grant-{}-{}", now, mint_random_hex(4)?);
+            Self::insert_git_grant(
+                tx,
+                &gid,
+                &project_name,
+                "branch",
+                Some(&branch),
+                &op,
+                Some(&question_id),
+                now,
+            )?;
+            grant_created = Self::query_git_grant(tx, &gid)?;
+        }
+
+        let delivery_payload = json!({
+            "type": "human_answer",
+            "question_id": question_id,
+            "answer": answer_text,
+            "git_grant": grant_created,
+        })
+        .to_string();
+        let req_id = format!("answer:{question_id}:{now}");
+        tx.execute(
+                    "INSERT INTO submissions(sender, request_id, destination, payload, reply_to, thread_id, created_ms, project_name)
+                     VALUES ('0', ?1, ?2, ?3, NULL, NULL, ?4, ?5)",
+                    params![req_id, target_leader, delivery_payload, now, project_name],
+                )?;
+        let sub_id = tx.last_insert_rowid();
+        tx.execute(
+            "INSERT INTO messages(submission, recipient) VALUES (?1, ?2)",
+            params![sub_id, target_leader],
+        )?;
+        tx.execute(
+            "UPDATE human_questions
+                     SET status = 'answered', answer_text = ?1, answered_by = '0', answered_ms = ?2
+                     WHERE id = ?3 AND project_name = ?4",
+            params![answer_text, now, question_id, project_name],
+        )?;
+        let updated = Self::query_question(tx, &project_name, &question_id)?
+            .ok_or_else(|| Error::NotFound("question_not_found".into()))?;
+
+        Ok(ControlOutcome {
+            value: json!({
+                "question": updated,
+                "git_grant": grant_created,
+                "delivered_to": target_leader,
+                "submission_id": sub_id,
+            }),
+            wake: Some((Wake::Mail, vec![target_leader.clone()])),
+            events: vec![StoreEvent {
+                project_name,
+                kind: "question_answered".into(),
+                agent_id: Some(target_leader),
+                payload: json!({
+                    "question_id": question_id,
+                    "answered_by": "0",
+                    "git_grant": grant_created,
+                }),
+            }],
         })
     }
 

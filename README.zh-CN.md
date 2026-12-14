@@ -36,8 +36,13 @@ mpa_agent spawn --name lead --id 1
 mpa_agent hire --harness pi --id 1 --project demo --leader
 mpa_agent spawn --name implementer --id 2
 mpa_agent hire --harness codex --id 2 --project demo
+mpa_project queue --name demo
 mpa_project watch --name demo
 ```
+
+查看[工单队列](docs/harnesses.md#查看工单队列)可核对当前 PLAN 的派单状态、依赖和验收证据。
+
+使用[外置工单和项目指挥台](docs/workflows.md)可启用按需宿主、多项目任职、秘书与可选总经理。
 
 若使用传统静态 `--roster` 单通道模式，需要 Linux 或 macOS、Rust 工具链和 C 编译器（构建会编译内置 SQLite）。下面使用 OpenSSL 生成编号 1、2、3 的令牌，仅在首次部署时生成 roster。运行方分别向各实例注入自己的令牌。
 

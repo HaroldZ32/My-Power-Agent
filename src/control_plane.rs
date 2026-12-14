@@ -213,6 +213,9 @@ pub struct ControlPlaneHandle {
     event_bus: EventBus,
     memory: MemoryService,
     orchestrator: Arc<OrchestratorState>,
+    pub(crate) secretary_lock: Arc<Mutex<()>>,
+    pub(crate) manager_lock: Arc<Mutex<()>>,
+    pub(crate) run_tokens: Arc<tokio::sync::RwLock<BTreeMap<TokenDigest, Value>>>,
     lifecycle_lock: Arc<Mutex<()>>,
 }
 
@@ -234,6 +237,9 @@ impl ControlPlaneHandle {
             event_bus,
             memory,
             orchestrator,
+            secretary_lock: Default::default(),
+            manager_lock: Default::default(),
+            run_tokens: Default::default(),
             lifecycle_lock: Arc::new(Mutex::new(())),
         };
         handle
@@ -620,6 +626,33 @@ impl ControlPlaneHandle {
             .map_err(|e| ControlError::Internal(format!("invalid project record: {e}")))
     }
 
+    pub async fn work(&self, command: crate::store::WorkCommand) -> Result<Value, ControlError> {
+        use crate::store::WorkCommand;
+        // Serialize changes to seats with workspace creation during resident hire.
+        let edits_seats = match &command {
+            WorkCommand::User { request, .. } => matches!(
+                request["action"].as_str(),
+                Some("enable" | "join" | "leave" | "leader")
+            ),
+            WorkCommand::Director { request, .. } => {
+                matches!(request["action"].as_str(), Some("appoint" | "dismiss"))
+            }
+            _ => false,
+        };
+        let _guard = if edits_seats {
+            Some(self.lifecycle_lock.lock().await)
+        } else {
+            None
+        };
+        self.send_control(ControlCommand::Work(command)).await
+    }
+    pub async fn work_queue(&self, name: &str) -> Result<Value, ControlError> {
+        self.send_control(ControlCommand::GetWorkQueue {
+            name: name.to_owned(),
+        })
+        .await
+    }
+
     pub async fn list_projects(&self) -> Result<Vec<ProjectRecord>, ControlError> {
         let val = self.send_control(ControlCommand::ListProjects).await?;
         serde_json::from_value(val)
@@ -799,6 +832,11 @@ impl ControlPlaneHandle {
         if req.is_leader && proj.leader_id.is_some() {
             return Err(ControlError::Conflict("project_already_has_leader".into()));
         }
+        self.work(crate::store::WorkCommand::CheckResident {
+            agent: req.agent_id.clone(),
+            project: req.project_name.clone(),
+        })
+        .await?;
         let restored_leader_id = proj.leader_id.clone();
 
         let workspace_path = self

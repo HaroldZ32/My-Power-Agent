@@ -1079,6 +1079,11 @@ fn mcp_project_human_and_server_discover_contracts() {
     let u_peers = mcp3.call("project_peers", json!({}));
     assert_eq!(u_peers["result"]["isError"], true);
     assert_eq!(tool_sc(&u_peers)["error"], "agent_not_in_project");
+    let queue = json!({"action":"queue"});
+    assert_eq!(
+        tool_sc(&mcp3.call("project_plan", queue.clone()))["error"],
+        "agent_not_in_project"
+    );
 
     let mut mcp1 = McpClient::spawn_channel(
         &ws.state_dir(),
@@ -1176,6 +1181,26 @@ fn mcp_project_human_and_server_discover_contracts() {
     );
     let first = mcp1.call("project_assign", assign.clone());
     assert_eq!(tool_sc(&first)["messages"][0]["recipient"], "2");
+    let member_queue = mcp2.call("project_plan", queue.clone());
+    let orders = &tool_sc(&member_queue)["orders"];
+    assert_eq!(orders[0]["status"], "NEEDS_REVIEW");
+    assert_eq!(orders[1]["status"], "LOCKED");
+    assert_eq!(orders[1]["pending_dependencies"], json!(["a"]));
+    let output = run_cli(
+        MPA_PROJECT_BIN,
+        &ws.state_dir(),
+        &ws.memory_dir(),
+        &ws.data_dir(),
+        &["--json", "queue", "--name", "p1"],
+        Some(&path_override),
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let cli: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(cli["queue"]["orders"], *orders);
     assert_eq!(
         tool_sc(&first),
         tool_sc(&mcp1.call("project_assign", assign))
@@ -1185,6 +1210,12 @@ fn mcp_project_human_and_server_discover_contracts() {
     assert_eq!(messages.len(), 1);
     assert_eq!(messages[0]["payload"]["task"]["id"], "a");
     assert_eq!(tool_sc(&mcp1.call("project_plan", accept))["ok"], true);
+    let reviewed = mcp1.call("project_plan", queue);
+    let current = &tool_sc(&reviewed)["orders"];
+    assert_eq!(current[0]["work_order_id"], orders[0]["work_order_id"]);
+    assert_eq!(current[0]["status"], "ACCEPTED");
+    assert_eq!(current[1]["status"], "READY");
+    assert_eq!(current[1]["pending_dependencies"], json!([]));
     assert_eq!(tool_sc(&mcp1.call("project_assign", blocked))["ok"], true);
     assert_eq!(
         tool_sc(&mcp1.call("subagent_spawn", json!({"role":"worker","prompt":"write"})))["error"],
@@ -1892,4 +1923,147 @@ fn fs_read_mcp_handles_oversized_single_line_utf8_without_empty_or_eof_scan() {
     assert_eq!(sc2["truncated"], true, "{sc2}");
     assert_eq!(sc2["end_line"], 1, "{sc2}");
     assert_eq!(sc2["content"], "line1-ok\n");
+}
+
+// Exercise the real daemon, CLI, nonce verification, host adapter, and memory
+// writer without using a model service or inheriting a real Codex profile.
+#[test]
+fn work_daemon_cold_runs_and_secretary_approval() {
+    let ws = TempWorkspace::new("cold");
+    let path = create_stub_harness_bin_dir(&ws.root, &["codex"]);
+    let fake = ws.root.join("stub-bin/codex");
+    fs::write(&fake,r#"#!/usr/bin/env python3
+import sys,json,os
+def emit(**kw):
+    print(json.dumps(kw),flush=True)
+if 'exec' in sys.argv:
+    req=json.load(sys.stdin)
+    emit(summary="propose",operation=dict(action="create",outcome=req["user"],scope="demo",acceptance="report"))
+    sys.exit()
+for line in sys.stdin:
+    r=json.loads(line)
+    if 'id' not in r: continue
+    method=r.get("method")
+    if method=="thread/start":
+        emit(id=r["id"],result={"thread":{"id":"thread"}})
+    elif method=="turn/start":
+        import subprocess
+        def call(**args):
+            result=subprocess.run([os.environ["AGENT_CHANNEL_BIN"],"call",json.dumps(args)],capture_output=True,timeout=4)
+            return json.loads(result.stdout)
+        assert os.environ["MPA_WORK_RUN"]=="1"
+        assert call(op="whoami")["agent_id"]=="61"
+        info=call(op="project_info")
+        assert info["project_name"]=="cold" and info["is_leader"]
+        assert call(op="project_plan",action="queue")["project"]=="cold"
+        assert call(op="project_plan",action="save")["error"]=="run_operation_denied"
+        assert call(op="memory_list")["error"]=="run_operation_denied"
+        assert call(op="mpa_git_sync",action="push")["error"]=="run_operation_denied"
+        emit(id=r["id"],result={"turn":{"id":"t","status":"inProgress"}})
+        msg={"threadId":"thread","turn":{"id":"t","status":"inProgress"}}
+        emit(method="turn/started",params=msg)
+        emit(method="item/agentMessage/delta",params={"threadId":"thread","turnId":"t","delta":"Checking the queue."})
+        emit(method="item/completed",params={"threadId":"thread","turnId":"t","item":{"type":"agentMessage","phase":"commentary","text":"Checking the queue."}})
+        emit(method="item/started",params={"threadId":"thread","turnId":"t","item":{"type":"agentMessage","phase":"final_answer"}})
+        text=json.dumps(dict(action="submit",evidence="process-"+str(os.getpid())))
+        emit(method="item/agentMessage/delta",params={"threadId":"thread","turnId":"t","delta":text})
+        msg["turn"]["status"]="completed"
+        emit(method="turn/completed",params=msg)
+    else:
+        emit(id=r["id"],result={"userAgent":"fixture"})
+"#).unwrap();
+    let home = ws.root.join("home");
+    fs::create_dir_all(&home).unwrap();
+    let _daemon = DaemonGuard::spawn_with_env(
+        &ws.state_dir(),
+        &ws.memory_dir(),
+        &ws.data_dir(),
+        Some(&path),
+        &[
+            ("MPA_HOST_MODE", "on"),
+            ("MPA_CODEX_BIN", fake.to_str().unwrap()),
+            ("CODEX_HOME", home.to_str().unwrap()),
+            ("HOME", home.to_str().unwrap()),
+            ("AGENT_CHANNEL_BIN", AGENT_CHANNEL_BIN),
+        ],
+    );
+    let cli = |bin, args: &[&str]| {
+        let output = run_cli(
+            bin,
+            &ws.state_dir(),
+            &ws.memory_dir(),
+            &ws.data_dir(),
+            args,
+            Some(&path),
+        );
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()
+    };
+    cli(
+        MPA_PROJECT_BIN,
+        &[
+            "--json",
+            "new",
+            "--name",
+            "cold",
+            "--location",
+            ws.repo_dir("sample").to_str().unwrap(),
+        ],
+    );
+    cli(
+        MPA_AGENT_BIN,
+        &["--json", "spawn", "--name", "lead", "--id", "61"],
+    );
+    let director = |r: Value| cli(MPA_PROJECT_BIN, &["director", &r.to_string()]);
+    let work = |r: Value| cli(MPA_PROJECT_BIN, &["work", "--name", "cold", &r.to_string()]);
+    let write = |mut r: Value| {
+        r["version"] = work(json!({"action":"list"}))["version"].clone();
+        r["request_id"] = json!(format!("request-{}", r["version"]));
+        work(r)
+    };
+    write(json!({"action":"enable"}));
+    write(json!({"action":"join","agent":"61","harness":"codex"}));
+    write(json!({"action":"leader","agent":"61"}));
+    for i in 1..=2 {
+        let ask = json!({"action":"ask","project":"cold","text":format!("goal-{i}"),"request_id":format!("goal-{i}")});
+        let proposal = director(ask.clone());
+        assert_eq!(proposal["status"], "pending");
+        assert_eq!(director(ask)["seq"], proposal["seq"]);
+        director(json!({"action":"decide","project":"cold","seq":proposal["seq"],"approve":true}));
+    }
+    write(json!({"action":"automatic","on":true}));
+    let begin = Instant::now();
+    loop {
+        let board = work(json!({"action":"list"}));
+        let orders = board["orders"].as_array().unwrap();
+        assert_eq!(orders.len(), 2);
+        assert!(!orders.iter().any(|o| o["state"] == "FAILED"), "{board}");
+        if orders.iter().all(|o| o["state"] == "SUBMITTED") {
+            assert_ne!(orders[0]["result"], orders[1]["result"]);
+            break;
+        }
+        assert!(begin.elapsed() < Duration::from_secs(15), "{board}");
+        std::thread::sleep(Duration::from_millis(80));
+    }
+    let inbox = director(json!({"action":"inbox","project":"cold"}));
+    assert_eq!(inbox["entries"].as_array().unwrap().len(), 2);
+    let dir = fs::read_dir(ws.memory_dir().join("work/cold"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path()
+        .join("61");
+    let store = agent_channel::memory::store::AgentMemoryStore::open("61".into(), dir).unwrap();
+    let (memories, count) = store.list_memories(None, None, None, 5, 0).unwrap();
+    assert_eq!(count, 2);
+    for m in memories {
+        assert_eq!(m.metadata["project"], "cold");
+        assert!(m.task_id.as_deref().unwrap().starts_with("WO-"));
+        assert_eq!(m.metadata["order"], m.task_id.unwrap());
+    }
 }

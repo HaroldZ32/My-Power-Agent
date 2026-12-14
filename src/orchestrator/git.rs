@@ -589,6 +589,122 @@ pub fn init_bare_hub(location: &Path, hub_git: &Path) -> Result<(), String> {
     Ok(())
 }
 
+// A member sandbox can write files but may not be able to update .git.
+// Paths are literal existing files; do not include unrelated staged changes.
+pub(super) async fn commit_work_files(
+    workspace: &Path,
+    branch: &str,
+    order: &str,
+    paths: &Value,
+) -> Result<String, &'static str> {
+    let requested = paths
+        .as_array()
+        .filter(|p| !p.is_empty() && p.len() <= 32)
+        .ok_or("invalid_work_files")?;
+    let mut files = Vec::new();
+    for file in requested {
+        let path = file.as_str().ok_or("invalid_work_files")?;
+        let (_, target, normalized) =
+            resolve_scoped_repo_path(workspace, Some(path)).map_err(|_| "invalid_work_files")?;
+        if !target.is_file() || normalized.as_deref() != Some(path) {
+            return Err("invalid_work_files");
+        }
+        files.push(path);
+    }
+    let git = |args: Vec<&str>| {
+        let mut command = tokio::process::Command::new("git");
+        command
+            .current_dir(workspace)
+            .args([
+                "--literal-pathspecs",
+                "-c",
+                "user.name=MPA Agent",
+                "-c",
+                "user.email=mpa@local",
+            ])
+            .args(args)
+            .kill_on_drop(true)
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        async move {
+            let out = tokio::time::timeout(std::time::Duration::from_secs(10), command.output())
+                .await
+                .map_err(|_| "git_timeout")?
+                .map_err(|_| "git_failed")?;
+            if !out.status.success() {
+                return Err("git_failed");
+            }
+            Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+        }
+    };
+    if git(vec!["branch", "--show-current"]).await? != branch {
+        return Err("wrong_branch");
+    }
+    let mut add = vec!["add", "--intent-to-add", "--"];
+    add.extend_from_slice(&files);
+    git(add).await?;
+    let subject = format!("work: deliver {order}");
+    let mut commit = vec!["commit", "--only", "-m", &subject, "--"];
+    commit.extend(files);
+    git(commit).await?;
+    git(vec!["rev-parse", "HEAD"]).await
+}
+
+// The isolated member may not be able to see the bare hub. Fetch into the
+// exact server-selected ref from the host side. Never follow a workspace's
+// configured push URL, force a ref update, update tags or touch the original.
+pub(super) async fn publish_work_branch(
+    workspace: &Path,
+    hub: &Path,
+    branch: &str,
+) -> Result<(), &'static str> {
+    let source = std::path::absolute(workspace).map_err(|_| "workspace_missing")?;
+    let reference = format!("refs/heads/{branch}");
+    let mut git = tokio::process::Command::new("git");
+    git.current_dir(hub)
+        .args([
+            "fetch",
+            "--no-tags",
+            "--no-write-fetch-head",
+            "--no-recurse-submodules",
+            "--",
+        ])
+        .arg(source)
+        .arg(format!("{reference}:{reference}"))
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true);
+    let status = tokio::time::timeout(std::time::Duration::from_secs(15), git.status())
+        .await
+        .map_err(|_| "hub_push_timeout")?
+        .map_err(|_| "hub_push_failed")?;
+    if !status.success() {
+        return Err("hub_push_failed");
+    }
+    Ok(())
+}
+
+pub(super) fn prepare_work_workspace(
+    hub: &Path,
+    workspace: &Path,
+    branch: &str,
+) -> Result<(), String> {
+    if !workspace.exists() {
+        return clone_agent_workspace(hub, workspace, branch);
+    }
+    verify_origin_matches_hub(workspace, hub)?;
+    let current = run_git(&["branch", "--show-current"], Some(workspace))?;
+    if !current.status.success() || String::from_utf8_lossy(&current.stdout).trim() != branch {
+        return Err("unexpected work branch".into());
+    }
+    let fetched = run_git(&["fetch", "origin"], Some(workspace))?;
+    if !fetched.status.success() {
+        return Err("could not fetch work hub".into());
+    }
+    Ok(())
+}
+
 pub fn clone_agent_workspace(hub_git: &Path, workspace: &Path, branch: &str) -> Result<(), String> {
     validate_git_branch_name(branch)?;
     if let Some(parent) = workspace.parent() {
@@ -1340,6 +1456,85 @@ mod tests {
         let status = inspect_git_workspace(&ws, Some("mpa/agent-1")).unwrap();
         assert!(status.unpushed_commits >= 1, "{status:?}");
         assert!(status.unmerged_to_hub >= 1, "{status:?}");
+    }
+
+    #[tokio::test]
+    async fn work_commit_limits_paths_and_preserves_other_staged_changes() {
+        let root = TempDir::new("work-files");
+        let ws = &root.0;
+        std::fs::create_dir_all(ws).unwrap();
+        std::fs::write(ws.join("base"), "base").unwrap();
+        ensure_project_git_ready(ws, false).unwrap();
+        let branch = git_stdout_trimmed(&["branch", "--show-current"], Some(ws)).unwrap();
+        std::fs::write(ws.join("other"), "keep staged").unwrap();
+        run_git(&["add", "other"], Some(ws)).unwrap();
+        std::fs::write(ws.join("result"), "ok").unwrap();
+        std::os::unix::fs::symlink(ws.join("base"), ws.join("link")).unwrap();
+        for invalid in [".", "*", "link", "../base", ".git/config", "missing"] {
+            assert!(commit_work_files(ws, &branch, "WO-1", &json!([invalid]))
+                .await
+                .is_err());
+        }
+        assert!(commit_work_files(ws, "wrong", "WO-1", &json!(["result"]))
+            .await
+            .is_err());
+        let sha = commit_work_files(ws, &branch, "WO-1", &json!(["result"]))
+            .await
+            .unwrap();
+        assert_eq!(
+            sha,
+            git_stdout_trimmed(&["rev-parse", "HEAD"], Some(ws)).unwrap()
+        );
+        assert_eq!(
+            git_stdout_trimmed(&["diff", "--cached", "--name-only"], Some(ws)).unwrap(),
+            "other"
+        );
+        assert_eq!(
+            git_stdout_trimmed(&["diff", "--name-only", "HEAD^", "HEAD"], Some(ws)).unwrap(),
+            "result"
+        );
+    }
+
+    #[tokio::test]
+    async fn isolated_work_publish_only_advances_the_assigned_local_branch() {
+        let root = TempDir::new("publish");
+        let origin = root.0.join("origin");
+        let hub = root.0.join("workspaces/proj/hub.git");
+        let ws = root.0.join("workspaces/proj/agents/1");
+        std::fs::create_dir_all(&origin).unwrap();
+        std::fs::write(origin.join("README.md"), "base").unwrap();
+        ensure_project_git_ready(&origin, false).unwrap();
+        init_bare_hub(&origin, &hub).unwrap();
+        let branch = "mpa/agent-1";
+        clone_agent_workspace(&hub, &ws, branch).unwrap();
+        let head = git_stdout_trimmed(&["rev-parse", "HEAD"], Some(&origin)).unwrap();
+        std::fs::write(ws.join("result"), "ok").unwrap();
+        run_git(&["add", "result"], Some(&ws)).unwrap();
+        git_commit_with_fallback(&ws, "work", false).unwrap();
+        publish_work_branch(&ws, &hub, branch).await.unwrap();
+        publish_work_branch(&ws, &hub, branch).await.unwrap();
+        let new = git_stdout_trimmed(&["rev-parse", "HEAD"], Some(&ws)).unwrap();
+        assert_ne!(new, head);
+        assert_eq!(
+            git_stdout_trimmed(&["rev-parse", branch], Some(&hub)).unwrap(),
+            new
+        );
+        assert_eq!(
+            git_stdout_trimmed(&["rev-parse", "HEAD"], Some(&origin)).unwrap(),
+            head
+        );
+        assert!(run_git(
+            &["update-ref", &format!("refs/heads/{branch}"), &head],
+            Some(&ws)
+        )
+        .unwrap()
+        .status
+        .success());
+        assert!(publish_work_branch(&ws, &hub, branch).await.is_err());
+        assert_eq!(
+            git_stdout_trimmed(&["rev-parse", branch], Some(&hub)).unwrap(),
+            new
+        );
     }
 
     #[test]

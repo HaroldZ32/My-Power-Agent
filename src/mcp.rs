@@ -184,9 +184,10 @@ fn tools() -> Vec<Value> {
             json!({"doc_id": name}), true),
         tool("kb_delete", "Delete a document from the shared knowledge base.", &["doc_id"],
             json!({"doc_id": name}), false),
-        tool("project_plan", "Read the shared PLAN. Leader only: save a complete revision in dependency order with one independently verifiable outcome per task, or accept an assigned task after independent review. Supply current revision for save/accept (initially 0). Saving resets acceptances.", &["action"],
+        tool("project_plan", "Read the shared PLAN. Use work with request {action:list} for goal work orders. Writes require request_id and version. Use queue for a read-only view of your work orders (Leader: entire project), blockers and original dispatch receipts. READY means eligible for assignment, not permission to start. Leader only: save a complete revision in dependency order with one independently verifiable outcome per task, or accept an assigned task after independent review. Supply current revision for save/accept (initially 0). Saving preserves acceptances only for unchanged tasks with unchanged prerequisites.", &["action"],
             json!({
-                "action":{"type":"string","enum":["read","save","accept"]},
+                "request":{"type":"object","additionalProperties":true},
+                "action":{"type":"string","enum":["read","queue","work","save","accept"]},
                 "revision":{"type":"integer","minimum":0},
                 "task_id":name,
                 "evidence":{"type":"string","minLength":1,"maxLength":1024},
@@ -686,6 +687,26 @@ pub async fn serve(directory: &Path) -> MainResult<()> {
         if let Some(spawn) = available.iter_mut().find(|t| t["name"] == "subagent_spawn") {
             spawn["inputSchema"]["properties"]["role"]["enum"] = json!(["reader", "reviewer"]);
             spawn["description"] = json!("Optional read-only inspection or review.");
+        }
+    }
+    if std::env::var("MPA_WORK_RUN").as_deref() == Ok("1") {
+        let member = std::env::var("MPA_PROJECT_ROLE").as_deref() == Ok("member");
+        available.retain(|t| {
+            matches!(
+                t["name"].as_str(),
+                Some("whoami" | "project_info" | "project_peers" | "project_plan")
+            ) || (member && t["name"] == "mpa_git_sync")
+        });
+        if let Some(push) = available.iter_mut().find(|t| t["name"] == "mpa_git_sync") {
+            push["inputSchema"] = json!({"type":"object","required":["action"],"additionalProperties":false,
+                "properties":{"action":{"type":"string","enum":["push"]},
+                "paths":{"type":"array","minItems":1,"maxItems":32,"items":{"type":"string","minLength":1,"maxLength":4096}}}});
+            push["description"]=json!("Publish the assigned branch to the local project hub. Optionally commit only the listed existing workspace files first. Omit paths when already committed or retrying a push. No external remote, branch selection, force push or merge.");
+        }
+        if let Some(plan) = available.iter_mut().find(|t| t["name"] == "project_plan") {
+            plan["inputSchema"] = json!({"type":"object","required":["action"],"additionalProperties":false,
+                "properties":{"action":{"enum":["read","queue"]}}});
+            plan["description"]=json!("Read the assigned project's work board as of this Run. Return the work result in the final message.");
         }
     }
     serve_rpc_stdio("agent-channel", available, McpBackend::Channel(client)).await

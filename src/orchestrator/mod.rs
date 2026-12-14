@@ -8,6 +8,7 @@ pub mod pi;
 pub mod subagent;
 mod turn_memory;
 pub mod watchdog;
+mod work;
 
 pub use agy::AgyHost;
 pub use codex::CodexHost;
