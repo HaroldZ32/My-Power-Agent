@@ -2199,7 +2199,12 @@ fn mpa_first_run_from_installed_binaries_without_shell_helpers() {
     assert!(cli(&["--lang", "en", "0", "--help"], true).contains("Local console"));
     assert!(cli(&["--lang", "en", "memory", "status"], true).contains("Resident sessions"));
     assert!(cli(&["--lang", "invalid"], false).contains("en|zh"));
-    assert!(cli(&["memory", "status"], true).contains("嵌入  关闭"));
+    let status = cli(&["memory", "status"], true);
+    let fields: Vec<_> = status.split_whitespace().collect();
+    assert!(
+        fields.windows(2).any(|pair| pair == ["嵌入", "关闭"]),
+        "{status}"
+    );
     assert!(cli(&["memory", "test"], false).contains("没有启用模型"));
     fs::write(repo.join("local.txt"), "private").unwrap();
     fs::write(repo.join("README.md"), "staged").unwrap();
