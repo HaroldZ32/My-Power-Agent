@@ -1,0 +1,683 @@
+//! Full-screen human console. Selection and edits refer to one immutable inbox
+//! snapshot until the user refreshes or completes an action.
+mod view;
+
+use super::*;
+use crossterm::{
+    cursor::Show,
+    event::{
+        self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEvent, KeyEventKind,
+        KeyModifiers,
+    },
+    execute,
+    terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
+};
+use ratatui::{backend::CrosstermBackend, Terminal};
+use std::time::Duration;
+
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+enum Tab {
+    #[default]
+    Home,
+    Tasks,
+    Inbox,
+    Team,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Op {
+    Add,
+    Open(usize),
+    Practice,
+    SampleAccept,
+    SampleReturn,
+    Help,
+    Memory,
+    Refresh,
+    Join(HarnessKind),
+    New,
+    Start,
+    Stop,
+    Answer,
+    Accept,
+    Rework,
+    Retry,
+    Reply,
+    Approve,
+    Reject,
+    Ask,
+    Send,
+    More,
+}
+
+impl Op {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Refresh => tr("Refresh", "刷新"),
+            Self::Add => tr("Add project", "添加项目"),
+            Self::Open(_) => tr("Open project", "打开项目"),
+            Self::Practice => tr("Try a sample", "体验示例任务"),
+            Self::SampleAccept | Self::Accept => tr("Accept delivery", "验收通过"),
+            Self::SampleReturn | Self::Rework => tr("Request changes", "退回修改"),
+            Self::Help => tr("Your role · Agent 0", "我的角色 · 0 号"),
+            Self::Memory => tr("Memory settings", "记忆设置"),
+            Self::Join(tool) => tool.as_str(),
+            Self::New => tr("New task", "添加任务"),
+            Self::Start => tr("Enable auto-run", "开启自动执行"),
+            Self::Stop => tr("Stop auto-run", "停止自动执行"),
+            Self::Answer => tr("Answer task", "答复任务"),
+            Self::Retry => tr("Retry task", "重试任务"),
+            Self::Reply => tr("Reply to leader", "回复负责人"),
+            Self::Approve => tr("Approve proposal", "批准提案"),
+            Self::Reject => tr("Reject proposal", "拒绝提案"),
+            Self::Ask => tr("Ask assistant", "询问秘书"),
+            Self::Send => tr("Message leader", "联系负责人"),
+            Self::More => tr("Load more", "加载更多"),
+        }
+    }
+
+    fn prompt(self) -> Option<&'static str> {
+        match self {
+            Self::Add => Some(tr(
+                "Folder path · use . for the current folder",
+                "文件夹路径 · 当前目录可填 .",
+            )),
+            Self::New => Some(tr("What should the team deliver?", "希望团队交付什么？")),
+            Self::Accept => Some(tr(
+                "Review note · acceptance will not merge code",
+                "验收意见 · 不会自动合并代码",
+            )),
+            Self::Rework => Some(tr("What needs changing?", "需要修改什么？")),
+            Self::Answer | Self::Reply | Self::Send => Some(tr("Your message", "输入消息")),
+            Self::Ask => Some(tr(
+                "What should the assistant look into?",
+                "希望秘书帮你了解什么？",
+            )),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Default)]
+struct Editor {
+    text: String,
+    // Byte offset, always on a UTF-8 character boundary.
+    cursor: usize,
+}
+
+impl Editor {
+    fn insert(&mut self, value: &str) {
+        let clean = value
+            .replace(['\n', '\r', '\t'], " ")
+            .replace(char::is_control, "");
+        self.text.insert_str(self.cursor, &clean);
+        self.cursor += clean.len();
+    }
+
+    fn edit(&mut self, key: KeyCode) {
+        let prev = self.text[..self.cursor]
+            .char_indices()
+            .next_back()
+            .map_or(0, |(i, _)| i);
+        let next = self.cursor
+            + self.text[self.cursor..]
+                .chars()
+                .next()
+                .map_or(0, char::len_utf8);
+        match key {
+            KeyCode::Char(c) => self.insert(&c.to_string()),
+            KeyCode::Left => self.cursor = prev,
+            KeyCode::Right => self.cursor = next,
+            KeyCode::Home => self.cursor = 0,
+            KeyCode::End => self.cursor = self.text.len(),
+            KeyCode::Backspace => {
+                self.text.drain(prev..self.cursor);
+                self.cursor = prev;
+            }
+            KeyCode::Delete => {
+                self.text.drain(self.cursor..next);
+            }
+            _ => {}
+        }
+    }
+}
+
+enum Dialog {
+    Pick(Vec<Op>, usize),
+    Write(Op, Editor),
+    Confirm(Op, String),
+    Notice(String),
+}
+
+struct Row {
+    title: String,
+    subtitle: String,
+    detail: String,
+    ops: Vec<Op>,
+    id: String,
+}
+
+impl Row {
+    fn action(op: Op, subtitle: &str, detail: &str) -> Self {
+        Self {
+            title: op.label().into(),
+            subtitle: subtitle.into(),
+            detail: detail.into(),
+            ops: vec![op],
+            id: String::new(),
+        }
+    }
+}
+
+#[derive(Default)]
+struct App {
+    projects: Vec<ProjectRecord>,
+    project: String,
+    data: Value,
+    tools: Vec<HarnessKind>,
+    tab: Tab,
+    selected: usize,
+    scroll: u16,
+    popup_scroll: u16,
+    rows: Vec<Row>,
+    dialog: Option<Dialog>,
+    notice: String,
+    revised: bool,
+    quit: bool,
+}
+
+fn items(value: &Value) -> &[Value] {
+    value.as_array().map(Vec::as_slice).unwrap_or_default()
+}
+
+impl App {
+    fn reset(&mut self) {
+        self.rows = self.rows_for_tab();
+        self.selected = self.selected.min(self.rows.len().saturating_sub(1));
+        self.scroll = 0;
+    }
+
+    fn switch(&mut self, tab: Tab) {
+        self.tab = tab;
+        self.selected = 0;
+        self.reset();
+    }
+
+    fn home(&mut self) {
+        self.project.clear();
+        self.data = Value::Null;
+        self.switch(Tab::Home);
+    }
+
+    async fn load_project(&mut self, client: &AdminClient, name: String, more: bool) -> Result<()> {
+        let mut request = json!({"action":"inbox","project":name});
+        if more {
+            for (key, id, cursor) in [
+                ("entries", "seq", "after_entry"),
+                ("reports", "id", "after_report"),
+            ] {
+                if let Some(last) = items(&self.data[key]).last() {
+                    request[cursor] = last[id].clone();
+                }
+            }
+        }
+        let mut data = client.director(request).await?;
+        let board = &data["board"];
+        if !board["orders"].is_array() || !board["version"].is_u64() {
+            return Err(tr(
+                "Invalid project data. Check the daemon version.",
+                "项目数据格式错误，请检查服务版本。",
+            )
+            .into());
+        }
+        data["has_more"] =
+            json!(items(&data["entries"]).len() == 50 || items(&data["reports"]).len() == 50);
+        let initial = self.project != name;
+        if more {
+            for key in ["entries", "reports"] {
+                let mut records = items(&self.data[key]).to_vec();
+                records.extend_from_slice(items(&data[key]));
+                data[key] = Value::Array(records);
+            }
+        }
+        self.project = name;
+        self.data = data;
+        self.tools = detected();
+        if initial {
+            let board = &self.data["board"];
+            self.switch(if board["enabled"] != true {
+                Tab::Inbox
+            } else if board["leader"].is_null() {
+                Tab::Team
+            } else {
+                Tab::Tasks
+            });
+        } else {
+            self.reset();
+        }
+        Ok(())
+    }
+
+    async fn refresh(&mut self) -> Result<()> {
+        let client = options()?.connect_client().await?;
+        if self.tab == Tab::Home {
+            self.projects = client.list_projects().await?;
+            self.reset();
+            Ok(())
+        } else {
+            self.load_project(&client, self.project.clone(), false)
+                .await
+        }
+    }
+
+    fn begin(&mut self, op: Op) -> Option<(Op, String)> {
+        match op {
+            Op::Practice => {
+                self.dialog = Some(Dialog::Pick(vec![Op::SampleReturn, Op::SampleAccept], 0));
+            }
+            Op::SampleReturn => {
+                self.revised = true;
+                self.reset();
+            }
+            Op::SampleAccept => {
+                self.notice = tr(
+                    "Sample accepted · No files changed",
+                    "模拟验收完成 · 未修改文件",
+                )
+                .into();
+                self.revised = false;
+                self.reset();
+            }
+            Op::Help => self.scroll = 0,
+            Op::Open(_) | Op::More | Op::Memory => return Some((op, String::new())),
+            _ if op.prompt().is_some() => self.dialog = Some(Dialog::Write(op, Editor::default())),
+            _ => self.dialog = Some(Dialog::Confirm(op, String::new())),
+        }
+        None
+    }
+
+    fn key(&mut self, key: KeyEvent) -> Option<(Op, String)> {
+        use KeyCode::*;
+        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == Char('c') {
+            self.quit = true;
+            return None;
+        }
+        self.notice.clear();
+        if self.dialog.is_none() {
+            self.popup_scroll = 0;
+        }
+        if let Some(mut dialog) = self.dialog.take() {
+            match (&mut dialog, key.code) {
+                (_, Esc) | (Dialog::Notice(_), Enter) | (Dialog::Confirm(..), Char('n' | 'N')) => {
+                    return None
+                }
+                (Dialog::Notice(_) | Dialog::Confirm(..), PageDown | Down) => {
+                    self.popup_scroll = self.popup_scroll.saturating_add(3)
+                }
+                (Dialog::Notice(_) | Dialog::Confirm(..), PageUp | Up) => {
+                    self.popup_scroll = self.popup_scroll.saturating_sub(3)
+                }
+                (Dialog::Pick(_, i), Up | Left) => *i = i.saturating_sub(1),
+                (Dialog::Pick(ops, i), Down | Right | Tab) => *i = (*i + 1) % ops.len(),
+                (Dialog::Pick(ops, i), Enter) => return self.begin(ops[*i]),
+                (Dialog::Write(op, editor), Enter) if !editor.text.trim().is_empty() => {
+                    let value = editor.text.trim().to_owned();
+                    if matches!(op, Op::Ask | Op::Send | Op::Reply | Op::Accept | Op::Add)
+                        || self.data["board"]["automatic"] == true
+                    {
+                        dialog = Dialog::Confirm(*op, value);
+                    } else {
+                        return Some((*op, value));
+                    }
+                }
+                (Dialog::Write(_, editor), code) => editor.edit(code),
+                (Dialog::Confirm(op, value), Char('y' | 'Y')) => {
+                    return Some((*op, std::mem::take(value)))
+                }
+                _ => {}
+            }
+            self.dialog = Some(dialog);
+            return None;
+        }
+        match key.code {
+            Char('q' | 'Q') => self.quit = true,
+            Esc if self.tab != self::Tab::Home => self.home(),
+            Char('l' | 'L') => {
+                language::toggle();
+                self.reset();
+            }
+            Char('r' | 'R') => return Some((Op::Refresh, String::new())),
+            Tab | Right | Left | BackTab if self.tab != self::Tab::Home => {
+                let tabs = [self::Tab::Tasks, self::Tab::Inbox, self::Tab::Team];
+                let index = tabs.iter().position(|t| *t == self.tab).unwrap();
+                self.switch(
+                    tabs[(index
+                        + if matches!(key.code, Left | BackTab) {
+                            2
+                        } else {
+                            1
+                        })
+                        % 3],
+                );
+            }
+            Up | Down | Home | End => {
+                let last = self.rows.len().saturating_sub(1);
+                self.selected = match key.code {
+                    Up => self.selected.saturating_sub(1),
+                    Down => (self.selected + 1).min(last),
+                    Home => 0,
+                    _ => last,
+                };
+                self.scroll = 0;
+            }
+            PageDown => self.scroll = self.scroll.saturating_add(5),
+            PageUp => self.scroll = self.scroll.saturating_sub(5),
+            Enter => {
+                let row = self.rows.get(self.selected)?;
+                match row.ops.as_slice() {
+                    [] => {}
+                    [op] => return self.begin(*op),
+                    ops => self.dialog = Some(Dialog::Pick(ops.to_vec(), 0)),
+                }
+            }
+            _ => {}
+        }
+        None
+    }
+
+    async fn execute(&mut self, op: Op, value: String) -> Result<()> {
+        if op == Op::Refresh {
+            self.refresh().await?;
+            self.notice = tr("Refreshed", "已刷新").into();
+            return Ok(());
+        }
+        let client = options()?.connect_client().await?;
+        let name = self.project.clone();
+        let id = self.rows[self.selected].id.clone();
+        // A failed reload must never pair a newer version with stale UI data.
+        let board = &mut self.data["board"].clone();
+        match op {
+            Op::Open(i) => {
+                return self
+                    .load_project(&client, self.projects[i].name.clone(), false)
+                    .await
+            }
+            Op::More => return self.load_project(&client, name, true).await,
+            Op::Add => {
+                let project = setup::open_local(&client, &value, |_| {}).await?;
+                self.projects = client.list_projects().await?;
+                self.reset();
+                return self.load_project(&client, project, false).await;
+            }
+            Op::Join(tool) => {
+                init(&client, &name, board, tool).await?;
+                self.tab = Tab::Tasks;
+                self.selected = 0;
+            }
+            Op::New => {
+                change(&client, &name, board, &["task", &value]).await?;
+            }
+            Op::Start | Op::Stop => {
+                change(
+                    &client,
+                    &name,
+                    board,
+                    &[if op == Op::Start { "start" } else { "stop" }],
+                )
+                .await?;
+            }
+            Op::Retry => change(&client, &name, board, &["retry", &id]).await?,
+            Op::Accept | Op::Rework | Op::Answer => {
+                let cmd = match op {
+                    Op::Accept => "accept",
+                    Op::Rework => "rework",
+                    _ => "answer",
+                };
+                change(&client, &name, board, &[cmd, &id, &value]).await?;
+            }
+            Op::Send => {
+                let key = mint_random_hex(16).map_err(|e| e.to_string())?;
+                client
+                    .send_project_message(&name, Some(&key), json!({"text":value}))
+                    .await?;
+            }
+            Op::Reply => {
+                client
+                    .answer_project_question(&name, &id, &value, None, None)
+                    .await?;
+            }
+            Op::Approve | Op::Reject => {
+                let seq = id.parse::<u64>().map_err(|e| e.to_string())?;
+                client.director(json!({"action":"decide","project":name,"seq":seq,"approve":op==Op::Approve})).await?;
+            }
+            Op::Ask => {
+                let key = mint_random_hex(16).map_err(|e| e.to_string())?;
+                let reply = client
+                    .director(json!({"action":"ask","project":name,"text":value,"request_id":key}))
+                    .await?;
+                self.dialog = Some(Dialog::Notice(format!(
+                    "#{}  {}\n{}",
+                    reply["seq"],
+                    text(&reply["status"]),
+                    text(&reply["reply"]["summary"])
+                )));
+            }
+            _ => unreachable!(),
+        }
+        self.load_project(&client, name, false).await?;
+        if op == Op::New {
+            self.selected = self.rows.len().saturating_sub(1);
+        }
+        self.notice = if op == Op::Start && is_host_mode_off_env() {
+            tr(
+                "MPA_HOST_MODE is off. Check the daemon settings.",
+                "MPA_HOST_MODE 已关闭，请检查服务设置。",
+            )
+            .into()
+        } else {
+            format!("✓  {}", op.label())
+        };
+        Ok(())
+    }
+}
+
+struct Screen;
+impl Drop for Screen {
+    fn drop(&mut self) {
+        let _ = execute!(
+            io::stdout(),
+            DisableBracketedPaste,
+            LeaveAlternateScreen,
+            Show
+        );
+        let _ = disable_raw_mode();
+    }
+}
+
+async fn session(app: &mut App) -> io::Result<()> {
+    enable_raw_mode()?;
+    let _screen = Screen;
+    execute!(io::stdout(), EnterAlternateScreen, EnableBracketedPaste)?;
+    let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
+    while !app.quit {
+        terminal.draw(|f| app.draw(f))?;
+        let next = event::read()?;
+        let size = terminal.size()?;
+        if (size.width < 44 || size.height < 14)
+            && !matches!(next, Event::Key(k) if k.modifiers.contains(KeyModifiers::CONTROL) && k.code == KeyCode::Char('c'))
+        {
+            continue;
+        }
+        let action = match next {
+            Event::Key(k) if k.kind != KeyEventKind::Release => app.key(k),
+            Event::Paste(s) => {
+                if let Some(Dialog::Write(_, editor)) = &mut app.dialog {
+                    editor.insert(&s);
+                }
+                None
+            }
+            _ => None,
+        };
+        if let Some((op, value)) = action {
+            if op == Op::Memory {
+                return Ok(());
+            }
+            app.notice = tr("Working…  Ctrl+C quit", "处理中…  Ctrl+C 退出").into();
+            terminal.draw(|f| app.draw(f))?;
+            app.notice.clear();
+            let result = {
+                let result = tokio::time::timeout(
+                    Duration::from_secs(if op == Op::Ask { 150 } else { 30 }),
+                    app.execute(op, value),
+                );
+                tokio::pin!(result);
+                loop {
+                    tokio::select! {
+                        outcome = &mut result => break outcome,
+                        _ = tokio::time::sleep(Duration::from_millis(100)) => {
+                            if event::poll(Duration::ZERO)? && matches!(event::read()?, Event::Key(k) if k.modifiers.contains(KeyModifiers::CONTROL) && k.code == KeyCode::Char('c')) {
+                                return Err(io::Error::new(io::ErrorKind::Interrupted, tr("Exited. Check task status before retrying.", "已退出，请在重试前核对任务状态。")));
+                            }
+                        }
+                    }
+                }
+            };
+            if let Err(e) = result.unwrap_or_else(|_| {
+                Err(tr(
+                    "Timed out. Refresh before retrying.",
+                    "请求超时，请刷新后核对结果。",
+                )
+                .into())
+            }) {
+                app.notice.clear();
+                app.dialog = Some(Dialog::Notice(e));
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(super) async fn run() -> Result<()> {
+    let mut app = App::default();
+    app.reset();
+    if options().is_ok_and(|o| o.state_dir.exists() || o.admin_socket.is_some()) {
+        match tokio::time::timeout(Duration::from_secs(8), app.refresh()).await {
+            Ok(Ok(())) => {}
+            _ => {
+                app.notice = tr(
+                    "Could not load projects. Press R to retry.",
+                    "项目列表暂不可用，按 R 重试。",
+                )
+                .into()
+            }
+        }
+    }
+    loop {
+        session(&mut app).await.map_err(|e| e.to_string())?;
+        if app.quit {
+            return Ok(());
+        }
+        if let Err(e) = memory::run(&[]).await {
+            app.dialog = Some(Dialog::Notice(e));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::backend::TestBackend;
+    use KeyCode::{Char, Down, Enter, Esc, Right};
+
+    fn press(app: &mut App, code: KeyCode) -> Option<(Op, String)> {
+        app.key(KeyEvent::new(code, KeyModifiers::NONE))
+    }
+
+    fn project() -> App {
+        let mut app = App {
+            project: "demo".into(),
+            data: json!({
+                "board":{"version":4,"enabled":true,"leader":"42","automatic":false,
+                    "orders":[{"id":"WO-first","outcome":"Read README","state":"READY"},
+                              {"id":"WO-second","outcome":"Check build","state":"SUBMITTED","result":"Tests passed"}]},
+                "questions":[{"id":"q-34","prompt":"Proceed?"}],
+                "entries":[{"seq":8,"status":"pending","reply":{"summary":"Reorder","operation":{"action":"move","position":2}}}]
+            }),
+            ..App::default()
+        };
+        app.switch(Tab::Tasks);
+        app
+    }
+
+    #[test]
+    fn review_and_inbox_use_distinct_ids_and_explicit_confirmation() {
+        let mut app = project();
+        press(&mut app, KeyCode::End);
+        assert_eq!(app.rows[app.selected].id, "WO-second");
+        press(&mut app, Enter);
+        press(&mut app, Enter);
+        for c in "已验证".chars() {
+            press(&mut app, Char(c));
+        }
+        assert!(press(&mut app, Enter).is_none());
+        assert!(matches!(press(&mut app,Char('y')),Some((Op::Accept,note)) if note=="已验证"));
+        press(&mut app, Right);
+        assert_eq!(app.rows[app.selected].id, "q-34");
+        press(&mut app, Enter);
+        assert!(matches!(app.dialog, Some(Dialog::Write(Op::Reply, _))));
+        press(&mut app, Esc);
+        press(&mut app, Down);
+        assert_eq!(app.rows[app.selected].id, "8");
+        press(&mut app, Enter);
+        press(&mut app, Down);
+        assert!(press(&mut app, Enter).is_none());
+        assert!(matches!(press(&mut app, Char('y')), Some((Op::Reject, _))));
+    }
+
+    #[test]
+    fn billed_actions_cancel_and_editor_keys_are_literal() {
+        let mut app = project();
+        press(&mut app, Down);
+        press(&mut app, Enter);
+        assert!(matches!(app.dialog, Some(Dialog::Confirm(Op::Start, _))));
+        assert!(press(&mut app, Enter).is_none());
+        assert!(press(&mut app, Esc).is_none());
+        assert!(app.dialog.is_none());
+        app.data["board"]["automatic"] = json!(true);
+        app.switch(Tab::Tasks);
+        press(&mut app, Enter);
+        for c in "ql中文".chars() {
+            press(&mut app, Char(c));
+        }
+        press(&mut app, KeyCode::Left);
+        press(&mut app, KeyCode::Backspace);
+        press(&mut app, Char('原'));
+        assert!(press(&mut app, Enter).is_none());
+        assert!(matches!(app.dialog,Some(Dialog::Confirm(Op::New,ref s)) if s=="ql原文"));
+        assert!(press(&mut app, Char('n')).is_none());
+        assert!(!app.quit && app.dialog.is_none());
+    }
+
+    #[test]
+    fn renders_narrow_wide_and_resized_views() {
+        let mut app = project();
+        for (width, height) in [(36, 10), (44, 14), (57, 18), (96, 24)] {
+            let mut term = Terminal::new(TestBackend::new(width, height)).unwrap();
+            app.switch(Tab::Tasks);
+            press(&mut app, KeyCode::End);
+            term.draw(|f| app.draw(f)).unwrap();
+            if width >= 44 {
+                let buffer = term.backend().buffer();
+                let line = buffer
+                    .content
+                    .iter()
+                    .map(|c| c.symbol())
+                    .collect::<String>();
+                assert!(line.contains("Check build"), "{line}");
+            }
+            press(&mut app, Enter);
+            term.draw(|f| app.draw(f)).unwrap();
+            press(&mut app, Esc);
+        }
+    }
+}

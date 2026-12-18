@@ -4,6 +4,13 @@ set -eu
 
 die() { printf 'install.sh: %s\n' "$*" >&2; exit 1; }
 
+install_message() {
+  case "${MPA_LANG:-${LC_ALL:-${LC_MESSAGES:-${LANG:-}}}}" in
+    [zZ][hH]|[zZ][hH][_.@-]*) printf '%s\n' "$2" ;;
+    *) printf '%s\n' "$1" ;;
+  esac
+}
+
 usage() {
   cat <<'HELP'
 My-Power-Agent
@@ -49,10 +56,11 @@ download() {
   tmp=$(mktemp -d "${TMPDIR:-/tmp}/mpa.XXXXXXXX")
   trap 'rm -rf "$tmp"' EXIT
   trap 'exit 1' HUP INT TERM
-  echo "正在下载 $asset" >&2
+  install_message "Downloading $asset" "正在下载 $asset" >&2
   for file in "$asset.sha256" "$asset"; do
     curl --proto '=https,file' --proto-redir '=https' -fsSL --retry 2 "$base/$file" -o "$tmp/$file" ||
-      die "下载失败。请检查网络和发布页是否有 $asset，或在完整发布包解压目录运行 ./mpa install"
+      die "$(install_message "Download failed. Check your connection and the release for $asset, or run ./mpa install from the unpacked archive." \
+        "下载失败。请检查网络和发布页是否有 $asset，或在完整发布包解压目录运行 ./mpa install")"
   done
   read -r expected ignored < "$tmp/$asset.sha256"
   if command -v sha256sum >/dev/null 2>&1; then
@@ -60,7 +68,7 @@ download() {
   else
     actual=$(shasum -a 256 "$tmp/$asset")
   fi
-  [ "${actual%% *}" = "$expected" ] || die "SHA-256 不匹配，已停止安装"
+  [ "${actual%% *}" = "$expected" ] || die "$(install_message 'SHA-256 mismatch. Installation stopped.' 'SHA-256 不匹配，已停止安装')"
   tar -xzf "$tmp/$asset" -C "$tmp"
   "$tmp/mpa" install "$@"
 }
@@ -83,7 +91,14 @@ main() {
       fi ;;
     *) root= ;;
   esac
-  if [ "$mode" = download ]; then download "$@"; return; fi
+  if [ "$mode" = download ]; then
+    if [ -n "$root" ] && [ -f "$root/Cargo.toml" ]; then
+      install_message 'Installing the published release. To install local changes, run ./install.sh --from-source' \
+        '当前安装的是已发布版本。要安装本地源码改动，请运行 ./install.sh --from-source' >&2
+    fi
+    download "$@"
+    return
+  fi
   [ -n "$root" ] || die 'Local builds need a source checkout'
   if [ "$mode" = build ]; then
     command -v cargo >/dev/null || die 'missing cargo/rustc for --from-source. Omit this flag for a prebuilt release.'
