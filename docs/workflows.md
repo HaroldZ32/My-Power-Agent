@@ -102,6 +102,8 @@ mpa_project --json apply --name demo --branch mpa/agent-71 \
   --target-ref refs/heads/delivery/demo-1 --request-id demo-delivery-1
 ```
 
+交付时按真实的 Git 提交祖先检查对象完整性。替换引用和 `info/grafts` 不会改变检查结果。若提示 `git_incomplete_history`，先从可信副本恢复缺失的对象，核对来源和目标后再继续。
+
 核对返回的 `project_uid`、`binding.repository`、`repository_id`、`hub_id`、`source_commit`、`checkout`、`checkout_commit`、`target_ref` 和 `operation`。新建分支时 `expected_old` 为 `null`，表示目标必须不存在。来源应与人工核验的提交一致。仅在确认这些值后，再分别执行批准和写入。下面的占位值来自同一份核对记录。
 
 ```bash
@@ -121,6 +123,8 @@ mpa_project apply --name demo --operation-id "$op" --status
 | `issued` | 结果待核对。同一目标不能再发起写入，项目暂时不能删除。`--status` 会用目标提交和包含操作 ID 的引用日志核对。证据不足时保留记录和仓库，不能改库解锁 |
 | `applied` | 相同 ID 只返回原回执。即使事后删除了分支也不会重建 |
 | `failed`、`revoked` | 未提交目标更新。核对失败原因后用新的请求 ID 准备 |
+
+新建交付分支时，若已确认的检出提交在隔离仓库中可见且原仓库拥有完整历史，传回原仓库的对象包会排除这部分已有内容。更新引用前还会核对目标提交所需的对象。出现 `git_incomplete_history` 时先修复缺失的对象并核对操作状态。隔离校验仍需为完整来源历史预留临时空间。
 
 合入已有分支需要单独准备和确认。在第一条命令中指定 `--merge --target-ref refs/heads/integration` 和新的请求 ID，核对 `operation=merge` 与 `expected_old`。合并在隔离的裸仓库内生成双亲提交。冲突、目标正被检出、检出状态改变、分离 HEAD、符号分支、关联工作树或本机 Git 不支持所需事务时都会停止。可先用前面的独立副本导出成果。此入口不会切换检出分支、改动暂存区、向外部远端推送或运行用户的 Git 钩子。对象写入和引用更新分开，引用未提交时仍可能留下未被引用的 Git 对象。
 
