@@ -1,6 +1,7 @@
 //! Local Git adapter. A user grant authorizes one new ref in a specific bare
 //! repository. There is no push transport, merge or worktree update here.
 mod candidate;
+mod drift;
 use super::{local, Archive, Report};
 use crate::orchestrator::git::{
     delivery::{commit, no_linked_checkouts, require_history, symref},
@@ -85,7 +86,8 @@ struct Destination {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Baseline {
-    revision: u64,
+    revision: Option<u64>,
+    delivery_id: Option<String>,
     snapshot_id: String,
     commit: String,
 }
@@ -205,7 +207,15 @@ pub(super) fn spec(r: &Value) -> std::result::Result<(Value, Value, Value), Stri
     Destination::parse(r).map_err(|e| e.reason())?;
     let b: Baseline =
         serde_json::from_value(r["baseline"].clone()).map_err(|_| "invalid_git_baseline")?;
-    if b.revision == 0 || !tree::is_hex(&b.snapshot_id, 32) || !valid_hash(&b.commit) {
+    let valid = match (b.revision, b.delivery_id.as_deref()) {
+        (Some(n), None) => n > 0 && r["baseline"].get("delivery_id").is_none(),
+        (None, Some(d)) => {
+            d.strip_prefix("D-").is_some_and(|s| tree::is_hex(s, 32))
+                && r["baseline"].get("revision").is_none()
+        }
+        _ => false,
+    };
+    if !valid || !tree::is_hex(&b.snapshot_id, 32) || !valid_hash(&b.commit) {
         return Err("invalid_git_baseline".into());
     }
     Ok((
@@ -234,6 +244,12 @@ pub(super) async fn prepare(
         .filter(|v| valid_hash(v))
         .ok_or("invalid_git_baseline")?;
     let repo = dest.open(protected).await?;
+    if order["baseline"]["repository_id"]
+        .as_str()
+        .is_some_and(|id| repo.id != id)
+    {
+        return Err("git_repository_changed".into());
+    }
     if let Some(id) = order["authorization"]["plan"]["repository_id"].as_str() {
         if order["state"] == "PREPARING" && repo.id != id {
             return Err("git_repository_changed".into());
@@ -417,6 +433,29 @@ impl super::ControlPlaneHandle {
     }
 
     pub(super) async fn dispatch_git(&self, o: &Value) -> super::Result<Value> {
+        let mut result = self.publish_branch(o).await?;
+        if result["state"] == "DRIFTED" {
+            // The pause is durable even if the changed tree cannot be read.
+            // Release the Git and snapshot read locks before saving input.
+            let request = json!({"action":"delivery.capture","id":o["id"],"expected_instance":o["uid"],
+                "operation_id":o["operation_id"],"serial":result["serial"]});
+            match self
+                .read_drift(
+                    super::field(o, "project")?,
+                    super::field(o, "uid")?,
+                    &request,
+                    true,
+                )
+                .await
+            {
+                Ok(saved) => return Ok(saved),
+                Err(e) => result["capture_error"] = json!(e.to_string()),
+            }
+        }
+        Ok(result)
+    }
+
+    async fn publish_branch(&self, o: &Value) -> super::Result<Value> {
         use super::{field, Event};
         let project = field(o, "project")?;
         let uid = field(o, "uid")?;

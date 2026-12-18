@@ -100,13 +100,88 @@ delivery_work '{"action":"delivery.baselines"}'
 
 `delivery.steps` 列出该单的动作、操作 ID、尝试次数、状态和回执。核对已发出的分支更新时，服务要求同一仓库、目标引用、确切提交、父提交、内容和最新引用日志中的原操作标志都匹配。手动重建相同的提交无法补签。缺少日志时保留待核对状态。已核准的外部基线和已确认的输出会追加到 `delivery.baselines`，按项目实例分页，下一页传 `after` 等于上一页的 `cursor`。每次新交付仍需按目标核准。
 
+## 外部基线变化后重新集成
+
+基线分支前移或被重写后，Git 交付会暂停。已授权的单在执行中发现变化时，先记下 `DRIFTED` 和 `observed_commit`，再尝试从同一仓库读取新提交。可安全读取时，`external` 记录一份独立快照。原始来源、基线、目标和旧回执仍保留。预览时发现变化会返回 `git_baseline_changed`。此时只有用户确认采集后才保存输入。
+
+沿用上一节的 `delivery_work` 和原始 `order`，下面的命令只读差异。核对仓库、基线引用、前后两个提交、根摘要、排除项数量和路径。若 `fast_forward` 为假，历史有分叉或改写，要特别核对删除和覆盖。按 `next` 传 `offset` 分页，全部页面的 `digest` 要一致。
+
+```bash
+paused=$(delivery_work "$(jq -c '{action:"delivery.get",id,expected_instance:.uid}' <<<"$order")")
+key=$(jq -c '{id,operation_id,serial,expected_instance:.uid}' <<<"$paused")
+drift=$(delivery_work "$(jq -c '.+{action:"delivery.drift"}' <<<"$key")")
+jq '{plan,items,next,digest}' <<<"$drift"
+```
+
+如已保存的 `external.commit` 与刚核对的提交一致，沿用原输入。若尚未采集或基线再次变化，确认后运行以下命令。服务重读提交并核对差异摘要。中断后用原请求重试，已封存的内容可按原快照 ID 补登记。遇到 `capture_error`、仓库身份变化、基线丢失或不安全的文件，先检查原仓库和工单历史，不要直接重发写操作。
+
+```bash
+if [[ $(jq -r '.external.commit' <<<"$paused") != $(jq -r '.plan.commit' <<<"$drift") ]]; then
+  capture=$(jq -c --argjson d "$drift" '
+    .+{action:"delivery.capture",version:$d.version,digest:$d.digest,
+       request_id:("capture-"+$d.digest)}' <<<"$key")
+  paused=$(delivery_work "$capture")
+fi
+board=$(delivery_work '{"action":"list"}')
+jq '{source,baseline,external}' <<<"$paused"
+jq '{project_version,leader,automatic}' <<<"$board"
+```
+
+确认要把该外部变化合入显示的内部正式版本。如果用户已经开始下一版，这一步决定要采用哪个内部版本。原交付单不会跟随看板自动切换。示例指定成员 62 处理 `src` 内的冲突，由 63 在独立工作区做联合验证。请按团队、实际授权路径和验收条件修改。省略 `write_paths` 时不能改动冲突文件。
+
+```bash
+combine=$(jq -ec --argjson b "$board" '
+  select(.uid==$b.instance and .state=="DRIFTED" and .external.snapshot_id) |
+  {action:"delivery.integrate",expected_instance:.uid,id,serial,operation_id,
+   version:$b.version,request_id:("integrate-"+.external.snapshot_id),
+   external_id:.external.snapshot_id,revision:$b.project_version.revision,
+   snapshot_id:$b.project_version.snapshot_id,write_paths:["src"],resolver:"62",verifier:"63",
+   checks:"运行项目联合测试并核对外部改动",acceptance:"保留双方独立改动并解释冲突选择"}' <<<"$paused")
+ticket=$(delivery_work "$combine")
+jq '{goal_id,integration_id,external_input}' <<<"$ticket"
+```
+
+新目标采用[组合、冲突处理和联合验证](snapshots.zh-CN.md#联合验证和正式版本)流程。以旧外部基线快照为共同输入，左侧为选定的内部正式版本，右侧为独立的外部快照。冲突订单只能写入列出的冲突路径。Leader 核对处理结果和验证报告。返工时仍需保留该外部输入及指定的检查条件。若内部版本再次变化，旧候选失效，任务显示 `stale_external_input`。核对新版本后另起集成请求并使用新的请求 ID。自动调度暂停的项目需按原有策略恢复领取才能继续。
+
+```bash
+board=$(delivery_work '{"action":"list"}')
+goal=$(jq -ec --arg id "$(jq -r '.goal_id' <<<"$ticket")" '.orders[]|select(.id==$id)' <<<"$board")
+jq '{state,acceptance,result,integration}' <<<"$goal"
+```
+
+等目标达到 `SUBMITTED`，核对结果和验证证据后，由用户决定晋升。晋升不会自动向外部仓库写入。下面再为新来源建立关联修订，沿用原目的地并生成新操作 ID。
+
+```bash
+promotion=$(jq -ec --argjson b "$board" '
+  select(.state=="SUBMITTED" and .integration.verification.passed) |
+  {action:"version.promote",id,version:$b.version,expected_instance:$b.instance,
+   request_id:("promote-"+.integration.id),order_version:.version,
+   revision:.integration.revision,integration_id:.integration.id,
+   snapshot_id:.integration.snapshot_id,verification_run:.integration.verification.run,
+   note:"已核对外部输入和联合测试"}' <<<"$goal")
+approved=$(delivery_work "$promotion")
+board=$(delivery_work '{"action":"list"}')
+revision=$(jq -ec --argjson b "$board" --argjson v "$approved" '
+  select(.external.snapshot_id==$v.external_input.snapshot_id and .uid==$b.instance) |
+  {action:"delivery.revise",id,serial,operation_id,expected_instance:.uid,version:$b.version,
+   request_id:("revise-"+$v.integration_id),revision:$v.revision,snapshot_id:$v.snapshot_id,
+   method,destination,executor,acceptance,
+   baseline:{delivery_id:.id,snapshot_id:.external.snapshot_id,commit:.external.commit}}' <<<"$paused")
+order=$(delivery_work "$revision")
+base=$(jq -c '{id,serial,operation_id,expected_instance:.uid}' <<<"$order")
+preview=$(delivery_work "$(jq -c '.+{action:"delivery.preview"}' <<<"$base")")
+jq '{source,actions,plan,digest}' <<<"$preview"
+```
+
+再按上一节核准并执行，给授权请求换一个新的 `request_id`。新分支的父提交应为采集的外部提交，变更清单只包含相对该提交需要写入的路径。基线再次变化时重新核对。切到另一仓库时单独核准新目标并增加映射，先前的映射可用 `delivery.baselines` 追溯。
+
 ## 核验和恢复
 
 | 状态 | 处理 |
 |---|---|
 | `WAITING_APPROVAL` | 尚未授权，重新预览并核对范围 |
 | `QUEUED`、`PREPARING` | 已授权或正在准备。领取、创建临时产物及正式发出操作之前分别重查权限 |
-| `DRIFTED` | Git 基线已变化，`observed_commit` 记录读到的提交，原授权不能直接重试。应重新集成和验证后再批准新来源 |
+| `DRIFTED` | Git 基线已变化，`observed_commit` 记录读到的提交，原授权不能直接重试。按[外部基线变化后重新集成](#外部基线变化后重新集成)核对变化，批准新来源 |
 | `FAILED` | 确认操作未生效。排除故障后在有效授权内用 `delivery.retry`，复用操作 ID 并递增尝试次数。父目录身份改变或授权到期时需重新核准 |
 | `ISSUED`、`UNCERTAIN` | 已发出或结果待核对。先查 `delivery.verify`。使用 `delivery.reconcile` 复核并补记原操作，证据不足则保留现场。禁止再次发送、改派或强制删除项目 |
 | `REVOKED`、`CANCELLED` | 尚未发出的操作失去授权。前者可重新核准，后者已关闭 |
@@ -137,3 +212,11 @@ delivery_work '{"action":"delivery.baselines"}'
 复用上面的一万个文件与 8 MiB 样本，在原空目录显式放入空的 `.keep` 后建立基线，修改三个文件，按已批准的版本 2 生成 SHA-256 仓库中的新分支。实际差异仅含这三个路径。独立解包后根摘要吻合。一次测量中预览和授权共 3.99 秒、执行 2.61 秒、复核 0.64 秒。
 
 三个项目共用九个席位，重启时中断一次运行，核对保留现场后用原工单重试。九次晋升后，向三个临时裸库并发交付 27 个分支。模拟九份回执未入库，停止进程再启动，发起 54 次并发核对。每个分支只有一次引用更新，父提交、内容、操作标志和 30 条基线映射均吻合。另用 15 份授权并发争用五个目标引用，60 次 HTTP 请求最终只产生五条新分支。
+
+[基线变化测试](../tests/delivery/drift.rs)覆盖核准前后变化、历史改写、外部路径冲突、内部版本变化、采集中断和返工复验。用写入版本 15 生成已交付、排队和基线已变化三种记录，升级到 16 后执行上面的重新集成命令。分别在外部快照的私有引用写入前后终止测试服务，再次采集均复用原快照 ID，未创建额外分支。
+
+在一次性项目上分别用 Codex CLI 0.179.0、DSH 0.2.2-rc.5 和 Pi 1.10.0 配合本机模拟模型，由成员读取三方冲突并处理，另一成员在独立工作区验证，Leader 复核。新版本交付后，额外的上游文件和早先交付的分支都保持原样。另在本机 HTTP 接口上对采集、集成、晋升、修订、授权和执行各提交八次相同请求，重启后按原请求核对，共创建一份输入、一个集成目标和一个新分支。
+
+在相同的一万个文件和 8 MiB 样本上，外部仓库增加了 257 条修改。按 128、128、1 条读取三页差异，采集并还原后逐文件核对。核准版本 5 后重新交付，父提交与外部提交一致，保留了 257 条修改，实际新增差异仍只有原来的三个路径。
+
+另一次三项目演练中，27 份交付单的外部基线均在授权后变化。终止进程时有 16 单暂停、4 单准备、7 单排队。重启后按原操作重试四单，从暂停记录补采 12 份输入，核对 27 个独立快照。每个项目各选一份原版本 2 的单，明确选择当前版本 4 重新集成，晋升到版本 5 后另行核准。三个仓库各新增一个分支，父提交和同事新增的文件均吻合。

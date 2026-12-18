@@ -290,6 +290,9 @@ pub(super) fn execute(
     let mut receipt = match field(r, "action")? {
         "version.promote" => {
             let mut approved = approval(db, uid, &p, &b, r)?;
+            if let Some(input) = delivery::drift::input(db, uid, field(r, "id")?)? {
+                approved["external_input"] = input;
+            }
             approved["approved_revision"] = json!(next);
             approved
         }

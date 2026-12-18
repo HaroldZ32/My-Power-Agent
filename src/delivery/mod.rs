@@ -23,6 +23,11 @@ pub(crate) enum Report {
 
 #[derive(Clone, Debug)]
 pub(crate) enum Event {
+    Drift {
+        request: Value,
+        automatic: bool,
+        snapshot: Option<String>,
+    },
     Inspect {
         request: Value,
         plan: Option<Value>,
@@ -44,6 +49,8 @@ pub(crate) fn handled(r: &Value) -> bool {
         r["action"].as_str(),
         Some(
             "delivery.preview"
+                | "delivery.drift"
+                | "delivery.capture"
                 | "delivery.authorize"
                 | "delivery.execute"
                 | "delivery.verify"
@@ -76,6 +83,18 @@ pub(crate) fn validate_fields(r: &Value) -> std::result::Result<(), String> {
             "acceptance",
         ],
         Some("delivery.authorize") => &["digest", "actions", "expires_ms"],
+        Some("delivery.drift") => &["offset"],
+        Some("delivery.capture") => &["digest"],
+        Some("delivery.integrate") => &[
+            "external_id",
+            "revision",
+            "snapshot_id",
+            "resolver",
+            "verifier",
+            "checks",
+            "acceptance",
+            "write_paths",
+        ],
         Some("delivery.reassign") => &["executor"],
         Some("delivery.adapter") => &["method", "enabled"],
         Some("delivery.manifest" | "delivery.changes") => &["offset"],
@@ -181,6 +200,12 @@ impl ControlPlaneHandle {
     pub(crate) async fn delivery_request(&self, project: &str, r: &Value) -> Result<Value> {
         validate_fields(r).map_err(Error::Invalid)?;
         let uid = field(r, "expected_instance")?;
+        if matches!(
+            r["action"].as_str(),
+            Some("delivery.drift" | "delivery.capture")
+        ) {
+            return self.read_drift(project, uid, r, false).await;
+        }
         if r["action"] == "delivery.execute" {
             // A disconnected client must not strand the claim after the
             // worker has durably recorded it.

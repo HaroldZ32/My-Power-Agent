@@ -7,10 +7,14 @@ use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
 const BIN: &str = env!("CARGO_BIN_EXE_agent-channel");
-const CURRENT_WRITER: i64 = 15;
+const CURRENT_WRITER: i64 = 16;
 
 fn previous_writer(db: &Connection, version: i64) {
     assert!((1..CURRENT_WRITER).contains(&version));
+    if version < 16 {
+        db.execute_batch("DROP TABLE delivery_integrations;")
+            .unwrap();
+    }
     if version < 15 {
         db.execute_batch("DROP TABLE delivery_steps;").unwrap();
     }
@@ -962,6 +966,54 @@ fn step_upgrade_preserves_the_original_operation_without_issuing_it() {
     let db = Connection::open(&f.mailbox).unwrap();
     assert_eq!(db.query_row("SELECT count(*) FROM delivery_steps WHERE uid='u' AND id='d' AND action='archive' AND operation_id='op' AND attempt=3 AND state='UNCERTAIN'",[],|r|r.get::<_,i64>(0)).unwrap(),1);
     db.execute("DROP TABLE delivery_steps", []).unwrap();
+    drop(db);
+    let before = f.snapshot();
+    assert!(!f.run("storage-migrate").status.success());
+    assert!(before == f.snapshot());
+}
+
+#[test]
+fn drift_upgrade_leaves_paused_deliveries_paused_without_synthesizing_inputs() {
+    let f = Fixture::new();
+    f.report("storage-migrate");
+    let db = Connection::open(&f.mailbox).unwrap();
+    previous_writer(&db, 15);
+    db.execute_batch(
+        r#"INSERT INTO delivery_orders VALUES('u','d','DRIFTED','git',
+        '{"uid":"u","id":"d","state":"DRIFTED","method":"git","observed_commit":"tip"}',41);
+        INSERT INTO delivery_steps VALUES('u','d','create_branch','op',1,'DRIFTED',NULL,41);
+        CREATE TRIGGER crash BEFORE UPDATE OF min_writer ON mpa_format WHEN new.min_writer=16
+        BEGIN SELECT RAISE(ABORT,'interrupted'); END;"#,
+    )
+    .unwrap();
+    drop(db);
+    assert!(!f.run("storage-migrate").status.success());
+    let db = Connection::open(&f.mailbox).unwrap();
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM sqlite_schema WHERE name='delivery_integrations'",
+            [],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        0
+    );
+    db.execute("DROP TRIGGER crash", []).unwrap();
+    drop(db);
+    let report = f.report("storage-migrate");
+    assert_eq!(report["counts"]["delivery_drift"], 1);
+    assert_eq!(report["counts"]["delivery_integrations"], 0);
+    let db = Connection::open(&f.mailbox).unwrap();
+    assert_eq!(
+        db.query_row(
+            "SELECT state FROM delivery_orders WHERE json_extract(body,'$.observed_commit')='tip'",
+            [],
+            |r| r.get::<_, String>(0)
+        )
+        .unwrap(),
+        "DRIFTED"
+    );
+    db.execute("DROP TABLE delivery_integrations", []).unwrap();
     drop(db);
     let before = f.snapshot();
     assert!(!f.run("storage-migrate").status.success());
