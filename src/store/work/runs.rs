@@ -296,25 +296,27 @@ pub(super) fn execute(db: &Connection, uid: &str, run: &str, action: RunOp) -> R
     inspect(db, uid, run)
 }
 
-pub(super) fn delivery(
+// A false result is terminal for the attempt, unlike missing capture proof.
+// Issue locks can change while a member is running. Keep the old candidate
+// for inspection and let Finish release the global seat in the same commit.
+pub(super) fn delivery_is_current(
     db: &Connection,
     p: &ProjectRecord,
     o: &mut Order,
     run: &str,
     reply: &Value,
-) -> Result<()> {
+) -> Result<bool> {
     let uid = knowledge::uid(db, &p.name)?;
     let row = inspect(db, &uid, run)?;
     if row["phase"] == "blocked" && reply["action"] == "wait" {
         o.snapshot_base = Some(field(&row["claim"], "base")?.into());
-        return Ok(());
+        return Ok(true);
     }
     if row["phase"] == "retained" && reply["error"].is_string() {
-        return Ok(());
+        return Ok(true);
     }
     if row["phase"] != "captured"
         || row["claim"]["order_id"] != o.id
-        || (!o.pending && row["claim"]["order_version"] != o.version)
         || row["output"] != reply["snapshot_id"]
         || row["artifact"] != reply["artifact_id"]
     {
@@ -323,7 +325,9 @@ pub(super) fn delivery(
     o.snapshot_id = Some(field(&row, "output")?.into());
     o.snapshot_base = Some(field(&row["claim"], "base")?.into());
     o.artifact_id = row["artifact"].as_str().map(String::from);
-    Ok(())
+    // A parent's pending flag coalesces notifications from completing
+    // children. Those notifications do not revise its assignment.
+    Ok((o.parent.is_none() && o.pending) || row["claim"]["order_version"] == o.version)
 }
 
 pub(super) fn finish(db: &Connection, run: &str, res: &mut Value) -> Result<()> {

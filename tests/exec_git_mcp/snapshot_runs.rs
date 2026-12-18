@@ -400,3 +400,48 @@ fn snapshot_exclusions_and_modified_recovery_workspaces_are_retained() {
         1
     );
 }
+
+#[test]
+fn snapshot_issue_lock_added_while_member_runs_must_release_the_seat() {
+    let p = TestProject::new();
+    let mut daemon = p.start();
+    p.setup("implement");
+    let provider = p.ws.repo_dir("provider");
+    let mut request = json!({"action":"preview_import","project":"provider","location":provider});
+    let preview = p.cli(MPA_PROJECT_BIN, &["snapshots", &request.to_string()]);
+    request["action"] = json!("import");
+    request["request_id"] = json!("import-2");
+    request["digest"] = preview["digest"].clone();
+    p.cli(MPA_PROJECT_BIN, &["snapshots", &request.to_string()]);
+    let link = p.write(
+        json!({"action":"relation.grant","provider":"provider","module":"login","applies_to":"v1",
+        "permissions":["report","receipt","contract"],"expires_ms":4102444800000_i64}),
+    );
+    let db = p.db();
+    // Hold the member just before Finish, with its stopped workspace captured.
+    db.execute_batch("CREATE TRIGGER pause_member BEFORE UPDATE OF ended_ms ON work_runs
+        WHEN new.owner='62' AND new.ended_ms IS NOT NULL BEGIN SELECT RAISE(ABORT,'interrupted'); END;").unwrap();
+    p.write(json!({"action":"automatic","on":true}));
+    p.until(|_|db.query_row("SELECT EXISTS(SELECT 1 FROM snapshot_runs JOIN work_runs ON run=id WHERE owner='62' AND phase='captured')",[],|r|r.get::<_,bool>(0)).unwrap());
+    p.write(json!({"action":"automatic","on":false}));
+    let order = p.board()["orders"][1]["id"].clone();
+    p.write(json!({"action":"issue.report","relation":link["id"],"category":"schema","reproduce":"login","expected":"int","actual":"string","impact":"blocked","blocked":[order]}));
+    daemon.stop();
+    db.execute("DROP TRIGGER pause_member", []).unwrap();
+    let mut daemon = p.start();
+    let b = p.until(|b| b["active_runs"] == json!([]));
+    assert_eq!(b["active_runs"], json!([]), "{b}");
+    assert_eq!(b["orders"][1]["state"], "FAILED");
+    assert_eq!(b["orders"][1]["note"], "snapshot_order_changed");
+    assert_eq!(b["orders"][1]["issues"].as_array().unwrap().len(), 1);
+    daemon.stop();
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM snapshot_runs WHERE phase='retained' AND output IS NOT NULL",
+            [],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        1
+    );
+}

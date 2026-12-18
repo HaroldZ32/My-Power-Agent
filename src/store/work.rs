@@ -1126,18 +1126,21 @@ impl Store {
         b.orders[i].run = None;
         let reply: Value = decode(raw)?;
         let mut candidate = b.clone();
-        if p.snapshot_id.is_some() {
-            runs::delivery(&tx, &p, &mut candidate.orders[i], run, &reply)?;
-        }
+        let current = p.snapshot_id.is_none()
+            || runs::delivery_is_current(&tx, &p, &mut candidate.orders[i], run, &reply)?;
         // Pausing prevents new claims but preserves in-flight deliveries.
         let mut completion_project = p.clone();
         if p.status == "paused" {
             completion_project.status = "active".into();
         }
         tx.execute_batch("SAVEPOINT completion")?;
-        let decision = candidate
-            .complete(&tx, &completion_project, &actor, &id, &reply)
-            .and_then(|()| knowledge::capture(&tx, &p, &mut candidate.orders[i], run, &reply));
+        let decision = if current {
+            candidate
+                .complete(&tx, &completion_project, &actor, &id, &reply)
+                .and_then(|()| knowledge::capture(&tx, &p, &mut candidate.orders[i], run, &reply))
+        } else {
+            conflict("snapshot_order_changed")
+        };
         if let Err(e @ Error::Storage(_)) = decision {
             return Err(e);
         }
