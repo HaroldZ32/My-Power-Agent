@@ -30,6 +30,7 @@ fn print_help() {
            imports               List incomplete project creation requests\n\
            list\n\
            director JSON\n\
+           secretary JSON\n\
            work --name YYY JSON\n\
            knowledge|relation|issue --name YYY JSON\n\
            queue --name YYY\n\
@@ -75,6 +76,11 @@ async fn run(raw_args: &[String]) -> Result<(), String> {
             print_json(&global.connect_client().await?.outstanding_imports().await?)
         }
         "list" => cmd_list(&global, sub_args).await,
+        "secretary" if sub_args.len() == 1 => {
+            let request =
+                serde_json::from_str(&sub_args[0]).map_err(|e| format!("invalid JSON: {e}"))?;
+            print_json(&global.connect_client().await?.secretary(request).await?)
+        }
         "director" if sub_args.len() == 1 => {
             let request =
                 serde_json::from_str(&sub_args[0]).map_err(|e| format!("invalid JSON: {e}"))?;

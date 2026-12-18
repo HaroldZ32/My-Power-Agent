@@ -5,6 +5,7 @@ pub mod control_plane;
 mod director;
 pub mod memory;
 pub mod orchestrator;
+pub mod secretary;
 pub mod storage;
 pub mod store;
 pub mod tui;

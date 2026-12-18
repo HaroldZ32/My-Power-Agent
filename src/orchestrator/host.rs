@@ -117,7 +117,47 @@ pub struct HostConfig {
     pub channel_env: BTreeMap<String, String>,
 }
 
+/// Management sessions use the restricted captain transport without an
+/// appointment in a project or any of a resident captain's credentials.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ServiceRole {
+    Secretary,
+    Manager,
+}
+
+impl ServiceRole {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Secretary => "secretary",
+            Self::Manager => "manager",
+        }
+    }
+}
+
 impl HostConfig {
+    pub fn service_role(&self) -> Option<ServiceRole> {
+        match self.channel_env.get("MPA_PROJECT_ROLE").map(String::as_str) {
+            Some("secretary") => Some(ServiceRole::Secretary),
+            Some("manager") => Some(ServiceRole::Manager),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn restrict_service_env(&self, cmd: &mut Command) {
+        if self.service_role().is_some() {
+            for key in [
+                "MPA_ADMIN_TOKEN",
+                "MPA_DAEMON_API_BASE",
+                "AGENT_CHANNEL_CREDENTIALS_FILE",
+                "CHANNEL_TOKEN",
+                "CHANNEL_ID",
+                "MPA_EXEC_SOCKET",
+                "MPA_WORK_RUN",
+            ] {
+                cmd.env_remove(key);
+            }
+        }
+    }
     // Only an explicitly identified project member gets native tools. Missing
     // role metadata (including old runtime state) retains the restricted policy.
     pub fn native_member(&self) -> bool {
@@ -130,7 +170,27 @@ impl HostConfig {
 
     pub fn validate(&self) -> Result<(), HostError> {
         validate_ai_agent_id(&self.agent_id).map_err(HostError::InvalidConfig)?;
-        validate_project_segment(&self.project).map_err(HostError::InvalidConfig)?;
+        if self.service_role().is_some() {
+            if self.role != HostRole::Captain
+                || !self.project.is_empty()
+                || self.admin_token.is_some()
+                || self.session_nonce.is_none()
+                || self.exec_socket.is_some()
+                || self.sub_model.is_some()
+                || self.channel_env.get("AGENT_CHANNEL_ID") != Some(&self.agent_id)
+                || self
+                    .channel_env
+                    .get("MPA_MANAGED_SUBAGENTS")
+                    .map(String::as_str)
+                    != Some("0")
+            {
+                return Err(HostError::InvalidConfig(
+                    "invalid service host scope".into(),
+                ));
+            }
+        } else {
+            validate_project_segment(&self.project).map_err(HostError::InvalidConfig)?;
+        }
         if self.role == HostRole::Subagent {
             if !self.channel_env.is_empty() {
                 return Err(HostError::InvalidConfig(
@@ -476,6 +536,8 @@ pub fn evaluate_tool_approval(
     let is_channel_mcp = matches!(
         tool.as_str(),
         "whoami"
+            | "secretary_context"
+            | "secretary_step"
             | "send"
             | "receive"
             | "inbox"

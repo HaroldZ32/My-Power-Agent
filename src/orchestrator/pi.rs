@@ -521,6 +521,7 @@ impl PiHost {
             }
         }
 
+        config.restrict_service_env(&mut cmd);
         let mut child = cmd
             .spawn()
             .map_err(|e| HostError::SpawnFailed(format!("failed to spawn node host.mjs: {e}")))?;

@@ -308,6 +308,7 @@ fn build_router_inner(
         .route("/api/v1/search", post(search_all))
         // Control plane: Projects
         .route("/api/v1/director", post(director_request))
+        .route("/api/v1/secretary",post(secretary_request))
         .route("/api/v1/projects", get(list_projects).post(create_project))
         .route("/api/v1/project-imports", get(outstanding_imports).post(import_project))
         .route(
@@ -1180,6 +1181,17 @@ async fn create_project(
 
 #[derive(Clone)]
 struct Device(String);
+
+async fn secretary_request(
+    State(state): State<AdminState>,
+    Json(request): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    if state.bearer_token.is_some() {
+        return Err(ControlError::Invalid("local_secretary_only".into()).into());
+    }
+    let result = require_control(&state)?.secretary_request(request).await?;
+    Ok(Json(with_ok(result)))
+}
 
 async fn director_request(
     State(state): State<AdminState>,

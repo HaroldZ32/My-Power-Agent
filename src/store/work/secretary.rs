@@ -1,0 +1,542 @@
+//! Persist and authorize each delegation on the mailbox actor. Only the
+//! filesystem import runs outside the transaction, with its own durable ID.
+use super::*;
+use crate::secretary::{intent, Policy};
+use rusqlite::Transaction;
+
+pub(in crate::store) fn secretary_id(db: &Connection) -> rusqlite::Result<String> {
+    db.query_row(
+        "SELECT agent FROM secretary_service WHERE slot=1",
+        [],
+        |r| r.get(0),
+    )
+}
+
+pub(in crate::store) fn initialize_secretary(
+    db: &mut Connection,
+    roster: &BTreeSet<String>,
+) -> rusqlite::Result<()> {
+    let tx = db.transaction()?;
+    if !database::has_table(&tx, "secretary_service")? {
+        tx.execute_batch(
+            "CREATE TABLE secretary_service(
+            slot INTEGER PRIMARY KEY CHECK(slot=1),agent TEXT NOT NULL,version INTEGER NOT NULL,
+            policy TEXT NOT NULL,bindings TEXT NOT NULL);
+            CREATE TABLE secretary_requests(
+            op TEXT PRIMARY KEY,request_id TEXT NOT NULL UNIQUE,input TEXT NOT NULL,
+            body TEXT NOT NULL,created_ms INTEGER NOT NULL);",
+        )?;
+        loop {
+            let id: String = tx.query_row(
+                "SELECT CAST(100000000000000000+(random() & 0x07ffffffffffffff) AS TEXT)",
+                [],
+                |r| r.get(0),
+            )?;
+            if !roster.contains(&id) {
+                tx.execute(
+                    "INSERT INTO secretary_service VALUES(1,?,0,'{}','{}')",
+                    [id],
+                )?;
+                break;
+            }
+        }
+        tx.execute(
+            "UPDATE mpa_format SET min_writer=? WHERE slot=1 AND min_writer<?",
+            [database::SECRETARY_WRITER; 2],
+        )?;
+    }
+    let id = secretary_id(&tx)?;
+    if roster.contains(&id) || validate_ai_agent_id(&id).is_err() {
+        return Err(rusqlite::Error::InvalidParameterName(
+            "secretary_identity_collision".into(),
+        ));
+    }
+    tx.commit()
+}
+
+struct Service {
+    id: String,
+    version: i64,
+    policy: Policy,
+    bindings: Value,
+}
+
+impl Service {
+    fn load(db: &Connection) -> Result<Self> {
+        let (id, version, policy, bindings) = db.query_row(
+            "SELECT agent,version,policy,bindings FROM secretary_service WHERE slot=1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )?;
+        Ok(Self {
+            id,
+            version,
+            policy: decode(policy)?,
+            bindings: decode(bindings)?,
+        })
+    }
+
+    fn status(&self) -> Value {
+        json!({"agent_id":self.id,"version":self.version,"policy":self.policy,
+               "capabilities":["secretary.v1","director.proposals"]})
+    }
+
+    fn configure(&mut self, tx: &Transaction<'_>, r: &Value) -> Result<Value> {
+        if r["version"] != self.version {
+            return conflict("secretary_policy_changed");
+        }
+        let policy: Policy = decode(r["policy"].to_string())?;
+        let mut bindings = json!({"sources":r["sources"],"instances":{},"agents":{}});
+        for (project, path) in &policy.roots {
+            if let Some(p) = Store::query_project(tx, project)? {
+                if Path::new(&p.location) != path {
+                    return conflict("secretary_project_source_mismatch");
+                }
+                bindings["instances"][project] = json!(knowledge::uid(tx, project)?);
+            }
+        }
+        for m in &policy.team {
+            bindings["agents"][&m.agent] = json!(team_member(tx, &m.agent)?);
+        }
+        self.version += 1;
+        self.policy = policy;
+        self.bindings = bindings;
+        tx.execute(
+            "UPDATE secretary_service SET version=?,policy=?,bindings=? WHERE slot=1",
+            params![
+                self.version,
+                json!(self.policy).to_string(),
+                self.bindings.to_string()
+            ],
+        )?;
+        Ok(self.status())
+    }
+
+    fn authorize(&self, plan: &Value) -> Result<()> {
+        let project = field(plan, "project")?;
+        if plan["version"] != self.version
+            || !self.policy.roots.contains_key(project)
+            || plan["instance"] != self.bindings["instances"][project]
+        {
+            return conflict("secretary_authority_changed");
+        }
+        for step in plan["pending"].as_array().into_iter().flatten() {
+            if !self.policy.allow.contains(field(step, "action")?) {
+                return invalid("secretary_action_not_granted");
+            }
+        }
+        Ok(())
+    }
+
+    fn prepare(&self, tx: &Transaction<'_>, input: &Value) -> Result<Value> {
+        let request_id = field(input, "request_id")?;
+        validate_request_id(request_id)?;
+        field(input, "text")?;
+        if let Some((saved, mut plan)) = lookup(tx, request_id)? {
+            check_request_match(&saved, input)?;
+            if plan["status"] == "waiting" {
+                self.authorize(&plan)?;
+                plan["status"] = json!("running");
+                plan.as_object_mut().unwrap().remove("reason");
+                plan.as_object_mut().unwrap().remove("summary");
+                save_plan(tx, &plan)?;
+            }
+            return Ok(plan);
+        }
+        let mut names: BTreeSet<_> = self.policy.roots.keys().cloned().collect();
+        names.extend(Store::query_all_projects(tx)?.into_iter().map(|p| p.name));
+        let intent = intent::parse(input, &names);
+        let mut operation = intent.operation;
+        let Some(project) = intent.project else {
+            return Ok(json!({"status":"clarify","choices":names,"summary":"请指定一个项目。"}));
+        };
+        let action = operation["action"].as_str().unwrap_or_default().to_owned();
+        if action.is_empty() {
+            return Ok(
+                json!({"status":"clarify","project":project,"summary":"请说明要查询的进度或要交办的具体目标。授权、删除、提案审批和外部写入需要用户另行决定。"}),
+            );
+        }
+        let mut pending = Vec::new();
+        let mut push = |mut operation: Value| -> Result<()> {
+            operation["idempotency_key"] = json!(mint_random_hex(16)?);
+            pending.push(operation);
+            Ok(())
+        };
+        let mut uid = Value::Null;
+        let mut expected = 0;
+        let mut needs_team = true;
+        if let Some(p) = Store::query_project(tx, &project)? {
+            uid = json!(knowledge::uid(tx, &project)?);
+            let b = Board::load(tx, &p)?;
+            expected = b.version;
+            if action == "query" {
+                let active = b
+                    .orders
+                    .iter()
+                    .filter(|o| !matches!(o.state.as_str(), "CANCELLED" | "ACCEPTED"))
+                    .count();
+                return Ok(
+                    json!({"status":"done","project":project,"instance":uid,"board":b.user_view(tx,&p)?,
+                    "summary":format!("{project} 共 {} 张工单，{active} 张尚未结束。",b.orders.len())}),
+                );
+            }
+            if p.status != "active" {
+                return conflict("project_not_active");
+            }
+            needs_team = b.leader.is_none();
+            if matches!(action.as_str(), "move" | "answer" | "rework") {
+                let target = operation["target"].as_str().unwrap_or("");
+                let mut choices: Vec<_> = b
+                    .orders
+                    .iter()
+                    .filter(|o| {
+                        let eligible = match action.as_str() {
+                            "answer" => o.state == "WAITING",
+                            "rework" => o.state == "SUBMITTED",
+                            _ => o.state == "READY",
+                        };
+                        eligible && (target.is_empty() || o.id == target || o.outcome == target)
+                    })
+                    .map(|o| json!({"id":o.id,"outcome":o.outcome,"version":o.version}))
+                    .collect();
+                if action == "answer" && !b.enabled {
+                    choices.extend(
+                        Store::query_questions(tx, &project, Some("pending"))?
+                            .into_iter()
+                            .filter(|q| {
+                                q.kind != "alert"
+                                    && (target.is_empty() || q.id == target || q.prompt == target)
+                            })
+                            .map(|q| json!({"question_id":q.id,"outcome":q.prompt})),
+                    );
+                }
+                if choices.len() != 1 {
+                    return Ok(
+                        json!({"project":project,"instance":uid,"status":"clarify","choices":choices,
+                        "summary":"请指定一张符合条件的工单。"}),
+                    );
+                }
+                if choices[0]["question_id"].is_string() {
+                    operation["question_id"] = choices[0]["question_id"].clone();
+                } else {
+                    operation["id"] = choices[0]["id"].clone();
+                    operation["order_version"] = choices[0]["version"].clone();
+                }
+                operation.as_object_mut().unwrap().remove("target");
+            }
+        } else if intent.takeover {
+            push(json!({"action":"import"}))?;
+        } else {
+            return Ok(
+                json!({"status":"clarify","project":project,"summary":"项目尚未接入，请确认来源。"}),
+            );
+        }
+        if needs_team && intent.takeover {
+            if self.policy.team.is_empty() {
+                return invalid("secretary_team_required");
+            }
+            push(json!({"action":"team"}))?;
+        }
+        if action != "team" {
+            push(operation)?;
+        }
+        let automatic = action == "automatic";
+        let mut plan = json!({
+            "project":project,"instance":uid,"version":self.version,"expected_version":expected,
+            "status":if automatic{"confirm"}else{"running"},"pending":pending,"steps":[]});
+        self.authorize(&plan)?;
+        if automatic {
+            plan["summary"]=json!(format!("开启 {project} 的自动执行会调用团队配置的模型并可能产生费用。只限此项目，不授予外部写入。"));
+        } else if pending.is_empty() {
+            plan["status"] = json!("done");
+            plan["summary"] = json!("项目已有团队。");
+        }
+        Ok(plan)
+    }
+}
+
+fn team_member(tx: &Transaction<'_>, id: &str) -> Result<String> {
+    let Some(token) = tx
+        .query_row(
+            "SELECT token_hash FROM agents WHERE id=? AND NOT EXISTS (SELECT 1 FROM project_members WHERE agent_id=agents.id)
+            AND NOT EXISTS (SELECT 1 FROM director_manager WHERE agent=?)",
+            [id, id],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?
+    else {
+        return conflict("secretary_team_member_unavailable");
+    };
+    Ok(sha256_hex(&token))
+}
+
+fn lookup(db: &Connection, request_id: &str) -> Result<Option<(Value, Value)>> {
+    Ok(db
+        .query_row(
+            "SELECT input,body FROM secretary_requests WHERE request_id=?",
+            [request_id],
+            |r| Ok((stored_json(r.get(0)?)?, stored_json(r.get(1)?)?)),
+        )
+        .optional()?)
+}
+
+fn public(mut plan: Value) -> Value {
+    if let Some(pending) = plan.as_object_mut().and_then(|o| o.remove("pending")) {
+        if let Some(step) = pending.get(0) {
+            plan["next"] = json!({"action":step["action"],"id":step["idempotency_key"]});
+        }
+    }
+    plan
+}
+
+fn save_plan(tx: &Transaction<'_>, plan: &Value) -> Result<()> {
+    tx.execute(
+        "UPDATE secretary_requests SET body=? WHERE op=?",
+        params![plan.to_string(), field(plan, "operation_id")?],
+    )?;
+    Ok(())
+}
+
+fn read_plan(tx: &Transaction<'_>, req: &Value) -> Result<Value> {
+    tx.query_row(
+        "SELECT body FROM secretary_requests WHERE op=?",
+        [field(req, "operation_id")?],
+        |r| stored_json(r.get(0)?),
+    )
+    .optional()?
+    .ok_or_else(|| Error::NotFound("unknown_secretary_operation".into()))
+}
+
+impl Service {
+    fn confirm(&self, tx: &Transaction<'_>, req: &Value) -> Result<Value> {
+        let mut plan = read_plan(tx, req)?;
+        if req["version"] != plan["version"] || !req["approve"].is_boolean() {
+            return conflict("secretary_confirmation_changed");
+        }
+        if plan["decision"].is_boolean() {
+            if plan["decision"] == req["approve"] {
+                return Ok(plan);
+            }
+            return conflict("secretary_already_decided");
+        }
+        if plan["status"] != "confirm" {
+            return invalid("secretary_confirmation_not_requested");
+        }
+        self.authorize(&plan)?;
+        plan["decision"] = req["approve"].clone();
+        if req["approve"] == true {
+            plan["status"] = json!("running");
+        } else {
+            plan["status"] = json!("declined");
+            plan["summary"] = json!("已拒绝，未开启自动执行。");
+            plan["pending"] = json!([]);
+        }
+        save_plan(tx, &plan)?;
+        Ok(plan)
+    }
+
+    fn commit_import(
+        &self,
+        tx: &Transaction<'_>,
+        plan: &mut Value,
+        step: &Value,
+        receipt: &str,
+    ) -> Result<Value> {
+        let project = field(plan, "project")?;
+        let path = &self.policy.roots[project];
+        let uid = knowledge::uid(tx, project)?;
+        let verified:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM project_imports WHERE id=? AND actor='0'
+            AND request_id=? AND name=? AND location=? AND state='created' AND uid=? AND source_id=? AND snapshot=0)",
+            params![receipt,format!("internal:{}",field(step,"idempotency_key")?),project,path.to_str(),uid,self.bindings["sources"][project].as_str()],|r|r.get(0))?;
+        if !verified {
+            return conflict("secretary_import_receipt_mismatch");
+        }
+        let mut bindings = self.bindings.clone();
+        bindings["instances"][project] = json!(uid);
+        tx.execute(
+            "UPDATE secretary_service SET bindings=? WHERE slot=1",
+            [bindings.to_string()],
+        )?;
+        plan["instance"] = json!(uid);
+        Ok(json!({"import_id":receipt,"instance":uid}))
+    }
+
+    fn set_team(&self, tx: &Transaction<'_>, p: &ProjectRecord, b: &mut Board) -> Result<Value> {
+        let Some(leader) = self.policy.team.first() else {
+            return invalid("secretary_team_required");
+        };
+        if b.leader.is_some() || !b.seats.is_empty() {
+            return conflict("existing_team_needs_review");
+        }
+        if !b.enabled {
+            b.apply(p, "0", &json!({"action":"enable"}))?;
+        }
+        for member in &self.policy.team {
+            if self.bindings["agents"][&member.agent] != team_member(tx, &member.agent)? {
+                return conflict("secretary_team_member_changed");
+            }
+            b.apply(p,"0",&json!({"action":"join","agent":member.agent,"harness":member.harness,"model":member.model}))?;
+        }
+        b.apply(p, "0", &json!({"action":"leader","agent":leader.agent}))?;
+        Ok(json!({"leader":leader.agent,"members":b.seats.keys().collect::<Vec<_>>() }))
+    }
+
+    fn advance(&self, tx: &Transaction<'_>, req: &Value) -> Result<ControlOutcome> {
+        let mut plan = read_plan(tx, req)?;
+        let step = plan["pending"][0].clone();
+        if plan["status"] != "running" || req["step"] != step["idempotency_key"] {
+            return Ok(ControlOutcome::plain(public(plan)));
+        }
+        self.authorize(&plan)?;
+        let action = field(&step, "action")?;
+        let key = field(&step, "idempotency_key")?;
+        let project = field(&plan, "project")?.to_owned();
+        let before = plan["expected_version"].clone();
+        let mut result = ControlOutcome::plain(Value::Null);
+        let receipt = if action == "import" {
+            let Some(receipt) = req["receipt"].as_str() else {
+                return Ok(ControlOutcome::plain(
+                    json!({"action":"import","id":key,"project":project,
+                    "path":self.policy.roots[&project],"source":self.bindings["sources"][&project]}),
+                ));
+            };
+            self.commit_import(tx, &mut plan, &step, receipt)?
+        } else {
+            let p = Store::query_project(tx, &project)?
+                .ok_or_else(|| Error::NotFound("project_not_found".into()))?;
+            if p.status != "active"
+                || knowledge::uid(tx, &project)? != plan["instance"]
+                || Path::new(&p.location) != self.policy.roots[&project]
+            {
+                return conflict("secretary_project_changed");
+            }
+            let mut board = Board::load(tx, &p)?;
+            if before != board.version {
+                return conflict("stale_work_version");
+            }
+            if let Some(id) = step["id"].as_str() {
+                if step["order_version"] != board.orders[board.index(id)?].version {
+                    return conflict("stale_work_order");
+                }
+            }
+            let targets = board.resident_targets(&p);
+            let mut delivery = None;
+            let mut outcome = match action {
+                "team" => self.set_team(tx, &p, &mut board)?,
+                "answer" if step["question_id"].is_string() && !board.enabled => {
+                    let sent = Store::answer_question_tx(
+                        tx,
+                        project.clone(),
+                        field(&step, "question_id")?.to_owned(),
+                        field(&step, "note")?.to_owned(),
+                        None,
+                        None,
+                    )?;
+                    let receipt = json!({"question_id":step["question_id"],"delivered_to":sent.value["delivered_to"],
+                        "submission_id":sent.value["submission_id"]});
+                    delivery = Some(sent);
+                    receipt
+                }
+                "create" | "answer" | "move" | "rework" => board.apply(&p, "0", &step)?,
+                "automatic" if plan["decision"] == true => board.apply(&p, "0", &step)?,
+                _ => return invalid("secretary_action_denied"),
+            };
+            knowledge::after_action(tx, &p, &board, &step)?;
+            board.version += 1;
+            outcome["version"] = json!(board.version);
+            board.save(tx, &project)?;
+            let mut audit = step.clone();
+            audit["delegation"] = plan["operation_id"].clone();
+            audit["expected_version"] = before.clone();
+            audit["version"] = before.clone();
+            log(tx, &project, &self.id, key, &audit, &outcome)?;
+            plan["expected_version"] = json!(board.version);
+            if let Some(id) = outcome["id"].as_str().or_else(|| step["id"].as_str()) {
+                plan["order_id"] = json!(id);
+                plan["link"] = json!(format!("mpa://project/{project}/orders/{id}"));
+            }
+            result = board.notify(&p, targets, Value::Null);
+            if let Some(sent) = delivery {
+                result.wake = sent.wake;
+                result.events.extend(sent.events);
+            }
+            outcome
+        };
+        let entry = json!({"action":action,"operation_id":key,"version":before,"instance":plan["instance"],"receipt":receipt});
+        plan["steps"].as_array_mut().unwrap().push(entry);
+        plan["pending"].as_array_mut().unwrap().remove(0);
+        if plan["pending"].as_array().unwrap().is_empty() {
+            plan["status"] = json!("done");
+            plan["summary"] = json!(match plan["order_id"].as_str() {
+                Some(id) => format!("{project} 已办理工单 {id}。"),
+                None if action == "automatic" => format!("{project} 已开启自动执行。"),
+                None => format!("{project} 已安排团队。"),
+            });
+        }
+        save_plan(tx, &plan)?;
+        result.value = public(plan);
+        Ok(result)
+    }
+}
+
+impl Store {
+    pub(super) fn secretary(&mut self, req: &Value) -> Result<ControlOutcome> {
+        let tx = self.db.transaction()?;
+        let mut service = Service::load(&tx)?;
+        let value = match field(req, "action")? {
+            "status" => service.status(),
+            "configure" => service.configure(&tx, req)?,
+            "send" => {
+                let mut plan = service.prepare(&tx, req)?;
+                // Read-only and ambiguous utterances consume their key too.
+                // A replay must never turn a clarification into a write.
+                if plan.get("operation_id").is_none() {
+                    plan["operation_id"] = json!(mint_random_hex(16)?);
+                    plan["request_id"] = req["request_id"].clone();
+                    plan["agent_id"] = json!(service.id);
+                    tx.execute(
+                        "INSERT INTO secretary_requests VALUES(?,?,?,?,?)",
+                        params![
+                            field(&plan, "operation_id")?,
+                            field(req, "request_id")?,
+                            req.to_string(),
+                            plan.to_string(),
+                            now_ms()
+                        ],
+                    )?;
+                }
+                public(plan)
+            }
+            "wait" => {
+                let mut plan = read_plan(&tx, req)?;
+                if plan["status"] == "running"
+                    && plan["pending"][0]["idempotency_key"] == req["step"]
+                {
+                    let reason = field(req, "reason")?;
+                    plan["status"] = json!("waiting");
+                    plan["reason"] = json!(reason);
+                    plan["summary"] = json!(format!(
+                        "已完成 {} 步。暂停办理，原因是 {reason}。",
+                        plan["steps"].as_array().map_or(0, Vec::len)
+                    ));
+                    save_plan(&tx, &plan)?;
+                }
+                public(plan)
+            }
+            "receipt" => public(
+                lookup(&tx, field(req, "request_id")?)?
+                    .ok_or_else(|| Error::NotFound("unknown_secretary_request".into()))?
+                    .1,
+            ),
+            "confirm" => public(service.confirm(&tx, req)?),
+            "advance" => {
+                let out = service.advance(&tx, req)?;
+                tx.commit()?;
+                return Ok(out);
+            }
+            _ => return invalid("invalid_secretary_operation"),
+        };
+        tx.commit()?;
+        Ok(ControlOutcome::plain(value))
+    }
+}

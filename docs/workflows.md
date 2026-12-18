@@ -183,7 +183,9 @@ mpa -p app status
 
 ## 秘书、总经理和设备
 
-`mpa_project director JSON` 对应 `POST /api/v1/director`。本机管理接口可以直接下单。自然语言使用临时的 Codex 只读会话，可用 `MPA_CODEX_BIN` 指定可执行文件。该模式忽略用户配置和仓库规则，需要 Codex 默认登录方式可用。项目工单、最近报告、请示和同角色最近对话会进入模型上下文。每个守护进程只同时处理一条秘书请求，独立的总经理可以并行工作。两者都不持有 0 号 Agent 凭据。
+本机用户可以通过[秘书直办](secretary.zh-CN.md)一次完成导入、组队和下单，随后按项目名追问进度。直办使用独立授权和回执。下文介绍原提案接口。
+
+`mpa_project director JSON` 对应 `POST /api/v1/director`。本机管理接口可以直接下单。未配置独立宿主时，自然语言提案使用临时的 Codex 只读会话，可用 `MPA_CODEX_BIN` 指定可执行文件。该模式忽略用户配置和仓库规则，需要 Codex 默认登录方式可用。项目工单、最近报告、请示和同角色最近对话会进入模型上下文。每个守护进程只同时处理一条秘书请求，独立的总经理可以并行工作。两者都不持有 0 号 Agent 凭据。
 
 ```bash
 mpa_project director '{"action":"ask","project":"demo","text":"汇总阻塞项，列出证据","request_id":"summary-1"}'

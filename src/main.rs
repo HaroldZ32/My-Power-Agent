@@ -163,6 +163,16 @@ impl Channel {
         if !authorized {
             if let Some(mut response) = self
                 .control
+                .scoped_service_call(agent, &provided_digest, &request)
+                .await
+            {
+                if response["ok"] != false {
+                    response["ok"] = json!(true);
+                }
+                return response;
+            }
+            if let Some(mut response) = self
+                .control
                 .scoped_run_call(agent, &provided_digest, &request)
                 .await
             {

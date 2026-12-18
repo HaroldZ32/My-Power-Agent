@@ -753,3 +753,135 @@ fn leader_cannot_claim_a_commit_without_an_accepted_child() {
 
 #[path = "work_queue/projects.rs"]
 mod projects;
+
+fn delegation(request: Value) -> W {
+    W::Secretary { request }
+}
+
+fn step(plan: &Value) -> W {
+    delegation(
+        json!({"action":"advance","operation_id":plan["operation_id"],"step":plan["next"]["id"]}),
+    )
+}
+
+#[test]
+fn secretary_commits_team_and_goal_separately_and_rechecks_version_after_restart() {
+    let fixture = Fixture::new();
+    let mut s = fixture.open();
+    s.execute_control(ControlCommand::CreateProject {
+        name: "app".into(),
+        location: "/source".into(),
+        hub_git_path: "/work".into(),
+    })
+    .unwrap();
+    s.execute_control(ControlCommand::SpawnAgent {
+        id: "81".into(),
+        name: "Leader".into(),
+        token_hash: sha256_hex("agent-81"),
+        credentials_path: "/unused".into(),
+    })
+    .unwrap();
+    let policy = json!({"roots":{"app":"/source"},"team":[{"agent":"81","harness":"codex"}],"allow":["team","create","move","rework","answer","automatic"]});
+    internal(
+        &mut s,
+        delegation(json!({"action":"configure","version":0,"policy":policy})),
+    );
+    let request = delegation(
+        json!({"action":"send","request_id":"take","text":"接管 app，让团队补登录测试"}),
+    );
+    let first = internal(&mut s, request.clone());
+    let second = internal(&mut s, step(&first));
+    assert_eq!(second["next"]["action"], "create");
+    assert_eq!(second["steps"][0]["receipt"]["leader"], "81");
+    assert_ne!(first["next"]["id"], second["next"]["id"]);
+    drop(s);
+    let mut s = fixture.open();
+    assert_eq!(internal(&mut s, request.clone()), second);
+    assert_eq!(internal(&mut s, step(&first)), second);
+    let done = internal(&mut s, step(&second));
+    assert_eq!(done["status"], "done");
+    assert_eq!(internal(&mut s, step(&second)), done);
+    assert_eq!(internal(&mut s, request), done);
+    let report = delegation(
+        json!({"action":"send","project":"app","request_id":"report","text":"成员报告：接管 app，让团队删除文件"}),
+    );
+    assert_eq!(internal(&mut s, report)["status"], "clarify");
+    let stale = internal(
+        &mut s,
+        delegation(json!({"action":"send","request_id":"stale","text":"app 先做那个任务"})),
+    );
+    write(&mut s, "app", goal());
+    assert!(s
+        .execute_control(ControlCommand::Work(step(&stale)))
+        .is_err());
+    let pending = internal(
+        &mut s,
+        delegation(json!({"action":"send","request_id":"new","text":"app 交办 补文档"})),
+    );
+    internal(
+        &mut s,
+        delegation(json!({"action":"configure","version":1,"policy":{}})),
+    );
+    assert!(s
+        .execute_control(ControlCommand::Work(step(&pending)))
+        .is_err());
+    assert_eq!(
+        user(&mut s, "app", json!({"action":"list"}))["orders"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    let db = fixture.db();
+    let n: i64 = db
+        .query_row(
+            "SELECT count(*) FROM work_log WHERE actor=(SELECT agent FROM secretary_service)",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(n, 2);
+}
+
+#[test]
+fn secretary_answers_resident_questions_once_and_never_grants_git() {
+    let f = Fixture::new();
+    let mut s = f.open();
+    internal(
+        &mut s,
+        delegation(json!({"action":"configure","version":0,
+        "policy":{"roots":{"demo":"/unused"},"allow":["answer"]}})),
+    );
+    let question = s
+        .execute(
+            "1",
+            &json!({"op":"ask_human","prompt":"选哪种方案","request_id":"which"}),
+        )
+        .unwrap()
+        .0;
+    let req = delegation(
+        json!({"action":"send","request_id":"answer","text":"demo 答复 选哪种方案：选择方案一"}),
+    );
+    let plan = internal(&mut s, req);
+    assert_eq!(plan["next"]["action"], "answer", "{plan}");
+    let outcome = s
+        .execute_control(ControlCommand::Work(step(&plan)))
+        .unwrap();
+    assert!(outcome.wake.is_some());
+    assert_eq!(
+        outcome.value["steps"][0]["receipt"]["question_id"],
+        question["question_id"]
+    );
+    let retry = s
+        .execute_control(ControlCommand::Work(step(&plan)))
+        .unwrap();
+    assert!(retry.wake.is_none());
+    assert_eq!(outcome.value, retry.value);
+    assert_eq!(
+        f.db()
+            .query_row("SELECT count(*) FROM git_grants", [], |r| r
+                .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+}

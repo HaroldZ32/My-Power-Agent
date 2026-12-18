@@ -109,6 +109,10 @@ export AGENT_CHANNEL_CREDENTIALS_FILE=/absolute/path/to/agent-2.json
 
 凭据文件采用 `{"agent_id":"2","token":"对应编号的令牌"}`，归当前用户所有，文件权限为 `0600`。每个实例只传自己的文件路径。Codex、AGY 与 Pi 也可在环境中同时提供 `AGENT_CHANNEL_ID` 和 `AGENT_CHANNEL_TOKEN`。守护进程使用完整 roster，插件只使用本 Agent 凭据。
 
+## 管理会话
+
+[秘书与总经理](secretary.zh-CN.md)共用受限的宿主传输，分别使用自己的身份和模型。它们不需要项目任职，不能使用普通通道、原生执行或文件工具。启用前核对服务配置和宿主是否可用。
+
 ## DSH
 
 通过 MPD 使用的 `@deepseek-ai/dsh-mcp-client` 挂载 [Cordis overlay](../plugins/dsh/cordis.patch.yml)。在已含 MCP 客户端的 DSH profile 上执行：

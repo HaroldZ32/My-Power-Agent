@@ -6,9 +6,14 @@ mod issue;
 mod knowledge;
 pub(super) use knowledge::flush_index;
 mod relation;
+mod secretary;
+pub(super) use secretary::{initialize_secretary, secretary_id};
 
 #[derive(Debug, Clone)]
 pub enum WorkCommand {
+    Secretary {
+        request: Value,
+    },
     CheckResident {
         agent: String,
         project: String,
@@ -1123,6 +1128,7 @@ impl Store {
 
     pub(super) fn work_control(&mut self, command: WorkCommand) -> Result<ControlOutcome> {
         match command {
+            WorkCommand::Secretary { request } => self.secretary(&request),
             WorkCommand::CheckResident { agent, project } => {
                 check_resident(&self.db, &agent, &project)?;
                 Ok(ControlOutcome::plain(json!({})))

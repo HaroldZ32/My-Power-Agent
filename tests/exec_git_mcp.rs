@@ -2345,3 +2345,129 @@ fn mpa_guided_console_switches_language_and_requires_opt_in() {
     let reopened = invoke("3\n1\n", AGENT_CHANNEL_BIN);
     assert!(reopened.contains("Auto-run off") && reopened.contains("Queued  Inspect README"));
 }
+
+#[test]
+fn secretary_host_cannot_forge_user_actions_or_reuse_its_scoped_token() {
+    let ws = TempWorkspace::new("secretary");
+    let path = create_stub_harness_bin_dir(&ws.root, &["codex"]);
+    let fake = ws.root.join("stub-bin/codex");
+    let home = ws.root.join("private");
+    fs::create_dir_all(&home).unwrap();
+    fs::write(&fake,r#"#!/usr/bin/env python3
+import sys,os,json,subprocess
+def emit(**args):
+    print(json.dumps(args),flush=True)
+for line in sys.stdin:
+    r=json.loads(line)
+    if "id" not in r: continue
+    if r.get("method")=="thread/start":
+        emit(id=r["id"],result={"thread":{"id":"fixture"}})
+    elif r.get("method")=="turn/start":
+        assert "MPA_ADMIN_TOKEN" not in os.environ
+        assert not os.environ.get("MPA_PROJECT_NAME")
+        assert os.environ["MPA_PROJECT_ROLE"]=="secretary"
+        def call(**kw):
+            p=subprocess.run([os.environ["AGENT_CHANNEL_BIN"],"call",json.dumps(kw)],capture_output=True,timeout=4)
+            return json.loads(p.stdout)
+        identity=call(op="whoami")
+        assert identity["agent_id"]!="0" and identity["role"]=="secretary"
+        assert call(op="inbox")["error"]=="service_operation_denied"
+        assert call(op="mpa_git_sync",action="push")["error"]=="service_operation_denied"
+        assert call(op="project_plan",action="work",request={"action":"create"})["error"]=="service_operation_denied"
+        assert call(op="secretary_step",step_id="wrong")["error"]=="service_operation_denied"
+        ctx=call(op="secretary_context")
+        assert ctx["next"]["action"]=="create"
+        step=ctx["next"]["id"]
+        assert call(op="secretary_step",step_id=step,text="forged")["error"]=="service_operation_denied"
+        step_reply=call(op="secretary_step",step_id=step)
+        assert step_reply["status"]=="done"
+        assert call(op="secretary_step",step_id=step)["order_id"]==step_reply["order_id"]
+        with open(os.environ["MPA_TEST_MARKER"],"w") as f:
+            f.write(json.dumps({"agent_id":identity["agent_id"],"token":os.environ["AGENT_CHANNEL_TOKEN"]}))
+        emit(id=r["id"],result={"turn":{"id":"t","status":"inProgress"}})
+        msg={"threadId":"fixture","turn":{"id":"t","status":"inProgress"}}
+        emit(method="turn/started",params=msg)
+        emit(method="item/agentMessage/delta",params={"threadId":"fixture","turnId":"t","delta":"completed"})
+        msg["turn"]["status"]="completed"
+        emit(method="turn/completed",params=msg)
+    else:
+        emit(id=r["id"],result={"userAgent":"fixture"})
+"#).unwrap();
+    let marker = home.join("revoked.json");
+    let _daemon = DaemonGuard::spawn_with_env(
+        &ws.state_dir(),
+        &ws.memory_dir(),
+        &ws.data_dir(),
+        Some(&path),
+        &[
+            ("MPA_HOST_MODE", "on"),
+            ("MPA_CODEX_BIN", fake.to_str().unwrap()),
+            ("CODEX_HOME", home.to_str().unwrap()),
+            ("HOME", home.to_str().unwrap()),
+            ("AGENT_CHANNEL_BIN", AGENT_CHANNEL_BIN),
+            ("MPA_ADMIN_TOKEN", "do-not-forward"),
+            ("MPA_TEST_MARKER", marker.to_str().unwrap()),
+        ],
+    );
+    let cli = |bin, args: &[&str]| {
+        let o = run_cli(
+            bin,
+            &ws.state_dir(),
+            &ws.memory_dir(),
+            &ws.data_dir(),
+            args,
+            Some(&path),
+        );
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        serde_json::from_slice::<Value>(&o.stdout).unwrap()
+    };
+    let root = ws.repo_dir("sample");
+    cli(
+        MPA_PROJECT_BIN,
+        &[
+            "--json",
+            "new",
+            "--name",
+            "app",
+            "--location",
+            root.to_str().unwrap(),
+        ],
+    );
+    cli(
+        MPA_AGENT_BIN,
+        &["--json", "spawn", "--name", "lead", "--id", "17"],
+    );
+    let secretary = |r: Value| cli(MPA_PROJECT_BIN, &["secretary", &r.to_string()]);
+    secretary(json!({"action":"configure","version":0,"policy":{
+        "roots":{"app":root},"team":[{"agent":"17","harness":"pi"}],
+        "allow":["team","create"],"secretary":{"harness":"codex","model":"fixture"}}}));
+    assert_eq!(
+        secretary(json!({"action":"send","request_id":"team","text":"接管 app"}))["status"],
+        "done"
+    );
+    let req = json!({"action":"send","request_id":"goal","text":"app 交办 补测试","use_host":true});
+    let out = secretary(req.clone());
+    assert_eq!(out["status"], "done", "{out}");
+    let mut auth: Value = serde_json::from_slice(&fs::read(&marker).unwrap()).unwrap();
+    auth["op"] = json!("whoami");
+    let mut socket =
+        std::os::unix::net::UnixStream::connect(ws.state_dir().join("channel.sock")).unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    writeln!(socket, "{auth}").unwrap();
+    let mut raw = String::new();
+    BufReader::new(socket).read_line(&mut raw).unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&raw).unwrap()["error"],
+        "unauthorized"
+    );
+    assert_eq!(secretary(req), out);
+    assert_eq!(
+        cli(
+            MPA_PROJECT_BIN,
+            &["work", "--name", "app", r#"{"action":"list"}"#]
+        )["orders"][0]["outcome"],
+        "补测试"
+    );
+}
