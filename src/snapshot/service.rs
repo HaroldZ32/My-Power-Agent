@@ -6,7 +6,7 @@ mod runs;
 use super::tree::{self, Archive, Scan};
 use super::{External, Ledger, Op, Snapshot, Source, FORMAT};
 use crate::control_plane::{ControlError as Error, ControlPlaneHandle};
-use crate::store::{sha256_hex, WorkCommand};
+use crate::store::sha256_hex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::io;
@@ -83,11 +83,11 @@ fn parse<T: serde::de::DeserializeOwned>(v: Value) -> Result<T> {
 }
 
 async fn ledger(cp: &ControlPlaneHandle, project: &str, uid: &str, op: Op) -> Result<Value> {
-    cp.work(WorkCommand::Snapshot(Box::new(Ledger {
+    cp.snapshot_ledger(Ledger {
         project: project.into(),
         uid: uid.into(),
         op,
-    })))
+    })
     .await
 }
 

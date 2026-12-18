@@ -930,6 +930,7 @@ impl Store {
         work::initialize_runs(&mut db)?;
         work::initialize_compositions(&mut db)?;
         work::initialize_resolutions(&mut db)?;
+        work::initialize_versions(&mut db)?;
         Ok(Self {
             db,
             capacity,

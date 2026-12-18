@@ -360,7 +360,9 @@ pub(super) fn capture(
     if let Some(h) = reply.get("project_handoff") {
         o.handover = Some(
             json!({"author":o.owner,"run":run,"progress":field(h,"progress")?,"remaining":field(h,"remaining")?,
-            "verify":field(h,"verify")?,"commit":o.commit,"snapshot_id":o.snapshot_id,"artifact_id":o.artifact_id,"unsynced":h["unsynced"].as_str(),"blocker":h["blocker"].as_str()}),
+            "verify":field(h,"verify")?,"commit":o.commit,"snapshot_id":o.snapshot_id,"artifact_id":o.artifact_id,
+            "integration":o.integration,"integration_check":o.integration_check,
+            "unsynced":h["unsynced"].as_str(),"blocker":h["blocker"].as_str()}),
         );
     }
     if let Some(items) = reply.get("knowledge") {
@@ -372,7 +374,8 @@ pub(super) fn capture(
             .iter()
             .enumerate()
         {
-            let origin = json!({"order":o.id,"order_version":o.version,"run":run,"slot":slot,"commit":o.commit,"snapshot_id":o.snapshot_id,"delivery":reply["action"]=="submit"});
+            let origin = json!({"order":o.id,"order_version":o.version,"run":run,"slot":slot,"commit":o.commit,
+                "snapshot_id":o.snapshot_id,"integration":o.integration,"integration_check":o.integration_check,"delivery":reply["action"]=="submit"});
             insert(db, &uid, &o.owner, item, origin)?;
         }
     }
@@ -474,20 +477,33 @@ pub(super) fn after_action(db: &Connection, p: &ProjectRecord, b: &Board, r: &Va
             )
             .optional()?
             .flatten();
-        let reason = if paths.is_some() {
-            "accepted_path_change"
-        } else {
-            "diff_unavailable"
-        };
-        db.execute(
+        review_paths(db, &uid, paths, "accepted_path_change", &o.id)?;
+    }
+    Ok(())
+}
+
+pub(super) fn review_paths(
+    db: &Connection,
+    uid: &str,
+    paths: Option<String>,
+    reason: &str,
+    source: &str,
+) -> Result<()> {
+    let reason = if paths.is_some() {
+        reason
+    } else {
+        "diff_unavailable"
+    };
+    db.execute(
             "UPDATE project_knowledge SET state='NEEDS_REVIEW',
             doc=json_set(doc,'$.state','NEEDS_REVIEW','$.reason',?3,'$.changed_by',?4)
             WHERE uid=?1 AND state='ACTIVE' AND EXISTS(
                 SELECT 1 FROM json_each(doc,'$.entry.paths') path
-                WHERE ?2 IS NULL OR path.value IN (SELECT value FROM json_each(?2)))",
-            params![uid, paths, reason, o.id],
+                WHERE ?2 IS NULL OR EXISTS(SELECT 1 FROM json_each(?2) delta
+                  WHERE path.value='.' OR path.value=delta.value
+                    OR instr(delta.value,path.value||'/')=1 OR instr(path.value,delta.value||'/')=1))",
+            params![uid, paths, reason, source],
         )?;
-    }
     Ok(())
 }
 

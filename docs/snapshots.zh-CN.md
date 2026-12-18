@@ -124,6 +124,68 @@ demo_update demo-retry '{"action":"integration.retry","id":"替换成组合 ID"}
 
 另用三个项目共享九个席位，每个项目安排三张目标。135 次执行中共完成 90 次成员交付，含 9 次冲突处理。每张目标在下游准备输入时解决一次冲突，最终组合核对通过后复用这一次的验收结果。九个席位没有重复占用，重启后执行次数不变。
 
+## 联合验证和正式版本
+
+快照项目从正式版本 1 开始。这是导入基线，尚无验收记录。Leader 选择已验收的成果时，在 `integrate` 中同时指定一名在任的非 Leader 成员 `verifier` 和具体的 `checks`。下面沿用前面的成员 62。
+
+```json
+{
+  "action": "wait",
+  "note": "等待联合回归",
+  "integrate": {
+    "orders": ["WO-parser", "WO-tests"],
+    "verifier": "62",
+    "checks": "运行 cargo test --locked，报告解析器与下游回归结果"
+  }
+}
+```
+
+- 组合就绪后自动创建只读验证单，编号见 `integration.check_id`。每次试验从 `integration.snapshot_id` 还原到新的独立目录。成员先核对本轮输入，再执行验证。通过时返回 `{"action":"submit","passed":true,"evidence":"实际命令、结果和余留风险"}`，失败时将 `passed` 设为 `false`。无法执行时用 `wait` 说明阻碍。构建产物放在 `target/`。服务核对本轮输入、采集记录及源码内容，实际测试结论由成员报告并由 Leader 审查。
+- 失败的验证单不能验收。环境问题可用 `rework` 要求重新验证。需要改代码时取消旧验证单，修订来源或补派任务后重新集成。旧的冲突单和验证单不能充当新的集成来源。旧流程中没有验证单的组合仍可查看和提交，由 0 号用 `rework` 退回后按新流程重测。
+- 通过时，Leader 在 `submit` 的 `actions` 里验收对应验证单，附上 `integration_id` 和验收意见。0 号核对目标、验收标准、验证证据及原始 Run，确认后使用 `version.promote`。普通 `accept` 无法推进正式版本。使用组合的快照 ID，Leader 提交时生成的只读副本另有 ID。
+- 晋升时读回现有版本和候选，重新计算差异并试还原。事务中复核项目实例、当前正式版本、工单与队列版本、Leader、验证结果和依赖锁。失效时保留候选证据，重新选择来源、集成和验证。已经使用组合输入的下游工单保留自己的工作检查点。独立完成的其他成员成果仍可选用。
+- 晋升和恢复均按相对上一版的实际路径差异复核知识，目录按完整路径段匹配。差异清单编码超过 32 KiB 时回执保留数量，所有带路径的知识进入待复核状态。两项操作都不会改动原目录或授权对外写入。
+
+用下列命令查看待审批项。先核对 `verification`、`outcome`、`acceptance` 与 `result`。保留这次读取到的 `board`，避免批准查看后发生变动的工单。
+
+```bash
+board=$(demo_work '{"action":"list"}')
+jq '.orders[] | select(.state=="SUBMITTED" and .integration.verification.passed==true)' <<<"$board"
+goal='替换为要批准的目标工单编号'
+approval=$(jq -ce --arg id "$goal" '
+  . as $b | .orders[] | select(.id==$id and .state=="SUBMITTED" and .integration.verification.passed==true)
+  | {action:"version.promote",request_id:("approve-"+.integration.id),
+     expected_instance:$b.instance,version:$b.version,revision:$b.project_version.revision,
+     id,order_version:.version,integration_id:.integration.id,
+     snapshot_id:.integration.snapshot_id,verification_run:.integration.verification.run,
+     note:"已核对本轮回归结果，批准晋升"}' <<<"$board")
+demo_work "$approval"
+```
+
+响应丢失时，原样重发 `approval`。同一请求不会重复晋升。用 `version.list` 逆序查看最近 50 个版本，下一页把返回的 `next` 作为 `before`。用 `version.get` 核对完整回执。下面示例恢复到先前的版本 2，要求当前版本大于 2。操作会追加新的恢复记录，原记录和快照不变。恢复到导入基线不会产生验收资格。
+
+```bash
+demo_work '{"action":"version.list"}'
+prior=$(demo_work '{"action":"version.get","revision":2}')
+board=$(demo_work '{"action":"list"}')
+jq '{project_version,instance}' <<<"$board"
+jq '{revision,snapshot_id,root,approved_revision}' <<<"$prior"
+recovery=$(jq -ce --argjson old "$prior" '
+  select(.instance==$old.uid and .project_version.revision>$old.revision)
+  | {action:"version.restore",request_id:("restore-"+(.project_version.revision|tostring)+"-to-2"),
+     expected_instance:.instance,version,revision:.project_version.revision,
+     target_revision:$old.revision,snapshot_id:$old.snapshot_id,note:"回到复核过的版本 2"}' <<<"$board")
+demo_work "$recovery"
+```
+
+[验收测试](../tests/work_queue/projects.rs)覆盖并行目标重测、验证失败、换人、修订、中断回滚、重启重放和跨项目修复回执。跨项目问题仍需[接收方复验](project-knowledge.zh-CN.md)。
+
+2026-12-19 通过真实 Codex 0.179.0、DSH 0.2.2-rc.5 和 Pi 1.10.0 CLI 接入本机模拟模型。两次编辑同一路径并解决冲突后，独立成员用原生工具验证合成内容，三个宿主都完成了晋升、重启后重放原请求和追加恢复记录。另用模拟宿主让三个项目共享九个席位。九个并行目标经历 190 次执行、18 次冲突处理和 234 步合成。两次重启后核对九份晋升回执和全部 81 条成果路径，未发现重复晋升或丢失修改。
+
+用写入版本 12 生成一份未验证的旧候选，升级到写入版本 13 后仍可查询旧记录，直接晋升被拒绝。退回后新建验证单，通过后使用上面的命令演练晋升和恢复。读取快照期间及事务提交后共用 `SIGKILL` 中断测试守护进程五次。重启后按原请求重放，最终有一次晋升、两次恢复，数据库完整性和外键检查均通过。
+
+同日 Linux 持久磁盘实测，一万个小文件和 8 MiB 二进制样本导入及建队用时 5.62 秒。三处改动含一处冲突，11 次执行、5 步合成、独立验证和晋升共用 155.57 秒，快照目录文件逻辑大小净增 115,804 字节。另行还原并独立复算摘要，再追加恢复到导入基线的记录，累计用时 165.19 秒。原工程摘要不变。时间仅代表本次样本。
+
 ## 从旧 Hub 迁移
 
 旧项目不会自动切换。先用配套的状态、托管数据和记忆目录副本演练，关闭原副本以外的写入进程。迁移适用于没有常驻成员的项目。仍在使用常驻团队的项目可继续用旧流程。所有步骤只通过本机管理套接字开放。

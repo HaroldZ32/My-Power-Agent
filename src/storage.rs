@@ -221,6 +221,7 @@ impl Report {
             ("retained_snapshot_runs","snapshot_runs","SELECT count(*) FROM snapshot_runs WHERE phase='retained'"),
             ("pending_compositions","snapshot_compositions","SELECT count(*) FROM snapshot_compositions WHERE state IN ('queued','building','conflict','failed')"),
             ("conflict_orders","snapshot_resolutions","SELECT count(*) FROM snapshot_resolutions"),
+            ("version_receipts","snapshot_versions","SELECT count(*) FROM snapshot_versions"),
             ("snapshot_projects","snapshot_projects","SELECT count(*) FROM snapshot_projects"),
             ("pending_baselines","snapshot_imports","SELECT count(*) FROM snapshot_imports WHERE state='pending'"),
             (

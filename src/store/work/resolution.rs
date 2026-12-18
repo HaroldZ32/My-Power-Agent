@@ -104,7 +104,7 @@ pub(super) fn open(
             .ok_or_else(|| Error::Conflict("missing_resolver".into()))?
     };
     let mut left = if step == 0 {
-        json!({"snapshot_id":row["output"],"revision":plan["revision"],"outcome":"Current project version"})
+        promotion::side(db, uid, plan)?
     } else {
         side(b, &plan["members"][step - 1], &row["output"])?
     };
@@ -259,14 +259,18 @@ pub(super) fn inherit(db: &Connection, b: &Board, uid: &str, plan: &Value) -> Re
 }
 
 pub(super) fn superseded(b: &Board, o: &Order) -> Result<bool> {
-    let Some(ctx) = &o.resolution else {
+    let (ctx, key) = if let Some(ctx) = &o.integration_check {
+        (ctx, "check_id")
+    } else if let Some(ctx) = &o.resolution {
+        (ctx, "order_id")
+    } else {
         return Ok(false);
     };
     let target = &b.orders[b.index(field(ctx, "target")?)?];
     Ok(target
         .integration
         .as_ref()
-        .is_none_or(|g| g["id"] != ctx["composition"] || g["order_id"] != o.id))
+        .is_none_or(|g| g["id"] != ctx["composition"] || g[key] != o.id))
 }
 
 pub(super) fn retire(b: &mut Board) -> Result<()> {
@@ -282,7 +286,12 @@ pub(super) fn retire(b: &mut Board) -> Result<()> {
         }
         let o = &mut b.orders[i];
         o.state = "CANCELLED".into();
-        o.note = "superseded_conflict_order".into();
+        o.note = if o.integration_check.is_some() {
+            "superseded_integration_check"
+        } else {
+            "superseded_conflict_order"
+        }
+        .into();
         o.version += 1;
     }
     Ok(())

@@ -705,3 +705,362 @@ fn snapshot_composition_requires_provenance_and_releases_the_scheduler() {
         0
     );
 }
+
+// Use the same daemon and filesystem fixtures as the Run and composition tests.
+// Both approvals and restarts go through the public control plane.
+mod promotion {
+    use rusqlite::Connection;
+    use serde_json::{json, Value};
+    use std::fs;
+    use std::io::{BufRead, BufReader};
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    use std::path::{Path, PathBuf};
+    use std::process::{Child, Command, Stdio};
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+    include!("../fixtures/daemon.rs");
+    include!("../fixtures/snapshot_project.rs");
+
+    const VERIFY: &str = r#"    if info["is_leader"]:
+        children=[o for o in call("project_plan",action="queue")["orders"] if o["parent"]==job["id"]]
+        if not children:
+            key=job["outcome"]
+            return wait(create(key,write_paths=["src/"+key]))
+        actions=[dict(action="accept",id=o["id"],note="reviewed") for o in children if o["state"]=="SUBMITTED"]
+        if job.get("integration"):
+            g=job["integration"]
+            if g["state"]=="conflict":return wait(*actions)
+            assert g["state"]=="ready" and snap["input"]==g["snapshot_id"]
+            test=next(o for o in children if o["id"]==g["check_id"])
+            assert test["integration_check"]["snapshot_id"]==snap["input"]
+            if test["state"] not in ("ACCEPTED","SUBMITTED"):return wait()
+            if not test["integration_check"]["passed"]:return wait()
+            return dict(action="submit",actions=actions,integration_id=g["id"],evidence="peer reviewed",
+                project_handoff=dict(progress="tested",remaining="approve",verify="combined suite"))
+        if children[0]["state"] not in ("ACCEPTED","SUBMITTED"):return wait()
+        return dict(wait(*actions),integrate=dict(orders=[children[0]["id"]],verifier="63",checks="combined suite"))
+    if job.get("resolution"):
+        resolution=job["resolution"]
+        assert resolution["left"]["outcome"]=="left" and resolution["left"]["revision"]==2
+        assert resolution["left"]["order_id"]!=job["parent"]
+        sides=call("project_snapshot",action="conflict",path="src/data")
+        assert sides["left"]["text"]=="left" and sides["right"]["text"]=="right"
+        Path("src/data").write_text("both")
+        return dict(action="submit",evidence="combined")
+    if job.get("integration_check"):
+        test=job["integration_check"]
+        assert job["owner"]=="63" and not snap["write_paths"] and snap["input"]==test["snapshot_id"]
+        assert job["acceptance"]=="combined suite" and not Path("target").exists()
+        Path("target").mkdir()
+        if snap["revision"]==2 and Path("src/data").read_text()!="old":
+            assert Path("src/data").read_text()=="both"
+            return dict(action="submit",passed=True,evidence="tested resolution")
+        files=sorted(p.name for p in Path("src").iterdir() if p.name in ("a","b","bad"))
+        result=subprocess.run([sys.executable,"-c","from pathlib import Path; assert not Path('src/bad').exists()"])
+        return dict(action="submit",passed=result.returncode==0,evidence="tested "+",".join(files))
+    Path("src",job["scope"]).write_text(job["scope"])
+    return dict(action="submit",evidence="unit tests passed")"#;
+
+    fn submitted(p: &TestProject, n: usize) -> Value {
+        let b = p.until(|b| {
+            b["orders"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|o| o["state"] == "FAILED")
+                || b["orders"][n]["state"] == "SUBMITTED"
+        });
+        assert_eq!(b["orders"][n]["state"], "SUBMITTED", "{b}");
+        b
+    }
+
+    fn approve(b: &Value, n: usize) -> Value {
+        let o = &b["orders"][n];
+        let g = &o["integration"];
+        json!({"action":"version.promote","id":o["id"],"expected_instance":b["instance"],
+           "integration_id":g["id"],"snapshot_id":g["snapshot_id"],"revision":b["project_version"]["revision"],
+           "order_version":o["version"],"verification_run":g["verification"]["run"],
+           "version":b["version"],"request_id":format!("approve-{}",o["id"]),"note":"verified and approved"})
+    }
+
+    fn reject(p: &TestProject, r: &Value) {
+        let ws = &p.ws;
+        let out = run_cli(
+            MPA_PROJECT_BIN,
+            &ws.state_dir(),
+            &ws.memory_dir(),
+            &ws.data_dir(),
+            &["work", "--name", "snap", &r.to_string()],
+            Some(&p.path),
+        );
+        assert!(
+            !out.status.success(),
+            "unexpectedly approved {r}: {}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+    }
+
+    #[test]
+    fn parallel_versions_retest_on_new_head_and_restore_with_a_new_receipt() {
+        let p = TestProject::new();
+        p.assignment(VERIFY);
+        let mut daemon = p.start();
+        p.setup("a");
+        p.join("63");
+        p.write(json!({"action":"create","outcome":"b","scope":"second","write_paths":["src"],"acceptance":"verified"}));
+        p.write(json!({"action":"automatic","on":true}));
+        submitted(&p, 0);
+        submitted(&p, 1);
+        p.write(json!({"action":"automatic","on":false}));
+        let mut entry = super::payment();
+        entry["paths"] = json!(["src"]);
+        let doc = p.write(json!({"action":"knowledge.seed","entry":entry}));
+        let board = p.board();
+        let a = approve(&board, 0);
+        let mut stale = approve(&board, 1);
+        let db = p.db();
+        db.execute_batch(
+            "CREATE TRIGGER stop_version BEFORE INSERT ON snapshot_versions WHEN new.revision=2
+            BEGIN SELECT RAISE(ABORT,'injected failure'); END;",
+        )
+        .unwrap();
+        reject(&p, &a);
+        assert_eq!(p.board(), board);
+        db.execute("DROP TRIGGER stop_version", []).unwrap();
+        drop(db);
+        let first = std::thread::scope(|scope| {
+            let one = scope.spawn(|| p.work(a.clone()));
+            let two = p.work(a.clone());
+            assert_eq!(one.join().unwrap(), two);
+            two
+        });
+        assert_eq!(first["revision"], 2);
+        assert_eq!(first["snapshot_id"], a["snapshot_id"]);
+        assert_eq!(first["verification"]["evidence"], "tested a");
+        assert_eq!(first["changed_paths"], json!(["src/a"]));
+        assert_eq!(
+            board["orders"][0]["handover"]["integration"]["snapshot_id"],
+            a["snapshot_id"]
+        );
+        assert_eq!(
+            p.work(json!({"action":"knowledge.get","id":doc["id"],"state":"NEEDS_REVIEW"}))
+                ["items"][0]["state"],
+            "NEEDS_REVIEW"
+        );
+        assert_eq!(p.board()["orders"][1]["state"], "READY");
+        daemon.stop();
+        let _daemon = p.start();
+        assert_eq!(p.work(a.clone()), first);
+        stale["version"] = p.board()["version"].clone();
+        reject(&p, &stale);
+        p.write(json!({"action":"automatic","on":true}));
+        let fresh = submitted(&p, 1);
+        let b = approve(&fresh, 1);
+        assert_ne!(b["verification_run"], stale["verification_run"]);
+        assert_ne!(b["snapshot_id"], stale["snapshot_id"]);
+        let mut replay = b.clone();
+        replay["verification_run"] = stale["verification_run"].clone();
+        reject(&p, &replay);
+        let second = p.work(b);
+        assert_eq!(second["revision"], 3);
+        assert_eq!(second["verification"]["evidence"], "tested a,b");
+        assert_eq!(second["changed_paths"], json!(["src/b"]));
+        let restore = json!({"action":"version.restore","revision":3,"target_revision":2,"snapshot_id":first["snapshot_id"],
+              "version":second["version"],"expected_instance":board["instance"],"note":"return to approved v2","request_id":"rollback"});
+        let back = p.work(restore.clone());
+        assert_eq!(back["revision"], 4);
+        assert_eq!(back["snapshot_id"], first["snapshot_id"]);
+        assert_eq!(back["changed_paths"], json!(["src/b"]));
+        assert_eq!(p.work(restore), back);
+        assert_eq!(p.work(json!({"action":"version.get","revision":3})), second);
+        assert_eq!(
+            p.work(json!({"action":"version.list"}))["items"]
+                .as_array()
+                .unwrap()
+                .len(),
+            4
+        );
+        assert_eq!(p.board()["project_version"]["revision"], 4);
+        assert!(!p.source.join("src/a").exists());
+    }
+
+    #[test]
+    fn overlapping_goals_resolve_against_the_promoted_revision_before_retesting() {
+        let p = TestProject::new();
+        p.assignment(
+            &VERIFY
+                .replace("\"src/\"+key", "\"src/data\"")
+                .replace("Path(\"src\",job[\"scope\"])", "Path(\"src/data\")"),
+        );
+        let _daemon = p.start();
+        p.setup("left");
+        p.join("63");
+        p.write(json!({"action":"create","outcome":"right","scope":"second","write_paths":["src"],"acceptance":"verified"}));
+        p.write(json!({"action":"automatic","on":true}));
+        submitted(&p, 0);
+        submitted(&p, 1);
+        let b = p.board();
+        let earlier = approve(&b, 1);
+        p.work(approve(&b, 0));
+        let fresh = submitted(&p, 1);
+        let new = approve(&fresh, 1);
+        let g = p.work(json!({"action":"integration.get","id":new["integration_id"]}));
+        assert_eq!(g["resolutions"].as_array().unwrap().len(), 1);
+        assert_ne!(earlier["verification_run"], new["verification_run"]);
+        let receipt = p.work(new);
+        assert_eq!(receipt["verification"]["evidence"], "tested resolution");
+        assert_eq!(receipt["revision"], 3);
+    }
+
+    #[test]
+    fn approval_fails_closed_without_the_leaders_record_of_the_verified_run() {
+        let p = TestProject::new();
+        p.assignment(VERIFY);
+        let _daemon = p.start();
+        p.setup("a");
+        p.join("63");
+        p.write(json!({"action":"automatic","on":true}));
+        let b = submitted(&p, 0);
+        let run = b["orders"][0]["delivery_run"].as_str().unwrap();
+        p.db()
+            .execute(
+                "UPDATE snapshot_runs SET claim=json_remove(claim,'$.reviews') WHERE run=?",
+                [run],
+            )
+            .unwrap();
+        reject(&p, &approve(&b, 0));
+        assert_eq!(p.board()["project_version"]["revision"], 1);
+    }
+
+    #[test]
+    fn snapshot_repair_receipt_requires_the_promoted_order_and_digest() {
+        let p = TestProject::new();
+        p.assignment(VERIFY);
+        let _daemon = p.start();
+        p.setup("a");
+        p.join("63");
+        let mut import = json!({"action":"preview_import","project":"caller","location":p.ws.repo_dir("caller")});
+        let digest = p.cli(MPA_PROJECT_BIN, &["snapshots", &import.to_string()])["digest"].clone();
+        import["action"] = json!("import");
+        import["request_id"] = json!("import-caller");
+        import["digest"] = digest;
+        p.cli(MPA_PROJECT_BIN, &["snapshots", &import.to_string()]);
+        let caller = |mut request: Value| {
+            let version = p.cli(
+                MPA_PROJECT_BIN,
+                &["work", "--name", "caller", r#"{"action":"list"}"#],
+            )["version"]
+                .clone();
+            request["request_id"] = json!(format!("caller-{version}"));
+            request["version"] = version;
+            p.cli(
+                MPA_PROJECT_BIN,
+                &["work", "--name", "caller", &request.to_string()],
+            )
+        };
+        let link = caller(
+            json!({"action":"relation.grant","provider":"snap","module":"login","applies_to":"v1",
+            "permissions":["report","receipt","contract"],"expires_ms":4102444800000_i64}),
+        );
+        let issue = caller(super::report(&link["id"], json!([])));
+        let mut bind = super::command(&issue, "bind");
+        bind["goal"] = p.board()["orders"][0]["id"].clone();
+        let fixing = p.write(bind);
+        p.write(json!({"action":"automatic","on":true}));
+        let receipt = p.work(approve(&submitted(&p, 0), 0));
+        let mut deliver = super::command(&fixing, "deliver");
+        deliver["release"] = json!("v1.2");
+        deliver["tests"] = json!("regression");
+        deliver["snapshot_id"] = receipt["snapshot_id"].clone();
+        deliver["revision"] = receipt["revision"].clone();
+        deliver["version"] = receipt["version"].clone();
+        deliver["request_id"] = json!("offer");
+        deliver["digest"] = json!("wrong");
+        reject(&p, &deliver);
+        deliver["digest"] = receipt["root"].clone();
+        let pending = p.work(deliver);
+        assert_eq!(pending["state"], "AWAITING_VERSION");
+        assert_eq!(pending["release"]["snapshot_id"], receipt["snapshot_id"]);
+        assert_eq!(pending["release"]["revision"], 2);
+        assert!(pending["release"]["verification"].is_null());
+    }
+
+    #[test]
+    fn previously_submitted_unverified_composition_requires_a_new_check() {
+        let p = TestProject::new();
+        let script = VERIFY
+            .replace(",verifier=\"63\",checks=\"combined suite\"", "")
+            .replace(
+                "test=next(o for o in children if o[\"id\"]==g[\"check_id\"])",
+                "return dict(action='submit',integration_id=g['id'],evidence='not checked')",
+            );
+        p.assignment(&script);
+        let _daemon = p.start();
+        p.init("a");
+        let board = submitted(&p, 0);
+        let mut approval = approve(&board, 0);
+        approval["verification_run"] = board["orders"][1]["delivery_run"].clone();
+        reject(&p, &approval);
+        reject(
+            &p,
+            &json!({"action":"accept","id":approval["id"],"version":board["version"],"request_id":"plain","note":"bypass"}),
+        );
+        assert_eq!(p.board()["project_version"]["revision"], 1);
+    }
+
+    #[test]
+    fn failed_combined_test_cannot_be_accepted_or_promoted() {
+        let p = TestProject::new();
+        p.assignment(VERIFY);
+        let _daemon = p.start();
+        p.setup("bad");
+        p.join("63");
+        p.write(json!({"action":"automatic","on":true}));
+        let b = p.until(|b| {
+            b["orders"][0]["state"] == "FAILED"
+                || b["orders"][2]["state"] == "SUBMITTED" && b["orders"][0]["state"] == "WAITING"
+        });
+        let check = &b["orders"][2];
+        assert_eq!(check["integration_check"]["passed"], false, "{b}");
+        assert_eq!(check["result"], "tested bad");
+        reject(
+            &p,
+            &json!({"action":"accept","id":check["id"],"version":b["version"],"note":"override","request_id":"override"}),
+        );
+        reject(&p, &approve(&b, 0));
+        assert_eq!(p.board()["project_version"]["revision"], 1);
+        assert_eq!(
+            p.work(json!({"action":"snapshot.run","run":check["delivery_run"]}))["claim"]["input"],
+            b["orders"][0]["integration"]["snapshot_id"]
+        );
+    }
+
+    #[test]
+    fn leader_replacement_or_revision_invalidates_an_outstanding_approval() {
+        for change in ["leader", "revise"] {
+            let p = TestProject::new();
+            p.assignment(VERIFY);
+            let _daemon = p.start();
+            p.setup("a");
+            p.join("63");
+            p.join("64");
+            p.write(json!({"action":"automatic","on":true}));
+            submitted(&p, 0);
+            p.write(json!({"action":"automatic","on":false}));
+            let mut r = approve(&p.board(), 0);
+            let goal = r["id"].clone();
+            p.write(json!({"action":change,"agent":"64","id":goal,"outcome":"different","acceptance":"again"}));
+            let b = p.board();
+            r["version"] = b["version"].clone();
+            r["order_version"] = b["orders"][0]["version"].clone();
+            reject(&p, &r);
+            assert_eq!(b["orders"][0]["state"], "READY");
+            assert_eq!(b["project_version"]["revision"], 1);
+            assert_eq!(
+                p.work(json!({"action":"integration.get","id":r["integration_id"]}))["state"],
+                "stale"
+            );
+        }
+    }
+}

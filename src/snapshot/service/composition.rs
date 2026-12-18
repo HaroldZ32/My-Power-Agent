@@ -167,3 +167,37 @@ impl SnapshotStore<'_> {
         Ok(result)
     }
 }
+
+impl ControlPlaneHandle {
+    /// Verify bytes away from the mailbox worker. The final operation repeats
+    /// authorization, selection and baseline checks in the write transaction.
+    pub(crate) async fn update_version(&self, project: &str, request: &Value) -> Result<Value> {
+        let _reader = self.snapshot_lock.read().await;
+        let store = SnapshotStore::open(self, project.into()).await?;
+        let op = |proof| Op::Version {
+            request: request.clone(),
+            proof,
+        };
+        let plan = store.op(op(None)).await?;
+        if let Some(receipt) = plan.get("replay") {
+            return Ok(receipt.clone());
+        }
+        let from = text(&plan["from"])?.to_owned();
+        let to = text(&plan["to"])?.to_owned();
+        let old = store.read(&from).await?;
+        let new = store.read(&to).await?;
+        let (proof, archive) = blocking(move || {
+            let proof = crate::snapshot::VersionProof {
+                from,
+                to,
+                from_root: old.root()?,
+                to_root: new.root()?,
+                paths: old.diff(&new),
+            };
+            Ok((proof, new))
+        })
+        .await?;
+        import::verify_restore(archive, store.dir.clone()).await?;
+        store.op(op(Some(Box::new(proof)))).await
+    }
+}

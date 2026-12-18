@@ -244,6 +244,11 @@ impl Store {
             tx.commit()?;
             return Ok(out);
         }
+        if let Op::Version { request, proof } = op {
+            let out = promotion::execute(&tx, &project, &uid, &request, proof.as_deref())?;
+            tx.commit()?;
+            return Ok(out);
+        }
         if let Op::Compose { id, step, result } = op {
             let p = Self::query_project(&tx, &project)?
                 .ok_or_else(|| Error::NotFound("project_not_found".into()))?;
@@ -254,7 +259,12 @@ impl Store {
         let notify = matches!(op, Op::Publish(_) | Op::Collected(_));
         let value = match op {
             Op::Run(run, action) => runs::execute(&tx, &uid, &run, action)?,
-            Op::Scope | Op::Unfinished | Op::Import(_) | Op::Migration(_) | Op::Compose { .. } => {
+            Op::Scope
+            | Op::Unfinished
+            | Op::Import(_)
+            | Op::Migration(_)
+            | Op::Compose { .. }
+            | Op::Version { .. } => {
                 unreachable!()
             }
             Op::Record(id) => json!(record(&tx, &uid, &id)?),

@@ -123,7 +123,11 @@ fn selection(b: &Board, target: &Order, kind: &str, selected: &[String]) -> Resu
         }
         let i = b.index(id)?;
         let o = &b.orders[i];
-        if o.parent.as_deref() != parent || id == &target.id || o.resolution.is_some() {
+        if o.parent.as_deref() != parent
+            || id == &target.id
+            || o.resolution.is_some()
+            || o.integration_check.is_some()
+        {
             return invalid("wrong_parent");
         }
         if expanded {
@@ -189,7 +193,7 @@ fn enqueue(
     i: usize,
     kind: &str,
     selected: Vec<String>,
-    resolver: Option<&str>,
+    options: &Value,
 ) -> Result<Value> {
     let uid = knowledge::uid(db, &p.name)?;
     let target = &b.orders[i];
@@ -207,7 +211,8 @@ fn enqueue(
         .collect::<Result<Vec<_>>>()?;
     let id = mint_random_hex(16)?;
     let mut plan = json!({"target":target.id,"version":target.version,"owner":target.owner,
-        "leader":b.leader,"kind":kind,"baseline":head,"revision":revision,"selected":selected,"members":members,"resolver":resolver});
+        "leader":b.leader,"kind":kind,"baseline":head,"revision":revision,"selected":selected,"members":members,
+        "resolver":options["resolver"],"verifier":options["verifier"],"checks":options["checks"]});
     snapshots::pin(db, &uid, &head, "composition", &id)?;
     let inherited = resolution::inherit(db, b, &uid, &plan)?;
     for item in members.iter().chain(&inherited) {
@@ -232,7 +237,7 @@ pub(super) fn dependencies(
 ) -> Result<Value> {
     let selected = b.orders[i].depends_on.clone();
     db.execute_batch("SAVEPOINT compose_dependencies")?;
-    match enqueue(db, p, b, i, "dependency", selected, None) {
+    match enqueue(db, p, b, i, "dependency", selected, &Value::Null) {
         Ok(row) => {
             db.execute_batch("RELEASE compose_dependencies")?;
             claim(db, &p.name, row)
@@ -290,13 +295,16 @@ pub(super) fn current(db: &Connection, b: &Board, o: &Order, row: &Value) -> Res
     // and issue gates still apply on every claim. Goal selections, on the
     // other hand, always require the original selecting Leader.
     let input = plan["kind"] == "dependency" && row["state"] == "ready";
-    if !same
+    if (!same && !input)
         || (!input
             && (plan["leader"] != json!(b.leader)
                 || o.owner != plan["owner"]
                 || !o.issues.is_empty()
                 || o.hold
                 || o.approval
+                || o.integration.as_ref().is_some_and(|g| {
+                    g.get("submission_version").is_some() && g["submission_version"] != o.version
+                })
                 || !b.seats.contains_key(&o.owner)))
         || matches!(o.state.as_str(), "CANCELLED" | "ACCEPTED")
         || o.integration
@@ -305,6 +313,27 @@ pub(super) fn current(db: &Connection, b: &Board, o: &Order, row: &Value) -> Res
         || o.id != plan["target"]
     {
         return Ok(false);
+    }
+    if let Some(verifier) = plan["verifier"].as_str() {
+        if !b.seats.contains_key(verifier) || b.leader(verifier) {
+            return Ok(false);
+        }
+        if row["state"] == "ready" {
+            let Some(check_id) = o.integration.as_ref().and_then(|g| g["check_id"].as_str()) else {
+                return Ok(false);
+            };
+            let check = &b.orders[b.index(check_id)?];
+            if check.owner != verifier
+                || check.state == "CANCELLED"
+                || !check.issues.is_empty()
+                || check.snapshot_base.as_deref() != row["output"].as_str()
+                || check.integration_check.as_ref().is_none_or(|c| {
+                    c["composition"] != row["id"] || c["snapshot_id"] != row["output"]
+                })
+            {
+                return Ok(false);
+            }
+        }
     }
     for src in plan["members"]
         .as_array()
@@ -362,6 +391,11 @@ pub(super) fn detach(db: &Connection, uid: &str, o: &mut Order) -> Result<()> {
             "UPDATE snapshot_compositions SET state='stale' WHERE uid=? AND id=?",
             params![uid, field(&g, "id")?],
         )?;
+        if o.run.is_some() {
+            // Let Finish release the execution and retain its old evidence.
+            o.integration = Some(json!({"id":g["id"],"kind":g["kind"],"state":"stale"}));
+            return Ok(());
+        }
         if !matches!(o.state.as_str(), "CANCELLED" | "ACCEPTED") {
             if o.state == "SUBMITTED" || o.state == "WAITING" && g["kind"] == "goal" {
                 o.state = "READY".into();
@@ -369,6 +403,7 @@ pub(super) fn detach(db: &Connection, uid: &str, o: &mut Order) -> Result<()> {
             o.snapshot_base = None;
             o.snapshot_id = None;
             o.artifact_id = None;
+            o.handover = None;
             o.result = None;
             o.delivery_run = None;
             o.version += 1;
@@ -426,21 +461,31 @@ pub(super) fn complete(
             || req.as_object().is_none_or(|fields| {
                 fields
                     .keys()
-                    .any(|k| !matches!(k.as_str(), "orders" | "resolver"))
+                    .any(|k| !matches!(k.as_str(), "orders" | "resolver" | "verifier" | "checks"))
             })
         {
             return invalid("invalid_integration_request");
         }
         let selected = serde_json::from_value(req["orders"].clone())
             .map_err(|_| Error::Request("invalid_integration_selection".into()))?;
-        let resolver = req
-            .get("resolver")
-            .map(|_| field(req, "resolver"))
-            .transpose()?;
-        if resolver.is_some_and(|id| b.leader(id) || !b.seats.contains_key(id)) {
-            return invalid("invalid_member");
+        for key in ["resolver", "verifier"] {
+            if req.get(key).is_some() {
+                let member = field(req, key)?;
+                if b.leader(member) || !b.seats.contains_key(member) {
+                    return invalid("invalid_member");
+                }
+            }
         }
-        enqueue(db, p, b, i, "goal", selected, resolver)?;
+        if req.get("verifier").is_some() || req.get("checks").is_some() {
+            field(req, "verifier")?;
+            field(req, "checks")?;
+        }
+        if o.integration.is_some() {
+            detach(db, &knowledge::uid(db, &p.name)?, &mut b.orders[i])?;
+            b.orders[i].state = "WAITING".into();
+            resolution::retire(b)?;
+        }
+        enqueue(db, p, b, i, "goal", selected, req)?;
     } else if citation.is_some()
         || (reply["action"] == "submit"
             && o.integration.as_ref().is_some_and(|g| g["kind"] == "goal"))
@@ -459,6 +504,22 @@ pub(super) fn complete(
         let input = o.snapshot_base.as_deref().unwrap_or_default();
         if output.parents != [input] || output.root != snapshots::record(db, &uid, input)?.root {
             return conflict("integration_delivery_mismatch");
+        }
+        if o.integration
+            .as_ref()
+            .is_some_and(|g| g["check_id"].is_string())
+        {
+            let review_run = output
+                .source
+                .run
+                .as_deref()
+                .ok_or_else(|| Error::Conflict("missing_goal_run".into()))?;
+            let proof = promotion::verify(db, &uid, b, o, &runs::inspect(db, &uid, review_run)?)?;
+            let version = o.version;
+            if let Some(g) = &mut b.orders[i].integration {
+                g["verification"] = proof;
+                g["submission_version"] = json!(version);
+            }
         }
     }
     Ok(())
@@ -493,6 +554,9 @@ pub(super) fn finish(
     result: CompositionResult,
 ) -> Result<ControlOutcome> {
     let row = inspect(db, uid, id)?;
+    if row["state"] == "stale" {
+        return Ok(ControlOutcome::plain(json!({"state":"stale"})));
+    }
     if row["state"] != "building" || row["step"] != step {
         return conflict("stale_integration");
     }
@@ -504,7 +568,7 @@ pub(super) fn finish(
     let mut output = field(&row, "output")?.to_owned();
     let mut progress = step;
     let mut detail = json!({"target_version":resolution::version(&row)});
-    let state = if o.version != resolution::version(&row) || !current(db, &b, o, &row)? {
+    let mut state = if o.version != resolution::version(&row) || !current(db, &b, o, &row)? {
         "stale"
     } else {
         match result {
@@ -540,6 +604,18 @@ pub(super) fn finish(
             }
         }
     };
+    if state == "ready" && plan["verifier"].is_string() {
+        match promotion::delegate(&mut b, &row, &output) {
+            Ok(check) => detail["check_id"] = json!(check),
+            Err(err @ Error::Storage(_)) => return Err(err),
+            Err(err) => {
+                detail["reason"] = json!(err.code());
+                output = field(&row, "output")?.to_owned();
+                progress = step;
+                state = "failed";
+            }
+        }
+    }
     db.execute(
         "UPDATE snapshot_compositions SET state=?,step=?,output=?,detail=? WHERE id=?",
         params![state, progress as i64, output, detail.to_string(), id],
@@ -559,6 +635,11 @@ pub(super) fn finish(
     }
     if state == "ready" {
         group["snapshot_id"] = json!(output);
+        group["revision"] = plan["revision"].clone();
+        if detail["check_id"].is_string() {
+            group["check_id"] = detail["check_id"].clone();
+            o.state = "WAITING".into();
+        }
         o.snapshot_base = Some(output);
         o.snapshot_id = None;
         o.artifact_id = None;
@@ -568,7 +649,7 @@ pub(super) fn finish(
     } else {
         o.integration = Some(group.clone());
     }
-    if matches!(state, "ready" | "stale") && plan["kind"] == "goal" {
+    if matches!(state, "ready" | "stale") && plan["kind"] == "goal" && group["check_id"].is_null() {
         b.wake_parent(target);
     }
     b.version += 1;

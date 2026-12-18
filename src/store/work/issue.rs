@@ -98,7 +98,11 @@ pub(super) fn verification(db: &Connection, project: &str, o: &Order) -> Result<
     };
     let scope = uid(db, project)?;
     let v = load(db, field(reference, "issue")?, &scope)?;
-    if v["state"] != "VERIFYING" || v["round"] != reference["round"] || v["verification"] != o.id {
+    if v["state"] != "VERIFYING"
+        || v["round"] != reference["round"]
+        || v["verification"] != o.id
+        || implementer(&v, &o.owner)
+    {
         return Ok(None);
     }
     match authorized(db, &v) {
@@ -110,6 +114,12 @@ pub(super) fn verification(db: &Connection, project: &str, o: &Order) -> Result<
         Err(e @ Error::Storage(_)) => Err(e),
         _ => Ok(None),
     }
+}
+
+fn implementer(v: &Value, actor: &str) -> bool {
+    v["implementers"]
+        .as_array()
+        .is_none_or(|a| a.iter().any(|id| id == actor))
 }
 
 pub(super) fn list(db: &Connection, scope: &str) -> Result<Vec<Value>> {
@@ -330,7 +340,10 @@ pub(super) fn edit(
                 if actor != "0" && !actor.starts_with("manager:") {
                     return invalid("requires_user");
                 }
-                let task = json!({"scope":v["module"],"outcome":format!("Investigate {}: {}",id,field(&v,"actual")?),"acceptance":v["expected"]});
+                let mut task = json!({"scope":v["module"],"outcome":format!("Investigate {}: {}",id,field(&v,"actual")?),"acceptance":v["expected"]});
+                if actor == "0" && p.snapshot_id.is_some() && r.get("write_paths").is_some() {
+                    task["write_paths"] = r["write_paths"].clone();
+                }
                 b.create(actor, &task)?
             } else {
                 let goal = field(r, "goal")?;
@@ -367,6 +380,17 @@ pub(super) fn edit(
             }
             v["implementers"] = json!(actors);
             v["release"] = json!({"version":field(r,"release")?,"digest":field(r,"digest")?,"tests":field(r,"tests")?,"commit":repair.commit});
+            if p.snapshot_id.is_some() && repair.commit.is_none() {
+                let receipt = promotion::approved(db, &here, r)?;
+                if receipt["order_id"] != repair.id
+                    || receipt["delivery_run"] != json!(repair.delivery_run)
+                    || receipt["root"] != r["digest"]
+                {
+                    return conflict("wrong_repair_version");
+                }
+                v["release"]["snapshot_id"] = receipt["snapshot_id"].clone();
+                v["release"]["revision"] = r["revision"].clone();
+            }
             v["state"] = json!("AWAITING_VERSION");
             let other = Store::query_project(db, field(&v, "caller")?)?
                 .ok_or_else(|| Error::NotFound("project_not_found".into()))?;
@@ -393,6 +417,12 @@ pub(super) fn edit(
                 || parent.is_some() && o.parent.as_deref() != parent
                 || o.state != "READY"
                 || o.verifying.is_some()
+                || o.snapshot_id.is_some()
+                || o.snapshot_base.is_some()
+                || o.resolution.is_some()
+                || o.integration_check.is_some()
+                || o.delivery_run.is_some()
+                || implementer(&v, &o.owner)
                 || !b.blockers(o, p).is_empty()
                 || !o.depends_on.is_empty()
             {
@@ -408,14 +438,16 @@ pub(super) fn edit(
             if parent.is_some() && o.parent.as_deref() != parent
                 || o.state != "ACCEPTED"
                 || o.owner == actor
-                || v["implementers"]
-                    .as_array()
-                    .unwrap()
-                    .contains(&json!(actor))
+                || implementer(&v, actor)
+                || implementer(&v, &o.owner)
+                || verification(db, &p.name, o)?.is_none()
             {
                 return conflict("independent_review_required");
             }
             let observed = &o.observed;
+            if p.snapshot_id.is_some() {
+                composition::member(db, &here, o)?;
+            }
             if observed["version"] != v["release"]["version"]
                 || observed["digest"] != v["release"]["digest"]
                 || observed["passed"] != (op == "issue.resolve")
