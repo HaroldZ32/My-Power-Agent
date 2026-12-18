@@ -31,34 +31,38 @@ For changes in a source checkout, use `./install.sh --from-source --no-plugins`.
 
 ## First steps
 
-Run **`mpa`** in a terminal to open the full-screen dashboard. Select **Try a sample** to practice requesting changes and accepting a delivery without an account, model calls or project changes.
+Run **`mpa`** in a terminal to open **Conversation**. Press `/` and jump to **Get started**, then select **Try a sample** to practice requesting changes and accepting a delivery without an account, model calls or project changes.
 
 | Keys | Action |
 | --- | --- |
 | ↑ ↓ / Enter | Select an item and act on it |
-| ← → / Tab | Switch between Tasks, Inbox and Team |
+| ← → / Tab | Switch between Conversation and Settings |
+| P / I | Pick or add a project / write to the secretary |
+| `/` | Jump to messages, matters, tasks, reports or team members |
 | PgUp / PgDn | Scroll long details |
 | R / L | Refresh data / switch languages |
-| Esc / Q | Cancel a dialog or return to projects / quit |
+| Esc / Q | Cancel a dialog, interrupt a model reply or return to Conversation / quit |
 
 Type paths, goals and replies directly in the input field. Enter continues, Esc cancels. Press Y to approve a confirmation dialog. Use 80 × 24 or larger for side-by-side panes. Narrow terminals stack the panes vertically.
+
+**Settings** lets you select a secretary or manager host, choose a model, open memory settings and pair project devices. Reading records works offline. Use `mpa --legacy` to switch back to the classic console. See the [shared conversation protocol](docs/conversation.zh-CN.md) for device permissions and resuming a conversation in the browser.
 
 The dashboard uses Simplified Chinese for Chinese locales and English otherwise. Use `mpa --lang en` or `mpa --lang zh` for one invocation, or add `export MPA_LANG=en` or `export MPA_LANG=zh` to your shell profile.
 
 ### Give the team a task
 
-1. Select **Add project** and enter a folder such as `~/projects/app` or `.` for the current directory. Empty folders get a Git repository. Existing repositories import committed files only.
-2. Under **Team**, select an installed AI client you have signed in to and confirm. You can add the project first and press R after installing a client.
-3. Under **Tasks**, select **New task** and describe the goal. Try “Read the README and cite the startup steps. Leave files unchanged.”
+1. Press P, select **Add project** and enter a folder such as `~/projects/app` or `.` for the current directory. Empty folders get a Git repository. Existing repositories import committed files only.
+2. Press `/` and jump to **Team**. Select an installed AI client you have signed in to and confirm. You can add the project first and press R after installing a client.
+3. Press `/` and jump to **Tasks and evidence**. Select **New task** and describe the goal. Try “Read the README and cite the startup steps. Leave files unchanged.”
 4. Review the queue, select **Enable auto-run** and press Y. **Tasks and project context go to your provider and may incur charges.** Auto-run stays on after you quit. Choose **Stop auto-run** to prevent further claims. Current tasks can finish.
 
 ## How to step in as Agent 0
 
-**Agent 0 is you.** Both `mpa` and `mpa 0` open the same dashboard. You need no separate agent or token. The leader delegates and reviews subtasks. You set goals and review deliveries. Select **Your role · Agent 0** on the home screen for guidance.
+**Agent 0 is you.** Both `mpa` and `mpa 0` open the same dashboard. You need no separate agent or token. The leader delegates and reviews subtasks. You set goals and review deliveries. Use `/` and choose **Get started** for guidance.
 
 ### Example — prioritize mobile while the team builds a home page
 
-Open **Tasks**, stop auto-run, press R to refresh and select the leader’s task. Review the goal, criteria and evidence in the detail pane. Enter shows available actions.
+Jump to **Tasks and evidence**, stop auto-run, press R to refresh and select the leader’s task. Review the goal, criteria and evidence in the detail pane. Enter shows available actions.
 
 | State | What you can do |
 | --- | --- |
@@ -73,8 +77,8 @@ Answers, changes and retries normally requeue the task. If auto-run is on, work 
 
 ### Inbox and Team
 
-- **Inbox** shows questions, reports and proposals. Select a pending question and press Enter to reply to the resident leader. Text replies grant no Git permissions. Check **Tasks** separately for deliveries.
-- **Ask assistant** calls Codex and may incur charges. Read the proposed operation before choosing approve or reject. Approval applies the operation. If you see `stale_work_version`, refresh and request a fresh proposal.
+- Use `/` and select **Questions, reports and proposals**. Select a pending question and press Enter to reply to the resident leader. Text replies grant no Git permissions. Check **Tasks and evidence** for deliveries.
+- **Ask assistant** uses the selected host or defaults to Codex and may incur charges. Read the proposed operation before choosing approve or reject. Approval applies the operation. If you see `stale_work_version`, refresh and request a fresh proposal.
 - **Team** shows on-demand team members. Projects with a resident leader offer **Message leader**. Delivery confirms a queued message. Use task actions for on-demand teams.
 
 ### Changing the original goal

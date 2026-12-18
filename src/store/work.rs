@@ -900,6 +900,11 @@ impl Store {
             return invalid("request_too_large");
         }
         let key = name(req.get("request_id"), "missing_request_id")?;
+        if let Some(instance) = req.get("expected_instance") {
+            if *instance != knowledge::uid(&tx, project)? {
+                return conflict("stale_project_instance");
+            }
+        }
         if key.starts_with("internal:") {
             return invalid("reserved_request_id");
         }

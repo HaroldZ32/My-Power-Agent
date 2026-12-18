@@ -351,3 +351,86 @@ async fn device_ids_scope_retries_and_never_grant_more_than_the_user_policy() {
     assert_eq!(board["orders"].as_array().unwrap().len(), 2);
     assert_eq!(board["automatic"], false);
 }
+
+#[tokio::test]
+async fn console_settings_are_versioned_local_and_bound_to_the_reviewed_project() {
+    let ws = TempWorkspace::new("settings");
+    let daemon = HttpDaemonProcess::spawn_serve(&ws.state_dir(), &ws.memory_dir(), &ws.data_dir());
+    let local = AdminClient::connect_unix(ws.state_dir().join(ADMIN_SOCK_FILE));
+    let profile = json!({"action":"profile","version":0,"role":"secretary",
+        "profile":{"harness":"pi","model":"sample/test"}});
+    assert!(local.conversation(profile.clone()).await.is_err());
+    let saved = local.secretary(profile.clone()).await.unwrap();
+    assert_eq!(saved["policy"]["secretary"], profile["profile"]);
+    assert!(local.secretary(profile).await.unwrap_err().contains("409"));
+    local
+        .create_project("app", &ws.repo_dir("app"), false)
+        .await
+        .unwrap();
+    let caps = local
+        .conversation(json!({"action":"capabilities","project":"app"}))
+        .await
+        .unwrap();
+    let mut bind = json!({"action":"access","project":"app","instance":caps["instance"],
+        "version":1,"enabled":true});
+    assert!(local.conversation(bind.clone()).await.is_err());
+    let policy = local.secretary(bind.clone()).await.unwrap();
+    assert_eq!(policy["version"], 2);
+    assert_eq!(policy["policy"]["secretary"], saved["policy"]["secretary"]);
+    assert!(policy["policy"]["allow"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("create")));
+    assert!(!policy["policy"]["allow"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("import")));
+    let manager = local
+        .secretary(json!({"action":"profile","version":2,"role":"manager",
+        "profile":{"harness":"dsh","model":null}}))
+        .await
+        .unwrap();
+    assert_eq!(manager["policy"]["roots"], policy["policy"]["roots"]);
+    assert_eq!(manager["policy"]["secretary"], saved["policy"]["secretary"]);
+    let bad = json!({"action":"profile","version":3,"role":"manager","profile":{"harness":"bad"}});
+    assert!(local.secretary(bad).await.is_err());
+    let swapped = json!({"action":"chat","project":"app","request_id":"wrong-host",
+        "text":"sensitive","use_host":true,"expected_policy_version":2});
+    assert!(local
+        .conversation(swapped)
+        .await
+        .unwrap_err()
+        .contains("409"));
+    let pair = json!({"action":"pair","project":"app","label":"viewer",
+        "permissions":["read"],"expected_instance":caps["instance"]});
+    let reader = device(&daemon, &local.conversation(pair.clone()).await.unwrap());
+    assert!(reader.secretary(bind.clone()).await.is_err());
+    local.delete_project("app", true).await.unwrap();
+    local
+        .create_project("app", &ws.repo_dir("other"), false)
+        .await
+        .unwrap();
+    bind["version"] = json!(3);
+    let version = local.work("app", json!({"action":"list"})).await.unwrap()["version"].clone();
+    let stale = json!({"action":"enable","request_id":"wrong-instance","version":version,
+       "expected_instance":caps["instance"]});
+    assert!(local.work("app", stale).await.unwrap_err().contains("409"));
+    for request in [
+        pair,
+        json!({"action":"chat","project":"app","request_id":"stale",
+         "text":"wrong project","expected_instance":caps["instance"]}),
+    ] {
+        assert!(local
+            .conversation(request)
+            .await
+            .unwrap_err()
+            .contains("409"));
+    }
+    assert!(local.secretary(bind).await.unwrap_err().contains("409"));
+    let status = local
+        .secretary(json!({"action":"profile","version":3,"role":"secretary","profile":null}))
+        .await
+        .unwrap();
+    assert!(status["policy"]["secretary"].is_null());
+    assert_eq!(status["policy"]["roots"], policy["policy"]["roots"]);
+}

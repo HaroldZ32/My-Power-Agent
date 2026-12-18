@@ -24,9 +24,6 @@ enum DeviceRequest {
 }
 
 fn normalize(mut input: Value) -> Result<Value, ControlError> {
-    if input.to_string().len() > 65536 {
-        return Err(invalid("request_too_large"));
-    }
     let error = || invalid("invalid_conversation_request");
     let action = input["action"].as_str().ok_or_else(error)?.to_owned();
     if matches!(
@@ -36,7 +33,10 @@ fn normalize(mut input: Value) -> Result<Value, ControlError> {
         let typed: DeviceRequest = serde_json::from_value(input).map_err(|_| error())?;
         return Ok(json!(typed));
     }
-    if matches!(action.as_str(), "configure" | "remember" | "status") {
+    if matches!(
+        action.as_str(),
+        "configure" | "profile" | "access" | "remember" | "status"
+    ) {
         return Err(error());
     }
     if action == "follow_up" {
@@ -80,10 +80,31 @@ impl ControlPlaneHandle {
 
     pub async fn conversation_request(
         &self,
-        input: Value,
+        mut input: Value,
         device: Option<String>,
     ) -> Result<Value, ControlError> {
+        if input.to_string().len() > 65536 {
+            return Err(invalid("request_too_large"));
+        }
+        let policy = input
+            .as_object_mut()
+            .and_then(|v| v.remove("expected_policy_version"));
+        let expected = input
+            .as_object_mut()
+            .and_then(|v| v.remove("expected_instance"));
         let mut req = normalize(input)?;
+        if let Some(version) = policy {
+            if !version.is_u64() || !matches!(req["action"].as_str(), Some("send" | "chat")) {
+                return Err(invalid("invalid_policy_version"));
+            }
+            req["expected_policy_version"] = version;
+        }
+        if let Some(instance) = expected {
+            if !instance.is_string() || !req["project"].is_string() {
+                return Err(invalid("invalid_project_instance"));
+            }
+            req["expected_instance"] = instance;
+        }
         let op = req["action"].as_str().unwrap().to_owned();
         let scoped = device.as_deref();
         let caller_key = scoped.and_then(|_| req.get("request_id").cloned());

@@ -338,8 +338,24 @@ impl Store {
         let device = token
             .map(|d| Device::load(&tx, d, project.as_deref()))
             .transpose()?;
+        if let Some(expected) = req
+            .as_object_mut()
+            .and_then(|v| v.remove("expected_instance"))
+        {
+            if expected != resolve(&tx, field(&req, "project")?)? {
+                return conflict("secretary_project_changed");
+            }
+        }
         if let Some(d) = &device {
             d.authorize(&tx, &mut req)?;
+        }
+        if let Some(version) = req
+            .as_object_mut()
+            .and_then(|v| v.remove("expected_policy_version"))
+        {
+            if version != Service::load(&tx)?.version {
+                return conflict("secretary_policy_changed");
+            }
         }
         let action = field(&req, "action")?.to_owned();
         if matches!(action.as_str(), "devices" | "pair" | "unpair") {

@@ -1,11 +1,13 @@
 //! Local human console. Only the human's explicit commands can select paths.
-//! Secretary responses stay on the director proposal/decision path.
+//! Scripted proposals remain on the director proposal/decision path.
 use super::*;
 
 const HUMAN_EN: &str = r#"Agent 0 is you · Local console · Reviewing tasks needs no AI account
 
-In the dashboard use ↑↓ to select, Enter to act and ← → to change tabs.
-R refreshes, Esc goes back, L switches languages and Q quits.
+Use P to choose a project. Tab switches between Conversation and Settings.
+Press / for tasks, reports and team members. I writes to the secretary.
+Use ↑↓ and Enter to act. R refreshes, L changes language and Q quits.
+Use mpa --legacy to open the classic dashboard.
 For shell commands use mpa 0 "status app". Replace app and IDs below.
   status app       Check tasks. Select a task in the dashboard to review it.
   stop app         Stop new claims. Running tasks can finish.
@@ -27,8 +29,9 @@ in your shell with its question ID. See README → Agent 0."#;
 
 const HUMAN_ZH: &str = r#"0 号指挥台 · 0 号就是你 · 查看和验收无需创建 Agent、申请令牌或配置 AI
 
-面板中用 ↑↓ 选择，回车操作，← → 切换任务、收件箱和团队。
-R 刷新，Esc 返回，L 切换语言，Q 退出。
+面板中按 P 选择项目，Tab 切换对话与配置，I 写给秘书。
+按 / 跳到工单、请示、报告和团队，用 ↑↓ 选择，回车操作。
+R 刷新，Esc 返回，L 切换语言，Q 退出。mpa --legacy 打开旧版面板。
 命令行示例  mpa 0 "status app"。以下 app 和编号请换成实际值。
   状态 app      查看任务。在面板中选中任务后按回车操作。
   停止 app      停止领取新任务，已开始的任务可以收尾。
@@ -277,11 +280,12 @@ pub(super) async fn dispatch(line: &str) -> Result<()> {
 }
 
 pub(super) async fn run(args: &[&str]) -> Result<()> {
-    if !args.is_empty() {
+    let legacy = args == ["--legacy"];
+    if !args.is_empty() && !legacy {
         return dispatch(&args.join(" ")).await;
     }
     if io::stdin().is_terminal() && io::stdout().is_terminal() {
-        return console::run().await;
+        return console::run(legacy).await;
     }
     menu::run().await
 }

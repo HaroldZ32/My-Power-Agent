@@ -1,6 +1,8 @@
 //! Full-screen human console. Selection and edits refer to one immutable inbox
 //! snapshot until the user refreshes or completes an action.
+mod conversation;
 mod view;
+use conversation::{Action, Room};
 
 use super::*;
 use crossterm::{
@@ -22,10 +24,13 @@ enum Tab {
     Tasks,
     Inbox,
     Team,
+    Conversation,
+    Settings,
 }
 
 #[derive(Clone, Copy, PartialEq)]
 enum Op {
+    Talk(Action),
     Add,
     Open(usize),
     Practice,
@@ -53,6 +58,7 @@ enum Op {
 impl Op {
     fn label(self) -> &'static str {
         match self {
+            Self::Talk(action) => action.label(),
             Self::Refresh => tr("Refresh", "刷新"),
             Self::Add => tr("Add project", "添加项目"),
             Self::Open(_) => tr("Open project", "打开项目"),
@@ -78,6 +84,7 @@ impl Op {
 
     fn prompt(self) -> Option<&'static str> {
         match self {
+            Self::Talk(action) => action.prompt(),
             Self::Add => Some(tr(
                 "Folder path · use . for the current folder",
                 "文件夹路径 · 当前目录可填 .",
@@ -171,6 +178,7 @@ impl Row {
 
 #[derive(Default)]
 struct App {
+    room: Room,
     projects: Vec<ProjectRecord>,
     project: String,
     data: Value,
@@ -192,7 +200,11 @@ fn items(value: &Value) -> &[Value] {
 
 impl App {
     fn reset(&mut self) {
-        self.rows = self.rows_for_tab();
+        self.rows = match self.tab {
+            Tab::Conversation => self.conversation_rows(),
+            Tab::Settings => self.settings_rows(),
+            other => self.legacy_rows(other),
+        };
         self.selected = self.selected.min(self.rows.len().saturating_sub(1));
         self.scroll = 0;
     }
@@ -209,7 +221,7 @@ impl App {
         self.switch(Tab::Home);
     }
 
-    async fn load_project(&mut self, client: &AdminClient, name: String, more: bool) -> Result<()> {
+    async fn get_inbox(&self, client: &AdminClient, name: &str, more: bool) -> Result<Value> {
         let mut request = json!({"action":"inbox","project":name});
         if more {
             for (key, id, cursor) in [
@@ -232,7 +244,6 @@ impl App {
         }
         data["has_more"] =
             json!(items(&data["entries"]).len() == 50 || items(&data["reports"]).len() == 50);
-        let initial = self.project != name;
         if more {
             for key in ["entries", "reports"] {
                 let mut records = items(&self.data[key]).to_vec();
@@ -240,6 +251,15 @@ impl App {
                 data[key] = Value::Array(records);
             }
         }
+        Ok(data)
+    }
+
+    async fn load_project(&mut self, client: &AdminClient, name: String, more: bool) -> Result<()> {
+        if self.two_pages() {
+            return self.load_room(client, name, more).await;
+        }
+        let initial = self.project != name;
+        let data = self.get_inbox(client, &name, more).await?;
         self.project = name;
         self.data = data;
         self.tools = detected();
@@ -272,6 +292,23 @@ impl App {
 
     fn begin(&mut self, op: Op) -> Option<(Op, String)> {
         match op {
+            Op::Talk(Action::Projects) => self.choose_project(),
+            Op::Talk(Action::Inspect) => {
+                if let Some(source) = self.selected_source() {
+                    self.dialog = Some(Dialog::Notice(format!("{source:#}")));
+                }
+            }
+            Op::Talk(Action::Jump(g)) => self.jump(g),
+            Op::Talk(Action::All) => return Some((op, String::new())),
+            Op::Talk(a) if a.hosted() && !self.room.status["policy"]["secretary"].is_object() => {
+                self.dialog = Some(Dialog::Notice(
+                    tr(
+                        "Select a secretary host in Settings first.",
+                        "请先在配置页选择秘书宿主。",
+                    )
+                    .into(),
+                ));
+            }
             Op::Practice => {
                 self.dialog = Some(Dialog::Pick(vec![Op::SampleReturn, Op::SampleAccept], 0));
             }
@@ -289,7 +326,7 @@ impl App {
                 self.reset();
             }
             Op::Help => self.scroll = 0,
-            Op::Open(_) | Op::More | Op::Memory => return Some((op, String::new())),
+            Op::Open(_) | Op::More | Op::Memory | Op::Refresh => return Some((op, String::new())),
             _ if op.prompt().is_some() => self.dialog = Some(Dialog::Write(op, Editor::default())),
             _ => self.dialog = Some(Dialog::Confirm(op, String::new())),
         }
@@ -322,9 +359,14 @@ impl App {
                 (Dialog::Pick(ops, i), Enter) => return self.begin(ops[*i]),
                 (Dialog::Write(op, editor), Enter) if !editor.text.trim().is_empty() => {
                     let value = editor.text.trim().to_owned();
-                    if matches!(op, Op::Ask | Op::Send | Op::Reply | Op::Accept | Op::Add)
-                        || self.data["board"]["automatic"] == true
-                    {
+                    let confirm = match *op {
+                        Op::Talk(action) => action.confirm_input(),
+                        _ => {
+                            matches!(op, Op::Ask | Op::Send | Op::Reply | Op::Accept | Op::Add)
+                                || self.data["board"]["automatic"] == true
+                        }
+                    };
+                    if confirm {
                         dialog = Dialog::Confirm(*op, value);
                     } else {
                         return Some((*op, value));
@@ -341,6 +383,26 @@ impl App {
         }
         match key.code {
             Char('q' | 'Q') => self.quit = true,
+            Char('p' | 'P') if self.two_pages() => self.choose_project(),
+            Char('/') if self.tab == self::Tab::Conversation => self.browse(),
+            Char('i' | 'I') if self.tab == self::Tab::Conversation => {
+                return self.begin(Op::Talk(Action::Write))
+            }
+            Esc if self.tab == self::Tab::Settings => self.switch(self::Tab::Conversation),
+            Esc if self.tab == self::Tab::Conversation => {
+                self.selected = 0;
+                self.scroll = 0;
+            }
+            Tab | BackTab | Right | Left if self.two_pages() => {
+                self.switch(if self.tab == self::Tab::Settings {
+                    self::Tab::Conversation
+                } else {
+                    self::Tab::Settings
+                });
+                if self.tab == self::Tab::Settings && self.room.status.is_null() {
+                    return Some((Op::Refresh, String::new()));
+                }
+            }
             Esc if self.tab != self::Tab::Home => self.home(),
             Char('l' | 'L') => {
                 language::toggle();
@@ -393,10 +455,15 @@ impl App {
         }
         let client = options()?.connect_client().await?;
         let name = self.project.clone();
-        let id = self.rows[self.selected].id.clone();
+        let id = self
+            .rows
+            .get(self.selected)
+            .map(|r| r.id.clone())
+            .unwrap_or_default();
         // A failed reload must never pair a newer version with stale UI data.
         let board = &mut self.data["board"].clone();
         match op {
+            Op::Talk(action) => return self.talk_action(&client, action, value).await,
             Op::Open(i) => {
                 return self
                     .load_project(&client, self.projects[i].name.clone(), false)
@@ -411,7 +478,9 @@ impl App {
             }
             Op::Join(tool) => {
                 init(&client, &name, board, tool).await?;
-                self.tab = Tab::Tasks;
+                if !self.two_pages() {
+                    self.tab = Tab::Tasks;
+                }
                 self.selected = 0;
             }
             Op::New => {
@@ -465,7 +534,9 @@ impl App {
             _ => unreachable!(),
         }
         self.load_project(&client, name, false).await?;
-        if op == Op::New {
+        if op == Op::New && self.two_pages() {
+            self.jump(conversation::Section::Orders);
+        } else if op == Op::New {
             self.selected = self.rows.len().saturating_sub(1);
         }
         self.notice = if op == Op::Start && is_host_mode_off_env() {
@@ -494,6 +565,33 @@ impl Drop for Screen {
     }
 }
 
+enum Input {
+    Terminal(Event),
+    Update,
+    Disconnected,
+}
+
+// Keep stdin in the foreground. During confirmation, do not replace the
+// snapshot or change the action under the cursor, even if a peer acts.
+async fn read_input(app: &mut App) -> io::Result<Input> {
+    let Some(stream) = app.room.stream.as_mut().filter(|_| app.dialog.is_none()) else {
+        return event::read().map(Input::Terminal);
+    };
+    loop {
+        if event::poll(Duration::ZERO)? {
+            return event::read().map(Input::Terminal);
+        }
+        tokio::select! {
+            _=tokio::time::sleep(Duration::from_millis(70))=>{},
+            next=stream.next_event()=>match next{
+                Ok(Some(e)) if e.kind=="delta"=>continue,
+                Ok(Some(_))=>return Ok(Input::Update),
+                _=>return Ok(Input::Disconnected),
+            }
+        }
+    }
+}
+
 async fn session(app: &mut App) -> io::Result<()> {
     enable_raw_mode()?;
     let _screen = Screen;
@@ -501,16 +599,24 @@ async fn session(app: &mut App) -> io::Result<()> {
     let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
     while !app.quit {
         terminal.draw(|f| app.draw(f))?;
-        let next = event::read()?;
+        let next = read_input(app).await?;
         let size = terminal.size()?;
-        if (size.width < 44 || size.height < 14)
-            && !matches!(next, Event::Key(k) if k.modifiers.contains(KeyModifiers::CONTROL) && k.code == KeyCode::Char('c'))
+        let (width, height) = if app.two_pages() { (32, 12) } else { (44, 14) };
+        if (size.width < width || size.height < height)
+            && matches!(next, Input::Terminal(_))
+            && !matches!(next, Input::Terminal(Event::Key(k)) if k.modifiers.contains(KeyModifiers::CONTROL) && k.code == KeyCode::Char('c'))
         {
             continue;
         }
         let action = match next {
-            Event::Key(k) if k.kind != KeyEventKind::Release => app.key(k),
-            Event::Paste(s) => {
+            Input::Update => Some((Op::Refresh, String::new())),
+            Input::Disconnected => {
+                app.room.stream = None;
+                app.notice = tr("Disconnected · R reconnect", "连接中断 · R 重连").into();
+                None
+            }
+            Input::Terminal(Event::Key(k)) if k.kind != KeyEventKind::Release => app.key(k),
+            Input::Terminal(Event::Paste(s)) => {
                 if let Some(Dialog::Write(_, editor)) = &mut app.dialog {
                     editor.insert(&s);
                 }
@@ -522,19 +628,25 @@ async fn session(app: &mut App) -> io::Result<()> {
             if op == Op::Memory {
                 return Ok(());
             }
-            app.notice = tr("Working…  Ctrl+C quit", "处理中…  Ctrl+C 退出").into();
+            let model = matches!(op, Op::Talk(a) if a.hosted());
+            app.notice = if model {
+                tr("Generating…  Esc interrupt", "正在生成…  Esc 中断")
+            } else {
+                tr("Working…  Ctrl+C quit", "处理中…  Ctrl+C 退出")
+            }
+            .into();
             terminal.draw(|f| app.draw(f))?;
             app.notice.clear();
             let result = {
                 let result = tokio::time::timeout(
-                    Duration::from_secs(if op == Op::Ask { 150 } else { 30 }),
+                    Duration::from_secs(if op == Op::Ask || model { 150 } else { 30 }),
                     app.execute(op, value),
                 );
                 tokio::pin!(result);
                 loop {
                     tokio::select! {
                         outcome = &mut result => break outcome,
-                        _ = tokio::time::sleep(Duration::from_millis(100)) => {
+                        _ = tokio::time::sleep(Duration::from_millis(100)), if !model => {
                             if event::poll(Duration::ZERO)? && matches!(event::read()?, Event::Key(k) if k.modifiers.contains(KeyModifiers::CONTROL) && k.code == KeyCode::Char('c')) {
                                 return Err(io::Error::new(io::ErrorKind::Interrupted, tr("Exited. Check task status before retrying.", "已退出，请在重试前核对任务状态。")));
                             }
@@ -557,16 +669,19 @@ async fn session(app: &mut App) -> io::Result<()> {
     Ok(())
 }
 
-pub(super) async fn run() -> Result<()> {
-    let mut app = App::default();
+pub(super) async fn run(legacy: bool) -> Result<()> {
+    let mut app = App {
+        tab: if legacy { Tab::Home } else { Tab::Conversation },
+        ..App::default()
+    };
     app.reset();
     if options().is_ok_and(|o| o.state_dir.exists() || o.admin_socket.is_some()) {
         match tokio::time::timeout(Duration::from_secs(8), app.refresh()).await {
             Ok(Ok(())) => {}
             _ => {
                 app.notice = tr(
-                    "Could not load projects. Press R to retry.",
-                    "项目列表暂不可用，按 R 重试。",
+                    "Press R to reconnect or use mpa --legacy.",
+                    "按 R 重新连接，旧版可用 mpa --legacy。",
                 )
                 .into()
             }
@@ -679,5 +794,29 @@ mod tests {
             term.draw(|f| app.draw(f)).unwrap();
             press(&mut app, Esc);
         }
+    }
+
+    #[test]
+    fn conversation_keeps_evidence_team_questions_and_proposals_on_one_page() {
+        let mut app = project();
+        app.data["board"]["seats"] = json!({"42":{"harness":"pi"}});
+        app.switch(Tab::Conversation);
+        assert!(app.rows.iter().any(|r| r.id == "42"));
+        assert!(app
+            .rows
+            .iter()
+            .any(|r| r.id == "q-34" && r.ops.contains(&Op::Reply)));
+        assert!(app
+            .rows
+            .iter()
+            .any(|r| r.id == "8" && r.ops.contains(&Op::Reject)));
+        assert!(app.rows.iter().any(|r| r.id == "WO-second"
+            && r.detail.contains("Tests passed")
+            && r.ops.contains(&Op::Accept)));
+        press(&mut app, Right);
+        assert!(app.tab == Tab::Settings);
+        assert!(app.rows.iter().any(|r| r.ops.contains(&Op::Memory)));
+        press(&mut app, Right);
+        assert!(app.tab == Tab::Conversation);
     }
 }

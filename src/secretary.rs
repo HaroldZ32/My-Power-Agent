@@ -48,6 +48,17 @@ enum Request {
         version: u64,
         policy: Policy,
     },
+    Profile {
+        version: u64,
+        role: String,
+        profile: Option<Profile>,
+    },
+    Access {
+        version: u64,
+        project: String,
+        instance: String,
+        enabled: bool,
+    },
     Receipt {
         request_id: String,
     },
@@ -230,6 +241,22 @@ impl ControlPlaneHandle {
                 let _guard = self.lifecycle_lock.lock().await;
                 let sources = policy.validate()?;
                 return self.secretary_store(json!({"action":"configure","version":version,"policy":policy,"sources":sources})).await;
+            }
+            Request::Profile { role, profile, .. } => {
+                if !matches!(role.as_str(), "secretary" | "manager") {
+                    return Err(invalid("invalid_service_role"));
+                }
+                Policy {
+                    secretary: profile,
+                    ..Policy::default()
+                }
+                .validate()?;
+                let _guard = self.lifecycle_lock.lock().await;
+                return self.secretary_store(original).await;
+            }
+            Request::Access { .. } => {
+                let _guard = self.lifecycle_lock.lock().await;
+                return self.secretary_store(original).await;
             }
             Request::Status { .. } | Request::Receipt { .. } => {
                 return self.secretary_store(json!(input)).await

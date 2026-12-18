@@ -55,7 +55,8 @@ fn guide() {
             r#"My-Power-Agent · Local projects
 
 First steps
-  mpa                    Open the full-screen project dashboard
+  mpa                    Open Conversation and Settings
+  mpa --legacy           Open the classic dashboard
   mpa 0                  Open the same dashboard as Agent 0
   mpa 0 --help           How to step in as Agent 0
   mpa demo               Create a sample Git repository here without an AI account
@@ -90,7 +91,8 @@ More commands
             r#"My-Power-Agent · 本机协作
 
 第一次使用
-  mpa                    打开全屏项目面板
+  mpa                    打开对话与配置
+  mpa --legacy           打开旧版面板
   mpa 0                  以人类管理员身份打开同一面板
   mpa 0 --help           查看 0 号如何介入、答复和验收
   mpa demo               在当前目录创建 mpa-demo 示例仓库，无需 AI 账号
@@ -328,6 +330,9 @@ async fn edit(
 ) -> Result<Value> {
     req["request_id"] = json!(mint_random_hex(16).map_err(|e| e.to_string())?);
     req["version"] = board["version"].clone();
+    if board["instance"].is_string() {
+        req["expected_instance"] = board["instance"].clone();
+    }
     let result = client.work(name, req).await.map_err(|e| {
         msg!(
             "{e}\nRefresh or run mpa -p {name} status before trying again.",
@@ -713,6 +718,7 @@ async fn run(args: &[&str]) -> Result<()> {
         }
         ["install", tail @ ..] => install::run(tail),
         ["memory", tail @ ..] => memory::run(tail).await,
+        ["--legacy"] => desk::run(args).await,
         ["0" | "desk", tail @ ..] => desk::run(tail).await,
         ["projects"] => desk::projects().await,
         [] if io::stdin().is_terminal() && io::stdout().is_terminal() => desk::run(&[]).await,
