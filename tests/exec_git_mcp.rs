@@ -870,7 +870,7 @@ fn hub_git_peer_sync_fire_guards_grants_and_conflict_rollback() {
     );
     assert!(!apply_no_grant.status.success());
 
-    // Answer with --grant-git-once, apply once succeeds, second apply fails
+    // A legacy once-grant leaves the target unbound.
     assert!(run_cli(
         MPA_PROJECT_BIN,
         &ws.state_dir(),
@@ -889,20 +889,7 @@ fn hub_git_peer_sync_fire_guards_grants_and_conflict_rollback() {
     )
     .status
     .success());
-    assert!(run_cli(
-        MPA_PROJECT_BIN,
-        &ws.state_dir(),
-        &ws.memory_dir(),
-        &ws.data_dir(),
-        &["apply", "--name", "p1", "--branch", "mpa/agent-1"],
-        Some(&path_override),
-    )
-    .status
-    .success());
-    assert_eq!(
-        fs::read_to_string(zzz.join("dirty.txt")).unwrap(),
-        "peer2 change\n"
-    );
+    assert!(!zzz.join("dirty.txt").exists());
     let apply_again = run_cli(
         MPA_PROJECT_BIN,
         &ws.state_dir(),
@@ -913,7 +900,10 @@ fn hub_git_peer_sync_fire_guards_grants_and_conflict_rollback() {
     );
     assert!(!apply_again.status.success());
 
-    // Conflict rollback on ZZZ with --grant-git-branch
+    assert!(String::from_utf8_lossy(&apply_again.stderr).contains("git_apply_target_required"));
+    assert!(!zzz.join("dirty.txt").exists());
+
+    // A conflicting branch grant cannot start a merge in ZZZ.
     git_commit_file(
         &zzz,
         "conflict.txt",
@@ -922,6 +912,10 @@ fn hub_git_peer_sync_fire_guards_grants_and_conflict_rollback() {
     );
     let st1 = mcp1.call("mpa_git_status", json!({}));
     let ws1_path = PathBuf::from(tool_sc(&st1)["workspace_path"].as_str().unwrap());
+    assert_eq!(
+        fs::read_to_string(ws1_path.join("dirty.txt")).unwrap(),
+        "peer2 change\n"
+    );
     git_commit_file(
         &ws1_path,
         "conflict.txt",
@@ -1254,6 +1248,12 @@ fn mcp_project_human_and_server_discover_contracts() {
     let qid = tool_sc(&ask)["question_id"].as_str().unwrap().to_owned();
     let qs_pending = mcp1.call("question_status", json!({"question_id": qid}));
     assert_eq!(tool_sc(&qs_pending)["question"]["status"], "pending");
+
+    let inbox = console(&ws, "inbox p1\nq\n", "/missing");
+    assert!(
+        inbox.contains(&qid) && inbox.contains("mpa_project answer"),
+        "{inbox}"
+    );
 
     assert!(run_cli(
         MPA_PROJECT_BIN,
@@ -2081,6 +2081,16 @@ for line in sys.stdin:
         .find(|s| s.starts_with("WO-"))
         .unwrap();
     assert!(review(&["accept", id, "checked"]).contains("ACCEPTED"));
+    // The second displayed task must use its own ID and preserve the first review.
+    let reviewed = console(&ws, "3\n1\n4\n1\nverified in menu\nb\nq\n", "/missing");
+    assert!(
+        reviewed.contains("process-") && reviewed.contains("Accepted"),
+        "{reviewed}"
+    );
+    let board = work(json!({"action":"list"}));
+    assert_eq!(board["orders"][0]["note"], "checked");
+    assert_eq!(board["orders"][1]["state"], "ACCEPTED");
+    assert_eq!(board["orders"][1]["note"], "verified in menu");
     let inbox = director(json!({"action":"inbox","project":"cold"}));
     assert_eq!(inbox["entries"].as_array().unwrap().len(), 2);
     let dir = fs::read_dir(ws.memory_dir().join("work/cold"))
@@ -2121,7 +2131,7 @@ fn mpa_first_run_from_installed_binaries_without_shell_helpers() {
         String::from_utf8(out.stdout).unwrap()
     };
     let instructions = install(&[]);
-    for hint in ["export PATH=", "mpa doctor", "mpa init", "mpa 查看完整用法"] {
+    for hint in ["export PATH=", "run mpa", "mpa --help", "mpa --lang zh"] {
         assert!(instructions.contains(hint), "{instructions}");
     }
     assert!(!home.join(".pi").exists());
@@ -2153,6 +2163,7 @@ fn mpa_first_run_from_installed_binaries_without_shell_helpers() {
     let cli = |args: &[&str], ok: bool| {
         let out = Command::new(bin.join("mpa"))
             .env_clear()
+            .env("MPA_LANG", "zh")
             .env("HOME", &home)
             .env("AGENT_CHANNEL_STATE_DIR", ws.state_dir())
             .env("PATH", std::env::var_os("PATH").unwrap())
@@ -2169,10 +2180,61 @@ fn mpa_first_run_from_installed_binaries_without_shell_helpers() {
     };
     assert!(cli(&[], true).contains("mpa init"));
     assert!(cli(&["doctor"], true).contains("mpa init codex"));
+    let help = cli(&["0", "--help"], true);
+    for hint in [
+        "0 号指挥台",
+        "答复 app WO-",
+        "停止 app",
+        "批准 app 7",
+        "mpa_project answer",
+    ] {
+        assert!(help.contains(hint), "{help}");
+    }
+    assert!(cli(&["--lang", "en", "0", "--help"], true).contains("Local console"));
+    assert!(cli(&["--lang", "en", "memory", "status"], true).contains("Resident sessions"));
+    assert!(cli(&["--lang", "invalid"], false).contains("en|zh"));
+    let status = cli(&["memory", "status"], true);
+    let fields: Vec<_> = status.split_whitespace().collect();
+    assert!(
+        fields.windows(2).any(|pair| pair == ["嵌入", "关闭"]),
+        "{status}"
+    );
+    assert!(cli(&["memory", "test"], false).contains("没有启用模型"));
     fs::write(repo.join("local.txt"), "private").unwrap();
-    assert!(cli(&["init"], false).contains("git status"));
-    fs::remove_file(repo.join("local.txt")).unwrap();
-    assert!(cli(&["init"], true).contains("mpa task"));
+    fs::write(repo.join("README.md"), "staged").unwrap();
+    assert!(run_git_cmd(&repo, &["add", "README.md"]).status.success());
+    fs::write(repo.join("README.md"), "unstaged").unwrap();
+    let status = run_git_cmd(&repo, &["status", "--porcelain"]).stdout;
+    let staged = run_git_cmd(&repo, &["rev-parse", ":README.md"]).stdout;
+    assert!(cli(&["doctor"], true).contains("HEAD"));
+    assert!(cli(&["init"], true).contains("HEAD"));
+    let hub = ws.data_dir().join("workspaces/sample-repo/hub.git");
+    assert_eq!(
+        run_git_cmd(&hub, &["show", "HEAD:README.md"]).stdout,
+        b"# sample"
+    );
+    assert!(!run_git_cmd(
+        &hub,
+        &[
+            "cat-file",
+            "-e",
+            std::str::from_utf8(&staged).unwrap().trim()
+        ]
+    )
+    .status
+    .success());
+    assert!(!run_git_cmd(&hub, &["show", "HEAD:local.txt"])
+        .status
+        .success());
+    assert_eq!(
+        run_git_cmd(&repo, &["status", "--porcelain"]).stdout,
+        status
+    );
+    assert_eq!(
+        run_git_cmd(&repo, &["rev-parse", ":README.md"]).stdout,
+        staged
+    );
+    assert_eq!(fs::read(repo.join("README.md")).unwrap(), b"unstaged");
     let before = cli(&["status"], true);
     assert!(before.contains("sample-repo"));
     assert_eq!(before.matches("codex").count(), 2);
@@ -2180,9 +2242,106 @@ fn mpa_first_run_from_installed_binaries_without_shell_helpers() {
     assert_eq!(cli(&["status"], true), before);
     let output = cli(&["task", "检查启动命令"], true);
     assert!(output.contains("READY") && output.contains("mpa start"));
+    assert!(cli(&["--lang", "en", "0", "status sample-repo"], true).contains("READY · Queued"));
     assert!(cli(&["start"], true).contains("mpa stop"));
     assert!(cli(&["stop"], true).contains("mpa start"));
-    assert!(run_git_cmd(&repo, &["status", "--porcelain"])
-        .stdout
-        .is_empty());
+    assert_eq!(
+        run_git_cmd(&repo, &["status", "--porcelain"]).stdout,
+        status
+    );
+    let empty = ws.root.join("empty project");
+    let unborn = ws.root.join("unborn");
+    fs::create_dir(&unborn).unwrap();
+    assert!(run_git_cmd(&unborn, &["init"]).status.success());
+    let batch = format!("初始化项目 {}、{}", empty.display(), unborn.display());
+    let result = cli(&["0", &batch], true);
+    assert_eq!(result.matches("首次空提交").count(), 2);
+    assert!(!cli(&["0", &batch], true).contains("首次空提交"));
+    for dir in [&empty, &unborn] {
+        assert_eq!(
+            run_git_cmd(dir, &["rev-list", "--count", "HEAD"]).stdout,
+            b"1\n"
+        );
+        assert!(run_git_cmd(dir, &["ls-tree", "-r", "HEAD"])
+            .stdout
+            .is_empty());
+    }
+    assert!(cli(&["projects"], true).contains("empty-project"));
+    assert!(cli(&["0", "下单 empty-project 初始化应用"], true).contains("READY"));
+    assert!(cli(&["-p", "empty-project", "status"], true).contains("初始化应用"));
+    assert!(cli(&["0", "收件箱 empty-project"], true).contains("收件箱"));
+    assert!(!cli(&["status"], true).contains("初始化应用"));
+    let loose = ws.repo_dir("loose");
+    assert!(cli(&["init", loose.to_str().unwrap()], false).contains("目录非空"));
+    assert!(!loose.join(".git").exists());
+}
+
+fn console(ws: &TempWorkspace, input: &str, client: &str) -> String {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_mpa"))
+        .env_clear()
+        .env("LANG", "zh_CN.UTF-8")
+        .env("LC_MESSAGES", "fr_FR.UTF-8")
+        .env("HOME", &ws.root)
+        .env("PATH", std::env::var_os("PATH").unwrap())
+        .env("AGENT_CHANNEL_STATE_DIR", ws.state_dir())
+        .env("AGENT_MEMORY_DIR", ws.memory_dir())
+        .env("MPA_DATA_DIR", ws.data_dir())
+        .env("MPA_CODEX_BIN", client)
+        .env("MPA_PI_BIN", "/missing")
+        .env("MPA_DSH_BIN", "/missing")
+        .env("MPA_AGY_BIN", "/missing")
+        .current_dir(&ws.root)
+        .arg("0")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(input.as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success() && out.stderr.is_empty(), "{out:?}");
+    String::from_utf8(out.stdout).unwrap()
+}
+
+#[test]
+fn mpa_guided_console_switches_language_and_requires_opt_in() {
+    let ws = TempWorkspace::new("guided");
+    let state = ws.state_dir();
+    let invoke = |input: &str, client: &str| console(&ws, input, client);
+    let practice = invoke("0\n1\n1\ny\nL\n0\n1\n2\nq\n", "/missing");
+    assert!(practice.contains("Agent 0 is you") && practice.contains("0 号就是你"));
+    assert!(practice.contains("Sample accepted") && practice.contains("模拟验收完成"));
+    assert!(!state.exists(), "practice should not start the daemon");
+
+    let _daemon = DaemonGuard::spawn(&state, &ws.memory_dir(), &ws.data_dir(), None);
+    let local = invoke("3\n2\n~/my app\nb\nq\n", "/missing");
+    assert!(
+        local.contains("No projects yet") && local.contains("No AI client found"),
+        "{local}"
+    );
+    let queued = invoke(
+        "3\n1\n1\n1\nInspect README\n2\n\nL\nb\nq\n",
+        AGENT_CHANNEL_BIN,
+    );
+    assert!(
+        queued.contains("Queued  Inspect README") && queued.contains("等待执行  Inspect README"),
+        "{queued}"
+    );
+    assert!(queued.contains("Charges may apply") && !queued.contains("Auto-run on"));
+    let stopped = invoke(
+        "3\n1\n2\ny\n1\nUnconfirmed\nn\n2\nb\nstatus my-app\n",
+        AGENT_CHANNEL_BIN,
+    );
+    assert!(
+        stopped.contains("Auto-run on") && stopped.contains("Running tasks can finish"),
+        "{stopped}"
+    );
+    assert!(!stopped.contains("Unconfirmed"));
+    let reopened = invoke("3\n1\n", AGENT_CHANNEL_BIN);
+    assert!(reopened.contains("Auto-run off") && reopened.contains("Queued  Inspect README"));
 }

@@ -26,7 +26,7 @@ fn print_help() {
            -h, --help            Show this help message\n\
          \n\
          SUBCOMMANDS:\n\
-           new --name YYY --location ZZZ [--snapshot]\n\
+           new --name YYY --location ZZZ [--snapshot]  (--snapshot may commit local files)\n\
            list\n\
            director JSON\n\
            work --name YYY JSON\n\
@@ -41,7 +41,7 @@ fn print_help() {
            questions --name YYY [--status pending|answered|all]\n\
            answer --name YYY --qid ID [--grant-git-once | --grant-git-branch BRANCH] [--branch BRANCH] [--operation OP] <ANSWER>\n\
            watch --name YYY\n\
-           apply --name YYY --branch BRANCH\n\
+           apply --name YYY --branch BRANCH  (legacy write disabled, see status for hub)\n\
            delete --name YYY [--force]"
     );
 }
@@ -101,7 +101,7 @@ async fn run(raw_args: &[String]) -> Result<(), String> {
         "questions" => cmd_questions(&global, sub_args).await,
         "answer" => cmd_answer(&global, sub_args).await,
         "watch" => cmd_watch(&global, sub_args).await,
-        "apply" => cmd_apply(&global, sub_args).await,
+        "apply" => cmd_apply(sub_args),
         "delete" => cmd_delete(&global, sub_args).await,
         other => Err(format!("unknown subcommand '{other}' (run --help)")),
     }
@@ -203,6 +203,12 @@ async fn cmd_new(global: &GlobalCliOptions, args: &[String]) -> Result<(), Strin
     let name = require_flag(name.as_deref(), "--name")?;
     let location = require_flag(location.as_deref(), "--location")?;
     let resolved_location = resolve_project_location(location)?;
+    if snapshot {
+        eprintln!(
+            "Warning: --snapshot may stage and commit local changes in {}",
+            resolved_location.display()
+        );
+    }
 
     let client = global.connect_client().await?;
     let project = client
@@ -709,7 +715,7 @@ async fn cmd_watch(global: &GlobalCliOptions, args: &[String]) -> Result<(), Str
     Ok(())
 }
 
-async fn cmd_apply(global: &GlobalCliOptions, args: &[String]) -> Result<(), String> {
+fn cmd_apply(args: &[String]) -> Result<(), String> {
     let mut name: Option<String> = None;
     let mut branch: Option<String> = None;
     let mut i = 0;
@@ -730,21 +736,10 @@ async fn cmd_apply(global: &GlobalCliOptions, args: &[String]) -> Result<(), Str
         }
         i += 1;
     }
-    let name = require_flag(name.as_deref(), "--name")?;
+    require_flag(name.as_deref(), "--name")?;
     let branch = require_flag(branch.as_deref(), "--branch")?;
-
-    let client = global.connect_client().await?;
-    let res = client.apply_project_branch(name, branch).await?;
-    if global.json {
-        return print_json(&res);
-    }
-    println!(
-        "Applied branch '{}' of project '{}' to {}",
-        branch,
-        name,
-        res["location"].as_str().unwrap_or("-")
-    );
-    Ok(())
+    agent_channel::orchestrator::validate_git_branch_name(branch)?;
+    Err(agent_channel::orchestrator::GIT_APPLY_GUIDANCE.into())
 }
 
 async fn cmd_delete(global: &GlobalCliOptions, args: &[String]) -> Result<(), String> {

@@ -44,6 +44,8 @@ pub struct HealthInfo {
     pub mode: String,
     #[serde(default)]
     pub control_plane: bool,
+    #[serde(default)]
+    pub head_only_import: bool,
     pub state_dir: String,
     pub memory_data_dir: String,
     pub llm_enabled: bool,
@@ -739,6 +741,14 @@ impl AdminClient {
         parse_value(val["projects"].clone())
     }
 
+    pub async fn import_head(&self, name: &str, location: &Path) -> Result<ProjectRecord, String> {
+        let body = json!({"name":name, "location":location, "head_only":true});
+        let val = self
+            .request_json(Method::POST, "/api/v1/projects", Some(body))
+            .await?;
+        parse_value(val["project"].clone())
+    }
+
     pub async fn create_project(
         &self,
         name: &str,
@@ -821,10 +831,10 @@ impl AdminClient {
         parse_value(val["project"].clone())
     }
 
-    pub async fn apply_project_branch(&self, name: &str, branch: &str) -> Result<Value, String> {
-        let path = format!("/api/v1/projects/{}/apply", url_encode(name));
-        self.request_json(Method::POST, &path, Some(json!({ "branch": branch })))
-            .await
+    /// Do not send a branch-only write to an older, potentially unsafe daemon.
+    pub async fn apply_project_branch(&self, _name: &str, branch: &str) -> Result<Value, String> {
+        crate::orchestrator::validate_git_branch_name(branch)?;
+        Err(crate::orchestrator::GIT_APPLY_GUIDANCE.into())
     }
 
     pub async fn send_project_message(

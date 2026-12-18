@@ -912,8 +912,8 @@ print(sc["question_id"])
 ' "$ask_out")"
 
   "$E2E_BIN_DIR/mpa_project" answer --name p1 --qid "$qid" "allow once" --grant-git-once
-  "$E2E_BIN_DIR/mpa_project" apply --name p1 --branch mpa/agent-1
-  [[ -f "$zzz/a.txt" ]] || { echo "ZZZ did not receive a.txt after grant-once apply" >&2; return 1; }
+  e2e_assert_unbound_apply_rejected "$zzz" p1 mpa/agent-1
+  [[ ! -e "$zzz/a.txt" ]] || return 1
 
   printf 'second-b\n' > "$ws1/b.txt"
   git -C "$ws1" add b.txt
@@ -925,7 +925,7 @@ print(sc["question_id"])
   "$E2E_BIN_DIR/mpa_project" apply --name p1 --branch mpa/agent-1 >/dev/null 2>&1
   post_rc=$?
   set -e
-  [[ "$post_rc" -ne 0 ]] || { echo "Second apply succeeded after one-time grant was consumed" >&2; return 1; }
+  [[ "$post_rc" -ne 0 ]] || { echo "Second legacy apply succeeded after the source advanced" >&2; return 1; }
   [[ ! -e "$zzz/b.txt" ]] || { echo "ZZZ received b.txt without new grant" >&2; return 1; }
 }
 
@@ -967,15 +967,15 @@ print(sc["question_id"])
   git -C "$ws1" add c1.txt
   git -C "$ws1" -c user.name="Agent 1" -c user.email="a1@example.local" -c commit.gpgsign=false commit -q -m "feat: c1.txt"
   git -C "$ws1" push -q origin mpa/agent-1
-  "$E2E_BIN_DIR/mpa_project" apply --name p1 --branch mpa/agent-1
-  [[ -f "$zzz/c1.txt" ]] || { echo "ZZZ missing c1.txt after first branch-granted apply" >&2; return 1; }
+  e2e_assert_unbound_apply_rejected "$zzz" p1 mpa/agent-1
+  [[ ! -e "$zzz/c1.txt" ]] || return 1
 
   printf 'commit-2\n' > "$ws1/c2.txt"
   git -C "$ws1" add c2.txt
   git -C "$ws1" -c user.name="Agent 1" -c user.email="a1@example.local" -c commit.gpgsign=false commit -q -m "feat: c2.txt"
   git -C "$ws1" push -q origin mpa/agent-1
-  "$E2E_BIN_DIR/mpa_project" apply --name p1 --branch mpa/agent-1
-  [[ -f "$zzz/c2.txt" ]] || { echo "ZZZ missing c2.txt after second branch-granted apply" >&2; return 1; }
+  e2e_assert_unbound_apply_rejected "$zzz" p1 mpa/agent-1
+  [[ ! -e "$zzz/c2.txt" ]] || return 1
 }
 
 # ---------------------------------------------------------------------------
@@ -1285,8 +1285,8 @@ e2e_register_test "T1-F10-05" "1" "F10" "test_t1_f10_05" "exec-mcp timeout_sec w
 e2e_register_test "T1-F11-01" "1" "F11" "test_t1_f11_01" "mpa_project new creates bare hub.git mirroring ZZZ without modifying ZZZ"
 e2e_register_test "T1-F11-02" "1" "F11" "test_t1_f11_02" "mpa_agent hire creates independent --local clones on mpa/agent-<id>"
 e2e_register_test "T1-F11-03" "1" "F11" "test_t1_f11_03" "Peer push/fetch via hub.git isolates ZZZ from unapproved changes"
-e2e_register_test "T1-F11-04" "1" "F11" "test_t1_f11_04" "Human --grant-git-once permits one apply to ZZZ then blocks next apply"
-e2e_register_test "T1-F11-05" "1" "F11" "test_t1_f11_05" "Human --grant-git-branch permits sequential applies on granted branch"
+e2e_register_test "T1-F11-04" "1" "F11" "test_t1_f11_04" "Legacy once-grant cannot authorize an unspecified target"
+e2e_register_test "T1-F11-05" "1" "F11" "test_t1_f11_05" "Legacy branch grant cannot authorize either source revision"
 
 e2e_register_test "T1-F12-01" "1" "F12" "test_t1_f12_01" "Captain mcp tools/list exposes 29 baseline plus extended project/human/subagent tools"
 e2e_register_test "T1-F12-02" "1" "F12" "test_t1_f12_02" "Credential-free exec-mcp tools/list exposes strictly 4 bash tools"

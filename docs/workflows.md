@@ -4,6 +4,16 @@
 
 换人、知识审核、定向共享和跨项目复验见[项目知识与交接](project-knowledge.zh-CN.md)。
 
+## 本机 0 号入口
+
+第一次介入项目请先看[按状态决定下一步](../README.zh-CN.md#agent-0-如何介入)。普通按需团队通过工单交付。常驻团队的负责人另有消息和请示通道。
+
+在交互终端运行 `mpa` 或 `mpa 0` 打开全屏面板。上下键选择项目，回车打开，左右键切换任务、收件箱和团队。按 R 刷新，按 L 切换语言，Esc 返回，Q 退出。任务、常驻请示和提案都可在对应条目上直接操作。脚本里无参数的 `mpa` 遇到重定向时显示帮助，`mpa 0` 仍可从标准输入读取指令。
+
+在系统终端执行 `mpa init --local ~/app ~/api` 批量初始化项目。单条命令如 `mpa 0 "status app"` 仍可使用。询问秘书会调用 Codex，提案需要另行批准。网页设备权限不变。
+
+`mpa init` 使用 `POST /api/v1/projects` 的 `head_only: true` 选项，只从仓库根目录克隆当前 HEAD 所在分支的历史，不带其他分支或标签。它与 `snapshot: true` 互斥。进阶 `mpa_project new` 的默认工作区检查规则保持原样。
+
 ## 从 mpa 进入高级操作
 
 第一次使用请跟随[安装与示例](../README.zh-CN.md)。用 `mpa init` 建好的团队已经完成了下面的建项目、创建身份、任职和指定 Leader。无需重复操作。要查看这些项目的详细记录，使用同一状态目录。
@@ -49,6 +59,23 @@ mpa_project director '{"action":"projects","agent":"71"}'
 mpa_project director '{"action":"inbox","project":"demo"}'
 ```
 
+## 核对 Git 成果
+
+旧的 `mpa_project apply --name demo --branch mpa/agent-71` 只指定了来源分支。它没有固定来源提交、目标仓库、完整目标引用和预期旧提交。升级后客户端会在本地拒绝此命令。旧客户端向新服务发送同类请求时，无可用授权返回 `git_grant_required`，有旧授权仍会收到 HTTP 409 和 `git_apply_target_required`。拒绝不会消耗授权。重新授予 `--grant-git-once` 或 `--grant-git-branch` 也无法补足这些字段。
+
+成果仍保存在项目的 Hub。运行 `mpa_project status --name demo` 查找 `Hub Git`，从工单证据核对获准的完整提交。在原项目以外的新目录检查它，避免切换或修改当前工作区。下面的示例只在副本里创建交付分支。
+
+```bash
+hub=/absolute/path/to/workspaces/demo/hub.git
+approved=替换为已核对的完整提交哈希
+review=$(mktemp -d) &&
+git clone --no-local --no-checkout -- "$hub" "$review" &&
+test "$(git -C "$review" rev-parse --verify --end-of-options "$approved^{commit}")" = "$approved" &&
+git -C "$review" switch -c delivery/demo "$approved"
+```
+
+将结果合入原仓库前，还需人工核对目标分支及其当前提交。请在删除项目之前保留需要的副本。初始化是另一项操作，`mpa_project new` 遇到普通目录会初始化 Git 并提交，显式指定 `--snapshot` 还可能在原仓库暂存并提交本地修改。
+
 ## 工单操作
 
 `mpa_project work --name demo JSON` 等价于向 `/api/v1/projects/demo/work` 发 POST 请求。写入传入列表顶部的 `version` 和自己生成的唯一 `request_id`。领取和收尾也会变更版本。断线时原样重试，改动请求内容要换 ID。遇到 `stale_work_version` 时先刷新并核对目标。保留前缀 `internal:` 供守护进程使用。
@@ -72,6 +99,27 @@ mpa_project director '{"action":"inbox","project":"demo"}'
 ```bash
 mpa_project work --name demo '{"action":"accept","id":"WO-替换","note":"复核测试通过","version":16,"request_id":"review-1"}'
 ```
+
+## 修改原工单
+
+如果只需要回答负责人的问题，在任务页选择「答复任务」。如果要补充已交付结果，选择「退回修改」。**目标本身或验收标准变了**，可以用以下高级操作修改原单。「添加任务」 会另建任务。
+
+先在系统终端停止新领取并检查状态。以下命令以按需项目 `app` 为例。已有自定义状态目录时请沿用它。
+
+```sh
+export AGENT_CHANNEL_STATE_DIR="${AGENT_CHANNEL_STATE_DIR:-$HOME/.local/state/my-power-agent}"
+mpa -p app stop
+mpa_project work --name app '{"action":"list"}'
+```
+
+找到 `orders` 中要修改的 `id`，确认相关任务、子任务和下游任务已结束当前执行。查看 `active_runs` 可以核对仍在执行的工单。把示例中的工单号和 **列表顶层** `version` 换成实际值。每次新的修改都要使用新的 `request_id`。
+
+```sh
+mpa_project work --name app '{"action":"revise","id":"WO-替换","outcome":"首页先适配手机端，保留桌面布局","acceptance":"提供手机端和桌面端的验证结果","version":12,"request_id":"homepage-mobile-1"}'
+mpa -p app status
+```
+
+检查返回的 `affected`。修改会重新打开目标及依赖它的下游工单，清除这些工单当前显示的结果、提交和备注，历史记录保留。草稿仍为草稿。遇到 `active_work_run` 请等待相关执行收尾。出现 `stale_work_version` 时重新读取列表，核对变动后再决定。确认整个队列可以继续并接受模型调用费用后，才运行 `mpa -p app start`。
 
 ## 秘书、总经理和设备
 
@@ -118,7 +166,7 @@ mpa_project director '{"action":"unpair","project":"demo","label":"laptop"}'
 
 - Leader 用结构化结果派单并休眠。子单提交、提问或失败会唤醒父单。批量操作在一次事务内校验，任何一项不合法都不会部分生效。例子中的 `ref` 只在本次批次内有效。
 - 每个 Agent 全局只有一个活动 Run。项目 A 的 Leader 可同时任职项目 B 的成员。分别 `join` 并指定职位，使用 `director` 的 `projects` 查询。工作区在各自项目的 `workspaces/<project>/agents/<id>`，分支为 `mpa/agent-<id>`。成员在工作区提交后，通过 MCP 工具 `mpa_git_sync` 传入 `{"action":"push"}`，由守护进程将本人分支同步到项目的本地 Git 仓库。若宿主不能直接写入 Git 索引，可传 `{"action":"push","paths":["src/parser.rs"]}` 先提交列出的文件。仅接受本工作区中 1 至 32 个已存在的普通文件，其他暂存内容不会一并提交。若提交成功但同步失败，重试时省略 `paths`。该操作不接受目标分支、远端地址或强制更新。提交工单时提供完整 commit，系统会检查分支可达性。Leader 只能引用当前目标下已验收子单的提交。下游找不到已验收的版本会等待。代码合并仍需人工授权。
-- 每次执行创建新的宿主会话。结果先写入工单库，再按自动采集设置将脱敏结果存入 `<memory-dir>/work/<project>/<memory_key>/<id>`，最后关停宿主并提交状态。启用自动召回时只带入同项目本人最近四条记录。不要在证据中填写凭据。旧私有记忆不自动共享。
+- 每次执行创建新的宿主会话。结果先写入工单库，再按自动采集设置将脱敏结果存入 `<memory-dir>/work/<project>/<memory_key>/<id>`，最后关停宿主并提交状态。启用自动召回时按任务目标检索本项目实例中本人的历史，最多带入四条，缺额用近期记录补足。可在 `mpa memory` 中选择嵌入和重排服务。不要在证据中填写凭据。旧私有记忆不自动共享。
 - 用户可用 `mpa_project director '{"action":"share_skill","project":"demo","agent":"71","slug":"review","content":"列出每项验收条件及对应证据"}'` 将通用经验保存一份，跨项目复用。使用 `remove_skill` 删除。仅向每次执行提供按名称排序的前八条。
 - `pause` 阻止新领取，正在执行的任务可以收尾。`resume` 重新选单。`abort` 取消未完成工作。超时或未留下结果的中断执行会标记为 `FAILED`。已保存的交付在重启时按 Run ID 补收尾。若记忆写入重试失败或无法确认宿主退出，查看守护进程日志，修复存储或确认旧进程退出后再重启。
 - 按需运行开放本次授权的身份、项目、成员、项目知识和计划读取，另向成员开放上述本地分支同步操作。协作用工单结果、提问和答复。常驻模式的通用邮箱、会议、子 Agent、完整记忆和 Git MCP 工具仍走原接口。工作区和工具限制依赖所选宿主的执行环境，使用可信的宿主和工作区。

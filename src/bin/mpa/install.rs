@@ -1,5 +1,5 @@
 //! The archive can install itself without a shell, language runtime or JSON helper.
-use super::{detected, home};
+use super::{detected, home, msg, tr};
 use agent_channel::cli_common::{executable, TOOLS};
 use agent_channel::orchestrator::HarnessKind;
 use serde_json::{json, Value};
@@ -210,7 +210,13 @@ fn select(
         } else if interactive {
             return Err(format!("{part} not detected"));
         } else {
-            eprintln!("未检测到 {part}，跳过日常插件。");
+            eprintln!(
+                "{}",
+                msg!(
+                    "Skipping the {part} plugin because the client was not found.",
+                    "未检测到 {part}，跳过日常插件。"
+                )
+            );
         }
     }
     Ok(selected)
@@ -221,13 +227,19 @@ fn prompt(tools: &[HarnessKind]) -> super::Result<Vec<HarnessKind>> {
         return Ok(vec![]);
     }
     println!(
-        "可选 · 在日常会话中启用通道插件，会修改所选工具的个人配置。只用 mpa 管理项目请直接回车。"
+        "{}", tr("Optional plugins change your personal client settings. Press Enter to skip for project use.", "可选 · 在日常会话中启用通道插件，会修改所选工具的个人配置。只用 mpa 管理项目请直接回车。")
     );
     for (i, h) in tools.iter().enumerate() {
         println!("  {}) {}", i + 1, h.as_str());
     }
     for attempt in 0..3 {
-        print!("选择编号或名称 (1,2 / all / none) [none] ");
+        print!(
+            "{}",
+            tr(
+                "Choose by number or name (1,2 / all / none) [none] ",
+                "选择编号或名称 (1,2 / all / none) [none] "
+            )
+        );
         io::stdout().flush().map_err(|e| e.to_string())?;
         let mut line = String::new();
         let bytes = io::stdin()
@@ -305,8 +317,8 @@ fn install(prefix: &Path, bin: &Path, home: &Path) -> io::Result<()> {
     let src = exe.parent().unwrap();
     for name in BINS {
         if !executable(&src.join(name)) {
-            return Err(io::Error::other(format!(
-                "缺少可执行文件 {}。请解压完整发布包或运行 cargo build --locked --release。",
+            return Err(io::Error::other(msg!(
+                "Missing executable {}. Extract the full release or run cargo build --locked --release.", "缺少可执行文件 {}。请解压完整发布包或运行 cargo build --locked --release。",
                 src.join(name).display()
             )));
         }
@@ -338,7 +350,7 @@ pub fn run(mut args: &[&str]) -> super::Result<()> {
         args = rest;
         match arg {
             "-h" | "--help" => {
-                println!("mpa install [--prefix DIR] [--bin-dir DIR] [--harnesses all|none|dsh,codex,agy,pi]\n默认安装到 ~/.local/bin，保留日常工具配置。--interactive 可选择插件，--yes 配置全部已检测的插件。");
+                println!("{}", tr("mpa install [--prefix DIR] [--bin-dir DIR] [--harnesses all|none|dsh,codex,agy,pi]\nInstalls into ~/.local/bin by default. Use --interactive to choose plugins or --yes for all detected clients.", "mpa install [--prefix DIR] [--bin-dir DIR] [--harnesses all|none|dsh,codex,agy,pi]\n默认安装到 ~/.local/bin，保留日常工具配置。--interactive 可选择插件，--yes 配置全部已检测的插件。"));
                 return Ok(());
             }
             "--interactive" => interactive = true,
@@ -379,28 +391,38 @@ pub fn run(mut args: &[&str]) -> super::Result<()> {
     };
     install(&prefix, &bin, &home)
         .map_err(|e| format!("cannot create installation in {}: {e}", bin.display()))?;
-    println!("已安装 My-Power-Agent 到 {}", bin.display());
+    println!(
+        "{}",
+        msg!(
+            "Installed My-Power-Agent in {}",
+            "已安装 My-Power-Agent 到 {}",
+            bin.display()
+        )
+    );
     if !env::split_paths(&env::var_os("PATH").unwrap_or_default()).any(|p| p == bin) {
-        println!(
-            "当前终端请先运行（长期使用可写入 shell 配置）\n  export PATH='{}':\"$PATH\"",
+        println!("{}", msg!(
+            "Run this in your terminal. Add it to your shell profile to keep it.\n  export PATH='{}':\"$PATH\"", "当前终端请先运行（长期使用可写入 shell 配置）\n  export PATH='{}':\"$PATH\"",
             bin.display().to_string().replace('\'', "'\\''")
-        );
+        ));
     }
     for tool in selected {
         configure(tool, &home, &bin.join("agent-channel")).map_err(|e| {
-            format!(
-                "{} 插件配置失败 ({e})，请检查原配置。项目管理仍可用，运行 mpa 查看用法。",
+            msg!(
+                "Could not configure the {} plugin ({e}). Project management is still available. Run mpa for the menu.", "{} 插件配置失败 ({e})，请检查原配置。项目管理仍可用，运行 mpa 查看用法。",
                 tool.as_str()
             )
         })?;
-        println!("已配置 {} 日常插件", tool.as_str());
+        println!(
+            "{}",
+            msg!(
+                "Configured the {} plugin",
+                "已配置 {} 日常插件",
+                tool.as_str()
+            )
+        );
     }
-    println!("无需 AI 工具即可试用本地项目\n  mpa demo\n  cd mpa-demo\n  mpa status");
-    if tools.is_empty() {
-        println!("执行 AI 任务时，请自行安装并登录 codex、dsh、agy 或 pi 中的一个。");
-    }
-    println!(
-        "已有 Git 仓库可进入仓库运行 mpa doctor，再按提示运行 mpa init。运行 mpa 查看完整用法。"
-    );
+    println!("{}", tr(
+        "Next, run mpa and select Try a sample with ↑↓ and Enter. No account required.\nRun mpa --help for commands or mpa --lang zh for Chinese.",
+        "下一步  运行 mpa，用 ↑↓ 选择“体验示例任务”，按回车开始，无需账号。\n运行 mpa --help 查看命令，或用 mpa --lang en 切换到英文。"));
     Ok(())
 }
