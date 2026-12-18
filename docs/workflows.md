@@ -2,7 +2,7 @@
 
 **工单（Work Order）** 由 MPA 守护进程保存。用户 0 给项目 Leader 下目标，Leader 给项目成员下子单。Agent 换宿主、下线或换项目时，队列仍保留。每次执行只取一张工单，宿主内部的 Goal 和 TODO 仍由宿主管理。
 
-换人、知识审核、定向共享和跨项目复验见[项目知识与交接](project-knowledge.zh-CN.md)。
+快照模式使用[一次性工作区](snapshots.zh-CN.md#一次性工作区)，由守护进程收集成果，成员无需操作 Git。下文关于分支和 Hub 的操作适用于旧模式。换人、知识审核、定向共享和跨项目复验见[项目知识与交接](project-knowledge.zh-CN.md)。
 
 ## 本机 0 号入口
 

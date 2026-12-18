@@ -246,6 +246,7 @@ impl Store {
         }
         let notify = matches!(op, Op::Publish(_) | Op::Collected(_));
         let value = match op {
+            Op::Run(run, action) => runs::execute(&tx, &uid, &run, action)?,
             Op::Scope | Op::Unfinished | Op::Import(_) | Op::Migration(_) => unreachable!(),
             Op::Record(id) => json!(record(&tx, &uid, &id)?),
             Op::List { after } => list(&tx, &uid, &after)?,

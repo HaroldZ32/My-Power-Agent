@@ -24,7 +24,9 @@ pub(crate) const SNAPSHOT_WRITER: i64 = 7;
 pub(crate) const BASELINE_WRITER: i64 = 8;
 /// Legacy project claim fences, checked cutover and rollback receipts.
 pub(crate) const MIGRATION_WRITER: i64 = 9;
-pub(crate) const MAILBOX_WRITER: i64 = MIGRATION_WRITER;
+/// Run inputs, quiescent workspace seals and pending capture receipts.
+pub(crate) const RUN_WRITER: i64 = 10;
+pub(crate) const MAILBOX_WRITER: i64 = RUN_WRITER;
 
 #[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -174,6 +176,7 @@ impl Database {
                 (BASELINE_WRITER,"snapshot_import_requests","name,request_id,id"),
                 (BASELINE_WRITER,"snapshot_projects","uid,baseline,head,revision,data"),
                 (MIGRATION_WRITER,"snapshot_migrations","seq,id,uid,request_id,state,enabled,automatic,prepared,activation,rollback,created_ms,prior_snapshots"),
+                (RUN_WRITER,"snapshot_runs","run,uid,claim,phase,identity,seal,output,artifact,reason"),
             ] {
                 let present = has_table(db, table)?;
                 if present != (min_writer >= version)
