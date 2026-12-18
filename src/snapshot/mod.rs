@@ -53,6 +53,11 @@ pub struct Ledger {
 
 #[derive(Clone, Debug)]
 pub(crate) enum Op {
+    Compose {
+        id: String,
+        step: usize,
+        result: CompositionResult,
+    },
     Run(String, RunOp),
     Import(Box<Import>),
     Migration(Box<Migration>),
@@ -80,6 +85,21 @@ pub(crate) enum Op {
     PreviewGc,
     Collect(String),
     Collected(Vec<String>),
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum CompositionResult {
+    Saved(String),
+    Conflict(Vec<String>),
+    Failed(String),
+}
+
+pub(crate) fn composition_parents(left: &str, right: &str) -> Vec<String> {
+    let mut parents = vec![left.to_owned()];
+    if left != right {
+        parents.push(right.to_owned());
+    }
+    parents
 }
 
 #[derive(Clone, Debug)]

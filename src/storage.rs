@@ -219,6 +219,7 @@ impl Report {
             ("paused_migrations","snapshot_migrations","SELECT count(*) FROM snapshot_migrations WHERE state IN ('paused','prepared')"),
             ("pending_snapshot_runs","snapshot_runs","SELECT count(*) FROM snapshot_runs WHERE phase IN ('claimed','prepared','sealed','captured','finished')"),
             ("retained_snapshot_runs","snapshot_runs","SELECT count(*) FROM snapshot_runs WHERE phase='retained'"),
+            ("pending_compositions","snapshot_compositions","SELECT count(*) FROM snapshot_compositions WHERE state IN ('queued','building','conflict','failed')"),
             ("snapshot_projects","snapshot_projects","SELECT count(*) FROM snapshot_projects"),
             ("pending_baselines","snapshot_imports","SELECT count(*) FROM snapshot_imports WHERE state='pending'"),
             (

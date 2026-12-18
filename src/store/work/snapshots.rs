@@ -244,10 +244,19 @@ impl Store {
             tx.commit()?;
             return Ok(out);
         }
+        if let Op::Compose { id, step, result } = op {
+            let p = Self::query_project(&tx, &project)?
+                .ok_or_else(|| Error::NotFound("project_not_found".into()))?;
+            let out = composition::finish(&tx, &p, &uid, &id, step, result)?;
+            tx.commit()?;
+            return Ok(out);
+        }
         let notify = matches!(op, Op::Publish(_) | Op::Collected(_));
         let value = match op {
             Op::Run(run, action) => runs::execute(&tx, &uid, &run, action)?,
-            Op::Scope | Op::Unfinished | Op::Import(_) | Op::Migration(_) => unreachable!(),
+            Op::Scope | Op::Unfinished | Op::Import(_) | Op::Migration(_) | Op::Compose { .. } => {
+                unreachable!()
+            }
             Op::Record(id) => json!(record(&tx, &uid, &id)?),
             Op::List { after } => list(&tx, &uid, &after)?,
             Op::Recall { key, input } => {

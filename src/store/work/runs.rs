@@ -77,7 +77,7 @@ pub(super) fn hydrate(db: &Connection, p: &ProjectRecord, b: &mut Board) -> Resu
                 o.snapshot_blockers.push("missing_snapshot_base".into());
             }
         }
-        if o.snapshot_id.is_none() {
+        if o.snapshot_id.is_none() && o.integration.is_none() {
             if let Some(sha) = o
                 .commit
                 .as_deref()
@@ -94,15 +94,24 @@ pub(super) fn hydrate(db: &Connection, p: &ProjectRecord, b: &mut Board) -> Resu
         }
         if let Some(id) = &o.snapshot_id {
             if readable(id)? {
-                available.insert(o.id.clone());
+                if o.issues.is_empty() && !o.hold && !o.approval {
+                    available.insert(o.id.clone());
+                }
             } else {
                 o.snapshot_blockers.push("missing_snapshot".into());
             }
         }
     }
     for o in &mut b.orders {
-        if o.depends_on.len() > 1 {
-            o.snapshot_blockers.push("requires_integration".into());
+        match &o.integration {
+            Some(group) if group["state"] != "ready" => o.snapshot_blockers.push(format!(
+                "integration:{}",
+                group["state"].as_str().unwrap_or("invalid")
+            )),
+            None if o.depends_on.len() > 1 => {
+                o.snapshot_blockers.push("requires_integration".into())
+            }
+            _ => {}
         }
         for id in &o.depends_on {
             if !available.contains(id) {
@@ -137,7 +146,7 @@ pub(super) fn claim(
     let mut start = baseline.clone();
     for id in &o.depends_on {
         let dep = &b.orders[b.index(id)?];
-        if dep.state != "ACCEPTED" || !dependencies.is_empty() {
+        if dep.state != "ACCEPTED" || !dep.issues.is_empty() {
             return conflict("input_not_ready");
         }
         start = dep
@@ -145,9 +154,17 @@ pub(super) fn claim(
             .clone()
             .ok_or_else(|| Error::Conflict("missing_snapshot".into()))?;
         dependencies.push(json!({"order_id":id,"version":dep.version,"snapshot_id":start}));
+        snapshots::pin(db, &uid, &start, "run", run)?;
+    }
+    if o.depends_on.len() > 1 && (o.integration.is_none() || o.snapshot_base.is_none()) {
+        return conflict("requires_integration");
     }
     let base = o.snapshot_base.as_deref().unwrap_or(&start);
-    let input = o.snapshot_id.as_deref().unwrap_or(base);
+    let input = if o.parent.is_none() && o.integration.is_some() {
+        base
+    } else {
+        o.snapshot_id.as_deref().unwrap_or(base)
+    };
     for id in BTreeSet::from([baseline.as_str(), start.as_str(), base, input]) {
         snapshots::pin(db, &uid, id, "run", run)?;
     }
@@ -156,8 +173,20 @@ pub(super) fn claim(
     } else {
         &[]
     };
-    let claim = json!({"uid":uid,"order_id":o.id,"order_version":o.version,"revision":revision,
+    let mut claim = json!({"uid":uid,"order_id":o.id,"order_version":o.version,"revision":revision,
         "input":input,"base":base,"baseline":baseline,"dependencies":dependencies,"write_paths":writes});
+    if o.parent.is_none() {
+        let children = b
+            .orders
+            .iter()
+            .filter(|child| {
+                child.parent.as_ref() == Some(&o.id)
+                    && matches!(child.state.as_str(), "SUBMITTED" | "ACCEPTED")
+            })
+            .map(|child| (&child.id, composition::reviewed(child)))
+            .collect::<BTreeMap<_, _>>();
+        claim["reviews"] = json!(children);
+    }
     db.execute(
         "INSERT INTO snapshot_runs(run,uid,claim,phase) VALUES(?,?,?,'claimed')",
         params![run, uid, claim.to_string()],

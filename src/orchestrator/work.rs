@@ -113,7 +113,13 @@ impl ControlPlaneHandle {
                         let cp = self.clone();
                         let shutdown = stop.clone();
                         jobs.spawn(async move {
-                            cp.execute_work(job, shutdown).await;
+                            if job["composition"].is_object() {
+                                if let Err(err) = cp.execute_composition(&job).await {
+                                    eprintln!("snapshot composition: {err}");
+                                }
+                            } else if job["run"].is_string() {
+                                cp.execute_work(job, shutdown).await;
+                            }
                         });
                     }
                     Ok(_) => break,
@@ -376,7 +382,7 @@ impl ControlPlaneHandle {
             model,
             system_prompt: if snapshot {
                 let delegation = if leader {
-                    "Include write_paths on child create actions only for paths within order.write_paths. Missing grants are read-only. Delegate a single dependency at a time."
+                    r#"Include write_paths on child create actions only for paths within order.write_paths. Missing grants are read-only. Use depends_on for multiple inputs. To combine accepted children include "integrate":{"orders":["WO-..."]} with wait, optionally in the same reply as accept actions. Dependencies are included automatically. When order.integration.kind is goal and state is ready, include "integration_id" with its id on submit."#
                 } else {
                     ""
                 };

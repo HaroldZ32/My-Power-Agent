@@ -1,6 +1,8 @@
 //! Durable, opt-in work orders. All decisions run on the mailbox actor.
 //! The caller identity is supplied by the transport, never taken from JSON.
 use super::*;
+mod composition;
+pub(super) use composition::initialize_compositions;
 mod director;
 mod issue;
 mod knowledge;
@@ -98,6 +100,8 @@ struct Order {
     snapshot_base: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     artifact_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    integration: Option<Value>,
     #[serde(skip)]
     snapshot_blockers: Vec<String>,
     version: u64,
@@ -467,6 +471,7 @@ impl Board {
             snapshot_id: None,
             snapshot_base: None,
             artifact_id: None,
+            integration: None,
             snapshot_blockers: vec![],
             version: 1,
             run: None,
@@ -650,6 +655,9 @@ impl Board {
         }
         if !o.issues.is_empty() && matches!(op, "accept" | "answer") {
             return conflict("issue_locked");
+        }
+        if op == "accept" && o.integration.as_ref().is_some_and(|g| g["kind"] == "goal") {
+            return conflict("integration_verification_required");
         }
         if op == "revise" && manager {
             return self.revise(i, r);
@@ -944,6 +952,13 @@ impl Store {
                 field(req, "run")?,
             )?));
         }
+        if action == "integration.get" && actor == "0" {
+            return Ok(ControlOutcome::plain(composition::inspect(
+                &tx,
+                &knowledge::uid(&tx, project)?,
+                field(req, "id")?,
+            )?));
+        }
         if req.to_string().len() > 65536 {
             return invalid("request_too_large");
         }
@@ -983,7 +998,9 @@ impl Store {
             return invalid("only_leader_can_delegate");
         }
         let before = b.resident_targets(&p);
-        let mut result = if action.starts_with("knowledge.") {
+        let mut result = if action == "integration.retry" && actor == "0" {
+            composition::retry(&tx, &p, &mut b, field(req, "id")?)?
+        } else if action.starts_with("knowledge.") {
             knowledge::edit(&tx, &p, &b, actor, req)?
         } else if action.starts_with("relation.") {
             relation::edit(&tx, &p, actor, req)?
@@ -993,6 +1010,12 @@ impl Store {
             b.apply(&p, actor, req)?
         };
         knowledge::after_action(&tx, &p, &b, req)?;
+        if matches!(
+            action,
+            "revise" | "leader" | "leave" | "reassign" | "cancel"
+        ) {
+            composition::invalidate(&tx, &p, &mut b)?;
+        }
         if action == "revise" && issue::cyclic(&tx, &p, &b)? {
             return conflict("circular_wait");
         }
@@ -1015,6 +1038,10 @@ impl Store {
 
     fn next_work(&mut self) -> Result<ControlOutcome> {
         let tx = self.db.transaction()?;
+        if let Some(job) = composition::next(&tx)? {
+            tx.commit()?;
+            return Ok(ControlOutcome::plain(job));
+        }
         let mut selected = None;
         let mut best = (i64::MAX, i64::MAX);
         {
@@ -1033,7 +1060,11 @@ impl Store {
                     .ok_or_else(|| Error::NotFound("project_not_found".into()))?;
                 let board = Board::load(&tx, &p)?;
                 for (idx, o) in board.orders.iter().enumerate() {
-                    if o.state != "READY" || !board.blockers(o, &p).is_empty() {
+                    if o.state != "READY" {
+                        continue;
+                    }
+                    let blockers = board.blockers(o, &p);
+                    if !blockers.is_empty() && blockers != ["requires_integration"] {
                         continue;
                     }
                     if tx.query_row(
@@ -1059,6 +1090,29 @@ impl Store {
         let Some((p, mut b, idx)) = selected else {
             return Ok(ControlOutcome::plain(Value::Null));
         };
+        if b.orders[idx].integration.is_some() {
+            let uid = knowledge::uid(&tx, &p.name)?;
+            if let Err(err) = composition::check_input(&tx, &uid, &b, &b.orders[idx]) {
+                if matches!(err, Error::Storage(_)) {
+                    return Err(err);
+                }
+                composition::detach(&tx, &uid, &mut b.orders[idx])?;
+                b.version += 1;
+                b.save(&tx, &p.name)?;
+                tx.commit()?;
+                return Ok(changed(&p.name, json!({"stale":true})));
+            }
+        }
+        if p.snapshot_id.is_some()
+            && b.orders[idx].depends_on.len() > 1
+            && b.orders[idx].integration.is_none()
+        {
+            let job = composition::dependencies(&tx, &p, &mut b, idx)?;
+            b.version += 1;
+            b.save(&tx, &p.name)?;
+            tx.commit()?;
+            return Ok(changed(&p.name, job));
+        }
         let run = mint_random_hex(16)?;
         let o = &mut b.orders[idx];
         o.state = "RUNNING".into();
@@ -1136,7 +1190,7 @@ impl Store {
         tx.execute_batch("SAVEPOINT completion")?;
         let decision = if current {
             candidate
-                .complete(&tx, &completion_project, &actor, &id, &reply)
+                .complete(&tx, &completion_project, &actor, &id, run, &reply)
                 .and_then(|()| knowledge::capture(&tx, &p, &mut candidate.orders[i], run, &reply))
         } else {
             conflict("snapshot_order_changed")
@@ -1272,6 +1326,10 @@ impl Store {
             WorkCommand::Recover => {
                 runs::interrupt(&mut self.db)?;
                 self.db.execute(
+                    "UPDATE snapshot_compositions SET state='queued' WHERE state='building'",
+                    [],
+                )?;
+                self.db.execute(
                     "UPDATE work_runs SET result=? WHERE ended_ms IS NULL AND result IS NULL",
                     [json!({"error":"interrupted; inspect workspace before retry"}).to_string()],
                 )?;
@@ -1301,8 +1359,12 @@ impl Board {
         p: &ProjectRecord,
         actor: &str,
         id: &str,
+        run: &str,
         reply: &Value,
     ) -> Result<()> {
+        if p.snapshot_id.is_some() && self.leader(actor) {
+            composition::validate_reviews(db, p, self, id, run, reply)?;
+        }
         if reply.get("actions").is_some_and(|a| !a.is_array()) {
             return invalid("invalid_leader_actions");
         }
@@ -1401,6 +1463,14 @@ impl Board {
         let mut r = reply.clone();
         r["id"] = json!(id);
         self.apply(p, actor, &r)?;
+        if reply["actions"].as_array().is_some_and(|actions| {
+            actions
+                .iter()
+                .any(|a| matches!(a["action"].as_str(), Some("revise" | "reassign" | "cancel")))
+        }) {
+            composition::invalidate(db, p, self)?;
+        }
+        composition::complete(db, p, self, actor, id, reply)?;
         Ok(())
     }
 }
