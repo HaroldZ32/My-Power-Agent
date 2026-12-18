@@ -46,7 +46,7 @@ Inside the configured `<memory-dir>`, shared knowledge and per-Agent memories ar
    - CORS headers are enabled for local Web/Tauri/Electron GUI clients.
 
 3. **Secret Handling:**
-   - LLM and Embedding API keys live in `<state-dir>/memory-config.json` (`chmod 0600`).
+   - LLM, embedding and reranking API keys live in `<state-dir>/memory-config.json` (`chmod 0600`).
    - `GET /api/v1/config` **never** returns plaintext API keys — only `api_key_set: bool` and `api_key_preview`.
 
 ## Endpoints
@@ -56,9 +56,9 @@ Inside the configured `<memory-dir>`, shared knowledge and per-Agent memories ar
 | Method | Path | Description |
 | --- | --- | --- |
 | `GET` | `/api/v1/health` | Version, API version (`v1`), mode, `state_dir`, resolved `memory_data_dir`, LLM/Embedding status |
-| `GET` | `/api/v1/config` | Masked `storage`, `llm`, `embedding`, `consolidation` (dedup/MMR/scheduler) config + presets |
+| `GET` | `/api/v1/config` | Masked `storage`, `llm`, `embedding`, `rerank`, `consolidation` (dedup/MMR/scheduler) config + presets |
 | `PUT` | `/api/v1/config` | Validate, hot-switch `storage.data_dir` if changed, persist (`0600`), and hot-reload |
-| `POST` | `/api/v1/config/test` | Live LLM and/or Embedding connectivity test (supports unsaved `draft` overrides) |
+| `POST` | `/api/v1/config/test` | Live model connectivity test for `llm`, `embedding`, `rerank`, `enabled` or legacy `both` (LLM and embedding) (supports unsaved `draft` overrides) |
 | `POST` | `/api/v1/embeddings/rebuild` | Repair missing or incompatible embeddings, or re-embed one bounded batch |
 | `GET` | `/api/v1/stats` | Storage paths, per-agent L1/L2/L3/Skill/Task counts, shared KB & vector embedding coverage |
 | `GET` | `/api/v1/scheduler` | `MemScheduler` background status (`enabled`, `interval_secs`, `runs_completed`, `last_summary`) |
@@ -197,3 +197,21 @@ embeddings and call `POST /api/v1/embeddings/rebuild` with one scope per request
 Reading a skill or returning it in search results does not record a use.
 A reporting client supplies a unique `request_id` (1–128 bytes) per use per skill.
 The API records the current skill version and deduplicates retries.
+
+## Work order retrieval
+
+`mpa memory` connects to the same local service and state directory as `mpa init`. The work store lives at `<memory-dir>/work/<project>/<memory_key>/<owner>`. Automatic capture and recall honor the existing switches. Work queries use the order outcome and search active L1 results in that store only. Local ranking combines FTS5 or substring matches with compatible vector ranks using RRF and diversifies results with MMR. Recent records fill empty slots.
+
+Example partial update to `PUT /api/v1/config` for two hypothetical local endpoints. Replace addresses and model names with your own.
+
+```json
+{
+  "embedding": {"enabled":true,"provider":"custom","base_url":"http://127.0.0.1:8000/v1","model":"my-embed"},
+  "consolidation": {"work_embedding":true,"recall_timeout_ms":1500},
+  "rerank": {"enabled":true,"base_url":"http://127.0.0.1:8001/v1","model":"my-reranker","timeout_ms":1000}
+}
+```
+
+Both work model switches default to false. Work embedding also requires the shared embedding service to be enabled. New filtered results and queries go to `/embeddings`. Existing work rows remain searchable by text. The resident embedding repair endpoint excludes work stores. Work reranking operates independently of embedding and sends the query and 2–12 filtered candidate snippets to `POST <base_url>/rerank` as `model`, `query`, `documents` and `top_n`. Each item in the response's `results` array must provide a unique zero-based `index` and finite `relevance_score`. The client orders the original snippets by descending score and returns up to four. Invalid or late rankings retain local order. Automatic recall shares a deadline of 750 ms by default, with at most half for query embedding. A failed embedding still permits text capture and retrieval.
+
+Filtering is best effort. Enable providers only if they can receive this data. Use the TUI for separate API keys. The private configuration file uses mode 0600. Changing any provider URL clears its saved key unless a replacement is supplied in the same update. In the TUI, choose the endpoint before typing its key. Configure the final URL directly. Model requests reject redirects, including redirects that would resend work history. `GET /api/v1/stats` includes `work.embeddings`, `work.embedding_failures`, `work.reranks` and `work.rerank_failures` since daemon startup. Connectivity probes do not count.

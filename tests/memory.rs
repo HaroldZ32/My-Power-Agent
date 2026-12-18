@@ -597,6 +597,7 @@ async fn admin_api_full_memos_llm_dedup_skills_scheduler_and_storage_switch() {
                 dimensions: Some(Some(4)),
                 timeout_ms: Some(10_000),
             }),
+            rerank: None,
             consolidation: Some(ConsolidationConfigUpdate {
                 auto_l1_to_l2_threshold: Some(2),
                 auto_l2_to_l3_threshold: Some(1),

@@ -375,8 +375,18 @@ pub struct AgentStats {
     pub latest_ms: Option<i64>,
 }
 
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+pub struct WorkMemoryStats {
+    pub embeddings: u64,
+    pub embedding_failures: u64,
+    pub reranks: u64,
+    pub rerank_failures: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MemoryStats {
+    #[serde(default)]
+    pub work: WorkMemoryStats,
     pub memory_data_dir: String,
     pub shared_kb_path: String,
     pub agents: Vec<AgentStats>,
@@ -1053,6 +1063,7 @@ impl MemoryStorageManager {
         let (kb_documents, kb_chunks, embedded_kb_chunks) = self.kb.stats()?;
 
         Ok(MemoryStats {
+            work: WorkMemoryStats::default(),
             memory_data_dir: self.data_dir.display().to_string(),
             shared_kb_path: self.shared_kb_path().display().to_string(),
             agents,
@@ -2248,7 +2259,7 @@ impl AgentMemoryStore {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn search_memories_with_embeddings(
+    pub(crate) fn search_memories_with_embeddings(
         &self,
         query: &str,
         query_embedding: Option<&EmbeddedVector>,

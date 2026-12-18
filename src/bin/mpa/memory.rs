@@ -5,7 +5,7 @@ use std::io::{self, IsTerminal};
 pub(super) async fn run(args: &[&str]) -> Result<()> {
     let interactive = io::stdin().is_terminal() && io::stdout().is_terminal();
     if matches!(args, ["--help" | "-h" | "help"]) {
-        println!("{}", tr("mpa memory         Open memory settings or show status in a noninteractive terminal\nmpa memory status  Show memory configuration\nmpa memory test    Test enabled models with sample data. Charges may apply.", "mpa memory         打开记忆设置。非交互终端显示状态\nmpa memory status  查看记忆模型配置\nmpa memory test    用示例数据测试已启用的模型，可能产生费用"));
+        println!("{}", tr("mpa memory         Open memory settings or show status in a noninteractive terminal\nmpa memory status  Show configuration and task model usage\nmpa memory test    Test enabled models with sample data. Charges may apply.", "mpa memory         打开记忆设置。非交互终端显示状态\nmpa memory status  查看模型配置和工单调用计数\nmpa memory test    用示例数据测试已启用的模型，可能产生费用"));
         return Ok(());
     }
     if !matches!(args, [] | ["status" | "--check" | "test"]) {
@@ -16,15 +16,23 @@ pub(super) async fn run(args: &[&str]) -> Result<()> {
         .into());
     }
     let client = options()?.connect_client().await?;
+    let cfg = client.get_config().await?;
+    if cfg.rerank.is_none() {
+        return Err(tr(
+            "Restart the outdated agent-channel service after current tasks finish.",
+            "当前守护进程版本较旧，请在工单结束后重启 agent-channel 服务。",
+        )
+        .into());
+    }
     if args.is_empty() && interactive {
         return agent_channel::tui::run_connected_tui(client)
             .await
             .map_err(|e| e.to_string());
     }
-    let cfg = client.get_config().await?;
+    let rank = cfg.rerank.unwrap();
     let settings = cfg.consolidation;
     if args == ["test"] {
-        if !cfg.llm.enabled && !cfg.embedding.enabled {
+        if !cfg.llm.enabled && !cfg.embedding.enabled && !rank.enabled {
             return Err(tr(
                 "No models enabled. Configure one in mpa memory.",
                 "没有启用模型。请先运行 mpa memory 配置。",
@@ -33,14 +41,7 @@ pub(super) async fn run(args: &[&str]) -> Result<()> {
         }
         let report = client
             .test_config(&ConfigTestRequest {
-                target: Some(
-                    match (cfg.llm.enabled, cfg.embedding.enabled) {
-                        (true, true) => "both",
-                        (true, false) => "llm",
-                        _ => "embedding",
-                    }
-                    .into(),
-                ),
+                target: Some("enabled".into()),
                 draft: None,
             })
             .await?;
@@ -66,6 +67,7 @@ pub(super) async fn run(args: &[&str]) -> Result<()> {
         }
         return Ok(());
     }
+    let stats = client.stats().await?.work;
     let flag = |b| {
         if b {
             tr("on", "开启")
@@ -101,6 +103,26 @@ pub(super) async fn run(args: &[&str]) -> Result<()> {
             model(cfg.embedding.enabled, cfg.embedding.model.clone())
         )
     );
+    println!(
+        "{}",
+        tr(
+            "Task history  Local full-text search, up to 4 results",
+            "工单记忆  本地全文检索 + RRF + MMR，最多 4 条"
+        )
+    );
+    println!(
+        "{}",
+        msg!(
+            "Task embeddings  {}    Reranking  {}",
+            "工单嵌入  {}    工单重排  {}",
+            model(
+                settings.work_embedding && cfg.embedding.enabled,
+                cfg.embedding.model
+            ),
+            model(rank.enabled, rank.model)
+        )
+    );
+    println!("{}", msg!("Model calls since service startup\n  Embeddings  {} succeeded, {} failed    Reranking  {} succeeded, {} failed", "本次服务启动以来的工单模型调用\n  嵌入成功 {} 次，失败 {} 次    重排成功 {} 次，失败 {} 次", stats.embeddings,stats.embedding_failures,stats.reranks,stats.rerank_failures));
     println!(
         "{}",
         tr(
