@@ -82,6 +82,7 @@ More commands
   mpa projects           List projects and paths
   mpa -p app status      Select a project by name from any directory
   mpa init --local ~/app ~/api   Set up several projects
+  mpa init --snapshot-store NAME PATH [--commit HASH]   Preview a read-only import
   mpa knowledge WORD     Search published project knowledge
   mpa memory             Configure optional memory models
   mpa git status         Check the workspace with Git
@@ -118,6 +119,7 @@ More commands
   mpa projects           列出项目和路径
   mpa -p app status      在任意目录按项目名操作
   mpa init --local ~/app ~/api   批量初始化项目
+  mpa init --snapshot-store 项目名 路径 [--commit 哈希]   预览只读导入
   mpa knowledge 关键词   搜索已发布的项目知识
   mpa memory             配置可选的记忆模型
   mpa git status         使用 Git 查看工作区
@@ -540,13 +542,16 @@ async fn project(args: &[&str], named: Option<&str>) -> Result<()> {
     let client = opts.connect_client().await?;
     let name = match named {
         Some(name) => name.to_owned(),
-        None => setup::lookup(&client.list_projects().await?, &repository()?)?
-            .ok_or(tr(
-                "Run mpa init first to set up this repository.",
-                "当前仓库还没有项目，请先运行 mpa init。",
-            ))?
-            .name
-            .clone(),
+        None => {
+            let projects = client.list_projects().await?;
+            setup::lookup(&projects, &setup::current(&projects)?)?
+                .ok_or(tr(
+                    "Run mpa init first to set up this repository.",
+                    "当前仓库还没有项目，请先运行 mpa init。",
+                ))?
+                .name
+                .clone()
+        }
     };
     let mut board = read_board(&client, &name).await?;
     if board["enabled"] != true {

@@ -23,7 +23,7 @@ EXPECTED = [
 ]
 
 
-def exercise(root, binaries, small):
+def exercise(root, binaries, small, snapshot_project):
     state, data, source = (root / name for name in ("state", "data", "source"))
     env = {
         # TMPDIR may be inside a developer checkout.
@@ -75,7 +75,8 @@ def exercise(root, binaries, small):
 
     def capture(phase):
         before = snap("preview")
-        assert not before["issues"] and before["excluded"] == [".git"], before["issues"]
+        assert not before["issues"], before["issues"]
+        assert before["excluded"] == ([] if snapshot_project else [".git"])
         return run(phase, lambda: snap(
             "capture", request_id=phase, uid=before["uid"], expected_root=before["root"],
         ))
@@ -87,8 +88,19 @@ def exercise(root, binaries, small):
         shutil.rmtree(path)
 
     with serving():
-        cli("new", "--name", "trial", "--location", source)
-        base = capture("initial")
+        if snapshot_project:
+            before = snap("preview_import", location=str(source))
+            assert not before["issues"] and not before["excluded"]
+            private.mkdir(parents=True, exist_ok=True, mode=0o700)
+            request = dict(request_id="initial", location=str(source), digest=before["digest"])
+            created = run("initial", lambda: snap("import", **request))
+            assert snap("import", **request) == created
+            base = created["snapshot"]
+            assert base["root"] == before["root"]
+            assert not (source / ".git").exists()
+        else:
+            cli("new", "--name", "trial", "--location", source)
+            base = capture("initial")
         changed = []
         for i in (0, count // 2, count - 1):
             rel = f"src/{i // 100:03}/{i:05}.txt"
@@ -136,6 +148,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bin-dir", type=Path, default=Path("target/release"))
     parser.add_argument("--small", action="store_true")
+    parser.add_argument("--snapshot-project", action="store_true")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="mpa-trial-") as tmp:
-        exercise(Path(tmp).resolve(), args.bin_dir.resolve(), args.small)
+        exercise(Path(tmp).resolve(), args.bin_dir.resolve(), args.small, args.snapshot_project)

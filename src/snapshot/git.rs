@@ -253,35 +253,16 @@ impl BareGit {
         let name = self.check(snap)?;
         timeout(DEADLINE, async {
             let objects = self.entries(&name).await?;
-            let mut child = self
-                .repo
-                .command(&["cat-file", "--batch"])
-                .stdin(Stdio::piped())
-                .spawn()?;
-            let mut input = child.stdin.take().unwrap();
-            let output = SyncIoBridge::new(child.stdout.take().unwrap());
             let scratch = dir_for(&self.path)?.to_owned();
             let mut requests = Vec::new();
             for (oid, _) in &objects {
                 writeln!(requests, "{oid}")?
             }
             let snapshot = snap.clone();
-            let reader = spawn_blocking(move || {
-                decode(
-                    &snapshot,
-                    &scratch,
-                    objects,
-                    BufReader::with_capacity(65536, output),
-                )
-            });
-            let feed = async move { input.write_all(&requests).await };
-            let ((), archive) =
-                tokio::try_join!(feed, async { reader.await.map_err(Error::other)? })?;
-            if !child.wait().await?.success() {
-                return Err(Error::other(CORRUPT));
-            }
-            self.repo.still_here().map_err(Error::other)?;
-            Ok(archive)
+            batch(&self.repo, requests, move |reader| {
+                decode(&snapshot, &scratch, objects, reader)
+            })
+            .await
         })
         .await
         .map_err(|_| Error::other("snapshot_timeout"))?
@@ -327,6 +308,39 @@ impl BareGit {
     }
 }
 
+type Batch = BufReader<SyncIoBridge<tokio::process::ChildStdout>>;
+
+pub(super) async fn batch<T: Send + 'static>(
+    repo: &Repo,
+    requests: Vec<u8>,
+    read: impl FnOnce(Batch) -> io::Result<T> + Send + 'static,
+) -> io::Result<T> {
+    let mut child = repo
+        .command(&["cat-file", "--batch"])
+        .stdin(Stdio::piped())
+        .spawn()?;
+    let mut input = child.stdin.take().unwrap();
+    let output = SyncIoBridge::new(child.stdout.take().unwrap());
+    let reader = spawn_blocking(move || read(BufReader::with_capacity(65536, output)));
+    let feed = async move { input.write_all(&requests).await };
+    let ((), archive) = tokio::try_join!(feed, async { reader.await.map_err(Error::other)? })?;
+    if !child.wait().await?.success() {
+        return Err(Error::other(CORRUPT));
+    }
+    repo.still_here().map_err(Error::other)?;
+    Ok(archive)
+}
+
+pub(super) fn header(input: &mut impl BufRead, oid: &str) -> io::Result<u64> {
+    let mut header = String::new();
+    input.take(128).read_line(&mut header)?;
+    header
+        .strip_prefix(&format!("{oid} blob "))
+        .and_then(|s| s.strip_suffix('\n'))
+        .and_then(|s| s.parse::<u64>().ok())
+        .ok_or_else(|| Error::other(CORRUPT))
+}
+
 fn dir_for(path: &Path) -> io::Result<&Path> {
     path.parent().ok_or_else(|| Error::other(UNSAFE))
 }
@@ -343,13 +357,7 @@ fn decode(
     let mut dirs = Manifests::new();
     let mut index = 0;
     for (oid, path) in objects {
-        let mut header = String::new();
-        (&mut input).take(128).read_line(&mut header)?;
-        let size = header
-            .strip_prefix(&format!("{oid} blob "))
-            .and_then(|s| s.strip_suffix('\n'))
-            .and_then(|s| s.parse::<u64>().ok())
-            .ok_or_else(|| Error::other(CORRUPT))?;
+        let size = header(&mut input, &oid)?;
         if let Some((prefix, suffix)) = path
             .strip_prefix("objects/")
             .and_then(|s| s.split_once('/'))

@@ -208,6 +208,8 @@ pub struct ProjectRecord {
     pub name: String,
     pub location: String,
     pub hub_git_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_id: Option<String>,
     pub status: String,
     pub leader_id: Option<String>,
     pub members: Vec<ProjectMemberRecord>,
@@ -923,6 +925,7 @@ impl Store {
         project_imports::initialize(&mut db)?;
         work::initialize_secretary(&mut db, &roster)?;
         work::initialize_snapshots(&mut db)?;
+        work::initialize_baselines(&mut db)?;
         Ok(Self {
             db,
             capacity,
@@ -4047,10 +4050,13 @@ impl Store {
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
+        let snapshot_id=conn.query_row("SELECT s.head FROM snapshot_projects s JOIN project_instances i USING(uid) WHERE i.project=?",
+            [&name],|r|r.get::<_,String>(0)).optional()?;
         Ok(Some(ProjectRecord {
             name,
             location,
             hub_git_path,
+            snapshot_id,
             status,
             leader_id,
             members,

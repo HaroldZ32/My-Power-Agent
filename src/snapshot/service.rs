@@ -1,4 +1,5 @@
 use super::git::{private, BareGit};
+mod import;
 use super::tree::{self, Archive, Scan};
 use super::{External, Ledger, Op, Snapshot, Source, FORMAT};
 use crate::control_plane::{ControlError as Error, ControlPlaneHandle};
@@ -188,7 +189,8 @@ impl<'a> SnapshotStore<'a> {
                 }
             }
             let meta = source.metadata()?;
-            let scan = tree::scan(&source, &scratch)?;
+            super::source::check_location(&source)?;
+            let scan = tree::scan_source(&source, &scratch)?;
             let mapping = External {
                 kind: "directory".into(),
                 identity: format!("{}:{}", meta.dev(), meta.ino()),
@@ -458,6 +460,19 @@ impl ControlPlaneHandle {
         let object = request.as_object_mut().ok_or_else(invalid)?;
         let project = object.remove("project").ok_or_else(invalid)?;
         let project = project.as_str().ok_or_else(invalid)?.to_owned();
+        if matches!(
+            request["action"].as_str(),
+            Some("preview_import" | "import" | "pending_imports" | "cancel_import")
+        ) {
+            let cp = self.clone();
+            return tokio::spawn(async move {
+                let _lifecycle = cp.lifecycle_lock.lock().await;
+                let _writer = cp.snapshot_lock.write().await;
+                import::run(&cp, &project, request).await
+            })
+            .await
+            .map_err(|_| Error::Internal("snapshot_import_worker".into()))?;
+        }
         let request: Request = serde_json::from_value(request).map_err(|_| invalid())?;
         let cp = self.clone();
         // Finish the journaled operation even if the client disconnects.
@@ -519,7 +534,8 @@ impl ControlPlaneHandle {
 
     pub async fn recover_snapshots(&self) -> Result<usize> {
         let _writer = self.snapshot_lock.write().await;
+        let pending = import::recover(self).await?;
         let report = self.reconcile_snapshots(None).await?;
-        Ok(report["blocked"].as_array().unwrap().len())
+        Ok(pending + report["blocked"].as_array().unwrap().len())
     }
 }

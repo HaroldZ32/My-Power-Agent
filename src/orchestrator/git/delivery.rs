@@ -129,6 +129,9 @@ struct Pair {
 }
 impl Pair {
     fn open(p: &ProjectRecord) -> Result<Self> {
+        if p.snapshot_id.is_some() || p.hub_git_path.is_empty() {
+            return Err("snapshot_requires_version_delivery");
+        }
         let origin = original(p)?;
         let hub = Repo::open(Path::new(&p.hub_git_path))?;
         if hub.id == origin.id {

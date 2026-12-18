@@ -831,7 +831,9 @@ impl ControlPlaneHandle {
             .paths
             .project_workspace_root(project_name)
             .map_err(ControlError::Invalid)?;
-        if ws_root.exists() {
+        // Snapshot-native projects never claimed a name-based Hub. A
+        // directory placed there afterwards does not belong to this UID.
+        if !proj.hub_git_path.is_empty() && ws_root.exists() {
             fs::remove_dir_all(&ws_root).map_err(|e| {
                 ControlError::Internal(format!(
                     "failed to remove project workspace '{}': {e}",
@@ -875,6 +877,11 @@ impl ControlPlaneHandle {
             )));
         }
         let proj = self.get_project(&req.project_name).await?;
+        if proj.snapshot_id.is_some() {
+            return Err(ControlError::Conflict(
+                "snapshot_requires_on_demand_team".into(),
+            ));
+        }
         if proj.status == "deleted" || proj.status == "aborted" {
             return Err(ControlError::Conflict("project_not_hireable".into()));
         }

@@ -9,7 +9,7 @@ mod relation;
 mod secretary;
 mod snapshots;
 pub(super) use secretary::{initialize_secretary, secretary_id};
-pub(super) use snapshots::initialize_snapshots;
+pub(super) use snapshots::{initialize_baselines, initialize_snapshots};
 
 #[derive(Debug, Clone)]
 pub enum WorkCommand {
@@ -585,6 +585,9 @@ impl Board {
                     return Ok(json!({}));
                 }
                 "automatic" if self.enabled => {
+                    if p.snapshot_id.is_some() && r["on"] == true {
+                        return conflict("snapshot_execution_unavailable");
+                    }
                     self.automatic = r["on"]
                         .as_bool()
                         .ok_or_else(|| Error::Request("invalid_flag".into()))?;
@@ -972,7 +975,7 @@ impl Store {
         {
             let mut stmt = tx.prepare(
                 "SELECT project FROM work_boards JOIN projects ON name=project
-                WHERE status='active' AND json_extract(body,'$.automatic') ORDER BY project",
+                WHERE status='active' AND hub_git_path!='' AND json_extract(body,'$.automatic') ORDER BY project",
             )?;
             let mut rows = stmt.query([])?;
             while let Some(row) = rows.next()? {

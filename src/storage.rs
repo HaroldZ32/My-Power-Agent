@@ -31,7 +31,7 @@ pub struct Report {
     writable: bool,
 }
 
-fn resolve(path: &Path) -> Result<PathBuf> {
+pub(crate) fn resolve(path: &Path) -> Result<PathBuf> {
     let path = std::path::absolute(path)?;
     let mut base = path.as_path();
     while !base.try_exists()? {
@@ -138,6 +138,29 @@ impl Report {
             while let Some(row) = rows.next()? {
                 let name: String = row.get(0)?;
                 let actual = PathBuf::from(row.get::<_, String>(1)?);
+                if actual.as_os_str().is_empty() && has_table(db, "snapshot_projects")? {
+                    let (uid,data):(String,String)=db.query_row("SELECT s.uid,s.data FROM snapshot_projects s JOIN project_instances i USING(uid) WHERE i.project=?",
+                        [&name],|r|Ok((r.get(0)?,r.get(1)?)))?;
+                    if uid.len() != 32 || !uid.bytes().all(|b| b.is_ascii_hexdigit()) {
+                        return Err("invalid_snapshot_uid".into());
+                    }
+                    let dir = self.data.join("snapshots").join(format!("{uid}.git"));
+                    let marker = dir.join("mpa-uid");
+                    if Path::new(&data) != self.data {
+                        self.workspace_errors.push(dir);
+                    } else if !directory(dir.parent().unwrap())?
+                        || !directory(&dir)?
+                        || !marker.try_exists()?
+                    {
+                        self.missing.push(dir);
+                    } else {
+                        let m = marker.symlink_metadata()?;
+                        if !m.is_file() || m.len() != 32 || fs::read(&marker)? != uid.as_bytes() {
+                            self.workspace_errors.push(dir);
+                        }
+                    }
+                    continue;
+                }
                 let expected = paths.hub_git_dir(&name)?;
                 if actual.canonicalize().ok().as_ref() != Some(&expected)
                     || !expected.join("HEAD").is_file()
@@ -184,6 +207,8 @@ impl Report {
             }
         }
         for (key, table, sql) in [
+            ("snapshot_projects","snapshot_projects","SELECT count(*) FROM snapshot_projects"),
+            ("pending_baselines","snapshot_imports","SELECT count(*) FROM snapshot_imports WHERE state='pending'"),
             (
                 "snapshots",
                 "snapshot_operations",
@@ -394,7 +419,13 @@ impl StorageGuard {
                         [],
                         |row| row.get::<_, bool>(0),
                     )?;
-                if active || importing {
+                let baseline = has_table(db, "snapshot_imports")?
+                    && db.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM snapshot_imports WHERE state='pending')",
+                        [],
+                        |r| r.get::<_, bool>(0),
+                    )?;
+                if active || importing || baseline {
                     workspaces.claim(&report.data, false)?;
                 }
             }

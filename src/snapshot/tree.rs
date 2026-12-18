@@ -17,7 +17,7 @@ pub(super) const MAX_FILE: u64 = 256 << 20;
 pub(super) const MAX_TOTAL: u64 = 1 << 30;
 pub(super) const MAX_INDEX: usize = 24 << 20;
 const MAX_DEPTH: usize = 64;
-const MAX_PATH: usize = 3072;
+pub(super) const MAX_PATH: usize = 3072;
 const CHUNK: usize = 64 << 10;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -105,6 +105,18 @@ fn fold(s: &str) -> String {
 pub(super) fn excluded(name: &str) -> bool {
     let n = fold(name);
     let n = n.trim_end_matches([' ', '.']);
+    protected(n)
+        || matches!(
+            n,
+            ".cache" | ".venv" | "__pycache__" | "node_modules" | "target" | ".ds_store"
+        )
+}
+
+pub(super) fn protected_ancestor(name: &str) -> bool {
+    protected(fold(name).trim_end_matches([' ', '.']))
+}
+
+fn protected(n: &str) -> bool {
     matches!(
         n,
         ".git"
@@ -117,12 +129,6 @@ pub(super) fn excluded(name: &str) -> bool {
             | ".agent-channel"
             | ".mpd"
             | ".codegraph"
-            | ".cache"
-            | ".venv"
-            | "__pycache__"
-            | "node_modules"
-            | "target"
-            | ".ds_store"
             | ".ssh"
             | ".aws"
             | ".config"
@@ -416,6 +422,29 @@ fn identity(file: &File) -> io::Result<(u64, u64, i64, i64)> {
 }
 
 pub(super) fn scan(source: &Path, scratch: &Path) -> io::Result<Scan> {
+    scan_directory(source, scratch, false)
+}
+
+pub(super) fn scan_source(source: &Path, scratch: &Path) -> io::Result<Scan> {
+    scan_directory(source, scratch, true)
+}
+
+fn bare(dir: &File) -> io::Result<bool> {
+    for (name, ty) in [
+        ("HEAD", FileType::RegularFile),
+        ("objects", FileType::Directory),
+        ("refs", FileType::Directory),
+    ] {
+        match at::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(st) if FileType::from_raw_mode(st.st_mode) == ty => {}
+            Ok(_) | Err(rustix::io::Errno::NOENT) => return Ok(false),
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(true)
+}
+
+fn scan_directory(source: &Path, scratch: &Path, exclude_repos: bool) -> io::Result<Scan> {
     let dir = File::from(at::open(
         source,
         OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
@@ -423,7 +452,10 @@ pub(super) fn scan(source: &Path, scratch: &Path) -> io::Result<Scan> {
     )?);
     let before = identity(&dir)?;
     let mut scan = Scan::default();
-    scan.walk(&dir, "", 0, &mut Spool::new(scratch)?)?;
+    if exclude_repos && bare(&dir)? {
+        return Err(Error::other("snapshot_bare_requires_commit"));
+    }
+    scan.walk(&dir, "", 0, &mut Spool::new(scratch)?, exclude_repos)?;
     let after = source.symlink_metadata()?;
     if !after.is_dir() || (after.dev(), after.ino()) != (before.0, before.1) {
         return Err(Error::other("snapshot_source_changed"));
@@ -441,6 +473,7 @@ impl Scan {
         parent: &str,
         depth: usize,
         spool: &mut Spool,
+        exclude_repos: bool,
     ) -> io::Result<()> {
         let before = identity(dir)?;
         for entry in Dir::read_from(dir)? {
@@ -497,7 +530,11 @@ impl Scan {
                         return Err(Error::other("snapshot_source_changed"));
                     }
                     if meta.is_dir() {
-                        self.walk(&file, &path, depth + 1, spool)?;
+                        if exclude_repos && bare(&file)? {
+                            self.excluded.push(path);
+                            continue;
+                        }
+                        self.walk(&file, &path, depth + 1, spool, exclude_repos)?;
                         Entry('d', String::new())
                     } else if meta.is_file() && meta.nlink() == 1 && meta.mode() & 0o7000 == 0 {
                         if meta.len() > MAX_FILE {

@@ -2,6 +2,7 @@
 //! the mailbox actor owns intents, immutable records and all mutable bindings.
 mod git;
 mod service;
+mod source;
 mod tree;
 
 use serde::{Deserialize, Serialize};
@@ -52,6 +53,7 @@ pub struct Ledger {
 
 #[derive(Clone, Debug)]
 pub(crate) enum Op {
+    Import(Box<Import>),
     Scope,
     Unfinished,
     Record(String),
@@ -76,4 +78,25 @@ pub(crate) enum Op {
     PreviewGc,
     Collect(String),
     Collected(Vec<String>),
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum Import {
+    Lookup {
+        key: String,
+        input: String,
+    },
+    Begin {
+        key: String,
+        input: String,
+        snapshot: Box<Snapshot>,
+        data: String,
+    },
+    Publish {
+        id: String,
+    },
+    Cancel {
+        id: String,
+    },
+    Pending,
 }
