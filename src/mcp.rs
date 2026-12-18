@@ -711,8 +711,8 @@ pub async fn serve(directory: &Path) -> MainResult<()> {
         });
         let id = json!({"type":"string","minLength":1,"maxLength":128});
         if snapshots {
-            available.push(tool("project_snapshot","Read source or history of assigned inputs, or list path differences from baseline to input. Pass an authorized id or from/to pair to override the defaults.",&["action"],
-                json!({"action":{"enum":["source","history","diff"]},"id":id,"from":id,"to":id,"offset":{"type":"integer","minimum":0}}),true));
+            available.push(tool("project_snapshot","Read source or history of assigned inputs, or list path differences from baseline to input. For a resolution order use conflict with an assigned path to inspect base, left and right, up to 8192 bytes per side at byte offset.",&["action"],
+                json!({"action":{"enum":["source","history","diff","conflict"]},"id":id,"from":id,"to":id,"path":{"type":"string","maxLength":3072},"offset":{"type":"integer","minimum":0}}),true));
         }
         available.extend([
             tool("project_kb_search","Search approved knowledge of the current Run project. References only.",&[],json!({"relation":id,"query":{"type":"string","maxLength":1024},"module":id,"kind":id,"path":id,"state":id,"limit":{"type":"integer","minimum":1,"maximum":32},"offset":{"type":"integer","minimum":0}}),true),

@@ -90,7 +90,7 @@ pub(crate) enum Op {
 #[derive(Clone, Debug)]
 pub(crate) enum CompositionResult {
     Saved(String),
-    Conflict(Vec<String>),
+    Conflict { input: String, paths: Vec<String> },
     Failed(String),
 }
 
@@ -100,6 +100,13 @@ pub(crate) fn composition_parents(left: &str, right: &str) -> Vec<String> {
         parents.push(right.to_owned());
     }
     parents
+}
+
+pub(crate) fn resolution(row: &Value, step: usize) -> Option<&Value> {
+    row["resolutions"]
+        .as_array()?
+        .iter()
+        .find(|r| r["step"] == step)
 }
 
 #[derive(Clone, Debug)]

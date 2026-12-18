@@ -25,16 +25,23 @@ pub(in crate::store) fn initialize_compositions(db: &mut Connection) -> rusqlite
 }
 
 pub(super) fn inspect(db: &Connection, uid: &str, id: &str) -> Result<Value> {
-    db.query_row("SELECT plan,state,step,output,detail,created_ms FROM snapshot_compositions WHERE uid=? AND id=?",
+    let mut row=db.query_row("SELECT plan,state,step,output,detail,created_ms FROM snapshot_compositions WHERE uid=? AND id=?",
         params![uid,id], |r|Ok(json!({"uid":uid,"id":id,"plan":stored_json(r.get(0)?)?,
             "state":r.get::<_,String>(1)?,"step":r.get::<_,u32>(2)?,"output":r.get::<_,String>(3)?,
             "detail":stored_json(r.get(4)?)?,"created_ms":r.get::<_,i64>(5)?})))
-        .optional()?.ok_or_else(||Error::NotFound("integration_not_found".into()))
+        .optional()?.ok_or_else(||Error::NotFound("integration_not_found".into()))?;
+    let mut resolutions = row["plan"]["inherited"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    resolutions.extend(resolution::accepted(db, uid, id)?);
+    row["resolutions"] = json!(resolutions);
+    Ok(row)
 }
 
 // Do not trust a snapshot identifier from a Leader or a handoff. Either the
 // exact delivered Run was sealed and accepted, or cutover proved a legacy SHA.
-fn member(db: &Connection, uid: &str, o: &Order) -> Result<Value> {
+pub(super) fn member(db: &Connection, uid: &str, o: &Order) -> Result<Value> {
     let missing = || Error::Conflict("unproved_integration_source".into());
     if o.state != "ACCEPTED" || !o.issues.is_empty() || o.hold || o.approval {
         return conflict("integration_requires_acceptance");
@@ -116,7 +123,7 @@ fn selection(b: &Board, target: &Order, kind: &str, selected: &[String]) -> Resu
         }
         let i = b.index(id)?;
         let o = &b.orders[i];
-        if o.parent.as_deref() != parent || id == &target.id {
+        if o.parent.as_deref() != parent || id == &target.id || o.resolution.is_some() {
             return invalid("wrong_parent");
         }
         if expanded {
@@ -182,6 +189,7 @@ fn enqueue(
     i: usize,
     kind: &str,
     selected: Vec<String>,
+    resolver: Option<&str>,
 ) -> Result<Value> {
     let uid = knowledge::uid(db, &p.name)?;
     let target = &b.orders[i];
@@ -198,14 +206,16 @@ fn enqueue(
         .map(|idx| member(db, &uid, &b.orders[idx]))
         .collect::<Result<Vec<_>>>()?;
     let id = mint_random_hex(16)?;
-    let plan = json!({"target":target.id,"version":target.version,"owner":target.owner,
-        "leader":b.leader,"kind":kind,"baseline":head,"revision":revision,"selected":selected,"members":members});
+    let mut plan = json!({"target":target.id,"version":target.version,"owner":target.owner,
+        "leader":b.leader,"kind":kind,"baseline":head,"revision":revision,"selected":selected,"members":members,"resolver":resolver});
     snapshots::pin(db, &uid, &head, "composition", &id)?;
-    for item in &members {
+    let inherited = resolution::inherit(db, b, &uid, &plan)?;
+    for item in members.iter().chain(&inherited) {
         for key in ["base", "snapshot_id"] {
             snapshots::pin(db, &uid, field(item, key)?, "composition", &id)?;
         }
     }
+    plan["inherited"] = json!(inherited);
     db.execute(
         "INSERT INTO snapshot_compositions VALUES(?,?,?,'queued',0,?,'{}',?)",
         params![id, uid, plan.to_string(), head, now_ms()],
@@ -222,7 +232,7 @@ pub(super) fn dependencies(
 ) -> Result<Value> {
     let selected = b.orders[i].depends_on.clone();
     db.execute_batch("SAVEPOINT compose_dependencies")?;
-    match enqueue(db, p, b, i, "dependency", selected) {
+    match enqueue(db, p, b, i, "dependency", selected, None) {
         Ok(row) => {
             db.execute_batch("RELEASE compose_dependencies")?;
             claim(db, &p.name, row)
@@ -264,7 +274,7 @@ pub(super) fn next(db: &Connection) -> Result<Option<Value>> {
         .transpose()
 }
 
-fn current(db: &Connection, b: &Board, o: &Order, row: &Value) -> Result<bool> {
+pub(super) fn current(db: &Connection, b: &Board, o: &Order, row: &Value) -> Result<bool> {
     let plan = &row["plan"];
     let same: bool = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM snapshot_projects WHERE uid=? AND head=? AND revision=?)",
@@ -299,6 +309,8 @@ fn current(db: &Connection, b: &Board, o: &Order, row: &Value) -> Result<bool> {
     for src in plan["members"]
         .as_array()
         .ok_or_else(|| Error::Conflict("invalid_integration".into()))?
+        .iter()
+        .chain(row["resolutions"].as_array().into_iter().flatten())
     {
         let member = &b.orders[b.index(field(src, "order_id")?)?];
         if member.state != "ACCEPTED"
@@ -324,6 +336,13 @@ pub(super) fn check_input(db: &Connection, uid: &str, b: &Board, o: &Order) -> R
         .as_ref()
         .ok_or_else(|| Error::Conflict("requires_integration".into()))?;
     let row = inspect(db, uid, field(group, "id")?)?;
+    if row["state"] == "conflict"
+        && o.parent.is_none()
+        && group["state"] == "conflict"
+        && current(db, b, o, &row)?
+    {
+        return Ok(());
+    }
     if row["state"] != "ready"
         || group["state"] != "ready"
         || group["snapshot_id"] != row["output"]
@@ -375,13 +394,14 @@ pub(super) fn invalidate(db: &Connection, p: &ProjectRecord, b: &mut Board) -> R
         let revised = if row["state"] == "ready" {
             json!(o.snapshot_base) != row["output"]
         } else {
-            o.version != row["plan"]["version"]
+            (row["state"] != "conflict" || o.parent.is_some())
+                && o.version != resolution::version(&row)
         };
-        if revised || !current(db, b, o, &row)? {
+        if group["state"] == "stale" || revised || !current(db, b, o, &row)? {
             detach(db, &uid, &mut b.orders[i])?;
         }
     }
-    Ok(())
+    resolution::retire(b)
 }
 
 pub(super) fn complete(
@@ -400,22 +420,36 @@ pub(super) fn complete(
         if !allowed
             || reply["action"] != "wait"
             || citation.is_some()
-            || req.as_object().is_none_or(|fields| fields.len() != 1)
+            || o.integration
+                .as_ref()
+                .is_some_and(|g| g["state"] != "ready")
+            || req.as_object().is_none_or(|fields| {
+                fields
+                    .keys()
+                    .any(|k| !matches!(k.as_str(), "orders" | "resolver"))
+            })
         {
             return invalid("invalid_integration_request");
         }
         let selected = serde_json::from_value(req["orders"].clone())
             .map_err(|_| Error::Request("invalid_integration_selection".into()))?;
-        enqueue(db, p, b, i, "goal", selected)?;
+        let resolver = req
+            .get("resolver")
+            .map(|_| field(req, "resolver"))
+            .transpose()?;
+        if resolver.is_some_and(|id| b.leader(id) || !b.seats.contains_key(id)) {
+            return invalid("invalid_member");
+        }
+        enqueue(db, p, b, i, "goal", selected, resolver)?;
     } else if citation.is_some()
         || (reply["action"] == "submit"
             && o.integration.as_ref().is_some_and(|g| g["kind"] == "goal"))
     {
         if !allowed
             || reply["action"] != "submit"
-            || o.integration
-                .as_ref()
-                .is_none_or(|g| g["kind"] != "goal" || citation != Some(&g["id"]))
+            || o.integration.as_ref().is_none_or(|g| {
+                g["kind"] != "goal" || g["state"] != "ready" || citation != Some(&g["id"])
+            })
         {
             return conflict("integration_not_selected");
         }
@@ -437,13 +471,13 @@ pub(super) fn retry(db: &Connection, p: &ProjectRecord, b: &mut Board, id: &str)
     let o = &b.orders[i];
     if p.status != "active"
         || row["state"] != "failed"
-        || o.version != row["plan"]["version"]
+        || o.version != resolution::version(&row)
         || !current(db, b, o, &row)?
     {
         return conflict("stale_integration");
     }
     db.execute(
-        "UPDATE snapshot_compositions SET state='queued',detail='{}' WHERE id=?",
+        "UPDATE snapshot_compositions SET state='queued',detail=json_remove(detail,'$.reason') WHERE id=?",
         [id],
     )?;
     b.orders[i].integration = Some(json!({"id":id,"kind":row["plan"]["kind"],"state":"queued"}));
@@ -467,34 +501,33 @@ pub(super) fn finish(
     let mut b = Board::load(db, p)?;
     let i = b.index(target)?;
     let o = &b.orders[i];
-    let member = &plan["members"][step];
     let mut output = field(&row, "output")?.to_owned();
     let mut progress = step;
-    let mut detail = json!({});
-    let state = if o.version != plan["version"] || !current(db, &b, o, &row)? {
+    let mut detail = json!({"target_version":resolution::version(&row)});
+    let state = if o.version != resolution::version(&row) || !current(db, &b, o, &row)? {
         "stale"
     } else {
         match result {
             CompositionResult::Failed(reason) => {
-                detail = json!({"reason":reason});
+                detail["reason"] = json!(reason);
                 "failed"
             }
-            CompositionResult::Conflict(paths) => {
-                detail = json!({"paths":paths,"base":member["base"],"left":output,"right":member["snapshot_id"],"order":member["order_id"]});
-                "conflict"
+            CompositionResult::Conflict { input, paths } => {
+                match resolution::open(db, &mut b, &row, &input, paths) {
+                    Ok(receipt) => {
+                        detail["conflict"] = receipt;
+                        "conflict"
+                    }
+                    Err(err @ Error::Storage(_)) => return Err(err),
+                    Err(err) => {
+                        detail["reason"] = json!(err.code());
+                        "failed"
+                    }
+                }
             }
             CompositionResult::Saved(snapshot) => {
                 let s = snapshots::record(db, uid, &snapshot)?;
-                if s.purpose != "integration"
-                    || s.source.order_id.as_deref() != Some(target)
-                    || s.source.order_version != plan["version"].as_u64()
-                    || s.parents
-                        != crate::snapshot::composition_parents(
-                            &output,
-                            field(member, "snapshot_id")?,
-                        )
-                    || s.source.evidence != json!({"composition":id,"step":step,"member":member})
-                {
+                if !resolution::matches(&row, &s, "integration")? {
                     return conflict("integration_output_mismatch");
                 }
                 output = snapshot;
@@ -511,11 +544,19 @@ pub(super) fn finish(
         "UPDATE snapshot_compositions SET state=?,step=?,output=?,detail=? WHERE id=?",
         params![state, progress as i64, output, detail.to_string(), id],
     )?;
-    if state == "queued" || o.integration.as_ref().is_none_or(|g| g["id"] != id) {
+    if state == "queued"
+        || b.orders[i]
+            .integration
+            .as_ref()
+            .is_none_or(|g| g["id"] != id)
+    {
         return Ok(ControlOutcome::plain(json!({"state":state})));
     }
     let o = &mut b.orders[i];
     let mut group = json!({"id":id,"kind":plan["kind"],"state":state});
+    if state == "conflict" {
+        group["order_id"] = detail["conflict"]["order_id"].clone();
+    }
     if state == "ready" {
         group["snapshot_id"] = json!(output);
         o.snapshot_base = Some(output);

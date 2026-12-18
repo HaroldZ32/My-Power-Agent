@@ -246,6 +246,9 @@ fn report(
         }
     }
     v["blocked"] = json!(blocked);
+    if !blocked.is_empty() {
+        composition::invalidate(db, p, b)?;
+    }
     save(db, &mut v, actor, "report")?;
     Ok(v)
 }

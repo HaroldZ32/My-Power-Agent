@@ -29,14 +29,21 @@ pub(super) fn grants(r: &Value, parent: Option<&Order>) -> Result<Vec<String>> {
     let paths: Vec<String> =
         serde_json::from_value(r.get("write_paths").cloned().unwrap_or(json!([])))
             .map_err(|_| Error::Request("invalid_write_paths".into()))?;
-    if paths.len() > 128
-        || paths.iter().any(|p| {
-            !writable_path(p) || parent.is_some_and(|root| !includes(&root.write_paths, p))
-        })
+    if paths.len() > 128 {
+        return invalid("invalid_write_paths");
+    }
+    validate_grants(&paths, parent)?;
+    Ok(paths)
+}
+
+pub(super) fn validate_grants(paths: &[String], parent: Option<&Order>) -> Result<()> {
+    if paths
+        .iter()
+        .any(|p| !writable_path(p) || parent.is_some_and(|root| !includes(&root.write_paths, p)))
     {
         return invalid("invalid_write_paths");
     }
-    Ok(paths)
+    Ok(())
 }
 
 // A migrated SHA must have an exact mapping. Never substitute HEAD for an
@@ -104,6 +111,7 @@ pub(super) fn hydrate(db: &Connection, p: &ProjectRecord, b: &mut Board) -> Resu
     }
     for o in &mut b.orders {
         match &o.integration {
+            Some(group) if group["state"] == "conflict" && o.parent.is_none() => {}
             Some(group) if group["state"] != "ready" => o.snapshot_blockers.push(format!(
                 "integration:{}",
                 group["state"].as_str().unwrap_or("invalid")

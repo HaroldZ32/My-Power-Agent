@@ -11,6 +11,7 @@ use std::os::unix::fs::{symlink, FileExt, MetadataExt, OpenOptionsExt, Permissio
 use std::path::Path;
 use std::sync::Arc;
 use unicode_normalization::UnicodeNormalization;
+mod combine;
 
 pub(super) const MAX_FILES: usize = 50_000;
 pub(super) const MAX_FILE: u64 = 256 << 20;
@@ -32,6 +33,14 @@ pub(super) struct Blob {
 }
 
 impl Blob {
+    pub fn range(&self, start: u64, limit: usize) -> io::Result<Vec<u8>> {
+        let mut bytes = vec![0; self.size.saturating_sub(start).min(limit as u64) as usize];
+        if !bytes.is_empty() {
+            self.file.read_exact_at(&mut bytes, self.offset + start)?;
+        }
+        Ok(bytes)
+    }
+
     pub fn write_to(&self, mut out: impl Write) -> io::Result<()> {
         let mut buf = [0; CHUNK];
         let mut pos = 0;
@@ -791,5 +800,66 @@ mod tests {
         fs::create_dir(&existing).unwrap();
         assert!(right.restore(&existing, parent.path()).is_err());
         assert!(!existing.join("gone").exists());
+    }
+}
+
+#[cfg(test)]
+mod composition_tests {
+    use super::*;
+
+    fn archive(root: &Path, name: &str, files: &[(&str, &[u8])]) -> Archive {
+        let path = root.join(name);
+        fs::create_dir(&path).unwrap();
+        for (p, data) in files {
+            let file = path.join(p);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, data).unwrap();
+        }
+        scan(&path, root).unwrap().archive
+    }
+    #[test]
+    fn snapshot_conflict_disjoint_text_edits_merge_and_overlaps_retain_each_side() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let base = archive(
+            dir,
+            "base",
+            &[
+                ("txt", b"a\nb\nc\n"),
+                ("gone/file", b"base"),
+                ("binary", b"\0a"),
+            ],
+        );
+        let left = archive(
+            dir,
+            "left",
+            &[
+                ("txt", b"first\nb\nc\n"),
+                ("binary", b"\0b"),
+                ("other", b"kept"),
+            ],
+        );
+        let right = archive(
+            dir,
+            "right",
+            &[
+                ("txt", b"a\nb\nlast\n"),
+                ("gone/file", b"modified"),
+                ("binary", b"\0c"),
+                ("new", b"added"),
+            ],
+        );
+        let (draft, conflicts) = base.combine(&left, &right, dir).unwrap();
+        assert_eq!(draft.blobs.len(), 4);
+        assert_eq!(conflicts, ["binary", "gone/file"]);
+        let dest = dir.join("result");
+        draft.restore(&dest, dir).unwrap();
+        assert_eq!(fs::read(dest.join("txt")).unwrap(), b"first\nb\nlast\n");
+        assert_eq!(fs::read(dest.join("new")).unwrap(), b"added");
+        assert_eq!(fs::read(dest.join("other")).unwrap(), b"kept");
+        assert!(!dest.join("gone").exists());
+        let second = archive(dir, "second", &[("txt", b"second\nb\nc\n")]);
+        let (_, paths) = base.combine(&left, &second, dir).unwrap();
+        assert!(paths.contains(&"txt".to_string()));
     }
 }
