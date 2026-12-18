@@ -93,9 +93,7 @@ fn lookup(db: &Connection, uid: &str, request: &str, intent: &Intent) -> Result<
     let Some((id, hash)) = prior else {
         return Ok(None);
     };
-    if hash != sha256_hex(&json!(intent).to_string()) {
-        return conflict("request_id_conflict");
-    }
+    check_request_match(&hash, &sha256_hex(&json!(intent).to_string()))?;
     read(db, uid, &id).map(Some)
 }
 
@@ -248,10 +246,21 @@ pub(super) fn execute(
         GitCommand::Complete(id) => {
             let op = read(&tx, &uid, &id)?;
             if op["state"] == "issued" {
-                let receipt = json!({"operation_id":id,"digest":op["digest"],"commit":op["candidate"],
-                    "target_ref":op["binding"]["target_ref"],"recorded_ms":now});
-                tx.execute("UPDATE git_operations SET state='applied',receipt=?,used_ms=? WHERE id=? AND state='issued'",
-                    params![receipt.to_string(),now,id])?;
+                let receipt = work::record_receipt(
+                    &tx,
+                    &project,
+                    "git.apply",
+                    op["request_id"]
+                        .as_str()
+                        .ok_or_else(|| Error::Conflict("git_invalid_binding".into()))?,
+                    json!({"operation_id":id,"project_uid":uid,"digest":op["digest"],
+                        "source_commit":op["binding"]["source_commit"],"commit":op["candidate"],
+                        "target_ref":op["binding"]["target_ref"]}),
+                )?;
+                tx.execute(
+                    "UPDATE git_operations SET state='applied',receipt=?,used_ms=? WHERE id=? AND state='issued'",
+                    params![receipt.to_string(),receipt["recorded_ms"].as_i64(),id]
+                )?;
                 events.push(StoreEvent {
                     project_name: project,
                     kind: "git_branch_applied".into(),

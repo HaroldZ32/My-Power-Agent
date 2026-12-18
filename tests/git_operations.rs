@@ -696,5 +696,82 @@ fn redirected_refs_and_locked_targets_fail_without_touching_another_location() {
     assert_eq!(f.execute(&next)["state"], "applied");
 }
 
+#[test]
+fn work_history_records_receipts_once_without_making_a_run_an_authorization() {
+    let f = Fixture::new();
+    git(
+        &f.root,
+        &["clone", f.origin.to_str().unwrap(), "history-source"],
+    );
+    let source = f.root.join("history-source");
+    let args = [
+        "new",
+        "--name",
+        "imported",
+        "--location",
+        source.to_str().unwrap(),
+        "--request-id",
+        "import",
+    ];
+    let imported = f.ok(&args);
+    assert_eq!(f.ok(&args), imported);
+    let import_history = f.ok(&["work", "--name", "imported", r#"{"action":"history"}"#]);
+    let events = import_history["events"].as_array().unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["request"]["action"], "project.import");
+    assert_eq!(events[0]["response"], imported["receipt"]);
+
+    let board = || f.ok(&["work", "--name", "demo", r#"{"action":"list"}"#]);
+    let before = board();
+    let op = f.plan("ship", TARGET, false);
+    let db = Connection::open(f.root.join("state/mailbox.sqlite3")).unwrap();
+    let result =
+        serde_json::json!({"commit":op["binding"]["source_commit"],"handoff":"private notes"})
+            .to_string();
+    for (id, project) in [("same-project", "demo"), ("unrelated", "imported")] {
+        db.execute(
+            "INSERT INTO work_runs(id,project,owner,order_id,started_ms,result,ended_ms)
+            VALUES(?1,?2,'801','build',1,?3,2)",
+            [id, project, &result],
+        )
+        .unwrap();
+    }
+    f.reject(&op, "git_grant_required");
+    f.approve(&op);
+    let history = || f.ok(&["work", "--name", "demo", r#"{"action":"history"}"#]);
+    assert!(history()["events"].as_array().unwrap().is_empty());
+    db.execute_batch(
+        "CREATE TRIGGER interrupt_history BEFORE INSERT ON work_log
+        WHEN json_extract(NEW.request,'$.action')='git.apply'
+        BEGIN SELECT RAISE(ABORT,'injected_history_failure'); END;",
+    )
+    .unwrap();
+    f.reject(&op, "injected_history_failure");
+    assert!(history()["events"].as_array().unwrap().is_empty());
+    db.execute_batch("DROP TRIGGER interrupt_history").unwrap();
+    let recovered = f.status(&op);
+    assert_eq!(recovered["state"], "applied");
+    assert_eq!(f.execute(&op), recovered);
+    let after = board();
+    assert_eq!(before["version"], after["version"]);
+    assert_eq!(before["orders"], after["orders"]);
+    let hist = history();
+    assert!(!hist.to_string().contains("private notes"));
+    let events = hist["events"].as_array().unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["actor"], "0");
+    assert_eq!(events[0]["request"]["action"], "git.apply");
+    assert_eq!(events[0]["request"]["request_id"], "ship");
+    assert_eq!(events[0]["response"], recovered["receipt"]);
+    assert_eq!(
+        events[0]["response"]["matching_runs"],
+        serde_json::json!([{"run":"same-project","order_id":"build"}])
+    );
+    assert_eq!(
+        git(&f.origin, &["reflog", "show", TARGET]).lines().count(),
+        1
+    );
+}
+
 #[path = "git_operations/imports.rs"]
 mod imports;
