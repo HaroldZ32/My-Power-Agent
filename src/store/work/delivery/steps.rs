@@ -168,6 +168,11 @@ pub(in crate::store::work) fn execute(
     let p = Store::query_project(db, project)?
         .ok_or_else(|| Error::NotFound("project_not_found".into()))?;
     match event {
+        Event::Drift {
+            request,
+            automatic,
+            snapshot,
+        } => drift::inspect(db, &p, uid, &request, automatic, snapshot.as_deref()),
         Event::Inspect { request, plan } => inspect(db, &p, uid, &request, plan.as_ref()),
         Event::Claim(r) => {
             let o = load(db, uid, field(&r, "id")?)?;

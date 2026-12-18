@@ -8,6 +8,43 @@ fn text(v: &Value) -> Result<&str> {
 }
 
 impl SnapshotStore<'_> {
+    // Recover a private ref that was published before the SQLite cursor
+    // advanced. A retry must present exactly the same immutable input.
+    async fn store_input(
+        &self,
+        key: String,
+        snapshot: Snapshot,
+        archive: Archive,
+    ) -> Result<Snapshot> {
+        let input = sha256_hex(&json!(snapshot).to_string());
+        let old = self
+            .op(Op::Recall {
+                key: key.clone(),
+                input: input.clone(),
+            })
+            .await?;
+        let saved: Snapshot = if old.is_null() {
+            parse(
+                self.op(Op::Reserve {
+                    key,
+                    input,
+                    snapshot: Box::new(snapshot),
+                })
+                .await?,
+            )?
+        } else {
+            parse(old["snapshot"].clone())?
+        };
+        if old["state"] != "available" {
+            if !old.is_null() && self.repo(false).await?.read(&saved).await.is_ok() {
+                self.reconcile(&saved).await?;
+            } else {
+                self.publish(&saved, archive).await?;
+            }
+        }
+        Ok(saved)
+    }
+
     async fn compose(&self, row: &Value, step: usize) -> Result<CompositionResult> {
         let plan = &row["plan"];
         let member = &plan["members"][step];
@@ -61,32 +98,7 @@ impl SnapshotStore<'_> {
         } else {
             format!("conflict:{id}:{step}")
         };
-        let input = sha256_hex(&json!(snapshot).to_string());
-        let old = self
-            .op(Op::Recall {
-                key: key.clone(),
-                input: input.clone(),
-            })
-            .await?;
-        let saved: Snapshot = if old.is_null() {
-            parse(
-                self.op(Op::Reserve {
-                    key,
-                    input,
-                    snapshot: Box::new(snapshot),
-                })
-                .await?,
-            )?
-        } else {
-            parse(old["snapshot"].clone())?
-        };
-        if old["state"] != "available" {
-            if !old.is_null() && self.repo(false).await?.read(&saved).await.is_ok() {
-                self.reconcile(&saved).await?;
-            } else {
-                self.publish(&saved, archive).await?;
-            }
-        }
+        let saved = self.store_input(key, snapshot, archive).await?;
         if plan["members"][step + 1].is_null() || !paths.is_empty() {
             import::verify_restore(self.read(&saved.id).await?, self.dir.clone()).await?;
         }
@@ -101,6 +113,21 @@ impl SnapshotStore<'_> {
 }
 
 impl ControlPlaneHandle {
+    pub(crate) async fn save_external_input(
+        &self,
+        project: &str,
+        snapshot: Snapshot,
+        archive: Archive,
+    ) -> Result<String> {
+        let _writer = self.snapshot_lock.write().await;
+        let store = SnapshotStore::open(self, project.into()).await?;
+        store.authorize(&snapshot.uid)?;
+        let key = format!("external:{}", sha256_hex(&json!(snapshot).to_string()));
+        let saved = store.store_input(key, snapshot, archive).await?;
+        import::verify_restore(store.read(&saved.id).await?, store.dir.clone()).await?;
+        Ok(saved.id)
+    }
+
     pub(crate) async fn execute_composition(&self, job: &Value) -> Result<()> {
         let _writer = self.snapshot_lock.write().await;
         let project = text(&job["project"])?;

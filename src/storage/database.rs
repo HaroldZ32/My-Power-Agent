@@ -36,7 +36,9 @@ pub(crate) const VERSION_WRITER: i64 = 13;
 pub(crate) const DELIVERY_WRITER: i64 = 14;
 /// Step identities for local and Git delivery, including pending operations.
 pub(crate) const STEP_WRITER: i64 = 15;
-pub(crate) const MAILBOX_WRITER: i64 = STEP_WRITER;
+/// Read-only external inputs and the authorized goals that combine them.
+pub(crate) const DRIFT_WRITER: i64 = 16;
+pub(crate) const MAILBOX_WRITER: i64 = DRIFT_WRITER;
 
 #[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -193,6 +195,7 @@ impl Database {
                 (DELIVERY_WRITER,"delivery_orders","uid,id,state,method,body,created_ms"),
                 (DELIVERY_WRITER,"delivery_events","seq,uid,id,operation_id,actor,event,record,created_ms"),
                 (DELIVERY_WRITER,"delivery_adapters","uid,method,enabled"),
+                (DRIFT_WRITER,"delivery_integrations","uid,goal,delivery_id,external_id,proof"),
                 (STEP_WRITER,"delivery_steps","uid,id,action,operation_id,attempt,state,receipt,updated_ms"),
             ] {
                 let present = has_table(db, table)?;

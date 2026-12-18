@@ -60,6 +60,11 @@ pub(super) fn matches(row: &Value, s: &Snapshot, purpose: &str) -> Result<bool> 
 }
 
 fn side(b: &Board, src: &Value, snapshot: &Value) -> Result<Value> {
+    if let Some(ext) = src.get("external") {
+        return Ok(
+            json!({"external":ext,"snapshot_id":snapshot,"outcome":"External baseline changes"}),
+        );
+    }
     let o = &b.orders[b.index(field(src, "order_id")?)?];
     Ok(json!({"order_id":o.id,"outcome":o.outcome,"version":src["version"],"snapshot_id":snapshot}))
 }
@@ -222,6 +227,9 @@ pub(super) fn inherit(db: &Connection, b: &Board, uid: &str, plan: &Value) -> Re
         return Ok(inherited);
     };
     for src in members {
+        if src.get("external").is_some() {
+            continue;
+        }
         let o = &b.orders[b.index(field(src, "order_id")?)?];
         let Some(group) = &o.integration else {
             continue;

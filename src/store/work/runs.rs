@@ -50,6 +50,7 @@ pub(super) fn validate_grants(paths: &[String], parent: Option<&Order>) -> Resul
 // unavailable dependency or a missing candidate on rework.
 pub(super) fn hydrate(db: &Connection, p: &ProjectRecord, b: &mut Board) -> Result<()> {
     let uid = knowledge::uid(db, &p.name)?;
+    delivery::drift::block_stale(db, &uid, b)?;
     let migration: Value = db
         .query_row(
             "SELECT prepared FROM snapshot_migrations WHERE uid=? AND state='active'",

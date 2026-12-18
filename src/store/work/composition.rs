@@ -205,14 +205,32 @@ fn enqueue(
         [&uid],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
-    let members = selection(b, target, kind, &selected)?
-        .into_iter()
-        .map(|idx| member(db, &uid, &b.orders[idx]))
-        .collect::<Result<Vec<_>>>()?;
+    let mut members = Vec::new();
+    if kind == "goal" {
+        if let Some(proof) = delivery::drift::input(db, &uid, &target.id)? {
+            if proof["head"] != head || proof["revision"] != revision {
+                return conflict("stale_external_input");
+            }
+            if !delivery::drift::requirements(&proof, options) {
+                return conflict("external_verification_changed");
+            }
+            members.push(
+                json!({"external":proof,"base":proof["base"],"snapshot_id":proof["snapshot_id"]}),
+            );
+        }
+    }
+    if !selected.is_empty() || members.is_empty() {
+        for idx in selection(b, target, kind, &selected)? {
+            members.push(member(db, &uid, &b.orders[idx])?);
+        }
+    }
     let id = mint_random_hex(16)?;
     let mut plan = json!({"target":target.id,"version":target.version,"owner":target.owner,
         "leader":b.leader,"kind":kind,"baseline":head,"revision":revision,"selected":selected,"members":members,
         "resolver":options["resolver"],"verifier":options["verifier"],"checks":options["checks"]});
+    if plan["members"][0]["external"]["resolver"].is_string() {
+        plan["resolver"] = plan["members"][0]["external"]["resolver"].clone();
+    }
     snapshots::pin(db, &uid, &head, "composition", &id)?;
     let inherited = resolution::inherit(db, b, &uid, &plan)?;
     for item in members.iter().chain(&inherited) {
@@ -227,6 +245,16 @@ fn enqueue(
     )?;
     b.orders[i].integration = Some(json!({"id":id,"kind":kind,"state":"queued"}));
     inspect(db, &uid, &id)
+}
+
+pub(super) fn external(
+    db: &Connection,
+    p: &ProjectRecord,
+    b: &mut Board,
+    i: usize,
+    options: &Value,
+) -> Result<Value> {
+    enqueue(db, p, b, i, "goal", Vec::new(), options)
 }
 
 pub(super) fn dependencies(
@@ -335,12 +363,29 @@ pub(super) fn current(db: &Connection, b: &Board, o: &Order, row: &Value) -> Res
             }
         }
     }
-    for src in plan["members"]
+    let mut sources = plan["members"]
         .as_array()
         .ok_or_else(|| Error::Conflict("invalid_integration".into()))?
-        .iter()
-        .chain(row["resolutions"].as_array().into_iter().flatten())
-    {
+        .iter();
+    if plan["kind"] == "goal" {
+        let expected = delivery::drift::input(db, field(row, "uid")?, &o.id)?;
+        if let Some(proof) = expected {
+            let first = &plan["members"][0];
+            if first["external"] != proof
+                || first["base"] != proof["base"]
+                || first["snapshot_id"] != proof["snapshot_id"]
+                || proof["revision"] != plan["revision"]
+                || !delivery::drift::requirements(&proof, plan)
+                || proof["head"] != plan["baseline"]
+            {
+                return Ok(false);
+            }
+            sources.next();
+        } else if plan["members"][0].get("external").is_some() {
+            return Ok(false);
+        }
+    }
+    for src in sources.chain(row["resolutions"].as_array().into_iter().flatten()) {
         let member = &b.orders[b.index(field(src, "order_id")?)?];
         if member.state != "ACCEPTED"
             || !member.issues.is_empty()

@@ -1082,7 +1082,9 @@ impl Store {
             return invalid("only_leader_can_delegate");
         }
         let before = b.resident_targets(&p);
-        let mut result = if action.starts_with("delivery.") {
+        let mut result = if action == "delivery.integrate" {
+            delivery::drift::integrate(&tx, &p, &mut b, req)?
+        } else if action.starts_with("delivery.") {
             delivery::edit(&tx, &p, &b, actor, req)?
         } else if action == "integration.retry" && actor == "0" {
             composition::retry(&tx, &p, &mut b, field(req, "id")?)?

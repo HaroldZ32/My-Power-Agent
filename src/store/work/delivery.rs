@@ -2,13 +2,15 @@
 //! claims and external issue fences are serialized by the mailbox actor.
 use super::*;
 use crate::delivery::{Event, Report};
+pub(super) mod drift;
 mod ledger;
 mod steps;
 pub(super) use steps::{execute, next, recover};
 
 pub(in crate::store) fn initialize_deliveries(db: &mut Connection) -> rusqlite::Result<()> {
     initialize_orders(db)?;
-    ledger::initialize(db)
+    ledger::initialize(db)?;
+    drift::initialize(db)
 }
 
 fn initialize_orders(db: &mut Connection) -> rusqlite::Result<()> {
@@ -213,7 +215,22 @@ fn create(
         "acceptance":approved["acceptance"],"verification_run":approved["verification"]["run"]});
     let id = format!("D-{}", mint_random_hex(16)?);
     if method == "git" {
-        ledger::bind(db, &uid, &id, &mut baseline)?;
+        if let Some(old) = prior.filter(|prev| {
+            prev["observed_commit"].is_string()
+                && prev["destination"]["repository"] == destination["repository"]
+                && prev["destination"]["base_ref"] == destination["base_ref"]
+        }) {
+            if baseline["delivery_id"] != old["id"]
+                || baseline["snapshot_id"] != old["external"]["snapshot_id"]
+            {
+                return conflict("external_integration_required");
+            }
+        }
+        if baseline.get("delivery_id").is_some() {
+            drift::bind(db, &uid, &id, &mut baseline, &destination, &approved)?;
+        } else {
+            ledger::bind(db, &uid, &id, &mut baseline)?;
+        }
     }
     let mut order = json!({"id":id,"uid":uid,"project":p.name,"requested_by":actor,
         "original_leader":leader,"leader":leader,"executor":executor,"source":source,
