@@ -396,6 +396,40 @@ fn incomplete_checkout_is_not_trusted_as_a_source_of_existing_objects() {
 }
 
 #[test]
+fn grafted_checkout_cannot_hide_a_missing_parent_from_delivery() {
+    let f = Fixture::new();
+    let parent = git(&f.origin, &["rev-parse", "HEAD"]);
+    git(&f.origin, &["fetch", f.hub.to_str().unwrap(), "mpa/work"]);
+    git(&f.origin, &["merge", "--ff-only", "FETCH_HEAD"]);
+    f.push("next");
+    let op = f.plan("grafted", TARGET, false);
+    f.approve(&op);
+    let before = f.refs();
+    let tip = git(&f.origin, &["rev-parse", "HEAD"]);
+    let grafts = f.origin.join(".git/info/grafts");
+    fs::write(&grafts, format!("{tip}\n")).unwrap();
+    let object = f
+        .origin
+        .join(".git/objects")
+        .join(&parent[..2])
+        .join(&parent[2..]);
+    let saved = f.root.join("missing-parent");
+    fs::rename(&object, &saved).unwrap();
+    f.reject(&op, "git_incomplete_history");
+    assert_eq!(f.refs(), before);
+    assert_eq!(f.status(&op)["state"], "approved");
+    assert_eq!(fs::read_to_string(&grafts).unwrap(), format!("{tip}\n"));
+    fs::rename(&saved, &object).unwrap();
+    assert_eq!(f.execute(&op)["state"], "applied");
+    fs::remove_file(grafts).unwrap();
+    git(&f.origin, &["fsck", "--connectivity-only", TARGET]);
+    assert_eq!(
+        git(&f.origin, &["rev-parse", &format!("{TARGET}^^")]),
+        parent
+    );
+}
+
+#[test]
 fn divergent_checkout_does_not_supply_an_unverified_pack_exclusion() {
     let f = Fixture::new();
     git(&f.origin, &["commit", "--allow-empty", "-m", "local only"]);

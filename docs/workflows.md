@@ -100,6 +100,8 @@ mpa_project --json apply --name demo --branch mpa/agent-71 \
   --target-ref refs/heads/delivery/demo-1 --request-id demo-delivery-1
 ```
 
+交付时按真实的 Git 提交祖先检查对象完整性。替换引用和 `info/grafts` 不会改变检查结果。若提示 `git_incomplete_history`，先从可信副本恢复缺失的对象，核对来源和目标后再继续。
+
 核对返回的 `project_uid`、`binding.repository`、`repository_id`、`hub_id`、`source_commit`、`checkout`、`checkout_commit`、`target_ref` 和 `operation`。新建分支时 `expected_old` 为 `null`，表示目标必须不存在。来源应与人工核验的提交一致。仅在确认这些值后，再分别执行批准和写入。下面的占位值来自同一份核对记录。
 
 ```bash
