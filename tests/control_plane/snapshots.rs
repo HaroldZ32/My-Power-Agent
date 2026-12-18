@@ -274,3 +274,34 @@ async fn snapshots_missing_objects_broken_private_store_and_reused_name_fail_clo
     assert_ne!(listed["uid"], base["uid"]);
     assert_eq!(listed["items"], json!([]));
 }
+
+#[tokio::test]
+async fn concurrent_snapshot_replays_share_verified_bytes_and_never_overwrite_a_view() {
+    let ws = TempWorkspace::new("snap-race");
+    let _d = HttpDaemonProcess::spawn_serve(&ws.state_dir(), &ws.memory_dir(), &ws.data_dir());
+    let c = AdminClient::connect_unix(ws.state_dir().join(ADMIN_SOCK_FILE));
+    let root = ws.repo_dir("app");
+    c.create_project("app", &root, false).await.unwrap();
+    for i in 0..160 {
+        fs::write(root.join(i.to_string()), i.to_string()).unwrap();
+    }
+    let p = c
+        .snapshots(json!({"action":"preview","project":"app"}))
+        .await
+        .unwrap();
+    let request = json!({"action":"capture","request_id":"same","project":"app","uid":p["uid"],"expected_root":p["root"]});
+    let captures = futures_util::future::try_join_all((0..6).map(|_| c.snapshots(request.clone())))
+        .await
+        .unwrap();
+    assert!(captures.iter().all(|v| v == &captures[0]));
+    let read =
+        json!({"action":"restore","id":captures[0]["id"],"request_id":"one-view","project":"app"});
+    let receipts = futures_util::future::try_join_all((0..10).map(|_| c.snapshots(read.clone())))
+        .await
+        .unwrap();
+    assert!(receipts.iter().all(|v| v == &receipts[0]));
+    let path = Path::new(receipts[0]["path"].as_str().unwrap());
+    fs::write(path.join("extra"), "unrelated").unwrap();
+    assert!(c.snapshots(read).await.is_err());
+    assert_eq!(fs::read(path.join("extra")).unwrap(), b"unrelated");
+}

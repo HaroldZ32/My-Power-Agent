@@ -219,7 +219,18 @@ impl<'a> SnapshotStore<'a> {
         blocking(move || {
             private(&views)?;
             private(&home)?;
-            if dest.try_exists()? {
+            // Another reader may win the no-replace rename after this
+            // lookup. Accept its result only after checking the entire view.
+            let existing = if dest.try_exists()? {
+                true
+            } else {
+                match archive.restore(&dest, &scratch) {
+                    Ok(()) => false,
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => true,
+                    Err(e) => return Err(e),
+                }
+            };
+            if existing {
                 let current = tree::scan(&dest, &scratch)?;
                 if !current.excluded.is_empty()
                     || !current.issues.is_empty()
@@ -227,8 +238,6 @@ impl<'a> SnapshotStore<'a> {
                 {
                     return Err(io::Error::other("snapshot_view_changed"));
                 }
-            } else {
-                archive.restore(&dest, &scratch)?;
             }
             Ok(json!({"id":snapshot.id,"root":snapshot.root,"path":dest}))
         })
