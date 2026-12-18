@@ -2,6 +2,7 @@ mod plan;
 mod work;
 pub use work::WorkCommand;
 mod queue;
+use crate::storage::database::{self, Kind};
 pub use queue::{WorkOrder, WorkQueue, WorkStatus};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -603,6 +604,7 @@ impl Store {
         mut roster: BTreeSet<String>,
     ) -> rusqlite::Result<Self> {
         let mut db = Connection::open(path)?;
+        database::before_write(&db, Kind::Mailbox)?;
         db.busy_timeout(std::time::Duration::from_secs(5))?;
         db.execute_batch(
             "PRAGMA journal_mode=WAL;
@@ -891,6 +893,7 @@ impl Store {
 
         work::initialize(&db)?;
         queue::initialize(&mut db)?;
+        database::finish(&db, Kind::Mailbox)?;
         Ok(Self {
             db,
             capacity,

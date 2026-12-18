@@ -1,0 +1,371 @@
+use rusqlite::Connection;
+use serde_json::Value;
+use std::fs;
+use std::os::unix::fs::DirBuilderExt;
+use std::path::PathBuf;
+use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
+
+const BIN: &str = env!("CARGO_BIN_EXE_agent-channel");
+struct Fixture {
+    root: PathBuf,
+    state: PathBuf,
+    memory: PathBuf,
+    data: PathBuf,
+    mailbox: PathBuf,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let root = std::env::temp_dir().join(format!(
+            "mpa-upgrade-{}",
+            agent_channel::store::mint_random_hex(8).unwrap()
+        ));
+        let state = root.join("state");
+        let memory = root.join("memory");
+        let data = root.join("data");
+        let hub = data.join("workspaces/app/hub.git");
+        for path in [&state, &hub, &memory.join("shared")] {
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(path)
+                .unwrap();
+        }
+        assert!(Command::new("git")
+            .args(["init", "--bare", "-q"])
+            .arg(&hub)
+            .status()
+            .unwrap()
+            .success());
+        let mailbox = state.join("mailbox.sqlite3");
+        let db = Connection::open(&mailbox).unwrap();
+        db.execute_batch(include_str!("fixtures/m16-mailbox.sql"))
+            .unwrap();
+        db.execute(
+            "UPDATE projects SET hub_git_path=?1",
+            [hub.to_str().unwrap()],
+        )
+        .unwrap();
+        let kb = Connection::open(memory.join("shared/kb.sqlite3")).unwrap();
+        kb.execute_batch(include_str!("fixtures/m16-kb.sql"))
+            .unwrap();
+        for dir in ["agents/801", "work/app/app-memory/801"] {
+            let dir = memory.join(dir);
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(&dir)
+                .unwrap();
+            Connection::open(dir.join("memory.sqlite3"))
+                .unwrap()
+                .execute_batch(include_str!("fixtures/m16-memory.sql"))
+                .unwrap();
+        }
+        Self {
+            root,
+            state,
+            memory,
+            data,
+            mailbox,
+        }
+    }
+
+    fn run(&self, mode: &str) -> Output {
+        let mut cmd = Command::new(BIN);
+        cmd.arg("--state-dir")
+            .arg(&self.state)
+            .arg(mode)
+            .env("MPA_HOST_MODE", "off")
+            .env("MPA_DATA_DIR", &self.data)
+            .env("AGENT_MEMORY_DIR", &self.memory)
+            .env("HOME", &self.root);
+        if mode == "admin-serve" {
+            cmd.args(["--listen", "127.0.0.1:0"]);
+        }
+        let mut child = cmd
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while child.try_wait().unwrap().is_none() {
+            if Instant::now() > deadline || self.state.join("admin.sock").exists() {
+                let _ = child.kill();
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        child.wait_with_output().unwrap()
+    }
+    fn report(&self, mode: &str) -> Value {
+        let out = self.run(mode);
+        assert!(
+            out.status.success(),
+            "{mode}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice(&out.stdout).unwrap()
+    }
+    fn snapshot(&self) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+        fn visit(path: &std::path::Path, files: &mut std::collections::BTreeMap<PathBuf, Vec<u8>>) {
+            for e in fs::read_dir(path).unwrap() {
+                let p = e.unwrap().path();
+                if p.is_dir() {
+                    visit(&p, files);
+                } else if p.is_file() {
+                    files.insert(p.clone(), fs::read(p).unwrap());
+                }
+            }
+        }
+        let mut files = std::collections::BTreeMap::new();
+        visit(&self.root, &mut files);
+        files
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+#[test]
+fn check_is_read_only_and_offline_upgrade_never_recovers_runs() {
+    let f = Fixture::new();
+    let before = f.snapshot();
+    let report = f.report("storage-check");
+    assert!(
+        before == f.snapshot(),
+        "read-only inspection modified the fixture"
+    );
+    assert_eq!(
+        report["state"],
+        f.state.canonicalize().unwrap().to_str().unwrap()
+    );
+    assert_eq!(
+        report["data"],
+        f.data.canonicalize().unwrap().to_str().unwrap()
+    );
+    assert_eq!(
+        report["memory"],
+        f.memory.canonicalize().unwrap().to_str().unwrap()
+    );
+    assert_eq!(report["databases"][0]["format"], 0);
+    assert_eq!(report["counts"]["orders"], 1);
+    assert_eq!(report["counts"]["pending_proposals"], 1);
+    assert_eq!(report["counts"]["unfinished_runs"], 1);
+    assert_eq!(report["counts"]["open_issues"], 1);
+    for _ in 0..2 {
+        let new = f.report("storage-migrate");
+        assert_eq!(new["counts"], report["counts"]);
+        assert!(new["databases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|d| d["format"] == 1));
+        assert!(!f.state.join("admin.sock").exists());
+    }
+    let db = Connection::open(&f.mailbox).unwrap();
+    let row:(String,String,bool)=db.query_row("SELECT uid,status,json_extract(body,'$.automatic') FROM projects JOIN project_instances ON name=project JOIN work_boards USING(project)",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();
+    assert_eq!(row, ("app-instance".into(), "paused".into(), false));
+    assert!(db
+        .execute("UPDATE work_boards SET body='{}'", [])
+        .unwrap_err()
+        .to_string()
+        .contains("unresolved_issue_lock"));
+    let kb = Connection::open(f.memory.join("shared/kb.sqlite3")).unwrap();
+    assert_eq!(
+        kb.query_row("SELECT content FROM kb_documents", [], |r| r
+            .get::<_, String>(0))
+            .unwrap(),
+        "preserved"
+    );
+}
+
+#[test]
+fn future_memory_format_prevents_any_mailbox_migration() {
+    let f = Fixture::new();
+    let kb = f.memory.join("shared/kb.sqlite3");
+    Connection::open(&kb)
+        .unwrap()
+        .execute_batch("PRAGMA user_version=999")
+        .unwrap();
+    let before = fs::read(&f.mailbox).unwrap();
+    for mode in ["storage-check", "storage-migrate", "serve", "admin-serve"] {
+        let out = f.run(mode);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success() && err.contains("unsupported_storage_format"),
+            "{mode}: {err}"
+        );
+        assert!(fs::read(&f.mailbox).unwrap() == before);
+        assert!(!f.state.join("admin.sock").exists());
+        assert!(!f.state.join("daemon.pid").exists());
+    }
+}
+
+#[test]
+fn committed_wal_frames_are_checked_without_checkpointing() {
+    let f = Fixture::new();
+    let db = Connection::open(&f.mailbox).unwrap();
+    db.execute_batch(
+        "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; PRAGMA user_version=700;",
+    )
+    .unwrap();
+    let before = f.snapshot();
+    assert!(
+        f.state
+            .join("mailbox.sqlite3-wal")
+            .metadata()
+            .unwrap()
+            .len()
+            > 0
+    );
+    let out = f.run("storage-check");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("unsupported_storage_format"));
+    assert!(before == f.snapshot());
+}
+
+#[test]
+fn resume_after_mailbox_step_and_honor_reader_writer_limits() {
+    let f = Fixture::new();
+    // Simulate exit after the mailbox transaction, before opening MemOS.
+    drop(agent_channel::store::Store::open(&f.mailbox, 32, Default::default()).unwrap());
+    let mixed = f.report("storage-check");
+    assert_eq!(mixed["databases"].as_array().unwrap().len(), 4);
+    assert_eq!(mixed["databases"][0]["format"], 1);
+    assert_eq!(mixed["databases"][1]["format"], 0);
+    let migrated = f.report("storage-migrate");
+    assert_eq!(mixed["counts"], migrated["counts"]);
+    let path = f.memory.join("work/app/app-memory/801/memory.sqlite3");
+    Connection::open(&path)
+        .unwrap()
+        .execute("UPDATE mpa_format SET min_writer=99", [])
+        .unwrap();
+    let before = f.snapshot();
+    assert_eq!(f.report("storage-check")["writable"], false);
+    let err = f.run("storage-migrate");
+    assert!(String::from_utf8_lossy(&err.stderr).contains("newer writer required"));
+    assert!(before == f.snapshot());
+    Connection::open(&path)
+        .unwrap()
+        .execute("UPDATE mpa_format SET min_reader=99", [])
+        .unwrap();
+    assert!(!f.run("storage-check").status.success());
+}
+
+#[test]
+fn missing_or_relocated_hub_blocks_recovery_and_offline_migration() {
+    let f = Fixture::new();
+    fs::rename(
+        f.data.join("workspaces/app"),
+        f.data.join("workspaces/removed"),
+    )
+    .unwrap();
+    let before = f.snapshot();
+    let report = f.report("storage-check");
+    assert_eq!(report["workspace_errors"].as_array().unwrap().len(), 1);
+    assert_eq!(report["writable"], false);
+    assert!(!f.run("storage-migrate").status.success());
+    assert!(before == f.snapshot());
+    assert!(String::from_utf8_lossy(&f.run("serve").stderr).contains("workspace_mismatch"));
+}
+
+#[tokio::test]
+async fn standalone_memory_client_holds_the_same_maintenance_lock() {
+    use agent_channel::admin_client::AdminClient;
+    let f = Fixture::new();
+    let client = AdminClient::connect_auto(&f.state, Some(f.memory.clone()))
+        .await
+        .unwrap();
+    let clone = client.clone();
+    drop(client);
+    for mode in ["storage-check", "storage-migrate", "admin-serve", "serve"] {
+        let out = f.run(mode);
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("storage_busy"),
+            "{mode}"
+        );
+    }
+    drop(clone);
+    assert_eq!(f.report("storage-check")["writable"], true);
+}
+
+#[test]
+fn symlinked_database_and_unrecognized_legacy_database_are_rejected() {
+    let f = Fixture::new();
+    let path = f.memory.join("agents/801/memory.sqlite3");
+    fs::rename(&path, f.root.join("other")).unwrap();
+    std::os::unix::fs::symlink(f.root.join("other"), &path).unwrap();
+    let err = f.run("storage-migrate");
+    assert!(String::from_utf8_lossy(&err.stderr).contains("unsafe_storage_file"));
+    fs::remove_file(&path).unwrap();
+    Connection::open(&path)
+        .unwrap()
+        .execute("CREATE TABLE unrelated(a)", [])
+        .unwrap();
+    let before = f.snapshot();
+    let err = f.run("storage-migrate");
+    assert!(String::from_utf8_lossy(&err.stderr).contains("unsupported_storage_format"));
+    assert!(before == f.snapshot());
+}
+
+#[test]
+fn similar_table_names_do_not_identify_a_legacy_database() {
+    let f = Fixture::new();
+    let path = f.memory.join("agents/801/memory.sqlite3");
+    Connection::open(&path)
+        .unwrap()
+        .execute_batch("ALTER TABLE memories RENAME COLUMN agent_id TO unrelated")
+        .unwrap();
+    let before = f.snapshot();
+    let err = f.run("storage-migrate");
+    assert!(String::from_utf8_lossy(&err.stderr).contains("unsupported_storage_format"));
+    assert!(before == f.snapshot());
+}
+
+#[test]
+fn guard_rejects_mismatched_client_before_initialization() {
+    let f = Fixture::new();
+    let before = f.snapshot();
+    let out = Command::new(BIN)
+        .arg("--state-dir")
+        .arg(&f.state)
+        .args(["serve", "--require-storage-format", "88"])
+        .env("MPA_HOST_MODE", "off")
+        .env("MPA_DATA_DIR", &f.data)
+        .env("AGENT_MEMORY_DIR", &f.memory)
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("incompatible_storage_client"));
+    assert!(before == f.snapshot());
+}
+
+#[test]
+fn doctor_storage_reads_offline_without_a_checkout_or_auto_launch() {
+    let f = Fixture::new();
+    let before = f.snapshot();
+    let output = Command::new(env!("CARGO_BIN_EXE_mpa"))
+        .args(["doctor", "--storage"])
+        .current_dir(&f.root)
+        .env("HOME", &f.root)
+        .env("AGENT_CHANNEL_STATE_DIR", &f.state)
+        .env("MPA_DATA_DIR", &f.data)
+        .env("AGENT_MEMORY_DIR", &f.memory)
+        .env_remove("MPA_ADMIN_HTTP")
+        .env_remove("AGENT_MEMORY_ADMIN_ENDPOINT")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+        f.report("storage-check")
+    );
+    assert!(before == f.snapshot());
+}

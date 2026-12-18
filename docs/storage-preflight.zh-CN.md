@@ -1,0 +1,37 @@
+# 离线检查和升级旧库
+
+升级前先停止领取任务，等待正在运行的任务和记忆写入收尾，关闭守护进程、独立管理服务和独立记忆 TUI。仅设置 `MPA_HOST_MODE=off` 仍会打开数据库并执行恢复。安装脚本替换程序，不代替停写、备份或数据迁移。
+
+先确认状态目录、托管数据目录和记忆目录。使用实际启动参数替换下例路径，若记忆目录来自 `memory-config.json`，可不设置 `AGENT_MEMORY_DIR`。
+
+```sh
+export AGENT_CHANNEL_STATE_DIR=/path/to/state
+export MPA_DATA_DIR=/path/to/data
+export AGENT_MEMORY_DIR=/path/to/memory
+mpa doctor --storage
+```
+
+也可运行 `agent-channel --state-dir /path/to/state storage-check --data-dir /path/to/data --memory-dir /path/to/memory`。两种检查都不启动服务或模型。请显式指定状态目录，因为 `mpa` 默认使用用户状态目录，`agent-channel` 默认使用当前目录下的 `.agent-channel`。
+
+| 检查结果 | 处理方法 |
+|---|---|
+| `state`、`data`、`memory` | 核对真实路径。检查 `missing` 中的缺失项。新安装或仅使用记忆功能时，部分目录可以尚未创建 |
+| `databases` | 核对每个文件的用途、格式、最低读写版本。格式 0 表示识别出的旧库。格式 1 使用 SQLite 的 application_id、user_version 和 mpa_format 记录 |
+| `counts` | 保存项目、工单、待决提案、未完成 Run 和未结问题的数量。旧库中尚不存在的表没有相应计数 |
+| `writable: false` | 兼容读取但不能迁移。检查最低写入版本和 `workspace_errors`。后者列出路径与项目记录不符或缺少 HEAD 的 Hub |
+| `storage_busy` | 已有进程占用状态或记忆目录。核实服务状态，不要删除锁文件 |
+| `unsupported_storage_format` | 用兼容版本核查。不要手改版本号、删除数据库或忽略错误继续启动 |
+| `pending_rollback_journal` | 保留现场及日志，在隔离副本上核查未完成的 SQLite 事务 |
+
+停写期间先为三个目录和外部引用制作受保护的完整备份，包括 SQLite 配套文件、Hub、未同步工作区和私有配置。检查命令遇到非空 WAL 时会将主库和 WAL 复制到临时私有目录读取，需留出相应空间。不要把副本指回生产记忆库或工作区。旧版程序无法识别新格式，必须使用独立的程序目录和数据副本。
+
+确认路径和备份后，在相同环境中执行以下命令。
+
+```sh
+agent-channel storage-migrate
+agent-channel storage-check
+```
+
+迁移先检查所有已发现的库，再逐库执行已有的建表、补列和索引初始化。每个库成功后在事务中写入格式标记。中断后保留现场，排除问题再用同一组参数执行，已标记完成的库会跳过。离线迁移不会启动调度器或对未完成 Run 做收尾。对照迁移前后的计数和项目状态，确认无误后再恢复服务。正常启动也会预检，并在打开旧库时自动升级。
+
+本工具只检查存储格式、项目 Hub 路径和部分业务计数。跨目录一致备份、提交可达性验证、换机路径重映射和外部操作对账仍需单独处理。恢复时不要用旧备份覆盖已经接受新写入的目录。

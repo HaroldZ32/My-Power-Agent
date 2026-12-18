@@ -46,6 +46,7 @@ fn guide() {
   mpa rework ID "意见"   退回修改
   mpa retry ID           检查工作区后重试失败任务
 
+  mpa doctor --storage   停服后只读检查状态、工作区和记忆目录
   mpa install --help     从解压目录安装
   mpa --version          查看版本"#
     );
@@ -458,6 +459,17 @@ async fn run(args: &[&str]) -> Result<()> {
         ["install", tail @ ..] => install::run(tail)?,
         [_, "--help" | "-h"] => guide(),
         ["doctor"] => doctor(&options()?)?,
+        ["doctor", "--storage"] => {
+            let opts = options()?;
+            let report = agent_channel::storage::StorageGuard::offline(
+                &opts.state_dir,
+                opts.data_dir.as_deref(),
+                opts.memory_dir.as_deref(),
+                false,
+            )
+            .map_err(|e| e.to_string())?;
+            agent_channel::cli_common::print_json(&report)?;
+        }
         ["init" | "status" | "start" | "stop"]
         | ["init" | "task" | "retry", _]
         | ["answer" | "accept" | "rework", _, _]
