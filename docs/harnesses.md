@@ -119,6 +119,8 @@ dsh tui --patch /absolute/path/to/plugins/dsh/cordis.patch.yml
 
 可设置 `AGENT_CHANNEL_BIN` 指向绝对二进制路径。若 profile 缺少 MCP 客户端，先通过 `dsh plugin --profile tui add @deepseek-ai/dsh-mcp-client` 安装与当前 DSH 兼容的版本。模型侧工具名以 `mcp__agent_channel__` 开头，例如 `mcp__agent_channel__whoami`。
 
+托管 DSH 的 ACP 权限请求只在发起工具调用的活跃会话和当前轮次内有效。DSH 0.2.2-rc.5 先用 `tool_call` 报告工具名，再以 `toolCallId` 请求许可。守护进程按该会话的角色核对工具，仅能选择一次性授权。Leader 可用通道工具，Reader 和 Reviewer 只读，Worker 可写文件并通过 exec MCP 执行命令。普通项目成员沿用原生工具策略。会话未知、名称冲突、重复请求或只有永久选项时不授权。
+
 ## Codex
 
 从仓库根目录注册本地 marketplace，再安装插件：
