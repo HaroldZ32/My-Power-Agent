@@ -427,3 +427,37 @@ fn resumable_imports_raise_the_mailbox_writer_and_preserve_outstanding_git_recei
     assert!(String::from_utf8_lossy(&err.stderr).contains("unsupported_storage_format"));
     assert!(f.snapshot() == broken);
 }
+
+#[test]
+fn separate_state_and_memory_roots_cannot_take_over_the_same_workspaces() {
+    use agent_channel::storage::StorageGuard;
+    let first = Fixture::new();
+    let mut second = Fixture::new();
+    second.data = first.data.clone();
+    Connection::open(&second.mailbox)
+        .unwrap()
+        .execute(
+            "UPDATE projects SET hub_git_path=?1",
+            [first.data.join("workspaces/app/hub.git").to_str().unwrap()],
+        )
+        .unwrap();
+    let owner =
+        StorageGuard::start(&first.state, Some(&first.data), Some(&first.memory), true).unwrap();
+    fs::write(second.state.join("channel.lock"), []).unwrap();
+    let before = second.snapshot();
+    for mode in ["storage-check", "storage-migrate", "serve"] {
+        let err = second.run(mode);
+        assert!(
+            !err.status.success() && String::from_utf8_lossy(&err.stderr).contains("storage_busy"),
+            "{mode} unexpectedly obtained shared workspaces: {}",
+            String::from_utf8_lossy(&err.stderr)
+        );
+        assert!(
+            before == second.snapshot(),
+            "{mode} changed a database before obtaining the lease"
+        );
+    }
+    drop(owner);
+    assert_eq!(second.report("storage-check")["writable"], true);
+    assert!(before == second.snapshot());
+}

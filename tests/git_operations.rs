@@ -777,3 +777,28 @@ fn work_history_records_receipts_once_without_making_a_run_an_authorization() {
 
 #[path = "git_operations/imports.rs"]
 mod imports;
+
+#[test]
+fn first_project_claims_the_workspace_directory_until_daemon_shutdown() {
+    use std::os::unix::fs::DirBuilderExt;
+    let mut f = Fixture::new();
+    let second = f.root.join("second-state");
+    fs::DirBuilder::new().mode(0o700).create(&second).unwrap();
+    let mut command = f.cmd(env!("CARGO_BIN_EXE_agent-channel"));
+    command
+        .env("AGENT_CHANNEL_STATE_DIR", &second)
+        .env("AGENT_MEMORY_DIR", f.root.join("second-memory"))
+        .arg("storage-check");
+    let busy = command.output().unwrap();
+    assert!(
+        !busy.status.success() && String::from_utf8_lossy(&busy.stderr).contains("storage_busy")
+    );
+    assert!(!second.join("mailbox.sqlite3").exists());
+    f.stop();
+    let check = command.output().unwrap();
+    assert!(
+        check.status.success(),
+        "{}",
+        String::from_utf8_lossy(&check.stderr)
+    );
+}
