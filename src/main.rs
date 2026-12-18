@@ -77,7 +77,9 @@ fn worker(
                         WorkerReply::Channel(failure(&code))
                     }
                     Err(Error::Storage(error)) => {
-                        eprintln!("mailbox storage error: {error}");
+                        // A launcher may close its pipe after reading the startup line.
+                        // Logging must never terminate the shared database worker.
+                        let _ = writeln!(io::stderr().lock(), "mailbox storage error: {error}");
                         WorkerReply::Channel(failure("storage_error"))
                     }
                 }
@@ -94,7 +96,7 @@ fn worker(
                 }
                 Err(err) => {
                     if matches!(err, Error::Storage(_)) {
-                        eprintln!("control plane storage error: {err}");
+                        let _ = writeln!(io::stderr().lock(), "control plane storage error: {err}");
                     }
                     WorkerReply::Control(Err(err))
                 }
