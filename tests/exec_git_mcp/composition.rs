@@ -298,3 +298,49 @@ fn snapshot_composition_retry_uses_the_same_selection_and_private_ref() {
         1
     );
 }
+
+#[test]
+fn snapshot_composition_preserves_working_changes_when_a_dependent_order_changes_hands() {
+    let p = TestProject::new();
+    p.assignment(r#"    if info["is_leader"]:
+        children=[o for o in call("project_plan",action="queue")["orders"] if o["parent"]==job["id"]]
+        if not children:
+            return wait(create("x",ref="x"),create("y",ref="y"),
+                create("both",depends_on=["x","y"],write_paths=["src/data"]))
+        if children[2]["state"]=="WAITING":
+            return wait(dict(action="reassign",id=children[2]["id"],owner="63"))
+        review=[dict(action="accept",id=o["id"],note="verified") for o in children if o["state"]=="SUBMITTED"]
+        return wait(*review)
+    if job["scope"]=="both":
+        path=Path("src/data")
+        if job["owner"]=="62":
+            path.write_text("unfinished")
+            return wait()
+        assert job["owner"]=="63" and path.read_text()=="unfinished"
+        assert snap["input"]==job["handover"]["snapshot_id"]
+        path.write_text("finished")
+    return dict(action="submit",evidence="verified")"#);
+    let _daemon = p.start();
+    begin(&p);
+    let b = p.until(|b| {
+        matches!(
+            b["orders"][3]["state"].as_str(),
+            Some("ACCEPTED" | "FAILED")
+        )
+    });
+    assert_eq!(b["orders"][3]["state"], "ACCEPTED", "{b}");
+    assert_eq!(b["orders"][3]["owner"], "63");
+    let run = p.work(json!({"action":"snapshot.run","run":b["orders"][3]["delivery_run"]}));
+    assert_eq!(
+        run["claim"]["base"],
+        b["orders"][3]["integration"]["snapshot_id"]
+    );
+    assert_eq!(run["seal"]["paths"], json!(["src/data"]));
+    assert_eq!(
+        p.db()
+            .query_row("SELECT count(*) FROM snapshot_compositions", [], |r| r
+                .get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+}

@@ -275,13 +275,19 @@ fn current(db: &Connection, b: &Board, o: &Order, row: &Value) -> Result<bool> {
         ],
         |r| r.get(0),
     )?;
+    // A prepared dependency input belongs to the order. Reassigning that
+    // order must preserve its later working checkpoint. Normal seat, hold
+    // and issue gates still apply on every claim. Goal selections, on the
+    // other hand, always require the original selecting Leader.
+    let input = plan["kind"] == "dependency" && row["state"] == "ready";
     if !same
-        || plan["leader"] != json!(b.leader)
-        || o.owner != plan["owner"]
-        || !o.issues.is_empty()
-        || o.hold
-        || o.approval
-        || !b.seats.contains_key(&o.owner)
+        || (!input
+            && (plan["leader"] != json!(b.leader)
+                || o.owner != plan["owner"]
+                || !o.issues.is_empty()
+                || o.hold
+                || o.approval
+                || !b.seats.contains_key(&o.owner)))
         || matches!(o.state.as_str(), "CANCELLED" | "ACCEPTED")
         || o.integration
             .as_ref()
