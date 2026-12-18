@@ -2,8 +2,10 @@
 //! The caller identity is supplied by the transport, never taken from JSON.
 use super::*;
 mod composition;
+mod promotion;
 mod resolution;
 pub(super) use composition::initialize_compositions;
+pub(super) use promotion::initialize_versions;
 pub(super) use resolution::initialize_resolutions;
 mod director;
 mod issue;
@@ -106,6 +108,8 @@ struct Order {
     integration: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     resolution: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    integration_check: Option<Value>,
     #[serde(skip)]
     snapshot_blockers: Vec<String>,
     version: u64,
@@ -351,6 +355,9 @@ impl Board {
             .collect::<rusqlite::Result<Vec<_>>>()?;
         let scope = knowledge::uid(db, &p.name)?;
         view["instance"] = json!(scope);
+        if p.snapshot_id.is_some() {
+            view["project_version"] = promotion::head(db, &scope)?;
+        }
         if migration_pending(db, &p.name)? {
             view["migration_paused"] = json!(true);
         }
@@ -424,6 +431,7 @@ impl Board {
             let dep = &self.orders[self.index(d)?];
             if dep.state == "CANCELLED"
                 || dep.resolution.is_some()
+                || dep.integration_check.is_some()
                 || dep.parent != parent
                 || !ancestors.insert(d.clone())
             {
@@ -481,6 +489,7 @@ impl Board {
             artifact_id: None,
             integration: None,
             resolution: None,
+            integration_check: None,
             snapshot_blockers: vec![],
             version: 1,
             run: None,
@@ -672,7 +681,7 @@ impl Board {
             return conflict("integration_verification_required");
         }
         if op == "revise" && manager {
-            if o.resolution.is_some() {
+            if o.resolution.is_some() || o.integration_check.is_some() {
                 return conflict("revise_integration_source");
             }
             return self.revise(i, r);
@@ -724,6 +733,12 @@ impl Board {
             "approve" if user && o.state == "READY" => o.approval = false,
             "start" if owner && o.state == "READY" => o.state = "RUNNING".into(),
             "submit" if owner && o.state == "RUNNING" => {
+                if let Some(check) = &mut o.integration_check {
+                    if !r["passed"].is_boolean() {
+                        return invalid("verification_result_required");
+                    }
+                    check["passed"] = r["passed"].clone();
+                }
                 if o.verifying.is_some() {
                     let v = &r["observed"];
                     field(v, "version")?;
@@ -764,6 +779,21 @@ impl Board {
                 o.state = "READY".into();
             }
             "accept" | "rework" if manager && !owner && o.state == "SUBMITTED" => {
+                if op == "accept"
+                    && o.integration_check
+                        .as_ref()
+                        .is_some_and(|c| c["passed"] != true)
+                {
+                    return conflict("integration_checks_failed");
+                }
+                if op == "rework" {
+                    if let Some(g) = o.integration.as_mut().filter(|g| g["kind"] == "goal") {
+                        g["state"] = json!("stale");
+                    }
+                    if let Some(check) = &mut o.integration_check {
+                        check["passed"] = Value::Null;
+                    }
+                }
                 if user {
                     wake = o.parent.clone();
                 }
@@ -974,6 +1004,16 @@ impl Store {
                 field(req, "id")?,
             )?));
         }
+        if action.starts_with("version.") {
+            if actor != "0" || p.snapshot_id.is_none() {
+                return invalid("requires_snapshot_admin");
+            }
+            return Ok(ControlOutcome::plain(promotion::read(
+                &tx,
+                &knowledge::uid(&tx, project)?,
+                req,
+            )?));
+        }
         if req.to_string().len() > 65536 {
             return invalid("request_too_large");
         }
@@ -1028,7 +1068,15 @@ impl Store {
         resolution::review(&tx, &p, &mut b)?;
         if matches!(
             action,
-            "revise" | "leader" | "leave" | "reassign" | "cancel" | "hold" | "release" | "approve"
+            "revise"
+                | "rework"
+                | "leader"
+                | "leave"
+                | "reassign"
+                | "cancel"
+                | "hold"
+                | "release"
+                | "approve"
         ) {
             composition::invalidate(&tx, &p, &mut b)?;
         }
@@ -1198,6 +1246,10 @@ impl Store {
         let reply: Value = decode(raw)?;
         let mut candidate = b.clone();
         let retired = resolution::superseded(&b, &b.orders[i])?;
+        let detached = b.orders[i]
+            .integration
+            .as_ref()
+            .is_some_and(|g| g["state"] == "stale");
         let current = p.snapshot_id.is_none()
             || runs::delivery_is_current(&tx, &p, &mut candidate.orders[i], run, &reply)?;
         // Pausing prevents new claims but preserves in-flight deliveries.
@@ -1206,7 +1258,11 @@ impl Store {
             completion_project.status = "active".into();
         }
         tx.execute_batch("SAVEPOINT completion")?;
-        let decision = if retired {
+        let decision = if detached {
+            conflict("stale_integration")
+        } else if retired && b.orders[i].integration_check.is_some() {
+            conflict("superseded_integration_check")
+        } else if retired {
             conflict("superseded_conflict_order")
         } else if current {
             candidate
@@ -1228,9 +1284,14 @@ impl Store {
                 json!({"id":id,"state":b.orders[i].state})
             }
             Err(err) => {
+                if detached {
+                    composition::detach(&tx, &knowledge::uid(&tx, &project)?, &mut b.orders[i])?;
+                }
                 let o = &mut b.orders[i];
                 o.state = if retired || matches!(p.status.as_str(), "aborted" | "deleted") {
                     "CANCELLED"
+                } else if detached {
+                    "READY"
                 } else {
                     "FAILED"
                 }

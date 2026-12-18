@@ -169,7 +169,7 @@ fn execute_proposal(
         } else {
             result["applied"] = b.apply(p, "0", op)?;
             resolution::review(tx, p, b)?;
-            if matches!(action, "cancel" | "hold" | "release" | "approve") {
+            if matches!(action, "cancel" | "hold" | "release" | "approve" | "rework") {
                 composition::invalidate(tx, p, b)?;
             }
             knowledge::after_action(tx, p, b, op)?;

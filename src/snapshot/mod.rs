@@ -53,6 +53,10 @@ pub struct Ledger {
 
 #[derive(Clone, Debug)]
 pub(crate) enum Op {
+    Version {
+        request: Value,
+        proof: Option<Box<VersionProof>>,
+    },
     Compose {
         id: String,
         step: usize,
@@ -85,6 +89,16 @@ pub(crate) enum Op {
     PreviewGc,
     Collect(String),
     Collected(Vec<String>),
+}
+
+/// Computed by the snapshot service after reading and verifying both trees.
+#[derive(Clone, Debug)]
+pub(crate) struct VersionProof {
+    pub from: String,
+    pub to: String,
+    pub from_root: String,
+    pub to_root: String,
+    pub paths: Vec<String>,
 }
 
 #[derive(Clone, Debug)]

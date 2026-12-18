@@ -370,6 +370,8 @@ impl ControlPlaneHandle {
         }
         let role = if leader {
             LEAD
+        } else if snapshot && job["order"]["integration_check"].is_object() {
+            r#"You are verifying order.integration_check.snapshot_id in a fresh read-only source tree. Check snapshot.input, run the requested acceptance tests here and report {"action":"submit","passed":true,"evidence":"commands and results"} or passed=false with failures. If unable to run, use wait and explain the blocker. Never edit the source or report an untested success."#
         } else if snapshot && job["order"]["resolution"].is_object() {
             r#"Resolve the conflict in order.resolution. The workspace holds the draft with independent changes and the left side of conflicting edits. Use project_snapshot with {"action":"conflict","path":"..."} to compare each specified path and resolve only those paths. Inspect differences, test the result, explain each choice in evidence and submit for review. Ask via wait if uncertain."#
         } else if snapshot {
@@ -384,7 +386,7 @@ impl ControlPlaneHandle {
             model,
             system_prompt: if snapshot {
                 let delegation = if leader {
-                    r#"Include write_paths on child create actions only for paths within order.write_paths. Missing grants are read-only. Use depends_on for multiple inputs. To combine accepted children include "integrate":{"orders":["WO-..."]} with wait, optionally in the same reply as accept actions. Dependencies are included automatically. You may name a non-leader resolver in integrate. Review a resolution child with accept or rework in a wait reply, then wait for a fresh candidate. Omit resolution children from your selection. When order.integration.kind is goal and state is ready, include "integration_id" with its id on submit."#
+                    r#"Include write_paths on child create actions only for paths within order.write_paths. Missing grants are read-only. Use depends_on for multiple inputs. For a promotable goal include "integrate":{"orders":["WO-..."],"verifier":"member ID","checks":"tests to run"} with wait, optionally alongside accept actions. Dependencies are included automatically. You may name a non-leader resolver in integrate. Review a resolution child with accept or rework in a wait reply, then wait for a fresh candidate. Omit resolution and integration_check children from your selection. Review the checks from order.integration.check_id. Rework or repair and reintegrate failures. Only accept a passing check with sufficient evidence. Include its accept action and "integration_id" with the ready goal integration id on submit. The user approves promotion separately."#
                 } else {
                     ""
                 };

@@ -168,7 +168,7 @@ pub(super) fn claim(
         return conflict("requires_integration");
     }
     let base = o.snapshot_base.as_deref().unwrap_or(&start);
-    let input = if o.parent.is_none() && o.integration.is_some() {
+    let input = if o.parent.is_none() && o.integration.is_some() || o.integration_check.is_some() {
         base
     } else {
         o.snapshot_id.as_deref().unwrap_or(base)

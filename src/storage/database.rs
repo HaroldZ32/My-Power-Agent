@@ -30,7 +30,9 @@ pub(crate) const RUN_WRITER: i64 = 10;
 pub(crate) const COMPOSITION_WRITER: i64 = 11;
 /// Conflict inputs and the accepted resolutions of individual merge steps.
 pub(crate) const RESOLUTION_WRITER: i64 = 12;
-pub(crate) const MAILBOX_WRITER: i64 = RESOLUTION_WRITER;
+/// Exact promotion and restore receipts tied to reviewed candidate runs.
+pub(crate) const VERSION_WRITER: i64 = 13;
+pub(crate) const MAILBOX_WRITER: i64 = VERSION_WRITER;
 
 #[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -183,6 +185,7 @@ impl Database {
                 (RUN_WRITER,"snapshot_runs","run,uid,claim,phase,identity,seal,output,artifact,reason"),
                 (COMPOSITION_WRITER,"snapshot_compositions","id,uid,plan,state,step,output,detail,created_ms"),
                 (RESOLUTION_WRITER,"snapshot_resolutions","uid,composition,step,order_id,context,accepted"),
+                (VERSION_WRITER,"snapshot_versions","uid,revision,snapshot_id,receipt"),
             ] {
                 let present = has_table(db, table)?;
                 if present != (min_writer >= version)

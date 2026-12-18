@@ -672,8 +672,26 @@ impl ControlPlaneHandle {
             .map_err(|e| ControlError::Internal(format!("invalid project record: {e}")))
     }
 
+    pub(crate) async fn snapshot_ledger(
+        &self,
+        ledger: crate::snapshot::Ledger,
+    ) -> Result<Value, ControlError> {
+        self.send_control(ControlCommand::Work(crate::store::WorkCommand::Snapshot(
+            Box::new(ledger),
+        )))
+        .await
+    }
+
     pub async fn work(&self, command: crate::store::WorkCommand) -> Result<Value, ControlError> {
         use crate::store::WorkCommand;
+        if let WorkCommand::User { project, request } = &command {
+            if matches!(
+                request["action"].as_str(),
+                Some("version.promote" | "version.restore")
+            ) {
+                return self.update_version(project, request).await;
+            }
+        }
         // Serialize changes to seats with workspace creation during resident hire.
         let edits_seats = match &command {
             WorkCommand::User { request, .. } => matches!(
