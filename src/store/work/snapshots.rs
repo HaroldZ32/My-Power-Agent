@@ -3,7 +3,9 @@
 use super::*;
 use crate::snapshot::{Ledger, Op, Snapshot, FORMAT};
 mod import;
+mod migration;
 pub(in crate::store) use import::initialize_baselines;
+pub(in crate::store) use migration::{initialize_migrations, migration_pending};
 
 const RETENTION_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 
@@ -237,9 +239,14 @@ impl Store {
         if uid != actual {
             return conflict("snapshot_project_changed");
         }
+        if let Op::Migration(action) = op {
+            let out = migration::execute(&tx, &project, &uid, *action)?;
+            tx.commit()?;
+            return Ok(out);
+        }
         let notify = matches!(op, Op::Publish(_) | Op::Collected(_));
         let value = match op {
-            Op::Scope | Op::Unfinished | Op::Import(_) => unreachable!(),
+            Op::Scope | Op::Unfinished | Op::Import(_) | Op::Migration(_) => unreachable!(),
             Op::Record(id) => json!(record(&tx, &uid, &id)?),
             Op::List { after } => list(&tx, &uid, &after)?,
             Op::Recall { key, input } => {

@@ -23,7 +23,7 @@ def size(root):
     return sum(p.stat().st_size for p in root.rglob("*") if p.is_file())
 
 
-def exercise(root, old, new, earlier_writers):
+def exercise(root, old, new, earlier_writers, migrate_hub=False):
     state, memory, data, repo, worker = (
         root / name for name in ("state", "memory", "data", "repo", "worker")
     )
@@ -214,6 +214,62 @@ def exercise(root, old, new, earlier_writers):
     with closing(sqlite3.connect(memory / "agents/801/memory.sqlite3")) as db:
         assert db.execute("SELECT content FROM memories").fetchall() == [("sample",)]
 
+    if migrate_hub:
+        def snapshot(action, **fields):
+            response = project("snapshots", json.dumps(dict(project="demo", action=action, **fields)))
+            # "ok" belongs to the transport, including on receipt replay.
+            assert response.pop("ok") is True
+            return response
+
+        hub = data / "workspaces/demo/hub.git"
+        saved_origin, saved_hub = files(repo), files(hub)
+        mapping = None
+        for attempt in range(2):
+            with serving(current):
+                uid = snapshot("migration_status")["uid"]
+                pause = snapshot("pause_migration", uid=uid, request_id=f"legacy-{attempt}")
+                key = dict(uid=uid, id=pause["id"])
+                preview = snapshot("preview_migration", **key)
+                assert preview["digest"] and not preview["missing"]
+                assert any(x["kind"] == "delivery" and x["commit"] == tip
+                           for x in preview["references"])
+                approved = dict(key, digest=preview["digest"])
+                started = time.monotonic()
+                prepared = snapshot("import_migration", **approved)
+                metrics[f"import_{attempt}_ms"] = round(1000 * (time.monotonic() - started))
+                if attempt:
+                    assert mapping == prepared["mapping"]
+                mapping = prepared["mapping"]
+                assert len(mapping) == 2
+                assert prepared == snapshot("import_migration", **approved)
+                metrics[f"import_{attempt}_bytes"] = size(data / "snapshots")
+                if not attempt:
+                    snapshot("cancel_migration", **key)
+        with serving(current):
+            active = snapshot("activate_migration", **approved)
+            assert active["uid"] == uid and active["head"] == mapping[preview["baseline"]]
+            assert active == snapshot("activate_migration", **approved)
+            assert result == project(*op, "--execute")
+            assert not snapshot("preview_gc")["ids"]
+            started = time.monotonic()
+            view = Path(snapshot("restore", id=mapping[tip], request_id="original")["path"])
+            metrics["restore_delivery_ms"] = round(1000 * (time.monotonic() - started))
+            assert (view / "binary").read_bytes() == binary
+            assert (view / "tool").stat().st_mode & 0o111
+            assert not (view / ".git").exists()
+            for i in range(256):
+                expected = "revised" if i in (0, 73, 255) else f"line {i}\n"
+                assert (view / f"small-{i}").read_text() == expected
+        with serving(current):
+            assert snapshot("migration_status")["activation"] == active
+            plan_back = snapshot("preview_rollback", **key)
+            back = snapshot("rollback_migration", digest=plan_back["digest"], **key)
+            assert back["state"] == "rolled_back" and not back["automatic"]
+            assert result == project(*op, "--execute")
+            assert snapshot("verify", id=mapping[tip])["root"] == preview["roots"][tip]
+        assert files(repo) == saved_origin and files(hub) == saved_hub
+        metrics["migrated_snapshots"] = mapping
+
     # Only the disposable fixture is repacked, after preservation checks.
     objects = repo / ".git/objects"
     metrics["before_gc_bytes"] = size(objects)
@@ -235,11 +291,13 @@ if __name__ == "__main__":
     parser.add_argument("--legacy-bin-dir", type=Path, required=True,
                         help="M16 agent-channel and mpa_project")
     parser.add_argument("--bin-dir", type=Path, default=Path("target/release"))
+    parser.add_argument("--migrate-hub", action="store_true",
+                        help="exercise two legacy imports, cutover, restart and rollback")
     parser.add_argument("--earlier-writer", type=Path, action="append", default=[],
                         help="optional preflight-capable agent-channel, in upgrade order")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="mpa17-") as tmp:
         print(json.dumps(exercise(
             Path(tmp), args.legacy_bin_dir.resolve(), args.bin_dir.resolve(),
-            [p.resolve() for p in args.earlier_writer],
+            [p.resolve() for p in args.earlier_writer], args.migrate_hub,
         ), indent=2))

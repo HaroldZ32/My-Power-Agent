@@ -54,6 +54,7 @@ pub struct Ledger {
 #[derive(Clone, Debug)]
 pub(crate) enum Op {
     Import(Box<Import>),
+    Migration(Box<Migration>),
     Scope,
     Unfinished,
     Record(String),
@@ -78,6 +79,29 @@ pub(crate) enum Op {
     PreviewGc,
     Collect(String),
     Collected(Vec<String>),
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum Migration {
+    Status,
+    Pause(String),
+    Inspect(String),
+    Inputs,
+    Cancel(String),
+    Prepare {
+        id: String,
+        plan: Value,
+    },
+    Activate {
+        id: String,
+        digest: String,
+        data: String,
+    },
+    PreviewRollback(String),
+    Rollback {
+        id: String,
+        digest: String,
+    },
 }
 
 #[derive(Clone, Debug)]

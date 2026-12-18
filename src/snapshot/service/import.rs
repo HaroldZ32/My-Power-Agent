@@ -165,13 +165,7 @@ async fn finish(
         .map_err(io_err)?;
     repo.sync().await.map_err(io_err)?;
     let archive = repo.read(snap).await.map_err(io_err)?;
-    blocking(move || {
-        let temp = tempfile::Builder::new()
-            .prefix(".check-")
-            .tempdir_in(&dir)?;
-        archive.restore(&temp.path().join("source"), &dir)
-    })
-    .await?;
+    verify_restore(archive, dir).await?;
     step(
         cp,
         project,
@@ -179,6 +173,16 @@ async fn finish(
             id: snap.id.clone(),
         },
     )
+    .await
+}
+
+pub(super) async fn verify_restore(archive: Archive, dir: PathBuf) -> Result<()> {
+    blocking(move || {
+        let temp = tempfile::Builder::new()
+            .prefix(".check-")
+            .tempdir_in(&dir)?;
+        archive.restore(&temp.path().join("source"), &dir)
+    })
     .await
 }
 

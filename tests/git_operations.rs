@@ -913,3 +913,6 @@ fn first_project_claims_the_workspace_directory_until_daemon_shutdown() {
         String::from_utf8_lossy(&check.stderr)
     );
 }
+
+#[path = "git_operations/migration.rs"]
+mod migration;

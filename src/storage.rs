@@ -138,9 +138,14 @@ impl Report {
             while let Some(row) = rows.next()? {
                 let name: String = row.get(0)?;
                 let actual = PathBuf::from(row.get::<_, String>(1)?);
-                if actual.as_os_str().is_empty() && has_table(db, "snapshot_projects")? {
-                    let (uid,data):(String,String)=db.query_row("SELECT s.uid,s.data FROM snapshot_projects s JOIN project_instances i USING(uid) WHERE i.project=?",
-                        [&name],|r|Ok((r.get(0)?,r.get(1)?)))?;
+                let snapshot: Option<(String, String)> = if has_table(db, "snapshot_projects")? {
+                    use rusqlite::OptionalExtension;
+                    db.query_row("SELECT s.uid,s.data FROM snapshot_projects s JOIN project_instances i USING(uid) WHERE i.project=?",
+                        [&name],|r|Ok((r.get(0)?,r.get(1)?))).optional()?
+                } else {
+                    None
+                };
+                if let Some((uid, data)) = snapshot {
                     if uid.len() != 32 || !uid.bytes().all(|b| b.is_ascii_hexdigit()) {
                         return Err("invalid_snapshot_uid".into());
                     }
@@ -159,7 +164,11 @@ impl Report {
                             self.workspace_errors.push(dir);
                         }
                     }
-                    continue;
+                    // Migrated projects keep the legacy Hub for audit and
+                    // rollback. Validate both roots while that binding exists.
+                    if actual.as_os_str().is_empty() {
+                        continue;
+                    }
                 }
                 let expected = paths.hub_git_dir(&name)?;
                 if actual.canonicalize().ok().as_ref() != Some(&expected)
@@ -207,6 +216,7 @@ impl Report {
             }
         }
         for (key, table, sql) in [
+            ("paused_migrations","snapshot_migrations","SELECT count(*) FROM snapshot_migrations WHERE state IN ('paused','prepared')"),
             ("snapshot_projects","snapshot_projects","SELECT count(*) FROM snapshot_projects"),
             ("pending_baselines","snapshot_imports","SELECT count(*) FROM snapshot_imports WHERE state='pending'"),
             (

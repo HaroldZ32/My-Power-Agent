@@ -25,7 +25,7 @@ mpa doctor --storage
 
 离线命令会锁定已有的 `workspaces` 目录。含项目的守护进程会在启动预检时取得同一把锁，空实例在第一次建项时取得并持有到退出。即使状态和记忆目录不同，多个实例也不能同时接管同一个工作区目录。隔离演练要给 `MPA_DATA_DIR` 另配副本。目录锁由本机进程协作执行，不能阻止无预检的旧程序访问文件。
 
-状态库使用格式 1，最低读版本为 1。加入 Git 回执后最低写版本为 2，加入建项回执后升至 3，加入秘书身份及交办回执后升至 4，加入对话、长期事务、订阅与通知游标后升至 5，加入[对话设备](conversation.zh-CN.md)及本机私人消息过滤规则后升至 6，加入[本机快照](snapshots.zh-CN.md)后升至 7，加入快照项目及[导入回执](snapshots.zh-CN.md#从目录或提交新建项目)后升至 8。`counts.snapshot_projects` 统计快照模式项目，`counts.pending_baselines` 统计待核对的基线导入。`counts.snapshots` 统计已登记的可用快照，`counts.snapshot_attention` 统计写入中、回收中和隔离记录。对象完整性需另行使用 `verify` 核对。原提案设备继续使用独立授权。版本 4 的原话与回执在同一笔事务中转入消息记录，旧请求仍按原始参数去重。`counts.git_operations` 统计全部操作，`counts.git_in_flight` 统计已预占和结果待核对的写入。升级不会消耗授权或重新执行。若后者非零，保留原仓库和引用日志，在原实例上按[回写工作流](workflows.md#把已核对的提交交到一个新分支)核对。不能靠恢复旧备份撤销已写入的分支。
+状态库使用格式 1，最低读版本为 1。加入 Git 回执后最低写版本为 2，加入建项回执后升至 3，加入秘书身份及交办回执后升至 4，加入对话、长期事务、订阅与通知游标后升至 5，加入[对话设备](conversation.zh-CN.md)及本机私人消息过滤规则后升至 6，加入[本机快照](snapshots.zh-CN.md)后升至 7，加入快照项目及[导入回执](snapshots.zh-CN.md#从目录或提交新建项目)后升至 8，加入[旧 Hub 迁移与回退](snapshots.zh-CN.md#从旧-hub-迁移)记录后升至 9。`counts.paused_migrations` 统计暂停领取及已准备的待切换项目。`counts.snapshot_projects` 统计快照模式项目，`counts.pending_baselines` 统计待核对的基线导入。`counts.snapshots` 统计已登记的可用快照，`counts.snapshot_attention` 统计写入中、回收中和隔离记录。对象完整性需另行使用 `verify` 核对。原提案设备继续使用独立授权。版本 4 的原话与回执在同一笔事务中转入消息记录，旧请求仍按原始参数去重。`counts.git_operations` 统计全部操作，`counts.git_in_flight` 统计已预占和结果待核对的写入。升级不会消耗授权或重新执行。若后者非零，保留原仓库和引用日志，在原实例上按[回写工作流](workflows.md#把已核对的提交交到一个新分支)核对。不能靠恢复旧备份撤销已写入的分支。
 
 `counts.project_imports` 是已登记的建项请求总数，`counts.imports_in_flight` 是未完成数量。恢复前用 `mpa_project imports` 和[建项回执](workflows.md#可重试的建项)核对。离线升级不会替用户执行初始化或提交。
 
@@ -56,6 +56,6 @@ python3 tests/e2e/m17_compat.py --legacy-bin-dir "$legacy/target/release" \
   --bin-dir "${CARGO_TARGET_DIR:-target}/release"
 ```
 
-脚本会创建和清理临时 HOME、项目、身份与三个数据目录，安装两次并验证升级前后的文件摘要。可按先后顺序重复添加 `--earlier-writer /path/to/agent-channel`，分别验证中间版本能升级旧库，能只读检查新库，且被拒绝回写。该参数仅用于具备格式预检的程序。上例中的源码和构建目录 `$legacy` 由调用者保留。
+脚本会创建和清理临时 HOME、项目、身份与三个数据目录，安装两次并验证升级前后的文件摘要。可按先后顺序重复添加 `--earlier-writer /path/to/agent-channel`，分别验证中间版本能升级旧库，能只读检查新库，且被拒绝回写。该参数仅用于具备格式预检的程序。添加 `--migrate-hub` 可在完成一次真实的本地 Git 分支交付后，两轮导入旧 Hub，重启、切换、逐文件还原核对并回退。上例中的源码和构建目录 `$legacy` 由调用者保留。
 
 演练还会交叉使用新旧客户端与服务，核对拒绝请求没有修改原仓库，重发已完成的操作只得到同一回执。输出包含耗时、原仓库新增的对象文件字节数、一次性样本执行 Git 回收前后的大小、二进制摘要、操作 ID 和提交。测试使用 256 个小文件、8 MiB 二进制和一个可执行文件，核对分支、暂存区与未提交修改后才在样本仓库运行回收。耗时受本机环境影响。
