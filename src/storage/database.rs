@@ -32,7 +32,9 @@ pub(crate) const COMPOSITION_WRITER: i64 = 11;
 pub(crate) const RESOLUTION_WRITER: i64 = 12;
 /// Exact promotion and restore receipts tied to reviewed candidate runs.
 pub(crate) const VERSION_WRITER: i64 = 13;
-pub(crate) const MAILBOX_WRITER: i64 = VERSION_WRITER;
+/// Version-bound delivery orders, per-step authority and external receipts.
+pub(crate) const DELIVERY_WRITER: i64 = 14;
+pub(crate) const MAILBOX_WRITER: i64 = DELIVERY_WRITER;
 
 #[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -186,6 +188,9 @@ impl Database {
                 (COMPOSITION_WRITER,"snapshot_compositions","id,uid,plan,state,step,output,detail,created_ms"),
                 (RESOLUTION_WRITER,"snapshot_resolutions","uid,composition,step,order_id,context,accepted"),
                 (VERSION_WRITER,"snapshot_versions","uid,revision,snapshot_id,receipt"),
+                (DELIVERY_WRITER,"delivery_orders","uid,id,state,method,body,created_ms"),
+                (DELIVERY_WRITER,"delivery_events","seq,uid,id,operation_id,actor,event,record,created_ms"),
+                (DELIVERY_WRITER,"delivery_adapters","uid,method,enabled"),
             ] {
                 let present = has_table(db, table)?;
                 if present != (min_writer >= version)

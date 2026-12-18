@@ -22,11 +22,11 @@ pub(super) const MAX_PATH: usize = 3072;
 const CHUNK: usize = 64 << 10;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub(super) struct Entry(pub char, pub String);
-pub(super) type Tree = BTreeMap<String, Entry>;
+pub(crate) struct Entry(pub char, pub String);
+pub(crate) type Tree = BTreeMap<String, Entry>;
 
 #[derive(Clone)]
-pub(super) struct Blob {
+pub(crate) struct Blob {
     file: Arc<File>,
     offset: u64,
     pub size: u64,
@@ -55,7 +55,7 @@ impl Blob {
 }
 
 #[derive(Default, Clone)]
-pub(super) struct Archive {
+pub(crate) struct Archive {
     pub tree: Tree,
     pub blobs: BTreeMap<String, Blob>,
 }
@@ -121,7 +121,7 @@ pub(super) fn excluded(name: &str) -> bool {
         )
 }
 
-pub(super) fn protected_ancestor(name: &str) -> bool {
+pub(crate) fn protected_ancestor(name: &str) -> bool {
     protected(fold(name).trim_end_matches([' ', '.']))
 }
 
@@ -179,7 +179,7 @@ fn protected(n: &str) -> bool {
         .any(|s| n.ends_with(s))
 }
 
-pub(super) fn safe_name(name: &str) -> bool {
+pub(crate) fn safe_name(name: &str) -> bool {
     let folded = fold(name);
     let stem = folded.split('.').next().unwrap_or("").trim_end();
     !name.is_empty()
@@ -442,6 +442,20 @@ pub(super) fn scan_run(source: &Path, scratch: &Path) -> io::Result<Scan> {
     scan_directory(source, scratch, true, true)
 }
 
+/// Re-read the exact opened delivery directory without resolving its path
+/// again. Exclusions and nested repositories invalidate the whole export.
+pub(crate) fn delivery_root(dir: &File, scratch: &Path) -> io::Result<String> {
+    if bare(dir)? {
+        return Err(Error::other("delivery_repository"));
+    }
+    let mut scan = Scan::default();
+    scan.walk(dir, "", 0, &mut Spool::new(scratch)?, true, true)?;
+    if !scan.issues.is_empty() || !scan.excluded.is_empty() {
+        return Err(Error::other("unsafe_delivery_contents"));
+    }
+    scan.archive.root()
+}
+
 fn bare(dir: &File) -> io::Result<bool> {
     for (name, ty) in [
         ("HEAD", FileType::RegularFile),
@@ -594,6 +608,35 @@ pub(super) fn install_new(from: &Path, to: &Path) -> io::Result<()> {
     File::open(to.parent().ok_or_else(|| Error::other("missing_parent"))?)?.sync_all()
 }
 
+/// Positioned reads are independent. All writers and fsyncs must finish
+/// before symlinks, verification, publication or cleanup. Each worker owns a
+/// disjoint slice so it can record the identities of files as it creates them.
+pub(crate) fn write_files<T: Send>(
+    files: &mut [T],
+    write: impl Fn(&mut T) -> io::Result<()> + Sync,
+) -> io::Result<()> {
+    if files.len() <= 64 {
+        return files.iter_mut().try_for_each(write);
+    }
+    std::thread::scope(|scope| -> io::Result<()> {
+        let mut workers = Vec::new();
+        let width = files.len().div_ceil(8);
+        let write = &write;
+        for chunk in files.chunks_mut(width) {
+            workers.push(
+                std::thread::Builder::new()
+                    .spawn_scoped(scope, move || chunk.iter_mut().try_for_each(write))?,
+            );
+        }
+        for worker in workers {
+            worker
+                .join()
+                .map_err(|_| Error::other("snapshot_restore_worker"))??;
+        }
+        Ok(())
+    })
+}
+
 impl Archive {
     /// The parent is a trusted managed directory. The caller must authorize
     /// any external destination separately. Links are created last.
@@ -614,43 +657,20 @@ impl Archive {
                 _ => {}
             }
         }
-        // One file descriptor per worker. Positioned reads are independent.
-        // All writes and fsyncs must finish before links or publication.
-        let write = |chunk: &[(&str, &Entry)]| -> io::Result<()> {
-            for (path, entry) in chunk {
-                let mut file = File::options()
-                    .create_new(true)
-                    .write(true)
-                    .mode(0o600)
-                    .open(stage.path().join(path))?;
-                self.blobs[&entry.1].write_to(&mut file)?;
-                file.set_permissions(fs::Permissions::from_mode(if entry.0 == 'x' {
-                    0o700
-                } else {
-                    0o600
-                }))?;
-                file.sync_all()?;
-            }
-            Ok(())
-        };
-        if files.len() <= 64 {
-            write(&files)?;
-        } else {
-            std::thread::scope(|scope| -> io::Result<()> {
-                let mut workers = Vec::new();
-                for chunk in files.chunks(files.len().div_ceil(8)) {
-                    workers.push(
-                        std::thread::Builder::new().spawn_scoped(scope, move || write(chunk))?,
-                    );
-                }
-                for worker in workers {
-                    worker
-                        .join()
-                        .map_err(|_| Error::other("snapshot_restore_worker"))??;
-                }
-                Ok(())
-            })?;
-        }
+        write_files(&mut files, |(path, entry)| {
+            let mut file = File::options()
+                .create_new(true)
+                .write(true)
+                .mode(0o600)
+                .open(stage.path().join(*path))?;
+            self.blobs[&entry.1].write_to(&mut file)?;
+            file.set_permissions(fs::Permissions::from_mode(if entry.0 == 'x' {
+                0o700
+            } else {
+                0o600
+            }))?;
+            file.sync_all()
+        })?;
         for (path, entry) in &self.tree {
             if let Entry('l', target) = entry {
                 symlink(target, stage.path().join(path))?;

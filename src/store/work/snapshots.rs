@@ -244,6 +244,11 @@ impl Store {
             tx.commit()?;
             return Ok(out);
         }
+        if let Op::Delivery(event) = op {
+            let out = delivery::execute(&tx, &project, &uid, *event)?;
+            tx.commit()?;
+            return Ok(out);
+        }
         if let Op::Version { request, proof } = op {
             let out = promotion::execute(&tx, &project, &uid, &request, proof.as_deref())?;
             tx.commit()?;
@@ -259,7 +264,8 @@ impl Store {
         let notify = matches!(op, Op::Publish(_) | Op::Collected(_));
         let value = match op {
             Op::Run(run, action) => runs::execute(&tx, &uid, &run, action)?,
-            Op::Scope
+            Op::Delivery(_)
+            | Op::Scope
             | Op::Unfinished
             | Op::Import(_)
             | Op::Migration(_)

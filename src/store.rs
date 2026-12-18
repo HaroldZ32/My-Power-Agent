@@ -931,6 +931,7 @@ impl Store {
         work::initialize_compositions(&mut db)?;
         work::initialize_resolutions(&mut db)?;
         work::initialize_versions(&mut db)?;
+        work::initialize_deliveries(&mut db)?;
         Ok(Self {
             db,
             capacity,
@@ -2739,6 +2740,7 @@ impl Store {
                 let proj = Self::query_project(&tx, &project_name)?
                     .ok_or_else(|| Error::NotFound("project_not_found".into()))?;
                 git_operations::check_deletion(&tx, &project_name)?;
+                work::prepare_delivery_deletion(&tx, &proj)?;
                 if tx.query_row(
                     "SELECT EXISTS(SELECT 1 FROM work_runs WHERE project=? AND ended_ms IS NULL)",
                     [&project_name],
