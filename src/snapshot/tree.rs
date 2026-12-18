@@ -547,26 +547,50 @@ impl Archive {
             .permissions(fs::Permissions::from_mode(0o700))
             .prefix(".restore-")
             .tempdir_in(parent)?;
-        for (path, Entry(kind, value)) in &self.tree {
-            let p = stage.path().join(path);
-            match kind {
-                'd' => fs::create_dir(&p)?,
-                'f' | 'x' => {
-                    let mut file = File::options()
-                        .create_new(true)
-                        .write(true)
-                        .mode(0o600)
-                        .open(p)?;
-                    self.blobs[value].write_to(&mut file)?;
-                    file.set_permissions(fs::Permissions::from_mode(if *kind == 'x' {
-                        0o700
-                    } else {
-                        0o600
-                    }))?;
-                    file.sync_all()?;
-                }
+        let mut files = Vec::new();
+        for (path, entry) in &self.tree {
+            match entry.0 {
+                'd' => fs::create_dir(stage.path().join(path))?,
+                'x' | 'f' => files.push((path.as_str(), entry)),
                 _ => {}
             }
+        }
+        // One file descriptor per worker. Positioned reads are independent.
+        // All writes and fsyncs must finish before links or publication.
+        let write = |chunk: &[(&str, &Entry)]| -> io::Result<()> {
+            for (path, entry) in chunk {
+                let mut file = File::options()
+                    .create_new(true)
+                    .write(true)
+                    .mode(0o600)
+                    .open(stage.path().join(path))?;
+                self.blobs[&entry.1].write_to(&mut file)?;
+                file.set_permissions(fs::Permissions::from_mode(if entry.0 == 'x' {
+                    0o700
+                } else {
+                    0o600
+                }))?;
+                file.sync_all()?;
+            }
+            Ok(())
+        };
+        if files.len() <= 64 {
+            write(&files)?;
+        } else {
+            std::thread::scope(|scope| -> io::Result<()> {
+                let mut workers = Vec::new();
+                for chunk in files.chunks(files.len().div_ceil(8)) {
+                    workers.push(
+                        std::thread::Builder::new().spawn_scoped(scope, move || write(chunk))?,
+                    );
+                }
+                for worker in workers {
+                    worker
+                        .join()
+                        .map_err(|_| Error::other("snapshot_restore_worker"))??;
+                }
+                Ok(())
+            })?;
         }
         for (path, entry) in &self.tree {
             if let Entry('l', target) = entry {

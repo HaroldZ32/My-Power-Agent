@@ -26,6 +26,8 @@ EXPECTED = [
 def exercise(root, binaries, small):
     state, data, source = (root / name for name in ("state", "data", "source"))
     env = {
+        # TMPDIR may be inside a developer checkout.
+        "GIT_CEILING_DIRECTORIES": str(root),
         "PATH": os.environ["PATH"], "HOME": str(root),
         "AGENT_CHANNEL_STATE_DIR": str(state), "AGENT_MEMORY_DIR": str(root / "memory"),
         "MPA_DATA_DIR": str(data), "MPA_HOST_MODE": "off",

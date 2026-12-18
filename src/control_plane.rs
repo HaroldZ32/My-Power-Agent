@@ -263,7 +263,8 @@ impl ControlPlaneHandle {
             manager_lock: Default::default(),
             run_tokens: Default::default(),
             lifecycle_lock: Arc::new(Mutex::new(())),
-            snapshot_lock: Default::default(),
+            // Bound simultaneous restore workers and their scratch space.
+            snapshot_lock: Arc::new(tokio::sync::RwLock::with_max_readers((), 4)),
         };
         handle
             .orchestrator
