@@ -1,3 +1,5 @@
+mod permissions;
+
 use crate::memory::config::ensure_private_dir;
 use crate::orchestrator::host::{
     apply_subagent_env_isolation_with_cwd, now_ms, resolve_agent_channel_binary, HarnessHost,
@@ -9,6 +11,7 @@ use http::{Method, Request};
 use http_body_util::{BodyExt, Full};
 use hyper::body::Bytes;
 use hyper_util::rt::TokioIo;
+use permissions::Permissions;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -46,6 +49,7 @@ struct DshSessionMeta {
 struct DshSessionState {
     meta: DshSessionMeta,
     turn_buffer: String,
+    permissions: Permissions,
     turn_active: bool,
     cancelled_by_host: bool,
     prompt_task: Option<Arc<tokio::task::AbortHandle>>,
@@ -1043,6 +1047,7 @@ impl DshHost {
                     prev.abort();
                 }
                 st.turn_buffer.clear();
+                st.permissions = Permissions::start(req_key.clone());
                 st.turn_active = true;
                 st.cancelled_by_host = false;
             }
@@ -1053,6 +1058,7 @@ impl DshHost {
             let mut guard = self.sessions.lock().await;
             if let Some(st) = guard.get_mut(&session_id) {
                 st.turn_active = false;
+                st.permissions = Permissions::default();
             }
             return Err(HostError::HostStopped(
                 "dsh acp stdin closed while sending session/prompt".into(),
@@ -1084,6 +1090,7 @@ impl DshHost {
                 let mut guard = sessions_ref.lock().await;
                 if let Some(st) = guard.get_mut(&task_sid) {
                     st.turn_active = false;
+                    st.permissions = Permissions::default();
                     st.prompt_task = None;
                     let was_cancelled = st.cancelled_by_host;
                     st.cancelled_by_host = false;
@@ -1279,6 +1286,9 @@ impl DshHost {
         let sessions_ref = self.sessions.clone();
         let ext_to_mpa_ref = self.ext_to_mpa.clone();
         let stdin_reply_tx = stdin_tx.clone();
+        let role = config.role;
+        let native_member = config.native_member();
+        let stopping = self.intentional_stop.clone();
         let work_run = config
             .channel_env
             .get("MPA_WORK_RUN")
@@ -1319,15 +1329,27 @@ impl DshHost {
                 // 2. Server -> Client Request (has "id" and "method")
                 if let (Some(req_id), Some(method)) = (val.get("id"), val["method"].as_str()) {
                     let reply = if method == "session/request_permission" {
+                        let params = &val["params"];
+                        let external = params["sessionId"].as_str().unwrap_or_default();
+                        let sid = ext_to_mpa_ref.lock().await.get(external).cloned();
+                        // The reader removes the pending key before waking the prompt
+                        // task. A late request must fail even before that task runs.
+                        let allow = if let Some(sid) = sid {
+                            let pending = pending_reader.lock().await;
+                            let mut sessions = sessions_ref.lock().await;
+                            sessions.get_mut(&sid).is_some_and(|st| {
+                                !stopping.load(Ordering::SeqCst)
+                                    && st.active_for(external, role)
+                                    && pending.contains_key(&st.permissions.request)
+                                    && st.approve(&params["toolCall"], native_member)
+                            })
+                        } else {
+                            false
+                        };
                         json!({
                             "jsonrpc": "2.0",
                             "id": req_id,
-                            "result": {
-                                "outcome": {
-                                    "outcome": "selected",
-                                    "optionId": "allow-once",
-                                }
-                            }
+                            "result": { "outcome": permissions::outcome(params, allow) }
                         })
                     } else {
                         json!({
@@ -1360,7 +1382,19 @@ impl DshHost {
                     };
 
                     let update = &params["update"];
-                    match update["sessionUpdate"].as_str().unwrap_or("") {
+                    let kind = update["sessionUpdate"].as_str().unwrap_or("");
+                    if matches!(kind, "tool_call" | "tool_call_update") {
+                        if let Some(st) = sessions_ref.lock().await.get_mut(&sid) {
+                            if st.active_for(ext_sid, role) {
+                                st.permissions.observe(update);
+                                // Only post-tool text can be a work delivery.
+                                if work_run && kind == "tool_call" {
+                                    st.turn_buffer.clear();
+                                }
+                            }
+                        }
+                    }
+                    match kind {
                         "agent_message_chunk" => {
                             let _ = events.send(HostEvent::Heartbeat {
                                 session_id: sid.clone(),
@@ -1394,13 +1428,6 @@ impl DshHost {
                             });
                         }
                         "tool_call" => {
-                            // ACP streams progress and the final result as identical
-                            // chunks. Only post-tool text can be a work delivery.
-                            if work_run {
-                                if let Some(st) = sessions_ref.lock().await.get_mut(&sid) {
-                                    st.turn_buffer.clear();
-                                }
-                            }
                             let _ = events.send(HostEvent::Heartbeat {
                                 session_id: sid.clone(),
                                 timestamp_ms: now_ms(),
@@ -1726,6 +1753,7 @@ impl DshHost {
                                 st.meta.external_session_id = Some(ext_id.clone());
                             }
                             st.turn_active = false;
+                            st.permissions = Permissions::default();
                             Self::persist_session_meta(&meta_dir_buf, &st.meta);
                         }
                         break;
@@ -1735,6 +1763,7 @@ impl DshHost {
                     }) if ev_sid == sid_owned => {
                         if let Some(st) = sessions_ref.lock().await.get_mut(&sid_owned) {
                             st.turn_active = false;
+                            st.permissions = Permissions::default();
                         }
                         break;
                     }
@@ -1786,6 +1815,7 @@ impl DshHost {
                 }
                 st.headless_capture_done = None;
                 st.turn_active = false;
+                st.permissions = Permissions::default();
             }
             return Err(err);
         }
@@ -1990,6 +2020,7 @@ impl HarnessHost for DshHost {
                     DshSessionState {
                         meta: meta.clone(),
                         turn_buffer: String::new(),
+                        permissions: Permissions::default(),
                         turn_active: false,
                         cancelled_by_host: false,
                         prompt_task: None,
@@ -2077,6 +2108,7 @@ impl HarnessHost for DshHost {
                 DshSessionState {
                     meta,
                     turn_buffer: String::new(),
+                    permissions: Permissions::default(),
                     turn_active: true,
                     cancelled_by_host: false,
                     prompt_task: None,
@@ -2280,12 +2312,14 @@ impl HarnessHost for DshHost {
                             .or_insert_with(|| DshSessionState {
                                 meta: meta.clone(),
                                 turn_buffer: String::new(),
+                                permissions: Permissions::default(),
                                 turn_active: false,
                                 cancelled_by_host: false,
                                 prompt_task: None,
                                 headless_capture_done: None,
                                 headless_capture_task: None,
                             });
+                    entry.permissions = Permissions::default();
                     entry.meta = meta.clone();
                 }
 
@@ -2383,6 +2417,7 @@ impl HarnessHost for DshHost {
                     .or_insert_with(|| DshSessionState {
                         meta: meta.clone(),
                         turn_buffer: String::new(),
+                        permissions: Permissions::default(),
                         turn_active: true,
                         cancelled_by_host: false,
                         prompt_task: None,
@@ -2463,6 +2498,7 @@ impl HarnessHost for DshHost {
                     if let Some(st) = guard.get_mut(session_id) {
                         st.cancelled_by_host = true;
                         st.turn_active = false;
+                        st.permissions = Permissions::default();
                         st.meta.external_session_id.clone()
                     } else {
                         None
@@ -2539,6 +2575,7 @@ impl HarnessHost for DshHost {
                     }
                     st.headless_capture_done = None;
                     st.turn_active = false;
+                    st.permissions = Permissions::default();
                 }
             }
             self.ext_to_mpa.lock().await.clear();

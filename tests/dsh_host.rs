@@ -591,9 +591,30 @@ rl.on("line", (line) => {{
       return;
     }}
 
+    // DSH 0.2.2-rc.5 supplies the title on tool_call and only an ID on
+    // request_permission. Concurrent sessions can reuse the same toolCallId.
+    const options = [
+      {{ kind: "allow_always", optionId: "never" }},
+      {{ kind: "allow_once", optionId: "yes" }},
+      {{ kind: "reject_once", optionId: "no" }},
+    ];
+    function probe(test, toolCall, sid = sessionId, choices = options) {{
+      const id = `probe-${{msg.id}}-${{test}}`;
+      pendingPerms.set(id, (result) => log({{ op: "probe", test, mappedRole, result }}));
+      send({{ jsonrpc: "2.0", id, method: "session/request_permission",
+        params: {{ sessionId: sid, toolCall, options: choices }} }});
+    }}
+    const call = {{ toolCallId: "shared-id" }};
+    send({{ jsonrpc: "2.0", method: "session/update", params: {{ sessionId,
+      update: {{ ...call, sessionUpdate: "tool_call", title: "write_file", status: "in_progress" }} }} }});
+    probe("write", call);
+    probe("replay", call);
+    probe("unknown-session", {{ name: "project_info" }}, "unregistered");
+    probe("persistent", {{ name: "project_info" }}, sessionId, [options[0]]);
+    probe("read", {{ name: "read_file" }});
     const permId = `perm-${{msg.id}}`;
     pendingPerms.set(permId, (permOutcome) => {{
-      log({{ op: "permission_reply", sessionId, permOutcome }});
+      log({{ op: "permission_reply", sessionId, mappedRole, permOutcome }});
       send({{
         jsonrpc: "2.0",
         method: "session/update",
@@ -881,9 +902,38 @@ rl.on("line", (line) => {{
             && e["configId"] == "reasoning_effort"
             && e["value"] == "high"
     }));
-    assert!(events.iter().any(|e| {
-        e["op"] == "permission_reply" && e["permOutcome"]["outcome"]["optionId"] == "allow-once"
-    }));
+    for role in ["captain", "reader", "worker"] {
+        let mut seen = std::collections::BTreeSet::new();
+        for e in events.iter().filter(|e| {
+            e["mappedRole"]
+                .as_str()
+                .unwrap_or_else(|| e["role"].as_str().unwrap())
+                == role
+        }) {
+            if e["op"] == "permission_reply" {
+                let expected = if role == "captain" {
+                    "allow-once"
+                } else {
+                    "reject-once"
+                };
+                assert_eq!(e["permOutcome"]["outcome"]["optionId"], expected);
+                seen.insert("channel");
+            }
+            if e["op"] != "probe" {
+                continue;
+            }
+            let test = e["test"].as_str().unwrap();
+            let outcome = &e["result"]["outcome"];
+            seen.insert(test);
+            match test {
+                "persistent" => assert_eq!(outcome["outcome"], "cancelled"),
+                "write" if role == "worker" => assert_eq!(outcome["optionId"], "yes"),
+                "read" if role != "captain" => assert_eq!(outcome["optionId"], "yes"),
+                _ => assert_eq!(outcome["optionId"], "no", "{role} {test}"),
+            }
+        }
+        assert_eq!(seen.len(), 6, "missing probes for {role}: {seen:?}");
+    }
     assert!(events.iter().any(|e| e["op"] == "session/close"));
     assert!(events.iter().any(|e| e["op"] == "session/resume"));
     assert!(events.iter().any(|e| e["op"] == "session/cancel"));
