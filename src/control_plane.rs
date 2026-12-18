@@ -237,6 +237,7 @@ pub struct ControlPlaneHandle {
     pub(crate) manager_lock: Arc<Mutex<()>>,
     pub(crate) run_tokens: Arc<tokio::sync::RwLock<BTreeMap<TokenDigest, Value>>>,
     pub(crate) lifecycle_lock: Arc<Mutex<()>>,
+    pub(crate) snapshot_lock: Arc<tokio::sync::RwLock<()>>,
 }
 
 impl ControlPlaneHandle {
@@ -262,6 +263,7 @@ impl ControlPlaneHandle {
             manager_lock: Default::default(),
             run_tokens: Default::default(),
             lifecycle_lock: Arc::new(Mutex::new(())),
+            snapshot_lock: Default::default(),
         };
         handle
             .orchestrator
@@ -798,6 +800,7 @@ impl ControlPlaneHandle {
         force: bool,
     ) -> Result<Value, ControlError> {
         let _guard = self.lifecycle_lock.lock().await;
+        let _snapshots = self.snapshot_lock.write().await;
         validate_project_name(project_name)?;
         let proj = self.get_project(project_name).await?;
         if !proj.members.is_empty() && !force {

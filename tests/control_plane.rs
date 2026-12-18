@@ -4869,3 +4869,6 @@ async fn secretary_delegates_a_single_goal_without_manager_or_user_credentials()
 
 #[path = "control_plane/conversation.rs"]
 mod conversation;
+
+#[path = "control_plane/snapshots.rs"]
+mod snapshots;

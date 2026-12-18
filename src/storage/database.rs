@@ -18,7 +18,9 @@ pub(crate) const SECRETARY_WRITER: i64 = 4;
 pub(crate) const CONTINUITY_WRITER: i64 = 5;
 /// Project-incarnation-scoped conversation devices.
 pub(crate) const CONVERSATION_WRITER: i64 = 6;
-pub(crate) const MAILBOX_WRITER: i64 = CONVERSATION_WRITER;
+/// Immutable snapshots, leases and crash-recoverable publication intents.
+pub(crate) const SNAPSHOT_WRITER: i64 = 7;
+pub(crate) const MAILBOX_WRITER: i64 = SNAPSHOT_WRITER;
 
 #[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -160,6 +162,10 @@ impl Database {
                 (CONTINUITY_WRITER,"secretary_cursor","slot,seq"),
                 (CONTINUITY_WRITER,"secretary_subscriptions","uid,kind,enabled,after_seq,notified_seq,next_ms,minute,timezone,last_ms"),
                 (CONVERSATION_WRITER,"conversation_devices","id,digest,uid,label,permissions,expires_ms"),
+                (SNAPSHOT_WRITER,"snapshot_operations","id,uid,request_id,input,intent,state,updated_ms"),
+                (SNAPSHOT_WRITER,"snapshots","id,uid,format,root,parents,purpose,source,created_ms"),
+                (SNAPSHOT_WRITER,"snapshot_pins","uid,id,kind,binding"),
+                (SNAPSHOT_WRITER,"snapshot_mappings","uid,id,kind,identity,path,version,root"),
             ] {
                 let present = has_table(db, table)?;
                 if present != (min_writer >= version)

@@ -922,6 +922,7 @@ impl Store {
         git_operations::initialize(&mut db)?;
         project_imports::initialize(&mut db)?;
         work::initialize_secretary(&mut db, &roster)?;
+        work::initialize_snapshots(&mut db)?;
         Ok(Self {
             db,
             capacity,
