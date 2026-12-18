@@ -168,6 +168,10 @@ fn execute_proposal(
             delivery = Some(outcome);
         } else {
             result["applied"] = b.apply(p, "0", op)?;
+            resolution::review(tx, p, b)?;
+            if matches!(action, "cancel" | "hold" | "release" | "approve") {
+                composition::invalidate(tx, p, b)?;
+            }
             knowledge::after_action(tx, p, b, op)?;
         }
         b.version += 1;

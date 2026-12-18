@@ -7,10 +7,14 @@ use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
 const BIN: &str = env!("CARGO_BIN_EXE_agent-channel");
-const CURRENT_WRITER: i64 = 11;
+const CURRENT_WRITER: i64 = 12;
 
 fn previous_writer(db: &Connection, version: i64) {
     assert!((1..CURRENT_WRITER).contains(&version));
+    if version < 12 {
+        db.execute_batch("DROP TABLE snapshot_resolutions;")
+            .unwrap();
+    }
     if version < 11 {
         db.execute_batch("DROP TABLE snapshot_compositions;")
             .unwrap();
@@ -809,6 +813,40 @@ fn snapshot_composition_ledger_and_writer_upgrade_are_atomic() {
     );
     let db = Connection::open(&f.mailbox).unwrap();
     db.execute("DROP TABLE snapshot_compositions", []).unwrap();
+    drop(db);
+    let before = f.snapshot();
+    assert!(!f.run("storage-migrate").status.success());
+    assert!(before == f.snapshot());
+}
+
+#[test]
+fn snapshot_conflict_ledger_and_writer_upgrade_are_atomic() {
+    let f = Fixture::new();
+    f.report("storage-migrate");
+    let db = Connection::open(&f.mailbox).unwrap();
+    previous_writer(&db, 11);
+    db.execute_batch("CREATE TRIGGER stop_migration BEFORE UPDATE OF min_writer ON mpa_format WHEN new.min_writer=12
+        BEGIN SELECT RAISE(ABORT,'test interrupted'); END;").unwrap();
+    drop(db);
+    assert!(!f.run("storage-migrate").status.success());
+    let db = Connection::open(&f.mailbox).unwrap();
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM sqlite_schema WHERE name='snapshot_resolutions'",
+            [],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        0
+    );
+    db.execute("DROP TRIGGER stop_migration", []).unwrap();
+    drop(db);
+    assert_eq!(
+        f.report("storage-migrate")["databases"][0]["min_writer"],
+        CURRENT_WRITER
+    );
+    let db = Connection::open(&f.mailbox).unwrap();
+    db.execute("DROP TABLE snapshot_resolutions", []).unwrap();
     drop(db);
     let before = f.snapshot();
     assert!(!f.run("storage-migrate").status.success());

@@ -17,10 +17,24 @@ impl SnapshotStore<'_> {
         let right_id = text(&member["snapshot_id"])?;
         let left = self.read(left_id).await?;
         let right = self.read(right_id).await?;
-        let merged = blocking(move || Ok(base.merge(&left, &right))).await?;
-        let archive = match merged {
-            Ok(archive) => archive,
-            Err(paths) => return Ok(CompositionResult::Conflict(paths)),
+        let mut evidence = json!({"composition":id,"step":step,"member":member});
+        let mut parents = crate::snapshot::composition_parents(left_id, right_id);
+        let (archive, paths) = if let Some(resolution) = crate::snapshot::resolution(row, step) {
+            let chosen = text(&resolution["snapshot_id"])?;
+            if resolution["left_root"] != self.record(left_id).await?.root {
+                return Err(Error::Conflict("stale_conflict_input".into()));
+            }
+            parents.push(chosen.into());
+            evidence["resolution"] = resolution.clone();
+            (self.read(chosen).await?, vec![])
+        } else {
+            let dir = self.dir.clone();
+            blocking(move || base.combine(&left, &right, &dir)).await?
+        };
+        let purpose = if paths.is_empty() {
+            "integration"
+        } else {
+            "conflict"
         };
         let (archive, root) = blocking(move || {
             let root = archive.root()?;
@@ -32,17 +46,21 @@ impl SnapshotStore<'_> {
             uid: self.uid.clone(),
             format: FORMAT.into(),
             root,
-            parents: crate::snapshot::composition_parents(left_id, right_id),
-            purpose: "integration".into(),
+            parents,
+            purpose: purpose.into(),
             created_ms: 0,
             source: Source {
                 order_id: Some(text(&plan["target"])?.into()),
                 order_version: plan["version"].as_u64(),
-                evidence: json!({"composition":id,"step":step,"member":member}),
+                evidence,
                 ..Default::default()
             },
         };
-        let key = format!("composition:{id}:{step}");
+        let key = if paths.is_empty() {
+            format!("composition:{id}:{step}")
+        } else {
+            format!("conflict:{id}:{step}")
+        };
         let input = sha256_hex(&json!(snapshot).to_string());
         let old = self
             .op(Op::Recall {
@@ -69,8 +87,14 @@ impl SnapshotStore<'_> {
                 self.publish(&saved, archive).await?;
             }
         }
-        if plan["members"][step + 1].is_null() {
+        if plan["members"][step + 1].is_null() || !paths.is_empty() {
             import::verify_restore(self.read(&saved.id).await?, self.dir.clone()).await?;
+        }
+        if !paths.is_empty() {
+            return Ok(CompositionResult::Conflict {
+                input: saved.id,
+                paths,
+            });
         }
         Ok(CompositionResult::Saved(saved.id))
     }
@@ -95,5 +119,51 @@ impl ControlPlaneHandle {
         });
         ledger(self, project, uid, Op::Compose { id, step, result }).await?;
         Ok(())
+    }
+}
+
+impl SnapshotStore<'_> {
+    async fn variant(&self, id: &str, path: &str, offset: u64) -> Result<Value> {
+        let archive = self.read(id).await?;
+        let Some(entry) = archive.tree.get(path) else {
+            return Ok(json!({"kind":"absent"}));
+        };
+        match entry.0 {
+            'l' => Ok(json!({"kind":"link","target":entry.1})),
+            'd' => Ok(json!({"kind":"directory"})),
+            'f' | 'x' => {
+                let blob = archive.blobs.get(&entry.1).ok_or_else(invalid)?.clone();
+                let size = blob.size;
+                let bytes = blocking(move || blob.range(offset, 8192)).await?;
+                let body = std::str::from_utf8(&bytes)
+                    .ok()
+                    .filter(|_| !bytes.contains(&0));
+                Ok(
+                    json!({"kind":"file","executable":entry.0=='x',"size":size,"sha256":entry.1,
+                    "text":body,"hex":hex::encode(&bytes),"offset":offset,"more":offset.saturating_add(bytes.len() as u64)<size}),
+                )
+            }
+            _ => Err(invalid()),
+        }
+    }
+
+    pub(super) async fn inspect_conflict(&self, ctx: &Value, req: &Value) -> Result<Value> {
+        let path = text(&req["path"])?;
+        if !ctx["paths"]
+            .as_array()
+            .is_some_and(|paths| paths.iter().any(|p| p == path))
+        {
+            return Err(Error::Invalid("path_not_in_conflict".into()));
+        }
+        let offset = req["offset"].as_u64().unwrap_or(0);
+        let mut result = json!({"path":path});
+        for (side, id) in [
+            ("base", &ctx["base"]),
+            ("left", &ctx["left"]["snapshot_id"]),
+            ("right", &ctx["right"]["snapshot_id"]),
+        ] {
+            result[side] = self.variant(text(id)?, path, offset).await?;
+        }
+        Ok(result)
     }
 }

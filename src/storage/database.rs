@@ -28,7 +28,9 @@ pub(crate) const MIGRATION_WRITER: i64 = 9;
 pub(crate) const RUN_WRITER: i64 = 10;
 /// Accepted source versions, merge checkpoints and selected candidates.
 pub(crate) const COMPOSITION_WRITER: i64 = 11;
-pub(crate) const MAILBOX_WRITER: i64 = COMPOSITION_WRITER;
+/// Conflict inputs and the accepted resolutions of individual merge steps.
+pub(crate) const RESOLUTION_WRITER: i64 = 12;
+pub(crate) const MAILBOX_WRITER: i64 = RESOLUTION_WRITER;
 
 #[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -180,6 +182,7 @@ impl Database {
                 (MIGRATION_WRITER,"snapshot_migrations","seq,id,uid,request_id,state,enabled,automatic,prepared,activation,rollback,created_ms,prior_snapshots"),
                 (RUN_WRITER,"snapshot_runs","run,uid,claim,phase,identity,seal,output,artifact,reason"),
                 (COMPOSITION_WRITER,"snapshot_compositions","id,uid,plan,state,step,output,detail,created_ms"),
+                (RESOLUTION_WRITER,"snapshot_resolutions","uid,composition,step,order_id,context,accepted"),
             ] {
                 let present = has_table(db, table)?;
                 if present != (min_writer >= version)

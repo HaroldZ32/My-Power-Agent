@@ -390,6 +390,11 @@ impl ControlPlaneHandle {
             Ok(id.into())
         };
         match text(&req["action"])? {
+            "conflict" => {
+                store
+                    .inspect_conflict(&job["order"]["resolution"], req)
+                    .await
+            }
             "diff" => {
                 let from = select("from", "baseline")?;
                 let to = select("to", "input")?;

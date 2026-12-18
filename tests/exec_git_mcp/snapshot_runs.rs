@@ -401,11 +401,7 @@ fn snapshot_exclusions_and_modified_recovery_workspaces_are_retained() {
     );
 }
 
-#[test]
-fn snapshot_issue_lock_added_while_member_runs_must_release_the_seat() {
-    let p = TestProject::new();
-    let mut daemon = p.start();
-    p.setup("implement");
+fn grant_report(p: &TestProject) -> Value {
     let provider = p.ws.repo_dir("provider");
     let mut request = json!({"action":"preview_import","project":"provider","location":provider});
     let preview = p.cli(MPA_PROJECT_BIN, &["snapshots", &request.to_string()]);
@@ -413,10 +409,18 @@ fn snapshot_issue_lock_added_while_member_runs_must_release_the_seat() {
     request["request_id"] = json!("import-2");
     request["digest"] = preview["digest"].clone();
     p.cli(MPA_PROJECT_BIN, &["snapshots", &request.to_string()]);
-    let link = p.write(
+    p.write(
         json!({"action":"relation.grant","provider":"provider","module":"login","applies_to":"v1",
         "permissions":["report","receipt","contract"],"expires_ms":4102444800000_i64}),
-    );
+    )
+}
+
+#[test]
+fn snapshot_issue_lock_added_while_member_runs_must_release_the_seat() {
+    let p = TestProject::new();
+    let mut daemon = p.start();
+    p.setup("implement");
+    let link = grant_report(&p);
     let db = p.db();
     // Hold the member just before Finish, with its stopped workspace captured.
     db.execute_batch("CREATE TRIGGER pause_member BEFORE UPDATE OF ended_ms ON work_runs
@@ -467,3 +471,6 @@ impl TestProject {
         self.write(json!({"action":"join","agent":id,"harness":"codex"}));
     }
 }
+
+#[path = "conflicts.rs"]
+mod conflicts;
