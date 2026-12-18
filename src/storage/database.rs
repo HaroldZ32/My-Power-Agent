@@ -1,0 +1,236 @@
+//! Inspect SQLite without taking a write lock, checkpointing the source WAL,
+//! or creating -shm files beside a database under inspection.
+use rusqlite::{Connection, OpenFlags};
+use serde::Serialize;
+use std::fs;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+use std::path::{Path, PathBuf};
+
+use super::{Result, FORMAT};
+
+#[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Kind {
+    Mailbox,
+    Knowledge,
+    Memory,
+}
+
+impl Kind {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Mailbox => "mailbox",
+            Self::Knowledge => "knowledge",
+            Self::Memory => "memory",
+        }
+    }
+
+    // Columns shared by supported legacy versions, before their additive migrations.
+    fn anchors(self) -> &'static [(&'static str, &'static str)] {
+        match self {
+            Self::Mailbox => &[
+                (
+                    "submissions",
+                    "id,sender,request_id,destination,payload,created_ms",
+                ),
+                ("messages", "id,submission,recipient,read_ms"),
+                ("meetings", "id,creator,revision"),
+                ("attendees", "meeting,agent,ready,summary"),
+            ],
+            Self::Knowledge => &[
+                (
+                    "kb_documents",
+                    "doc_id,title,content,content_hash,created_by",
+                ),
+                ("kb_chunks", "id,doc_id,chunk_index,content,content_hash"),
+            ],
+            Self::Memory => &[
+                (
+                    "memories",
+                    "id,agent_id,tier,content,content_hash,request_id,status",
+                ),
+                ("skills", "id,agent_id,slug,name,description,version"),
+            ],
+        }
+    }
+}
+
+#[derive(Serialize)]
+pub(super) struct Database {
+    pub(super) path: PathBuf,
+    pub(super) kind: Kind,
+    pub(super) format: i64,
+    min_reader: i64,
+    min_writer: i64,
+}
+
+fn incompatible(detail: &str) -> rusqlite::Error {
+    rusqlite::Error::SqliteFailure(
+        rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_MISMATCH),
+        Some(format!("unsupported_storage_format: {detail}")),
+    )
+}
+
+pub(super) fn has_table(db: &Connection, name: &str) -> rusqlite::Result<bool> {
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?1)",
+        [name],
+        |r| r.get(0),
+    )
+}
+
+impl Database {
+    pub(super) fn inspect(db: &Connection, path: &Path, kind: Kind) -> rusqlite::Result<Self> {
+        let format: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
+        let application: i64 = db.pragma_query_value(None, "application_id", |r| r.get(0))?;
+        let marked = has_table(db, "mpa_format")?;
+        let (min_reader, min_writer) = match (format, application, marked) {
+            (0, 0, false) => (0, 0),
+            (FORMAT, APPLICATION_ID, true) => {
+                let (name, reader, writer): (String, i64, i64) = db
+                    .query_row(
+                        "SELECT kind,min_reader,min_writer FROM mpa_format WHERE slot=1",
+                        [],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    )
+                    .map_err(|_| incompatible("invalid format record"))?;
+                if name != kind.name() || !(1..=FORMAT).contains(&reader) || writer < reader {
+                    return Err(incompatible("incompatible database role or reader version"));
+                }
+                (reader, writer)
+            }
+            _ => {
+                return Err(incompatible(&format!(
+                    "{} version {format}, application {application}",
+                    kind.name()
+                )))
+            }
+        };
+        for (name, columns) in kind.anchors() {
+            if !has_table(db, name)?
+                || db
+                    .prepare(&format!("SELECT {columns} FROM {name} LIMIT 0"))
+                    .is_err()
+            {
+                return Err(incompatible(&format!("invalid {name} in {}", kind.name())));
+            }
+        }
+        Ok(Self {
+            path: path.to_owned(),
+            kind,
+            format,
+            min_reader,
+            min_writer,
+        })
+    }
+
+    pub(super) fn writable(&self) -> bool {
+        self.min_writer <= FORMAT
+    }
+}
+
+// ASCII "MPA1". A nonzero unknown application_id never denotes a legacy store.
+const APPLICATION_ID: i64 = 0x4d504131;
+
+/// Repeat compatibility checks on the actual connection before any DDL.
+/// A brand-new SQLite file has no schema objects or version markers.
+pub(crate) fn before_write(db: &Connection, kind: Kind) -> rusqlite::Result<()> {
+    let empty: bool = db.query_row(
+        "SELECT NOT EXISTS(SELECT 1 FROM sqlite_schema)
+            AND (SELECT user_version FROM pragma_user_version)=0
+            AND (SELECT application_id FROM pragma_application_id)=0",
+        [],
+        |r| r.get(0),
+    )?;
+    if !empty && !Database::inspect(db, Path::new(""), kind)?.writable() {
+        return Err(incompatible("newer writer required"));
+    }
+    Ok(())
+}
+
+/// Advance the marker only after the existing idempotent schema initialization
+/// finishes. Each database commits independently and can be retried after exit.
+pub(crate) fn finish(db: &Connection, kind: Kind) -> rusqlite::Result<()> {
+    if has_table(db, "mpa_format")? {
+        return Ok(());
+    }
+    let tx = db.unchecked_transaction()?;
+    tx.execute_batch(
+        "CREATE TABLE mpa_format(
+        slot INTEGER PRIMARY KEY CHECK(slot=1),kind TEXT NOT NULL,
+        min_reader INTEGER NOT NULL,min_writer INTEGER NOT NULL);",
+    )?;
+    tx.execute(
+        "INSERT INTO mpa_format VALUES(1,?1,?2,?2)",
+        rusqlite::params![kind.name(), FORMAT],
+    )?;
+    tx.pragma_update(None, "application_id", APPLICATION_ID)?;
+    tx.pragma_update(None, "user_version", FORMAT)?;
+    tx.commit()
+}
+
+pub(super) fn regular_file(path: &Path) -> Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(m) if m.is_file() && m.nlink() == 1 => Ok(true),
+        Ok(_) => Err(format!("unsafe_storage_file: {}", path.display()).into()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}
+
+struct Scratch(PathBuf);
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+pub(super) fn inspect<T>(
+    path: &Path,
+    read: impl FnOnce(&Connection) -> Result<T>,
+) -> Result<Option<T>> {
+    let wal = path.with_extension("sqlite3-wal");
+    let journal = path.with_extension("sqlite3-journal");
+    let has_wal = regular_file(&wal)? && wal.metadata()?.len() > 0;
+    let has_journal = regular_file(&journal)? && journal.metadata()?.len() > 0;
+    regular_file(&path.with_extension("sqlite3-shm"))?;
+    if !regular_file(path)? {
+        if has_wal || has_journal {
+            return Err(format!("missing_database: {}", path.display()).into());
+        }
+        return Ok(None);
+    }
+    if has_journal {
+        return Err(format!("pending_rollback_journal: {}", journal.display()).into());
+    }
+    let scratch;
+    let db = if has_wal {
+        // immutable=1 ignores committed WAL frames. Replay a private copy and
+        // rebuild its transient SHM index, never the source's.
+        let root = std::env::temp_dir().join(format!(
+            "mpa-preflight-{}",
+            crate::store::mint_random_hex(16)?
+        ));
+        fs::DirBuilder::new().mode(0o700).create(&root)?;
+        scratch = Scratch(root);
+        let copy = scratch.0.join("copy.sqlite3");
+        fs::copy(path, &copy)?;
+        fs::copy(&wal, scratch.0.join("copy.sqlite3-wal"))?;
+        Connection::open_with_flags(copy, OpenFlags::SQLITE_OPEN_READ_WRITE)?
+    } else {
+        let path = path
+            .to_str()
+            .ok_or("non-UTF-8 storage path")?
+            .replace('%', "%25")
+            .replace('?', "%3F")
+            .replace('#', "%23");
+        Connection::open_with_flags(
+            format!("file:{path}?immutable=1"),
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
+        )?
+    };
+    db.pragma_update(None, "query_only", true)?;
+    read(&db)
+        .map(Some)
+        .map_err(|e| format!("{}: {e}", path.display()).into())
+}

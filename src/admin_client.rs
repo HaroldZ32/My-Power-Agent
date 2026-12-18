@@ -99,6 +99,7 @@ enum Transport {
     },
     Standalone {
         router: Router,
+        _storage: std::sync::Arc<crate::storage::StorageGuard>,
         state_dir: PathBuf,
     },
 }
@@ -204,7 +205,12 @@ impl AdminClient {
             .map_err(|e| format!("failed to clone daemon log handle: {e}"))?;
 
         let mut cmd = Command::new(&bin);
-        cmd.arg("--state-dir").arg(&opts.state_dir).arg("serve");
+        // A pre-M17 executable rejects this option before opening any database.
+        cmd.arg("--state-dir")
+            .arg(&opts.state_dir)
+            .arg("serve")
+            .arg("--require-storage-format")
+            .arg(crate::storage::FORMAT.to_string());
         if let Some(ref mem_dir) = opts.memory_dir {
             cmd.arg("--memory-dir").arg(mem_dir);
         }
@@ -270,12 +276,25 @@ impl AdminClient {
         if sock.exists() && UnixStream::connect(&sock).await.is_ok() {
             return Ok(Self::connect_unix(sock));
         }
-        let memory = MemoryService::open(state_dir, memory_dir_override, BTreeSet::new())
-            .map_err(|e| e.to_string())?;
+        let mut storage = crate::storage::StorageGuard::start(
+            state_dir,
+            None,
+            memory_dir_override.as_deref(),
+            false,
+        )
+        .map_err(|e| e.to_string())?;
+        let memory = MemoryService::open_guarded(
+            state_dir,
+            memory_dir_override,
+            BTreeSet::new(),
+            Some(&mut storage),
+        )
+        .map_err(|e| e.to_string())?;
         let router = build_router(memory, "standalone", None);
         Ok(Self {
             transport: Transport::Standalone {
                 router,
+                _storage: std::sync::Arc::new(storage),
                 state_dir: state_dir.to_path_buf(),
             },
         })

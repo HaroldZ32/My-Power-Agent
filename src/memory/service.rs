@@ -207,13 +207,23 @@ impl MemoryService {
         memory_dir_override: Option<PathBuf>,
         roster: BTreeSet<String>,
     ) -> Result<Self, Box<dyn std::error::Error>> {
+        Self::open_guarded(state_dir, memory_dir_override, roster, None)
+    }
+
+    pub fn open_guarded(
+        state_dir: &Path,
+        memory_dir_override: Option<PathBuf>,
+        roster: BTreeSet<String>,
+        guard: Option<&mut crate::storage::StorageGuard>,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
         for id in &roster {
             validate_ai_agent_id(id).map_err(MemoryError::Invalid)?;
         }
         ensure_private_dir(state_dir)?;
         let config = MemoryConfig::load_or_default(state_dir)?;
         let (data_dir, _) = config.resolve_data_dir(memory_dir_override.as_deref());
-        let storage = MemoryStorageManager::open(data_dir)?;
+        let lease = guard.map(|g| g.take_memory_lock(&data_dir)).transpose()?;
+        let storage = MemoryStorageManager::open_with_lease(data_dir, lease)?;
         let generations = roster.iter().map(|id| (id.clone(), 1u64)).collect();
         let roster_state = RosterState {
             active: roster,

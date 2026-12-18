@@ -12,14 +12,14 @@ use agent_channel::orchestrator::exec::{
     prepare_exec_unix_listener, serve_exec_connection, ControlPlaneExecHook, ExecManager,
 };
 use agent_channel::orchestrator::{GitSyncAction, ManagedPaths, OrchestratorState};
+use agent_channel::storage::{StorageGuard, FORMAT};
 use agent_channel::store::{sha256_bytes, Error, Store, Wake};
 use agent_channel::tui::{run_tui, TuiOptions};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::io::{self, BufRead, Write};
-use std::os::fd::AsRawFd;
-use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
 use std::os::unix::net::UnixStream as BlockingStream;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock as StdRwLock};
@@ -494,28 +494,8 @@ async fn serve(
         Some(path) => parse_roster(path)?,
         None => BTreeMap::new(),
     };
-    fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(directory)?;
-    let metadata = fs::symlink_metadata(directory)?;
-    if !metadata.is_dir()
-        || metadata.mode() & 0o077 != 0
-        || metadata.uid() != unsafe { libc::geteuid() }
-    {
-        return Err(
-            "state directory must be owned by the current user and private (chmod 700)".into(),
-        );
-    }
-
-    let lock = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(directory.join("channel.lock"))?;
-    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-        return Err(io::Error::last_os_error().into());
-    }
+    let mut storage =
+        StorageGuard::start(directory, data_dir.as_deref(), memory_dir.as_deref(), true)?;
 
     let path = directory.join("channel.sock");
     match fs::symlink_metadata(&path) {
@@ -536,7 +516,12 @@ async fn serve(
         auth_map.entry(id).or_insert(digest);
     }
     let roster_ids: BTreeSet<String> = auth_map.keys().cloned().collect();
-    let memory = MemoryService::open(directory, memory_dir, roster_ids.clone())?;
+    let memory = MemoryService::open_guarded(
+        directory,
+        memory_dir,
+        roster_ids.clone(),
+        Some(&mut storage),
+    )?;
     let (admin_unix_listener, admin_sock_path) = prepare_admin_unix_listener(directory)?;
     let (exec_unix_listener, exec_sock_path) = prepare_exec_unix_listener(directory)?;
     let admin_http_binding = match admin_http {
@@ -730,7 +715,9 @@ async fn admin_serve(
     listen: &str,
     memory_dir: Option<PathBuf>,
 ) -> MainResult<()> {
-    let memory = MemoryService::open(directory, memory_dir, BTreeSet::new())?;
+    let mut storage = StorageGuard::start(directory, None, memory_dir.as_deref(), false)?;
+    let memory =
+        MemoryService::open_guarded(directory, memory_dir, BTreeSet::new(), Some(&mut storage))?;
     let (unix_listener, unix_path) = prepare_admin_unix_listener(directory)?;
     let token = load_or_create_admin_token(directory)?;
     let tcp_listener = TcpListener::bind(listen).await?;
@@ -820,6 +807,26 @@ async fn run() -> MainResult<bool> {
         directory = args.next().ok_or("missing --state-dir path")?.into();
     }
     match args.next().as_deref() {
+        Some(mode @ ("storage-check" | "storage-migrate")) => {
+            let mut data = None;
+            let mut memory = None;
+            while let Some(flag) = args.next() {
+                let target = match flag.as_str() {
+                    "--memory-dir" => &mut memory,
+                    "--data-dir" => &mut data,
+                    _ => return Err(format!("unknown option: {flag}").into()),
+                };
+                *target = Some(PathBuf::from(args.next().ok_or("missing storage path")?));
+            }
+            let report = StorageGuard::offline(
+                &directory,
+                data.as_deref(),
+                memory.as_deref(),
+                mode == "storage-migrate",
+            )?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+            Ok(true)
+        }
         Some("serve") => {
             let mut roster = None;
             let mut capacity = 256;
@@ -828,6 +835,16 @@ async fn run() -> MainResult<bool> {
             let mut data_dir = None;
             while let Some(flag) = args.next() {
                 match flag.as_str() {
+                    "--require-storage-format" => {
+                        if args
+                            .next()
+                            .ok_or("missing storage version")?
+                            .parse::<i64>()?
+                            != FORMAT
+                        {
+                            return Err("incompatible_storage_client".into());
+                        }
+                    }
                     "--roster" => roster = args.next().map(PathBuf::from),
                     "--capacity" => capacity = args.next().ok_or("missing capacity")?.parse()?,
                     "--admin-http" => {
@@ -936,7 +953,7 @@ async fn run() -> MainResult<bool> {
             call(&directory, &request)
         }
         Some("--help" | "-h") | None => {
-            println!("agent-channel [--state-dir DIR] serve [--roster FILE] [--capacity N] [--memory-dir DIR] [--data-dir DIR] [--admin-http 127.0.0.1:PORT]\nagent-channel [--state-dir DIR] admin-serve [--listen 127.0.0.1:PORT] [--memory-dir DIR]\nagent-channel [--state-dir DIR] tui [--memory-dir DIR] [--endpoint URL] [--token TOKEN] [--check]\nagent-channel [--state-dir DIR] call JSON|-\nagent-channel [--state-dir DIR] mcp\nagent-channel [--state-dir DIR] exec-mcp\nagent-channel fs-read-mcp --root DIR");
+            println!("agent-channel [--state-dir DIR] storage-check|storage-migrate [--data-dir DIR] [--memory-dir DIR]\nagent-channel [--state-dir DIR] serve [--roster FILE] [--capacity N] [--memory-dir DIR] [--data-dir DIR] [--admin-http 127.0.0.1:PORT]\nagent-channel [--state-dir DIR] admin-serve [--listen 127.0.0.1:PORT] [--memory-dir DIR]\nagent-channel [--state-dir DIR] tui [--memory-dir DIR] [--endpoint URL] [--token TOKEN] [--check]\nagent-channel [--state-dir DIR] call JSON|-\nagent-channel [--state-dir DIR] mcp\nagent-channel [--state-dir DIR] exec-mcp\nagent-channel fs-read-mcp --root DIR");
             Ok(true)
         }
         Some(command) => Err(format!("unknown command: {command}").into()),
