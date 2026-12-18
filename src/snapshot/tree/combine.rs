@@ -140,6 +140,20 @@ fn merge_file(
 }
 
 impl Archive {
+    // An absent parent can be created implicitly by a Run. Replacing a
+    // file or link requires an explicit grant, even several levels up.
+    // Walk the manifest only. Never follow a link into its target.
+    fn obstruction(&self, path: &str) -> Option<String> {
+        let mut parent = split(path).0;
+        while !parent.is_empty() {
+            if let Some(entry) = self.tree.get(parent) {
+                return (entry.0 != 'd').then(|| parent.to_owned());
+            }
+            parent = split(parent).0;
+        }
+        None
+    }
+
     pub fn combine(
         &self,
         left: &Self,
@@ -202,8 +216,17 @@ impl Archive {
         // combined. Hand the complete incoming delta to the resolver in that
         // case, never materialize an unsafe partial result.
         if !issues(&draft.tree).is_empty() {
-            return Ok((left.clone(), delta));
+            draft = left.clone();
+            conflicts.extend(delta);
         }
+        // Covers both a modified child removed by the left side and a
+        // new child that could not be applied to the draft. All grants
+        // still go through the goal's scope check before an order opens.
+        let parents: Vec<_> = conflicts
+            .iter()
+            .filter_map(|path| draft.obstruction(path))
+            .collect();
+        conflicts.extend(parents);
         // The private archive admits exactly the blobs reachable from its
         // manifest. A replacement can leave old bytes in the left clone.
         let live = draft

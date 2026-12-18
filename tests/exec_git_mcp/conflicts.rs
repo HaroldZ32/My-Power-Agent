@@ -57,6 +57,73 @@ fn start(p: &TestProject, script: &str) -> DaemonGuard {
 }
 
 #[test]
+fn snapshot_conflict_can_replace_an_obstructing_file_or_link_with_a_right_subtree() {
+    let p = TestProject::new();
+    for name in ["pkg", "alias"] {
+        fs::create_dir_all(p.source.join("src").join(name).join("inner")).unwrap();
+    }
+    fs::write(p.source.join("src/pkg/inner/data"), "old").unwrap();
+    let script = r#"    pkg=Path("src/pkg")
+    alias=Path("src/alias")
+    changed="src/pkg/inner/data"
+    added="src/alias/inner/new"
+    if info["is_leader"]:
+        children=[o for o in call("project_plan",action="queue")["orders"] if o["parent"]==job["id"]]
+        if not children:
+            return wait(create("replace",write_paths=["src/pkg","src/alias"]),
+                dict(create("edit",write_paths=[changed,added]),owner="63"))
+        review=[dict(action="accept",id=o["id"],note="reviewed") for o in children if o["state"]=="SUBMITTED"]
+        group=job.get("integration")
+        if group and group["state"]=="ready":
+            assert not alias.is_symlink() and Path(added).read_text()=="new"
+            assert Path(changed).read_text()=="edited" and Path("src/data").read_text()=="old"
+            return dict(action="submit",integration_id=group["id"],evidence="retested")
+        if not group and all(o["state"] in ("SUBMITTED","ACCEPTED") for o in children):
+            return dict(wait(*review),integrate=dict(orders=[o["id"] for o in children]))
+        return wait(*review)
+    if job["scope"]=="replace":
+        import shutil
+        for entry in (pkg,alias):shutil.rmtree(entry)
+        pkg.write_text("file")
+        alias.symlink_to("data")
+    elif job.get("resolution"):
+        assert pkg.is_file() and alias.is_symlink()
+        assert call("project_snapshot",action="conflict",path=str(pkg))["left"]["text"]=="file"
+        assert call("project_snapshot",action="conflict",path=str(alias))["left"]["kind"]=="link"
+        assert not call("project_snapshot",action="conflict",path="src/data")["ok"]
+        for parent in (pkg,alias):
+            parent.unlink()
+            (parent/"inner").mkdir(parents=True)
+        for path in (changed,added):
+            v=call("project_snapshot",action="conflict",path=path)
+            Path(path).write_text(v["right"]["text"])
+    else:
+        Path(changed).write_text("edited")
+        Path(added).write_text("new")
+    return dict(action="submit",evidence="verified")"#;
+    let _daemon = start(&p, script);
+    let b = p.until(|b| {
+        b["orders"][0]["state"] == "SUBMITTED"
+            || b["orders"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|o| o["state"] == "FAILED" || o["integration"]["state"] == "failed")
+    });
+    let resolver = &b["orders"][3];
+    assert_eq!(resolver["state"], "ACCEPTED", "{resolver}");
+    assert_eq!(b["orders"][0]["state"], "SUBMITTED");
+    let expected = json!([
+        "src/alias",
+        "src/alias/inner/new",
+        "src/pkg",
+        "src/pkg/inner/data"
+    ]);
+    assert_eq!(resolver["write_paths"], expected);
+    assert_eq!(resolver["resolution"]["paths"], expected);
+}
+
+#[test]
 fn snapshot_conflict_many_files_stay_restricted_to_individual_paths() {
     let p = TestProject::new();
     let script = COLLIDE
