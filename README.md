@@ -27,6 +27,83 @@ export PATH="$HOME/.local/bin:$PATH"
 
 Add the export line to your shell profile if needed. The installer leaves your shell profile and daily AI client configuration alone by default.
 
+For changes in a source checkout, use `./install.sh --from-source --no-plugins`. Running `./install.sh` alone downloads the latest published release.
+
+## First steps
+
+Run **`mpa`** in a terminal to open the full-screen dashboard. Select **Try a sample** to practice requesting changes and accepting a delivery without an account, model calls or project changes.
+
+| Keys | Action |
+| --- | --- |
+| ↑ ↓ / Enter | Select an item and act on it |
+| ← → / Tab | Switch between Tasks, Inbox and Team |
+| PgUp / PgDn | Scroll long details |
+| R / L | Refresh data / switch languages |
+| Esc / Q | Cancel a dialog or return to projects / quit |
+
+Type paths, goals and replies directly in the input field. Enter continues, Esc cancels. Press Y to approve a confirmation dialog. Use 80 × 24 or larger for side-by-side panes. Narrow terminals stack the panes vertically.
+
+The dashboard uses Simplified Chinese for Chinese locales and English otherwise. Use `mpa --lang en` or `mpa --lang zh` for one invocation, or add `export MPA_LANG=en` or `export MPA_LANG=zh` to your shell profile.
+
+### Give the team a task
+
+1. Select **Add project** and enter a folder such as `~/projects/app` or `.` for the current directory. Empty folders get a Git repository. Existing repositories import committed files only.
+2. Under **Team**, select an installed AI client you have signed in to and confirm. You can add the project first and press R after installing a client.
+3. Under **Tasks**, select **New task** and describe the goal. Try “Read the README and cite the startup steps. Leave files unchanged.”
+4. Review the queue, select **Enable auto-run** and press Y. **Tasks and project context go to your provider and may incur charges.** Auto-run stays on after you quit. Choose **Stop auto-run** to prevent further claims. Current tasks can finish.
+
+## How to step in as Agent 0
+
+**Agent 0 is you.** Both `mpa` and `mpa 0` open the same dashboard. You need no separate agent or token. The leader delegates and reviews subtasks. You set goals and review deliveries. Select **Your role · Agent 0** on the home screen for guidance.
+
+### Example — prioritize mobile while the team builds a home page
+
+Open **Tasks**, stop auto-run, press R to refresh and select the leader’s task. Review the goal, criteria and evidence in the detail pane. Enter shows available actions.
+
+| State | What you can do |
+| --- | --- |
+| Queued | Check the goal. To change the original order use the advanced revision instructions below. Adding a task creates a separate order. |
+| In progress | Wait for this run to finish. The dashboard cannot inject instructions into an active run. |
+| Blocked | Inspect blockers and resolve dependencies or required approvals. |
+| Waiting for input or work | If the leader asks which layout to prioritize, answer “Mobile first, preserve the desktop layout.” If waiting on a member, a reply is usually unnecessary. |
+| Ready for review | Choose **Request changes** and ask for mobile tests, or **Accept delivery** and enter a review note. Acceptance does not merge code. |
+| Failed | Check the error, login and workspace before choosing **Retry task**. |
+
+Answers, changes and retries normally requeue the task. If auto-run is on, work can resume immediately. If off, review the whole queue before enabling it again.
+
+### Inbox and Team
+
+- **Inbox** shows questions, reports and proposals. Select a pending question and press Enter to reply to the resident leader. Text replies grant no Git permissions. Check **Tasks** separately for deliveries.
+- **Ask assistant** calls Codex and may incur charges. Read the proposed operation before choosing approve or reject. Approval applies the operation. If you see `stale_work_version`, refresh and request a fresh proposal.
+- **Team** shows on-demand team members. Projects with a resident leader offer **Message leader**. Delivery confirms a queued message. Use task actions for on-demand teams.
+
+### Changing the original goal
+
+To change the goal or acceptance criteria of an on-demand task, stop new claims with `mpa -p app stop`. Set `export AGENT_CHANNEL_STATE_DIR="${AGENT_CHANNEL_STATE_DIR:-$HOME/.local/state/my-power-agent}"` and run `mpa_project work --name app '{"action":"list"}'`. Wait for related runs to finish. Replace the task ID and top-level board version in this example. Use a unique request ID for each new change.
+
+```sh
+mpa_project work --name app '{"action":"revise","id":"WO-REPLACE","outcome":"Prioritize mobile while preserving the desktop layout","acceptance":"Provide evidence for both layouts","version":12,"request_id":"homepage-mobile-1"}'
+mpa -p app status
+```
+
+Review the returned `affected` IDs. Revision reopens the task and downstream dependents, clearing their current results, commits and notes while retaining history. Drafts remain drafts. If the version changed, refresh and review the new state. Restart only after reviewing the queue and potential charges.
+
+## Optional shell commands
+
+Use `mpa --help` for shell commands or `mpa 0 "status app"` to run one console command. The separate browser desk still requires HTTP and device pairing.
+
+```sh
+mpa init --local ~/projects/app ~/projects/api
+mpa projects
+mpa -p app init codex
+mpa -p app task "Design a home page and propose acceptance criteria"
+mpa -p app status
+```
+
+Missing paths and empty directories get a Git repository and an empty first commit. Existing projects import the current local HEAD and its history. Staged, modified and untracked files stay in the original directory. For a nonempty directory without a commit, commit the intended files first. Repeating setup keeps the existing team and hub.
+
+Open **Memory settings** or run `mpa memory` to configure optional models. Use `mpa memory status` to review the settings. `mpa memory test` probes enabled services with sample data and may incur charges.
+
 ## Try the queue without a model account
 
 ```sh
@@ -66,7 +143,7 @@ For a single trial, run `mpa stop` once the leader submits. In-flight tasks can 
 
 ## Bring your own project
 
-In a clean Git checkout with an initial commit, run the following.
+In an empty directory or a Git checkout with a commit, run the following.
 
 ```sh
 mpa doctor
