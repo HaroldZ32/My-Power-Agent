@@ -1,4 +1,5 @@
 mod git_operations;
+mod project_imports;
 use crate::memory::config::ensure_private_dir;
 use crate::memory::service::{FireSummary, HireContextSummary, MemoryService};
 use crate::memory::store::MemoryError;
@@ -604,12 +605,7 @@ impl ControlPlaneHandle {
         head_only: bool,
     ) -> Result<ProjectRecord, ControlError> {
         let _guard = self.lifecycle_lock.lock().await;
-        validate_project_name(name)?;
-        match self.get_project(name).await {
-            Ok(_) => return Err(ControlError::Conflict("project_already_exists".into())),
-            Err(ControlError::NotFound(_)) => {}
-            Err(e) => return Err(e),
-        }
+        self.check_project_available(name, location).await?;
         if head_only {
             if snapshot || !location.is_absolute() || !location.join(".git").exists() {
                 return Err(ControlError::Invalid(

@@ -377,12 +377,12 @@ fn older_mailbox_is_upgraded_once_and_lost_delivery_records_block_reinitializati
     // Recreate the previous preflight-only version without a delivery table.
     Connection::open(&f.mailbox)
         .unwrap()
-        .execute_batch("DROP TABLE IF EXISTS git_operations; UPDATE mpa_format SET min_writer=1;")
+        .execute_batch("DROP TABLE IF EXISTS project_imports; DROP TABLE IF EXISTS git_operations; UPDATE mpa_format SET min_writer=1;")
         .unwrap();
     let old = f.report("storage-check");
     assert_eq!(old["databases"][0]["min_writer"], 1);
     let upgraded = f.report("storage-migrate");
-    assert_eq!(upgraded["databases"][0]["min_writer"], 2);
+    assert_eq!(upgraded["databases"][0]["min_writer"], 3);
     assert_eq!(upgraded["databases"][0]["min_reader"], 1);
     assert_eq!(upgraded, f.report("storage-migrate"));
     Connection::open(&f.mailbox)
@@ -394,4 +394,36 @@ fn older_mailbox_is_upgraded_once_and_lost_delivery_records_block_reinitializati
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("unsupported_storage_format"));
     assert!(before == f.snapshot());
+}
+
+#[test]
+fn resumable_imports_raise_the_mailbox_writer_and_preserve_outstanding_git_receipts() {
+    let f = Fixture::new();
+    f.report("storage-migrate");
+    let db = Connection::open(&f.mailbox).unwrap();
+    db.execute_batch(
+        "DROP TABLE IF EXISTS project_imports;
+         UPDATE mpa_format SET min_writer=2;
+         INSERT INTO git_operations(id,uid,actor,request_id,request_hash,repository,target_ref,
+             binding,digest,state,created_ms,issued_ms,candidate)
+         VALUES('example','app-instance','0','prior','hash','repo','refs/heads/delivery',
+             '{}','digest','issued',1,2,'tip');",
+    )
+    .unwrap();
+    drop(db);
+    let before = f.report("storage-check");
+    assert_eq!(before["counts"]["git_in_flight"], 1);
+    let after = f.report("storage-migrate");
+    assert_eq!(after["databases"][0]["min_writer"], 3);
+    assert_eq!(after["counts"], before["counts"]);
+    assert_eq!(after, f.report("storage-migrate"));
+    Connection::open(&f.mailbox)
+        .unwrap()
+        .execute("DROP TABLE project_imports", [])
+        .unwrap();
+    let broken = f.snapshot();
+    let err = f.run("storage-migrate");
+    assert!(!err.status.success());
+    assert!(String::from_utf8_lossy(&err.stderr).contains("unsupported_storage_format"));
+    assert!(f.snapshot() == broken);
 }

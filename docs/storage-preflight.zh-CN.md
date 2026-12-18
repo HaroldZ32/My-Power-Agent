@@ -23,7 +23,9 @@ mpa doctor --storage
 | `unsupported_storage_format` | 用兼容版本核查。不要手改版本号、删除数据库或忽略错误继续启动 |
 | `pending_rollback_journal` | 保留现场及日志，在隔离副本上核查未完成的 SQLite 事务 |
 
-含 Git 回执的状态库仍使用格式 1，最低读版本为 1，最低写版本升至 2。`counts.git_operations` 统计全部操作，`counts.git_in_flight` 统计已预占和结果待核对的写入。升级不会消耗授权或重新执行。若后者非零，保留原仓库和引用日志，在原实例上按[回写工作流](workflows.md#把已核对的提交交到一个新分支)核对。不能靠恢复旧备份撤销已写入的分支。
+状态库使用格式 1，最低读版本为 1。加入 Git 回执后最低写版本为 2，加入建项回执后升至 3。`counts.git_operations` 统计全部操作，`counts.git_in_flight` 统计已预占和结果待核对的写入。升级不会消耗授权或重新执行。若后者非零，保留原仓库和引用日志，在原实例上按[回写工作流](workflows.md#把已核对的提交交到一个新分支)核对。不能靠恢复旧备份撤销已写入的分支。
+
+`counts.project_imports` 是已登记的建项请求总数，`counts.imports_in_flight` 是未完成数量。恢复前用 `mpa_project imports` 和[建项回执](workflows.md#可重试的建项)核对。离线升级不会替用户执行初始化或提交。
 
 停写期间先为三个目录和外部引用制作受保护的完整备份，包括 SQLite 配套文件、Hub、未同步工作区和私有配置。检查命令遇到非空 WAL 时会将主库和 WAL 复制到临时私有目录读取，需留出相应空间。不要把副本指回生产记忆库或工作区。旧版程序无法识别新格式，必须使用独立的程序目录和数据副本。
 

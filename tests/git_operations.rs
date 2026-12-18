@@ -82,6 +82,8 @@ impl Fixture {
     fn cmd(&self, bin: &str) -> Command {
         let mut cmd = Command::new(bin);
         cmd.env("HOME", &self.root)
+            .env("XDG_CONFIG_HOME", self.root.join(".config"))
+            .env_remove("GIT_CONFIG_GLOBAL")
             .env("AGENT_CHANNEL_STATE_DIR", self.root.join("state"))
             .env("AGENT_MEMORY_DIR", self.root.join("mem"))
             .env("MPA_DATA_DIR", self.root.join("data"))
@@ -100,7 +102,7 @@ impl Fixture {
             .spawn()
             .unwrap();
         let mut line = String::new();
-        BufReader::new(p.stderr.take().unwrap())
+        BufReader::new(p.stderr.as_mut().unwrap())
             .read_line(&mut line)
             .unwrap();
         self.daemon = Some(p);
@@ -636,7 +638,7 @@ fn sqlite_failure_after_the_actual_ref_commit_is_reconciled_without_issuing_agai
           WHEN NEW.state='applied' BEGIN SELECT RAISE(ABORT,'injected_receipt_loss'); END;",
     )
     .unwrap();
-    f.reject(&op, "HTTP 500");
+    f.reject(&op, "injected_receipt_loss");
     let log = git(&f.origin, &["reflog", "show", TARGET]);
     assert_eq!(log.lines().count(), 1);
     assert!(log.contains(id(&op)));
@@ -695,3 +697,6 @@ fn redirected_refs_and_locked_targets_fail_without_touching_another_location() {
     f.approve(&next);
     assert_eq!(f.execute(&next)["state"], "applied");
 }
+
+#[path = "git_operations/imports.rs"]
+mod imports;

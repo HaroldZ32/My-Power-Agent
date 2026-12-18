@@ -1,6 +1,6 @@
 //! Review and deliver one exact hub commit. The worktree, its index, the
 //! current branch and FETCH_HEAD are never inputs to a merge or write targets.
-mod process;
+use super::local as process;
 use super::validate_git_branch_name;
 use crate::store::{mint_random_hex, ProjectRecord};
 use process::Repo;

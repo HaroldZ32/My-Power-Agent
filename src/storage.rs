@@ -182,14 +182,29 @@ impl Report {
                 counts.insert(label, db.query_row(query, [], |r| r.get(0))?);
             }
         }
-        for (key, sql) in [
-            ("git_operations", "SELECT count(*) FROM git_operations"),
+        for (key, table, sql) in [
+            (
+                "git_operations",
+                "git_operations",
+                "SELECT count(*) FROM git_operations",
+            ),
             (
                 "git_in_flight",
+                "git_operations",
                 "SELECT count(*) FROM git_operations WHERE state IN ('reserved','issued')",
             ),
+            (
+                "project_imports",
+                "project_imports",
+                "SELECT count(*) FROM project_imports",
+            ),
+            (
+                "imports_in_flight",
+                "project_imports",
+                "SELECT count(*) FROM project_imports WHERE state!='created'",
+            ),
         ] {
-            let count = if has_table(db, "git_operations")? {
+            let count = if has_table(db, table)? {
                 db.query_row(sql, [], |r| r.get(0))?
             } else {
                 0
