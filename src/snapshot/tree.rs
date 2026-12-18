@@ -101,7 +101,7 @@ pub(super) fn digest(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
 }
 
-pub(super) fn is_hex(s: &str, n: usize) -> bool {
+pub(crate) fn is_hex(s: &str, n: usize) -> bool {
     s.len() == n
         && s.bytes()
             .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
@@ -417,7 +417,7 @@ impl Archive {
 }
 
 #[derive(Default)]
-pub(super) struct Scan {
+pub(crate) struct Scan {
     pub archive: Archive,
     pub excluded: Vec<String>,
     pub issues: Vec<String>,

@@ -102,6 +102,9 @@ fn inspect(
     o["authorization"] = approved;
     o["revoked"] = Value::Null;
     grant(&o)?;
+    if o["method"] == "git" {
+        ledger::mapping(db, &o, &o["baseline"], plan, "base_commit")?;
+    }
     o["state"] = json!("QUEUED");
     save(db, &mut o, "0", "authorized")?;
     b.version += 1;
@@ -225,6 +228,20 @@ pub(in crate::store::work) fn execute(
                         "method":o["method"],"destination":o["destination"],"digest":result["plan"]["digest"],
                         "entry_count":result["plan"]["entry_count"],"bytes":result["plan"]["bytes"],
                         "identity":result["identity"],"confirmed_ms":now_ms(),"reconciled":reconciled});
+                    if o["method"] == "git" {
+                        let plan = &result["plan"];
+                        for key in [
+                            "commit",
+                            "base_commit",
+                            "target_ref",
+                            "base_ref",
+                            "tree",
+                            "changed_count",
+                        ] {
+                            o["receipt"][key] = plan[key].clone();
+                        }
+                        ledger::mapping(db, &o, &o["source"], plan, "commit")?;
+                    }
                     o["state"] = json!("SUCCEEDED");
                     o["reason"] = Value::Null;
                     if reconciled {
@@ -232,6 +249,15 @@ pub(in crate::store::work) fn execute(
                     } else {
                         "completed"
                     }
+                }
+                Report::Drifted(observed) => {
+                    if o["state"] != "PREPARING" || o["method"] != "git" || reconciled {
+                        return conflict("delivery_evidence_mismatch");
+                    }
+                    o["state"] = json!("DRIFTED");
+                    o["observed_commit"] = json!(observed);
+                    o["reason"] = json!("git_baseline_changed");
+                    "drifted"
                 }
                 Report::Failed(reason) => {
                     if o["state"] == "UNCERTAIN" || reconciled {

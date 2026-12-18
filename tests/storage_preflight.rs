@@ -7,10 +7,13 @@ use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
 const BIN: &str = env!("CARGO_BIN_EXE_agent-channel");
-const CURRENT_WRITER: i64 = 14;
+const CURRENT_WRITER: i64 = 15;
 
 fn previous_writer(db: &Connection, version: i64) {
     assert!((1..CURRENT_WRITER).contains(&version));
+    if version < 15 {
+        db.execute_batch("DROP TABLE delivery_steps;").unwrap();
+    }
     if version < 14 {
         db.execute_batch(
             "DROP TABLE delivery_events; DROP TABLE delivery_adapters; DROP TABLE delivery_orders;",
@@ -924,6 +927,41 @@ fn delivery_ledger_and_writer_upgrade_are_atomic() {
     );
     let db = Connection::open(&f.mailbox).unwrap();
     db.execute("DROP TABLE delivery_events", []).unwrap();
+    drop(db);
+    let before = f.snapshot();
+    assert!(!f.run("storage-migrate").status.success());
+    assert!(before == f.snapshot());
+}
+
+#[test]
+fn step_upgrade_preserves_the_original_operation_without_issuing_it() {
+    let f = Fixture::new();
+    f.report("storage-migrate");
+    let db = Connection::open(&f.mailbox).unwrap();
+    previous_writer(&db, 14);
+    db.execute_batch(r#"INSERT INTO delivery_orders VALUES('u','d','UNCERTAIN','archive',
+        '{"uid":"u","id":"d","state":"UNCERTAIN","method":"archive","actions":["archive"],"operation_id":"op","attempt":3,"updated_ms":42}',41);
+        CREATE TRIGGER interrupt_steps BEFORE UPDATE OF min_writer ON mpa_format WHEN new.min_writer=15
+        BEGIN SELECT RAISE(ABORT,'test interrupted'); END;"#).unwrap();
+    drop(db);
+    assert!(!f.run("storage-migrate").status.success());
+    let db = Connection::open(&f.mailbox).unwrap();
+    assert_eq!(
+        db.query_row(
+            "select count(*) from sqlite_schema where name='delivery_steps'",
+            [],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        0
+    );
+    db.execute("DROP TRIGGER interrupt_steps", []).unwrap();
+    drop(db);
+    assert_eq!(f.report("storage-check")["counts"]["delivery_steps"], 1);
+    assert_eq!(f.report("storage-migrate")["counts"]["delivery_steps"], 1);
+    let db = Connection::open(&f.mailbox).unwrap();
+    assert_eq!(db.query_row("SELECT count(*) FROM delivery_steps WHERE uid='u' AND id='d' AND action='archive' AND operation_id='op' AND attempt=3 AND state='UNCERTAIN'",[],|r|r.get::<_,i64>(0)).unwrap(),1);
+    db.execute("DROP TABLE delivery_steps", []).unwrap();
     drop(db);
     let before = f.snapshot();
     assert!(!f.run("storage-migrate").status.success());

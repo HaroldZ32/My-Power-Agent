@@ -11,11 +11,11 @@ use tokio::time::{timeout, Duration};
 const BAD: &str = "snapshot_invalid_git_source";
 const MISSING: &str = "snapshot_missing_commit";
 
-pub(super) fn is_bare(path: &Path) -> bool {
+pub(crate) fn is_bare(path: &Path) -> bool {
     path.join("HEAD").is_file() && path.join("objects").is_dir() && path.join("refs").is_dir()
 }
 
-pub(super) fn check_location(path: &Path) -> io::Result<()> {
+pub(crate) fn check_location(path: &Path) -> io::Result<()> {
     if path.parent().is_none()
         || path.ancestors().skip(1).any(is_bare)
         || path.ancestors().any(|p| {
@@ -29,7 +29,7 @@ pub(super) fn check_location(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-pub(super) fn repository(path: &Path) -> io::Result<Repo> {
+pub(crate) fn repository(path: &Path) -> io::Result<Repo> {
     if !path.symlink_metadata()?.is_dir() {
         return Err(Error::other(BAD));
     }
@@ -49,7 +49,7 @@ pub(super) fn repository(path: &Path) -> io::Result<Repo> {
     Ok(repo)
 }
 
-pub(super) async fn commit(repo: &Repo, version: &str, scratch: &Path) -> io::Result<Scan> {
+pub(crate) async fn commit(repo: &Repo, version: &str, scratch: &Path) -> io::Result<Scan> {
     if ![40, 64].contains(&version.len()) || !tree::is_hex(version, version.len()) {
         return Err(Error::other("snapshot_full_commit_required"));
     }

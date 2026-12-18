@@ -238,6 +238,7 @@ pub struct ControlPlaneHandle {
     pub(crate) run_tokens: Arc<tokio::sync::RwLock<BTreeMap<TokenDigest, Value>>>,
     pub(crate) lifecycle_lock: Arc<Mutex<()>>,
     pub(crate) snapshot_lock: Arc<tokio::sync::RwLock<()>>,
+    pub(crate) git_publications: Arc<crate::delivery::GitLocks>,
 }
 
 impl ControlPlaneHandle {
@@ -265,6 +266,7 @@ impl ControlPlaneHandle {
             lifecycle_lock: Arc::new(Mutex::new(())),
             // Bound simultaneous restore workers and their scratch space.
             snapshot_lock: Arc::new(tokio::sync::RwLock::with_max_readers((), 4)),
+            git_publications: Default::default(),
         };
         handle
             .orchestrator

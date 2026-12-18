@@ -1,7 +1,9 @@
 //! External adapters have no ambient authority. Only the control plane can
 //! send an issue fence with a staged artifact to the mailbox ledger.
 mod archive;
+mod git;
 mod local;
+pub(crate) use git::GitLocks;
 
 use crate::control_plane::{ControlError as Error, ControlPlaneHandle};
 use crate::snapshot::{tree::Archive, Ledger, Op};
@@ -14,6 +16,7 @@ type Result<T> = std::result::Result<T, Error>;
 #[derive(Clone, Debug)]
 pub(crate) enum Report {
     Confirmed(Value),
+    Drifted(String),
     Failed(String),
     Unknown(String),
 }
@@ -46,12 +49,13 @@ pub(crate) fn handled(r: &Value) -> bool {
                 | "delivery.verify"
                 | "delivery.reconcile"
                 | "delivery.manifest"
+                | "delivery.changes"
         )
     )
 }
 
 pub(crate) fn supported(method: &str) -> bool {
-    matches!(method, "directory" | "archive")
+    matches!(method, "directory" | "archive" | "git")
 }
 
 /// Mutations are retained in the work log. Fail closed on unsupported
@@ -74,7 +78,7 @@ pub(crate) fn validate_fields(r: &Value) -> std::result::Result<(), String> {
         Some("delivery.authorize") => &["digest", "actions", "expires_ms"],
         Some("delivery.reassign") => &["executor"],
         Some("delivery.adapter") => &["method", "enabled"],
-        Some("delivery.manifest") => &["offset"],
+        Some("delivery.manifest" | "delivery.changes") => &["offset"],
         _ => &[],
     };
     if fields.keys().any(|key| {
@@ -98,6 +102,9 @@ pub(crate) fn spec(r: &Value) -> std::result::Result<(Value, Value, Value), Stri
     let method = r["method"].as_str().unwrap_or_default();
     if !supported(method) {
         return Err("unsupported_delivery_method".into());
+    }
+    if method == "git" {
+        return git::spec(r);
     }
     if !r["destination"]
         .as_str()
@@ -140,7 +147,7 @@ impl ControlPlaneHandle {
         .await
     }
 
-    async fn delivery_roots(&self) -> Result<Vec<PathBuf>> {
+    async fn delivery_roots(&self, order: &Value) -> Result<Vec<PathBuf>> {
         let mut paths = Vec::new();
         for path in [
             self.orchestrator().paths.data_root.clone(),
@@ -153,6 +160,14 @@ impl ControlPlaneHandle {
             );
         }
         for p in self.list_projects().await? {
+            // Only the Git adapter can explicitly address its own bare import
+            // repository. A checkout, its .git, and other projects stay off limits.
+            if order["method"] == "git"
+                && order["project"] == p.name
+                && order["destination"]["repository"] == p.location
+            {
+                continue;
+            }
             // A temporarily missing checkout is still reserved for this
             // project. Resolve its existing ancestors before comparing.
             paths.push(
@@ -202,10 +217,18 @@ impl ControlPlaneHandle {
                 ) {
                     return Err(Error::Conflict("delivery_not_issued".into()));
                 }
-                let protected = self.delivery_roots().await?;
+                let protected = self.delivery_roots(o).await?;
                 let scratch = self.orchestrator().paths.data_root.join("snapshots");
                 let order = o.clone();
-                let observed = blocking(move || local::observe(&order, &scratch, &protected)).await;
+                let observed = if order["method"] == "git" {
+                    let seal = &order["issued"]["seal"];
+                    git::observe(&order, seal, &protected, &scratch)
+                        .await
+                        .map(|()| seal.clone())
+                        .map_err(|e| Error::Conflict(e.reason()))
+                } else {
+                    blocking(move || local::observe(&order, &scratch, &protected)).await
+                };
                 if !reconcile {
                     return Ok(
                         json!({"matches":observed.is_ok(),"id":o["id"],"operation_id":o["operation_id"],
@@ -226,6 +249,7 @@ impl ControlPlaneHandle {
                 )
                 .await
             }
+            "delivery.changes" if o["method"] == "git" => self.delivery_changes(o, r).await,
             "delivery.manifest" => {
                 let (source, _) = self
                     .delivery_snapshot(project, uid, field(&o["source"], "snapshot_id")?)
@@ -255,12 +279,20 @@ impl ControlPlaneHandle {
                 )
             }
             "delivery.preview" | "delivery.authorize" => {
-                let (source, _) = self
+                let (source, scratch) = self
                     .delivery_snapshot(project, uid, field(&o["source"], "snapshot_id")?)
                     .await?;
                 let order = o.clone();
-                let protected = self.delivery_roots().await?;
-                let plan = blocking(move || local::plan(&order, &source, &protected)).await?;
+                let protected = self.delivery_roots(o).await?;
+                let plan = if order["method"] == "git" {
+                    let _permit = self.snapshot_lock.read().await;
+                    let staged = git::prepare(&order, source, &scratch, &protected)
+                        .await
+                        .map_err(|e| Error::Conflict(e.reason()))?;
+                    staged.seal["plan"].clone()
+                } else {
+                    blocking(move || local::plan(&order, &source, &protected)).await?
+                };
                 let result = self
                     .delivery_event(project, uid, inspect(Some(plan)))
                     .await?;
@@ -275,6 +307,9 @@ impl ControlPlaneHandle {
     }
 
     pub(crate) async fn dispatch_delivery(&self, o: &Value) -> Result<Value> {
+        if o["method"] == "git" {
+            return self.dispatch_git(o).await;
+        }
         let project = field(o, "project")?;
         let uid = field(o, "uid")?;
         let report = |report| Event::Finish {
@@ -290,7 +325,7 @@ impl ControlPlaneHandle {
             let (source, scratch) = self
                 .delivery_snapshot(project, uid, field(&o["source"], "snapshot_id")?)
                 .await?;
-            let protected = self.delivery_roots().await?;
+            let protected = self.delivery_roots(o).await?;
             let order = o.clone();
             let (plan, source) =
                 blocking(move || Ok((local::plan(&order, &source, &protected)?, source))).await?;
@@ -298,7 +333,7 @@ impl ControlPlaneHandle {
             let _permit = self.snapshot_lock.read().await;
             // Reading and hashing the snapshot can take time. Re-check the
             // current grant before creating anything outside our store.
-            let protected = self.delivery_roots().await?;
+            let protected = self.delivery_roots(o).await?;
             let checked = self.delivery_event(project, uid, fence(None)).await?;
             if checked.get("stopped").is_some() {
                 // Finish re-reads the attempt and returns the current state
@@ -313,7 +348,7 @@ impl ControlPlaneHandle {
                 ))
             })
             .await?;
-            let roots = self.delivery_roots().await?;
+            let roots = self.delivery_roots(o).await?;
             staged
                 .check_parent(o, &roots)
                 .map_err(|e| Error::Conflict(e.to_string()))?;

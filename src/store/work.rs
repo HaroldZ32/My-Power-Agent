@@ -949,7 +949,11 @@ impl Store {
             }
             if matches!(
                 action,
-                "delivery.get" | "delivery.list" | "delivery.history"
+                "delivery.get"
+                    | "delivery.list"
+                    | "delivery.history"
+                    | "delivery.steps"
+                    | "delivery.baselines"
             ) {
                 return Ok(ControlOutcome::plain(delivery::read(
                     &tx,

@@ -2,7 +2,7 @@
 //! the mailbox actor owns intents, immutable records and all mutable bindings.
 mod git;
 mod service;
-mod source;
+pub(crate) mod source;
 pub(crate) mod tree;
 
 use serde::{Deserialize, Serialize};

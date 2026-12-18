@@ -17,13 +17,17 @@ fn ready() -> (TestProject, DaemonGuard, Value) {
 }
 
 fn ready_with(setup: impl FnOnce(&Path)) -> (TestProject, DaemonGuard, Value) {
+    verified_with(setup, VERIFY)
+}
+
+fn verified_with(setup: impl FnOnce(&Path), script: &str) -> (TestProject, DaemonGuard, Value) {
     let mut p = TestProject::new();
     // macOS can give us TMPDIR under the /var symlink. A delivery parent
     // must be explicitly selected by its physical path.
     p.ws.root = p.ws.root.canonicalize().unwrap();
     p.source = p.source.canonicalize().unwrap();
     setup(&p.source);
-    p.assignment(VERIFY);
+    p.assignment(script);
     let daemon = p.start();
     p.setup("a");
     p.join("63");
@@ -499,3 +503,6 @@ fn grants_bind_the_reviewed_spec_and_reject_unexpected_fields() {
     assert_eq!(p.work(request(&queued, "execute"))["state"], "REVOKED");
     assert!(!dest.exists());
 }
+
+#[path = "delivery/git.rs"]
+mod git;
