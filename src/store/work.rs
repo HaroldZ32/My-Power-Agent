@@ -2,9 +2,11 @@
 //! The caller identity is supplied by the transport, never taken from JSON.
 use super::*;
 mod composition;
+mod delivery;
 mod promotion;
 mod resolution;
 pub(super) use composition::initialize_compositions;
+pub(super) use delivery::{initialize_deliveries, prepare_delivery_deletion};
 pub(super) use promotion::initialize_versions;
 pub(super) use resolution::initialize_resolutions;
 mod director;
@@ -228,6 +230,7 @@ impl Board {
             return Ok(());
         }
         if matches!(p.status.as_str(), "aborted" | "deleted") {
+            delivery::invalidate(db, p, None)?;
             board.automatic = false;
             for order in &mut board.orders {
                 if order.run.is_none() && !matches!(order.state.as_str(), "ACCEPTED" | "CANCELLED")
@@ -357,6 +360,7 @@ impl Board {
         view["instance"] = json!(scope);
         if p.snapshot_id.is_some() {
             view["project_version"] = promotion::head(db, &scope)?;
+            view["deliveries"] = delivery::brief(db, &scope)?;
         }
         if migration_pending(db, &p.name)? {
             view["migration_paused"] = json!(true);
@@ -936,6 +940,27 @@ impl Store {
             return invalid("agent_not_in_project");
         }
         let action = field(req, "action")?;
+        if action.starts_with("delivery.") {
+            if p.snapshot_id.is_none() || !b.enabled {
+                return invalid("requires_snapshot_project");
+            }
+            if actor != "0" {
+                return invalid("requires_user");
+            }
+            if matches!(
+                action,
+                "delivery.get" | "delivery.list" | "delivery.history"
+            ) {
+                return Ok(ControlOutcome::plain(delivery::read(
+                    &tx,
+                    &knowledge::uid(&tx, project)?,
+                    req,
+                )?));
+            }
+            if field(req, "expected_instance")? != knowledge::uid(&tx, project)? {
+                return conflict("stale_project_instance");
+            }
+        }
         if action.starts_with("issue.") || action.starts_with("relation.") {
             if actor != "0" || !b.enabled {
                 return invalid("requires_work_project");
@@ -1053,7 +1078,9 @@ impl Store {
             return invalid("only_leader_can_delegate");
         }
         let before = b.resident_targets(&p);
-        let mut result = if action == "integration.retry" && actor == "0" {
+        let mut result = if action.starts_with("delivery.") {
+            delivery::edit(&tx, &p, &b, actor, req)?
+        } else if action == "integration.retry" && actor == "0" {
             composition::retry(&tx, &p, &mut b, field(req, "id")?)?
         } else if action.starts_with("knowledge.") {
             knowledge::edit(&tx, &p, &b, actor, req)?
@@ -1084,6 +1111,7 @@ impl Store {
             return conflict("circular_wait");
         }
         if matches!(action, "leave" | "leader") {
+            delivery::invalidate(&tx, &p, Some(&b))?;
             tx.execute(
                 "DELETE FROM kb_seen WHERE uid=? AND owner=?",
                 params![knowledge::uid(&tx, project)?, field(req, "agent")?],
@@ -1102,6 +1130,10 @@ impl Store {
 
     fn next_work(&mut self) -> Result<ControlOutcome> {
         let tx = self.db.transaction()?;
+        if let Some(job) = delivery::next(&tx)? {
+            tx.commit()?;
+            return Ok(job);
+        }
         if let Some(job) = composition::next(&tx)? {
             tx.commit()?;
             return Ok(ControlOutcome::plain(job));
@@ -1216,6 +1248,12 @@ impl Store {
         if p.snapshot_id.is_some() {
             result.as_object_mut().unwrap().remove("hub");
             result["snapshot"] = runs::claim(&tx, &p, &b, o, &run)?;
+            if b.leader(&o.owner) {
+                let uid = knowledge::uid(&tx, &p.name)?;
+                result["versions"] =
+                    promotion::read(&tx, &uid, &json!({"action":"version.list"}))?["items"].clone();
+                result["deliveries"] = delivery::brief(&tx, &uid)?;
+            }
         }
         log(
             &tx,
@@ -1405,6 +1443,7 @@ impl Store {
             }
             WorkCommand::Finish { run } => self.finish_work(&run),
             WorkCommand::Recover => {
+                delivery::recover(&mut self.db)?;
                 runs::interrupt(&mut self.db)?;
                 self.db.execute(
                     "UPDATE snapshot_compositions SET state='queued' WHERE state='building'",
@@ -1465,6 +1504,10 @@ impl Board {
             for a in actions {
                 let mut a = a.clone();
                 let op = field(&a, "action")?.to_owned();
+                if op == "delivery.create" && self.leader(actor) {
+                    delivery::edit(db, p, self, actor, &a)?;
+                    continue;
+                }
                 if op.starts_with("issue.") {
                     if let Some(target) = a["order"].as_str().and_then(|k| refs.get(k)) {
                         a["order"] = Value::clone(target);

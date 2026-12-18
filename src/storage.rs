@@ -222,6 +222,9 @@ impl Report {
             ("pending_compositions","snapshot_compositions","SELECT count(*) FROM snapshot_compositions WHERE state IN ('queued','building','conflict','failed')"),
             ("conflict_orders","snapshot_resolutions","SELECT count(*) FROM snapshot_resolutions"),
             ("version_receipts","snapshot_versions","SELECT count(*) FROM snapshot_versions"),
+            ("deliveries","delivery_orders","SELECT count(*) FROM delivery_orders"),
+            ("deliveries_pending","delivery_orders","SELECT count(*) FROM delivery_orders WHERE state IN ('QUEUED','PREPARING','ISSUED','UNCERTAIN')"),
+            ("delivery_receipts","delivery_orders","SELECT count(*) FROM delivery_orders WHERE state='SUCCEEDED'"),
             ("snapshot_projects","snapshot_projects","SELECT count(*) FROM snapshot_projects"),
             ("pending_baselines","snapshot_imports","SELECT count(*) FROM snapshot_imports WHERE state='pending'"),
             (

@@ -685,6 +685,9 @@ impl ControlPlaneHandle {
     pub async fn work(&self, command: crate::store::WorkCommand) -> Result<Value, ControlError> {
         use crate::store::WorkCommand;
         if let WorkCommand::User { project, request } = &command {
+            if crate::delivery::handled(request) {
+                return self.delivery_request(project, request).await;
+            }
             if matches!(
                 request["action"].as_str(),
                 Some("version.promote" | "version.restore")

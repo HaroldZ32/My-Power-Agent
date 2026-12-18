@@ -459,6 +459,18 @@ impl<'a> SnapshotStore<'a> {
 }
 
 impl ControlPlaneHandle {
+    pub(crate) async fn delivery_snapshot(
+        &self,
+        project: &str,
+        uid: &str,
+        id: &str,
+    ) -> Result<(Archive, PathBuf)> {
+        let _read = self.snapshot_lock.read().await;
+        let store = SnapshotStore::open(self, project.into()).await?;
+        store.authorize(uid)?;
+        Ok((store.read(id).await?, store.dir))
+    }
+
     pub async fn snapshot_request(&self, mut request: Value) -> Result<Value> {
         let object = request.as_object_mut().ok_or_else(invalid)?;
         let project = object.remove("project").ok_or_else(invalid)?;

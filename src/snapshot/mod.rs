@@ -3,7 +3,7 @@
 mod git;
 mod service;
 mod source;
-mod tree;
+pub(crate) mod tree;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -53,6 +53,7 @@ pub struct Ledger {
 
 #[derive(Clone, Debug)]
 pub(crate) enum Op {
+    Delivery(Box<crate::delivery::Event>),
     Version {
         request: Value,
         proof: Option<Box<VersionProof>>,
