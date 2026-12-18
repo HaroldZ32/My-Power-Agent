@@ -928,65 +928,18 @@ pub fn sync_agent_with_hub(
     }
 }
 
+pub const GIT_APPLY_TARGET_REQUIRED: &str = "git_apply_target_required";
+pub const GIT_APPLY_GUIDANCE: &str = "git_apply_target_required: legacy apply lacks an approved source commit, target repository, ref and expected old commit. Use mpa_project status --name PROJECT to locate the hub, review the exact commit in a separate clone and confirm a new delivery branch.";
+
+/// Legacy callers supply only a moving source branch. Never infer an authorized
+/// destination from the user's checkout, even when it matches the hub's HEAD.
 pub fn apply_hub_branch_to_origin(
-    hub_git: &Path,
-    origin_repo: &Path,
+    _hub_git: &Path,
+    _origin_repo: &Path,
     branch: &str,
 ) -> Result<(), String> {
     validate_git_branch_name(branch)?;
-    let status = inspect_git_workspace(origin_repo, None)?;
-    if !status.is_git_repo {
-        return Err(format!(
-            "origin repository '{}' is not a git repo",
-            origin_repo.display()
-        ));
-    }
-    if has_merge_head(origin_repo)? {
-        return Err(
-            "origin repository already has an in-progress merge (MERGE_HEAD present)".into(),
-        );
-    }
-    if !status.dirty_files.is_empty() {
-        return Err(
-            "origin repository has uncommitted changes; commit or stash before applying".into(),
-        );
-    }
-    let hub_str = hub_git.to_string_lossy().to_string();
-    let fetch = run_git(&["fetch", "--", &hub_str, branch], Some(origin_repo))?;
-    if !fetch.status.success() {
-        return Err(format!(
-            "git fetch from hub failed: {}",
-            String::from_utf8_lossy(&fetch.stderr).trim()
-        ));
-    }
-    let mut merge_args = vec!["-c", "commit.gpgsign=false"];
-    if git_identity_missing(origin_repo) {
-        merge_args.extend([
-            "-c",
-            "user.name=My-Power-Agent",
-            "-c",
-            "user.email=mpa@local",
-        ]);
-    }
-    merge_args.extend(["merge", "--no-edit", "FETCH_HEAD"]);
-    let merge = run_git(&merge_args, Some(origin_repo))?;
-    if !merge.status.success() {
-        let merge_stdout = String::from_utf8_lossy(&merge.stdout).trim().to_owned();
-        let merge_stderr = String::from_utf8_lossy(&merge.stderr).trim().to_owned();
-        if let Err(abort_err) = abort_merge_if_active(origin_repo) {
-            return Err(format!(
-                "git merge FETCH_HEAD failed ({merge_stderr}; {merge_stdout}) and git merge --abort failed: {abort_err}"
-            ));
-        }
-        let detail = match (merge_stderr.is_empty(), merge_stdout.is_empty()) {
-            (false, false) => format!("{merge_stderr}; {merge_stdout}"),
-            (false, true) => merge_stderr,
-            (true, false) => merge_stdout,
-            (true, true) => "merge conflict or failure".to_owned(),
-        };
-        return Err(format!("git merge FETCH_HEAD failed (aborted): {detail}"));
-    }
-    Ok(())
+    Err(GIT_APPLY_GUIDANCE.into())
 }
 
 const MAX_REPO_STATUS_ENTRIES: usize = 500;
@@ -1360,7 +1313,7 @@ mod tests {
     }
 
     #[test]
-    fn git_project_hub_clone_and_apply_roundtrip() {
+    fn legacy_apply_rejects_switched_checkout_after_hub_push() {
         let root = TempDir::new("roundtrip");
         let origin = root.0.join("origin");
         let hub = root.0.join("workspaces/proj/hub.git");
@@ -1369,6 +1322,7 @@ mod tests {
         std::fs::write(origin.join("README.md"), "hello\n").unwrap();
 
         ensure_project_git_ready(&origin, false).unwrap();
+        git_stdout_trimmed(&["branch", "-M", "develop"], Some(&origin)).unwrap();
         init_bare_hub(&origin, &hub).unwrap();
         // Bare hub must not retain an external origin remote.
         assert!(!run_git(&["remote", "get-url", "origin"], Some(&hub))
@@ -1409,11 +1363,16 @@ mod tests {
             check_agent_fire_git_safety(&ws, Some(&hub), Some("mpa/agent-1")).unwrap_err();
         assert!(unmerged_err.contains("unmerged=1"));
 
-        apply_hub_branch_to_origin(&hub, &origin, "mpa/agent-1").unwrap();
-        assert_eq!(
-            std::fs::read_to_string(origin.join("feature.txt")).unwrap(),
-            "work\n"
-        );
+        let git = |args: &[&str]| git_stdout_trimmed(args, Some(&origin)).unwrap();
+        let base = git(&["rev-parse", "refs/heads/develop"]);
+        git(&["checkout", "-b", "unrelated"]);
+        let result = apply_hub_branch_to_origin(&hub, &origin, "mpa/agent-1");
+        assert_eq!(git(&["rev-parse", "refs/heads/unrelated"]), base);
+        assert_eq!(git(&["rev-parse", "refs/heads/develop"]), base);
+        assert_eq!(git(&["symbolic-ref", "HEAD"]), "refs/heads/unrelated");
+        assert!(!origin.join("feature.txt").exists());
+        assert!(!origin.join(".git/FETCH_HEAD").exists());
+        assert!(result.unwrap_err().contains("git_apply_target_required"));
     }
 
     #[test]
@@ -1562,7 +1521,7 @@ mod tests {
     }
 
     #[test]
-    fn apply_aborts_merge_cleanly_on_conflict_and_rejects_preexisting_merge_head() {
+    fn legacy_apply_never_starts_or_aborts_a_user_merge() {
         let root = TempDir::new("conflict-abort");
         let origin = root.0.join("origin");
         let hub = root.0.join("workspaces/proj/hub.git");
@@ -1587,18 +1546,26 @@ mod tests {
         let origin_head_before = git_stdout_trimmed(&["rev-parse", "HEAD"], Some(&origin)).unwrap();
 
         let err = apply_hub_branch_to_origin(&hub, &origin, "mpa/agent-1").unwrap_err();
-        assert!(err.contains("aborted"), "{err}");
+        assert_eq!(err, GIT_APPLY_GUIDANCE);
 
         // MERGE_HEAD must be absent, porcelain clean, HEAD & README intact
         assert!(!has_merge_head(&origin).unwrap());
         let porcelain = git_stdout_trimmed(&["status", "--porcelain"], Some(&origin)).unwrap();
-        assert!(porcelain.is_empty(), "dirty after abort: {porcelain}");
+        assert!(
+            porcelain.is_empty(),
+            "dirty after rejected apply: {porcelain}"
+        );
         let origin_head_after = git_stdout_trimmed(&["rev-parse", "HEAD"], Some(&origin)).unwrap();
         assert_eq!(origin_head_before, origin_head_after);
         assert_eq!(
             std::fs::read_to_string(origin.join("README.md")).unwrap(),
             "origin change\n"
         );
+
+        let marker = origin.join(".git/MERGE_HEAD");
+        std::fs::write(&marker, &origin_head_before).unwrap();
+        assert!(apply_hub_branch_to_origin(&hub, &origin, "mpa/agent-1").is_err());
+        assert_eq!(std::fs::read_to_string(marker).unwrap(), origin_head_before);
     }
 
     #[test]

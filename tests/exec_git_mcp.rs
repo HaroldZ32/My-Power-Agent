@@ -870,7 +870,7 @@ fn hub_git_peer_sync_fire_guards_grants_and_conflict_rollback() {
     );
     assert!(!apply_no_grant.status.success());
 
-    // Answer with --grant-git-once, apply once succeeds, second apply fails
+    // A legacy once-grant leaves the target unbound.
     assert!(run_cli(
         MPA_PROJECT_BIN,
         &ws.state_dir(),
@@ -889,20 +889,7 @@ fn hub_git_peer_sync_fire_guards_grants_and_conflict_rollback() {
     )
     .status
     .success());
-    assert!(run_cli(
-        MPA_PROJECT_BIN,
-        &ws.state_dir(),
-        &ws.memory_dir(),
-        &ws.data_dir(),
-        &["apply", "--name", "p1", "--branch", "mpa/agent-1"],
-        Some(&path_override),
-    )
-    .status
-    .success());
-    assert_eq!(
-        fs::read_to_string(zzz.join("dirty.txt")).unwrap(),
-        "peer2 change\n"
-    );
+    assert!(!zzz.join("dirty.txt").exists());
     let apply_again = run_cli(
         MPA_PROJECT_BIN,
         &ws.state_dir(),
@@ -913,7 +900,10 @@ fn hub_git_peer_sync_fire_guards_grants_and_conflict_rollback() {
     );
     assert!(!apply_again.status.success());
 
-    // Conflict rollback on ZZZ with --grant-git-branch
+    assert!(String::from_utf8_lossy(&apply_again.stderr).contains("git_apply_target_required"));
+    assert!(!zzz.join("dirty.txt").exists());
+
+    // A conflicting branch grant cannot start a merge in ZZZ.
     git_commit_file(
         &zzz,
         "conflict.txt",
@@ -922,6 +912,10 @@ fn hub_git_peer_sync_fire_guards_grants_and_conflict_rollback() {
     );
     let st1 = mcp1.call("mpa_git_status", json!({}));
     let ws1_path = PathBuf::from(tool_sc(&st1)["workspace_path"].as_str().unwrap());
+    assert_eq!(
+        fs::read_to_string(ws1_path.join("dirty.txt")).unwrap(),
+        "peer2 change\n"
+    );
     git_commit_file(
         &ws1_path,
         "conflict.txt",

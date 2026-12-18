@@ -254,6 +254,19 @@ os.chmod(out_path, 0o600)
 ' "$template" "$target_file" "$mem_dir" || return 1
 }
 
+# A legacy request has no approved target, even with a once or branch grant.
+e2e_assert_unbound_apply_rejected() {
+  local repo="$1" project="$2" branch="$3" before out
+  before="$(git -C "$repo" for-each-ref)" || return 1
+  if out="$("$E2E_BIN_DIR/mpa_project" apply --name "$project" --branch "$branch" 2>&1)"; then
+    echo "Unexpected legacy write to $repo" >&2
+    return 1
+  fi
+  e2e_assert_contains "$out" "git_apply_target_required" "legacy apply diagnostic" || return 1
+  e2e_assert_eq "$(git -C "$repo" for-each-ref)" "$before" "original refs unchanged" || return 1
+  e2e_assert_eq "$(git -C "$repo" status --porcelain)" "" "original checkout stays clean"
+}
+
 e2e_init_git_repo() {
   local dir="$1"
   local mode="${2:-clean}"

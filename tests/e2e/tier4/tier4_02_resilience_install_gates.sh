@@ -745,8 +745,8 @@ PYEOF
   fi
 
   mpa_project answer --name sc07 --qid "$qid" --grant-git-once "Approved post-switch merge"
-  mpa_project apply --name sc07 --branch mpa/agent-1
-  e2e_assert_eq "$(cat "$zzz/switch_marker.txt")" "pre-switch-commit" "ZZZ received pre-switch commit after apply"
+  e2e_assert_unbound_apply_rejected "$zzz" sc07 mpa/agent-1
+  e2e_assert_eq "$(git -C "$MPA_DATA_DIR/workspaces/sc07/hub.git" show refs/heads/mpa/agent-1:switch_marker.txt)" "pre-switch-commit" "hub retained pre-switch commit"
 
   _t4_wait_project_idle_r2 sc07 300
   mpa_agent fire --id 1 --force
