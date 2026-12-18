@@ -598,12 +598,18 @@ async fn serve(
     ))));
 
     let (admin_shutdown_tx, admin_shutdown_rx) = watch::channel(false);
+    control_plane.recover_secretary().await?;
     control_plane.attach_exec_manager(exec_manager.clone());
     control_plane.start_runtime(admin_shutdown_rx.clone());
     let manager_watch = {
         let cp = control_plane.clone();
         let stop = admin_shutdown_rx.clone();
         tokio::spawn(async move { cp.manager_watch(stop).await })
+    };
+    let secretary_watch = {
+        let cp = control_plane.clone();
+        let stop = admin_shutdown_rx.clone();
+        tokio::spawn(async move { cp.secretary_watch(stop).await })
     };
     let work_task = {
         let cp = control_plane.clone();
@@ -692,12 +698,14 @@ async fn serve(
         }
     };
     let _ = admin_shutdown_tx.send(true);
+    control_plane.stop_secretary();
     drop(listener);
     drop(exec_unix_listener);
     exec_manager.shutdown_all().await;
     clients.shutdown().await;
     exec_clients.shutdown().await;
     let _ = manager_watch.await;
+    let _ = secretary_watch.await;
     let _ = work_task.await;
     let _ = scheduler_task.await;
     let _ = admin_unix_task.await;

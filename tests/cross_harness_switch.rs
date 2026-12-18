@@ -4671,3 +4671,42 @@ async fn watchdog_pause_mid_recovery_turn_preserves_turn_active_no_concurrent_ov
 
     h.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn secretary_rebuilds_the_selected_project_after_host_and_model_switch() {
+    let h = RuntimeTestHarness::start("subjects", WatchdogConfig::default(), false).await;
+    for (i, project) in ["alpha", "beta"].iter().enumerate() {
+        let dir = h.ws.root.join(project);
+        init_git_repo(&dir);
+        h.cp.create_project(project, &dir, false).await.unwrap();
+        h.cp.secretary_request(json!({"action":"track","project":project,
+             "request_id":format!("goal-{i}"),"text":format!("private-{project}"),"waiting_for":"87"})).await.unwrap();
+        h.cp.secretary_request(json!({"action":"remember","project":project,
+             "request_id":format!("memory-{i}"),"kind":"experience","text":format!("prior-{project}")})).await.unwrap();
+    }
+    let agent =
+        h.cp.secretary_request(json!({"action":"status"}))
+            .await
+            .unwrap()["agent_id"]
+            .clone();
+    for (version, harness) in ["pi", "dsh", "codex", "agy"].iter().enumerate() {
+        let config =
+            h.cp.secretary_request(
+                json!({"action":"configure","version":version,"policy":{"secretary":{
+            "harness":harness,"model":format!("sample-{version}")}}}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(agent, config["agent_id"]);
+        for (chosen, other) in [("alpha", "beta"), ("beta", "alpha")] {
+            let context =
+                h.cp.secretary_request(json!({"action":"context","project":chosen,"budget":4096}))
+                    .await
+                    .unwrap();
+            assert_eq!(context["notes"][0]["text"], format!("prior-{chosen}"));
+            assert_eq!(context["open"][0]["goal"], format!("private-{chosen}"));
+            assert!(!context.to_string().contains(other));
+        }
+    }
+    h.shutdown().await;
+}

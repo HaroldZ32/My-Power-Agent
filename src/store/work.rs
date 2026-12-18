@@ -206,6 +206,7 @@ impl Board {
     }
 
     fn save(&self, db: &Connection, project: &str) -> Result<()> {
+        secretary::board_changes(db, project, self)?;
         db.execute("INSERT INTO work_boards VALUES(?,?) ON CONFLICT(project) DO UPDATE SET body=excluded.body",
             params![project,json!(self).to_string()])?;
         Ok(())

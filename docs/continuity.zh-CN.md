@@ -1,6 +1,6 @@
 # 秘书的持续服务与工程升级恢复
 
-本文记录 [M6–M8](roadmap.zh-CN.md#m6) 的后续设计。第一节描述现状，其余是设计目标和验收场景，尚未实现完整的升级流程。
+本文记录 [M6–M8](roadmap.zh-CN.md#m6) 的后续设计。本机交办和提醒已接入，完整的工程升级流程仍在实施。
 
 阶段安排见 [M17–M25 路线图](roadmap-m17-m25.zh-CN.md)。具体任务见[秘书与多端接入](plan-m17-m25.zh-CN.md#m18)、[快照与交付](plan-m17-m25.zh-CN.md#m21)和[升级恢复](plan-m17-m25.zh-CN.md#m25)。
 
@@ -10,8 +10,7 @@
 
 - [按需执行](../src/orchestrator/work.rs)每次领取一张工单。[工单库](../src/store/work.rs)按 Run ID 暂存结果，重启时补做收尾。中断且没有保存结果的 Run 收尾后标为 `FAILED`，重试前需要检查工作区。详见[按需协作和恢复](workflows.md#按需协作和恢复)。
 - [项目实例](../src/store/work/knowledge.rs)有独立的 `uid` 和 `memory_key`。同名重建产生新身份。已审核知识和工单交接可以帮助新成员接手，见[项目知识与交接](project-knowledge.zh-CN.md)。
-- [常驻宿主](../src/orchestrator/watchdog.rs)有会话恢复机制。[当前秘书](../src/director.rs)按项目调用一次临时只读 Codex 会话，[提案](../src/store/work/director.rs)需另行决定。现有收件箱与提案记录还不足以跟踪跨项目、跨会话的长期交办。
-
+- [常驻宿主](../src/orchestrator/watchdog.rs)有会话恢复机制。[本机秘书](secretary.zh-CN.md)按项目实例重建上下文。原话和交办分别存储，等待外部答复时无需保留运行中的宿主。沿用旧入口的[提案](../src/store/work/director.rs)仍需另行决定。
 - [建项与受控回写](workflows.md#可重试的建项)有持久操作 ID。已提交的外部更新需要按目标提交和引用日志核对，操作历史不会恢复已撤销的授权。停写后可以[检查和升级旧库](storage-preflight.zh-CN.md)，跨机恢复仍需保留完整备份。
 
 工程数据可能分布在三个位置。只复制程序目录、原始代码仓库或其中一个数据目录都会漏项。
@@ -23,6 +22,8 @@
 | [记忆目录](memory-api.md#storage-layout-outside-project-workspace) | 共享库、Agent 私有库、技能和[按项目实例隔离的工作记忆](../src/memory/service/work.rs) | `--memory-dir`、`AGENT_MEMORY_DIR`、`storage.data_dir` 或实际默认目录 |
 
 ## 秘书如何接续对话与事务
+
+**已接入的本机功能。** 守护进程在处理事件和发送提醒时将消息、通知游标与事项状态一同提交。设备接口会沿用这些记录。详见[操作指南](secretary.zh-CN.md#长期交办与提醒)。
 
 **入口。** TUI 保留对话与配置。TUI、网页和未来的手机端共用服务端对话接口，在设备授权范围内补读消息和办理确认。用户只需表达意图。普通操作在明确指令和已有授权内直接办理，有歧义时追问，扩大授权、Git 授权等保留给用户。守护进程在实际写入时复核权限和目标版本。
 

@@ -3,6 +3,9 @@
 use super::*;
 use crate::secretary::{intent, Policy};
 use rusqlite::Transaction;
+mod continuity;
+mod events;
+pub(super) use events::board_changes;
 
 pub(in crate::store) fn secretary_id(db: &Connection) -> rusqlite::Result<String> {
     db.query_row(
@@ -51,7 +54,17 @@ pub(in crate::store) fn initialize_secretary(
             "secretary_identity_collision".into(),
         ));
     }
-    tx.commit()
+    tx.commit()?;
+    if !database::has_table(db, "secretary_messages")? {
+        let tx = db.transaction()?;
+        tx.execute_batch(include_str!("secretary/continuity.sql"))?;
+        tx.execute(
+            "UPDATE mpa_format SET min_writer=? WHERE slot=1 AND min_writer<?",
+            [database::CONTINUITY_WRITER; 2],
+        )?;
+        tx.commit()?;
+    }
+    Ok(())
 }
 
 struct Service {
@@ -78,7 +91,7 @@ impl Service {
 
     fn status(&self) -> Value {
         json!({"agent_id":self.id,"version":self.version,"policy":self.policy,
-               "capabilities":["secretary.v1","director.proposals"]})
+               "capabilities":["secretary.v1","director.proposals","secretary.continuity.v1"]})
     }
 
     fn configure(&mut self, tx: &Transaction<'_>, r: &Value) -> Result<Value> {
@@ -294,7 +307,7 @@ fn save_plan(tx: &Transaction<'_>, plan: &Value) -> Result<()> {
         "UPDATE secretary_requests SET body=? WHERE op=?",
         params![plan.to_string(), field(plan, "operation_id")?],
     )?;
-    Ok(())
+    continuity::sync_plan(tx, plan)
 }
 
 fn read_plan(tx: &Transaction<'_>, req: &Value) -> Result<Value> {
@@ -324,6 +337,7 @@ impl Service {
         }
         self.authorize(&plan)?;
         plan["decision"] = req["approve"].clone();
+        continuity::message(tx, &plan, "user", "decision", req, now_ms())?;
         if req["approve"] == true {
             plan["status"] = json!("running");
         } else {
@@ -483,9 +497,29 @@ impl Store {
     pub(super) fn secretary(&mut self, req: &Value) -> Result<ControlOutcome> {
         let tx = self.db.transaction()?;
         let mut service = Service::load(&tx)?;
-        let value = match field(req, "action")? {
+        let action = field(req, "action")?;
+        let watermark = || {
+            tx.query_row(
+                "SELECT coalesce(max(seq),0) FROM secretary_messages",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+        };
+        let before = watermark()?;
+        let mut outcome = ControlOutcome::plain(Value::Null);
+        let value = match action {
             "status" => service.status(),
             "configure" => service.configure(&tx, req)?,
+            "tick" => events::tick(&tx, req["now_ms"].as_i64().unwrap_or_else(now_ms))?,
+            "track" | "revise" | "cancel" | "finish" | "subscribe" | "chat" | "remember" => {
+                continuity::request(&tx, req, &service.id)?
+            }
+            "finish_turn" => continuity::finish_turn(&tx, req)?,
+            "recover_turns" => continuity::recover_turns(&tx)?,
+            "context" => continuity::context(&tx, req)?,
+            "matters" => continuity::matters(&tx, req)?,
+            "messages" => continuity::messages(&tx, req)?,
+            "subscriptions" => events::subscriptions(&tx, req)?,
             "send" => {
                 let mut plan = service.prepare(&tx, req)?;
                 // Read-only and ambiguous utterances consume their key too.
@@ -494,6 +528,7 @@ impl Store {
                     plan["operation_id"] = json!(mint_random_hex(16)?);
                     plan["request_id"] = req["request_id"].clone();
                     plan["agent_id"] = json!(service.id);
+                    continuity::begin(&tx, req, &mut plan)?;
                     tx.execute(
                         "INSERT INTO secretary_requests VALUES(?,?,?,?,?)",
                         params![
@@ -530,13 +565,26 @@ impl Store {
             ),
             "confirm" => public(service.confirm(&tx, req)?),
             "advance" => {
-                let out = service.advance(&tx, req)?;
-                tx.commit()?;
-                return Ok(out);
+                outcome = service.advance(&tx, req)?;
+                outcome.value.take()
             }
             _ => return invalid("invalid_secretary_operation"),
         };
+        if watermark()? > before {
+            outcome.events.push(StoreEvent {
+                kind: if action == "tick" {
+                    "secretary_notifications"
+                } else {
+                    "secretary_changed"
+                }
+                .into(),
+                project_name: String::new(),
+                agent_id: None,
+                payload: json!({}),
+            });
+        }
+        outcome.value = value;
         tx.commit()?;
-        Ok(ControlOutcome::plain(value))
+        Ok(outcome)
     }
 }

@@ -48,3 +48,47 @@ mpa_project secretary '{"action":"receipt","request_id":"login-1"}'
 宿主在独立的空目录中工作。管理会话仅能以短期令牌调用 `whoami` 和 `secretary_context`。秘书另有 `secretary_step`，只接收当前请求下一步的 `step_id`，不得自选路径、目标或命令。管理员令牌和用户身份不会传给模型。会话结束或中断立即收回令牌。工单结果以服务端回执为准。
 
 隔离验证使用回环模型服务。Codex 0.179.0、DSH 0.2.2-rc.5 和 Pi 1.10.0 已通过工具发现、身份调用、执行、主动中断和冷启动重放。AGY 1.6.0 的原生 ACP 会话需要登录，未验证该组合的实际办理。在没有登录的隔离环境中，请求停在 `waiting`，原因是 `secretary_agy_host_unavailable`。
+
+## 长期交办与提醒
+
+仍用 `mpa_project secretary JSON`。每条新请求分配一个新的 `request_id`，超时重试保留原 ID 和完整参数。只想说句话用 `chat`，需要办理工单用 `send`。要跟踪已经说过的事情或提醒自己用 `track`。普通对话不会下单。以下示例假定本机已经有项目 app。
+
+```sh
+mpa_project secretary '{"action":"chat","request_id":"c1","text":"今天只讨论登录。","project":"app"}'
+mpa_project secretary '{"action":"track","request_id":"t1","text":"跟进登录用例","project":"app","waiting_for":"12","next":"核对测试报告","due_ms":1893456000000,"timezone":"UTC+08:00"}'
+mpa_project secretary '{"action":"matters","project":"app","state":"waiting_member"}'
+mpa_project secretary '{"action":"messages","after":0,"project":"app"}'
+```
+
+`track` 不向成员发消息。可指定当前实例已有的 `order_id` 来跟踪该工单。`waiting_for` 使用成员 ID，等用户时填 `0`。等待特定成员的独立事项在该成员向用户汇报后转为待核对。报告正文保留来源，不能触发授权。待办有 `waiting_user`、`waiting_member`、`review`、`done` 和 `cancelled` 五种状态。办理步骤的 `done` 只表示对应指令已办妥，新建工单后仍会跟踪到验收或撤销。
+
+以回执的 `matter_id` 和最新 `revision` 修订交办。改期使用 Unix 毫秒时间戳，时区支持 `UTC` 或 `UTC±HH:MM` 固定偏移，不跟随夏令时变化。清除时间用 `clear_due:true`。同一时刻已提醒过时，只改说明不会再次提醒。
+
+```json
+{"action":"revise","request_id":"t2","matter_id":"替换为事项编号","revision":1,"due_ms":1893542400000}
+```
+
+- `cancel` 撤销跟踪，`finish` 标记办结。两者都要提交新请求 ID、事项编号和当前修订号。修改、撤销或办结会使旧指令未执行的步骤和确认失效。已经完成的导入、团队和工单保留。要停止工单，需另行处理该工单。
+- `interrupt` 只中断当前生成。服务意外中断后先查原始请求的 `receipt`，核对已完成的步骤。使用新的 `chat` 继续讨论。恢复时不自动重发模型请求。
+- `messages` 按消息 ID 递增返回一页消息。用上一次的 `cursor` 作为 `after` 补读，`more` 为真时继续。可用 `message_id` 回查原文，或用 `matter_id` 查看一件事的历史。`matters` 支持按项目、状态和事项编号查询，每页最多 50 条，用 `offset` 翻页。
+
+### 主动汇报
+
+```sh
+mpa_project secretary '{"action":"subscribe","request_id":"s1","project":"app","kind":"blocked","enabled":true}'
+mpa_project secretary '{"action":"subscribe","request_id":"s2","project":"app","kind":"daily","enabled":true,"minute":540,"timezone":"UTC+08:00"}'
+mpa_project secretary '{"action":"subscriptions","project":"app"}'
+```
+
+分别订阅 `blocked`、`accepted`、`failed` 和 `daily`。前三种从订阅后的状态变化开始通知。每日简报按本地午夜过后的分钟数调度，例中为上午九点。禁用时用新请求 ID 提交 `enabled:false`。离线多天只补一份最新简报，同一修订的提醒只发一次。没有待处理事件时无需启动宿主。更换同名项目后需要重新订阅。
+
+### 重建上下文
+
+```sh
+mpa_project secretary '{"action":"remember","request_id":"n1","project":"app","kind":"preference","text":"先汇报失败的用例。"}'
+mpa_project secretary '{"action":"context","project":"app","budget":8192}'
+```
+
+偏好 `preference` 和经验 `experience` 存入秘书的本地 MemOS。可按来源消息核对，读取无需向量服务。重建时只加载当前项目实例的近期消息、未结事项、工单和本地记录。未指定项目时只加载独立话题。预算按序列化的 UTF-8 字节数计算，范围 2048 到 49152。完整历史可用消息 ID 补读。
+
+已配置宿主时，在 `chat` 上设置 `use_host:true` 会把本轮上下文发送给所选模型，可能产生费用。每次使用新的受限会话。可加 `matter_id` 优先讨论未结事项。换模型、宿主或重启后仍从服务端原始记录恢复。聊天回复没有办事权限，自动汇报和提醒独立运行。
