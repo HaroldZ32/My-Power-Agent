@@ -2,7 +2,7 @@ use crate::admin::ADMIN_TOKEN_FILE;
 use crate::admin_client::{AdminClient, HealthInfo};
 use crate::memory::config::{
     provider_presets, ConfigUpdateRequest, ConsolidationConfigUpdate, EmbeddingConfigUpdate,
-    LlmConfigUpdate, MaskedMemoryConfig, ProviderPreset, StorageConfigUpdate,
+    LlmConfigUpdate, MaskedMemoryConfig, ProviderPreset, RerankConfigUpdate, StorageConfigUpdate,
 };
 use crate::memory::llm::ConnectivityTestResult;
 use crate::memory::service::{ConfigTestRequest, SchedulerStatus, SearchRequest};
@@ -160,6 +160,13 @@ enum ConfigField {
     EmbModel,
     EmbDimensions,
     EmbTimeoutMs,
+    WorkEmbedding,
+    RankEnabled,
+    RankBaseUrl,
+    RankApiKey,
+    RankModel,
+    RankTimeoutMs,
+    RecallTimeoutMs,
     DedupEnabled,
     DedupThreshold,
     MmrLambda,
@@ -176,7 +183,7 @@ enum ConfigField {
 }
 
 impl ConfigField {
-    const ALL: [ConfigField; 29] = [
+    const ALL: [ConfigField; 36] = [
         ConfigField::StorageDataDir,
         ConfigField::LlmEnabled,
         ConfigField::LlmProvider,
@@ -193,6 +200,13 @@ impl ConfigField {
         ConfigField::EmbModel,
         ConfigField::EmbDimensions,
         ConfigField::EmbTimeoutMs,
+        ConfigField::WorkEmbedding,
+        ConfigField::RankEnabled,
+        ConfigField::RankBaseUrl,
+        ConfigField::RankApiKey,
+        ConfigField::RankModel,
+        ConfigField::RankTimeoutMs,
+        ConfigField::RecallTimeoutMs,
         ConfigField::DedupEnabled,
         ConfigField::DedupThreshold,
         ConfigField::MmrLambda,
@@ -226,6 +240,13 @@ impl ConfigField {
             Self::EmbModel => "Embedding Model",
             Self::EmbDimensions => "Embedding Dimensions",
             Self::EmbTimeoutMs => "Embedding Timeout (ms)",
+            Self::WorkEmbedding => "Embed work orders",
+            Self::RankEnabled => "Work rerank enabled",
+            Self::RankBaseUrl => "Rerank base URL",
+            Self::RankApiKey => "Rerank API key",
+            Self::RankModel => "Rerank model",
+            Self::RankTimeoutMs => "Rerank timeout (ms)",
+            Self::RecallTimeoutMs => "Recall budget (ms)",
             Self::DedupEnabled => "Smart Dedup Enabled",
             Self::DedupThreshold => "Dedup Sim Threshold",
             Self::MmrLambda => "MMR Lambda (0..1)",
@@ -243,7 +264,7 @@ impl ConfigField {
     }
 
     fn is_secret(self) -> bool {
-        matches!(self, Self::LlmApiKey | Self::EmbApiKey)
+        matches!(self, Self::LlmApiKey | Self::EmbApiKey | Self::RankApiKey)
     }
 }
 
@@ -274,6 +295,15 @@ struct ConfigForm {
     emb_model: String,
     emb_dimensions: String,
     emb_timeout_ms: String,
+    work_embedding: bool,
+    rank_enabled: bool,
+    rank_url: String,
+    rank_key_input: String,
+    rank_key_set: bool,
+    rank_clear: bool,
+    rank_model: String,
+    rank_timeout: String,
+    recall_timeout: String,
 
     dedup_enabled: bool,
     dedup_threshold: String,
@@ -325,6 +355,27 @@ impl ConfigForm {
                 .map(|d| d.to_string())
                 .unwrap_or_default(),
             emb_timeout_ms: cfg.embedding.timeout_ms.to_string(),
+            work_embedding: cfg.consolidation.work_embedding,
+            rank_enabled: cfg.rerank.as_ref().is_some_and(|r| r.enabled),
+            rank_url: cfg
+                .rerank
+                .as_ref()
+                .map(|r| r.base_url.clone())
+                .unwrap_or_default(),
+            rank_key_input: String::new(),
+            rank_key_set: cfg.rerank.as_ref().is_some_and(|r| r.api_key_set),
+            rank_clear: false,
+            rank_model: cfg
+                .rerank
+                .as_ref()
+                .map(|r| r.model.clone())
+                .unwrap_or_default(),
+            rank_timeout: cfg
+                .rerank
+                .as_ref()
+                .map_or(3000, |r| r.timeout_ms)
+                .to_string(),
+            recall_timeout: cfg.consolidation.recall_timeout_ms.to_string(),
 
             dedup_enabled: cfg.consolidation.dedup_enabled,
             dedup_threshold: format!("{:.2}", cfg.consolidation.dedup_similarity_threshold),
@@ -417,6 +468,32 @@ impl ConfigForm {
                 }
             }
             ConfigField::EmbTimeoutMs => self.emb_timeout_ms.clone(),
+            ConfigField::RankBaseUrl => self.rank_url.clone(),
+            ConfigField::RankModel => self.rank_model.clone(),
+            ConfigField::RankTimeoutMs => self.rank_timeout.clone(),
+            ConfigField::RecallTimeoutMs => self.recall_timeout.clone(),
+            ConfigField::RankApiKey => if self.rank_clear {
+                "(will clear)"
+            } else if !self.rank_key_input.is_empty() {
+                "(new key)"
+            } else if self.rank_key_set {
+                "(stored)"
+            } else {
+                "(not set)"
+            }
+            .into(),
+            ConfigField::WorkEmbedding => if self.work_embedding {
+                "[x] Enabled"
+            } else {
+                "[ ] Disabled"
+            }
+            .into(),
+            ConfigField::RankEnabled => if self.rank_enabled {
+                "[x] Enabled"
+            } else {
+                "[ ] Disabled"
+            }
+            .into(),
             ConfigField::DedupEnabled => {
                 if self.dedup_enabled {
                     "[x] Enabled".into()
@@ -468,9 +545,14 @@ impl ConfigForm {
             ConfigField::LlmTimeoutMs => self.llm_timeout_ms.clone(),
             ConfigField::EmbBaseUrl => self.emb_base_url.clone(),
             ConfigField::EmbApiKey => self.emb_api_key_input.clone(),
+            ConfigField::RankApiKey => self.rank_key_input.clone(),
             ConfigField::EmbModel => self.emb_model.clone(),
             ConfigField::EmbDimensions => self.emb_dimensions.clone(),
             ConfigField::EmbTimeoutMs => self.emb_timeout_ms.clone(),
+            ConfigField::RankBaseUrl => self.rank_url.clone(),
+            ConfigField::RankModel => self.rank_model.clone(),
+            ConfigField::RankTimeoutMs => self.rank_timeout.clone(),
+            ConfigField::RecallTimeoutMs => self.recall_timeout.clone(),
             ConfigField::DedupThreshold => self.dedup_threshold.clone(),
             ConfigField::MmrLambda => self.mmr_lambda.clone(),
             ConfigField::TaskIdleGapMins => self.task_idle_gap_mins.clone(),
@@ -484,6 +566,8 @@ impl ConfigForm {
             ConfigField::EmbProvider => self.emb_provider.clone(),
             ConfigField::LlmEnabled
             | ConfigField::EmbEnabled
+            | ConfigField::WorkEmbedding
+            | ConfigField::RankEnabled
             | ConfigField::DedupEnabled
             | ConfigField::AutoCapture
             | ConfigField::AutoRecall
@@ -513,6 +597,14 @@ impl ConfigForm {
             ConfigField::EmbModel => self.emb_model = val,
             ConfigField::EmbDimensions => self.emb_dimensions = val,
             ConfigField::EmbTimeoutMs => self.emb_timeout_ms = val,
+            ConfigField::RankBaseUrl => self.rank_url = val,
+            ConfigField::RankModel => self.rank_model = val,
+            ConfigField::RankTimeoutMs => self.rank_timeout = val,
+            ConfigField::RecallTimeoutMs => self.recall_timeout = val,
+            ConfigField::RankApiKey => {
+                self.rank_key_input = val;
+                self.rank_clear = false;
+            }
             ConfigField::DedupThreshold => self.dedup_threshold = val,
             ConfigField::MmrLambda => self.mmr_lambda = val,
             ConfigField::TaskIdleGapMins => self.task_idle_gap_mins = val,
@@ -524,6 +616,8 @@ impl ConfigForm {
             ConfigField::RrfK => self.rrf_k = val,
             ConfigField::LlmEnabled
             | ConfigField::EmbEnabled
+            | ConfigField::WorkEmbedding
+            | ConfigField::RankEnabled
             | ConfigField::DedupEnabled
             | ConfigField::AutoCapture
             | ConfigField::AutoRecall
@@ -678,7 +772,27 @@ impl ConfigForm {
                 dimensions: emb_dimensions,
                 timeout_ms: Some(emb_timeout_ms),
             }),
+            rerank: Some(RerankConfigUpdate {
+                enabled: Some(self.rank_enabled),
+                base_url: Some(self.rank_url.clone()),
+                model: Some(self.rank_model.clone()),
+                api_key: (!self.rank_key_input.is_empty()).then(|| self.rank_key_input.clone()),
+                clear_api_key: self.rank_clear,
+                timeout_ms: Some(
+                    self.rank_timeout
+                        .trim()
+                        .parse()
+                        .map_err(|_| "invalid rerank timeout")?,
+                ),
+            }),
             consolidation: Some(ConsolidationConfigUpdate {
+                work_embedding: Some(self.work_embedding),
+                recall_timeout_ms: Some(
+                    self.recall_timeout
+                        .trim()
+                        .parse()
+                        .map_err(|_| "invalid recall budget")?,
+                ),
                 auto_l1_to_l2_threshold: Some(auto_l1),
                 auto_l2_to_l3_threshold: Some(auto_l2),
                 max_l1_per_batch: Some(max_batch),
@@ -931,18 +1045,20 @@ impl App {
     }
 
     async fn test_config(&mut self) {
-        self.set_status("Testing LLM / Embedding API connectivity...", false);
+        self.set_status("Testing enabled models...", false);
         match self.config_form.to_update_request() {
             Ok(draft) => {
                 let req = ConfigTestRequest {
-                    target: Some("both".into()),
+                    target: Some("enabled".into()),
                     draft: Some(draft),
                 };
                 match self.client.test_config(&req).await {
                     Ok(resp) => {
                         let ok = resp.ok;
                         self.test_results = resp.results;
-                        if ok {
+                        if self.test_results.is_empty() {
+                            self.set_status("Enable a model to test its connection.", true);
+                        } else if ok {
                             self.set_status("Connectivity test PASSED!", false);
                         } else {
                             self.set_status(
@@ -1089,36 +1205,23 @@ impl App {
                     self.config_idx += 1;
                 }
             }
-            KeyCode::Char(' ') => match field {
-                ConfigField::LlmEnabled => {
-                    self.config_form.llm_enabled = !self.config_form.llm_enabled;
-                    self.config_form.dirty = true;
-                }
-                ConfigField::EmbEnabled => {
-                    self.config_form.emb_enabled = !self.config_form.emb_enabled;
-                    self.config_form.dirty = true;
-                }
-                ConfigField::DedupEnabled => {
-                    self.config_form.dedup_enabled = !self.config_form.dedup_enabled;
-                    self.config_form.dirty = true;
-                }
-                ConfigField::AutoCapture => {
-                    self.config_form.auto_capture = !self.config_form.auto_capture;
-                    self.config_form.dirty = true;
-                }
-                ConfigField::AutoRecall => {
-                    self.config_form.auto_recall = !self.config_form.auto_recall;
-                    self.config_form.dirty = true;
-                }
-                ConfigField::SchedulerEnabled => {
-                    self.config_form.scheduler_enabled = !self.config_form.scheduler_enabled;
-                    self.config_form.dirty = true;
-                }
-                ConfigField::LlmProvider => self.config_form.cycle_llm_preset(),
-                ConfigField::EmbProvider => self.config_form.cycle_emb_preset(),
-                _ => {}
-            },
             KeyCode::Char('p') => {
+                if matches!(
+                    field,
+                    ConfigField::RankEnabled
+                        | ConfigField::RankBaseUrl
+                        | ConfigField::RankModel
+                        | ConfigField::RankApiKey
+                        | ConfigField::RankTimeoutMs
+                        | ConfigField::WorkEmbedding
+                        | ConfigField::RecallTimeoutMs
+                ) {
+                    self.set_status(
+                        "Set a custom base URL for /rerank. Work models receive work order data.",
+                        false,
+                    );
+                    return;
+                }
                 if matches!(
                     field,
                     ConfigField::EmbEnabled
@@ -1146,6 +1249,11 @@ impl App {
                 }
             }
             KeyCode::Char('x') => match field {
+                ConfigField::RankApiKey => {
+                    self.config_form.rank_key_input.clear();
+                    self.config_form.rank_clear = true;
+                    self.config_form.dirty = true;
+                }
                 ConfigField::LlmApiKey => {
                     self.config_form.llm_api_key_input.clear();
                     self.config_form.llm_clear_key = true;
@@ -1160,9 +1268,17 @@ impl App {
                 }
                 _ => {}
             },
-            KeyCode::Enter | KeyCode::Char('e') => match field {
+            KeyCode::Enter | KeyCode::Char('e' | ' ') => match field {
                 ConfigField::LlmEnabled => {
                     self.config_form.llm_enabled = !self.config_form.llm_enabled;
+                    self.config_form.dirty = true;
+                }
+                ConfigField::WorkEmbedding => {
+                    self.config_form.work_embedding = !self.config_form.work_embedding;
+                    self.config_form.dirty = true;
+                }
+                ConfigField::RankEnabled => {
+                    self.config_form.rank_enabled = !self.config_form.rank_enabled;
                     self.config_form.dirty = true;
                 }
                 ConfigField::EmbEnabled => {
@@ -1187,6 +1303,7 @@ impl App {
                 }
                 ConfigField::LlmProvider => self.config_form.cycle_llm_preset(),
                 ConfigField::EmbProvider => self.config_form.cycle_emb_preset(),
+                _ if key.code == KeyCode::Char(' ') => {}
                 other => {
                     self.modal = Some(InputModal::EditConfigField {
                         field: other,
@@ -1716,7 +1833,7 @@ impl App {
         };
         let list = List::new(items)
             .block(Block::default().borders(Borders::ALL).title(format!(
-                " LLM & Embedding API Config{dirty_tag} (Enter Edit | p Preset | s Save | t Test | x Clear Key) "
+                " Model Config{dirty_tag} (Enter Edit | p Preset | s Save | t Test | x Clear Key) "
             )))
             .highlight_style(
                 Style::default()
@@ -1733,12 +1850,10 @@ impl App {
 
         let mut test_lines = Vec::new();
         if self.test_results.is_empty() {
-            test_lines.push(Line::from(
-                "Press [t] to test LLM & Embedding API connectivity.",
-            ));
+            test_lines.push(Line::from("Press [t] to test enabled models."));
             test_lines.push(Line::from(""));
             test_lines.push(Line::from(
-                "Tip: Testing uses your current draft settings before saving.",
+                "Work embedding needs Embedding Enabled. Work models receive order text and private results. Tests use sample text.",
             ));
         } else {
             for r in &self.test_results {

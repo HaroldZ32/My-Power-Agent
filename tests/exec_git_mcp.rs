@@ -2191,12 +2191,12 @@ fn mpa_first_run_from_installed_binaries_without_shell_helpers() {
         assert!(help.contains(hint), "{help}");
     }
     assert!(cli(&["--lang", "en", "0", "--help"], true).contains("Local console"));
-    assert!(cli(&["--lang", "en", "memory", "status"], true).contains("Resident sessions"));
+    assert!(cli(&["--lang", "en", "memory", "status"], true).contains("Task embeddings"));
     assert!(cli(&["--lang", "invalid"], false).contains("en|zh"));
     let status = cli(&["memory", "status"], true);
     let fields: Vec<_> = status.split_whitespace().collect();
     assert!(
-        fields.windows(2).any(|pair| pair == ["嵌入", "关闭"]),
+        fields.windows(2).any(|pair| pair == ["工单嵌入", "关闭"]),
         "{status}"
     );
     assert!(cli(&["memory", "test"], false).contains("没有启用模型"));

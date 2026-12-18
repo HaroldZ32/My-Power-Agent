@@ -102,7 +102,7 @@ mpa -p app status
 
 Missing paths and empty directories get a Git repository and an empty first commit. Existing projects import the current local HEAD and its history. Staged, modified and untracked files stay in the original directory. For a nonempty directory without a commit, commit the intended files first. Repeating setup keeps the existing team and hub.
 
-Open **Memory settings** or run `mpa memory` to configure optional models. Use `mpa memory status` to review the settings. `mpa memory test` probes enabled services with sample data and may incur charges.
+Open `mpa memory` to configure retrieval. Use `mpa memory status` for work model call counters and `mpa memory test` to probe enabled services with sample data. Model use is optional and may incur charges. See [work order retrieval](docs/memory-api.md#work-order-retrieval).
 
 ## Try the queue without a model account
 

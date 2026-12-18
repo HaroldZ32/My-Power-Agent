@@ -1,10 +1,7 @@
 //! A short-lived captain per claimed work order. These hosts never enter
 //! the resident watchdog registry, so an expected stop cannot respawn one.
 use super::*;
-use crate::memory::{
-    service::automatic::clean,
-    store::{AgentMemoryStore, MemoryTier, NewMemory},
-};
+use crate::memory::service::automatic::clean;
 use crate::store::{mint_random_hex, sha256_bytes, WorkCommand as W};
 use serde_json::json;
 use std::{collections::BTreeMap, time::Duration};
@@ -157,7 +154,7 @@ impl ControlPlaneHandle {
         let run = job["run"].as_str().unwrap().to_owned();
         let mut saved = false;
         for attempt in 0..3 {
-            match self.work_memory(job, Some(reply)).await {
+            match self.memory().work_memory(job, Some(reply)).await {
                 Ok(_) => {
                     saved = true;
                     break;
@@ -184,70 +181,6 @@ impl ControlPlaneHandle {
         if let Err(e) = self.work(W::Finish { run }).await {
             eprintln!("close work: {e}");
         }
-    }
-
-    async fn work_memory(
-        &self,
-        job: &Value,
-        result: Option<&Value>,
-    ) -> Result<Vec<String>, String> {
-        let settings = self.memory().get_config().await.consolidation;
-        if (result.is_some() && !settings.auto_capture)
-            || (result.is_none() && !settings.auto_recall)
-        {
-            return Ok(vec![]);
-        }
-        let project = job["project"].as_str().unwrap().to_owned();
-        let owner = job["owner"].as_str().unwrap().to_owned();
-        let run = job["run"].as_str().unwrap().to_owned();
-        let root = self
-            .memory()
-            .resolved_memory_dir()
-            .await
-            .join("work")
-            .join(&project)
-            .join(job["memory_key"].as_str().unwrap())
-            .join(&owner);
-        let order = job["order_id"].as_str().unwrap().to_owned();
-        let summary = result.map(|v| {
-            let mut private = v.clone();
-            if let Some(fields) = private.as_object_mut() {
-                for key in ["knowledge", "project_handoff", "_changed_paths"] {
-                    fields.remove(key);
-                }
-            }
-            clean(&private.to_string(), 8192)
-        });
-        tokio::task::spawn_blocking(move || {
-            let mut db = AgentMemoryStore::open(owner.clone(), root)?;
-            if let Some(content) = summary {
-                db.add_memory(NewMemory {
-                    agent_id: owner,
-                    tier: MemoryTier::L1,
-                    title: format!("{order} · Run {run}"),
-                    content,
-                    tags: vec!["work".into()],
-                    metadata: json!({"project":project,"run":run,"order":order}),
-                    session_id: Some(run.clone()),
-                    task_id: Some(order),
-                    request_id: Some(run),
-                    importance: 0.6,
-                    source_ids: vec![],
-                    embedding: None,
-                })?;
-                Ok::<_, crate::memory::store::MemoryError>(Vec::new())
-            } else {
-                Ok(db
-                    .list_memories(None, None, None, 4, 0)?
-                    .0
-                    .into_iter()
-                    .map(|m| clean(&m.content, 1000))
-                    .collect())
-            }
-        })
-        .await
-        .map_err(|e| e.to_string())?
-        .map_err(|e| e.to_string())
     }
 
     async fn launch_work(
@@ -306,7 +239,11 @@ impl ControlPlaneHandle {
         }
         context["workspace_path"] = json!(workspace);
         context["branch_name"] = json!(ManagedPaths::agent_branch_name(owner));
-        context["memory"] = json!(self.work_memory(job, None).await.unwrap_or_default());
+        context["memory"] = json!(self
+            .memory()
+            .work_memory(job, None)
+            .await
+            .unwrap_or_default());
         self.run_tokens
             .write()
             .await

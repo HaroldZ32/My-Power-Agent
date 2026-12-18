@@ -22,6 +22,7 @@ use std::time::Duration;
 use tokio::sync::{watch, RwLock};
 
 pub(crate) mod automatic;
+mod work;
 
 pub const MEMORY_OPS: &[&str] = &[
     "memory_add",
@@ -199,6 +200,7 @@ pub struct MemoryService {
     roster: Arc<StdRwLock<RosterState>>,
     captures: automatic::Queue,
     vector_jobs: automatic::Queue,
+    work_stats: Arc<Mutex<crate::memory::store::WorkMemoryStats>>,
 }
 
 impl MemoryService {
@@ -240,6 +242,7 @@ impl MemoryService {
             roster: Arc::new(StdRwLock::new(roster_state)),
             captures: Default::default(),
             vector_jobs: Default::default(),
+            work_stats: Default::default(),
         })
     }
 
@@ -349,6 +352,18 @@ impl MemoryService {
             "embedding" => {
                 results.push(self.llm.test_embedding(&effective.embedding).await);
             }
+            "rerank" => results.push(self.llm.test_rerank(&effective.rerank).await),
+            "enabled" => {
+                if effective.llm.enabled {
+                    results.push(self.llm.test_llm(&effective.llm).await);
+                }
+                if effective.embedding.enabled {
+                    results.push(self.llm.test_embedding(&effective.embedding).await);
+                }
+                if effective.rerank.enabled {
+                    results.push(self.llm.test_rerank(&effective.rerank).await);
+                }
+            }
             "both" => {
                 results.push(self.llm.test_llm(&effective.llm).await);
                 if effective.embedding.enabled || !effective.embedding.model.trim().is_empty() {
@@ -357,7 +372,7 @@ impl MemoryService {
             }
             _ => {
                 return Err(MemoryError::Invalid(
-                    "target must be 'llm', 'embedding', or 'both'".into(),
+                    "target must be llm, embedding, rerank, enabled or both".into(),
                 ));
             }
         }
@@ -529,7 +544,13 @@ impl MemoryService {
                 .map_err(|_| MemoryError::External("memory roster lock poisoned".into()))?;
             (guard.active.clone(), guard.purged.clone())
         };
-        self.with_storage(move |m| m.stats(&roster, &purged)).await
+        let mut stats = self
+            .with_storage(move |m| m.stats(&roster, &purged))
+            .await?;
+        if let Ok(counters) = self.work_stats.lock() {
+            stats.work = *counters;
+        }
+        Ok(stats)
     }
 
     pub async fn purge_agent_memory(&self, agent_id: &str) -> MemoryResult<bool> {

@@ -208,6 +208,48 @@ impl Default for EmbeddingConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
+pub struct RerankConfig {
+    pub enabled: bool,
+    pub base_url: String,
+    pub api_key: String,
+    pub model: String,
+    pub timeout_ms: u64,
+}
+
+impl Default for RerankConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            base_url: String::new(),
+            api_key: String::new(),
+            model: String::new(),
+            timeout_ms: 3000,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct MaskedRerankConfig {
+    pub enabled: bool,
+    pub base_url: String,
+    pub api_key_set: bool,
+    pub model: String,
+    pub timeout_ms: u64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RerankConfigUpdate {
+    pub enabled: Option<bool>,
+    pub base_url: Option<String>,
+    pub api_key: Option<String>,
+    #[serde(default)]
+    pub clear_api_key: bool,
+    pub model: Option<String>,
+    pub timeout_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
 pub struct ConsolidationConfig {
     pub auto_l1_to_l2_threshold: usize,
     pub auto_l2_to_l3_threshold: usize,
@@ -220,6 +262,7 @@ pub struct ConsolidationConfig {
     pub task_idle_gap_mins: u64,
     pub auto_capture: bool,
     pub auto_recall: bool,
+    pub work_embedding: bool,
     pub recall_timeout_ms: u64,
     pub recall_max_chars: usize,
     pub scheduler_enabled: bool,
@@ -240,6 +283,7 @@ impl Default for ConsolidationConfig {
             task_idle_gap_mins: 120,
             auto_capture: true,
             auto_recall: true,
+            work_embedding: false,
             recall_timeout_ms: 750,
             recall_max_chars: 3000,
             scheduler_enabled: true,
@@ -254,6 +298,7 @@ pub struct MemoryConfig {
     pub storage: StorageConfig,
     pub llm: LlmConfig,
     pub embedding: EmbeddingConfig,
+    pub rerank: RerankConfig,
     pub consolidation: ConsolidationConfig,
 }
 
@@ -294,6 +339,8 @@ pub struct MaskedMemoryConfig {
     pub storage: MaskedStorageConfig,
     pub llm: MaskedLlmConfig,
     pub embedding: MaskedEmbeddingConfig,
+    // Absent on older daemons.
+    pub rerank: Option<MaskedRerankConfig>,
     pub consolidation: ConsolidationConfig,
     pub presets: Vec<ProviderPreset>,
 }
@@ -343,6 +390,7 @@ pub struct ConsolidationConfigUpdate {
     pub task_idle_gap_mins: Option<u64>,
     pub auto_capture: Option<bool>,
     pub auto_recall: Option<bool>,
+    pub work_embedding: Option<bool>,
     pub recall_timeout_ms: Option<u64>,
     pub recall_max_chars: Option<usize>,
     pub scheduler_enabled: Option<bool>,
@@ -354,6 +402,7 @@ pub struct ConfigUpdateRequest {
     pub storage: Option<StorageConfigUpdate>,
     pub llm: Option<LlmConfigUpdate>,
     pub embedding: Option<EmbeddingConfigUpdate>,
+    pub rerank: Option<RerankConfigUpdate>,
     pub consolidation: Option<ConsolidationConfigUpdate>,
 }
 
@@ -416,6 +465,13 @@ impl MemoryConfig {
                 dimensions: self.embedding.dimensions,
                 timeout_ms: self.embedding.timeout_ms,
             },
+            rerank: Some(MaskedRerankConfig {
+                enabled: self.rerank.enabled,
+                base_url: self.rerank.base_url.clone(),
+                model: self.rerank.model.clone(),
+                api_key_set: !self.rerank.api_key.trim().is_empty(),
+                timeout_ms: self.rerank.timeout_ms,
+            }),
             consolidation: self.consolidation.clone(),
             presets: provider_presets(),
         }
@@ -487,7 +543,38 @@ impl MemoryConfig {
                 next.embedding.timeout_ms = v;
             }
         }
+        if let Some(rank) = &update.rerank {
+            if let Some(v) = rank.enabled {
+                next.rerank.enabled = v;
+            }
+            if let Some(v) = &rank.base_url {
+                let url = v.trim().trim_end_matches('/');
+                if url != self.rerank.base_url {
+                    next.rerank.api_key.clear();
+                }
+                next.rerank.base_url = url.to_owned();
+            }
+            if rank.clear_api_key {
+                next.rerank.api_key.clear();
+            } else if let Some(key) = rank
+                .api_key
+                .as_deref()
+                .map(str::trim)
+                .filter(|k| !k.is_empty())
+            {
+                next.rerank.api_key = key.to_owned();
+            }
+            if let Some(v) = &rank.model {
+                next.rerank.model = v.trim().to_owned();
+            }
+            if let Some(v) = rank.timeout_ms {
+                next.rerank.timeout_ms = v;
+            }
+        }
         if let Some(cons) = &update.consolidation {
+            if let Some(v) = cons.work_embedding {
+                next.consolidation.work_embedding = v;
+            }
             if let Some(v) = cons.auto_l1_to_l2_threshold {
                 next.consolidation.auto_l1_to_l2_threshold = v;
             }
@@ -576,6 +663,18 @@ impl MemoryConfig {
         }
         if !(1_000..=300_000).contains(&self.embedding.timeout_ms) {
             return Err("embedding.timeout_ms must be between 1000 and 300000".into());
+        }
+
+        validate_url(
+            "rerank.base_url",
+            &self.rerank.base_url,
+            self.rerank.enabled,
+        )?;
+        if self.rerank.enabled && self.rerank.model.trim().is_empty() {
+            return Err("rerank.model must not be empty when enabled".into());
+        }
+        if !(100..=30_000).contains(&self.rerank.timeout_ms) {
+            return Err("rerank.timeout_ms must be between 100 and 30000".into());
         }
 
         if !(25..=3000).contains(&self.consolidation.recall_timeout_ms) {

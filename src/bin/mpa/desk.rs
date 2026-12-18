@@ -67,7 +67,7 @@ const GUIDE_EN: &str = r#"MPA · Local console
   ask app List blockers       Ask Codex. Charges may apply. Proposals need approval
   inbox app                   Read reports, questions and proposals
   approve app NUMBER          Approve a proposal, or use reject
-  memory / memory-status      Configure models or check settings
+  memory / memory-status      Configure models or check usage
   help / quit"#;
 
 const GUIDE_ZH: &str = r#"MPA · 0 号指挥台    本机管理员
@@ -84,7 +84,7 @@ const GUIDE_ZH: &str = r#"MPA · 0 号指挥台    本机管理员
   秘书 app 汇总阻塞项         调用 Codex，可能产生费用。提案需要另行批准
   收件箱 app                  查看报告、请示和提案
   批准 app 提案号             或使用 拒绝
-  记忆设置 / 记忆状态         配置模型或查看设置
+  记忆设置 / 记忆状态         配置模型或查看实际调用
   帮助 / 退出"#;
 
 pub(super) async fn projects() -> Result<()> {

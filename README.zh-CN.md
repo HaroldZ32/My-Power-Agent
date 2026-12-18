@@ -96,7 +96,13 @@ mpa 0 "inbox app"
 
 ## 记忆设置
 
-在面板中选择「记忆设置」或运行 `mpa memory`。用方向键选择，Enter 修改，`s` 保存并热加载，`q` 退出。运行 `mpa memory status` 查看配置，`mpa memory test` 用样例数据测试已启用的模型，测试可能产生费用。
+运行 `mpa memory` 打开与工单服务共用的设置界面。方向键选项，Enter 修改，`t` 用样例测试已启用的模型，`s` 保存并热加载，`q` 退出。运行 `mpa memory status` 查看本次服务启动后的工单模型调用计数，`mpa memory test` 单独测试连通性。测试可能产生费用。
+
+工单默认按本次目标在同一项目实例、同一成员的历史结果中检索，最多带入 4 条，缺额用近期记录补足。模型默认关闭。
+
+- 语义检索需要配置 `Embedding Base URL`、模型和可选密钥，同时开启 `Embedding Enabled` 与 `Embed work orders`。新结果和查询会发给该服务。旧记录仍可按文本查找。
+- 独立模型重排需要配置 `Rerank base URL`、模型和可选密钥，并开启 `Work rerank enabled`。服务会收到查询和最多 12 条候选摘要。失败或超时保留本地排序。配置地址不含末尾的 `/embeddings` 或 `/rerank`。详见[接口说明](docs/memory-api.md#work-order-retrieval)。
+- TUI 的 Agent 和共享库浏览页用于常驻会话与全局知识库。按需工单私有历史单独存储。项目知识使用 `mpa knowledge` 查询。
 
 ## 用命令行创建本地示例，不用账号
 
