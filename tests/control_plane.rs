@@ -4628,3 +4628,84 @@ async fn legacy_apply_client_never_posts_to_an_old_daemon() {
         std::io::ErrorKind::WouldBlock
     );
 }
+
+#[tokio::test]
+async fn closed_log_pipe_does_not_kill_the_database_worker_on_storage_errors() {
+    let ws = TempWorkspace::new("log-pipe");
+    // The launcher reads the startup line and closes the stderr pipe.
+    let path = create_stub_harness_bin_dir(&ws.root, &["codex"]);
+    let _daemon = HttpDaemonProcess::spawn_serve_with_path(
+        &ws.state_dir(),
+        &ws.memory_dir(),
+        &ws.data_dir(),
+        Some(path.as_os_str()),
+    );
+    let admin = AdminClient::connect_unix(ws.state_dir().join(ADMIN_SOCK_FILE));
+    let db = rusqlite::Connection::open(ws.state_dir().join("mailbox.sqlite3")).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER deny_agent BEFORE INSERT ON agents
+        BEGIN SELECT RAISE(ABORT,'storage_fixture_denied_agent'); END;",
+    )
+    .unwrap();
+    let err = admin
+        .spawn_orchestrator_agent("801", "sender")
+        .await
+        .unwrap_err();
+    assert!(err.contains("storage_fixture_denied_agent"), "{err}");
+    db.execute_batch("DROP TRIGGER deny_agent").unwrap();
+    assert!(admin.list_orchestrator_agents().await.unwrap().is_empty());
+    let sender = admin
+        .spawn_orchestrator_agent("801", "sender")
+        .await
+        .unwrap();
+    admin
+        .spawn_orchestrator_agent("802", "receiver")
+        .await
+        .unwrap();
+    admin
+        .create_project("recover", &ws.repo_dir("recover"), false)
+        .await
+        .unwrap();
+    for (id, leader) in [("801", true), ("802", false)] {
+        admin
+            .hire_orchestrator_agent(&HireAgentRequest {
+                agent_id: id.into(),
+                project_name: "recover".into(),
+                harness: HarnessKind::Codex,
+                is_leader: leader,
+                role: "tester".into(),
+                model: None,
+                sub_model: None,
+            })
+            .await
+            .unwrap();
+    }
+    let credentials: Value =
+        serde_json::from_slice(&fs::read(sender.credentials_path).unwrap()).unwrap();
+    let send = || {
+        channel_call(
+            &ws.state_dir().join("channel.sock"),
+            "801",
+            credentials["token"].as_str().unwrap(),
+            json!({"op":"send","to":"802","request_id":"recover","payload":"once"}),
+        )
+    };
+    db.execute_batch(
+        "CREATE TRIGGER deny_message BEFORE INSERT ON submissions
+        BEGIN SELECT RAISE(ABORT,'storage_fixture_denied_message'); END;",
+    )
+    .unwrap();
+    assert_eq!(send()["error"], "storage_error");
+    db.execute_batch("DROP TRIGGER deny_message").unwrap();
+    let sent = send();
+    assert_eq!(sent["ok"], true, "{sent}");
+    assert_eq!(sent["submission_id"], send()["submission_id"]);
+    let count: i64 = db
+        .query_row(
+            "SELECT count(*) FROM submissions WHERE request_id='recover'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(count, 1);
+}
