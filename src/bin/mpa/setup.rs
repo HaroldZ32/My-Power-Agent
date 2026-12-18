@@ -142,13 +142,44 @@ pub(super) fn lookup<'a>(
     Ok(first)
 }
 
+pub(super) fn current(projects: &[ProjectRecord]) -> Result<PathBuf> {
+    let dir = env::current_dir()
+        .and_then(|p| p.canonicalize())
+        .map_err(|e| e.to_string())?;
+    for root in dir.ancestors() {
+        if projects
+            .iter()
+            .any(|p| p.snapshot_id.is_some() && Path::new(&p.location) == root)
+        {
+            return Ok(root.to_owned());
+        }
+        if root.join(".git").exists() {
+            break;
+        }
+    }
+    repository()
+}
+
 async fn import(
     client: &AdminClient,
     path: Option<&str>,
     log: fn(String),
 ) -> Result<(String, bool)> {
-    let root = resolve(path, log)?;
     let projects = client.list_projects().await?;
+    // Consult the registry before the legacy empty-folder initializer can
+    // create a Git repository in an already imported ordinary directory.
+    let target = match path {
+        Some(p) => agent_channel::memory::config::expand_tilde(p)
+            .canonicalize()
+            .ok(),
+        None => current(&projects).ok(),
+    };
+    if let Some(target) = target {
+        if let Some(p) = lookup(&projects, &target)?.filter(|p| p.snapshot_id.is_some()) {
+            return Ok((p.name.clone(), true));
+        }
+    }
+    let root = resolve(path, log)?;
     let existing = lookup(&projects, &root)?;
     let name = if let Some(p) = existing {
         p.name.clone()
@@ -253,7 +284,52 @@ async fn configure(
     Ok(())
 }
 
+async fn snapshot_import(args: &[&str]) -> Result<()> {
+    let usage=tr("Usage  mpa init --snapshot-store NAME PATH [--commit FULL_HASH] [--confirm DIGEST] [--request-id ID]",
+        "用法  mpa init --snapshot-store 项目名 路径 [--commit 完整哈希] [--confirm 预览摘要] [--request-id 请求ID]");
+    let [name, path, flags @ ..] = args else {
+        return Err(usage.into());
+    };
+    let location = std::path::absolute(agent_channel::memory::config::expand_tilde(path))
+        .map_err(|e| e.to_string())?;
+    let mut req = json!({"project":name,"action":"preview_import","location":location});
+    let mut request_id = None;
+    for pair in flags.chunks(2) {
+        match pair {
+            ["--commit", id] if req.get("commit").is_none() => req["commit"] = json!(id),
+            ["--confirm", digest] if req.get("digest").is_none() => {
+                req["digest"] = json!(digest);
+                req["action"] = json!("import");
+            }
+            ["--request-id", id] if request_id.is_none() => request_id = Some(*id),
+            _ => return Err(usage.into()),
+        }
+    }
+    if let Some(digest) = req["digest"].as_str() {
+        req["request_id"] = json!(request_id
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("baseline-{digest}")));
+    } else if request_id.is_some() {
+        return Err(usage.into());
+    }
+    let response = options()?.connect_client().await?.snapshots(req).await?;
+    agent_channel::cli_common::print_json(&response)?;
+    if let Some(digest) = response["digest"].as_str() {
+        eprintln!(
+            "{}",
+            msg!(
+                "Check the paths and exclusions, then repeat with --confirm {digest}",
+                "请核对纳入和排除路径，确认后在原命令末尾加 --confirm {digest}"
+            )
+        );
+    }
+    Ok(())
+}
+
 pub(super) async fn initialize(args: &[&str], named: Option<&str>) -> Result<()> {
+    if let (None, ["--snapshot-store", rest @ ..]) = (named, args) {
+        return snapshot_import(rest).await;
+    }
     let (requested, paths) = match args {
         [tool @ ("--local" | "codex" | "dsh" | "agy" | "pi"), rest @ ..] => (Some(*tool), rest),
         _ => (None, args),

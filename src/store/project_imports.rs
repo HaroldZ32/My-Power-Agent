@@ -61,7 +61,8 @@ pub(super) fn available(db: &Connection, name: &str, location: &str) -> Result<(
     validate_project_name(name)?;
     if db.query_row(
         "SELECT EXISTS(SELECT 1 FROM project_imports
-        WHERE (name=? OR location=?) AND state!='created')",
+        WHERE (name=?1 OR location=?2) AND state!='created')
+        OR EXISTS(SELECT 1 FROM snapshot_imports WHERE (name=?1 OR location=?2) AND state='pending')",
         params![name, location],
         |r| r.get::<_, bool>(0),
     )? {

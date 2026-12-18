@@ -2,6 +2,8 @@
 //! never touches a repository or a workspace on the mailbox worker.
 use super::*;
 use crate::snapshot::{Ledger, Op, Snapshot, FORMAT};
+mod import;
+pub(in crate::store) use import::initialize_baselines;
 
 const RETENTION_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 
@@ -217,6 +219,9 @@ fn list(db: &Connection, uid: &str, after: &str) -> Result<Value> {
 impl Store {
     pub(super) fn snapshot_command(&mut self, cmd: Ledger) -> Result<ControlOutcome> {
         let Ledger { project, uid, op } = cmd;
+        if let Op::Import(action) = op {
+            return import::execute(&mut self.db, &project, *action);
+        }
         let tx = self.db.transaction()?;
         if matches!(op, Op::Unfinished) {
             return Ok(ControlOutcome::plain(unfinished(&tx)?));
@@ -234,7 +239,7 @@ impl Store {
         }
         let notify = matches!(op, Op::Publish(_) | Op::Collected(_));
         let value = match op {
-            Op::Scope | Op::Unfinished => unreachable!(),
+            Op::Scope | Op::Unfinished | Op::Import(_) => unreachable!(),
             Op::Record(id) => json!(record(&tx, &uid, &id)?),
             Op::List { after } => list(&tx, &uid, &after)?,
             Op::Recall { key, input } => {

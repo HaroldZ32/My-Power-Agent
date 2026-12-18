@@ -4872,3 +4872,6 @@ mod conversation;
 
 #[path = "control_plane/snapshots.rs"]
 mod snapshots;
+
+#[path = "control_plane/snapshot_import.rs"]
+mod snapshot_import;

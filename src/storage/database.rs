@@ -20,7 +20,9 @@ pub(crate) const CONTINUITY_WRITER: i64 = 5;
 pub(crate) const CONVERSATION_WRITER: i64 = 6;
 /// Immutable snapshots, leases and crash-recoverable publication intents.
 pub(crate) const SNAPSHOT_WRITER: i64 = 7;
-pub(crate) const MAILBOX_WRITER: i64 = SNAPSHOT_WRITER;
+/// Recoverable, explicitly selected source baselines without a Git hub.
+pub(crate) const BASELINE_WRITER: i64 = 8;
+pub(crate) const MAILBOX_WRITER: i64 = BASELINE_WRITER;
 
 #[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -166,6 +168,9 @@ impl Database {
                 (SNAPSHOT_WRITER,"snapshots","id,uid,format,root,parents,purpose,source,created_ms"),
                 (SNAPSHOT_WRITER,"snapshot_pins","uid,id,kind,binding"),
                 (SNAPSHOT_WRITER,"snapshot_mappings","uid,id,kind,identity,path,version,root"),
+                (BASELINE_WRITER,"snapshot_imports","id,uid,name,location,input,data,state,response"),
+                (BASELINE_WRITER,"snapshot_import_requests","name,request_id,id"),
+                (BASELINE_WRITER,"snapshot_projects","uid,baseline,head,revision,data"),
             ] {
                 let present = has_table(db, table)?;
                 if present != (min_writer >= version)

@@ -2,6 +2,38 @@
 
 `mpa_project snapshots JSON` 通过本机管理套接字调用 `POST /api/v1/snapshots`。旧项目可先试采集和还原。现有 Hub、分支、工单领取方式均保持不变。操作不会在原目录运行 `git add`、提交或检出。旧命令 `new --snapshot` 仍可能改动原仓库，请勿把它用作只读采集。
 
+## 从目录或提交新建项目
+
+在新名称下预览导入。空目录也可以使用。指定的路径可包含空格，以下示例通过 `jq` 读取摘要。
+
+```sh
+preview=$(mpa init --snapshot-store demo "$HOME/work/sample")
+printf '%s\n' "$preview" | jq '{source,paths,excluded,issues,digest}'
+```
+
+检查清单，确保 `issues` 为空、`digest` 有值且没有敏感文件。确认本次输入后执行下列命令。
+
+```sh
+digest=$(printf '%s\n' "$preview" | jq -er .digest)
+mpa init --snapshot-store demo "$HOME/work/sample" --confirm "$digest"
+mpa_project status --name demo
+mpa -p demo status
+```
+
+如需以 Git 某次提交为基线，可以执行以下预览。核对后在最后一条命令末尾加 `--confirm` 和该次预览摘要。
+
+```sh
+repo="$HOME/work/repo"
+commit=$(git -C "$repo" rev-parse --verify 'HEAD^{commit}')
+mpa init --snapshot-store app "$repo" --commit "$commit"
+```
+
+- 省略 `--commit` 时读取目录中实际存在的文件，包括未跟踪和部分已忽略文件。普通目录导入不会创建 `.git`。内嵌裸库和版本库元数据排除在目录采集外。
+- 指定提交时使用完整小写 SHA-1 或 SHA-256。直接读对象，不检出或改写索引，不执行工作树过滤器，也不自动获取缺失对象。支持独立的 `.git` 目录和裸库，裸库必须给出提交。链接工作树、外部对象池与子模块等无法安全读取的来源须先整理。LFS 指针按提交中的原始字节保存。预览的 `working_changes` 按文件内容和约定元数据对照工作目录与指定提交，`working_issues` 列出比对问题。两项均不进入指定提交的基线，也不代表暂存区状态。
+- 确认时重新核对项目名、来源身份、版本、根摘要和排除项。写入后先读回并实际还原，成功才在同一事务发布项目、基线、保留关系和回执。回执含项目实例 `uid` 和 `snapshot.id`。该模式不创建 Hub，当前启用本地工单队列，自动执行和常驻雇用暂不开放。项目内可运行 `mpa status`，多项目共用目录时请显式指定项目名。
+- 连接中断可重放原命令。默认请求 ID 为 `baseline-<digest>`，也可在确认时用 `--request-id ID` 指定。相同项目和输入的重试返回同一回执。已用 ID 永久绑定原操作。删除后若有意重建相同项目，请重新核对预览并指定新 ID。
+- 启动时若已固定的对象可完整还原，就补登记原项目。其他中断保留预约。可查询 `pending_imports`，恢复原输入后重试。放弃时按该项的 `snapshot.id` 调用 `cancel_import`，释放名称和路径，保留隔离记录。取消不能撤回已完成的导入。
+
 ## 在已登记项目上试用
 
 先停止向工程写入的进程，核对预览。以下示例使用 `jq` 取出返回字段。
@@ -33,6 +65,10 @@ mpa_project snapshots "$(jq -nc --arg id "$id" '{
 
 | action | 其余参数 | 结果 |
 | --- | --- | --- |
+| `preview_import` | 绝对目录 `location`，可选 `commit` | 只读预览来源、清单、排除项、问题及确认摘要 |
+| `import` | 原预览参数及 `digest`、`request_id` | 建立新项目，返回已核验的基线和回执 |
+| `pending_imports` | 无 | 该项目名尚未完成的导入 |
+| `cancel_import` | `id` | 取消该项目名及 ID 对应的未完成导入 |
 | `preview` | 无 | 项目 `uid`、目录身份、路径清单、排除项、问题清单、根摘要 |
 | `capture` | `uid`、`expected_root`、`request_id`，可选 `parents` 数组 | 独立 ID、格式、根摘要、父快照、用途、来源、时间。同请求参数变动会被拒绝 |
 | `list` | 可选 `after` | 每页最多 100 条记录，含状态和保留原因。把非空 `next` 作为下次的 `after` |
@@ -53,7 +89,7 @@ mpa_project snapshots "$(jq -nc --arg id "$id" '{
 
 ## 持久化和恢复
 
-状态库最低写版本升至 7。快照记录和保留关系与工单共用 SQLite。每个项目实例在受管数据目录使用独立的 `snapshots/<uid>.git`，不接受远端、外部对象池或用户配置。Git 仅用作本地对象索引。相同内容可以产生多个 ID，复用文件和目录对象。采集或合并成功只表示快照已经登记，不改变工单验收、正式版本及外部交付状态。
+状态库最低写版本升至 8。快照记录和保留关系与工单共用 SQLite。每个项目实例在受管数据目录使用独立的 `snapshots/<uid>.git`，不接受远端、外部对象池或用户配置。Git 仅用作本地对象索引。相同内容可以产生多个 ID，复用文件和目录对象。采集或合并成功只表示快照已经登记，不改变工单验收、正式版本及外部交付状态。
 
 1. 先登记请求、参数摘要、操作 ID 和预期记录。操作 ID 同时用作快照 ID。随后写入对象、固定独立引用并刷盘。读回校验后，在同一事务登记不可变记录、映射及保留原因，提交后发送变化通知。
 2. 重启时检查未完成记录。若引用和内容完整，按原意图补登记。否则隔离为 `quarantined`，保留现场。可修复存储后重放完全相同的原请求。已完成的快照缺失时，须从配套备份恢复。切勿以当前目录或另一版本代替。
@@ -66,6 +102,7 @@ mpa_project snapshots "$(jq -nc --arg id "$id" '{
 cargo build --locked --release --bins
 python3 -B tests/snapshot_trial/daemon.py --small
 python3 -B tests/snapshot_trial/daemon.py
+python3 -B tests/snapshot_trial/daemon.py --snapshot-project
 ```
 
 [守护进程样本](../tests/snapshot_trial/daemon.py)使用一次性 HOME 和本机进程。万文件样本与原 Python 试验的四个根摘要逐一相同。四路还原及回收后保留版本均由独立实现逐路径校验。耗时包含 CLI 通信和守护进程内部校验，单独预览不计入采集。磁盘净新增统计私有库与还原副本。中断、隔离和迁移用例见[控制面测试](../tests/control_plane/snapshots.rs)与[存储测试](../tests/storage_preflight.rs)。
@@ -97,3 +134,5 @@ Linux、Git 2.53.0，本机临时文件系统，单次观测。下表的分配�
 | 二进制改写 4 KiB | 730.0 | 8,410,148 | 19,492,864 |
 | 整体替换 8 MiB | 727.6 | 8,407,392 | 27,959,296 |
 | 回收中间两版 | 465.6 | −8,362,979 | 19,365,888 |
+
+在同一持久磁盘上增加 `--snapshot-project` 复跑两次。万文件目录首次确认分别用时 5.28 秒和 5.34 秒，包含导入前重扫及登记前的完整还原核验。修改三处净增 42,344 字节，四份并发还原分别耗时 4.90 秒和 5.02 秒。基线重放回执相同，四次目录摘要均与对照实现一致，回收后基线与最后版本仍能还原。另在对象写入前、写入引用后和读回对象后分别发出 `SIGKILL`。重启及重试都只创建一个项目，沿用预约时的两个 ID，写入前中断并改动来源时拒绝原确认。导入中断、取消和仓库隔离用例见[导入测试](../tests/control_plane/snapshot_import.rs)。

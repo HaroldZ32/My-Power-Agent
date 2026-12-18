@@ -398,7 +398,11 @@ async fn cmd_status(global: &GlobalCliOptions, args: &[String]) -> Result<(), St
     println!("Status:  {}", p.status);
     println!("Leader:  {}", p.leader_id.as_deref().unwrap_or("-"));
     println!("Origin:  {}", p.location);
-    println!("Hub Git: {}", p.hub_git_path);
+    if let Some(id) = &p.snapshot_id {
+        println!("Snapshot: {id}");
+    } else {
+        println!("Hub Git: {}", p.hub_git_path);
+    }
     println!("Pending Questions: {}", p.pending_questions);
     println!(
         "Active Subagents: {} | Active Exec Jobs: {} | Git Grants: {}",
