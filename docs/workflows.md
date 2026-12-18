@@ -49,6 +49,23 @@ mpa_project director '{"action":"projects","agent":"71"}'
 mpa_project director '{"action":"inbox","project":"demo"}'
 ```
 
+## 核对 Git 成果
+
+旧的 `mpa_project apply --name demo --branch mpa/agent-71` 只指定了来源分支。它没有固定来源提交、目标仓库、完整目标引用和预期旧提交。升级后客户端会在本地拒绝此命令。旧客户端向新服务发送同类请求时，无可用授权返回 `git_grant_required`，有旧授权仍会收到 HTTP 409 和 `git_apply_target_required`。拒绝不会消耗授权。重新授予 `--grant-git-once` 或 `--grant-git-branch` 也无法补足这些字段。
+
+成果仍保存在项目的 Hub。运行 `mpa_project status --name demo` 查找 `Hub Git`，从工单证据核对获准的完整提交。在原项目以外的新目录检查它，避免切换或修改当前工作区。下面的示例只在副本里创建交付分支。
+
+```bash
+hub=/absolute/path/to/workspaces/demo/hub.git
+approved=替换为已核对的完整提交哈希
+review=$(mktemp -d) &&
+git clone --no-local --no-checkout -- "$hub" "$review" &&
+test "$(git -C "$review" rev-parse --verify --end-of-options "$approved^{commit}")" = "$approved" &&
+git -C "$review" switch -c delivery/demo "$approved"
+```
+
+将结果合入原仓库前，还需人工核对目标分支及其当前提交。请在删除项目之前保留需要的副本。初始化是另一项操作，`mpa_project new` 遇到普通目录会初始化 Git 并提交，显式指定 `--snapshot` 还可能在原仓库暂存并提交本地修改。
+
 ## 工单操作
 
 `mpa_project work --name demo JSON` 等价于向 `/api/v1/projects/demo/work` 发 POST 请求。写入传入列表顶部的 `version` 和自己生成的唯一 `request_id`。领取和收尾也会变更版本。断线时原样重试，改动请求内容要换 ID。遇到 `stale_work_version` 时先刷新并核对目标。保留前缀 `internal:` 供守护进程使用。

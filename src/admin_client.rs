@@ -821,10 +821,10 @@ impl AdminClient {
         parse_value(val["project"].clone())
     }
 
-    pub async fn apply_project_branch(&self, name: &str, branch: &str) -> Result<Value, String> {
-        let path = format!("/api/v1/projects/{}/apply", url_encode(name));
-        self.request_json(Method::POST, &path, Some(json!({ "branch": branch })))
-            .await
+    /// Do not send a branch-only write to an older, potentially unsafe daemon.
+    pub async fn apply_project_branch(&self, _name: &str, branch: &str) -> Result<Value, String> {
+        crate::orchestrator::validate_git_branch_name(branch)?;
+        Err(crate::orchestrator::GIT_APPLY_GUIDANCE.into())
     }
 
     pub async fn send_project_message(

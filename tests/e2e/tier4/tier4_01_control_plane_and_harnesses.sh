@@ -824,10 +824,11 @@ _t4_run_single_harness_team() {
   fi
 
   mpa_project answer --name "$proj" --qid "$qid" --grant-git-once "Approved for merge to ZZZ"
-  mpa_project apply --name "$proj" --branch "mpa/agent-2"
-
-  e2e_assert_contains "$(cat "$zzz/src/lib.js")" "subtract" "ZZZ src/lib.js updated via apply"
-  "$zzz/test.sh"
+  e2e_assert_unbound_apply_rejected "$zzz" "$proj" mpa/agent-2
+  local review="$E2E_REPOS_DIR/review"
+  git clone --no-local -q --single-branch -b mpa/agent-2 "$MPA_DATA_DIR/workspaces/$proj/hub.git" "$review"
+  e2e_assert_contains "$(cat "$review/src/lib.js")" "subtract" "team result in isolated checkout"
+  (cd "$review" && ./test.sh)
 
   # Ensure zero AGENTS.md files leaked into ZZZ or managed workspaces (critical for agy)
   local leaked_agents_md
@@ -997,7 +998,7 @@ PYEOF
   wait "$sse_pid"
   e2e_assert_contains "$(cat "$sse_log")" "question_answered" "SSE stream received question_answered event"
 
-  # 7. hub.git commit/push -> apply to ZZZ -> single-use grant consumed
+  # 7. Hub commits remain isolated from ZZZ, even with a legacy grant.
   git -C "$ws1" config user.name "Agent 1"
   git -C "$ws1" config user.email "agent1@example.local"
   git -C "$ws1" config commit.gpgsign false
@@ -1007,8 +1008,8 @@ PYEOF
   git -C "$ws1" push -q origin mpa/agent-1
 
   [[ ! -e "$zzz/feature.txt" ]] || { echo "ZZZ mutated before apply" >&2; return 1; }
-  mpa_project apply --name sc01 --branch mpa/agent-1
-  e2e_assert_eq "$(cat "$zzz/feature.txt")" "sc01-feature-content" "ZZZ received feature.txt after apply"
+  e2e_assert_unbound_apply_rejected "$zzz" sc01 mpa/agent-1
+  e2e_assert_eq "$(git -C "$MPA_DATA_DIR/workspaces/sc01/hub.git" show refs/heads/mpa/agent-1:feature.txt)" "sc01-feature-content" "hub retained feature.txt"
 
   printf 'sc01-second-commit\n' > "$ws1/feature2.txt"
   git -C "$ws1" add feature2.txt
@@ -1188,10 +1189,11 @@ print(len([q for q in (items or []) if str(q.get("status","pending")).lower() ==
   e2e_assert_eq "$q_count" "1" "only Leader 1 submits synthesized ask_human question"
 
   mpa_project answer --name sc06 --qid "$qid" --grant-git-once "Approved cross-harness merge"
-  mpa_project apply --name sc06 --branch mpa/agent-3
-
-  e2e_assert_contains "$(cat "$zzz/src/lib.js")" "subtract" "ZZZ src/lib.js updated by cross-harness team"
-  "$zzz/test.sh"
+  e2e_assert_unbound_apply_rejected "$zzz" sc06 mpa/agent-3
+  local review="$E2E_REPOS_DIR/review"
+  git clone --no-local -q --single-branch -b mpa/agent-3 "$MPA_DATA_DIR/workspaces/sc06/hub.git" "$review"
+  e2e_assert_contains "$(cat "$review/src/lib.js")" "subtract" "team result in isolated checkout"
+  (cd "$review" && ./test.sh)
 
   local leaked_agents_md
   leaked_agents_md="$(find "$zzz" "${MPA_DATA_DIR}/workspaces/sc06" -name "AGENTS.md" 2>/dev/null || true)"
@@ -1206,10 +1208,10 @@ print(len([q for q in (items or []) if str(q.get("status","pending")).lower() ==
 }
 
 e2e_register_test "T4-SC-01" "4" "F03,F04,F05,F06,F07,F08,F11" "t4_sc_01" "Full non-LLM control plane lifecycle, git grants, fire/kill guards, and MemOS continuity"
-e2e_register_test "T4-SC-02" "4" "F02,F10,F11,F12,F13,F15" "t4_sc_02" "Live single-harness Pi multi-agent team task merged to ZZZ"
-e2e_register_test "T4-SC-03" "4" "F02,F10,F11,F12,F13,F15" "t4_sc_03" "Live single-harness DSH multi-agent team task merged to ZZZ"
-e2e_register_test "T4-SC-04" "4" "F02,F10,F11,F12,F13,F16" "t4_sc_04" "Live single-harness AGY multi-agent team task merged to ZZZ"
-e2e_register_test "T4-SC-05" "4" "F02,F10,F11,F12,F13,F16" "t4_sc_05" "Live single-harness Codex multi-agent team task merged to ZZZ"
+e2e_register_test "T4-SC-02" "4" "F02,F10,F11,F12,F13,F15" "t4_sc_02" "Live single-harness Pi multi-agent team task verified in an isolated clone"
+e2e_register_test "T4-SC-03" "4" "F02,F10,F11,F12,F13,F15" "t4_sc_03" "Live single-harness DSH multi-agent team task verified in an isolated clone"
+e2e_register_test "T4-SC-04" "4" "F02,F10,F11,F12,F13,F16" "t4_sc_04" "Live single-harness AGY multi-agent team task verified in an isolated clone"
+e2e_register_test "T4-SC-05" "4" "F02,F10,F11,F12,F13,F16" "t4_sc_05" "Live single-harness Codex multi-agent team task verified in an isolated clone"
 e2e_register_test "T4-SC-06" "4" "F04,F05,F13,F15,F16,F17" "t4_sc_06" "Cross-harness multi-agent collaboration with cold-start meeting and Leader escalation"
 
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then

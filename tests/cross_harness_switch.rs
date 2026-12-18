@@ -1602,7 +1602,7 @@ async fn cross_harness_collaboration_meeting_ask_human_grant_and_apply_to_zzz() 
         .await;
     assert_eq!(peer_ask["ok"], false, "non-leader ask_human must fail");
 
-    // Leader requests merge via mpa_git_request_merge -> human grants once -> apply merges to ZZZ.
+    // A human answers the Leader, but grants no specific destination.
     let req_merge =
         h.cp.mpa_git_request_merge(
             "1",
@@ -1625,11 +1625,12 @@ async fn cross_harness_collaboration_meeting_ask_human_grant_and_apply_to_zzz() 
     .await
     .unwrap();
 
-    let applied =
+    let refused =
         h.cp.apply_project_branch("proj-collab", "mpa/agent-1")
             .await
-            .unwrap();
-    assert_eq!(applied["applied"], true);
+            .unwrap_err();
+    assert_eq!(refused.code(), "git_apply_target_required");
+    let leader = &workspaces["1"];
 
     for (f, expected) in [
         ("lead1_codex.txt", "from codex leader\n"),
@@ -1638,21 +1639,16 @@ async fn cross_harness_collaboration_meeting_ask_human_grant_and_apply_to_zzz() 
         ("peer3_pi.txt", "from peer3 pi\n"),
         ("peer4_dsh.txt", "from peer4 dsh\n"),
     ] {
+        assert!(!h.ws.repo_dir().join(f).exists());
         assert_eq!(
-            fs::read_to_string(h.ws.repo_dir().join(f)).unwrap(),
+            fs::read_to_string(leader.join(f)).unwrap(),
             expected,
-            "missing merged file {f} in ZZZ"
+            "missing merged file {f}"
         );
     }
-    let zzz_log = repo_git_log(&h.ws.repo_dir(), Some(10), None, None).unwrap();
-    assert!(zzz_log.to_string().contains("feat: leader"));
-
-    // Once-grant is consumed -> second apply must fail with git_grant_required.
-    let second_apply =
-        h.cp.apply_project_branch("proj-collab", "mpa/agent-1")
-            .await
-            .unwrap_err();
-    assert_eq!(second_apply.code(), "git_grant_required");
+    let log = repo_git_log(leader, Some(10), None, None).unwrap();
+    assert!(log.to_string().contains("feat: leader"));
+    assert!(!h.cp.list_git_grants("proj-collab").await.unwrap()[0].used);
 
     h.shutdown().await;
 }

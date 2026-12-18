@@ -936,10 +936,9 @@ print(qid)
 ' "$ask_out")"
 
   "$E2E_BIN_DIR/mpa_project" answer --name p1 --qid "$qid" "Approved" --grant-git-once
-  "$E2E_BIN_DIR/mpa_project" apply --name p1 --branch mpa/agent-1
-
-  [[ -f "$zzz/src/feat.js" ]] || { echo "Expected $zzz/src/feat.js after apply" >&2; return 1; }
-  e2e_assert_eq "$(cat "$zzz/src/feat.js")" "export const feat = 42;" "ZZZ receives applied commit content"
+  e2e_assert_unbound_apply_rejected "$zzz" p1 mpa/agent-1
+  [[ ! -e "$zzz/src/feat.js" ]] || return 1
+  e2e_assert_eq "$(git -C "$(_t1_hub_dir p1)" show refs/heads/mpa/agent-1:src/feat.js)" "export const feat = 42;" "hub retains the submitted commit"
 
   "$E2E_BIN_DIR/mpa_agent" fire --id 1 --force
   "$E2E_BIN_DIR/mpa_project" delete --name p1
@@ -1239,7 +1238,7 @@ e2e_register_test "T1-F07-01" "1" "F07" "test_t1_f07_01" "mpa_project new, list,
 e2e_register_test "T1-F07-02" "1" "F07" "test_t1_f07_02" "mpa_project set-leader transfers project leadership cleanly"
 e2e_register_test "T1-F07-03" "1" "F07" "test_t1_f07_03" "mpa_project pause, resume, and abort transition status and emit SSE events"
 e2e_register_test "T1-F07-04" "1" "F07" "test_t1_f07_04" "mpa_project watch, send, questions, and answer complete human Q&A loop"
-e2e_register_test "T1-F07-05" "1" "F07" "test_t1_f07_05" "mpa_project apply merges granted branch into ZZZ and delete removes project"
+e2e_register_test "T1-F07-05" "1" "F07" "test_t1_f07_05" "legacy apply leaves the submitted commit in the hub and delete removes project"
 
 e2e_register_test "T1-F08-01" "1" "F08" "test_t1_f08_01" "mpa_agent spawn, list, and status create 0600 credentials and report idle agent"
 e2e_register_test "T1-F08-02" "1" "F08" "test_t1_f08_02" "mpa_agent hire --harness dsh binds project, worktree, and session nonce"

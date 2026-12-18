@@ -2156,6 +2156,17 @@ async fn http_and_uds_rest_control_plane_bearer_auth_and_full_lifecycle() {
         .director(json!({"action":"pair","project":"proj-rest","label":"other"}))
         .await
         .is_err());
+    let denied = reqwest::Client::new()
+        .post(format!(
+            "{}/api/v1/projects/proj-rest/apply",
+            daemon.http_url.trim_end_matches('/')
+        ))
+        .bearer_auth(paired["token"].as_str().unwrap())
+        .json(&json!({"branch":"mpa/agent-1"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(denied.status(), 401);
     unix.director(json!({"action":"unpair","project":"proj-rest","label":"tablet"}))
         .await
         .unwrap();
@@ -2330,19 +2341,31 @@ async fn http_and_uds_rest_control_plane_bearer_auth_and_full_lifecycle() {
         .unwrap()
         .success());
 
-    let applied = http
-        .apply_project_branch("proj-rest", "mpa/agent-1")
+    // An old client posting a moving branch must be stopped on the server.
+    let url = format!(
+        "{}/api/v1/projects/proj-rest/apply",
+        daemon.http_url.trim_end_matches('/')
+    );
+    let response = reqwest::Client::new()
+        .post(&url)
+        .bearer_auth(&daemon.token)
+        .json(&json!({"branch":"mpa/agent-1"}))
+        .send()
         .await
         .unwrap();
-    assert_eq!(applied["applied"], true);
-    assert_eq!(
-        fs::read_to_string(repo.join("api_file.txt")).unwrap(),
-        "from api\n"
-    );
+    assert_eq!(response.status(), 409);
+    let err: Value = response.json().await.unwrap();
+    assert_eq!(err["error"], "git_apply_target_required");
+    assert!(err["message"]
+        .as_str()
+        .unwrap()
+        .contains("mpa_project status"));
+    assert!(!repo.join("api_file.txt").exists());
 
     let detail = http.get_project_detail("proj-rest").await.unwrap();
     assert_eq!(detail.project.members.len(), 2);
     assert_eq!(detail.git_grants.len(), 1);
+    assert!(!detail.git_grants[0].used);
 
     // 8. Leader handoff, fire & kill guards, delete guards
     let handed = http.set_project_leader("proj-rest", "2").await.unwrap();
@@ -2763,6 +2786,16 @@ async fn compiled_mpa_project_and_mpa_agent_cli_e2e() {
         String::from_utf8_lossy(&new_snap.stderr)
     );
 
+    assert!(String::from_utf8_lossy(&new_snap.stderr).contains("may stage and commit"));
+    let committed = Command::new("git")
+        .arg("-C")
+        .arg(&repo)
+        .args(["show", "HEAD:dirty.txt"])
+        .output()
+        .unwrap();
+    assert!(committed.status.success());
+    assert_eq!(committed.stdout, b"uncommitted\n");
+
     // 3. Hire 1 (leader) & 2 (peer), seed memory files for purge check later
     let hire1 = run_cli_cmd(
         MPA_AGENT_BIN,
@@ -2945,7 +2978,7 @@ async fn compiled_mpa_project_and_mpa_agent_cli_e2e() {
     assert_eq!(ans_json["question"]["answer_text"], "Approved merge");
     assert_eq!(ans_json["git_grant"]["scope"], "once");
 
-    // Agent 1 commits & pushes cli.txt, then `mpa_project apply` merges it to origin repo
+    // A legacy grant cannot authorize a commit pushed after approval.
     fs::write(ws1_path.join("cli.txt"), "cli work\n").unwrap();
     assert!(Command::new("git")
         .arg("-C")
@@ -2984,15 +3017,9 @@ async fn compiled_mpa_project_and_mpa_agent_cli_e2e() {
         &ws.data_dir(),
         &["apply", "--name", "cli-proj", "--branch", "mpa/agent-1"],
     );
-    assert!(
-        apply_out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&apply_out.stderr)
-    );
-    assert_eq!(
-        fs::read_to_string(repo.join("cli.txt")).unwrap(),
-        "cli work\n"
-    );
+    assert!(!apply_out.status.success());
+    assert!(String::from_utf8_lossy(&apply_out.stderr).contains("git_apply_target_required"));
+    assert!(!repo.join("cli.txt").exists());
 
     // 6. mpa_agent list, status, switch, restart, logs
     for args in [
@@ -3814,23 +3841,32 @@ async fn m3_2_git_hub_isolation_grants_apply_and_conflict_abort() {
     .await
     .unwrap();
 
-    // First apply succeeds and consumes the once-grant
-    let applied1 =
+    // Refusal must neither consume the grant nor emit a success event.
+    let mut events = h.cp.subscribe_events();
+    let refused =
         h.cp.apply_project_branch("proj-grants", "mpa/agent-1")
             .await
+            .unwrap_err();
+    assert_eq!(refused.code(), "git_apply_target_required");
+    assert!(matches!(
+        events.try_recv(),
+        Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+    ));
+    assert!(!repo.join("a1.txt").exists());
+    assert!(!h.cp.list_git_grants("proj-grants").await.unwrap()[0].used);
+    let consumed =
+        h.cp.consume_git_grant("proj-grants", "apply", Some("mpa/agent-1"))
+            .await
             .unwrap();
-    assert_eq!(applied1["applied"], true);
-    assert_eq!(applied1["grant"]["used"], true);
-    assert_eq!(fs::read_to_string(repo.join("a1.txt")).unwrap(), "one\n");
+    assert_eq!(consumed["grant"]["used"], true);
 
-    // Second apply fails because once-grant was consumed
     let second_err =
         h.cp.apply_project_branch("proj-grants", "mpa/agent-1")
             .await
             .unwrap_err();
     assert_eq!(second_err.code(), "git_grant_required");
 
-    // 4. Branch-scoped grant allows matching branch repeatedly and rejects mismatched branch
+    // 4. A branch grant can match the source but cannot specify a destination.
     let req2 =
         h.cp.mpa_git_request_merge("1", Some("mpa/agent-2"), "Apply agent 2", false, None)
             .await
@@ -3852,15 +3888,21 @@ async fn m3_2_git_hub_isolation_grants_apply_and_conflict_abort() {
             .unwrap_err();
     assert_eq!(mismatch_err.code(), "git_grant_required");
 
-    let applied2 =
-        h.cp.apply_project_branch("proj-grants", "mpa/agent-2")
+    let granted =
+        h.cp.check_git_grant("proj-grants", "apply", Some("mpa/agent-2"))
             .await
             .unwrap();
-    assert_eq!(applied2["applied"], true);
-    assert_eq!(applied2["grant"]["scope"], "branch");
-    assert_eq!(fs::read_to_string(repo.join("a2.txt")).unwrap(), "two\n");
+    assert_eq!(granted["grant"]["scope"], "branch");
+    assert_eq!(
+        h.cp.apply_project_branch("proj-grants", "mpa/agent-2")
+            .await
+            .unwrap_err()
+            .code(),
+        "git_apply_target_required"
+    );
+    assert!(!repo.join("a2.txt").exists());
 
-    // Branch grant remains reusable on subsequent commits to mpa/agent-2
+    // The same mutable branch must not authorize a subsequent commit.
     fs::write(hire2.workspace_path.join("a2_v2.txt"), "two-v2\n").unwrap();
     assert!(Command::new("git")
         .arg("-C")
@@ -3889,17 +3931,16 @@ async fn m3_2_git_hub_isolation_grants_apply_and_conflict_abort() {
     h.cp.mpa_git_sync("2", GitSyncAction::Push, None)
         .await
         .unwrap();
-    let applied2_again =
+    assert_eq!(
         h.cp.apply_project_branch("proj-grants", "mpa/agent-2")
             .await
-            .unwrap();
-    assert_eq!(applied2_again["applied"], true);
-    assert_eq!(
-        fs::read_to_string(repo.join("a2_v2.txt")).unwrap(),
-        "two-v2\n"
+            .unwrap_err()
+            .code(),
+        "git_apply_target_required"
     );
+    assert!(!repo.join("a2_v2.txt").exists());
 
-    // 5. Conflict during apply runs git merge --abort leaving ZZZ clean and does NOT consume once grant
+    // 5. A conflicting change must never start a merge in the user's repository.
     fs::write(repo.join("README.md"), "origin conflict edit\n").unwrap();
     assert!(Command::new("git")
         .arg("-C")
@@ -3984,10 +4025,7 @@ async fn m3_2_git_hub_isolation_grants_apply_and_conflict_abort() {
         h.cp.apply_project_branch("proj-grants", "mpa/agent-1")
             .await
             .unwrap_err();
-    assert!(
-        conflict_err.to_string().contains("aborted"),
-        "{conflict_err}"
-    );
+    assert_eq!(conflict_err.code(), "git_apply_target_required");
     let merge_head_out = Command::new("git")
         .arg("-C")
         .arg(&repo)
@@ -4402,4 +4440,176 @@ async fn non_leader_peer_cannot_consume_leader_git_grant() {
     assert_eq!(leader_consume["ok"], true, "{leader_consume}");
     assert_eq!(leader_consume["consumed"], true, "{leader_consume}");
     assert_eq!(leader_consume["grant"]["used"], true, "{leader_consume}");
+}
+
+#[tokio::test]
+async fn legacy_apply_rejects_switched_checkout_without_touching_user_state() {
+    let h = InProcessHarness::new("apply-target", 16);
+    let repo = h._ws.repo_dir("app");
+    let git = |dir: &Path, args: &[&str]| {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args([
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@local",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
+    git(&repo, &["init", "-b", "develop"]);
+    git(&repo, &["add", "README.md"]);
+    git(&repo, &["commit", "-m", "base"]);
+    git(&repo, &["remote", "add", "origin", "../external.git"]);
+    let project = h.cp.create_project("app", &repo, false).await.unwrap();
+    let hub = Path::new(&project.hub_git_path);
+    let branch = "mpa/delivery";
+    let publish = |label: &str| {
+        let parent = git(hub, &["rev-parse", branch]);
+        let commit = git(
+            hub,
+            &["commit-tree", "HEAD^{tree}", "-p", &parent, "-m", label],
+        );
+        git(
+            hub,
+            &["update-ref", "refs/heads/mpa/delivery", &commit, &parent],
+        );
+        commit
+    };
+    git(hub, &["branch", branch, "develop"]);
+    let approved = publish("A");
+    h.cp.create_git_grant("grant-A", "app", "once", Some(branch), "apply", None)
+        .await
+        .unwrap();
+
+    git(&repo, &["checkout", "-b", "unrelated"]);
+    fs::write(repo.join(".git/FETCH_HEAD"), "user fetch\n").unwrap();
+    let snapshot = || {
+        let mut state = BTreeMap::new();
+        for file in [
+            ".git/HEAD",
+            ".git/config",
+            ".git/index",
+            ".git/FETCH_HEAD",
+            ".git/MERGE_HEAD",
+            "README.md",
+            "notes",
+        ] {
+            state.insert(file, fs::read(repo.join(file)).ok());
+        }
+        state.insert("refs", Some(git(&repo, &["for-each-ref"]).into_bytes()));
+        state
+    };
+    for case in [
+        "switched",
+        "dirty",
+        "advanced-source",
+        "advanced-target",
+        "detached",
+        "replaced",
+    ] {
+        match case {
+            "switched" => {}
+            "dirty" => {
+                fs::write(repo.join("README.md"), "staged").unwrap();
+                git(&repo, &["add", "README.md"]);
+                fs::write(repo.join("README.md"), "unstaged").unwrap();
+                fs::write(repo.join("notes"), "untracked").unwrap();
+            }
+            "advanced-source" => {
+                git(&repo, &["add", "notes"]);
+                git(&repo, &["commit", "-am", "user edits"]);
+                git(&repo, &["checkout", "develop"]);
+                assert_ne!(publish("B"), approved);
+            }
+            "advanced-target" => {
+                git(hub, &["update-ref", "refs/heads/mpa/delivery", &approved]);
+                git(&repo, &["commit", "--allow-empty", "-m", "advance develop"]);
+            }
+            "detached" => {
+                git(&repo, &["checkout", "--detach", "HEAD"]);
+            }
+            "replaced" => {
+                fs::rename(&repo, repo.with_extension("old")).unwrap();
+                fs::create_dir(&repo).unwrap();
+                git(&repo, &["init", "-b", "develop"]);
+                git(&repo, &["commit", "--allow-empty", "-m", "replacement"]);
+            }
+            _ => unreachable!(),
+        }
+        let before = snapshot();
+        let result = h.cp.apply_project_branch("app", branch).await;
+        assert_eq!(snapshot(), before, "unexpected write in {case}");
+        assert_eq!(
+            result.unwrap_err().code(),
+            "git_apply_target_required",
+            "{case}"
+        );
+        assert!(!h.cp.list_git_grants("app").await.unwrap()[0].used);
+    }
+
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    h.jobs
+        .send(WorkerJob {
+            kind: WorkerOp::Control(ControlCommand::RevokeGitGrant {
+                project_name: "app".into(),
+                grant_id: "grant-A".into(),
+            }),
+            response: tx,
+        })
+        .await
+        .unwrap();
+    assert!(matches!(rx.await.unwrap(), WorkerReply::Control(Ok(_))));
+    let before = snapshot();
+    assert_eq!(
+        h.cp.apply_project_branch("app", branch)
+            .await
+            .unwrap_err()
+            .code(),
+        "git_grant_required"
+    );
+    h.cp.create_git_grant("grant-B", "app", "once", Some(branch), "apply", None)
+        .await
+        .unwrap();
+    h.cp.delete_project("app", false).await.unwrap();
+    h.cp.create_project("app", &repo, false).await.unwrap();
+    assert!(h.cp.list_git_grants("app").await.unwrap().is_empty());
+    assert_eq!(
+        h.cp.apply_project_branch("app", branch)
+            .await
+            .unwrap_err()
+            .code(),
+        "git_grant_required"
+    );
+    assert_eq!(snapshot(), before);
+}
+
+#[tokio::test]
+async fn legacy_apply_client_never_posts_to_an_old_daemon() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let client = AdminClient::connect_http(&endpoint, None).unwrap();
+    let result = tokio::time::timeout(
+        Duration::from_secs(1),
+        client.apply_project_branch("app", "mpa/agent-1"),
+    )
+    .await
+    .unwrap();
+    assert!(result.unwrap_err().contains("git_apply_target_required"));
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
 }

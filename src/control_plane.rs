@@ -2,11 +2,11 @@ use crate::memory::config::ensure_private_dir;
 use crate::memory::service::{FireSummary, HireContextSummary, MemoryService};
 use crate::memory::store::MemoryError;
 use crate::orchestrator::{
-    apply_hub_branch_to_origin, check_agent_fire_git_safety, clone_agent_workspace,
-    ensure_harness_binary_available, ensure_project_git_ready, git_workspace_status, init_bare_hub,
-    repo_git_log, repo_git_status, repo_tree, sync_agent_with_hub, validate_git_branch_name,
-    GitDetailedStatus, GitSyncAction, GitSyncResult, HarnessKind, HireLaunchContext, ManagedPaths,
-    OrchestratorState,
+    check_agent_fire_git_safety, clone_agent_workspace, ensure_harness_binary_available,
+    ensure_project_git_ready, git_workspace_status, init_bare_hub, repo_git_log, repo_git_status,
+    repo_tree, sync_agent_with_hub, validate_git_branch_name, GitDetailedStatus, GitSyncAction,
+    GitSyncResult, HarnessKind, HireLaunchContext, ManagedPaths, OrchestratorState,
+    GIT_APPLY_GUIDANCE, GIT_APPLY_TARGET_REQUIRED,
 };
 use crate::store::{
     mint_random_hex, sha256_bytes, validate_ai_agent_id, validate_project_name, AgentRecord,
@@ -117,6 +117,9 @@ pub enum ControlError {
 impl fmt::Display for ControlError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Conflict(code) if code == GIT_APPLY_TARGET_REQUIRED => {
+                f.write_str(GIT_APPLY_GUIDANCE)
+            }
             Self::Invalid(msg)
             | Self::Conflict(msg)
             | Self::NotFound(msg)
@@ -1472,36 +1475,8 @@ impl ControlPlaneHandle {
         if check["allowed"].as_bool() != Some(true) {
             return Err(ControlError::Conflict("git_grant_required".into()));
         }
-        let hub_git = PathBuf::from(&proj.hub_git_path);
-        let location = PathBuf::from(&proj.location);
-        let branch_owned = branch.to_owned();
-        tokio::task::spawn_blocking(move || {
-            apply_hub_branch_to_origin(&hub_git, &location, &branch_owned)
-        })
-        .await
-        .map_err(|e| ControlError::Internal(format!("git apply task failed: {e}")))?
-        .map_err(ControlError::Conflict)?;
-
-        let consumed = self
-            .consume_git_grant(project_name, "merge_to_origin", Some(branch))
-            .await?;
-        self.event_bus.publish(
-            project_name,
-            "git_branch_applied",
-            None,
-            json!({
-                "branch": branch,
-                "location": proj.location,
-                "grant": consumed["grant"],
-            }),
-        );
-        Ok(json!({
-            "applied": true,
-            "project_name": project_name,
-            "branch": branch,
-            "location": proj.location,
-            "grant": consumed["grant"],
-        }))
+        // A legacy grant authorizes no specific target. Leave it unused.
+        Err(ControlError::Conflict(GIT_APPLY_TARGET_REQUIRED.into()))
     }
 
     pub async fn mpa_git_status(&self, agent_id: &str) -> Result<MpaGitStatusReport, ControlError> {
