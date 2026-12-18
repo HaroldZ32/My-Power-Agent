@@ -170,6 +170,41 @@ mod tests {
     use axum::{routing::post, Json, Router};
 
     #[tokio::test]
+    async fn work_provider_redirect_cannot_resend_private_documents() {
+        use axum::response::Redirect;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let recorded = Arc::new(AtomicBool::new(false));
+        let observed = recorded.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let app = Router::new()
+            .route(
+                "/v1/rerank",
+                post(|| async { Redirect::temporary("/unexpected") }),
+            )
+            .route(
+                "/unexpected",
+                post(move || async move {
+                    observed.store(true, Ordering::SeqCst);
+                    Json(json!({"results":[]}))
+                }),
+            );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let config = crate::memory::config::RerankConfig {
+            enabled: true,
+            base_url,
+            model: "local".into(),
+            ..Default::default()
+        };
+        let response = crate::memory::llm::LlmClient::new()
+            .rerank(&config, "private query", &["private result".to_owned()])
+            .await;
+        server.abort();
+        assert!(response.is_err());
+        assert!(!recorded.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
     async fn work_recall_is_local_by_default_and_models_can_promote_older_results() {
         let dir = std::env::temp_dir().join(format!(
             "mpa-work-{}",

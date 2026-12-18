@@ -420,6 +420,34 @@ pub fn mask_secret(secret: &str) -> String {
     format!("{prefix}...{suffix}")
 }
 
+/// A provider key, including an unsaved one, belongs to a specific endpoint.
+pub(crate) fn set_provider_url(url: &mut String, key: &mut String, value: &str) -> bool {
+    let next = value.trim().trim_end_matches('/');
+    let changed = url.trim().trim_end_matches('/') != next;
+    if changed {
+        key.clear();
+    }
+    *url = next.to_owned();
+    changed
+}
+
+fn update_provider(
+    url: &mut String,
+    key: &mut String,
+    next_url: Option<&str>,
+    next_key: Option<&str>,
+    clear: bool,
+) {
+    if let Some(value) = next_url {
+        set_provider_url(url, key, value);
+    }
+    if clear {
+        key.clear();
+    } else if let Some(value) = next_key.map(str::trim).filter(|k| !k.is_empty()) {
+        *key = value.to_owned();
+    }
+}
+
 impl MemoryConfig {
     /// Resolve the active persistent memory storage directory.
     /// Precedence: CLI `--memory-dir` > `AGENT_MEMORY_DIR` env > `config.storage.data_dir` > `~/.local/share/my-power-agent/memory`.
@@ -491,17 +519,13 @@ impl MemoryConfig {
             if let Some(v) = &llm.provider {
                 next.llm.provider = v.trim().to_owned();
             }
-            if let Some(v) = &llm.base_url {
-                next.llm.base_url = v.trim().trim_end_matches('/').to_owned();
-            }
-            if llm.clear_api_key {
-                next.llm.api_key.clear();
-            } else if let Some(v) = &llm.api_key {
-                let trimmed = v.trim();
-                if !trimmed.is_empty() {
-                    next.llm.api_key = trimmed.to_owned();
-                }
-            }
+            update_provider(
+                &mut next.llm.base_url,
+                &mut next.llm.api_key,
+                llm.base_url.as_deref(),
+                llm.api_key.as_deref(),
+                llm.clear_api_key,
+            );
             if let Some(v) = &llm.model {
                 next.llm.model = v.trim().to_owned();
             }
@@ -522,17 +546,13 @@ impl MemoryConfig {
             if let Some(v) = &emb.provider {
                 next.embedding.provider = v.trim().to_owned();
             }
-            if let Some(v) = &emb.base_url {
-                next.embedding.base_url = v.trim().trim_end_matches('/').to_owned();
-            }
-            if emb.clear_api_key {
-                next.embedding.api_key.clear();
-            } else if let Some(v) = &emb.api_key {
-                let trimmed = v.trim();
-                if !trimmed.is_empty() {
-                    next.embedding.api_key = trimmed.to_owned();
-                }
-            }
+            update_provider(
+                &mut next.embedding.base_url,
+                &mut next.embedding.api_key,
+                emb.base_url.as_deref(),
+                emb.api_key.as_deref(),
+                emb.clear_api_key,
+            );
             if let Some(v) = &emb.model {
                 next.embedding.model = v.trim().to_owned();
             }
@@ -547,23 +567,13 @@ impl MemoryConfig {
             if let Some(v) = rank.enabled {
                 next.rerank.enabled = v;
             }
-            if let Some(v) = &rank.base_url {
-                let url = v.trim().trim_end_matches('/');
-                if url != self.rerank.base_url {
-                    next.rerank.api_key.clear();
-                }
-                next.rerank.base_url = url.to_owned();
-            }
-            if rank.clear_api_key {
-                next.rerank.api_key.clear();
-            } else if let Some(key) = rank
-                .api_key
-                .as_deref()
-                .map(str::trim)
-                .filter(|k| !k.is_empty())
-            {
-                next.rerank.api_key = key.to_owned();
-            }
+            update_provider(
+                &mut next.rerank.base_url,
+                &mut next.rerank.api_key,
+                rank.base_url.as_deref(),
+                rank.api_key.as_deref(),
+                rank.clear_api_key,
+            );
             if let Some(v) = &rank.model {
                 next.rerank.model = v.trim().to_owned();
             }
@@ -806,7 +816,36 @@ fn validate_url(field: &str, url: &str, required: bool) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{validate_agent_id_segment, validate_ai_agent_id};
+    use super::{validate_agent_id_segment, validate_ai_agent_id, MemoryConfig};
+
+    #[test]
+    fn work_provider_keys_are_scoped_to_the_configured_endpoint() {
+        let update = |params: serde_json::Value| {
+            serde_json::from_value(serde_json::json!({
+                "llm":params,"embedding":params,"rerank":params
+            }))
+            .unwrap()
+        };
+        let original = MemoryConfig::default()
+            .apply_update(&update(serde_json::json!({
+                "base_url":"http://127.0.0.1:1/v1", "api_key":"disposable"
+            })))
+            .unwrap();
+        for (endpoint, supplied, expected) in [
+            ("http://127.0.0.1:1/v1/", "", "disposable"),
+            ("http://127.0.0.1:2/v1", "", ""),
+            ("http://127.0.0.1:2/v1", "other-probe", "other-probe"),
+        ] {
+            let next = original
+                .apply_update(&update(serde_json::json!({
+                    "base_url":endpoint, "api_key":supplied
+                })))
+                .unwrap();
+            assert_eq!(next.llm.api_key, expected);
+            assert_eq!(next.embedding.api_key, expected);
+            assert_eq!(next.rerank.api_key, expected);
+        }
+    }
 
     #[test]
     fn rejects_zero_and_leading_zero_numeric_agent_ids() {

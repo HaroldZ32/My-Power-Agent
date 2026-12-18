@@ -579,7 +579,15 @@ impl ConfigForm {
         match field {
             ConfigField::StorageDataDir => self.storage_data_dir = val,
             ConfigField::LlmProvider => self.llm_provider = val,
-            ConfigField::LlmBaseUrl => self.llm_base_url = val,
+            ConfigField::LlmBaseUrl => {
+                if crate::memory::config::set_provider_url(
+                    &mut self.llm_base_url,
+                    &mut self.llm_api_key_input,
+                    &val,
+                ) {
+                    self.llm_clear_key = self.llm_api_key_set;
+                }
+            }
             ConfigField::LlmApiKey => {
                 self.llm_api_key_input = val;
                 self.llm_clear_key = false;
@@ -589,7 +597,15 @@ impl ConfigForm {
             ConfigField::LlmMaxTokens => self.llm_max_tokens = val,
             ConfigField::LlmTimeoutMs => self.llm_timeout_ms = val,
             ConfigField::EmbProvider => self.emb_provider = val,
-            ConfigField::EmbBaseUrl => self.emb_base_url = val,
+            ConfigField::EmbBaseUrl => {
+                if crate::memory::config::set_provider_url(
+                    &mut self.emb_base_url,
+                    &mut self.emb_api_key_input,
+                    &val,
+                ) {
+                    self.emb_clear_key = self.emb_api_key_set;
+                }
+            }
             ConfigField::EmbApiKey => {
                 self.emb_api_key_input = val;
                 self.emb_clear_key = false;
@@ -597,7 +613,15 @@ impl ConfigForm {
             ConfigField::EmbModel => self.emb_model = val,
             ConfigField::EmbDimensions => self.emb_dimensions = val,
             ConfigField::EmbTimeoutMs => self.emb_timeout_ms = val,
-            ConfigField::RankBaseUrl => self.rank_url = val,
+            ConfigField::RankBaseUrl => {
+                if crate::memory::config::set_provider_url(
+                    &mut self.rank_url,
+                    &mut self.rank_key_input,
+                    &val,
+                ) {
+                    self.rank_clear = self.rank_key_set;
+                }
+            }
             ConfigField::RankModel => self.rank_model = val,
             ConfigField::RankTimeoutMs => self.rank_timeout = val,
             ConfigField::RecallTimeoutMs => self.recall_timeout = val,
@@ -637,11 +661,10 @@ impl ConfigForm {
             .map_or(0, |i| (i + 1) % self.presets.len());
         let preset = &self.presets[next_idx];
         self.llm_provider = preset.id.clone();
-        self.llm_base_url = preset.base_url.clone();
         if !preset.default_llm_model.is_empty() {
             self.llm_model = preset.default_llm_model.clone();
         }
-        self.dirty = true;
+        self.set_value(ConfigField::LlmBaseUrl, preset.base_url.clone());
     }
 
     fn cycle_emb_preset(&mut self) {
@@ -655,11 +678,10 @@ impl ConfigForm {
             .map_or(0, |i| (i + 1) % self.presets.len());
         let preset = &self.presets[next_idx];
         self.emb_provider = preset.id.clone();
-        self.emb_base_url = preset.base_url.clone();
         if !preset.default_embedding_model.is_empty() {
             self.emb_model = preset.default_embedding_model.clone();
         }
-        self.dirty = true;
+        self.set_value(ConfigField::EmbBaseUrl, preset.base_url.clone());
     }
 
     fn to_update_request(&self) -> Result<ConfigUpdateRequest, String> {
@@ -2659,4 +2681,28 @@ pub async fn run_connected_tui(client: AdminClient) -> Result<(), Box<dyn std::e
 
     run_result?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn work_provider_form_does_not_move_unsaved_keys_to_a_new_url() {
+        let config = crate::memory::config::MemoryConfig::default().masked(None);
+        let mut form = ConfigForm::from_masked(&config);
+        for (url, key) in [
+            (ConfigField::LlmBaseUrl, ConfigField::LlmApiKey),
+            (ConfigField::EmbBaseUrl, ConfigField::EmbApiKey),
+            (ConfigField::RankBaseUrl, ConfigField::RankApiKey),
+        ] {
+            form.set_value(url, "http://127.0.0.1:1".into());
+            form.set_value(key, "temporary".into());
+            form.set_value(url, "http://127.0.0.1:2".into());
+        }
+        let update = form.to_update_request().unwrap();
+        assert!(update.llm.unwrap().api_key.is_none());
+        assert!(update.embedding.unwrap().api_key.is_none());
+        assert!(update.rerank.unwrap().api_key.is_none());
+    }
 }

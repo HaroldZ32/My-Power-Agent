@@ -98,6 +98,8 @@ impl Default for LlmClient {
 impl LlmClient {
     pub fn new() -> Self {
         let http = Client::builder()
+            // A 307/308 may replay a private prompt or work history to another URL.
+            .redirect(reqwest::redirect::Policy::none())
             .user_agent(concat!("agent-channel-memos/", env!("CARGO_PKG_VERSION")))
             .build()
             .expect("failed to build HTTP client");
