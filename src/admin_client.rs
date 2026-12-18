@@ -758,6 +758,25 @@ impl AdminClient {
         parse_value(val["projects"].clone())
     }
 
+    pub async fn outstanding_imports(&self) -> Result<Value, String> {
+        self.request_json(Method::GET, "/api/v1/project-imports", None)
+            .await
+    }
+
+    /// A distinct endpoint ensures an older server cannot silently ignore
+    /// the idempotency key and perform a second initialization.
+    pub async fn import_project(
+        &self,
+        request: &crate::store::ImportRequest,
+    ) -> Result<Value, String> {
+        self.request_json(
+            Method::POST,
+            "/api/v1/project-imports",
+            Some(json!(request)),
+        )
+        .await
+    }
+
     pub async fn create_project(
         &self,
         name: &str,

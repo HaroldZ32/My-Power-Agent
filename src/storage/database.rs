@@ -10,6 +10,8 @@ use super::{Result, FORMAT};
 
 /// First mailbox writer that preserves issued operations across recovery.
 pub(crate) const GIT_WRITER: i64 = 2;
+/// Project imports reserve a name and a source before creating the UID.
+pub(crate) const IMPORT_WRITER: i64 = 3;
 
 #[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -118,21 +120,33 @@ impl Database {
                 return Err(incompatible(&format!("invalid {name} in {}", kind.name())));
             }
         }
-        if kind == Kind::Mailbox && min_writer <= GIT_WRITER {
-            // The marker and the ledger are installed in the same transaction.
-            // Recreating a lost ledger would also forget in-flight writes.
-            let ledger = has_table(db, "git_operations")?;
-            if ledger != (min_writer >= GIT_WRITER)
-                || (ledger
-                    && db
-                        .prepare(
-                            "SELECT id,uid,actor,request_id,request_hash,repository,
+        if kind == Kind::Mailbox && min_writer <= IMPORT_WRITER {
+            // Each marker and its ledger are installed atomically. Recreating
+            // a lost ledger would also forget unconfirmed external operations.
+            for (version, table, columns) in [
+                (
+                    GIT_WRITER,
+                    "git_operations",
+                    "id,uid,actor,request_id,request_hash,repository,
                   target_ref,binding,digest,state,created_ms,approved_ms,reserved_ms,issued_ms,
-                  used_ms,revoked_ms,candidate,receipt FROM git_operations LIMIT 0",
-                        )
-                        .is_err())
-            {
-                return Err(incompatible("invalid Git operation ledger"));
+                  used_ms,revoked_ms,candidate,receipt",
+                ),
+                (
+                    IMPORT_WRITER,
+                    "project_imports",
+                    "id,actor,location,request_id,digest,name,
+                  source_id,hub,source_commit,snapshot,state,created_ms,uid,response",
+                ),
+            ] {
+                let present = has_table(db, table)?;
+                if present != (min_writer >= version)
+                    || (present
+                        && db
+                            .prepare(&format!("SELECT {columns} FROM {table} LIMIT 0"))
+                            .is_err())
+                {
+                    return Err(incompatible(&format!("invalid {table} ledger")));
+                }
             }
         }
         Ok(Self {
@@ -146,7 +160,7 @@ impl Database {
 
     fn writer(&self) -> i64 {
         if self.kind == Kind::Mailbox {
-            GIT_WRITER
+            IMPORT_WRITER
         } else {
             FORMAT
         }

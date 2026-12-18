@@ -1,6 +1,6 @@
-//! Run local Git commands in an already-open Git directory. No shell, remote
-//! transports, inherited Git overrides, user hooks, or worktree commands.
-use super::Result;
+//! Run Git in an already-open local directory. No shell, network transport,
+//! inherited Git overrides, or user hooks. Only imports use worktree commands.
+type Result<T> = std::result::Result<T, &'static str>;
 use std::fs::{self, File};
 use std::os::unix::{fs::MetadataExt, io::AsRawFd};
 use std::path::{Path, PathBuf};
@@ -82,7 +82,7 @@ impl Repo {
         Ok(())
     }
 
-    fn command(&self, args: &[&str]) -> Command {
+    fn base(&self) -> Command {
         // A relative PATH entry would resolve inside the untrusted Git dir.
         let path = std::env::var_os("PATH").unwrap_or_else(|| "/usr/bin:/bin".into());
         let path = std::env::join_paths(std::env::split_paths(&path).filter(|p| p.is_absolute()))
@@ -111,7 +111,6 @@ impl Repo {
             .env("GIT_TERMINAL_PROMPT", "0")
             .env("GIT_OPTIONAL_LOCKS", "0")
             .args([
-                "--git-dir=.",
                 "-c",
                 "core.hooksPath=/dev/null",
                 "-c",
@@ -127,12 +126,29 @@ impl Repo {
                 "-c",
                 "user.email=delivery@mpa.invalid",
             ])
-            .args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .kill_on_drop(true);
         cmd
+    }
+
+    fn command(&self, args: &[&str]) -> Command {
+        let mut cmd = self.base();
+        cmd.arg("--git-dir=.").args(args);
+        cmd
+    }
+
+    pub async fn worktree(&self, args: &[&str]) -> Result<Output> {
+        self.still_here()?;
+        let mut cmd = self.base();
+        if args.first() == Some(&"clone") {
+            cmd.env("GIT_ALLOW_PROTOCOL", "file");
+        }
+        timeout(LIMIT, cmd.args(args).output())
+            .await
+            .map_err(|_| "git_import_timeout")?
+            .map_err(|_| "git_import_io")
     }
 
     pub async fn run(&self, args: &[&str]) -> Result<Output> {

@@ -309,6 +309,7 @@ fn build_router_inner(
         // Control plane: Projects
         .route("/api/v1/director", post(director_request))
         .route("/api/v1/projects", get(list_projects).post(create_project))
+        .route("/api/v1/project-imports", get(outstanding_imports).post(import_project))
         .route(
             "/api/v1/projects/{name}",
             get(get_project).delete(delete_project),
@@ -1135,6 +1136,21 @@ struct CreateProjectBody {
     location: String,
     #[serde(default)]
     snapshot: bool,
+}
+
+async fn outstanding_imports(State(state): State<AdminState>) -> Result<Json<Value>, ApiError> {
+    Ok(Json(with_ok(
+        require_control(&state)?.outstanding_imports().await?,
+    )))
+}
+
+async fn import_project(
+    State(state): State<AdminState>,
+    Json(request): Json<crate::store::ImportRequest>,
+) -> Result<Json<Value>, ApiError> {
+    Ok(Json(with_ok(
+        require_control(&state)?.import_project(request).await?,
+    )))
 }
 
 async fn create_project(

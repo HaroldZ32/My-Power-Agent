@@ -26,7 +26,8 @@ fn print_help() {
            -h, --help            Show this help message\n\
          \n\
          SUBCOMMANDS:\n\
-           new --name YYY --location ZZZ [--snapshot]  (--snapshot may commit local files)\n\
+           new --name YYY --location ZZZ [--request-id RID] [--snapshot]  (--snapshot may commit local files)\n\
+           imports               List incomplete project creation requests\n\
            list\n\
            director JSON\n\
            work --name YYY JSON\n\
@@ -70,6 +71,9 @@ async fn run(raw_args: &[String]) -> Result<(), String> {
     let sub_args = &rest[1..];
     match subcmd {
         "new" => cmd_new(&global, sub_args).await,
+        "imports" if sub_args.is_empty() => {
+            print_json(&global.connect_client().await?.outstanding_imports().await?)
+        }
         "list" => cmd_list(&global, sub_args).await,
         "director" if sub_args.len() == 1 => {
             let request =
@@ -182,6 +186,7 @@ fn resolve_project_location(raw: &str) -> Result<PathBuf, String> {
 async fn cmd_new(global: &GlobalCliOptions, args: &[String]) -> Result<(), String> {
     let mut name: Option<String> = None;
     let mut location: Option<String> = None;
+    let mut request_id: Option<String> = None;
     let mut snapshot = false;
     let mut i = 0;
     while i < args.len() {
@@ -190,12 +195,16 @@ async fn cmd_new(global: &GlobalCliOptions, args: &[String]) -> Result<(), Strin
             match flag {
                 "--name" => name = Some(val.to_owned()),
                 "--location" => location = Some(val.to_owned()),
+                "--request-id" if request_id.is_none() => request_id = Some(val.to_owned()),
                 _ => return Err(format!("unknown option: {arg}")),
             }
         } else {
             match arg.as_str() {
                 "--name" => name = Some(next_val(args, &mut i, "--name")?.to_owned()),
                 "--location" => location = Some(next_val(args, &mut i, "--location")?.to_owned()),
+                "--request-id" if request_id.is_none() => {
+                    request_id = Some(next_val(args, &mut i, "--request-id")?.to_owned())
+                }
                 "--snapshot" => snapshot = true,
                 other => return Err(format!("unknown argument for 'new': {other}")),
             }
@@ -213,6 +222,21 @@ async fn cmd_new(global: &GlobalCliOptions, args: &[String]) -> Result<(), Strin
     }
 
     let client = global.connect_client().await?;
+    if let Some(request_id) = request_id {
+        let location = resolved_location
+            .to_str()
+            .ok_or("invalid_project_source")?
+            .to_owned();
+        let result = client
+            .import_project(&agent_channel::store::ImportRequest {
+                name: name.to_owned(),
+                location,
+                snapshot,
+                request_id,
+            })
+            .await?;
+        return print_json(&result);
+    }
     let project = client
         .create_project(name, &resolved_location, snapshot)
         .await?;

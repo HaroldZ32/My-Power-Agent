@@ -82,9 +82,7 @@ fn read(db: &Connection, uid: &str, id: &str) -> Result<Value> {
 }
 
 fn lookup(db: &Connection, uid: &str, request: &str, intent: &Intent) -> Result<Option<Value>> {
-    if request.trim().is_empty() || request.len() > 128 || request.chars().any(char::is_control) {
-        return invalid("invalid_request_id");
-    }
+    validate_request_id(request)?;
     let prior: Option<(String, String)> = db
         .query_row(
             "SELECT id,request_hash FROM git_operations WHERE uid=? AND actor='0' AND request_id=?",
