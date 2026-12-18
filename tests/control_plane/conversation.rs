@@ -1,0 +1,353 @@
+use super::*;
+
+#[tokio::test]
+async fn restricted_device_cannot_inherit_conversation_access() {
+    let ws = TempWorkspace::new("scope");
+    let daemon = HttpDaemonProcess::spawn_serve(&ws.state_dir(), &ws.memory_dir(), &ws.data_dir());
+    let local = AdminClient::connect_unix(ws.state_dir().join(ADMIN_SOCK_FILE));
+    local
+        .create_project("demo", &ws.repo_dir("demo"), false)
+        .await
+        .unwrap();
+    let old = local
+        .director(json!({"action":"pair","project":"demo","label":"legacy"}))
+        .await
+        .unwrap();
+    let url = format!("{}/api/v1/conversation", daemon.http_url);
+    let http = reqwest::Client::new();
+    let caps = json!({"action":"capabilities","project":"demo"});
+    let admin = http
+        .post(&url)
+        .bearer_auth(&daemon.token)
+        .json(&caps)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(admin.status(), 200);
+    let allowed: Value = admin.json().await.unwrap();
+    assert!(allowed["capabilities"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("conversation.v1")));
+    let legacy = http
+        .post(&url)
+        .bearer_auth(old["token"].as_str().unwrap())
+        .json(&caps)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(legacy.status(), 401);
+    assert_eq!(
+        http.post(&url).json(&caps).send().await.unwrap().status(),
+        401
+    );
+    assert_eq!(
+        http.post(&url)
+            .bearer_auth(&daemon.token)
+            .json(&json!({"action":"advance","step":"forged"}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        400
+    );
+}
+
+fn device(daemon: &HttpDaemonProcess, pair: &Value) -> AdminClient {
+    AdminClient::connect_http(
+        &daemon.http_url,
+        Some(pair["token"].as_str().unwrap().to_owned()),
+    )
+    .unwrap()
+}
+
+async fn record(
+    stream: &mut agent_channel::admin_client::ProjectEventStream,
+) -> Option<ProjectEvent> {
+    tokio::time::timeout(Duration::from_secs(6), stream.next_event())
+        .await
+        .expect("stream timeout")
+        .unwrap()
+}
+
+#[tokio::test]
+async fn two_transports_share_history_decisions_and_revocation() {
+    let ws = TempWorkspace::new("talk");
+    let start =
+        || HttpDaemonProcess::spawn_serve(&ws.state_dir(), &ws.memory_dir(), &ws.data_dir());
+    let daemon = start();
+    let local = AdminClient::connect_unix(ws.state_dir().join(ADMIN_SOCK_FILE));
+    let root = ws.repo_dir("app");
+    local.create_project("app", &root, false).await.unwrap();
+    local
+        .create_project("other", &ws.repo_dir("other"), false)
+        .await
+        .unwrap();
+    local.spawn_orchestrator_agent("11", "seat").await.unwrap();
+    local
+        .secretary(
+            json!({"action":"configure","version":0,"policy":{"roots":{"app":root},
+        "team":[{"agent":"11","harness":"pi"}],"allow":["team","automatic","create"]}}),
+        )
+        .await
+        .unwrap();
+    let pair=local.conversation(json!({"action":"pair","project":"app","label":"mobile","permissions":["read","chat","confirm","create","track","cancel"]})).await.unwrap();
+    let phone = device(&daemon, &pair);
+    let readonly = local
+        .conversation(
+            json!({"action":"pair","project":"app","label":"viewer","permissions":["read"]}),
+        )
+        .await
+        .unwrap();
+    let guest = device(&daemon, &readonly);
+    let list = local
+        .conversation(json!({"action":"devices","project":"app"}))
+        .await
+        .unwrap();
+    assert_eq!(list["devices"].as_array().unwrap().len(), 2);
+    assert!(!list.to_string().contains(pair["token"].as_str().unwrap()));
+    let mut stream = phone.subscribe_conversation(Some("app"), 0).await.unwrap();
+    let mut terminal = local.subscribe_conversation(Some("app"), 0).await.unwrap();
+    assert!(guest.subscribe_conversation(None, 0).await.is_err());
+    assert!(guest
+        .subscribe_conversation(Some("other"), 0)
+        .await
+        .is_err());
+    assert!(phone
+        .director(json!({"action":"inbox","project":"app"}))
+        .await
+        .is_err());
+    assert!(phone.secretary(json!({"action":"status"})).await.is_err());
+    for req in [
+        json!({"action":"messages"}),
+        json!({"action":"messages","project":"other"}),
+        json!({"action":"send","project":"app","text":"other 进度","request_id":"impersonate"}),
+        json!({"action":"send","project":"app","text":"接管 app","request_id":"take"}),
+        json!({"action":"devices","project":"app"}),
+        json!({"action":"chat","project":"app","text":"run","use_host":true,"request_id":"ask"}),
+    ] {
+        assert!(phone.conversation(req).await.unwrap_err().contains("403"));
+    }
+    let other = local
+        .conversation(
+            json!({"action":"track","project":"other","request_id":"private","text":"other-only"}),
+        )
+        .await
+        .unwrap();
+    assert!(phone.conversation(json!({"action":"cancel","request_id":"scope","project":"app","matter_id":other["matter_id"],"revision":1})).await.is_err());
+    local.secretary(json!({"action":"remember","request_id":"note","text":"local-only","project":"app","kind":"preference"})).await.unwrap();
+    local
+        .secretary(
+            json!({"action":"chat","request_id":"secret","text":"local-only","project":"app"}),
+        )
+        .await
+        .unwrap();
+    let cx = phone
+        .conversation(json!({"action":"context","project":"app"}))
+        .await
+        .unwrap();
+    assert!(!cx.to_string().contains("local-only"));
+    let team = local
+        .conversation(
+            json!({"action":"send","project":"app","text":"接管 app","request_id":"take"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(team["status"], "done");
+    assert_eq!(team["message_id"], team["cursor"]);
+    let one = record(&mut stream).await.unwrap();
+    assert_eq!(one.kind, "user");
+    assert_eq!(one.seq, team["message_id"].as_u64().unwrap());
+    assert_eq!(record(&mut terminal).await.unwrap().payload, one.payload);
+    drop(stream);
+    drop(terminal);
+    let replay = json!({"action":"messages","project":"app","after":one.seq});
+    let page = phone.conversation(replay.clone()).await.unwrap();
+    assert!(page["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|r| r["instance"] == pair["instance"]));
+    let msg = json!({"action":"follow_up","project":"app","request_id":"same","reply_to":one.seq,"text":"下一步呢？"});
+    assert!(guest.conversation(msg.clone()).await.is_err());
+    let confirmed = phone.conversation(msg.clone()).await.unwrap();
+    assert_eq!(confirmed["request_id"], "same");
+    assert_eq!(confirmed, phone.conversation(msg).await.unwrap());
+    for i in 0..7 {
+        local
+            .conversation(json!({"action":"chat","project":"app","text":"newer",
+            "request_id":format!("newer-{i}")}))
+            .await
+            .unwrap();
+    }
+    let quote = phone
+        .conversation(json!({"action":"context","project":"app",
+        "reply_to":one.seq,"budget":2048}))
+        .await
+        .unwrap();
+    assert_eq!(quote["quoted"]["message_id"], one.seq);
+    assert_eq!(quote["quoted"]["text"], "接管 app");
+    assert!(quote.to_string().len() <= 2048);
+    assert!(phone
+        .conversation(json!({"action":"context","project":"app",
+        "reply_to":other["message_id"]}))
+        .await
+        .is_err());
+    assert!(phone.conversation(json!({"action":"follow_up","project":"app","request_id":"x","reply_to":other["message_id"],"text":"hello"})).await.is_err());
+    let bad = phone
+        .conversation(json!({"action":"messages","project":"app","after":99_999_999}))
+        .await
+        .unwrap_err();
+    assert!(bad.contains("409"));
+    let ask=local.conversation(json!({"action":"send","request_id":"schedule","project":"app","text":"开启 app 自动执行"})).await.unwrap();
+    let mut confirm = json!({"action":"confirm","project":"app","approve":true,"operation_id":ask["operation_id"],"version":ask["version"]});
+    assert!(guest.conversation(confirm.clone()).await.is_err());
+    let wrong = json!({"action":"confirm","project":"other","approve":true,"operation_id":ask["operation_id"],"version":ask["version"]});
+    assert!(local.conversation(wrong).await.is_err());
+    let (a, b) = tokio::join!(
+        local.conversation(confirm.clone()),
+        phone.conversation(confirm.clone())
+    );
+    let a = a.unwrap();
+    assert_eq!(a, b.unwrap());
+    assert_eq!(a["status"], "done");
+    assert_eq!(a["steps"].as_array().unwrap().len(), 1);
+    confirm["approve"] = json!(false);
+    assert!(phone
+        .conversation(confirm)
+        .await
+        .unwrap_err()
+        .contains("409"));
+    let read = json!({"action":"messages","project":"app","after":0});
+    let all = phone.conversation(read.clone()).await.unwrap();
+    assert!(!all.to_string().contains("local-only") && !all.to_string().contains("other-only"));
+    assert_eq!(
+        all["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|m| m["kind"] == "decision")
+            .count(),
+        1
+    );
+    drop(daemon);
+    let daemon = start();
+    let phone = device(&daemon, &pair);
+    assert_eq!(phone.conversation(read.clone()).await.unwrap(), all);
+    let mut stream = phone
+        .subscribe_conversation(Some("app"), all["cursor"].as_u64().unwrap())
+        .await
+        .unwrap();
+    let q = local
+        .conversation(
+            json!({"action":"send","request_id":"same","project":"app","text":"app 进度"}),
+        )
+        .await
+        .unwrap();
+    assert_ne!(q["operation_id"], confirmed["operation_id"]);
+    assert_eq!(
+        record(&mut stream).await.unwrap().seq,
+        q["message_id"].as_u64().unwrap()
+    );
+    assert_eq!(record(&mut stream).await.unwrap().kind, "receipt");
+    local
+        .conversation(json!({"action":"unpair","project":"app","device_id":pair["device_id"]}))
+        .await
+        .unwrap();
+    assert!(record(&mut stream).await.is_none());
+    assert!(phone.conversation(read).await.unwrap_err().contains("401"));
+    assert!(phone.subscribe_conversation(Some("app"), 0).await.is_err());
+}
+
+#[tokio::test]
+async fn conversation_devices_expire_while_idle_and_cannot_follow_recreated_projects() {
+    let ws = TempWorkspace::new("ttl");
+    let daemon = HttpDaemonProcess::spawn_serve(&ws.state_dir(), &ws.memory_dir(), &ws.data_dir());
+    let local = AdminClient::connect_unix(ws.state_dir().join(ADMIN_SOCK_FILE));
+    local
+        .create_project("app", &ws.repo_dir("app"), false)
+        .await
+        .unwrap();
+    let until = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis()
+        + 1400;
+    let token=local.conversation(json!({"action":"pair","project":"app","label":"session","permissions":["read"],"expires_ms":until})).await.unwrap();
+    let viewer = device(&daemon, &token);
+    let mut live = viewer.subscribe_conversation(Some("app"), 0).await.unwrap();
+    assert!(record(&mut live).await.is_none());
+    assert!(viewer
+        .conversation(json!({"action":"messages","project":"app"}))
+        .await
+        .unwrap_err()
+        .contains("401"));
+    let token = local
+        .conversation(
+            json!({"action":"pair","project":"app","label":"scoped","permissions":["read"]}),
+        )
+        .await
+        .unwrap();
+    let viewer = device(&daemon, &token);
+    let mut live = viewer.subscribe_conversation(Some("app"), 0).await.unwrap();
+    local.delete_project("app", true).await.unwrap();
+    assert!(record(&mut live).await.is_none());
+    local
+        .create_project("app", &ws.repo_dir("next"), false)
+        .await
+        .unwrap();
+    assert!(viewer
+        .conversation(json!({"action":"messages","project":"app"}))
+        .await
+        .unwrap_err()
+        .contains("401"));
+}
+
+#[tokio::test]
+async fn device_ids_scope_retries_and_never_grant_more_than_the_user_policy() {
+    let ws = TempWorkspace::new("device");
+    let daemon = HttpDaemonProcess::spawn_serve(&ws.state_dir(), &ws.memory_dir(), &ws.data_dir());
+    let local = AdminClient::connect_unix(ws.state_dir().join(ADMIN_SOCK_FILE));
+    let root = ws.repo_dir("p");
+    local.create_project("p", &root, false).await.unwrap();
+    local.spawn_orchestrator_agent("15", "seat").await.unwrap();
+    let policy = json!({"roots":{"p":root},"team":[{"agent":"15","harness":"pi"}],"allow":["team","create"]});
+    local
+        .secretary(json!({"action":"configure","version":0,"policy":policy}))
+        .await
+        .unwrap();
+    local
+        .conversation(json!({"action":"send","project":"p","text":"接管 p","request_id":"setup"}))
+        .await
+        .unwrap();
+    let pair = |label: &str| {
+        local.conversation(json!({"action":"pair","project":"p","label":label,"permissions":["read","create","automatic"]}))
+    };
+    let first = device(&daemon, &pair("first").await.unwrap());
+    let second = device(&daemon, &pair("second").await.unwrap());
+    let write = json!({"action":"send","project":"p","request_id":"write","text":"交办 回归测试"});
+    let result = first.conversation(write.clone()).await.unwrap();
+    assert_eq!(result["status"], "done");
+    assert_eq!(first.conversation(write.clone()).await.unwrap(), result);
+    let receipt = json!({"action":"receipt","request_id":"write","project":"p"});
+    assert_eq!(first.conversation(receipt.clone()).await.unwrap(), result);
+    assert!(second.conversation(receipt).await.is_err());
+    let mut changed = write.clone();
+    changed["text"] = json!("交办 补文档");
+    assert!(first
+        .conversation(changed.clone())
+        .await
+        .unwrap_err()
+        .contains("409"));
+    let other = second.conversation(changed).await.unwrap();
+    assert_ne!(result["operation_id"], other["operation_id"]);
+    assert!(first
+        .conversation(
+            json!({"action":"send","project":"p","text":"开启自动执行","request_id":"auto"})
+        )
+        .await
+        .is_err());
+    let board = local.work("p", json!({"action":"list"})).await.unwrap();
+    assert_eq!(board["orders"].as_array().unwrap().len(), 2);
+    assert_eq!(board["automatic"], false);
+}

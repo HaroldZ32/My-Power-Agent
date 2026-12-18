@@ -4866,3 +4866,6 @@ async fn secretary_delegates_a_single_goal_without_manager_or_user_credentials()
     assert_eq!(after["orders"].as_array().unwrap().len(), 2);
     assert_eq!(after["automatic"], false);
 }
+
+#[path = "control_plane/conversation.rs"]
+mod conversation;

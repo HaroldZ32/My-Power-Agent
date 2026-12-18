@@ -31,6 +31,7 @@ fn print_help() {
            list\n\
            director JSON\n\
            secretary JSON\n\
+           conversation JSON\n\
            work --name YYY JSON\n\
            knowledge|relation|issue --name YYY JSON\n\
            queue --name YYY\n\
@@ -80,6 +81,11 @@ async fn run(raw_args: &[String]) -> Result<(), String> {
             let request =
                 serde_json::from_str(&sub_args[0]).map_err(|e| format!("invalid JSON: {e}"))?;
             print_json(&global.connect_client().await?.secretary(request).await?)
+        }
+        "conversation" if sub_args.len() == 1 => {
+            let request: serde_json::Value =
+                serde_json::from_str(&sub_args[0]).map_err(|e| e.to_string())?;
+            print_json(&global.connect_client().await?.conversation(request).await?)
         }
         "director" if sub_args.len() == 1 => {
             let request =

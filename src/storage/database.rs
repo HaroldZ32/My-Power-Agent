@@ -16,7 +16,9 @@ pub(crate) const IMPORT_WRITER: i64 = 3;
 pub(crate) const SECRETARY_WRITER: i64 = 4;
 /// Conversations, long-running matters and durable event cursors.
 pub(crate) const CONTINUITY_WRITER: i64 = 5;
-pub(crate) const MAILBOX_WRITER: i64 = CONTINUITY_WRITER;
+/// Project-incarnation-scoped conversation devices.
+pub(crate) const CONVERSATION_WRITER: i64 = 6;
+pub(crate) const MAILBOX_WRITER: i64 = CONVERSATION_WRITER;
 
 #[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -157,6 +159,7 @@ impl Database {
                 (CONTINUITY_WRITER,"secretary_events","seq,uid,project,kind,body"),
                 (CONTINUITY_WRITER,"secretary_cursor","slot,seq"),
                 (CONTINUITY_WRITER,"secretary_subscriptions","uid,kind,enabled,after_seq,notified_seq,next_ms,minute,timezone,last_ms"),
+                (CONVERSATION_WRITER,"conversation_devices","id,digest,uid,label,permissions,expires_ms"),
             ] {
                 let present = has_table(db, table)?;
                 if present != (min_writer >= version)
@@ -173,6 +176,13 @@ impl Database {
                 AND EXISTS(SELECT 1 FROM sqlite_schema WHERE type='trigger' AND name='secretary_report')",
                 [], |r|r.get::<_,bool>(0))? {
                 return Err(incompatible("missing secretary event cursor or report trigger"));
+            }
+            if min_writer >= CONVERSATION_WRITER
+                && db
+                    .prepare("SELECT op FROM conversation_private LIMIT 0")
+                    .is_err()
+            {
+                return Err(incompatible("missing conversation visibility rules"));
             }
         }
         Ok(Self {

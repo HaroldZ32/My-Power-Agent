@@ -301,6 +301,7 @@ impl ControlPlaneHandle {
             initial_prompt:context.to_string(),working_dir,resume_from:None,
         };
         let (stop, mut interrupted) = tokio::sync::watch::channel(false);
+        let stream = context["stream"].clone();
         {
             let mut sessions = self
                 .services
@@ -338,9 +339,33 @@ impl ControlPlaneHandle {
             if info.mode != HostExecutionMode::Multiplexed {
                 return Err(unavailable());
             }
+            // A queued turn can outlive its device, matter or authority.
+            // Validate before sending the first prompt as well as on output.
+            if stream.is_object() {
+                let active = self
+                    .conversation_store(
+                        json!({
+                            "action":"stream_delta","operation_id":stream["operation_id"],
+                            "project":stream["project"]
+                        }),
+                        None,
+                    )
+                    .await?;
+                if active["visible"] != true {
+                    return Err(invalid("secretary_turn_expired"));
+                }
+            }
             host.start_session(&spec).await.map_err(|_| unavailable())?;
             loop {
                 match rx.recv().await.map_err(|_| unavailable())? {
+                    HostEvent::Delta { session_id, text }
+                        if session_id == sid && stream.is_object() && !text.is_empty() =>
+                    {
+                        let mut delta = stream.clone();
+                        delta["text"] = json!(text);
+                        self.event_bus()
+                            .publish("", "conversation_delta", None, delta);
+                    }
                     HostEvent::Completed {
                         session_id, output, ..
                     } if session_id == sid => {

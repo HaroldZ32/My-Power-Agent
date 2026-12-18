@@ -327,7 +327,7 @@ impl AdminClient {
                 let req_method = reqwest::Method::from_bytes(method.as_str().as_bytes())
                     .map_err(|e| e.to_string())?;
                 let mut builder = client.request(req_method, &url);
-                if path == "/api/v1/director" {
+                if matches!(path, "/api/v1/director" | "/api/v1/conversation") {
                     builder = builder.timeout(Duration::from_secs(150));
                 }
                 if let Some(tok) = token {
@@ -818,6 +818,23 @@ impl AdminClient {
         self.request_json(Method::POST, "/api/v1/secretary", Some(request))
             .await
     }
+
+    pub async fn conversation(&self, request: Value) -> Result<Value, String> {
+        self.request_json(Method::POST, "/api/v1/conversation", Some(request))
+            .await
+    }
+
+    pub async fn subscribe_conversation(
+        &self,
+        project: Option<&str>,
+        after: u64,
+    ) -> Result<ProjectEventStream, String> {
+        let mut path = format!("/api/v1/conversation/events?after={after}");
+        if let Some(p) = project {
+            path.push_str(&format!("&project={}", url_encode(p)));
+        }
+        self.event_stream(path).await
+    }
     pub async fn work(&self, name: &str, request: Value) -> Result<Value, String> {
         self.request_json(
             Method::POST,
@@ -961,6 +978,10 @@ impl AdminClient {
         project_name: &str,
     ) -> Result<ProjectEventStream, String> {
         let path = format!("/api/v1/projects/{}/events", url_encode(project_name));
+        self.event_stream(path).await
+    }
+
+    async fn event_stream(&self, path: String) -> Result<ProjectEventStream, String> {
         match &self.transport {
             Transport::Http {
                 base_url,

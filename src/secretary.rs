@@ -1,6 +1,7 @@
 //! Local delegation. Only the authenticated user can supply the original
 //! message or change the policy. A model may never construct a command.
 mod continuity;
+mod conversation;
 pub(crate) mod intent;
 mod service;
 use crate::control_plane::{ControlError, ControlPlaneHandle};
@@ -54,6 +55,8 @@ enum Request {
         request_id: String,
     },
     Send {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        reply_to: Option<u64>,
         request_id: String,
         text: String,
         project: Option<String>,
@@ -66,6 +69,8 @@ enum Request {
         approve: bool,
     },
     Chat {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        reply_to: Option<u64>,
         request_id: String,
         text: String,
         project: Option<String>,
@@ -118,6 +123,8 @@ enum Request {
         offset: Option<u32>,
     },
     Context {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        reply_to: Option<u64>,
         project: Option<String>,
         matter_id: Option<String>,
         budget: Option<u32>,
