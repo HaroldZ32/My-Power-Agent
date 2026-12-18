@@ -332,6 +332,83 @@ fn drift_revoke_and_project_recreation_cannot_retarget_approval() {
 }
 
 #[test]
+fn new_branch_reuses_unchanged_objects_from_the_verified_checkout() {
+    let f = Fixture::new();
+    // Incompressible fixture large enough to distinguish a delta from a
+    // duplicate of the existing history, independent of Git's pack layout.
+    let mut seed = 0x12ab34cdu32;
+    let binary: Vec<u8> = (0..1024 * 1024)
+        .map(|_| {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed as u8
+        })
+        .collect();
+    fs::write(f.worker.join("large.bin"), binary).unwrap();
+    git(&f.worker, &["add", "large.bin"]);
+    f.push("baseline");
+    git(&f.origin, &["fetch", f.hub.to_str().unwrap(), "mpa/work"]);
+    git(&f.origin, &["merge", "--ff-only", "FETCH_HEAD"]);
+    f.push("one small edit");
+
+    let packed_bytes = || -> u64 {
+        fs::read_dir(f.origin.join(".git/objects/pack"))
+            .unwrap()
+            .map(|entry| entry.unwrap().metadata().unwrap().len())
+            .sum()
+    };
+    let before = packed_bytes();
+    let op = f.plan("incremental", TARGET, false);
+    f.approve(&op);
+    assert_eq!(f.execute(&op)["state"], "applied");
+    assert_eq!(
+        git(&f.origin, &["rev-parse", &format!("{TARGET}:large.bin")]),
+        git(&f.origin, &["rev-parse", "HEAD:large.bin"])
+    );
+    assert_eq!(
+        git(&f.origin, &["show", &format!("{TARGET}:result")]),
+        "one small edit"
+    );
+    git(&f.origin, &["fsck", "--connectivity-only", TARGET]);
+    let added = packed_bytes() - before;
+    assert!(added < 16 * 1024, "redundant pack wrote {added} bytes");
+}
+
+#[test]
+fn incomplete_checkout_is_not_trusted_as_a_source_of_existing_objects() {
+    let f = Fixture::new();
+    let op = f.plan("missing", TARGET, false);
+    f.approve(&op);
+    let blob = git(&f.origin, &["rev-parse", "HEAD:base"]);
+    let path = f
+        .origin
+        .join(".git/objects")
+        .join(&blob[..2])
+        .join(&blob[2..]);
+    let before = f.refs();
+    fs::rename(&path, f.root.join("lost")).unwrap();
+    f.reject(&op, "git_incomplete_history");
+    assert_eq!(f.refs(), before);
+    assert_eq!(f.status(&op)["state"], "approved");
+    fs::rename(f.root.join("lost"), &path).unwrap();
+    assert_eq!(f.execute(&op)["state"], "applied");
+}
+
+#[test]
+fn divergent_checkout_does_not_supply_an_unverified_pack_exclusion() {
+    let f = Fixture::new();
+    git(&f.origin, &["commit", "--allow-empty", "-m", "local only"]);
+    let before = git(&f.origin, &["rev-parse", "HEAD"]);
+    let op = f.plan("divergent", TARGET, false);
+    f.approve(&op);
+    assert_eq!(f.execute(&op)["state"], "applied");
+    assert_eq!(git(&f.origin, &["rev-parse", "HEAD"]), before);
+    assert_eq!(git(&f.origin, &["show", "delivery/demo:result"]), "A");
+    git(&f.origin, &["fsck", "--connectivity-only", TARGET]);
+}
+
+#[test]
 fn merging_requires_an_unchecked_out_target_and_exact_old_commit() {
     let f = Fixture::new();
     let target = "refs/heads/integration";
@@ -775,3 +852,28 @@ fn work_history_records_receipts_once_without_making_a_run_an_authorization() {
 
 #[path = "git_operations/imports.rs"]
 mod imports;
+
+#[test]
+fn first_project_claims_the_workspace_directory_until_daemon_shutdown() {
+    use std::os::unix::fs::DirBuilderExt;
+    let mut f = Fixture::new();
+    let second = f.root.join("second-state");
+    fs::DirBuilder::new().mode(0o700).create(&second).unwrap();
+    let mut command = f.cmd(env!("CARGO_BIN_EXE_agent-channel"));
+    command
+        .env("AGENT_CHANNEL_STATE_DIR", &second)
+        .env("AGENT_MEMORY_DIR", f.root.join("second-memory"))
+        .arg("storage-check");
+    let busy = command.output().unwrap();
+    assert!(
+        !busy.status.success() && String::from_utf8_lossy(&busy.stderr).contains("storage_busy")
+    );
+    assert!(!second.join("mailbox.sqlite3").exists());
+    f.stop();
+    let check = command.output().unwrap();
+    assert!(
+        check.status.success(),
+        "{}",
+        String::from_utf8_lossy(&check.stderr)
+    );
+}

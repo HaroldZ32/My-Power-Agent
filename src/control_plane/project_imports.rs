@@ -40,7 +40,9 @@ impl ControlPlaneHandle {
             location,
         })
         .await?;
-        Ok(())
+        self.orchestrator
+            .claim_workspaces()
+            .map_err(ControlError::Conflict)
     }
 
     pub async fn import_project(&self, mut request: ImportRequest) -> Result<Value, ControlError> {
@@ -63,6 +65,9 @@ impl ControlPlaneHandle {
         if op["state"] == "created" {
             return Ok(op);
         }
+        self.orchestrator
+            .claim_workspaces()
+            .map_err(ControlError::Conflict)?;
         let hub = self
             .orchestrator
             .paths

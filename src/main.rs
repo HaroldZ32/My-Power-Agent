@@ -11,7 +11,7 @@ use agent_channel::memory::service::{is_memory_op, MemoryService};
 use agent_channel::orchestrator::exec::{
     prepare_exec_unix_listener, serve_exec_connection, ControlPlaneExecHook, ExecManager,
 };
-use agent_channel::orchestrator::{GitSyncAction, ManagedPaths, OrchestratorState};
+use agent_channel::orchestrator::{GitSyncAction, OrchestratorState};
 use agent_channel::storage::{StorageGuard, FORMAT};
 use agent_channel::store::{sha256_bytes, Error, Store, Wake};
 use agent_channel::tui::{run_tui, TuiOptions};
@@ -548,10 +548,7 @@ async fn serve(
             .collect(),
     ));
     let event_bus = EventBus::new(4096);
-    let orchestrator = Arc::new(OrchestratorState::new(ManagedPaths::resolve(
-        directory,
-        data_dir.as_deref(),
-    )));
+    let orchestrator = Arc::new(OrchestratorState::for_daemon(&storage));
     let pid_path = directory.join("daemon.pid");
     {
         let mut pid_file = OpenOptions::new()

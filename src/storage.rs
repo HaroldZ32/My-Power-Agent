@@ -12,8 +12,9 @@ use serde::Serialize;
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 pub const FORMAT: i64 = 1;
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -229,16 +230,59 @@ impl Report {
     }
 }
 
+/// Two state directories may resolve to the same managed workspaces. The
+/// daemon shares this handle between preflight and its first project creation.
+/// State-only channel servers never need to create a workspace directory.
+#[derive(Clone, Default)]
+pub(crate) struct WorkspaceLease(Arc<Mutex<Option<File>>>);
+
+impl WorkspaceLease {
+    pub(crate) fn claim(&self, data: &Path, create: bool) -> Result<()> {
+        let path = data.join("workspaces");
+        let mut held = self.0.lock().map_err(|_| "workspace lock poisoned")?;
+        if let Some(current) = held.as_ref() {
+            let saved = current.metadata()?;
+            let actual = fs::symlink_metadata(&path)?;
+            if !actual.is_dir() || saved.dev() != actual.dev() || saved.ino() != actual.ino() {
+                return Err("workspace_directory_changed".into());
+            }
+            return Ok(());
+        }
+        if !directory(&path)? {
+            if !create {
+                return Ok(());
+            }
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(&path)?;
+        }
+        let dir = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(&path)?;
+        *held = Some(lock(dir, &path)?);
+        Ok(())
+    }
+}
+
 /// Hold the directory lock throughout startup and operation. The additional
 /// channel.lock interoperates with pre-M17 daemons on an existing state tree.
 pub struct StorageGuard {
     _state: File,
+    pub(crate) workspaces: WorkspaceLease,
     _channel: Option<File>,
     memory_lock: Option<File>,
     report: Report,
 }
 
 impl StorageGuard {
+    pub(crate) fn managed_paths(&self) -> ManagedPaths {
+        ManagedPaths {
+            data_root: self.report.data.clone(),
+        }
+    }
+
     pub fn start(
         state: &Path,
         data: Option<&Path>,
@@ -246,7 +290,7 @@ impl StorageGuard {
         workspaces: bool,
     ) -> Result<Self> {
         ensure_private_dir(state)?;
-        let mut guard = Self::acquire(state, data, memory, false)?;
+        let mut guard = Self::acquire(state, data, memory, false, workspaces)?;
         guard.report.require_write(workspaces)?;
         if guard.memory_lock.is_none() {
             guard.memory_lock = Some(lock_memory(&guard.report.memory)?);
@@ -268,6 +312,7 @@ impl StorageGuard {
         data: Option<&Path>,
         memory: Option<&Path>,
         offline: bool,
+        manage_workspaces: bool,
     ) -> Result<Self> {
         let meta = fs::symlink_metadata(state)?;
         if !meta.is_dir() || meta.uid() != unsafe { libc::geteuid() } || meta.mode() & 0o077 != 0 {
@@ -314,7 +359,9 @@ impl StorageGuard {
             writable: false,
         };
         let mailbox = report.state.join("mailbox.sqlite3");
+        let workspaces = WorkspaceLease::default();
         if offline {
+            workspaces.claim(&report.data, false)?;
             for path in [
                 &mailbox,
                 &report.data.join("workspaces"),
@@ -325,11 +372,29 @@ impl StorageGuard {
                 }
             }
         }
-        inspect(&mailbox, |db| report.mailbox(db, offline))?;
+        inspect(&mailbox, |db| {
+            if manage_workspaces && !offline {
+                let active = has_table(db, "projects")?
+                    && db.query_row("SELECT EXISTS(SELECT 1 FROM projects)", [], |row| {
+                        row.get::<_, bool>(0)
+                    })?;
+                let importing = has_table(db, "project_imports")?
+                    && db.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM project_imports WHERE state!='created')",
+                        [],
+                        |row| row.get::<_, bool>(0),
+                    )?;
+                if active || importing {
+                    workspaces.claim(&report.data, false)?;
+                }
+            }
+            report.mailbox(db, offline)
+        })?;
         report.databases.extend(inspect_memory(&report.memory)?);
         report.writable = report.require_write(true).is_ok();
         Ok(Self {
             _state: state_lock,
+            workspaces,
             _channel: legacy,
             memory_lock,
             report,
@@ -342,7 +407,7 @@ impl StorageGuard {
         memory: Option<&Path>,
         migrate: bool,
     ) -> Result<Report> {
-        let guard = Self::acquire(state, data, memory, true)?;
+        let guard = Self::acquire(state, data, memory, true, true)?;
         let mut report = guard.report;
         if migrate {
             report.require_write(true)?;
