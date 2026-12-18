@@ -147,7 +147,7 @@ agy plugin list
 
 如需在安装前校验插件结构，可运行 `agy plugin validate --strict ./plugins/agy`（要求 `agent-channel` 已在 `PATH` 中）。[插件清单](../plugins/agy/plugin.json)、[MCP 配置](../plugins/agy/mcp_config.json)以及三态生命周期钩子（[hooks.json](../plugins/agy/hooks.json) / [mpa-hook.mjs](../plugins/agy/mpa-hook.mjs)）随源码提供。
 
-在有上述环境变量的终端启动 `agy` 新会话即可自动继承 `AGENT_CHANNEL_STATE_DIR` 与本 Agent 凭据；插件加载的 MCP 服务名为 `agent-channel_agent_channel`，暴露全部 45 个通道、记忆与编排工具（`whoami`、`inbox`、`send`、`receive`、`ack`、`meeting_*`、`memory_*`、`task_*`、`skill_*`、`kb_*`、`project_*`、`ask_human`、`question_status`、`mpa_git_*`、`subagent_*` 与 `repo_*`）。也可不安装插件，直接使用 `agy mcp add agent_channel agent-channel mcp` 或将 [MCP 配置](../plugins/agy/mcp_config.json) 合并到本地 `~/.gemini/config/mcp_config.json` 或工作区 `.agents/mcp_config.json`（二选一，避免重复挂载）。在 IDE 或桌面端未从终端继承环境变量时，可在本地 `mcp_config.json` 的 `env` 中填写 `AGENT_CHANNEL_STATE_DIR` 和 `AGENT_CHANNEL_CREDENTIALS_FILE`（勿提交到 Git，也不要把变量设为空字符串 `""`）。参见 [Antigravity 插件文档](https://antigravity.google/docs/plugins)和 [Antigravity MCP 文档](https://antigravity.google/docs/mcp)。
+在有上述环境变量的终端启动 `agy` 新会话即可自动继承 `AGENT_CHANNEL_STATE_DIR` 与本 Agent 凭据；插件加载的 MCP 服务名为 `agent-channel_agent_channel`，可通过 `tools/list` 核对该会话可用的通道、记忆与编排工具（`whoami`、`inbox`、`send`、`receive`、`ack`、`meeting_*`、`memory_*`、`task_*`、`skill_*`、`kb_*`、`project_*`、`ask_human`、`question_status`、`mpa_git_*`、`subagent_*` 与 `repo_*`）。也可不安装插件，直接使用 `agy mcp add agent_channel agent-channel mcp` 或将 [MCP 配置](../plugins/agy/mcp_config.json) 合并到本地 `~/.gemini/config/mcp_config.json` 或工作区 `.agents/mcp_config.json`（二选一，避免重复挂载）。在 IDE 或桌面端未从终端继承环境变量时，可在本地 `mcp_config.json` 的 `env` 中填写 `AGENT_CHANNEL_STATE_DIR` 和 `AGENT_CHANNEL_CREDENTIALS_FILE`（勿提交到 Git，也不要把变量设为空字符串 `""`）。参见 [Antigravity 插件文档](https://antigravity.google/docs/plugins)和 [Antigravity MCP 文档](https://antigravity.google/docs/mcp)。
 
 ## Pi Agent
 
@@ -163,7 +163,7 @@ pi -e ./plugins/pi
 [Pi 包清单](../plugins/pi/package.json)和[扩展入口](../plugins/pi/extensions/agent-channel.js)随源码提供，自动兼容两种 Pi 运行时：
 
 - **Pi 1.x（原生 MCP）：** 自动调用 `pi.registerMcpServer("agent_channel", ...)` 注册本地 `agent-channel mcp` 服务，可在会话内通过 `/mcp` 管理连接与暴露方式（默认遵循 Pi 的 MCP 暴露策略，或通过 `AGENT_CHANNEL_PI_EXPOSURE=direct|codemode|deferred|hidden` 指定；工具规范名为 `mcp__agent_channel__<tool>`）。
-- **Pi 0.x（旧版无原生 MCP）：** 自动回退为单个常驻 `agent-channel mcp` stdio 桥接进程，启动时通过 `tools/list` 动态注册全部 45 个 `mcp__agent_channel__*` 工具，并在 `session_shutdown` 时清理子进程。
+- **Pi 0.x（旧版无原生 MCP）：** 自动回退为单个常驻 `agent-channel mcp` stdio 桥接进程，启动时通过 `tools/list` 动态注册可用的 `mcp__agent_channel__*` 工具，并在 `session_shutdown` 时清理子进程。
 
 支持通过 `AGENT_CHANNEL_BIN` 指定 `agent-channel` 绝对路径。若仅使用 Pi 1.x 原生 MCP 配置而不安装 Pi 包，也可运行：
 
@@ -176,4 +176,23 @@ pi mcp list
 
 ## 跨 harness 验证
 
-在两个实例各调用一次 `whoami`，核对编号。由一个实例用 `send` 发给另一个，后者用 `receive` 读取并在处理后 `ack`。Meeting 流程依次调用 `meeting_create`、各实例的 `meeting_ready`、`meeting_status`、`meeting_summary` 和 `meeting_summaries`。工具参数和等待语义见 [通道说明](../README.zh-CN.md#meeting-模式)。
+用一次性状态、记忆目录和两个测试编号启动同一服务。在测试用的 MPA 记忆配置中关闭 LLM 和 Embedding，使用本地检索。两个独立插件会话分别使用自己的凭据。先通过 `tools/list` 核对可用工具，再分别调用 `whoami` 确认编号不同。以下示例使用 MCP 工具名和参数，省略宿主添加的前缀。
+
+**消息和会议**
+
+用 `send` 从 A 发消息给 B。B 用 `receive` 读取，处理后用 `ack` 确认。用 `meeting_create` 建立双方参加的会议。分别调用 `meeting_ready`，用 `meeting_status` 确认阶段变化后提交 `meeting_summary`，最后用 `meeting_summaries` 核对结果。参见[会议协议](../README.zh-CN.md#meeting-模式)。
+
+**私有记忆和共享知识库**
+
+在空白测试库按顺序操作。实际使用时只把允许全员读取的材料写入共享知识库。
+
+| 会话 | 工具 | 参数 | 预期结果 |
+| --- | --- | --- | --- |
+| A | `memory_add` | `{"tier":"l1","content":"privatecheck812"}` | 写入 A 的私有记忆 |
+| A | `memory_search` | `{"query":"privatecheck812","scopes":["l1","l2","l3"]}` | 命中刚写入的记录 |
+| B | `memory_search` | `{"query":"privatecheck812","scopes":["l1","l2","l3"]}` | `hits` 为空 |
+| A | `kb_upsert` | `{"doc_id":"shared-demo","title":"Demo","content":"sharedcheck812"}` | 保存共享文档 |
+| B | `kb_search` | `{"query":"sharedcheck812"}` | 命中 `shared-demo` |
+| B | `memory_search` | `{"query":"sharedcheck812","scopes":["kb"]}` | 命中的 `scope` 为 `kb` |
+
+保持目录和编号不变，重启服务并重新连接两个会话，重复三类搜索。身份来自会话凭据，在私有工具的参数中加入 `agent_id` 会被拒绝。若共享文档也查不到，先核对双方的 `AGENT_CHANNEL_STATE_DIR` 和[服务实际使用的记忆目录](memory-api.md#storage-layout-outside-project-workspace)。

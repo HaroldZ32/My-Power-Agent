@@ -252,7 +252,21 @@ Tokio 处理套接字和事件等待，单独的 SQLite 写入线程使用 WAL �
 
 ## MemOS 持久化记忆系统与共享知识库
 
-参考 [MemTensor/MemOS](https://github.com/MemTensor/MemOS) 的分层记忆与自演化架构，守护进程内置原生 Rust 持久化记忆引擎。记忆数据默认存放在**工程目录之外**的 `~/.local/share/my-power-agent/memory`（支持通过 `--memory-dir`、`AGENT_MEMORY_DIR` 或 TUI / API 中的 `storage.data_dir` 自由配置并热切换），并在内部按 Agent ID 物理隔离存放：
+守护进程参考 [MemTensor/MemOS](https://github.com/MemTensor/MemOS) 实现了分层记忆。运行 `mpa memory` 调整配置。记忆目录按以下顺序取第一个已设置的值。如果启动时指定了目录，界面中保存的新位置要等启动参数或环境变量不再覆盖它时才生效。
+
+1. `agent-channel serve --memory-dir /绝对路径`
+2. `AGENT_MEMORY_DIR`
+3. [记忆配置](docs/memory-api.md#system-storage--configuration)中的 `storage.data_dir`
+4. `$XDG_DATA_HOME/my-power-agent/memory`，通常是 `~/.local/share/my-power-agent/memory`
+
+在服务运行时，使用启动该服务时的状态目录查询 `memory_data_dir`，就能核对实际位置。
+
+```sh
+state_dir="${AGENT_CHANNEL_STATE_DIR:-$HOME/.local/state/my-power-agent}"
+curl --fail --silent --show-error --unix-socket "$state_dir/admin.sock" http://localhost/api/v1/health
+```
+
+记忆目录下的私有记录和共享文档分开存放。
 
 ```text
 <memory-dir>/
@@ -273,13 +287,7 @@ Tokio 处理套接字和事件等待，单独的 SQLite 写入线程使用 WAL �
   - `agent-channel serve` 自动监听本地 `<state-dir>/admin.sock`，并可通过 `--admin-http 127.0.0.1:7788` 暴露带 Bearer Token 鉴权（`<state-dir>/admin.token`，权限 `0600`）与 CORS 的 HTTP REST API，供 TUI 及未来 GUI 统一对接；也可运行 `agent-channel admin-serve` 独立启动。
   - 使用独立二进制 `agent-memory-tui`（或 `agent-channel tui`）配置记忆库存放路径、OpenAI 兼容 LLM/Embedding API（凭据以 `0600` 保存在 `<state-dir>/memory-config.json`）、去重/MMR/调度参数、执行实时连通性测试、按 Agent ID 浏览 L1/L2/L3/Skills/Tasks 与共享知识库。
 
-```bash
-# 启动独立 TUI 配置记忆库位置、LLM / Embedding API 并浏览管理
-target/release/agent-memory-tui --state-dir .agent-channel
-
-# 指定自定义记忆库目录并开启供未来 GUI 对接的本地 HTTP 管理接口
-target/release/agent-channel serve --roster roster.json --memory-dir ~/my-agent-memory --admin-http 127.0.0.1:7788
-```
+独立插件会话从凭据取得当前 Agent 编号。查询私有记忆时，用 `memory_search` 并指定 `"scopes":["l1","l2","l3"]`。查共享文档用 `kb_search`。参见[双会话隔离验证](docs/harnesses.md#跨-harness-验证)。按需工单的个人历史按项目实例和成员另存，参见[工单检索](docs/memory-api.md#work-order-retrieval)。
 
 | 操作 | 作用域 | 请求字段 | 行为 |
 | --- | --- | --- | --- |
