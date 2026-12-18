@@ -2177,6 +2177,19 @@ async fn http_and_uds_rest_control_plane_bearer_auth_and_full_lifecycle() {
         .send()
         .await
         .unwrap();
+    for client in [&no_auth, &device] {
+        let err = client
+            .git_operation(
+                "proj-rest",
+                &agent_channel::control_plane::GitAction::Approve {
+                    operation_id: "untrusted".into(),
+                    digest: "untrusted".into(),
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(err.contains("401"), "{err}");
+    }
     assert_eq!(denied.status(), 401);
     unix.director(json!({"action":"unpair","project":"proj-rest","label":"tablet"}))
         .await

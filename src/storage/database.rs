@@ -8,6 +8,9 @@ use std::path::{Path, PathBuf};
 
 use super::{Result, FORMAT};
 
+/// First mailbox writer that preserves issued operations across recovery.
+pub(crate) const GIT_WRITER: i64 = 2;
+
 #[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Kind {
@@ -61,7 +64,7 @@ pub(super) struct Database {
     pub(super) kind: Kind,
     pub(super) format: i64,
     min_reader: i64,
-    min_writer: i64,
+    pub(super) min_writer: i64,
 }
 
 fn incompatible(detail: &str) -> rusqlite::Error {
@@ -115,6 +118,23 @@ impl Database {
                 return Err(incompatible(&format!("invalid {name} in {}", kind.name())));
             }
         }
+        if kind == Kind::Mailbox && min_writer <= GIT_WRITER {
+            // The marker and the ledger are installed in the same transaction.
+            // Recreating a lost ledger would also forget in-flight writes.
+            let ledger = has_table(db, "git_operations")?;
+            if ledger != (min_writer >= GIT_WRITER)
+                || (ledger
+                    && db
+                        .prepare(
+                            "SELECT id,uid,actor,request_id,request_hash,repository,
+                  target_ref,binding,digest,state,created_ms,approved_ms,reserved_ms,issued_ms,
+                  used_ms,revoked_ms,candidate,receipt FROM git_operations LIMIT 0",
+                        )
+                        .is_err())
+            {
+                return Err(incompatible("invalid Git operation ledger"));
+            }
+        }
         Ok(Self {
             path: path.to_owned(),
             kind,
@@ -124,8 +144,20 @@ impl Database {
         })
     }
 
+    fn writer(&self) -> i64 {
+        if self.kind == Kind::Mailbox {
+            GIT_WRITER
+        } else {
+            FORMAT
+        }
+    }
+
     pub(super) fn writable(&self) -> bool {
-        self.min_writer <= FORMAT
+        self.min_writer <= self.writer()
+    }
+
+    pub(super) fn current(&self) -> bool {
+        self.format == FORMAT && self.min_writer == self.writer()
     }
 }
 

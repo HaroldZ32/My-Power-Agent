@@ -182,6 +182,20 @@ impl Report {
                 counts.insert(label, db.query_row(query, [], |r| r.get(0))?);
             }
         }
+        for (key, sql) in [
+            ("git_operations", "SELECT count(*) FROM git_operations"),
+            (
+                "git_in_flight",
+                "SELECT count(*) FROM git_operations WHERE state IN ('reserved','issued')",
+            ),
+        ] {
+            let count = if has_table(db, "git_operations")? {
+                db.query_row(sql, [], |r| r.get(0))?
+            } else {
+                0
+            };
+            counts.insert(key, count);
+        }
         Ok(counts)
     }
 
@@ -318,7 +332,7 @@ impl StorageGuard {
         if migrate {
             report.require_write(true)?;
             for db in &mut report.databases {
-                if db.format == FORMAT {
+                if db.current() {
                     continue;
                 }
                 match db.kind {

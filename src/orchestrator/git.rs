@@ -1,3 +1,4 @@
+pub mod delivery;
 use crate::memory::config::ensure_private_dir;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -929,7 +930,7 @@ pub fn sync_agent_with_hub(
 }
 
 pub const GIT_APPLY_TARGET_REQUIRED: &str = "git_apply_target_required";
-pub const GIT_APPLY_GUIDANCE: &str = "git_apply_target_required: legacy apply lacks an approved source commit, target repository, ref and expected old commit. Use mpa_project status --name PROJECT to locate the hub, review the exact commit in a separate clone and confirm a new delivery branch.";
+pub const GIT_APPLY_GUIDANCE: &str = "git_apply_target_required: legacy apply lacks an approved source commit, target repository, ref and expected old commit. Use mpa_project status --name PROJECT to locate the hub, review the exact commit in a separate clone and prepare a new delivery branch with --target-ref refs/heads/delivery/NAME --request-id ID. Confirm the new digest before execution.";
 
 /// Legacy callers supply only a moving source branch. Never infer an authorized
 /// destination from the user's checkout, even when it matches the hub's HEAD.
