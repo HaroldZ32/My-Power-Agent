@@ -2510,6 +2510,10 @@ pub async fn run_tui(opts: TuiOptions) -> Result<(), Box<dyn std::error::Error>>
         return Ok(());
     }
 
+    run_connected_tui(client).await
+}
+
+pub async fn run_connected_tui(client: AdminClient) -> Result<(), Box<dyn std::error::Error>> {
     let mut app = App::init(client).await.map_err(io::Error::other)?;
 
     enable_raw_mode()?;

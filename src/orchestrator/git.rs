@@ -560,10 +560,20 @@ pub fn ensure_project_git_ready(location: &Path, snapshot: bool) -> Result<(), S
 }
 
 pub fn init_bare_hub(location: &Path, hub_git: &Path) -> Result<(), String> {
+    clone_hub(location, hub_git, false)
+}
+
+pub(crate) fn clone_hub(location: &Path, hub_git: &Path, head_only: bool) -> Result<(), String> {
     if let Some(parent) = hub_git.parent() {
         ensure_private_dir(parent).map_err(|e| format!("failed to create hub parent dir: {e}"))?;
     }
     if hub_git.exists() {
+        if head_only {
+            return Err(format!(
+                "existing hub at {} cannot be reused for a new HEAD import",
+                hub_git.display()
+            ));
+        }
         let check = run_git(&["rev-parse", "--is-bare-repository"], Some(hub_git))?;
         if check.status.success() && String::from_utf8_lossy(&check.stdout).trim() == "true" {
             let _ = run_git(&["remote", "remove", "origin"], Some(hub_git));
@@ -574,9 +584,14 @@ pub fn init_bare_hub(location: &Path, hub_git: &Path) -> Result<(), String> {
             hub_git.display()
         ));
     }
-    let out = Command::new("git")
-        .arg("clone")
-        .arg("--bare")
+    let mut cmd = Command::new("git");
+    cmd.args(["clone", "--bare"]);
+    if head_only {
+        // Local hardlink clones would also copy unreferenced (e.g. staged) blobs.
+        cmd.args(["--no-local", "--single-branch", "--no-tags"]);
+    }
+    let out = cmd
+        .arg("--")
         .arg(location)
         .arg(hub_git)
         .output()
@@ -586,6 +601,15 @@ pub fn init_bare_hub(location: &Path, hub_git: &Path) -> Result<(), String> {
             "git clone --bare failed: {}",
             String::from_utf8_lossy(&out.stderr).trim()
         ));
+    }
+    if head_only
+        && !run_git(&["symbolic-ref", "-q", "HEAD"], Some(hub_git))?
+            .status
+            .success()
+    {
+        // A detached source HEAD needs a named branch for fresh worker clones.
+        git_stdout_trimmed(&["branch", "main", "HEAD"], Some(hub_git))?;
+        git_stdout_trimmed(&["symbolic-ref", "HEAD", "refs/heads/main"], Some(hub_git))?;
     }
     // Strip origin inside hub.git so the managed hub holds no external/origin remote references.
     let _ = run_git(&["remote", "remove", "origin"], Some(hub_git));
