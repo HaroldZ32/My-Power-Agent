@@ -2004,6 +2004,20 @@ fn run_cli_cmd_with_path(
     args: &[&str],
     path_override: Option<&std::ffi::OsStr>,
 ) -> std::process::Output {
+    let mut cmd = cli_command(bin, state_dir, memory_dir, data_dir, args);
+    if let Some(p) = path_override {
+        cmd.env("PATH", p);
+    }
+    cmd.output().unwrap()
+}
+
+fn cli_command(
+    bin: &str,
+    state_dir: &Path,
+    memory_dir: &Path,
+    data_dir: &Path,
+    args: &[&str],
+) -> Command {
     let mut cmd = Command::new(bin);
     cmd.arg("--state-dir")
         .arg(state_dir)
@@ -2015,10 +2029,7 @@ fn run_cli_cmd_with_path(
         .env("AGENT_CHANNEL_BIN", BIN)
         .env_remove("AGENT_MEMORY_DIR")
         .env_remove("MPA_DATA_DIR");
-    if let Some(p) = path_override {
-        cmd.env("PATH", p);
-    }
-    cmd.output().unwrap()
+    cmd
 }
 
 #[tokio::test]
@@ -2567,6 +2578,40 @@ async fn sse_and_websocket_project_events_and_agent_gateway() {
     ws_gw.send_close().await;
 }
 
+// The CLI may start a daemon that outlives it. Wait for the CLI itself, not
+// EOF on pipes that a concurrent spawn could have inherited on macOS.
+async fn launch_list(ws: &TempWorkspace, phase: &str, args: &[&str]) -> std::process::Output {
+    let stdout = ws.root.join(format!("{phase}.out"));
+    let stderr = ws.root.join(format!("{phase}.err"));
+    let mut cmd = tokio::process::Command::from(cli_command(
+        MPA_PROJECT_BIN,
+        &ws.state_dir(),
+        &ws.memory_dir(),
+        &ws.data_dir(),
+        args,
+    ));
+    cmd.kill_on_drop(true)
+        .stdin(Stdio::null())
+        .stdout(fs::File::create(&stdout).unwrap())
+        .stderr(fs::File::create(&stderr).unwrap());
+
+    // Allow for lock acquisition (15s), startup (10s) and health probes.
+    let status = tokio::time::timeout(Duration::from_secs(40), cmd.status())
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "{phase}: mpa_project list timed out: {}",
+                fs::read_to_string(&stderr).unwrap_or_default()
+            )
+        })
+        .unwrap();
+    std::process::Output {
+        status,
+        stdout: fs::read(stdout).unwrap(),
+        stderr: fs::read(stderr).unwrap(),
+    }
+}
+
 #[tokio::test]
 async fn auto_daemon_launch_stale_socket_recovery_and_concurrent_race() {
     // 1. --no-auto-launch fails cleanly when absent
@@ -2589,13 +2634,7 @@ async fn auto_daemon_launch_stale_socket_recovery_and_concurrent_race() {
         "{no_launch_err}"
     );
 
-    let cli_no_launch = run_cli_cmd(
-        MPA_PROJECT_BIN,
-        &ws1.state_dir(),
-        &ws1.memory_dir(),
-        &ws1.data_dir(),
-        &["--no-auto-launch", "list"],
-    );
+    let cli_no_launch = launch_list(&ws1, "no-launch", &["--no-auto-launch", "list"]).await;
     assert!(!cli_no_launch.status.success());
 
     // 2. Cold auto-launch via AdminClient::connect_or_launch
@@ -2608,7 +2647,10 @@ async fn auto_daemon_launch_stale_socket_recovery_and_concurrent_race() {
     })
     .await
     .unwrap();
-    let health = client.health().await.unwrap();
+    let health = tokio::time::timeout(Duration::from_secs(5), client.health())
+        .await
+        .expect("cold launch health check timed out")
+        .unwrap();
     assert!(health.ok && health.control_plane);
     assert!(ws1.state_dir().join("admin.sock").exists());
     assert!(ws1.state_dir().join("channel.sock").exists());
@@ -2632,13 +2674,7 @@ async fn auto_daemon_launch_stale_socket_recovery_and_concurrent_race() {
     }
     assert!(ws1.state_dir().join("admin.sock").exists());
 
-    let recovered = run_cli_cmd(
-        MPA_PROJECT_BIN,
-        &ws1.state_dir(),
-        &ws1.memory_dir(),
-        &ws1.data_dir(),
-        &["list", "--json"],
-    );
+    let recovered = launch_list(&ws1, "recovery", &["list", "--json"]).await;
     assert!(
         recovered.status.success(),
         "stale socket recovery failed: {}",
@@ -2658,17 +2694,9 @@ async fn auto_daemon_launch_stale_socket_recovery_and_concurrent_race() {
     let _guard2 = AutoLaunchedDaemonGuard {
         state_dir: ws2.state_dir(),
     };
-    let mut handles = Vec::new();
-    for _ in 0..4 {
-        let s = ws2.state_dir();
-        let m = ws2.memory_dir();
-        let d = ws2.data_dir();
-        handles.push(std::thread::spawn(move || {
-            run_cli_cmd(MPA_PROJECT_BIN, &s, &m, &d, &["list", "--json"])
-        }));
-    }
-    for h in handles {
-        let out = h.join().unwrap();
+    let clients = ["race-1", "race-2", "race-3", "race-4"]
+        .map(|phase| launch_list(&ws2, phase, &["list", "--json"]));
+    for out in futures_util::future::join_all(clients).await {
         assert!(
             out.status.success(),
             "concurrent CLI failed: {}",
