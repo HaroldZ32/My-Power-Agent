@@ -487,6 +487,7 @@ async fn health(State(state): State<AdminState>) -> Json<Value> {
         "api_version": "v1",
         "mode": state.mode,
         "control_plane": state.control.is_some(),
+        "head_only_import": state.control.is_some(),
         "state_dir": state.memory.state_dir().display().to_string(),
         "memory_data_dir": mem_dir.display().to_string(),
         "llm_enabled": cfg.llm.enabled,
@@ -1135,6 +1136,8 @@ struct CreateProjectBody {
     location: String,
     #[serde(default)]
     snapshot: bool,
+    #[serde(default)]
+    head_only: bool,
 }
 
 async fn create_project(
@@ -1143,7 +1146,12 @@ async fn create_project(
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
     let control = require_control(&state)?;
     let project = control
-        .create_project(&body.name, Path::new(&body.location), body.snapshot)
+        .create_project_with_options(
+            &body.name,
+            Path::new(&body.location),
+            body.snapshot,
+            body.head_only,
+        )
         .await?;
     Ok((
         StatusCode::CREATED,
