@@ -92,7 +92,8 @@ impl Service {
 
     fn status(&self) -> Value {
         json!({"agent_id":self.id,"version":self.version,"policy":self.policy,
-               "capabilities":["secretary.v1","director.proposals","secretary.continuity.v1"]})
+               "bound_instances":self.bindings["instances"],
+               "capabilities":["secretary.v1","director.proposals","secretary.continuity.v1","secretary.settings.v1"]})
     }
 
     fn configure(&mut self, tx: &Transaction<'_>, r: &Value) -> Result<Value> {
@@ -115,6 +116,64 @@ impl Service {
         self.version += 1;
         self.policy = policy;
         self.bindings = bindings;
+        self.save_settings(tx)
+    }
+
+    // A model change must not silently rebind a deleted project, source or
+    // agent to a new instance with the same name.
+    fn update_settings(&mut self, tx: &Transaction<'_>, r: &Value) -> Result<Value> {
+        if r["version"] != self.version {
+            return conflict("secretary_policy_changed");
+        }
+        if r["action"] == "profile" {
+            let profile = decode(r["profile"].to_string())?;
+            match field(r, "role")? {
+                "secretary" => self.policy.secretary = profile,
+                "manager" => self.policy.manager = profile,
+                _ => return invalid("invalid_service_role"),
+            }
+        } else {
+            let project = field(r, "project")?;
+            let p = Store::query_project(tx, project)?
+                .ok_or_else(|| Error::NotFound("project_not_found".into()))?;
+            let uid = knowledge::uid(tx, project)?;
+            if r["instance"] != uid {
+                return conflict("secretary_project_changed");
+            }
+            if r["enabled"] == true {
+                if !self.policy.roots.contains_key(project) && self.policy.roots.len() >= 128 {
+                    return invalid("invalid_secretary_grant");
+                }
+                // Only offer defaults on a completely new grant. An earlier
+                // empty allow-list on other roots must remain empty.
+                if self.policy.allow.is_empty() {
+                    if !self.policy.roots.is_empty() {
+                        return invalid("secretary_action_not_granted");
+                    }
+                    self.policy.allow = ["create", "answer", "move", "rework", "automatic"]
+                        .into_iter()
+                        .map(String::from)
+                        .collect();
+                }
+                self.policy
+                    .roots
+                    .insert(project.to_owned(), p.location.into());
+                self.bindings["instances"][project] = json!(uid);
+            } else {
+                self.policy.roots.remove(project);
+                if let Some(items) = self.bindings["instances"].as_object_mut() {
+                    items.remove(project);
+                }
+            }
+            if let Some(items) = self.bindings["sources"].as_object_mut() {
+                items.remove(project);
+            }
+        }
+        self.version += 1;
+        self.save_settings(tx)
+    }
+
+    fn save_settings(&self, tx: &Transaction<'_>) -> Result<Value> {
         tx.execute(
             "UPDATE secretary_service SET version=?,policy=?,bindings=? WHERE slot=1",
             params![
@@ -518,6 +577,7 @@ impl Store {
         let value = match action {
             "status" => service.status(),
             "configure" => service.configure(tx, req)?,
+            "profile" | "access" => service.update_settings(tx, req)?,
             "tick" => events::tick(tx, req["now_ms"].as_i64().unwrap_or_else(now_ms))?,
             "track" | "revise" | "cancel" | "finish" | "subscribe" | "chat" | "remember" => {
                 continuity::request(tx, req, &service.id)?

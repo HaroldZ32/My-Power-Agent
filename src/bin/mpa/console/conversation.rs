@@ -1,0 +1,586 @@
+//! A local conversation and settings share the same reviewed rows as the
+//! classic console. Keep the snapshot unchanged for the lifetime of a dialog.
+use super::*;
+use agent_channel::admin_client::ProjectEventStream;
+mod rows;
+#[cfg(test)]
+mod tests;
+
+#[derive(Default)]
+pub(super) struct Room {
+    pub(super) status: Value,
+    devices: Vec<Value>,
+    messages: Vec<Value>,
+    matters: Vec<Value>,
+    cursor: u64,
+    pub(super) stream: Option<ProjectEventStream>,
+    sections: Vec<(Section, usize)>,
+    retry: Option<(Value, String)>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) enum Section {
+    Messages,
+    Matters,
+    Orders,
+    Inbox,
+    Team,
+    Help,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) enum Access {
+    Read,
+    Notes,
+    Approvals,
+    Work,
+}
+
+impl Access {
+    fn permissions(self) -> Value {
+        match self {
+            Self::Read => json!(["read"]),
+            Self::Notes => json!(["read", "chat", "track", "revise", "cancel", "finish"]),
+            Self::Approvals => json!(["read", "confirm"]),
+            Self::Work => json!(["read", "create", "answer", "move", "rework"]),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) enum Action {
+    Projects,
+    All,
+    Jump(Section),
+    Write,
+    Chat,
+    ModelChat,
+    Follow,
+    AskFollow,
+    Inspect,
+    Track,
+    Revise,
+    Finish,
+    Cancel,
+    Decide(bool),
+    Host(&'static str, Option<HarnessKind>),
+    Model(&'static str),
+    DefaultModel(&'static str),
+    Grant(bool),
+    Pair(Access),
+    Revoke,
+}
+
+impl Action {
+    pub(super) fn label(self) -> &'static str {
+        use Action::*;
+        match self {
+            Projects => tr("Switch project", "切换项目"),
+            All => tr("All projects", "全部项目"),
+            Jump(Section::Messages) => tr("Messages", "近期消息"),
+            Jump(Section::Matters) => tr("Open matters", "跟踪事项"),
+            Jump(Section::Orders) => tr("Tasks and evidence", "工单和证据"),
+            Jump(Section::Inbox) => tr("Questions, reports and proposals", "请示、报告和提案"),
+            Jump(Section::Team) => tr("Team", "团队"),
+            Jump(Section::Help) => tr("Get started", "入门与示例"),
+            Write => tr("Delegate or check progress", "交办或查询进度"),
+            Chat => tr("Leave a message", "只记录消息"),
+            ModelChat => tr("Ask the configured model", "请配置的模型回答"),
+            Follow => tr("Quote and reply", "引用并回复"),
+            AskFollow => tr("Ask the model about this", "引用并请模型回答"),
+            Inspect => tr("View original record", "查看原始记录"),
+            Track => tr("Track a matter", "添加待办"),
+            Revise => tr("Edit goal", "修改目标"),
+            Finish => tr("Mark done", "办结"),
+            Cancel => tr("Stop tracking", "撤销跟踪"),
+            Decide(true) => tr("Confirm action", "确认办理"),
+            Decide(false) => tr("Decline action", "拒绝办理"),
+            Host(_, Some(tool)) => tool.as_str(),
+            Host(_, None) => tr("Remove selection", "取消指定宿主"),
+            Model(_) => tr("Choose model", "指定模型"),
+            DefaultModel(_) => tr("Use host default", "使用宿主默认模型"),
+            Grant(true) => tr("Allow delegation here", "允许本项目直办"),
+            Grant(false) => tr("Revoke delegation", "撤销本项目直办"),
+            Pair(Access::Read) => tr("Read only", "只读"),
+            Pair(Access::Notes) => tr("Messages and matters", "聊天与跟踪"),
+            Pair(Access::Approvals) => tr("Review and decide", "查看与确认"),
+            Pair(Access::Work) => tr("Manage tasks", "办理工单"),
+            Revoke => tr("Revoke device", "撤销设备"),
+        }
+    }
+
+    pub(super) fn prompt(self) -> Option<&'static str> {
+        use Action::*;
+        Some(match self {
+            Write => tr(
+                "e.g. status app, or assign a goal in Chinese",
+                "例如「进度怎么样？」或「交办 补齐登录测试」",
+            ),
+            Chat | Follow => tr("Shared message · no model call", "共享消息，不调用模型"),
+            ModelChat | AskFollow => tr(
+                "Your question · model charges may apply",
+                "输入问题，调用模型可能产生费用",
+            ),
+            Track | Revise => tr("What do you want to follow up?", "要跟进什么？"),
+            Model(_) => tr(
+                "Model name supported by this host",
+                "输入宿主支持的模型名称",
+            ),
+            Pair(_) => tr(
+                "Label for this device · 24 hours",
+                "设备名称，有效期 24 小时",
+            ),
+            _ => return None,
+        })
+    }
+
+    pub(super) fn hosted(self) -> bool {
+        matches!(self, Self::ModelChat | Self::AskFollow)
+    }
+
+    pub(super) fn confirm_input(self) -> bool {
+        !matches!(self, Self::Chat | Self::Follow | Self::Track)
+    }
+
+    pub(super) fn warning(self) -> &'static str {
+        use Action::*;
+        match self{
+            Write=>tr("Only the current request can change tasks. Auto-run may incur costs.","只按本次原话办理。项目已开启自动执行时可能产生费用。"),
+            ModelChat|AskFollow=>tr("Send shared context and your question to the model? Charges may apply.","把共享上下文和问题发送给模型？可能产生费用。"),
+            Decide(true)=>tr("Approve the reviewed operation? Charges may apply.","同意这项操作？可能产生费用。"),
+            Decide(false)=>tr("Decline this operation? This decision is final.","拒绝这项操作？决定后无法反向操作。"),
+            Grant(true)=>tr("Grant the displayed actions for this project? Automatic runs need confirmation.","允许本项目按下列授权办理？开启自动执行还需确认。"),
+            Grant(false)=>tr("Invalidate pending delegation. Completed work stays recorded.","撤销本项目授权，已完成的操作保留回执。"),
+            Host(..)|Model(..)|DefaultModel(..)=>tr("Change this service only. Pending requests using the previous settings become stale.","只修改这项服务。旧配置下尚未执行的请求将失效。"),
+            Pair(_)=>tr("Issue a project token for 24 hours? Copy it privately when shown.","为当前项目生成 24 小时令牌？请在显示时私下保存。"),
+            Revoke=>tr("Disconnect this device and revoke its access?","断开此设备并撤销权限？"),
+            Revise|Cancel|Finish=>tr("Changing this matter invalidates pending steps. Existing tasks are kept.","更改跟踪会使未执行的步骤失效。已有工单保留。"),
+            _=>""
+        }
+    }
+}
+
+fn role_name(role: &str) -> &'static str {
+    if role == "secretary" {
+        tr("Secretary", "秘书")
+    } else {
+        tr("Manager", "总经理")
+    }
+}
+
+fn str_list(value: &Value) -> String {
+    items(value)
+        .iter()
+        .map(text)
+        .collect::<Vec<_>>()
+        .join(" / ")
+}
+
+fn short(value: &str) -> String {
+    value
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .chars()
+        .take(120)
+        .filter(|c| !c.is_control())
+        .collect()
+}
+
+impl App {
+    pub(super) fn two_pages(&self) -> bool {
+        matches!(self.tab, Tab::Conversation | Tab::Settings)
+    }
+
+    pub(super) fn choose_project(&mut self) {
+        let mut ops = vec![Op::Talk(Action::All)];
+        ops.extend((0..self.projects.len()).map(Op::Open));
+        ops.push(Op::Add);
+        let selected = self
+            .projects
+            .iter()
+            .position(|p| p.name == self.project)
+            .map_or(0, |i| i + 1);
+        self.dialog = Some(Dialog::Pick(ops, selected));
+    }
+
+    pub(super) fn pick_label(&self, op: Op) -> String {
+        if let Op::Open(i) = op {
+            if let Some(p) = self.projects.get(i) {
+                return format!("{}  ·  {}", p.name, p.status);
+            }
+        }
+        op.label().to_owned()
+    }
+
+    pub(super) fn browse(&mut self) {
+        let groups = self
+            .room
+            .sections
+            .iter()
+            .map(|(g, _)| Op::Talk(Action::Jump(*g)))
+            .collect::<Vec<_>>();
+        if !groups.is_empty() {
+            self.dialog = Some(Dialog::Pick(groups, 0));
+        }
+    }
+
+    pub(super) fn jump(&mut self, group: Section) {
+        if let Some((_, i)) = self.room.sections.iter().find(|(g, _)| *g == group) {
+            self.selected = *i;
+            self.scroll = 0;
+        }
+    }
+
+    pub(super) async fn load_room(
+        &mut self,
+        client: &AdminClient,
+        mut name: String,
+        more: bool,
+    ) -> Result<()> {
+        let projects = client.list_projects().await?;
+        if self.room.status.is_null() && name.is_empty() && projects.len() == 1 {
+            name = projects[0].name.clone();
+        }
+        let same = self.project == name;
+        let project = (!name.is_empty()).then_some(name.as_str());
+        let status = client.secretary(json!({"action":"status"})).await?;
+        let caps = client
+            .conversation(json!({"action":"capabilities","project":project}))
+            .await?;
+        let has = |s: &str| items(&caps["capabilities"]).iter().any(|v| v == s);
+        if !has("conversation.v1") {
+            return Err(tr(
+                "Use mpa --legacy for this daemon.",
+                "当前服务请使用 mpa --legacy。",
+            )
+            .into());
+        }
+        let mut devices = Vec::new();
+        let mut data = Value::Null;
+        if let Some(p) = project {
+            data = self.get_inbox(client, p, more && same).await?;
+            if data["board"]["instance"] != caps["instance"] {
+                return Err(tr("Project changed. Reload.", "项目已变化，请重新加载。").into());
+            }
+            let d = client
+                .conversation(json!({"action":"devices","project":p,
+                "expected_instance":caps["instance"]}))
+                .await?;
+            devices = items(&d["devices"]).to_vec();
+        }
+        let reuse = same && self.data["board"]["instance"] == caps["instance"];
+        let mut cursor = if reuse { self.room.cursor } else { 0 };
+        let mut continuation = Vec::new();
+        let request = |action: &str| {
+            let mut req = json!({"action":action,"project":project});
+            if project.is_some() {
+                req["expected_instance"] = caps["instance"].clone();
+            }
+            req
+        };
+        let mut reset = !reuse;
+        loop {
+            let mut query = request("messages");
+            query["after"] = json!(cursor);
+            let page = match client.conversation(query).await {
+                Ok(v) => v,
+                Err(e) if !reset && e.contains("cursor_expired") => {
+                    reset = true;
+                    cursor = 0;
+                    continuation.clear();
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
+            continuation.extend_from_slice(items(&page["messages"]));
+            let next = page["cursor"]
+                .as_u64()
+                .ok_or("missing conversation cursor")?;
+            if next < cursor || (page["more"] == true && next == cursor) {
+                return Err("invalid conversation cursor".into());
+            }
+            cursor = next;
+            if page["more"] != true {
+                break;
+            }
+        }
+        let mut matters = Vec::new();
+        let mut query = request("matters");
+        let mut offset = 0usize;
+        loop {
+            query["offset"] = json!(offset);
+            let page = client.conversation(query.clone()).await?;
+            let rows = items(&page["matters"]);
+            for m in rows {
+                if !matches!(text(&m["state"]), "done" | "cancelled") {
+                    matters.push(m.clone());
+                }
+            }
+            if rows.len() < 50 || matters.len() != offset + rows.len() {
+                break;
+            }
+            offset += rows.len();
+        }
+        let stream = if has("conversation.sse.v1") {
+            client.subscribe_conversation(project, cursor).await.ok()
+        } else {
+            None
+        };
+        let preserve = self
+            .rows
+            .get(self.selected)
+            .map(|r| (r.id.clone(), r.ops.clone()));
+        let mut messages = if reset {
+            Vec::new()
+        } else {
+            std::mem::take(&mut self.room.messages)
+        };
+        messages.extend(continuation);
+        let retry = if same { self.room.retry.take() } else { None };
+        self.room = Room {
+            status,
+            devices,
+            messages,
+            matters,
+            cursor,
+            stream,
+            retry,
+            sections: Vec::new(),
+        };
+        self.projects = projects;
+        self.data = data;
+        self.project = name;
+        self.tools = detected();
+        self.selected = 0;
+        self.reset();
+        if same {
+            if let Some((id, ops)) = preserve {
+                if let Some(i) = self.rows.iter().position(|r| {
+                    r.id == id && (r.ops == ops || (self.tab == Tab::Settings && !id.is_empty()))
+                }) {
+                    self.selected = i;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn selected_source(&self) -> Option<&Value> {
+        let id = self.rows.get(self.selected)?.id.as_str();
+        if let Some(seq) = id.strip_prefix("message:") {
+            let seq = seq.parse::<u64>().ok()?;
+            self.room.messages.iter().find(|m| m["message_id"] == seq)
+        } else {
+            let item = id.strip_prefix("matter:")?;
+            self.room.matters.iter().find(|m| m["matter_id"] == item)
+        }
+    }
+
+    pub(super) fn review_text(&self, action: Action, value: &str) -> String {
+        let row = self.rows.get(self.selected);
+        let body = row.map_or("", |r| &r.detail);
+        let mut out = match action {
+            Action::Pair(mode) => format!(
+                "{} · {value}\n{}\n{}",
+                self.project,
+                str_list(&mode.permissions()),
+                tr(
+                    "Anyone with the token can act within these permissions.",
+                    "持令牌者可以执行以上动作。"
+                )
+            ),
+            Action::Host(role, _) | Action::Model(role) | Action::DefaultModel(role) => {
+                format!("{}\n{}  {value}", role_name(role), action.label())
+            }
+            Action::Write => format!("{}\n{value}", self.project),
+            Action::ModelChat => format!("{}\n{value}", self.project),
+            _ => format!("{}\n{body}\n{value}", row.map_or("", |r| &r.subtitle)),
+        };
+        if action.hosted() {
+            let host = &self.room.status["policy"]["secretary"];
+            out = format!(
+                "{} · {}\n{out}",
+                text(&host["harness"]),
+                text(&host["model"])
+            );
+        }
+        out
+    }
+
+    fn make_request(&mut self, action: Action, value: &str) -> Result<Value> {
+        use Action::*;
+        let selected = self.selected_source();
+        let mut req = match action {
+            Write => json!({"action":"send","text":value}),
+            Chat | ModelChat => json!({"action":"chat","text":value,"use_host":action.hosted()}),
+            Follow | AskFollow => {
+                json!({"action":"follow_up","text":value,"use_host":action.hosted(),
+                "reply_to":selected.ok_or("missing message")?["message_id"]})
+            }
+            Decide(approve) => {
+                let m = selected.ok_or("missing decision")?;
+                if m["kind"] != "confirmation" || m["body"]["status"] != "confirm" {
+                    return Err("missing confirmation".into());
+                }
+                json!({"action":"confirm","operation_id":m["operation_id"],"version":m["body"]["version"],"approve":approve})
+            }
+            Track => json!({"action":"track","text":value}),
+            Revise | Finish | Cancel => {
+                let m = selected.ok_or("missing matter")?;
+                let kind = if action == Revise {
+                    "revise"
+                } else if action == Cancel {
+                    "cancel"
+                } else {
+                    "finish"
+                };
+                let mut r =
+                    json!({"action":kind,"matter_id":m["matter_id"],"revision":m["revision"]});
+                if action == Revise {
+                    r["text"] = json!(value);
+                }
+                r
+            }
+            Pair(access) => {
+                json!({"action":"pair","label":value,"permissions":access.permissions()})
+            }
+            Revoke => json!({"action":"unpair","device_id":self.rows[self.selected].id}),
+            _ => return Err("not a conversation request".into()),
+        };
+        if (action.hosted() || action == Write) && self.room.status["version"].is_number() {
+            req["expected_policy_version"] = self.room.status["version"].clone();
+        }
+        let source = if matches!(
+            action,
+            Follow | AskFollow | Decide(_) | Revise | Finish | Cancel
+        ) {
+            selected
+        } else {
+            None
+        };
+        if let Some(m) = source {
+            req["project"] = m["project"].clone();
+            if m["project"].is_string() {
+                if !m["instance"].is_string() {
+                    return Err(tr("Project unavailable", "项目已不可用").into());
+                }
+                req["expected_instance"] = m["instance"].clone();
+            }
+        } else if !self.project.is_empty() {
+            req["project"] = json!(self.project);
+            req["expected_instance"] = self.data["board"]["instance"].clone();
+        }
+        if !matches!(action, Decide(_) | Pair(_) | Revoke) {
+            if !matches!(&self.room.retry,Some((prior,_)) if *prior==req) {
+                self.room.retry =
+                    Some((req.clone(), mint_random_hex(16).map_err(|e| e.to_string())?));
+            }
+            req["request_id"] = json!(self.room.retry.as_ref().unwrap().1);
+        }
+        Ok(req)
+    }
+
+    async fn update_service(
+        &self,
+        client: &AdminClient,
+        action: Action,
+        value: &str,
+    ) -> Result<()> {
+        use Action::*;
+        let version = &self.room.status["version"];
+        let request = match action {
+            Grant(enabled) => json!({"action":"access","version":version,"project":self.project,
+                "instance":self.data["board"]["instance"],"enabled":enabled}),
+            Host(role, _) | Model(role) | DefaultModel(role) => {
+                let mut profile = self.room.status["policy"][role].clone();
+                match action {
+                    Host(_, Some(h)) => profile = json!({"harness":h.as_str(),"model":null}),
+                    Host(_, None) => profile = Value::Null,
+                    Model(_) => profile["model"] = json!(value),
+                    DefaultModel(_) => profile["model"] = Value::Null,
+                    _ => unreachable!(),
+                }
+                json!({"action":"profile","role":role,"version":version,"profile":profile})
+            }
+            _ => unreachable!(),
+        };
+        client.secretary(request).await?;
+        Ok(())
+    }
+
+    pub(super) async fn talk_action(
+        &mut self,
+        client: &AdminClient,
+        action: Action,
+        value: String,
+    ) -> Result<()> {
+        use Action::*;
+        let mut notice = format!("✓  {}", action.label());
+        let mut secret = None;
+        match action {
+            All => return self.load_room(client, String::new(), false).await,
+            Host(..) | Model(..) | DefaultModel(..) | Grant(_) => {
+                self.update_service(client, action, &value).await?;
+            }
+            _ => {
+                let request = self.make_request(action, &value)?;
+                let response = if action.hosted() {
+                    model_reply(client, request).await?
+                } else {
+                    client.conversation(request).await?
+                };
+                self.room.retry = None;
+                if let Some(token) = response["token"].as_str() {
+                    secret = Some(format!(
+                        "{} · {value}\n{}\n\n{token}",
+                        self.project,
+                        tr("Shown once. Keep private.", "只显示一次，请私下保存。")
+                    ));
+                }
+                if let Some(summary) = response["summary"].as_str() {
+                    notice = short(summary);
+                }
+            }
+        }
+        // Pairing has committed. Never lose the one-time token to a failed
+        // refresh, or carry it in a persistent status or replay record.
+        if let Some(secret) = secret {
+            self.dialog = Some(Dialog::Notice(secret));
+            self.notice = tr("Refresh after saving the token.", "保存令牌后按 R 刷新。").into();
+            return Ok(());
+        }
+        self.load_room(client, self.project.clone(), false).await?;
+        self.notice = notice;
+        if self.tab == Tab::Conversation {
+            self.selected = 1.min(self.rows.len().saturating_sub(1));
+            self.scroll = 0;
+        }
+        Ok(())
+    }
+}
+
+async fn model_reply(client: &AdminClient, req: Value) -> Result<Value> {
+    let mut interrupt =
+        json!({"action":"interrupt","request_id":req["request_id"],"project":req["project"]});
+    if req["expected_instance"].is_string() {
+        interrupt["expected_instance"] = req["expected_instance"].clone();
+    }
+    let turn = client.conversation(req);
+    tokio::pin!(turn);
+    loop {
+        tokio::select! {
+            result=&mut turn=>return result,
+            _=tokio::time::sleep(Duration::from_millis(80))=>{
+                if event::poll(Duration::ZERO).map_err(|e|e.to_string())? {
+                    if let Event::Key(k)=event::read().map_err(|e|e.to_string())?{
+                        if k.kind!=KeyEventKind::Release && (k.code==KeyCode::Esc ||
+                           k.code==KeyCode::Char('c') && k.modifiers.contains(KeyModifiers::CONTROL)){
+                            client.conversation(interrupt.clone()).await?;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

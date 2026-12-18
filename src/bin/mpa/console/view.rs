@@ -77,10 +77,11 @@ fn order_row(order: &Value) -> Row {
 }
 
 impl App {
-    pub(super) fn rows_for_tab(&self) -> Vec<Row> {
+    pub(super) fn legacy_rows(&self, tab: Tab) -> Vec<Row> {
         let board = &self.data["board"];
         let mut rows = Vec::new();
-        match self.tab {
+        match tab {
+            Tab::Conversation | Tab::Settings => unreachable!(),
             Tab::Home => {
                 for (i, p) in self.projects.iter().enumerate() {
                     rows.push(Row {
@@ -254,12 +255,18 @@ impl App {
     pub(super) fn draw(&mut self, f: &mut Frame) {
         let area = f.area();
         f.render_widget(Block::new().bg(INK).fg(Color::White), area);
-        if area.width < 44 || area.height < 14 {
+        let modern = self.two_pages();
+        let (width, height) = if modern { (32, 12) } else { (44, 14) };
+        if area.width < width || area.height < height {
             f.render_widget(
-                Paragraph::new(tr(
-                    "Expand to 44 × 14 · Ctrl+C quit",
-                    "请放大至 44 × 14 · Ctrl+C 退出",
-                )),
+                Paragraph::new(if modern {
+                    tr("32 × 12 · Ctrl+C quit", "请放大至 32 × 12 · Ctrl+C 退出")
+                } else {
+                    tr(
+                        "Expand to 44 × 14 · Ctrl+C quit",
+                        "请放大至 44 × 14 · Ctrl+C 退出",
+                    )
+                }),
                 area,
             );
             return;
@@ -273,8 +280,23 @@ impl App {
             Constraint::Length(1),
         ])
         .areas(area);
-        let mut title = vec![" MPA ".bg(ACCENT).fg(INK).bold(), "  Agent 0  ".bold()];
-        if self.tab != Tab::Home {
+        let mut title = vec![" MPA ".bg(ACCENT).fg(INK).bold()];
+        if modern {
+            title.push(if self.room.stream.is_some() {
+                "  ● ".fg(ACCENT)
+            } else {
+                "  ○ ".fg(GOLD)
+            });
+            title.push(if self.project.is_empty() {
+                tr("All projects", "全部项目").bold()
+            } else {
+                self.project.as_str().bold()
+            });
+            if !self.project.is_empty() && !compact {
+                title.push(format!("  ·  {}", automatic(&self.data["board"])).fg(GOLD));
+            }
+        } else if self.tab != Tab::Home {
+            title.push("  Agent 0  ".bold());
             title.push(format!(" {} ", automatic(&self.data["board"])).fg(GOLD));
             title.push(format!("  /  {}", self.project).bold());
         } else {
@@ -282,7 +304,23 @@ impl App {
         }
         f.render_widget(Line::from(title), header);
         let mut bar = vec![];
-        if self.tab == Tab::Home {
+        if modern {
+            for (t, label) in [
+                (Tab::Conversation, tr("Conversation", "对话")),
+                (Tab::Settings, tr("Settings", "配置")),
+            ] {
+                let tag = format!(" {label} ");
+                bar.push(if self.tab == t {
+                    tag.bg(ACCENT).fg(INK).bold()
+                } else {
+                    tag.fg(MUTED)
+                });
+            }
+            bar.push("  Tab".fg(MUTED));
+            if !compact {
+                bar.push(tr("   P Projects   / Browse", "   P 项目   / 快捷操作").fg(MUTED));
+            }
+        } else if self.tab == Tab::Home {
             bar.push(
                 format!(" {}  {} ", tr("Projects", "本机项目"), self.projects.len())
                     .fg(ACCENT)
@@ -328,6 +366,8 @@ impl App {
             Tab::Tasks => tr("Task queue", "任务队列"),
             Tab::Inbox => tr("Inbox", "收件箱"),
             Tab::Team => tr("Team", "团队"),
+            Tab::Conversation => tr("Activity", "对话记录"),
+            Tab::Settings => tr("Preferences", "配置项"),
         };
         let heading = format!(
             "{label}  {}/{}",
@@ -336,7 +376,10 @@ impl App {
         );
         let entries = self.rows.iter().map(|row| {
             let mut lines = vec![Line::from(row.title.replace(['\r', '\n'], " ")).bold()];
-            if compact && matches!(self.tab, Tab::Tasks | Tab::Inbox) && !row.id.is_empty() {
+            if compact && modern && row.id.starts_with("message:") {
+                let tag = row.subtitle.split('·').next().unwrap_or_default().trim();
+                lines[0].spans.insert(0, format!("{tag}  ").fg(GOLD));
+            } else if compact && matches!(self.tab, Tab::Tasks | Tab::Inbox) && !row.id.is_empty() {
                 lines[0]
                     .spans
                     .insert(0, format!("{} · ", row.subtitle).fg(GOLD));
@@ -394,16 +437,37 @@ impl App {
             f.render_widget(Line::from(Vec::from(key_hint("Enter", action))), hint);
         }
         let mut hints = vec![];
+        if modern && compact {
+            hints.extend(key_hint("P", tr("Project", "项目")));
+            if self.tab == Tab::Conversation {
+                hints.extend(key_hint("/", tr("Browse", "跳转")));
+            }
+        }
         if !compact {
             hints.extend(key_hint("↑↓", tr("Select", "选择")));
         }
         hints.extend(key_hint("R", tr("Refresh", "刷新")));
         hints.extend(key_hint("L", tr("中文", "English")));
-        if self.tab != Tab::Home {
+        if self.tab != Tab::Home && !modern {
             hints.extend(key_hint("Esc", tr("Projects", "项目")));
         }
         hints.extend(key_hint("Q", tr("Quit", "退出")));
-        f.render_widget(Line::from(hints), footer);
+        if modern && area.width < 52 {
+            let hint = if self.tab == Tab::Conversation {
+                tr(
+                    "P Pick / Jump  R ↻  L 中  Q Exit",
+                    "P 项目 / 跳转 R 刷新 L EN Q 退",
+                )
+            } else {
+                tr(
+                    "P Pick  R Refresh  L 中  Q Exit",
+                    "P 项目  R 刷新  L EN  Q 退出",
+                )
+            };
+            f.render_widget(Line::from(hint).fg(ACCENT), footer);
+        } else {
+            f.render_widget(Line::from(hints), footer);
+        }
         if let Some(dialog) = &self.dialog {
             self.popup_scroll = self.popup(f, dialog);
         }
@@ -413,7 +477,7 @@ impl App {
         let area = f.area();
         let width = area.width.saturating_sub(4).min(76);
         let height = match dialog {
-            Dialog::Pick(..) => 7,
+            Dialog::Pick(ops, _) => (ops.len().min(10) as u16 + 3).max(7),
             Dialog::Write(..) => 8,
             _ => 14,
         }
@@ -447,7 +511,7 @@ impl App {
         };
         let hint = match dialog {
             Dialog::Pick(ops, index) => {
-                let options = ops.iter().map(|op| ListItem::new(op.label()));
+                let options = ops.iter().map(|op| ListItem::new(self.pick_label(*op)));
                 let mut state = ListState::default().with_selected(Some(*index));
                 f.render_stateful_widget(
                     List::new(options)
@@ -490,6 +554,7 @@ impl App {
             }
             Dialog::Confirm(op, value) => {
                 let warning = match op {
+                    Op::Talk(a)=>a.warning(),
                     Op::Start => cost(),
                     Op::Stop => tr("Current tasks can finish.","当前任务仍会收尾。"),
                     Op::Ask => tr("Codex receives project context, reports and questions. Charges may apply.","项目上下文、报告和请示将发送给 Codex，可能产生费用。"),
@@ -508,10 +573,12 @@ impl App {
                 } else {
                     value
                 };
-                let long = message(
-                    f,
-                    format!("{}  {}\n\n{warning}\n\n{preview}", self.project, row.id),
-                );
+                let preview = if let Op::Talk(a) = op {
+                    format!("{warning}\n\n{}", self.review_text(*a, value))
+                } else {
+                    format!("{}  {}\n\n{warning}\n\n{preview}", self.project, row.id)
+                };
+                let long = message(f, preview);
                 if long {
                     tr(
                         "↑↓ Scroll   Y Confirm   Esc Cancel",
@@ -528,6 +595,16 @@ impl App {
                     tr("Enter / Esc Close", "Enter / Esc 关闭")
                 }
             }
+        };
+        let hint = if self.two_pages() && footer.width < 40 {
+            match dialog {
+                Dialog::Confirm(..) => tr("↑↓ Read  Y Yes  Esc No", "↑↓ 阅读 Y 确认 Esc 取消"),
+                Dialog::Pick(..) => tr("↑↓ Pick  Enter  Esc Back", "↑↓ 选择 Enter Esc 取消"),
+                Dialog::Write(..) => tr("Enter Next  Esc Cancel", "Enter 下一步 Esc 取消"),
+                Dialog::Notice(..) => tr("↑↓ Read  Esc Close", "↑↓ 阅读 Esc 关闭"),
+            }
+        } else {
+            hint
         };
         f.render_widget(Line::from(hint).fg(ACCENT), footer);
         scroll
