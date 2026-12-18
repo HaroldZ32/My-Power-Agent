@@ -1,3 +1,5 @@
+mod git_operations;
+pub use git_operations::GitCommand;
 mod plan;
 mod work;
 pub use work::WorkCommand;
@@ -309,6 +311,10 @@ impl ControlOutcome {
 
 #[derive(Debug, Clone)]
 pub enum ControlCommand {
+    GitOperation {
+        project: String,
+        command: GitCommand,
+    },
     SpawnAgent {
         id: String,
         name: String,
@@ -894,6 +900,7 @@ impl Store {
         work::initialize(&db)?;
         queue::initialize(&mut db)?;
         database::finish(&db, Kind::Mailbox)?;
+        git_operations::initialize(&mut db)?;
         Ok(Self {
             db,
             capacity,
@@ -2223,6 +2230,9 @@ impl Store {
 
     pub fn execute_control(&mut self, cmd: ControlCommand) -> Result<ControlOutcome> {
         match cmd {
+            ControlCommand::GitOperation { project, command } => {
+                git_operations::execute(&mut self.db, project, command)
+            }
             ControlCommand::SpawnAgent {
                 id,
                 name,
@@ -2716,6 +2726,7 @@ impl Store {
                 let tx = self.db.transaction()?;
                 let proj = Self::query_project(&tx, &project_name)?
                     .ok_or_else(|| Error::NotFound("project_not_found".into()))?;
+                git_operations::check_deletion(&tx, &project_name)?;
                 if tx.query_row(
                     "SELECT EXISTS(SELECT 1 FROM work_runs WHERE project=? AND ended_ms IS NULL)",
                     [&project_name],

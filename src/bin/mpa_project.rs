@@ -41,7 +41,9 @@ fn print_help() {
            questions --name YYY [--status pending|answered|all]\n\
            answer --name YYY --qid ID [--grant-git-once | --grant-git-branch BRANCH] [--branch BRANCH] [--operation OP] <ANSWER>\n\
            watch --name YYY\n\
-           apply --name YYY --branch BRANCH  (legacy write disabled, see status for hub)\n\
+           apply --name YYY --branch BRANCH --target-ref refs/heads/NAME --request-id RID [--merge]  (review only)\n\
+           apply --name YYY --in-flight\n\
+           apply --name YYY --operation-id ID (--approve DIGEST | --execute | --revoke | --status)\n\
            delete --name YYY [--force]"
     );
 }
@@ -101,7 +103,7 @@ async fn run(raw_args: &[String]) -> Result<(), String> {
         "questions" => cmd_questions(&global, sub_args).await,
         "answer" => cmd_answer(&global, sub_args).await,
         "watch" => cmd_watch(&global, sub_args).await,
-        "apply" => cmd_apply(sub_args),
+        "apply" => cmd_apply(&global, sub_args).await,
         "delete" => cmd_delete(&global, sub_args).await,
         other => Err(format!("unknown subcommand '{other}' (run --help)")),
     }
@@ -715,31 +717,95 @@ async fn cmd_watch(global: &GlobalCliOptions, args: &[String]) -> Result<(), Str
     Ok(())
 }
 
-fn cmd_apply(args: &[String]) -> Result<(), String> {
-    let mut name: Option<String> = None;
-    let mut branch: Option<String> = None;
+fn parse_apply(args: &[String]) -> Result<(&str, agent_channel::control_plane::GitAction), String> {
+    use agent_channel::control_plane::GitAction;
+    use agent_channel::orchestrator::git::delivery::Operation;
+    let mut flags = std::collections::BTreeMap::new();
     let mut i = 0;
     while i < args.len() {
         let arg = &args[i];
-        if let Some((flag, val)) = split_eq_flag(arg) {
-            match flag {
-                "--name" => name = Some(val.to_owned()),
-                "--branch" => branch = Some(val.to_owned()),
-                _ => return Err(format!("unknown option: {arg}")),
+        let (flag, inline) = split_eq_flag(arg).map_or((arg.as_str(), None), |(f, v)| (f, Some(v)));
+        let val = match flag {
+            "--in-flight" | "--execute" | "--revoke" | "--status" | "--merge"
+                if inline.is_none() =>
+            {
+                ""
             }
-        } else {
-            match arg.as_str() {
-                "--name" => name = Some(next_val(args, &mut i, "--name")?.to_owned()),
-                "--branch" => branch = Some(next_val(args, &mut i, "--branch")?.to_owned()),
-                other => return Err(format!("unknown argument for 'apply': {other}")),
+            "--name" | "--branch" | "--target-ref" | "--request-id" | "--operation-id"
+            | "--approve" => {
+                let val = match inline {
+                    Some(v) => v,
+                    None => next_val(args, &mut i, flag)?,
+                };
+                require_flag(Some(val), flag)?
             }
+            _ => return Err(format!("unknown argument for 'apply': {arg}")),
+        };
+        if flags.insert(flag, val).is_some() {
+            return Err(format!("duplicate option {flag}"));
         }
         i += 1;
     }
-    require_flag(name.as_deref(), "--name")?;
-    let branch = require_flag(branch.as_deref(), "--branch")?;
-    agent_channel::orchestrator::validate_git_branch_name(branch)?;
-    Err(agent_channel::orchestrator::GIT_APPLY_GUIDANCE.into())
+    let name = require_flag(flags.remove("--name"), "--name")?;
+    let action = if flags.remove("--in-flight").is_some() {
+        GitAction::InFlight
+    } else if let Some(id) = flags.remove("--operation-id") {
+        let operation_id = id.to_owned();
+        if let Some(digest) = flags.remove("--approve") {
+            GitAction::Approve {
+                operation_id,
+                digest: digest.into(),
+            }
+        } else if flags.remove("--execute").is_some() {
+            GitAction::Execute { operation_id }
+        } else if flags.remove("--revoke").is_some() {
+            GitAction::Revoke { operation_id }
+        } else if flags.remove("--status").is_some() {
+            GitAction::Status { operation_id }
+        } else {
+            return Err("choose --approve DIGEST, --execute, --revoke or --status".into());
+        }
+    } else {
+        let branch = require_flag(flags.remove("--branch"), "--branch")?;
+        agent_channel::orchestrator::validate_git_branch_name(branch)?;
+        let target_ref = flags
+            .remove("--target-ref")
+            .ok_or(agent_channel::orchestrator::GIT_APPLY_GUIDANCE)?;
+        let request_id = require_flag(flags.remove("--request-id"), "--request-id")?;
+        let operation = if flags.remove("--merge").is_some() {
+            Operation::Merge
+        } else {
+            Operation::CreateBranch
+        };
+        GitAction::Prepare {
+            branch: branch.into(),
+            target_ref: target_ref.into(),
+            request_id: request_id.into(),
+            operation,
+        }
+    };
+    if let Some(flag) = flags.keys().next() {
+        return Err(format!("incompatible option {flag}"));
+    }
+    Ok((name, action))
+}
+
+async fn cmd_apply(global: &GlobalCliOptions, args: &[String]) -> Result<(), String> {
+    let (name, action) = parse_apply(args)?;
+    let res = global
+        .connect_client()
+        .await?
+        .git_operation(name, &action)
+        .await?;
+    print_json(&res)?;
+    if matches!(
+        action,
+        agent_channel::control_plane::GitAction::Execute { .. }
+    ) && res["state"] != "applied"
+    {
+        return Err("git_delivery_incomplete. Review the receipt with --status before taking further action.".into());
+    }
+    Ok(())
 }
 
 async fn cmd_delete(global: &GlobalCliOptions, args: &[String]) -> Result<(), String> {

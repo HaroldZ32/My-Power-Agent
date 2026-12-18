@@ -369,3 +369,29 @@ fn doctor_storage_reads_offline_without_a_checkout_or_auto_launch() {
     );
     assert!(before == f.snapshot());
 }
+
+#[test]
+fn older_mailbox_is_upgraded_once_and_lost_delivery_records_block_reinitialization() {
+    let f = Fixture::new();
+    f.report("storage-migrate");
+    // Recreate the previous preflight-only version without a delivery table.
+    Connection::open(&f.mailbox)
+        .unwrap()
+        .execute_batch("DROP TABLE IF EXISTS git_operations; UPDATE mpa_format SET min_writer=1;")
+        .unwrap();
+    let old = f.report("storage-check");
+    assert_eq!(old["databases"][0]["min_writer"], 1);
+    let upgraded = f.report("storage-migrate");
+    assert_eq!(upgraded["databases"][0]["min_writer"], 2);
+    assert_eq!(upgraded["databases"][0]["min_reader"], 1);
+    assert_eq!(upgraded, f.report("storage-migrate"));
+    Connection::open(&f.mailbox)
+        .unwrap()
+        .execute("DROP TABLE git_operations", [])
+        .unwrap();
+    let before = f.snapshot();
+    let out = f.run("storage-migrate");
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("unsupported_storage_format"));
+    assert!(before == f.snapshot());
+}

@@ -323,6 +323,7 @@ fn build_router_inner(
         .route("/api/v1/projects/{name}/resume", post(resume_project))
         .route("/api/v1/projects/{name}/abort", post(abort_project))
         .route("/api/v1/projects/{name}/apply", post(apply_project_branch))
+        .route("/api/v1/projects/{name}/git-operations", post(git_operation))
         .route(
             "/api/v1/projects/{name}/messages",
             post(post_project_message),
@@ -1268,6 +1269,17 @@ async fn abort_project(
         "ok": true,
         "project": project,
     })))
+}
+
+async fn git_operation(
+    State(state): State<AdminState>,
+    AxumPath(name): AxumPath<String>,
+    Json(action): Json<crate::control_plane::GitAction>,
+) -> Result<Json<Value>, ApiError> {
+    let res = require_control(&state)?
+        .git_operation(&name, action)
+        .await?;
+    Ok(Json(with_ok(res)))
 }
 
 #[derive(Deserialize)]
