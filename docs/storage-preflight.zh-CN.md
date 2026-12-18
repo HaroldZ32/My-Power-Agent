@@ -41,3 +41,21 @@ agent-channel storage-check
 迁移先检查所有已发现的库，再逐库执行已有的建表、补列和索引初始化。每个库成功后在事务中写入格式标记。中断后保留现场，排除问题再用同一组参数执行，已标记完成的库会跳过。离线迁移不会启动调度器或对未完成 Run 做收尾。对照迁移前后的计数和项目状态，确认无误后再恢复服务。正常启动也会预检，并在打开旧库时自动升级。
 
 本工具只检查存储格式、项目 Hub 路径和部分业务计数。跨目录一致备份、提交可达性验证、换机路径重映射和外部操作对账仍需单独处理。恢复时不要用旧备份覆盖已经接受新写入的目录。
+
+## 在临时目录验证跨版本兼容
+
+[离线演练脚本](../tests/e2e/m17_compat.py)使用 Python 3.9 或更高版本、本机 Git 和两个版本的程序。以下命令在当前检出目录构建新版，并在临时目录中从 M16 源码构建旧版。已备好旧版二进制时，可直接把含有 `agent-channel` 和 `mpa_project` 的目录传给 `--legacy-bin-dir`。
+
+```sh
+cargo build --locked --release --bins
+legacy=$(mktemp -d)
+git archive c07918c | tar -x -C "$legacy"
+cargo build --locked --release --manifest-path "$legacy/Cargo.toml" \
+  --target-dir "$legacy/target" --bin agent-channel --bin mpa_project
+python3 tests/e2e/m17_compat.py --legacy-bin-dir "$legacy/target/release" \
+  --bin-dir "${CARGO_TARGET_DIR:-target}/release"
+```
+
+脚本会创建和清理临时 HOME、项目、身份与三个数据目录，安装两次并验证升级前后的文件摘要。可按先后顺序重复添加 `--earlier-writer /path/to/agent-channel`，分别验证中间版本能升级旧库，能只读检查新库，且被拒绝回写。该参数仅用于具备格式预检的程序。上例中的源码和构建目录 `$legacy` 由调用者保留。
+
+演练还会交叉使用新旧客户端与服务，核对拒绝请求没有修改原仓库，重发已完成的操作只得到同一回执。输出包含耗时、原仓库新增的对象文件字节数、一次性样本执行 Git 回收前后的大小、二进制摘要、操作 ID 和提交。测试使用 256 个小文件、8 MiB 二进制和一个可执行文件，核对分支、暂存区与未提交修改后才在样本仓库运行回收。耗时受本机环境影响。
