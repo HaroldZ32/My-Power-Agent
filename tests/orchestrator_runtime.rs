@@ -2379,31 +2379,31 @@ async fn wakeup_probe2b_concurrent_deliver_prompt_failure_delivers_msg2_without_
     assert_eq!(h.cp.get_agent("1").await.unwrap().lifecycle_status, "idle");
 }
 
+async fn wait_for_captain_idle(
+    h: &RuntimeTestHarness,
+    ctrl: &MockHostController,
+    sent: usize,
+    queued: usize,
+) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let slot = h.hooks.registry().slot_state("1").unwrap();
+        let delivered = ctrl.sent_prompts.lock().unwrap().len();
+        let active = slot.captain_turn_active;
+        let pending = slot.wakeup_queue.len();
+        if !active && delivered == sent && pending == queued {
+            break;
+        }
+        assert!(
+            delivered <= sent && tokio::time::Instant::now() < deadline,
+            "expected {sent} sent and {queued} queued, got {delivered} sent, {pending} queued and active={active}"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
 #[tokio::test]
 async fn wakeup_fifo_order_preserved_when_msg2_queued_and_msg3_arrives() {
-    async fn wait_for_idle(
-        h: &RuntimeTestHarness,
-        ctrl: &MockHostController,
-        sent: usize,
-        queued: usize,
-    ) {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-        loop {
-            let slot = h.hooks.registry().slot_state("1").unwrap();
-            let delivered = ctrl.sent_prompts.lock().unwrap().len();
-            let active = slot.captain_turn_active;
-            let pending = slot.wakeup_queue.len();
-            if !active && delivered == sent && pending == queued {
-                break;
-            }
-            assert!(
-                delivered <= sent && tokio::time::Instant::now() < deadline,
-                "expected {sent} sent and {queued} queued, got {delivered} sent, {pending} queued and active={active}"
-            );
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    }
-
     let h = RuntimeTestHarness::start("wake-fifo", WatchdogConfig::default(), false).await;
     let ctrl = MockHostController::new();
     h.hooks
@@ -2443,7 +2443,7 @@ async fn wakeup_fifo_order_preserved_when_msg2_queued_and_msg3_arrives() {
         output: "initial done while paused".into(),
         external_session_id: None,
     });
-    wait_for_idle(&h, &ctrl, 0, 1).await;
+    wait_for_captain_idle(&h, &ctrl, 0, 1).await;
     let slot_paused = h.hooks.registry().slot_state("1").unwrap();
     assert!(!slot_paused.captain_turn_active);
     assert_eq!(
@@ -2461,7 +2461,7 @@ async fn wakeup_fifo_order_preserved_when_msg2_queued_and_msg3_arrives() {
     h.cp.set_project_status("proj-fifo", "active")
         .await
         .unwrap();
-    wait_for_idle(&h, &ctrl, 2, 0).await;
+    wait_for_captain_idle(&h, &ctrl, 2, 0).await;
 
     let delivered_pause_resume: Vec<String> = ctrl
         .sent_prompts
@@ -2492,7 +2492,7 @@ async fn wakeup_fifo_order_preserved_when_msg2_queued_and_msg3_arrives() {
         .wakeups()
         .deliver_prompt("1", "proj-fifo", "MSG_3B".into())
         .await;
-    wait_for_idle(&h, &ctrl, 2, 0).await;
+    wait_for_captain_idle(&h, &ctrl, 2, 0).await;
 
     let delivered_direct: Vec<String> = ctrl
         .sent_prompts
@@ -2906,9 +2906,12 @@ async fn shutdown_runtime_after_l2_respawn_exits_without_deadlock() {
 
 #[tokio::test]
 async fn subagent_fast_completion_without_sleep_does_not_leak_watchdog() {
+    // Drive the stale check after the captain has handled all ten notifications.
+    // A slow mock prompt during delivery must not trigger captain recovery.
+    let stale = Duration::from_millis(80);
     let cfg = WatchdogConfig::default()
-        .with_tick_interval(Duration::from_millis(20))
-        .with_stale_timeout(Duration::from_millis(80))
+        .with_tick_interval(Duration::from_secs(30))
+        .with_stale_timeout(stale)
         .with_base_backoff(Duration::from_millis(15));
     let h = RuntimeTestHarness::start("sub-nosleep", cfg, false).await;
     let ctrl = MockHostController::new();
@@ -2957,7 +2960,17 @@ async fn subagent_fast_completion_without_sleep_does_not_leak_watchdog() {
         sub_ids.push(sub_id);
     }
 
-    tokio::time::sleep(Duration::from_millis(220)).await;
+    wait_for_captain_idle(&h, &ctrl, sub_ids.len(), 0).await;
+    {
+        let notifications = ctrl.sent_prompts.lock().unwrap();
+        for id in &sub_ids {
+            assert!(notifications.iter().any(|(_, text)| text.contains(id)));
+        }
+    }
+    // Cross the stale threshold, then allow any recovery task its first backoff.
+    tokio::time::sleep(stale * 2).await;
+    h.hooks.watchdog().check_tick().await;
+    tokio::time::sleep(stale).await;
     assert!(
         h.hooks.subagents().active_subagent_ids("1").is_empty(),
         "no completed subagents may remain in active"

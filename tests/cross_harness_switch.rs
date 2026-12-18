@@ -3204,6 +3204,7 @@ async fn watchdog_pause_before_captain_resume_session_delivers_wakeup_after_proj
         .latest_alive_host(HarnessKind::Codex, HostRole::Captain)
         .unwrap();
     let orig_cap_handle = h.hooks.registry().captain_host("1").unwrap();
+    let previous_sid = h.cp.get_agent("1").await.unwrap().host_session_id.unwrap();
     orig_cap_host.simulate_crash(Some(137), Some("cap crash before pre-session pause"));
 
     tokio::time::timeout(Duration::from_secs(4), entered.wait_for(|n| *n >= 1))
@@ -3222,31 +3223,37 @@ async fn watchdog_pause_before_captain_resume_session_delivers_wakeup_after_proj
             .unwrap();
     assert_eq!(paused.status, "paused");
 
+    // The watchdog publishes the replacement PID before it attempts resume.
+    // The database and registry can still agree on the previous session here.
+    let ready_session = || async {
+        let agent = h.cp.get_agent("1").await.unwrap();
+        let slot = h.hooks.registry().slot_state("1")?;
+        let sid = slot.captain_session_id?;
+        (!slot.captain_session_initializing
+            && agent.pid == Some(new_cap_pid)
+            && agent.host_session_id.as_ref() == Some(&sid))
+        .then_some(sid)
+    };
+    assert_eq!(ready_session().await, None, "resume is still blocked");
+
     ctrl.behavior.lock().unwrap().resume_gate = None;
     let _ = release.send(true);
 
-    // Wait for cold start_session to initialize a real session on new_cap_handle and persist it.
-    let d_sess = tokio::time::Instant::now() + Duration::from_secs(4);
-    let initialized_sid = loop {
-        let agent = h.cp.get_agent("1").await.unwrap();
-        let slot_sid = h
-            .hooks
-            .registry()
-            .slot_state("1")
-            .and_then(|s| s.captain_session_id);
-        if agent.pid == Some(new_cap_pid)
-            && agent.host_session_id.is_some()
-            && agent.host_session_id == slot_sid
-        {
-            break slot_sid.unwrap();
+    let initialized_sid = tokio::time::timeout(Duration::from_secs(4), async {
+        loop {
+            if let Some(sid) = ready_session().await {
+                break sid;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
         }
-        assert!(
-            tokio::time::Instant::now() < d_sess,
-            "timed out waiting for paused cold start_session initialization: agent={agent:?}, slot_sid={slot_sid:?}"
-        );
-        tokio::time::sleep(Duration::from_millis(15)).await;
-    };
+    })
+    .await
+    .expect("paused cold start must initialize and persist the replacement session");
 
+    assert_ne!(
+        initialized_sid, previous_sid,
+        "forced cold start reused a stale session"
+    );
     assert!(new_cap_handle.host.is_alive());
     assert_eq!(
         h.cp.get_agent("1").await.unwrap().lifecycle_status,
