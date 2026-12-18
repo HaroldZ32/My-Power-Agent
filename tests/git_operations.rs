@@ -82,6 +82,8 @@ impl Fixture {
     fn cmd(&self, bin: &str) -> Command {
         let mut cmd = Command::new(bin);
         cmd.env("HOME", &self.root)
+            .env("XDG_CONFIG_HOME", self.root.join(".config"))
+            .env_remove("GIT_CONFIG_GLOBAL")
             .env("AGENT_CHANNEL_STATE_DIR", self.root.join("state"))
             .env("AGENT_MEMORY_DIR", self.root.join("mem"))
             .env("MPA_DATA_DIR", self.root.join("data"))

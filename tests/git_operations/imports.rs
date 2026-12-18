@@ -338,3 +338,62 @@ fn imported_repository_cannot_be_swapped_inside_the_same_source_directory() {
     fs::rename(f.root.join("old-git"), src.join(".git")).unwrap();
     assert_eq!(f.ok(&args)["state"], "created");
 }
+
+#[test]
+fn import_respects_configured_excludes_without_enabling_global_hooks() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = Fixture::new();
+    let plain = f.root.join("plain");
+    fs::create_dir(&plain).unwrap();
+    let existing = f.clone_source("existing");
+    fs::write(f.root.join("private patterns"), ".env\n").unwrap();
+    let hooks = f.root.join("hooks");
+    fs::create_dir(&hooks).unwrap();
+    let hook = hooks.join("pre-commit");
+    fs::write(&hook, "#!/bin/sh\ntouch hook-ran\nexit 1\n").unwrap();
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(
+        f.root.join(".gitconfig"),
+        "[core]\nexcludesFile = \"~/private patterns\"\nhooksPath = ~/hooks\n",
+    )
+    .unwrap();
+    for (name, path, snapshot) in [("plain", &plain, false), ("existing", &existing, true)] {
+        fs::write(path.join(".env"), "fixture only").unwrap();
+        fs::write(path.join("included"), "intended change").unwrap();
+        let receipt = f.import(name, path, name, snapshot);
+        assert!(!path.join("hook-ran").exists());
+        let hub = Path::new(receipt["project"]["hub_git_path"].as_str().unwrap());
+        for repo in [path.as_path(), hub] {
+            let files = git(repo, &["ls-tree", "-r", "--name-only", "HEAD"]);
+            assert!(files.lines().any(|file| file == "included"));
+            assert!(!files.lines().any(|file| file == ".env"), "{name}: {files}");
+        }
+        assert_eq!(
+            fs::read_to_string(path.join(".env")).unwrap(),
+            "fixture only"
+        );
+    }
+}
+
+#[test]
+fn import_respects_default_global_ignore_for_status_and_snapshot() {
+    let f = Fixture::new();
+    let path = f.clone_source("clean");
+    let config = f.root.join(".config/git");
+    fs::create_dir_all(&config).unwrap();
+    fs::write(config.join("ignore"), "local-only\n").unwrap();
+    fs::write(path.join("local-only"), "fixture only").unwrap();
+    let old = git(&path, &["rev-parse", "HEAD"]);
+    let receipt = f.import("clean", &path, "ignore-clean", false);
+    assert_eq!(receipt["receipt"]["source_commit"], old);
+    assert_eq!(git(&path, &["rev-parse", "HEAD"]), old);
+    let snapshot = f.clone_source("snapshot-ignore");
+    fs::write(snapshot.join("local-only"), "fixture only").unwrap();
+    fs::write(snapshot.join("base"), "changed").unwrap();
+    let imported = f.import("edited", &snapshot, "ignore-snapshot", true);
+    let hub = Path::new(imported["project"]["hub_git_path"].as_str().unwrap());
+    for repo in [snapshot.as_path(), hub] {
+        assert_eq!(git(repo, &["ls-tree", "-r", "--name-only", "HEAD"]), "base");
+        assert_eq!(git(repo, &["show", "HEAD:base"]), "changed");
+    }
+}

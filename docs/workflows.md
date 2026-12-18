@@ -70,6 +70,8 @@ mpa_project --json imports
 
 空目录或普通目录仍会初始化 Git 并生成首次提交。已存在的仓库需要干净的工作区，明确选择 `--snapshot` 会暂存和提交本地修改。初始化和显式快照的提交中会写入 `MPA-Import` 操作标记。指定请求 ID 的流程在仓库根目录执行，拒绝仓库内的普通子目录、链接的 Git 目录和来源不明的既有 Hub。未带请求 ID 的旧建项命令保留原行为，不能用来恢复已登记的建项。
 
+带请求 ID 的导入在检查和暂存时沿用守护进程用户的 Git 忽略规则，包括 `core.excludesFile` 或默认的 `$XDG_CONFIG_HOME/git/ignore`（未设置时为 `~/.config/git/ignore`）。只读取有效的忽略文件路径，提交时仍禁用用户钩子。忽略规则不影响已经跟踪的文件。请先检查已暂存的内容。
+
 成功时返回 `state=created`、`operation_id`、`project_uid`、创建当时的 `project` 和 `receipt.source_commit`。同一请求只返回首次建项回执。当前进度另用 `mpa_project status --name demo` 查看。改名或改变 `--snapshot` 选项会触发 `request_id_conflict`。同名项目被删除再创建后，旧请求返回 `stale_project_instance`。
 
 `mpa_project imports` 列出未完成的建项。`initializing` 表示首次提交尚待确认，`ready` 表示来源已固定，正在等待 Hub 或数据库登记。用原始参数重试，会核对提交标记或已发布的 Hub，再补办能够确认的步骤。发现 `project_import_needs_reconciliation` 时保留现场和操作 ID，核对用户后续提交与原来源。不要删改操作表、覆盖 Hub 或用其他请求 ID 强行恢复。管理 API 在 `/api/v1/project-imports` 接受 POST 建项请求和 GET 未完成记录查询。旧服务不支持这个入口，客户端会直接报错。

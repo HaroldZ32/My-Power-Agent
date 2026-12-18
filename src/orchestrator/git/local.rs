@@ -1,8 +1,9 @@
 //! Run Git in an already-open local directory. No shell, network transport,
-//! inherited Git overrides, or user hooks. Only imports use worktree commands.
+//! user hooks or inherited Git overrides except for the ignore-file lookup.
 type Result<T> = std::result::Result<T, &'static str>;
+use std::ffi::OsString;
 use std::fs::{self, File};
-use std::os::unix::{fs::MetadataExt, io::AsRawFd};
+use std::os::unix::{ffi::OsStringExt, fs::MetadataExt, io::AsRawFd};
 use std::path::{Path, PathBuf};
 use std::process::{Output, Stdio};
 use std::sync::Arc;
@@ -139,11 +140,75 @@ impl Repo {
         cmd
     }
 
+    // Read only the effective ignore path with Git's usual precedence and
+    // conditional includes. Never pass the rest of the user's global config
+    // to status/add/commit (in particular hooks, filters and transports).
+    async fn excludes_file(&self) -> Result<Option<PathBuf>> {
+        let mut query = self.base();
+        for key in [
+            "HOME",
+            "XDG_CONFIG_HOME",
+            "GIT_CONFIG_GLOBAL",
+            "GIT_CONFIG_SYSTEM",
+            "GIT_CONFIG_NOSYSTEM",
+        ] {
+            query.env_remove(key);
+            if let Some(value) = std::env::var_os(key) {
+                query.env(key, value);
+            }
+        }
+        let out = timeout(
+            LIMIT,
+            query
+                .args([
+                    "--git-dir=.git",
+                    "--work-tree=.",
+                    "config",
+                    "--null",
+                    "--path",
+                    "--get",
+                    "core.excludesFile",
+                ])
+                .output(),
+        )
+        .await
+        .map_err(|_| "git_import_timeout")?
+        .map_err(|_| "git_import_ignore_failed")?;
+        match out.status.code() {
+            Some(0) => {
+                let mut bytes = out.stdout;
+                if bytes.pop() != Some(0) || bytes.contains(&0) {
+                    return Err("git_import_ignore_failed");
+                }
+                Ok(Some(OsString::from_vec(bytes).into()))
+            }
+            Some(1) => {
+                let config = std::env::var_os("XDG_CONFIG_HOME")
+                    .filter(|s| !s.is_empty())
+                    .map(PathBuf::from)
+                    .or_else(|| {
+                        std::env::var_os("HOME")
+                            .filter(|s| !s.is_empty())
+                            .map(|home| PathBuf::from(home).join(".config"))
+                    });
+                Ok(config.map(|path| path.join("git/ignore")))
+            }
+            _ => Err("git_import_ignore_failed"),
+        }
+    }
+
     pub async fn worktree(&self, args: &[&str]) -> Result<Output> {
         self.still_here()?;
         let mut cmd = self.base();
         if args.first() == Some(&"clone") {
             cmd.env("GIT_ALLOW_PROTOCOL", "file");
+        } else if args.starts_with(&["--git-dir=.git", "--work-tree=."]) {
+            if let Some(path) = self.excludes_file().await? {
+                let mut setting = OsString::from("core.excludesFile=");
+                setting.push(path);
+                cmd.arg("-c").arg(setting);
+            }
+            self.still_here()?;
         }
         timeout(LIMIT, cmd.args(args).output())
             .await
