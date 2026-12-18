@@ -14,7 +14,9 @@ pub(crate) const GIT_WRITER: i64 = 2;
 pub(crate) const IMPORT_WRITER: i64 = 3;
 /// Service identity, grants and partially completed user requests.
 pub(crate) const SECRETARY_WRITER: i64 = 4;
-pub(crate) const MAILBOX_WRITER: i64 = SECRETARY_WRITER;
+/// Conversations, long-running matters and durable event cursors.
+pub(crate) const CONTINUITY_WRITER: i64 = 5;
+pub(crate) const MAILBOX_WRITER: i64 = CONTINUITY_WRITER;
 
 #[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -150,6 +152,11 @@ impl Database {
                     "secretary_requests",
                     "op,request_id,input,body,created_ms",
                 ),
+                (CONTINUITY_WRITER,"secretary_messages","seq,project,uid,origin,kind,op,matter,revision,body,created_ms"),
+                (CONTINUITY_WRITER,"secretary_matters","id,project,uid,revision,goal,state,waiting_for,next_action,due_ms,timezone,reminded,order_id,op,source_seq,receipt,updated_ms,since_event"),
+                (CONTINUITY_WRITER,"secretary_events","seq,uid,project,kind,body"),
+                (CONTINUITY_WRITER,"secretary_cursor","slot,seq"),
+                (CONTINUITY_WRITER,"secretary_subscriptions","uid,kind,enabled,after_seq,notified_seq,next_ms,minute,timezone,last_ms"),
             ] {
                 let present = has_table(db, table)?;
                 if present != (min_writer >= version)
@@ -160,6 +167,12 @@ impl Database {
                 {
                     return Err(incompatible(&format!("invalid {table} ledger")));
                 }
+            }
+            if min_writer >= CONTINUITY_WRITER && !db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM secretary_cursor WHERE slot=1 AND seq>=0)
+                AND EXISTS(SELECT 1 FROM sqlite_schema WHERE type='trigger' AND name='secretary_report')",
+                [], |r|r.get::<_,bool>(0))? {
+                return Err(incompatible("missing secretary event cursor or report trigger"));
             }
         }
         Ok(Self {

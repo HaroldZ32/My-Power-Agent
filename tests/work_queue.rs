@@ -885,3 +885,6 @@ fn secretary_answers_resident_questions_once_and_never_grants_git() {
         0
     );
 }
+
+#[path = "work_queue/continuity.rs"]
+mod continuity;

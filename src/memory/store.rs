@@ -1548,6 +1548,21 @@ impl AgentMemoryStore {
         Ok((items, total))
     }
 
+    pub(crate) fn secretary_background(&self, uid: Option<&str>) -> MemoryResult<Vec<Value>> {
+        // Filter before applying the limit. A prolific project must not evict
+        // another project's preferences from a cold-start context.
+        let mut stmt = self.db.prepare_cached(
+            "SELECT id, title, content, json_extract(metadata,'$.message_id') FROM memories
+             WHERE status='active' AND json_extract(metadata,'$.source')='secretary'
+             AND json_extract(metadata,'$.instance') IS ?
+             ORDER BY updated_ms DESC,id DESC LIMIT 8",
+        )?;
+        let rows=stmt.query_map([uid],|r|Ok(json!({"memory_id":r.get::<_,i64>(0)?,
+            "kind":r.get::<_,String>(1)?,"text":r.get::<_,String>(2)?.chars().take(360).collect::<String>(),
+            "source_message_id":r.get::<_,i64>(3)?})))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
     pub(crate) fn check_memory_text(&self, original: &MemoryItem) -> MemoryResult<()> {
         let hash = sha256_hex(&format!("{}\0{}", original.title, original.content));
         let current: bool = self.db.query_row(

@@ -1218,3 +1218,72 @@ fn mcp_memory_skills_tasks_and_tui_check() {
     assert_eq!(standalone_json["stats"]["kb_documents"], 1);
     assert_eq!(standalone_json["stats"]["total_skills"], 1);
 }
+
+#[tokio::test]
+async fn secretary_keeps_offline_notes_and_due_work_across_a_crash() {
+    let mut f = MemoryFixture::new(false, true);
+    let client = AdminClient::connect_unix(f.state_dir().join(ADMIN_SOCK_FILE));
+    set_embedding(&client, "http://127.0.0.1:1/v1", "offline", true, 8).await;
+    let note = json!({"action":"remember","request_id":"note","kind":"preference","text":"按项目分组汇报"});
+    let saved = client.secretary(note.clone()).await.unwrap();
+    assert!(saved["memory_id"].is_number());
+    let due = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64
+        + 650;
+    let pending=client.secretary(json!({"action":"track","request_id":"later","text":"检查测试","due_ms":due,"timezone":"UTC+08:00"})).await.unwrap();
+    assert!(client
+        .secretary(json!({"action":"tick","now_ms":due+10_000}))
+        .await
+        .is_err());
+    f.crash();
+    f.start(false);
+    assert_eq!(client.secretary(note).await.unwrap(), saved);
+    let context = client
+        .secretary(json!({"action":"context","budget":4096}))
+        .await
+        .unwrap();
+    assert_eq!(context["notes"][0]["text"], "按项目分组汇报");
+    assert_eq!(
+        context["notes"][0]["source_message_id"],
+        saved["message_id"]
+    );
+    assert_eq!(context["open"][0]["matter_id"], pending["matter_id"]);
+    tokio::time::timeout(Duration::from_secs(6), async {
+        loop {
+            let messages = client
+                .secretary(json!({"action":"messages","matter_id":pending["matter_id"]}))
+                .await
+                .unwrap();
+            let count = messages["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|m| m["kind"] == "reminder")
+                .count();
+            if count > 0 {
+                assert_eq!(count, 1);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+    f.crash();
+    f.start(false);
+    let log = client
+        .secretary(json!({"action":"messages"}))
+        .await
+        .unwrap();
+    assert_eq!(
+        log["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|m| m["kind"] == "reminder")
+            .count(),
+        1
+    );
+}

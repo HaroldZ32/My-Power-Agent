@@ -22,6 +22,7 @@ use std::time::Duration;
 use tokio::sync::{watch, RwLock};
 
 pub(crate) mod automatic;
+mod secretary;
 mod work;
 
 pub const MEMORY_OPS: &[&str] = &[

@@ -1,5 +1,6 @@
 //! Local delegation. Only the authenticated user can supply the original
 //! message or change the policy. A model may never construct a command.
+mod continuity;
 pub(crate) mod intent;
 mod service;
 use crate::control_plane::{ControlError, ControlPlaneHandle};
@@ -63,6 +64,80 @@ enum Request {
         operation_id: String,
         version: u64,
         approve: bool,
+    },
+    Chat {
+        request_id: String,
+        text: String,
+        project: Option<String>,
+        matter_id: Option<String>,
+        #[serde(default)]
+        use_host: bool,
+    },
+    Track {
+        request_id: String,
+        text: String,
+        project: Option<String>,
+        order_id: Option<String>,
+        waiting_for: Option<String>,
+        next: Option<String>,
+        due_ms: Option<i64>,
+        timezone: Option<String>,
+    },
+    Revise {
+        request_id: String,
+        matter_id: String,
+        revision: u64,
+        text: Option<String>,
+        waiting_for: Option<String>,
+        next: Option<String>,
+        due_ms: Option<i64>,
+        timezone: Option<String>,
+        #[serde(default)]
+        clear_due: bool,
+    },
+    Cancel {
+        request_id: String,
+        matter_id: String,
+        revision: u64,
+    },
+    Finish {
+        request_id: String,
+        matter_id: String,
+        revision: u64,
+    },
+    Messages {
+        after: Option<u64>,
+        project: Option<String>,
+        matter_id: Option<String>,
+        message_id: Option<u64>,
+    },
+    Matters {
+        state: Option<String>,
+        project: Option<String>,
+        matter_id: Option<String>,
+        offset: Option<u32>,
+    },
+    Context {
+        project: Option<String>,
+        matter_id: Option<String>,
+        budget: Option<u32>,
+    },
+    Subscribe {
+        request_id: String,
+        project: String,
+        kind: String,
+        enabled: bool,
+        minute: Option<u16>,
+        timezone: Option<String>,
+    },
+    Subscriptions {
+        project: String,
+    },
+    Remember {
+        request_id: String,
+        project: Option<String>,
+        kind: String,
+        text: String,
     },
 }
 
@@ -152,10 +227,27 @@ impl ControlPlaneHandle {
             Request::Status { .. } | Request::Receipt { .. } => {
                 return self.secretary_store(json!(input)).await
             }
+            Request::Revise { .. } | Request::Cancel { .. } | Request::Finish { .. } => {
+                // Serialize revocation with a filesystem import's preflight and
+                // receipt. Before and after this boundary edits are atomic.
+                let _guard = self.lifecycle_lock.lock().await;
+                return self.secretary_store(original).await;
+            }
+            Request::Context { .. } => return self.secretary_context(original, true).await,
+            Request::Remember { .. } => return self.remember_note(original).await,
+            Request::Chat { use_host: true, .. } => {
+                let cp = self.clone();
+                return tokio::spawn(async move { cp.secretary_chat(original).await })
+                    .await
+                    .map_err(|_| invalid("secretary_turn_interrupted"))?;
+            }
             _ => self.secretary_store(json!(input)).await?,
         };
         if hosted && response["status"] == "running" {
-            return self.hosted_delegation(original, response).await;
+            let cp = self.clone();
+            return tokio::spawn(async move { cp.hosted_delegation(original, response).await })
+                .await
+                .map_err(|_| invalid("secretary_turn_interrupted"))?;
         }
         // Every advance is a distinct commit. Let a concurrent revocation or
         // change of appointment take effect before the next step.
