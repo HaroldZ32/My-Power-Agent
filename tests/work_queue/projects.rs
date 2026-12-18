@@ -660,3 +660,48 @@ fn project_device_cannot_confirm_cross_project_proposal() {
     assert_eq!(internal(&mut s, direct(decision)), result);
     assert_eq!(list(&mut s, "b")["orders"].as_array().unwrap().len(), 1);
 }
+
+#[test]
+fn snapshot_composition_requires_provenance_and_releases_the_scheduler() {
+    let f = Fixture::new();
+    let db = f.db();
+    db.execute("DELETE FROM project_members", []).unwrap();
+    let mut s = f.open();
+    let baseline = snapshot_project(&f, &mut s, "a");
+    let a = write(&mut s, "a", goal())["id"].clone();
+    let b = write(&mut s, "a", goal())["id"].clone();
+    let mut combined = goal();
+    combined["depends_on"] = json!([a, b]);
+    write(&mut s, "a", combined);
+    let separate = write(&mut s, "a", goal())["id"].clone();
+    // An available project snapshot on the board cannot stand in for two
+    // different deliveries without their Runs or migration proofs.
+    db.execute(
+        "UPDATE work_boards SET body=json_set(body,
+       '$.orders[0].state','ACCEPTED','$.orders[0].snapshot_id',?1,
+       '$.orders[1].state','ACCEPTED','$.orders[1].snapshot_id',?1)
+       WHERE project='a'",
+        [baseline],
+    )
+    .unwrap();
+    assert_eq!(
+        internal(&mut s, W::Next)["blocked"],
+        "unproved_integration_source"
+    );
+    assert_eq!(internal(&mut s, W::Next)["order_id"], separate);
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM snapshot_pins WHERE kind='composition'",
+            [],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        0
+    );
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM snapshot_compositions", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+}

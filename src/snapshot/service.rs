@@ -1,4 +1,5 @@
 use super::git::{private, BareGit};
+mod composition;
 mod import;
 mod migration;
 mod runs;

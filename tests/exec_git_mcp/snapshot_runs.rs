@@ -445,3 +445,25 @@ fn snapshot_issue_lock_added_while_member_runs_must_release_the_seat() {
         1
     );
 }
+
+#[path = "composition.rs"]
+mod composition;
+
+impl TestProject {
+    fn assignment(&self, script: &str) {
+        let (start, _) = HOST.split_once("    if info[\"is_leader\"]:").unwrap();
+        let end = HOST.rfind("for line in sys.stdin:").unwrap();
+        fs::write(
+            self.ws.root.join("stub-bin/codex"),
+            format!("{start}{script}\n{}", &HOST[end..]),
+        )
+        .unwrap();
+    }
+    fn join(&self, id: &str) {
+        self.cli(
+            MPA_AGENT_BIN,
+            &["--json", "spawn", "--name", id, "--id", id],
+        );
+        self.write(json!({"action":"join","agent":id,"harness":"codex"}));
+    }
+}

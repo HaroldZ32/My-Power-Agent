@@ -144,7 +144,7 @@ mpa_project apply --name demo --operation-id "$op" --status
 |---|---|
 | `create` | `outcome`、`scope`、`acceptance` 必填。用户工单自动归 Leader。Leader 创建子单还要给出 `parent` 和成员 `owner` |
 | `draft:true`、`publish` | 草稿暂不执行。用 `publish` 加 `id` 发布 |
-| `depends_on` | 创建时填写已有同级工单 ID 数组。仅 `ACCEPTED` 解锁。相同写入范围的未结子单须有依赖顺序 |
+| `depends_on` | 创建时填写已有同级工单 ID 数组。仅 `ACCEPTED` 解锁。[快照项目](snapshots.zh-CN.md#组合候选)会先为多依赖工单生成组合输入。相同写入范围的未结子单须有依赖顺序 |
 | `hold`、`release`、`approve` | 创建时可带 `hold:true` 和 `approval:true`。用工单 ID 解除手动锁或由用户通过审批。各锁独立 |
 | `move` | `id`、`position`，从 1 开始的项目内位置。调度时跳过锁定项，不打断当前执行 |
 | `start`、`wait`、`submit` | 负责人领取、等待答复或提交。等待需 `note`，提交需 `evidence`，代码交付应另附完整 `commit` |

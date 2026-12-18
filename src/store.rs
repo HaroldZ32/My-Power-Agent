@@ -928,6 +928,7 @@ impl Store {
         work::initialize_baselines(&mut db)?;
         work::initialize_migrations(&mut db)?;
         work::initialize_runs(&mut db)?;
+        work::initialize_compositions(&mut db)?;
         Ok(Self {
             db,
             capacity,
