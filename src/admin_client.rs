@@ -44,6 +44,8 @@ pub struct HealthInfo {
     pub mode: String,
     #[serde(default)]
     pub control_plane: bool,
+    #[serde(default)]
+    pub head_only_import: bool,
     pub state_dir: String,
     pub memory_data_dir: String,
     pub llm_enabled: bool,
@@ -756,6 +758,14 @@ impl AdminClient {
             .request_json(Method::GET, "/api/v1/projects", None)
             .await?;
         parse_value(val["projects"].clone())
+    }
+
+    pub async fn import_head(&self, name: &str, location: &Path) -> Result<ProjectRecord, String> {
+        let body = json!({"name":name, "location":location, "head_only":true});
+        let val = self
+            .request_json(Method::POST, "/api/v1/projects", Some(body))
+            .await?;
+        parse_value(val["project"].clone())
     }
 
     pub async fn outstanding_imports(&self) -> Result<Value, String> {
