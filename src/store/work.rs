@@ -9,7 +9,9 @@ mod relation;
 mod secretary;
 mod snapshots;
 pub(super) use secretary::{initialize_secretary, secretary_id};
-pub(super) use snapshots::{initialize_baselines, initialize_snapshots};
+pub(super) use snapshots::{
+    initialize_baselines, initialize_migrations, initialize_snapshots, migration_pending,
+};
 
 #[derive(Debug, Clone)]
 pub enum WorkCommand {
@@ -325,6 +327,9 @@ impl Board {
             .collect::<rusqlite::Result<Vec<_>>>()?;
         let scope = knowledge::uid(db, &p.name)?;
         view["instance"] = json!(scope);
+        if migration_pending(db, &p.name)? {
+            view["migration_paused"] = json!(true);
+        }
         if self.enabled {
             view["issues"] = json!(issue::list(db, &scope)?);
             view["relations"] = json!(relation::list(db, &scope)?);
@@ -917,6 +922,9 @@ impl Store {
         if let Some(response) = replay(&tx, project, actor, key, req)? {
             return Ok(ControlOutcome::plain(response));
         }
+        if matches!(action, "automatic" | "start" | "enable") && migration_pending(&tx, project)? {
+            return conflict("migration_paused");
+        }
         if req["version"].as_u64() != Some(b.version) {
             return conflict("stale_work_version");
         }
@@ -974,8 +982,12 @@ impl Store {
         let mut best = (i64::MAX, i64::MAX);
         {
             let mut stmt = tx.prepare(
-                "SELECT project FROM work_boards JOIN projects ON name=project
-                WHERE status='active' AND hub_git_path!='' AND json_extract(body,'$.automatic') ORDER BY project",
+                "SELECT work_boards.project FROM work_boards JOIN projects ON name=work_boards.project
+                JOIN project_instances i ON i.project=work_boards.project
+                WHERE status='active' AND hub_git_path!='' AND json_extract(body,'$.automatic')
+                AND NOT EXISTS(SELECT 1 FROM snapshot_projects s WHERE s.uid=i.uid)
+                AND NOT EXISTS(SELECT 1 FROM snapshot_migrations m WHERE m.uid=i.uid
+                    AND m.state IN ('paused','prepared')) ORDER BY work_boards.project",
             )?;
             let mut rows = stmt.query([])?;
             while let Some(row) = rows.next()? {
@@ -1342,6 +1354,9 @@ impl Board {
 }
 
 pub(super) fn check_resident(db: &Connection, agent: &str, project: &str) -> Result<()> {
+    if migration_pending(db, project)? {
+        return conflict("migration_paused");
+    }
     if has_seat(db,agent)? || db.query_row(
         "SELECT EXISTS(SELECT 1 FROM work_boards WHERE project=? AND json_extract(body,'$.enabled'))",
         [project], |r|r.get::<_,bool>(0))? {

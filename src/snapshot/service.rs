@@ -1,5 +1,6 @@
 use super::git::{private, BareGit};
 mod import;
+mod migration;
 use super::tree::{self, Archive, Scan};
 use super::{External, Ledger, Op, Snapshot, Source, FORMAT};
 use crate::control_plane::{ControlError as Error, ControlPlaneHandle};
@@ -460,6 +461,29 @@ impl ControlPlaneHandle {
         let object = request.as_object_mut().ok_or_else(invalid)?;
         let project = object.remove("project").ok_or_else(invalid)?;
         let project = project.as_str().ok_or_else(invalid)?.to_owned();
+        if matches!(
+            request["action"].as_str(),
+            Some(
+                "migration_status"
+                    | "pause_migration"
+                    | "preview_migration"
+                    | "cancel_migration"
+                    | "import_migration"
+                    | "activate_migration"
+                    | "preview_rollback"
+                    | "rollback_migration"
+            )
+        ) {
+            let cp = self.clone();
+            return tokio::spawn(async move {
+                let _lifecycle = cp.lifecycle_lock.lock().await;
+                let _writer = cp.snapshot_lock.write().await;
+                let store = SnapshotStore::open(&cp, project).await?;
+                migration::run(&store, request).await
+            })
+            .await
+            .map_err(|_| Error::Internal("migration_worker".into()))?;
+        }
         if matches!(
             request["action"].as_str(),
             Some("preview_import" | "import" | "pending_imports" | "cancel_import")

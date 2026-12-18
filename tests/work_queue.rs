@@ -888,3 +888,35 @@ fn secretary_answers_resident_questions_once_and_never_grants_git() {
 
 #[path = "work_queue/continuity.rs"]
 mod continuity;
+
+#[test]
+fn migration_fences_only_its_own_project_and_does_not_change_automatic_preference() {
+    let f = Fixture::new();
+    let db = f.db();
+    db.execute("DELETE FROM project_members", []).unwrap();
+    let mut s = f.open();
+    automatic(&mut s, "a");
+    automatic(&mut s, "b");
+    write(&mut s, "a", goal());
+    write(&mut s, "b", goal());
+    db.execute(
+        "INSERT INTO snapshot_migrations(id,uid,request_id,state,enabled,automatic,created_ms)
+        SELECT 'm',uid,'pause','paused',1,1,1 FROM project_instances WHERE project='a'",
+        [],
+    )
+    .unwrap();
+    let a = user(&mut s, "a", json!({"action":"list"}));
+    assert_eq!(a["automatic"], true);
+    assert_eq!(a["migration_paused"], true);
+    let live = internal(&mut s, W::Next);
+    assert_eq!(live["project"], "b");
+    complete(&mut s, &live, json!({"action":"wait","note":"pending"}));
+    db.execute("UPDATE snapshot_migrations SET state='prepared'", [])
+        .unwrap();
+    drop(s);
+    let mut s = f.open();
+    assert!(internal(&mut s, W::Next).is_null());
+    db.execute("UPDATE snapshot_migrations SET state='cancelled'", [])
+        .unwrap();
+    assert_eq!(internal(&mut s, W::Next)["project"], "a");
+}

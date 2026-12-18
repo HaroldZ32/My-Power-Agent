@@ -1,6 +1,6 @@
 # 本机工程快照
 
-`mpa_project snapshots JSON` 通过本机管理套接字调用 `POST /api/v1/snapshots`。旧项目可先试采集和还原。现有 Hub、分支、工单领取方式均保持不变。操作不会在原目录运行 `git add`、提交或检出。旧命令 `new --snapshot` 仍可能改动原仓库，请勿把它用作只读采集。
+`mpa_project snapshots JSON` 通过本机管理套接字调用 `POST /api/v1/snapshots`。旧项目可先试采集和还原。显式迁移前，现有 Hub、分支、工单领取方式均保持不变。操作不会在原目录运行 `git add`、提交或检出。旧命令 `new --snapshot` 仍可能改动原仓库，请勿把它用作只读采集。
 
 ## 从目录或提交新建项目
 
@@ -33,6 +33,61 @@ mpa init --snapshot-store app "$repo" --commit "$commit"
 - 确认时重新核对项目名、来源身份、版本、根摘要和排除项。写入后先读回并实际还原，成功才在同一事务发布项目、基线、保留关系和回执。回执含项目实例 `uid` 和 `snapshot.id`。该模式不创建 Hub，当前启用本地工单队列，自动执行和常驻雇用暂不开放。项目内可运行 `mpa status`，多项目共用目录时请显式指定项目名。
 - 连接中断可重放原命令。默认请求 ID 为 `baseline-<digest>`，也可在确认时用 `--request-id ID` 指定。相同项目和输入的重试返回同一回执。已用 ID 永久绑定原操作。删除后若有意重建相同项目，请重新核对预览并指定新 ID。
 - 启动时若已固定的对象可完整还原，就补登记原项目。其他中断保留预约。可查询 `pending_imports`，恢复原输入后重试。放弃时按该项的 `snapshot.id` 调用 `cancel_import`，释放名称和路径，保留隔离记录。取消不能撤回已完成的导入。
+
+## 从旧 Hub 迁移
+
+旧项目不会自动切换。先用配套的状态、托管数据和记忆目录副本演练，关闭原副本以外的写入进程。迁移适用于没有常驻成员的项目。仍在使用常驻团队的项目可继续用旧流程。所有步骤只通过本机管理套接字开放。
+
+### 暂停领取并预览
+
+以下命令使用 Bash 和 `jq`。保留项目实例、迁移 ID 和确认摘要，重试时复用原参数。示例只修改名为 `demo` 的项目。
+
+```bash
+migration_step() {
+    mpa_project snapshots "$(jq -nc --arg action "$1" --argjson fields "$2" \
+        '$fields + {project:"demo", action:$action}')"
+}
+info=$(migration_step migration_status '{}')
+request=$(jq -c '{uid,request_id:"legacy-01"}' <<<"$info")
+paused=$(migration_step pause_migration "$request")
+key=$(jq -c '{uid,id}' <<<"$paused")
+preview=$(migration_step preview_migration "$key")
+jq . <<<"$preview"
+```
+
+- `pause_migration` 保存原自动执行策略，在该项目的领取事务中阻止新 Run，也禁止新的旧式 Git 写入。暂停状态跨重启生效，其他项目可继续领取。既有 Run 可照常收尾。用 `migration_status` 查询当前或最近一次操作，`mpa doctor --storage` 的 `counts.paused_migrations` 包括暂停和已准备的迁移。
+- 若 `waiting` 列出活动 Run、工单、子 Agent、命令进程或已预占和已发出的 Git 操作，等它们结束或按[旧回写工作流](workflows.md#把已核对的提交交到一个新分支)对账后再预览。缺失提交、不可读取的库或条目见 `missing`。成员工作区的未同步提交见 `unsynced`，暂存区及工作目录改动见 `dirty`。这几类问题都会阻止确认。保留现场，必要时取消迁移，在旧流程中完成核对和同步。
+- `baseline` 是预览时的 Hub HEAD，`branches` 列出 Hub 分支。检查每个版本的 `sources`、`roots`、`excluded`，以及成员工作区的 `workspaces` 和排除项。工作目录按快照规则比对，排除项不会作为工程文件转入。迁移不提交用户的未保存文件，不改动原仓库、成员工作区或 Hub。
+- `references` 按项目实例关联工单及版本、依赖、交接、历史 Run、提交记录、项目知识、跨项目修复与 Git 交付。历史合并产生了不同的交付提交时，还要核实登记的外部仓库身份并读取该版本。原回执和原提交字段继续保留。预览不会展示 Run 的私人记忆。
+
+### 核验副本再切换
+
+先核对预览并确认 `digest` 有值。首次导入会逐一固定提交对应的快照并实际还原。中断后可重放同一条命令，或重新启动后查询进度再重试。相同 Hub 身份及提交的多轮导入复用映射。
+
+```bash
+approved=$(jq -ce 'select(.digest != null) | {uid,id,digest}' <<<"$preview")
+ready=$(migration_step import_migration "$approved")
+jq '{state,mapping,baseline}' <<<"$ready"
+```
+
+`prepared` 表示映射已核验，项目仍走旧路径。此时或暂停期间可用 `migration_step cancel_migration "$key"` 解除暂停，保留已导入的快照和审计记录。下一次迁移需新请求 ID。确认切换后再执行以下命令。
+
+```bash
+migration_step activate_migration "$approved"
+mpa_project status --name demo
+```
+
+切换会重新核对提交图、工作区、实际还原内容和工单状态。输入变化时停止切换，重新核对后再开始。切换保留项目实例、记忆与旧 Hub，在一个事务中登记当前快照并关闭自动执行。重放同一确认不会重建项目，也不会重发历史交付。
+
+### 回退
+
+切换后若队列、工单和正式版本尚未推进，可先运行 `back=$(migration_step preview_rollback "$key")` 并检查 `jq . <<<"$back"`。其中 `retain` 列出新增的手动采集和合并快照。确认保留列表和将恢复的调度策略后执行以下命令。
+
+```bash
+migration_step rollback_migration "$(jq -ce 'select(.digest != null) | {uid,id,digest}' <<<"$back")"
+```
+
+回退前再次核对旧 Hub、工作区及增量的还原结果，事务中固定新增快照并恢复原模式和调度设置。增量保留在私有库，可通过 `restore` 取出，不会自动写入旧分支。清单变化需重新确认。已有新工单执行、验收、版本变动或增量不完整时，保留现状与两套存储，先做完整备份和前向核对，禁止覆盖式回退。切换模式不会降级状态库，也不能撤销已经生效的外部交付。
 
 ## 在已登记项目上试用
 
@@ -89,7 +144,7 @@ mpa_project snapshots "$(jq -nc --arg id "$id" '{
 
 ## 持久化和恢复
 
-状态库最低写版本升至 8。快照记录和保留关系与工单共用 SQLite。每个项目实例在受管数据目录使用独立的 `snapshots/<uid>.git`，不接受远端、外部对象池或用户配置。Git 仅用作本地对象索引。相同内容可以产生多个 ID，复用文件和目录对象。采集或合并成功只表示快照已经登记，不改变工单验收、正式版本及外部交付状态。
+状态库最低写版本升至 9。快照记录和保留关系与工单共用 SQLite。每个项目实例在受管数据目录使用独立的 `snapshots/<uid>.git`，不接受远端、外部对象池或用户配置。Git 仅用作本地对象索引。相同内容可以产生多个 ID，复用文件和目录对象。采集或合并成功只表示快照已经登记，不改变工单验收、正式版本及外部交付状态。
 
 1. 先登记请求、参数摘要、操作 ID 和预期记录。操作 ID 同时用作快照 ID。随后写入对象、固定独立引用并刷盘。读回校验后，在同一事务登记不可变记录、映射及保留原因，提交后发送变化通知。
 2. 重启时检查未完成记录。若引用和内容完整，按原意图补登记。否则隔离为 `quarantined`，保留现场。可修复存储后重放完全相同的原请求。已完成的快照缺失时，须从配套备份恢复。切勿以当前目录或另一版本代替。
@@ -136,3 +191,9 @@ Linux、Git 2.53.0，本机临时文件系统，单次观测。下表的分配�
 | 回收中间两版 | 465.6 | −8,362,979 | 19,365,888 |
 
 在同一持久磁盘上增加 `--snapshot-project` 复跑两次。万文件目录首次确认分别用时 5.28 秒和 5.34 秒，包含导入前重扫及登记前的完整还原核验。修改三处净增 42,344 字节，四份并发还原分别耗时 4.90 秒和 5.02 秒。基线重放回执相同，四次目录摘要均与对照实现一致，回收后基线与最后版本仍能还原。另在对象写入前、写入引用后和读回对象后分别发出 `SIGKILL`。重启及重试都只创建一个项目，沿用预约时的两个 ID，写入前中断并改动来源时拒绝原确认。导入中断、取消和仓库隔离用例见[导入测试](../tests/control_plane/snapshot_import.rs)。
+
+### 旧工程复验
+
+按[兼容性演练](storage-preflight.zh-CN.md)使用 M16 的真实程序和一次性状态，加入 `--migrate-hub`。状态库先升级至写版本 8，再到 9 并重复一次。样本的已交付分支修改了 256 个小文件中的三个，保留 8 MiB 二进制和可执行文件。两轮导入之间取消第一次迁移，此后重启、切换、还原交付、核对旧回执并回退。
+
+2026-12-19 的一次 Linux 临时文件系统观测中，首次确认导入用时 472 毫秒，第二次 134 毫秒，私有库两次均为 8,464,535 字节。还原旧交付用时 41 毫秒，逐文件内容和可执行标记一致。切换及回退前后的原仓库与 Hub 文件摘要一致。另见[中断及历史合并测试](../tests/git_operations/migration.rs)和[按项目暂停领取测试](../tests/work_queue.rs)。

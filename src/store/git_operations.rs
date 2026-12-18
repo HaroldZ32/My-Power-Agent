@@ -98,6 +98,9 @@ fn lookup(db: &Connection, uid: &str, request: &str, intent: &Intent) -> Result<
 }
 
 pub(super) fn check_deletion(db: &Connection, project: &str) -> Result<()> {
+    if work::migration_pending(db, project)? {
+        return conflict("migration_paused");
+    }
     if db.query_row(
         "SELECT EXISTS(SELECT 1 FROM git_operations g JOIN project_instances i ON g.uid=i.uid
         WHERE i.project=? AND g.state IN ('reserved','issued'))",
@@ -131,6 +134,24 @@ pub(super) fn execute(
         )
     {
         return conflict("project_aborted");
+    }
+    if matches!(
+        cmd,
+        GitCommand::Prepare { .. }
+            | GitCommand::Approve { .. }
+            | GitCommand::Reserve(_)
+            | GitCommand::Issue { .. }
+    ) {
+        if work::migration_pending(&tx, &project)? {
+            return conflict("migration_paused");
+        }
+        if tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM snapshot_projects WHERE uid=?)",
+            [&uid],
+            |r| r.get::<_, bool>(0),
+        )? {
+            return conflict("snapshot_requires_version_delivery");
+        }
     }
     let now = now_ms();
     let mut events = vec![];
