@@ -920,3 +920,126 @@ fn migration_fences_only_its_own_project_and_does_not_change_automatic_preferenc
         .unwrap();
     assert_eq!(internal(&mut s, W::Next)["project"], "a");
 }
+
+fn snapshot_project(f: &Fixture, s: &mut Store, project: &str) -> String {
+    automatic(s, project);
+    let db = f.db();
+    let uid: String = db
+        .query_row(
+            "SELECT uid FROM project_instances WHERE project=?",
+            [project],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let id = mint_random_hex(16).unwrap();
+    let source =
+        json!({"order_id":null,"order_version":null,"run":null,"evidence":null,"external":null});
+    let snap = json!({"id":id,"uid":uid,"format":"mpa-tree-v1-sha256","root":"0".repeat(64),"parents":[],"purpose":"baseline","source":source,"created_ms":1});
+    db.execute(
+        "INSERT INTO snapshot_operations VALUES(?,?,'baseline','input',?,'available',1)",
+        params![id, uid, snap.to_string()],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO snapshots VALUES(?,?,'mpa-tree-v1-sha256',?,'[]','baseline',?,1)",
+        params![id, uid, snap["root"].as_str(), source.to_string()],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO snapshot_projects VALUES(?,?,?,1,'{}')",
+        params![uid, id, id],
+    )
+    .unwrap();
+    db.execute(
+        "UPDATE projects SET hub_git_path='' WHERE name=?",
+        [project],
+    )
+    .unwrap();
+    id
+}
+
+#[test]
+fn snapshot_claim_freezes_order_and_input_and_keeps_global_agent_exclusion() {
+    let f = Fixture::new();
+    let db = f.db();
+    db.execute("DELETE FROM project_members", []).unwrap();
+    let mut s = f.open();
+    let baseline = snapshot_project(&f, &mut s, "a");
+    automatic(&mut s, "b");
+    let mut request = goal();
+    request["write_paths"] = json!(["src"]);
+    write(&mut s, "a", request);
+    write(&mut s, "b", goal());
+    let job = internal(&mut s, W::Next);
+    assert_eq!(job["project"], "a");
+    assert_eq!(job["snapshot"]["input"], baseline);
+    assert_eq!(job["snapshot"]["baseline"], baseline);
+    assert_eq!(job["snapshot"]["order_version"], job["order"]["version"]);
+    assert_eq!(
+        job["snapshot"]["write_paths"],
+        json!([]),
+        "leader has no write access"
+    );
+    assert!(job.get("hub").is_none());
+    assert!(internal(&mut s, W::Next).is_null());
+    let run = job["run"].as_str().unwrap().to_owned();
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM snapshot_pins WHERE binding=? AND id=?",
+            params![run, baseline],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        1
+    );
+    internal(
+        &mut s,
+        W::Stage {
+            run: run.clone(),
+            result: json!({"action":"submit","evidence":"claim","_changed_paths":[],"snapshot_id":baseline}),
+        },
+    );
+    assert!(
+        s.execute_control(ControlCommand::Work(W::Finish { run: run.clone() }))
+            .is_err(),
+        "a staged reply cannot bypass capture"
+    );
+    drop(s);
+    let mut s = f.open();
+    let pending = internal(&mut s, W::Recover);
+    assert_eq!(pending[0]["snapshot"]["input"], baseline);
+    assert!(
+        pending[0]["reply"]["error"].is_string(),
+        "unconfirmed stop must not deliver"
+    );
+    assert_eq!(internal(&mut s, W::Finish { run })["state"], "FAILED");
+    assert_eq!(internal(&mut s, W::Next)["project"], "b");
+}
+
+#[test]
+fn snapshot_missing_accepted_input_blocks_only_that_order() {
+    let f = Fixture::new();
+    let db = f.db();
+    db.execute("DELETE FROM project_members", []).unwrap();
+    let mut s = f.open();
+    let head = snapshot_project(&f, &mut s, "a");
+    let id = write(&mut s, "a", goal())["id"].clone();
+    let mut after = goal();
+    after["depends_on"] = json!([id]);
+    write(&mut s, "a", after);
+    db.execute("UPDATE work_boards SET body=json_set(body,'$.orders[0].state','ACCEPTED') WHERE project='a'",[]).unwrap();
+    assert!(internal(&mut s, W::Next).is_null());
+    let third = write(&mut s, "a", goal())["id"].clone();
+    let blocked = user(&mut s, "a", json!({"action":"list"}));
+    assert_eq!(blocked["orders"][1]["state"], "LOCKED");
+    assert_eq!(internal(&mut s, W::Next)["order_id"], third);
+    assert!(
+        db.query_row(
+            "SELECT count(*) FROM snapshot_pins WHERE id=?",
+            [head],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap()
+            > 0
+    );
+}

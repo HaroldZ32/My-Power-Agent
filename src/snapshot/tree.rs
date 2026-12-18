@@ -422,11 +422,15 @@ fn identity(file: &File) -> io::Result<(u64, u64, i64, i64)> {
 }
 
 pub(super) fn scan(source: &Path, scratch: &Path) -> io::Result<Scan> {
-    scan_directory(source, scratch, false)
+    scan_directory(source, scratch, false, false)
 }
 
 pub(super) fn scan_source(source: &Path, scratch: &Path) -> io::Result<Scan> {
-    scan_directory(source, scratch, true)
+    scan_directory(source, scratch, true, false)
+}
+
+pub(super) fn scan_run(source: &Path, scratch: &Path) -> io::Result<Scan> {
+    scan_directory(source, scratch, true, true)
 }
 
 fn bare(dir: &File) -> io::Result<bool> {
@@ -444,7 +448,12 @@ fn bare(dir: &File) -> io::Result<bool> {
     Ok(true)
 }
 
-fn scan_directory(source: &Path, scratch: &Path, exclude_repos: bool) -> io::Result<Scan> {
+fn scan_directory(
+    source: &Path,
+    scratch: &Path,
+    exclude_repos: bool,
+    owned: bool,
+) -> io::Result<Scan> {
     let dir = File::from(at::open(
         source,
         OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
@@ -455,7 +464,7 @@ fn scan_directory(source: &Path, scratch: &Path, exclude_repos: bool) -> io::Res
     if exclude_repos && bare(&dir)? {
         return Err(Error::other("snapshot_bare_requires_commit"));
     }
-    scan.walk(&dir, "", 0, &mut Spool::new(scratch)?, exclude_repos)?;
+    scan.walk(&dir, "", 0, &mut Spool::new(scratch)?, exclude_repos, owned)?;
     let after = source.symlink_metadata()?;
     if !after.is_dir() || (after.dev(), after.ino()) != (before.0, before.1) {
         return Err(Error::other("snapshot_source_changed"));
@@ -474,6 +483,7 @@ impl Scan {
         depth: usize,
         spool: &mut Spool,
         exclude_repos: bool,
+        owned: bool,
     ) -> io::Result<()> {
         let before = identity(dir)?;
         for entry in Dir::read_from(dir)? {
@@ -504,6 +514,9 @@ impl Scan {
                 continue;
             }
             let st = at::statat(dir, raw, AtFlags::SYMLINK_NOFOLLOW)?;
+            if owned && st.st_uid != rustix::process::geteuid().as_raw() {
+                return Err(Error::other("unowned_workspace_file"));
+            }
             let ty = FileType::from_raw_mode(st.st_mode);
             let item = match ty {
                 FileType::Symlink => {
@@ -534,7 +547,7 @@ impl Scan {
                             self.excluded.push(path);
                             continue;
                         }
-                        self.walk(&file, &path, depth + 1, spool, exclude_repos)?;
+                        self.walk(&file, &path, depth + 1, spool, exclude_repos, owned)?;
                         Entry('d', String::new())
                     } else if meta.is_file() && meta.nlink() == 1 && meta.mode() & 0o7000 == 0 {
                         if meta.len() > MAX_FILE {

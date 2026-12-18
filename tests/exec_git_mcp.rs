@@ -2471,3 +2471,6 @@ for line in sys.stdin:
         "补测试"
     );
 }
+
+#[path = "exec_git_mcp/snapshot_runs.rs"]
+mod snapshot_runs;

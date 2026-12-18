@@ -217,6 +217,8 @@ impl Report {
         }
         for (key, table, sql) in [
             ("paused_migrations","snapshot_migrations","SELECT count(*) FROM snapshot_migrations WHERE state IN ('paused','prepared')"),
+            ("pending_snapshot_runs","snapshot_runs","SELECT count(*) FROM snapshot_runs WHERE phase IN ('claimed','prepared','sealed','captured','finished')"),
+            ("retained_snapshot_runs","snapshot_runs","SELECT count(*) FROM snapshot_runs WHERE phase='retained'"),
             ("snapshot_projects","snapshot_projects","SELECT count(*) FROM snapshot_projects"),
             ("pending_baselines","snapshot_imports","SELECT count(*) FROM snapshot_imports WHERE state='pending'"),
             (

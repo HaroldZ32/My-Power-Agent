@@ -53,6 +53,7 @@ pub struct Ledger {
 
 #[derive(Clone, Debug)]
 pub(crate) enum Op {
+    Run(String, RunOp),
     Import(Box<Import>),
     Migration(Box<Migration>),
     Scope,
@@ -79,6 +80,33 @@ pub(crate) enum Op {
     PreviewGc,
     Collect(String),
     Collected(Vec<String>),
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum RunOp {
+    Inspect,
+    Unavailable,
+    Prepared(String),
+    Seal(Value),
+    Attach {
+        output: String,
+        artifact: Option<String>,
+    },
+    Keep(String),
+    Clean,
+}
+
+pub(crate) fn writable_path(path: &str) -> bool {
+    path == "."
+        || (path.len() <= tree::MAX_PATH
+            && !path.chars().any(char::is_control)
+            && path.split('/').all(tree::safe_name))
+}
+
+pub(crate) fn includes(paths: &[String], path: &str) -> bool {
+    paths
+        .iter()
+        .any(|p| p == "." || p == path || path.strip_prefix(p).is_some_and(|s| s.starts_with('/')))
 }
 
 #[derive(Clone, Debug)]
@@ -123,4 +151,16 @@ pub(crate) enum Import {
         id: String,
     },
     Pending,
+}
+
+pub(crate) fn reserved_fields(reply: &Value) -> bool {
+    [
+        "commit",
+        "snapshot_id",
+        "_changed_paths",
+        "artifact_id",
+        "snapshot_base",
+    ]
+    .iter()
+    .any(|k| reply.get(k).is_some())
 }

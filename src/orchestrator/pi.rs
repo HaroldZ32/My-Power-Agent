@@ -1354,6 +1354,18 @@ impl PiHost {
             },
         );
 
+        // A snapshot host owns a single disposable RPC session. Its group
+        // must be observable until shutdown is confirmed by the scheduler.
+        if cfg
+            .channel_env
+            .get("MPA_SNAPSHOT_RUN")
+            .is_some_and(|v| v == "1")
+        {
+            if let Ok(mut active) = self.pid.write() {
+                *active = Some(pid);
+            }
+        }
+
         if !prompt.trim().is_empty() {
             self.send_rpc_prompt(&stdin_tx, &pending, prompt).await?;
         }
@@ -1644,6 +1656,14 @@ impl HarnessHost for PiHost {
                 .await
             {
                 Ok(ext) => ext,
+                Err(e)
+                    if cfg
+                        .channel_env
+                        .get("MPA_SNAPSHOT_RUN")
+                        .is_some_and(|v| v == "1") =>
+                {
+                    return Err(e)
+                }
                 Err(HostError::Unavailable(_)) => {
                     let sf = self
                         .spawn_headless_json_session(HeadlessSessionParams {

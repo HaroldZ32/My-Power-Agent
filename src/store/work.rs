@@ -6,6 +6,8 @@ mod issue;
 mod knowledge;
 pub(super) use knowledge::flush_index;
 mod relation;
+mod runs;
+pub(super) use runs::initialize_runs;
 mod secretary;
 mod snapshots;
 pub(super) use secretary::{initialize_secretary, secretary_id};
@@ -88,6 +90,16 @@ struct Order {
     note: String,
     result: Option<String>,
     commit: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    write_paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    snapshot_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    snapshot_base: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    artifact_id: Option<String>,
+    #[serde(skip)]
+    snapshot_blockers: Vec<String>,
     version: u64,
     run: Option<String>,
     #[serde(default)]
@@ -192,6 +204,9 @@ impl Board {
                 o.owner = board.leader.clone().unwrap_or_default();
             }
         }
+        if project.snapshot_id.is_some() {
+            runs::hydrate(db, project, &mut board)?;
+        }
         Ok(board)
     }
 
@@ -266,6 +281,7 @@ impl Board {
                 b.push(format!("dependency:{id}"));
             }
         }
+        b.extend(o.snapshot_blockers.clone());
         b
     }
     // Resident Captains need a hint only when something becomes actionable.
@@ -426,6 +442,12 @@ impl Board {
             return conflict("unordered_task_scope");
         }
         let id = format!("WO-{}", mint_random_hex(10)?);
+        let write_paths = runs::grants(
+            r,
+            parent
+                .as_deref()
+                .and_then(|id| self.orders.iter().find(|o| o.id == id)),
+        )?;
         self.orders.push(Order {
             id: id.clone(),
             owner,
@@ -441,6 +463,11 @@ impl Board {
             note: String::new(),
             result: None,
             commit: None,
+            write_paths,
+            snapshot_id: None,
+            snapshot_base: None,
+            artifact_id: None,
+            snapshot_blockers: vec![],
             version: 1,
             run: None,
             pending: false,
@@ -492,6 +519,12 @@ impl Board {
                 }
                 o.result = None;
                 o.commit = None;
+                if o.snapshot_id.is_some() {
+                    o.handover = None;
+                }
+                o.snapshot_id = None;
+                o.snapshot_base = None;
+                o.artifact_id = None;
                 o.note.clear();
                 o.version += 1;
             }
@@ -590,9 +623,6 @@ impl Board {
                     return Ok(json!({}));
                 }
                 "automatic" if self.enabled => {
-                    if p.snapshot_id.is_some() && r["on"] == true {
-                        return conflict("snapshot_execution_unavailable");
-                    }
                     self.automatic = r["on"]
                         .as_bool()
                         .ok_or_else(|| Error::Request("invalid_flag".into()))?;
@@ -727,7 +757,7 @@ impl Board {
             "reassign" if manager && o.parent.is_some() && o.state != "RUNNING" => {
                 if o.handover.is_none() {
                     o.handover = Some(
-                        json!({"author":o.owner,"progress":o.result,"commit":o.commit,"blocker":o.note,
+                        json!({"author":o.owner,"progress":o.result,"commit":o.commit,"snapshot_id":o.snapshot_id,"blocker":o.note,
                         "remaining":"Unknown. Inspect the prior workspace and verify any unsynced changes before resuming."}),
                     );
                 }
@@ -907,6 +937,13 @@ impl Store {
         if action == "history" && actor == "0" {
             return Ok(ControlOutcome::plain(history(&tx, project, req)?));
         }
+        if action == "snapshot.run" && actor == "0" {
+            return Ok(ControlOutcome::plain(runs::inspect(
+                &tx,
+                &knowledge::uid(&tx, project)?,
+                field(req, "run")?,
+            )?));
+        }
         if req.to_string().len() > 65536 {
             return invalid("request_too_large");
         }
@@ -984,8 +1021,8 @@ impl Store {
             let mut stmt = tx.prepare(
                 "SELECT work_boards.project FROM work_boards JOIN projects ON name=work_boards.project
                 JOIN project_instances i ON i.project=work_boards.project
-                WHERE status='active' AND hub_git_path!='' AND json_extract(body,'$.automatic')
-                AND NOT EXISTS(SELECT 1 FROM snapshot_projects s WHERE s.uid=i.uid)
+                WHERE status='active' AND json_extract(body,'$.automatic')
+                AND (hub_git_path!='' OR EXISTS(SELECT 1 FROM snapshot_projects s WHERE s.uid=i.uid))
                 AND NOT EXISTS(SELECT 1 FROM snapshot_migrations m WHERE m.uid=i.uid
                     AND m.state IN ('paused','prepared')) ORDER BY work_boards.project",
             )?;
@@ -1057,13 +1094,17 @@ impl Store {
             result["order"]["verifying"] = issue::verification(&tx, &p.name, o)?
                 .ok_or_else(|| Error::Conflict("verification_requires_coordination".into()))?;
         }
+        if p.snapshot_id.is_some() {
+            result.as_object_mut().unwrap().remove("hub");
+            result["snapshot"] = runs::claim(&tx, &p, &b, o, &run)?;
+        }
         log(
             &tx,
             &p.name,
             &o.owner,
             &format!("internal:start-{run}"),
             &json!({"action":"start","id":o.id}),
-            &json!({"run":run,"version":b.version}),
+            &json!({"run":run,"version":b.version,"snapshot":result["snapshot"]}),
         )?;
         b.save(&tx, &p.name)?;
         tx.commit()?;
@@ -1085,6 +1126,9 @@ impl Store {
         b.orders[i].run = None;
         let reply: Value = decode(raw)?;
         let mut candidate = b.clone();
+        if p.snapshot_id.is_some() {
+            runs::delivery(&tx, &p, &mut candidate.orders[i], run, &reply)?;
+        }
         // Pausing prevents new claims but preserves in-flight deliveries.
         let mut completion_project = p.clone();
         if p.status == "paused" {
@@ -1130,6 +1174,9 @@ impl Store {
         };
         b.version += 1;
         res["version"] = json!(b.version);
+        if p.snapshot_id.is_some() {
+            runs::finish(&tx, run, &mut res)?;
+        }
         b.save(&tx, &project)?;
         tx.execute(
             "UPDATE work_runs SET ended_ms=? WHERE id=?",
@@ -1208,7 +1255,8 @@ impl Store {
                 )?;
                 Ok(ControlOutcome::plain(json!(active)))
             }
-            WorkCommand::Stage { run, result } => {
+            WorkCommand::Stage { run, mut result } => {
+                runs::sanitize(&self.db, &run, &mut result)?;
                 let staged=self.db.execute(
                     "UPDATE work_runs SET result=? WHERE id=? AND result IS NULL AND ended_ms IS NULL",
                     params![result.to_string(),run])?;
@@ -1219,6 +1267,7 @@ impl Store {
             }
             WorkCommand::Finish { run } => self.finish_work(&run),
             WorkCommand::Recover => {
+                runs::interrupt(&mut self.db)?;
                 self.db.execute(
                     "UPDATE work_runs SET result=? WHERE ended_ms IS NULL AND result IS NULL",
                     [json!({"error":"interrupted; inspect workspace before retry"}).to_string()],
@@ -1234,7 +1283,7 @@ impl Store {
                         )
                     })?
                     .collect::<rusqlite::Result<Vec<_>>>()?;
-                Ok(ControlOutcome::plain(json!(rows)))
+                Ok(ControlOutcome::plain(runs::pending(&self.db, rows)?))
             }
         }
     }

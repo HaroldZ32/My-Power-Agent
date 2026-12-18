@@ -360,7 +360,7 @@ pub(super) fn capture(
     if let Some(h) = reply.get("project_handoff") {
         o.handover = Some(
             json!({"author":o.owner,"run":run,"progress":field(h,"progress")?,"remaining":field(h,"remaining")?,
-            "verify":field(h,"verify")?,"commit":o.commit,"unsynced":h["unsynced"].as_str(),"blocker":h["blocker"].as_str()}),
+            "verify":field(h,"verify")?,"commit":o.commit,"snapshot_id":o.snapshot_id,"artifact_id":o.artifact_id,"unsynced":h["unsynced"].as_str(),"blocker":h["blocker"].as_str()}),
         );
     }
     if let Some(items) = reply.get("knowledge") {
@@ -372,7 +372,7 @@ pub(super) fn capture(
             .iter()
             .enumerate()
         {
-            let origin = json!({"order":o.id,"order_version":o.version,"run":run,"slot":slot,"commit":o.commit,"delivery":reply["action"]=="submit"});
+            let origin = json!({"order":o.id,"order_version":o.version,"run":run,"slot":slot,"commit":o.commit,"snapshot_id":o.snapshot_id,"delivery":reply["action"]=="submit"});
             insert(db, &uid, &o.owner, item, origin)?;
         }
     }
@@ -465,7 +465,7 @@ pub(super) fn after_action(db: &Connection, p: &ProjectRecord, b: &Board, r: &Va
             WHERE uid=? AND state='ACTIVE' AND json_extract(doc,'$.origin.order')=?",
             params![uid, o.id],
         )?;
-    } else if o.parent.is_some() && o.commit.is_some() {
+    } else if o.parent.is_some() && (o.commit.is_some() || o.snapshot_id.is_some()) {
         let paths: Option<String> = db
             .query_row(
                 "SELECT json_extract(result,'$._changed_paths') FROM work_runs WHERE id=?",

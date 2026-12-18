@@ -702,13 +702,18 @@ pub async fn serve(directory: &Path) -> MainResult<()> {
     }
     if std::env::var("MPA_WORK_RUN").as_deref() == Ok("1") {
         let member = std::env::var("MPA_PROJECT_ROLE").as_deref() == Ok("member");
+        let snapshots = std::env::var("MPA_SNAPSHOT_RUN").as_deref() == Ok("1");
         available.retain(|t| {
             matches!(
                 t["name"].as_str(),
                 Some("whoami" | "project_info" | "project_peers" | "project_plan")
-            ) || (member && t["name"] == "mpa_git_sync")
+            ) || (member && !snapshots && t["name"] == "mpa_git_sync")
         });
         let id = json!({"type":"string","minLength":1,"maxLength":128});
+        if snapshots {
+            available.push(tool("project_snapshot","Read source or history of assigned inputs, or list path differences from baseline to input. Pass an authorized id or from/to pair to override the defaults.",&["action"],
+                json!({"action":{"enum":["source","history","diff"]},"id":id,"from":id,"to":id,"offset":{"type":"integer","minimum":0}}),true));
+        }
         available.extend([
             tool("project_kb_search","Search approved knowledge of the current Run project. References only.",&[],json!({"relation":id,"query":{"type":"string","maxLength":1024},"module":id,"kind":id,"path":id,"state":id,"limit":{"type":"integer","minimum":1,"maximum":32},"offset":{"type":"integer","minimum":0}}),true),
             tool("project_kb_get","Get a current project knowledge entry.",&["id"],json!({"relation":id,"id":id}),true),
