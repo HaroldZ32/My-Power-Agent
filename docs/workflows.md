@@ -110,6 +110,8 @@ mpa_project apply --name demo --operation-id "$op" --status
 | `applied` | 相同 ID 只返回原回执。即使事后删除了分支也不会重建 |
 | `failed`、`revoked` | 未提交目标更新。核对失败原因后用新的请求 ID 准备 |
 
+新建交付分支时，若已确认的检出提交在隔离仓库中可见且原仓库拥有完整历史，传回原仓库的对象包会排除这部分已有内容。更新引用前还会核对目标提交所需的对象。出现 `git_incomplete_history` 时先修复缺失的对象并核对操作状态。隔离校验仍需为完整来源历史预留临时空间。
+
 合入已有分支需要单独准备和确认。在第一条命令中指定 `--merge --target-ref refs/heads/integration` 和新的请求 ID，核对 `operation=merge` 与 `expected_old`。合并在隔离的裸仓库内生成双亲提交。冲突、目标正被检出、检出状态改变、分离 HEAD、符号分支、关联工作树或本机 Git 不支持所需事务时都会停止。可先用前面的独立副本导出成果。此入口不会切换检出分支、改动暂存区、向外部远端推送或运行用户的 Git 钩子。对象写入和引用更新分开，引用未提交时仍可能留下未被引用的 Git 对象。
 
 管理客户端向 `/api/v1/projects/{name}/git-operations` 发送 POST 请求，使用 `action=prepare` 和 `request_id`、`branch`、`target_ref`、`operation`（`create_branch` 或 `merge`）。其余动作 `approve`、`execute`、`status`、`revoke` 都需 `operation_id`，只有 `approve` 还要 `digest`。`action=in_flight` 可列出尚未核销的预占和待核对操作。限定项目的配对设备和 Agent 无权调用这个管理入口。每次写入只使用该操作自己的批准。

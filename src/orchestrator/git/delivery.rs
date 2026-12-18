@@ -244,6 +244,27 @@ impl Drop for Scratch {
     }
 }
 
+// index-pack checks links from the incoming pack. Also walk through existing
+// trees, since a missing blob deeper in a reused tree is not a link in the pack.
+// --quiet keeps this check bounded in memory even for large trees.
+async fn require_history(repo: &Repo, tip: &str) -> Result<()> {
+    if !repo
+        .run(&[
+            "rev-list",
+            "--objects",
+            "--quiet",
+            "--missing=error",
+            oid(tip)?,
+        ])
+        .await?
+        .status
+        .success()
+    {
+        return Err("git_incomplete_history");
+    }
+    Ok(())
+}
+
 pub(crate) struct Candidate {
     pair: Pair,
     pub commit: String,
@@ -285,7 +306,29 @@ impl Candidate {
             .map_err(|_| "git_ref_verification_unavailable")?;
         probe.abort().await?;
         let (commit, exclude) = match (&b.intent.operation, &b.expected_old) {
-            (Operation::CreateBranch, None) => (source.clone(), String::new()),
+            (Operation::CreateBranch, None) => {
+                // Only omit history present on both sides. A divergent checkout
+                // can be absent from the isolated copy. Shallow history is not
+                // proof that all ancestors exist at the destination.
+                let base = &b.checkout_commit;
+                let exclude = if isolated
+                    .run(&["cat-file", "-e", base])
+                    .await?
+                    .status
+                    .success()
+                    && pair
+                        .origin
+                        .git(&["rev-parse", "--is-shallow-repository"])
+                        .await?
+                        == "false"
+                {
+                    require_history(&pair.origin, base).await?;
+                    format!("^{base}\n")
+                } else {
+                    String::new()
+                };
+                (source.clone(), exclude)
+            }
             (Operation::Merge, Some(old)) => {
                 isolated
                     .install(scratch.pack(&pair.origin, &format!("{old}\n")).await?)
@@ -345,6 +388,7 @@ impl Candidate {
         pair.origin.still_here()?;
         pair.origin.local_paths(&b.intent.target_ref)?;
         pair.origin.install(self.pack).await?;
+        require_history(&pair.origin, &self.commit).await?;
         pair.origin.local_paths(&b.intent.target_ref)?;
         let target = &b.intent.target_ref;
         let change = match &b.expected_old {
