@@ -1224,6 +1224,7 @@ impl DshHost {
             }
         }
 
+        config.restrict_service_env(&mut cmd);
         let mut child = cmd
             .spawn()
             .map_err(|e| HostError::Unavailable(format!("failed to spawn dsh acp: {e}")))?;

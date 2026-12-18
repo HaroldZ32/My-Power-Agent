@@ -377,12 +377,12 @@ fn older_mailbox_is_upgraded_once_and_lost_delivery_records_block_reinitializati
     // Recreate the previous preflight-only version without a delivery table.
     Connection::open(&f.mailbox)
         .unwrap()
-        .execute_batch("DROP TABLE IF EXISTS project_imports; DROP TABLE IF EXISTS git_operations; UPDATE mpa_format SET min_writer=1;")
+        .execute_batch("DROP TABLE secretary_requests; DROP TABLE secretary_service; DROP TABLE IF EXISTS project_imports; DROP TABLE IF EXISTS git_operations; UPDATE mpa_format SET min_writer=1;")
         .unwrap();
     let old = f.report("storage-check");
     assert_eq!(old["databases"][0]["min_writer"], 1);
     let upgraded = f.report("storage-migrate");
-    assert_eq!(upgraded["databases"][0]["min_writer"], 3);
+    assert_eq!(upgraded["databases"][0]["min_writer"], 4);
     assert_eq!(upgraded["databases"][0]["min_reader"], 1);
     assert_eq!(upgraded, f.report("storage-migrate"));
     Connection::open(&f.mailbox)
@@ -402,7 +402,7 @@ fn resumable_imports_raise_the_mailbox_writer_and_preserve_outstanding_git_recei
     f.report("storage-migrate");
     let db = Connection::open(&f.mailbox).unwrap();
     db.execute_batch(
-        "DROP TABLE IF EXISTS project_imports;
+        "DROP TABLE secretary_requests; DROP TABLE secretary_service; DROP TABLE IF EXISTS project_imports;
          UPDATE mpa_format SET min_writer=2;
          INSERT INTO git_operations(id,uid,actor,request_id,request_hash,repository,target_ref,
              binding,digest,state,created_ms,issued_ms,candidate)
@@ -414,7 +414,7 @@ fn resumable_imports_raise_the_mailbox_writer_and_preserve_outstanding_git_recei
     let before = f.report("storage-check");
     assert_eq!(before["counts"]["git_in_flight"], 1);
     let after = f.report("storage-migrate");
-    assert_eq!(after["databases"][0]["min_writer"], 3);
+    assert_eq!(after["databases"][0]["min_writer"], 4);
     assert_eq!(after["counts"], before["counts"]);
     assert_eq!(after, f.report("storage-migrate"));
     Connection::open(&f.mailbox)
@@ -460,4 +460,43 @@ fn separate_state_and_memory_roots_cannot_take_over_the_same_workspaces() {
     drop(owner);
     assert_eq!(second.report("storage-check")["writable"], true);
     assert!(before == second.snapshot());
+}
+
+#[test]
+fn service_migration_is_atomic_and_never_replaces_a_lost_receipt_store() {
+    let f = Fixture::new();
+    f.report("storage-migrate");
+    let db = Connection::open(&f.mailbox).unwrap();
+    db.execute_batch(
+        "DROP TABLE secretary_requests; DROP TABLE secretary_service;
+        UPDATE mpa_format SET min_writer=3;
+        CREATE TRIGGER stop_service BEFORE UPDATE OF min_writer ON mpa_format
+        WHEN new.min_writer=4 BEGIN SELECT RAISE(ABORT,'fixture interrupted'); END;",
+    )
+    .unwrap();
+    drop(db);
+    assert!(!f.run("storage-migrate").status.success());
+    let db = Connection::open(&f.mailbox).unwrap();
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM sqlite_schema WHERE name GLOB 'secretary_*'",
+            [],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        0
+    );
+    db.execute("DROP TRIGGER stop_service", []).unwrap();
+    drop(db);
+    assert_eq!(f.report("storage-migrate")["databases"][0]["min_writer"], 4);
+    let db = Connection::open(&f.mailbox).unwrap();
+    db.execute("DROP TABLE secretary_requests", []).unwrap();
+    drop(db);
+    let before = f.snapshot();
+    let out = f.run("storage-migrate");
+    assert!(
+        !out.status.success()
+            && String::from_utf8_lossy(&out.stderr).contains("unsupported_storage_format")
+    );
+    assert!(before == f.snapshot());
 }

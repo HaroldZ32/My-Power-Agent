@@ -1471,6 +1471,7 @@ impl AgyHost {
             }
         }
 
+        config.restrict_service_env(&mut cmd);
         let mut child = cmd
             .spawn()
             .map_err(|e| HostError::Unavailable(format!("failed to spawn agy acp: {e}")))?;

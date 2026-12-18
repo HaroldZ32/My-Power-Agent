@@ -675,7 +675,13 @@ impl CodexHost {
             out.push_str(&format!("{k} = {v}\n"));
         }
 
+        if cfg.service_role().is_some() {
+            out.push_str("web_search = \"disabled\"\n");
+        }
         out.push_str("\n[features]\n");
+        if cfg.service_role().is_some() {
+            out.push_str("multi_agent = false\ngoals = false\n");
+        }
         out.push_str(&format!("shell_tool = {}\n", cfg.native_member()));
         out.push_str(&format!("view_image = {}\n", cfg.native_member()));
 
@@ -1452,6 +1458,7 @@ impl CodexHost {
             }
         }
 
+        config.restrict_service_env(&mut cmd);
         let mut child = cmd.spawn().map_err(|e| {
             HostError::Unavailable(format!("failed to spawn codex app-server: {e}"))
         })?;

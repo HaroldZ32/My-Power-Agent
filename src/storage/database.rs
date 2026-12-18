@@ -12,6 +12,9 @@ use super::{Result, FORMAT};
 pub(crate) const GIT_WRITER: i64 = 2;
 /// Project imports reserve a name and a source before creating the UID.
 pub(crate) const IMPORT_WRITER: i64 = 3;
+/// Service identity, grants and partially completed user requests.
+pub(crate) const SECRETARY_WRITER: i64 = 4;
+pub(crate) const MAILBOX_WRITER: i64 = SECRETARY_WRITER;
 
 #[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -76,7 +79,7 @@ fn incompatible(detail: &str) -> rusqlite::Error {
     )
 }
 
-pub(super) fn has_table(db: &Connection, name: &str) -> rusqlite::Result<bool> {
+pub(crate) fn has_table(db: &Connection, name: &str) -> rusqlite::Result<bool> {
     db.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?1)",
         [name],
@@ -120,7 +123,7 @@ impl Database {
                 return Err(incompatible(&format!("invalid {name} in {}", kind.name())));
             }
         }
-        if kind == Kind::Mailbox && min_writer <= IMPORT_WRITER {
+        if kind == Kind::Mailbox && min_writer <= MAILBOX_WRITER {
             // Each marker and its ledger are installed atomically. Recreating
             // a lost ledger would also forget unconfirmed external operations.
             for (version, table, columns) in [
@@ -136,6 +139,16 @@ impl Database {
                     "project_imports",
                     "id,actor,location,request_id,digest,name,
                   source_id,hub,source_commit,snapshot,state,created_ms,uid,response",
+                ),
+                (
+                    SECRETARY_WRITER,
+                    "secretary_service",
+                    "slot,agent,version,policy,bindings",
+                ),
+                (
+                    SECRETARY_WRITER,
+                    "secretary_requests",
+                    "op,request_id,input,body,created_ms",
                 ),
             ] {
                 let present = has_table(db, table)?;
@@ -160,7 +173,7 @@ impl Database {
 
     fn writer(&self) -> i64 {
         if self.kind == Kind::Mailbox {
-            IMPORT_WRITER
+            MAILBOX_WRITER
         } else {
             FORMAT
         }

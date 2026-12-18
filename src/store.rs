@@ -921,6 +921,7 @@ impl Store {
         database::finish(&db, Kind::Mailbox)?;
         git_operations::initialize(&mut db)?;
         project_imports::initialize(&mut db)?;
+        work::initialize_secretary(&mut db, &roster)?;
         Ok(Self {
             db,
             capacity,
@@ -2263,6 +2264,9 @@ impl Store {
                 credentials_path,
             } => {
                 validate_ai_agent_id(&id)?;
+                if work::secretary_id(&self.db)? == id {
+                    return conflict("reserved_secretary_identity");
+                }
                 if name.trim().is_empty() || name.len() > 128 {
                     return invalid("invalid_agent_name");
                 }

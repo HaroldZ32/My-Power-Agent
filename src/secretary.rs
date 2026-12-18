@@ -1,0 +1,211 @@
+//! Local delegation. Only the authenticated user can supply the original
+//! message or change the policy. A model may never construct a command.
+pub(crate) mod intent;
+mod service;
+use crate::control_plane::{ControlError, ControlPlaneHandle};
+use crate::orchestrator::{git::import::Source, HarnessKind};
+use crate::store::{validate_ai_agent_id, validate_project_name, ImportRequest, WorkCommand};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+pub(crate) use service::Services;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::PathBuf,
+};
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Profile {
+    pub harness: String,
+    pub model: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Member {
+    pub agent: String,
+    pub harness: String,
+    pub model: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct Policy {
+    pub roots: BTreeMap<String, PathBuf>,
+    pub team: Vec<Member>,
+    pub allow: BTreeSet<String>,
+    pub secretary: Option<Profile>,
+    pub manager: Option<Profile>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+enum Request {
+    Status {},
+    Configure {
+        version: u64,
+        policy: Policy,
+    },
+    Receipt {
+        request_id: String,
+    },
+    Interrupt {
+        request_id: String,
+    },
+    Send {
+        request_id: String,
+        text: String,
+        project: Option<String>,
+        #[serde(default)]
+        use_host: bool,
+    },
+    Confirm {
+        operation_id: String,
+        version: u64,
+        approve: bool,
+    },
+}
+
+fn invalid(code: &str) -> ControlError {
+    ControlError::Invalid(code.into())
+}
+
+impl Policy {
+    fn validate(&mut self) -> Result<Value, ControlError> {
+        if self.team.len() > 32
+            || self.roots.len() > 128
+            || self.allow.iter().any(|a| {
+                !matches!(
+                    a.as_str(),
+                    "import" | "team" | "create" | "answer" | "move" | "rework" | "automatic"
+                )
+            })
+        {
+            return Err(invalid("invalid_secretary_grant"));
+        }
+        let mut sources = json!({});
+        for (name, path) in &mut self.roots {
+            validate_project_name(name)?;
+            if !path.is_absolute() || !path.is_dir() {
+                return Err(invalid("absolute_source_required"));
+            }
+            *path = path
+                .canonicalize()
+                .map_err(|_| invalid("invalid_project_source"))?;
+            let source = Source::open(path).map_err(invalid)?;
+            sources[name] = json!(source.identity().map_err(invalid)?);
+        }
+        let mut seen = BTreeSet::new();
+        for member in &self.team {
+            validate_ai_agent_id(&member.agent)?;
+            if !seen.insert(&member.agent) {
+                return Err(invalid("duplicate_agent"));
+            }
+        }
+        for (harness, model) in self.team.iter().map(|m| (&m.harness, &m.model)).chain(
+            self.secretary
+                .iter()
+                .chain(&self.manager)
+                .map(|m| (&m.harness, &m.model)),
+        ) {
+            HarnessKind::parse(harness).map_err(ControlError::Invalid)?;
+            if model.as_ref().is_some_and(|m| {
+                m.trim().is_empty()
+                    || m.len() > 256
+                    || m.starts_with('-')
+                    || m.chars().any(char::is_control)
+            }) {
+                return Err(invalid("invalid_model"));
+            }
+        }
+        Ok(sources)
+    }
+}
+
+impl ControlPlaneHandle {
+    pub(crate) async fn secretary_store(&self, request: Value) -> Result<Value, ControlError> {
+        self.work(WorkCommand::Secretary { request }).await
+    }
+
+    pub async fn secretary_request(&self, request: Value) -> Result<Value, ControlError> {
+        if request.to_string().len() > 65536 {
+            return Err(invalid("request_too_large"));
+        }
+        let input: Request =
+            serde_json::from_value(request).map_err(|_| invalid("invalid_secretary_request"))?;
+        let hosted = matches!(input, Request::Send { use_host: true, .. });
+        let original = json!(input);
+        let mut response = match input {
+            Request::Interrupt { request_id } => {
+                let _guard = self.lifecycle_lock.lock().await;
+                let interrupted = self.services.interrupt(&request_id);
+                return Ok(json!({"request_id":request_id,"interrupted":interrupted}));
+            }
+            Request::Configure {
+                version,
+                mut policy,
+            } => {
+                let _guard = self.lifecycle_lock.lock().await;
+                let sources = policy.validate()?;
+                return self.secretary_store(json!({"action":"configure","version":version,"policy":policy,"sources":sources})).await;
+            }
+            Request::Status { .. } | Request::Receipt { .. } => {
+                return self.secretary_store(json!(input)).await
+            }
+            _ => self.secretary_store(json!(input)).await?,
+        };
+        if hosted && response["status"] == "running" {
+            return self.hosted_delegation(original, response).await;
+        }
+        // Every advance is a distinct commit. Let a concurrent revocation or
+        // change of appointment take effect before the next step.
+        for _ in 0..3 {
+            if response["status"] != "running" {
+                break;
+            }
+            match self.secretary_advance_for(&response, None).await {
+                Ok(next) => response = next,
+                Err(e) => return self.secretary_wait(&response, e.code()).await,
+            }
+        }
+        Ok(response)
+    }
+
+    async fn secretary_wait(&self, plan: &Value, reason: &str) -> Result<Value, ControlError> {
+        self.secretary_store(json!({"action":"wait","operation_id":plan["operation_id"],"step":plan["next"]["id"],"reason":reason})).await
+    }
+
+    async fn secretary_advance_for(
+        &self,
+        plan: &Value,
+        token: Option<&crate::control_plane::TokenDigest>,
+    ) -> Result<Value, ControlError> {
+        let _guard = self.lifecycle_lock.lock().await;
+        if token.is_some_and(|token| !self.services.live(token)) {
+            return Err(invalid("service_operation_denied"));
+        }
+        let mut request = json!({"action":"advance","operation_id":plan["operation_id"],"step":plan["next"]["id"]});
+        let step = self.secretary_store(request.clone()).await?;
+        if step["action"] != "import" {
+            return Ok(step);
+        }
+        let read = |key: &str| {
+            step[key]
+                .as_str()
+                .ok_or_else(|| invalid("invalid_import_record"))
+        };
+        let receipt = self
+            .import_locked(
+                &mut ImportRequest {
+                    request_id: format!("internal:{}", read("id")?),
+                    name: read("project")?.into(),
+                    location: read("path")?.into(),
+                    snapshot: false,
+                },
+                Some(read("source")?),
+            )
+            .await?;
+        request["receipt"] = receipt["operation_id"].clone();
+        self.secretary_store(request).await
+    }
+}
