@@ -1,0 +1,19 @@
+{
+  "mpa-guard": {
+    "SessionStart": [
+      {
+        "command": "node ./mpa-hook.mjs"
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "command": "node ./mpa-hook.mjs"
+          }
+        ]
+      }
+    ]
+  }
+}

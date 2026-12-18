@@ -1,228 +1,203 @@
 # My-Power-Agent
 
-[![CI](https://github.com/HaroldZ32/My-Power-Agent/actions/workflows/ci.yml/badge.svg?branch=develop)](https://github.com/HaroldZ32/My-Power-Agent/actions/workflows/ci.yml)
-[![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
-[![Rust](https://img.shields.io/badge/Rust-2021-orange.svg)](Cargo.toml)
-[![MCP](https://img.shields.io/badge/MCP-29%20Tools-brightgreen.svg)](docs/harnesses.md)
+[简体中文](README.zh-CN.md)
 
-**English** | [简体中文](README.zh-CN.md)
+Give a team a goal in plain language. A leader delegates work, members work in their own checkouts, and you review the evidence before accepting a delivery. The local service keeps the queue when you close your terminal.
 
-A local-first Rust coordination daemon, **MemOS-aligned persistent memory engine**, and MCP server for multi-agent harnesses (**DSH**, **Codex**, **Antigravity / AGY**).
+## Install
 
-Each agent receives a fixed numeric identity and private credential for durable messaging, synchronized meetings, **physically isolated L1 / L2 / L3 memories & crystallized skills**, and a **shared knowledge base**—managed through a universal `/api/v1` HTTP/UDS API and an independent terminal UI (`agent-memory-tui`).
+The **Linux x86_64** release includes Git for local repositories and Node. It runs on a clean Debian 12 slim or Ubuntu 24.04 image without a compiler, package manager, Python or a preinstalled AI client. The macOS package requires Git and the appropriate runtime. All AI clients are installed separately by the user.
 
----
+Download the binary archive for your platform from [Releases](https://github.com/HaroldZ32/My-Power-Agent/releases). On Linux, run the following from your downloads directory.
 
-## Key Features
-
-- **Durable Multi-Agent Messaging:** Atomic SQLite WAL delivery, single-copy broadcasts (`to:"*"`), idempotent `request_id` retries, thread replies, and event-driven async waits without SQLite polling.
-- **Synchronized Meetings:** Fixed participant lists, an atomic `ready` barrier (`preparing` → `exchange` → `complete`), paginated summary retrieval, and full crash recovery across restarts.
-- **MemOS-Aligned Persistent Memory Engine:** Inspired by [MemTensor/MemOS](https://github.com/MemTensor/MemOS), built natively in Rust with zero Python/Docker dependencies:
-  - **Per-Agent Physical Isolation:** Dedicated `agents/<id>/memory.sqlite3` + `skills/*.md` per Agent ID storing **L1 Traces**, **L2 Policies**, **L3 World Models**, **Task Summaries**, **Crystallized Skills**, provenance links, and feedback history.
-  - **Shared Knowledge Base:** Dedicated `shared/kb.sqlite3` accessible by all Agent IDs with UTF-8 chunking and content-hash tracking.
-  - **2-Stage Smart Deduplication:** Fast exact content-hash skip plus semantic similarity + LLM judge (`DUPLICATE` / `UPDATE` / `NEW`).
-  - **Three-Tier Hybrid Search + MMR:** Combines SQLite **FTS5 BM25**, CJK substring fallback, cosine vector similarity (RRF), recency decay, and **Maximal Marginal Relevance (MMR)** diversity reranking across `skill`, `l1`, `l2`, `l3`, and `kb`.
-  - **MemScheduler:** Automatic background consolidation (`L1 → L2 → L3`) with append-only audit logs (`logs/memos.jsonl`).
-- **Universal Management API (`/api/v1`) & Independent TUI:** Language-agnostic HTTP/JSON API over `<state-dir>/admin.sock` and optional loopback HTTP (`--admin-http` with Bearer token & CORS) shared by `agent-memory-tui` and future Web/Desktop GUIs.
-- **Drop-In Harness Plugins:** One `agent-channel mcp` stdio server exposing **29 tools** with official plugins for [DSH, Codex, and AGY](docs/harnesses.md).
-
----
-
-## Architecture
-
-```text
-  DSH / Codex / AGY Harnesses (fixed Agent ID + 0600 credentials)
-                   │  stdio JSON-RPC (29 MCP tools)
-                   ▼
-          ┌─────────────────┐
-          │ agent-channel   │  CLI / MCP client
-          │   call / mcp    │
-          └────────┬────────┘
-                   │  Unix socket (<state-dir>/channel.sock)
-                   ▼
-  ┌──────────────────────────────────────────────────────────────────┐
-  │                    agent-channel serve daemon                    │
-  │                                                                  │
-  │  ┌──────────────────────┐     ┌───────────────────────────────┐  │
-  │  │ Mailbox & Meetings   │     │ MemOS Memory Engine &         │  │
-  │  │ (dedicated SQLite    │     │ MemScheduler (async, non-     │  │
-  │  │  WAL writer thread)  │     │ blocking + OpenAI-compat API) │  │
-  │  └──────────┬───────────┘     └──────┬────────────────┬───────┘  │
-  │             │                        │                │          │
-  └─────────────┼────────────────────────┼────────────────┼──────────┘
-                │                        │                │
-                ▼                        ▼                ▼
-    <state-dir>/                <memory-dir>/      Universal Admin API
-    ├── mailbox.sqlite3         ├── shared/        (/api/v1 HTTP/JSON)
-    ├── channel.sock            │   └── kb.sqlite3 ├── <state-dir>/admin.sock
-    ├── admin.sock              ├── agents/<id>/   └── 127.0.0.1:PORT (+Bearer)
-    ├── admin.token (0600)      │   ├── memory.sqlite3        ▲
-    └── memory-config.json      │   └── skills/*.md           │
-        (0600, masked on GET)   └── logs/memos.jsonl    ┌─────┴────────────┐
-                                                        │ agent-memory-tui │
-                                                        │ & Future GUIs    │
-                                                        └──────────────────┘
+```sh
+mkdir -p mpa-release
+tar -xzf agent-channel-Linux-x86_64.tar.gz -C mpa-release
+cd mpa-release
+./mpa install
+export PATH="$HOME/.local/bin:$PATH"
 ```
 
----
+The online installer downloads the latest archive for your platform and verifies its SHA-256 checksum. It uses standard shell utilities, curl, tar and sha256sum or shasum.
 
-## Quick Start
-
-### 1. Build from Source
-
-Requires Linux or macOS, a stable Rust toolchain, and a C compiler (SQLite with FTS5 is bundled).
-
-```bash
-cargo build --release --locked
+```sh
+curl -fsSL https://raw.githubusercontent.com/HaroldZ32/My-Power-Agent/main/install.sh | sh
+export PATH="$HOME/.local/bin:$PATH"
 ```
 
-This produces two binaries:
-- `target/release/agent-channel` — daemon, CLI client, MCP server, standalone Admin API server, and `tui` subcommand.
-- `target/release/agent-memory-tui` — standalone TUI for configuring LLM/Embedding APIs and managing memories.
+Add the export line to your shell profile if needed. The installer leaves your shell profile and daily AI client configuration alone by default.
 
-### 2. Create a Private Roster & Start the Daemon
+For changes in a source checkout, use `./install.sh --from-source --no-plugins`. Running `./install.sh` alone downloads the latest published release.
 
-Generate a private roster mapping numeric Agent IDs (`1`–`1024` agents) to unique 32+ character tokens:
+## First steps
 
-```bash
-(umask 077
- printf '{"1":"%s","2":"%s","3":"%s"}\n' \
-   "$(openssl rand -hex 32)" "$(openssl rand -hex 32)" "$(openssl rand -hex 32)" > roster.json
-)
+Run **`mpa`** in a terminal to open **Conversation**. Press `/` and jump to **Get started**, then select **Try a sample** to practice requesting changes and accepting a delivery without an account, model calls or project changes.
 
-# Start the daemon (memory defaults to ~/.local/share/my-power-agent/memory)
-target/release/agent-channel serve --roster roster.json
+| Keys | Action |
+| --- | --- |
+| ↑ ↓ / Enter | Select an item and act on it |
+| ← → / Tab | Switch between Conversation and Settings |
+| P / I | Pick or add a project / write to the secretary |
+| `/` | Jump to messages, matters, tasks, reports or team members |
+| PgUp / PgDn | Scroll long details |
+| R / L | Refresh data / switch languages |
+| Esc / Q | Cancel a dialog, interrupt a model reply or return to Conversation / quit |
 
-# Optional: custom memory directory + loopback HTTP API for GUI clients
-target/release/agent-channel serve \
-  --roster roster.json \
-  --memory-dir ~/my-agent-memory \
-  --admin-http 127.0.0.1:7788
+Type paths, goals and replies directly in the input field. Enter continues, Esc cancels. Press Y to approve a confirmation dialog. Use 80 × 24 or larger for side-by-side panes. Narrow terminals stack the panes vertically.
+
+**Settings** lets you select a secretary or manager host, choose a model, open memory settings and pair project devices. Reading records works offline. Use `mpa --legacy` to switch back to the classic console. See the [shared conversation protocol](docs/conversation.zh-CN.md) for device permissions and resuming a conversation in the browser.
+
+The dashboard uses Simplified Chinese for Chinese locales and English otherwise. Use `mpa --lang en` or `mpa --lang zh` for one invocation, or add `export MPA_LANG=en` or `export MPA_LANG=zh` to your shell profile.
+
+### Give the team a task
+
+1. Press P, select **Add project** and enter a folder such as `~/projects/app` or `.` for the current directory. Empty folders get a Git repository. Existing repositories import committed files only.
+2. Press `/` and jump to **Team**. Select an installed AI client you have signed in to and confirm. You can add the project first and press R after installing a client.
+3. Press `/` and jump to **Tasks and evidence**. Select **New task** and describe the goal. Try “Read the README and cite the startup steps. Leave files unchanged.”
+4. Review the queue, select **Enable auto-run** and press Y. **Tasks and project context go to your provider and may incur charges.** Auto-run stays on after you quit. Choose **Stop auto-run** to prevent further claims. Current tasks can finish.
+
+## How to step in as Agent 0
+
+**Agent 0 is you.** Both `mpa` and `mpa 0` open the same dashboard. You need no separate agent or token. The leader delegates and reviews subtasks. You set goals and review deliveries. Use `/` and choose **Get started** for guidance.
+
+### Example — prioritize mobile while the team builds a home page
+
+Jump to **Tasks and evidence**, stop auto-run, press R to refresh and select the leader’s task. Review the goal, criteria and evidence in the detail pane. Enter shows available actions.
+
+| State | What you can do |
+| --- | --- |
+| Queued | Check the goal. To change the original order use the advanced revision instructions below. Adding a task creates a separate order. |
+| In progress | Wait for this run to finish. The dashboard cannot inject instructions into an active run. |
+| Blocked | Inspect blockers and resolve dependencies or required approvals. |
+| Waiting for input or work | If the leader asks which layout to prioritize, answer “Mobile first, preserve the desktop layout.” If waiting on a member, a reply is usually unnecessary. |
+| Ready for review | Choose **Request changes** and ask for mobile tests, or **Accept delivery** and enter a review note. Acceptance does not merge code. |
+| Failed | Check the error, login and workspace before choosing **Retry task**. |
+
+Answers, changes and retries normally requeue the task. If auto-run is on, work can resume immediately. If off, review the whole queue before enabling it again.
+
+### Inbox and Team
+
+- Use `/` and select **Questions, reports and proposals**. Select a pending question and press Enter to reply to the resident leader. Text replies grant no Git permissions. Check **Tasks and evidence** for deliveries.
+- **Ask assistant** uses the selected host or defaults to Codex and may incur charges. Read the proposed operation before choosing approve or reject. Approval applies the operation. If you see `stale_work_version`, refresh and request a fresh proposal.
+- **Team** shows on-demand team members. Projects with a resident leader offer **Message leader**. Delivery confirms a queued message. Use task actions for on-demand teams.
+
+### Changing the original goal
+
+To change the goal or acceptance criteria of an on-demand task, stop new claims with `mpa -p app stop`. Set `export AGENT_CHANNEL_STATE_DIR="${AGENT_CHANNEL_STATE_DIR:-$HOME/.local/state/my-power-agent}"` and run `mpa_project work --name app '{"action":"list"}'`. Wait for related runs to finish. Replace the task ID and top-level board version in this example. Use a unique request ID for each new change.
+
+```sh
+mpa_project work --name app '{"action":"revise","id":"WO-REPLACE","outcome":"Prioritize mobile while preserving the desktop layout","acceptance":"Provide evidence for both layouts","version":12,"request_id":"homepage-mobile-1"}'
+mpa -p app status
 ```
 
-### 3. Configure LLM / Embedding API via Independent TUI
+Review the returned `affected` IDs. Revision reopens the task and downstream dependents, clearing their current results, commits and notes while retaining history. Drafts remain drafts. If the version changed, refresh and review the new state. Restart only after reviewing the queue and potential charges.
 
-Launch the standalone TUI to configure OpenAI-compatible LLM & Embedding APIs (OpenAI, DeepSeek, Ollama, OpenRouter, SiliconFlow, or Custom), customize the memory storage directory, and run live connectivity checks:
+## Optional shell commands
 
-```bash
-target/release/agent-memory-tui --state-dir .agent-channel
+Use `mpa --help` for shell commands or `mpa 0 "status app"` to run one console command. The separate browser desk still requires HTTP and device pairing.
+
+```sh
+mpa init --local ~/projects/app ~/projects/api
+mpa projects
+mpa -p app init codex
+mpa -p app task "Design a home page and propose acceptance criteria"
+mpa -p app status
 ```
 
-- **Tab `1` (LLM & API Config):** Edit `Memory Data Dir`, LLM/Embedding Base URL, Model, masked API Key, dedup/MMR/scheduler thresholds. Press `p` to cycle presets, `s` to save (`0600`) & hot-reload, `t` to test live connectivity before saving.
-- **Tab `2` (Agent L1/L2/L3):** Inspect per-Agent memories, press `f` to cycle `ALL` / `L1` / `L2` / `L3` / `Skills` / `Tasks`, `c`/`C` to consolidate (`llm`/`local`), `y`/`Y` to crystallize skills (`llm`/`local`).
-- **Tab `3` (Shared KB):** Browse, add, or delete shared Knowledge Base documents.
-- **Tab `4` (Hybrid Search):** Test three-tier FTS5 + Vector RRF + MMR retrieval interactively.
-- **Tab `5` (API & System):** View live storage paths, `MemScheduler` status, and `/api/v1` endpoints.
+Missing paths and empty directories get a Git repository and an empty first commit. Existing projects import the current local HEAD and its history. Staged, modified and untracked files stay in the original directory. For a nonempty directory without a commit, commit the intended files first. Repeating setup keeps the existing team and hub.
 
-### 4. Send Messages, Run Meetings, and Use Memory via CLI
+Open `mpa memory` to configure retrieval. Use `mpa memory status` for work model call counters and `mpa memory test` to probe enabled services with sample data. Model use is optional and may incur charges. See [work order retrieval](docs/memory-api.md#work-order-retrieval).
 
-```bash
-export AGENT_CHANNEL_ID=1
-export AGENT_CHANNEL_TOKEN="$(jq -r '."1"' roster.json)"
+## Try the queue without a model account
 
-# Channel messaging
-target/release/agent-channel call '{"op":"send","to":"2","request_id":"req-1","payload":{"task":"review"}}'
-target/release/agent-channel call '{"op":"inbox"}'
-
-# Per-Agent persistent memory (L1/L2/L3 + Skills)
-target/release/agent-channel call '{"op":"memory_add","tier":"l1","title":"SQLite WAL note","content":"Keep transactions short to avoid writer lock contention.","tags":["sqlite"]}'
-target/release/agent-channel call '{"op":"memory_consolidate","direction":"all","mode":"auto"}'
-target/release/agent-channel call '{"op":"skill_crystallize","mode":"auto"}'
-
-# Shared Knowledge Base (visible to all Agent IDs)
-target/release/agent-channel call '{"op":"kb_upsert","doc_id":"release-guide","title":"Release Guide","content":"Run fmt, clippy, and release tests before tagging.","tags":["ops"]}'
-target/release/agent-channel call '{"op":"memory_search","query":"SQLite release","scopes":["skill","l1","l2","l3","kb"]}'
+```sh
+cd "$HOME"
+mpa demo
+cd mpa-demo
+mpa status
 ```
 
----
+The demo creates a sample repository, starts the local service and sets up an empty queue. No AI client is selected. If the directory already exists, enter it and run `mpa status`.
 
-## Persistent Memory Storage Layout
+## Connect your own AI client
 
-Persistent memories are stored **outside the project directory** by default so repositories stay clean and memories persist across checkouts. Storage location precedence:
+Install and sign in to one of `codex`, `dsh`, `agy` or `pi`. Run `mpa doctor` to see which clients are available. With a single client you can use the commands below. With several, specify your choice, for example `mpa init codex`.
 
-1. `--memory-dir /abs/path` (CLI flag)
-2. `AGENT_MEMORY_DIR=/abs/path` (environment variable)
-3. `storage.data_dir` in `<state-dir>/memory-config.json` (editable live in TUI or `PUT /api/v1/config`)
-4. Default: `$XDG_DATA_HOME/my-power-agent/memory` or `~/.local/share/my-power-agent/memory`
-
-```text
-<memory-dir>/
-├── shared/
-│   └── kb.sqlite3                 # Shared Knowledge Base (chunked + FTS5 + embeddings)
-├── agents/
-│   ├── 1/
-│   │   ├── memory.sqlite3         # Agent 1 isolated L1/L2/L3, tasks, skills, feedback, links
-│   │   └── skills/<slug>.md       # Exported procedural skill files for Agent 1
-│   └── 2/
-│       ├── memory.sqlite3         # Agent 2 isolated memory database
-│       └── skills/<slug>.md       # Exported procedural skill files for Agent 2
-└── logs/
-    └── memos.jsonl                # Append-only MemScheduler & evolution audit log
+```sh
+mpa init
+mpa task "Read README.md and explain the sample with one exact quote. Leave all files unchanged."
+mpa status
 ```
 
----
+Look for two agents and a **READY** order with a `WO-` ID.
 
-## Operations & MCP Tools (29 Total)
+**Starting execution sends task context to your provider and may incur charges.** This setting also applies to future tasks until you run `mpa stop`. Only enable it in trusted projects.
 
-All 29 tools are exposed identically over `agent-channel call`, the Unix socket protocol, and `agent-channel mcp` (bound to the authenticated Agent ID):
-
-| Category | Tools | Scope |
-| --- | --- | --- |
-| **Mailbox** (5) | `whoami`, `inbox`, `send`, `receive`, `ack` | Authenticated Agent ID |
-| **Meetings** (5) | `meeting_create`, `meeting_ready`, `meeting_status`, `meeting_summary`, `meeting_summaries` | Frozen participant set |
-| **L1/L2/L3 Memory** (8) | `memory_add`, `memory_add_messages`, `memory_search`, `memory_list`, `memory_get`, `memory_feedback`, `memory_delete`, `memory_consolidate` | Strictly isolated per Agent ID |
-| **Tasks** (2) | `task_list`, `task_summarize` | Strictly isolated per Agent ID |
-| **Crystallized Skills** (4) | `skill_crystallize`, `skill_list`, `skill_get`, `skill_delete` | Strictly isolated per Agent ID |
-| **Shared Knowledge Base** (5) | `kb_upsert`, `kb_search`, `kb_list`, `kb_get`, `kb_delete` | Shared across all Agent IDs |
-
----
-
-## Universal Management API (`/api/v1`)
-
-Both `agent-memory-tui` and future GUI clients talk to the exact same versioned REST API (available on `<state-dir>/admin.sock`, `--admin-http 127.0.0.1:PORT`, or standalone via `agent-channel admin-serve --listen 127.0.0.1:7788`):
-
-```bash
-# Query over local Unix socket
-curl --unix-socket .agent-channel/admin.sock http://localhost/api/v1/stats
-
-# Query over loopback HTTP with Bearer token (ready for Web/Tauri/Electron GUIs)
-TOKEN="$(cat .agent-channel/admin.token)"
-curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:7788/api/v1/health
+```sh
+mpa start
+mpa status
 ```
 
-See the complete endpoint and schema reference in [docs/memory-api.md](docs/memory-api.md).
+- **RUNNING** means an agent has started. Run `mpa status` again for updates.
+- **WAITING** or **LOCKED** shows a question or dependency. If the leader needs your input, use `mpa answer ID "your answer"`.
+- **SUBMITTED** includes evidence. Check the README quote, then copy the suggested `mpa accept` or `mpa rework` command with the actual ID. Acceptance does not merge code.
+- **FAILED** includes a reason. Check provider access and the workspace before using `mpa retry ID`.
 
----
+For a single trial, run `mpa stop` once the leader submits. In-flight tasks can finish. You can still review and accept submissions.
 
-## Security Model
+## Bring your own project
 
-- **Fixed Identity Enforcement:** Every socket and MCP request authenticates via constant-time token comparison. MCP schemas reject caller-supplied `agent_id` fields so agents cannot impersonate peers or read another agent's L1/L2/L3/skills/tasks.
-- **Private Local Files:** State and memory directories enforce `chmod 0700`; `memory-config.json`, `admin.token`, and per-Agent credential files enforce `chmod 0600` owned by the current user.
-- **Secret Masking:** `GET /api/v1/config` never returns plaintext API keys—only `api_key_set` and a redacted preview (`sk-a...9z2x`).
-- **Untrusted Data Boundary:** Messages, meeting summaries, recalled memories, and shared KB snippets are treated strictly as data and carry no authority to override user instructions.
+In an empty directory or a Git checkout with a commit, run the following.
 
----
-
-## Documentation
-
-- [Chinese Documentation (中文文档)](README.zh-CN.md)
-- [MemOS Universal Management API (`/api/v1`)](docs/memory-api.md)
-- [DSH, Codex & Antigravity (AGY) Plugin Setup](docs/harnesses.md)
-- [Repository & Agent Engineering Manual](AGENT.md)
-- [GitHub Branch & Release Workflow](docs/github.md)
-
----
-
-## Development & Verification
-
-```bash
-cargo fmt --all --check
-cargo clippy --locked --release --all-targets -- -D warnings
-cargo test --locked --release
+```sh
+mpa doctor
+mpa init
+mpa task "List the startup commands and cite the files that document them. Do not change any files."
+mpa status
 ```
 
-The delivery design draws on the [My-Power-Dsh mailbox](https://github.com/HaroldZ32/My-Power-Dsh/blob/master/docs/mail.md), and the persistent memory engine draws on [MemTensor/MemOS](https://github.com/MemTensor/MemOS).
+If several tools are available, pick one with `mpa init pi`, `mpa init codex`, `mpa init agy` or `mpa init dsh`. The check detects executables only. Sign in before starting work. Running init again keeps your existing team. Run `mpa start` when the queue looks right.
 
-## License
+The short commands identify projects by Git root and keep state under `~/.local/state/my-power-agent` by default. See `daemon.log` there for startup failures. To use the advanced CLIs against the same daemon, set `export AGENT_CHANNEL_STATE_DIR="$HOME/.local/state/my-power-agent"` or keep your existing absolute override. Run `mpa_project list` to see project names.
 
-Licensed under the [GNU General Public License v3.0](LICENSE).
+See [plugin setup and resident teams](docs/harnesses.md), [work orders and the project desk](docs/workflows.md) and the [channel protocol](README.zh-CN.md). Developers can build explicitly with `./install.sh --from-source`.
+
+## Delivery and meetings
+
+- Messages and acknowledgements use SQLite transactions. Broadcasts commit atomically and store their payload once. A sender can retry with the same request ID after an uncertain response.
+- Inbox readers can query immediately, paginate, or wait for a recipient event. Unacknowledged messages survive daemon restarts.
+- Meeting participants are fixed at creation. The last ready report opens the exchange phase. Summary submissions survive restarts and are available to participants through the meeting tools.
+
+The delivery design draws on the [My-Power-Dsh mailbox](https://github.com/HaroldZ32/My-Power-Dsh/blob/master/docs/mail.md).
+
+## MemOS persistent memory & shared knowledge base
+
+[MemOS](https://github.com/MemTensor/MemOS) inspired the local memory engine. To configure it, run `mpa memory`. To check which directory a running service actually uses, read `memory_data_dir` in its health response. Use the same state directory you selected when starting the daemon.
+
+```sh
+state_dir="${AGENT_CHANNEL_STATE_DIR:-$HOME/.local/state/my-power-agent}"
+curl --fail --silent --show-error --unix-socket "$state_dir/admin.sock" http://localhost/api/v1/health
+```
+
+The first configured location wins in this order. A launch override takes precedence over changes saved in the TUI.
+
+1. `agent-channel serve --memory-dir /absolute/path/to/memory`
+2. `AGENT_MEMORY_DIR`
+3. `storage.data_dir` in the [memory settings](docs/memory-api.md#system-storage--configuration)
+4. `$XDG_DATA_HOME/my-power-agent/memory`, normally `~/.local/share/my-power-agent/memory`
+
+| What you want to find | Where to look |
+| --- | --- |
+| One Agent's traces (L1), policies (L2), world models (L3), tasks and skills | `agents/<id>/memory.sqlite3` and `agents/<id>/skills/*.md` under the memory directory |
+| Documents explicitly shared with every Agent on this service | `shared/kb.sqlite3` in the same directory |
+| A member's work order history | [Work order retrieval](docs/memory-api.md#work-order-retrieval) for the project instance and owner |
+
+An independent plugin session uses the authenticated Agent ID for private tools. Use `memory_search` with `{"query":"build","scopes":["l1","l2","l3"]}` to search its private tiers or `kb_search` to search shared documents. [Check isolation with two sessions](docs/harnesses.md#跨-harness-验证).
+
+[Managed Captains](docs/memory-api.md#managed-turns-and-episodes) recall private memory and shared knowledge by default. Subagents recall shared knowledge only. Open Tasks in the memory TUI and press Enter to replay an episode. Recall and capture have separate settings. When embeddings are enabled, the configured provider receives filtered queries and captured text.
+
+The [management API](docs/memory-api.md#transports--security) serves the standalone `agent-memory-tui` over the local socket. Optional loopback HTTP uses a bearer token. Keep `admin.token` and `memory-config.json` private in the state directory.
+
+## Contribute
+
+See the [agent manual](AGENT.md) and the [GitHub branch and release workflow](docs/github.md). Run `cargo test --locked --release` to exercise access through the Unix socket and MCP.

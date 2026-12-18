@@ -1,0 +1,37 @@
+{
+  "storage": {
+    "data_dir": "__E2E_MEMORY_DIR__"
+  },
+  "llm": {
+    "enabled": false,
+    "provider": "openai",
+    "base_url": "https://api.openai.com/v1",
+    "api_key": "",
+    "model": "gpt-4o-mini",
+    "temperature": 0.2,
+    "max_tokens": 2048,
+    "timeout_ms": 30000
+  },
+  "embedding": {
+    "enabled": false,
+    "provider": "openai",
+    "base_url": "https://api.openai.com/v1",
+    "api_key": "",
+    "model": "text-embedding-3-small",
+    "dimensions": null,
+    "timeout_ms": 15000
+  },
+  "consolidation": {
+    "auto_l1_to_l2_threshold": 8,
+    "auto_l2_to_l3_threshold": 5,
+    "max_l1_per_batch": 24,
+    "recency_decay_days": 14.0,
+    "rrf_k": 60.0,
+    "dedup_enabled": true,
+    "dedup_similarity_threshold": 0.8,
+    "mmr_lambda": 0.7,
+    "task_idle_gap_mins": 120,
+    "scheduler_enabled": false,
+    "scheduler_interval_secs": 300
+  }
+}

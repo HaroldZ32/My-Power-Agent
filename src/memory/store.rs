@@ -1,4 +1,5 @@
-use crate::memory::config::{ensure_private_dir, validate_agent_id_segment};
+use crate::memory::config::{ensure_private_dir, validate_agent_id_segment, validate_ai_agent_id};
+use crate::storage::database::{self, Kind};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -10,6 +11,9 @@ use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+pub mod embeddings;
+pub mod episodes;
 
 pub const AGENT_DB_FILE: &str = "memory.sqlite3";
 pub const SHARED_KB_DB_FILE: &str = "kb.sqlite3";
@@ -238,6 +242,7 @@ pub struct UpdateMemoryInput {
     pub metadata: Option<Value>,
     pub importance: Option<f64>,
     pub status: Option<MemoryStatus>,
+    #[serde(skip)]
     pub embedding: Option<EmbeddedVector>,
 }
 
@@ -254,6 +259,8 @@ pub struct SkillItem {
     pub source_memory_ids: Vec<i64>,
     pub version: i64,
     pub quality_score: f64,
+    #[serde(default)]
+    pub retrieval_count: i64,
     pub usage_count: i64,
     pub status: String,
     pub has_embedding: bool,
@@ -368,8 +375,18 @@ pub struct AgentStats {
     pub latest_ms: Option<i64>,
 }
 
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+pub struct WorkMemoryStats {
+    pub embeddings: u64,
+    pub embedding_failures: u64,
+    pub reranks: u64,
+    pub rerank_failures: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MemoryStats {
+    #[serde(default)]
+    pub work: WorkMemoryStats,
     pub memory_data_dir: String,
     pub shared_kb_path: String,
     pub agents: Vec<AgentStats>,
@@ -417,6 +434,19 @@ pub fn sanitize_slug(raw: &str) -> String {
     }
 }
 
+fn embedding_columns(
+    embedding: Option<EmbeddedVector>,
+) -> (Option<Vec<u8>>, Option<String>, Option<i64>) {
+    match embedding {
+        Some((v, model)) if !v.is_empty() => (
+            Some(encode_embedding(&v)),
+            Some(model),
+            Some(v.len() as i64),
+        ),
+        _ => (None, None, None),
+    }
+}
+
 pub fn encode_embedding(vec: &[f32]) -> Vec<u8> {
     let mut out = Vec::with_capacity(vec.len() * 4);
     for &v in vec {
@@ -435,6 +465,20 @@ pub fn decode_embedding(bytes: &[u8]) -> Option<Vec<f32>> {
         out.push(f32::from_le_bytes(*chunk));
     }
     Some(out)
+}
+
+// Never mix embedding spaces, including in MMR when a lexical hit has a stored vector.
+fn compatible_embedding(
+    query: Option<&EmbeddedVector>,
+    model: Option<&str>,
+    bytes: Option<&[u8]>,
+) -> Option<Vec<f32>> {
+    let (vector, query_model) = query?;
+    let raw = bytes?;
+    if model? != query_model || raw.len() != vector.len() * 4 {
+        return None;
+    }
+    decode_embedding(raw).filter(|v| v.iter().all(|x| x.is_finite()))
 }
 
 pub fn cosine_similarity(a: &[f32], b: &[f32]) -> Option<f64> {
@@ -727,10 +771,18 @@ pub struct MemoryStorageManager {
     data_dir: PathBuf,
     kb: SharedKbStore,
     agents: HashMap<String, AgentMemoryStore>,
+    lease: Option<fs::File>,
 }
 
 impl MemoryStorageManager {
     pub fn open(data_dir: PathBuf) -> MemoryResult<Self> {
+        Self::open_with_lease(data_dir, None)
+    }
+
+    pub(super) fn open_with_lease(
+        data_dir: PathBuf,
+        lease: Option<fs::File>,
+    ) -> MemoryResult<Self> {
         ensure_private_dir(&data_dir).map_err(|e| MemoryError::Config(e.to_string()))?;
         ensure_private_dir(&data_dir.join("shared"))
             .map_err(|e| MemoryError::Config(e.to_string()))?;
@@ -743,6 +795,7 @@ impl MemoryStorageManager {
             data_dir,
             kb,
             agents: HashMap::new(),
+            lease,
         })
     }
 
@@ -763,7 +816,15 @@ impl MemoryStorageManager {
         if next_dir == self.data_dir {
             return Ok(());
         }
-        let fresh = Self::open(next_dir)?;
+        let next_lease = if self.lease.is_some() {
+            Some(
+                crate::storage::lock_memory(&next_dir)
+                    .map_err(|e| MemoryError::Config(e.to_string()))?,
+            )
+        } else {
+            None
+        };
+        let fresh = Self::open_with_lease(next_dir, next_lease)?;
         *self = fresh;
         Ok(())
     }
@@ -784,6 +845,35 @@ impl MemoryStorageManager {
             self.agents.insert(agent_id.to_owned(), store);
         }
         Ok(self.agents.get_mut(agent_id).unwrap())
+    }
+
+    pub fn has_agent_db(&self, agent_id: &str) -> MemoryResult<bool> {
+        validate_agent_id_segment(agent_id).map_err(MemoryError::Invalid)?;
+        let dir = self.data_dir.join("agents").join(agent_id);
+        Ok(self.agents.contains_key(agent_id) || dir.join(AGENT_DB_FILE).exists())
+    }
+
+    pub fn purge_agent_memory(&mut self, agent_id: &str) -> MemoryResult<bool> {
+        validate_ai_agent_id(agent_id).map_err(MemoryError::Invalid)?;
+        validate_agent_id_segment(agent_id).map_err(MemoryError::Invalid)?;
+        if let Some(store) = self.agents.remove(agent_id) {
+            store.close()?;
+        }
+        let dir = self.data_dir.join("agents").join(agent_id);
+        let existed = dir.exists();
+        if existed {
+            fs::remove_dir_all(&dir).map_err(|e| {
+                MemoryError::Config(format!(
+                    "failed to purge agent memory directory '{}': {e}",
+                    dir.display()
+                ))
+            })?;
+        }
+        self.append_log(
+            "agent_purged",
+            json!({"agent_id": agent_id, "existed": existed}),
+        );
+        Ok(existed)
     }
 
     pub fn discover_agent_ids(&self) -> Vec<String> {
@@ -832,7 +922,7 @@ impl MemoryStorageManager {
         &mut self,
         agent_id: Option<&str>,
         query: &str,
-        query_embedding: Option<&[f32]>,
+        query_embedding: Option<&EmbeddedVector>,
         tiers: &[MemoryTier],
         include_skills: bool,
         include_kb: bool,
@@ -915,13 +1005,21 @@ impl MemoryStorageManager {
         Ok(hits)
     }
 
-    pub fn stats(&mut self, roster: &BTreeSet<String>) -> MemoryResult<MemoryStats> {
+    pub fn stats(
+        &mut self,
+        roster: &BTreeSet<String>,
+        purged: &HashSet<String>,
+    ) -> MemoryResult<MemoryStats> {
         let mut all_ids = BTreeSet::new();
         for id in roster {
-            all_ids.insert(id.clone());
+            if validate_agent_id_segment(id).is_ok() && !purged.contains(id) {
+                all_ids.insert(id.clone());
+            }
         }
         for id in self.discover_agent_ids() {
-            all_ids.insert(id);
+            if !purged.contains(&id) {
+                all_ids.insert(id);
+            }
         }
 
         let mut agents = Vec::with_capacity(all_ids.len());
@@ -965,6 +1063,7 @@ impl MemoryStorageManager {
         let (kb_documents, kb_chunks, embedded_kb_chunks) = self.kb.stats()?;
 
         Ok(MemoryStats {
+            work: WorkMemoryStats::default(),
             memory_data_dir: self.data_dir.display().to_string(),
             shared_kb_path: self.shared_kb_path().display().to_string(),
             agents,
@@ -991,10 +1090,12 @@ pub struct AgentMemoryStore {
 
 impl AgentMemoryStore {
     pub fn open(agent_id: String, agent_dir: PathBuf) -> MemoryResult<Self> {
+        validate_agent_id_segment(&agent_id).map_err(MemoryError::Invalid)?;
         ensure_private_dir(&agent_dir).map_err(|e| MemoryError::Config(e.to_string()))?;
         ensure_private_dir(&agent_dir.join("skills"))
             .map_err(|e| MemoryError::Config(e.to_string()))?;
         let db = Connection::open(agent_dir.join(AGENT_DB_FILE))?;
+        database::before_write(&db, Kind::Memory)?;
         db.busy_timeout(std::time::Duration::from_secs(5))?;
         db.execute_batch(
             "PRAGMA journal_mode=WAL;
@@ -1115,6 +1216,14 @@ impl AgentMemoryStore {
                  updated_ms INTEGER NOT NULL
              );
 
+             CREATE TABLE IF NOT EXISTS skill_uses (
+                 skill_id INTEGER NOT NULL REFERENCES skills(id) ON DELETE CASCADE,
+                 request_id TEXT NOT NULL,
+                 version INTEGER NOT NULL,
+                 created_ms INTEGER NOT NULL,
+                 PRIMARY KEY(skill_id, request_id)
+             );
+
              CREATE VIRTUAL TABLE IF NOT EXISTS skills_fts USING fts5(
                  name, description, invocation_guide, tags,
                  content='skills', content_rowid='id',
@@ -1136,6 +1245,7 @@ impl AgentMemoryStore {
                  VALUES (new.id, new.name, new.description, new.invocation_guide, new.tags);
              END;",
         )?;
+        database::finish(&db, Kind::Memory)?;
         Ok(Self {
             agent_id,
             agent_dir,
@@ -1172,7 +1282,7 @@ impl AgentMemoryStore {
         tier: MemoryTier,
         title: &str,
         content: &str,
-        embedding: Option<&[f32]>,
+        embedding: Option<&EmbeddedVector>,
         threshold: f64,
         top_k: usize,
     ) -> MemoryResult<Vec<(MemoryItem, f64)>> {
@@ -1194,13 +1304,15 @@ impl AgentMemoryStore {
         let mut scored = Vec::new();
         for row in rows {
             let (item, emb_bytes) = row?;
-            let sim = if let (Some(q_vec), Some(raw_b)) = (embedding, emb_bytes.as_deref()) {
-                decode_embedding(raw_b)
-                    .and_then(|v| cosine_similarity(q_vec, &v))
-                    .unwrap_or(0.0)
-            } else {
+            let sim = compatible_embedding(
+                embedding,
+                item.embedding_model.as_deref(),
+                emb_bytes.as_deref(),
+            )
+            .and_then(|v| cosine_similarity(&embedding?.0, &v))
+            .unwrap_or_else(|| {
                 lexical_jaccard(&incoming_text, &format!("{} {}", item.title, item.content))
-            };
+            });
             if sim >= threshold {
                 scored.push((item, sim));
             }
@@ -1290,13 +1402,7 @@ impl AgentMemoryStore {
             }
         }
 
-        let (emb_blob, emb_model, emb_dim) = match input.embedding {
-            Some((vec, model)) if !vec.is_empty() => {
-                let dim = vec.len() as i64;
-                (Some(encode_embedding(&vec)), Some(model), Some(dim))
-            }
-            _ => (None, None, None),
-        };
+        let (emb_blob, emb_model, emb_dim) = embedding_columns(input.embedding);
 
         tx.execute(
             "INSERT INTO memories(
@@ -1442,6 +1548,36 @@ impl AgentMemoryStore {
         Ok((items, total))
     }
 
+    pub(crate) fn secretary_background(&self, uid: Option<&str>) -> MemoryResult<Vec<Value>> {
+        // Filter before applying the limit. A prolific project must not evict
+        // another project's preferences from a cold-start context.
+        let mut stmt = self.db.prepare_cached(
+            "SELECT id, title, content, json_extract(metadata,'$.message_id') FROM memories
+             WHERE status='active' AND json_extract(metadata,'$.source')='secretary'
+             AND json_extract(metadata,'$.instance') IS ?
+             ORDER BY updated_ms DESC,id DESC LIMIT 8",
+        )?;
+        let rows=stmt.query_map([uid],|r|Ok(json!({"memory_id":r.get::<_,i64>(0)?,
+            "kind":r.get::<_,String>(1)?,"text":r.get::<_,String>(2)?.chars().take(360).collect::<String>(),
+            "source_message_id":r.get::<_,i64>(3)?})))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    pub(crate) fn check_memory_text(&self, original: &MemoryItem) -> MemoryResult<()> {
+        let hash = sha256_hex(&format!("{}\0{}", original.title, original.content));
+        let current: bool = self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM memories WHERE id=? AND content_hash=?)",
+            params![original.id, hash],
+            |row| row.get(0),
+        )?;
+        if !current {
+            return Err(MemoryError::Conflict(
+                "memory changed during model request".into(),
+            ));
+        }
+        Ok(())
+    }
+
     pub fn update_memory(&mut self, id: i64, input: UpdateMemoryInput) -> MemoryResult<MemoryItem> {
         let tx = self.db.transaction()?;
         let existing = tx
@@ -1502,46 +1638,32 @@ impl AgentMemoryStore {
         let content_hash = sha256_hex(&format!("{next_title}\0{next_content}"));
         let now = now_ms();
 
-        if let Some((vec, model)) = input.embedding {
-            let dim = vec.len() as i64;
-            tx.execute(
-                "UPDATE memories SET title=?, content=?, content_hash=?, tags=?, metadata=?,
-                        importance=?, status=?, embedding=?, embedding_model=?, embedding_dim=?,
-                        updated_ms=?
-                 WHERE id=?",
-                params![
-                    next_title,
-                    next_content,
-                    content_hash,
-                    serde_json::to_string(&next_tags).unwrap_or_else(|_| "[]".into()),
-                    next_meta.to_string(),
-                    next_importance,
-                    next_status.as_str(),
-                    encode_embedding(&vec),
-                    model,
-                    dim,
-                    now,
-                    id,
-                ],
-            )?;
-        } else {
-            tx.execute(
-                "UPDATE memories SET title=?, content=?, content_hash=?, tags=?, metadata=?,
-                        importance=?, status=?, updated_ms=?
-                 WHERE id=?",
-                params![
-                    next_title,
-                    next_content,
-                    content_hash,
-                    serde_json::to_string(&next_tags).unwrap_or_else(|_| "[]".into()),
-                    next_meta.to_string(),
-                    next_importance,
-                    next_status.as_str(),
-                    now,
-                    id,
-                ],
-            )?;
-        }
+        let (blob, model, dim) = embedding_columns(input.embedding);
+        let replace =
+            blob.is_some() || next_title != existing.title || next_content != existing.content;
+        tx.execute(
+            "UPDATE memories SET title=?1, content=?2, content_hash=?3, tags=?4, metadata=?5,
+                    importance=?6, status=?7, updated_ms=?8,
+                    embedding=CASE WHEN ?9 THEN ?10 ELSE embedding END,
+                    embedding_model=CASE WHEN ?9 THEN ?11 ELSE embedding_model END,
+                    embedding_dim=CASE WHEN ?9 THEN ?12 ELSE embedding_dim END
+             WHERE id=?13",
+            params![
+                next_title,
+                next_content,
+                content_hash,
+                serde_json::to_string(&next_tags).unwrap_or_else(|_| "[]".into()),
+                next_meta.to_string(),
+                next_importance,
+                next_status.as_str(),
+                now,
+                replace,
+                blob,
+                model,
+                dim,
+                id,
+            ],
+        )?;
 
         let updated = tx.query_row(
             "SELECT id, agent_id, tier, title, content, tags, metadata, session_id, task_id,
@@ -1598,38 +1720,19 @@ impl AgentMemoryStore {
         }
         let next_hash = sha256_hex(&format!("{}\0{}", existing.title, next_content));
 
-        if let Some((vec, model)) = updated_embedding {
-            let dim = vec.len() as i64;
-            tx.execute(
-                "UPDATE memories SET content=?, content_hash=?, value_score=?, status=?,
-                        embedding=?, embedding_model=?, embedding_dim=?, updated_ms=?
-                 WHERE id=?",
-                params![
-                    next_content,
-                    next_hash,
-                    next_value,
-                    next_status.as_str(),
-                    encode_embedding(&vec),
-                    model,
-                    dim,
-                    now,
-                    memory_id,
-                ],
-            )?;
-        } else {
-            tx.execute(
-                "UPDATE memories SET content=?, content_hash=?, value_score=?, status=?, updated_ms=?
-                 WHERE id=?",
-                params![
-                    next_content,
-                    next_hash,
-                    next_value,
-                    next_status.as_str(),
-                    now,
-                    memory_id,
-                ],
-            )?;
-        }
+        let (blob, model, dim) = embedding_columns(updated_embedding);
+        let replace = blob.is_some() || next_content != existing.content;
+        tx.execute(
+            "UPDATE memories SET content=?1, content_hash=?2, value_score=?3, status=?4, updated_ms=?5,
+                    embedding=CASE WHEN ?6 THEN ?7 ELSE embedding END,
+                    embedding_model=CASE WHEN ?6 THEN ?8 ELSE embedding_model END,
+                    embedding_dim=CASE WHEN ?6 THEN ?9 ELSE embedding_dim END
+             WHERE id=?10",
+            params![
+                next_content, next_hash, next_value, next_status.as_str(), now,
+                replace, blob, model, dim, memory_id,
+            ],
+        )?;
 
         tx.execute(
             "INSERT INTO memory_feedback(memory_id, agent_id, kind, comment, delta, created_ms)
@@ -1721,6 +1824,23 @@ impl AgentMemoryStore {
         idle_gap_mins: u64,
         force_new_boundary: bool,
     ) -> MemoryResult<(String, bool)> {
+        self.resolve_message_task(
+            session_id,
+            explicit_task_id,
+            idle_gap_mins,
+            force_new_boundary,
+            "",
+        )
+    }
+
+    pub(crate) fn resolve_message_task(
+        &mut self,
+        session_id: &str,
+        explicit_task_id: Option<&str>,
+        idle_gap_mins: u64,
+        force_new_boundary: bool,
+        subject: &str,
+    ) -> MemoryResult<(String, bool)> {
         let now = now_ms();
         let session = session_id.trim();
         let session = if session.is_empty() {
@@ -1747,19 +1867,22 @@ impl AgentMemoryStore {
             return Ok((tid.to_owned(), !exists));
         }
 
-        let open_task: Option<(String, i64)> = tx
+        let open_task: Option<(String, i64, String)> = tx
             .query_row(
-                "SELECT task_id, updated_ms FROM tasks
+                "SELECT task_id, updated_ms, goal FROM tasks
                  WHERE session_id=? AND status='open'
                  ORDER BY updated_ms DESC LIMIT 1",
                 [session],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()?;
 
         let gap_ms = (idle_gap_mins as i64) * 60_000;
-        if let Some((tid, last_updated)) = open_task {
-            if !force_new_boundary && (now - last_updated) <= gap_ms {
+        if let Some((tid, last_updated, goal)) = open_task {
+            if !force_new_boundary
+                && (now - last_updated) <= gap_ms
+                && episodes::boundary(&goal, subject).is_none()
+            {
                 tx.execute(
                     "UPDATE tasks SET updated_ms=? WHERE task_id=?",
                     params![now, tid],
@@ -1773,11 +1896,14 @@ impl AgentMemoryStore {
             )?;
         }
 
-        let new_tid = format!("task-{}-{now}", &sha256_hex(session)[..6]);
+        let new_tid = format!(
+            "task-{}",
+            crate::store::mint_random_hex(16).map_err(|e| MemoryError::External(e.to_string()))?
+        );
         tx.execute(
-            "INSERT INTO tasks(task_id, agent_id, session_id, title, status, started_ms, updated_ms)
-             VALUES (?, ?, ?, ?, 'open', ?, ?)",
-            params![new_tid, self.agent_id, session, format!("Session {session}"), now, now],
+            "INSERT INTO tasks(task_id, agent_id, session_id, title, goal,status, started_ms, updated_ms)
+             VALUES (?, ?, ?, ?, ?, 'open', ?, ?)",
+            params![new_tid, self.agent_id, session, format!("Session {session}"), subject.chars().take(512).collect::<String>(),now, now],
         )?;
         tx.commit()?;
         Ok((new_tid, true))
@@ -1799,7 +1925,7 @@ impl AgentMemoryStore {
                     consolidated_into, embedding IS NOT NULL, embedding_model,
                     created_ms, updated_ms, last_accessed_ms
              FROM memories
-             WHERE task_id=?
+             WHERE task_id=? AND tier='l1'
              ORDER BY created_ms ASC, id ASC
              LIMIT ?",
         )?;
@@ -1878,6 +2004,57 @@ impl AgentMemoryStore {
         Ok((rows, total))
     }
 
+    pub fn list_open_tasks(&self, limit: usize) -> MemoryResult<Vec<TaskRecord>> {
+        let mut stmt = self.db.prepare_cached(
+            "SELECT task_id, agent_id, session_id, title, goal, summary, key_steps,
+                    outcome, artifacts, message_count, status, started_ms, updated_ms
+             FROM tasks
+             WHERE status='open'
+             ORDER BY updated_ms DESC
+             LIMIT ?",
+        )?;
+        let rows = stmt
+            .query_map([limit.clamp(1, 200) as i64], row_to_task)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    pub fn mark_task_completed_empty(&mut self, task_id: &str) -> MemoryResult<TaskRecord> {
+        let now = now_ms();
+        let updated = self.db.execute(
+            "UPDATE tasks SET status='completed', updated_ms=? WHERE task_id=?",
+            params![now, task_id],
+        )?;
+        if updated == 0 {
+            return Err(MemoryError::NotFound(format!("task '{task_id}' not found")));
+        }
+        self.get_task(task_id)
+    }
+
+    pub fn top_tier_memories(
+        &self,
+        tier: MemoryTier,
+        limit: usize,
+    ) -> MemoryResult<Vec<MemoryItem>> {
+        let mut stmt = self.db.prepare_cached(
+            "SELECT id, agent_id, tier, title, content, tags, metadata, session_id, task_id,
+                    request_id, importance, value_score, access_count, status,
+                    consolidated_into, embedding IS NOT NULL, embedding_model,
+                    created_ms, updated_ms, last_accessed_ms
+             FROM memories
+             WHERE tier=? AND status='active'
+             ORDER BY value_score DESC, importance DESC, updated_ms DESC
+             LIMIT ?",
+        )?;
+        let rows = stmt
+            .query_map(
+                params![tier.as_str(), limit.clamp(1, 200) as i64],
+                row_to_memory,
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
     pub fn upsert_skill(&mut self, input: UpsertSkillInput) -> MemoryResult<SkillItem> {
         let slug = sanitize_slug(&input.slug);
         let name = input.name.trim();
@@ -1893,31 +2070,27 @@ impl AgentMemoryStore {
         let src_json =
             serde_json::to_string(&input.source_memory_ids).unwrap_or_else(|_| "[]".into());
         let now = now_ms();
-        let (emb_blob, emb_model, emb_dim) = match input.embedding {
-            Some((vec, model)) if !vec.is_empty() => {
-                let dim = vec.len() as i64;
-                (Some(encode_embedding(&vec)), Some(model), Some(dim))
-            }
-            _ => (None, None, None),
-        };
+        let (emb_blob, emb_model, emb_dim) = embedding_columns(input.embedding);
 
         let tx = self.db.transaction()?;
-        let existing: Option<(i64, i64)> = tx
+        let existing: Option<(i64, i64, bool)> = tx
             .query_row(
-                "SELECT id, version FROM skills WHERE slug=?",
-                [&slug],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                "SELECT id, version, name=? AND description=? AND invocation_guide=?
+                 FROM skills WHERE slug=?",
+                params![name, desc, input.invocation_guide.trim(), slug],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()?;
 
-        if let Some((id, prev_ver)) = existing {
+        if let Some((id, prev_ver, same_text)) = existing {
             tx.execute(
                 "UPDATE skills SET name=?, description=?, invocation_guide=?, procedure_json=?,
                                    tags=?, source_memory_ids=?, version=?, quality_score=?,
-                                   status='active', embedding=coalesce(?, embedding),
-                                   embedding_model=coalesce(?, embedding_model),
-                                   embedding_dim=coalesce(?, embedding_dim), updated_ms=?
-                 WHERE id=?",
+                                   status='active',
+                                   embedding=CASE WHEN ?9 THEN ?10 ELSE embedding END,
+                                   embedding_model=CASE WHEN ?9 THEN ?11 ELSE embedding_model END,
+                                   embedding_dim=CASE WHEN ?9 THEN ?12 ELSE embedding_dim END,
+                                   updated_ms=?13 WHERE id=?14",
                 params![
                     name,
                     desc,
@@ -1927,6 +2100,7 @@ impl AgentMemoryStore {
                     src_json,
                     prev_ver + 1,
                     input.quality_score.clamp(0.0, 1.0),
+                    emb_blob.is_some() || !same_text,
                     emb_blob,
                     emb_model,
                     emb_dim,
@@ -2004,13 +2178,32 @@ impl AgentMemoryStore {
         Ok(())
     }
 
+    pub fn record_skill_use(&mut self, slug: &str, request_id: &str) -> MemoryResult<SkillItem> {
+        let request_id = request_id.trim();
+        if request_id.is_empty() || request_id.len() > 128 {
+            return Err(MemoryError::Invalid(
+                "request_id must be 1..=128 bytes".into(),
+            ));
+        }
+        let skill = self.get_skill(slug)?;
+        self.db.execute(
+            "INSERT INTO skill_uses(skill_id, request_id, version, created_ms)
+             VALUES (?, ?, ?, ?) ON CONFLICT(skill_id, request_id) DO NOTHING",
+            params![skill.id, request_id, skill.version, now_ms()],
+        )?;
+        self.get_skill(slug)
+    }
+
+    // The legacy skills.usage_count column has only ever counted search hits.
+    // Preserve those counts separately from explicit, idempotent use reports.
     pub fn get_skill(&self, slug: &str) -> MemoryResult<SkillItem> {
         let skill_dir = self.agent_dir.join("skills");
         self.db
             .query_row(
                 "SELECT id, agent_id, slug, name, description, invocation_guide, procedure_json,
                         tags, source_memory_ids, version, quality_score, usage_count, status,
-                        embedding IS NOT NULL, embedding_model, created_ms, updated_ms
+                        embedding IS NOT NULL, embedding_model, created_ms, updated_ms,
+                        (SELECT count(*) FROM skill_uses WHERE skill_id=skills.id)
                  FROM skills WHERE slug=?",
                 [slug],
                 |r| row_to_skill(r, &skill_dir),
@@ -2029,7 +2222,8 @@ impl AgentMemoryStore {
         let mut stmt = self.db.prepare_cached(
             "SELECT id, agent_id, slug, name, description, invocation_guide, procedure_json,
                     tags, source_memory_ids, version, quality_score, usage_count, status,
-                    embedding IS NOT NULL, embedding_model, created_ms, updated_ms
+                    embedding IS NOT NULL, embedding_model, created_ms, updated_ms,
+                    (SELECT count(*) FROM skill_uses WHERE skill_id=skills.id)
              FROM skills
              WHERE status='active'
              ORDER BY quality_score DESC, updated_ms DESC
@@ -2069,11 +2263,10 @@ impl AgentMemoryStore {
             }
         }
         if !skill_slugs.is_empty() {
-            let mut stmt = tx.prepare_cached(
-                "UPDATE skills SET usage_count=usage_count+1, updated_ms=? WHERE slug=?",
-            )?;
+            let mut stmt =
+                tx.prepare_cached("UPDATE skills SET usage_count=usage_count+1 WHERE slug=?")?;
             for slug in skill_slugs {
-                let _ = stmt.execute(params![now, slug]);
+                let _ = stmt.execute([slug]);
             }
         }
         tx.commit()?;
@@ -2081,10 +2274,10 @@ impl AgentMemoryStore {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn search_memories_with_embeddings(
+    pub(crate) fn search_memories_with_embeddings(
         &self,
         query: &str,
-        query_embedding: Option<&[f32]>,
+        query_embedding: Option<&EmbeddedVector>,
         tier_set: &BTreeSet<&str>,
         tag_filter: Option<&[String]>,
         candidate_limit: usize,
@@ -2149,11 +2342,19 @@ impl AgentMemoryStore {
                     continue;
                 }
             }
-            let decoded = emb_bytes.as_deref().and_then(decode_embedding);
+            let decoded = compatible_embedding(
+                query_embedding,
+                item.embedding_model.as_deref(),
+                emb_bytes.as_deref(),
+            );
             let fts_rank = fts_ranks.get(&item.id).copied();
             let substr_score = substring_relevance(query, &item.title, &item.content, &item.tags);
             let vec_score = query_embedding
-                .and_then(|q_vec| decoded.as_deref().and_then(|v| cosine_similarity(q_vec, v)))
+                .and_then(|q_vec| {
+                    decoded
+                        .as_deref()
+                        .and_then(|v| cosine_similarity(&q_vec.0, v))
+                })
                 .filter(|&sim| sim > 0.15);
 
             if fts_rank.is_some() || substr_score > 0.0 || vec_score.is_some() {
@@ -2234,7 +2435,7 @@ impl AgentMemoryStore {
     fn search_skills_with_embeddings(
         &self,
         query: &str,
-        query_embedding: Option<&[f32]>,
+        query_embedding: Option<&EmbeddedVector>,
         tag_filter: Option<&[String]>,
         candidate_limit: usize,
         rrf_k: f64,
@@ -2263,7 +2464,7 @@ impl AgentMemoryStore {
         let mut stmt = self.db.prepare_cached(
             "SELECT id, agent_id, slug, name, description, invocation_guide, procedure_json,
                     tags, source_memory_ids, version, quality_score, usage_count, status,
-                    embedding, embedding_model, created_ms, updated_ms
+                    embedding, embedding_model, created_ms, updated_ms, 0 AS reported_uses
              FROM skills WHERE status='active' ORDER BY quality_score DESC LIMIT 500",
         )?;
 
@@ -2278,28 +2479,7 @@ impl AgentMemoryStore {
         let mut cands = Vec::new();
         let rows = stmt.query_map([], |r| {
             let emb_bytes: Option<Vec<u8>> = r.get(13)?;
-            let slug: String = r.get(2)?;
-            let skill = SkillItem {
-                id: r.get(0)?,
-                agent_id: r.get(1)?,
-                skill_file: skill_dir.join(format!("{slug}.md")).display().to_string(),
-                slug,
-                name: r.get(3)?,
-                description: r.get(4)?,
-                invocation_guide: r.get(5)?,
-                procedure: serde_json::from_str(&r.get::<_, String>(6)?).unwrap_or_default(),
-                tags: serde_json::from_str(&r.get::<_, String>(7)?).unwrap_or_default(),
-                source_memory_ids: serde_json::from_str(&r.get::<_, String>(8)?)
-                    .unwrap_or_default(),
-                version: r.get(9)?,
-                quality_score: r.get(10)?,
-                usage_count: r.get(11)?,
-                status: r.get(12)?,
-                has_embedding: emb_bytes.is_some(),
-                embedding_model: r.get(14)?,
-                created_ms: r.get(15)?,
-                updated_ms: r.get(16)?,
-            };
+            let skill = row_to_skill_with_blob(r, &skill_dir, emb_bytes.is_some())?;
             Ok((skill, emb_bytes))
         })?;
 
@@ -2312,12 +2492,20 @@ impl AgentMemoryStore {
                     continue;
                 }
             }
-            let decoded = emb_bytes.as_deref().and_then(decode_embedding);
+            let decoded = compatible_embedding(
+                query_embedding,
+                skill.embedding_model.as_deref(),
+                emb_bytes.as_deref(),
+            );
             let fts_rank = fts_ranks.get(&skill.id).copied();
             let body = format!("{}\n{}", skill.description, skill.invocation_guide);
             let substr_score = substring_relevance(query, &skill.name, &body, &skill.tags);
             let vec_score = query_embedding
-                .and_then(|q_vec| decoded.as_deref().and_then(|v| cosine_similarity(q_vec, v)))
+                .and_then(|q_vec| {
+                    decoded
+                        .as_deref()
+                        .and_then(|v| cosine_similarity(&q_vec.0, v))
+                })
                 .filter(|&sim| sim > 0.15);
             if fts_rank.is_some() || substr_score > 0.0 || vec_score.is_some() {
                 cands.push(Cand {
@@ -2461,6 +2649,15 @@ impl AgentMemoryStore {
             embedded_memories,
         ))
     }
+
+    pub fn close(self) -> MemoryResult<()> {
+        let _ = self.db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+        if let Err((conn, err)) = self.db.close() {
+            drop(conn);
+            return Err(MemoryError::Storage(err));
+        }
+        Ok(())
+    }
 }
 
 /// Shared Knowledge Base store (`<memory_dir>/shared/kb.sqlite3`) accessible by all Agent IDs.
@@ -2471,6 +2668,7 @@ pub struct SharedKbStore {
 impl SharedKbStore {
     pub fn open(path: &Path) -> MemoryResult<Self> {
         let db = Connection::open(path)?;
+        database::before_write(&db, Kind::Knowledge)?;
         db.busy_timeout(std::time::Duration::from_secs(5))?;
         db.execute_batch(
             "PRAGMA journal_mode=WAL;
@@ -2514,6 +2712,7 @@ impl SharedKbStore {
                  tokenize='unicode61'
              );",
         )?;
+        database::finish(&db, Kind::Knowledge)?;
         Ok(Self { db })
     }
 
@@ -2612,13 +2811,7 @@ impl SharedKbStore {
             )?;
             for (idx, (chunk_content, emb)) in chunks_with_embeddings.into_iter().enumerate() {
                 let c_hash = sha256_hex(&chunk_content);
-                let (blob, model, dim) = match emb {
-                    Some((v, m)) if !v.is_empty() => {
-                        let d = v.len() as i64;
-                        (Some(encode_embedding(&v)), Some(m), Some(d))
-                    }
-                    _ => (None, None, None),
-                };
+                let (blob, model, dim) = embedding_columns(emb);
                 insert_chunk.execute(params![
                     doc_id,
                     idx as i64,
@@ -2737,7 +2930,7 @@ impl SharedKbStore {
     fn search_chunks_with_embeddings(
         &self,
         query: &str,
-        query_embedding: Option<&[f32]>,
+        query_embedding: Option<&EmbeddedVector>,
         tag_filter: Option<&[String]>,
         candidate_limit: usize,
         rrf_k: f64,
@@ -2763,7 +2956,7 @@ impl SharedKbStore {
 
         let mut stmt = self.db.prepare_cached(
             "SELECT c.id, c.doc_id, c.chunk_index, c.content, c.embedding,
-                    d.title, d.source, d.tags, d.metadata, d.created_ms, d.updated_ms
+                    d.title, d.source, d.tags, d.metadata, d.created_ms, d.updated_ms, c.embedding_model
              FROM kb_chunks c
              JOIN kb_documents d ON d.doc_id = c.doc_id
              ORDER BY d.updated_ms DESC, c.chunk_index ASC
@@ -2812,6 +3005,7 @@ impl SharedKbStore {
                 meta,
                 r.get::<_, i64>(9)?,
                 r.get::<_, i64>(10)?,
+                r.get::<_, Option<String>>(11)?,
             ))
         })?;
 
@@ -2827,17 +3021,26 @@ impl SharedKbStore {
                 metadata,
                 created_ms,
                 updated_ms,
+                embedding_model,
             ) = row?;
             if let Some(required_tags) = tag_filter {
                 if !required_tags.is_empty() && !required_tags.iter().all(|t| tags.contains(t)) {
                     continue;
                 }
             }
-            let decoded = emb_bytes.as_deref().and_then(decode_embedding);
+            let decoded = compatible_embedding(
+                query_embedding,
+                embedding_model.as_deref(),
+                emb_bytes.as_deref(),
+            );
             let fts_rank = fts_ranks.get(&chunk_id).copied();
             let substr_score = substring_relevance(query, &title, &content, &tags);
             let vec_score = query_embedding
-                .and_then(|q_vec| decoded.as_deref().and_then(|v| cosine_similarity(q_vec, v)))
+                .and_then(|q_vec| {
+                    decoded
+                        .as_deref()
+                        .and_then(|v| cosine_similarity(&q_vec.0, v))
+                })
                 .filter(|&sim| sim > 0.15);
 
             if fts_rank.is_some() || substr_score > 0.0 || vec_score.is_some() {
@@ -3012,6 +3215,14 @@ fn row_to_task(r: &rusqlite::Row<'_>) -> rusqlite::Result<TaskRecord> {
 }
 
 fn row_to_skill(r: &rusqlite::Row<'_>, skill_dir: &Path) -> rusqlite::Result<SkillItem> {
+    row_to_skill_with_blob(r, skill_dir, r.get(13)?)
+}
+
+fn row_to_skill_with_blob(
+    r: &rusqlite::Row<'_>,
+    skill_dir: &Path,
+    has_embedding: bool,
+) -> rusqlite::Result<SkillItem> {
     let slug: String = r.get(2)?;
     Ok(SkillItem {
         id: r.get(0)?,
@@ -3026,9 +3237,10 @@ fn row_to_skill(r: &rusqlite::Row<'_>, skill_dir: &Path) -> rusqlite::Result<Ski
         source_memory_ids: serde_json::from_str(&r.get::<_, String>(8)?).unwrap_or_default(),
         version: r.get(9)?,
         quality_score: r.get(10)?,
-        usage_count: r.get(11)?,
+        retrieval_count: r.get(11)?,
+        usage_count: r.get(17)?,
         status: r.get(12)?,
-        has_embedding: r.get(13)?,
+        has_embedding,
         embedding_model: r.get(14)?,
         created_ms: r.get(15)?,
         updated_ms: r.get(16)?,

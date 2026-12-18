@@ -1,0 +1,61 @@
+# 离线检查和升级旧库
+
+升级前先停止领取任务，等待正在运行的任务和记忆写入收尾，关闭守护进程、独立管理服务和独立记忆 TUI。仅设置 `MPA_HOST_MODE=off` 仍会打开数据库并执行恢复。安装脚本替换程序，不代替停写、备份或数据迁移。
+
+先确认状态目录、托管数据目录和记忆目录。使用实际启动参数替换下例路径，若记忆目录来自 `memory-config.json`，可不设置 `AGENT_MEMORY_DIR`。
+
+```sh
+export AGENT_CHANNEL_STATE_DIR=/path/to/state
+export MPA_DATA_DIR=/path/to/data
+export AGENT_MEMORY_DIR=/path/to/memory
+mpa doctor --storage
+```
+
+也可运行 `agent-channel --state-dir /path/to/state storage-check --data-dir /path/to/data --memory-dir /path/to/memory`。两种检查都不启动服务或模型。请显式指定状态目录，因为 `mpa` 默认使用用户状态目录，`agent-channel` 默认使用当前目录下的 `.agent-channel`。
+
+| 检查结果 | 处理方法 |
+|---|---|
+| `state`、`data`、`memory` | 核对真实路径。检查 `missing` 中的缺失项。新安装或仅使用记忆功能时，部分目录可以尚未创建 |
+| `databases` | 核对每个文件的用途、格式、最低读写版本。格式 0 表示识别出的旧库。格式 1 使用 SQLite 的 application_id、user_version 和 mpa_format 记录 |
+| `counts` | 保存项目、工单、待决提案、未完成 Run 和未结问题的数量。旧库中尚不存在的表没有相应计数 |
+| `writable: false` | 兼容读取但不能迁移。检查最低写入版本和 `workspace_errors`。后者列出路径与项目记录不符或缺少 HEAD 的 Hub，以及数据目录或身份标记不符的快照项目。私有库或标记缺失见 `missing` |
+| `storage_busy` | 已有进程占用状态、托管工作区或记忆目录。核实服务状态，不要删除锁文件 |
+| `unsupported_storage_format` | 用兼容版本核查。不要手改版本号、删除数据库或忽略错误继续启动 |
+| `pending_rollback_journal` | 保留现场及日志，在隔离副本上核查未完成的 SQLite 事务 |
+
+离线命令会锁定已有的 `workspaces` 目录。含项目的守护进程会在启动预检时取得同一把锁，空实例在第一次建项时取得并持有到退出。即使状态和记忆目录不同，多个实例也不能同时接管同一个工作区目录。隔离演练要给 `MPA_DATA_DIR` 另配副本。目录锁由本机进程协作执行，不能阻止无预检的旧程序访问文件。
+
+状态库使用格式 1，最低读版本为 1。加入 Git 回执后最低写版本为 2，加入建项回执后升至 3，加入秘书身份及交办回执后升至 4，加入对话、长期事务、订阅与通知游标后升至 5，加入[对话设备](conversation.zh-CN.md)及本机私人消息过滤规则后升至 6，加入[本机快照](snapshots.zh-CN.md)后升至 7，加入快照项目及[导入回执](snapshots.zh-CN.md#从目录或提交新建项目)后升至 8，加入[旧 Hub 迁移与回退](snapshots.zh-CN.md#从旧-hub-迁移)记录后升至 9，加入[一次性工作区](snapshots.zh-CN.md#一次性工作区)的输入、采集与清理记录后升至 10，加入[组合候选](snapshots.zh-CN.md#组合候选)的来源与进度后升至 11。`counts.pending_compositions` 统计排队、生成中、冲突及失败的组合。`counts.pending_snapshot_runs` 统计正在执行或待收尾的快照工单，`counts.retained_snapshot_runs` 统计需检查现场的记录。`counts.paused_migrations` 统计暂停领取及已准备的待切换项目。`counts.snapshot_projects` 统计快照模式项目，`counts.pending_baselines` 统计待核对的基线导入。`counts.snapshots` 统计已登记的可用快照，`counts.snapshot_attention` 统计写入中、回收中和隔离记录。对象完整性需另行使用 `verify` 核对。原提案设备继续使用独立授权。版本 4 的原话与回执在同一笔事务中转入消息记录，旧请求仍按原始参数去重。`counts.git_operations` 统计全部操作，`counts.git_in_flight` 统计已预占和结果待核对的写入。升级不会消耗授权或重新执行。若后者非零，保留原仓库和引用日志，在原实例上按[回写工作流](workflows.md#把已核对的提交交到一个新分支)核对。不能靠恢复旧备份撤销已写入的分支。
+
+`counts.project_imports` 是已登记的建项请求总数，`counts.imports_in_flight` 是未完成数量。恢复前用 `mpa_project imports` 和[建项回执](workflows.md#可重试的建项)核对。离线升级不会替用户执行初始化或提交。
+
+停写期间先为三个目录和外部引用制作受保护的完整备份，包括 SQLite 配套文件、Hub、未同步工作区和私有配置。检查命令遇到非空 WAL 时会将主库和 WAL 复制到临时私有目录读取，需留出相应空间。不要把副本指回生产记忆库或工作区。旧版程序无法识别新格式，必须使用独立的程序目录和数据副本。
+
+确认路径和备份后，在相同环境中执行以下命令。
+
+```sh
+agent-channel storage-migrate
+agent-channel storage-check
+```
+
+迁移先检查所有已发现的库，再逐库执行已有的建表、补列和索引初始化。每个库成功后在事务中写入格式标记。中断后保留现场，排除问题再用同一组参数执行，已标记完成的库会跳过。离线迁移不会启动调度器或对未完成 Run 做收尾。对照迁移前后的计数和项目状态，确认无误后再恢复服务。正常启动也会预检，并在打开旧库时自动升级。
+
+本工具检查存储格式、项目 Hub 路径、快照项目目录与身份标记和部分业务计数。跨目录一致备份、提交可达性验证、换机路径重映射和外部操作对账仍需单独处理。恢复时不要用旧备份覆盖已经接受新写入的目录。
+
+## 在临时目录验证跨版本兼容
+
+[离线演练脚本](../tests/e2e/m17_compat.py)使用 Python 3.9 或更高版本、本机 Git 和两个版本的程序。以下命令在当前检出目录构建新版，并在临时目录中从 M16 源码构建旧版。已备好旧版二进制时，可直接把含有 `agent-channel` 和 `mpa_project` 的目录传给 `--legacy-bin-dir`。
+
+```sh
+cargo build --locked --release --bins
+legacy=$(mktemp -d)
+git archive c07918c | tar -x -C "$legacy"
+cargo build --locked --release --manifest-path "$legacy/Cargo.toml" \
+  --target-dir "$legacy/target" --bin agent-channel --bin mpa_project
+python3 tests/e2e/m17_compat.py --legacy-bin-dir "$legacy/target/release" \
+  --bin-dir "${CARGO_TARGET_DIR:-target}/release"
+```
+
+脚本会创建和清理临时 HOME、项目、身份与三个数据目录，安装两次并验证升级前后的文件摘要。可按先后顺序重复添加 `--earlier-writer /path/to/agent-channel`，分别验证中间版本能升级旧库，能只读检查新库，且被拒绝回写。该参数仅用于具备格式预检的程序。添加 `--migrate-hub` 可在完成一次真实的本地 Git 分支交付后，两轮导入旧 Hub，重启、切换、逐文件还原核对并回退。上例中的源码和构建目录 `$legacy` 由调用者保留。
+
+演练还会交叉使用新旧客户端与服务，核对拒绝请求没有修改原仓库，重发已完成的操作只得到同一回执。输出包含耗时、原仓库新增的对象文件字节数、一次性样本执行 Git 回收前后的大小、二进制摘要、操作 ID 和提交。测试使用 256 个小文件、8 MiB 二进制和一个可执行文件，核对分支、暂存区与未提交修改后才在样本仓库运行回收。耗时受本机环境影响。

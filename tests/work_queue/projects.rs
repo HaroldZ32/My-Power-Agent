@@ -1,0 +1,707 @@
+use super::*;
+
+fn seat(s: &mut Store, p: &str, id: &str) {
+    if s.execute_control(ControlCommand::GetAgent { id: id.into() })
+        .is_err()
+    {
+        s.execute_control(ControlCommand::SpawnAgent {
+            id: id.into(),
+            name: id.into(),
+            token_hash: sha256_hex(id),
+            credentials_path: "/unused".into(),
+        })
+        .unwrap();
+    }
+    write(s, p, json!({"action":"join","agent":id,"harness":"codex"}));
+}
+fn payment() -> Value {
+    json!({"kind":"decision","title":"支付回调","modules":["payments"],"paths":["src/pay.rs"],"content":"同一交易只入账一次","basis":"并发回归已通过","alternatives":"进程内去重无法覆盖重启","tests":"cargo test callback","applies_to":"v1"})
+}
+#[test]
+fn project_knowledge_survives_replacement_and_isolates_instances() {
+    let f = Fixture::new();
+    f.db().execute("DELETE FROM project_members", []).unwrap();
+    let mut s = f.open();
+    for p in ["a", "b"] {
+        automatic(&mut s, p);
+    }
+    let entry = write(
+        &mut s,
+        "a",
+        json!({"action":"knowledge.seed","entry":payment()}),
+    );
+    let query = json!({"action":"knowledge.search","module":"payments","query":"入账"});
+    for id in ["3", "7"] {
+        seat(&mut s, "a", id);
+        let hit = user(&mut s, "a", query.clone());
+        assert_eq!(hit["items"][0]["id"], entry["id"]);
+        write(&mut s, "a", json!({"action":"leave","agent":id}));
+    }
+    seat(&mut s, "b", "7");
+    assert_eq!(user(&mut s, "b", query.clone())["items"], json!([]));
+    assert_eq!(
+        user(
+            &mut s,
+            "b",
+            json!({"action":"knowledge.get","id":entry["id"]})
+        )["items"],
+        json!([])
+    );
+    s.execute_control(ControlCommand::DeleteProject {
+        project_name: "a".into(),
+        force: true,
+    })
+    .unwrap();
+    automatic(&mut s, "a");
+    assert_eq!(user(&mut s, "a", query)["items"], json!([]));
+}
+
+fn setup() -> (Fixture, Store) {
+    let f = Fixture::new();
+    f.db().execute("DELETE FROM project_members", []).unwrap();
+    let mut s = f.open();
+    automatic(&mut s, "a");
+    (f, s)
+}
+fn query(job: &Value, request: Value) -> ControlCommand {
+    ControlCommand::Work(W::Knowledge {
+        run: job["run"].as_str().unwrap().into(),
+        actor: job["owner"].as_str().unwrap().into(),
+        request,
+    })
+}
+fn next(s: &mut Store, owner: &str) -> Value {
+    let job = internal(s, W::Next);
+    assert_eq!(job["owner"], owner, "{job}");
+    job
+}
+fn end(s: &mut Store, job: &Value, reply: Value) {
+    let result = complete(s, job, reply);
+    assert!(result["error"].is_null(), "{result}");
+}
+fn deny(s: &mut Store, p: &str, mut r: Value) -> String {
+    r["version"] = user(s, p, json!({"action":"list"}))["version"].clone();
+    r["request_id"] = json!(mint_random_hex(8).unwrap());
+    s.execute_control(ControlCommand::Work(W::User {
+        project: p.into(),
+        request: r,
+    }))
+    .unwrap_err()
+    .code()
+    .into()
+}
+
+#[test]
+fn replacement_leader_reviews_durable_candidate_and_new_member_resumes() {
+    let (f, mut s) = setup();
+    seat(&mut s, "a", "3");
+    let root = write(&mut s, "a", goal());
+    let leader = next(&mut s, "1");
+    end(
+        &mut s,
+        &leader,
+        json!({"action":"wait","note":"review","actions":[
+        {"action":"create","owner":"3","scope":"payments","acceptance":"repro","outcome":"regression"}]}),
+    );
+    let old = next(&mut s, "3");
+    let run = old["run"].as_str().unwrap().to_string();
+    let search = query(&old, json!({"op":"project_kb_search","query":"支付回调"}));
+    assert_eq!(
+        s.execute_control(search.clone()).unwrap().value["items"],
+        json!([])
+    );
+    internal(
+        &mut s,
+        W::Stage {
+            run: run.clone(),
+            result: json!({"action":"wait","note":"needs help","handoff":"PRIVATE","project_handoff":{"progress":"reproduced","remaining":"test","verify":"cargo test"},"knowledge":[{"entry":payment()}]}),
+        },
+    );
+    drop(s);
+    let mut s = f.open();
+    internal(&mut s, W::Recover);
+    internal(&mut s, W::Finish { run: run.clone() });
+    assert!(s.execute_control(search).is_err());
+    assert!(s
+        .execute_control(ControlCommand::Work(W::Finish { run }))
+        .is_err());
+    seat(&mut s, "a", "7");
+    seat(&mut s, "a", "8");
+    write(&mut s, "a", json!({"action":"leader","agent":"8"}));
+    for id in ["1", "2", "3"] {
+        write(&mut s, "a", json!({"action":"leave","agent":id}));
+    }
+    let successor = next(&mut s, "8");
+    assert_eq!(successor["order_id"], root["id"]);
+    assert_eq!(
+        successor["knowledge"]["PENDING"].as_array().unwrap().len(),
+        1
+    );
+    assert!(!successor.to_string().contains("PRIVATE"));
+    let id = &successor["knowledge"]["PENDING"][0]["id"];
+    end(
+        &mut s,
+        &successor,
+        json!({"action":"wait","note":"testing","actions":[
+        {"action":"knowledge.approve","id":id,"revision":1,"note":"verified"},
+        {"action":"reassign","id":old["order_id"],"owner":"7"}]}),
+    );
+    let new = next(&mut s, "7");
+    assert_eq!(new["order"]["handover"]["remaining"], "test");
+    assert_eq!(new["knowledge"]["items"][0]["id"], *id);
+    assert_eq!(s.execute_control(query(&new,json!({"op":"project_kb_search","query":"支付回调","module":"payments","path":"src/pay.rs"}))).unwrap().value["items"][0]["id"],*id);
+    end(
+        &mut s,
+        &new,
+        json!({"action":"submit","evidence":"callback passed"}),
+    );
+    let review = next(&mut s, "8");
+    end(
+        &mut s,
+        &review,
+        json!({"action":"submit","evidence":"verified","actions":[{"action":"accept","id":new["order_id"],"note":"ok"}]}),
+    );
+    automatic(&mut s, "b");
+    seat(&mut s, "b", "7");
+    write(&mut s, "b", json!({"action":"leader","agent":"7"}));
+    write(&mut s, "b", goal());
+    let other = next(&mut s, "7");
+    for req in [
+        json!({"op":"project_kb_get","id":id,"project":"a"}),
+        json!({"op":"project_kb_history","id":id}),
+        json!({"op":"project_kb_search","query":"支付回调"}),
+    ] {
+        assert_eq!(
+            s.execute_control(query(&other, req)).unwrap().value["items"],
+            json!([])
+        );
+    }
+}
+
+fn grant(s: &mut Store, a: &str, b: &str) -> Value {
+    write(s,a,json!({"action":"relation.grant","provider":b,"module":"login","applies_to":"v1","permissions":["report","receipt","contract"],"expires_ms":4102444800000_i64}))["id"].clone()
+}
+fn report(link: &Value, orders: Value) -> Value {
+    json!({"action":"issue.report","relation":link,"category":"schema","reproduce":"GET /login","expected":"int","actual":"string","impact":"integration","blocked":orders})
+}
+fn command(v: &Value, op: &str) -> Value {
+    json!({"action":format!("issue.{op}"),"id":v["id"],"round":v["round"],"serial":v["serial"]})
+}
+fn list(s: &mut Store, p: &str) -> Value {
+    user(s, p, json!({"action":"list"}))
+}
+fn child(scope: &str) -> Value {
+    json!({"action":"create","owner":"2","scope":scope,"outcome":scope,"acceptance":"test passes"})
+}
+#[test]
+fn directional_exports_are_live_projections_only() {
+    let (_f, mut s) = setup();
+    automatic(&mut s, "b");
+    automatic(&mut s, "c");
+    let link = grant(&mut s, "a", "b");
+    grant(&mut s, "b", "a");
+    grant(&mut s, "c", "a");
+    let entry = json!({"kind":"contract","title":"Login","content":"int","basis":"private","source":"secret","modules":["login"],"applies_to":"v1"});
+    let doc = write(
+        &mut s,
+        "b",
+        json!({"action":"knowledge.seed","entry":entry}),
+    );
+    let id = &doc["id"];
+    let mut publish = json!({"action":"relation.publish","relation":link,"id":id,"revision":1,"fields":["source"]});
+    assert_eq!(deny(&mut s, "b", publish.clone()), "private_field");
+    publish["fields"] = json!(["title", "content"]);
+    write(&mut s, "b", publish);
+    let get = json!({"action":"knowledge.get","relation":link,"id":id});
+    let public = user(&mut s, "a", get.clone());
+    assert_eq!(public["items"][0]["entry"]["content"], "int");
+    assert!(!public.to_string().contains("secret"));
+    assert_eq!(deny(&mut s, "c", get.clone()), "relation_not_authorized");
+    write(
+        &mut s,
+        "b",
+        json!({"action":"knowledge.seed","id":id,"base":1,"entry":entry}),
+    );
+    assert_eq!(user(&mut s, "a", get.clone())["items"], json!([]));
+    write(&mut s, "a", json!({"action":"relation.revoke","id":link}));
+    assert_eq!(deny(&mut s, "a", get), "relation_not_authorized");
+}
+#[test]
+fn two_rounds_verify_actual_release_before_unlocking_and_survive_restart() {
+    release_workflow(false);
+}
+
+#[test]
+fn revocation_prevents_pending_verification_from_reusing_release() {
+    release_workflow(true);
+}
+
+fn release_workflow(revoke: bool) {
+    let (f, mut s) = setup();
+    automatic(&mut s, "b");
+    seat(&mut s, "b", "4");
+    write(&mut s, "b", json!({"action":"leader","agent":"4"}));
+    let link = grant(&mut s, "a", "b");
+    write(&mut s, "a", goal());
+    let start = next(&mut s, "1");
+    let mut publish = child("release");
+    publish["approval"] = json!(true);
+    end(
+        &mut s,
+        &start,
+        json!({"action":"wait","note":"go","actions":[child("login"),publish,child("docs")]}),
+    );
+    let a = next(&mut s, "2");
+    end(
+        &mut s,
+        &a,
+        json!({"action":"wait","note":"string instead of int"}),
+    );
+    let leader = next(&mut s, "1");
+    let mut r = report(
+        &link,
+        json!([a["order_id"], leader["board"]["orders"][2]["id"]]),
+    );
+    r["consume_wait"] = a["order_id"].clone();
+    end(
+        &mut s,
+        &leader,
+        json!({"action":"wait","note":"provider","actions":[r]}),
+    );
+    assert_eq!(
+        deny(
+            &mut s,
+            "a",
+            json!({"action":"answer","id":a["order_id"],"note":"bypass"})
+        ),
+        "issue_locked"
+    );
+    let docs = next(&mut s, "2");
+    assert_eq!(docs["order"]["scope"], "docs");
+    end(&mut s, &docs, json!({"action":"submit","evidence":"done"}));
+    let lead = next(&mut s, "1");
+    end(
+        &mut s,
+        &lead,
+        json!({"action":"wait","note":"blocked","actions":[{"action":"accept","id":docs["order_id"],"note":"ok"}]}),
+    );
+    let mut stale = Value::Null;
+    for round in 1..=2 {
+        let issue = list(&mut s, "b")["issues"][0].clone();
+        assert_eq!(issue["round"], round);
+        let bound = write(&mut s, "b", command(&issue, "authorize"));
+        let job = next(&mut s, "4");
+        assert_eq!(job["order_id"], bound["repair"]);
+        end(
+            &mut s,
+            &job,
+            json!({"action":"submit","evidence":"provider tests passed"}),
+        );
+        let mut deliver = command(&bound, "deliver");
+        deliver["release"] = json!(format!("v1.{round}"));
+        deliver["digest"] = json!(format!("artifact-{round}"));
+        deliver["tests"] = json!("passed");
+        assert_eq!(deny(&mut s, "b", deliver.clone()), "repair_not_accepted");
+        write(
+            &mut s,
+            "b",
+            json!({"action":"accept","id":job["order_id"],"note":"verified"}),
+        );
+        let pending = write(&mut s, "b", deliver.clone());
+        let mut verify = command(&pending, "verify");
+        verify["environment"] = json!("test");
+        verify["release"] = json!("v1.0");
+        verify["digest"] = deliver["digest"].clone();
+        assert_eq!(deny(&mut s, "a", verify.clone()), "wrong_release");
+        assert_eq!(list(&mut s, "a")["orders"][1]["state"], "WAITING");
+        verify["release"] = deliver["release"].clone();
+        verify["order"] = json!("check");
+        let mut check = child("regression");
+        check["ref"] = json!("check");
+        let lead = next(&mut s, "1");
+        end(
+            &mut s,
+            &lead,
+            json!({"action":"wait","note":"test","actions":[check,verify]}),
+        );
+        if revoke {
+            write(&mut s, "a", json!({"action":"relation.revoke","id":link}));
+            assert!(internal(&mut s, W::Next).is_null());
+            let board = list(&mut s, "a");
+            assert_eq!(
+                board["orders"][4]["blockers"],
+                json!(["verification_requires_coordination"])
+            );
+            assert!(!board.to_string().contains("artifact-1"));
+            return;
+        }
+        let test = next(&mut s, "2");
+        assert_eq!(test["order"]["verifying"]["round"], round);
+        end(
+            &mut s,
+            &test,
+            json!({"action":"submit","evidence":"replayed","observed":{"version":deliver["release"],"digest":deliver["digest"],"passed":round==2}}),
+        );
+        let lead = next(&mut s, "1");
+        let mut verdict = command(
+            &lead["knowledge"]["issues"][0],
+            if round == 1 { "reopen" } else { "resolve" },
+        );
+        verdict["note"] = json!("checked");
+        if round == 1 {
+            stale = verdict.clone();
+        } else {
+            assert_eq!(deny(&mut s, "a", stale.clone()), "stale_issue");
+        }
+        end(
+            &mut s,
+            &lead,
+            json!({"action":"wait","note":"reviewed","actions":[{"action":"accept","id":test["order_id"],"note":"replayed"},verdict]}),
+        );
+        drop(s);
+        s = f.open();
+        if round == 1 {
+            assert!(internal(&mut s, W::Next).is_null());
+        }
+    }
+    let board = list(&mut s, "a");
+    assert_eq!(board["issues"][0]["state"], "RESOLVED");
+    let audit = user(
+        &mut s,
+        "a",
+        json!({"action":"issue.history","id":board["issues"][0]["id"]}),
+    );
+    assert!(audit["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|v| v["issue"]["state"] == "REOPENED"));
+    assert!(!audit.to_string().contains("implementers"));
+    assert_eq!(board["orders"][2]["blockers"], json!(["approval"]));
+    assert_eq!(next(&mut s, "2")["order_id"], a["order_id"]);
+    assert!(internal(&mut s, W::Next).is_null());
+}
+
+#[test]
+fn cycle_rejection_preserves_existing_locks_and_revocation_requires_human() {
+    let (_f, mut s) = setup();
+    for p in ["b", "c"] {
+        automatic(&mut s, p);
+    }
+    let mut roots = vec![];
+    let mut children = vec![];
+    for p in ["a", "b", "c"] {
+        let root = write(&mut s, p, goal());
+        roots.push(root["id"].clone());
+        let job = next(&mut s, "1");
+        let mut task = child("login");
+        task["hold"] = json!(true);
+        end(
+            &mut s,
+            &job,
+            json!({"action":"wait","note":"setup","actions":[task]}),
+        );
+        children.push(list(&mut s, p)["orders"][1]["id"].clone());
+    }
+    for (i, (a, b)) in [("a", "b"), ("b", "c"), ("c", "a")].into_iter().enumerate() {
+        let link = grant(&mut s, a, b);
+        let v = write(&mut s, a, report(&link, json!([children[i]])));
+        let err=_f.db().execute("UPDATE work_boards SET body=json_remove(body,'$.orders[1].issues') WHERE project=?",[a]).unwrap_err();
+        assert!(err.to_string().contains("unresolved_issue_lock"));
+        let mut bind = command(&v, "bind");
+        bind["goal"] = roots[(i + 1) % 3].clone();
+        let bound = write(&mut s, b, bind);
+        assert_eq!(bound["state"], if i == 2 { "DISPUTED" } else { "FIXING" });
+        if i == 2 {
+            assert_eq!(bound["reason"], "circular_wait");
+            assert!(bound["repair"].is_null());
+            let v2 = write(&mut s, a, report(&link, json!([children[i]])));
+            write(&mut s, a, json!({"action":"relation.revoke","id":link}));
+            assert_eq!(list(&mut s, a)["issues"][0]["state"], "MANUAL");
+            let mut risk = command(&v2, "risk");
+            risk["note"] = json!("independent workaround");
+            write(&mut s, a, risk);
+            write(&mut s, a, json!({"action":"release","id":children[i]}));
+            assert_eq!(
+                list(&mut s, a)["orders"][1]["blockers"],
+                json!([format!("issue:{}", v["id"].as_str().unwrap())])
+            );
+        }
+    }
+}
+
+#[test]
+fn delegated_repair_is_scoped_to_epoch_pair_category_and_quota() {
+    let (_f, mut s) = setup();
+    automatic(&mut s, "b");
+    let link = grant(&mut s, "a", "b");
+    let v = write(&mut s, "a", report(&link, json!([])));
+    let auth = command(&v, "authorize");
+    s.execute_control(ControlCommand::SpawnAgent {
+        id: "9".into(),
+        name: "manager".into(),
+        token_hash: sha256_hex("9"),
+        credentials_path: "/unused".into(),
+    })
+    .unwrap();
+    let mut appointment = json!({"action":"appoint","agent":"9","projects":["b"],"epoch":0,"level":3,"expires_ms":4102444800000_i64,"delegation":{"provider":"b","relation":link,"category":"schema","quota":1}});
+    assert!(s
+        .execute_control(ControlCommand::Work(direct(appointment.clone())))
+        .is_err());
+    appointment["projects"] = json!(["a", "b"]);
+    internal(&mut s, direct(appointment));
+    let mut advise = json!({"action":"advise","request_id":"fix","project":"b","text":"review"});
+    let cmd = proposal(&mut s, &advise, auth);
+    let result = internal(&mut s, cmd.clone());
+    assert_eq!(result["status"], "delegated");
+    assert_eq!(internal(&mut s, cmd)["seq"], result["seq"]);
+    assert_eq!(list(&mut s, "b")["orders"][0]["issuer"], "manager:9");
+    let v = write(&mut s, "a", report(&link, json!([])));
+    advise["request_id"] = json!("fix2");
+    let cmd = proposal(&mut s, &advise, command(&v, "authorize"));
+    assert!(s
+        .execute_control(ControlCommand::Work(cmd.clone()))
+        .is_err());
+    internal(&mut s, direct(json!({"action":"dismiss","epoch":1})));
+    assert!(s.execute_control(ControlCommand::Work(cmd)).is_err());
+    assert_eq!(list(&mut s, "b")["orders"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn delivery_approval_is_independent_and_invalidates_only_affected_paths() {
+    let (_f, mut s) = setup();
+    let v1 = write(
+        &mut s,
+        "a",
+        json!({"action":"knowledge.seed","entry":payment()}),
+    );
+    let mut other = payment();
+    other["paths"] = json!(["src/other.rs"]);
+    write(
+        &mut s,
+        "a",
+        json!({"action":"knowledge.seed","entry":other}),
+    );
+    write(&mut s, "a", goal());
+    let lead = next(&mut s, "1");
+    end(
+        &mut s,
+        &lead,
+        json!({"action":"wait","note":"work","actions":[child("payments")]}),
+    );
+    let member = next(&mut s, "2");
+    end(
+        &mut s,
+        &member,
+        json!({"action":"submit","evidence":"passed","commit":"a".repeat(40),"_changed_paths":["src/pay.rs"],
+        "knowledge":[{"id":v1["id"],"base":1,"entry":payment()}]}),
+    );
+    let approve =
+        json!({"action":"knowledge.approve","id":v1["id"],"revision":2,"note":"confirmed"});
+    assert_eq!(
+        deny(&mut s, "a", approve.clone()),
+        "unaccepted_knowledge_evidence"
+    );
+    let review = next(&mut s, "1");
+    end(
+        &mut s,
+        &review,
+        json!({"action":"submit","actions":[{"action":"accept","id":member["order_id"],"note":"ok"}],"evidence":"accepted"}),
+    );
+    let get = json!({"action":"knowledge.get","id":v1["id"]});
+    assert_eq!(user(&mut s, "a", get.clone())["items"], json!([]));
+    assert_eq!(
+        user(&mut s, "a", json!({"action":"knowledge.search"}))["items"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    let history = json!({"action":"knowledge.history","id":v1["id"]});
+    let revisions = user(&mut s, "a", history.clone());
+    assert_eq!(revisions["items"][0]["state"], "PENDING");
+    assert_eq!(revisions["items"][1]["state"], "NEEDS_REVIEW");
+    write(&mut s, "a", approve.clone());
+    assert_eq!(deny(&mut s, "a", approve), "invalid_knowledge_review");
+    assert_eq!(user(&mut s, "a", get)["items"][0]["revision"], 2);
+    assert_eq!(
+        user(&mut s, "a", history)["items"][1]["state"],
+        "SUPERSEDED"
+    );
+}
+
+#[test]
+fn invalid_run_batch_cannot_partially_publish_or_self_review() {
+    let (_f, mut s) = setup();
+    let goal = write(&mut s, "a", goal());
+    let job = next(&mut s, "1");
+    let fail = complete(
+        &mut s,
+        &job,
+        json!({"action":"wait","note":"hold","knowledge":[{"entry":payment()},{"entry":{}}]}),
+    );
+    assert_eq!(fail["state"], "FAILED");
+    let pending = json!({"action":"knowledge.search","state":"PENDING"});
+    assert_eq!(user(&mut s, "a", pending.clone())["items"], json!([]));
+    write(&mut s, "a", json!({"action":"retry","id":goal["id"]}));
+    let job = next(&mut s, "1");
+    end(
+        &mut s,
+        &job,
+        json!({"action":"wait","note":"hold","knowledge":[{"entry":payment()}]}),
+    );
+    let doc = user(&mut s, "a", pending.clone())["items"][0].clone();
+    write(
+        &mut s,
+        "a",
+        json!({"action":"answer","id":goal["id"],"note":"review"}),
+    );
+    let job = next(&mut s, "1");
+    let fail = complete(
+        &mut s,
+        &job,
+        json!({"action":"wait","note":"hold","actions":[{"action":"knowledge.approve","id":doc["id"],"revision":1,"note":"mine"}]}),
+    );
+    assert_eq!(fail["error"], "invalid_knowledge_review");
+    assert_eq!(user(&mut s, "a", pending)["items"][0], doc);
+}
+
+#[test]
+fn legacy_instance_backfill_is_stable_and_old_devices_cannot_reconnect() {
+    let (f, mut s) = setup();
+    let token = internal(
+        &mut s,
+        direct(json!({"action":"pair","project":"a","label":"desk"})),
+    )["token"]
+        .clone();
+    drop(s);
+    let db = f.db();
+    db.execute("DELETE FROM project_instances WHERE project='a'", [])
+        .unwrap();
+    let mut s = f.open();
+    let id = list(&mut s, "a")["instance"].clone();
+    drop(s);
+    let mut s = f.open();
+    assert_eq!(list(&mut s, "a")["instance"], id);
+    s.execute_control(ControlCommand::DeleteProject {
+        project_name: "a".into(),
+        force: true,
+    })
+    .unwrap();
+    automatic(&mut s, "a");
+    assert_ne!(list(&mut s, "a")["instance"], id);
+    assert!(s
+        .execute_control(ControlCommand::Work(W::Director {
+            device: Some(sha256_hex(token.as_str().unwrap())),
+            request: json!({"action":"inbox","project":"a"}),
+            generated: None
+        }))
+        .is_err());
+}
+
+#[test]
+fn index_outage_never_loses_delivery_or_requires_rerunning_a_host() {
+    let (f, mut s) = setup();
+    write(&mut s, "a", goal());
+    let job = next(&mut s, "1");
+    f.db().execute("DROP TABLE project_index", []).unwrap();
+    end(
+        &mut s,
+        &job,
+        json!({"action":"wait","note":"test","knowledge":[{"entry":payment()}]}),
+    );
+    let q = json!({"action":"knowledge.search","query":"支付回调","state":"PENDING"});
+    let items = user(&mut s, "a", q.clone())["items"].clone();
+    assert_eq!(items.as_array().unwrap().len(), 1);
+    drop(s);
+    let mut s = f.open();
+    assert_eq!(user(&mut s, "a", q)["items"], items);
+    assert_eq!(
+        f.db()
+            .query_row(
+                "SELECT count(*) FROM project_index WHERE project_index MATCH '支付回调'",
+                [],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+        1
+    );
+    assert!(internal(&mut s, W::Next).is_null());
+}
+
+#[test]
+fn project_device_cannot_confirm_cross_project_proposal() {
+    let (_f, mut s) = setup();
+    automatic(&mut s, "b");
+    let link = grant(&mut s, "a", "b");
+    let issue = write(&mut s, "a", report(&link, json!([])));
+    let token = internal(
+        &mut s,
+        direct(json!({"action":"pair","project":"b","label":"desk"})),
+    );
+    let ask = json!({"action":"ask","project":"b","request_id":"approve","text":"propose"});
+    let cmd = proposal(&mut s, &ask, command(&issue, "authorize"));
+    let v = internal(&mut s, cmd);
+    let decision = json!({"action":"decide","approve":true,"seq":v["seq"],"project":"b"});
+    let cmd = W::Director {
+        request: decision.clone(),
+        generated: None,
+        device: Some(sha256_hex(token["token"].as_str().unwrap())),
+    };
+    assert_eq!(
+        s.execute_control(ControlCommand::Work(cmd))
+            .unwrap_err()
+            .code(),
+        "device_not_authorized"
+    );
+    assert!(list(&mut s, "b")["orders"].as_array().unwrap().is_empty());
+    let result = internal(&mut s, direct(decision.clone()));
+    assert_eq!(result["status"], "approved");
+    assert_eq!(internal(&mut s, direct(decision)), result);
+    assert_eq!(list(&mut s, "b")["orders"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn snapshot_composition_requires_provenance_and_releases_the_scheduler() {
+    let f = Fixture::new();
+    let db = f.db();
+    db.execute("DELETE FROM project_members", []).unwrap();
+    let mut s = f.open();
+    let baseline = snapshot_project(&f, &mut s, "a");
+    let a = write(&mut s, "a", goal())["id"].clone();
+    let b = write(&mut s, "a", goal())["id"].clone();
+    let mut combined = goal();
+    combined["depends_on"] = json!([a, b]);
+    write(&mut s, "a", combined);
+    let separate = write(&mut s, "a", goal())["id"].clone();
+    // An available project snapshot on the board cannot stand in for two
+    // different deliveries without their Runs or migration proofs.
+    db.execute(
+        "UPDATE work_boards SET body=json_set(body,
+       '$.orders[0].state','ACCEPTED','$.orders[0].snapshot_id',?1,
+       '$.orders[1].state','ACCEPTED','$.orders[1].snapshot_id',?1)
+       WHERE project='a'",
+        [baseline],
+    )
+    .unwrap();
+    assert_eq!(
+        internal(&mut s, W::Next)["blocked"],
+        "unproved_integration_source"
+    );
+    assert_eq!(internal(&mut s, W::Next)["order_id"], separate);
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM snapshot_pins WHERE kind='composition'",
+            [],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        0
+    );
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM snapshot_compositions", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+}

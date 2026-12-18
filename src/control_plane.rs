@@ -1,0 +1,2002 @@
+mod git_operations;
+mod project_imports;
+use crate::memory::config::ensure_private_dir;
+use crate::memory::service::{FireSummary, HireContextSummary, MemoryService};
+use crate::memory::store::MemoryError;
+use crate::orchestrator::{
+    check_agent_fire_git_safety, clone_agent_workspace, clone_hub, ensure_harness_binary_available,
+    ensure_project_git_ready, git_workspace_status, repo_git_log, repo_git_status, repo_tree,
+    sync_agent_with_hub, validate_git_branch_name, GitDetailedStatus, GitSyncAction, GitSyncResult,
+    HarnessKind, HireLaunchContext, ManagedPaths, OrchestratorState, GIT_APPLY_GUIDANCE,
+    GIT_APPLY_TARGET_REQUIRED,
+};
+use crate::store::{
+    mint_random_hex, sha256_bytes, validate_ai_agent_id, validate_project_name, AgentRecord,
+    ControlCommand, Error as StoreError, ExecJobRecord, FireGuardStatus, GitGrantRecord,
+    HumanQuestionRecord, ProjectRecord, StoreEvent, SubagentRecord,
+};
+pub use git_operations::GitAction;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::fmt;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, RwLock as StdRwLock};
+use std::time::{SystemTime, UNIX_EPOCH};
+use tokio::sync::{broadcast, mpsc, oneshot, watch, Mutex};
+
+pub type TokenDigest = [u8; 32];
+pub type Roster = Arc<StdRwLock<BTreeMap<String, TokenDigest>>>;
+pub type Events = Arc<StdRwLock<BTreeMap<String, [watch::Sender<()>; 3]>>>;
+
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as i64
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProjectEvent {
+    pub seq: u64,
+    pub timestamp_ms: i64,
+    pub project_name: String,
+    pub kind: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
+    pub payload: Value,
+}
+
+#[derive(Clone)]
+pub struct EventBus {
+    tx: broadcast::Sender<ProjectEvent>,
+    seq: Arc<AtomicU64>,
+}
+
+impl EventBus {
+    pub fn new(capacity: usize) -> Self {
+        let (tx, _) = broadcast::channel(capacity.max(64));
+        Self {
+            tx,
+            seq: Arc::new(AtomicU64::new(1)),
+        }
+    }
+
+    pub fn publish(
+        &self,
+        project_name: impl Into<String>,
+        kind: impl Into<String>,
+        agent_id: Option<String>,
+        payload: Value,
+    ) -> ProjectEvent {
+        let ev = ProjectEvent {
+            seq: self.seq.fetch_add(1, Ordering::Relaxed),
+            timestamp_ms: now_ms(),
+            project_name: project_name.into(),
+            kind: kind.into(),
+            agent_id,
+            payload,
+        };
+        let _ = self.tx.send(ev.clone());
+        ev
+    }
+
+    pub fn publish_store_event(&self, ev: StoreEvent) -> ProjectEvent {
+        self.publish(ev.project_name, ev.kind, ev.agent_id, ev.payload)
+    }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<ProjectEvent> {
+        self.tx.subscribe()
+    }
+}
+
+pub enum WorkerOp {
+    Channel { agent: String, request: Arc<Value> },
+    Control(ControlCommand),
+}
+
+pub enum WorkerReply {
+    Channel(Value),
+    Control(crate::store::Result<Value>),
+}
+
+pub struct WorkerJob {
+    pub kind: WorkerOp,
+    pub response: oneshot::Sender<WorkerReply>,
+}
+
+#[derive(Debug)]
+pub enum ControlError {
+    Invalid(String),
+    Conflict(String),
+    NotFound(String),
+    Internal(String),
+}
+
+impl fmt::Display for ControlError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Conflict(code) if code == GIT_APPLY_TARGET_REQUIRED => {
+                f.write_str(GIT_APPLY_GUIDANCE)
+            }
+            Self::Conflict(code)
+                if matches!(
+                    code.as_str(),
+                    "git_target_checked_out"
+                        | "git_merge_conflict"
+                        | "git_merge_unavailable"
+                        | "git_target_exists"
+                        | "git_target_changed"
+                        | "git_target_missing"
+                ) =>
+            {
+                write!(f,"{code}. Review the new baseline or request a new delivery branch with --target-ref refs/heads/delivery/NAME and omit --merge.")
+            }
+            Self::Invalid(msg)
+            | Self::Conflict(msg)
+            | Self::NotFound(msg)
+            | Self::Internal(msg) => write!(f, "{msg}"),
+        }
+    }
+}
+
+impl std::error::Error for ControlError {}
+
+impl ControlError {
+    pub fn code(&self) -> &str {
+        match self {
+            Self::Invalid(code) | Self::Conflict(code) | Self::NotFound(code) => code,
+            Self::Internal(_) => "internal_error",
+        }
+    }
+}
+
+impl From<StoreError> for ControlError {
+    fn from(value: StoreError) -> Self {
+        match value {
+            StoreError::Request(code) => Self::Invalid(code),
+            StoreError::Conflict(code) => Self::Conflict(code),
+            StoreError::NotFound(code) => Self::NotFound(code),
+            StoreError::Storage(err) => Self::Internal(format!("storage error: {err}")),
+        }
+    }
+}
+
+impl From<MemoryError> for ControlError {
+    fn from(value: MemoryError) -> Self {
+        match value {
+            MemoryError::Invalid(msg) => Self::Invalid(msg),
+            MemoryError::NotFound(msg) => Self::NotFound(msg),
+            MemoryError::Conflict(msg) => Self::Conflict(msg),
+            MemoryError::Config(msg) | MemoryError::External(msg) => Self::Internal(msg),
+            MemoryError::Storage(err) => Self::Internal(format!("memory storage error: {err}")),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SpawnAgentResult {
+    pub agent: AgentRecord,
+    pub credentials_path: PathBuf,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HireAgentRequest {
+    pub agent_id: String,
+    pub project_name: String,
+    pub harness: HarnessKind,
+    pub is_leader: bool,
+    pub role: String,
+    pub model: Option<String>,
+    pub sub_model: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HireAgentResult {
+    pub agent: AgentRecord,
+    pub session_nonce: String,
+    pub workspace_path: PathBuf,
+    pub branch_name: String,
+    pub memory_context: HireContextSummary,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FireAgentResult {
+    pub fired: bool,
+    pub agent: AgentRecord,
+    pub project_name: String,
+    pub fire_summary: FireSummary,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MpaGitStatusReport {
+    pub agent_id: String,
+    pub project_name: String,
+    pub assigned_branch: String,
+    pub workspace_path: String,
+    pub hub_git_path: String,
+    pub status: GitDetailedStatus,
+    pub grants: Vec<GitGrantRecord>,
+}
+
+#[derive(Clone)]
+pub struct ControlPlaneHandle {
+    state_dir: PathBuf,
+    jobs: mpsc::Sender<WorkerJob>,
+    roster: Roster,
+    events: Events,
+    event_bus: EventBus,
+    memory: MemoryService,
+    orchestrator: Arc<OrchestratorState>,
+    pub(crate) secretary_lock: Arc<Mutex<()>>,
+    pub(crate) services: crate::secretary::Services,
+    pub(crate) manager_lock: Arc<Mutex<()>>,
+    pub(crate) run_tokens: Arc<tokio::sync::RwLock<BTreeMap<TokenDigest, Value>>>,
+    pub(crate) lifecycle_lock: Arc<Mutex<()>>,
+    pub(crate) snapshot_lock: Arc<tokio::sync::RwLock<()>>,
+}
+
+impl ControlPlaneHandle {
+    pub fn new(
+        state_dir: PathBuf,
+        jobs: mpsc::Sender<WorkerJob>,
+        roster: Roster,
+        events: Events,
+        event_bus: EventBus,
+        memory: MemoryService,
+        orchestrator: Arc<OrchestratorState>,
+    ) -> Self {
+        let handle = Self {
+            state_dir,
+            jobs,
+            roster,
+            events,
+            event_bus,
+            memory,
+            orchestrator,
+            secretary_lock: Default::default(),
+            services: Default::default(),
+            manager_lock: Default::default(),
+            run_tokens: Default::default(),
+            lifecycle_lock: Arc::new(Mutex::new(())),
+            // Bound simultaneous restore workers and their scratch space.
+            snapshot_lock: Arc::new(tokio::sync::RwLock::with_max_readers((), 4)),
+        };
+        handle
+            .orchestrator
+            .hooks()
+            .attach_control_plane(handle.clone());
+        handle
+    }
+
+    pub fn attach_exec_manager(&self, exec: Arc<crate::orchestrator::exec::ExecManager>) {
+        self.orchestrator.hooks().attach_exec_manager(exec);
+    }
+
+    pub fn start_runtime(&self, shutdown_rx: watch::Receiver<bool>) {
+        self.orchestrator.hooks().start_runtime(shutdown_rx);
+    }
+
+    pub async fn shutdown_runtime(&self) {
+        let _ = self.orchestrator.hooks().shutdown_runtime().await;
+        self.memory.drain_automatic().await;
+    }
+
+    pub fn state_dir(&self) -> &Path {
+        &self.state_dir
+    }
+
+    pub fn exec_socket_path(&self) -> PathBuf {
+        self.state_dir
+            .join(crate::orchestrator::exec::EXEC_SOCK_FILE)
+    }
+
+    pub fn event_bus(&self) -> &EventBus {
+        &self.event_bus
+    }
+
+    pub fn memory(&self) -> &MemoryService {
+        &self.memory
+    }
+
+    pub fn orchestrator(&self) -> &Arc<OrchestratorState> {
+        &self.orchestrator
+    }
+
+    pub fn subscribe_events(&self) -> broadcast::Receiver<ProjectEvent> {
+        self.event_bus.subscribe()
+    }
+
+    async fn send_control(&self, cmd: ControlCommand) -> Result<Value, ControlError> {
+        let (tx, rx) = oneshot::channel();
+        self.jobs
+            .send(WorkerJob {
+                kind: WorkerOp::Control(cmd),
+                response: tx,
+            })
+            .await
+            .map_err(|_| ControlError::Internal("control plane worker closed".into()))?;
+        let reply = rx
+            .await
+            .map_err(|_| ControlError::Internal("control plane worker dropped response".into()))?;
+        match reply {
+            WorkerReply::Control(res) => res.map_err(ControlError::from),
+            WorkerReply::Channel(_) => Err(ControlError::Internal(
+                "unexpected channel reply for control op".into(),
+            )),
+        }
+    }
+
+    pub async fn spawn_agent(
+        &self,
+        id: &str,
+        name: &str,
+    ) -> Result<SpawnAgentResult, ControlError> {
+        let _guard = self.lifecycle_lock.lock().await;
+        validate_ai_agent_id(id)?;
+        if name.trim().is_empty() || name.len() > 128 {
+            return Err(ControlError::Invalid("invalid_agent_name".into()));
+        }
+
+        let raw_token = mint_random_hex(32)?;
+        let digest = sha256_bytes(&raw_token);
+        let token_hash = hex::encode(digest);
+
+        let creds_dir = self.state_dir.join("credentials");
+        ensure_private_dir(&creds_dir).map_err(|e| {
+            ControlError::Internal(format!("failed to create credentials dir: {e}"))
+        })?;
+        let creds_path = creds_dir.join(format!("agent-{id}.json"));
+        let creds_tmp = creds_dir.join(format!(".agent-{id}.json.tmp.{}", std::process::id()));
+        let creds_body = json!({
+            "agent_id": id,
+            "token": raw_token,
+        });
+        let _ = fs::remove_file(&creds_tmp);
+        {
+            let write_res = (|| -> Result<(), std::io::Error> {
+                let mut file = OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(&creds_tmp)?;
+                writeln!(file, "{creds_body}")?;
+                file.sync_all()?;
+                Ok(())
+            })();
+            if let Err(e) = write_res {
+                let _ = fs::remove_file(&creds_tmp);
+                return Err(ControlError::Internal(format!(
+                    "failed to write credential file: {e}"
+                )));
+            }
+        }
+
+        let val = match self
+            .send_control(ControlCommand::SpawnAgent {
+                id: id.to_owned(),
+                name: name.trim().to_owned(),
+                token_hash,
+                credentials_path: creds_path.display().to_string(),
+            })
+            .await
+        {
+            Ok(v) => v,
+            Err(err) => {
+                let _ = fs::remove_file(&creds_tmp);
+                return Err(err);
+            }
+        };
+
+        if let Err(e) = fs::rename(&creds_tmp, &creds_path) {
+            let _ = fs::remove_file(&creds_tmp);
+            let _ = self
+                .send_control(ControlCommand::KillAgent {
+                    id: id.to_owned(),
+                    confirm_id: id.to_owned(),
+                })
+                .await;
+            return Err(ControlError::Internal(format!(
+                "failed to rename credential file: {e}"
+            )));
+        }
+
+        let agent: AgentRecord = match serde_json::from_value(val) {
+            Ok(a) => a,
+            Err(e) => {
+                let _ = self
+                    .send_control(ControlCommand::KillAgent {
+                        id: id.to_owned(),
+                        confirm_id: id.to_owned(),
+                    })
+                    .await;
+                let _ = fs::remove_file(&creds_path);
+                return Err(ControlError::Internal(format!("invalid agent record: {e}")));
+            }
+        };
+
+        if let Err(err) = (|| -> Result<(), ControlError> {
+            {
+                let mut roster_guard = self
+                    .roster
+                    .write()
+                    .map_err(|_| ControlError::Internal("roster lock poisoned".into()))?;
+                roster_guard.insert(id.to_owned(), digest);
+            }
+            {
+                let mut events_guard = self
+                    .events
+                    .write()
+                    .map_err(|_| ControlError::Internal("events lock poisoned".into()))?;
+                events_guard
+                    .entry(id.to_owned())
+                    .or_insert_with(|| std::array::from_fn(|_| watch::channel(()).0));
+            }
+            self.memory.register_agent(id)?;
+            Ok(())
+        })() {
+            let _ = self.roster.write().map(|mut g| g.remove(id));
+            let _ = self.events.write().map(|mut g| g.remove(id));
+            let _ = self
+                .send_control(ControlCommand::KillAgent {
+                    id: id.to_owned(),
+                    confirm_id: id.to_owned(),
+                })
+                .await;
+            let _ = fs::remove_file(&creds_path);
+            return Err(err);
+        }
+
+        Ok(SpawnAgentResult {
+            agent,
+            credentials_path: creds_path,
+        })
+    }
+
+    pub async fn get_agent(&self, id: &str) -> Result<AgentRecord, ControlError> {
+        let val = self
+            .send_control(ControlCommand::GetAgent { id: id.to_owned() })
+            .await?;
+        serde_json::from_value(val)
+            .map_err(|e| ControlError::Internal(format!("invalid agent record: {e}")))
+    }
+
+    pub async fn list_agents(&self) -> Result<Vec<AgentRecord>, ControlError> {
+        let val = self.send_control(ControlCommand::ListAgents).await?;
+        serde_json::from_value(val)
+            .map_err(|e| ControlError::Internal(format!("invalid agent list: {e}")))
+    }
+
+    pub async fn update_agent_runtime(
+        &self,
+        id: &str,
+        lifecycle_status: Option<&str>,
+        pid: Option<Option<i64>>,
+        host_session_id: Option<Option<String>>,
+        last_error: Option<Option<String>>,
+    ) -> Result<AgentRecord, ControlError> {
+        let val = self
+            .send_control(ControlCommand::UpdateAgentRuntime {
+                id: id.to_owned(),
+                lifecycle_status: lifecycle_status.map(str::to_owned),
+                pid,
+                host_session_id,
+                last_error,
+            })
+            .await?;
+        serde_json::from_value(val)
+            .map_err(|e| ControlError::Internal(format!("invalid agent record: {e}")))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn update_agent_host_runtime(
+        &self,
+        id: &str,
+        lifecycle_status: Option<&str>,
+        pid: Option<Option<i64>>,
+        subagent_pid: Option<Option<i64>>,
+        host_session_id: Option<Option<String>>,
+        last_error: Option<Option<String>>,
+        recovery_attempts: Option<i64>,
+        recovery_snapshot_json: Option<Option<String>>,
+        last_heartbeat_ms: Option<i64>,
+    ) -> Result<AgentRecord, ControlError> {
+        let val = self
+            .send_control(ControlCommand::UpdateAgentHostRuntime {
+                id: id.to_owned(),
+                lifecycle_status: lifecycle_status.map(str::to_owned),
+                pid,
+                subagent_pid,
+                host_session_id,
+                last_error,
+                recovery_attempts,
+                recovery_snapshot_json,
+                last_heartbeat_ms,
+                preserve_inactive_status: false,
+                expected_project_name: None,
+                require_paused_status: false,
+            })
+            .await?;
+        serde_json::from_value(val)
+            .map_err(|e| ControlError::Internal(format!("invalid agent record: {e}")))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn update_agent_host_runtime_if_active(
+        &self,
+        id: &str,
+        lifecycle_status: Option<&str>,
+        pid: Option<Option<i64>>,
+        subagent_pid: Option<Option<i64>>,
+        host_session_id: Option<Option<String>>,
+        last_error: Option<Option<String>>,
+        recovery_attempts: Option<i64>,
+        recovery_snapshot_json: Option<Option<String>>,
+        last_heartbeat_ms: Option<i64>,
+    ) -> Result<AgentRecord, ControlError> {
+        let val = self
+            .send_control(ControlCommand::UpdateAgentHostRuntime {
+                id: id.to_owned(),
+                lifecycle_status: lifecycle_status.map(str::to_owned),
+                pid,
+                subagent_pid,
+                host_session_id,
+                last_error,
+                recovery_attempts,
+                recovery_snapshot_json,
+                last_heartbeat_ms,
+                preserve_inactive_status: true,
+                expected_project_name: None,
+                require_paused_status: false,
+            })
+            .await?;
+        serde_json::from_value(val)
+            .map_err(|e| ControlError::Internal(format!("invalid agent record: {e}")))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn update_agent_host_runtime_if_paused(
+        &self,
+        id: &str,
+        expected_project_name: &str,
+        lifecycle_status: Option<&str>,
+        pid: Option<Option<i64>>,
+        subagent_pid: Option<Option<i64>>,
+        host_session_id: Option<Option<String>>,
+        last_error: Option<Option<String>>,
+        recovery_attempts: Option<i64>,
+        recovery_snapshot_json: Option<Option<String>>,
+        last_heartbeat_ms: Option<i64>,
+    ) -> Result<AgentRecord, ControlError> {
+        let val = self
+            .send_control(ControlCommand::UpdateAgentHostRuntime {
+                id: id.to_owned(),
+                lifecycle_status: lifecycle_status.map(str::to_owned),
+                pid,
+                subagent_pid,
+                host_session_id,
+                last_error,
+                recovery_attempts,
+                recovery_snapshot_json,
+                last_heartbeat_ms,
+                preserve_inactive_status: false,
+                expected_project_name: Some(expected_project_name.to_owned()),
+                require_paused_status: true,
+            })
+            .await?;
+        serde_json::from_value(val)
+            .map_err(|e| ControlError::Internal(format!("invalid agent record: {e}")))
+    }
+
+    pub async fn create_project(
+        &self,
+        name: &str,
+        location: &Path,
+        snapshot: bool,
+    ) -> Result<ProjectRecord, ControlError> {
+        self.create_project_with_options(name, location, snapshot, false)
+            .await
+    }
+
+    pub(crate) async fn create_project_with_options(
+        &self,
+        name: &str,
+        location: &Path,
+        snapshot: bool,
+        head_only: bool,
+    ) -> Result<ProjectRecord, ControlError> {
+        let _guard = self.lifecycle_lock.lock().await;
+        self.check_project_available(name, location).await?;
+        if head_only {
+            if snapshot || !location.is_absolute() || !location.join(".git").exists() {
+                return Err(ControlError::Invalid(
+                    "head_only requires an absolute repository root and excludes snapshot".into(),
+                ));
+            }
+            let head = crate::orchestrator::git::run_git(
+                &["rev-parse", "--verify", "HEAD^{commit}"],
+                Some(location),
+            )
+            .map_err(ControlError::Conflict)?;
+            if !head.status.success() {
+                return Err(ControlError::Conflict("missing HEAD commit".into()));
+            }
+        } else {
+            ensure_project_git_ready(location, snapshot).map_err(ControlError::Conflict)?;
+        }
+        let ws_root = self
+            .orchestrator
+            .paths
+            .project_workspace_root(name)
+            .map_err(ControlError::Invalid)?;
+        let ws_root_existed = ws_root.exists();
+        let hub_git = self
+            .orchestrator
+            .paths
+            .hub_git_dir(name)
+            .map_err(ControlError::Invalid)?;
+        clone_hub(location, &hub_git, head_only).map_err(ControlError::Internal)?;
+
+        let canonical_loc = fs::canonicalize(location).unwrap_or_else(|_| location.to_path_buf());
+        let val = match self
+            .send_control(ControlCommand::CreateProject {
+                name: name.to_owned(),
+                location: canonical_loc.display().to_string(),
+                hub_git_path: hub_git.display().to_string(),
+            })
+            .await
+        {
+            Ok(v) => v,
+            Err(err) => {
+                if !ws_root_existed && ws_root.exists() {
+                    let _ = fs::remove_dir_all(&ws_root);
+                }
+                return Err(err);
+            }
+        };
+        serde_json::from_value(val)
+            .map_err(|e| ControlError::Internal(format!("invalid project record: {e}")))
+    }
+
+    pub async fn get_project(&self, name: &str) -> Result<ProjectRecord, ControlError> {
+        let val = self
+            .send_control(ControlCommand::GetProject {
+                name: name.to_owned(),
+            })
+            .await?;
+        serde_json::from_value(val)
+            .map_err(|e| ControlError::Internal(format!("invalid project record: {e}")))
+    }
+
+    pub async fn work(&self, command: crate::store::WorkCommand) -> Result<Value, ControlError> {
+        use crate::store::WorkCommand;
+        // Serialize changes to seats with workspace creation during resident hire.
+        let edits_seats = match &command {
+            WorkCommand::User { request, .. } => matches!(
+                request["action"].as_str(),
+                Some("enable" | "join" | "leave" | "leader")
+            ),
+            WorkCommand::Director { request, .. } => {
+                matches!(request["action"].as_str(), Some("appoint" | "dismiss"))
+            }
+            _ => false,
+        };
+        let _guard = if edits_seats {
+            Some(self.lifecycle_lock.lock().await)
+        } else {
+            None
+        };
+        self.send_control(ControlCommand::Work(command)).await
+    }
+    pub async fn work_queue(&self, name: &str) -> Result<Value, ControlError> {
+        self.send_control(ControlCommand::GetWorkQueue {
+            name: name.to_owned(),
+        })
+        .await
+    }
+
+    pub async fn list_projects(&self) -> Result<Vec<ProjectRecord>, ControlError> {
+        let val = self.send_control(ControlCommand::ListProjects).await?;
+        serde_json::from_value(val)
+            .map_err(|e| ControlError::Internal(format!("invalid project list: {e}")))
+    }
+
+    pub async fn set_leader(
+        &self,
+        project_name: &str,
+        agent_id: &str,
+    ) -> Result<ProjectRecord, ControlError> {
+        let _guard = self.lifecycle_lock.lock().await;
+        let before = self.get_project(project_name).await?;
+        let hooks = self.orchestrator.hooks();
+        let changing = before.leader_id.as_deref() != Some(agent_id);
+        let eligible = changing
+            && matches!(before.status.as_str(), "active" | "paused")
+            && before.members.iter().any(|m| {
+                m.agent_id == agent_id
+                    && !matches!(m.lifecycle_status.as_str(), "degraded" | "failed")
+            });
+        let restart_target = eligible
+            && hooks
+                .prepare_promotion(agent_id)
+                .await
+                .map_err(ControlError::Internal)?;
+        let result = self
+            .send_control(ControlCommand::SetProjectLeader {
+                project_name: project_name.to_owned(),
+                agent_id: agent_id.to_owned(),
+            })
+            .await;
+        if result.is_ok() {
+            hooks
+                .on_leader_changed(project_name, agent_id)
+                .map_err(ControlError::Internal)?;
+        }
+        // Start fresh sessions with the persisted role even if the transaction
+        // failed. A resumed thread would retain its old instructions and tools.
+        let promoted = if restart_target {
+            hooks.on_agent_restarted(agent_id).await
+        } else {
+            Ok(())
+        };
+        let val = result?;
+        if let Some(previous) = before
+            .leader_id
+            .filter(|id| changing && hooks.is_host_running(id))
+        {
+            hooks
+                .on_agent_restarted(&previous)
+                .await
+                .map_err(ControlError::Internal)?;
+        }
+        promoted.map_err(ControlError::Internal)?;
+        serde_json::from_value(val)
+            .map_err(|e| ControlError::Internal(format!("invalid project record: {e}")))
+    }
+
+    pub async fn set_project_status(
+        &self,
+        project_name: &str,
+        status: &str,
+    ) -> Result<ProjectRecord, ControlError> {
+        let _guard = self.lifecycle_lock.lock().await;
+        let val = self
+            .send_control(ControlCommand::SetProjectStatus {
+                project_name: project_name.to_owned(),
+                status: status.to_owned(),
+            })
+            .await?;
+        match status {
+            "paused" => {
+                self.orchestrator
+                    .hooks()
+                    .on_project_paused(project_name)
+                    .map_err(ControlError::Internal)?;
+            }
+            "active" => {
+                self.orchestrator
+                    .hooks()
+                    .on_project_resumed(project_name)
+                    .map_err(ControlError::Internal)?;
+            }
+            "aborted" => {
+                self.orchestrator
+                    .hooks()
+                    .on_project_aborted(project_name)
+                    .map_err(ControlError::Internal)?;
+            }
+            _ => {}
+        }
+        serde_json::from_value(val)
+            .map_err(|e| ControlError::Internal(format!("invalid project record: {e}")))
+    }
+
+    pub async fn delete_project(
+        &self,
+        project_name: &str,
+        force: bool,
+    ) -> Result<Value, ControlError> {
+        let _guard = self.lifecycle_lock.lock().await;
+        let _snapshots = self.snapshot_lock.write().await;
+        validate_project_name(project_name)?;
+        let proj = self.get_project(project_name).await?;
+        if !proj.members.is_empty() && !force {
+            return Err(ControlError::Conflict("project_has_active_members".into()));
+        }
+        self.git_record(project_name, crate::store::GitCommand::CheckDeletion)
+            .await?;
+        if force && !proj.members.is_empty() {
+            for member in &proj.members {
+                let _ = self.revoke_session_nonces(&member.agent_id).await;
+                self.orchestrator
+                    .hooks()
+                    .on_agent_fired(&member.agent_id, project_name)
+                    .await
+                    .map_err(ControlError::Internal)?;
+                let _ = self.memory.on_agent_fire(&member.agent_id).await;
+            }
+        }
+        let res = self
+            .send_control(ControlCommand::DeleteProject {
+                project_name: project_name.to_owned(),
+                force,
+            })
+            .await?;
+        let ws_root = self
+            .orchestrator
+            .paths
+            .project_workspace_root(project_name)
+            .map_err(ControlError::Invalid)?;
+        // Snapshot-native projects never claimed a name-based Hub. A
+        // directory placed there afterwards does not belong to this UID.
+        if !proj.hub_git_path.is_empty() && ws_root.exists() {
+            fs::remove_dir_all(&ws_root).map_err(|e| {
+                ControlError::Internal(format!(
+                    "failed to remove project workspace '{}': {e}",
+                    ws_root.display()
+                ))
+            })?;
+        }
+        Ok(res)
+    }
+
+    async fn rollback_failed_hire(
+        &self,
+        agent_id: &str,
+        project_name: &str,
+        restored_leader_id: Option<String>,
+        workspace_path: &Path,
+        remove_workspace: bool,
+    ) {
+        let _ = self.revoke_session_nonces(agent_id).await;
+        let _ = self
+            .send_control(ControlCommand::RollbackHire {
+                agent_id: agent_id.to_owned(),
+                project_name: project_name.to_owned(),
+                restored_leader_id,
+            })
+            .await;
+        if remove_workspace && workspace_path.exists() {
+            let _ = fs::remove_dir_all(workspace_path);
+        }
+    }
+
+    pub async fn hire_agent(&self, req: HireAgentRequest) -> Result<HireAgentResult, ControlError> {
+        let _guard = self.lifecycle_lock.lock().await;
+        validate_ai_agent_id(&req.agent_id)?;
+        validate_project_name(&req.project_name)?;
+
+        let agent = self.get_agent(&req.agent_id).await?;
+        if let Some(ref existing_proj) = agent.project_name {
+            return Err(ControlError::Conflict(format!(
+                "agent_already_hired:{existing_proj}"
+            )));
+        }
+        let proj = self.get_project(&req.project_name).await?;
+        if proj.snapshot_id.is_some() {
+            return Err(ControlError::Conflict(
+                "snapshot_requires_on_demand_team".into(),
+            ));
+        }
+        if proj.status == "deleted" || proj.status == "aborted" {
+            return Err(ControlError::Conflict("project_not_hireable".into()));
+        }
+        if req.is_leader && proj.leader_id.is_some() {
+            return Err(ControlError::Conflict("project_already_has_leader".into()));
+        }
+        self.work(crate::store::WorkCommand::CheckResident {
+            agent: req.agent_id.clone(),
+            project: req.project_name.clone(),
+        })
+        .await?;
+        let restored_leader_id = proj.leader_id.clone();
+
+        let workspace_path = self
+            .orchestrator
+            .paths
+            .agent_workspace_dir(&req.project_name, &req.agent_id)
+            .map_err(ControlError::Invalid)?;
+        let ws_existed_before = workspace_path.exists();
+        let branch_name = ManagedPaths::agent_branch_name(&req.agent_id);
+        clone_agent_workspace(Path::new(&proj.hub_git_path), &workspace_path, &branch_name)
+            .map_err(ControlError::Internal)?;
+
+        let _hired_val = match self
+            .send_control(ControlCommand::HireAgent {
+                agent_id: req.agent_id.clone(),
+                project_name: req.project_name.clone(),
+                harness: req.harness.as_str().to_owned(),
+                is_leader: req.is_leader,
+                role: req.role.clone(),
+                model: req.model.clone(),
+                sub_model: req.sub_model.clone(),
+                workspace_path: workspace_path.display().to_string(),
+                branch_name: branch_name.clone(),
+            })
+            .await
+        {
+            Ok(v) => v,
+            Err(err) => {
+                if !ws_existed_before && workspace_path.exists() {
+                    let _ = fs::remove_dir_all(&workspace_path);
+                }
+                return Err(err);
+            }
+        };
+
+        let nonce_val = match self
+            .send_control(ControlCommand::MintSessionNonce {
+                agent_id: req.agent_id.clone(),
+                project_name: req.project_name.clone(),
+                role: "captain".into(),
+                harness: req.harness.as_str().to_owned(),
+                ttl_ms: 86_400_000,
+            })
+            .await
+        {
+            Ok(v) => v,
+            Err(err) => {
+                self.rollback_failed_hire(
+                    &req.agent_id,
+                    &req.project_name,
+                    restored_leader_id,
+                    &workspace_path,
+                    !ws_existed_before,
+                )
+                .await;
+                return Err(err);
+            }
+        };
+        let Some(session_nonce) = nonce_val["nonce"].as_str().map(str::to_owned) else {
+            self.rollback_failed_hire(
+                &req.agent_id,
+                &req.project_name,
+                restored_leader_id,
+                &workspace_path,
+                !ws_existed_before,
+            )
+            .await;
+            return Err(ControlError::Internal(
+                "missing minted session nonce".into(),
+            ));
+        };
+
+        let memory_context = match self.memory.on_agent_hire(&req.agent_id).await {
+            Ok(ctx) => ctx,
+            Err(err) => {
+                self.rollback_failed_hire(
+                    &req.agent_id,
+                    &req.project_name,
+                    restored_leader_id,
+                    &workspace_path,
+                    !ws_existed_before,
+                )
+                .await;
+                return Err(err.into());
+            }
+        };
+        let memory_context_json = serde_json::to_value(&memory_context).unwrap_or(Value::Null);
+
+        let launch_ctx = HireLaunchContext {
+            agent_id: req.agent_id.clone(),
+            project_name: req.project_name.clone(),
+            harness: req.harness,
+            is_leader: req.is_leader,
+            role: req.role,
+            model: req.model,
+            sub_model: req.sub_model,
+            workspace_path: workspace_path.clone(),
+            branch_name: branch_name.clone(),
+            session_nonce: session_nonce.clone(),
+            credentials_path: PathBuf::from(&agent.credentials_path),
+            memory_context_summary: memory_context_json,
+        };
+
+        if let Err(err) = self
+            .orchestrator
+            .hooks()
+            .on_agent_hired(launch_ctx)
+            .await
+            .map_err(ControlError::Internal)
+        {
+            self.rollback_failed_hire(
+                &req.agent_id,
+                &req.project_name,
+                restored_leader_id,
+                &workspace_path,
+                !ws_existed_before,
+            )
+            .await;
+            return Err(err);
+        }
+
+        // In M2.1 skeleton mode (no real OS child host spawned yet), park lifecycle_status as 'idle'
+        // (or 'paused' if the project is currently paused) unless a real HarnessHost reports a live host.
+        let offline_status = if proj.status == "paused" {
+            "paused"
+        } else {
+            "idle"
+        };
+        let final_agent: AgentRecord = if !self.orchestrator.hooks().is_host_running(&req.agent_id)
+        {
+            match self
+                .update_agent_runtime(&req.agent_id, Some(offline_status), None, None, None)
+                .await
+            {
+                Ok(a) => a,
+                Err(err) => {
+                    let _ = self
+                        .orchestrator
+                        .hooks()
+                        .on_agent_fired(&req.agent_id, &req.project_name)
+                        .await;
+                    self.rollback_failed_hire(
+                        &req.agent_id,
+                        &req.project_name,
+                        restored_leader_id,
+                        &workspace_path,
+                        !ws_existed_before,
+                    )
+                    .await;
+                    return Err(err);
+                }
+            }
+        } else {
+            self.get_agent(&req.agent_id).await?
+        };
+
+        Ok(HireAgentResult {
+            agent: final_agent,
+            session_nonce,
+            workspace_path,
+            branch_name,
+            memory_context,
+        })
+    }
+
+    pub async fn switch_agent(
+        &self,
+        agent_id: &str,
+        harness: Option<HarnessKind>,
+        model: Option<Option<String>>,
+        sub_model: Option<Option<String>>,
+    ) -> Result<AgentRecord, ControlError> {
+        let _guard = self.lifecycle_lock.lock().await;
+        validate_ai_agent_id(agent_id)?;
+        let existing = self.get_agent(agent_id).await?;
+        if existing.project_name.is_none() {
+            return Err(ControlError::Conflict("agent_not_hired".into()));
+        }
+        let effective_harness = harness.or_else(|| {
+            existing
+                .harness
+                .as_deref()
+                .and_then(|h| HarnessKind::parse(h).ok())
+        });
+        if let Some(target_harness) = effective_harness {
+            if !self.orchestrator.hooks().has_host_override(target_harness) {
+                ensure_harness_binary_available(target_harness).map_err(|msg| {
+                    ControlError::Invalid(format!("missing_harness_binary: {msg}"))
+                })?;
+            }
+        }
+        let val = self
+            .send_control(ControlCommand::SwitchAgent {
+                agent_id: agent_id.to_owned(),
+                harness: harness.map(|h| h.as_str().to_owned()),
+                model,
+                sub_model,
+            })
+            .await?;
+        let was_degraded_or_failed = val["was_degraded_or_failed"].as_bool().unwrap_or(false);
+        let agent_val = if val.get("agent").is_some() {
+            val["agent"].clone()
+        } else {
+            val
+        };
+        let agent: AgentRecord = serde_json::from_value(agent_val)
+            .map_err(|e| ControlError::Internal(format!("invalid agent record: {e}")))?;
+        if let Some(ref h_str) = agent.harness {
+            if let Ok(kind) = HarnessKind::parse(h_str) {
+                if let Err(err) = self
+                    .orchestrator
+                    .hooks()
+                    .on_agent_switched_with_recovery(
+                        agent_id,
+                        kind,
+                        agent.model.as_deref(),
+                        agent.sub_model.as_deref(),
+                        was_degraded_or_failed,
+                    )
+                    .await
+                {
+                    if !self.orchestrator.hooks().is_host_running(agent_id) {
+                        if let Ok(cur) = self.get_agent(agent_id).await {
+                            if cur.lifecycle_status != "degraded" {
+                                let _ = self.revoke_session_nonces(agent_id).await;
+                                let _ = self
+                                    .update_agent_host_runtime(
+                                        agent_id,
+                                        Some("degraded"),
+                                        Some(None),
+                                        Some(None),
+                                        Some(None),
+                                        Some(Some(err.clone())),
+                                        None,
+                                        None,
+                                        None,
+                                    )
+                                    .await;
+                                if let Some(ref proj_name) = cur.project_name {
+                                    if cur.is_leader {
+                                        let _ = self
+                                            .record_human_alert(
+                                                proj_name,
+                                                agent_id,
+                                                &format!("CRITICAL: Project Leader (agent {agent_id}) failed during switch and is degraded: {err}"),
+                                                Some(json!({
+                                                    "severity": "critical",
+                                                    "priority": "high",
+                                                    "leader_blocked": true,
+                                                    "agent_id": agent_id,
+                                                    "reason": err,
+                                                })),
+                                            )
+                                            .await;
+                                        self.event_bus.publish(
+                                            proj_name,
+                                            "leader_degraded",
+                                            Some(agent_id.to_owned()),
+                                            json!({
+                                                "severity": "critical",
+                                                "priority": "high",
+                                                "leader_blocked": true,
+                                                "agent_id": agent_id,
+                                                "reason": err,
+                                            }),
+                                        );
+                                    } else {
+                                        self.event_bus.publish(
+                                            proj_name,
+                                            "agent_degraded",
+                                            Some(agent_id.to_owned()),
+                                            json!({
+                                                "severity": "high",
+                                                "agent_id": agent_id,
+                                                "reason": err,
+                                            }),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    return Err(ControlError::Internal(err));
+                }
+            }
+        }
+        self.get_agent(agent_id).await
+    }
+
+    pub async fn fire_agent(
+        &self,
+        agent_id: &str,
+        force: bool,
+    ) -> Result<FireAgentResult, ControlError> {
+        let _guard = self.lifecycle_lock.lock().await;
+        validate_ai_agent_id(agent_id)?;
+
+        let guard_val = self
+            .send_control(ControlCommand::CheckFireGuards {
+                id: agent_id.to_owned(),
+            })
+            .await?;
+        let guard: FireGuardStatus = serde_json::from_value(guard_val)
+            .map_err(|e| ControlError::Internal(format!("invalid fire guard status: {e}")))?;
+        let Some(project_name) = guard.project_name.clone() else {
+            return Err(ControlError::Conflict("agent_not_hired".into()));
+        };
+        if !guard.busy_reasons.is_empty() {
+            return Err(ControlError::Conflict(format!(
+                "agent_busy:{}",
+                guard.busy_reasons.join(",")
+            )));
+        }
+
+        if !force {
+            if let Some(ref ws) = guard.workspace_path {
+                let proj = self.get_project(&project_name).await?;
+                let ws_path = PathBuf::from(ws);
+                let hub_path = PathBuf::from(proj.hub_git_path);
+                let branch_owned = guard.branch_name.clone();
+                tokio::task::spawn_blocking(move || {
+                    check_agent_fire_git_safety(&ws_path, Some(&hub_path), branch_owned.as_deref())
+                })
+                .await
+                .map_err(|e| ControlError::Internal(format!("git fire safety task failed: {e}")))?
+                .map_err(ControlError::Conflict)?;
+            }
+        }
+
+        self.orchestrator
+            .hooks()
+            .on_agent_fired(agent_id, &project_name)
+            .await
+            .map_err(ControlError::Internal)?;
+
+        let fire_summary = self.memory.on_agent_fire(agent_id).await?;
+
+        let fired_val = self
+            .send_control(ControlCommand::FireAgent {
+                id: agent_id.to_owned(),
+            })
+            .await?;
+        let agent: AgentRecord = serde_json::from_value(fired_val["agent"].clone())
+            .map_err(|e| ControlError::Internal(format!("invalid agent record: {e}")))?;
+
+        Ok(FireAgentResult {
+            fired: true,
+            agent,
+            project_name,
+            fire_summary,
+        })
+    }
+
+    pub async fn kill_agent(
+        &self,
+        agent_id: &str,
+        confirm_id: &str,
+    ) -> Result<Value, ControlError> {
+        let _guard = self.lifecycle_lock.lock().await;
+        validate_ai_agent_id(agent_id)?;
+        if agent_id != confirm_id {
+            return Err(ControlError::Invalid("confirm_id_mismatch".into()));
+        }
+
+        let agent = self.get_agent(agent_id).await?;
+        let creds_path = agent.credentials_path.clone();
+
+        let killed = self
+            .send_control(ControlCommand::KillAgent {
+                id: agent_id.to_owned(),
+                confirm_id: confirm_id.to_owned(),
+            })
+            .await?;
+
+        if let Ok(mut guard) = self.roster.write() {
+            guard.remove(agent_id);
+        }
+        if let Ok(mut guard) = self.events.write() {
+            guard.remove(agent_id);
+        }
+        let _ = fs::remove_file(creds_path);
+
+        let purged = self.memory.purge_agent_memory(agent_id).await?;
+        Ok(json!({
+            "killed": killed["killed"],
+            "agent_id": agent_id,
+            "memory_purged": purged,
+        }))
+    }
+
+    pub async fn restart_agent(&self, agent_id: &str) -> Result<AgentRecord, ControlError> {
+        let _guard = self.lifecycle_lock.lock().await;
+        validate_ai_agent_id(agent_id)?;
+        let existing = self.get_agent(agent_id).await?;
+        if let Some(ref proj_name) = existing.project_name {
+            let proj = self.get_project(proj_name).await?;
+            if proj.status == "deleted" {
+                return Err(ControlError::Conflict("project_deleted".into()));
+            }
+            if proj.status == "aborted" {
+                return Err(ControlError::Conflict("project_aborted".into()));
+            }
+        }
+        let _ = self.revoke_session_nonces(agent_id).await?;
+        self.orchestrator
+            .hooks()
+            .on_agent_restarted(agent_id)
+            .await
+            .map_err(ControlError::Internal)?;
+        self.get_agent(agent_id).await
+    }
+
+    pub async fn agent_logs(
+        &self,
+        agent_id: &str,
+        tail_lines: usize,
+    ) -> Result<Vec<String>, ControlError> {
+        validate_ai_agent_id(agent_id)?;
+        let _ = self.get_agent(agent_id).await?;
+        self.orchestrator
+            .hooks()
+            .read_agent_logs(agent_id, tail_lines)
+            .map_err(ControlError::Invalid)
+    }
+
+    pub async fn send_human_message(
+        &self,
+        project_name: &str,
+        request_id: &str,
+        payload: Value,
+    ) -> Result<Value, ControlError> {
+        self.send_control(ControlCommand::SendHumanMessage {
+            project_name: project_name.to_owned(),
+            request_id: request_id.to_owned(),
+            payload,
+        })
+        .await
+    }
+
+    pub async fn list_questions(
+        &self,
+        project_name: &str,
+        status: Option<&str>,
+    ) -> Result<Vec<HumanQuestionRecord>, ControlError> {
+        let val = self
+            .send_control(ControlCommand::ListQuestions {
+                project_name: project_name.to_owned(),
+                status: status.map(str::to_owned),
+            })
+            .await?;
+        serde_json::from_value(val)
+            .map_err(|e| ControlError::Internal(format!("invalid questions list: {e}")))
+    }
+
+    pub async fn answer_question(
+        &self,
+        project_name: &str,
+        question_id: &str,
+        answer_text: &str,
+        grant_git_once: Option<(String, Option<String>)>,
+        grant_git_branch: Option<(String, String)>,
+    ) -> Result<Value, ControlError> {
+        self.send_control(ControlCommand::AnswerQuestion {
+            project_name: project_name.to_owned(),
+            question_id: question_id.to_owned(),
+            answer_text: answer_text.to_owned(),
+            grant_git_once,
+            grant_git_branch,
+        })
+        .await
+    }
+
+    pub async fn mint_session_nonce(
+        &self,
+        agent_id: &str,
+        project_name: &str,
+        role: &str,
+        harness: HarnessKind,
+        ttl_ms: i64,
+    ) -> Result<Value, ControlError> {
+        self.send_control(ControlCommand::MintSessionNonce {
+            agent_id: agent_id.to_owned(),
+            project_name: project_name.to_owned(),
+            role: role.to_owned(),
+            harness: harness.as_str().to_owned(),
+            ttl_ms,
+        })
+        .await
+    }
+
+    pub async fn verify_and_consume_nonce(
+        &self,
+        nonce: &str,
+        agent_id: &str,
+        project_name: Option<&str>,
+        role: Option<&str>,
+    ) -> Result<Value, ControlError> {
+        self.verify_and_consume_nonce_full(nonce, Some(agent_id), project_name, role, None)
+            .await
+    }
+
+    pub async fn verify_and_consume_nonce_full(
+        &self,
+        nonce: &str,
+        agent_id: Option<&str>,
+        project_name: Option<&str>,
+        role: Option<&str>,
+        harness: Option<&str>,
+    ) -> Result<Value, ControlError> {
+        if let Some(result) = self
+            .services
+            .verify(nonce, agent_id, project_name, role, harness)
+        {
+            return result;
+        }
+        self.send_control(ControlCommand::VerifyAndConsumeNonce {
+            nonce: nonce.to_owned(),
+            agent_id: agent_id.map(str::to_owned),
+            project_name: project_name.map(str::to_owned),
+            role: role.map(str::to_owned),
+            harness: harness.map(str::to_owned),
+        })
+        .await
+    }
+
+    pub async fn record_human_alert(
+        &self,
+        project_name: &str,
+        asked_by: &str,
+        prompt: &str,
+        metadata: Option<Value>,
+    ) -> Result<Value, ControlError> {
+        self.send_control(ControlCommand::RecordHumanAlert {
+            project_name: project_name.to_owned(),
+            asked_by: asked_by.to_owned(),
+            prompt: prompt.to_owned(),
+            metadata,
+        })
+        .await
+    }
+
+    pub async fn revoke_session_nonces(&self, agent_id: &str) -> Result<Value, ControlError> {
+        self.send_control(ControlCommand::RevokeSessionNonces {
+            agent_id: agent_id.to_owned(),
+        })
+        .await
+    }
+
+    pub async fn revoke_session_nonce(
+        &self,
+        agent_id: &str,
+        nonce: &str,
+    ) -> Result<Value, ControlError> {
+        self.send_control(ControlCommand::RevokeSessionNonce {
+            agent_id: agent_id.to_owned(),
+            nonce: nonce.to_owned(),
+        })
+        .await
+    }
+
+    pub async fn create_git_grant(
+        &self,
+        id: &str,
+        project_name: &str,
+        scope: &str,
+        branch: Option<&str>,
+        operation: &str,
+        question_id: Option<&str>,
+    ) -> Result<GitGrantRecord, ControlError> {
+        let val = self
+            .send_control(ControlCommand::CreateGitGrant {
+                id: id.to_owned(),
+                project_name: project_name.to_owned(),
+                scope: scope.to_owned(),
+                branch: branch.map(str::to_owned),
+                operation: operation.to_owned(),
+                question_id: question_id.map(str::to_owned),
+            })
+            .await?;
+        serde_json::from_value(val)
+            .map_err(|e| ControlError::Internal(format!("invalid git grant record: {e}")))
+    }
+
+    pub async fn check_git_grant(
+        &self,
+        project_name: &str,
+        operation: &str,
+        branch: Option<&str>,
+    ) -> Result<Value, ControlError> {
+        self.send_control(ControlCommand::CheckGitGrant {
+            project_name: project_name.to_owned(),
+            operation: operation.to_owned(),
+            branch: branch.map(str::to_owned),
+        })
+        .await
+    }
+
+    pub async fn consume_git_grant(
+        &self,
+        project_name: &str,
+        operation: &str,
+        branch: Option<&str>,
+    ) -> Result<Value, ControlError> {
+        self.send_control(ControlCommand::ConsumeGitGrant {
+            project_name: project_name.to_owned(),
+            operation: operation.to_owned(),
+            branch: branch.map(str::to_owned),
+        })
+        .await
+    }
+
+    pub async fn list_git_grants(
+        &self,
+        project_name: &str,
+    ) -> Result<Vec<GitGrantRecord>, ControlError> {
+        let val = self
+            .send_control(ControlCommand::ListGitGrants {
+                project_name: project_name.to_owned(),
+            })
+            .await?;
+        serde_json::from_value(val)
+            .map_err(|e| ControlError::Internal(format!("invalid git grant list: {e}")))
+    }
+
+    pub async fn apply_project_branch(
+        &self,
+        project_name: &str,
+        branch: &str,
+    ) -> Result<Value, ControlError> {
+        let _guard = self.lifecycle_lock.lock().await;
+        validate_git_branch_name(branch).map_err(ControlError::Invalid)?;
+        let proj = self.get_project(project_name).await?;
+        if proj.status == "deleted" {
+            return Err(ControlError::Conflict("project_deleted".into()));
+        }
+        let check = self
+            .check_git_grant(project_name, "merge_to_origin", Some(branch))
+            .await?;
+        if check["allowed"].as_bool() != Some(true) {
+            return Err(ControlError::Conflict("git_grant_required".into()));
+        }
+        // A legacy grant authorizes no specific target. Leave it unused.
+        Err(ControlError::Conflict(GIT_APPLY_TARGET_REQUIRED.into()))
+    }
+
+    pub async fn mpa_git_status(&self, agent_id: &str) -> Result<MpaGitStatusReport, ControlError> {
+        validate_ai_agent_id(agent_id)?;
+        let agent = self.get_agent(agent_id).await?;
+        let Some(project_name) = agent.project_name.clone() else {
+            return Err(ControlError::Conflict("agent_not_in_project".into()));
+        };
+        let Some(workspace_path) = agent.workspace_path.clone() else {
+            return Err(ControlError::Conflict("agent_missing_workspace".into()));
+        };
+        let assigned_branch = agent
+            .branch_name
+            .clone()
+            .unwrap_or_else(|| ManagedPaths::agent_branch_name(agent_id));
+        let proj = self.get_project(&project_name).await?;
+        let grants = self.list_git_grants(&project_name).await?;
+        let ws = PathBuf::from(&workspace_path);
+        let hub = PathBuf::from(&proj.hub_git_path);
+        let branch_for_task = assigned_branch.clone();
+        let status = tokio::task::spawn_blocking(move || {
+            git_workspace_status(&ws, Some(&hub), Some(&branch_for_task))
+        })
+        .await
+        .map_err(|e| ControlError::Internal(format!("git status task failed: {e}")))?
+        .map_err(ControlError::Internal)?;
+
+        Ok(MpaGitStatusReport {
+            agent_id: agent_id.to_owned(),
+            project_name,
+            assigned_branch,
+            workspace_path,
+            hub_git_path: proj.hub_git_path,
+            status,
+            grants,
+        })
+    }
+
+    pub async fn mpa_git_sync(
+        &self,
+        agent_id: &str,
+        action: GitSyncAction,
+        target_branch: Option<&str>,
+    ) -> Result<GitSyncResult, ControlError> {
+        validate_ai_agent_id(agent_id)?;
+        if let Some(tb) = target_branch {
+            validate_git_branch_name(tb).map_err(ControlError::Invalid)?;
+        }
+        let agent = self.get_agent(agent_id).await?;
+        let Some(project_name) = agent.project_name.clone() else {
+            return Err(ControlError::Conflict("agent_not_in_project".into()));
+        };
+        let Some(workspace_path) = agent.workspace_path.clone() else {
+            return Err(ControlError::Conflict("agent_missing_workspace".into()));
+        };
+        let assigned_branch = agent
+            .branch_name
+            .clone()
+            .unwrap_or_else(|| ManagedPaths::agent_branch_name(agent_id));
+        let proj = self.get_project(&project_name).await?;
+        let ws = PathBuf::from(&workspace_path);
+        let hub = PathBuf::from(&proj.hub_git_path);
+        let target_owned = target_branch.map(str::to_owned);
+        let res = tokio::task::spawn_blocking(move || {
+            sync_agent_with_hub(&ws, &hub, &assigned_branch, action, target_owned.as_deref())
+        })
+        .await
+        .map_err(|e| ControlError::Internal(format!("git sync task failed: {e}")))?
+        .map_err(ControlError::Conflict)?;
+
+        self.event_bus.publish(
+            &project_name,
+            "git_synced",
+            Some(agent_id.to_owned()),
+            serde_json::to_value(&res).unwrap_or(Value::Null),
+        );
+        Ok(res)
+    }
+
+    pub async fn mpa_git_request_merge(
+        &self,
+        agent_id: &str,
+        branch: Option<&str>,
+        summary: &str,
+        blocking: bool,
+        request_id: Option<&str>,
+    ) -> Result<Value, ControlError> {
+        validate_ai_agent_id(agent_id)?;
+        if let Some(b) = branch {
+            validate_git_branch_name(b).map_err(ControlError::Invalid)?;
+        }
+        if summary.trim().is_empty() || summary.len() > 16 * 1024 {
+            return Err(ControlError::Invalid("invalid_summary".into()));
+        }
+        let agent = self.get_agent(agent_id).await?;
+        if agent.project_name.is_none() {
+            return Err(ControlError::Conflict("agent_not_in_project".into()));
+        }
+        self.send_control(ControlCommand::RequestGitMerge {
+            agent_id: agent_id.to_owned(),
+            branch: branch.map(str::to_owned),
+            summary: summary.to_owned(),
+            blocking,
+            request_id: request_id.map(str::to_owned),
+            question_id: None,
+        })
+        .await
+    }
+
+    pub async fn resolve_agent_workspace(&self, agent_id: &str) -> Result<PathBuf, ControlError> {
+        validate_ai_agent_id(agent_id)?;
+        let val = self
+            .send_control(ControlCommand::ResolveAgentWorkspace {
+                id: agent_id.to_owned(),
+            })
+            .await?;
+        if val["mode"].as_str() == Some("managed") {
+            let Some(ws) = val["workspace_path"].as_str().filter(|s| !s.is_empty()) else {
+                return Err(ControlError::Conflict("agent_not_in_project".into()));
+            };
+            return Ok(PathBuf::from(ws));
+        }
+        if let Some(root) = std::env::var_os("MPA_LEGACY_REPO_ROOT").filter(|p| !p.is_empty()) {
+            return Ok(PathBuf::from(root));
+        }
+        std::env::current_dir()
+            .map_err(|e| ControlError::Internal(format!("failed to determine repo root: {e}")))
+    }
+
+    pub async fn repo_git_status(
+        &self,
+        agent_id: &str,
+        path: Option<&str>,
+    ) -> Result<Value, ControlError> {
+        let ws = self.resolve_agent_workspace(agent_id).await?;
+        let path_owned = path.map(str::to_owned);
+        tokio::task::spawn_blocking(move || repo_git_status(&ws, path_owned.as_deref()))
+            .await
+            .map_err(|e| ControlError::Internal(format!("repo_git_status task failed: {e}")))?
+            .map_err(ControlError::Invalid)
+    }
+
+    pub async fn repo_git_log(
+        &self,
+        agent_id: &str,
+        limit: Option<usize>,
+        branch: Option<&str>,
+        path: Option<&str>,
+    ) -> Result<Value, ControlError> {
+        let ws = self.resolve_agent_workspace(agent_id).await?;
+        let branch_owned = branch.map(str::to_owned);
+        let path_owned = path.map(str::to_owned);
+        tokio::task::spawn_blocking(move || {
+            repo_git_log(&ws, limit, branch_owned.as_deref(), path_owned.as_deref())
+        })
+        .await
+        .map_err(|e| ControlError::Internal(format!("repo_git_log task failed: {e}")))?
+        .map_err(ControlError::Invalid)
+    }
+
+    pub async fn repo_tree(
+        &self,
+        agent_id: &str,
+        path: Option<&str>,
+        max_depth: Option<usize>,
+        max_entries: Option<usize>,
+    ) -> Result<Value, ControlError> {
+        let ws = self.resolve_agent_workspace(agent_id).await?;
+        let path_owned = path.map(str::to_owned);
+        tokio::task::spawn_blocking(move || {
+            repo_tree(&ws, path_owned.as_deref(), max_depth, max_entries)
+        })
+        .await
+        .map_err(|e| ControlError::Internal(format!("repo_tree task failed: {e}")))?
+        .map_err(ControlError::Invalid)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn upsert_subagent(
+        &self,
+        id: &str,
+        captain_id: &str,
+        project_name: &str,
+        role: &str,
+        model: Option<&str>,
+        prompt: &str,
+        status: &str,
+        host_session_id: Option<&str>,
+    ) -> Result<SubagentRecord, ControlError> {
+        let val = self
+            .send_control(ControlCommand::UpsertSubagent {
+                id: id.to_owned(),
+                captain_id: captain_id.to_owned(),
+                project_name: project_name.to_owned(),
+                role: role.to_owned(),
+                model: model.map(str::to_owned),
+                prompt: prompt.to_owned(),
+                status: status.to_owned(),
+                host_session_id: host_session_id.map(str::to_owned),
+            })
+            .await?;
+        serde_json::from_value(val)
+            .map_err(|e| ControlError::Internal(format!("invalid subagent record: {e}")))
+    }
+
+    pub async fn update_subagent_status(
+        &self,
+        id: &str,
+        status: &str,
+        host_session_id: Option<&str>,
+        output_summary: Option<&str>,
+        error_text: Option<&str>,
+    ) -> Result<SubagentRecord, ControlError> {
+        let val = self
+            .send_control(ControlCommand::UpdateSubagentStatus {
+                id: id.to_owned(),
+                status: status.to_owned(),
+                host_session_id: host_session_id.map(str::to_owned),
+                output_summary: output_summary.map(str::to_owned),
+                error_text: error_text.map(str::to_owned),
+            })
+            .await?;
+        serde_json::from_value(val)
+            .map_err(|e| ControlError::Internal(format!("invalid subagent record: {e}")))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn update_subagent_runtime(
+        &self,
+        id: &str,
+        status: Option<&str>,
+        host_session_id: Option<Option<String>>,
+        external_session_id: Option<Option<String>>,
+        output_summary: Option<Option<String>>,
+        error_text: Option<Option<String>>,
+        last_heartbeat_ms: Option<i64>,
+        recovery_attempts: Option<i64>,
+        recovery_snapshot_json: Option<Option<String>>,
+    ) -> Result<SubagentRecord, ControlError> {
+        let val = self
+            .send_control(ControlCommand::UpdateSubagentRuntime {
+                id: id.to_owned(),
+                status: status.map(str::to_owned),
+                host_session_id,
+                external_session_id,
+                output_summary,
+                error_text,
+                last_heartbeat_ms,
+                recovery_attempts,
+                recovery_snapshot_json,
+            })
+            .await?;
+        serde_json::from_value(val)
+            .map_err(|e| ControlError::Internal(format!("invalid subagent record: {e}")))
+    }
+
+    pub async fn subagent_spawn(
+        &self,
+        captain_id: &str,
+        role: &str,
+        prompt: &str,
+        model: Option<&str>,
+    ) -> Result<Value, ControlError> {
+        let mut val = self
+            .send_control(ControlCommand::SubagentSpawn {
+                captain_id: captain_id.to_owned(),
+                role: role.to_owned(),
+                prompt: prompt.to_owned(),
+                model: model.map(str::to_owned),
+            })
+            .await?;
+        let rec: SubagentRecord = serde_json::from_value(val["subagent"].clone())
+            .map_err(|e| ControlError::Internal(format!("invalid subagent record: {e}")))?;
+        let dispatched = self
+            .orchestrator
+            .hooks()
+            .dispatch_subagent(rec)
+            .await
+            .map_err(|err| {
+                if err == "subagent_host_degraded" {
+                    ControlError::Conflict(err)
+                } else {
+                    ControlError::Internal(err)
+                }
+            })?;
+        val["status"] = json!(dispatched.status);
+        val["host_session_id"] = json!(dispatched.host_session_id);
+        val["subagent"] = serde_json::to_value(&dispatched)
+            .map_err(|e| ControlError::Internal(format!("serialize subagent failed: {e}")))?;
+        Ok(val)
+    }
+
+    pub async fn subagent_status(
+        &self,
+        captain_id: &str,
+        subagent_id: Option<&str>,
+        status: Option<&str>,
+    ) -> Result<Value, ControlError> {
+        self.send_control(ControlCommand::SubagentStatus {
+            captain_id: captain_id.to_owned(),
+            subagent_id: subagent_id.map(str::to_owned),
+            status: status.map(str::to_owned),
+        })
+        .await
+    }
+
+    pub async fn subagent_output(
+        &self,
+        captain_id: &str,
+        subagent_id: &str,
+    ) -> Result<Value, ControlError> {
+        self.send_control(ControlCommand::SubagentOutput {
+            captain_id: captain_id.to_owned(),
+            subagent_id: subagent_id.to_owned(),
+        })
+        .await
+    }
+
+    pub async fn subagent_cancel(
+        &self,
+        captain_id: &str,
+        subagent_id: &str,
+    ) -> Result<Value, ControlError> {
+        let val = self
+            .send_control(ControlCommand::SubagentCancel {
+                captain_id: captain_id.to_owned(),
+                subagent_id: subagent_id.to_owned(),
+            })
+            .await?;
+        self.orchestrator
+            .hooks()
+            .cancel_subagent(captain_id, subagent_id)
+            .await
+            .map_err(ControlError::Internal)?;
+        Ok(val)
+    }
+
+    pub async fn cancel_agent_subagents(
+        &self,
+        captain_id: &str,
+        reason: Option<&str>,
+    ) -> Result<Vec<SubagentRecord>, ControlError> {
+        let val = self
+            .send_control(ControlCommand::CancelAgentSubagents {
+                captain_id: captain_id.to_owned(),
+                reason: reason.map(str::to_owned),
+            })
+            .await?;
+        serde_json::from_value(val)
+            .map_err(|e| ControlError::Internal(format!("invalid subagent list: {e}")))
+    }
+
+    pub async fn get_subagent(&self, id: &str) -> Result<SubagentRecord, ControlError> {
+        let val = self
+            .send_control(ControlCommand::GetSubagent { id: id.to_owned() })
+            .await?;
+        serde_json::from_value(val)
+            .map_err(|e| ControlError::Internal(format!("invalid subagent record: {e}")))
+    }
+
+    pub async fn list_subagents(
+        &self,
+        captain_id: Option<&str>,
+        project_name: Option<&str>,
+        status: Option<&str>,
+    ) -> Result<Vec<SubagentRecord>, ControlError> {
+        let val = self
+            .send_control(ControlCommand::ListSubagents {
+                captain_id: captain_id.map(str::to_owned),
+                project_name: project_name.map(str::to_owned),
+                status: status.map(str::to_owned),
+            })
+            .await?;
+        serde_json::from_value(val)
+            .map_err(|e| ControlError::Internal(format!("invalid subagent list: {e}")))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn upsert_exec_job(
+        &self,
+        id: &str,
+        owner_agent_id: &str,
+        subagent_id: Option<&str>,
+        project_name: Option<&str>,
+        pgid: Option<i64>,
+        pid: Option<i64>,
+        command: &str,
+        cwd: &str,
+        timeout_sec: i64,
+        log_path: Option<&str>,
+    ) -> Result<ExecJobRecord, ControlError> {
+        let val = self
+            .send_control(ControlCommand::UpsertExecJob {
+                id: id.to_owned(),
+                owner_agent_id: owner_agent_id.to_owned(),
+                subagent_id: subagent_id.map(str::to_owned),
+                project_name: project_name.map(str::to_owned),
+                pgid,
+                pid,
+                command: command.to_owned(),
+                cwd: cwd.to_owned(),
+                timeout_sec,
+                log_path: log_path.map(str::to_owned),
+            })
+            .await?;
+        serde_json::from_value(val)
+            .map_err(|e| ControlError::Internal(format!("invalid exec_job record: {e}")))
+    }
+
+    pub async fn update_exec_job(
+        &self,
+        id: &str,
+        status: &str,
+        exit_code: Option<i64>,
+        last_output_ms: Option<i64>,
+    ) -> Result<ExecJobRecord, ControlError> {
+        let val = self
+            .send_control(ControlCommand::UpdateExecJob {
+                id: id.to_owned(),
+                status: status.to_owned(),
+                exit_code,
+                last_output_ms,
+            })
+            .await?;
+        serde_json::from_value(val)
+            .map_err(|e| ControlError::Internal(format!("invalid exec_job record: {e}")))
+    }
+
+    pub async fn list_exec_jobs(
+        &self,
+        owner_agent_id: Option<&str>,
+        project_name: Option<&str>,
+        status: Option<&str>,
+    ) -> Result<Vec<ExecJobRecord>, ControlError> {
+        let val = self
+            .send_control(ControlCommand::ListExecJobs {
+                owner_agent_id: owner_agent_id.map(str::to_owned),
+                project_name: project_name.map(str::to_owned),
+                status: status.map(str::to_owned),
+            })
+            .await?;
+        serde_json::from_value(val)
+            .map_err(|e| ControlError::Internal(format!("invalid exec_job list: {e}")))
+    }
+
+    pub async fn touch_heartbeat(
+        &self,
+        agent_id: &str,
+        timestamp_ms: Option<i64>,
+    ) -> Result<Value, ControlError> {
+        self.send_control(ControlCommand::TouchHeartbeat {
+            id: agent_id.to_owned(),
+            timestamp_ms,
+        })
+        .await
+    }
+
+    pub async fn reconcile_stale_exec_jobs(&self) -> Result<u64, ControlError> {
+        let val = self
+            .send_control(ControlCommand::ReconcileStaleExecJobs)
+            .await?;
+        Ok(val["reconciled"].as_u64().unwrap_or(0))
+    }
+}

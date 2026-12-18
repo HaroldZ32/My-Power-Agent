@@ -1,0 +1,491 @@
+//! Authentication and projection for the shared conversation. Plaintext
+//! device secrets are returned once, never stored in a message or receipt.
+use super::*;
+
+pub(super) fn initialize(db: &mut Connection) -> rusqlite::Result<()> {
+    if database::has_table(db, "conversation_devices")? {
+        return Ok(());
+    }
+    let tx = db.transaction()?;
+    tx.execute_batch("CREATE TABLE conversation_devices(
+        id TEXT PRIMARY KEY,digest TEXT NOT NULL UNIQUE,
+        uid TEXT NOT NULL REFERENCES project_instances(uid) ON DELETE CASCADE,
+        label TEXT NOT NULL,permissions TEXT NOT NULL,expires_ms INTEGER NOT NULL,UNIQUE(uid,label));
+        CREATE VIEW conversation_private AS SELECT op FROM secretary_requests
+            WHERE json_extract(input,'$.action')='remember'
+               OR (json_extract(input,'$.action')='chat' AND coalesce(json_extract(input,'$._shared'),0)=0);")?;
+    tx.execute(
+        "UPDATE mpa_format SET min_writer=? WHERE slot=1 AND min_writer<?",
+        [database::CONVERSATION_WRITER; 2],
+    )?;
+    tx.commit()
+}
+
+const PERMISSIONS: &[&str] = &[
+    "read",
+    "chat",
+    "model",
+    "create",
+    "answer",
+    "move",
+    "rework",
+    "automatic",
+    "confirm",
+    "track",
+    "revise",
+    "cancel",
+    "finish",
+    "interrupt",
+    "subscribe",
+];
+
+fn deny<T>() -> Result<T> {
+    invalid("conversation_action_denied")
+}
+
+fn resolve(db: &Connection, p: &str) -> Result<String> {
+    db.query_row(
+        "SELECT uid FROM project_instances WHERE project=?",
+        [p],
+        |r| r.get(0),
+    )
+    .optional()?
+    .ok_or_else(|| Error::NotFound("project_not_found".into()))
+}
+
+fn manage(tx: &Transaction<'_>, req: &Value) -> Result<ControlOutcome> {
+    let project = field(req, "project")?;
+    let uid = resolve(tx, project)?;
+    let action = field(req, "action")?;
+    let now = now_ms();
+    let mut result = json!({"project":project,"instance":uid});
+    match action {
+        "devices" => {
+            let mut stmt = tx.prepare(
+                "SELECT id,label,permissions,expires_ms FROM conversation_devices
+                                      WHERE uid=? ORDER BY label",
+            )?;
+            let rows = stmt
+                .query_map([uid], |r| {
+                    Ok(json!({"device_id":r.get::<_,String>(0)?,
+                "label":r.get::<_,String>(1)?,"permissions":stored_json(r.get(2)?)?,
+                "expires_ms":r.get::<_,i64>(3)?}))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            result["devices"] = json!(rows);
+            return Ok(ControlOutcome::plain(result));
+        }
+        "pair" => {
+            let label = field(req, "label")?.trim();
+            let allowed: BTreeSet<String> = decode(req["permissions"].to_string())?;
+            if label.len() > 96
+                || label.chars().any(char::is_control)
+                || !allowed.contains("read")
+                || allowed.iter().any(|s| !PERMISSIONS.contains(&s.as_str()))
+            {
+                return invalid("invalid_conversation_device");
+            }
+            if tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM conversation_devices WHERE uid=? AND label=?)",
+                params![uid, label],
+                |r| r.get::<_, bool>(0),
+            )? {
+                return conflict("device_label_in_use");
+            }
+            let expiry = if req["expires_ms"].is_null() {
+                now + 86_400_000
+            } else {
+                integer(
+                    req.get("expires_ms"),
+                    now + 1,
+                    253_402_300_799_999,
+                    "invalid_expiry",
+                )?
+            };
+            let id = mint_random_hex(16)?;
+            let token = mint_random_hex(32)?;
+            tx.execute(
+                "INSERT INTO conversation_devices VALUES(?,?,?,?,?,?)",
+                params![
+                    id,
+                    sha256_hex(&token),
+                    uid,
+                    label,
+                    json!(allowed).to_string(),
+                    expiry
+                ],
+            )?;
+            result["device_id"] = json!(id);
+            result["token"] = json!(token);
+            result["expires_ms"] = json!(expiry);
+            result["permissions"] = json!(allowed);
+        }
+        "unpair" => {
+            if tx.execute(
+                "DELETE FROM conversation_devices WHERE id=? AND uid=?",
+                params![field(req, "device_id")?, uid],
+            )? != 1
+            {
+                return invalid("unknown_device");
+            }
+            result["revoked"] = json!(true);
+        }
+        _ => return deny(),
+    }
+    let mut out = ControlOutcome::plain(result);
+    out.events.push(StoreEvent {
+        kind: "conversation_devices_changed".into(),
+        project_name: project.to_owned(),
+        agent_id: None,
+        payload: json!({}),
+    });
+    Ok(out)
+}
+
+struct Device {
+    id: String,
+    instance: String,
+    permissions: BTreeSet<String>,
+    expires: i64,
+}
+
+impl Device {
+    fn load(tx: &Transaction<'_>, digest: &str, project: Option<&str>) -> Result<Self> {
+        let Some((id, instance, scope, permissions, expires)) = tx
+            .query_row(
+                "SELECT d.id,d.uid,i.project,d.permissions,d.expires_ms FROM conversation_devices d
+             JOIN project_instances i ON i.uid=d.uid WHERE d.digest=? AND expires_ms>?",
+                params![digest, now_ms()],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                    ))
+                },
+            )
+            .optional()?
+        else {
+            return invalid("device_not_authorized");
+        };
+        let permissions: BTreeSet<String> = decode(permissions)?;
+        if Some(scope.as_str()) != project || !permissions.contains("read") {
+            return deny();
+        }
+        Ok(Self {
+            id,
+            instance,
+            permissions,
+            expires,
+        })
+    }
+
+    fn require(&self, permission: &str) -> Result<()> {
+        if !self.permissions.contains(permission) {
+            return deny();
+        }
+        Ok(())
+    }
+
+    fn authorize(&self, tx: &Transaction<'_>, req: &mut Value) -> Result<()> {
+        let project = field(req, "project")?;
+        match field(req, "action")? {
+            "capabilities" | "messages" | "matters" | "receipt" | "subscriptions" | "context"
+            | "stream_delta" => {}
+            "chat" => {
+                self.require("chat")?;
+                if req["use_host"] == true {
+                    self.require("model")?;
+                }
+            }
+            "send" => {
+                if req["use_host"] == true {
+                    return deny();
+                }
+                let names = Store::query_all_projects(tx)?
+                    .into_iter()
+                    .map(|p| p.name)
+                    .chain(Service::load(tx)?.policy.roots.into_keys())
+                    .collect();
+                let intent = intent::parse(req, &names);
+                if intent.takeover || intent.project.as_deref() != Some(project) {
+                    return deny();
+                }
+                let verb = intent.operation["action"].as_str().unwrap_or("");
+                match verb {
+                    "query" => {}
+                    "" => self.require("chat")?,
+                    _ => self.require(verb)?,
+                }
+            }
+            "confirm" | "advance" => {
+                let plan = read_plan(tx, req)
+                    .map_err(|_| Error::Request("conversation_action_denied".into()))?;
+                if plan["instance"] != self.instance {
+                    return deny();
+                }
+                if req["action"] == "confirm" || plan["pending"][0]["action"] == "automatic" {
+                    self.require("confirm")?;
+                } else if let Some(action) = plan["pending"][0]["action"].as_str() {
+                    self.require(action)?;
+                    let origin = device_origin(tx, field(req, "operation_id")?)?;
+                    if origin.as_deref() != Some(self.id.as_str()) {
+                        return deny();
+                    }
+                }
+            }
+            "cancel" | "revise" | "finish" => {
+                self.require(field(req, "action")?)?;
+                let id = field(req, "matter_id")?;
+                if !tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM secretary_matters WHERE id=? AND uid=?)",
+                    params![id, self.instance],
+                    |r| r.get::<_, bool>(0),
+                )? {
+                    return deny();
+                }
+            }
+            "track" | "subscribe" | "interrupt" => self.require(field(req, "action")?)?,
+            _ => return deny(),
+        }
+        if let Some(id) = req["request_id"].as_str() {
+            validate_request_id(id)?;
+            req["request_id"] = json!(format!(
+                "device-{}",
+                sha256_hex(&json!([self.id, id]).to_string())
+            ));
+        }
+        req["_device"] = json!(self.id);
+        Ok(())
+    }
+}
+
+fn device_origin(db: &Connection, op: &str) -> Result<Option<String>> {
+    Ok(db.query_row(
+        "SELECT json_extract(input,'$._device') FROM secretary_requests WHERE op=?",
+        [op],
+        |r| r.get(0),
+    )?)
+}
+
+pub(super) fn check_origin(db: &Connection, plan: &Value) -> Result<()> {
+    if let Some(origin) = device_origin(db, field(plan, "operation_id")?)? {
+        let valid:bool=db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM conversation_devices WHERE id=? AND uid=? AND expires_ms>?)",
+            params![origin,plan["instance"].as_str(),now_ms()],|r|r.get(0))?;
+        if !valid {
+            return invalid("device_not_authorized");
+        }
+    }
+    Ok(())
+}
+
+fn check_cursor(tx: &Transaction<'_>, req: &Value, uid: Option<&str>) -> Result<()> {
+    if req["after"].is_null() || req["after"] == 0 {
+        return Ok(());
+    }
+    let valid: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM secretary_messages m
+        WHERE seq=?1 AND (?2 IS NULL OR uid=?2) AND NOT EXISTS(
+        SELECT 1 FROM conversation_private p WHERE p.op=m.op))",
+        params![req["after"].as_i64(), uid],
+        |r| r.get(0),
+    )?;
+    if !valid {
+        return conflict("cursor_expired");
+    }
+    Ok(())
+}
+
+fn check_reference(tx: &Transaction<'_>, req: &Value, uid: Option<&str>) -> Result<()> {
+    if req["reply_to"].is_null() {
+        return Ok(());
+    }
+    let visible: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM secretary_messages m
+        WHERE seq=?1 AND uid IS ?2 AND project IS ?3
+        AND NOT EXISTS(SELECT 1 FROM conversation_private x WHERE x.op=m.op))",
+        params![req["reply_to"].as_i64(), uid, req["project"].as_str()],
+        |r| r.get(0),
+    )?;
+    if !visible {
+        return deny();
+    }
+    Ok(())
+}
+
+fn project_result(value: &mut Value) {
+    if let Some(map) = value.as_object_mut() {
+        map.remove("_device");
+        map.remove("_shared");
+    }
+    if let Some(board) = value.get_mut("board").and_then(Value::as_object_mut) {
+        board.remove("issues");
+        board.remove("relations");
+    }
+}
+
+impl Store {
+    pub(in crate::store::work) fn conversation(
+        &mut self,
+        mut req: Value,
+        token: Option<&str>,
+    ) -> Result<ControlOutcome> {
+        let tx = self.db.transaction()?;
+        let project = req["project"].as_str().map(str::to_owned);
+        let device = token
+            .map(|d| Device::load(&tx, d, project.as_deref()))
+            .transpose()?;
+        if let Some(expected) = req
+            .as_object_mut()
+            .and_then(|v| v.remove("expected_instance"))
+        {
+            if expected != resolve(&tx, field(&req, "project")?)? {
+                return conflict("secretary_project_changed");
+            }
+        }
+        if let Some(d) = &device {
+            d.authorize(&tx, &mut req)?;
+        }
+        if let Some(version) = req
+            .as_object_mut()
+            .and_then(|v| v.remove("expected_policy_version"))
+        {
+            if version != Service::load(&tx)?.version {
+                return conflict("secretary_policy_changed");
+            }
+        }
+        let action = field(&req, "action")?.to_owned();
+        if matches!(action.as_str(), "devices" | "pair" | "unpair") {
+            if device.is_some() {
+                return deny();
+            }
+            let out = manage(&tx, &req)?;
+            tx.commit()?;
+            return Ok(out);
+        }
+        let uid = match &project {
+            Some(_) if action == "send" && device.is_none() && req["reply_to"].is_null() => None,
+            Some(p) => Some(resolve(&tx, p)?),
+            None => None,
+        };
+        if let Some(matter) = req["matter_id"].as_str() {
+            if let Some(uid) = &uid {
+                let valid: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM secretary_matters WHERE uid=? AND id=?)",
+                    params![uid, matter],
+                    |r| r.get(0),
+                )?;
+                if !valid {
+                    return deny();
+                }
+            }
+        }
+        if let Some(uid) = &uid {
+            if let Some(op) = req["operation_id"].as_str() {
+                let valid: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM secretary_requests WHERE op=?
+                        AND json_extract(body,'$.instance')=? AND NOT EXISTS(
+                            SELECT 1 FROM conversation_private WHERE op=secretary_requests.op))",
+                    params![op, uid],
+                    |r| r.get(0),
+                )?;
+                if !valid {
+                    return deny();
+                }
+            }
+        }
+        check_reference(&tx, &req, uid.as_deref())?;
+        if matches!(action.as_str(), "chat" | "context" | "messages") {
+            req["_shared"] = json!(true);
+        }
+        let mut out = match action.as_str() {
+            "capabilities" => {
+                let (permissions, expires) = match &device {
+                    Some(d) => (json!(d.permissions), json!(d.expires)),
+                    None => (json!(PERMISSIONS), Value::Null),
+                };
+                let mut names = vec![
+                    "conversation.v1",
+                    "conversation.sse.v1",
+                    "secretary.continuity.v1",
+                ];
+                if device.is_none() {
+                    names.push("director.proposals");
+                }
+                ControlOutcome::plain(
+                    json!({"capabilities":names,"project":project,"instance":uid,
+                    "permissions":permissions,"expires_ms":expires,"device":device.is_some(),"delivery_confirmation":false}),
+                )
+            }
+            "messages" => {
+                check_cursor(&tx, &req, uid.as_deref())?;
+                Self::secretary_tx(&tx, &req)?
+            }
+            "interrupt" | "receipt" => {
+                let (input, plan) = lookup(&tx, field(&req, "request_id")?)?
+                    .ok_or_else(|| Error::NotFound("unknown_secretary_request".into()))?;
+                if uid.is_some() && plan["instance"].as_str() != uid.as_deref()
+                    || input["_device"] != req["_device"] && device.is_some()
+                    || input["action"] == "remember"
+                    || (input["action"] == "chat" && input["_shared"] != true)
+                {
+                    return deny();
+                }
+                if action == "interrupt" && plan["status"] == "generating" {
+                    // Also interrupt turns waiting for a host slot. A late
+                    // completion must not replace this transaction's reply.
+                    let mut stopped = Self::secretary_tx(
+                        &tx,
+                        &json!({
+                            "action":"finish_turn","operation_id":plan["operation_id"],
+                            "reason":"service_interrupted"
+                        }),
+                    )?;
+                    stopped.value["interrupted"] = json!(true);
+                    stopped
+                } else {
+                    ControlOutcome::plain(public(plan))
+                }
+            }
+            "stream_delta" => {
+                let plan = read_plan(&tx, &req)?;
+                let mut visible =
+                    plan["status"] == "generating" && check_origin(&tx, &plan).is_ok();
+                if let Some(id) = plan["matter_id"].as_str() {
+                    visible &= continuity::recorded(&tx, id)?["revision"] == plan["revision"];
+                }
+                visible &= plan["authority_version"] == Service::load(&tx)?.version;
+                ControlOutcome::plain(json!({"visible":visible}))
+            }
+            "send" | "chat" | "confirm" | "advance" | "matters" | "track" | "revise" | "cancel"
+            | "finish" | "subscribe" | "subscriptions" | "context" => {
+                Self::secretary_tx(&tx, &req)?
+            }
+            _ => return invalid("invalid_conversation_request"),
+        };
+        if let Some(d) = &device {
+            if matches!(
+                action.as_str(),
+                "send" | "chat" | "confirm" | "track" | "revise" | "finish" | "cancel" | "advance"
+            ) && out.value["instance"] != d.instance
+            {
+                return deny();
+            }
+            project_result(&mut out.value);
+            for row in out
+                .value
+                .get_mut("messages")
+                .and_then(Value::as_array_mut)
+                .into_iter()
+                .flatten()
+            {
+                project_result(&mut row["body"]);
+            }
+        }
+        tx.commit()?;
+        Ok(out)
+    }
+}
