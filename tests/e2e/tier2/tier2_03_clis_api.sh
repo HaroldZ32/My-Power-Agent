@@ -315,74 +315,38 @@ test_t2_f08_02() {
 
   local h
   h="$(_t2_03_pick_harness)"
-  "$E2E_BIN_DIR/mpa_agent" hire --harness "$h" --id 1 --project p1 --leader >/dev/null
+  # Host mode is off. Queue an authorized read-only task so the busy
+  # guard is exercised deterministically without starting a model.
+  "$E2E_BIN_DIR/mpa_agent" hire --harness "$h" --id 1 --project p1 --leader --sub-model fixture-reader >/dev/null
+  local -a mcp=(python3 "$E2E_LIB_PY" mcp-call --bin "$E2E_BIN_DIR/agent-channel"
+    --state-dir "$AGENT_CHANNEL_STATE_DIR" --cred-file "$AGENT_CHANNEL_STATE_DIR/credentials/agent-1.json" --timeout 15)
+  "${mcp[@]}" --raw --tool subagent_spawn --args '{"role":"worker","prompt":"write"}' |
+    jq -e '.result.isError and .result.structuredContent.error == "leader_cannot_spawn_worker"' >/dev/null
 
-  local cred_file="$AGENT_CHANNEL_STATE_DIR/credentials/agent-1.json"
-  local tools_json="" has_subagent=0
-  if tools_json="$(python3 "$E2E_LIB_PY" mcp-list \
-    --bin "$E2E_BIN_DIR/agent-channel" \
-    --state-dir "$AGENT_CHANNEL_STATE_DIR" \
-    --cred-file "$cred_file" \
-    --timeout 10 2>/dev/null)"; then
-    if printf '%s' "$tools_json" | jq -e '.ok == true and (.tools | any(.name == "subagent_spawn"))' >/dev/null 2>&1; then
-      has_subagent=1
+  local sub_id blocked mode
+  sub_id="$("${mcp[@]}" --tool subagent_spawn --args '{"role":"reader","prompt":"inspect"}' |
+    jq -er '.result.structuredContent | select(.status=="queued" and .role=="reader") | .subagent_id')"
+  local -a fire=("$E2E_BIN_DIR/mpa_agent" fire --id 1)
+  for mode in normal force; do
+    if [[ "$mode" == force ]]; then fire+=(--force); fi
+    if blocked="$("${fire[@]}" 2>&1)"; then
+      echo "Firing an agent with an active reader unexpectedly succeeded ($mode)" >&2
+      return 1
     fi
-  fi
-
-  local lifecycle_status=""
-  lifecycle_status="$(python3 "$E2E_LIB_PY" sqlite-check \
-    --db "$AGENT_CHANNEL_STATE_DIR/mailbox.sqlite3" \
-    --query "SELECT lifecycle_status FROM agents WHERE id='1'" \
-    | jq -r '.query_result.rows[0][0] // ""')"
-
-  if [[ "$has_subagent" == "0" && "$lifecycle_status" != "running" && "$lifecycle_status" != "starting" ]]; then
-    "$E2E_BIN_DIR/mpa_project" send --name p1 "hold" >/dev/null 2>&1 || true
-    lifecycle_status="$(python3 "$E2E_LIB_PY" sqlite-check \
-      --db "$AGENT_CHANNEL_STATE_DIR/mailbox.sqlite3" \
-      --query "SELECT lifecycle_status FROM agents WHERE id='1'" \
-      | jq -r '.query_result.rows[0][0] // ""')"
-  fi
-
-  if [[ "$has_subagent" == "0" && "$lifecycle_status" != "running" && "$lifecycle_status" != "starting" ]]; then
-    _t2_03_skip "subagent_spawn MCP tool and active HarnessHost runtime not yet wired (lifecycle_status=$lifecycle_status)"
-  fi
-
-  local sub_id=""
-  if [[ "$has_subagent" == "1" ]]; then
-    local spawn_res
-    spawn_res="$(python3 "$E2E_LIB_PY" mcp-call \
-      --bin "$E2E_BIN_DIR/agent-channel" \
-      --state-dir "$AGENT_CHANNEL_STATE_DIR" \
-      --cred-file "$cred_file" \
-      --tool subagent_spawn \
-      --args '{"role":"worker","prompt":"Run sleep 30 using bash_start and wait for completion"}' \
-      --timeout 15)"
-    sub_id="$(printf '%s' "$spawn_res" | jq -r '(.result.structuredContent.subagent_id // .result.subagent_id // ((.result.content[0].text // "{}") | fromjson? | .subagent_id)) // empty')"
-    [[ -n "$sub_id" ]] || { echo "Failed to parse subagent_id from subagent_spawn: $spawn_res" >&2; return 1; }
-  fi
-
-  _t2_03_expect_fail "$E2E_BIN_DIR/mpa_agent" fire --id 1
-  _t2_03_expect_fail "$E2E_BIN_DIR/mpa_agent" fire --id 1 --force
-
+    e2e_assert_contains "$blocked" "active_subagents:1" "queued reader blocks fire ($mode)"
+  done
   python3 "$E2E_LIB_PY" sqlite-check \
     --db "$AGENT_CHANNEL_STATE_DIR/mailbox.sqlite3" \
     --query "SELECT agent_id FROM project_members WHERE agent_id='1'" \
     | jq -e '.ok == true and (.query_result.rows | length == 1)' >/dev/null
 
-  if [[ -n "$sub_id" ]]; then
-    python3 "$E2E_LIB_PY" mcp-call \
-      --bin "$E2E_BIN_DIR/agent-channel" \
-      --state-dir "$AGENT_CHANNEL_STATE_DIR" \
-      --cred-file "$cred_file" \
-      --tool subagent_cancel \
-      --args "$(jq -nc --arg sid "$sub_id" '{subagent_id: $sid}')" \
-      --timeout 15 >/dev/null
-    "$E2E_BIN_DIR/mpa_agent" fire --id 1 >/dev/null
-    python3 "$E2E_LIB_PY" sqlite-check \
-      --db "$AGENT_CHANNEL_STATE_DIR/mailbox.sqlite3" \
-      --query "SELECT agent_id FROM project_members WHERE agent_id='1'" \
-      | jq -e '.ok == true and (.query_result.rows | length == 0)' >/dev/null
-  fi
+  "${mcp[@]}" --tool subagent_cancel --args "$(jq -nc --arg sid "$sub_id" '{subagent_id:$sid}')" |
+    jq -e '.result.structuredContent.cancelled == true' >/dev/null
+  "$E2E_BIN_DIR/mpa_agent" fire --id 1 >/dev/null
+  python3 "$E2E_LIB_PY" sqlite-check \
+    --db "$AGENT_CHANNEL_STATE_DIR/mailbox.sqlite3" \
+    --query "SELECT agent_id FROM project_members WHERE agent_id='1'" \
+    | jq -e '.ok == true and (.query_result.rows | length == 0)' >/dev/null
 }
 
 test_t2_f08_03() {
@@ -886,7 +850,7 @@ e2e_register_test "T2-F07-04" "2" "F07" test_t2_f07_04 "mpa_project delete block
 e2e_register_test "T2-F07-05" "2" "F07" test_t2_f07_05 "mpa_project answer invalid qid and apply nonexistent branch fail without touching ZZZ"
 
 e2e_register_test "T2-F08-01" "2" "F08" test_t2_f08_01 "mpa_agent spawn rejects duplicate ID 1 without overwriting 0600 credentials"
-e2e_register_test "T2-F08-02" "2" "F08" test_t2_f08_02 "mpa_agent fire blocked while active subagent or running host exists"
+e2e_register_test "T2-F08-02" "2" "F08" test_t2_f08_02 "mpa_agent fire and forced fire blocked by a queued reader until cancellation"
 e2e_register_test "T2-F08-03" "2" "F08" test_t2_f08_03 "mpa_agent fire blocked on dirty/unpushed mpa/agent-1 and --force preserves MemOS"
 e2e_register_test "T2-F08-04" "2" "F08" test_t2_f08_04 "mpa_agent hire --leader rejects second leader in same project"
 e2e_register_test "T2-F08-05" "2" "F08" test_t2_f08_05 "mpa_agent status/logs/switch/restart fail cleanly for unknown ID 999"
