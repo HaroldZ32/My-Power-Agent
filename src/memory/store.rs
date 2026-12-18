@@ -1,4 +1,5 @@
 use crate::memory::config::{ensure_private_dir, validate_agent_id_segment, validate_ai_agent_id};
+use crate::storage::database::{self, Kind};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -760,10 +761,18 @@ pub struct MemoryStorageManager {
     data_dir: PathBuf,
     kb: SharedKbStore,
     agents: HashMap<String, AgentMemoryStore>,
+    lease: Option<fs::File>,
 }
 
 impl MemoryStorageManager {
     pub fn open(data_dir: PathBuf) -> MemoryResult<Self> {
+        Self::open_with_lease(data_dir, None)
+    }
+
+    pub(super) fn open_with_lease(
+        data_dir: PathBuf,
+        lease: Option<fs::File>,
+    ) -> MemoryResult<Self> {
         ensure_private_dir(&data_dir).map_err(|e| MemoryError::Config(e.to_string()))?;
         ensure_private_dir(&data_dir.join("shared"))
             .map_err(|e| MemoryError::Config(e.to_string()))?;
@@ -776,6 +785,7 @@ impl MemoryStorageManager {
             data_dir,
             kb,
             agents: HashMap::new(),
+            lease,
         })
     }
 
@@ -796,7 +806,15 @@ impl MemoryStorageManager {
         if next_dir == self.data_dir {
             return Ok(());
         }
-        let fresh = Self::open(next_dir)?;
+        let next_lease = if self.lease.is_some() {
+            Some(
+                crate::storage::lock_memory(&next_dir)
+                    .map_err(|e| MemoryError::Config(e.to_string()))?,
+            )
+        } else {
+            None
+        };
+        let fresh = Self::open_with_lease(next_dir, next_lease)?;
         *self = fresh;
         Ok(())
     }
@@ -1066,6 +1084,7 @@ impl AgentMemoryStore {
         ensure_private_dir(&agent_dir.join("skills"))
             .map_err(|e| MemoryError::Config(e.to_string()))?;
         let db = Connection::open(agent_dir.join(AGENT_DB_FILE))?;
+        database::before_write(&db, Kind::Memory)?;
         db.busy_timeout(std::time::Duration::from_secs(5))?;
         db.execute_batch(
             "PRAGMA journal_mode=WAL;
@@ -1215,6 +1234,7 @@ impl AgentMemoryStore {
                  VALUES (new.id, new.name, new.description, new.invocation_guide, new.tags);
              END;",
         )?;
+        database::finish(&db, Kind::Memory)?;
         Ok(Self {
             agent_id,
             agent_dir,
@@ -2622,6 +2642,7 @@ pub struct SharedKbStore {
 impl SharedKbStore {
     pub fn open(path: &Path) -> MemoryResult<Self> {
         let db = Connection::open(path)?;
+        database::before_write(&db, Kind::Knowledge)?;
         db.busy_timeout(std::time::Duration::from_secs(5))?;
         db.execute_batch(
             "PRAGMA journal_mode=WAL;
@@ -2665,6 +2686,7 @@ impl SharedKbStore {
                  tokenize='unicode61'
              );",
         )?;
+        database::finish(&db, Kind::Knowledge)?;
         Ok(Self { db })
     }
 
