@@ -747,6 +747,8 @@ PYEOF
   mpa_project answer --name sc07 --qid "$qid" --grant-git-once "Approved post-switch merge"
   e2e_assert_unbound_apply_rejected "$zzz" sc07 mpa/agent-1
   e2e_assert_eq "$(git -C "$MPA_DATA_DIR/workspaces/sc07/hub.git" show refs/heads/mpa/agent-1:switch_marker.txt)" "pre-switch-commit" "hub retained pre-switch commit"
+  e2e_assert_exact_delivery "$zzz" sc07 mpa/agent-1 "$(git -C "$ws1" rev-parse HEAD)"
+  e2e_assert_eq "$(git -C "$zzz" show refs/heads/delivery/sc07:switch_marker.txt)" "pre-switch-commit" "delivered after switch"
 
   _t4_wait_project_idle_r2 sc07 300
   mpa_agent fire --id 1 --force

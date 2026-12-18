@@ -492,28 +492,9 @@ t2_f11_02_grant_git_once_unbound() {
   [[ ! -e "$zzz/once_1.txt" ]] || return 1
   "$E2E_BIN_DIR/mpa_project" --json status --name p1 | jq -e '.git_grants | length == 1 and .[0].used == false' >/dev/null
 
-  # The generic answer cannot approve this exact target. Review, approve
-  # and execute separately, then prove replay does not write another reflog.
-  local review op digest source receipt retry blocked
-  local -a apply=("$E2E_BIN_DIR/mpa_project" --json apply --name p1)
-  source="$(git -C "$ws1" rev-parse HEAD)"
-  review="$("${apply[@]}" --branch mpa/agent-1 --target-ref refs/heads/delivery/f11 --request-id f11-02)"
-  jq -e --arg src "$source" '.state == "pending" and .binding.source_commit == $src and
-    .binding.operation == "create_branch" and .binding.expected_old == null' <<<"$review" >/dev/null
-  op="$(jq -er '.operation_id' <<<"$review")"
-  digest="$(jq -er '.digest' <<<"$review")"
-  if blocked="$("${apply[@]}" --operation-id "$op" --execute 2>&1)"; then
-    echo "generic answer incorrectly approved a target" >&2
-    return 1
-  fi
-  e2e_assert_contains "$blocked" "git_grant_required" "require explicit operation approval"
-  "${apply[@]}" --operation-id "$op" --approve "$digest" | jq -e '.state=="approved"' >/dev/null
-  receipt="$("${apply[@]}" --operation-id "$op" --execute)"
-  retry="$("${apply[@]}" --operation-id "$op" --execute)"
-  e2e_assert_eq "$retry" "$receipt" "repeat must return the same receipt"
-  jq -e --arg src "$source" '.state=="applied" and .receipt.commit==$src' <<<"$receipt" >/dev/null
-  e2e_assert_eq "$(git -C "$zzz" rev-parse refs/heads/delivery/f11)" "$source" "exact delivery"
-  e2e_assert_eq "$(git -C "$zzz" reflog show --format=%gs refs/heads/delivery/f11)" "mpa:$op" "single write"
+  local approved
+  approved="$(git -C "$ws1" rev-parse HEAD)"
+  e2e_assert_exact_delivery "$zzz" p1 mpa/agent-1 "$approved"
   e2e_assert_eq "$(git -C "$zzz" branch --show-current)" "unrelated" "checkout unchanged"
   [[ ! -e "$zzz/once_1.txt" ]] || return 1
 
@@ -535,6 +516,7 @@ t2_f11_02_grant_git_once_unbound() {
     return 1
   fi
 
+  e2e_assert_eq "$(git -C "$zzz" rev-parse refs/heads/delivery/p1)" "$approved" "delivery stays at the verified tip"
   e2e_assert_eq "$(git -C "$zzz" rev-parse HEAD)" "$head_after_first" "ZZZ HEAD changed without second grant"
   [[ ! -e "$zzz/once_2.txt" ]] || { echo "ZZZ unexpectedly received once_2.txt" >&2; return 1; }
 }

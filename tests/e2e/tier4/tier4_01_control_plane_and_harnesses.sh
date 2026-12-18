@@ -825,8 +825,10 @@ _t4_run_single_harness_team() {
 
   mpa_project answer --name "$proj" --qid "$qid" --grant-git-once "Approved for merge to ZZZ"
   e2e_assert_unbound_apply_rejected "$zzz" "$proj" mpa/agent-2
-  local review="$E2E_REPOS_DIR/review"
-  git clone --no-local -q --single-branch -b mpa/agent-2 "$MPA_DATA_DIR/workspaces/$proj/hub.git" "$review"
+  local approved review="$E2E_REPOS_DIR/review"
+  approved="$(git -C "$MPA_DATA_DIR/workspaces/$proj/hub.git" rev-parse refs/heads/mpa/agent-2)"
+  e2e_assert_exact_delivery "$zzz" "$proj" mpa/agent-2 "$approved"
+  git clone --no-local -q --single-branch -b "delivery/$proj" "$zzz" "$review"
   e2e_assert_contains "$(cat "$review/src/lib.js")" "subtract" "team result in isolated checkout"
   (cd "$review" && ./test.sh)
 
@@ -998,7 +1000,7 @@ PYEOF
   wait "$sse_pid"
   e2e_assert_contains "$(cat "$sse_log")" "question_answered" "SSE stream received question_answered event"
 
-  # 7. Hub commits remain isolated from ZZZ, even with a legacy grant.
+  # 7. Refuse the ambiguous grant and verify a separate, exact delivery.
   git -C "$ws1" config user.name "Agent 1"
   git -C "$ws1" config user.email "agent1@example.local"
   git -C "$ws1" config commit.gpgsign false
@@ -1011,11 +1013,17 @@ PYEOF
   e2e_assert_unbound_apply_rejected "$zzz" sc01 mpa/agent-1
   e2e_assert_eq "$(git -C "$MPA_DATA_DIR/workspaces/sc01/hub.git" show refs/heads/mpa/agent-1:feature.txt)" "sc01-feature-content" "hub retained feature.txt"
 
+  local approved
+  approved="$(git -C "$ws1" rev-parse HEAD)"
+  e2e_assert_exact_delivery "$zzz" sc01 mpa/agent-1 "$approved"
+  e2e_assert_eq "$(git -C "$zzz" show refs/heads/delivery/sc01:feature.txt)" "sc01-feature-content" "delivered content"
+  [[ ! -e "$zzz/feature.txt" ]] || return 1
   printf 'sc01-second-commit\n' > "$ws1/feature2.txt"
   git -C "$ws1" add feature2.txt
   git -C "$ws1" commit -q -m "feat: second commit without grant"
   git -C "$ws1" push -q origin mpa/agent-1
   _t4_assert_nonzero mpa_project apply --name sc01 --branch mpa/agent-1
+  e2e_assert_eq "$(git -C "$zzz" rev-parse refs/heads/delivery/sc01)" "$approved" "no implicit second delivery"
 
   # 8. fire guards (dirty blocks without --force) + MemOS retention across re-hire
   printf 'dirty\n' > "$ws1/dirty.tmp"
@@ -1190,8 +1198,10 @@ print(len([q for q in (items or []) if str(q.get("status","pending")).lower() ==
 
   mpa_project answer --name sc06 --qid "$qid" --grant-git-once "Approved cross-harness merge"
   e2e_assert_unbound_apply_rejected "$zzz" sc06 mpa/agent-3
-  local review="$E2E_REPOS_DIR/review"
-  git clone --no-local -q --single-branch -b mpa/agent-3 "$MPA_DATA_DIR/workspaces/sc06/hub.git" "$review"
+  local approved review="$E2E_REPOS_DIR/review"
+  approved="$(git -C "$MPA_DATA_DIR/workspaces/sc06/hub.git" rev-parse refs/heads/mpa/agent-3)"
+  e2e_assert_exact_delivery "$zzz" sc06 mpa/agent-3 "$approved"
+  git clone --no-local -q --single-branch -b "delivery/sc06" "$zzz" "$review"
   e2e_assert_contains "$(cat "$review/src/lib.js")" "subtract" "team result in isolated checkout"
   (cd "$review" && ./test.sh)
 
