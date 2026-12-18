@@ -14,6 +14,10 @@ pub enum WorkCommand {
     Secretary {
         request: Value,
     },
+    Conversation {
+        request: Value,
+        device: Option<String>,
+    },
     CheckResident {
         agent: String,
         project: String,
@@ -1130,6 +1134,9 @@ impl Store {
     pub(super) fn work_control(&mut self, command: WorkCommand) -> Result<ControlOutcome> {
         match command {
             WorkCommand::Secretary { request } => self.secretary(&request),
+            WorkCommand::Conversation { request, device } => {
+                self.conversation(request, device.as_deref())
+            }
             WorkCommand::CheckResident { agent, project } => {
                 check_resident(&self.db, &agent, &project)?;
                 Ok(ControlOutcome::plain(json!({})))

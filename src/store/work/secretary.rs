@@ -4,6 +4,7 @@ use super::*;
 use crate::secretary::{intent, Policy};
 use rusqlite::Transaction;
 mod continuity;
+mod conversation;
 mod events;
 pub(super) use events::board_changes;
 
@@ -64,7 +65,7 @@ pub(in crate::store) fn initialize_secretary(
         )?;
         tx.commit()?;
     }
-    Ok(())
+    conversation::initialize(db)
 }
 
 struct Service {
@@ -402,6 +403,7 @@ impl Service {
             return Ok(ControlOutcome::plain(public(plan)));
         }
         self.authorize(&plan)?;
+        conversation::check_origin(tx, &plan)?;
         let action = field(&step, "action")?;
         let key = field(&step, "idempotency_key")?;
         let project = field(&plan, "project")?.to_owned();
@@ -496,7 +498,13 @@ impl Service {
 impl Store {
     pub(super) fn secretary(&mut self, req: &Value) -> Result<ControlOutcome> {
         let tx = self.db.transaction()?;
-        let mut service = Service::load(&tx)?;
+        let outcome = Self::secretary_tx(&tx, req)?;
+        tx.commit()?;
+        Ok(outcome)
+    }
+
+    fn secretary_tx(tx: &Transaction<'_>, req: &Value) -> Result<ControlOutcome> {
+        let mut service = Service::load(tx)?;
         let action = field(req, "action")?;
         let watermark = || {
             tx.query_row(
@@ -509,26 +517,33 @@ impl Store {
         let mut outcome = ControlOutcome::plain(Value::Null);
         let value = match action {
             "status" => service.status(),
-            "configure" => service.configure(&tx, req)?,
-            "tick" => events::tick(&tx, req["now_ms"].as_i64().unwrap_or_else(now_ms))?,
+            "configure" => service.configure(tx, req)?,
+            "tick" => events::tick(tx, req["now_ms"].as_i64().unwrap_or_else(now_ms))?,
             "track" | "revise" | "cancel" | "finish" | "subscribe" | "chat" | "remember" => {
-                continuity::request(&tx, req, &service.id)?
+                continuity::request(tx, req, &service.id)?
             }
-            "finish_turn" => continuity::finish_turn(&tx, req)?,
-            "recover_turns" => continuity::recover_turns(&tx)?,
-            "context" => continuity::context(&tx, req)?,
-            "matters" => continuity::matters(&tx, req)?,
-            "messages" => continuity::messages(&tx, req)?,
-            "subscriptions" => events::subscriptions(&tx, req)?,
+            "finish_turn" => continuity::finish_turn(tx, req)?,
+            "recover_turns" => continuity::recover_turns(tx)?,
+            "context" => continuity::context(tx, req)?,
+            "matters" => continuity::matters(tx, req)?,
+            "messages" => continuity::messages(tx, req)?,
+            "subscriptions" => events::subscriptions(tx, req)?,
             "send" => {
-                let mut plan = service.prepare(&tx, req)?;
+                let mut plan = service.prepare(tx, req)?;
                 // Read-only and ambiguous utterances consume their key too.
                 // A replay must never turn a clarification into a write.
                 if plan.get("operation_id").is_none() {
+                    if plan["status"] == "clarify" && plan["instance"].is_null() {
+                        if let Some(p) = plan["project"].as_str() {
+                            if Store::query_project(tx, p)?.is_some() {
+                                plan["instance"] = json!(knowledge::uid(tx, p)?);
+                            }
+                        }
+                    }
                     plan["operation_id"] = json!(mint_random_hex(16)?);
                     plan["request_id"] = req["request_id"].clone();
                     plan["agent_id"] = json!(service.id);
-                    continuity::begin(&tx, req, &mut plan)?;
+                    continuity::begin(tx, req, &mut plan)?;
                     tx.execute(
                         "INSERT INTO secretary_requests VALUES(?,?,?,?,?)",
                         params![
@@ -543,7 +558,7 @@ impl Store {
                 public(plan)
             }
             "wait" => {
-                let mut plan = read_plan(&tx, req)?;
+                let mut plan = read_plan(tx, req)?;
                 if plan["status"] == "running"
                     && plan["pending"][0]["idempotency_key"] == req["step"]
                 {
@@ -554,18 +569,18 @@ impl Store {
                         "已完成 {} 步。暂停办理，原因是 {reason}。",
                         plan["steps"].as_array().map_or(0, Vec::len)
                     ));
-                    save_plan(&tx, &plan)?;
+                    save_plan(tx, &plan)?;
                 }
                 public(plan)
             }
             "receipt" => public(
-                lookup(&tx, field(req, "request_id")?)?
+                lookup(tx, field(req, "request_id")?)?
                     .ok_or_else(|| Error::NotFound("unknown_secretary_request".into()))?
                     .1,
             ),
-            "confirm" => public(service.confirm(&tx, req)?),
+            "confirm" => public(service.confirm(tx, req)?),
             "advance" => {
-                outcome = service.advance(&tx, req)?;
+                outcome = service.advance(tx, req)?;
                 outcome.value.take()
             }
             _ => return invalid("invalid_secretary_operation"),
@@ -584,7 +599,6 @@ impl Store {
             });
         }
         outcome.value = value;
-        tx.commit()?;
         Ok(outcome)
     }
 }

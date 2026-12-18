@@ -37,6 +37,7 @@ use tower_http::cors::{Any, CorsLayer};
 
 pub const ADMIN_SOCK_FILE: &str = "admin.sock";
 pub const ADMIN_TOKEN_FILE: &str = "admin.token";
+mod conversation;
 
 #[derive(Clone)]
 pub struct AdminState {
@@ -85,6 +86,9 @@ impl IntoResponse for ApiError {
                 let status = match &err {
                     ControlError::Invalid(code) if code == "device_not_authorized" => {
                         StatusCode::UNAUTHORIZED
+                    }
+                    ControlError::Invalid(code) if code == "conversation_action_denied" => {
+                        StatusCode::FORBIDDEN
                     }
                     ControlError::Invalid(_) => StatusCode::BAD_REQUEST,
                     ControlError::NotFound(_) => StatusCode::NOT_FOUND,
@@ -174,7 +178,14 @@ async fn bearer_auth(State(state): State<AdminState>, mut req: Request, next: Ne
         .map(str::trim);
     match provided {
         Some(tok) if bool::from(tok.as_bytes().ct_eq(expected.as_bytes())) => next.run(req).await,
-        Some(tok) if req.uri().path() == "/api/v1/director" && req.method() == Method::POST => {
+        Some(tok)
+            if (matches!(
+                req.uri().path(),
+                "/api/v1/director" | "/api/v1/conversation"
+            ) && req.method() == Method::POST)
+                || (req.uri().path() == "/api/v1/conversation/events"
+                    && req.method() == Method::GET) =>
+        {
             let digest = crate::store::sha256_hex(tok);
             req.extensions_mut().insert(Device(digest));
             next.run(req).await
@@ -309,6 +320,8 @@ fn build_router_inner(
         // Control plane: Projects
         .route("/api/v1/director", post(director_request))
         .route("/api/v1/secretary",post(secretary_request))
+        .route("/api/v1/conversation",post(conversation::request))
+        .route("/api/v1/conversation/events",get(conversation::events))
         .route("/api/v1/projects", get(list_projects).post(create_project))
         .route("/api/v1/project-imports", get(outstanding_imports).post(import_project))
         .route(

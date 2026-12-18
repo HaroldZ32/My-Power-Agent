@@ -91,7 +91,8 @@ pub(super) fn messages(db: &Connection, req: &Value) -> Result<Value> {
     let after = req["after"].as_i64().unwrap_or(0);
     let mut stmt = db.prepare(
         "SELECT seq,project,uid,origin,kind,op,matter,revision,body,created_ms
-        FROM secretary_messages WHERE seq>?1 AND (?2 IS NULL OR uid=?2)
+        FROM secretary_messages m WHERE seq>?1 AND (?2 IS NULL OR uid=?2)
+        AND (NOT ?5 OR NOT EXISTS(SELECT 1 FROM conversation_private x WHERE x.op=m.op))
         AND (?3 IS NULL OR matter=?3) AND (?4 IS NULL OR seq=?4) ORDER BY seq LIMIT 51",
     )?;
     let rows = stmt.query_map(
@@ -99,7 +100,8 @@ pub(super) fn messages(db: &Connection, req: &Value) -> Result<Value> {
             after,
             scope["instance"].as_str(),
             req["matter_id"].as_str(),
-            req["message_id"].as_i64()
+            req["message_id"].as_i64(),
+            req["_shared"] == true
         ],
         |r| {
             Ok(
@@ -428,6 +430,9 @@ pub(super) fn finish_turn(tx: &Transaction<'_>, req: &Value) -> Result<Value> {
     // The host can finish after a project replacement, edit or model switch.
     // Recheck in the same transaction that publishes the reply.
     if reply["status"] == "generating" && reason.is_null() {
+        if conversation::check_origin(tx, &reply).is_err() {
+            reason = json!("device_not_authorized");
+        }
         let version = tx.query_row(
             "SELECT version FROM secretary_service WHERE slot=1",
             [],
@@ -475,6 +480,18 @@ fn excerpt(text: &str) -> String {
     text.chars().take(360).collect()
 }
 
+fn message_excerpt(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
+    let body = stored_json(r.get(3)?)?;
+    let text = ["text", "summary", "goal", "action"]
+        .iter()
+        .find_map(|k| body[*k].as_str())
+        .unwrap_or_default();
+    Ok(
+        json!({"message_id":r.get::<_,i64>(0)?,"origin":r.get::<_,String>(1)?,
+        "kind":r.get::<_,String>(2)?,"text":excerpt(text)}),
+    )
+}
+
 fn push_with_budget(output: &mut Value, key: &str, v: Value, budget: usize) -> bool {
     if output.to_string().len() + v.to_string().len() + 1 > budget {
         return false;
@@ -492,6 +509,34 @@ pub(super) fn context(db: &Connection, req: &Value) -> Result<Value> {
     ctx["open"] = json!([]);
     ctx["recent"] = json!([]);
     ctx["orders"] = json!([]);
+    if !req["reply_to"].is_null() {
+        // A quoted message can be much older than the recent window.
+        let mut quote = db
+            .query_row(
+                "SELECT seq,origin,kind,body FROM secretary_messages m WHERE uid IS ?1
+             AND project IS ?2 AND seq=?3 AND (NOT ?4 OR NOT EXISTS(
+               SELECT 1 FROM conversation_private x WHERE x.op=m.op))",
+                params![
+                    uid,
+                    req["project"].as_str(),
+                    req["reply_to"].as_i64(),
+                    req["_shared"] == true
+                ],
+                message_excerpt,
+            )
+            .optional()?
+            .ok_or_else(|| Error::Request("matter_outside_context".into()))?;
+        // JSON escaping can expand a single character to six bytes.
+        if quote.to_string().len() + ctx.to_string().len() + 80 > budget {
+            quote["text"] = json!(quote["text"]
+                .as_str()
+                .unwrap_or_default()
+                .chars()
+                .take(128)
+                .collect::<String>());
+        }
+        ctx["quoted"] = quote;
+    }
     let mut stmt = db.prepare(
         "SELECT id,revision,goal,state,next_action,due_ms,source_seq,order_id
             FROM secretary_matters WHERE uid IS ?1 AND project IS ?3 AND state NOT IN ('done','cancelled')
@@ -513,20 +558,14 @@ pub(super) fn context(db: &Connection, req: &Value) -> Result<Value> {
     if req["matter_id"].is_string() && !tasks.iter().any(|t| t["matter_id"] == req["matter_id"]) {
         return invalid("matter_outside_context");
     }
-    let mut stmt=db.prepare("SELECT seq,origin,kind,body FROM secretary_messages WHERE uid IS ? AND project IS ? AND
+    let mut stmt=db.prepare("SELECT seq,origin,kind,body FROM secretary_messages m WHERE uid IS ? AND project IS ? AND
+        (NOT ? OR NOT EXISTS(SELECT 1 FROM conversation_private x WHERE x.op=m.op)) AND
         (origin='user' OR kind IN ('reply','report','blocked','accepted','failed')) ORDER BY seq DESC LIMIT 12")?;
     let recent = stmt
-        .query_map(params![uid, req["project"].as_str()], |r| {
-            let body = stored_json(r.get(3)?)?;
-            let text = body["text"]
-                .as_str()
-                .or_else(|| body["summary"].as_str())
-                .unwrap_or("");
-            Ok(
-                json!({"message_id":r.get::<_,i64>(0)?,"origin":r.get::<_,String>(1)?,
-                  "kind":r.get::<_,String>(2)?,"text":excerpt(text)}),
-            )
-        })?
+        .query_map(
+            params![uid, req["project"].as_str(), req["_shared"] == true],
+            message_excerpt,
+        )?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let mut orders = Vec::new();
     if let Some(p) = req["project"].as_str() {

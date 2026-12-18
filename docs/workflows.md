@@ -212,7 +212,7 @@ mpa_project director '{"action":"dismiss","epoch":1}'
 
 L0 只记录判断，L1 默认等待确认。L2 只允许在授权项目内移动已就绪工单。任免会撤销旧任期的待批提案。`watch:true` 在阻塞情况变化时请求分析。L3 可单独委托限定范围的跨项目修复目标，默认关闭。
 
-网页通过同一守护进程的 `/desk` 接入。先在服务端生成限项目的设备令牌。令牌仅返回一次，请通过私密渠道传递。设备只能收件、询问秘书和决定本项目提案，不能获取完整管理权限。
+网页通过同一守护进程的 `/desk` 接入。默认使用[项目对话](conversation.zh-CN.md)，对应 `mpa_project conversation JSON`。以下旧接口需要选择「旧版提案」，并先在服务端生成限项目的提案令牌。令牌仅返回一次，请通过私密渠道传递。设备只能收件、询问秘书和决定本项目提案，不能获取完整管理权限。
 
 ```bash
 mpa_project director '{"action":"pair","project":"demo","label":"laptop"}'
