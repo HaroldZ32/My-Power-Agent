@@ -2,10 +2,16 @@
 //! claims and external issue fences are serialized by the mailbox actor.
 use super::*;
 use crate::delivery::{Event, Report};
+mod ledger;
 mod steps;
 pub(super) use steps::{execute, next, recover};
 
 pub(in crate::store) fn initialize_deliveries(db: &mut Connection) -> rusqlite::Result<()> {
+    initialize_orders(db)?;
+    ledger::initialize(db)
+}
+
+fn initialize_orders(db: &mut Connection) -> rusqlite::Result<()> {
     if database::has_table(db, "delivery_orders")? {
         return Ok(());
     }
@@ -89,7 +95,7 @@ fn save(db: &Connection, order: &mut Value, actor: &str, event: &str) -> Result<
     }
     db.execute("INSERT INTO delivery_events(uid,id,operation_id,actor,event,record,created_ms) VALUES(?,?,?,?,?,?,?)",
         params![uid,id,field(order,"operation_id")?,actor,event,body,now_ms()])?;
-    Ok(())
+    ledger::sync(db, order)
 }
 
 pub(super) fn brief(db: &Connection, uid: &str) -> Result<Value> {
@@ -112,6 +118,8 @@ pub(super) fn read(db: &Connection, uid: &str, r: &Value) -> Result<Value> {
     }
     let after = r["after"].as_i64().unwrap_or(0);
     match field(r, "action")? {
+        "delivery.steps" => ledger::steps(db, uid, field(r, "id")?),
+        "delivery.baselines" => ledger::baselines(db, uid, after),
         "delivery.list" => {
             let mut s=db.prepare("SELECT rowid,body FROM delivery_orders WHERE uid=? AND rowid>? ORDER BY rowid LIMIT 32")?;
             let rows = s
@@ -193,7 +201,7 @@ fn create(
         return invalid("invalid_member");
     }
     let method = field(r, "method")?;
-    let (destination, actions, baseline) = crate::delivery::spec(r).map_err(Error::Request)?;
+    let (destination, actions, mut baseline) = crate::delivery::spec(r).map_err(Error::Request)?;
     if r.get("actions").is_some() && r["actions"] != actions {
         return invalid("invalid_delivery_actions");
     }
@@ -204,6 +212,9 @@ fn create(
         "approved_revision":approved["revision"],"order_id":approved["order_id"],"integration_id":approved["integration_id"],
         "acceptance":approved["acceptance"],"verification_run":approved["verification"]["run"]});
     let id = format!("D-{}", mint_random_hex(16)?);
+    if method == "git" {
+        ledger::bind(db, &uid, &id, &mut baseline)?;
+    }
     let mut order = json!({"id":id,"uid":uid,"project":p.name,"requested_by":actor,
         "original_leader":leader,"leader":leader,"executor":executor,"source":source,
         "operation_id":mint_random_hex(16)?,"attempt":0,"method":method,"destination":destination,

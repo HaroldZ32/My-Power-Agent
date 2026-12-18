@@ -74,7 +74,7 @@ fn original(p: &ProjectRecord) -> Result<Repo> {
     Ok(repo)
 }
 
-fn no_linked_checkouts(repo: &Repo) -> Result<()> {
+pub(crate) fn no_linked_checkouts(repo: &Repo) -> Result<()> {
     let worktrees = Path::new(repo.path()?).join("worktrees");
     match fs::read_dir(worktrees) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -89,7 +89,7 @@ fn no_linked_checkouts(repo: &Repo) -> Result<()> {
     }
 }
 
-async fn symref(repo: &Repo, name: &str) -> Result<Option<String>> {
+pub(crate) async fn symref(repo: &Repo, name: &str) -> Result<Option<String>> {
     let out = repo
         .run(&["symbolic-ref", "--quiet", "--no-recurse", name])
         .await?;
@@ -106,7 +106,7 @@ async fn symref(repo: &Repo, name: &str) -> Result<Option<String>> {
 }
 
 // show-ref --verify never falls back to shorthand, tags or a revision expression.
-async fn commit(repo: &Repo, name: &str) -> Result<Option<String>> {
+pub(crate) async fn commit(repo: &Repo, name: &str) -> Result<Option<String>> {
     if symref(repo, name).await?.is_some() {
         return Err("git_symbolic_branch");
     }
@@ -250,7 +250,7 @@ impl Drop for Scratch {
 // index-pack checks links from the incoming pack. Also walk through existing
 // trees, since a missing blob deeper in a reused tree is not a link in the pack.
 // --quiet keeps this check bounded in memory even for large trees.
-async fn require_history(repo: &Repo, tip: &str) -> Result<()> {
+pub(crate) async fn require_history(repo: &Repo, tip: &str) -> Result<()> {
     if !repo
         .run(&[
             "rev-list",

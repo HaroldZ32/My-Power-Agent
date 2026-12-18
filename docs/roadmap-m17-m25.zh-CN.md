@@ -2,7 +2,7 @@
 
 **从一句交办到可验证的工程交付**
 
-M17、[M18 本机直办](secretary.zh-CN.md)、[M19 长期交办](secretary.zh-CN.md#长期交办与提醒)、[M20 对话、配置与网页](conversation.zh-CN.md)和 M25.1 已有实现，M21 已接入[本机快照、新项目导入、旧 Hub 迁移与恢复](snapshots.zh-CN.md)，M22 已接入[一次性工作区](snapshots.zh-CN.md#一次性工作区)，M23 已支持[组合候选、冲突工单、联合验证和正式版本](snapshots.zh-CN.md#联合验证和正式版本)，M24 已接入[本机目录和源码包交付](delivery.zh-CN.md)。其余内容仍为设计提案。本文接续 [M4–M9](roadmap.zh-CN.md) 和 [M10–M16](roadmap-m10-m16.zh-CN.md)。编号表示能力和依赖关系，未绑定发布日期。具体改动、测试与回退见 [实施 PLAN](plan-m17-m25.zh-CN.md)。当前可用功能见[工单使用指南](workflows.md)。
+M17、[M18 本机直办](secretary.zh-CN.md)、[M19 长期交办](secretary.zh-CN.md#长期交办与提醒)、[M20 对话、配置与网页](conversation.zh-CN.md)和 M25.1 已有实现，M21 已接入[本机快照、新项目导入、旧 Hub 迁移与恢复](snapshots.zh-CN.md)，M22 已接入[一次性工作区](snapshots.zh-CN.md#一次性工作区)，M23 已支持[组合候选、冲突工单、联合验证和正式版本](snapshots.zh-CN.md#联合验证和正式版本)，M24 已接入[本机目录、源码包和 Git 新分支交付](delivery.zh-CN.md)。其余内容仍为设计提案。本文接续 [M4–M9](roadmap.zh-CN.md) 和 [M10–M16](roadmap-m10-m16.zh-CN.md)。编号表示能力和依赖关系，未绑定发布日期。具体改动、测试与回退见 [实施 PLAN](plan-m17-m25.zh-CN.md)。当前可用功能见[工单使用指南](workflows.md)。
 
 ## 用户最终能做什么
 

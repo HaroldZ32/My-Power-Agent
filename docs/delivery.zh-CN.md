@@ -55,12 +55,58 @@ delivery_work "$execute" | jq '{state,receipt,reason}'
 delivery_work "$(jq -c '.+{action:"delivery.verify"}' <<<"$base")"
 ```
 
+## 创建本机 Git 交付分支
+
+用 `method:"git"` 向本机已有的裸仓库创建一个新分支。唯一可授权的动作是 `create_branch`。目标引用必须不存在，预览的 `expected_old` 为 `null`。选定一个已知的项目版本作为外部基线，服务会核对对应快照与外部提交的文件树。不能把当前工作区内容当作基线。请使用同一用户控制、无链接工作树的完整裸仓库，避免在交付期间替换仓库目录或更改仓库配置。适配器不会执行目标的钩子、检出、使用外部对象池或连接远端。
+
+下面沿用前面的 `delivery_work` 函数。示例仓库是当前目录下的 `out.git`，`develop` 指向导入版本 1 对应的提交。要交付的版本 2 已经正式验收。先核对这两个版本和预期的完整提交号，再用新的请求 ID 建单。
+
+```bash
+repo="$(pwd -P)/out.git"
+old=$(git --git-dir="$repo" show-ref --verify --hash refs/heads/develop)
+board=$(delivery_work '{"action":"list"}')
+source_v=$(delivery_work '{"action":"version.get","revision":2}')
+external_v=$(delivery_work '{"action":"version.get","revision":1}')
+proposal=$(jq -enc --argjson b "$board" --argjson v "$source_v" --argjson prior "$external_v" \
+  --arg repo "$repo" --arg old "$old" '
+  select($v.approved_revision and $v.uid==$b.instance and $prior.uid==$b.instance) |
+  {action:"delivery.create",method:"git",request_id:"demo-git-v2-1",
+   expected_instance:$b.instance,version:$b.version,revision:$v.revision,snapshot_id:$v.snapshot_id,
+   acceptance:"交到新的 delivery/v2 分支，保留 develop",
+   destination:{repository:$repo,base_ref:"refs/heads/develop",target_ref:"refs/heads/delivery/v2"},
+   baseline:{revision:$prior.revision,snapshot_id:$prior.snapshot_id,commit:$old}}')
+order=$(delivery_work "$proposal")
+base=$(jq -c '{id,serial,operation_id,expected_instance:.uid}' <<<"$order")
+preview=$(delivery_work "$(jq -c '.+{action:"delivery.preview"}' <<<"$base")")
+jq '{source,actions,plan,digest}' <<<"$preview"
+delivery_work "$(jq -c '.+{action:"delivery.changes"}' <<<"$base")"
+```
+
+- 核对 `plan.repository_id`、基线和目标引用、父提交 `base_commit`、拟创建的 `commit`、Git 树 `tree` 和快照根摘要 `digest`。预览最多列 128 项且路径合计不超过 8 KiB。完整差异用 `delivery.changes` 分页查看，传上页的 `next` 作为下一页的 `offset`。每项包括变更前后的类型和摘要或链接内容，`null` 表示该侧不存在。路径清单的摘要应与 `plan.changes_sha256` 相符。
+- 同一仓库的写入依次执行，不同仓库可以并行。轮到当前交付时，重新核对基线、目的地和授权，再从隔离仓库传入增量对象。Git 在同一笔引用事务中核对基线提交和目标不存在。最终写引用前再检查授权。撤权或争用失败时可能已经安装尚未被引用的对象。不会重写已有分支，也不接触用户工作区和暂存区。
+- 保留外部基线中原本就有的排除项。若实际 Git 差异会改动这些文件、存在不支持的子模块、快照含 Git 常规检出无法表达的空目录，或没有可提交的差异，则停止。要完整保留空目录可选目录或源码包。工单、模型提示和 JSON 请求均不能提供 Git 凭据。
+- 选择以下命令即表示许可创建这一条本机分支。示例使用 15 分钟有效期。开启自动调度时可省略显式执行，按工单状态查看结果。
+
+```bash
+grant=$(jq -c --argjson p "$preview" '
+  .+{action:"delivery.authorize",request_id:"demo-git-grant-1",version:$p.version,
+     digest:$p.digest,actions:$p.actions,expires_ms:((now+900)*1000|floor)}' <<<"$base")
+queued=$(delivery_work "$grant")
+execute=$(jq -c '{action:"delivery.execute",expected_instance:.uid,id,operation_id,serial}' <<<"$queued")
+delivery_work "$execute" | jq '{state,receipt,reason}'
+delivery_work "$(jq -c '.+{action:"delivery.steps"}' <<<"$base")"
+delivery_work '{"action":"delivery.baselines"}'
+```
+
+`delivery.steps` 列出该单的动作、操作 ID、尝试次数、状态和回执。核对已发出的分支更新时，服务要求同一仓库、目标引用、确切提交、父提交、内容和最新引用日志中的原操作标志都匹配。手动重建相同的提交无法补签。缺少日志时保留待核对状态。已核准的外部基线和已确认的输出会追加到 `delivery.baselines`，按项目实例分页，下一页传 `after` 等于上一页的 `cursor`。每次新交付仍需按目标核准。
+
 ## 核验和恢复
 
 | 状态 | 处理 |
 |---|---|
 | `WAITING_APPROVAL` | 尚未授权，重新预览并核对范围 |
 | `QUEUED`、`PREPARING` | 已授权或正在准备。领取、创建临时产物及正式发出操作之前分别重查权限 |
+| `DRIFTED` | Git 基线已变化，`observed_commit` 记录读到的提交，原授权不能直接重试。应重新集成和验证后再批准新来源 |
 | `FAILED` | 确认操作未生效。排除故障后在有效授权内用 `delivery.retry`，复用操作 ID 并递增尝试次数。父目录身份改变或授权到期时需重新核准 |
 | `ISSUED`、`UNCERTAIN` | 已发出或结果待核对。先查 `delivery.verify`。使用 `delivery.reconcile` 复核并补记原操作，证据不足则保留现场。禁止再次发送、改派或强制删除项目 |
 | `REVOKED`、`CANCELLED` | 尚未发出的操作失去授权。前者可重新核准，后者已关闭 |
@@ -85,3 +131,9 @@ delivery_work "$(jq -c '.+{action:"delivery.verify"}' <<<"$base")"
 本机 HTTP 演练向五个新路径发起 60 次并发执行请求，涉及 15 份授权。五次发布成功，其余十单明确失败，目标文件内容完整。受限对话设备无法进入管理接口，授权过期后执行被拒绝。构造数据和故障注入见[交付测试](../tests/delivery.rs)和[存储预检测试](../tests/storage_preflight.rs)。
 
 在 Linux、NVMe 和 ext4 上用同一批一万个小文件和 8 MiB 二进制样本跑完 11 次 Run、五步组合和独立验证。在版本 3 生效后导出已验收的版本 2，共 10,105 个清单项。目录逐文件串行写入并刷盘的一次测量为 40.83 秒，复用快照还原的并发限制后为 4.50 秒。后一次演练中，包大小为 18,683,904 字节，导出用时 0.26 秒。两种产物均经独立读取和根摘要复算，重放返回原回执。时间不含预览和授权，受本机负载影响。
+
+[Git 出口测试](../tests/delivery/git.rs)覆盖 SHA-1、SHA-256、并发争用、符号引用、二进制、执行位、软链接、基线和仓库身份变化。六个目标分支同时交付到同一仓库，关闭 Git 自带的锁等待仍能全部完成。另在临时裸库的 Git 引用事务准备后撤权，分支未创建。等待该仓库的另一单也被撤权，目标中没有它的提交对象。另一仓库在等待期间成功交付。在真正写入前后分别终止测试守护进程，确认前者可沿用操作 ID 重试，后者按原引用和日志补记。丢弃 Git 提交确认响应时，程序核验目标后返回成功。升级自写入版本 14 的排队和已确认动作保留原状态。
+
+复用上面的一万个文件与 8 MiB 样本，在原空目录显式放入空的 `.keep` 后建立基线，修改三个文件，按已批准的版本 2 生成 SHA-256 仓库中的新分支。实际差异仅含这三个路径。独立解包后根摘要吻合。一次测量中预览和授权共 3.99 秒、执行 2.61 秒、复核 0.64 秒。
+
+三个项目共用九个席位，重启时中断一次运行，核对保留现场后用原工单重试。九次晋升后，向三个临时裸库并发交付 27 个分支。模拟九份回执未入库，停止进程再启动，发起 54 次并发核对。每个分支只有一次引用更新，父提交、内容、操作标志和 30 条基线映射均吻合。另用 15 份授权并发争用五个目标引用，60 次 HTTP 请求最终只产生五条新分支。

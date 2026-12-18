@@ -122,6 +122,8 @@ impl Repo {
                 "-c",
                 "commit.gpgsign=false",
                 "-c",
+                "log.showSignature=false",
+                "-c",
                 "gc.auto=0",
                 "-c",
                 "maintenance.auto=false",
@@ -279,7 +281,7 @@ impl Repo {
 
     /// Git holds the verified refs until commit or EOF. On cancellation the
     /// pipe closes and update-ref rolls back instead of leaving lock files.
-    pub(super) async fn lock(&self, changes: &str, reason: &str) -> Result<Transaction> {
+    pub(crate) async fn lock(&self, changes: &str, reason: &str) -> Result<Transaction> {
         let mut child = self
             .command(&[
                 "update-ref",
@@ -315,7 +317,7 @@ impl Repo {
     }
 }
 
-pub(super) struct Transaction(Child);
+pub(crate) struct Transaction(Child);
 impl Transaction {
     pub async fn abort(self) -> Result<()> {
         self.finish(b"abort\n", b"abort: ok\n").await
