@@ -37,10 +37,15 @@ libc = "0.2"
 ratatui = { version = "0.30", default-features = false, features = ["crossterm", "layout-cache", "unstable-rendered-line-info"] }
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "http2"] }
 rusqlite = { version = "0.41.1", features = ["bundled"] }
+rustix = { version = "1.1.6", features = ["fs", "process"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 subtle = "2"
+tempfile = "3.27.0"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "io-std", "sync", "signal", "time", "process"] }
+tokio-util = { version = "0.7", features = ["io-util"] }
 tower = { version = "0.5", features = ["util"] }
 tower-http = { version = "0.6", features = ["cors"] }
+unicase = "2.9.0"
+unicode-normalization = "0.1.26"

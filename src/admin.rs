@@ -320,6 +320,7 @@ fn build_router_inner(
         // Control plane: Projects
         .route("/api/v1/director", post(director_request))
         .route("/api/v1/secretary",post(secretary_request))
+        .route("/api/v1/snapshots",post(snapshot_request))
         .route("/api/v1/conversation",post(conversation::request))
         .route("/api/v1/conversation/events",get(conversation::events))
         .route("/api/v1/projects", get(list_projects).post(create_project))
@@ -1194,6 +1195,17 @@ async fn create_project(
 
 #[derive(Clone)]
 struct Device(String);
+
+async fn snapshot_request(
+    State(state): State<AdminState>,
+    Json(request): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    if state.bearer_token.is_some() {
+        return Err(ControlError::Invalid("local_snapshots_only".into()).into());
+    }
+    let result = require_control(&state)?.snapshot_request(request).await?;
+    Ok(Json(with_ok(result)))
+}
 
 async fn secretary_request(
     State(state): State<AdminState>,

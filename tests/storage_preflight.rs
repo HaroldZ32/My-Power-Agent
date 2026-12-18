@@ -7,10 +7,17 @@ use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
 const BIN: &str = env!("CARGO_BIN_EXE_agent-channel");
-const CURRENT_WRITER: i64 = 6;
+const CURRENT_WRITER: i64 = 7;
 
 fn previous_writer(db: &Connection, version: i64) {
     assert!((1..CURRENT_WRITER).contains(&version));
+    if version < 7 {
+        db.execute_batch(
+            "DROP TABLE snapshot_mappings; DROP TABLE snapshot_pins;
+            DROP TABLE snapshots; DROP TABLE snapshot_operations;",
+        )
+        .unwrap();
+    }
     if version < 6 {
         db.execute_batch("DROP TABLE conversation_devices; DROP VIEW conversation_private;")
             .unwrap();
@@ -626,6 +633,40 @@ fn conversation_migration_keeps_legacy_tokens_separate_after_interruption() {
         "legacy"
     );
     db.execute("DROP VIEW conversation_private", []).unwrap();
+    drop(db);
+    let before = f.snapshot();
+    assert!(!f.run("storage-migrate").status.success());
+    assert!(before == f.snapshot());
+}
+
+#[test]
+fn snapshot_migration_is_atomic_and_refuses_partial_state() {
+    let f = Fixture::new();
+    f.report("storage-migrate");
+    let db = Connection::open(&f.mailbox).unwrap();
+    previous_writer(&db, 6);
+    db.execute_batch("CREATE TRIGGER stop_snapshots BEFORE UPDATE OF min_writer ON mpa_format WHEN new.min_writer=7
+        BEGIN SELECT RAISE(ABORT,'test interrupted'); END;").unwrap();
+    drop(db);
+    assert!(!f.run("storage-migrate").status.success());
+    let db = Connection::open(&f.mailbox).unwrap();
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM sqlite_schema WHERE name GLOB 'snapshot*'",
+            [],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        0
+    );
+    db.execute("DROP TRIGGER stop_snapshots", []).unwrap();
+    drop(db);
+    assert_eq!(
+        f.report("storage-migrate")["databases"][0]["min_writer"],
+        CURRENT_WRITER
+    );
+    let db = Connection::open(&f.mailbox).unwrap();
+    db.execute("DROP TABLE snapshot_pins", []).unwrap();
     drop(db);
     let before = f.snapshot();
     assert!(!f.run("storage-migrate").status.success());

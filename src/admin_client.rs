@@ -814,6 +814,11 @@ impl AdminClient {
         self.request_json(Method::POST, "/api/v1/director", Some(request))
             .await
     }
+    pub async fn snapshots(&self, request: Value) -> Result<Value, String> {
+        self.request_json(Method::POST, "/api/v1/snapshots", Some(request))
+            .await
+    }
+
     pub async fn secretary(&self, request: Value) -> Result<Value, String> {
         self.request_json(Method::POST, "/api/v1/secretary", Some(request))
             .await

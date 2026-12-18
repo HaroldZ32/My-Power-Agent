@@ -185,6 +185,16 @@ impl Report {
         }
         for (key, table, sql) in [
             (
+                "snapshots",
+                "snapshot_operations",
+                "SELECT count(*) FROM snapshot_operations WHERE state='available'",
+            ),
+            (
+                "snapshot_attention",
+                "snapshot_operations",
+                "SELECT count(*) FROM snapshot_operations WHERE state IN ('writing','quarantined','collecting')",
+            ),
+            (
                 "git_operations",
                 "git_operations",
                 "SELECT count(*) FROM git_operations",

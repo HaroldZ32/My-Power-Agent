@@ -1,0 +1,79 @@
+//! Project-local immutable snapshots. The control plane handles bytes, while
+//! the mailbox actor owns intents, immutable records and all mutable bindings.
+mod git;
+mod service;
+mod tree;
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+pub(crate) const FORMAT: &str = "mpa-tree-v1-sha256";
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Snapshot {
+    pub id: String,
+    pub uid: String,
+    pub format: String,
+    pub root: String,
+    pub parents: Vec<String>,
+    pub purpose: String,
+    pub source: Source,
+    pub created_ms: i64,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct Source {
+    pub order_id: Option<String>,
+    pub order_version: Option<u64>,
+    pub run: Option<String>,
+    pub evidence: Value,
+    pub external: Option<External>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct External {
+    pub kind: String,
+    pub identity: String,
+    pub path: String,
+    pub version: String,
+}
+
+/// Internal commands are constructed exclusively by the control plane.
+/// The wire protocol has no equivalent of Reserve, Publish, or Collected.
+#[derive(Clone, Debug)]
+pub struct Ledger {
+    pub(crate) project: String,
+    pub(crate) uid: String,
+    pub(crate) op: Op,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum Op {
+    Scope,
+    Unfinished,
+    Record(String),
+    Recall {
+        key: String,
+        input: String,
+    },
+    Reserve {
+        key: String,
+        input: String,
+        snapshot: Box<Snapshot>,
+    },
+    Publish(String),
+    Quarantine(String),
+    List {
+        after: String,
+    },
+    Pin {
+        id: String,
+        retain: bool,
+    },
+    PreviewGc,
+    Collect(String),
+    Collected(Vec<String>),
+}

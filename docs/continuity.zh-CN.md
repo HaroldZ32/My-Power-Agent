@@ -17,8 +17,8 @@
 
 | 实际位置 | 需要保留的内容 | 如何定位 |
 |---|---|---|
-| [守护进程状态目录](../src/main.rs) | `mailbox.sqlite3` 内的身份、任职、消息、工单、Run、审批、项目知识与依赖关系、建项与 Git 操作记录，以及相关配置 | 以运行中服务的 `--state-dir` 为准。核对客户端使用的 `AGENT_CHANNEL_STATE_DIR` |
-| [托管数据目录](../src/orchestrator/mod.rs) | `workspaces/<project>/hub.git`、各 Agent 的工作区、本地分支、未同步提交及未提交改动 | `--data-dir`、`MPA_DATA_DIR` 或实际默认目录 |
+| [守护进程状态目录](../src/main.rs) | `mailbox.sqlite3` 内的身份、任职、消息、工单、Run、审批、项目知识与依赖关系、建项与 Git 操作记录、快照意图及保留关系，以及相关配置 | 以运行中服务的 `--state-dir` 为准。核对客户端使用的 `AGENT_CHANNEL_STATE_DIR` |
+| [托管数据目录](../src/orchestrator/mod.rs) | `workspaces/<project>/hub.git`、[私有快照库](snapshots.zh-CN.md) `snapshots/<uid>.git`、各 Agent 的工作区、本地分支、未同步提交及未提交改动 | `--data-dir`、`MPA_DATA_DIR` 或实际默认目录 |
 | [记忆目录](memory-api.md#storage-layout-outside-project-workspace) | 共享库、Agent 私有库、技能和[按项目实例隔离的工作记忆](../src/memory/service/work.rs) | `--memory-dir`、`AGENT_MEMORY_DIR`、`storage.data_dir` 或实际默认目录 |
 
 ## 秘书如何接续对话与事务

@@ -6,6 +6,7 @@ mod director;
 pub mod memory;
 pub mod orchestrator;
 pub mod secretary;
+mod snapshot;
 pub mod storage;
 pub mod store;
 pub mod tui;

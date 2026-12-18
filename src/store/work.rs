@@ -7,10 +7,13 @@ mod knowledge;
 pub(super) use knowledge::flush_index;
 mod relation;
 mod secretary;
+mod snapshots;
 pub(super) use secretary::{initialize_secretary, secretary_id};
+pub(super) use snapshots::initialize_snapshots;
 
 #[derive(Debug, Clone)]
 pub enum WorkCommand {
+    Snapshot(Box<crate::snapshot::Ledger>),
     Secretary {
         request: Value,
     },
@@ -1138,6 +1141,7 @@ impl Store {
 
     pub(super) fn work_control(&mut self, command: WorkCommand) -> Result<ControlOutcome> {
         match command {
+            WorkCommand::Snapshot(cmd) => self.snapshot_command(*cmd),
             WorkCommand::Secretary { request } => self.secretary(&request),
             WorkCommand::Conversation { request, device } => {
                 self.conversation(request, device.as_deref())

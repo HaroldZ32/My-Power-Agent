@@ -598,6 +598,10 @@ async fn serve(
     ))));
 
     let (admin_shutdown_tx, admin_shutdown_rx) = watch::channel(false);
+    let snapshot_notice = match control_plane.recover_snapshots().await? {
+        0 => String::new(),
+        n => format!(", snapshot_attention={n}"),
+    };
     control_plane.recover_secretary().await?;
     control_plane.attach_exec_manager(exec_manager.clone());
     control_plane.start_runtime(admin_shutdown_rx.clone());
@@ -644,7 +648,7 @@ async fn serve(
     let resolved_mem_dir = memory.resolved_memory_dir().await;
     if let Some((_, ref bound_addr)) = admin_http_task {
         eprintln!(
-            "Listening on {} (admin_sock={}, exec_sock={}, memory_dir={}, admin_http=http://{bound_addr}, admin_token={})",
+            "Listening on {} (admin_sock={}, exec_sock={}, memory_dir={}, admin_http=http://{bound_addr}, admin_token={}{snapshot_notice})",
             path.display(),
             admin_sock_path.display(),
             exec_sock_path.display(),
@@ -653,7 +657,7 @@ async fn serve(
         );
     } else {
         eprintln!(
-            "Listening on {} (admin_sock={}, exec_sock={}, memory_dir={})",
+            "Listening on {} (admin_sock={}, exec_sock={}, memory_dir={}{snapshot_notice})",
             path.display(),
             admin_sock_path.display(),
             exec_sock_path.display(),

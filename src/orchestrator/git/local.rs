@@ -15,7 +15,7 @@ const LIMIT: Duration = Duration::from_secs(60);
 const IO: &str = "git_delivery_io";
 const TIMEOUT: &str = "git_delivery_timeout";
 
-pub(super) struct Repo {
+pub(crate) struct Repo {
     dir: Arc<File>,
     path: PathBuf,
     pub id: String,
@@ -137,7 +137,7 @@ impl Repo {
         cmd
     }
 
-    fn command(&self, args: &[&str]) -> Command {
+    pub(crate) fn command(&self, args: &[&str]) -> Command {
         let mut cmd = self.base();
         cmd.arg("--git-dir=.").args(args);
         cmd
@@ -279,7 +279,7 @@ impl Repo {
 
     /// Git holds the verified refs until commit or EOF. On cancellation the
     /// pipe closes and update-ref rolls back instead of leaving lock files.
-    pub async fn lock(&self, changes: &str, reason: &str) -> Result<Transaction> {
+    pub(super) async fn lock(&self, changes: &str, reason: &str) -> Result<Transaction> {
         let mut child = self
             .command(&[
                 "update-ref",
