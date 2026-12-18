@@ -126,6 +126,12 @@ mpa_project apply --name demo --operation-id "$op" --status
 
 管理客户端向 `/api/v1/projects/{name}/git-operations` 发送 POST 请求，使用 `action=prepare` 和 `request_id`、`branch`、`target_ref`、`operation`（`create_branch` 或 `merge`）。其余动作 `approve`、`execute`、`status`、`revoke` 都需 `operation_id`，只有 `approve` 还要 `digest`。`action=in_flight` 可列出尚未核销的预占和待核对操作。限定项目的配对设备和 Agent 无权调用这个管理入口。每次写入只使用该操作自己的批准。
 
+### 在工单历史中核对操作
+
+用 `mpa_project work --name demo '{"action":"history","after":0}'` 查看本项目的 `project.import` 和 `git.apply` 记录。前者来自带请求 ID 的建项，后者来自已确认成功的回写。返回的 `response` 与原回执相同。重复查询、重发或补收尾不会再添一条。回执登记不改变工单状态或看板版本。
+
+`git.apply` 的 `matching_runs` 只列出本项目中记录了相同来源提交的已结束 Run 和工单 ID，最多返回最近 50 个，超出时 `matching_runs_truncated` 为真。这个列表便于查证提交来源。工单验收结果和用户授权分别以工单状态、审批记录为准。
+
 ## 工单操作
 
 `mpa_project work --name demo JSON` 等价于向 `/api/v1/projects/demo/work` 发 POST 请求。写入传入列表顶部的 `version` 和自己生成的唯一 `request_id`。领取和收尾也会变更版本。断线时原样重试，改动请求内容要换 ID。遇到 `stale_work_version` 时先刷新并核对目标。保留前缀 `internal:` 供守护进程使用。

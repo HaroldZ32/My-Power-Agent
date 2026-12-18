@@ -84,6 +84,15 @@ pub fn validate_project_name(name: &str) -> Result<()> {
     Ok(())
 }
 
+// Existing work orders and proposals compare their JSON, while bound
+// operations persist a digest of the normalized parameters.
+fn check_request_match<T: PartialEq + ?Sized>(saved: &T, request: &T) -> Result<()> {
+    if saved != request {
+        return conflict("request_id_conflict");
+    }
+    Ok(())
+}
+
 fn validate_request_id(request: &str) -> Result<()> {
     if request.trim().is_empty() || request.len() > 128 || request.chars().any(char::is_control) {
         return invalid("invalid_request_id");

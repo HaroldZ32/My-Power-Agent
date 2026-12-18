@@ -111,9 +111,7 @@ fn lookup(db: &Connection, r: &ImportRequest) -> Result<Option<Value>> {
         )
         .optional()?;
     if let Some((id, hash)) = prior {
-        if hash != digest(r) {
-            return conflict("request_id_conflict");
-        }
+        check_request_match(&hash, &digest(r))?;
         return read(db, &id).map(Some);
     }
     available(db, &r.name, &r.location)?;
@@ -228,8 +226,14 @@ pub(super) fn execute(db: &mut Connection, cmd: ImportCommand) -> Result<Control
                 [name],
                 |r| r.get(0),
             )?;
-            let receipt = json!({"project_uid":uid,"operation_id":id,"source_commit":get("source_commit")?,
-                "source_id":get("source_id")?,"recorded_ms":now_ms()});
+            let receipt = work::record_receipt(
+                &tx,
+                name,
+                "project.import",
+                get("request_id")?,
+                json!({"project_uid":uid,"operation_id":id,"digest":get("digest")?,
+                    "source_commit":get("source_commit")?,"source_id":get("source_id")?}),
+            )?;
             outcome.value = json!({"state":"created","actor":"0","project":outcome.value,"operation_id":id,
                 "request_id":get("request_id")?,"digest":get("digest")?,"project_uid":uid,"receipt":receipt});
             outcome.events[0].payload["receipt"] = receipt;

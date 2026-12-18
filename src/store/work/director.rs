@@ -44,9 +44,7 @@ fn entry(
     let row=db.query_row("SELECT seq,input,reply,status FROM director_entries WHERE project=? AND author=? AND request_id=?",
         params![project,author,key],|r|Ok((r.get::<_,i64>(0)?,stored_json(r.get(1)?)?,stored_json(r.get(2)?)?,r.get::<_,String>(3)?))).optional()?;
     if let Some((seq, input, reply, status)) = row {
-        if input != *req {
-            return conflict("request_id_conflict");
-        }
+        check_request_match(&input, req)?;
         return Ok(Some(json!({"seq":seq,"reply":reply,"status":status})));
     }
     Ok(None)
