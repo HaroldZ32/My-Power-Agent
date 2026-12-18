@@ -369,3 +369,95 @@ fn doctor_storage_reads_offline_without_a_checkout_or_auto_launch() {
     );
     assert!(before == f.snapshot());
 }
+
+#[test]
+fn older_mailbox_is_upgraded_once_and_lost_delivery_records_block_reinitialization() {
+    let f = Fixture::new();
+    f.report("storage-migrate");
+    // Recreate the previous preflight-only version without a delivery table.
+    Connection::open(&f.mailbox)
+        .unwrap()
+        .execute_batch("DROP TABLE IF EXISTS project_imports; DROP TABLE IF EXISTS git_operations; UPDATE mpa_format SET min_writer=1;")
+        .unwrap();
+    let old = f.report("storage-check");
+    assert_eq!(old["databases"][0]["min_writer"], 1);
+    let upgraded = f.report("storage-migrate");
+    assert_eq!(upgraded["databases"][0]["min_writer"], 3);
+    assert_eq!(upgraded["databases"][0]["min_reader"], 1);
+    assert_eq!(upgraded, f.report("storage-migrate"));
+    Connection::open(&f.mailbox)
+        .unwrap()
+        .execute("DROP TABLE git_operations", [])
+        .unwrap();
+    let before = f.snapshot();
+    let out = f.run("storage-migrate");
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("unsupported_storage_format"));
+    assert!(before == f.snapshot());
+}
+
+#[test]
+fn resumable_imports_raise_the_mailbox_writer_and_preserve_outstanding_git_receipts() {
+    let f = Fixture::new();
+    f.report("storage-migrate");
+    let db = Connection::open(&f.mailbox).unwrap();
+    db.execute_batch(
+        "DROP TABLE IF EXISTS project_imports;
+         UPDATE mpa_format SET min_writer=2;
+         INSERT INTO git_operations(id,uid,actor,request_id,request_hash,repository,target_ref,
+             binding,digest,state,created_ms,issued_ms,candidate)
+         VALUES('example','app-instance','0','prior','hash','repo','refs/heads/delivery',
+             '{}','digest','issued',1,2,'tip');",
+    )
+    .unwrap();
+    drop(db);
+    let before = f.report("storage-check");
+    assert_eq!(before["counts"]["git_in_flight"], 1);
+    let after = f.report("storage-migrate");
+    assert_eq!(after["databases"][0]["min_writer"], 3);
+    assert_eq!(after["counts"], before["counts"]);
+    assert_eq!(after, f.report("storage-migrate"));
+    Connection::open(&f.mailbox)
+        .unwrap()
+        .execute("DROP TABLE project_imports", [])
+        .unwrap();
+    let broken = f.snapshot();
+    let err = f.run("storage-migrate");
+    assert!(!err.status.success());
+    assert!(String::from_utf8_lossy(&err.stderr).contains("unsupported_storage_format"));
+    assert!(f.snapshot() == broken);
+}
+
+#[test]
+fn separate_state_and_memory_roots_cannot_take_over_the_same_workspaces() {
+    use agent_channel::storage::StorageGuard;
+    let first = Fixture::new();
+    let mut second = Fixture::new();
+    second.data = first.data.clone();
+    Connection::open(&second.mailbox)
+        .unwrap()
+        .execute(
+            "UPDATE projects SET hub_git_path=?1",
+            [first.data.join("workspaces/app/hub.git").to_str().unwrap()],
+        )
+        .unwrap();
+    let owner =
+        StorageGuard::start(&first.state, Some(&first.data), Some(&first.memory), true).unwrap();
+    fs::write(second.state.join("channel.lock"), []).unwrap();
+    let before = second.snapshot();
+    for mode in ["storage-check", "storage-migrate", "serve"] {
+        let err = second.run(mode);
+        assert!(
+            !err.status.success() && String::from_utf8_lossy(&err.stderr).contains("storage_busy"),
+            "{mode} unexpectedly obtained shared workspaces: {}",
+            String::from_utf8_lossy(&err.stderr)
+        );
+        assert!(
+            before == second.snapshot(),
+            "{mode} changed a database before obtaining the lease"
+        );
+    }
+    drop(owner);
+    assert_eq!(second.report("storage-check")["writable"], true);
+    assert!(before == second.snapshot());
+}

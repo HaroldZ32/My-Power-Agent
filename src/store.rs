@@ -1,3 +1,7 @@
+mod git_operations;
+mod project_imports;
+pub use git_operations::GitCommand;
+pub use project_imports::{ImportCommand, ImportRequest};
 mod plan;
 mod work;
 pub use work::WorkCommand;
@@ -76,6 +80,22 @@ pub fn validate_ai_agent_id(id: &str) -> Result<()> {
 pub fn validate_project_name(name: &str) -> Result<()> {
     if crate::orchestrator::validate_project_segment(name).is_err() {
         return invalid("invalid_project_name");
+    }
+    Ok(())
+}
+
+// Existing work orders and proposals compare their JSON, while bound
+// operations persist a digest of the normalized parameters.
+fn check_request_match<T: PartialEq + ?Sized>(saved: &T, request: &T) -> Result<()> {
+    if saved != request {
+        return conflict("request_id_conflict");
+    }
+    Ok(())
+}
+
+fn validate_request_id(request: &str) -> Result<()> {
+    if request.trim().is_empty() || request.len() > 128 || request.chars().any(char::is_control) {
+        return invalid("invalid_request_id");
     }
     Ok(())
 }
@@ -309,6 +329,11 @@ impl ControlOutcome {
 
 #[derive(Debug, Clone)]
 pub enum ControlCommand {
+    ProjectImport(ImportCommand),
+    GitOperation {
+        project: String,
+        command: GitCommand,
+    },
     SpawnAgent {
         id: String,
         name: String,
@@ -894,6 +919,8 @@ impl Store {
         work::initialize(&db)?;
         queue::initialize(&mut db)?;
         database::finish(&db, Kind::Mailbox)?;
+        git_operations::initialize(&mut db)?;
+        project_imports::initialize(&mut db)?;
         Ok(Self {
             db,
             capacity,
@@ -2223,6 +2250,12 @@ impl Store {
 
     pub fn execute_control(&mut self, cmd: ControlCommand) -> Result<ControlOutcome> {
         match cmd {
+            ControlCommand::ProjectImport(command) => {
+                project_imports::execute(&mut self.db, command)
+            }
+            ControlCommand::GitOperation { project, command } => {
+                git_operations::execute(&mut self.db, project, command)
+            }
             ControlCommand::SpawnAgent {
                 id,
                 name,
@@ -2521,35 +2554,11 @@ impl Store {
                 location,
                 hub_git_path,
             } => {
-                validate_project_name(&name)?;
-                let now = now_ms();
                 let tx = self.db.transaction()?;
-                let exists: bool = tx.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM projects WHERE name = ?1)",
-                    [&name],
-                    |r| r.get(0),
-                )?;
-                if exists {
-                    return conflict("project_already_exists");
-                }
-                tx.execute(
-                    "INSERT INTO projects(name, location, hub_git_path, status, created_ms, updated_ms)
-                     VALUES (?1, ?2, ?3, 'active', ?4, ?4)",
-                    params![name, location, hub_git_path, now],
-                )?;
-                let proj = Self::query_project(&tx, &name)?
-                    .ok_or_else(|| Error::NotFound("project_not_found".into()))?;
+                project_imports::available(&tx, &name, &location)?;
+                let out = project_imports::insert_project(&tx, &name, &location, &hub_git_path)?;
                 tx.commit()?;
-                Ok(ControlOutcome {
-                    value: serde_json::to_value(&proj).unwrap_or(Value::Null),
-                    wake: None,
-                    events: vec![StoreEvent {
-                        project_name: name,
-                        kind: "project_created".into(),
-                        agent_id: None,
-                        payload: json!({ "location": location }),
-                    }],
-                })
+                Ok(out)
             }
             ControlCommand::GetProject { name } => {
                 validate_project_name(&name)?;
@@ -2716,6 +2725,7 @@ impl Store {
                 let tx = self.db.transaction()?;
                 let proj = Self::query_project(&tx, &project_name)?
                     .ok_or_else(|| Error::NotFound("project_not_found".into()))?;
+                git_operations::check_deletion(&tx, &project_name)?;
                 if tx.query_row(
                     "SELECT EXISTS(SELECT 1 FROM work_runs WHERE project=? AND ended_ms IS NULL)",
                     [&project_name],

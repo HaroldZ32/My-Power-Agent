@@ -737,6 +737,67 @@ fn log(
         params![project,actor,key,req.to_string(),res.to_string(),now_ms()])?;
     Ok(())
 }
+fn replay(
+    db: &Connection,
+    project: &str,
+    actor: &str,
+    key: &str,
+    req: &Value,
+) -> Result<Option<Value>> {
+    let prior: Option<(String, String)> = db
+        .query_row(
+            "SELECT request,response FROM work_log WHERE project=? AND actor=? AND request_id=?",
+            params![project, actor, key],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((before, response)) = prior else {
+        return Ok(None);
+    };
+    check_request_match(&decode::<Value>(before)?, req)?;
+    decode(response).map(Some)
+}
+
+/// Append the public receipt inside the operation's transaction. It is an
+/// audit entry only: no approval, order state, or board version is changed.
+pub(super) fn record_receipt(
+    db: &Connection,
+    project: &str,
+    action: &str,
+    request_id: &str,
+    mut receipt: Value,
+) -> Result<Value> {
+    let id = field(&receipt, "operation_id")?;
+    let key = format!("internal:receipt-{id}");
+    let request = json!({"action":action,"request_id":request_id,"operation_id":id,
+        "digest":receipt["digest"],"project_uid":receipt["project_uid"],
+        "source_commit":receipt["source_commit"],"commit":receipt["commit"]});
+    if let Some(previous) = replay(db, project, "0", &key, &request)? {
+        return Ok(previous);
+    }
+    if action == "git.apply" {
+        // Matching commits provide context only. Approval and acceptance
+        // remain independent. Never copy private Run output.
+        let mut stmt = db.prepare(
+            "SELECT id,order_id FROM work_runs
+             WHERE project=? AND ended_ms IS NOT NULL
+             AND CASE WHEN json_valid(result) THEN json_extract(result,'$.commit') END = ?
+             ORDER BY ended_ms DESC,id LIMIT 51",
+        )?;
+        let mut matches = stmt
+            .query_map(params![project, field(&receipt, "source_commit")?], |row| {
+                Ok(json!({"run":row.get::<_,String>(0)?,"order_id":row.get::<_,String>(1)?}))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        receipt["matching_runs_truncated"] = json!(matches.len() > 50);
+        matches.truncate(50);
+        receipt["matching_runs"] = json!(matches);
+    }
+    receipt["recorded_ms"] = json!(now_ms());
+    log(db, project, "0", &key, &request, &receipt)?;
+    Ok(receipt)
+}
+
 fn changed(project: &str, value: Value) -> ControlOutcome {
     let mut out = ControlOutcome::plain(value);
     out.events.push(StoreEvent {
@@ -832,10 +893,8 @@ impl Store {
         if key.starts_with("internal:") {
             return invalid("reserved_request_id");
         }
-        if let Some((before,result))=tx.query_row("SELECT request,response FROM work_log WHERE project=? AND actor=? AND request_id=?",
-            params![project,actor,key],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?))).optional()?{
-            if decode::<Value>(before)?!=*req{return conflict("request_id_conflict");}
-            return Ok(ControlOutcome::plain(decode(result)?));
+        if let Some(response) = replay(&tx, project, actor, key, req)? {
+            return Ok(ControlOutcome::plain(response));
         }
         if req["version"].as_u64() != Some(b.version) {
             return conflict("stale_work_version");

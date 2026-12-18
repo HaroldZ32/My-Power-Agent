@@ -1,3 +1,5 @@
+mod git_operations;
+mod project_imports;
 use crate::memory::config::ensure_private_dir;
 use crate::memory::service::{FireSummary, HireContextSummary, MemoryService};
 use crate::memory::store::MemoryError;
@@ -13,6 +15,7 @@ use crate::store::{
     ControlCommand, Error as StoreError, ExecJobRecord, FireGuardStatus, GitGrantRecord,
     HumanQuestionRecord, ProjectRecord, StoreEvent, SubagentRecord,
 };
+pub use git_operations::GitAction;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -119,6 +122,19 @@ impl fmt::Display for ControlError {
         match self {
             Self::Conflict(code) if code == GIT_APPLY_TARGET_REQUIRED => {
                 f.write_str(GIT_APPLY_GUIDANCE)
+            }
+            Self::Conflict(code)
+                if matches!(
+                    code.as_str(),
+                    "git_target_checked_out"
+                        | "git_merge_conflict"
+                        | "git_merge_unavailable"
+                        | "git_target_exists"
+                        | "git_target_changed"
+                        | "git_target_missing"
+                ) =>
+            {
+                write!(f,"{code}. Review the new baseline or request a new delivery branch with --target-ref refs/heads/delivery/NAME and omit --merge.")
             }
             Self::Invalid(msg)
             | Self::Conflict(msg)
@@ -589,12 +605,7 @@ impl ControlPlaneHandle {
         head_only: bool,
     ) -> Result<ProjectRecord, ControlError> {
         let _guard = self.lifecycle_lock.lock().await;
-        validate_project_name(name)?;
-        match self.get_project(name).await {
-            Ok(_) => return Err(ControlError::Conflict("project_already_exists".into())),
-            Err(ControlError::NotFound(_)) => {}
-            Err(e) => return Err(e),
-        }
+        self.check_project_available(name, location).await?;
         if head_only {
             if snapshot || !location.is_absolute() || !location.join(".git").exists() {
                 return Err(ControlError::Invalid(
@@ -790,6 +801,8 @@ impl ControlPlaneHandle {
         if !proj.members.is_empty() && !force {
             return Err(ControlError::Conflict("project_has_active_members".into()));
         }
+        self.git_record(project_name, crate::store::GitCommand::CheckDeletion)
+            .await?;
         if force && !proj.members.is_empty() {
             for member in &proj.members {
                 let _ = self.revoke_session_nonces(&member.agent_id).await;

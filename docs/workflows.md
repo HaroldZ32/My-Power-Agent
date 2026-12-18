@@ -59,6 +59,23 @@ mpa_project director '{"action":"projects","agent":"71"}'
 mpa_project director '{"action":"inbox","project":"demo"}'
 ```
 
+## 可重试的建项
+
+需要在中断后继续同一次建项时，从第一次请求就带上 `--request-id`。路径可以是相对路径或指向项目根目录的链接。守护进程按用户、解析后的来源目录和请求 ID 查重。先检查要导入的内容，排除凭据、私有配置和运行状态。
+
+```bash
+mpa_project --json new --name demo --location /path/to/repo --request-id demo-create-1
+mpa_project --json imports
+```
+
+空目录或普通目录仍会初始化 Git 并生成首次提交。已存在的仓库需要干净的工作区，明确选择 `--snapshot` 会暂存和提交本地修改。初始化和显式快照的提交中会写入 `MPA-Import` 操作标记。指定请求 ID 的流程在仓库根目录执行，拒绝仓库内的普通子目录、链接的 Git 目录和来源不明的既有 Hub。未带请求 ID 的旧建项命令保留原行为，不能用来恢复已登记的建项。
+
+带请求 ID 的导入在检查和暂存时沿用守护进程用户的 Git 忽略规则，包括 `core.excludesFile` 或默认的 `$XDG_CONFIG_HOME/git/ignore`（未设置时为 `~/.config/git/ignore`）。只读取有效的忽略文件路径，提交时仍禁用用户钩子。忽略规则不影响已经跟踪的文件。请先检查已暂存的内容。
+
+成功时返回 `state=created`、`operation_id`、`project_uid`、创建当时的 `project` 和 `receipt.source_commit`。同一请求只返回首次建项回执。当前进度另用 `mpa_project status --name demo` 查看。改名或改变 `--snapshot` 选项会触发 `request_id_conflict`。同名项目被删除再创建后，旧请求返回 `stale_project_instance`。
+
+`mpa_project imports` 列出未完成的建项。`initializing` 表示首次提交尚待确认，`ready` 表示来源已固定，正在等待 Hub 或数据库登记。用原始参数重试，会核对提交标记或已发布的 Hub，再补办能够确认的步骤。发现 `project_import_needs_reconciliation` 时保留现场和操作 ID，核对用户后续提交与原来源。不要删改操作表、覆盖 Hub 或用其他请求 ID 强行恢复。管理 API 在 `/api/v1/project-imports` 接受 POST 建项请求和 GET 未完成记录查询。旧服务不支持这个入口，客户端会直接报错。
+
 ## 核对 Git 成果
 
 旧的 `mpa_project apply --name demo --branch mpa/agent-71` 只指定了来源分支。它没有固定来源提交、目标仓库、完整目标引用和预期旧提交。升级后客户端会在本地拒绝此命令。旧客户端向新服务发送同类请求时，无可用授权返回 `git_grant_required`，有旧授权仍会收到 HTTP 409 和 `git_apply_target_required`。拒绝不会消耗授权。重新授予 `--grant-git-once` 或 `--grant-git-branch` 也无法补足这些字段。
@@ -75,6 +92,49 @@ git -C "$review" switch -c delivery/demo "$approved"
 ```
 
 将结果合入原仓库前，还需人工核对目标分支及其当前提交。请在删除项目之前保留需要的副本。初始化是另一项操作，`mpa_project new` 遇到普通目录会初始化 Git 并提交，显式指定 `--snapshot` 还可能在原仓库暂存并提交本地修改。
+
+### 把已核对的提交交到一个新分支
+
+需要本机管理权限。先生成一条待确认记录。这一步只读取项目和两个仓库，在守护进程的数据库登记请求。
+
+```bash
+mpa_project --json apply --name demo --branch mpa/agent-71 \
+  --target-ref refs/heads/delivery/demo-1 --request-id demo-delivery-1
+```
+
+交付时按真实的 Git 提交祖先检查对象完整性。替换引用和 `info/grafts` 不会改变检查结果。若提示 `git_incomplete_history`，先从可信副本恢复缺失的对象，核对来源和目标后再继续。
+
+核对返回的 `project_uid`、`binding.repository`、`repository_id`、`hub_id`、`source_commit`、`checkout`、`checkout_commit`、`target_ref` 和 `operation`。新建分支时 `expected_old` 为 `null`，表示目标必须不存在。来源应与人工核验的提交一致。仅在确认这些值后，再分别执行批准和写入。下面的占位值来自同一份核对记录。
+
+```bash
+op=已核对的操作ID
+digest=已核对的完整摘要
+mpa_project apply --name demo --operation-id "$op" --approve "$digest"
+mpa_project apply --name demo --operation-id "$op" --execute
+mpa_project apply --name demo --operation-id "$op" --status
+```
+
+确认后仍可在发出写入前用 `--revoke` 代替 `--execute` 撤销授权。检查结果时只把 `state=applied` 和 `receipt.commit` 当作成功凭证。断线后用同一操作 ID 查状态。用 `mpa_project apply --name demo --in-flight` 可找回所有已预占和待核对的操作 ID。也可原样重发准备请求，同一项目实例、用户和请求 ID 会返回已有记录。替换分支或操作会收到 `request_id_conflict`。目标或来源有变化时先核实，撤销原授权，换请求 ID 重新确认。
+
+| 状态 | 后续操作 |
+|---|---|
+| `pending` | 仍需人工核对和批准 |
+| `approved`、`reserved` | 尚未发出写入，可以撤销。预占后中断可用原操作 ID 恢复 |
+| `issued` | 结果待核对。同一目标不能再发起写入，项目暂时不能删除。`--status` 会用目标提交和包含操作 ID 的引用日志核对。证据不足时保留记录和仓库，不能改库解锁 |
+| `applied` | 相同 ID 只返回原回执。即使事后删除了分支也不会重建 |
+| `failed`、`revoked` | 未提交目标更新。核对失败原因后用新的请求 ID 准备 |
+
+新建交付分支时，若已确认的检出提交在隔离仓库中可见且原仓库拥有完整历史，传回原仓库的对象包会排除这部分已有内容。更新引用前还会核对目标提交所需的对象。出现 `git_incomplete_history` 时先修复缺失的对象并核对操作状态。隔离校验仍需为完整来源历史预留临时空间。
+
+合入已有分支需要单独准备和确认。在第一条命令中指定 `--merge --target-ref refs/heads/integration` 和新的请求 ID，核对 `operation=merge` 与 `expected_old`。合并在隔离的裸仓库内生成双亲提交。冲突、目标正被检出、检出状态改变、分离 HEAD、符号分支、关联工作树或本机 Git 不支持所需事务时都会停止。可先用前面的独立副本导出成果。此入口不会切换检出分支、改动暂存区、向外部远端推送或运行用户的 Git 钩子。对象写入和引用更新分开，引用未提交时仍可能留下未被引用的 Git 对象。
+
+管理客户端向 `/api/v1/projects/{name}/git-operations` 发送 POST 请求，使用 `action=prepare` 和 `request_id`、`branch`、`target_ref`、`operation`（`create_branch` 或 `merge`）。其余动作 `approve`、`execute`、`status`、`revoke` 都需 `operation_id`，只有 `approve` 还要 `digest`。`action=in_flight` 可列出尚未核销的预占和待核对操作。限定项目的配对设备和 Agent 无权调用这个管理入口。每次写入只使用该操作自己的批准。
+
+### 在工单历史中核对操作
+
+用 `mpa_project work --name demo '{"action":"history","after":0}'` 查看本项目的 `project.import` 和 `git.apply` 记录。前者来自带请求 ID 的建项，后者来自已确认成功的回写。返回的 `response` 与原回执相同。重复查询、重发或补收尾不会再添一条。回执登记不改变工单状态或看板版本。
+
+`git.apply` 的 `matching_runs` 只列出本项目中记录了相同来源提交的已结束 Run 和工单 ID，最多返回最近 50 个，超出时 `matching_runs_truncated` 为真。这个列表便于查证提交来源。工单验收结果和用户授权分别以工单状态、审批记录为准。
 
 ## 工单操作
 

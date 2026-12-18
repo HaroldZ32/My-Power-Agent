@@ -2381,6 +2381,29 @@ async fn wakeup_probe2b_concurrent_deliver_prompt_failure_delivers_msg2_without_
 
 #[tokio::test]
 async fn wakeup_fifo_order_preserved_when_msg2_queued_and_msg3_arrives() {
+    async fn wait_for_idle(
+        h: &RuntimeTestHarness,
+        ctrl: &MockHostController,
+        sent: usize,
+        queued: usize,
+    ) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            let slot = h.hooks.registry().slot_state("1").unwrap();
+            let delivered = ctrl.sent_prompts.lock().unwrap().len();
+            let active = slot.captain_turn_active;
+            let pending = slot.wakeup_queue.len();
+            if !active && delivered == sent && pending == queued {
+                break;
+            }
+            assert!(
+                delivered <= sent && tokio::time::Instant::now() < deadline,
+                "expected {sent} sent and {queued} queued, got {delivered} sent, {pending} queued and active={active}"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
     let h = RuntimeTestHarness::start("wake-fifo", WatchdogConfig::default(), false).await;
     let ctrl = MockHostController::new();
     h.hooks
@@ -2420,7 +2443,7 @@ async fn wakeup_fifo_order_preserved_when_msg2_queued_and_msg3_arrives() {
         output: "initial done while paused".into(),
         external_session_id: None,
     });
-    tokio::time::sleep(Duration::from_millis(60)).await;
+    wait_for_idle(&h, &ctrl, 0, 1).await;
     let slot_paused = h.hooks.registry().slot_state("1").unwrap();
     assert!(!slot_paused.captain_turn_active);
     assert_eq!(
@@ -2438,7 +2461,7 @@ async fn wakeup_fifo_order_preserved_when_msg2_queued_and_msg3_arrives() {
     h.cp.set_project_status("proj-fifo", "active")
         .await
         .unwrap();
-    tokio::time::sleep(Duration::from_millis(140)).await;
+    wait_for_idle(&h, &ctrl, 2, 0).await;
 
     let delivered_pause_resume: Vec<String> = ctrl
         .sent_prompts
@@ -2456,6 +2479,8 @@ async fn wakeup_fifo_order_preserved_when_msg2_queued_and_msg3_arrives() {
     // 3. Also directly test enqueue_or_claim_captain_turn + deliver_prompt FIFO when
     //    slot.state.wakeup_queue is non-empty and captain_turn_active == false.
     ctrl.sent_prompts.lock().unwrap().clear();
+    // The second send can still be in flight after the old 120 ms sleep on busy runners.
+    ctrl.behavior.lock().unwrap().send_prompt_delay_ms = Some(150);
     h.hooks.registry().set_project_paused("proj-fifo", true);
     assert!(h
         .hooks
@@ -2467,7 +2492,7 @@ async fn wakeup_fifo_order_preserved_when_msg2_queued_and_msg3_arrives() {
         .wakeups()
         .deliver_prompt("1", "proj-fifo", "MSG_3B".into())
         .await;
-    tokio::time::sleep(Duration::from_millis(120)).await;
+    wait_for_idle(&h, &ctrl, 2, 0).await;
 
     let delivered_direct: Vec<String> = ctrl
         .sent_prompts

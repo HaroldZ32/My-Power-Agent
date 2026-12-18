@@ -309,6 +309,7 @@ fn build_router_inner(
         // Control plane: Projects
         .route("/api/v1/director", post(director_request))
         .route("/api/v1/projects", get(list_projects).post(create_project))
+        .route("/api/v1/project-imports", get(outstanding_imports).post(import_project))
         .route(
             "/api/v1/projects/{name}",
             get(get_project).delete(delete_project),
@@ -323,6 +324,7 @@ fn build_router_inner(
         .route("/api/v1/projects/{name}/resume", post(resume_project))
         .route("/api/v1/projects/{name}/abort", post(abort_project))
         .route("/api/v1/projects/{name}/apply", post(apply_project_branch))
+        .route("/api/v1/projects/{name}/git-operations", post(git_operation))
         .route(
             "/api/v1/projects/{name}/messages",
             post(post_project_message),
@@ -1139,6 +1141,21 @@ struct CreateProjectBody {
     head_only: bool,
 }
 
+async fn outstanding_imports(State(state): State<AdminState>) -> Result<Json<Value>, ApiError> {
+    Ok(Json(with_ok(
+        require_control(&state)?.outstanding_imports().await?,
+    )))
+}
+
+async fn import_project(
+    State(state): State<AdminState>,
+    Json(request): Json<crate::store::ImportRequest>,
+) -> Result<Json<Value>, ApiError> {
+    Ok(Json(with_ok(
+        require_control(&state)?.import_project(request).await?,
+    )))
+}
+
 async fn create_project(
     State(state): State<AdminState>,
     Json(body): Json<CreateProjectBody>,
@@ -1276,6 +1293,17 @@ async fn abort_project(
         "ok": true,
         "project": project,
     })))
+}
+
+async fn git_operation(
+    State(state): State<AdminState>,
+    AxumPath(name): AxumPath<String>,
+    Json(action): Json<crate::control_plane::GitAction>,
+) -> Result<Json<Value>, ApiError> {
+    let res = require_control(&state)?
+        .git_operation(&name, action)
+        .await?;
+    Ok(Json(with_ok(res)))
 }
 
 #[derive(Deserialize)]

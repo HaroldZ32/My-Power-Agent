@@ -768,6 +768,25 @@ impl AdminClient {
         parse_value(val["project"].clone())
     }
 
+    pub async fn outstanding_imports(&self) -> Result<Value, String> {
+        self.request_json(Method::GET, "/api/v1/project-imports", None)
+            .await
+    }
+
+    /// A distinct endpoint ensures an older server cannot silently ignore
+    /// the idempotency key and perform a second initialization.
+    pub async fn import_project(
+        &self,
+        request: &crate::store::ImportRequest,
+    ) -> Result<Value, String> {
+        self.request_json(
+            Method::POST,
+            "/api/v1/project-imports",
+            Some(json!(request)),
+        )
+        .await
+    }
+
     pub async fn create_project(
         &self,
         name: &str,
@@ -848,6 +867,16 @@ impl AdminClient {
         let path = format!("/api/v1/projects/{}/abort", url_encode(name));
         let val = self.request_json(Method::POST, &path, None).await?;
         parse_value(val["project"].clone())
+    }
+
+    pub async fn git_operation(
+        &self,
+        name: &str,
+        action: &crate::control_plane::GitAction,
+    ) -> Result<Value, String> {
+        let path = format!("/api/v1/projects/{}/git-operations", url_encode(name));
+        self.request_json(Method::POST, &path, Some(json!(action)))
+            .await
     }
 
     /// Do not send a branch-only write to an older, potentially unsafe daemon.
