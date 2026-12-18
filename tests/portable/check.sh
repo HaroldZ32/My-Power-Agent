@@ -23,6 +23,7 @@ for tool in pi dsh agy codex; do
 done
 test ! -e "$tools/node_modules"
 test ! -e "$HOME/.pi"
+export MPA_LANG=zh
 mpa demo
 cd mpa-demo
 mpa status | grep '本地队列已就绪'

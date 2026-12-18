@@ -4,11 +4,11 @@ use crate::memory::config::ensure_private_dir;
 use crate::memory::service::{FireSummary, HireContextSummary, MemoryService};
 use crate::memory::store::MemoryError;
 use crate::orchestrator::{
-    check_agent_fire_git_safety, clone_agent_workspace, ensure_harness_binary_available,
-    ensure_project_git_ready, git_workspace_status, init_bare_hub, repo_git_log, repo_git_status,
-    repo_tree, sync_agent_with_hub, validate_git_branch_name, GitDetailedStatus, GitSyncAction,
-    GitSyncResult, HarnessKind, HireLaunchContext, ManagedPaths, OrchestratorState,
-    GIT_APPLY_GUIDANCE, GIT_APPLY_TARGET_REQUIRED,
+    check_agent_fire_git_safety, clone_agent_workspace, clone_hub, ensure_harness_binary_available,
+    ensure_project_git_ready, git_workspace_status, repo_git_log, repo_git_status, repo_tree,
+    sync_agent_with_hub, validate_git_branch_name, GitDetailedStatus, GitSyncAction, GitSyncResult,
+    HarnessKind, HireLaunchContext, ManagedPaths, OrchestratorState, GIT_APPLY_GUIDANCE,
+    GIT_APPLY_TARGET_REQUIRED,
 };
 use crate::store::{
     mint_random_hex, sha256_bytes, validate_ai_agent_id, validate_project_name, AgentRecord,
@@ -593,9 +593,36 @@ impl ControlPlaneHandle {
         location: &Path,
         snapshot: bool,
     ) -> Result<ProjectRecord, ControlError> {
+        self.create_project_with_options(name, location, snapshot, false)
+            .await
+    }
+
+    pub(crate) async fn create_project_with_options(
+        &self,
+        name: &str,
+        location: &Path,
+        snapshot: bool,
+        head_only: bool,
+    ) -> Result<ProjectRecord, ControlError> {
         let _guard = self.lifecycle_lock.lock().await;
         self.check_project_available(name, location).await?;
-        ensure_project_git_ready(location, snapshot).map_err(ControlError::Conflict)?;
+        if head_only {
+            if snapshot || !location.is_absolute() || !location.join(".git").exists() {
+                return Err(ControlError::Invalid(
+                    "head_only requires an absolute repository root and excludes snapshot".into(),
+                ));
+            }
+            let head = crate::orchestrator::git::run_git(
+                &["rev-parse", "--verify", "HEAD^{commit}"],
+                Some(location),
+            )
+            .map_err(ControlError::Conflict)?;
+            if !head.status.success() {
+                return Err(ControlError::Conflict("missing HEAD commit".into()));
+            }
+        } else {
+            ensure_project_git_ready(location, snapshot).map_err(ControlError::Conflict)?;
+        }
         let ws_root = self
             .orchestrator
             .paths
@@ -607,7 +634,7 @@ impl ControlPlaneHandle {
             .paths
             .hub_git_dir(name)
             .map_err(ControlError::Invalid)?;
-        init_bare_hub(location, &hub_git).map_err(ControlError::Internal)?;
+        clone_hub(location, &hub_git, head_only).map_err(ControlError::Internal)?;
 
         let canonical_loc = fs::canonicalize(location).unwrap_or_else(|_| location.to_path_buf());
         let val = match self
