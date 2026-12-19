@@ -25,6 +25,7 @@ pub(super) use snapshots::{
 
 #[derive(Debug, Clone)]
 pub enum WorkCommand {
+    Pause(Box<crate::storage::maintenance::Pause>),
     Snapshot(Box<crate::snapshot::Ledger>),
     Secretary {
         request: Value,
@@ -1149,6 +1150,9 @@ impl Store {
 
     fn next_work(&mut self) -> Result<ControlOutcome> {
         let tx = self.db.transaction()?;
+        if crate::storage::maintenance::blocked(&tx)? {
+            return Ok(ControlOutcome::plain(Value::Null));
+        }
         if let Some(job) = delivery::next(&tx)? {
             tx.commit()?;
             return Ok(job);
@@ -1439,6 +1443,10 @@ impl Store {
                 Ok(ControlOutcome::plain(knowledge::read(
                     &self.db, &p, &b, &actor, &r,
                 )?))
+            }
+            WorkCommand::Pause(pause) => {
+                crate::storage::maintenance::begin(&mut self.db, *pause)?;
+                Ok(ControlOutcome::plain(Value::Null))
             }
             WorkCommand::Next => self.next_work(),
             WorkCommand::Active { run } => {

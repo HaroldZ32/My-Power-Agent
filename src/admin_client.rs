@@ -185,6 +185,7 @@ impl AdminClient {
             )
         })?;
 
+        crate::storage::maintenance::ensure_unmarked(&opts.state_dir).map_err(|e| e.to_string())?;
         let launch_lock_path = opts.state_dir.join("daemon-launch.lock");
         let _launch_lock = acquire_launch_lock(&launch_lock_path).await?;
 
@@ -462,6 +463,23 @@ impl AdminClient {
             .request_json(Method::GET, "/api/v1/health", None)
             .await?;
         parse_value(val)
+    }
+
+    pub async fn pause(
+        &self,
+        roots: &crate::storage::maintenance::Roots,
+    ) -> Result<String, String> {
+        let result = self
+            .request_json(
+                Method::POST,
+                "/api/v1/maintenance/pause",
+                Some(serde_json::to_value(roots).map_err(|e| e.to_string())?),
+            )
+            .await?;
+        result["id"]
+            .as_str()
+            .map(str::to_owned)
+            .ok_or_else(|| "maintenance_missing_id".into())
     }
 
     pub async fn get_config(&self) -> Result<MaskedMemoryConfig, String> {

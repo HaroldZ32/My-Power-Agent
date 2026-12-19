@@ -193,6 +193,7 @@ struct RosterState {
 #[derive(Clone)]
 pub struct MemoryService {
     state_dir: PathBuf,
+    drain: watch::Sender<bool>,
     memory_dir_override: Option<PathBuf>,
     storage: Arc<Mutex<MemoryStorageManager>>,
     config: Arc<RwLock<MemoryConfig>>,
@@ -235,6 +236,7 @@ impl MemoryService {
         };
         Ok(Self {
             state_dir: state_dir.to_path_buf(),
+            drain: watch::channel(false).0,
             memory_dir_override,
             storage: Arc::new(Mutex::new(storage)),
             config: Arc::new(RwLock::new(config)),
@@ -305,6 +307,59 @@ impl MemoryService {
         &self.state_dir
     }
 
+    pub fn maintenance(&self) -> watch::Receiver<bool> {
+        self.drain.subscribe()
+    }
+
+    pub fn draining(&self) -> bool {
+        *self.drain.borrow()
+    }
+
+    pub(crate) async fn pause_claims(
+        &self,
+        cp: &crate::control_plane::ControlPlaneHandle,
+        roots: crate::storage::maintenance::Roots,
+    ) -> Result<String, crate::control_plane::ControlError> {
+        use crate::control_plane::ControlError;
+        use crate::storage::{maintenance::Pause, resolve};
+        // Hold the config lock until both the durable claim fence and the
+        // live notification are visible. A concurrent storage switch must
+        // either finish first or observe the fence.
+        let config = self.config.write().await;
+        if self.draining() {
+            return Err(ControlError::Conflict("maintenance_active".into()));
+        }
+        let memory = self
+            .with_storage(|m| Ok(m.data_dir().to_owned()))
+            .await
+            .map_err(|e| ControlError::Internal(e.to_string()))?;
+        let configured = config
+            .resolve_data_dir(self.memory_dir_override.as_deref())
+            .0;
+        if self.state_dir.canonicalize().ok() != Some(roots.state.clone())
+            || roots.data != cp.orchestrator().paths.data_root
+            || resolve(&memory).ok().as_ref() != Some(&roots.memory)
+            || resolve(&configured).ok().as_ref() != Some(&roots.memory)
+        {
+            return Err(ControlError::Invalid("maintenance_root_mismatch".into()));
+        }
+        cp.orchestrator()
+            .claim_workspaces()
+            .map_err(ControlError::Conflict)?;
+        let pause = Pause::new(roots, config.consolidation.scheduler_enabled)
+            .map_err(|e| ControlError::Internal(e.to_string()))?;
+        cp.work(crate::store::WorkCommand::Pause(Box::new(pause.clone())))
+            .await?;
+        let protected = pause
+            .protect()
+            .map_err(|e| ControlError::Internal(e.to_string()));
+        // Start shutdown even on a partial marker write. A client losing
+        // its socket during shutdown can now identify the existing pause.
+        self.drain.send_replace(true);
+        protected?;
+        Ok(pause.id)
+    }
+
     pub async fn resolved_memory_dir(&self) -> PathBuf {
         let cfg = self.config.read().await;
         cfg.resolve_data_dir(self.memory_dir_override.as_deref()).0
@@ -326,6 +381,9 @@ impl MemoryService {
         update: ConfigUpdateRequest,
     ) -> MemoryResult<MaskedMemoryConfig> {
         let mut guard = self.config.write().await;
+        if self.draining() {
+            return Err(MemoryError::Conflict("maintenance_active".into()));
+        }
         let next = guard.apply_update(&update).map_err(MemoryError::Invalid)?;
         let (next_data_dir, _) = next.resolve_data_dir(self.memory_dir_override.as_deref());
         // Switch storage manager first so an invalid/unwritable directory fails before saving config

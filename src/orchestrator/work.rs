@@ -84,6 +84,7 @@ fn parse_work_result(output: &str) -> Result<Value, String> {
 
 impl ControlPlaneHandle {
     pub async fn run_work_scheduler(&self, mut stop: watch::Receiver<bool>) {
+        let mut drain = self.memory().maintenance();
         let mut rx = self.subscribe_events();
         let mut jobs = tokio::task::JoinSet::new();
         match self.work(W::Recover).await {
@@ -107,7 +108,7 @@ impl ControlPlaneHandle {
             return;
         }
         loop {
-            while jobs.len() < 16 && !*stop.borrow() {
+            while jobs.len() < 16 && !*stop.borrow() && !*drain.borrow() {
                 match self.work(W::Next).await {
                     Ok(job) if job.is_object() => {
                         let cp = self.clone();
@@ -133,11 +134,12 @@ impl ControlPlaneHandle {
                     }
                 }
             }
-            if *stop.borrow() {
+            if *stop.borrow() || *drain.borrow() {
                 break;
             }
             loop {
                 tokio::select! {
+                    _=drain.changed()=>break,
                     _=stop.changed()=>break,
                     _=jobs.join_next(),if !jobs.is_empty()=>break,
                     event=rx.recv()=>match event{

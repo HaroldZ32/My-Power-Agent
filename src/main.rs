@@ -163,7 +163,7 @@ impl Channel {
         if !authorized {
             if let Some(mut response) = self
                 .control
-                .scoped_service_call(agent, &provided_digest, &request)
+                .scoped_run_call(agent, &provided_digest, &request)
                 .await
             {
                 if response["ok"] != false {
@@ -171,9 +171,16 @@ impl Channel {
                 }
                 return response;
             }
+        }
+        // An already claimed Run keeps only its existing scoped capability
+        // until it returns its evidence. Resident clients may not start work.
+        if self.memory.draining() {
+            return failure("maintenance_active");
+        }
+        if !authorized {
             if let Some(mut response) = self
                 .control
-                .scoped_run_call(agent, &provided_digest, &request)
+                .scoped_service_call(agent, &provided_digest, &request)
                 .await
             {
                 if response["ok"] != false {
@@ -388,6 +395,7 @@ impl Channel {
             },
             Err(_) => return failure("storage_error"),
         };
+        let mut drain = self.memory.maintenance();
         let request = Arc::new(request);
         let deadline = tokio::time::Instant::now() + Duration::from_millis(wait);
         loop {
@@ -424,29 +432,35 @@ impl Channel {
             if !pending || tokio::time::Instant::now() >= deadline {
                 return value;
             }
-            match tokio::time::timeout_at(deadline, changes.changed()).await {
-                Ok(Ok(())) => {}
-                Ok(Err(_)) => return failure("unauthorized"),
-                Err(_) => return value,
+            if *drain.borrow() {
+                return value;
+            }
+            tokio::select! {
+                _=drain.changed()=>return value,
+                _=tokio::time::sleep_until(deadline)=>return value,
+                result=changes.changed()=>if result.is_err(){return failure("unauthorized");}
             }
         }
     }
 
-    async fn handle(&self, stream: UnixStream) -> io::Result<()> {
+    async fn handle(
+        &self,
+        stream: UnixStream,
+        mut shutdown: watch::Receiver<bool>,
+    ) -> io::Result<()> {
         let (read, mut write) = stream.into_split();
         let mut reader = BufReader::new(read);
         let mut frame = Vec::new();
         loop {
             frame.clear();
             let mut limited = (&mut reader).take((FRAME + 1) as u64);
-            let size = match tokio::time::timeout(
-                Duration::from_secs(75),
-                limited.read_until(b'\n', &mut frame),
-            )
-            .await
-            {
-                Ok(result) => result?,
-                Err(_) => return Ok(()),
+            if *shutdown.borrow() {
+                return Ok(());
+            }
+            let size = tokio::select! {
+                _=shutdown.changed()=>return Ok(()),
+                _=tokio::time::sleep(Duration::from_secs(75))=>return Ok(()),
+                n=limited.read_until(b'\n',&mut frame)=>n?,
             };
             if size == 0 {
                 return Ok(());
@@ -604,23 +618,25 @@ async fn serve(
     };
     control_plane.recover_secretary().await?;
     control_plane.attach_exec_manager(exec_manager.clone());
-    control_plane.start_runtime(admin_shutdown_rx.clone());
+    let mut maintenance = memory.maintenance();
+    let (background_tx, background_rx) = watch::channel(false);
+    control_plane.start_runtime(background_rx.clone());
     let manager_watch = {
         let cp = control_plane.clone();
-        let stop = admin_shutdown_rx.clone();
+        let stop = background_rx.clone();
         tokio::spawn(async move { cp.manager_watch(stop).await })
     };
     let secretary_watch = {
         let cp = control_plane.clone();
-        let stop = admin_shutdown_rx.clone();
+        let stop = background_rx.clone();
         tokio::spawn(async move { cp.secretary_watch(stop).await })
     };
-    let work_task = {
+    let mut work_task = {
         let cp = control_plane.clone();
         let stop = admin_shutdown_rx.clone();
         tokio::spawn(async move { cp.run_work_scheduler(stop).await })
     };
-    let scheduler_task = memory.spawn_scheduler(admin_shutdown_rx.clone());
+    let scheduler_task = memory.spawn_scheduler(background_rx.clone());
     let admin_unix_task = {
         let mem = memory.clone();
         let cp = control_plane.clone();
@@ -664,8 +680,19 @@ async fn serve(
             resolved_mem_dir.display()
         );
     }
+    let mut draining = false;
+    let mut drained = false;
     let result = loop {
         tokio::select! {
+            _ = maintenance.changed(), if !draining => {
+                draining=true;
+                background_tx.send_replace(true);
+                control_plane.stop_secretary();
+            }
+            joined=&mut work_task, if draining=>{
+                drained=true;
+                break joined.map_err(io::Error::other);
+            }
             _ = interrupt.recv() => break Ok(()),
             _ = terminate.recv() => break Ok(()),
             _ = clients.join_next(), if !clients.is_empty() => {}
@@ -674,9 +701,10 @@ async fn serve(
                 Ok((stream, _)) => {
                     if let Ok(permit) = limit.clone().try_acquire_owned() {
                         let channel = channel.clone();
+                        let shutdown=admin_shutdown_rx.clone();
                         clients.spawn(async move {
                             let _permit = permit;
-                            let _ = channel.handle(stream).await;
+                            let _ = channel.handle(stream,shutdown).await;
                         });
                     } else {
                         let _ = stream.try_write(b"{\"ok\":false,\"error\":\"busy\"}\n");
@@ -686,9 +714,11 @@ async fn serve(
             },
             accepted = exec_unix_listener.accept() => match accepted {
                 Ok((stream, _)) => {
-                    if let Ok(permit) = limit.clone().try_acquire_owned() {
+                    if memory.draining() {
+                        let _=stream.try_write(b"{\"ok\":false,\"error\":\"maintenance_active\"}\n");
+                    } else if let Ok(permit) = limit.clone().try_acquire_owned() {
                         let mgr = exec_manager.clone();
-                        let rx = admin_shutdown_rx.clone();
+                        let rx = background_rx.clone();
                         exec_clients.spawn(async move {
                             let _permit = permit;
                             let _ = serve_exec_connection(stream, mgr, rx).await;
@@ -701,20 +731,40 @@ async fn serve(
             }
         }
     };
+    background_tx.send_replace(true);
     let _ = admin_shutdown_tx.send(true);
     control_plane.stop_secretary();
     drop(listener);
     drop(exec_unix_listener);
     exec_manager.shutdown_all().await;
-    clients.shutdown().await;
-    exec_clients.shutdown().await;
-    let _ = manager_watch.await;
-    let _ = secretary_watch.await;
-    let _ = work_task.await;
-    let _ = scheduler_task.await;
-    let _ = admin_unix_task.await;
+    if drained {
+        while let Some(joined) = clients.join_next().await {
+            joined?;
+        }
+        while let Some(joined) = exec_clients.join_next().await {
+            joined?;
+        }
+    } else {
+        clients.shutdown().await;
+        exec_clients.shutdown().await;
+        let _ = work_task.await;
+    }
+    for task in [
+        manager_watch,
+        secretary_watch,
+        scheduler_task,
+        admin_unix_task,
+    ] {
+        let joined = task.await;
+        if drained {
+            joined?;
+        }
+    }
     if let Some((task, _)) = admin_http_task {
-        let _ = task.await;
+        let joined = task.await;
+        if drained {
+            joined?;
+        }
     }
     control_plane.shutdown_runtime().await;
     drop(exec_manager);
@@ -728,6 +778,10 @@ async fn serve(
     let _ = fs::remove_file(&exec_sock_path);
     fs::remove_file(path)?;
     result?;
+    if drained {
+        memory.flush_for_maintenance().await?;
+        storage.finish_pause(&memory.resolved_memory_dir().await)?;
+    }
     Ok(())
 }
 

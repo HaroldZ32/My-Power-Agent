@@ -167,6 +167,18 @@ async fn bearer_auth(State(state): State<AdminState>, mut req: Request, next: Ne
     if req.method() == Method::OPTIONS {
         return next.run(req).await;
     }
+    if state.memory.draining()
+        && !matches!(
+            req.uri().path(),
+            "/api/v1/health" | "/api/v1/orchestrator/sessions/verify" | "/api/v1/maintenance/pause"
+        )
+    {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"ok":false,"error":"maintenance_active"})),
+        )
+            .into_response();
+    }
     let Some(expected) = state.bearer_token.as_ref() else {
         return next.run(req).await;
     };
@@ -256,6 +268,7 @@ fn build_router_inner(
 
     Router::new()
         .route("/api/v1/health", get(health))
+        .route("/api/v1/maintenance/pause",post(pause))
         .route("/api/v1/config", get(get_config).put(put_config))
         .route("/api/v1/config/test", post(test_config))
         .route("/api/v1/embeddings/rebuild", post(rebuild_embeddings))
@@ -492,6 +505,24 @@ pub async fn serve_http_with_control(
             }
         })
         .await
+}
+
+async fn pause(
+    State(state): State<AdminState>,
+    Json(roots): Json<crate::storage::maintenance::Roots>,
+) -> Result<Json<Value>, ApiError> {
+    if state.mode != "live-unix" || state.bearer_token.is_some() || state.shutdown.is_none() {
+        return Err(ApiError::Unavailable(
+            "maintenance requires the local daemon socket".into(),
+        ));
+    }
+    let cp = require_control(&state)?.clone();
+    // Dropping the HTTP request cannot cancel a committed pause halfway
+    // between the mailbox barrier and the live shutdown notification.
+    let id = tokio::spawn(async move { state.memory.pause_claims(&cp, roots).await })
+        .await
+        .map_err(|e| ApiError::Unavailable(e.to_string()))??;
+    Ok(Json(json!({"ok":true,"id":id})))
 }
 
 async fn health(State(state): State<AdminState>) -> Json<Value> {
