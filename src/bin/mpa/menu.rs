@@ -312,6 +312,21 @@ async fn action(client: &AdminClient, name: &str, board: &mut Value, choice: &st
                 return Ok(());
             }
             let (op, prompt) = match state {
+                "SUBMITTED" if order["integration"]["kind"] == "goal" => {
+                    println!("{}", integration_review_hint());
+                    match field(tr(
+                        "2  Request changes    Enter  Back",
+                        "2  退回修改    回车  返回",
+                    ))?
+                    .as_str()
+                    {
+                        "2" => ("rework", tr("What needs changing?", "修改意见")),
+                        "" => return Ok(()),
+                        _ => {
+                            return Err(tr("Choose 2 or press Enter.", "请选择 2 或按回车。").into())
+                        }
+                    }
+                }
                 "SUBMITTED" => match field(tr(
                     "1  Accept without merging    2  Request changes",
                     "1  验收（不合并代码）    2  退回修改",

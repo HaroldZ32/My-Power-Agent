@@ -725,6 +725,48 @@ mod promotion {
     include!("../fixtures/verified.rs");
 
     #[test]
+    fn status_guides_snapshot_goals_to_integration_review() {
+        let p = TestProject::new();
+        p.assignment(VERIFY);
+        let _daemon = p.start();
+        p.setup("a");
+        p.join("63");
+        p.write(json!({"action":"automatic","on":true}));
+        let board = submitted(&p, 0);
+        let goal = &board["orders"][0];
+        assert_eq!(goal["integration"]["kind"], "goal");
+        let id = goal["id"].as_str().unwrap();
+        let cli = |lang: &str, args: &[&str]| {
+            Command::new(env!("CARGO_BIN_EXE_mpa"))
+                .env_clear()
+                .env("PATH", &p.path)
+                .env("HOME", p.ws.root.join("home"))
+                .env("AGENT_CHANNEL_STATE_DIR", p.ws.state_dir())
+                .args(["--lang", lang, "-p", "snap"])
+                .args(args)
+                .output()
+                .unwrap()
+        };
+        let rejected = cli("en", &["accept", id, "checked"]);
+        assert!(!rejected.status.success());
+        assert!(
+            String::from_utf8_lossy(&rejected.stderr).contains("integration_verification_required"),
+            "{rejected:?}"
+        );
+        for (lang, section) in [("en", "Tasks and evidence"), ("zh", "工单和证据")] {
+            let out = cli(lang, &["status"]);
+            assert!(out.status.success(), "{out:?}");
+            let status = String::from_utf8(out.stdout).unwrap();
+            assert!(!status.contains(&format!("accept {id}")), "{status}");
+            assert!(status.contains(section), "{status}");
+            assert!(
+                status.contains(&format!("mpa -p snap rework {id}")),
+                "{status}"
+            );
+        }
+    }
+
+    #[test]
     fn parallel_versions_retest_on_new_head_and_restore_with_a_new_receipt() {
         let p = TestProject::new();
         p.assignment(VERIFY);

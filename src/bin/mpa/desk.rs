@@ -20,6 +20,7 @@ Use the full WO-… task ID when running shell commands.
               or rework app WO-… Include mobile test results
   FAILED      retry app WO-…    Check the cause first.
 
+For integrated goals, open mpa and choose Tasks and evidence to review.
 Acceptance does not merge code. Replies, rework and retries can run again
 while auto-run is on. Check status before start app. Charges may apply.
 
@@ -44,6 +45,7 @@ R 刷新，Esc 返回，L 切换语言，Q 退出。mpa --legacy 打开旧版面
               或 退回 app WO-… 请补充移动端测试结果
   FAILED      重试 app WO-…    先排查失败原因。
 
+需联合验收的目标请打开 mpa，在「工单和证据」中核对并验收。
 验收不会合并代码。开启自动执行时，答复、退回和重试后可能立即执行。
 重新启动前先核对队列，启动 app 会开启自动执行，可能产生费用。
 
