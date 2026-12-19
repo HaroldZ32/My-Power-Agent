@@ -7,10 +7,13 @@ use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
 const BIN: &str = env!("CARGO_BIN_EXE_agent-channel");
-const CURRENT_WRITER: i64 = 17;
+const CURRENT_WRITER: i64 = 18;
 
 fn previous_writer(db: &Connection, version: i64) {
     assert!((1..CURRENT_WRITER).contains(&version));
+    if version < 18 {
+        db.execute("DROP TABLE issue_deliveries", []).unwrap();
+    }
     if version < 17 {
         db.execute_batch("DROP TABLE delivery_publications;")
             .unwrap();
@@ -1067,6 +1070,51 @@ fn hosted_delivery_upgrade_never_treats_an_old_issue_as_a_remote_receipt() {
         "ISSUED"
     );
     db.execute("DROP TABLE delivery_publications", []).unwrap();
+    drop(db);
+    let before = f.snapshot();
+    assert!(!f.run("storage-migrate").status.success());
+    assert!(before == f.snapshot());
+}
+
+#[test]
+fn receipt_upgrade_preserves_old_issues_without_inventing_a_delivery() {
+    let f = Fixture::new();
+    f.report("storage-migrate");
+    let db = Connection::open(&f.mailbox).unwrap();
+    previous_writer(&db, 17);
+    db.execute_batch(
+        r#"INSERT INTO project_issues VALUES('i','a','b',
+         '{"state":"AWAITING_VERSION","round":1,"release":{"version":"v2","digest":"old"}}');
+       CREATE TRIGGER crash BEFORE UPDATE OF min_writer ON mpa_format WHEN new.min_writer=18
+       BEGIN SELECT RAISE(ABORT,'interrupted'); END;"#,
+    )
+    .unwrap();
+    drop(db);
+    assert!(!f.run("storage-migrate").status.success());
+    let db = Connection::open(&f.mailbox).unwrap();
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM sqlite_schema WHERE name='issue_deliveries'",
+            [],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        0
+    );
+    db.execute("DROP TRIGGER crash", []).unwrap();
+    drop(db);
+    assert_eq!(f.report("storage-migrate")["counts"]["issue_deliveries"], 0);
+    let db = Connection::open(&f.mailbox).unwrap();
+    assert_eq!(
+        db.query_row(
+            "SELECT json_extract(body,'$.release.digest') FROM project_issues WHERE id='i'",
+            [],
+            |r| r.get::<_, String>(0)
+        )
+        .unwrap(),
+        "old"
+    );
+    db.execute("DROP TABLE issue_deliveries", []).unwrap();
     drop(db);
     let before = f.snapshot();
     assert!(!f.run("storage-migrate").status.success());

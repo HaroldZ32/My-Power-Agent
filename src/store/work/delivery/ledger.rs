@@ -44,9 +44,14 @@ pub(super) fn initialize_publications(db: &mut Connection) -> rusqlite::Result<(
     tx.commit()
 }
 
-// A Git push atomically creates the new remote branch. Re-check both
-// permissions on that one external action. The PR is a separate request.
-pub(super) fn sync(db: &Connection, o: &Value) -> Result<()> {
+struct Step<'a> {
+    action: &'a str,
+    op: &'a str,
+    attempt: i64,
+    receipt: Option<Value>,
+}
+
+fn step(o: &Value) -> Result<Step<'_>> {
     let hosted = o["method"] == "github";
     let action = if hosted {
         field(o, "step")?
@@ -76,6 +81,25 @@ pub(super) fn sync(db: &Connection, o: &Value) -> Result<()> {
             item["attempt"] = attempt.clone();
         }
     }
+    Ok(Step {
+        action,
+        op,
+        attempt: attempt
+            .as_i64()
+            .ok_or_else(|| Error::Conflict("invalid_delivery_step".into()))?,
+        receipt,
+    })
+}
+
+// A Git push atomically creates the new remote branch. Re-check both
+// permissions on that one external action. The PR is a separate request.
+pub(super) fn sync(db: &Connection, o: &Value) -> Result<()> {
+    let Step {
+        action,
+        op,
+        attempt,
+        receipt,
+    } = step(o)?;
     if db.execute(
         "INSERT INTO delivery_steps VALUES(?,?,?,?,?,?,?,?)
          ON CONFLICT(uid,id,action) DO UPDATE SET attempt=excluded.attempt,state=excluded.state,
@@ -86,7 +110,7 @@ pub(super) fn sync(db: &Connection, o: &Value) -> Result<()> {
             field(o, "id")?,
             action,
             op,
-            attempt.as_i64(),
+            attempt,
             field(o, "state")?,
             receipt.as_ref().map(Value::to_string),
             o["updated_ms"].as_i64()
@@ -95,7 +119,7 @@ pub(super) fn sync(db: &Connection, o: &Value) -> Result<()> {
     {
         return conflict("delivery_step_changed");
     }
-    if !hosted {
+    if o["method"] != "github" {
         return Ok(());
     }
     let uid = field(o, "uid")?;
@@ -126,13 +150,54 @@ pub(super) fn sync(db: &Connection, o: &Value) -> Result<()> {
     Ok(())
 }
 
+/// Match the last step, including the independent publication record for
+/// hosted operations. A successful push alone cannot fulfill a PR order.
+pub(super) fn confirmed(db: &Connection, o: &Value) -> Result<()> {
+    let Step {
+        action,
+        op,
+        attempt,
+        receipt,
+    } = step(o)?;
+    let hosted = o["method"] == "github";
+    if hosted
+        && o["pr_operation_id"].is_string()
+        && (action != "open_pr" || o["receipt"]["pull_request"]["operation_id"] != op)
+    {
+        return conflict("delivery_evidence_mismatch");
+    }
+    prior_push(db, o)?;
+    let saved = db
+        .query_row(
+            "SELECT s.receipt FROM delivery_steps s
+         LEFT JOIN delivery_publications p USING(uid,id,action,operation_id)
+         WHERE s.uid=? AND s.id=? AND s.action=? AND s.operation_id=? AND s.attempt=?
+           AND s.state='SUCCEEDED' AND s.receipt IS NOT NULL AND (?=0 OR p.receipt=s.receipt)",
+            params![
+                field(o, "uid")?,
+                field(o, "id")?,
+                action,
+                op,
+                attempt,
+                hosted
+            ],
+            |r| stored_json(r.get(0)?),
+        )
+        .optional()?;
+    if saved.is_none() || saved != receipt {
+        return conflict("delivery_evidence_mismatch");
+    }
+    Ok(())
+}
+
 // A retry of the PR can never fall back to publishing a new branch.
 pub(super) fn prior_push(db: &Connection, o: &Value) -> Result<()> {
     if o["method"] == "github" && o["step"] == "open_pr" {
         let prior = db
             .query_row(
-                "SELECT receipt FROM delivery_publications
-            WHERE uid=? AND id=? AND action='push' AND operation_id=?",
+                "SELECT p.receipt FROM delivery_publications p JOIN delivery_steps s USING(uid,id,action,operation_id)
+            WHERE p.uid=? AND p.id=? AND p.action='push' AND p.operation_id=?
+              AND s.state='SUCCEEDED' AND s.receipt=p.receipt",
                 params![field(o, "uid")?, field(o, "id")?, field(o, "operation_id")?],
                 |r| stored_json(r.get(0)?),
             )

@@ -58,9 +58,9 @@ A Leader 可直接用 `issue.report` 报告本目标的子单。可选 `referenc
 |---|---|---|
 | `triage` | B | 可选，用 `note` 登记初步判断，不创建目标 |
 | `authorize` 或 `bind` | B | 0 号批准创建目标，或 B Leader 用 `goal` 绑定已有目标。快照项目可由 0 号在授权时指定 `write_paths`。成环时进入 DISPUTED 并保留原锁 |
-| `deliver` | B | 目标已由 0 号验收，登记 `release`、`digest` 和 `tests`。快照项目的修复需要[晋升回执](snapshots.zh-CN.md#联合验证和正式版本)，再给出确切的 `revision`、`snapshot_id`，`digest` 为对应内容根。旧提交保留 `commit`。A 暂时保持锁定 |
-| `verify` | A | 提供相同 `release`、`digest`、实际 `environment` 和独立就绪子单 `order`。复验人不能是修复参与者，复验单不得沿用旧交付、冲突处理单或集成验证单。可在同批创建测试单后用 ref 引用 |
-| `resolve` 或 `reopen` | A | 复验成员在 submit 中提供 `observed:{"version":"v1.2","digest":"实际制品摘要","passed":true}` 和 evidence。独立 Leader 或 0 号验收测试单后填写 `note`，通过才解相应锁。失败需 passed 为 false，重开后新一轮重新授权 |
+| `deliver` | B | 目标已由 0 号验收，登记 `release`、`digest` 和 `tests`。快照项目的修复需要[晋升回执](snapshots.zh-CN.md#联合验证和正式版本)，再给出确切的 `revision`、`snapshot_id`，`digest` 为对应内容根。旧提交保留 `commit`。也可提供已确认的 [`delivery_id` 和 `tests`](delivery.zh-CN.md#用交付回执发布修复)，由系统核对修复目标并读出版本和制品摘要。A 暂时保持锁定 |
+| `verify` | A | 提供相同 `release`、`digest`、实际 `environment` 和独立就绪子单 `order`。复验与复核均须避开修复参与者，使用交付回执时还须避开交付 Leader 和执行者。复验单不得沿用旧交付、冲突处理单或集成验证单。可在同批创建测试单后用 ref 引用 |
+| `resolve` 或 `reopen` | A | 复验成员在 submit 中提供 `observed:{"version":"v1.2","digest":"实际制品摘要","passed":true}` 和 evidence。版本或摘要不符时退回重新加载。独立 Leader 或 0 号验收测试单后填写 `note`，通过才解相应锁。失败需 passed 为 false，重开后新一轮重新授权 |
 | `dispute` | 任一方 | 提供 `note` 说明分歧，由 0 号协调 |
 | `cancel` 或 `risk` | A | 0 号给出 `note`。取消仍保留锁，明确接受风险才释放对应锁，均不记为修复成功 |
 

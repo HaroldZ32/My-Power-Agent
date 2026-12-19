@@ -25,6 +25,18 @@ fn digest(o: &Value, plan: &Value, reviewed_serial: &Value) -> String {
 }
 
 pub(super) fn grant(o: &Value) -> Result<()> {
+    if o["authorization"]["expires_ms"]
+        .as_i64()
+        .is_none_or(|expiry| expiry <= now_ms())
+    {
+        return conflict("delivery_not_authorized");
+    }
+    approval(o)
+}
+
+// A past approval can attest to a completed action after its expiry.
+// Executing or retrying the action always requires a live grant.
+pub(super) fn approval(o: &Value) -> Result<()> {
     let auth = &o["authorization"];
     if o["method"] == "github" {
         let plan = &auth["plan"];
@@ -52,9 +64,6 @@ pub(super) fn grant(o: &Value) -> Result<()> {
             && !(o["method"] == "github"
                 && o["step"] == "open_pr"
                 && auth["actions"] == json!(["open_pr"])))
-        || auth["expires_ms"]
-            .as_i64()
-            .is_none_or(|expiry| expiry <= now_ms())
         || auth["leader"] != o["leader"]
         || auth["executor"] != o["executor"]
         || auth["operation_id"] != o["operation_id"]

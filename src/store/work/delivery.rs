@@ -3,6 +3,7 @@
 use super::*;
 use crate::delivery::{Event, Report};
 pub(super) mod drift;
+pub(super) mod handoff;
 mod ledger;
 mod steps;
 pub(super) use steps::{execute, next, recover};
@@ -11,7 +12,8 @@ pub(in crate::store) fn initialize_deliveries(db: &mut Connection) -> rusqlite::
     initialize_orders(db)?;
     ledger::initialize(db)?;
     drift::initialize(db)?;
-    ledger::initialize_publications(db)
+    ledger::initialize_publications(db)?;
+    handoff::initialize(db)
 }
 
 fn initialize_orders(db: &mut Connection) -> rusqlite::Result<()> {
@@ -102,13 +104,17 @@ fn save(db: &Connection, order: &mut Value, actor: &str, event: &str) -> Result<
 }
 
 pub(super) fn brief(db: &Connection, uid: &str) -> Result<Value> {
-    let mut s=db.prepare("SELECT id,state,method,json_extract(body,'$.source.revision'),json_extract(body,'$.serial')
-        FROM delivery_orders WHERE uid=? ORDER BY rowid DESC LIMIT 32")?;
+    let mut s = db.prepare(
+        "SELECT id,state,method,json_extract(body,'$.source.revision'),
+        json_extract(body,'$.serial'),json_extract(body,'$.source.order_id')
+        FROM delivery_orders WHERE uid=? ORDER BY rowid DESC LIMIT 32",
+    )?;
     let rows = s
         .query_map([uid], |r| {
             Ok(
                 json!({"id":r.get::<_,String>(0)?,"state":r.get::<_,String>(1)?,
-        "method":r.get::<_,String>(2)?,"revision":r.get::<_,i64>(3)?,"serial":r.get::<_,i64>(4)?}),
+        "method":r.get::<_,String>(2)?,"revision":r.get::<_,i64>(3)?,"serial":r.get::<_,i64>(4)?,
+        "order_id":r.get::<_,Option<String>>(5)?}),
             )
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;

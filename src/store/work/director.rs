@@ -172,7 +172,7 @@ fn execute_proposal(
             if matches!(action, "cancel" | "hold" | "release" | "approve" | "rework") {
                 composition::invalidate(tx, p, b)?;
             }
-            knowledge::after_action(tx, p, b, op)?;
+            b.after_action(tx, p, "0", op)?;
         }
         b.version += 1;
         b.save(tx, &p.name)?;

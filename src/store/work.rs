@@ -577,6 +577,19 @@ impl Board {
         }
     }
 
+    fn after_action(
+        &self,
+        db: &Connection,
+        p: &ProjectRecord,
+        actor: &str,
+        r: &Value,
+    ) -> Result<()> {
+        if r["action"] == "accept" {
+            issue::review(db, p, &self.orders[self.index(field(r, "id")?)?], actor)?;
+        }
+        knowledge::after_action(db, p, self, r)
+    }
+
     fn apply(&mut self, p: &ProjectRecord, actor: &str, r: &Value) -> Result<Value> {
         let op = field(r, "action")?;
         let user = actor == "0";
@@ -1097,7 +1110,7 @@ impl Store {
         } else {
             b.apply(&p, actor, req)?
         };
-        knowledge::after_action(&tx, &p, &b, req)?;
+        b.after_action(&tx, &p, actor, req)?;
         resolution::review(&tx, &p, &mut b)?;
         if matches!(
             action,
@@ -1559,7 +1572,7 @@ impl Board {
                     }
                 }
                 let res = self.apply(p, actor, &a)?;
-                knowledge::after_action(db, p, self, &a)?;
+                self.after_action(db, p, actor, &a)?;
                 if op == "revise" && issue::cyclic(db, p, self)? {
                     return conflict("circular_wait");
                 }
