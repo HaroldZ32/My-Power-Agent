@@ -24,6 +24,7 @@ name = "mpa_agent"
 path = "src/bin/mpa_agent.rs"
 
 [dependencies]
+base64 = "0.22"
 axum = { version = "0.8", features = ["ws"] }
 crossterm = "0.29"
 futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
@@ -35,7 +36,7 @@ hyper = { version = "1", features = ["client", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 libc = "0.2"
 ratatui = { version = "0.30", default-features = false, features = ["crossterm", "layout-cache", "unstable-rendered-line-info"] }
-reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "http2"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "http2", "query"] }
 rusqlite = { version = "0.41.1", features = ["bundled"] }
 rustix = { version = "1.1.6", features = ["fs", "process"] }
 serde = { version = "1", features = ["derive"] }

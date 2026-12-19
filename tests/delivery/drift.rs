@@ -1,6 +1,6 @@
 use super::*;
 
-fn advance(p: &TestProject, bare: &Path, path: &str, data: &str) -> String {
+pub(super) fn advance(p: &TestProject, bare: &Path, path: &str, data: &str) -> String {
     fs::write(p.source.join(path), data).unwrap();
     git(&p.source, &["add", "--", path]);
     git(&p.source, &["commit", "-m", "upstream"]);
@@ -8,7 +8,7 @@ fn advance(p: &TestProject, bare: &Path, path: &str, data: &str) -> String {
     git(bare, &["rev-parse", "HEAD"])
 }
 
-fn integrate(o: &Value, v: &Value) -> Value {
+pub(super) fn integrate(o: &Value, v: &Value) -> Value {
     let mut r = request(o, "integrate");
     r["external_id"] = o["external"]["snapshot_id"].clone();
     r["revision"] = v["revision"].clone();
@@ -21,7 +21,7 @@ fn integrate(o: &Value, v: &Value) -> Value {
     r
 }
 
-fn revise(o: &Value, v: &Value) -> Value {
+pub(super) fn revise(o: &Value, v: &Value) -> Value {
     let mut r = request(o, "revise");
     r["revision"] = v["revision"].clone();
     r["snapshot_id"] = v["snapshot_id"].clone();
@@ -32,7 +32,7 @@ fn revise(o: &Value, v: &Value) -> Value {
     r
 }
 
-fn deny(p: &TestProject, mut r: Value) {
+pub(super) fn deny(p: &TestProject, mut r: Value) {
     r["version"] = p.board()["version"].clone();
     r["request_id"] = json!("rejected");
     reject(p, &r);

@@ -7,6 +7,7 @@ name = "agent-channel"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "base64 0.22.1",
  "crossterm",
  "futures-util",
  "getrandom 0.4.3",
@@ -1507,6 +1508,7 @@ dependencies = [
  "rustls-platform-verifier",
  "serde",
  "serde_json",
+ "serde_urlencoded",
  "sync_wrapper",
  "tokio",
  "tokio-rustls",

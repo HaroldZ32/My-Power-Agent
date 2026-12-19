@@ -25,11 +25,57 @@ pub(super) fn initialize(db: &mut Connection) -> rusqlite::Result<()> {
     tx.commit()
 }
 
+pub(super) fn initialize_publications(db: &mut Connection) -> rusqlite::Result<()> {
+    if database::has_table(db, "delivery_publications")? {
+        return Ok(());
+    }
+    let tx = db.transaction()?;
+    tx.execute_batch(
+        "CREATE TABLE delivery_publications(
+          uid TEXT NOT NULL,id TEXT NOT NULL,action TEXT NOT NULL,operation_id TEXT NOT NULL UNIQUE,
+          receipt TEXT NOT NULL, PRIMARY KEY(uid,id,action),
+          FOREIGN KEY(uid,id,action) REFERENCES delivery_steps(uid,id,action),
+          FOREIGN KEY(operation_id) REFERENCES delivery_steps(operation_id));",
+    )?;
+    tx.execute(
+        "UPDATE mpa_format SET min_writer=? WHERE slot=1 AND min_writer<?",
+        [database::PUBLICATION_WRITER; 2],
+    )?;
+    tx.commit()
+}
+
+// A Git push atomically creates the new remote branch. Re-check both
+// permissions on that one external action. The PR is a separate request.
 pub(super) fn sync(db: &Connection, o: &Value) -> Result<()> {
-    let op = field(o, "operation_id")?;
-    let action = o["actions"][0]
-        .as_str()
-        .ok_or_else(|| Error::Conflict("invalid_delivery_step".into()))?;
+    let hosted = o["method"] == "github";
+    let action = if hosted {
+        field(o, "step")?
+    } else {
+        o["actions"][0]
+            .as_str()
+            .ok_or_else(|| Error::Conflict("invalid_delivery_step".into()))?
+    };
+    let op = field(
+        o,
+        if action == "open_pr" {
+            "pr_operation_id"
+        } else {
+            "operation_id"
+        },
+    )?;
+    let attempt = if hosted {
+        &o["step_attempt"]
+    } else {
+        &o["attempt"]
+    };
+    let mut receipt = o.get("receipt").filter(|r| !r.is_null()).cloned();
+    if action == "open_pr" {
+        if let Some(item) = receipt.as_mut() {
+            item["delivery_operation_id"] = o["operation_id"].clone();
+            item["operation_id"] = json!(op);
+            item["attempt"] = attempt.clone();
+        }
+    }
     if db.execute(
         "INSERT INTO delivery_steps VALUES(?,?,?,?,?,?,?,?)
          ON CONFLICT(uid,id,action) DO UPDATE SET attempt=excluded.attempt,state=excluded.state,
@@ -40,14 +86,60 @@ pub(super) fn sync(db: &Connection, o: &Value) -> Result<()> {
             field(o, "id")?,
             action,
             op,
-            o["attempt"].as_i64(),
+            attempt.as_i64(),
             field(o, "state")?,
-            o.get("receipt").map(Value::to_string),
+            receipt.as_ref().map(Value::to_string),
             o["updated_ms"].as_i64()
         ],
     )? != 1
     {
         return conflict("delivery_step_changed");
+    }
+    if !hosted {
+        return Ok(());
+    }
+    let uid = field(o, "uid")?;
+    let id = field(o, "id")?;
+    if action == "push" && o["pr_operation_id"].is_string() {
+        let pending = if o["state"] == "CANCELLED" || o["cancel_requested"] == true {
+            "CANCELLED"
+        } else if o["revoked"].is_string() {
+            "REVOKED"
+        } else if o["state"] == "DRIFTED" {
+            "DRIFTED"
+        } else {
+            "WAITING"
+        };
+        if db.execute(
+            "INSERT INTO delivery_steps VALUES(?,?,'open_pr',?,0,?,NULL,?)
+            ON CONFLICT(uid,id,action) DO UPDATE SET state=excluded.state,updated_ms=excluded.updated_ms
+            WHERE operation_id=excluded.operation_id AND attempt=0",
+            params![uid,id,field(o,"pr_operation_id")?,pending,o["updated_ms"].as_i64()],
+        )?!=1 {return conflict("delivery_step_changed");}
+    }
+    if o["state"] == "SUCCEEDED" {
+        db.execute(
+            "INSERT INTO delivery_publications VALUES(?,?,?,?,?)",
+            params![uid, id, action, op, receipt.as_ref().map(Value::to_string)],
+        )?;
+    }
+    Ok(())
+}
+
+// A retry of the PR can never fall back to publishing a new branch.
+pub(super) fn prior_push(db: &Connection, o: &Value) -> Result<()> {
+    if o["method"] == "github" && o["step"] == "open_pr" {
+        let prior = db
+            .query_row(
+                "SELECT receipt FROM delivery_publications
+            WHERE uid=? AND id=? AND action='push' AND operation_id=?",
+                params![field(o, "uid")?, field(o, "id")?, field(o, "operation_id")?],
+                |r| stored_json(r.get(0)?),
+            )
+            .optional()?;
+        if prior.is_none_or(|receipt| receipt != o["pushed"] || !receipt.is_object()) {
+            return conflict("delivery_push_unconfirmed");
+        }
     }
     Ok(())
 }

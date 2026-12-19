@@ -1,3 +1,4 @@
 /target/
 /.agent-channel/
 /roster.json
+credentials.github.json

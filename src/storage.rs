@@ -226,6 +226,7 @@ impl Report {
             ("deliveries_pending","delivery_orders","SELECT count(*) FROM delivery_orders WHERE state IN ('QUEUED','PREPARING','ISSUED','UNCERTAIN')"),
             ("delivery_receipts","delivery_orders","SELECT count(*) FROM delivery_orders WHERE state='SUCCEEDED'"),
             ("delivery_steps","delivery_steps","SELECT count(*) FROM delivery_steps"),
+            ("delivery_publications","delivery_publications","SELECT count(*) FROM delivery_publications"),
             ("delivery_integrations","delivery_integrations","SELECT count(*) FROM delivery_integrations"),
             ("external_inputs","snapshots","SELECT count(*) FROM snapshots WHERE purpose='external'"),
             ("delivery_drift","delivery_orders","SELECT count(*) FROM delivery_orders WHERE state='DRIFTED'"),

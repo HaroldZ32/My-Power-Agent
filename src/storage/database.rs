@@ -38,7 +38,9 @@ pub(crate) const DELIVERY_WRITER: i64 = 14;
 pub(crate) const STEP_WRITER: i64 = 15;
 /// Read-only external inputs and the authorized goals that combine them.
 pub(crate) const DRIFT_WRITER: i64 = 16;
-pub(crate) const MAILBOX_WRITER: i64 = DRIFT_WRITER;
+/// Split remote branch and pull request receipts.
+pub(crate) const PUBLICATION_WRITER: i64 = 17;
+pub(crate) const MAILBOX_WRITER: i64 = PUBLICATION_WRITER;
 
 #[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -195,6 +197,7 @@ impl Database {
                 (DELIVERY_WRITER,"delivery_orders","uid,id,state,method,body,created_ms"),
                 (DELIVERY_WRITER,"delivery_events","seq,uid,id,operation_id,actor,event,record,created_ms"),
                 (DELIVERY_WRITER,"delivery_adapters","uid,method,enabled"),
+                (PUBLICATION_WRITER,"delivery_publications","uid,id,action,operation_id,receipt"),
                 (DRIFT_WRITER,"delivery_integrations","uid,goal,delivery_id,external_id,proof"),
                 (STEP_WRITER,"delivery_steps","uid,id,action,operation_id,attempt,state,receipt,updated_ms"),
             ] {

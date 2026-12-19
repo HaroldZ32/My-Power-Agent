@@ -12,6 +12,22 @@ struct Input {
     preview: Value,
 }
 
+async fn remote(o: &Value, scratch: &Path, offset: usize, state: &Path) -> Result<Input> {
+    let remote = github::Remote::open(o, state).await?;
+    let tip = remote
+        .tip(&remote.dest.base_ref)
+        .await?
+        .ok_or("git_base_missing")?;
+    let old = o["baseline"]["commit"]
+        .as_str()
+        .ok_or("invalid_git_baseline")?;
+    let mirror = remote.mirror(scratch, old, &tip).await?;
+    let input = compare(o, scratch, offset, &mirror.repo, &remote.id, &tip).await?;
+    remote.identify().await?;
+    remote.base(&tip).await?;
+    Ok(input)
+}
+
 async fn inspect(o: &Value, scratch: &Path, protected: &[PathBuf], offset: usize) -> Result<Input> {
     let dest = Destination::parse(o)?;
     let repo = dest.open(protected).await?;
@@ -23,24 +39,41 @@ async fn inspect(o: &Value, scratch: &Path, protected: &[PathBuf], offset: usize
             return Err("git_repository_changed".into());
         }
     }
+    let tip = commit(&repo, &dest.base_ref)
+        .await?
+        .ok_or("git_base_missing")?;
+    let input = compare(o, scratch, offset, &repo, &repo.id, &tip).await?;
+    dest.check_paths(&repo, protected)?;
+    if commit(&repo, &dest.base_ref).await?.as_ref() != Some(&tip) {
+        return Err("git_baseline_changed".into());
+    }
+    Ok(input)
+}
+
+async fn compare(
+    o: &Value,
+    scratch: &Path,
+    offset: usize,
+    repo: &Repo,
+    identity: &str,
+    tip: &str,
+) -> Result<Input> {
+    let dest = Destination::parse(o)?;
     let old = o["baseline"]["commit"]
         .as_str()
         .filter(|s| valid_hash(s))
         .ok_or("invalid_git_baseline")?;
-    let tip = commit(&repo, &dest.base_ref)
-        .await?
-        .ok_or("git_base_missing")?;
     if tip == old {
         return Err("git_baseline_unchanged".into());
     }
     // A rewritten history is displayed as a full three-way input too.
     // The user can explicitly decide whether to integrate it.
-    require_history(&repo, &tip).await?;
-    let base = source::commit(&repo, old, scratch).await?;
+    require_history(repo, tip).await?;
+    let base = source::commit(repo, old, scratch).await?;
     if !base.issues.is_empty() || base.archive.root()? != o["baseline"]["root"] {
         return Err("git_baseline_content_mismatch".into());
     }
-    let current = source::commit(&repo, &tip, scratch).await?;
+    let current = source::commit(repo, tip, scratch).await?;
     if !current.issues.is_empty() {
         return Err("git_external_tree_rejected".into());
     }
@@ -56,15 +89,9 @@ async fn inspect(o: &Value, scratch: &Path, protected: &[PathBuf], offset: usize
     })
     .await
     .map_err(|_| "git_manifest_worker")??;
-    let ff = repo
-        .run(&["merge-base", "--is-ancestor", old, &tip])
-        .await?;
+    let ff = repo.run(&["merge-base", "--is-ancestor", old, tip]).await?;
     if !matches!(ff.status.code(), Some(0 | 1)) {
         return Err("git_history_unavailable".into());
-    }
-    dest.check_paths(&repo, protected)?;
-    if commit(&repo, &dest.base_ref).await?.as_ref() != Some(&tip) {
-        return Err("git_baseline_changed".into());
     }
     let mut len = 0;
     let sample = paths
@@ -76,7 +103,7 @@ async fn inspect(o: &Value, scratch: &Path, protected: &[PathBuf], offset: usize
         })
         .collect::<Vec<_>>();
     let plan = json!({"delivery_id":o["id"],"operation_id":o["operation_id"],"base":o["baseline"]["snapshot_id"],
-        "base_commit":old,"commit":tip,"root":root,"repository_id":repo.id,
+        "base_commit":old,"commit":tip,"root":root,"repository_id":identity,
         "base_ref":dest.base_ref,"repository":dest.repository,"fast_forward":ff.status.success(),
         "changed_paths":sample,"changed_count":paths.len(),"truncated":sample.len()!=paths.len(),
         "changes_sha256":sha256_hex(&json!(paths).to_string()),"excluded_count":excluded});
@@ -98,9 +125,9 @@ async fn inspect(o: &Value, scratch: &Path, protected: &[PathBuf], offset: usize
         source: Source {
             external: Some(External {
                 kind: "git_delivery".into(),
-                identity: repo.id,
+                identity: identity.into(),
                 path: dest.repository,
-                version: tip,
+                version: tip.into(),
             }),
             evidence: plan,
             ..Default::default()
@@ -138,13 +165,16 @@ impl ControlPlaneHandle {
         }
         let order = &before["order"];
         let mut input = {
-            let _permit = self.snapshot_lock.read().await;
-            let roots = self.delivery_roots(order).await?;
             let scratch = self.orchestrator().paths.data_root.join("snapshots");
             let offset = r["offset"].as_u64().unwrap_or_default() as usize;
-            inspect(order, &scratch, &roots, offset)
-                .await
-                .map_err(|e| ControlError::Conflict(e.reason()))?
+            if order["method"] == "github" {
+                remote(order, &scratch, offset, self.state_dir()).await
+            } else {
+                let _permit = self.snapshot_lock.read().await;
+                let roots = self.delivery_roots(order).await?;
+                inspect(order, &scratch, &roots, offset).await
+            }
+            .map_err(|e| ControlError::Conflict(e.reason()))?
         };
         if field(r, "action")? == "delivery.drift" {
             input.preview["version"] = before["version"].clone();

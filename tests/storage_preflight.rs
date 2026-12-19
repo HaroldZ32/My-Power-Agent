@@ -7,10 +7,14 @@ use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
 const BIN: &str = env!("CARGO_BIN_EXE_agent-channel");
-const CURRENT_WRITER: i64 = 16;
+const CURRENT_WRITER: i64 = 17;
 
 fn previous_writer(db: &Connection, version: i64) {
     assert!((1..CURRENT_WRITER).contains(&version));
+    if version < 17 {
+        db.execute_batch("DROP TABLE delivery_publications;")
+            .unwrap();
+    }
     if version < 16 {
         db.execute_batch("DROP TABLE delivery_integrations;")
             .unwrap();
@@ -1014,6 +1018,55 @@ fn drift_upgrade_leaves_paused_deliveries_paused_without_synthesizing_inputs() {
         "DRIFTED"
     );
     db.execute("DROP TABLE delivery_integrations", []).unwrap();
+    drop(db);
+    let before = f.snapshot();
+    assert!(!f.run("storage-migrate").status.success());
+    assert!(before == f.snapshot());
+}
+
+#[test]
+fn hosted_delivery_upgrade_never_treats_an_old_issue_as_a_remote_receipt() {
+    let f = Fixture::new();
+    f.report("storage-migrate");
+    let db = Connection::open(&f.mailbox).unwrap();
+    previous_writer(&db, 16);
+    db.execute_batch(
+        r#"INSERT INTO delivery_orders VALUES('u','d','ISSUED','git',
+       '{"uid":"u","id":"d","state":"ISSUED","method":"git"}',41);
+       INSERT INTO delivery_steps VALUES('u','d','create_branch','op',1,'ISSUED',NULL,41);
+       CREATE TRIGGER crash BEFORE UPDATE OF min_writer ON mpa_format WHEN new.min_writer=17
+       BEGIN SELECT RAISE(ABORT,'interrupted'); END;"#,
+    )
+    .unwrap();
+    drop(db);
+    assert!(!f.run("storage-migrate").status.success());
+    let db = Connection::open(&f.mailbox).unwrap();
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM sqlite_schema WHERE name='delivery_publications'",
+            [],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        0
+    );
+    db.execute("DROP TRIGGER crash", []).unwrap();
+    drop(db);
+    assert_eq!(
+        f.report("storage-migrate")["counts"]["delivery_publications"],
+        0
+    );
+    let db = Connection::open(&f.mailbox).unwrap();
+    assert_eq!(
+        db.query_row(
+            "SELECT state FROM delivery_steps WHERE operation_id='op'",
+            [],
+            |r| r.get::<_, String>(0)
+        )
+        .unwrap(),
+        "ISSUED"
+    );
+    db.execute("DROP TABLE delivery_publications", []).unwrap();
     drop(db);
     let before = f.snapshot();
     assert!(!f.run("storage-migrate").status.success());

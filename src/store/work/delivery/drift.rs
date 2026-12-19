@@ -72,7 +72,7 @@ pub(super) fn inspect(
     };
     let mut b = Board::load(db, p)?;
     let mut o = changed_order(db, uid, r)?;
-    if o["method"] != "git"
+    if !matches!(o["method"].as_str(), Some("git" | "github"))
         || !matches!(
             o["state"].as_str(),
             Some("WAITING_APPROVAL" | "FAILED" | "DRIFTED")
@@ -132,7 +132,7 @@ pub(in crate::store::work) fn integrate(
     crate::delivery::validate_fields(r).map_err(Error::Request)?;
     let uid = knowledge::uid(db, &p.name)?;
     let o = changed_order(db, &uid, r)?;
-    if o["method"] != "git"
+    if !matches!(o["method"].as_str(), Some("git" | "github"))
         || o["state"] != "DRIFTED"
         || o["operation_id"] != r["operation_id"]
         || o["external"]["snapshot_id"] != field(r, "external_id")?

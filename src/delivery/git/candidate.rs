@@ -141,6 +141,17 @@ async fn import(
     .map_err(|_| "git_import_timeout")?
 }
 
+pub(super) fn message(order: &Value) -> Result<String> {
+    let op = order["operation_id"]
+        .as_str()
+        .filter(|s| tree::is_hex(s, 32))
+        .ok_or("invalid_operation_id")?;
+    let version = order["source"]["revision"]
+        .as_u64()
+        .ok_or("invalid_revision")?;
+    Ok(format!("Deliver approved version {version} (MPA {op})"))
+}
+
 pub(super) async fn build(
     order: &Value,
     repo: &Repo,
@@ -180,14 +191,7 @@ pub(super) async fn build(
     if changes.root != order["source"]["root"] {
         return Err("delivery_source_changed".into());
     }
-    let op = order["operation_id"]
-        .as_str()
-        .filter(|s| tree::is_hex(s, 32))
-        .ok_or("invalid_operation_id")?;
-    let version = order["source"]["revision"]
-        .as_u64()
-        .ok_or("invalid_revision")?;
-    let msg = format!("Deliver approved version {version} (MPA {op})");
+    let msg = message(order)?;
     let seconds = order["created_ms"]
         .as_u64()
         .ok_or("invalid_delivery_order")?
