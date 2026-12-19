@@ -344,7 +344,7 @@ fn project_result(value: &mut Value) {
     if let Some(board) = value.get_mut("board").and_then(Value::as_object_mut) {
         board.remove("issues");
         board.remove("relations");
-        board.remove("deliveries");
+        delivery::hide_from_board(board);
     }
 }
 
