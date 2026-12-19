@@ -137,3 +137,49 @@ pub(super) fn inputs(db: &Connection, p: &ProjectRecord, uid: &str) -> Result<Va
         "waiting":waiting,"busy":busy,"references":refs}),
     )
 }
+
+// Restore must inspect durable history even with members assigned, runs in
+// flight or an already migrated project. Only Hub objects belong to this
+// offline check. A merge commit in the external repository stays external.
+impl Store {
+    pub(crate) fn legacy_hub_commits(
+        db: &Connection,
+    ) -> Result<BTreeMap<String, BTreeSet<String>>> {
+        let mut by_project = BTreeMap::new();
+        let mut projects = db.prepare(
+            "SELECT p.name,i.uid,b.body FROM projects p
+            JOIN project_instances i ON i.project=p.name LEFT JOIN work_boards b ON b.project=p.name
+            WHERE p.status!='deleted' AND p.hub_git_path!='' ORDER BY p.name",
+        )?;
+        let mut rows = projects.query([])?;
+        while let Some(row) = rows.next()? {
+            let name: String = row.get(0)?;
+            let uid: String = row.get(1)?;
+            let board: Board = row
+                .get::<_, Option<String>>(2)?
+                .map(decode)
+                .transpose()?
+                .unwrap_or_default();
+            let mut commits = BTreeSet::new();
+            for reference in references(db, &name, &uid, &board)? {
+                if reference["kind"] != "external" {
+                    commits.insert(field(&reference, "commit")?.to_owned());
+                }
+            }
+            // Also cover imports, non-applied operations and a result saved
+            // just before an interruption prevented the Run's finalization.
+            let mut st=db.prepare("SELECT source_commit FROM project_imports
+                    WHERE uid=?1 AND state='created' AND source_commit IS NOT NULL
+                UNION SELECT json_extract(binding,'$.source_commit') FROM git_operations WHERE uid=?1
+                UNION SELECT json_extract(result,'$.commit') FROM work_runs
+                    WHERE project=?2 AND ended_ms IS NULL AND json_type(result,'$.commit')='text'")?;
+            for item in st.query_map(params![uid, name], |r| r.get::<_, String>(0))? {
+                commits.insert(item?.to_ascii_lowercase());
+            }
+            if !commits.is_empty() {
+                by_project.insert(name, commits);
+            }
+        }
+        Ok(by_project)
+    }
+}

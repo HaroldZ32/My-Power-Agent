@@ -80,30 +80,36 @@ impl Session {
                 }
                 all.insert(uid.clone(), group);
             }
-            let mut st = db.prepare(
-                "WITH originals(uid,oid) AS (
-                    SELECT uid,source_commit FROM project_imports WHERE state='created'
-                    UNION SELECT uid,json_extract(binding,'$.source_commit') FROM git_operations)
-                 SELECT p.name,c.oid FROM originals c JOIN project_instances i USING(uid)
-                 JOIN projects p ON p.name=i.project WHERE p.status!='deleted' AND c.oid IS NOT NULL
-                 ORDER BY p.name,c.oid",
-            )?;
-            let commits = st
-                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let commits = Store::legacy_hub_commits(db)?;
             Ok((all, commits, pending(db)?))
         })?
         .ok_or("restore_database_missing")?;
         let paths = ManagedPaths {
             data_root: roots.data.clone(),
         };
-        for (project, oid) in &commits {
-            if !valid_hex(oid, 40) && !valid_hex(oid, 64) {
+        let mut checked_commits = 0;
+        for (project, oids) in commits {
+            let repo = Repo::open(&paths.hub_git_dir(&project)?)?;
+            let ids: Vec<_> = oids.iter().map(String::as_str).collect();
+            if ids
+                .iter()
+                .any(|oid| !valid_hex(oid, 40) && !valid_hex(oid, 64))
+            {
                 return Err("restore_invalid_commit".into());
             }
-            let repo = Repo::open(&paths.hub_git_dir(project)?)?;
-            if repo.git(&["cat-file", "-t", oid]).await.as_deref() != Ok("commit") {
-                return Err(format!("restore_missing_commit: {project} {oid}").into());
+            // Bounded argument lists. A missing, non-commit or ambiguous
+            // object cannot substitute for the exact recorded commit.
+            for batch in ids.chunks(128) {
+                let mut args = vec!["rev-list", "--no-walk=unsorted"];
+                args.extend_from_slice(batch);
+                if !repo
+                    .git(&args)
+                    .await
+                    .is_ok_and(|out| out.lines().eq(batch.iter().copied()))
+                {
+                    return Err(format!("restore_missing_commit: {project}").into());
+                }
+                checked_commits += batch.len();
             }
         }
         for (uid, items) in &snapshots {
@@ -115,7 +121,7 @@ impl Session {
         Ok(
             json!({"writable":false, "projects":current.projects, "records":current.records,
             "counts":report.counts, "checked_repositories":repos,"checked_refs":facts.git_refs.len(),
-            "checked_commits":commits.len(),"pending":pending,
+            "checked_commits":checked_commits,"pending":pending,
             "checked_snapshots":current.snapshots,"rebind":manifest.facts.rebind,
             "external":manifest.facts.external,"maintenance":report.maintenance,
             "source_pause":manifest.source["maintenance"]["id"],

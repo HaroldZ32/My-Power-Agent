@@ -237,3 +237,100 @@ fn restore_rebinds_a_recorded_hub_alias_offline_but_rejects_a_separate_push_targ
         "restore_origin_mismatch",
     );
 }
+
+#[test]
+fn restore_checks_commits_referenced_only_by_legacy_work_history() {
+    let missing = "a".repeat(40);
+    for sql in [
+        "UPDATE work_boards SET body=json_set(body,'$.orders[0].commit',?1,'$.orders[0].state','ACCEPTED')",
+        "UPDATE work_boards SET body=json_set(body,'$.orders[0].handover',json_object('commit',?1))",
+        "UPDATE work_runs SET result=json_object('commit',?1),ended_ms=20",
+        "INSERT INTO work_log VALUES(1,'app','801','old',json_object('action','submit','id','WO-1','commit',?1),'{}',20)",
+        "INSERT INTO project_knowledge VALUES(1,'app-instance','K',1,'ACTIVE','801',json_object('origin',json_object('commit',?1)))",
+        "INSERT INTO issue_events SELECT 1,id,'801','release',json_object('release',json_object('commit',?1)),20 FROM project_issues WHERE provider='app-instance'",
+    ] {
+        let f=Fixture::new();
+        f.report("storage-migrate");
+        let db=Connection::open(&f.mailbox).unwrap();
+        db.execute("UPDATE project_issues SET provider='app-instance'",[]).unwrap();
+        assert_eq!(db.execute(sql,[&missing]).unwrap(),1);
+        drop(db);
+        let digest=save(&f,&f.root.join("bundle"))["sha256"].as_str().unwrap().to_owned();
+        let dest=f.root.join("other");
+        refused(&mut restore(&f,&dest,&digest),"restore_missing_commit");
+        assert_eq!(ok(cli(&f).arg("--restore-status").arg(&dest))["phase"],"verifying");
+    }
+}
+
+#[test]
+fn restore_deduplicates_hub_history_without_requiring_the_external_merge_commit() {
+    let f = Fixture::new();
+    f.report("storage-migrate");
+    let git = |args: &[&str]| {
+        let output = Command::new("git")
+            .current_dir(&f.root)
+            .env("HOME", &f.root)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args([
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@mpa.invalid",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    };
+    git(&["init", "-q", "source"]);
+    git(&["-C", "source", "commit", "--allow-empty", "-qm", "base"]);
+    let base = git(&["-C", "source", "rev-parse", "HEAD"]);
+    git(&["-C", "source", "commit", "--allow-empty", "-qm", "work"]);
+    let oid = git(&["-C", "source", "rev-parse", "HEAD"]);
+    git(&[
+        "-C",
+        "source",
+        "push",
+        "../data/workspaces/app/hub.git",
+        "HEAD:refs/heads/develop",
+    ]);
+    let db = Connection::open(&f.mailbox).unwrap();
+    db.execute(
+        "UPDATE work_boards SET body=json_set(body,'$.orders[0].commit',?1)",
+        [&base],
+    )
+    .unwrap();
+    db.execute(
+        "UPDATE work_runs SET result=json_object('commit',?1)",
+        [&base],
+    )
+    .unwrap();
+    let binding = serde_json::json!({"project_uid":"app-instance","source_commit":oid,
+        "repository":"/unmounted","repository_id":"elsewhere"})
+    .to_string();
+    let digest = agent_channel::store::sha256_hex(&binding);
+    let receipt =
+        serde_json::json!({"operation_id":"done","project_uid":"app-instance","digest":digest,
+        "source_commit":oid,"commit":"e".repeat(40),"target_ref":"refs/heads/other"})
+        .to_string();
+    db.execute("INSERT INTO git_operations(id,uid,actor,request_id,request_hash,repository,target_ref,binding,digest,state,created_ms,receipt)
+        VALUES ('done','app-instance','0','request','hash','/unmounted','refs/heads/other',?1,?2,'applied',1,?3)",
+        [&binding,&digest,&receipt]).unwrap();
+    drop(db);
+    let digest = save(&f, &f.root.join("bundle"))["sha256"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let status = ok(&mut restore(&f, &f.root.join("copy-on-new-host"), &digest));
+    assert_eq!(status["audit"]["checked_commits"], 2);
+    assert!(status["audit"]["external"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|r| r["record"] == "done"));
+}
