@@ -7,10 +7,14 @@ use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
 const BIN: &str = env!("CARGO_BIN_EXE_agent-channel");
-const CURRENT_WRITER: i64 = 22;
+const CURRENT_WRITER: i64 = 23;
 
 fn previous_writer(db: &Connection, version: i64) {
     assert!((1..CURRENT_WRITER).contains(&version));
+    if version < 23 {
+        db.execute("DROP TABLE secretary_snapshot_goals", [])
+            .unwrap();
+    }
     if version < 22 {
         db.execute("DROP TABLE run_environments", []).unwrap();
     }
@@ -1383,6 +1387,45 @@ fn embedding_space_migration_is_atomic_and_never_labels_legacy_vectors() {
         db.execute_batch("ALTER TABLE skills DROP COLUMN embedding_space")
             .unwrap();
     }
+    let before = f.snapshot();
+    assert!(!f.run("storage-migrate").status.success());
+    assert!(before == f.snapshot());
+}
+
+#[test]
+fn secretary_snapshot_goal_upgrade_is_atomic_and_never_invents_an_authorization() {
+    let f = Fixture::new();
+    let first = f.report("storage-migrate");
+    assert_eq!(first["counts"]["secretary_snapshot_goals"], 0);
+    let db = Connection::open(&f.mailbox).unwrap();
+    previous_writer(&db, 22);
+    db.execute_batch(
+        "CREATE TRIGGER crash BEFORE UPDATE OF min_writer ON mpa_format WHEN new.min_writer=23
+        BEGIN SELECT RAISE(ABORT,'interrupted'); END;",
+    )
+    .unwrap();
+    drop(db);
+    assert!(!f.run("storage-migrate").status.success());
+    let db = Connection::open(&f.mailbox).unwrap();
+    assert_eq!(
+        db.query_row("SELECT min_writer FROM mpa_format", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        22
+    );
+    assert!(db
+        .prepare("SELECT * FROM secretary_snapshot_goals")
+        .is_err());
+    db.execute("DROP TRIGGER crash", []).unwrap();
+    drop(db);
+    let report = f.report("storage-migrate");
+    assert_eq!(report["databases"][0]["min_writer"], CURRENT_WRITER);
+    assert_eq!(report["counts"]["secretary_snapshot_goals"], 0);
+    assert_eq!(f.report("storage-migrate"), report);
+    Connection::open(&f.mailbox)
+        .unwrap()
+        .execute("DROP TABLE secretary_snapshot_goals", [])
+        .unwrap();
     let before = f.snapshot();
     assert!(!f.run("storage-migrate").status.success());
     assert!(before == f.snapshot());

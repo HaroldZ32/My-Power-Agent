@@ -471,6 +471,17 @@ impl ControlPlaneHandle {
         Ok((store.read(id).await?, store.dir))
     }
 
+    // The secretary holds the lifecycle lock across grant verification,
+    // publication and recording the exact import receipt.
+    pub(crate) async fn import_snapshot_locked(
+        &self,
+        project: &str,
+        request: Value,
+    ) -> Result<Value> {
+        let _writer = self.snapshot_lock.write().await;
+        import::run(self, project, request).await
+    }
+
     pub async fn snapshot_request(&self, mut request: Value) -> Result<Value> {
         let object = request.as_object_mut().ok_or_else(invalid)?;
         let project = object.remove("project").ok_or_else(invalid)?;
@@ -502,11 +513,16 @@ impl ControlPlaneHandle {
             request["action"].as_str(),
             Some("preview_import" | "import" | "pending_imports" | "cancel_import")
         ) {
+            if request["request_id"]
+                .as_str()
+                .is_some_and(|id| id.starts_with("internal:secretary:"))
+            {
+                return Err(invalid());
+            }
             let cp = self.clone();
             return tokio::spawn(async move {
                 let _lifecycle = cp.lifecycle_lock.lock().await;
-                let _writer = cp.snapshot_lock.write().await;
-                import::run(&cp, &project, request).await
+                cp.import_snapshot_locked(&project, request).await
             })
             .await
             .map_err(|_| Error::Internal("snapshot_import_worker".into()))?;

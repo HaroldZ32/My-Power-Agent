@@ -10,6 +10,15 @@ use serde_json::Value;
 
 pub(crate) const FORMAT: &str = "mpa-tree-v1-sha256";
 
+pub(crate) fn import_input(
+    project: &str,
+    location: &std::path::Path,
+    commit: Option<&str>,
+    digest: &str,
+) -> String {
+    crate::store::sha256_hex(&serde_json::json!([project, location, commit, digest]).to_string())
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Snapshot {

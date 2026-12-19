@@ -197,7 +197,7 @@ async fn create(
     if !tree::is_hex(&digest, 64) {
         return Err(invalid());
     }
-    let input = sha256_hex(&json!([project, location, commit, digest]).to_string());
+    let input = crate::snapshot::import_input(project, &location, commit.as_deref(), &digest);
     let saved = step(
         cp,
         project,

@@ -311,3 +311,6 @@ async fn cancelled_snapshot_import_never_rebinds_and_cannot_modify_a_replacement
     assert!(c.snapshots(req).await.is_err());
     assert!(!root.join(".git").exists());
 }
+
+#[path = "secretary_intake.rs"]
+mod secretary_intake;

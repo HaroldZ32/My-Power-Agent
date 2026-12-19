@@ -30,10 +30,21 @@ pub(crate) struct Member {
     pub model: Option<String>,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SnapshotGrant {
+    pub digest: String,
+    pub commit: Option<String>,
+    #[serde(default)]
+    pub write_paths: Vec<String>,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct Policy {
     pub roots: BTreeMap<String, PathBuf>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub snapshots: BTreeMap<String, SnapshotGrant>,
     pub team: Vec<Member>,
     pub allow: BTreeSet<String>,
     pub secretary: Option<Profile>,
@@ -177,14 +188,42 @@ impl Policy {
             return Err(invalid("invalid_secretary_grant"));
         }
         let mut sources = json!({});
+        for (name, grant) in &self.snapshots {
+            use crate::snapshot::{tree::is_hex, writable_path};
+            if !self.roots.contains_key(name)
+                || !is_hex(&grant.digest, 64)
+                || grant
+                    .commit
+                    .as_deref()
+                    .is_some_and(|c| !is_hex(c, 40) && !is_hex(c, 64))
+                || grant.write_paths.len() > 128
+                || grant.write_paths.iter().any(|p| !writable_path(p))
+            {
+                return Err(invalid("invalid_secretary_snapshot_grant"));
+            }
+        }
         for (name, path) in &mut self.roots {
             validate_project_name(name)?;
             if !path.is_absolute() || !path.is_dir() {
                 return Err(invalid("absolute_source_required"));
             }
+            if self.snapshots.contains_key(name)
+                && !path.symlink_metadata().is_ok_and(|m| m.is_dir())
+            {
+                return Err(invalid("invalid_project_source"));
+            }
             *path = path
                 .canonicalize()
                 .map_err(|_| invalid("invalid_project_source"))?;
+            if let Some(grant) = self.snapshots.get(name) {
+                sources[name] = json!(crate::snapshot::import_input(
+                    name,
+                    path,
+                    grant.commit.as_deref(),
+                    &grant.digest
+                ));
+                continue;
+            }
             let source = Source::open(path).map_err(invalid)?;
             sources[name] = json!(source.identity().map_err(invalid)?);
         }
@@ -306,6 +345,26 @@ impl ControlPlaneHandle {
         plan: &Value,
         token: Option<&crate::control_plane::TokenDigest>,
     ) -> Result<Value, ControlError> {
+        if plan["next"]["action"] == "import" {
+            // Keep the lifecycle guard through publication and receipt even
+            // when the caller disconnects during a filesystem operation.
+            let cp = self.clone();
+            let plan = plan.clone();
+            let token = token.copied();
+            return tokio::spawn(
+                async move { cp.advance_locked_step(&plan, token.as_ref()).await },
+            )
+            .await
+            .map_err(|_| invalid("secretary_import_interrupted"))?;
+        }
+        self.advance_locked_step(plan, token).await
+    }
+
+    async fn advance_locked_step(
+        &self,
+        plan: &Value,
+        token: Option<&crate::control_plane::TokenDigest>,
+    ) -> Result<Value, ControlError> {
         let _guard = self.lifecycle_lock.lock().await;
         if token.is_some_and(|token| !self.services.live(token)) {
             return Err(invalid("service_operation_denied"));
@@ -320,8 +379,18 @@ impl ControlPlaneHandle {
                 .as_str()
                 .ok_or_else(|| invalid("invalid_import_record"))
         };
-        let receipt = self
-            .import_locked(
+        let receipt = if step["snapshot"].is_object() {
+            self.import_snapshot_locked(
+                read("project")?,
+                json!({
+                    "action":"import","location":read("path")?,
+                    "digest":step["snapshot"]["digest"],"commit":step["snapshot"]["commit"],
+                    "request_id":format!("internal:secretary:{}",read("id")?)
+                }),
+            )
+            .await?
+        } else {
+            self.import_locked(
                 &mut ImportRequest {
                     request_id: format!("internal:{}", read("id")?),
                     name: read("project")?.into(),
@@ -330,7 +399,8 @@ impl ControlPlaneHandle {
                 },
                 Some(read("source")?),
             )
-            .await?;
+            .await?
+        };
         request["receipt"] = receipt["operation_id"].clone();
         self.secretary_store(request).await
     }

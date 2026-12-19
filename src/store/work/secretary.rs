@@ -6,7 +6,9 @@ use rusqlite::Transaction;
 mod continuity;
 mod conversation;
 mod events;
+mod intake;
 pub(super) use events::board_changes;
+pub(in crate::store) use intake::initialize_secretary_goals;
 
 pub(in crate::store) fn secretary_id(db: &Connection) -> rusqlite::Result<String> {
     db.query_row(
@@ -93,7 +95,7 @@ impl Service {
     fn status(&self) -> Value {
         json!({"agent_id":self.id,"version":self.version,"policy":self.policy,
                "bound_instances":self.bindings["instances"],
-               "capabilities":["secretary.v1","director.proposals","secretary.continuity.v1","secretary.settings.v1"]})
+               "capabilities":["secretary.v1","director.proposals","secretary.continuity.v1","secretary.settings.v1","secretary.snapshots.v1"]})
     }
 
     fn configure(&mut self, tx: &Transaction<'_>, r: &Value) -> Result<Value> {
@@ -107,7 +109,13 @@ impl Service {
                 if Path::new(&p.location) != path {
                     return conflict("secretary_project_source_mismatch");
                 }
-                bindings["instances"][project] = json!(knowledge::uid(tx, project)?);
+                let uid = knowledge::uid(tx, project)?;
+                if policy.snapshots.contains_key(project)
+                    && !intake::matches_baseline(tx, &uid, project, path, &r["sources"][project])?
+                {
+                    return conflict("secretary_project_source_mismatch");
+                }
+                bindings["instances"][project] = json!(uid);
             }
         }
         for m in &policy.team {
@@ -140,6 +148,9 @@ impl Service {
             if r["instance"] != uid {
                 return conflict("secretary_project_changed");
             }
+            let retain_snapshot = r["enabled"] == true
+                && self.bindings["instances"][project] == uid
+                && self.policy.snapshots.contains_key(project);
             if r["enabled"] == true {
                 if !self.policy.roots.contains_key(project) && self.policy.roots.len() >= 128 {
                     return invalid("invalid_secretary_grant");
@@ -165,8 +176,11 @@ impl Service {
                     items.remove(project);
                 }
             }
-            if let Some(items) = self.bindings["sources"].as_object_mut() {
-                items.remove(project);
+            if !retain_snapshot {
+                self.policy.snapshots.remove(project);
+                if let Some(items) = self.bindings["sources"].as_object_mut() {
+                    items.remove(project);
+                }
             }
         }
         self.version += 1;
@@ -196,6 +210,12 @@ impl Service {
         for step in plan["pending"].as_array().into_iter().flatten() {
             if !self.policy.allow.contains(field(step, "action")?) {
                 return invalid("secretary_action_not_granted");
+            }
+            if step["action"] == "create"
+                && step["write_paths"]
+                    != json!(self.policy.snapshots.get(project).map(|g| &g.write_paths))
+            {
+                return conflict("secretary_authority_changed");
             }
         }
         Ok(())
@@ -310,6 +330,11 @@ impl Service {
             }
             push(json!({"action":"team"}))?;
         }
+        if action == "create" {
+            if let Some(grant) = self.policy.snapshots.get(&project) {
+                operation["write_paths"] = json!(grant.write_paths);
+            }
+        }
         if action != "team" {
             push(operation)?;
         }
@@ -419,11 +444,23 @@ impl Service {
         let project = field(plan, "project")?;
         let path = &self.policy.roots[project];
         let uid = knowledge::uid(tx, project)?;
-        let verified:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM project_imports WHERE id=? AND actor='0'
+        let mut outcome = json!({"import_id":receipt,"instance":uid});
+        if let Some(grant) = self.policy.snapshots.get(project) {
+            self.verify_origin(
+                tx,
+                project,
+                &uid,
+                field(step, "idempotency_key")?,
+                Some(receipt),
+            )?;
+            outcome["digest"] = json!(grant.digest);
+        } else {
+            let verified:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM project_imports WHERE id=? AND actor='0'
             AND request_id=? AND name=? AND location=? AND state='created' AND uid=? AND source_id=? AND snapshot=0)",
             params![receipt,format!("internal:{}",field(step,"idempotency_key")?),project,path.to_str(),uid,self.bindings["sources"][project].as_str()],|r|r.get(0))?;
-        if !verified {
-            return conflict("secretary_import_receipt_mismatch");
+            if !verified {
+                return conflict("secretary_import_receipt_mismatch");
+            }
         }
         let mut bindings = self.bindings.clone();
         bindings["instances"][project] = json!(uid);
@@ -432,7 +469,7 @@ impl Service {
             [bindings.to_string()],
         )?;
         plan["instance"] = json!(uid);
-        Ok(json!({"import_id":receipt,"instance":uid}))
+        Ok(outcome)
     }
 
     fn set_team(&self, tx: &Transaction<'_>, p: &ProjectRecord, b: &mut Board) -> Result<Value> {
@@ -470,8 +507,14 @@ impl Service {
         let mut result = ControlOutcome::plain(Value::Null);
         let receipt = if action == "import" {
             let Some(receipt) = req["receipt"].as_str() else {
+                if self.policy.snapshots.contains_key(&project)
+                    && Store::query_project(tx, &project)?.is_some()
+                {
+                    self.verify_origin(tx, &project, &knowledge::uid(tx, &project)?, key, None)?;
+                }
                 return Ok(ControlOutcome::plain(
                     json!({"action":"import","id":key,"project":project,
+                    "snapshot":self.policy.snapshots.get(&project),
                     "path":self.policy.roots[&project],"source":self.bindings["sources"][&project]}),
                 ));
             };
@@ -516,6 +559,9 @@ impl Service {
                 "automatic" if plan["decision"] == true => board.apply(&p, "0", &step)?,
                 _ => return invalid("secretary_action_denied"),
             };
+            if action == "create" && p.snapshot_id.is_some() {
+                intake::record(tx, &plan, &board, &mut outcome)?;
+            }
             board.after_action(tx, &p, "0", &step)?;
             board.version += 1;
             outcome["version"] = json!(board.version);
