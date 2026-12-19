@@ -425,3 +425,68 @@ fn github_cancellation_before_push_cancels_the_dependent_pr_without_contacting_g
         assert!(step["receipt"].is_null());
     }
 }
+
+#[test]
+fn github_issue_handoff_requires_both_steps_and_leaves_the_caller_locked() {
+    let (p, _d, v, fixing) = handoff::repair();
+    git(
+        &p.source,
+        &[
+            "init",
+            "--template=",
+            "-b",
+            "develop",
+            "--object-format=sha1",
+        ],
+    );
+    git(&p.source, &["add", "-A"]);
+    git(&p.source, &["commit", "-m", "baseline"]);
+    let bare = p.ws.root.join("example.git");
+    git(
+        &p.ws.root,
+        &[
+            "clone",
+            "--bare",
+            "--no-local",
+            p.source.to_str().unwrap(),
+            bare.to_str().unwrap(),
+        ],
+    );
+    let base = git(&bare, &["rev-parse", "HEAD"]);
+    let h = Host::start(&p, &bare);
+    let o = p.write(github(&p, &v, &bare, &base));
+    let q = p.write(authorization(&p, &o));
+    let mut offer = handoff::issue(&fixing, "deliver");
+    offer["tests"] = json!("login");
+    offer["delivery_id"] = o["id"].clone();
+    h.scenario("lose-pr");
+    let pending = p.work(request(&q, "execute"));
+    assert_eq!(pending["state"], "UNCERTAIN");
+    assert_eq!(pending["step"], "open_pr");
+    handoff::refuse(&p, &offer);
+    h.scenario("closed");
+    let done = p.work(request(&q, "reconcile"));
+    assert_eq!(done["state"], "SUCCEEDED");
+    let db = p.db();
+    for action in ["push", "open_pr"] {
+        db.execute(
+            "UPDATE delivery_publications SET receipt='{}' WHERE action=?",
+            [action],
+        )
+        .unwrap();
+        handoff::refuse(&p, &offer);
+        db.execute("UPDATE delivery_publications SET receipt=(SELECT receipt FROM delivery_steps WHERE action=?1) WHERE action=?1",[action]).unwrap();
+    }
+    let release = p.write(offer);
+    assert_eq!(release["state"], "AWAITING_VERSION");
+    assert_eq!(release["release"]["digest"], v["root"]);
+    let caller = p.cli(
+        MPA_PROJECT_BIN,
+        &["work", "--name", "caller", r#"{"action":"list"}"#],
+    );
+    assert_eq!(caller["orders"][1]["issues"], json!([fixing["id"]]));
+    let view = caller["issues"][0].to_string();
+    assert!(!view.contains("fixture/example") && !view.contains("pull_request"));
+    assert_eq!(h.count("push"), 1);
+    assert_eq!(h.count("open_pr"), 1);
+}

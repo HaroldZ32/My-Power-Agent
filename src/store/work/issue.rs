@@ -98,28 +98,85 @@ pub(super) fn verification(db: &Connection, project: &str, o: &Order) -> Result<
     };
     let scope = uid(db, project)?;
     let v = load(db, field(reference, "issue")?, &scope)?;
-    if v["state"] != "VERIFYING"
-        || v["round"] != reference["round"]
-        || v["verification"] != o.id
-        || implementer(&v, &o.owner)
-    {
-        return Ok(None);
-    }
-    match authorized(db, &v) {
-        Ok(link) if link["from"] == scope && relation::enabled(&link, "receipt") => {
-            Ok(Some(json!({
-                "issue":v["id"],"round":v["round"],"release":v["release"],"environment":v["environment"],"reproduce":v["reproduce"]
-            })))
-        }
+    match check_verification(db, &scope, o, &v) {
+        Ok(()) => Ok(Some(json!({
+            "issue":v["id"],"round":v["round"],"release":v["release"],"environment":v["environment"],"reproduce":v["reproduce"]
+        }))),
         Err(e @ Error::Storage(_)) => Err(e),
         _ => Ok(None),
     }
+}
+
+fn check_verification(db: &Connection, scope: &str, o: &Order, v: &Value) -> Result<()> {
+    let link = authorized(db, v)?;
+    if link["from"] != scope
+        || !relation::enabled(&link, "receipt")
+        || v["state"] != "VERIFYING"
+        || v["verification"] != o.id
+        || implementer(v, &o.owner)
+        || o.verifying
+            .as_ref()
+            .is_none_or(|r| r["issue"] != v["id"] || r["round"] != v["round"])
+    {
+        return conflict("independent_review_required");
+    }
+    delivery::handoff::check(db, v)
 }
 
 fn implementer(v: &Value, actor: &str) -> bool {
     v["implementers"]
         .as_array()
         .is_none_or(|a| a.iter().any(|id| id == actor))
+}
+
+/// Reject an observation of the wrong package before accepting the test
+/// order. It must remain available for rework on the installed version.
+pub(super) fn review(db: &Connection, p: &ProjectRecord, o: &Order, actor: &str) -> Result<()> {
+    let Some(reference) = &o.verifying else {
+        return Ok(());
+    };
+    let here = uid(db, &p.name)?;
+    let v = load(db, field(reference, "issue")?, &here)?;
+    review_result(db, p, &here, o, actor, &v)
+}
+
+fn review_result(
+    db: &Connection,
+    p: &ProjectRecord,
+    here: &str,
+    o: &Order,
+    actor: &str,
+    v: &Value,
+) -> Result<()> {
+    if o.state != "ACCEPTED" || o.owner == actor || implementer(v, actor) {
+        return conflict("independent_review_required");
+    }
+    check_verification(db, here, o, v)?;
+    if p.snapshot_id.is_some() {
+        composition::member(db, here, o)?;
+    }
+    let result = db
+        .query_row(
+            "SELECT result FROM work_runs WHERE id=? AND project=? AND order_id=?
+           AND owner=? AND ended_ms IS NOT NULL AND result IS NOT NULL",
+            params![o.delivery_run, p.name, o.id, o.owner],
+            |r| stored_json(r.get(0)?),
+        )
+        .optional()?
+        .unwrap_or_default();
+    let observed = &o.observed;
+    if result["action"] != "submit"
+        || result["evidence"].as_str() != o.result.as_deref()
+        || !observed["passed"].is_boolean()
+        || ["version", "digest", "passed"]
+            .iter()
+            .any(|k| result["observed"][*k] != observed[*k])
+        || observed["version"] != v["release"]["version"]
+        || observed["digest"] != v["release"]["digest"]
+    {
+        return conflict("verification_mismatch");
+    }
+    Ok(())
 }
 
 pub(super) fn list(db: &Connection, scope: &str) -> Result<Vec<Value>> {
@@ -378,19 +435,29 @@ pub(super) fn edit(
                     actors.insert(o.owner.clone());
                 }
             }
-            v["implementers"] = json!(actors);
-            v["release"] = json!({"version":field(r,"release")?,"digest":field(r,"digest")?,"tests":field(r,"tests")?,"commit":repair.commit});
-            if p.snapshot_id.is_some() && repair.commit.is_none() {
-                let receipt = promotion::approved(db, &here, r)?;
-                if receipt["order_id"] != repair.id
-                    || receipt["delivery_run"] != json!(repair.delivery_run)
-                    || receipt["root"] != r["digest"]
-                {
+            if r.get("receipt").is_some() {
+                return invalid("use_delivery_id");
+            }
+            if r.get("delivery_id").is_some() {
+                if p.snapshot_id.is_none() || repair.commit.is_some() {
                     return conflict("wrong_repair_version");
                 }
-                v["release"]["snapshot_id"] = receipt["snapshot_id"].clone();
-                v["release"]["revision"] = r["revision"].clone();
+                v["release"] = delivery::handoff::bind(db, &v, repair, r, &mut actors)?;
+            } else {
+                v["release"] = json!({"version":field(r,"release")?,"digest":field(r,"digest")?,"tests":field(r,"tests")?,"commit":repair.commit});
+                if p.snapshot_id.is_some() && repair.commit.is_none() {
+                    let receipt = promotion::approved(db, &here, r)?;
+                    if receipt["order_id"] != repair.id
+                        || receipt["delivery_run"] != json!(repair.delivery_run)
+                        || receipt["root"] != r["digest"]
+                    {
+                        return conflict("wrong_repair_version");
+                    }
+                    v["release"]["snapshot_id"] = receipt["snapshot_id"].clone();
+                    v["release"]["revision"] = r["revision"].clone();
+                }
             }
+            v["implementers"] = json!(actors);
             v["state"] = json!("AWAITING_VERSION");
             let other = Store::query_project(db, field(&v, "caller")?)?
                 .ok_or_else(|| Error::NotFound("project_not_found".into()))?;
@@ -408,6 +475,7 @@ pub(super) fn edit(
             calling.save(db, &other.name)?;
         }
         "issue.verify" if caller && state == "AWAITING_VERSION" => {
+            delivery::handoff::check(db, &v)?;
             if r["release"] != v["release"]["version"] || r["digest"] != v["release"]["digest"] {
                 return conflict("wrong_release");
             }
@@ -435,23 +503,11 @@ pub(super) fn edit(
         }
         "issue.resolve" | "issue.reopen" if caller && state == "VERIFYING" => {
             let o = &b.orders[b.index(field(&v, "verification")?)?];
-            if parent.is_some() && o.parent.as_deref() != parent
-                || o.state != "ACCEPTED"
-                || o.owner == actor
-                || implementer(&v, actor)
-                || implementer(&v, &o.owner)
-                || verification(db, &p.name, o)?.is_none()
-            {
+            if parent.is_some() && o.parent.as_deref() != parent {
                 return conflict("independent_review_required");
             }
-            let observed = &o.observed;
-            if p.snapshot_id.is_some() {
-                composition::member(db, &here, o)?;
-            }
-            if observed["version"] != v["release"]["version"]
-                || observed["digest"] != v["release"]["digest"]
-                || observed["passed"] != (op == "issue.resolve")
-            {
+            review_result(db, p, &here, o, actor, &v)?;
+            if o.observed["passed"] != (op == "issue.resolve") {
                 return conflict("verification_mismatch");
             }
             v["evidence"] = json!(field(r, "note")?);

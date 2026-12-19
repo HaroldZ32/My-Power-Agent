@@ -516,7 +516,7 @@ impl Service {
                 "automatic" if plan["decision"] == true => board.apply(&p, "0", &step)?,
                 _ => return invalid("secretary_action_denied"),
             };
-            knowledge::after_action(tx, &p, &board, &step)?;
+            board.after_action(tx, &p, "0", &step)?;
             board.version += 1;
             outcome["version"] = json!(board.version);
             board.save(tx, &project)?;
