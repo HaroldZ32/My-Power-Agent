@@ -3581,7 +3581,7 @@ async fn daemon_exec_sock_persistence_heartbeat_fire_guard_and_reconcile() {
 
     let job = exec_client
         .bash_start(BashStartRequest {
-            command: "echo tick; sleep 1.2; echo tock; sleep 60".into(),
+            command: "while true; do echo tick; sleep 1.1; done".into(),
             cwd: Some(repo.clone()),
             timeout_sec: Some(60),
             owner_agent_id: Some("1".into()),
@@ -3593,24 +3593,39 @@ async fn daemon_exec_sock_persistence_heartbeat_fire_guard_and_reconcile() {
     assert!(job.pgid > 1);
 
     let detail_running = http.get_orchestrator_agent_status("1").await.unwrap();
-    assert!(
-        detail_running.exec_jobs.iter().any(|j| j.id == job.job_id
-            && j.status == "running"
-            && j.pgid == Some(i64::from(job.pgid))),
-        "expected running exec_job in status: {:?}",
-        detail_running.exec_jobs
-    );
+    let running = detail_running
+        .exec_jobs
+        .iter()
+        .find(|j| j.id == job.job_id)
+        .expect("missing persisted exec job");
+    assert_eq!(running.status, "running");
+    assert_eq!(running.pgid, Some(i64::from(job.pgid)));
     let hb_start = detail_running.agent.last_heartbeat_ms.unwrap_or(0);
     assert!(hb_start >= before_hb && hb_start > 0);
 
-    // Wait > 1s so throttled output heartbeat advances last_heartbeat_ms
-    tokio::time::sleep(Duration::from_millis(1450)).await;
-    let detail_mid = http.get_orchestrator_agent_status("1").await.unwrap();
-    let hb_mid = detail_mid.agent.last_heartbeat_ms.unwrap_or(0);
-    assert!(
-        hb_mid > hb_start,
-        "expected output heartbeat to advance: hb_start={hb_start}, hb_mid={hb_mid}"
-    );
+    // Output is throttled, then persisted separately from the Agent heartbeat.
+    // A slow initial status request may already have observed several ticks.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let detail = http.get_orchestrator_agent_status("1").await.unwrap();
+            let current = detail
+                .exec_jobs
+                .iter()
+                .find(|j| j.id == job.job_id)
+                .expect("running exec job disappeared");
+            assert_eq!(current.status, "running");
+            let heartbeat = detail.agent.last_heartbeat_ms.unwrap_or(0);
+            if current.last_output_ms > running.last_output_ms
+                && heartbeat > hb_start
+                && heartbeat >= current.last_output_ms
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("timed out waiting for a new output heartbeat on the running job");
 
     // fire_agent must be blocked while exec_job is running (even with --force)
     let fire_blocked = http.fire_orchestrator_agent("1", true).await.unwrap_err();
