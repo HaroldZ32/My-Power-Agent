@@ -103,6 +103,12 @@ pub struct Pause {
 }
 
 impl Pause {
+    pub(super) fn require_paused(&self, roots: &Roots) -> Result<()> {
+        if self.phase != "paused" || self.stopped_ms.is_none() {
+            return Err("maintenance_incomplete: inspect with mpa doctor --storage".into());
+        }
+        self.check(roots, false)
+    }
     pub(crate) fn new(roots: Roots, memory_scheduler: bool) -> store::Result<Self> {
         Ok(Self {
             id: mint_random_hex(16)?,
@@ -302,10 +308,10 @@ impl StorageGuard {
             .maintenance
             .as_ref()
             .ok_or("maintenance_missing")?;
-        if id != p.id || p.phase != "paused" || p.stopped_ms.is_none() {
-            return Err("maintenance_incomplete: inspect with mpa doctor --storage".into());
+        if id != p.id {
+            return Err("maintenance_id_mismatch".into());
         }
-        p.check(roots, false)?;
+        p.require_paused(roots)?;
         Ok(Some(guard.report))
     }
 

@@ -50,3 +50,20 @@ pub(super) fn resume(opts: GlobalCliOptions, id: &str, abort: bool) -> Result<()
     let report = StorageGuard::resume(&roots(&opts)?, id, abort).map_err(|e| e.to_string())?;
     print_json(&report)
 }
+
+pub(super) fn backup(opts: GlobalCliOptions, dest: &str) -> Result<()> {
+    let report = StorageGuard::backup(
+        &opts.state_dir,
+        opts.data_dir.as_deref(),
+        opts.memory_dir.as_deref(),
+        Path::new(dest),
+    )
+    .map_err(|e| e.to_string())?;
+    print_json(&report)
+}
+
+pub(super) fn verify(dir: &str, digest: Option<&str>) -> Result<()> {
+    let report = agent_channel::storage::backup::verify(Path::new(dir), digest)
+        .map_err(|e| e.to_string())?;
+    print_json(&report)
+}
