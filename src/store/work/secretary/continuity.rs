@@ -93,6 +93,7 @@ pub(super) fn messages(db: &Connection, req: &Value) -> Result<Value> {
         "SELECT seq,project,uid,origin,kind,op,matter,revision,body,created_ms
         FROM secretary_messages m WHERE seq>?1 AND (?2 IS NULL OR uid=?2)
         AND (NOT ?5 OR NOT EXISTS(SELECT 1 FROM conversation_private x WHERE x.op=m.op))
+        AND (?6 OR m.kind!='delivery')
         AND (?3 IS NULL OR matter=?3) AND (?4 IS NULL OR seq=?4) ORDER BY seq LIMIT 51",
     )?;
     let rows = stmt.query_map(
@@ -101,7 +102,8 @@ pub(super) fn messages(db: &Connection, req: &Value) -> Result<Value> {
             scope["instance"].as_str(),
             req["matter_id"].as_str(),
             req["message_id"].as_i64(),
-            req["_shared"] == true
+            req["_shared"] == true,
+            req["_delivery_read"] == true
         ],
         |r| {
             Ok(
@@ -514,7 +516,7 @@ pub(super) fn context(db: &Connection, req: &Value) -> Result<Value> {
         let mut quote = db
             .query_row(
                 "SELECT seq,origin,kind,body FROM secretary_messages m WHERE uid IS ?1
-             AND project IS ?2 AND seq=?3 AND (NOT ?4 OR NOT EXISTS(
+             AND project IS ?2 AND seq=?3 AND kind!='delivery' AND (NOT ?4 OR NOT EXISTS(
                SELECT 1 FROM conversation_private x WHERE x.op=m.op))",
                 params![
                     uid,

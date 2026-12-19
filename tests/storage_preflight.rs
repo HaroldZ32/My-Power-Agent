@@ -7,10 +7,13 @@ use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
 const BIN: &str = env!("CARGO_BIN_EXE_agent-channel");
-const CURRENT_WRITER: i64 = 18;
+const CURRENT_WRITER: i64 = 19;
 
 fn previous_writer(db: &Connection, version: i64) {
     assert!((1..CURRENT_WRITER).contains(&version));
+    if version < 19 {
+        db.execute("DROP TABLE delivery_reviews", []).unwrap();
+    }
     if version < 18 {
         db.execute("DROP TABLE issue_deliveries", []).unwrap();
     }
@@ -1115,6 +1118,77 @@ fn receipt_upgrade_preserves_old_issues_without_inventing_a_delivery() {
         "old"
     );
     db.execute("DROP TABLE issue_deliveries", []).unwrap();
+    drop(db);
+    let before = f.snapshot();
+    assert!(!f.run("storage-migrate").status.success());
+    assert!(before == f.snapshot());
+}
+
+#[test]
+fn delivery_cards_backfill_one_per_order_and_never_grant_a_device_access() {
+    let f = Fixture::new();
+    f.report("storage-migrate");
+    let db = Connection::open(&f.mailbox).unwrap();
+    previous_writer(&db, 18);
+    db.execute_batch(r#"
+        INSERT INTO delivery_orders
+          SELECT uid,'d','WAITING_APPROVAL','directory',json_object(
+            'uid',uid,'project',project,'id','d','serial',1,'state','WAITING_APPROVAL','method','directory',
+            'operation_id','op','destination','/fixture','source',json_object('revision',3),
+            'updated_ms',49,'authorization',json_object('id','private')),49
+            FROM project_instances WHERE project='app';
+        INSERT INTO delivery_steps SELECT uid,id,'restore','op',0,state,NULL,49 FROM delivery_orders;
+        INSERT INTO conversation_devices SELECT 'x','d',uid,'old','["read","confirm"]',4102444800000
+            FROM project_instances WHERE project='app';
+        CREATE TRIGGER crash BEFORE UPDATE OF min_writer ON mpa_format WHEN new.min_writer=19
+          BEGIN SELECT RAISE(ABORT,'interrupted'); END;"#).unwrap();
+    drop(db);
+    assert!(!f.run("storage-migrate").status.success());
+    let db = Connection::open(&f.mailbox).unwrap();
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM sqlite_schema WHERE name='delivery_reviews'",
+            [],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        0
+    );
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM secretary_messages WHERE kind='delivery'",
+            [],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        0
+    );
+    db.execute("DROP TRIGGER crash", []).unwrap();
+    drop(db);
+    for _ in 0..2 {
+        assert_eq!(f.report("storage-migrate")["counts"]["delivery_reviews"], 0);
+    }
+    let db = Connection::open(&f.mailbox).unwrap();
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM secretary_messages WHERE kind='delivery' AND op='op'
+        AND body NOT LIKE '%private%' AND json_extract(body,'$.state')='WAITING_APPROVAL'",
+            [],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        1
+    );
+    assert_eq!(
+        db.query_row(
+            "SELECT permissions FROM conversation_devices WHERE id='x'",
+            [],
+            |r| r.get::<_, String>(0)
+        )
+        .unwrap(),
+        r#"["read","confirm"]"#
+    );
+    db.execute("DROP TABLE delivery_reviews", []).unwrap();
     drop(db);
     let before = f.snapshot();
     assert!(!f.run("storage-migrate").status.success());

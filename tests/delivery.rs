@@ -509,3 +509,6 @@ mod git;
 
 #[path = "delivery/handoff.rs"]
 mod handoff;
+
+#[path = "delivery/cards.rs"]
+mod cards;

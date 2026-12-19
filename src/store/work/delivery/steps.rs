@@ -24,7 +24,10 @@ fn digest(o: &Value, plan: &Value, reviewed_serial: &Value) -> String {
     )
 }
 
-pub(super) fn grant(o: &Value) -> Result<()> {
+pub(super) fn grant(db: &Connection, o: &Value) -> Result<()> {
+    if let Some(id) = o["authorization"].get("device_id") {
+        cards::live_grant(db, field(o, "uid")?, id)?;
+    }
     if o["authorization"]["expires_ms"]
         .as_i64()
         .is_none_or(|expiry| expiry <= now_ms())
@@ -76,12 +79,21 @@ pub(super) fn approval(o: &Value) -> Result<()> {
     Ok(())
 }
 
-fn inspect(
+pub(super) fn remaining_actions(o: &Value) -> Value {
+    if o["method"] == "github" && o["step"] == "open_pr" {
+        json!(["open_pr"])
+    } else {
+        o["actions"].clone()
+    }
+}
+
+pub(super) fn inspect(
     db: &Connection,
     p: &ProjectRecord,
     uid: &str,
     r: &Value,
     plan: Option<&Value>,
+    device: Option<&str>,
 ) -> Result<ControlOutcome> {
     let action = field(r, "action")?;
     if !matches!(action, "delivery.authorize" | "delivery.preview") {
@@ -114,11 +126,7 @@ fn inspect(
         return Ok(ControlOutcome::plain(json!({"order":o})));
     };
     let hash = digest(&o, plan, &o["serial"]);
-    let actions = if o["method"] == "github" && o["step"] == "open_pr" {
-        json!(["open_pr"])
-    } else {
-        o["actions"].clone()
-    };
+    let actions = remaining_actions(&o);
     let Some(key) = key else {
         return Ok(ControlOutcome::plain(
             json!({"id":o["id"],"serial":o["serial"],"source":o["source"],"operation_id":o["operation_id"],
@@ -136,8 +144,11 @@ fn inspect(
         "digest":hash,"plan":plan,"operation_id":o["operation_id"],"leader":o["leader"],"executor":o["executor"],
         "actions":actions,"reviewed_serial":o["serial"],"approved_ms":now_ms()});
     o["authorization"] = approved;
+    if let Some(id) = device {
+        o["authorization"]["device_id"] = json!(id);
+    }
     o["revoked"] = Value::Null;
-    grant(&o)?;
+    grant(db, &o)?;
     if matches!(o["method"].as_str(), Some("git" | "github")) {
         ledger::mapping(db, &o, &o["baseline"], plan, "base_commit")?;
     }
@@ -155,7 +166,7 @@ fn claim(db: &Connection, p: &ProjectRecord, mut o: Value) -> Result<ControlOutc
         return Ok(ControlOutcome::plain(o));
     }
     let b = Board::load(db, p)?;
-    if let Err(err) = current(db, p, &b, &o).and_then(|_| grant(&o)) {
+    if let Err(err) = current(db, p, &b, &o).and_then(|_| grant(db, &o)) {
         if matches!(err, Error::Storage(_)) {
             return Err(err);
         }
@@ -221,7 +232,7 @@ pub(in crate::store::work) fn execute(
             automatic,
             snapshot,
         } => drift::inspect(db, &p, uid, &request, automatic, snapshot.as_deref()),
-        Event::Inspect { request, plan } => inspect(db, &p, uid, &request, plan.as_ref()),
+        Event::Inspect { request, plan } => inspect(db, &p, uid, &request, plan.as_ref(), None),
         Event::Claim(r) => {
             let o = load(db, uid, field(&r, "id")?)?;
             if o["operation_id"] != r["operation_id"]
@@ -237,7 +248,7 @@ pub(in crate::store::work) fn execute(
                 return Ok(ControlOutcome::plain(json!({"stopped":o})));
             }
             let b = Board::load(db, &p)?;
-            if let Err(err) = current(db, &p, &b, &o).and_then(|_| grant(&o)) {
+            if let Err(err) = current(db, &p, &b, &o).and_then(|_| grant(db, &o)) {
                 if matches!(err, Error::Storage(_)) {
                     return Err(err);
                 }

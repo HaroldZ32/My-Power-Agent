@@ -21,6 +21,18 @@ enum DeviceRequest {
     Devices {
         project: String,
     },
+    DeliveryPreview {
+        project: String,
+        operation_id: String,
+        version: u64,
+    },
+    DeliveryDecide {
+        project: String,
+        operation_id: String,
+        version: u64,
+        review_id: String,
+        approve: bool,
+    },
 }
 
 fn normalize(mut input: Value) -> Result<Value, ControlError> {
@@ -28,7 +40,7 @@ fn normalize(mut input: Value) -> Result<Value, ControlError> {
     let action = input["action"].as_str().ok_or_else(error)?.to_owned();
     if matches!(
         action.as_str(),
-        "capabilities" | "pair" | "unpair" | "devices"
+        "capabilities" | "pair" | "unpair" | "devices" | "delivery_preview" | "delivery_decide"
     ) {
         let typed: DeviceRequest = serde_json::from_value(input).map_err(|_| error())?;
         return Ok(json!(typed));
@@ -125,7 +137,29 @@ impl ControlPlaneHandle {
         } else {
             self.conversation_store(req.clone(), scoped).await?
         };
-        if op == "chat" && result["status"] == "generating" {
+        if matches!(op.as_str(), "delivery_preview" | "delivery_decide") {
+            if let Some(inspect) = result.get("inspect_delivery") {
+                let project = req["project"]
+                    .as_str()
+                    .ok_or_else(|| invalid("invalid_project"))?;
+                // Never hold the mailbox writer or the device lifecycle lock
+                // while checking the actual path, Git base or remote target.
+                result = match self.delivery_request(project, inspect).await {
+                    Ok(preview) => {
+                        req["_preview"] = preview;
+                        self.conversation_store(req, scoped).await?
+                    }
+                    Err(e) => {
+                        // A concurrent answer may have made the preview stale.
+                        let latest = self.conversation_store(req, scoped).await?;
+                        if latest.get("inspect_delivery").is_some() {
+                            return Err(e);
+                        }
+                        latest
+                    }
+                };
+            }
+        } else if op == "chat" && result["status"] == "generating" {
             req["_shared"] = json!(true);
             let cp = self.clone();
             let work = req.clone();

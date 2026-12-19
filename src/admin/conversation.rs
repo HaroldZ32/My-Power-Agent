@@ -121,6 +121,7 @@ impl ConversationStream {
                         if !self.valid().await{return None;}
                     }
                     Ok(e) if matches!(e.kind.as_str(),"secretary_changed"|"secretary_notifications")=>self.reload=true,
+                    Ok(e) if e.kind=="work_changed" && self.project.as_ref().is_none_or(|p|p==&e.project_name)=>self.reload=true,
                     Ok(_)=>{},
                     Err(broadcast::error::RecvError::Lagged(_))=>{
                         if !self.valid().await{return None;}
