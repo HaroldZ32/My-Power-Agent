@@ -6,6 +6,8 @@
 
 ## 安装
 
+**从 0.1.0 升级前**，请先停服并备份状态、托管数据和记忆三个目录。0.2.0 首次启动会升级旧库，请勿再用旧程序打开升级后的数据。详见[升级说明](docs/releases/v0.2.0.md#从-010-升级)。
+
 **Linux x86_64 完整包**已在 Debian 12 slim 和 Ubuntu 24.04 空容器验证。包含本地服务、Git 和 Node，普通用户即可安装。macOS 包需自行准备 Git 和相应运行环境。**所有平台均由你自行选择和安装 AI 客户端。** 安装和试用本地项目无需 AI 客户端或账号。
 
 在[发布页](https://github.com/HaroldZ32/My-Power-Agent/releases)选择对应系统的二进制包。以 Linux 为例，进入下载目录执行以下命令。若已解压，直接从 `./mpa install` 开始。
@@ -27,7 +29,7 @@ export PATH="$HOME/.local/bin:$PATH"
 
 安装器不会改 shell 启动文件。新终端找不到 `mpa` 时，把上面的 `export` 行加入 `~/.bashrc` 或 `~/.zshrc`。运行 `mpa --help` 查看常用命令。
 
-在源码目录直接执行 `./install.sh` 也会下载已发布版本。要使用当前工作树的功能，请执行 `./install.sh --from-source --no-plugins`。如果旧版服务仍在运行，请等任务完成后重启服务。
+在源码目录直接执行 `./install.sh` 也会下载已发布版本。要使用当前工作树的功能，请执行 `./install.sh --from-source --no-plugins`。
 
 ## 第一次使用
 
