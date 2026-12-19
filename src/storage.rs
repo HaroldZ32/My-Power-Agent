@@ -74,6 +74,47 @@ fn directory(path: &Path) -> Result<bool> {
     }
 }
 
+// A work repair opens only an existing database, via a project instance key
+// from the mailbox. Recheck each component on both sides of the provider call.
+pub(crate) fn work_memory_database(
+    base: &Path,
+    project: &str,
+    key: &str,
+    agent: &str,
+    write: bool,
+) -> Result<Connection> {
+    use rusqlite::OpenFlags;
+    crate::orchestrator::validate_project_segment(project)?;
+    crate::memory::config::validate_ai_agent_id(agent)?;
+    if key.is_empty() || !key.bytes().all(|c| c.is_ascii_hexdigit()) {
+        return Err("invalid work memory identity".into());
+    }
+    let mut dir = base.canonicalize()?;
+    for name in ["work", project, key, agent] {
+        dir.push(name);
+        if !directory(&dir)? {
+            return Err("missing work memory".into());
+        }
+    }
+    let path = dir.join(AGENT_DB_FILE);
+    if !database::regular_file(&path)? {
+        return Err("missing work memory".into());
+    }
+    for suffix in ["-wal", "-shm", "-journal"] {
+        database::regular_file(&dir.join(format!("{AGENT_DB_FILE}{suffix}")))?;
+    }
+    let mode = if write {
+        OpenFlags::SQLITE_OPEN_READ_WRITE
+    } else {
+        OpenFlags::SQLITE_OPEN_READ_ONLY
+    };
+    let db = Connection::open_with_flags(&path, mode | OpenFlags::SQLITE_OPEN_NOFOLLOW)?;
+    if !Database::inspect(&db, &path, Kind::Memory)?.current() {
+        return Err("run storage-migrate before repairing work memory".into());
+    }
+    Ok(db)
+}
+
 fn collect_memory(dir: &Path, depth: usize, files: &mut Vec<PathBuf>) -> Result<()> {
     if !directory(dir)? {
         return Ok(());

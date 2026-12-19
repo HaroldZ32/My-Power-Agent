@@ -94,6 +94,18 @@ async fn old_unconfirmed_request_cannot_send_text() {
         .status()
         .is_client_error());
     assert!(!c.get_memory("1", 1).await.unwrap().item.has_embedding);
+    let p = preview(&f, &scope()).await;
+    let root = f.memory_dir();
+    let saved = root.with_extension("previous");
+    fs::rename(&root, &saved).unwrap();
+    fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+    fs::rename(saved.join("agents"), root.join("agents")).unwrap();
+    let result = post_admin(&f, "rebuild", &p).await;
+    fs::rename(root.join("agents"), saved.join("agents")).unwrap();
+    fs::remove_dir(&root).unwrap();
+    fs::rename(saved, root).unwrap();
+    assert_eq!(result.status().as_u16(), 409);
+    assert!(!c.get_memory("1", 1).await.unwrap().item.has_embedding);
     mock.abort();
 }
 

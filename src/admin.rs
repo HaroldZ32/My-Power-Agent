@@ -87,7 +87,12 @@ impl IntoResponse for ApiError {
                     ControlError::Invalid(code) if code == "device_not_authorized" => {
                         StatusCode::UNAUTHORIZED
                     }
-                    ControlError::Invalid(code) if code == "conversation_action_denied" => {
+                    ControlError::Invalid(code)
+                        if matches!(
+                            code.as_str(),
+                            "conversation_action_denied" | "work_embedding_local_only"
+                        ) =>
+                    {
                         StatusCode::FORBIDDEN
                     }
                     ControlError::Invalid(_) => StatusCode::BAD_REQUEST,
@@ -1312,6 +1317,18 @@ async fn work_request(
     AxumPath(project): AxumPath<String>,
     Json(request): Json<Value>,
 ) -> Result<Json<Value>, ApiError> {
+    if matches!(
+        request["action"].as_str(),
+        Some("embedding.preview" | "embedding.rebuild")
+    ) {
+        if state.mode != "live-unix" || state.bearer_token.is_some() {
+            return Err(ControlError::Invalid("work_embedding_local_only".into()).into());
+        }
+        let result = require_control(&state)?
+            .work_embedding_request(&project, request)
+            .await?;
+        return Ok(Json(with_ok(result)));
+    }
     let result = require_control(&state)?
         .work(crate::store::WorkCommand::User { project, request })
         .await?;
