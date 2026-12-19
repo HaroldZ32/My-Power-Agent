@@ -7,7 +7,7 @@ use crate::memory::service::{
     ConfigTestRequest, ConfigTestResponse, ConsolidationReport, MemoryService, SchedulerRunReport,
     SchedulerStatus, SearchRequest, SearchResponse, SkillCrystallizeReport,
 };
-use crate::memory::store::embeddings::{EmbeddingReport, EmbeddingRequest};
+use crate::memory::store::embeddings::{EmbeddingPreview, EmbeddingReport, EmbeddingRequest};
 use crate::memory::store::{
     KbDocument, KbDocumentDetail, MemoryDetail, MemoryItem, MemoryStats, MemoryStatus, MemoryTier,
     SkillItem, TaskRecord,
@@ -508,9 +508,19 @@ impl AdminClient {
         parse_value(val)
     }
 
-    pub async fn rebuild_embeddings(
+    pub async fn preview_embeddings(
         &self,
         req: &EmbeddingRequest,
+    ) -> Result<EmbeddingPreview, String> {
+        let val = self
+            .request_json(Method::POST, "/api/v1/embeddings/preview", Some(json!(req)))
+            .await?;
+        parse_value(val["preview"].clone())
+    }
+
+    pub async fn rebuild_embeddings(
+        &self,
+        req: &EmbeddingPreview,
     ) -> Result<EmbeddingReport, String> {
         let val = self
             .request_json(Method::POST, "/api/v1/embeddings/rebuild", Some(json!(req)))

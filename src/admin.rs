@@ -5,7 +5,7 @@ use crate::memory::config::{ensure_private_dir, ConfigUpdateRequest};
 use crate::memory::service::{
     ConfigTestRequest, ConversationMessage, MemoryService, SearchRequest,
 };
-use crate::memory::store::embeddings::EmbeddingRequest;
+use crate::memory::store::embeddings::{EmbeddingPreview, EmbeddingRequest};
 use crate::memory::store::{
     FeedbackKind, MemoryError, MemoryStatus, MemoryTier, UpdateMemoryInput, UpsertKbDocument,
 };
@@ -308,6 +308,7 @@ fn build_router_inner(
         .route("/api/v1/maintenance/pause",post(pause))
         .route("/api/v1/config", get(get_config).put(put_config))
         .route("/api/v1/config/test", post(test_config))
+        .route("/api/v1/embeddings/preview", post(preview_embeddings))
         .route("/api/v1/embeddings/rebuild", post(rebuild_embeddings))
         .route("/api/v1/stats", get(get_stats))
         .route("/api/v1/scheduler", get(get_scheduler_status))
@@ -583,9 +584,17 @@ async fn health(State(state): State<AdminState>) -> Json<Value> {
     }))
 }
 
-async fn rebuild_embeddings(
+async fn preview_embeddings(
     State(state): State<AdminState>,
     Json(request): Json<EmbeddingRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let preview = state.memory.preview_embeddings(request).await?;
+    Ok(Json(json!({"ok": true, "preview": preview})))
+}
+
+async fn rebuild_embeddings(
+    State(state): State<AdminState>,
+    Json(request): Json<EmbeddingPreview>,
 ) -> Result<Json<Value>, ApiError> {
     let report = state.memory.rebuild_embeddings(request).await?;
     Ok(Json(json!({"ok": true, "report": report})))

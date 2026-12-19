@@ -158,6 +158,7 @@ enum ConfigField {
     EmbBaseUrl,
     EmbApiKey,
     EmbModel,
+    EmbRevision,
     EmbDimensions,
     EmbTimeoutMs,
     WorkEmbedding,
@@ -183,7 +184,7 @@ enum ConfigField {
 }
 
 impl ConfigField {
-    const ALL: [ConfigField; 36] = [
+    const ALL: [ConfigField; 37] = [
         ConfigField::StorageDataDir,
         ConfigField::LlmEnabled,
         ConfigField::LlmProvider,
@@ -198,6 +199,7 @@ impl ConfigField {
         ConfigField::EmbBaseUrl,
         ConfigField::EmbApiKey,
         ConfigField::EmbModel,
+        ConfigField::EmbRevision,
         ConfigField::EmbDimensions,
         ConfigField::EmbTimeoutMs,
         ConfigField::WorkEmbedding,
@@ -238,6 +240,7 @@ impl ConfigField {
             Self::EmbBaseUrl => "Embedding Base URL",
             Self::EmbApiKey => "Embedding API Key",
             Self::EmbModel => "Embedding Model",
+            Self::EmbRevision => "Embedding Revision",
             Self::EmbDimensions => "Embedding Dimensions",
             Self::EmbTimeoutMs => "Embedding Timeout (ms)",
             Self::WorkEmbedding => "Embed work orders",
@@ -293,6 +296,7 @@ struct ConfigForm {
     emb_api_key_preview: String,
     emb_clear_key: bool,
     emb_model: String,
+    emb_revision: Option<String>,
     emb_dimensions: String,
     emb_timeout_ms: String,
     work_embedding: bool,
@@ -349,6 +353,7 @@ impl ConfigForm {
             emb_api_key_preview: cfg.embedding.api_key_preview.clone(),
             emb_clear_key: false,
             emb_model: cfg.embedding.model.clone(),
+            emb_revision: cfg.embedding.space_revision.map(|n| n.to_string()),
             emb_dimensions: cfg
                 .embedding
                 .dimensions
@@ -460,6 +465,10 @@ impl ConfigForm {
                 }
             }
             ConfigField::EmbModel => self.emb_model.clone(),
+            ConfigField::EmbRevision => self
+                .emb_revision
+                .clone()
+                .unwrap_or_else(|| "Unavailable".into()),
             ConfigField::EmbDimensions => {
                 if self.emb_dimensions.is_empty() {
                     "(auto)".into()
@@ -547,6 +556,7 @@ impl ConfigForm {
             ConfigField::EmbApiKey => self.emb_api_key_input.clone(),
             ConfigField::RankApiKey => self.rank_key_input.clone(),
             ConfigField::EmbModel => self.emb_model.clone(),
+            ConfigField::EmbRevision => self.emb_revision.clone().unwrap_or_default(),
             ConfigField::EmbDimensions => self.emb_dimensions.clone(),
             ConfigField::EmbTimeoutMs => self.emb_timeout_ms.clone(),
             ConfigField::RankBaseUrl => self.rank_url.clone(),
@@ -611,6 +621,7 @@ impl ConfigForm {
                 self.emb_clear_key = false;
             }
             ConfigField::EmbModel => self.emb_model = val,
+            ConfigField::EmbRevision => self.emb_revision = self.emb_revision.as_ref().map(|_| val),
             ConfigField::EmbDimensions => self.emb_dimensions = val,
             ConfigField::EmbTimeoutMs => self.emb_timeout_ms = val,
             ConfigField::RankBaseUrl => {
@@ -705,6 +716,15 @@ impl ConfigForm {
             .trim()
             .parse::<u64>()
             .map_err(|_| "invalid Embedding timeout_ms (expected integer)".to_owned())?;
+        let space_revision = self
+            .emb_revision
+            .as_ref()
+            .map(|revision| {
+                revision.trim().parse::<u32>().map_err(|_| {
+                    "invalid Embedding space_revision (expected a nonnegative integer)".to_owned()
+                })
+            })
+            .transpose()?;
         let emb_dimensions = if self.emb_dimensions.trim().is_empty() {
             Some(None)
         } else {
@@ -791,6 +811,7 @@ impl ConfigForm {
                 },
                 clear_api_key: self.emb_clear_key,
                 model: Some(self.emb_model.clone()),
+                space_revision,
                 dimensions: emb_dimensions,
                 timeout_ms: Some(emb_timeout_ms),
             }),
@@ -1251,6 +1272,7 @@ impl App {
                         | ConfigField::EmbBaseUrl
                         | ConfigField::EmbApiKey
                         | ConfigField::EmbModel
+                        | ConfigField::EmbRevision
                         | ConfigField::EmbDimensions
                         | ConfigField::EmbTimeoutMs
                 ) {
@@ -1291,6 +1313,12 @@ impl App {
                 _ => {}
             },
             KeyCode::Enter | KeyCode::Char('e' | ' ') => match field {
+                ConfigField::EmbRevision if self.config_form.emb_revision.is_none() => {
+                    self.set_status(
+                        "Upgrade the daemon before changing the embedding revision.",
+                        true,
+                    );
+                }
                 ConfigField::LlmEnabled => {
                     self.config_form.llm_enabled = !self.config_form.llm_enabled;
                     self.config_form.dirty = true;
@@ -2686,6 +2714,47 @@ pub async fn run_connected_tui(client: AdminClient) -> Result<(), Box<dyn std::e
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn embedding_revision_round_trips_only_with_a_supporting_daemon() {
+        let mut config =
+            serde_json::to_value(crate::memory::config::MemoryConfig::default().masked(None))
+                .unwrap();
+        config["embedding"]
+            .as_object_mut()
+            .unwrap()
+            .remove("space_revision");
+        let mut form = ConfigForm::from_masked(&serde_json::from_value(config).unwrap());
+        form.set_value(ConfigField::EmbRevision, "1".into());
+        assert!(form
+            .to_update_request()
+            .unwrap()
+            .embedding
+            .unwrap()
+            .space_revision
+            .is_none());
+        let mut form =
+            ConfigForm::from_masked(&crate::memory::config::MemoryConfig::default().masked(None));
+        assert_eq!(
+            form.to_update_request()
+                .unwrap()
+                .embedding
+                .unwrap()
+                .space_revision,
+            Some(0)
+        );
+        form.set_value(ConfigField::EmbRevision, "-1".into());
+        assert!(form.to_update_request().is_err());
+        form.set_value(ConfigField::EmbRevision, "18".into());
+        assert_eq!(
+            form.to_update_request()
+                .unwrap()
+                .embedding
+                .unwrap()
+                .space_revision,
+            Some(18)
+        );
+    }
 
     #[test]
     fn work_provider_form_does_not_move_unsaved_keys_to_a_new_url() {

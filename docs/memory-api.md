@@ -59,7 +59,8 @@ Inside the configured `<memory-dir>`, shared knowledge and per-Agent memories ar
 | `GET` | `/api/v1/config` | Masked `storage`, `llm`, `embedding`, `rerank`, `consolidation` (dedup/MMR/scheduler) config + presets |
 | `PUT` | `/api/v1/config` | Validate, hot-switch `storage.data_dir` if changed, persist (`0600`), and hot-reload |
 | `POST` | `/api/v1/config/test` | Live model connectivity test for `llm`, `embedding`, `rerank`, `enabled` or legacy `both` (LLM and embedding) (supports unsaved `draft` overrides) |
-| `POST` | `/api/v1/embeddings/rebuild` | Repair missing or incompatible embeddings, or re-embed one bounded batch |
+| `POST` | `/api/v1/embeddings/preview` | Inspect one local batch of memory, skills or shared knowledge for re-indexing |
+| `POST` | `/api/v1/embeddings/rebuild` | Confirm and submit the exact previewed batch once |
 | `GET` | `/api/v1/stats` | Storage paths, per-agent L1/L2/L3/Skill/Task counts, shared KB & vector embedding coverage |
 | `GET` | `/api/v1/scheduler` | `MemScheduler` background status (`enabled`, `interval_secs`, `runs_completed`, `last_summary`) |
 | `POST` | `/api/v1/scheduler/run` | Trigger an immediate `MemScheduler` consolidation pass (`{"allow_local": false}`) |
@@ -166,29 +167,56 @@ Use `new_task: true` to force a boundary when omitting an explicit task ID.
 
 ### Embedding maintenance
 
-Search and semantic deduplication compare vectors only when the configured model name
-and actual dimensions match. Text search remains available while embeddings are
-disabled or missing. Changing memory text without a replacement vector clears the
-old vector. Tag and importance edits retain it.
+Search, semantic deduplication and diversification use a vector only when its
+provider, endpoint, model, configured dimensions, local revision and actual
+vector length match the query. The database stores a fingerprint of the space
+without API keys or timeouts. Changing a trailing slash has no effect. Old
+vectors without provenance remain isolated, including in work history. Keyword
+and ID lookups still work. Editing text clears its old embedding if a replacement
+is unavailable. Metadata-only edits retain the vector. The `has_embedding` flag
+and coverage counts describe stored vectors, including ones currently isolated.
+To see which rows need work, preview a repair.
 
-Maintenance sends the selected text to the configured embedding provider. Enable
-embeddings and call `POST /api/v1/embeddings/rebuild` with one scope per request.
+If a service changes the model behind the same URL and name, increment
+`embedding.space_revision` **before** using the new model. This local unsigned
+integer defaults to 0. Use `PUT /api/v1/config` or **Embedding Revision**
+in the memory TUI. If this field is unavailable, upgrade the daemon first.
+The provider never receives this setting. Switching
+configurations does not automatically submit historical records for repair.
+Enabling the provider allows normal query and capture requests.
 
-```json
-{"scope":"memory","agent_id":"1","mode":"repair","after_id":0,"limit":16}
-```
+1. Enable the intended provider. Use a final HTTP(S) URL without credentials,
+   query or fragment and configure the key separately. As an administrator
+   call `POST /api/v1/embeddings/preview` with one bounded selection.
 
-- `memory` covers active L1/L2/L3 records and `skill` covers active skills. Both require
-  an Agent ID. For shared knowledge chunks use `"scope":"kb"` and omit `agent_id`.
-- `repair` selects missing vectors, invalid byte lengths, model changes and mismatches
-  with an explicitly configured dimension. Use `rebuild` to refresh every eligible
-  row, including stale vectors from earlier releases or a new model behind an
-  unchanged model name.
-- `limit` defaults to 16 and accepts 1–64. The response includes
-  `report.{processed,updated,skipped,next_after_id,done}`. Pass `next_after_id` as
-  `after_id` until `done` is true. A provider error leaves the batch unchanged.
-  Rows edited or removed during the call are skipped. Start another repair from
-  zero to pick up remaining gaps.
+   ```json
+   {"scope":"memory","agent_id":"1","mode":"repair","after_id":0,"limit":16}
+   ```
+
+   - `memory` covers active L1/L2/L3 titles and content for one Agent. Explicit
+     secretary notes stay local. `skill` covers that Agent's active skill names,
+     descriptions and invocation guides. For shared document titles and chunks
+     use `"scope":"kb"` and omit `agent_id`.
+   - `repair` selects absent, malformed-length or incompatible vectors.
+     `rebuild` selects all eligible rows after the cursor. The limit defaults
+     to 16 and accepts 1–64.
+2. Inspect `preview.request`, `endpoint`, `provider`, `model`, `dimensions`,
+   `space_revision`, row `ids` and total input `bytes`. Preview is local.
+   Use the record APIs to check the contents if needed. To cancel, discard
+   the preview. Keep its single-use `confirmation` private.
+3. Only if the selected text may be sent to that endpoint, submit the entire
+   **inner** `preview` object unchanged to `POST /api/v1/embeddings/rebuild`.
+   The server rechecks the owner, request and exact text before sending.
+   Previews expire in five minutes, on restart, on storage or embedding config
+   changes, or on eviction after 64 outstanding previews. Never fall back
+   to a direct rebuild if an older daemon lacks preview support. Upgrade
+   clients that issue the old single-step request.
+4. Read `report.{processed,updated,skipped,next_after_id,done}`. Preview and
+   approve each subsequent batch using `next_after_id` as `after_id` until
+   `done` is true. Provider errors leave the batch unchanged. A configuration
+   switch during the call discards the result. Edited or removed rows are
+   skipped. The provider may already have received an approved batch, even
+   after an error. Start a fresh repair at zero to pick up remaining gaps.
 
 ### Skill counters
 
