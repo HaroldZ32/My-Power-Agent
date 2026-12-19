@@ -7,10 +7,13 @@ use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
 const BIN: &str = env!("CARGO_BIN_EXE_agent-channel");
-const CURRENT_WRITER: i64 = 21;
+const CURRENT_WRITER: i64 = 22;
 
 fn previous_writer(db: &Connection, version: i64) {
     assert!((1..CURRENT_WRITER).contains(&version));
+    if version < 22 {
+        db.execute("DROP TABLE run_environments", []).unwrap();
+    }
     if version < 21 {
         db.execute("DROP TABLE handover_receipts", []).unwrap();
     }
@@ -1294,6 +1297,44 @@ fn handover_receipts_upgrade_atomically_and_cannot_disappear() {
     Connection::open(&f.mailbox)
         .unwrap()
         .execute("DROP TABLE handover_receipts", [])
+        .unwrap();
+    let before = f.snapshot();
+    assert!(!f.run("storage-migrate").status.success());
+    assert!(before == f.snapshot());
+}
+
+#[test]
+fn run_environments_upgrade_atomically_and_cannot_disappear() {
+    let f = Fixture::new();
+    f.report("storage-migrate");
+    let db = Connection::open(&f.mailbox).unwrap();
+    previous_writer(&db, 21);
+    db.execute_batch(
+        "CREATE TRIGGER crash BEFORE UPDATE OF min_writer ON mpa_format WHEN new.min_writer=22
+        BEGIN SELECT RAISE(ABORT,'interrupted'); END;",
+    )
+    .unwrap();
+    drop(db);
+    assert!(!f.run("storage-migrate").status.success());
+    let db = Connection::open(&f.mailbox).unwrap();
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM sqlite_schema WHERE name='run_environments'",
+            [],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        0
+    );
+    db.execute("DROP TRIGGER crash", []).unwrap();
+    drop(db);
+    assert_eq!(
+        f.report("storage-migrate")["databases"][0]["min_writer"],
+        CURRENT_WRITER
+    );
+    Connection::open(&f.mailbox)
+        .unwrap()
+        .execute("DROP TABLE run_environments", [])
         .unwrap();
     let before = f.snapshot();
     assert!(!f.run("storage-migrate").status.success());

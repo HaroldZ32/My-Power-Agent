@@ -765,7 +765,7 @@ async function handleInit(msg) {
     verifiedCaptain,
   };
 
-  return { pid: process.pid };
+  return { pid: process.pid, sdk_version: sdk.VERSION ?? null };
 }
 
 async function shutdownHost(exitCode = 0) {
@@ -865,7 +865,12 @@ async function handleMessage(msg) {
         workingDir: msg.working_dir,
         resumeFrom: msg.resume_from,
       });
-      replyOk({ session_id: sessionId, external_session_id: externalSessionId });
+      replyOk({
+        session_id: sessionId,
+        external_session_id: externalSessionId,
+        model: entry.session.model?.id ?? null,
+        model_version: entry.session.model?.version ?? null,
+      });
       dispatchPromptAsync(entry, msg.initial_prompt);
       return;
     }

@@ -17,7 +17,7 @@ use tokio::net::UnixStream;
 use tokio::sync::{Mutex, Semaphore};
 use tokio::task::JoinSet;
 
-const VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
+use agent_channel::orchestrator::environment::MCP_VERSIONS as VERSIONS;
 const MAX_RESPONSE: u64 = 2 * 1024 * 1024;
 const TOOL_WAIT: Duration = Duration::from_secs(70);
 
@@ -1424,7 +1424,8 @@ async fn serve_rpc_stdio(
     let mut frame = Vec::new();
     let mut tasks = JoinSet::new();
     let slots = Arc::new(Semaphore::new(32));
-    let mut initialized = false;
+    let mut protocol = None;
+    let mut report_discovery = std::env::var("MPA_WORK_RUN").as_deref() == Ok("1");
     loop {
         while let Some(result) = tasks.try_join_next() {
             result??;
@@ -1464,12 +1465,12 @@ async fn serve_rpc_stdio(
                     .await?;
                     continue;
                 };
-                let version = if VERSIONS.contains(&version) {
-                    version
-                } else {
-                    VERSIONS[0]
-                };
-                initialized = true;
+                let version = VERSIONS
+                    .iter()
+                    .copied()
+                    .find(|v| *v == version)
+                    .unwrap_or(VERSIONS[0]);
+                protocol = Some(version);
                 rpc_result(
                     id,
                     json!({"protocolVersion":version, "capabilities":{"tools":{}},
@@ -1477,8 +1478,21 @@ async fn serve_rpc_stdio(
                 )
             }
             "ping" => rpc_result(id, json!({})),
-            _ if !initialized => rpc_error(id, -32002, "Server not initialized"),
-            "tools/list" => rpc_result(id, json!({"tools":tools})),
+            _ if protocol.is_none() => rpc_error(id, -32002, "Server not initialized"),
+            "tools/list" => {
+                if std::mem::take(&mut report_discovery) {
+                    if let McpBackend::Channel(client) = &backend {
+                        // An older server may not support version observations.
+                        // A missing diagnostic must not block tool discovery.
+                        let _ = tokio::time::timeout(
+                            Duration::from_secs(1),
+                            client.call("run_protocol", json!({"protocol":protocol})),
+                        )
+                        .await;
+                    }
+                }
+                rpc_result(id, json!({"tools":tools}))
+            }
             "tools/call" => {
                 let name = params["name"].as_str().unwrap_or_default();
                 let args = match params.get("arguments") {

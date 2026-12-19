@@ -3,6 +3,8 @@
 use super::*;
 mod composition;
 mod delivery;
+mod environment;
+pub(super) use environment::initialize_environments;
 mod promotion;
 mod resolution;
 pub(super) use composition::initialize_compositions;
@@ -55,6 +57,10 @@ pub enum WorkCommand {
         request: Value,
     },
     Next,
+    ObserveRun {
+        run: String,
+        update: crate::orchestrator::environment::RunUpdate,
+    },
     Stage {
         run: String,
         result: Value,
@@ -77,6 +83,8 @@ pub(super) struct Board {
     enabled: bool,
     leader: Option<String>,
     seats: BTreeMap<String, Seat>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pending_runtimes: BTreeMap<String, Seat>,
     orders: Vec<Order>,
 }
 #[derive(Clone, Serialize, Deserialize)]
@@ -372,6 +380,9 @@ impl Board {
             view["relations"] = json!(relation::list(db, &scope)?);
         }
         view["active_runs"] = json!(runs);
+        if !self.pending_runtimes.is_empty() {
+            view["pending_runtimes"] = json!(self.pending_runtimes);
+        }
         Ok(view)
     }
     pub(super) fn view(&self, p: &ProjectRecord, actor: &str) -> Value {
@@ -1034,6 +1045,17 @@ impl Store {
         if action == "history" && actor == "0" {
             return Ok(ControlOutcome::plain(history(&tx, project, req)?));
         }
+        if matches!(action, "run.history" | "runtime.set") {
+            if actor != "0" {
+                return invalid("requires_user");
+            }
+            if action == "run.history" {
+                return Ok(ControlOutcome::plain(environment::history(&tx, &p, req)?));
+            }
+            if req["expected_instance"] != knowledge::uid(&tx, project)? {
+                return conflict("stale_project_instance");
+            }
+        }
         if action == "snapshot.run" && actor == "0" {
             return Ok(ControlOutcome::plain(runs::inspect(
                 &tx,
@@ -1097,7 +1119,9 @@ impl Store {
             return invalid("only_leader_can_delegate");
         }
         let before = b.resident_targets(&p);
-        let mut result = if action == "delivery.integrate" {
+        let mut result = if action == "runtime.set" {
+            b.set_runtime(&p, req)?
+        } else if action == "delivery.integrate" {
             delivery::drift::integrate(&tx, &p, &mut b, req)?
         } else if action.starts_with("delivery.") {
             delivery::edit(&tx, &p, &b, actor, req)?
@@ -1279,6 +1303,7 @@ impl Store {
                 result["deliveries"] = delivery::brief(&tx, &uid)?;
             }
         }
+        environment::claim(&tx, &p, &result)?;
         log(
             &tx,
             &p.name,
@@ -1372,6 +1397,12 @@ impl Store {
                 json!({"id":id,"error":err.code(),"state":b.orders[i].state})
             }
         };
+        if let Some(seat) = b.pending_runtimes.remove(&actor) {
+            if let Some(current) = b.seats.get_mut(&actor) {
+                *current = seat;
+                res["runtime"] = json!(current);
+            }
+        }
         b.version += 1;
         res["version"] = json!(b.version);
         if p.snapshot_id.is_some() {
@@ -1450,6 +1481,7 @@ impl Store {
                 Ok(ControlOutcome::plain(Value::Null))
             }
             WorkCommand::Next => self.next_work(),
+            WorkCommand::ObserveRun { run, update } => environment::observe(&self.db, &run, update),
             WorkCommand::Active { run } => {
                 let active: bool = self.db.query_row(
                     "SELECT EXISTS(SELECT 1 FROM work_runs r JOIN projects p ON p.name=r.project

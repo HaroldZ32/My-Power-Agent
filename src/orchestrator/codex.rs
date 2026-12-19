@@ -255,6 +255,7 @@ pub struct CodexHost {
     pid: Arc<StdRwLock<Option<u32>>>,
     pgid: Arc<StdRwLock<Option<i32>>>,
     mode: StdRwLock<Option<HostExecutionMode>>,
+    probe: super::environment::RunProbe,
     config: AsyncMutex<Option<HostConfig>>,
     codex_home: StdRwLock<Option<PathBuf>>,
     meta_dir: StdRwLock<Option<PathBuf>>,
@@ -321,6 +322,7 @@ impl CodexHost {
             pid: Arc::new(StdRwLock::new(None)),
             pgid: Arc::new(StdRwLock::new(None)),
             mode: StdRwLock::new(None),
+            probe: super::environment::RunProbe::default(),
             config: AsyncMutex::new(None),
             codex_home: StdRwLock::new(None),
             meta_dir: StdRwLock::new(None),
@@ -2005,7 +2007,10 @@ impl CodexHost {
             .await;
 
         let init_outcome = match init_res {
-            Ok(_) => Self::send_initialized_notification(&stdin_tx).await,
+            Ok(reply) => {
+                self.probe.initialize(HarnessKind::Codex, &reply);
+                Self::send_initialized_notification(&stdin_tx).await
+            }
             Err(err) => Err(err),
         };
 
@@ -2025,9 +2030,12 @@ impl CodexHost {
                 self.alive.store(false, Ordering::SeqCst);
                 if let Some(srv) = self.app_server.lock().await.take() {
                     Self::kill_pgid(srv.pgid).await;
-                    srv.writer_task.abort();
-                    srv.reader_task.abort();
-                    srv.waiter_task.abort();
+                    super::host::stop_transport_tasks([
+                        srv.writer_task,
+                        srv.reader_task,
+                        srv.waiter_task,
+                    ])
+                    .await;
                     let mut pending = srv.pending.lock().await;
                     for (_, tx) in pending.drain() {
                         let _ = tx.send(Err(HostError::HostStopped(
@@ -2426,6 +2434,10 @@ impl HarnessHost for CodexHost {
         HarnessKind::Codex
     }
 
+    fn runtime_probe(&self) -> Option<&super::environment::RunProbe> {
+        Some(&self.probe)
+    }
+
     fn capabilities(&self) -> HostCapabilities {
         HostCapabilities {
             implemented: true,
@@ -2447,6 +2459,7 @@ impl HarnessHost for CodexHost {
             }
 
             self.stop_host().await?;
+            self.probe.reset();
             self.intentional_stop.store(false, Ordering::SeqCst);
 
             // Captain nonce verification MUST happen once and fail closed (never HeadlessFallback).
@@ -2602,6 +2615,10 @@ impl HarnessHost for CodexHost {
                     )
                     .await?;
 
+                self.probe.session(
+                    start_res["model"].as_str(),
+                    start_res["modelVersion"].as_str(),
+                );
                 let thread_id = start_res["thread"]["id"]
                     .as_str()
                     .or_else(|| start_res["threadId"].as_str())
@@ -3081,9 +3098,12 @@ impl HarnessHost for CodexHost {
             if let Some(srv) = self.app_server.lock().await.take() {
                 drop(srv.stdin_tx);
                 Self::kill_pgid(srv.pgid).await;
-                srv.writer_task.abort();
-                srv.reader_task.abort();
-                srv.waiter_task.abort();
+                super::host::stop_transport_tasks([
+                    srv.writer_task,
+                    srv.reader_task,
+                    srv.waiter_task,
+                ])
+                .await;
                 let mut pending = srv.pending.lock().await;
                 for (_, tx) in pending.drain() {
                     let _ = tx.send(Err(HostError::HostStopped("codex host stopped".into())));

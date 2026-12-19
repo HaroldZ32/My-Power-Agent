@@ -87,6 +87,7 @@ pub struct DshHost {
     pid: Arc<StdRwLock<Option<u32>>>,
     pgid: Arc<StdRwLock<Option<i32>>>,
     mode: StdRwLock<Option<HostExecutionMode>>,
+    probe: super::environment::RunProbe,
     config: AsyncMutex<Option<HostConfig>>,
     dsh_home: StdRwLock<Option<PathBuf>>,
     meta_dir: StdRwLock<Option<PathBuf>>,
@@ -165,6 +166,7 @@ impl DshHost {
             pid: Arc::new(StdRwLock::new(None)),
             pgid: Arc::new(StdRwLock::new(None)),
             mode: StdRwLock::new(None),
+            probe: super::environment::RunProbe::default(),
             config: AsyncMutex::new(None),
             dsh_home: StdRwLock::new(None),
             meta_dir: StdRwLock::new(None),
@@ -243,6 +245,36 @@ impl DshHost {
 
     fn resolve_dsh_binary() -> Option<PathBuf> {
         crate::orchestrator::ensure_harness_binary_available(HarnessKind::Dsh).ok()
+    }
+
+    // An ACP agent may publish a version independent of the installed CLI.
+    // Accept metadata only for the actual package entry point being launched.
+    fn package_version(binary: &Path) -> Option<String> {
+        use std::io::Read;
+        let entry = binary.canonicalize().ok()?;
+        if !entry.ends_with("lib/bin.js") {
+            return None;
+        }
+        let path = entry.parent()?.parent()?.join("package.json");
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)
+            .ok()?;
+        let meta = file.metadata().ok()?;
+        if !meta.is_file() || meta.len() > 65536 {
+            return None;
+        }
+        let pkg: Value = serde_json::from_reader(file.take(65537)).ok()?;
+        if pkg["name"] != "@deepseek-ai/dsh"
+            || !matches!(
+                pkg["bin"]["dsh"].as_str(),
+                Some("lib/bin.js" | "./lib/bin.js")
+            )
+        {
+            return None;
+        }
+        Some(pkg["version"].as_str()?.to_owned())
     }
 
     fn resolve_plugin_file(env_key: &str, rel_path: &str) -> Option<PathBuf> {
@@ -888,6 +920,20 @@ impl DshHost {
         t.to_owned()
     }
 
+    fn verify_work_model(reply: &Value, expected: &str) -> Result<(), HostError> {
+        if reply["configOptions"].as_array().is_some_and(|options| {
+            options.iter().any(|v| {
+                (v["id"] == "model" || v["category"] == "model")
+                    && v.get("currentValue").is_some_and(|value| value != expected)
+            })
+        }) {
+            return Err(HostError::Unavailable(
+                "DSH did not select the requested work model".into(),
+            ));
+        }
+        Ok(())
+    }
+
     async fn apply_session_config_options(
         &self,
         stdin_tx: &mpsc::Sender<String>,
@@ -895,16 +941,19 @@ impl DshHost {
         ext_id: &str,
         config_options: Option<&Value>,
         target_model: Option<&str>,
+        work_run: bool,
     ) -> Result<(), HostError> {
         let opts_arr = config_options.and_then(Value::as_array);
+        let model_opt = opts_arr.and_then(|arr| {
+            arr.iter().find(|o| {
+                o["id"].as_str() == Some("model") || o["category"].as_str() == Some("model")
+            })
+        });
+        let mut selected = model_opt
+            .and_then(|opt| opt["currentValue"].as_str())
+            .map(str::to_owned);
 
         if let Some(model) = target_model.map(str::trim).filter(|s| !s.is_empty()) {
-            let model_opt = opts_arr.and_then(|arr| {
-                arr.iter().find(|o| {
-                    o["id"].as_str() == Some("model") || o["category"].as_str() == Some("model")
-                })
-            });
-
             if let Some(opt) = model_opt {
                 let mut choices = Vec::new();
                 if let Some(options_field) = opt.get("options") {
@@ -918,24 +967,33 @@ impl DshHost {
                 if let Some(chosen_val) = chosen {
                     let current_val = opt["currentValue"].as_str();
                     if current_val != Some(chosen_val.as_str()) {
-                        self.send_acp_request(
-                            stdin_tx,
-                            pending,
-                            "session/set_config_option",
-                            json!({
-                                "sessionId": ext_id,
-                                "configId": "model",
-                                "value": chosen_val,
-                            }),
-                            ACP_CONTROL_TIMEOUT,
-                        )
-                        .await?;
+                        let reply = self
+                            .send_acp_request(
+                                stdin_tx,
+                                pending,
+                                "session/set_config_option",
+                                json!({
+                                    "sessionId": ext_id,
+                                    "configId": "model",
+                                    "value": chosen_val,
+                                }),
+                                ACP_CONTROL_TIMEOUT,
+                            )
+                            .await?;
+                        if work_run {
+                            Self::verify_work_model(&reply, &chosen_val)?;
+                        }
                     }
+                    selected = Some(chosen_val);
+                } else if work_run {
+                    return Err(HostError::Unavailable(
+                        "requested work model not offered by DSH".into(),
+                    ));
                 }
             } else if opts_arr.is_some_and(|arr| arr.is_empty()) || opts_arr.is_none() {
                 // Only when configOptions is absent/empty (e.g. minimal mock), attempt model config
                 let chosen_val = Self::format_fallback_model_value(model);
-                let _ = self
+                let reply = self
                     .send_acp_request(
                         stdin_tx,
                         pending,
@@ -948,7 +1006,21 @@ impl DshHost {
                         ACP_CONTROL_TIMEOUT,
                     )
                     .await;
+                if work_run {
+                    Self::verify_work_model(&reply?, &chosen_val)?;
+                    selected = Some(chosen_val);
+                }
+            } else if work_run {
+                return Err(HostError::Unavailable("DSH has no model selector".into()));
             }
+        }
+        if work_run {
+            let selected = selected.map(|name| {
+                serde_json::from_str::<[String; 2]>(&name)
+                    .map(|pair| pair.join("/"))
+                    .unwrap_or(name)
+            });
+            self.probe.session(selected.as_deref(), None);
         }
 
         if let Ok(raw_effort) = std::env::var("MPA_DSH_REASONING_EFFORT") {
@@ -1168,6 +1240,7 @@ impl DshHost {
     ) -> Result<HostStartInfo, HostError> {
         let dsh_bin = Self::resolve_dsh_binary()
             .ok_or_else(|| HostError::Unavailable("dsh binary not found".into()))?;
+        let package = Self::package_version(&dsh_bin);
         let role_patch = self.resolve_role_patch(config).ok_or_else(|| {
             HostError::Unavailable(format!(
                 "DSH {} patch overlay not found",
@@ -1550,7 +1623,11 @@ impl DshHost {
             .await;
 
         match init_res {
-            Ok(_) => {
+            Ok(reply) => {
+                self.probe.initialize(HarnessKind::Dsh, &reply);
+                if let Some(version) = package {
+                    self.probe.package(&version);
+                }
                 if let Ok(mut m) = self.mode.write() {
                     *m = Some(HostExecutionMode::Multiplexed);
                 }
@@ -1564,9 +1641,12 @@ impl DshHost {
                 self.alive.store(false, Ordering::SeqCst);
                 if let Some(acp) = self.acp.lock().await.take() {
                     Self::kill_pgid(acp.pgid).await;
-                    acp.writer_task.abort();
-                    acp.reader_task.abort();
-                    acp.waiter_task.abort();
+                    super::host::stop_transport_tasks([
+                        acp.writer_task,
+                        acp.reader_task,
+                        acp.waiter_task,
+                    ])
+                    .await;
                     let mut pending = acp.pending.lock().await;
                     for (_, tx) in pending.drain() {
                         let _ = tx.send(Err(HostError::HostStopped(
@@ -1841,6 +1921,10 @@ impl HarnessHost for DshHost {
         HarnessKind::Dsh
     }
 
+    fn runtime_probe(&self) -> Option<&super::environment::RunProbe> {
+        Some(&self.probe)
+    }
+
     fn capabilities(&self) -> HostCapabilities {
         HostCapabilities {
             implemented: true,
@@ -1862,6 +1946,7 @@ impl HarnessHost for DshHost {
             }
 
             self.stop_host().await?;
+            self.probe.reset();
             self.intentional_stop.store(false, Ordering::SeqCst);
 
             // Captain nonce verification MUST happen once and fail closed (never HeadlessFallback).
@@ -2054,6 +2139,9 @@ impl HarnessHost for DshHost {
                         &ext_id,
                         new_res.get("configOptions"),
                         resolved_model.as_deref(),
+                        cfg.channel_env
+                            .get("MPA_WORK_RUN")
+                            .is_some_and(|v| v == "1"),
                     )
                     .await
                 {
@@ -2354,6 +2442,7 @@ impl HarnessHost for DshHost {
                         &ext_id,
                         config_opts.as_ref(),
                         model_owned.as_deref(),
+                        false,
                     )
                     .await
                 {
@@ -2553,9 +2642,12 @@ impl HarnessHost for DshHost {
                 self.alive.store(false, Ordering::SeqCst);
                 drop(acp.stdin_tx);
                 Self::kill_pgid(acp.pgid).await;
-                acp.writer_task.abort();
-                acp.reader_task.abort();
-                acp.waiter_task.abort();
+                super::host::stop_transport_tasks([
+                    acp.writer_task,
+                    acp.reader_task,
+                    acp.waiter_task,
+                ])
+                .await;
                 {
                     let mut pending = acp.pending.lock().await;
                     for (_, tx) in pending.drain() {
