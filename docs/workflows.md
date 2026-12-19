@@ -224,6 +224,39 @@ mpa_project director '{"action":"pair","project":"demo","label":"laptop"}'
 mpa_project director '{"action":"unpair","project":"demo","label":"laptop"}'
 ```
 
+## 查看和更换运行环境
+
+使用本机管理入口查看当前工程的 Run。常驻会话、个人记忆和外部交付各自保留原记录。下面的 `app`、Agent ID、版本和项目实例值需替换为当前工程的实际值。
+
+```sh
+mpa_project work --name app '{"action":"list"}'
+mpa_project work --name app '{"action":"run.history","after":0}'
+mpa_project work --name app '{"action":"run.history","order_id":"WO-替换"}'
+mpa_project work --name app '{"action":"run.history","run":"替换为本次执行的ID"}'
+```
+
+`run.history` 按领取顺序每页最多 8 条。用最后一条的 `seq` 作为下次的 `after`。跨请求保存列表中的 `instance`，后续可传入 `expected_instance` 避免同名项目重建后查错对象。正在运行时可用 `active_runs` 中的 `id` 复查同一行。
+
+| 记录 | 如何核对 |
+|---|---|
+| `claim` | 领取事务保存项目实例、工单修订和验收条件、依赖版本、快照基线、输入和正式版本修订，以及 MPA 包版本、写入版本、配置的宿主及模型 |
+| `host` | 每次重新启动宿主并读取握手结果，记录传输方式、版本、适配器能力和进程管理情况。ACP 的 `agent_version` 可与安装包版本不同。旧 Hub 工作区还记录交给宿主前的 `workspace_commit`。它只表示当时的 Git HEAD，未提交改动需另查工作区 |
+| `session` | 会话成功建立时记录宿主报告或设置成功的模型。模型提供方的构建版本仅在宿主明确提供时记录 |
+| `mcp_protocol` | 本次 Run 的工具服务器首次列出工具时报告协商的 MCP 版本。这项诊断不授予任何权限 |
+| `ended_ms` | 未完成收尾时为空。旧 Run、未走到相应阶段或宿主未报告的信息显示为 `null`，不会用今天的配置补写 |
+
+### 让下一次执行使用新模型
+
+按需团队的本机用户可调整现有席位。先从 `list` 取得项目实例和看板版本。用新的请求 ID 指定宿主和模型。使用 `null` 表示采用宿主默认模型。模型标识需以英文字母或数字开头，可含 `_.:/-+`，最长 160 字节。凭据和服务地址在宿主自己的私有配置中管理。
+
+```sh
+mpa_project work --name app '{"action":"runtime.set","agent":"72","harness":"pi","model":"provider/model","expected_instance":"替换为项目实例","version":24,"request_id":"switch-72-1"}'
+```
+
+- 空闲时直接更新席位。已有执行时，回执 `after_run` 标明生效前要完成的 Run，看板的 `pending_runtimes` 显示待生效设置。当前执行仍使用原宿主、模型和验收条件。新设置和当前 Run 的收尾一起提交，包括重启后中断收尾的情况。重复提交原请求会返回原回执。要替换待生效设置，请重新读取看板版本并使用新请求 ID。
+- 同一 Agent 在其他项目的设置保持原样。更换模型不会重派已验收成果，也不会打开已关闭的自动执行。显式报告不兼容的 ACP 版本或拒绝选择目标模型时，先查看工单诊断和 Run 记录，修正配置后再按原单重试。快照项目仍需满足[一次性工作区](snapshots.zh-CN.md#一次性工作区)的宿主要求。
+- 宿主的上下文和授权不会随 Run 重用。交接依据是已保存的工单、版本、依赖和可见的项目知识。查看[秘书持续服务与工程升级恢复](continuity.zh-CN.md#工程如何跨版本接续)了解宿主丢失时的处理方法。
+
 ## 按需协作和恢复
 
 - Leader 用结构化结果派单并休眠。子单提交、提问或失败会唤醒父单。批量操作在一次事务内校验，任何一项不合法都不会部分生效。例子中的 `ref` 只在本次批次内有效。

@@ -77,6 +77,7 @@ pub struct PiHost {
     pid: Arc<StdRwLock<Option<u32>>>,
     pgid: Arc<StdRwLock<Option<i32>>>,
     mode: StdRwLock<Option<HostExecutionMode>>,
+    probe: super::environment::RunProbe,
     config: AsyncMutex<Option<HostConfig>>,
     agent_dir: StdRwLock<Option<PathBuf>>,
     session_dir: StdRwLock<Option<PathBuf>>,
@@ -133,6 +134,7 @@ impl PiHost {
             pid: Arc::new(StdRwLock::new(None)),
             pgid: Arc::new(StdRwLock::new(None)),
             mode: StdRwLock::new(None),
+            probe: super::environment::RunProbe::default(),
             config: AsyncMutex::new(None),
             agent_dir: StdRwLock::new(None),
             session_dir: StdRwLock::new(None),
@@ -818,7 +820,8 @@ impl PiHost {
             .send_mx_command(&stdin_tx, &pending, init_payload, Duration::from_secs(15))
             .await
         {
-            Ok(_) => {
+            Ok(reply) => {
+                self.probe.initialize(HarnessKind::Pi, &reply);
                 if let Ok(mut m) = self.mode.write() {
                     *m = Some(HostExecutionMode::Multiplexed);
                 }
@@ -832,9 +835,12 @@ impl PiHost {
                 self.alive.store(false, Ordering::SeqCst);
                 if let Some(mx) = self.multiplexed.lock().await.take() {
                     Self::kill_pgid(mx.pgid).await;
-                    mx.writer_task.abort();
-                    mx.reader_task.abort();
-                    mx.waiter_task.abort();
+                    super::host::stop_transport_tasks([
+                        mx.writer_task,
+                        mx.reader_task,
+                        mx.waiter_task,
+                    ])
+                    .await;
                 }
                 if let Ok(mut g) = self.pid.write() {
                     *g = None;
@@ -1494,6 +1500,10 @@ impl HarnessHost for PiHost {
         HarnessKind::Pi
     }
 
+    fn runtime_probe(&self) -> Option<&super::environment::RunProbe> {
+        Some(&self.probe)
+    }
+
     fn capabilities(&self) -> HostCapabilities {
         HostCapabilities {
             implemented: true,
@@ -1515,6 +1525,7 @@ impl HarnessHost for PiHost {
             }
 
             self.stop_host().await?;
+            self.probe.reset();
             self.intentional_stop.store(false, Ordering::SeqCst);
 
             let (agent_dir, session_dir) = Self::prepare_isolated_agent_dir(config)?;
@@ -1616,6 +1627,8 @@ impl HarnessHost for PiHost {
                 let resp = self
                     .send_mx_command(&stdin_tx, &pending, payload, Duration::from_secs(30))
                     .await?;
+                self.probe
+                    .session(resp["model"].as_str(), resp["model_version"].as_str());
                 let ext_id = resp["external_session_id"]
                     .as_str()
                     .map(str::to_owned)
@@ -1948,9 +1961,8 @@ impl HarnessHost for PiHost {
                 let _ = h.stdin_tx.send(abort_line).await;
                 tokio::time::sleep(Duration::from_millis(50)).await;
                 Self::kill_pgid(h.pgid).await;
-                h.writer_task.abort();
-                h.reader_task.abort();
-                h.waiter_task.abort();
+                super::host::stop_transport_tasks([h.writer_task, h.reader_task, h.waiter_task])
+                    .await;
             }
             self.headless.cancel_session(session_id).await;
             Ok(())
@@ -1979,9 +1991,8 @@ impl HarnessHost for PiHost {
                 }
                 self.alive.store(false, Ordering::SeqCst);
                 Self::kill_pgid(mx.pgid).await;
-                mx.writer_task.abort();
-                mx.reader_task.abort();
-                mx.waiter_task.abort();
+                super::host::stop_transport_tasks([mx.writer_task, mx.reader_task, mx.waiter_task])
+                    .await;
             }
             self.alive.store(false, Ordering::SeqCst);
 
@@ -1991,9 +2002,8 @@ impl HarnessHost for PiHost {
             };
             for h in rpc_list {
                 Self::kill_pgid(h.pgid).await;
-                h.writer_task.abort();
-                h.reader_task.abort();
-                h.waiter_task.abort();
+                super::host::stop_transport_tasks([h.writer_task, h.reader_task, h.waiter_task])
+                    .await;
             }
 
             self.headless.stop_all().await;

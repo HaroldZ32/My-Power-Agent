@@ -1,6 +1,7 @@
 pub mod agy;
 pub mod codex;
 pub mod dsh;
+pub mod environment;
 pub mod exec;
 pub mod git;
 pub mod host;

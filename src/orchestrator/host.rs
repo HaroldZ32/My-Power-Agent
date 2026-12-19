@@ -305,9 +305,23 @@ impl From<HostError> for String {
     }
 }
 
+// Aborting is asynchronous. Wait for the old exit handler to release its
+// shared alive/PID slots before a fallback or a new transport reuses them.
+pub(super) async fn stop_transport_tasks(tasks: [tokio::task::JoinHandle<()>; 3]) {
+    for task in &tasks {
+        task.abort();
+    }
+    for task in tasks {
+        let _ = task.await;
+    }
+}
+
 pub trait HarnessHost: Send + Sync {
     fn kind(&self) -> HarnessKind;
     fn capabilities(&self) -> HostCapabilities;
+    fn runtime_probe(&self) -> Option<&super::environment::RunProbe> {
+        None
+    }
     fn start_host<'a>(&'a self, config: &'a HostConfig) -> HostFuture<'a, HostStartInfo>;
     fn start_session<'a>(&'a self, spec: &'a SessionSpec) -> HostFuture<'a, SessionStartInfo>;
     fn resume_session<'a>(
@@ -4584,6 +4598,30 @@ pub(crate) fn spawn_captain_event_listener_parts(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn previous_transport_cannot_mark_the_replacement_dead() {
+        struct Waiter(Arc<AtomicBool>);
+        impl Drop for Waiter {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::SeqCst);
+            }
+        }
+        let alive = Arc::new(AtomicBool::new(true));
+        let waiter = Waiter(alive.clone());
+        let tasks = [
+            tokio::spawn(std::future::pending()),
+            tokio::spawn(std::future::pending()),
+            tokio::spawn(async move {
+                let _waiter = waiter;
+                std::future::pending::<()>().await;
+            }),
+        ];
+        stop_transport_tasks(tasks).await;
+        assert!(!alive.swap(true, Ordering::SeqCst));
+        tokio::task::yield_now().await;
+        assert!(alive.load(Ordering::SeqCst));
+    }
 
     struct DummyUnitHost {
         alive: AtomicBool,

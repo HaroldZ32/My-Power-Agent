@@ -1,5 +1,6 @@
 //! A short-lived captain per claimed work order. These hosts never enter
 //! the resident watchdog registry, so an expected stop cannot respawn one.
+use super::environment::RunUpdate;
 use super::*;
 use crate::memory::service::automatic::clean;
 use crate::store::{mint_random_hex, sha256_bytes, WorkCommand as W};
@@ -263,10 +264,13 @@ impl ControlPlaneHandle {
         let leader = job["leader"] == true;
         let paths = &self.orchestrator().paths;
         let snapshot = job["snapshot"].is_object();
-        let workspace = if snapshot {
-            self.prepare_snapshot_run(job)
-                .await
-                .map_err(|err| err.to_string())?
+        let (workspace, workspace_commit) = if snapshot {
+            (
+                self.prepare_snapshot_run(job)
+                    .await
+                    .map_err(|err| err.to_string())?,
+                None,
+            )
         } else {
             let workspace = paths.agent_workspace_dir(project, owner)?;
             let hub = PathBuf::from(job["hub"].as_str().unwrap());
@@ -279,7 +283,7 @@ impl ControlPlaneHandle {
                     .unwrap()
                     .push(job["order"]["handover"].clone());
             }
-            let missing = tokio::task::spawn_blocking(move || {
+            let (missing, head) = tokio::task::spawn_blocking(move || {
                 prepare_work_workspace(&hub, &cwd, &branch)?;
                 for dep in dependencies.as_array().into_iter().flatten() {
                     if let Some(sha) = dep["commit"].as_str() {
@@ -288,11 +292,16 @@ impl ControlPlaneHandle {
                             Some(&cwd),
                         )?;
                         if !check.status.success() {
-                            return Ok::<_, String>(Some(sha.to_owned()));
+                            return Ok::<_, String>((Some(sha.to_owned()), None));
                         }
                     }
                 }
-                Ok(None)
+                let rev = run_git(&["rev-parse", "--verify", "HEAD^{commit}"], Some(&cwd))?;
+                let head = String::from_utf8_lossy(&rev.stdout).trim().to_owned();
+                let valid = rev.status.success()
+                    && matches!(head.len(), 40 | 64)
+                    && head.bytes().all(|b| b.is_ascii_hexdigit());
+                Ok((None, valid.then_some(head)))
             })
             .await
             .map_err(|e| e.to_string())??;
@@ -301,7 +310,7 @@ impl ControlPlaneHandle {
                     json!({"action":"wait","note":format!("Missing accepted dependency commit {sha} in workspace. Restore the branch before resuming.")}),
                 );
             }
-            workspace
+            (workspace, head)
         };
         let harness = HarnessKind::parse(job["seat"]["harness"].as_str().unwrap())?;
         let nonce = self
@@ -371,6 +380,18 @@ impl ControlPlaneHandle {
         *handle = Some(host.clone());
         let mut rx = host.subscribe_events();
         let started = host.start_host(&cfg).await.map_err(|e| e.to_string())?;
+        let probe = host.runtime_probe().ok_or("missing_work_host_probe")?;
+        let report = probe.host(harness, &started, host.capabilities(), workspace_commit);
+        let compatible = report.compatible;
+        self.work(W::ObserveRun {
+            run: run.into(),
+            update: RunUpdate::Host(report),
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+        if !compatible {
+            return Err("incompatible_work_host_protocol".into());
+        }
         if snapshot && started.pid.is_none() && harness != HarnessKind::Pi {
             return Err("snapshot_host_requires_managed_group".into());
         }
@@ -405,6 +426,12 @@ impl ControlPlaneHandle {
             resume_from: None,
         };
         host.start_session(&spec).await.map_err(|e| e.to_string())?;
+        self.work(W::ObserveRun {
+            run: run.into(),
+            update: probe.opened(),
+        })
+        .await
+        .map_err(|e| e.to_string())?;
         loop {
             match rx.recv().await.map_err(|e| e.to_string())? {
                 HostEvent::Completed { output, .. } => {
@@ -483,6 +510,27 @@ impl ControlPlaneHandle {
             return None;
         }
         let payload = match r["op"].as_str() {
+            // Only the first tool discovery of this exact live Run is recorded.
+            // This observation never changes grants, dispatch or completion.
+            Some("run_protocol")
+                if r.as_object()?
+                    .keys()
+                    .all(|k| matches!(k.as_str(), "op" | "agent_id" | "token" | "protocol")) =>
+            {
+                let Some(protocol) = r["protocol"].as_str() else {
+                    return Some(json!({"ok":false,"error":"unknown_mcp_protocol"}));
+                };
+                match self
+                    .work(W::ObserveRun {
+                        run: job["run"].as_str()?.into(),
+                        update: RunUpdate::Mcp(protocol.into()),
+                    })
+                    .await
+                {
+                    Ok(value) => value,
+                    Err(e) => json!({"ok":false,"error":e.code()}),
+                }
+            }
             Some("project_snapshot") if job["snapshot"].is_object() => {
                 let run = job["run"].as_str()?.to_owned();
                 if self.work(W::Active { run }).await.ok() != Some(json!(true)) {

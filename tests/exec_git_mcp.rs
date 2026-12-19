@@ -1889,6 +1889,18 @@ for line in sys.stdin:
         assert!(begin.elapsed() < Duration::from_secs(15), "{board}");
         std::thread::sleep(Duration::from_millis(80));
     }
+    let attempts = work(json!({"action":"run.history"}));
+    let hub = ws.data_dir().join("workspaces/cold/hub.git");
+    let head = run_git_cmd(&hub, &["rev-parse", "HEAD"]);
+    assert!(head.status.success());
+    for row in attempts["items"].as_array().unwrap() {
+        assert_eq!(
+            row["host"]["workspace_commit"],
+            String::from_utf8_lossy(&head.stdout).trim()
+        );
+        assert!(row["claim"]["input"].is_null());
+    }
+    assert_eq!(attempts["items"].as_array().unwrap().len(), 2);
     // The short CLI must show the actual evidence and use the latest
     // version for human review, including projects created by mpa_project.
     let review = |args: &[&str]| {

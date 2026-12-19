@@ -135,6 +135,7 @@ pub struct AgyHost {
     pid: Arc<StdRwLock<Option<u32>>>,
     pgid: Arc<StdRwLock<Option<i32>>>,
     mode: StdRwLock<Option<HostExecutionMode>>,
+    probe: super::environment::RunProbe,
     config: AsyncMutex<Option<HostConfig>>,
     agy_home: StdRwLock<Option<PathBuf>>,
     meta_dir: StdRwLock<Option<PathBuf>>,
@@ -205,6 +206,7 @@ impl AgyHost {
             pid: Arc::new(StdRwLock::new(None)),
             pgid: Arc::new(StdRwLock::new(None)),
             mode: StdRwLock::new(None),
+            probe: super::environment::RunProbe::default(),
             config: AsyncMutex::new(None),
             agy_home: StdRwLock::new(None),
             meta_dir: StdRwLock::new(None),
@@ -1302,26 +1304,45 @@ impl AgyHost {
         session_resp: &Value,
         target_model: Option<&str>,
     ) -> Result<(), HostError> {
-        let Some(model) = target_model.map(str::trim).filter(|s| !s.is_empty()) else {
-            return Ok(());
-        };
         let current = session_resp["models"]["currentModelId"]
             .as_str()
             .or_else(|| session_resp["currentModelId"].as_str());
-        if current == Some(model) {
+        let target = target_model.map(str::trim).filter(|s| !s.is_empty());
+        let Some(model) = target.filter(|m| current != Some(*m)) else {
+            self.probe
+                .session(current, session_resp["modelVersion"].as_str());
             return Ok(());
+        };
+        let reply = self
+            .send_acp_request(
+                stdin_tx,
+                pending,
+                "session/set_model",
+                json!({
+                    "sessionId": ext_id,
+                    "modelId": model,
+                }),
+                AGY_CONTROL_TIMEOUT,
+            )
+            .await?;
+        // A normal ACP acknowledgement is empty. If the host includes a
+        // selection, do not send the prompt after a contradictory reply.
+        for reported in [
+            reply["models"].get("currentModelId"),
+            reply.get("currentModelId"),
+            reply.get("modelId"),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if reported.as_str() != Some(model) {
+                return Err(HostError::Protocol(
+                    "AGY did not select the requested model".into(),
+                ));
+            }
         }
-        self.send_acp_request(
-            stdin_tx,
-            pending,
-            "session/set_model",
-            json!({
-                "sessionId": ext_id,
-                "modelId": model,
-            }),
-            AGY_CONTROL_TIMEOUT,
-        )
-        .await?;
+        self.probe
+            .session(Some(model), reply["modelVersion"].as_str());
         Ok(())
     }
 
@@ -1902,6 +1923,7 @@ impl AgyHost {
 
         match init_res {
             Ok(val) => {
+                self.probe.initialize(HarnessKind::Agy, &val);
                 let supports_append = val["agentCapabilities"]["_meta"]["antigravity"]
                     ["systemPrompt"]["append"]
                     .as_bool()
@@ -1923,9 +1945,12 @@ impl AgyHost {
                 self.alive.store(false, Ordering::SeqCst);
                 if let Some(acp) = self.acp.lock().await.take() {
                     Self::kill_pgid(acp.pgid).await;
-                    acp.writer_task.abort();
-                    acp.reader_task.abort();
-                    acp.waiter_task.abort();
+                    super::host::stop_transport_tasks([
+                        acp.writer_task,
+                        acp.reader_task,
+                        acp.waiter_task,
+                    ])
+                    .await;
                     let mut pending = acp.pending.lock().await;
                     for (_, tx) in pending.drain() {
                         let _ = tx.send(Err(HostError::HostStopped(
@@ -2219,6 +2244,10 @@ impl HarnessHost for AgyHost {
         HarnessKind::Agy
     }
 
+    fn runtime_probe(&self) -> Option<&super::environment::RunProbe> {
+        Some(&self.probe)
+    }
+
     fn capabilities(&self) -> HostCapabilities {
         HostCapabilities {
             implemented: true,
@@ -2240,6 +2269,7 @@ impl HarnessHost for AgyHost {
             }
 
             self.stop_host().await?;
+            self.probe.reset();
             self.intentional_stop.store(false, Ordering::SeqCst);
             self.init_supports_system_prompt_append
                 .store(false, Ordering::SeqCst);
@@ -2952,9 +2982,12 @@ impl HarnessHost for AgyHost {
                 self.alive.store(false, Ordering::SeqCst);
                 drop(acp.stdin_tx);
                 Self::kill_pgid(acp.pgid).await;
-                acp.writer_task.abort();
-                acp.reader_task.abort();
-                acp.waiter_task.abort();
+                super::host::stop_transport_tasks([
+                    acp.writer_task,
+                    acp.reader_task,
+                    acp.waiter_task,
+                ])
+                .await;
                 {
                     let mut pending = acp.pending.lock().await;
                     for (_, tx) in pending.drain() {

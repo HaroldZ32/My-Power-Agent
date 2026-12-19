@@ -1043,3 +1043,6 @@ fn snapshot_missing_accepted_input_blocks_only_that_order() {
             > 0
     );
 }
+
+#[path = "work_queue/environment.rs"]
+mod environment;

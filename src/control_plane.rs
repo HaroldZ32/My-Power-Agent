@@ -701,7 +701,7 @@ impl ControlPlaneHandle {
         let edits_seats = match &command {
             WorkCommand::User { request, .. } => matches!(
                 request["action"].as_str(),
-                Some("enable" | "join" | "leave" | "leader")
+                Some("enable" | "join" | "leave" | "leader" | "runtime.set")
             ),
             WorkCommand::Director { request, .. } => {
                 matches!(request["action"].as_str(), Some("appoint" | "dismiss"))
