@@ -206,3 +206,16 @@ pub(crate) fn reserved_fields(reply: &Value) -> bool {
     .iter()
     .any(|k| reply.get(k).is_some())
 }
+
+pub(crate) async fn verify_restore(
+    dir: &std::path::Path,
+    uid: &str,
+    snapshots: &[Snapshot],
+) -> std::io::Result<()> {
+    let repo = git::BareGit::open(dir, uid, false).await?;
+    for snapshot in snapshots {
+        // Decode every manifest, tree and blob with the normal restore path.
+        repo.read(snapshot).await?;
+    }
+    Ok(())
+}

@@ -65,6 +65,8 @@ First steps
   mpa doctor --pause     Drain the local daemon and keep its data offline
   mpa doctor --backup DIR  Back up all offline stores to a new private directory
   mpa doctor --verify-backup DIR [--digest SHA256]  Verify an independent backup
+  mpa doctor --restore DIR --into NEW --digest SHA256  Restore and audit an isolated copy
+  mpa doctor --restore-status NEW  Inspect the last durable restore checkpoint
   mpa doctor --resume ID Release a completed pause without starting the daemon
 
 From your project directory
@@ -106,6 +108,8 @@ More commands
   mpa doctor --pause     等待在途任务完成，停服并保持停写
   mpa doctor --backup DIR  将离线数据备份到新的私有目录
   mpa doctor --verify-backup DIR [--digest SHA256]  独立核对备份
+  mpa doctor --restore DIR --into NEW --digest SHA256  还原并核验隔离副本
+  mpa doctor --restore-status NEW  查看已保存的迁移进度
   mpa doctor --resume ID 解除已完成的停写，保持服务离线
 
 用自己的项目（在项目目录运行）
@@ -743,6 +747,10 @@ async fn run(args: &[&str]) -> Result<()> {
         ["doctor"] => doctor(&options()?),
         ["doctor", "--pause"] => maintenance::pause(options()?).await,
         ["doctor", "--backup", dest] => maintenance::backup(options()?, dest),
+        ["doctor", "--restore", dir, "--into", dest, "--digest", digest] => {
+            maintenance::restore(dir, dest, digest).await
+        }
+        ["doctor", "--restore-status", dest] => maintenance::status(dest),
         ["doctor", "--verify-backup", dir] => maintenance::verify(dir, None),
         ["doctor", "--verify-backup", dir, "--digest", digest] => {
             maintenance::verify(dir, Some(digest))

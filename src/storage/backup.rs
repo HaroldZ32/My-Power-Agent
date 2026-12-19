@@ -10,8 +10,8 @@ use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
 
-mod files;
-mod inventory;
+pub(super) mod files;
+pub(super) mod inventory;
 use files::{Entry, Node, Root};
 use inventory::Facts;
 
@@ -60,7 +60,7 @@ pub(super) fn write_private(path: &Path, data: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn private_file(dir: &File, name: &str, limit: u64) -> Result<File> {
+pub(super) fn private_file(dir: &File, name: &str, limit: u64) -> Result<File> {
     let file = File::from(at::openat(
         dir,
         name,
@@ -79,7 +79,7 @@ fn private_file(dir: &File, name: &str, limit: u64) -> Result<File> {
     Ok(file)
 }
 
-pub(super) fn new_destination(dest: &Path, avoid: &[&Path]) -> Result<PathBuf> {
+pub(super) fn destination(dest: &Path, avoid: &[&Path]) -> Result<PathBuf> {
     let dest = std::path::absolute(dest)?;
     let name = dest.file_name().ok_or("invalid_backup_destination")?;
     let parent = dest
@@ -93,6 +93,11 @@ pub(super) fn new_destination(dest: &Path, avoid: &[&Path]) -> Result<PathBuf> {
     {
         return Err("backup_overlap: choose a separate destination".into());
     }
+    Ok(path)
+}
+
+pub(super) fn new_destination(dest: &Path, avoid: &[&Path]) -> Result<PathBuf> {
+    let path = destination(dest, avoid)?;
     match path.symlink_metadata() {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(path),
         Ok(_) => Err("backup_exists".into()),

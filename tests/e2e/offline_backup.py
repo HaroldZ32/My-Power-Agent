@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import resource
 import signal
+import sqlite3
 import subprocess
 import tempfile
 import time
@@ -48,6 +49,18 @@ def exercise(home, bins):
             daemon.kill()
             daemon.wait(5)
 
+    # Enough independent legacy databases to interrupt between durable steps.
+    fixture = Path(__file__).parents[1] / "fixtures/m16-memory.sql"
+    for owner in range(811, 827):
+        private = data / "memory/agents" / str(owner)
+        private.mkdir(parents=True, mode=0o700)
+        db = sqlite3.connect(private / "memory.sqlite3")
+        try:
+            db.executescript(fixture.read_text())
+        finally:
+            db.close()
+    paused = report("--storage")
+    assert len(paused["databases"]) == 18
     workspace = data / "workspaces" / "manual" / "agents" / "802"
     workspace.mkdir(parents=True)
     retained = data / "snapshots" / "runs" / ("a" * 32) / ("c" * 32)
@@ -118,8 +131,56 @@ def exercise(home, bins):
     assert sum("/sample" in e["path"] for e in entries) == 10000
     assert sum(e["path"].endswith("/change") for e in entries) == 1
     assert report("--storage") == paused
+    moved = home / "moved"
+    restore = ["--restore", target, "--into", moved, "--digest", backup["sha256"]]
+    worker = subprocess.Popen(
+        [*doctor, *restore], cwd=home, env=env,
+        stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+    )
+    try:
+        end = time.monotonic() + 30
+        journal = moved / "restore.json"
+        while True:
+            if journal.exists() and json.loads(journal.read_text())["steps"]:
+                break
+            assert worker.poll() is None and time.monotonic() < end
+            time.sleep(.001)
+        worker.kill()
+        worker.wait(timeout=5)
+    finally:
+        if worker.poll() is None:
+            worker.kill()
+            worker.wait(5)
+    stopped = report("--restore-status", moved)
+    assert 0 < len(stopped["steps"]) < len(paused["databases"])
+    assert stopped["phase"] == "migrating" and not (moved / "copy").exists()
+
+    # Change a completed step. Reject it without overwriting any evidence.
+    step = moved / "steps" / stopped["steps"][0]["sha256"]
+    before = step.read_bytes()
+    step.write_bytes(b"bad")
+    assert run(*restore).returncode and step.read_bytes() == b"bad"
+    step.write_bytes(before)
+    first = step.stat().st_mtime_ns
+    assert run(*restore, preexec_fn=limit_output).returncode
+    assert not (moved / "copy").exists()
+    limited = report("--restore-status", moved)
+    assert len(limited["steps"]) == len(paused["databases"])
+    started = time.monotonic()
+    restored = report(*restore)
+    restore_ms = round((time.monotonic() - started) * 1000)
+    assert restored["phase"] == "isolated" and restored["id"] == stopped["id"]
+    assert restored["steps"] == limited["steps"] and step.stat().st_mtime_ns == first
+    assert restored == report(*restore)
+    copy = moved / "copy"
+    assert (copy / "data" / binary.relative_to(data)).read_bytes() == binary.read_bytes()
+    assert (copy / "data" / retained.relative_to(data) / "change").read_text() == "local only"
+    assert report("--storage") == paused
     assert report("--resume", paused["maintenance"]["id"])["writable"]
     return {
+        "restore_steps": len(restored["steps"]), "steps_before_kill": len(stopped["steps"]),
+        "resume_and_audit_ms": restore_ms,
+        "copy_bytes": sum(p.stat().st_size for p in copy.rglob("*") if p.is_file()),
         "entries": len(entries), "payload_bytes": backup["bytes"],
         "package_bytes": sum(p.stat().st_size for p in target.iterdir()),
         "concurrent_backup_ms": round(elapsed * 1000),
