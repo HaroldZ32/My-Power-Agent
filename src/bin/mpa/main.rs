@@ -63,6 +63,8 @@ First steps
   mpa demo               Create a sample Git repository here without an AI account
   mpa doctor --storage   Inspect the state, workspace and memory directories offline
   mpa doctor --pause     Drain the local daemon and keep its data offline
+  mpa doctor --backup DIR  Back up all offline stores to a new private directory
+  mpa doctor --verify-backup DIR [--digest SHA256]  Verify an independent backup
   mpa doctor --resume ID Release a completed pause without starting the daemon
 
 From your project directory
@@ -102,6 +104,8 @@ More commands
   mpa demo               在当前目录创建 mpa-demo 示例仓库，无需 AI 账号
   mpa doctor --storage   停服后只读检查状态、工作区和记忆目录
   mpa doctor --pause     等待在途任务完成，停服并保持停写
+  mpa doctor --backup DIR  将离线数据备份到新的私有目录
+  mpa doctor --verify-backup DIR [--digest SHA256]  独立核对备份
   mpa doctor --resume ID 解除已完成的停写，保持服务离线
 
 用自己的项目（在项目目录运行）
@@ -738,6 +742,11 @@ async fn run(args: &[&str]) -> Result<()> {
         }
         ["doctor"] => doctor(&options()?),
         ["doctor", "--pause"] => maintenance::pause(options()?).await,
+        ["doctor", "--backup", dest] => maintenance::backup(options()?, dest),
+        ["doctor", "--verify-backup", dir] => maintenance::verify(dir, None),
+        ["doctor", "--verify-backup", dir, "--digest", digest] => {
+            maintenance::verify(dir, Some(digest))
+        }
         ["doctor", flag @ ("--resume" | "--abort-pause"), id] => {
             maintenance::resume(options()?, id, *flag == "--abort-pause")
         }

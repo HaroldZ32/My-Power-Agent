@@ -1234,3 +1234,6 @@ fn maintenance_fence_is_atomic_and_cannot_be_silently_recreated() {
     assert!(!f.run("storage-migrate").status.success());
     assert!(before == f.snapshot());
 }
+
+#[path = "storage/backup.rs"]
+mod backup;

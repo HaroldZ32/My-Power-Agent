@@ -2,7 +2,7 @@
 
 **从一句交办到可验证的工程交付**
 
-M17、[M18 本机直办](secretary.zh-CN.md)、[M19 长期交办](secretary.zh-CN.md#长期交办与提醒)、[M20 对话、配置与网页](conversation.zh-CN.md)和 M25.1 已有实现，M21 已接入[本机快照、新项目导入、旧 Hub 迁移与恢复](snapshots.zh-CN.md)，M22 已接入[一次性工作区](snapshots.zh-CN.md#一次性工作区)，M23 已支持[组合候选、冲突工单、联合验证和正式版本](snapshots.zh-CN.md#联合验证和正式版本)，M24 已接入[本机目录、源码包和 Git 新分支交付](delivery.zh-CN.md)、[GitHub 新分支及 PR](delivery.zh-CN.md#推送到-github-并创建-pr)、[外部基线变化后的重新集成](delivery.zh-CN.md#外部基线变化后重新集成)和[跨项目回执复验](delivery.zh-CN.md#用交付回执发布修复)。其余内容仍为设计提案。本文接续 [M4–M9](roadmap.zh-CN.md) 和 [M10–M16](roadmap-m10-m16.zh-CN.md)。编号表示能力和依赖关系，未绑定发布日期。具体改动、测试与回退见 [实施 PLAN](plan-m17-m25.zh-CN.md)。当前可用功能见[工单使用指南](workflows.md)。
+M17、[M18 本机直办](secretary.zh-CN.md)、[M19 长期交办](secretary.zh-CN.md#长期交办与提醒)、[M20 对话、配置与网页](conversation.zh-CN.md)和 [M25.1–M25.2 停写、预检与备份](recovery.zh-CN.md)已有实现，M21 已接入[本机快照、新项目导入、旧 Hub 迁移与恢复](snapshots.zh-CN.md)，M22 已接入[一次性工作区](snapshots.zh-CN.md#一次性工作区)，M23 已支持[组合候选、冲突工单、联合验证和正式版本](snapshots.zh-CN.md#联合验证和正式版本)，M24 已接入[本机目录、源码包和 Git 新分支交付](delivery.zh-CN.md)、[GitHub 新分支及 PR](delivery.zh-CN.md#推送到-github-并创建-pr)、[外部基线变化后的重新集成](delivery.zh-CN.md#外部基线变化后重新集成)和[跨项目回执复验](delivery.zh-CN.md#用交付回执发布修复)。其余内容仍为设计提案。本文接续 [M4–M9](roadmap.zh-CN.md) 和 [M10–M16](roadmap-m10-m16.zh-CN.md)。编号表示能力和依赖关系，未绑定发布日期。具体改动、测试与回退见 [实施 PLAN](plan-m17-m25.zh-CN.md)。当前可用功能见[工单使用指南](workflows.md)。
 
 ## 用户最终能做什么
 
@@ -24,7 +24,7 @@ M17、[M18 本机直办](secretary.zh-CN.md)、[M19 长期交办](secretary.zh-C
 | 客户端 | [两页控制台](conversation.zh-CN.md#终端操作)、CLI 和网页共用[管理接口](../src/admin.rs)，终端和网页可按权限[核对交付](conversation.zh-CN.md#核对交付)，旧面板可用 `mpa --legacy` 进入 | 日常 TUI 只保留对话和配置。进度、证据、审批进入对话。网页和未来的手机端复用服务端状态 |
 | 执行与记忆 | 常驻宿主有故障恢复，[按需工单](../src/orchestrator/work.rs)每次执行一单，交接和项目知识可持久化 | 秘书持续受理，按事件推理。用户历史、未结事务、记忆和模型上下文分别管理 |
 | 代码成果 | 按项目和 Agent 保留工作区，依赖与验收多处引用 Git 提交。[回写](workflows.md#把已核对的提交交到一个新分支)绑定项目实例、来源提交和目标引用，默认创建新交付分支 | 按 Run 分配工作区，工单引用快照。用户当前分支不决定交付目标 |
-| 升级恢复 | [已落库结果能补收尾](continuity.zh-CN.md)，无结果的中断执行需要检查工作区。三个目录支持[离线预检和增量升级](storage-preflight.zh-CN.md) | 支持跨版本恢复演练、可核验备份、跨机迁移和外部操作对账 |
+| 升级恢复 | [已落库结果能补收尾](continuity.zh-CN.md)，无结果的中断执行需要检查工作区。三个目录支持[离线预检和增量升级](storage-preflight.zh-CN.md)、[停写与可核验备份](recovery.zh-CN.md) | 支持跨版本恢复演练、跨机迁移和外部操作对账 |
 
 ## 职责与数据归属
 

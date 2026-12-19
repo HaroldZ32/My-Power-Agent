@@ -1,5 +1,6 @@
 //! Exclusive startup and offline inspection of the mailbox, workspaces and MemOS.
 //! The inspection phase must not initialize schemas or trigger Run recovery.
+pub mod backup;
 pub(crate) mod database;
 pub mod maintenance;
 
@@ -290,13 +291,25 @@ impl Report {
     }
 
     fn require_write(&self, workspaces: bool) -> Result<()> {
-        if !self.databases.iter().all(Database::writable) {
-            return Err("unsupported_storage_format: newer writer required".into());
-        }
+        self.require_format()?;
         if self.maintenance.is_some() || !self.protected_roots.is_empty() {
             return Err("maintenance_active: inspect with mpa doctor --storage".into());
         }
-        if workspaces && !self.workspace_errors.is_empty() {
+        if workspaces {
+            self.require_workspaces()?;
+        }
+        Ok(())
+    }
+
+    fn require_format(&self) -> Result<()> {
+        if !self.databases.iter().all(Database::writable) {
+            return Err("unsupported_storage_format: newer writer required".into());
+        }
+        Ok(())
+    }
+
+    fn require_workspaces(&self) -> Result<()> {
+        if !self.workspace_errors.is_empty() {
             return Err(format!(
                 "workspace_mismatch: verify --data-dir and restore the recorded hub at {}",
                 self.workspace_errors[0].display()
