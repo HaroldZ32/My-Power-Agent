@@ -513,6 +513,9 @@ mod handoff;
 #[path = "delivery/cards.rs"]
 mod cards;
 
+#[path = "delivery/plan.rs"]
+mod plan;
+
 #[tokio::test]
 async fn maintenance_rejects_a_delivery_whose_body_arrives_after_the_pause() {
     use agent_channel::{
