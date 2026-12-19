@@ -10,7 +10,8 @@ pub(super) use steps::{execute, next, recover};
 pub(in crate::store) fn initialize_deliveries(db: &mut Connection) -> rusqlite::Result<()> {
     initialize_orders(db)?;
     ledger::initialize(db)?;
-    drift::initialize(db)
+    drift::initialize(db)?;
+    ledger::initialize_publications(db)
 }
 
 fn initialize_orders(db: &mut Connection) -> rusqlite::Result<()> {
@@ -170,6 +171,7 @@ fn current(db: &Connection, p: &ProjectRecord, b: &Board, o: &Value) -> Result<(
     if !enabled(db, uid, field(o, "method")?)? {
         return conflict("delivery_adapter_disabled");
     }
+    ledger::prior_push(db, o)?;
     let a = promotion::approved(db, uid, &o["source"])?;
     if a["root"] != o["source"]["root"]
         || a["order_id"] != o["source"]["order_id"]
@@ -214,7 +216,7 @@ fn create(
         "approved_revision":approved["revision"],"order_id":approved["order_id"],"integration_id":approved["integration_id"],
         "acceptance":approved["acceptance"],"verification_run":approved["verification"]["run"]});
     let id = format!("D-{}", mint_random_hex(16)?);
-    if method == "git" {
+    if matches!(method, "git" | "github") {
         if let Some(old) = prior.filter(|prev| {
             prev["observed_commit"].is_string()
                 && prev["destination"]["repository"] == destination["repository"]
@@ -237,6 +239,13 @@ fn create(
         "operation_id":mint_random_hex(16)?,"attempt":0,"method":method,"destination":destination,
         "actions":actions,"baseline":baseline,"acceptance":field(r,"acceptance")?,
         "created_ms":now_ms(),"state":"WAITING_APPROVAL","edition":1});
+    if method == "github" {
+        order["step"] = json!("push");
+        order["step_attempt"] = json!(0);
+        if order["destination"]["pull_request"].is_object() {
+            order["pr_operation_id"] = json!(mint_random_hex(16)?);
+        }
+    }
     if let Some(prev) = prior {
         order["previous"] = prev["id"].clone();
         order["edition"] = json!(prev["edition"].as_i64().unwrap_or(1) + 1);
@@ -260,7 +269,11 @@ fn changed_order(db: &Connection, uid: &str, r: &Value) -> Result<Value> {
 fn revoke(db: &Connection, o: &mut Value, actor: &str, reason: &str, cancel: bool) -> Result<()> {
     match field(o, "state")? {
         "SUCCEEDED" | "CANCELLED" => return conflict("closed_delivery"),
-        "ISSUED" | "UNCERTAIN" => {}
+        "ISSUED" | "UNCERTAIN" => {
+            if cancel {
+                o["cancel_requested"] = json!(true);
+            }
+        }
         _ => o["state"] = json!(if cancel { "CANCELLED" } else { "REVOKED" }),
     }
     o["revoked"] = json!(reason);

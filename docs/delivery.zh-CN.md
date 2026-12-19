@@ -100,6 +100,62 @@ delivery_work '{"action":"delivery.baselines"}'
 
 `delivery.steps` 列出该单的动作、操作 ID、尝试次数、状态和回执。核对已发出的分支更新时，服务要求同一仓库、目标引用、确切提交、父提交、内容和最新引用日志中的原操作标志都匹配。手动重建相同的提交无法补签。缺少日志时保留待核对状态。已核准的外部基线和已确认的输出会追加到 `delivery.baselines`，按项目实例分页，下一页传 `after` 等于上一页的 `cursor`。每次新交付仍需按目标核准。
 
+## 推送到 GitHub 并创建 PR
+
+`method:"github"` 适用于 GitHub.com 同一仓库内的 SHA-1 分支。目标分支必须不存在。服务只会向一个明确的目标推送，按需创建一份 PR。它没有合并、部署、删除或更新现有引用的接口。推送和 PR 可能触发目标仓库已配置的流水线，请事先检查仓库规则。
+
+### 绑定仓库
+
+在守护进程的状态目录创建 `credentials.github.json`，仅限当前用户读写，权限 `0600`。禁止使用软链接、硬链接或共享目录。文件是 JSON 数组，每个仓库只配一项。每项包含 `repository`（如 `example/library`，大小写与 GitHub 返回的全名一致）、`id`（[仓库元数据](https://docs.github.com/en/rest/repos/repos#get-a-repository)中的数字 ID）和 `token`。在可信编辑器或凭据管理工具中填入密钥。不要将密钥放入命令行、项目、交办消息、模型提示或工单。
+
+使用仅限该仓库、短期有效的[安装令牌](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/authenticating-as-a-github-app-installation)。推送需要仓库内容写权限，开 PR 另需[拉取请求写权限](https://docs.github.com/en/rest/pulls/pulls#create-a-pull-request)。仓库保护和工作流权限仍生效。令牌到期后由管理员更新文件。适配器不会请求扩大权限。未配置、权限不符、仓库改名或身份不符时停止。凭据仅用于固定的 GitHub API 和隔离仓库的 Git HTTPS 子进程。关闭代理、跳转及用户 Git 配置，服务不记录上游错误正文。
+
+### 核对提案和授权
+
+示例沿用上文的 `delivery_work`。事先在可信渠道核对仓库全名和 `develop` 的完整提交号，分别放入非机密变量 `repo` 和 `old`。本次基线必须与项目版本 1 的快照内容相符。目标为 `delivery/v2`。以下命令先在本机建单并预览，只读取远端。确认提案中的 PR 标题和正文确实允许公开。
+
+```bash
+board=$(delivery_work '{"action":"list"}')
+source_v=$(delivery_work '{"action":"version.get","revision":2}')
+external_v=$(delivery_work '{"action":"version.get","revision":1}')
+proposal=$(jq -enc --argjson b "$board" --argjson v "$source_v" --argjson prior "$external_v" \
+  --arg repo "$repo" --arg old "$old" '
+  select($v.approved_revision and $v.uid==$b.instance and $prior.uid==$b.instance) |
+  {action:"delivery.create",method:"github",request_id:"demo-github-v2-1",
+   expected_instance:$b.instance,version:$b.version,revision:$v.revision,snapshot_id:$v.snapshot_id,
+   acceptance:"只推送新分支和创建 PR",
+   destination:{repository:$repo,base_ref:"refs/heads/develop",target_ref:"refs/heads/delivery/v2",
+     pull_request:{title:"交付已复验的版本 2"}},
+   baseline:{revision:$prior.revision,snapshot_id:$prior.snapshot_id,commit:$old}}')
+order=$(delivery_work "$proposal")
+base=$(jq -c '{id,serial,operation_id,expected_instance:.uid}' <<<"$order")
+preview=$(delivery_work "$(jq -c '.+{action:"delivery.preview"}' <<<"$base")")
+jq '{source,actions,plan,digest}' <<<"$preview"
+delivery_work "$(jq -c '.+{action:"delivery.changes"}' <<<"$base")"
+```
+
+- 仅推送时省略整个 `pull_request` 字段。新建远端分支和推送由一次 Git 请求完成，必须同时列明 `create_branch` 与 `push`。创建 PR 还需 `open_pr`。适配器不支持事后追加动作。每次核准都使用当前预览的完整动作列表。
+- 预览会读取远端引用并在一次性裸仓库生成候选。核对源快照、仓库身份、完整提交、文件树、完整差异和目标引用。变更路径超过一页时继续查 `delivery.changes`。推送以[要求目标不存在的显式租约](https://git-scm.com/docs/git-push)保护新引用。GitHub 无法将基线读取、新分支推送和开 PR 包在一笔本机事务中。适配器在每次写入前重查基线，检查期间基线仍可能前移。已发出的动作保留核对记录。
+- 批准后开启自动调度的项目可以自行执行。下面演示显式执行，授权有效期为 15 分钟。
+
+```bash
+grant=$(jq -c --argjson p "$preview" '
+  .+{action:"delivery.authorize",request_id:"demo-github-grant-1",version:$p.version,
+     digest:$p.digest,actions:$p.actions,expires_ms:((now+900)*1000|floor)}' <<<"$base")
+queued=$(delivery_work "$grant")
+execute=$(jq -c '{action:"delivery.execute",expected_instance:.uid,id,operation_id,serial}' <<<"$queued")
+delivery_work "$execute" | jq '{state,step,pushed,receipt,reason}'
+delivery_work "$(jq -c '.+{action:"delivery.steps"}' <<<"$base")"
+delivery_work "$(jq -c '.+{action:"delivery.verify"}' <<<"$base")"
+```
+
+### 分步核对
+
+`step` 标记当前外部动作。推送和开 PR 各有持久的操作 ID，分别写进提交说明和 PR 正文。第一个动作完成后，`pushed` 保留推送回执。最终回执的 `pull_request.url` 和 `number` 标明找到的 PR。已确认推送后重新核准时只请求 `open_pr`。执行者或授权过期不会自动删除分支。
+
+- 明确拒绝用 `delivery.retry` 重试当前步骤。结果未知时先用 `delivery.verify` 只读核对，再用 `delivery.reconcile` 补记有证据的结果。核对推送时要求仓库、目标引用、确切提交、父提交、文件树和操作标记匹配。核对 PR 时还检查头尾仓库、分支、提交、标题、正文与链接，包含已关闭的 PR。一次精确查询返回 100 条、存在歧义、分支移动、原记录被编辑或无法查清时，保留待核对状态。不得靠再次发送来探测上次结果。
+- 补记推送成功后，如果仍有开 PR 的步骤且未撤权，工单回到队列。已关闭自动调度时需以最新 `serial` 显式执行。若基线已经变化，按下一节重新集成。已推送过的分支继续保留，修订时选择另一个尚不存在的目标。恢复或重试均不改写已验收版本。
+
 ## 外部基线变化后重新集成
 
 基线分支前移或被重写后，Git 交付会暂停。已授权的单在执行中发现变化时，先记下 `DRIFTED` 和 `observed_commit`，再尝试从同一仓库读取新提交。可安全读取时，`external` 记录一份独立快照。原始来源、基线、目标和旧回执仍保留。预览时发现变化会返回 `git_baseline_changed`。此时只有用户确认采集后才保存输入。
@@ -220,3 +276,9 @@ jq '{source,actions,plan,digest}' <<<"$preview"
 在相同的一万个文件和 8 MiB 样本上，外部仓库增加了 257 条修改。按 128、128、1 条读取三页差异，采集并还原后逐文件核对。核准版本 5 后重新交付，父提交与外部提交一致，保留了 257 条修改，实际新增差异仍只有原来的三个路径。
 
 另一次三项目演练中，27 份交付单的外部基线均在授权后变化。终止进程时有 16 单暂停、4 单准备、7 单排队。重启后按原操作重试四单，从暂停记录补采 12 份输入，核对 27 个独立快照。每个项目各选一份原版本 2 的单，明确选择当前版本 4 重新集成，晋升到版本 5 后另行核准。三个仓库各新增一个分支，父提交和同事新增的文件均吻合。
+
+[GitHub 交付测试](../tests/delivery/github.rs)用临时裸仓库、真实 Git HTTP 传输和[本机模拟 API](../tests/fixtures/github.py)。测试包括拒绝越权动作、身份改变、撤销权限、移走凭据、上游推进、PR 被关闭、来源仓库不符、重复记录和本地回执未提交。写入版本 16 升级至 17 后保留已有回执、外部输入和暂停设置。运行上述示例时，只得到一个新分支和一份 PR。未使用真实 GitHub 账户测试适配器的写操作。
+
+在 Git 推送生效和模拟 PR 创建成功后分别终止守护进程，各发出 12 次并发核对。共发生一次推送和一次开 PR。模拟另一份 PR 请求无响应且找不到匹配记录，追加 24 次核对或执行请求后仍待核对，另一个目录交付成功。另一轮有 13 单争用七个目标，发起 52 次 HTTP 执行请求，故意丢弃七份 PR 响应。重启后并发核对 35 次，核对到 14 份分步回执。受限设备访问的 17 项管理操作均被拒绝。
+
+在相同的一万个文件和 8 MiB 二进制样本上，用本机模拟 GitHub 创建两个分支和两份 PR。首次交付只修改三个路径，预览和授权共 1.60 秒、执行 0.87 秒、核对 0.01 秒。外部增加 257 条修改后重新集成并批准版本 5。第二个分支保留全部外部变更，独立解包复算摘要一致。这些时间仅反映本机传输。

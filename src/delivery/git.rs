@@ -2,6 +2,7 @@
 //! repository. There is no push transport, merge or worktree update here.
 mod candidate;
 mod drift;
+pub(super) mod github;
 use super::{local, Archive, Report};
 use crate::orchestrator::git::{
     delivery::{commit, no_linked_checkouts, require_history, symref},
@@ -81,6 +82,7 @@ struct Destination {
     repository: String,
     base_ref: String,
     target_ref: String,
+    pull_request: Option<github::PullRequest>,
 }
 
 #[derive(Deserialize)]
@@ -100,9 +102,14 @@ impl Destination {
     fn parse(r: &Value) -> Result<Self> {
         let d: Self = serde_json::from_value(r["destination"].clone())
             .map_err(|_| "invalid_git_destination")?;
-        if !local::destination(&d.repository, "git")
-            || d.base_ref.eq_ignore_ascii_case(&d.target_ref)
+        if r["method"] == "github" {
+            github::validate(&d, r)?;
+        } else if !local::destination(&d.repository, "git")
+            || r["destination"].get("pull_request").is_some()
         {
+            return Err("invalid_git_destination".into());
+        }
+        if d.base_ref.eq_ignore_ascii_case(&d.target_ref) {
             return Err("invalid_git_destination".into());
         }
         for name in [&d.base_ref, &d.target_ref] {
@@ -204,7 +211,7 @@ impl Destination {
 }
 
 pub(super) fn spec(r: &Value) -> std::result::Result<(Value, Value, Value), String> {
-    Destination::parse(r).map_err(|e| e.reason())?;
+    let dest = Destination::parse(r).map_err(|e| e.reason())?;
     let b: Baseline =
         serde_json::from_value(r["baseline"].clone()).map_err(|_| "invalid_git_baseline")?;
     let valid = match (b.revision, b.delivery_id.as_deref()) {
@@ -218,11 +225,16 @@ pub(super) fn spec(r: &Value) -> std::result::Result<(Value, Value, Value), Stri
     if !valid || !tree::is_hex(&b.snapshot_id, 32) || !valid_hash(&b.commit) {
         return Err("invalid_git_baseline".into());
     }
-    Ok((
-        r["destination"].clone(),
-        json!(["create_branch"]),
-        r["baseline"].clone(),
-    ))
+    let actions = if r["method"] == "github" {
+        if dest.pull_request.is_some() {
+            json!(["create_branch", "push", "open_pr"])
+        } else {
+            json!(["create_branch", "push"])
+        }
+    } else {
+        json!(["create_branch"])
+    };
+    Ok((r["destination"].clone(), actions, r["baseline"].clone()))
 }
 
 pub(super) struct Staged {
@@ -433,7 +445,11 @@ impl super::ControlPlaneHandle {
     }
 
     pub(super) async fn dispatch_git(&self, o: &Value) -> super::Result<Value> {
-        let mut result = self.publish_branch(o).await?;
+        let mut result = if o["method"] == "github" {
+            self.publish_github(o).await?
+        } else {
+            self.publish_branch(o).await?
+        };
         if result["state"] == "DRIFTED" {
             // The pause is durable even if the changed tree cannot be read.
             // Release the Git and snapshot read locks before saving input.

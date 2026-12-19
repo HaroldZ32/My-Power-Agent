@@ -26,9 +26,32 @@ fn digest(o: &Value, plan: &Value, reviewed_serial: &Value) -> String {
 
 pub(super) fn grant(o: &Value) -> Result<()> {
     let auth = &o["authorization"];
+    if o["method"] == "github" {
+        let plan = &auth["plan"];
+        let expected = if o["pr_operation_id"].is_string() {
+            if plan["pr_operation_id"] != o["pr_operation_id"] || !plan["pull_request"].is_object()
+            {
+                return conflict("delivery_not_authorized");
+            }
+            json!(["create_branch", "push", "open_pr"])
+        } else {
+            json!(["create_branch", "push"])
+        };
+        if o["actions"] != expected
+            || auth["actions"] != plan["required_actions"]
+            || plan["operation_id"] != o["operation_id"]
+            || !matches!(o["step"].as_str(), Some("push" | "open_pr"))
+            || (o["step"] == "open_pr" && !o["pr_operation_id"].is_string())
+        {
+            return conflict("delivery_not_authorized");
+        }
+    }
     if o["revoked"].is_string()
         || auth["actor"] != "0"
-        || auth["actions"] != o["actions"]
+        || (auth["actions"] != o["actions"]
+            && !(o["method"] == "github"
+                && o["step"] == "open_pr"
+                && auth["actions"] == json!(["open_pr"])))
         || auth["expires_ms"]
             .as_i64()
             .is_none_or(|expiry| expiry <= now_ms())
@@ -82,27 +105,31 @@ fn inspect(
         return Ok(ControlOutcome::plain(json!({"order":o})));
     };
     let hash = digest(&o, plan, &o["serial"]);
+    let actions = if o["method"] == "github" && o["step"] == "open_pr" {
+        json!(["open_pr"])
+    } else {
+        o["actions"].clone()
+    };
     let Some(key) = key else {
         return Ok(ControlOutcome::plain(
             json!({"id":o["id"],"serial":o["serial"],"source":o["source"],"operation_id":o["operation_id"],
             "leader":o["leader"],"executor":o["executor"],"acceptance":o["acceptance"],
-            "actions":o["actions"],"plan":plan,"digest":hash,"version":b.version}),
+            "actions":actions,"plan":plan,"digest":hash,"version":b.version}),
         ));
     };
     if r["version"] != b.version {
         return conflict("stale_work_version");
     }
-    if r["digest"] != hash || r["actions"] != o["actions"] || r["operation_id"] != o["operation_id"]
-    {
+    if r["digest"] != hash || r["actions"] != actions || r["operation_id"] != o["operation_id"] {
         return conflict("delivery_preview_changed");
     }
     let approved = json!({"actor":"0","id":mint_random_hex(16)?,"request_id":key,"expires_ms":r["expires_ms"],
         "digest":hash,"plan":plan,"operation_id":o["operation_id"],"leader":o["leader"],"executor":o["executor"],
-        "actions":o["actions"],"reviewed_serial":o["serial"],"approved_ms":now_ms()});
+        "actions":actions,"reviewed_serial":o["serial"],"approved_ms":now_ms()});
     o["authorization"] = approved;
     o["revoked"] = Value::Null;
     grant(&o)?;
-    if o["method"] == "git" {
+    if matches!(o["method"].as_str(), Some("git" | "github")) {
         ledger::mapping(db, &o, &o["baseline"], plan, "base_commit")?;
     }
     o["state"] = json!("QUEUED");
@@ -127,6 +154,9 @@ fn claim(db: &Connection, p: &ProjectRecord, mut o: Value) -> Result<ControlOutc
         return Ok(changed(&p.name, o));
     }
     o["attempt"] = json!(o["attempt"].as_u64().unwrap_or(0) + 1);
+    if o["method"] == "github" {
+        o["step_attempt"] = json!(o["step_attempt"].as_u64().unwrap_or_default() + 1);
+    }
     o["state"] = json!("PREPARING");
     o["reason"] = Value::Null;
     o["issued"] = Value::Null;
@@ -154,9 +184,18 @@ pub(in crate::store::work) fn next(db: &Connection) -> Result<Option<ControlOutc
 }
 
 fn same_attempt(o: &Value, prior: &Value) -> bool {
-    ["id", "uid", "operation_id", "attempt", "authorization"]
-        .iter()
-        .all(|k| o[*k] == prior[*k])
+    [
+        "id",
+        "uid",
+        "operation_id",
+        "attempt",
+        "authorization",
+        "step",
+        "step_attempt",
+        "pr_operation_id",
+    ]
+    .iter()
+    .all(|k| o[*k] == prior[*k])
 }
 
 pub(in crate::store::work) fn execute(
@@ -221,7 +260,13 @@ pub(in crate::store::work) fn execute(
                 return Ok(ControlOutcome::plain(o));
             }
             let event = match report {
-                Report::Confirmed(result) => {
+                Report::Confirmed(mut result) => {
+                    let pull = result
+                        .as_object_mut()
+                        .and_then(|obj| obj.remove("pull_request"));
+                    if pull.is_some() != (o["step"] == "open_pr") {
+                        return conflict("delivery_evidence_mismatch");
+                    }
                     if !matches!(o["state"].as_str(), Some("ISSUED" | "UNCERTAIN"))
                         || o["issued"]["seal"] != result
                         || result["plan"] != o["authorization"]["plan"]
@@ -233,7 +278,7 @@ pub(in crate::store::work) fn execute(
                         "method":o["method"],"destination":o["destination"],"digest":result["plan"]["digest"],
                         "entry_count":result["plan"]["entry_count"],"bytes":result["plan"]["bytes"],
                         "identity":result["identity"],"confirmed_ms":now_ms(),"reconciled":reconciled});
-                    if o["method"] == "git" {
+                    if matches!(o["method"].as_str(), Some("git" | "github")) {
                         let plan = &result["plan"];
                         for key in [
                             "commit",
@@ -245,10 +290,50 @@ pub(in crate::store::work) fn execute(
                         ] {
                             o["receipt"][key] = plan[key].clone();
                         }
-                        ledger::mapping(db, &o, &o["source"], plan, "commit")?;
+                        if let Some(pr) = pull {
+                            ledger::prior_push(db, &o)?;
+                            if pr["operation_id"] != o["pr_operation_id"]
+                                || pr["commit"] != plan["commit"]
+                                || pr["repository_id"] != plan["repository_id"]
+                                || pr["number"].as_u64().is_none_or(|n| n == 0)
+                            {
+                                return conflict("delivery_evidence_mismatch");
+                            }
+                            o["receipt"]["pull_request"] = pr;
+                        } else {
+                            ledger::mapping(db, &o, &o["source"], plan, "commit")?;
+                        }
                     }
                     o["state"] = json!("SUCCEEDED");
                     o["reason"] = Value::Null;
+                    if o["step"] == "push" && o["pr_operation_id"].is_string() {
+                        // Commit the verified push and advance the cursor together.
+                        // A concurrent revocation still permits recording evidence.
+                        o["updated_ms"] = json!(now_ms());
+                        ledger::sync(db, &o)?;
+                        o["pushed"] = o["receipt"].take();
+                        o["step"] = json!("open_pr");
+                        o["step_attempt"] = json!(0);
+                        o["issued"] = Value::Null;
+                        o["state"] = json!(if o["cancel_requested"] == true {
+                            "CANCELLED"
+                        } else if o["revoked"].is_string() {
+                            "REVOKED"
+                        } else {
+                            "QUEUED"
+                        });
+                        save(
+                            db,
+                            &mut o,
+                            "system",
+                            if reconciled {
+                                "push_reconciled"
+                            } else {
+                                "pushed"
+                            },
+                        )?;
+                        return Ok(changed(project, o));
+                    }
                     if reconciled {
                         "reconciled"
                     } else {
@@ -256,7 +341,10 @@ pub(in crate::store::work) fn execute(
                     }
                 }
                 Report::Drifted(observed) => {
-                    if o["state"] != "PREPARING" || o["method"] != "git" || reconciled {
+                    if o["state"] != "PREPARING"
+                        || !matches!(o["method"].as_str(), Some("git" | "github"))
+                        || reconciled
+                    {
                         return conflict("delivery_evidence_mismatch");
                     }
                     o["state"] = json!("DRIFTED");
@@ -268,7 +356,13 @@ pub(in crate::store::work) fn execute(
                     if o["state"] == "UNCERTAIN" || reconciled {
                         return conflict("reconciliation_required");
                     }
-                    o["state"] = json!("FAILED");
+                    o["state"] = json!(if o["cancel_requested"] == true {
+                        "CANCELLED"
+                    } else if o["revoked"].is_string() {
+                        "REVOKED"
+                    } else {
+                        "FAILED"
+                    });
                     o["reason"] = json!(reason);
                     "failed"
                 }

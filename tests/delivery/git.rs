@@ -419,3 +419,4 @@ fn git_independent_branches_sharing_a_locked_base_can_all_publish() {
 }
 
 mod drift;
+mod github;

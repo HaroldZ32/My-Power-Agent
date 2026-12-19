@@ -62,7 +62,7 @@ pub(crate) fn handled(r: &Value) -> bool {
 }
 
 pub(crate) fn supported(method: &str) -> bool {
-    matches!(method, "directory" | "archive" | "git")
+    matches!(method, "directory" | "archive" | "git" | "github")
 }
 
 /// Mutations are retained in the work log. Fail closed on unsupported
@@ -122,7 +122,7 @@ pub(crate) fn spec(r: &Value) -> std::result::Result<(Value, Value, Value), Stri
     if !supported(method) {
         return Err("unsupported_delivery_method".into());
     }
-    if method == "git" {
+    if matches!(method, "git" | "github") {
         return git::spec(r);
     }
     if !r["destination"]
@@ -233,7 +233,14 @@ impl ControlPlaneHandle {
         match field(r, "action")? {
             "delivery.verify" | "delivery.reconcile" => {
                 let reconcile = r["action"] == "delivery.reconcile";
-                if reconcile && o["state"] == "SUCCEEDED" {
+                if reconcile
+                    && (o["state"] == "SUCCEEDED"
+                        || (o["step"] == "open_pr"
+                            && o["pushed"].is_object()
+                            && !matches!(o["state"].as_str(), Some("ISSUED" | "UNCERTAIN"))))
+                {
+                    // A concurrent push reconciliation may already have
+                    // moved the order to the next step. Never reissue it.
                     return Ok(o.clone());
                 }
                 if !matches!(
@@ -245,7 +252,11 @@ impl ControlPlaneHandle {
                 let protected = self.delivery_roots(o).await?;
                 let scratch = self.orchestrator().paths.data_root.join("snapshots");
                 let order = o.clone();
-                let observed = if order["method"] == "git" {
+                let observed = if order["method"] == "github" {
+                    git::github::observe(&order, self.state_dir())
+                        .await
+                        .map_err(|e| Error::Conflict(e.reason()))
+                } else if order["method"] == "git" {
                     let seal = &order["issued"]["seal"];
                     git::observe(&order, seal, &protected, &scratch)
                         .await
@@ -274,7 +285,9 @@ impl ControlPlaneHandle {
                 )
                 .await
             }
-            "delivery.changes" if o["method"] == "git" => self.delivery_changes(o, r).await,
+            "delivery.changes" if matches!(o["method"].as_str(), Some("git" | "github")) => {
+                self.delivery_changes(o, r).await
+            }
             "delivery.manifest" => {
                 let (source, _) = self
                     .delivery_snapshot(project, uid, field(&o["source"], "snapshot_id")?)
@@ -309,7 +322,11 @@ impl ControlPlaneHandle {
                     .await?;
                 let order = o.clone();
                 let protected = self.delivery_roots(o).await?;
-                let plan = if order["method"] == "git" {
+                let plan = if order["method"] == "github" {
+                    git::github::preview(&order, source, &scratch, self.state_dir())
+                        .await
+                        .map_err(|e| Error::Conflict(e.reason()))?
+                } else if order["method"] == "git" {
                     let _permit = self.snapshot_lock.read().await;
                     let staged = git::prepare(&order, source, &scratch, &protected)
                         .await
@@ -332,7 +349,7 @@ impl ControlPlaneHandle {
     }
 
     pub(crate) async fn dispatch_delivery(&self, o: &Value) -> Result<Value> {
-        if o["method"] == "git" {
+        if matches!(o["method"].as_str(), Some("git" | "github")) {
             return self.dispatch_git(o).await;
         }
         let project = field(o, "project")?;
