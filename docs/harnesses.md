@@ -149,6 +149,25 @@ agy plugin list
 
 在有上述环境变量的终端启动 `agy` 新会话即可自动继承 `AGENT_CHANNEL_STATE_DIR` 与本 Agent 凭据；插件加载的 MCP 服务名为 `agent-channel_agent_channel`，可通过 `tools/list` 核对该会话可用的通道、记忆与编排工具（`whoami`、`inbox`、`send`、`receive`、`ack`、`meeting_*`、`memory_*`、`task_*`、`skill_*`、`kb_*`、`project_*`、`ask_human`、`question_status`、`mpa_git_*`、`subagent_*` 与 `repo_*`）。也可不安装插件，直接使用 `agy mcp add agent_channel agent-channel mcp` 或将 [MCP 配置](../plugins/agy/mcp_config.json) 合并到本地 `~/.gemini/config/mcp_config.json` 或工作区 `.agents/mcp_config.json`（二选一，避免重复挂载）。在 IDE 或桌面端未从终端继承环境变量时，可在本地 `mcp_config.json` 的 `env` 中填写 `AGENT_CHANNEL_STATE_DIR` 和 `AGENT_CHANNEL_CREDENTIALS_FILE`（勿提交到 Git，也不要把变量设为空字符串 `""`）。参见 [Antigravity 插件文档](https://antigravity.google/docs/plugins)和 [Antigravity MCP 文档](https://antigravity.google/docs/mcp)。
 
+### 守护进程中的 Gemini API 登录
+
+AGY 1.6.0 使用 ACP 协议时，可在启动守护进程前显式指定 API 密钥文件。生成或存放密钥时，选用工程和 Git 仓库之外的私有目录。文件须由当前用户持有，权限为 `0600`，只含一行密钥，使用绝对路径，不得使用链接。
+
+```sh
+export MPA_AGY_GEMINI_KEY_FILE="$HOME/.config/mpa/agy.key"
+```
+
+此设置影响该守护进程启动的所有 AGY 宿主，调用真实模型可能产生费用。切换前等在途任务结束，核对已开启的调度。重启服务后生效。MPA 使用独立的 `runtime/agy-gemini` 目录，不复制日常登录资料。只有启动 AGY 时才读取文件并向该进程设置 `GEMINI_API_KEY`。ACP 的 `authenticate` 请求只带 `gemini-api-key` 方法名。宿主及其子进程所在环境须可信，宿主缓存和日志也要按私密数据保护。
+
+密钥无效、CLI 没有声明所需方法、认证失败或强制使用打印模式时会停止。撤下设置并重启可恢复原登录流程。未指定文件时，MPA 不主动选择 API 账户。只在启动环境中设置 `GEMINI_API_KEY` 不会启用这套登录流程。
+
+在装有 AGY、Node.js、Git 和 Python 3 的机器上，从仓库根目录运行下面的[独立演练](../tests/e2e/agy_loopback.py)。它使用真实 AGY 1.6.0、临时 HOME、一次性测试值与本地回环模型。检查无 Git 工作区、秘书和工单身份、原生文件操作、快照验收、重启、重放与中断。没有使用服务商账户。
+
+```sh
+cargo build --locked --release --bins
+python3 -B tests/e2e/agy_loopback.py
+```
+
 ## Pi Agent
 
 从仓库根目录安装本地 Pi 包（或单次用 `-e` 加载调试，零额外 npm 依赖）：

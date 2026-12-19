@@ -162,6 +162,8 @@ If several tools are available, pick one with `mpa init pi`, `mpa init codex`, `
 
 The short commands identify projects by Git root and keep state under `~/.local/state/my-power-agent` by default. See `daemon.log` there for startup failures. To use the advanced CLIs against the same daemon, set `export AGENT_CHANNEL_STATE_DIR="$HOME/.local/state/my-power-agent"` or keep your existing absolute override. Run `mpa_project list` to see project names.
 
+For AGY snapshot work, set `MPA_AGY_GEMINI_KEY_FILE` to an absolute path to a private, user-owned file with mode `0600` before starting the daemon. This opts managed AGY sessions into Gemini API billing. [AGY setup and local rehearsal](docs/harnesses.md#守护进程中的-gemini-api-登录) covers the verified ACP mode and a loopback test.
+
 See [plugin setup and resident teams](docs/harnesses.md), [work orders and the project desk](docs/workflows.md) and the [channel protocol](README.zh-CN.md). Developers can build explicitly with `./install.sh --from-source`.
 
 ## Delivery and meetings

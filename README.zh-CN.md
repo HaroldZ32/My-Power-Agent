@@ -166,6 +166,8 @@ mpa task "只读检查项目，列出启动命令和每条命令的文件依据�
 mpa status
 ```
 
+AGY 快照工单使用[显式 Gemini API 登录](docs/harnesses.md#守护进程中的-gemini-api-登录)。启动守护进程前，用 `MPA_AGY_GEMINI_KEY_FILE` 指向当前用户持有的 `0600` 私有密钥文件的绝对路径。调用真实模型可能产生费用。
+
 `mpa doctor` 只检查本地环境，不验证登录。检测到多个工具时，用 `mpa init pi`、`mpa init codex`、`mpa init dsh` 或 `mpa init agy` 选一个已登录的工具。再次初始化已有团队会保留成员和工单。核对任务后再运行 `mpa start`。
 
 - 默认状态目录为 `~/.local/state/my-power-agent`，服务日志是其中的 `daemon.log`。运行时、记忆和托管工作区默认位于 `~/.local/share/my-power-agent` 下。内置 Git 用于本地项目，访问远程仓库时请使用完整 Git 客户端。
