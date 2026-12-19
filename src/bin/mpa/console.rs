@@ -200,6 +200,7 @@ fn items(value: &Value) -> &[Value] {
 
 impl App {
     fn reset(&mut self) {
+        self.room.forget_review();
         self.rows = match self.tab {
             Tab::Conversation => self.conversation_rows(),
             Tab::Settings => self.settings_rows(),
@@ -299,7 +300,7 @@ impl App {
                 }
             }
             Op::Talk(Action::Jump(g)) => self.jump(g),
-            Op::Talk(Action::All) => return Some((op, String::new())),
+            Op::Talk(Action::All | Action::ReviewDelivery(_)) => return Some((op, String::new())),
             Op::Talk(a) if a.hosted() && !self.room.status["policy"]["secretary"].is_object() => {
                 self.dialog = Some(Dialog::Notice(
                     tr(
@@ -346,7 +347,8 @@ impl App {
         if let Some(mut dialog) = self.dialog.take() {
             match (&mut dialog, key.code) {
                 (_, Esc) | (Dialog::Notice(_), Enter) | (Dialog::Confirm(..), Char('n' | 'N')) => {
-                    return None
+                    self.room.forget_review();
+                    return None;
                 }
                 (Dialog::Notice(_) | Dialog::Confirm(..), PageDown | Down) => {
                     self.popup_scroll = self.popup_scroll.saturating_add(3)
@@ -638,8 +640,13 @@ async fn session(app: &mut App) -> io::Result<()> {
             terminal.draw(|f| app.draw(f))?;
             app.notice.clear();
             let result = {
+                let long = model
+                    || matches!(
+                        op,
+                        Op::Ask | Op::Talk(Action::ReviewDelivery(_) | Action::DecideDelivery(_))
+                    );
                 let result = tokio::time::timeout(
-                    Duration::from_secs(if op == Op::Ask || model { 150 } else { 30 }),
+                    Duration::from_secs(if long { 150 } else { 30 }),
                     app.execute(op, value),
                 );
                 tokio::pin!(result);

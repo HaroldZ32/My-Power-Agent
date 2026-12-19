@@ -479,6 +479,7 @@ impl App {
         let height = match dialog {
             Dialog::Pick(ops, _) => (ops.len().min(10) as u16 + 3).max(7),
             Dialog::Write(..) => 8,
+            Dialog::Confirm(Op::Talk(Action::DecideDelivery(_)), _) => 30,
             _ => 14,
         }
         .min(area.height - 2);
@@ -488,7 +489,12 @@ impl App {
             width,
             height,
         );
-        f.render_widget(Clear, rect);
+        // A double-width glyph starting just outside the popup would occupy
+        // its border cell. Clear a one-column gutter on each side.
+        f.render_widget(
+            Clear,
+            Rect::new(rect.x - 1, rect.y, rect.width + 2, rect.height),
+        );
         let title = match dialog {
             Dialog::Write(op, _) | Dialog::Confirm(op, _) => op.label(),
             Dialog::Pick(..) => tr("Choose action", "选择操作"),
@@ -501,7 +507,11 @@ impl App {
             Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).areas(inner);
         let mut scroll = 0;
         let mut message = |f: &mut Frame, body: String| {
-            let para = Paragraph::new(body).wrap(Wrap { trim: true });
+            let trim = !matches!(
+                dialog,
+                Dialog::Confirm(Op::Talk(Action::DecideDelivery(_)), _)
+            );
+            let para = Paragraph::new(body).wrap(Wrap { trim });
             let extra = para
                 .line_count(content.width)
                 .saturating_sub(content.height as usize);

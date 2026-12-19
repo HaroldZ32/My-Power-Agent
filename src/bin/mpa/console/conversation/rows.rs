@@ -2,7 +2,13 @@
 use super::*;
 use std::collections::{BTreeMap, BTreeSet};
 
-fn shared(title: &str, subtitle: &str, detail: String, id: String, actions: Vec<Action>) -> Row {
+pub(super) fn shared(
+    title: &str,
+    subtitle: &str,
+    detail: String,
+    id: String,
+    actions: Vec<Action>,
+) -> Row {
     Row {
         title: title.into(),
         subtitle: subtitle.into(),
@@ -11,7 +17,7 @@ fn shared(title: &str, subtitle: &str, detail: String, id: String, actions: Vec<
         ops: actions.into_iter().map(Op::Talk).collect(),
     }
 }
-fn timestamp(ms: i64) -> String {
+pub(super) fn timestamp(ms: i64) -> String {
     let seconds = ms.div_euclid(1000) as libc::time_t;
     let mut time = std::mem::MaybeUninit::<libc::tm>::uninit();
     // SAFETY: localtime_r writes a complete tm on success. No static
@@ -70,9 +76,22 @@ impl App {
         }
         let (pending, history) = self.message_rows();
         rows.extend(pending);
-        if !history.is_empty() {
-            self.room.sections.push((Section::Messages, rows.len()));
-            rows.extend(history);
+        let deliveries = self.delivery_rows();
+        let needs_review = deliveries
+            .first()
+            .is_some_and(|row| row.ops.contains(&Op::Talk(ReviewDelivery(true))));
+        let mut sections = [
+            (Section::Messages, history),
+            (Section::Deliveries, deliveries),
+        ];
+        if needs_review {
+            sections.swap(0, 1);
+        }
+        for (section, entries) in sections {
+            if !entries.is_empty() {
+                self.room.sections.push((section, rows.len()));
+                rows.extend(entries);
+            }
         }
         let matters = self
             .room
@@ -157,6 +176,9 @@ impl App {
             .collect::<BTreeMap<_, _>>();
         for m in self.room.messages.iter().rev() {
             let kind = text(&m["kind"]);
+            if kind == "delivery" {
+                continue;
+            }
             let b = &m["body"];
             let label = match kind {
                 "user" => tr("You", "你的消息"),
@@ -337,12 +359,18 @@ impl App {
             )
             .into(),
             "pair".into(),
-            vec![
-                Pair(Access::Read),
-                Pair(Access::Notes),
-                Pair(Access::Approvals),
-                Pair(Access::Work),
-            ],
+            [
+                Access::Read,
+                Access::Notes,
+                Access::Approvals,
+                Access::Work,
+                Access::DeliveryView,
+                Access::DeliveryConfirm,
+            ]
+            .into_iter()
+            .filter(|mode| self.room.delivery.allows(*mode))
+            .map(Pair)
+            .collect(),
         ));
         for d in &self.room.devices {
             let grants = str_list(&d["permissions"]);

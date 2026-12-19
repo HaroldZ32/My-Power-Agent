@@ -45,6 +45,8 @@ Run **`mpa`** in a terminal to open **Conversation**. Press `/` and jump to **Ge
 
 Type paths, goals and replies directly in the input field. Enter continues, Esc cancels. Press Y to approve a confirmation dialog. Use 80 × 24 or larger for side-by-side panes. Narrow terminals stack the panes vertically.
 
+For a snapshot project, press `/` and choose **Deliveries and receipts** when an order appears. Review the version, destination and actions before pressing Y. A device needs [explicit delivery permissions](docs/conversation.zh-CN.md#核对交付) to do this in the browser.
+
 **Settings** lets you select a secretary or manager host, choose a model, open memory settings and pair project devices. Reading records works offline. Use `mpa --legacy` to switch back to the classic console. See the [shared conversation protocol](docs/conversation.zh-CN.md) for device permissions and resuming a conversation in the browser.
 
 The dashboard uses Simplified Chinese for Chinese locales and English otherwise. Use `mpa --lang en` or `mpa --lang zh` for one invocation, or add `export MPA_LANG=en` or `export MPA_LANG=zh` to your shell profile.
