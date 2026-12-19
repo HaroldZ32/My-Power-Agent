@@ -6,6 +6,8 @@ Give a team a goal in plain language. A leader delegates work, members work in t
 
 ## Install
 
+**Upgrading from 0.1.0?** Stop the old service and back up your state, managed data and memory before starting 0.2.0. Startup upgrades existing databases. Keep older binaries away from upgraded data. See the [upgrade notes](docs/releases/v0.2.0.md#english).
+
 The **Linux x86_64** release includes Git for local repositories and Node. It runs on a clean Debian 12 slim or Ubuntu 24.04 image without a compiler, package manager, Python or a preinstalled AI client. The macOS package requires Git and the appropriate runtime. All AI clients are installed separately by the user.
 
 Download the binary archive for your platform from [Releases](https://github.com/HaroldZ32/My-Power-Agent/releases). On Linux, run the following from your downloads directory.

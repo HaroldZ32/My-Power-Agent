@@ -1,6 +1,6 @@
 {
   "name": "my-power-agent-pi",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "type": "module",
   "description": "Pi coding agent package for My-Power-Agent local messaging, meetings, MemOS persistent memory, skills, and shared knowledge base.",

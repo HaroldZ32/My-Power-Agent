@@ -6,9 +6,10 @@
 
 也可以[授权秘书按预览接管](secretary.zh-CN.md#按预览接管快照项目)，一句话完成导入、组队与建单。以下说明直接导入的用法。
 
-在新名称下预览导入。空目录也可以使用。指定的路径可包含空格，以下示例通过 `jq` 读取摘要。
+在新名称下预览导入。空目录也可以使用。指定的路径可包含空格，以下示例通过 `jq` 读取摘要。先让 `mpa` 和 `mpa_project` 连接同一状态目录。若服务使用自定义目录，请沿用原来的绝对路径。
 
 ```sh
+export AGENT_CHANNEL_STATE_DIR="${AGENT_CHANNEL_STATE_DIR:-$HOME/.local/state/my-power-agent}"
 preview=$(mpa init --snapshot-store demo "$HOME/work/sample")
 printf '%s\n' "$preview" | jq '{source,paths,excluded,issues,digest}'
 ```
