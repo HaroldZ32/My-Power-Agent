@@ -38,7 +38,10 @@ struct EnvGuard {
 
 impl EnvGuard {
     fn new() -> Self {
-        Self { saved: Vec::new() }
+        let mut guard = Self { saved: Vec::new() };
+        guard.remove("MPA_AGY_GEMINI_KEY_FILE");
+        guard.remove("GEMINI_API_KEY");
+        guard
     }
 
     fn set(&mut self, key: &str, val: &str) {
@@ -361,7 +364,7 @@ fs.writeFileSync(envFile, JSON.stringify({{
   args,
   home: process.env.HOME || null,
   mpaAgyHome: process.env.MPA_AGY_HOME || null,
-  env: process.env,
+  env: {{...process.env, GEMINI_API_KEY: undefined}},
 }}, null, 2));
 
 if (subcommand === "acp") {{
@@ -426,8 +429,9 @@ if (subcommand === "acp") {{
         jsonrpc: "2.0",
         id,
         result: {{
-          protocolVersion: 1,
+          protocolVersion: mode === "gemini-unsupported" ? 2 : 1,
           agentInfo: {{ name: "Antigravity ACP Server", version: "1.5.20" }},
+          authMethods: mode.startsWith("gemini") ? [{{id:"gemini-api-key"}}] : [],
           agentCapabilities: {{
             loadSession: true,
             sessionCapabilities: {{ resume: {{}}, close: {{}}, load: {{}}, list: {{}} }},
@@ -437,6 +441,22 @@ if (subcommand === "acp") {{
       }});
       if (mode === "exit_after_init") {{
         setTimeout(() => process.exit(42), 30);
+      }}
+      return;
+    }}
+
+    if (method === "authenticate") {{
+      if (mode === "gemini-invalid-reply" || mode === "gemini-unsupported") {{
+        const result = mode === "gemini-invalid-reply" ? {{authenticated:false}} : {{}};
+        send({{jsonrpc:"2.0", id, result}});
+        return;
+      }}
+      if (mode !== "gemini" || process.env.GEMINI_API_KEY !== "test-disposable" ||
+          process.env.MPA_AGY_GEMINI_KEY_FILE || params.methodId !== "gemini-api-key") {{
+        process.stderr.write("credential diagnostic: " + process.env.GEMINI_API_KEY + "\n");
+        send({{jsonrpc: "2.0", id, error: {{code:-32602, message:process.env.GEMINI_API_KEY}}}});
+      }} else {{
+        send({{jsonrpc: "2.0", id, result: {{}}}});
       }}
       return;
     }}
@@ -1459,6 +1479,108 @@ async fn agy_host_forged_and_missing_nonce_fail_closed() {
     assert!(!host.is_alive());
 
     cp.shutdown().await;
+}
+
+#[tokio::test]
+async fn agy_gemini_login_is_explicit_private_and_never_falls_back() {
+    let _env_lock = ENV_LOCK.lock().await;
+    let mut env = EnvGuard::new();
+    let ws = TempWorkspace::new("auth");
+    fs::create_dir_all(ws.repo_dir()).unwrap();
+    let logs = ws.root.join("logs");
+    let exe = ws.root.join("bin/agy");
+    write_executable(&exe, &build_mock_agy_script(&find_node_bin(), &logs));
+    env.set("MPA_AGY_BIN", exe.to_str().unwrap());
+    env.set("MPA_AGY_SOURCE_HOME", ws.root.to_str().unwrap());
+    env.remove("MPA_FORCE_HEADLESS");
+    env.set("MOCK_AGY_MODE", "gemini");
+    fs::write(ws.root.join("antigravity-oauth-token"), "other-account").unwrap();
+    let cfg = HostConfig {
+        harness: HarnessKind::Agy,
+        role: HostRole::Subagent,
+        agent_id: "782".into(),
+        project: "auth".into(),
+        working_dir: ws.repo_dir(),
+        state_dir: ws.state_dir(),
+        data_dir: ws.data_dir(),
+        model: None,
+        sub_model: None,
+        session_nonce: None,
+        daemon_api_base: None,
+        admin_socket: None,
+        admin_token: None,
+        mcp_bin: PathBuf::from(env!("CARGO_BIN_EXE_agent-channel")),
+        exec_socket: Some(ws.state_dir().join("exec.sock")),
+        channel_env: BTreeMap::new(),
+    };
+    let host = AgyHost::new(HostRole::Subagent);
+    let requests = |pid: u32| {
+        let log = fs::read_to_string(logs.join(format!("rpc-subagent-{pid}.jsonl"))).unwrap();
+        assert!(!log.contains("test-disposable"));
+        log.lines()
+            .map(|s| serde_json::from_str::<Value>(s).unwrap())
+            .filter(|v| v["dir"] == "in")
+            .map(|v| v["obj"].clone())
+            .collect::<Vec<_>>()
+    };
+    let normal = host.start_host(&cfg).await.unwrap();
+    let standard_home = host.isolated_agy_home().unwrap();
+    assert_eq!(requests(normal.pid.unwrap()).len(), 1);
+    host.stop_host().await.unwrap();
+
+    let key = ws.root.join("key");
+    env.set("MPA_AGY_GEMINI_KEY_FILE", key.to_str().unwrap());
+    fs::write(&key, "test-disposable\n").unwrap();
+    fs::set_permissions(&key, fs::Permissions::from_mode(0o600)).unwrap();
+    let info = host.start_host(&cfg).await.unwrap();
+    assert_eq!(info.mode, HostExecutionMode::Multiplexed);
+    let rpc = requests(info.pid.unwrap());
+    assert_eq!(rpc.len(), 2);
+    assert_eq!(rpc[0]["method"], "initialize");
+    assert_eq!(rpc[1]["method"], "authenticate");
+    assert_eq!(rpc[1]["params"], json!({"methodId":"gemini-api-key"}));
+    let home = host.isolated_agy_home().unwrap();
+    assert_ne!(home, standard_home);
+    assert!(!home
+        .join(".gemini/antigravity-cli/antigravity-oauth-token")
+        .exists());
+    for path in [
+        host.mcp_config_path().unwrap(),
+        host.runtime_state_path().unwrap(),
+    ] {
+        let file = fs::read_to_string(path).unwrap();
+        assert!(!file.contains("test-disposable") && !file.contains(key.to_str().unwrap()));
+    }
+    host.stop_host().await.unwrap();
+    for mode in [
+        "gemini-invalid-reply",
+        "gemini-unsupported",
+        "gemini-denied",
+        "normal",
+        "acp_fail",
+    ] {
+        env.set("MOCK_AGY_MODE", mode);
+        let error = host.start_host(&cfg).await.unwrap_err().to_string();
+        assert!(!error.contains("test-disposable"));
+        assert!(!host.is_alive() && host.pid().is_none());
+    }
+    env.set("MOCK_AGY_MODE", "gemini");
+    env.set("MPA_FORCE_HEADLESS", "1");
+    assert!(host.start_host(&cfg).await.is_err());
+    env.remove("MPA_FORCE_HEADLESS");
+    let link = ws.root.join("link");
+    symlink(&key, &link).unwrap();
+    env.set("MPA_AGY_GEMINI_KEY_FILE", link.to_str().unwrap());
+    assert!(host.start_host(&cfg).await.is_err());
+    env.set("MPA_AGY_GEMINI_KEY_FILE", key.to_str().unwrap());
+    fs::set_permissions(&key, fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(host.start_host(&cfg).await.is_err());
+    fs::set_permissions(&key, fs::Permissions::from_mode(0o600)).unwrap();
+    for invalid in ["", "test-disposable\nunexpected", &"x".repeat(4097)] {
+        fs::write(&key, invalid).unwrap();
+        assert!(host.start_host(&cfg).await.is_err());
+    }
+    assert!(!host.is_alive());
 }
 
 #[tokio::test]

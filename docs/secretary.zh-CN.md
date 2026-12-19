@@ -49,7 +49,7 @@ mpa_project secretary '{"action":"receipt","request_id":"login-1"}'
 
 宿主在独立的空目录中工作。管理会话仅能以短期令牌调用 `whoami` 和 `secretary_context`。秘书另有 `secretary_step`，只接收当前请求下一步的 `step_id`，不得自选路径、目标或命令。管理员令牌和用户身份不会传给模型。会话结束或中断立即收回令牌。工单结果以服务端回执为准。
 
-隔离验证使用回环模型服务。Codex 0.179.0、DSH 0.2.2-rc.5 和 Pi 1.10.0 已通过工具发现、身份调用、执行、主动中断和冷启动重放。AGY 1.6.0 的原生 ACP 会话需要登录，未验证该组合的实际办理。在没有登录的隔离环境中，请求停在 `waiting`，原因是 `secretary_agy_host_unavailable`。
+隔离验证使用回环模型服务。Codex 0.179.0、DSH 0.2.2-rc.5、Pi 1.10.0 和 AGY 1.6.0 已通过工具发现、身份调用、执行、主动中断和冷启动重放。AGY 使用[显式 Gemini API 登录](harnesses.md#守护进程中的-gemini-api-登录)，秘书和总经理的提案以各自身份重放，不产生新工单。在没有登录的隔离环境中，请求停在 `waiting`，原因是 `secretary_agy_host_unavailable`。
 
 ## 长期交办与提醒
 

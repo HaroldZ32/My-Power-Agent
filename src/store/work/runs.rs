@@ -130,6 +130,7 @@ pub(super) fn hydrate(db: &Connection, p: &ProjectRecord, b: &mut Board) -> Resu
         if b.seats
             .get(&o.owner)
             .is_some_and(|s| s.harness.trim().eq_ignore_ascii_case("agy"))
+            && !crate::orchestrator::agy::snapshot_enabled()
         {
             o.snapshot_blockers
                 .push("snapshot_harness_unverified".into());

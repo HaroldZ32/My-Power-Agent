@@ -4,6 +4,84 @@ use rusqlite::Connection;
 include!("../fixtures/snapshot_project.rs");
 
 #[test]
+fn agy_snapshot_work_requires_the_verified_acp_login_and_a_managed_writer() {
+    let p = TestProject::new();
+    let ws = &p.ws;
+    let path = create_stub_harness_bin_dir(&ws.root, &["agy"]);
+    let bin = ws.root.join("stub-bin/agy");
+    let key = ws.root.join("private-key");
+    fs::write(&key, "test-only-key\n").unwrap();
+    fs::set_permissions(&key, fs::Permissions::from_mode(0o600)).unwrap();
+    let (setup, _) = HOST.split_once("for line in sys.stdin:").unwrap();
+    let acp = r#"
+ready=False
+for line in sys.stdin:
+    req=json.loads(line)
+    if "id" not in req:continue
+    method=req["method"]
+    result={}
+    if method=="initialize":result={"protocolVersion":1,"authMethods":[{"id":"gemini-api-key"}]}
+    if method=="authenticate":
+        assert req["params"]=={"methodId":"gemini-api-key"}
+        assert os.environ["GEMINI_API_KEY"]=="test-only-key"
+        ready=True
+    if method=="session/new":
+        assert ready
+        result={"sessionId":"isolated"}
+    if method=="session/prompt":
+        assert ready
+        update=dict(sessionUpdate="agent_message_chunk",content=dict(type="text",text=json.dumps(assignment())))
+        emit(method="session/update",params=dict(sessionId="isolated",update=update))
+        result=dict(stopReason="end_turn")
+    emit(id=req["id"],result=result)
+"#;
+    fs::write(&bin, format!("{setup}{acp}")).unwrap();
+    let launch = |file: &str, headless: &str| {
+        DaemonGuard::spawn_with_env(
+            &ws.state_dir(),
+            &ws.memory_dir(),
+            &ws.data_dir(),
+            Some(&path),
+            &[
+                ("MPA_HOST_MODE", "on"),
+                ("MPA_AGY_BIN", bin.to_str().unwrap()),
+                ("MPA_AGY_GEMINI_KEY_FILE", file),
+                ("MPA_FORCE_HEADLESS", headless),
+                ("HOME", ws.root.join("home").to_str().unwrap()),
+                ("AGENT_CHANNEL_BIN", AGENT_CHANNEL_BIN),
+            ],
+        )
+    };
+    let mut daemon = launch("", "0");
+    p.setup("once");
+    p.write(json!({"action":"join","agent":"61","harness":"agy"}));
+    p.write(json!({"action":"automatic","on":true}));
+    assert!(p.board()["orders"][0]["blockers"]
+        .to_string()
+        .contains("snapshot_harness_unverified"));
+    daemon.stop();
+    let mut daemon = launch(key.to_str().unwrap(), "1");
+    assert_eq!(p.board()["orders"][0]["state"], "LOCKED");
+    daemon.stop();
+    let _daemon = launch(key.to_str().unwrap(), "0");
+    assert!(!p.board()["orders"][0]["blockers"]
+        .to_string()
+        .contains("snapshot_harness_unverified"));
+    let b =
+        p.until(|b| b["orders"][0]["state"] == "SUBMITTED" || b["orders"][0]["state"] == "FAILED");
+    assert_eq!(b["orders"][0]["result"], "done", "{b}");
+    let run = &b["orders"][0]["delivery_run"];
+    p.until(|_| p.work(json!({"action":"snapshot.run","run":run}))["phase"] == "cleaned");
+    assert_eq!(
+        p.db()
+            .query_row("SELECT count(*) FROM snapshot_runs", [], |r| r
+                .get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+}
+
+#[test]
 fn snapshot_runs_isolate_checkpoints_rework_artifacts_and_path_violations() {
     let p = TestProject::new();
     let mut daemon = p.start();
