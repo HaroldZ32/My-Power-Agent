@@ -255,7 +255,7 @@ impl MemoryService {
                     if m.data_dir() != directory {
                         return Ok(0);
                     }
-                    request.save_batch(m, &embedding.model, &[(id, text)], &vectors)
+                    request.save_batch(m, &embedding, &[(id, text)], &vectors)
                 })
                 .await;
         });

@@ -177,7 +177,7 @@ impl LlmClient {
         if !cfg.enabled || texts.is_empty() {
             return Ok(Vec::new());
         }
-        let endpoint = format!("{}/embeddings", cfg.base_url.trim_end_matches('/'));
+        let endpoint = cfg.endpoint();
         let mut body = json!({
             "model": cfg.model,
             "input": texts,
@@ -195,23 +195,23 @@ impl LlmClient {
             req = req.bearer_auth(cfg.api_key.trim());
         }
 
-        let resp = req
-            .send()
-            .await
-            .map_err(|err| MemoryError::External(format!("Embedding request failed: {err}")))?;
-        let status = resp.status();
-        let text = resp.text().await.map_err(|err| {
-            MemoryError::External(format!("Embedding response read failed: {err}"))
+        let resp = req.send().await.map_err(|err| {
+            MemoryError::External(format!("Embedding request failed: {}", err.without_url()))
         })?;
-
+        let status = resp.status();
+        // Some providers echo the full input on failure.
         if !status.is_success() {
-            let preview: String = text.chars().take(300).collect();
             return Err(MemoryError::External(format!(
-                "Embedding HTTP {}: {}",
-                status.as_u16(),
-                preview
+                "Embedding HTTP {}",
+                status.as_u16()
             )));
         }
+        let text = resp.text().await.map_err(|err| {
+            MemoryError::External(format!(
+                "Embedding response read failed: {}",
+                err.without_url()
+            ))
+        })?;
 
         let parsed: Value = serde_json::from_str(&text).map_err(|err| {
             MemoryError::External(format!("Invalid embedding JSON response: {err}"))
@@ -380,7 +380,7 @@ impl LlmClient {
     }
 
     pub async fn test_embedding(&self, cfg: &EmbeddingConfig) -> ConnectivityTestResult {
-        let endpoint = format!("{}/embeddings", cfg.base_url.trim_end_matches('/'));
+        let endpoint = cfg.endpoint();
         let started = Instant::now();
         let mut probe = cfg.clone();
         probe.enabled = true;

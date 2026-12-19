@@ -51,6 +51,9 @@ pub(crate) const HANDOVER_WRITER: i64 = 21;
 /// Preserve pending runtime settings and per-attempt observations.
 pub(crate) const ENVIRONMENT_WRITER: i64 = 22;
 pub(crate) const MAILBOX_WRITER: i64 = ENVIRONMENT_WRITER;
+// Applies to per-agent stores (including work orders) and the shared KB.
+// An older writer could replace a vector but leave its origin untouched.
+const MEMORY_WRITER: i64 = 2;
 
 #[derive(Clone, Copy, Debug, Serialize, serde::Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -61,6 +64,14 @@ pub(crate) enum Kind {
 }
 
 impl Kind {
+    fn vector_tables(self) -> &'static [&'static str] {
+        match self {
+            Self::Mailbox => &[],
+            Self::Knowledge => &["kb_chunks"],
+            Self::Memory => &["memories", "skills"],
+        }
+    }
+
     fn name(self) -> &'static str {
         match self {
             Self::Mailbox => "mailbox",
@@ -159,6 +170,18 @@ impl Database {
                 return Err(incompatible(&format!("invalid {name} in {}", kind.name())));
             }
         }
+        if min_writer <= MEMORY_WRITER {
+            for table in kind.vector_tables() {
+                let tagged = db
+                    .prepare(&format!("SELECT embedding_space FROM {table} LIMIT 0"))
+                    .is_ok();
+                if tagged != (min_writer == MEMORY_WRITER) {
+                    return Err(incompatible(&format!(
+                        "invalid {table} embedding provenance"
+                    )));
+                }
+            }
+        }
         if kind == Kind::Mailbox && min_writer <= MAILBOX_WRITER {
             // Each marker and its ledger are installed atomically. Recreating
             // a lost ledger would also forget unconfirmed external operations.
@@ -253,7 +276,7 @@ impl Database {
         if self.kind == Kind::Mailbox {
             MAILBOX_WRITER
         } else {
-            FORMAT
+            MEMORY_WRITER
         }
     }
 
@@ -288,21 +311,38 @@ pub(crate) fn before_write(db: &Connection, kind: Kind) -> rusqlite::Result<()> 
 /// Advance the marker only after the existing idempotent schema initialization
 /// finishes. Each database commits independently and can be retried after exit.
 pub(crate) fn finish(db: &Connection, kind: Kind) -> rusqlite::Result<()> {
-    if has_table(db, "mpa_format")? {
-        return Ok(());
-    }
     let tx = db.unchecked_transaction()?;
-    tx.execute_batch(
-        "CREATE TABLE mpa_format(
-        slot INTEGER PRIMARY KEY CHECK(slot=1),kind TEXT NOT NULL,
-        min_reader INTEGER NOT NULL,min_writer INTEGER NOT NULL);",
-    )?;
-    tx.execute(
-        "INSERT INTO mpa_format VALUES(1,?1,?2,?2)",
-        rusqlite::params![kind.name(), FORMAT],
-    )?;
-    tx.pragma_update(None, "application_id", APPLICATION_ID)?;
-    tx.pragma_update(None, "user_version", FORMAT)?;
+    if !has_table(&tx, "mpa_format")? {
+        tx.execute_batch(
+            "CREATE TABLE mpa_format(
+            slot INTEGER PRIMARY KEY CHECK(slot=1),kind TEXT NOT NULL,
+            min_reader INTEGER NOT NULL,min_writer INTEGER NOT NULL);",
+        )?;
+        tx.execute(
+            "INSERT INTO mpa_format VALUES(1,?1,?2,?2)",
+            rusqlite::params![kind.name(), FORMAT],
+        )?;
+        tx.pragma_update(None, "application_id", APPLICATION_ID)?;
+        tx.pragma_update(None, "user_version", FORMAT)?;
+    }
+    if kind != Kind::Mailbox
+        && tx.query_row(
+            "SELECT min_writer FROM mpa_format WHERE slot=1",
+            [],
+            |row| row.get::<_, i64>(0),
+        )? < MEMORY_WRITER
+    {
+        for table in kind.vector_tables() {
+            // NULL deliberately keeps existing vectors out of every space.
+            tx.execute_batch(&format!(
+                "ALTER TABLE {table} ADD COLUMN embedding_space TEXT"
+            ))?;
+        }
+        tx.execute(
+            "UPDATE mpa_format SET min_writer=? WHERE slot=1",
+            [MEMORY_WRITER],
+        )?;
+    }
     tx.commit()
 }
 

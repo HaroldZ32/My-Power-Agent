@@ -188,8 +188,30 @@ pub struct EmbeddingConfig {
     pub base_url: String,
     pub api_key: String,
     pub model: String,
+    pub space_revision: u32,
     pub dimensions: Option<usize>,
     pub timeout_ms: u64,
+}
+
+impl EmbeddingConfig {
+    pub(crate) fn endpoint(&self) -> String {
+        format!("{}/embeddings", self.base_url.trim_end_matches('/'))
+    }
+
+    // Keys, timeouts and the enabled flag do not identify the vector space.
+    pub(crate) fn space(&self) -> String {
+        crate::memory::store::sha256_hex(
+            &serde_json::json!([
+                "mpa.embedding.v1",
+                self.provider,
+                self.endpoint(),
+                self.model,
+                self.dimensions,
+                self.space_revision
+            ])
+            .to_string(),
+        )
+    }
 }
 
 impl Default for EmbeddingConfig {
@@ -200,6 +222,7 @@ impl Default for EmbeddingConfig {
             base_url: "https://api.openai.com/v1".into(),
             api_key: String::new(),
             model: "text-embedding-3-small".into(),
+            space_revision: 0,
             dimensions: None,
             timeout_ms: 15_000,
         }
@@ -324,6 +347,8 @@ pub struct MaskedLlmConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct MaskedEmbeddingConfig {
+    #[serde(default)]
+    pub space_revision: Option<u32>,
     pub enabled: bool,
     pub provider: String,
     pub base_url: String,
@@ -373,6 +398,7 @@ pub struct EmbeddingConfigUpdate {
     #[serde(default)]
     pub clear_api_key: bool,
     pub model: Option<String>,
+    pub space_revision: Option<u32>,
     pub dimensions: Option<Option<usize>>,
     pub timeout_ms: Option<u64>,
 }
@@ -490,6 +516,7 @@ impl MemoryConfig {
                 api_key_set: !self.embedding.api_key.trim().is_empty(),
                 api_key_preview: mask_secret(&self.embedding.api_key),
                 model: self.embedding.model.clone(),
+                space_revision: Some(self.embedding.space_revision),
                 dimensions: self.embedding.dimensions,
                 timeout_ms: self.embedding.timeout_ms,
             },
@@ -555,6 +582,9 @@ impl MemoryConfig {
             );
             if let Some(v) = &emb.model {
                 next.embedding.model = v.trim().to_owned();
+            }
+            if let Some(v) = emb.space_revision {
+                next.embedding.space_revision = v;
             }
             if let Some(v) = emb.dimensions {
                 next.embedding.dimensions = v;

@@ -22,6 +22,7 @@ use std::time::Duration;
 use tokio::sync::{watch, RwLock};
 
 pub(crate) mod automatic;
+mod embeddings;
 mod secretary;
 mod work;
 
@@ -202,6 +203,7 @@ pub struct MemoryService {
     roster: Arc<StdRwLock<RosterState>>,
     captures: automatic::Queue,
     vector_jobs: automatic::Queue,
+    embedding_confirmations: Arc<Mutex<embeddings::Confirmations>>,
     work_stats: Arc<Mutex<crate::memory::store::WorkMemoryStats>>,
 }
 
@@ -245,6 +247,7 @@ impl MemoryService {
             roster: Arc::new(StdRwLock::new(roster_state)),
             captures: Default::default(),
             vector_jobs: Default::default(),
+            embedding_confirmations: Default::default(),
             work_stats: Default::default(),
         })
     }
@@ -385,6 +388,9 @@ impl MemoryService {
             return Err(MemoryError::Conflict("maintenance_active".into()));
         }
         let next = guard.apply_update(&update).map_err(MemoryError::Invalid)?;
+        if next.embedding != guard.embedding || next.storage != guard.storage {
+            self.confirmations()?.invalidate();
+        }
         let (next_data_dir, _) = next.resolve_data_dir(self.memory_dir_override.as_deref());
         // Switch storage manager first so an invalid/unwritable directory fails before saving config
         let target_dir = next_data_dir.clone();
@@ -504,7 +510,7 @@ impl MemoryService {
         }
         match self.llm.embed_texts(&emb_cfg, &[text.to_owned()]).await {
             Ok(mut vecs) => match vecs.pop() {
-                Some(v) => (Some((v, emb_cfg.model)), None),
+                Some(v) => (Some(EmbeddedVector::new(v, &emb_cfg)), None),
                 None => (None, Some("embedding API returned empty result".into())),
             },
             Err(err) => (None, Some(err.to_string())),
@@ -520,79 +526,14 @@ impl MemoryService {
             return (vec![None; texts.len()], None);
         }
         match self.llm.embed_texts(&emb_cfg, texts).await {
-            Ok(vecs) => {
-                let model = emb_cfg.model;
-                (
-                    vecs.into_iter().map(|v| Some((v, model.clone()))).collect(),
-                    None,
-                )
-            }
+            Ok(vecs) => (
+                vecs.into_iter()
+                    .map(|v| Some(EmbeddedVector::new(v, &emb_cfg)))
+                    .collect(),
+                None,
+            ),
             Err(err) => (vec![None; texts.len()], Some(err.to_string())),
         }
-    }
-
-    pub async fn rebuild_embeddings(
-        &self,
-        request: EmbeddingRequest,
-    ) -> MemoryResult<EmbeddingReport> {
-        let limit = request.batch_limit()?;
-        let agent = request
-            .agent_id
-            .as_deref()
-            .map(|id| {
-                validate_ai_agent_id(id).map_err(MemoryError::Invalid)?;
-                self.agent_generation(id)
-                    .map(|generation| (id.to_owned(), generation))
-            })
-            .transpose()?;
-        let cfg = self.config.read().await;
-        if !cfg.embedding.enabled {
-            return Err(MemoryError::Config("Embedding API is disabled".into()));
-        }
-        let embedding = cfg.embedding.clone();
-        let storage = cfg.storage.clone();
-        let read_request = request.clone();
-        let read_config = embedding.clone();
-        let read = move |m: &mut MemoryStorageManager| read_request.load_batch(m, &read_config);
-        let mut rows = match &agent {
-            Some((id, generation)) => self.with_agent_storage(id, Some(*generation), read).await?,
-            None => self.with_storage(read).await?,
-        };
-        drop(cfg);
-        let done = rows.len() <= limit;
-        rows.truncate(limit);
-        let processed = rows.len();
-        let next_after_id = rows.last().map_or(request.after_id, |r| r.0);
-        let updated = if rows.is_empty() {
-            0
-        } else {
-            // No storage or configuration locks during model calls.
-            let inputs: Vec<_> = rows.iter().map(|(_, text)| text.clone()).collect();
-            let vectors = self.llm.embed_texts(&embedding, &inputs).await?;
-            let current = self.config.read().await;
-            if current.embedding != embedding || current.storage != storage {
-                return Err(MemoryError::Conflict(
-                    "embedding or storage config changed during rebuild".into(),
-                ));
-            }
-            let write = move |m: &mut MemoryStorageManager| {
-                request.save_batch(m, &embedding.model, &rows, &vectors)
-            };
-            match &agent {
-                Some((id, generation)) => {
-                    self.with_agent_storage(id, Some(*generation), write)
-                        .await?
-                }
-                None => self.with_storage(write).await?,
-            }
-        };
-        Ok(EmbeddingReport {
-            processed,
-            updated,
-            skipped: processed - updated,
-            next_after_id,
-            done,
-        })
     }
 
     pub async fn stats(&self) -> MemoryResult<MemoryStats> {

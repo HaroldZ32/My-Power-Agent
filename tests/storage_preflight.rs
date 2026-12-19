@@ -1340,3 +1340,50 @@ fn run_environments_upgrade_atomically_and_cannot_disappear() {
     assert!(!f.run("storage-migrate").status.success());
     assert!(before == f.snapshot());
 }
+
+#[test]
+fn embedding_space_migration_is_atomic_and_never_labels_legacy_vectors() {
+    let f = Fixture::new();
+    let migrated = f.report("storage-migrate");
+    assert!(migrated["databases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|d| d["kind"] != "mailbox")
+        .all(|d| d["min_writer"] == 2));
+    let path = f.memory.join("agents/801/memory.sqlite3");
+    {
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch("ALTER TABLE memories DROP COLUMN embedding_space;
+            ALTER TABLE skills DROP COLUMN embedding_space;
+            UPDATE mpa_format SET min_writer=1;
+            INSERT INTO memories(agent_id,tier,content,content_hash,embedding_model,embedding,embedding_dim,created_ms,updated_ms,last_accessed_ms)
+            VALUES('801','l1','kept','legacy','old',x'0000803f',1,1,1,1);
+            CREATE TRIGGER interruption BEFORE UPDATE ON mpa_format BEGIN SELECT RAISE(ABORT,'interrupted'); END;").unwrap();
+    }
+    assert!(!f.run("storage-migrate").status.success());
+    {
+        let db = Connection::open(&path).unwrap();
+        assert!(db.prepare("SELECT embedding_space FROM memories").is_err());
+        assert!(db.prepare("SELECT embedding_space FROM skills").is_err());
+        assert_eq!(
+            db.query_row("SELECT min_writer FROM mpa_format", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+        db.execute_batch("DROP TRIGGER interruption").unwrap();
+    }
+    for _ in 0..2 {
+        assert!(f.run("storage-migrate").status.success());
+    }
+    {
+        let db = Connection::open(&path).unwrap();
+        assert_eq!(db.query_row("SELECT count(*) FROM memories WHERE content='kept' AND embedding=x'0000803f' AND embedding_model='old' AND embedding_space IS NULL",[],|r|r.get::<_,i64>(0)).unwrap(),1);
+        db.execute_batch("ALTER TABLE skills DROP COLUMN embedding_space")
+            .unwrap();
+    }
+    let before = f.snapshot();
+    assert!(!f.run("storage-migrate").status.success());
+    assert!(before == f.snapshot());
+}

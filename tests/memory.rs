@@ -594,6 +594,7 @@ async fn admin_api_full_memos_llm_dedup_skills_scheduler_and_storage_switch() {
                 api_key: Some("sk-emb-secret-key-555555".into()),
                 clear_api_key: false,
                 model: Some("mock-embed-4d".into()),
+                space_revision: None,
                 dimensions: Some(Some(4)),
                 timeout_ms: Some(10_000),
             }),
@@ -880,6 +881,15 @@ async fn text_edits_invalidate_vectors_but_metadata_and_feedback_preserve_them()
     mock.abort();
 }
 
+async fn confirm_rebuild(
+    client: &AdminClient,
+    request: &EmbeddingRequest,
+) -> Result<agent_channel::memory::store::embeddings::EmbeddingReport, String> {
+    let preview = client.preview_embeddings(request).await?;
+    assert_eq!(preview.request, *request);
+    client.rebuild_embeddings(&preview).await
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn embedding_maintenance_respects_model_scope_pagination_and_batch_integrity() {
     let (url, mock) = start_mock_openai_server().await;
@@ -915,13 +925,13 @@ async fn embedding_maintenance_respects_model_scope_pagination_and_batch_integri
         after_id: 0,
         limit: Some(1),
     };
-    let first = client.rebuild_embeddings(&req).await.unwrap();
+    let first = confirm_rebuild(&client, &req).await.unwrap();
     assert_eq!((first.updated, first.done), (1, false));
     req.after_id = first.next_after_id;
-    let second = client.rebuild_embeddings(&req).await.unwrap();
+    let second = confirm_rebuild(&client, &req).await.unwrap();
     assert_eq!((second.updated, second.done), (1, true));
     req.after_id = 0;
-    assert_eq!(client.rebuild_embeddings(&req).await.unwrap().processed, 0);
+    assert_eq!(confirm_rebuild(&client, &req).await.unwrap().processed, 0);
     assert_eq!(
         client
             .get_memory("2", 1)
@@ -935,7 +945,7 @@ async fn embedding_maintenance_respects_model_scope_pagination_and_batch_integri
     req.mode = EmbeddingMode::Rebuild;
     req.limit = Some(5);
     set_embedding(&client, &url, "duplicate-index", true, 4).await;
-    assert!(client.rebuild_embeddings(&req).await.is_err());
+    assert!(confirm_rebuild(&client, &req).await.is_err());
     assert_eq!(
         client
             .get_memory("1", 1)
@@ -947,25 +957,25 @@ async fn embedding_maintenance_respects_model_scope_pagination_and_batch_integri
         Some("b")
     );
     set_embedding(&client, &url, "b", true, 4).await;
-    assert_eq!(client.rebuild_embeddings(&req).await.unwrap().updated, 2);
+    assert_eq!(confirm_rebuild(&client, &req).await.unwrap().updated, 2);
     let semantic = search("superposition");
     assert_eq!(semantic["hits"].as_array().unwrap().len(), 1);
     assert_eq!(semantic["hits"][0]["content"], "qubit");
 
     req.mode = EmbeddingMode::Repair;
     req.scope = EmbeddingScope::Skill;
-    assert_eq!(client.rebuild_embeddings(&req).await.unwrap().updated, 1);
+    assert_eq!(confirm_rebuild(&client, &req).await.unwrap().updated, 1);
     req.scope = EmbeddingScope::Kb;
-    assert!(client.rebuild_embeddings(&req).await.is_err());
+    assert!(confirm_rebuild(&client, &req).await.is_err());
     req.agent_id = None;
-    assert_eq!(client.rebuild_embeddings(&req).await.unwrap().updated, 1);
+    assert_eq!(confirm_rebuild(&client, &req).await.unwrap().updated, 1);
     assert!(search("superposition")["hits"]
         .as_array()
         .unwrap()
         .iter()
         .any(|h| h["scope"] == "kb"));
     req.scope = EmbeddingScope::Memory;
-    assert!(client.rebuild_embeddings(&req).await.is_err());
+    assert!(confirm_rebuild(&client, &req).await.is_err());
     mock.abort();
 }
 
@@ -1002,7 +1012,17 @@ async fn slow_repair_never_overwrites_a_newer_edit() {
         after_id: 0,
         limit: None,
     };
-    let (repair, ()) = tokio::join!(client.rebuild_embeddings(&req), async {
+    let (repair, ()) = tokio::join!(confirm_rebuild(&client, &req), async {
+        tokio::time::timeout(Duration::from_secs(5), started.notified())
+            .await
+            .unwrap();
+        set_embedding(&client, &url, "b", true, 4).await;
+        set_embedding(&client, &url, "a", true, 4).await;
+        resume.notify_one();
+    });
+    assert!(repair.is_err());
+    assert!(!client.get_memory("1", 1).await.unwrap().item.has_embedding);
+    let (repair, ()) = tokio::join!(confirm_rebuild(&client, &req), async {
         tokio::time::timeout(Duration::from_secs(5), started.notified())
             .await
             .unwrap();
@@ -1287,3 +1307,6 @@ async fn secretary_keeps_offline_notes_and_due_work_across_a_crash() {
         1
     );
 }
+
+#[path = "memory/embedding_space.rs"]
+mod embedding_space;

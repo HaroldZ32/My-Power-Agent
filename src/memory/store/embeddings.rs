@@ -18,7 +18,7 @@ pub enum EmbeddingMode {
     Rebuild,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct EmbeddingRequest {
     pub scope: EmbeddingScope,
@@ -27,6 +27,24 @@ pub struct EmbeddingRequest {
     #[serde(default)]
     pub after_id: i64,
     pub limit: Option<usize>,
+}
+
+/// A local preview of a single bounded batch. Return this object unchanged
+/// only after reviewing the destination, owner and identifiers.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct EmbeddingPreview {
+    pub request: EmbeddingRequest,
+    pub endpoint: String,
+    pub provider: String,
+    pub model: String,
+    pub dimensions: Option<usize>,
+    pub space_revision: u32,
+    pub ids: Vec<i64>,
+    pub bytes: usize,
+    pub done: bool,
+    pub next_after_id: i64,
+    pub confirmation: String,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -72,7 +90,7 @@ impl EmbeddingRequest {
     fn source(&self) -> (&'static str, &'static str, &'static str) {
         match self.scope {
             EmbeddingScope::Memory => (
-                "memories", "status='active'",
+                "memories", "status='active' AND json_extract(metadata,'$.source') IS NOT 'secretary'",
                 "CASE WHEN title='' THEN content ELSE title || char(10) || content END",
             ),
             EmbeddingScope::Skill => (
@@ -95,7 +113,7 @@ impl EmbeddingRequest {
         let sql = format!(
             "SELECT id, {text} FROM {table}
              WHERE id > ?1 AND {active} AND (
-                ?2 OR embedding IS NULL OR embedding_model IS NOT ?3
+                ?2 OR embedding IS NULL OR embedding_model IS NOT ?3 OR embedding_space IS NOT ?6
                 OR embedding_dim IS NULL OR embedding_dim <= 0
                 OR length(embedding) != embedding_dim * 4
                 OR (?4 IS NOT NULL AND embedding_dim != ?4)
@@ -109,7 +127,8 @@ impl EmbeddingRequest {
                 self.mode == EmbeddingMode::Rebuild,
                 config.model,
                 config.dimensions.map(|n| n as i64),
-                limit as i64 + 1
+                limit as i64 + 1,
+                config.space()
             ],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
@@ -119,26 +138,28 @@ impl EmbeddingRequest {
     pub(crate) fn save_batch(
         &self,
         manager: &mut MemoryStorageManager,
-        model: &str,
+        config: &EmbeddingConfig,
         rows: &[(i64, String)],
         vectors: &[Vec<f32>],
     ) -> MemoryResult<usize> {
         let (table, active, text) = self.source();
         let sql = format!(
-            "UPDATE {table} SET embedding=?1, embedding_model=?2, embedding_dim=?3
+            "UPDATE {table} SET embedding=?1, embedding_model=?2, embedding_dim=?3, embedding_space=?6
              WHERE id=?4 AND {active} AND ({text})=?5"
         );
         let tx = self.connection(manager)?.transaction()?;
+        let space = config.space();
         let mut updated = 0;
         {
             let mut stmt = tx.prepare(&sql)?;
             for ((id, input), vector) in rows.iter().zip(vectors) {
                 updated += stmt.execute(params![
                     encode_embedding(vector),
-                    model,
+                    config.model,
                     vector.len() as i64,
                     id,
-                    input
+                    input,
+                    space
                 ])?;
             }
         }

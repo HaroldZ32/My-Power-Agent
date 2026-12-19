@@ -28,7 +28,7 @@ impl MemoryService {
                 stats.embedding_failures += 1;
             }
         }
-        vector.map(|v| (v, cfg.embedding.model.clone()))
+        vector.map(|v| EmbeddedVector::new(v, &cfg.embedding))
     }
 
     pub(crate) async fn work_memory(
@@ -282,6 +282,14 @@ mod tests {
         let hits = svc.work_memory(&job, None).await.unwrap();
         assert_eq!(hits.len(), 4);
         assert!(hits[0].contains("planet"));
+        for (revision, matches) in [(1, false), (0, true)] {
+            let patch = json!({"embedding":{"space_revision":revision}});
+            svc.update_config(serde_json::from_value(patch).unwrap())
+                .await
+                .unwrap();
+            let hits = svc.work_memory(&job, None).await.unwrap();
+            assert_eq!(hits.iter().any(|h| h.contains("planet")), matches);
+        }
         let update = json!({"rerank":{
             "enabled":true, "base_url":url, "model":"rank", "api_key":"disposable-probe"
         }});
@@ -313,7 +321,7 @@ mod tests {
         assert_eq!(stats.rerank_failures, 1);
         assert_eq!(stats.embedding_failures, 1);
         assert_eq!(stats.reranks, 2);
-        assert_eq!(stats.embeddings, 10);
+        assert_eq!(stats.embeddings, 12);
         svc.update_config(
             serde_json::from_value(
                 json!({"embedding":{"enabled":false},"rerank":{"enabled":false}}),
