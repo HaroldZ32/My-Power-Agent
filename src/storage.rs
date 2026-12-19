@@ -3,6 +3,7 @@
 pub mod backup;
 pub(crate) mod database;
 pub mod maintenance;
+pub mod restore;
 
 use crate::memory::config::{ensure_private_dir, validate_agent_id_segment, MemoryConfig};
 use crate::memory::store::{AgentMemoryStore, SharedKbStore, AGENT_DB_FILE, SHARED_KB_DB_FILE};

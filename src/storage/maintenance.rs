@@ -124,9 +124,13 @@ impl Pause {
     }
 
     pub(crate) fn protect(&self) -> Result<()> {
-        for dir in self.roots.directories() {
+        Self::protect_at(&self.roots, &self.id)
+    }
+
+    pub(super) fn protect_at(roots: &Roots, id: &str) -> Result<()> {
+        for dir in roots.directories() {
             let mut file = tempfile::NamedTempFile::new_in(&dir)?;
-            file.write_all(self.id.as_bytes())?;
+            file.write_all(id.as_bytes())?;
             file.as_file().sync_all()?;
             file.persist_noclobber(dir.join(MARKER))?;
             File::open(dir)?.sync_all()?;
@@ -365,5 +369,47 @@ impl StorageGuard {
         guard.report.protected_roots.clear();
         guard.report.writable = guard.report.require_write(true).is_ok();
         Ok(guard.report)
+    }
+}
+
+// A restored copy has its own permanent fence until a separate handover.
+// Never make a source pause ID or an ordinary resume valid on the target.
+impl Pause {
+    pub(super) fn isolate(db: &Connection, source: &Roots, target: &Roots, id: &str) -> Result<()> {
+        let mut p = if let Some(p) = active(db)? {
+            if p.phase != "paused"
+                || p.stopped_ms.is_none()
+                || &p.roots != source
+                || p.at_stop.as_ref().unwrap_or(&p.projects) != &policies(db)?
+            {
+                return Err("restore_pause_mismatch".into());
+            }
+            db.execute(
+                "UPDATE maintenance SET phase='released',released_ms=? WHERE id=?",
+                rusqlite::params![now_ms(), p.id],
+            )?;
+            p
+        } else {
+            let mut p = Self::new(target.clone(), false)?;
+            p.host_mode_off = true;
+            p.projects = policies(db)?;
+            p.stopped_ms = Some(now_ms());
+            p
+        };
+        p.id = id.to_owned();
+        p.phase = "isolated".into();
+        p.roots = target.clone();
+        db.execute(
+            "INSERT INTO maintenance(id,phase,body) VALUES(?,'isolated',?)",
+            rusqlite::params![id, serde_json::to_string(&p)?],
+        )?;
+        Ok(())
+    }
+
+    pub(super) fn require_isolated(&self, roots: &Roots, id: &str) -> Result<()> {
+        if self.id != id || self.phase != "isolated" {
+            return Err("restore_not_isolated".into());
+        }
+        self.check(roots, false)
     }
 }

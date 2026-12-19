@@ -13,7 +13,7 @@ pub(in crate::storage) enum Root {
 }
 
 impl Root {
-    pub(super) const ALL: [Self; 3] = [Self::State, Self::Data, Self::Memory];
+    pub(in crate::storage) const ALL: [Self; 3] = [Self::State, Self::Data, Self::Memory];
 
     pub(in crate::storage) fn path(self, roots: &Roots) -> &Path {
         match self {
@@ -145,7 +145,10 @@ pub(super) fn validate(entries: &[Entry]) -> Result<()> {
     Ok(())
 }
 
-fn transfer(source: &mut dyn Read, out: &mut dyn Write) -> Result<(u64, String)> {
+pub(in crate::storage) fn transfer(
+    source: &mut dyn Read,
+    out: &mut dyn Write,
+) -> Result<(u64, String)> {
     let mut hasher = Sha256::new();
     let mut size = 0;
     let mut buf = [0; 65536];
@@ -299,7 +302,11 @@ impl Writer<'_> {
     }
 }
 
-pub(super) fn capture(roots: &Roots, out: &mut dyn Write, facts: &mut Facts) -> Result<Vec<Entry>> {
+pub(in crate::storage) fn capture(
+    roots: &Roots,
+    out: &mut dyn Write,
+    facts: &mut Facts,
+) -> Result<Vec<Entry>> {
     let mut writer = Writer {
         out,
         facts,

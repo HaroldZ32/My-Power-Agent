@@ -43,7 +43,7 @@ pub(in crate::store) fn initialize_snapshots(db: &mut Connection) -> rusqlite::R
     tx.commit()
 }
 
-pub(super) fn record(db: &Connection, uid: &str, id: &str) -> Result<Snapshot> {
+pub(crate) fn record(db: &Connection, uid: &str, id: &str) -> Result<Snapshot> {
     let raw: Option<String> = db
         .query_row(
             "SELECT o.intent FROM snapshot_operations o

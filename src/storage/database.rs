@@ -48,7 +48,7 @@ pub(crate) const DELIVERY_REVIEW_WRITER: i64 = 19;
 pub(crate) const MAINTENANCE_WRITER: i64 = 20;
 pub(crate) const MAILBOX_WRITER: i64 = MAINTENANCE_WRITER;
 
-#[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Serialize, serde::Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Kind {
     Mailbox,
@@ -95,7 +95,7 @@ impl Kind {
     }
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, serde::Deserialize, Clone, PartialEq, Eq)]
 pub(super) struct Database {
     pub(super) path: PathBuf,
     pub(super) kind: Kind,

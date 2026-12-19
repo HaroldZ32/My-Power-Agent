@@ -16,7 +16,7 @@ pub(in crate::storage) struct Facts {
     pub(in crate::storage) overlaps: Vec<Value>,
 }
 
-pub(super) fn git_path(path: &str) -> Option<(&str, &str)> {
+pub(in crate::storage) fn git_path(path: &str) -> Option<(&str, &str)> {
     for (index, _) in path.match_indices('/') {
         let (base, name) = path.split_at(index);
         if base.ends_with("/.git")
@@ -32,7 +32,7 @@ pub(super) fn git_path(path: &str) -> Option<(&str, &str)> {
 }
 
 impl Facts {
-    pub(super) fn check_refs(&self, entries: &[Entry]) -> Result<()> {
+    pub(in crate::storage) fn check_refs(&self, entries: &[Entry]) -> Result<()> {
         let files: BTreeSet<_> = entries
             .iter()
             .filter(|e| e.root == Root::Data && matches!(e.node, Node::File { .. }))
@@ -56,7 +56,7 @@ impl Facts {
         Ok(())
     }
 
-    pub(super) fn config(&mut self, file: File) -> Result<Vec<u8>> {
+    pub(in crate::storage) fn config(&mut self, file: File) -> Result<Vec<u8>> {
         if file.metadata()?.mode() & 0o077 != 0 {
             return Err("unsafe_backup_config".into());
         }
@@ -253,7 +253,7 @@ fn object_id(value: &str) -> bool {
     matches!(value.len(), 40 | 64) && value.bytes().all(|c| c.is_ascii_hexdigit())
 }
 
-pub(super) fn collect(report: &Report, roots: &Roots) -> Result<Facts> {
+pub(in crate::storage) fn collect(report: &Report, roots: &Roots) -> Result<Facts> {
     let mut facts = Facts::default();
     for outer in Root::ALL {
         for inner in Root::ALL {

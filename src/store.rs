@@ -4,6 +4,7 @@ pub use git_operations::GitCommand;
 pub use project_imports::{ImportCommand, ImportRequest};
 mod plan;
 mod work;
+pub(crate) use work::snapshot_record;
 pub use work::WorkCommand;
 mod queue;
 use crate::storage::database::{self, Kind};

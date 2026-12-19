@@ -300,3 +300,6 @@ fn backup_links_cannot_cross_an_agent_or_a_retained_run_boundary() {
         fs::remove_file(p).unwrap();
     }
 }
+
+#[path = "restore.rs"]
+mod restore;

@@ -67,3 +67,16 @@ pub(super) fn verify(dir: &str, digest: Option<&str>) -> Result<()> {
         .map_err(|e| e.to_string())?;
     print_json(&report)
 }
+
+pub(super) async fn restore(dir: &str, dest: &str, digest: &str) -> Result<()> {
+    let report = agent_channel::storage::restore::restore(Path::new(dir), Path::new(dest), digest)
+        .await
+        .map_err(|e| e.to_string())?;
+    print_json(&report)
+}
+
+pub(super) fn status(dest: &str) -> Result<()> {
+    let report =
+        agent_channel::storage::restore::status(Path::new(dest)).map_err(|e| e.to_string())?;
+    print_json(&report)
+}
