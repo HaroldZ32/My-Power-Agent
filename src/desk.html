@@ -627,6 +627,11 @@ el('compose').onsubmit=e=>{
   const s=active,text=el('text').value.trim()
   if(!s||!text)return
   const op={action:el('mode').value,text}
+  const end=text.search(/[。\n]/u)
+  const tail=end<0?'':text.slice(end+1)
+  if(op.action==='send'&&(/源码包|明天早上|明天上午|自动合并/u.test(tail)||(tail.includes('提')&&/PR/i.test(tail)))){
+    op.requires='secretary.followups.v1'
+  }
   if(op.action==='track'&&el('due').value){
     const d=new Date(el('due').value)
     op.due_ms=d.getTime()

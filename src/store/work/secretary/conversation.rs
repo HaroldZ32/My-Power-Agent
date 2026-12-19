@@ -227,6 +227,9 @@ impl Device {
                 if intent.takeover || intent.project.as_deref() != Some(project) {
                     return deny();
                 }
+                if intent.follow_up.is_some() {
+                    self.require("track")?;
+                }
                 let verb = intent.operation["action"].as_str().unwrap_or("");
                 match verb {
                     "query" => {}
@@ -244,6 +247,9 @@ impl Device {
                     self.require("confirm")?;
                 } else if let Some(action) = plan["pending"][0]["action"].as_str() {
                     self.require(action)?;
+                    if plan["follow_up"].is_object() {
+                        self.require("track")?;
+                    }
                     let origin = device_origin(tx, field(req, "operation_id")?)?;
                     if origin.as_deref() != Some(self.id.as_str()) {
                         return deny();
@@ -434,6 +440,7 @@ impl Store {
                     "conversation.v1",
                     "conversation.sse.v1",
                     "secretary.continuity.v1",
+                    "secretary.followups.v1",
                 ];
                 if device.is_none() {
                     names.push("director.proposals");

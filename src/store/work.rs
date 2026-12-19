@@ -20,7 +20,9 @@ mod runs;
 pub(super) use runs::initialize_runs;
 mod secretary;
 mod snapshots;
-pub(super) use secretary::{initialize_secretary, initialize_secretary_goals, secretary_id};
+pub(super) use secretary::{
+    initialize_followups, initialize_secretary, initialize_secretary_goals, secretary_id,
+};
 pub(crate) use snapshots::record as snapshot_record;
 pub(super) use snapshots::{
     initialize_baselines, initialize_migrations, initialize_snapshots, migration_pending,
@@ -378,6 +380,7 @@ impl Board {
         if p.snapshot_id.is_some() {
             view["project_version"] = promotion::head(db, &scope)?;
             view["deliveries"] = delivery::brief(db, &scope)?;
+            secretary::followups::annotate(db, &scope, &mut view)?;
         }
         if migration_pending(db, &p.name)? {
             view["migration_paused"] = json!(true);
@@ -1308,6 +1311,7 @@ impl Store {
                 result["versions"] =
                     promotion::read(&tx, &uid, &json!({"action":"version.list"}))?["items"].clone();
                 result["deliveries"] = delivery::brief(&tx, &uid)?;
+                secretary::followups::brief(&tx, &uid, &o.id, &mut result["order"])?;
             }
         }
         environment::claim(&tx, &p, &result)?;

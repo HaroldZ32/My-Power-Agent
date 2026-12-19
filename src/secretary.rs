@@ -45,10 +45,18 @@ pub(crate) struct Policy {
     pub roots: BTreeMap<String, PathBuf>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub snapshots: BTreeMap<String, SnapshotGrant>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timezone: Option<String>,
     pub team: Vec<Member>,
     pub allow: BTreeSet<String>,
     pub secretary: Option<Profile>,
     pub manager: Option<Profile>,
+}
+
+#[derive(Deserialize)]
+enum RequiredCapability {
+    #[serde(rename = "secretary.followups.v1")]
+    FollowUps,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -77,6 +85,8 @@ enum Request {
         request_id: String,
     },
     Send {
+        #[serde(rename = "requires", skip_serializing)]
+        _requires: Option<RequiredCapability>,
         #[serde(skip_serializing_if = "Option::is_none")]
         reply_to: Option<u64>,
         request_id: String,

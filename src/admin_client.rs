@@ -848,11 +848,13 @@ impl AdminClient {
     }
 
     pub async fn secretary(&self, request: Value) -> Result<Value, String> {
+        let request = crate::secretary::intent::require_support(request);
         self.request_json(Method::POST, "/api/v1/secretary", Some(request))
             .await
     }
 
     pub async fn conversation(&self, request: Value) -> Result<Value, String> {
+        let request = crate::secretary::intent::require_support(request);
         self.request_json(Method::POST, "/api/v1/conversation", Some(request))
             .await
     }

@@ -201,7 +201,10 @@ pub(super) fn begin(tx: &Transaction<'_>, input: &Value, plan: &mut Value) -> Re
         plan["revision"] = json!(1);
     }
     plan["message_id"] = json!(message(tx, plan, "user", "user", input, time)?);
-    if tracked {
+    if tracked && plan["follow_up"].is_object() {
+        let goal = followups::matter(tx, plan, time)?;
+        insert_matter(tx, plan, &goal, time)?;
+    } else if tracked {
         insert_matter(tx, plan, input, time)?;
     }
     sync_plan(tx, plan)
@@ -271,6 +274,9 @@ fn edit(tx: &Transaction<'_>, req: &Value, op: &str, time: i64) -> Result<Value>
     }
     if closed || req["clear_due"] == true {
         prior["due_ms"] = Value::Null;
+        if !closed && prior["receipt"]["follow_up"].is_object() && req["next"].is_null() {
+            prior["next"] = json!("核对当前进展");
+        }
     }
     // Editing the description or zone of a delivered reminder must not
     // re-arm the same instant under a different revision number.

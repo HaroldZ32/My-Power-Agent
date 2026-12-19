@@ -379,3 +379,6 @@ fn discard_late_chat_results_after_revision_or_recovery() {
     );
     assert_eq!(late["reason"], "secretary_authority_changed");
 }
+
+#[path = "followups.rs"]
+mod followups;

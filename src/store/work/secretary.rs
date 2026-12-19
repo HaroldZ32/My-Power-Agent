@@ -6,6 +6,8 @@ use rusqlite::Transaction;
 mod continuity;
 mod conversation;
 mod events;
+pub(super) mod followups;
+pub(in crate::store) use followups::initialize_followups;
 mod intake;
 pub(super) use events::board_changes;
 pub(in crate::store) use intake::initialize_secretary_goals;
@@ -95,7 +97,7 @@ impl Service {
     fn status(&self) -> Value {
         json!({"agent_id":self.id,"version":self.version,"policy":self.policy,
                "bound_instances":self.bindings["instances"],
-               "capabilities":["secretary.v1","director.proposals","secretary.continuity.v1","secretary.settings.v1","secretary.snapshots.v1"]})
+               "capabilities":["secretary.v1","director.proposals","secretary.continuity.v1","secretary.settings.v1","secretary.snapshots.v1","secretary.followups.v1"]})
     }
 
     fn configure(&mut self, tx: &Transaction<'_>, r: &Value) -> Result<Value> {
@@ -103,6 +105,9 @@ impl Service {
             return conflict("secretary_policy_changed");
         }
         let policy: Policy = decode(r["policy"].to_string())?;
+        if let Some(zone) = &policy.timezone {
+            events::offset(zone)?;
+        }
         let mut bindings = json!({"sources":r["sources"],"instances":{},"agents":{}});
         for (project, path) in &policy.roots {
             if let Some(p) = Store::query_project(tx, project)? {
@@ -243,6 +248,11 @@ impl Service {
         let Some(project) = intent.project else {
             return Ok(json!({"status":"clarify","choices":names,"summary":"请指定一个项目。"}));
         };
+        if intent.invalid_follow_up {
+            return Ok(
+                json!({"status":"clarify","project":project,"summary":"请核对后续要求。可登记验收后的源码包、向指定分支提 PR 和明早汇报进度。合并或发布需另行决定。"}),
+            );
+        }
         let action = operation["action"].as_str().unwrap_or_default().to_owned();
         if action.is_empty() {
             return Ok(
@@ -258,7 +268,21 @@ impl Service {
         let mut uid = Value::Null;
         let mut expected = 0;
         let mut needs_team = true;
-        if let Some(p) = Store::query_project(tx, &project)? {
+        let existing = Store::query_project(tx, &project)?;
+        if intent
+            .follow_up
+            .as_ref()
+            .is_some_and(|f| !f.deliveries.is_empty())
+            && !existing.as_ref().map_or_else(
+                || self.policy.snapshots.contains_key(&project),
+                |p| p.snapshot_id.is_some(),
+            )
+        {
+            return Ok(
+                json!({"status":"clarify","project":project,"summary":"验收后交付需要快照项目。请先核对目录或提交的快照预览。"}),
+            );
+        }
+        if let Some(p) = existing {
             uid = json!(knowledge::uid(tx, &project)?);
             let b = Board::load(tx, &p)?;
             expected = b.version;
@@ -343,6 +367,13 @@ impl Service {
             "project":project,"instance":uid,"version":self.version,"expected_version":expected,
             "status":if automatic{"confirm"}else{"running"},"pending":pending,"steps":[]});
         self.authorize(&plan)?;
+        if let Some(f) = intent.follow_up {
+            plan["follow_up"] = json!({"deliveries":f.deliveries});
+            if f.morning {
+                plan["follow_up"]["timezone"] =
+                    json!(self.policy.timezone.as_deref().unwrap_or("UTC"));
+            }
+        }
         if automatic {
             plan["summary"]=json!(format!("开启 {project} 的自动执行会调用团队配置的模型并可能产生费用。只限此项目，不授予外部写入。"));
         } else if pending.is_empty() {
@@ -562,6 +593,9 @@ impl Service {
             if action == "create" && p.snapshot_id.is_some() {
                 intake::record(tx, &plan, &board, &mut outcome)?;
             }
+            if action == "create" && plan["follow_up"].is_object() {
+                followups::record(tx, &plan, &outcome)?;
+            }
             board.after_action(tx, &p, "0", &step)?;
             board.version += 1;
             outcome["version"] = json!(board.version);
@@ -589,7 +623,10 @@ impl Service {
         if plan["pending"].as_array().unwrap().is_empty() {
             plan["status"] = json!("done");
             plan["summary"] = json!(match plan["order_id"].as_str() {
-                Some(id) => format!("{project} 已办理工单 {id}。"),
+                Some(id) => format!(
+                    "{project} 已办理工单 {id}。{}",
+                    followups::summary(&plan["follow_up"])
+                ),
                 None if action == "automatic" => format!("{project} 已开启自动执行。"),
                 None => format!("{project} 已安排团队。"),
             });

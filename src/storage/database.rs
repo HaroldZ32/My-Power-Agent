@@ -52,7 +52,9 @@ pub(crate) const HANDOVER_WRITER: i64 = 21;
 pub(crate) const ENVIRONMENT_WRITER: i64 = 22;
 /// Snapshot-bound secretary grants and the intake receipt for each goal.
 pub(crate) const SECRETARY_GOAL_WRITER: i64 = 23;
-pub(crate) const MAILBOX_WRITER: i64 = SECRETARY_GOAL_WRITER;
+/// Preserve post-acceptance delivery requests and scheduled progress reports.
+pub(crate) const FOLLOWUP_WRITER: i64 = 24;
+pub(crate) const MAILBOX_WRITER: i64 = FOLLOWUP_WRITER;
 // Applies to per-agent stores (including work orders) and the shared KB.
 // An older writer could replace a vector but leave its origin untouched.
 const MEMORY_WRITER: i64 = 2;
@@ -238,6 +240,7 @@ impl Database {
                 (HANDOVER_WRITER,"handover_receipts","seq,id,kind,digest,recipient,proof,body,created_ms"),
                 (ENVIRONMENT_WRITER,"run_environments","run,claim,host,session,mcp_protocol"),
                 (SECRETARY_GOAL_WRITER,"secretary_snapshot_goals","op,uid,order_id,revision,snapshot_id,write_paths"),
+                (FOLLOWUP_WRITER,"secretary_followups","op,uid,order_id,deliveries"),
                 (DELIVERY_REVIEW_WRITER,"delivery_reviews","uid,id,operation_id,serial,review_id,board_version,digest,expires_ms,device_id,response"),
                 (DRIFT_WRITER,"delivery_integrations","uid,goal,delivery_id,external_id,proof"),
                 (STEP_WRITER,"delivery_steps","uid,id,action,operation_id,attempt,state,receipt,updated_ms"),
