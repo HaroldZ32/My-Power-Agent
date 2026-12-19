@@ -192,11 +192,24 @@ async fn maintenance_is_local_and_guards_all_three_roots_without_expanding_polic
         (other.state_dir(), other.data_dir(), memory.clone()),
     ] {
         for manage in [false, true] {
-            assert!(StorageGuard::start(&s, Some(&d), Some(&mem), manage)
-                .err()
-                .unwrap()
-                .to_string()
-                .contains("maintenance_active"));
+            // A concurrent fork may hold the preceding probe's lock until
+            // exec. A busy lease alone does not prove the marker is honored.
+            let deadline = Instant::now() + Duration::from_secs(2);
+            loop {
+                let reason = StorageGuard::start(&s, Some(&d), Some(&mem), manage)
+                    .err()
+                    .expect("paused roots must never admit a writer")
+                    .to_string();
+                if reason.starts_with("storage_busy:") && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                }
+                assert!(
+                    reason.contains("maintenance_active"),
+                    "{s:?} {d:?} {mem:?} manage={manage} {reason}"
+                );
+                break;
+            }
         }
     }
     let autolaunch = run_cli(
