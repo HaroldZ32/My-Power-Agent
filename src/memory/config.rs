@@ -188,8 +188,30 @@ pub struct EmbeddingConfig {
     pub base_url: String,
     pub api_key: String,
     pub model: String,
+    pub space_revision: u32,
     pub dimensions: Option<usize>,
     pub timeout_ms: u64,
+}
+
+impl EmbeddingConfig {
+    pub(crate) fn endpoint(&self) -> String {
+        format!("{}/embeddings", self.base_url.trim_end_matches('/'))
+    }
+
+    // Keys, timeouts and the enabled flag do not identify the vector space.
+    pub(crate) fn space(&self) -> String {
+        crate::memory::store::sha256_hex(
+            &serde_json::json!([
+                "mpa.embedding.v1",
+                self.provider,
+                self.endpoint(),
+                self.model,
+                self.dimensions,
+                self.space_revision
+            ])
+            .to_string(),
+        )
+    }
 }
 
 impl Default for EmbeddingConfig {
@@ -200,10 +222,53 @@ impl Default for EmbeddingConfig {
             base_url: "https://api.openai.com/v1".into(),
             api_key: String::new(),
             model: "text-embedding-3-small".into(),
+            space_revision: 0,
             dimensions: None,
             timeout_ms: 15_000,
         }
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct RerankConfig {
+    pub enabled: bool,
+    pub base_url: String,
+    pub api_key: String,
+    pub model: String,
+    pub timeout_ms: u64,
+}
+
+impl Default for RerankConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            base_url: String::new(),
+            api_key: String::new(),
+            model: String::new(),
+            timeout_ms: 3000,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct MaskedRerankConfig {
+    pub enabled: bool,
+    pub base_url: String,
+    pub api_key_set: bool,
+    pub model: String,
+    pub timeout_ms: u64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RerankConfigUpdate {
+    pub enabled: Option<bool>,
+    pub base_url: Option<String>,
+    pub api_key: Option<String>,
+    #[serde(default)]
+    pub clear_api_key: bool,
+    pub model: Option<String>,
+    pub timeout_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -220,6 +285,7 @@ pub struct ConsolidationConfig {
     pub task_idle_gap_mins: u64,
     pub auto_capture: bool,
     pub auto_recall: bool,
+    pub work_embedding: bool,
     pub recall_timeout_ms: u64,
     pub recall_max_chars: usize,
     pub scheduler_enabled: bool,
@@ -240,6 +306,7 @@ impl Default for ConsolidationConfig {
             task_idle_gap_mins: 120,
             auto_capture: true,
             auto_recall: true,
+            work_embedding: false,
             recall_timeout_ms: 750,
             recall_max_chars: 3000,
             scheduler_enabled: true,
@@ -254,6 +321,7 @@ pub struct MemoryConfig {
     pub storage: StorageConfig,
     pub llm: LlmConfig,
     pub embedding: EmbeddingConfig,
+    pub rerank: RerankConfig,
     pub consolidation: ConsolidationConfig,
 }
 
@@ -279,6 +347,8 @@ pub struct MaskedLlmConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct MaskedEmbeddingConfig {
+    #[serde(default)]
+    pub space_revision: Option<u32>,
     pub enabled: bool,
     pub provider: String,
     pub base_url: String,
@@ -294,6 +364,8 @@ pub struct MaskedMemoryConfig {
     pub storage: MaskedStorageConfig,
     pub llm: MaskedLlmConfig,
     pub embedding: MaskedEmbeddingConfig,
+    // Absent on older daemons.
+    pub rerank: Option<MaskedRerankConfig>,
     pub consolidation: ConsolidationConfig,
     pub presets: Vec<ProviderPreset>,
 }
@@ -326,6 +398,7 @@ pub struct EmbeddingConfigUpdate {
     #[serde(default)]
     pub clear_api_key: bool,
     pub model: Option<String>,
+    pub space_revision: Option<u32>,
     pub dimensions: Option<Option<usize>>,
     pub timeout_ms: Option<u64>,
 }
@@ -343,6 +416,7 @@ pub struct ConsolidationConfigUpdate {
     pub task_idle_gap_mins: Option<u64>,
     pub auto_capture: Option<bool>,
     pub auto_recall: Option<bool>,
+    pub work_embedding: Option<bool>,
     pub recall_timeout_ms: Option<u64>,
     pub recall_max_chars: Option<usize>,
     pub scheduler_enabled: Option<bool>,
@@ -354,6 +428,7 @@ pub struct ConfigUpdateRequest {
     pub storage: Option<StorageConfigUpdate>,
     pub llm: Option<LlmConfigUpdate>,
     pub embedding: Option<EmbeddingConfigUpdate>,
+    pub rerank: Option<RerankConfigUpdate>,
     pub consolidation: Option<ConsolidationConfigUpdate>,
 }
 
@@ -369,6 +444,34 @@ pub fn mask_secret(secret: &str) -> String {
     let prefix: String = chars[..4].iter().collect();
     let suffix: String = chars[chars.len() - 4..].iter().collect();
     format!("{prefix}...{suffix}")
+}
+
+/// A provider key, including an unsaved one, belongs to a specific endpoint.
+pub(crate) fn set_provider_url(url: &mut String, key: &mut String, value: &str) -> bool {
+    let next = value.trim().trim_end_matches('/');
+    let changed = url.trim().trim_end_matches('/') != next;
+    if changed {
+        key.clear();
+    }
+    *url = next.to_owned();
+    changed
+}
+
+fn update_provider(
+    url: &mut String,
+    key: &mut String,
+    next_url: Option<&str>,
+    next_key: Option<&str>,
+    clear: bool,
+) {
+    if let Some(value) = next_url {
+        set_provider_url(url, key, value);
+    }
+    if clear {
+        key.clear();
+    } else if let Some(value) = next_key.map(str::trim).filter(|k| !k.is_empty()) {
+        *key = value.to_owned();
+    }
 }
 
 impl MemoryConfig {
@@ -413,9 +516,17 @@ impl MemoryConfig {
                 api_key_set: !self.embedding.api_key.trim().is_empty(),
                 api_key_preview: mask_secret(&self.embedding.api_key),
                 model: self.embedding.model.clone(),
+                space_revision: Some(self.embedding.space_revision),
                 dimensions: self.embedding.dimensions,
                 timeout_ms: self.embedding.timeout_ms,
             },
+            rerank: Some(MaskedRerankConfig {
+                enabled: self.rerank.enabled,
+                base_url: self.rerank.base_url.clone(),
+                model: self.rerank.model.clone(),
+                api_key_set: !self.rerank.api_key.trim().is_empty(),
+                timeout_ms: self.rerank.timeout_ms,
+            }),
             consolidation: self.consolidation.clone(),
             presets: provider_presets(),
         }
@@ -435,17 +546,13 @@ impl MemoryConfig {
             if let Some(v) = &llm.provider {
                 next.llm.provider = v.trim().to_owned();
             }
-            if let Some(v) = &llm.base_url {
-                next.llm.base_url = v.trim().trim_end_matches('/').to_owned();
-            }
-            if llm.clear_api_key {
-                next.llm.api_key.clear();
-            } else if let Some(v) = &llm.api_key {
-                let trimmed = v.trim();
-                if !trimmed.is_empty() {
-                    next.llm.api_key = trimmed.to_owned();
-                }
-            }
+            update_provider(
+                &mut next.llm.base_url,
+                &mut next.llm.api_key,
+                llm.base_url.as_deref(),
+                llm.api_key.as_deref(),
+                llm.clear_api_key,
+            );
             if let Some(v) = &llm.model {
                 next.llm.model = v.trim().to_owned();
             }
@@ -466,19 +573,18 @@ impl MemoryConfig {
             if let Some(v) = &emb.provider {
                 next.embedding.provider = v.trim().to_owned();
             }
-            if let Some(v) = &emb.base_url {
-                next.embedding.base_url = v.trim().trim_end_matches('/').to_owned();
-            }
-            if emb.clear_api_key {
-                next.embedding.api_key.clear();
-            } else if let Some(v) = &emb.api_key {
-                let trimmed = v.trim();
-                if !trimmed.is_empty() {
-                    next.embedding.api_key = trimmed.to_owned();
-                }
-            }
+            update_provider(
+                &mut next.embedding.base_url,
+                &mut next.embedding.api_key,
+                emb.base_url.as_deref(),
+                emb.api_key.as_deref(),
+                emb.clear_api_key,
+            );
             if let Some(v) = &emb.model {
                 next.embedding.model = v.trim().to_owned();
+            }
+            if let Some(v) = emb.space_revision {
+                next.embedding.space_revision = v;
             }
             if let Some(v) = emb.dimensions {
                 next.embedding.dimensions = v;
@@ -487,7 +593,28 @@ impl MemoryConfig {
                 next.embedding.timeout_ms = v;
             }
         }
+        if let Some(rank) = &update.rerank {
+            if let Some(v) = rank.enabled {
+                next.rerank.enabled = v;
+            }
+            update_provider(
+                &mut next.rerank.base_url,
+                &mut next.rerank.api_key,
+                rank.base_url.as_deref(),
+                rank.api_key.as_deref(),
+                rank.clear_api_key,
+            );
+            if let Some(v) = &rank.model {
+                next.rerank.model = v.trim().to_owned();
+            }
+            if let Some(v) = rank.timeout_ms {
+                next.rerank.timeout_ms = v;
+            }
+        }
         if let Some(cons) = &update.consolidation {
+            if let Some(v) = cons.work_embedding {
+                next.consolidation.work_embedding = v;
+            }
             if let Some(v) = cons.auto_l1_to_l2_threshold {
                 next.consolidation.auto_l1_to_l2_threshold = v;
             }
@@ -576,6 +703,18 @@ impl MemoryConfig {
         }
         if !(1_000..=300_000).contains(&self.embedding.timeout_ms) {
             return Err("embedding.timeout_ms must be between 1000 and 300000".into());
+        }
+
+        validate_url(
+            "rerank.base_url",
+            &self.rerank.base_url,
+            self.rerank.enabled,
+        )?;
+        if self.rerank.enabled && self.rerank.model.trim().is_empty() {
+            return Err("rerank.model must not be empty when enabled".into());
+        }
+        if !(100..=30_000).contains(&self.rerank.timeout_ms) {
+            return Err("rerank.timeout_ms must be between 100 and 30000".into());
         }
 
         if !(25..=3000).contains(&self.consolidation.recall_timeout_ms) {
@@ -707,7 +846,36 @@ fn validate_url(field: &str, url: &str, required: bool) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{validate_agent_id_segment, validate_ai_agent_id};
+    use super::{validate_agent_id_segment, validate_ai_agent_id, MemoryConfig};
+
+    #[test]
+    fn work_provider_keys_are_scoped_to_the_configured_endpoint() {
+        let update = |params: serde_json::Value| {
+            serde_json::from_value(serde_json::json!({
+                "llm":params,"embedding":params,"rerank":params
+            }))
+            .unwrap()
+        };
+        let original = MemoryConfig::default()
+            .apply_update(&update(serde_json::json!({
+                "base_url":"http://127.0.0.1:1/v1", "api_key":"disposable"
+            })))
+            .unwrap();
+        for (endpoint, supplied, expected) in [
+            ("http://127.0.0.1:1/v1/", "", "disposable"),
+            ("http://127.0.0.1:2/v1", "", ""),
+            ("http://127.0.0.1:2/v1", "other-probe", "other-probe"),
+        ] {
+            let next = original
+                .apply_update(&update(serde_json::json!({
+                    "base_url":endpoint, "api_key":supplied
+                })))
+                .unwrap();
+            assert_eq!(next.llm.api_key, expected);
+            assert_eq!(next.embedding.api_key, expected);
+            assert_eq!(next.rerank.api_key, expected);
+        }
+    }
 
     #[test]
     fn rejects_zero_and_leading_zero_numeric_agent_ids() {

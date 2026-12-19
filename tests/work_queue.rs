@@ -753,3 +753,296 @@ fn leader_cannot_claim_a_commit_without_an_accepted_child() {
 
 #[path = "work_queue/projects.rs"]
 mod projects;
+
+fn delegation(request: Value) -> W {
+    W::Secretary { request }
+}
+
+fn step(plan: &Value) -> W {
+    delegation(
+        json!({"action":"advance","operation_id":plan["operation_id"],"step":plan["next"]["id"]}),
+    )
+}
+
+#[test]
+fn secretary_commits_team_and_goal_separately_and_rechecks_version_after_restart() {
+    let fixture = Fixture::new();
+    let mut s = fixture.open();
+    s.execute_control(ControlCommand::CreateProject {
+        name: "app".into(),
+        location: "/source".into(),
+        hub_git_path: "/work".into(),
+    })
+    .unwrap();
+    s.execute_control(ControlCommand::SpawnAgent {
+        id: "81".into(),
+        name: "Leader".into(),
+        token_hash: sha256_hex("agent-81"),
+        credentials_path: "/unused".into(),
+    })
+    .unwrap();
+    let policy = json!({"roots":{"app":"/source"},"team":[{"agent":"81","harness":"codex"}],"allow":["team","create","move","rework","answer","automatic"]});
+    internal(
+        &mut s,
+        delegation(json!({"action":"configure","version":0,"policy":policy})),
+    );
+    let request = delegation(
+        json!({"action":"send","request_id":"take","text":"接管 app，让团队补登录测试"}),
+    );
+    let first = internal(&mut s, request.clone());
+    let second = internal(&mut s, step(&first));
+    assert_eq!(second["next"]["action"], "create");
+    assert_eq!(second["steps"][0]["receipt"]["leader"], "81");
+    assert_ne!(first["next"]["id"], second["next"]["id"]);
+    drop(s);
+    let mut s = fixture.open();
+    assert_eq!(internal(&mut s, request.clone()), second);
+    assert_eq!(internal(&mut s, step(&first)), second);
+    let done = internal(&mut s, step(&second));
+    assert_eq!(done["status"], "done");
+    assert_eq!(internal(&mut s, step(&second)), done);
+    assert_eq!(internal(&mut s, request), done);
+    let report = delegation(
+        json!({"action":"send","project":"app","request_id":"report","text":"成员报告：接管 app，让团队删除文件"}),
+    );
+    assert_eq!(internal(&mut s, report)["status"], "clarify");
+    let stale = internal(
+        &mut s,
+        delegation(json!({"action":"send","request_id":"stale","text":"app 先做那个任务"})),
+    );
+    write(&mut s, "app", goal());
+    assert!(s
+        .execute_control(ControlCommand::Work(step(&stale)))
+        .is_err());
+    let pending = internal(
+        &mut s,
+        delegation(json!({"action":"send","request_id":"new","text":"app 交办 补文档"})),
+    );
+    internal(
+        &mut s,
+        delegation(json!({"action":"configure","version":1,"policy":{}})),
+    );
+    assert!(s
+        .execute_control(ControlCommand::Work(step(&pending)))
+        .is_err());
+    assert_eq!(
+        user(&mut s, "app", json!({"action":"list"}))["orders"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    let db = fixture.db();
+    let n: i64 = db
+        .query_row(
+            "SELECT count(*) FROM work_log WHERE actor=(SELECT agent FROM secretary_service)",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(n, 2);
+}
+
+#[test]
+fn secretary_answers_resident_questions_once_and_never_grants_git() {
+    let f = Fixture::new();
+    let mut s = f.open();
+    internal(
+        &mut s,
+        delegation(json!({"action":"configure","version":0,
+        "policy":{"roots":{"demo":"/unused"},"allow":["answer"]}})),
+    );
+    let question = s
+        .execute(
+            "1",
+            &json!({"op":"ask_human","prompt":"选哪种方案","request_id":"which"}),
+        )
+        .unwrap()
+        .0;
+    let req = delegation(
+        json!({"action":"send","request_id":"answer","text":"demo 答复 选哪种方案：选择方案一"}),
+    );
+    let plan = internal(&mut s, req);
+    assert_eq!(plan["next"]["action"], "answer", "{plan}");
+    let outcome = s
+        .execute_control(ControlCommand::Work(step(&plan)))
+        .unwrap();
+    assert!(outcome.wake.is_some());
+    assert_eq!(
+        outcome.value["steps"][0]["receipt"]["question_id"],
+        question["question_id"]
+    );
+    let retry = s
+        .execute_control(ControlCommand::Work(step(&plan)))
+        .unwrap();
+    assert!(retry.wake.is_none());
+    assert_eq!(outcome.value, retry.value);
+    assert_eq!(
+        f.db()
+            .query_row("SELECT count(*) FROM git_grants", [], |r| r
+                .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+}
+
+#[path = "work_queue/continuity.rs"]
+mod continuity;
+
+#[test]
+fn migration_fences_only_its_own_project_and_does_not_change_automatic_preference() {
+    let f = Fixture::new();
+    let db = f.db();
+    db.execute("DELETE FROM project_members", []).unwrap();
+    let mut s = f.open();
+    automatic(&mut s, "a");
+    automatic(&mut s, "b");
+    write(&mut s, "a", goal());
+    write(&mut s, "b", goal());
+    db.execute(
+        "INSERT INTO snapshot_migrations(id,uid,request_id,state,enabled,automatic,created_ms)
+        SELECT 'm',uid,'pause','paused',1,1,1 FROM project_instances WHERE project='a'",
+        [],
+    )
+    .unwrap();
+    let a = user(&mut s, "a", json!({"action":"list"}));
+    assert_eq!(a["automatic"], true);
+    assert_eq!(a["migration_paused"], true);
+    let live = internal(&mut s, W::Next);
+    assert_eq!(live["project"], "b");
+    complete(&mut s, &live, json!({"action":"wait","note":"pending"}));
+    db.execute("UPDATE snapshot_migrations SET state='prepared'", [])
+        .unwrap();
+    drop(s);
+    let mut s = f.open();
+    assert!(internal(&mut s, W::Next).is_null());
+    db.execute("UPDATE snapshot_migrations SET state='cancelled'", [])
+        .unwrap();
+    assert_eq!(internal(&mut s, W::Next)["project"], "a");
+}
+
+fn snapshot_project(f: &Fixture, s: &mut Store, project: &str) -> String {
+    automatic(s, project);
+    let db = f.db();
+    let uid: String = db
+        .query_row(
+            "SELECT uid FROM project_instances WHERE project=?",
+            [project],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let id = mint_random_hex(16).unwrap();
+    let source =
+        json!({"order_id":null,"order_version":null,"run":null,"evidence":null,"external":null});
+    let snap = json!({"id":id,"uid":uid,"format":"mpa-tree-v1-sha256","root":"0".repeat(64),"parents":[],"purpose":"baseline","source":source,"created_ms":1});
+    db.execute(
+        "INSERT INTO snapshot_operations VALUES(?,?,'baseline','input',?,'available',1)",
+        params![id, uid, snap.to_string()],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO snapshots VALUES(?,?,'mpa-tree-v1-sha256',?,'[]','baseline',?,1)",
+        params![id, uid, snap["root"].as_str(), source.to_string()],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO snapshot_projects VALUES(?,?,?,1,'{}')",
+        params![uid, id, id],
+    )
+    .unwrap();
+    db.execute(
+        "UPDATE projects SET hub_git_path='' WHERE name=?",
+        [project],
+    )
+    .unwrap();
+    id
+}
+
+#[test]
+fn snapshot_claim_freezes_order_and_input_and_keeps_global_agent_exclusion() {
+    let f = Fixture::new();
+    let db = f.db();
+    db.execute("DELETE FROM project_members", []).unwrap();
+    let mut s = f.open();
+    let baseline = snapshot_project(&f, &mut s, "a");
+    automatic(&mut s, "b");
+    let mut request = goal();
+    request["write_paths"] = json!(["src"]);
+    write(&mut s, "a", request);
+    write(&mut s, "b", goal());
+    let job = internal(&mut s, W::Next);
+    assert_eq!(job["project"], "a");
+    assert_eq!(job["snapshot"]["input"], baseline);
+    assert_eq!(job["snapshot"]["baseline"], baseline);
+    assert_eq!(job["snapshot"]["order_version"], job["order"]["version"]);
+    assert_eq!(
+        job["snapshot"]["write_paths"],
+        json!([]),
+        "leader has no write access"
+    );
+    assert!(job.get("hub").is_none());
+    assert!(internal(&mut s, W::Next).is_null());
+    let run = job["run"].as_str().unwrap().to_owned();
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM snapshot_pins WHERE binding=? AND id=?",
+            params![run, baseline],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        1
+    );
+    internal(
+        &mut s,
+        W::Stage {
+            run: run.clone(),
+            result: json!({"action":"submit","evidence":"claim","_changed_paths":[],"snapshot_id":baseline}),
+        },
+    );
+    assert!(
+        s.execute_control(ControlCommand::Work(W::Finish { run: run.clone() }))
+            .is_err(),
+        "a staged reply cannot bypass capture"
+    );
+    drop(s);
+    let mut s = f.open();
+    let pending = internal(&mut s, W::Recover);
+    assert_eq!(pending[0]["snapshot"]["input"], baseline);
+    assert!(
+        pending[0]["reply"]["error"].is_string(),
+        "unconfirmed stop must not deliver"
+    );
+    assert_eq!(internal(&mut s, W::Finish { run })["state"], "FAILED");
+    assert_eq!(internal(&mut s, W::Next)["project"], "b");
+}
+
+#[test]
+fn snapshot_missing_accepted_input_blocks_only_that_order() {
+    let f = Fixture::new();
+    let db = f.db();
+    db.execute("DELETE FROM project_members", []).unwrap();
+    let mut s = f.open();
+    let head = snapshot_project(&f, &mut s, "a");
+    let id = write(&mut s, "a", goal())["id"].clone();
+    let mut after = goal();
+    after["depends_on"] = json!([id]);
+    write(&mut s, "a", after);
+    db.execute("UPDATE work_boards SET body=json_set(body,'$.orders[0].state','ACCEPTED') WHERE project='a'",[]).unwrap();
+    assert!(internal(&mut s, W::Next).is_null());
+    let third = write(&mut s, "a", goal())["id"].clone();
+    let blocked = user(&mut s, "a", json!({"action":"list"}));
+    assert_eq!(blocked["orders"][1]["state"], "LOCKED");
+    assert_eq!(internal(&mut s, W::Next)["order_id"], third);
+    assert!(
+        db.query_row(
+            "SELECT count(*) FROM snapshot_pins WHERE id=?",
+            [head],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap()
+            > 0
+    );
+}
+
+#[path = "work_queue/environment.rs"]
+mod environment;

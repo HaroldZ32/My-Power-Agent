@@ -456,7 +456,7 @@ t2_f11_01_apply_blocked_without_grant() {
   [[ ! -e "$zzz/unapproved.txt" ]] || { echo "ZZZ unexpectedly received unapproved.txt" >&2; return 1; }
 }
 
-t2_f11_02_grant_git_once_consumed() {
+t2_f11_02_grant_git_once_unbound() {
   e2e_skip_if_missing AGENT_CHANNEL "agent-channel binary unavailable"
   e2e_skip_if_missing MPA_PROJECT "mpa_project binary unavailable"
   e2e_skip_if_missing MPA_AGENT "mpa_agent binary unavailable"
@@ -487,8 +487,16 @@ t2_f11_02_grant_git_once_consumed() {
   local qid
   qid="$(_m4_f11_ask_human_merge 1 "Approve single merge of mpa/agent-1?")"
   "$E2E_BIN_DIR/mpa_project" answer --name p1 --qid "$qid" "approved once" --grant-git-once
-  "$E2E_BIN_DIR/mpa_project" apply --name p1 --branch mpa/agent-1
-  [[ -f "$zzz/once_1.txt" ]] || { echo "First approved apply did not update ZZZ" >&2; return 1; }
+  git -C "$zzz" checkout -q -b unrelated
+  e2e_assert_unbound_apply_rejected "$zzz" p1 mpa/agent-1
+  [[ ! -e "$zzz/once_1.txt" ]] || return 1
+  "$E2E_BIN_DIR/mpa_project" --json status --name p1 | jq -e '.git_grants | length == 1 and .[0].used == false' >/dev/null
+
+  local approved
+  approved="$(git -C "$ws1" rev-parse HEAD)"
+  e2e_assert_exact_delivery "$zzz" p1 mpa/agent-1 "$approved"
+  e2e_assert_eq "$(git -C "$zzz" branch --show-current)" "unrelated" "checkout unchanged"
+  [[ ! -e "$zzz/once_1.txt" ]] || return 1
 
   local head_after_first
   head_after_first="$(git -C "$zzz" rev-parse HEAD)"
@@ -508,6 +516,7 @@ t2_f11_02_grant_git_once_consumed() {
     return 1
   fi
 
+  e2e_assert_eq "$(git -C "$zzz" rev-parse refs/heads/delivery/p1)" "$approved" "delivery stays at the verified tip"
   e2e_assert_eq "$(git -C "$zzz" rev-parse HEAD)" "$head_after_first" "ZZZ HEAD changed without second grant"
   [[ ! -e "$zzz/once_2.txt" ]] || { echo "ZZZ unexpectedly received once_2.txt" >&2; return 1; }
 }
@@ -1105,8 +1114,8 @@ e2e_register_test "T2-F10-05" "2" "F10" t2_f10_05_exec_orphan_cleanup_on_close \
 
 e2e_register_test "T2-F11-01" "2" "F11" t2_f11_01_apply_blocked_without_grant \
   "mpa_project apply fails without human git grant and leaves ZZZ unchanged"
-e2e_register_test "T2-F11-02" "2" "F11" t2_f11_02_grant_git_once_consumed \
-  "mpa_project --grant-git-once allows one apply and blocks subsequent apply"
+e2e_register_test "T2-F11-02" "2" "F11" t2_f11_02_grant_git_once_unbound \
+  "legacy once-grant stays unused across a checkout switch and source advance"
 e2e_register_test "T2-F11-03" "2" "F11" t2_f11_03_grant_git_branch_scoped \
   "mpa_project --grant-git-branch mpa/agent-1 rejects apply from mpa/agent-2"
 e2e_register_test "T2-F11-04" "2" "F11" t2_f11_04_merge_conflict_leaves_zzz_clean \

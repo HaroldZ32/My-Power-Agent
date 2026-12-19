@@ -16,6 +16,12 @@ else
 fi
 export PATH="$HOME/.local/bin:$PATH"
 mpa git --version
+# Only the Git executable is shipped. The local snapshot backend needs all
+# of these operations to work without system git-core helpers.
+commands=$(mpa git --list-cmds=builtins)
+for op in fast-import ls-tree cat-file show-ref update-ref repack pack-objects prune prune-packed; do
+  printf '%s\n' "$commands" | grep -qx "$op"
+done
 tools=$HOME/.local/share/my-power-agent/tools/base
 for tool in pi dsh agy codex; do
   test ! -e "$tools/bin/$tool"
@@ -23,6 +29,7 @@ for tool in pi dsh agy codex; do
 done
 test ! -e "$tools/node_modules"
 test ! -e "$HOME/.pi"
+export MPA_LANG=zh
 mpa demo
 cd mpa-demo
 mpa status | grep '本地队列已就绪'

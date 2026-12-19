@@ -7,7 +7,7 @@ use crate::memory::service::{
     ConfigTestRequest, ConfigTestResponse, ConsolidationReport, MemoryService, SchedulerRunReport,
     SchedulerStatus, SearchRequest, SearchResponse, SkillCrystallizeReport,
 };
-use crate::memory::store::embeddings::{EmbeddingReport, EmbeddingRequest};
+use crate::memory::store::embeddings::{EmbeddingPreview, EmbeddingReport, EmbeddingRequest};
 use crate::memory::store::{
     KbDocument, KbDocumentDetail, MemoryDetail, MemoryItem, MemoryStats, MemoryStatus, MemoryTier,
     SkillItem, TaskRecord,
@@ -44,6 +44,8 @@ pub struct HealthInfo {
     pub mode: String,
     #[serde(default)]
     pub control_plane: bool,
+    #[serde(default)]
+    pub head_only_import: bool,
     pub state_dir: String,
     pub memory_data_dir: String,
     pub llm_enabled: bool,
@@ -97,6 +99,7 @@ enum Transport {
     },
     Standalone {
         router: Router,
+        _storage: std::sync::Arc<crate::storage::StorageGuard>,
         state_dir: PathBuf,
     },
 }
@@ -182,6 +185,7 @@ impl AdminClient {
             )
         })?;
 
+        crate::storage::maintenance::ensure_unmarked(&opts.state_dir).map_err(|e| e.to_string())?;
         let launch_lock_path = opts.state_dir.join("daemon-launch.lock");
         let _launch_lock = acquire_launch_lock(&launch_lock_path).await?;
 
@@ -202,7 +206,12 @@ impl AdminClient {
             .map_err(|e| format!("failed to clone daemon log handle: {e}"))?;
 
         let mut cmd = Command::new(&bin);
-        cmd.arg("--state-dir").arg(&opts.state_dir).arg("serve");
+        // A pre-M17 executable rejects this option before opening any database.
+        cmd.arg("--state-dir")
+            .arg(&opts.state_dir)
+            .arg("serve")
+            .arg("--require-storage-format")
+            .arg(crate::storage::FORMAT.to_string());
         if let Some(ref mem_dir) = opts.memory_dir {
             cmd.arg("--memory-dir").arg(mem_dir);
         }
@@ -268,12 +277,25 @@ impl AdminClient {
         if sock.exists() && UnixStream::connect(&sock).await.is_ok() {
             return Ok(Self::connect_unix(sock));
         }
-        let memory = MemoryService::open(state_dir, memory_dir_override, BTreeSet::new())
-            .map_err(|e| e.to_string())?;
+        let mut storage = crate::storage::StorageGuard::start(
+            state_dir,
+            None,
+            memory_dir_override.as_deref(),
+            false,
+        )
+        .map_err(|e| e.to_string())?;
+        let memory = MemoryService::open_guarded(
+            state_dir,
+            memory_dir_override,
+            BTreeSet::new(),
+            Some(&mut storage),
+        )
+        .map_err(|e| e.to_string())?;
         let router = build_router(memory, "standalone", None);
         Ok(Self {
             transport: Transport::Standalone {
                 router,
+                _storage: std::sync::Arc::new(storage),
                 state_dir: state_dir.to_path_buf(),
             },
         })
@@ -306,7 +328,7 @@ impl AdminClient {
                 let req_method = reqwest::Method::from_bytes(method.as_str().as_bytes())
                     .map_err(|e| e.to_string())?;
                 let mut builder = client.request(req_method, &url);
-                if path == "/api/v1/director" {
+                if matches!(path, "/api/v1/director" | "/api/v1/conversation") {
                     builder = builder.timeout(Duration::from_secs(150));
                 }
                 if let Some(tok) = token {
@@ -443,6 +465,23 @@ impl AdminClient {
         parse_value(val)
     }
 
+    pub async fn pause(
+        &self,
+        roots: &crate::storage::maintenance::Roots,
+    ) -> Result<String, String> {
+        let result = self
+            .request_json(
+                Method::POST,
+                "/api/v1/maintenance/pause",
+                Some(serde_json::to_value(roots).map_err(|e| e.to_string())?),
+            )
+            .await?;
+        result["id"]
+            .as_str()
+            .map(str::to_owned)
+            .ok_or_else(|| "maintenance_missing_id".into())
+    }
+
     pub async fn get_config(&self) -> Result<MaskedMemoryConfig, String> {
         let val = self
             .request_json(Method::GET, "/api/v1/config", None)
@@ -469,9 +508,19 @@ impl AdminClient {
         parse_value(val)
     }
 
-    pub async fn rebuild_embeddings(
+    pub async fn preview_embeddings(
         &self,
         req: &EmbeddingRequest,
+    ) -> Result<EmbeddingPreview, String> {
+        let val = self
+            .request_json(Method::POST, "/api/v1/embeddings/preview", Some(json!(req)))
+            .await?;
+        parse_value(val["preview"].clone())
+    }
+
+    pub async fn rebuild_embeddings(
+        &self,
+        req: &EmbeddingPreview,
     ) -> Result<EmbeddingReport, String> {
         let val = self
             .request_json(Method::POST, "/api/v1/embeddings/rebuild", Some(json!(req)))
@@ -739,6 +788,33 @@ impl AdminClient {
         parse_value(val["projects"].clone())
     }
 
+    pub async fn import_head(&self, name: &str, location: &Path) -> Result<ProjectRecord, String> {
+        let body = json!({"name":name, "location":location, "head_only":true});
+        let val = self
+            .request_json(Method::POST, "/api/v1/projects", Some(body))
+            .await?;
+        parse_value(val["project"].clone())
+    }
+
+    pub async fn outstanding_imports(&self) -> Result<Value, String> {
+        self.request_json(Method::GET, "/api/v1/project-imports", None)
+            .await
+    }
+
+    /// A distinct endpoint ensures an older server cannot silently ignore
+    /// the idempotency key and perform a second initialization.
+    pub async fn import_project(
+        &self,
+        request: &crate::store::ImportRequest,
+    ) -> Result<Value, String> {
+        self.request_json(
+            Method::POST,
+            "/api/v1/project-imports",
+            Some(json!(request)),
+        )
+        .await
+    }
+
     pub async fn create_project(
         &self,
         name: &str,
@@ -765,6 +841,34 @@ impl AdminClient {
     pub async fn director(&self, request: Value) -> Result<Value, String> {
         self.request_json(Method::POST, "/api/v1/director", Some(request))
             .await
+    }
+    pub async fn snapshots(&self, request: Value) -> Result<Value, String> {
+        self.request_json(Method::POST, "/api/v1/snapshots", Some(request))
+            .await
+    }
+
+    pub async fn secretary(&self, request: Value) -> Result<Value, String> {
+        let request = crate::secretary::intent::require_support(request);
+        self.request_json(Method::POST, "/api/v1/secretary", Some(request))
+            .await
+    }
+
+    pub async fn conversation(&self, request: Value) -> Result<Value, String> {
+        let request = crate::secretary::intent::require_support(request);
+        self.request_json(Method::POST, "/api/v1/conversation", Some(request))
+            .await
+    }
+
+    pub async fn subscribe_conversation(
+        &self,
+        project: Option<&str>,
+        after: u64,
+    ) -> Result<ProjectEventStream, String> {
+        let mut path = format!("/api/v1/conversation/events?after={after}");
+        if let Some(p) = project {
+            path.push_str(&format!("&project={}", url_encode(p)));
+        }
+        self.event_stream(path).await
     }
     pub async fn work(&self, name: &str, request: Value) -> Result<Value, String> {
         self.request_json(
@@ -821,10 +925,20 @@ impl AdminClient {
         parse_value(val["project"].clone())
     }
 
-    pub async fn apply_project_branch(&self, name: &str, branch: &str) -> Result<Value, String> {
-        let path = format!("/api/v1/projects/{}/apply", url_encode(name));
-        self.request_json(Method::POST, &path, Some(json!({ "branch": branch })))
+    pub async fn git_operation(
+        &self,
+        name: &str,
+        action: &crate::control_plane::GitAction,
+    ) -> Result<Value, String> {
+        let path = format!("/api/v1/projects/{}/git-operations", url_encode(name));
+        self.request_json(Method::POST, &path, Some(json!(action)))
             .await
+    }
+
+    /// Do not send a branch-only write to an older, potentially unsafe daemon.
+    pub async fn apply_project_branch(&self, _name: &str, branch: &str) -> Result<Value, String> {
+        crate::orchestrator::validate_git_branch_name(branch)?;
+        Err(crate::orchestrator::GIT_APPLY_GUIDANCE.into())
     }
 
     pub async fn send_project_message(
@@ -899,6 +1013,10 @@ impl AdminClient {
         project_name: &str,
     ) -> Result<ProjectEventStream, String> {
         let path = format!("/api/v1/projects/{}/events", url_encode(project_name));
+        self.event_stream(path).await
+    }
+
+    async fn event_stream(&self, path: String) -> Result<ProjectEventStream, String> {
         match &self.transport {
             Transport::Http {
                 base_url,

@@ -14,8 +14,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, OpenOptions};
-use std::io::Write;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::io::{Read, Write};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -31,6 +31,56 @@ const AGY_CONTROL_TIMEOUT: Duration = Duration::from_secs(30);
 const AGY_PROMPT_TIMEOUT: Duration = Duration::from_secs(3600);
 const AGY_CAPTURE_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
 static PRIVATE_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
+const GEMINI_KEY_FILE: &str = "MPA_AGY_GEMINI_KEY_FILE";
+
+// The mailbox worker only checks the selected mode. The host opens and
+// validates the key file at launch, before sending any part of the Run.
+pub(crate) fn snapshot_enabled() -> bool {
+    !AgyHost::is_force_headless()
+        && std::env::var_os(GEMINI_KEY_FILE).is_some_and(|p| Path::new(&p).is_absolute())
+}
+
+// This operator setting is deliberately independent of whatever credentials
+// happen to be in the daemon's environment or the user's interactive profile.
+fn gemini_key() -> Result<Option<String>, HostError> {
+    let Some(path) = std::env::var_os(GEMINI_KEY_FILE) else {
+        return Ok(None);
+    };
+    let invalid = || {
+        HostError::InvalidConfig(
+            "MPA_AGY_GEMINI_KEY_FILE requires an absolute, private 0600 key file".into(),
+        )
+    };
+    if !Path::new(&path).is_absolute() {
+        return Err(invalid());
+    }
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|_| invalid())?;
+    let meta = file.metadata().map_err(|_| invalid())?;
+    // SAFETY: geteuid has no preconditions.
+    if !meta.is_file()
+        || meta.nlink() != 1
+        || meta.mode() & 0o7777 != 0o600
+        || meta.uid() != unsafe { libc::geteuid() }
+    {
+        return Err(invalid());
+    }
+    let mut bytes = String::new();
+    file.take(4099)
+        .read_to_string(&mut bytes)
+        .map_err(|_| invalid())?;
+    let key = bytes
+        .strip_suffix("\r\n")
+        .or_else(|| bytes.strip_suffix('\n'))
+        .unwrap_or(&bytes);
+    if !(1..=4096).contains(&key.len()) || !key.bytes().all(|b| b.is_ascii_graphic()) {
+        return Err(invalid());
+    }
+    Ok(Some(key.to_owned()))
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct AgySessionMeta {
@@ -85,6 +135,7 @@ pub struct AgyHost {
     pid: Arc<StdRwLock<Option<u32>>>,
     pgid: Arc<StdRwLock<Option<i32>>>,
     mode: StdRwLock<Option<HostExecutionMode>>,
+    probe: super::environment::RunProbe,
     config: AsyncMutex<Option<HostConfig>>,
     agy_home: StdRwLock<Option<PathBuf>>,
     meta_dir: StdRwLock<Option<PathBuf>>,
@@ -155,6 +206,7 @@ impl AgyHost {
             pid: Arc::new(StdRwLock::new(None)),
             pgid: Arc::new(StdRwLock::new(None)),
             mode: StdRwLock::new(None),
+            probe: super::environment::RunProbe::default(),
             config: AsyncMutex::new(None),
             agy_home: StdRwLock::new(None),
             meta_dir: StdRwLock::new(None),
@@ -556,6 +608,7 @@ impl AgyHost {
     fn prepare_isolated_agy_home(
         &self,
         config: &HostConfig,
+        gemini: bool,
     ) -> Result<(PathBuf, PathBuf, PathBuf, PathBuf, PathBuf), HostError> {
         // Fail closed immediately if plugins/agy/mpa-hook.mjs is missing, since AGY
         // enforces tool isolation via PreToolUse hooks in both ACP and headless modes.
@@ -568,7 +621,7 @@ impl AgyHost {
         let abs_data_dir = Self::abs_path(&config.data_dir);
         let agy_home = abs_data_dir
             .join("runtime")
-            .join("agy")
+            .join(if gemini { "agy-gemini" } else { "agy" })
             .join(&config.agent_id)
             .join(config.role.as_str());
         let gemini_dir = agy_home.join(".gemini");
@@ -596,7 +649,13 @@ impl AgyHost {
         }
 
         // Copy antigravity-oauth-token and settings.json (0600) safely without mutating ~/.gemini.
-        let src_app_dir = Self::source_agy_app_dir(&app_data_dir);
+        // Keep the two login methods in different profiles, including the
+        // ACP cache. Never copy OAuth credentials into an API-key session.
+        let src_app_dir = if gemini {
+            None
+        } else {
+            Self::source_agy_app_dir(&app_data_dir)
+        };
         for fname in ["antigravity-oauth-token", "settings.json"] {
             let target_file = app_data_dir.join(fname);
             Self::prune_broken_symlink(&target_file);
@@ -1245,26 +1304,45 @@ impl AgyHost {
         session_resp: &Value,
         target_model: Option<&str>,
     ) -> Result<(), HostError> {
-        let Some(model) = target_model.map(str::trim).filter(|s| !s.is_empty()) else {
-            return Ok(());
-        };
         let current = session_resp["models"]["currentModelId"]
             .as_str()
             .or_else(|| session_resp["currentModelId"].as_str());
-        if current == Some(model) {
+        let target = target_model.map(str::trim).filter(|s| !s.is_empty());
+        let Some(model) = target.filter(|m| current != Some(*m)) else {
+            self.probe
+                .session(current, session_resp["modelVersion"].as_str());
             return Ok(());
+        };
+        let reply = self
+            .send_acp_request(
+                stdin_tx,
+                pending,
+                "session/set_model",
+                json!({
+                    "sessionId": ext_id,
+                    "modelId": model,
+                }),
+                AGY_CONTROL_TIMEOUT,
+            )
+            .await?;
+        // A normal ACP acknowledgement is empty. If the host includes a
+        // selection, do not send the prompt after a contradictory reply.
+        for reported in [
+            reply["models"].get("currentModelId"),
+            reply.get("currentModelId"),
+            reply.get("modelId"),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if reported.as_str() != Some(model) {
+                return Err(HostError::Protocol(
+                    "AGY did not select the requested model".into(),
+                ));
+            }
         }
-        self.send_acp_request(
-            stdin_tx,
-            pending,
-            "session/set_model",
-            json!({
-                "sessionId": ext_id,
-                "modelId": model,
-            }),
-            AGY_CONTROL_TIMEOUT,
-        )
-        .await?;
+        self.probe
+            .session(Some(model), reply["modelVersion"].as_str());
         Ok(())
     }
 
@@ -1422,6 +1500,7 @@ impl AgyHost {
         &self,
         config: &HostConfig,
         agy_home: &Path,
+        key: Option<&str>,
     ) -> Result<HostStartInfo, HostError> {
         let agy_bin = Self::resolve_agy_binary()
             .ok_or_else(|| HostError::Unavailable("agy binary not found".into()))?;
@@ -1471,6 +1550,15 @@ impl AgyHost {
             }
         }
 
+        config.restrict_service_env(&mut cmd);
+        let gemini = key.is_some();
+        if let Some(key) = key {
+            cmd.env_remove(GEMINI_KEY_FILE)
+                .env_remove("GOOGLE_API_KEY")
+                .env("GEMINI_API_KEY", key)
+                // Provider diagnostics may contain credentials.
+                .stderr(Stdio::null());
+        }
         let mut child = cmd
             .spawn()
             .map_err(|e| HostError::Unavailable(format!("failed to spawn agy acp: {e}")))?;
@@ -1561,6 +1649,7 @@ impl AgyHost {
                                 let code = err_obj["code"].as_i64().unwrap_or(-32603);
                                 let msg = err_obj["message"]
                                     .as_str()
+                                    .filter(|_| !gemini)
                                     .unwrap_or("agy acp JSON-RPC error");
                                 let _ = tx.send(Err(HostError::ExecutionFailed(format!(
                                     "ACP error ({code}): {msg}"
@@ -1783,21 +1872,58 @@ impl AgyHost {
             }
         }
 
-        let init_res = self
-            .send_acp_request(
-                &stdin_tx,
-                &pending,
-                "initialize",
-                json!({
-                    "protocolVersion": 1,
-                    "clientCapabilities": {},
-                }),
-                AGY_INIT_TIMEOUT,
-            )
-            .await;
+        let init_res = async {
+            let val = self
+                .send_acp_request(
+                    &stdin_tx,
+                    &pending,
+                    "initialize",
+                    json!({
+                        "protocolVersion": 1,
+                        "clientCapabilities": {},
+                    }),
+                    AGY_INIT_TIMEOUT,
+                )
+                .await?;
+            if gemini {
+                let method = "gemini-api-key";
+                if val["protocolVersion"] != 1
+                    || !val["authMethods"]
+                        .as_array()
+                        .is_some_and(|entries| entries.iter().any(|m| m["id"] == method))
+                {
+                    return Err(HostError::Unavailable(
+                        "AGY requires ACP v1 with gemini-api-key".into(),
+                    ));
+                }
+                let reply = self
+                    .send_acp_request(
+                        &stdin_tx,
+                        &pending,
+                        "authenticate",
+                        json!({"methodId":method}),
+                        AGY_CONTROL_TIMEOUT,
+                    )
+                    .await?;
+                // ACP v1 returns an empty result (optionally with metadata).
+                // Unknown flags are not evidence of a completed login.
+                if !reply.as_object().is_some_and(|fields| {
+                    fields
+                        .iter()
+                        .all(|(name, value)| name == "_meta" && value.is_object())
+                }) {
+                    return Err(HostError::Unavailable(
+                        "AGY rejected Gemini authentication".into(),
+                    ));
+                }
+            }
+            Ok(val)
+        }
+        .await;
 
         match init_res {
             Ok(val) => {
+                self.probe.initialize(HarnessKind::Agy, &val);
                 let supports_append = val["agentCapabilities"]["_meta"]["antigravity"]
                     ["systemPrompt"]["append"]
                     .as_bool()
@@ -1819,9 +1945,12 @@ impl AgyHost {
                 self.alive.store(false, Ordering::SeqCst);
                 if let Some(acp) = self.acp.lock().await.take() {
                     Self::kill_pgid(acp.pgid).await;
-                    acp.writer_task.abort();
-                    acp.reader_task.abort();
-                    acp.waiter_task.abort();
+                    super::host::stop_transport_tasks([
+                        acp.writer_task,
+                        acp.reader_task,
+                        acp.waiter_task,
+                    ])
+                    .await;
                     let mut pending = acp.pending.lock().await;
                     for (_, tx) in pending.drain() {
                         let _ = tx.send(Err(HostError::HostStopped(
@@ -2115,6 +2244,10 @@ impl HarnessHost for AgyHost {
         HarnessKind::Agy
     }
 
+    fn runtime_probe(&self) -> Option<&super::environment::RunProbe> {
+        Some(&self.probe)
+    }
+
     fn capabilities(&self) -> HostCapabilities {
         HostCapabilities {
             implemented: true,
@@ -2136,9 +2269,16 @@ impl HarnessHost for AgyHost {
             }
 
             self.stop_host().await?;
+            self.probe.reset();
             self.intentional_stop.store(false, Ordering::SeqCst);
             self.init_supports_system_prompt_append
                 .store(false, Ordering::SeqCst);
+            let key = gemini_key()?;
+            if key.is_some() && Self::is_force_headless() {
+                return Err(HostError::InvalidConfig(
+                    "AGY Gemini authentication requires ACP".into(),
+                ));
+            }
 
             // Captain nonce verification MUST happen once and fail closed (never HeadlessFallback).
             if self.role == HostRole::Captain {
@@ -2147,7 +2287,7 @@ impl HarnessHost for AgyHost {
 
             let (agy_home, meta_dir, mcp_config_path, hooks_json_path, runtime_state_path) = {
                 let _state_guard = self.runtime_state_lock.lock().await;
-                self.prepare_isolated_agy_home(config)?
+                self.prepare_isolated_agy_home(config, key.is_some())?
             };
 
             if let Ok(mut g) = self.agy_home.write() {
@@ -2173,9 +2313,12 @@ impl HarnessHost for AgyHost {
             *self.config.lock().await = Some(sanitized_cfg.clone());
 
             if !Self::is_force_headless() {
-                match self.start_multiplexed(&sanitized_cfg, &agy_home).await {
+                match self
+                    .start_multiplexed(&sanitized_cfg, &agy_home, key.as_deref())
+                    .await
+                {
                     Ok(info) => return Ok(info),
-                    Err(HostError::Unavailable(reason)) => {
+                    Err(HostError::Unavailable(reason)) if key.is_none() => {
                         if Self::resolve_agy_binary().is_none() {
                             return Err(HostError::Unavailable(format!(
                                 "agy acp unavailable ({reason}) and no agy CLI binary found"
@@ -2839,9 +2982,12 @@ impl HarnessHost for AgyHost {
                 self.alive.store(false, Ordering::SeqCst);
                 drop(acp.stdin_tx);
                 Self::kill_pgid(acp.pgid).await;
-                acp.writer_task.abort();
-                acp.reader_task.abort();
-                acp.waiter_task.abort();
+                super::host::stop_transport_tasks([
+                    acp.writer_task,
+                    acp.reader_task,
+                    acp.waiter_task,
+                ])
+                .await;
                 {
                     let mut pending = acp.pending.lock().await;
                     for (_, tx) in pending.drain() {

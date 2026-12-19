@@ -2,7 +2,17 @@
 
 **工单（Work Order）** 由 MPA 守护进程保存。用户 0 给项目 Leader 下目标，Leader 给项目成员下子单。Agent 换宿主、下线或换项目时，队列仍保留。每次执行只取一张工单，宿主内部的 Goal 和 TODO 仍由宿主管理。
 
-换人、知识审核、定向共享和跨项目复验见[项目知识与交接](project-knowledge.zh-CN.md)。
+快照模式使用[一次性工作区](snapshots.zh-CN.md#一次性工作区)，由守护进程收集成果，成员无需操作 Git。正式版本可通过[交付工单](delivery.zh-CN.md)导出到新目录、源码包或本机裸仓库的新分支。也可以[推送到 GitHub 并创建 PR](delivery.zh-CN.md#推送到-github-并创建-pr)。若交付期间[外部基线变化](delivery.zh-CN.md#外部基线变化后重新集成)，可核对外部输入、重新集成和验证，再批准新的交付单。下文关于分支和 Hub 的操作适用于旧模式。换人、知识审核、定向共享和跨项目复验见[项目知识与交接](project-knowledge.zh-CN.md)。
+
+## 本机 0 号入口
+
+第一次介入项目请先看[按状态决定下一步](../README.zh-CN.md#agent-0-如何介入)。普通按需团队通过工单交付。常驻团队的负责人另有消息和请示通道。
+
+在交互终端运行 `mpa` 或 `mpa 0` 打开[对话与配置](conversation.zh-CN.md#终端操作)。按 P 选择项目，I 写给秘书，`/` 跳到工单、证据、团队、请示和提案。上下键选择，回车操作，Tab 切换到配置页。按 R 刷新，按 L 切换语言，Esc 返回，Q 退出。`mpa --legacy` 和 `mpa 0 --legacy` 保留旧版面板。脚本里无参数的 `mpa` 遇到重定向时显示帮助，`mpa 0` 仍可从标准输入读取指令。
+
+在系统终端执行 `mpa init --local ~/app ~/api` 批量初始化项目。单条命令如 `mpa 0 "status app"` 仍可使用。旧版提案会调用指定宿主，未指定时使用 Codex，提案需要另行批准。网页设备权限按入口单独授予。
+
+`mpa init` 使用 `POST /api/v1/projects` 的 `head_only: true` 选项，只从仓库根目录克隆当前 HEAD 所在分支的历史，不带其他分支或标签。它与 `snapshot: true` 互斥。进阶 `mpa_project new` 的默认工作区检查规则保持原样。
 
 ## 从 mpa 进入高级操作
 
@@ -49,6 +59,83 @@ mpa_project director '{"action":"projects","agent":"71"}'
 mpa_project director '{"action":"inbox","project":"demo"}'
 ```
 
+## 可重试的建项
+
+需要在中断后继续同一次建项时，从第一次请求就带上 `--request-id`。路径可以是相对路径或指向项目根目录的链接。守护进程按用户、解析后的来源目录和请求 ID 查重。先检查要导入的内容，排除凭据、私有配置和运行状态。
+
+```bash
+mpa_project --json new --name demo --location /path/to/repo --request-id demo-create-1
+mpa_project --json imports
+```
+
+空目录或普通目录仍会初始化 Git 并生成首次提交。已存在的仓库需要干净的工作区，明确选择 `--snapshot` 会暂存和提交本地修改。初始化和显式快照的提交中会写入 `MPA-Import` 操作标记。指定请求 ID 的流程在仓库根目录执行，拒绝仓库内的普通子目录、链接的 Git 目录和来源不明的既有 Hub。未带请求 ID 的旧建项命令保留原行为，不能用来恢复已登记的建项。
+
+带请求 ID 的导入在检查和暂存时沿用守护进程用户的 Git 忽略规则，包括 `core.excludesFile` 或默认的 `$XDG_CONFIG_HOME/git/ignore`（未设置时为 `~/.config/git/ignore`）。只读取有效的忽略文件路径，提交时仍禁用用户钩子。忽略规则不影响已经跟踪的文件。请先检查已暂存的内容。
+
+成功时返回 `state=created`、`operation_id`、`project_uid`、创建当时的 `project` 和 `receipt.source_commit`。同一请求只返回首次建项回执。当前进度另用 `mpa_project status --name demo` 查看。改名或改变 `--snapshot` 选项会触发 `request_id_conflict`。同名项目被删除再创建后，旧请求返回 `stale_project_instance`。
+
+`mpa_project imports` 列出未完成的建项。`initializing` 表示首次提交尚待确认，`ready` 表示来源已固定，正在等待 Hub 或数据库登记。用原始参数重试，会核对提交标记或已发布的 Hub，再补办能够确认的步骤。发现 `project_import_needs_reconciliation` 时保留现场和操作 ID，核对用户后续提交与原来源。不要删改操作表、覆盖 Hub 或用其他请求 ID 强行恢复。管理 API 在 `/api/v1/project-imports` 接受 POST 建项请求和 GET 未完成记录查询。旧服务不支持这个入口，客户端会直接报错。
+
+## 核对 Git 成果
+
+旧的 `mpa_project apply --name demo --branch mpa/agent-71` 只指定了来源分支。它没有固定来源提交、目标仓库、完整目标引用和预期旧提交。升级后客户端会在本地拒绝此命令。旧客户端向新服务发送同类请求时，无可用授权返回 `git_grant_required`，有旧授权仍会收到 HTTP 409 和 `git_apply_target_required`。拒绝不会消耗授权。重新授予 `--grant-git-once` 或 `--grant-git-branch` 也无法补足这些字段。
+
+成果仍保存在项目的 Hub。运行 `mpa_project status --name demo` 查找 `Hub Git`，从工单证据核对获准的完整提交。在原项目以外的新目录检查它，避免切换或修改当前工作区。下面的示例只在副本里创建交付分支。
+
+```bash
+hub=/absolute/path/to/workspaces/demo/hub.git
+approved=替换为已核对的完整提交哈希
+review=$(mktemp -d) &&
+git clone --no-local --no-checkout -- "$hub" "$review" &&
+test "$(git -C "$review" rev-parse --verify --end-of-options "$approved^{commit}")" = "$approved" &&
+git -C "$review" switch -c delivery/demo "$approved"
+```
+
+将结果合入原仓库前，还需人工核对目标分支及其当前提交。请在删除项目之前保留需要的副本。初始化是另一项操作，`mpa_project new` 遇到普通目录会初始化 Git 并提交，显式指定 `--snapshot` 还可能在原仓库暂存并提交本地修改。
+
+### 把已核对的提交交到一个新分支
+
+需要本机管理权限。先生成一条待确认记录。这一步只读取项目和两个仓库，在守护进程的数据库登记请求。
+
+```bash
+mpa_project --json apply --name demo --branch mpa/agent-71 \
+  --target-ref refs/heads/delivery/demo-1 --request-id demo-delivery-1
+```
+
+交付时按真实的 Git 提交祖先检查对象完整性。替换引用和 `info/grafts` 不会改变检查结果。若提示 `git_incomplete_history`，先从可信副本恢复缺失的对象，核对来源和目标后再继续。
+
+核对返回的 `project_uid`、`binding.repository`、`repository_id`、`hub_id`、`source_commit`、`checkout`、`checkout_commit`、`target_ref` 和 `operation`。新建分支时 `expected_old` 为 `null`，表示目标必须不存在。来源应与人工核验的提交一致。仅在确认这些值后，再分别执行批准和写入。下面的占位值来自同一份核对记录。
+
+```bash
+op=已核对的操作ID
+digest=已核对的完整摘要
+mpa_project apply --name demo --operation-id "$op" --approve "$digest"
+mpa_project apply --name demo --operation-id "$op" --execute
+mpa_project apply --name demo --operation-id "$op" --status
+```
+
+确认后仍可在发出写入前用 `--revoke` 代替 `--execute` 撤销授权。检查结果时只把 `state=applied` 和 `receipt.commit` 当作成功凭证。断线后用同一操作 ID 查状态。用 `mpa_project apply --name demo --in-flight` 可找回所有已预占和待核对的操作 ID。也可原样重发准备请求，同一项目实例、用户和请求 ID 会返回已有记录。替换分支或操作会收到 `request_id_conflict`。目标或来源有变化时先核实，撤销原授权，换请求 ID 重新确认。
+
+| 状态 | 后续操作 |
+|---|---|
+| `pending` | 仍需人工核对和批准 |
+| `approved`、`reserved` | 尚未发出写入，可以撤销。预占后中断可用原操作 ID 恢复 |
+| `issued` | 结果待核对。同一目标不能再发起写入，项目暂时不能删除。`--status` 会用目标提交和包含操作 ID 的引用日志核对。证据不足时保留记录和仓库，不能改库解锁 |
+| `applied` | 相同 ID 只返回原回执。即使事后删除了分支也不会重建 |
+| `failed`、`revoked` | 未提交目标更新。核对失败原因后用新的请求 ID 准备 |
+
+新建交付分支时，若已确认的检出提交在隔离仓库中可见且原仓库拥有完整历史，传回原仓库的对象包会排除这部分已有内容。更新引用前还会核对目标提交所需的对象。出现 `git_incomplete_history` 时先修复缺失的对象并核对操作状态。隔离校验仍需为完整来源历史预留临时空间。
+
+合入已有分支需要单独准备和确认。在第一条命令中指定 `--merge --target-ref refs/heads/integration` 和新的请求 ID，核对 `operation=merge` 与 `expected_old`。合并在隔离的裸仓库内生成双亲提交。冲突、目标正被检出、检出状态改变、分离 HEAD、符号分支、关联工作树或本机 Git 不支持所需事务时都会停止。可先用前面的独立副本导出成果。此入口不会切换检出分支、改动暂存区、向外部远端推送或运行用户的 Git 钩子。对象写入和引用更新分开，引用未提交时仍可能留下未被引用的 Git 对象。
+
+管理客户端向 `/api/v1/projects/{name}/git-operations` 发送 POST 请求，使用 `action=prepare` 和 `request_id`、`branch`、`target_ref`、`operation`（`create_branch` 或 `merge`）。其余动作 `approve`、`execute`、`status`、`revoke` 都需 `operation_id`，只有 `approve` 还要 `digest`。`action=in_flight` 可列出尚未核销的预占和待核对操作。限定项目的配对设备和 Agent 无权调用这个管理入口。每次写入只使用该操作自己的批准。
+
+### 在工单历史中核对操作
+
+用 `mpa_project work --name demo '{"action":"history","after":0}'` 查看本项目的 `project.import` 和 `git.apply` 记录。前者来自带请求 ID 的建项，后者来自已确认成功的回写。返回的 `response` 与原回执相同。重复查询、重发或补收尾不会再添一条。回执登记不改变工单状态或看板版本。
+
+`git.apply` 的 `matching_runs` 只列出本项目中记录了相同来源提交的已结束 Run 和工单 ID，最多返回最近 50 个，超出时 `matching_runs_truncated` 为真。这个列表便于查证提交来源。工单验收结果和用户授权分别以工单状态、审批记录为准。
+
 ## 工单操作
 
 `mpa_project work --name demo JSON` 等价于向 `/api/v1/projects/demo/work` 发 POST 请求。写入传入列表顶部的 `version` 和自己生成的唯一 `request_id`。领取和收尾也会变更版本。断线时原样重试，改动请求内容要换 ID。遇到 `stale_work_version` 时先刷新并核对目标。保留前缀 `internal:` 供守护进程使用。
@@ -57,7 +144,7 @@ mpa_project director '{"action":"inbox","project":"demo"}'
 |---|---|
 | `create` | `outcome`、`scope`、`acceptance` 必填。用户工单自动归 Leader。Leader 创建子单还要给出 `parent` 和成员 `owner` |
 | `draft:true`、`publish` | 草稿暂不执行。用 `publish` 加 `id` 发布 |
-| `depends_on` | 创建时填写已有同级工单 ID 数组。仅 `ACCEPTED` 解锁。相同写入范围的未结子单须有依赖顺序 |
+| `depends_on` | 创建时填写已有同级工单 ID 数组。仅 `ACCEPTED` 解锁。[快照项目](snapshots.zh-CN.md#组合候选)会先为多依赖工单生成组合输入。相同写入范围的未结子单须有依赖顺序 |
 | `hold`、`release`、`approve` | 创建时可带 `hold:true` 和 `approval:true`。用工单 ID 解除手动锁或由用户通过审批。各锁独立 |
 | `move` | `id`、`position`，从 1 开始的项目内位置。调度时跳过锁定项，不打断当前执行 |
 | `start`、`wait`、`submit` | 负责人领取、等待答复或提交。等待需 `note`，提交需 `evidence`，代码交付应另附完整 `commit` |
@@ -73,9 +160,32 @@ mpa_project director '{"action":"inbox","project":"demo"}'
 mpa_project work --name demo '{"action":"accept","id":"WO-替换","note":"复核测试通过","version":16,"request_id":"review-1"}'
 ```
 
+## 修改原工单
+
+如果只需要回答负责人的问题，在对话页按 `/` 跳到「工单和证据」，选择「答复任务」。如果要补充已交付结果，选择「退回修改」。**目标本身或验收标准变了**，可以用以下高级操作修改原单。「添加任务」 会另建任务。
+
+先在系统终端停止新领取并检查状态。以下命令以按需项目 `app` 为例。已有自定义状态目录时请沿用它。
+
+```sh
+export AGENT_CHANNEL_STATE_DIR="${AGENT_CHANNEL_STATE_DIR:-$HOME/.local/state/my-power-agent}"
+mpa -p app stop
+mpa_project work --name app '{"action":"list"}'
+```
+
+找到 `orders` 中要修改的 `id`，确认相关任务、子任务和下游任务已结束当前执行。查看 `active_runs` 可以核对仍在执行的工单。把示例中的工单号和 **列表顶层** `version` 换成实际值。每次新的修改都要使用新的 `request_id`。
+
+```sh
+mpa_project work --name app '{"action":"revise","id":"WO-替换","outcome":"首页先适配手机端，保留桌面布局","acceptance":"提供手机端和桌面端的验证结果","version":12,"request_id":"homepage-mobile-1"}'
+mpa -p app status
+```
+
+检查返回的 `affected`。修改会重新打开目标及依赖它的下游工单，清除这些工单当前显示的结果、提交和备注，历史记录保留。草稿仍为草稿。遇到 `active_work_run` 请等待相关执行收尾。出现 `stale_work_version` 时重新读取列表，核对变动后再决定。确认整个队列可以继续并接受模型调用费用后，才运行 `mpa -p app start`。
+
 ## 秘书、总经理和设备
 
-`mpa_project director JSON` 对应 `POST /api/v1/director`。本机管理接口可以直接下单。自然语言使用临时的 Codex 只读会话，可用 `MPA_CODEX_BIN` 指定可执行文件。该模式忽略用户配置和仓库规则，需要 Codex 默认登录方式可用。项目工单、最近报告、请示和同角色最近对话会进入模型上下文。每个守护进程只同时处理一条秘书请求，独立的总经理可以并行工作。两者都不持有 0 号 Agent 凭据。
+本机用户可以通过[秘书直办](secretary.zh-CN.md)一次完成导入、组队和下单，随后按项目名追问进度。直办使用独立授权和回执。下文介绍原提案接口。
+
+`mpa_project director JSON` 对应 `POST /api/v1/director`。本机管理接口可以直接下单。未配置独立宿主时，自然语言提案使用临时的 Codex 只读会话，可用 `MPA_CODEX_BIN` 指定可执行文件。该模式忽略用户配置和仓库规则，需要 Codex 默认登录方式可用。项目工单、最近报告、请示和同角色最近对话会进入模型上下文。每个守护进程只同时处理一条秘书请求，独立的总经理可以并行工作。两者都不持有 0 号 Agent 凭据。
 
 ```bash
 mpa_project director '{"action":"ask","project":"demo","text":"汇总阻塞项，列出证据","request_id":"summary-1"}'
@@ -102,7 +212,9 @@ mpa_project director '{"action":"dismiss","epoch":1}'
 
 L0 只记录判断，L1 默认等待确认。L2 只允许在授权项目内移动已就绪工单。任免会撤销旧任期的待批提案。`watch:true` 在阻塞情况变化时请求分析。L3 可单独委托限定范围的跨项目修复目标，默认关闭。
 
-网页通过同一守护进程的 `/desk` 接入。先在服务端生成限项目的设备令牌。令牌仅返回一次，请通过私密渠道传递。设备只能收件、询问秘书和决定本项目提案，不能获取完整管理权限。
+网页通过同一守护进程的 `/desk` 接入。默认使用[项目对话](conversation.zh-CN.md)，对应 `mpa_project conversation JSON`。以下旧接口需要选择「旧版提案」，并先在服务端生成限项目的提案令牌。令牌仅返回一次，请通过私密渠道传递。设备只能收件、询问秘书和决定本项目提案，不能获取完整管理权限。
+
+旧版设备的工单历史每页至多 50 项，仅含序号、时间、操作人和动作名。分页仍使用 `history.cursor`。请在管理端查看完整请求与回执。提案设备的工单板和提案模型上下文不含交付单列表或准备单的交付关联。需要核对交付时，另用[项目对话的交付权限](conversation.zh-CN.md#核对交付)。
 
 ```bash
 mpa_project director '{"action":"pair","project":"demo","label":"laptop"}'
@@ -114,11 +226,66 @@ mpa_project director '{"action":"pair","project":"demo","label":"laptop"}'
 mpa_project director '{"action":"unpair","project":"demo","label":"laptop"}'
 ```
 
+## 查看和更换运行环境
+
+使用本机管理入口查看当前工程的 Run。常驻会话、个人记忆和外部交付各自保留原记录。下面的 `app`、Agent ID、版本和项目实例值需替换为当前工程的实际值。
+
+```sh
+mpa_project work --name app '{"action":"list"}'
+mpa_project work --name app '{"action":"run.history","after":0}'
+mpa_project work --name app '{"action":"run.history","order_id":"WO-替换"}'
+mpa_project work --name app '{"action":"run.history","run":"替换为本次执行的ID"}'
+```
+
+`run.history` 按领取顺序每页最多 8 条。用最后一条的 `seq` 作为下次的 `after`。跨请求保存列表中的 `instance`，后续可传入 `expected_instance` 避免同名项目重建后查错对象。正在运行时可用 `active_runs` 中的 `id` 复查同一行。
+
+| 记录 | 如何核对 |
+|---|---|
+| `claim` | 领取事务保存项目实例、工单修订和验收条件、依赖版本、快照基线、输入和正式版本修订，以及 MPA 包版本、写入版本、配置的宿主及模型 |
+| `host` | 每次重新启动宿主并读取握手结果，记录传输方式、版本、适配器能力和进程管理情况。ACP 的 `agent_version` 可与安装包版本不同。旧 Hub 工作区还记录交给宿主前的 `workspace_commit`。它只表示当时的 Git HEAD，未提交改动需另查工作区 |
+| `session` | 会话成功建立时记录宿主报告或设置成功的模型。模型提供方的构建版本仅在宿主明确提供时记录 |
+| `mcp_protocol` | 本次 Run 的工具服务器首次列出工具时报告协商的 MCP 版本。这项诊断不授予任何权限 |
+| `ended_ms` | 未完成收尾时为空。旧 Run、未走到相应阶段或宿主未报告的信息显示为 `null`，不会用今天的配置补写 |
+
+### 让下一次执行使用新模型
+
+按需团队的本机用户可调整现有席位。先从 `list` 取得项目实例和看板版本。用新的请求 ID 指定宿主和模型。使用 `null` 表示采用宿主默认模型。模型标识需以英文字母或数字开头，可含 `_.:/-+`，最长 160 字节。凭据和服务地址在宿主自己的私有配置中管理。
+
+```sh
+mpa_project work --name app '{"action":"runtime.set","agent":"72","harness":"pi","model":"provider/model","expected_instance":"替换为项目实例","version":24,"request_id":"switch-72-1"}'
+```
+
+- 空闲时直接更新席位。已有执行时，回执 `after_run` 标明生效前要完成的 Run，看板的 `pending_runtimes` 显示待生效设置。当前执行仍使用原宿主、模型和验收条件。新设置和当前 Run 的收尾一起提交，包括重启后中断收尾的情况。重复提交原请求会返回原回执。要替换待生效设置，请重新读取看板版本并使用新请求 ID。
+- 同一 Agent 在其他项目的设置保持原样。更换模型不会重派已验收成果，也不会打开已关闭的自动执行。显式报告不兼容的 ACP 版本或拒绝选择目标模型时，先查看工单诊断和 Run 记录，修正配置后再按原单重试。快照项目仍需满足[一次性工作区](snapshots.zh-CN.md#一次性工作区)的宿主要求。
+- 宿主的上下文和授权不会随 Run 重用。交接依据是已保存的工单、版本、依赖和可见的项目知识。查看[秘书持续服务与工程升级恢复](continuity.zh-CN.md#工程如何跨版本接续)了解宿主丢失时的处理方法。
+
+### 重建一名成员的工作记忆
+
+换向量服务或模型时，旧记录仍可用关键词检索。同一地址下的同名模型换版，先调高 `embedding.space_revision`。默认关闭工作向量服务。只有目标服务可以接收过滤后的工单结果和查询时，才同时打开 `embedding.enabled` 和 `consolidation.work_embedding`。这两个开关允许处理新的查询与结果。重建历史记录还要逐批确认。
+
+1. 从本机管理套接字执行 `mpa_project work --name demo '{"action":"list"}'`，核对 `instance`、成员和项目状态。使用当前项目实例与仍在任的 Agent。已中止的项目不接受请求。旧库先按[离线升级步骤](storage-preflight.zh-CN.md)处理。
+2. 替换下例的实例 ID 和成员。预览在本机完成。每页默认 16 条，范围为 1 到 64 条。
+
+   ```sh
+   mpa_project work --name demo '{"action":"embedding.preview","selection":{"expected_instance":"替换为实例ID","agent_id":"71","mode":"repair","after_id":0,"limit":8}}'
+   ```
+
+3. 核对 `preview.request` 下的项目、看板版本、`selection` 和 `runs`。用 [Run 记录](#查看和更换运行环境)核对任务来源。查看 `endpoint`、模型、修订号、行 ID 和正文总字节数。模型只接收这些工作记录的过滤后正文。不要外传 `confirmation`。放弃本批时直接丢弃预览。
+4. 同意发送时，将返回的 **整个 `preview` 对象** 原样用作 `embedding.rebuild` 的 `preview` 字段。下例中的 `PREVIEW` 为该对象的 JSON 字符串，不含外层的 `ok`。预览和确认之间留出人工核对步骤。
+
+   ```sh
+   mpa_project work --name demo "{\"action\":\"embedding.rebuild\",\"preview\":$PREVIEW}"
+   ```
+
+5. 查看 `report.updated` 和 `skipped`。若 `done` 为 `false`，用 `next_after_id` 作为下次预览的 `after_id`。配置变动、看板版本改变、记录改写、服务重启和确认过期都需要重新预览。已发出的原文无法收回。服务响应期间若成员离任会丢弃响应，若原文改变会跳过该行。
+
+`repair` 只选缺失或不兼容的向量，`rebuild` 刷新范围内的全部记录。每次确认仅在本次服务运行的五分钟内有效，最多保留 64 个待确认批次。HTTP 管理令牌、配对设备和模型工具都不能发起工作记忆重建。个人记忆、技能与共享知识单独使用[管理接口](memory-api.md#embedding-maintenance)。
+
 ## 按需协作和恢复
 
 - Leader 用结构化结果派单并休眠。子单提交、提问或失败会唤醒父单。批量操作在一次事务内校验，任何一项不合法都不会部分生效。例子中的 `ref` 只在本次批次内有效。
 - 每个 Agent 全局只有一个活动 Run。项目 A 的 Leader 可同时任职项目 B 的成员。分别 `join` 并指定职位，使用 `director` 的 `projects` 查询。工作区在各自项目的 `workspaces/<project>/agents/<id>`，分支为 `mpa/agent-<id>`。成员在工作区提交后，通过 MCP 工具 `mpa_git_sync` 传入 `{"action":"push"}`，由守护进程将本人分支同步到项目的本地 Git 仓库。若宿主不能直接写入 Git 索引，可传 `{"action":"push","paths":["src/parser.rs"]}` 先提交列出的文件。仅接受本工作区中 1 至 32 个已存在的普通文件，其他暂存内容不会一并提交。若提交成功但同步失败，重试时省略 `paths`。该操作不接受目标分支、远端地址或强制更新。提交工单时提供完整 commit，系统会检查分支可达性。Leader 只能引用当前目标下已验收子单的提交。下游找不到已验收的版本会等待。代码合并仍需人工授权。
-- 每次执行创建新的宿主会话。结果先写入工单库，再按自动采集设置将脱敏结果存入 `<memory-dir>/work/<project>/<memory_key>/<id>`，最后关停宿主并提交状态。启用自动召回时只带入同项目本人最近四条记录。不要在证据中填写凭据。旧私有记忆不自动共享。
+- 每次执行创建新的宿主会话。结果先写入工单库，再按自动采集设置将脱敏结果存入 `<memory-dir>/work/<project>/<memory_key>/<id>`，最后关停宿主并提交状态。启用自动召回时按任务目标检索本项目实例中本人的历史，最多带入四条，缺额用近期记录补足。可在 `mpa memory` 中选择嵌入和重排服务。不要在证据中填写凭据。旧私有记忆不自动共享。
 - 用户可用 `mpa_project director '{"action":"share_skill","project":"demo","agent":"71","slug":"review","content":"列出每项验收条件及对应证据"}'` 将通用经验保存一份，跨项目复用。使用 `remove_skill` 删除。仅向每次执行提供按名称排序的前八条。
 - `pause` 阻止新领取，正在执行的任务可以收尾。`resume` 重新选单。`abort` 取消未完成工作。超时或未留下结果的中断执行会标记为 `FAILED`。已保存的交付在重启时按 Run ID 补收尾。若记忆写入重试失败或无法确认宿主退出，查看守护进程日志，修复存储或确认旧进程退出后再重启。
 - 按需运行开放本次授权的身份、项目、成员、项目知识和计划读取，另向成员开放上述本地分支同步操作。协作用工单结果、提问和答复。常驻模式的通用邮箱、会议、子 Agent、完整记忆和 Git MCP 工具仍走原接口。工作区和工具限制依赖所选宿主的执行环境，使用可信的宿主和工作区。

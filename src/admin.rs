@@ -5,7 +5,7 @@ use crate::memory::config::{ensure_private_dir, ConfigUpdateRequest};
 use crate::memory::service::{
     ConfigTestRequest, ConversationMessage, MemoryService, SearchRequest,
 };
-use crate::memory::store::embeddings::EmbeddingRequest;
+use crate::memory::store::embeddings::{EmbeddingPreview, EmbeddingRequest};
 use crate::memory::store::{
     FeedbackKind, MemoryError, MemoryStatus, MemoryTier, UpdateMemoryInput, UpsertKbDocument,
 };
@@ -37,6 +37,7 @@ use tower_http::cors::{Any, CorsLayer};
 
 pub const ADMIN_SOCK_FILE: &str = "admin.sock";
 pub const ADMIN_TOKEN_FILE: &str = "admin.token";
+mod conversation;
 
 #[derive(Clone)]
 pub struct AdminState {
@@ -85,6 +86,14 @@ impl IntoResponse for ApiError {
                 let status = match &err {
                     ControlError::Invalid(code) if code == "device_not_authorized" => {
                         StatusCode::UNAUTHORIZED
+                    }
+                    ControlError::Invalid(code)
+                        if matches!(
+                            code.as_str(),
+                            "conversation_action_denied" | "work_embedding_local_only"
+                        ) =>
+                    {
+                        StatusCode::FORBIDDEN
                     }
                     ControlError::Invalid(_) => StatusCode::BAD_REQUEST,
                     ControlError::NotFound(_) => StatusCode::NOT_FOUND,
@@ -159,6 +168,55 @@ pub fn load_or_create_admin_token(state_dir: &Path) -> io::Result<String> {
     Ok(token)
 }
 
+// Authentication may complete before the request body arrives. Admit an
+// operation only after its full, size-limited body is available. A pending
+// upload must neither outlive the claim fence nor keep shutdown open.
+async fn admit_request(State(state): State<AdminState>, req: Request, next: Next) -> Response {
+    use axum::{
+        body::{Body, Bytes},
+        extract::FromRequest,
+    };
+    let allowed = matches!(
+        req.uri().path(),
+        "/api/v1/health" | "/api/v1/orchestrator/sessions/verify" | "/api/v1/maintenance/pause"
+    );
+    let refused = || {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"ok":false,"error":"maintenance_active"})),
+        )
+            .into_response()
+    };
+    let mut draining = state.memory.maintenance();
+    if !allowed && *draining.borrow() {
+        return refused();
+    }
+    let req = if state.shutdown.is_some()
+        && matches!(
+            *req.method(),
+            Method::PUT | Method::POST | Method::PATCH | Method::DELETE
+        ) {
+        let (parts, body) = req.into_parts();
+        let mut shutdown = state.shutdown;
+        let bytes = tokio::select! {
+            biased;
+            _=wait_for_shutdown(&mut shutdown)=>return refused(),
+            _=draining.changed(),if !allowed=>return refused(),
+            result=Bytes::from_request(Request::from_parts(parts.clone(),body),&())=>match result{
+                Ok(bytes)=>bytes,
+                Err(err)=>return err.into_response(),
+            }
+        };
+        if !allowed && *draining.borrow() {
+            return refused();
+        }
+        Request::from_parts(parts, Body::from(bytes))
+    } else {
+        req
+    };
+    next.run(req).await
+}
+
 async fn bearer_auth(State(state): State<AdminState>, mut req: Request, next: Next) -> Response {
     if req.method() == Method::OPTIONS {
         return next.run(req).await;
@@ -174,7 +232,14 @@ async fn bearer_auth(State(state): State<AdminState>, mut req: Request, next: Ne
         .map(str::trim);
     match provided {
         Some(tok) if bool::from(tok.as_bytes().ct_eq(expected.as_bytes())) => next.run(req).await,
-        Some(tok) if req.uri().path() == "/api/v1/director" && req.method() == Method::POST => {
+        Some(tok)
+            if (matches!(
+                req.uri().path(),
+                "/api/v1/director" | "/api/v1/conversation"
+            ) && req.method() == Method::POST)
+                || (req.uri().path() == "/api/v1/conversation/events"
+                    && req.method() == Method::GET) =>
+        {
             let digest = crate::store::sha256_hex(tok);
             req.extensions_mut().insert(Device(digest));
             next.run(req).await
@@ -245,8 +310,10 @@ fn build_router_inner(
 
     Router::new()
         .route("/api/v1/health", get(health))
+        .route("/api/v1/maintenance/pause",post(pause))
         .route("/api/v1/config", get(get_config).put(put_config))
         .route("/api/v1/config/test", post(test_config))
+        .route("/api/v1/embeddings/preview", post(preview_embeddings))
         .route("/api/v1/embeddings/rebuild", post(rebuild_embeddings))
         .route("/api/v1/stats", get(get_stats))
         .route("/api/v1/scheduler", get(get_scheduler_status))
@@ -308,7 +375,12 @@ fn build_router_inner(
         .route("/api/v1/search", post(search_all))
         // Control plane: Projects
         .route("/api/v1/director", post(director_request))
+        .route("/api/v1/secretary",post(secretary_request))
+        .route("/api/v1/snapshots",post(snapshot_request))
+        .route("/api/v1/conversation",post(conversation::request))
+        .route("/api/v1/conversation/events",get(conversation::events))
         .route("/api/v1/projects", get(list_projects).post(create_project))
+        .route("/api/v1/project-imports", get(outstanding_imports).post(import_project))
         .route(
             "/api/v1/projects/{name}",
             get(get_project).delete(delete_project),
@@ -323,6 +395,7 @@ fn build_router_inner(
         .route("/api/v1/projects/{name}/resume", post(resume_project))
         .route("/api/v1/projects/{name}/abort", post(abort_project))
         .route("/api/v1/projects/{name}/apply", post(apply_project_branch))
+        .route("/api/v1/projects/{name}/git-operations", post(git_operation))
         .route(
             "/api/v1/projects/{name}/messages",
             post(post_project_message),
@@ -375,6 +448,7 @@ fn build_router_inner(
             post(verify_orchestrator_session).get(verify_orchestrator_session_get),
         )
         .route("/api/v1/agents/{agent_id}/gateway", get(agent_gateway))
+        .layer(middleware::from_fn_with_state(state.clone(), admit_request))
         .layer(middleware::from_fn_with_state(state.clone(), bearer_auth))
         .layer(cors)
         .route("/desk",get(|| async {(
@@ -477,6 +551,24 @@ pub async fn serve_http_with_control(
         .await
 }
 
+async fn pause(
+    State(state): State<AdminState>,
+    Json(roots): Json<crate::storage::maintenance::Roots>,
+) -> Result<Json<Value>, ApiError> {
+    if state.mode != "live-unix" || state.bearer_token.is_some() || state.shutdown.is_none() {
+        return Err(ApiError::Unavailable(
+            "maintenance requires the local daemon socket".into(),
+        ));
+    }
+    let cp = require_control(&state)?.clone();
+    // Dropping the HTTP request cannot cancel a committed pause halfway
+    // between the mailbox barrier and the live shutdown notification.
+    let id = tokio::spawn(async move { state.memory.pause_claims(&cp, roots).await })
+        .await
+        .map_err(|e| ApiError::Unavailable(e.to_string()))??;
+    Ok(Json(json!({"ok":true,"id":id})))
+}
+
 async fn health(State(state): State<AdminState>) -> Json<Value> {
     let cfg = state.memory.get_config().await;
     let mem_dir = state.memory.resolved_memory_dir().await;
@@ -486,6 +578,7 @@ async fn health(State(state): State<AdminState>) -> Json<Value> {
         "api_version": "v1",
         "mode": state.mode,
         "control_plane": state.control.is_some(),
+        "head_only_import": state.control.is_some(),
         "state_dir": state.memory.state_dir().display().to_string(),
         "memory_data_dir": mem_dir.display().to_string(),
         "llm_enabled": cfg.llm.enabled,
@@ -496,9 +589,17 @@ async fn health(State(state): State<AdminState>) -> Json<Value> {
     }))
 }
 
-async fn rebuild_embeddings(
+async fn preview_embeddings(
     State(state): State<AdminState>,
     Json(request): Json<EmbeddingRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let preview = state.memory.preview_embeddings(request).await?;
+    Ok(Json(json!({"ok": true, "preview": preview})))
+}
+
+async fn rebuild_embeddings(
+    State(state): State<AdminState>,
+    Json(request): Json<EmbeddingPreview>,
 ) -> Result<Json<Value>, ApiError> {
     let report = state.memory.rebuild_embeddings(request).await?;
     Ok(Json(json!({"ok": true, "report": report})))
@@ -1134,6 +1235,23 @@ struct CreateProjectBody {
     location: String,
     #[serde(default)]
     snapshot: bool,
+    #[serde(default)]
+    head_only: bool,
+}
+
+async fn outstanding_imports(State(state): State<AdminState>) -> Result<Json<Value>, ApiError> {
+    Ok(Json(with_ok(
+        require_control(&state)?.outstanding_imports().await?,
+    )))
+}
+
+async fn import_project(
+    State(state): State<AdminState>,
+    Json(request): Json<crate::store::ImportRequest>,
+) -> Result<Json<Value>, ApiError> {
+    Ok(Json(with_ok(
+        require_control(&state)?.import_project(request).await?,
+    )))
 }
 
 async fn create_project(
@@ -1142,7 +1260,12 @@ async fn create_project(
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
     let control = require_control(&state)?;
     let project = control
-        .create_project(&body.name, Path::new(&body.location), body.snapshot)
+        .create_project_with_options(
+            &body.name,
+            Path::new(&body.location),
+            body.snapshot,
+            body.head_only,
+        )
         .await?;
     Ok((
         StatusCode::CREATED,
@@ -1155,6 +1278,28 @@ async fn create_project(
 
 #[derive(Clone)]
 struct Device(String);
+
+async fn snapshot_request(
+    State(state): State<AdminState>,
+    Json(request): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    if state.bearer_token.is_some() {
+        return Err(ControlError::Invalid("local_snapshots_only".into()).into());
+    }
+    let result = require_control(&state)?.snapshot_request(request).await?;
+    Ok(Json(with_ok(result)))
+}
+
+async fn secretary_request(
+    State(state): State<AdminState>,
+    Json(request): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    if state.bearer_token.is_some() {
+        return Err(ControlError::Invalid("local_secretary_only".into()).into());
+    }
+    let result = require_control(&state)?.secretary_request(request).await?;
+    Ok(Json(with_ok(result)))
+}
 
 async fn director_request(
     State(state): State<AdminState>,
@@ -1172,6 +1317,23 @@ async fn work_request(
     AxumPath(project): AxumPath<String>,
     Json(request): Json<Value>,
 ) -> Result<Json<Value>, ApiError> {
+    if request["action"] == "delivery.plan"
+        && (state.mode != "live-unix" || state.bearer_token.is_some())
+    {
+        return Err(ControlError::Invalid("delivery_plan_local_only".into()).into());
+    }
+    if matches!(
+        request["action"].as_str(),
+        Some("embedding.preview" | "embedding.rebuild")
+    ) {
+        if state.mode != "live-unix" || state.bearer_token.is_some() {
+            return Err(ControlError::Invalid("work_embedding_local_only".into()).into());
+        }
+        let result = require_control(&state)?
+            .work_embedding_request(&project, request)
+            .await?;
+        return Ok(Json(with_ok(result)));
+    }
     let result = require_control(&state)?
         .work(crate::store::WorkCommand::User { project, request })
         .await?;
@@ -1268,6 +1430,17 @@ async fn abort_project(
         "ok": true,
         "project": project,
     })))
+}
+
+async fn git_operation(
+    State(state): State<AdminState>,
+    AxumPath(name): AxumPath<String>,
+    Json(action): Json<crate::control_plane::GitAction>,
+) -> Result<Json<Value>, ApiError> {
+    let res = require_control(&state)?
+        .git_operation(&name, action)
+        .await?;
+    Ok(Json(with_ok(res)))
 }
 
 #[derive(Deserialize)]

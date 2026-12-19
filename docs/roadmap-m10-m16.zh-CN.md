@@ -1,5 +1,7 @@
 # My-Power-Agent 开发计划 · M10–M16
 
+**后续设计**　[M17–M25 路线图](roadmap-m17-m25.zh-CN.md)和[实施计划](plan-m17-m25.zh-CN.md)延续项目交接与复验机制，覆盖服务端秘书、工程快照、外部交付和升级恢复。
+
 **状态**　首轮实现与验证中，使用方法见[项目知识与交接](project-knowledge.zh-CN.md)。设计基于 `develop` 的 `fcbe012`（PR #8）。现有能力见[工单使用指南](workflows.md)和 [M4–M9](roadmap.zh-CN.md)。本文的接口、状态名和默认策略均为拟议设计。
 
 这轮开发要通过两项端到端验收。

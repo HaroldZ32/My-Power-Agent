@@ -54,6 +54,11 @@ fn read_positive_u64_env(keys: &[&str]) -> Option<u64> {
 }
 
 impl WatchdogConfig {
+    pub(crate) fn recovery_delay(&self, attempt: u32) -> Duration {
+        let shift = attempt.saturating_sub(1).min(10);
+        self.base_backoff.saturating_mul(1u32 << shift)
+    }
+
     pub fn from_env() -> Self {
         let mut cfg = Self::default();
         if let Some(ms) = read_positive_u64_env(&["MPA_WATCHDOG_TICK_MS", "MPA_WATCHDOG_POLL_MS"]) {
@@ -956,8 +961,7 @@ impl Watchdog {
     }
 
     fn backoff_duration(&self, attempt: u32) -> Duration {
-        let shift = attempt.saturating_sub(1).min(10);
-        self.config.base_backoff.saturating_mul(1u32 << shift)
+        self.config.recovery_delay(attempt)
     }
 
     fn spawn_captain_session_recovery(&self, cap: MonitoredCaptain, reason: String) {

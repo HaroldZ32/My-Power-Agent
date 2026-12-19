@@ -114,6 +114,8 @@ const REPO_META_TOOLS = new Set([
 
 const CHANNEL_MCP_TOOLS = new Set([
   "whoami",
+  "secretary_context",
+  "secretary_step",
   "inbox",
   "send",
   "receive",
@@ -145,6 +147,7 @@ const CHANNEL_MCP_TOOLS = new Set([
   "project_kb_search",
   "project_kb_get",
   "project_kb_history",
+  "project_snapshot",
   "project_info",
   "project_peers",
   "project_plan",

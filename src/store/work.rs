@@ -1,17 +1,55 @@
 //! Durable, opt-in work orders. All decisions run on the mailbox actor.
 //! The caller identity is supplied by the transport, never taken from JSON.
 use super::*;
+mod composition;
+mod delivery;
+mod environment;
+pub(super) use environment::initialize_environments;
+mod promotion;
+mod resolution;
+pub(super) use composition::initialize_compositions;
+pub(super) use delivery::plan::initialize_delivery_plans;
+pub(super) use delivery::{initialize_deliveries, prepare_delivery_deletion};
+pub(super) use promotion::initialize_versions;
+pub(super) use resolution::initialize_resolutions;
 mod director;
 mod issue;
 mod knowledge;
 pub(super) use knowledge::flush_index;
 mod relation;
+mod runs;
+pub(super) use runs::initialize_runs;
+mod secretary;
+mod snapshots;
+pub(super) use secretary::{
+    initialize_followups, initialize_secretary, initialize_secretary_goals, secretary_id,
+};
+pub(crate) use snapshots::record as snapshot_record;
+pub(super) use snapshots::{
+    initialize_baselines, initialize_migrations, initialize_snapshots, migration_pending,
+};
 
 #[derive(Debug, Clone)]
 pub enum WorkCommand {
+    Pause(Box<crate::storage::maintenance::Pause>),
+    Snapshot(Box<crate::snapshot::Ledger>),
+    Secretary {
+        request: Value,
+    },
+    Conversation {
+        request: Value,
+        device: Option<String>,
+    },
     CheckResident {
         agent: String,
         project: String,
+    },
+    // Internal lookup only. The memory directory key never comes from a client.
+    WorkMemory {
+        project: String,
+        instance: String,
+        agent: String,
+        runs: Vec<(String, String)>,
     },
     Director {
         request: Value,
@@ -29,6 +67,10 @@ pub enum WorkCommand {
         request: Value,
     },
     Next,
+    ObserveRun {
+        run: String,
+        update: crate::orchestrator::environment::RunUpdate,
+    },
     Stage {
         run: String,
         result: Value,
@@ -51,6 +93,8 @@ pub(super) struct Board {
     enabled: bool,
     leader: Option<String>,
     seats: BTreeMap<String, Seat>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pending_runtimes: BTreeMap<String, Seat>,
     orders: Vec<Order>,
 }
 #[derive(Clone, Serialize, Deserialize)]
@@ -74,6 +118,22 @@ struct Order {
     note: String,
     result: Option<String>,
     commit: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    write_paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    snapshot_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    snapshot_base: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    artifact_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    integration: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    resolution: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    integration_check: Option<Value>,
+    #[serde(skip)]
+    snapshot_blockers: Vec<String>,
     version: u64,
     run: Option<String>,
     #[serde(default)]
@@ -178,6 +238,9 @@ impl Board {
                 o.owner = board.leader.clone().unwrap_or_default();
             }
         }
+        if project.snapshot_id.is_some() {
+            runs::hydrate(db, project, &mut board)?;
+        }
         Ok(board)
     }
 
@@ -187,6 +250,7 @@ impl Board {
             return Ok(());
         }
         if matches!(p.status.as_str(), "aborted" | "deleted") {
+            delivery::invalidate(db, p, None)?;
             board.automatic = false;
             for order in &mut board.orders {
                 if order.run.is_none() && !matches!(order.state.as_str(), "ACCEPTED" | "CANCELLED")
@@ -201,6 +265,7 @@ impl Board {
     }
 
     fn save(&self, db: &Connection, project: &str) -> Result<()> {
+        secretary::board_changes(db, project, self)?;
         db.execute("INSERT INTO work_boards VALUES(?,?) ON CONFLICT(project) DO UPDATE SET body=excluded.body",
             params![project,json!(self).to_string()])?;
         Ok(())
@@ -251,6 +316,7 @@ impl Board {
                 b.push(format!("dependency:{id}"));
             }
         }
+        b.extend(o.snapshot_blockers.clone());
         b
     }
     // Resident Captains need a hint only when something becomes actionable.
@@ -312,11 +378,23 @@ impl Board {
             .collect::<rusqlite::Result<Vec<_>>>()?;
         let scope = knowledge::uid(db, &p.name)?;
         view["instance"] = json!(scope);
+        if p.snapshot_id.is_some() {
+            view["project_version"] = promotion::head(db, &scope)?;
+            view["deliveries"] = delivery::brief(db, &scope)?;
+            secretary::followups::annotate(db, &scope, &mut view)?;
+            delivery::plan::annotate(db, &scope, view["orders"].as_array_mut().unwrap())?;
+        }
+        if migration_pending(db, &p.name)? {
+            view["migration_paused"] = json!(true);
+        }
         if self.enabled {
             view["issues"] = json!(issue::list(db, &scope)?);
             view["relations"] = json!(relation::list(db, &scope)?);
         }
         view["active_runs"] = json!(runs);
+        if !self.pending_runtimes.is_empty() {
+            view["pending_runtimes"] = json!(self.pending_runtimes);
+        }
         Ok(view)
     }
     pub(super) fn view(&self, p: &ProjectRecord, actor: &str) -> Value {
@@ -380,7 +458,12 @@ impl Board {
         let mut ancestors = BTreeSet::new();
         for d in &deps {
             let dep = &self.orders[self.index(d)?];
-            if dep.state == "CANCELLED" || dep.parent != parent || !ancestors.insert(d.clone()) {
+            if dep.state == "CANCELLED"
+                || dep.resolution.is_some()
+                || dep.integration_check.is_some()
+                || dep.parent != parent
+                || !ancestors.insert(d.clone())
+            {
                 return invalid("invalid_dependencies");
             }
         }
@@ -408,6 +491,12 @@ impl Board {
             return conflict("unordered_task_scope");
         }
         let id = format!("WO-{}", mint_random_hex(10)?);
+        let write_paths = runs::grants(
+            r,
+            parent
+                .as_deref()
+                .and_then(|id| self.orders.iter().find(|o| o.id == id)),
+        )?;
         self.orders.push(Order {
             id: id.clone(),
             owner,
@@ -423,6 +512,14 @@ impl Board {
             note: String::new(),
             result: None,
             commit: None,
+            write_paths,
+            snapshot_id: None,
+            snapshot_base: None,
+            artifact_id: None,
+            integration: None,
+            resolution: None,
+            integration_check: None,
+            snapshot_blockers: vec![],
             version: 1,
             run: None,
             pending: false,
@@ -474,6 +571,15 @@ impl Board {
                 }
                 o.result = None;
                 o.commit = None;
+                if o.snapshot_id.is_some() {
+                    o.handover = None;
+                }
+                o.snapshot_id = None;
+                o.snapshot_base = None;
+                o.artifact_id = None;
+                if let Some(group) = &mut o.integration {
+                    group["state"] = json!("stale");
+                }
                 o.note.clear();
                 o.version += 1;
             }
@@ -494,6 +600,20 @@ impl Board {
             }
             o.version += 1;
         }
+    }
+
+    fn after_action(
+        &self,
+        db: &Connection,
+        p: &ProjectRecord,
+        actor: &str,
+        r: &Value,
+    ) -> Result<()> {
+        delivery::plan::guard(db, p, r)?;
+        if r["action"] == "accept" {
+            issue::review(db, p, &self.orders[self.index(field(r, "id")?)?], actor)?;
+        }
+        knowledge::after_action(db, p, self, r)
     }
 
     fn apply(&mut self, p: &ProjectRecord, actor: &str, r: &Value) -> Result<Value> {
@@ -600,7 +720,13 @@ impl Board {
         if !o.issues.is_empty() && matches!(op, "accept" | "answer") {
             return conflict("issue_locked");
         }
+        if op == "accept" && o.integration.as_ref().is_some_and(|g| g["kind"] == "goal") {
+            return conflict("integration_verification_required");
+        }
         if op == "revise" && manager {
+            if o.resolution.is_some() || o.integration_check.is_some() {
+                return conflict("revise_integration_source");
+            }
             return self.revise(i, r);
         }
         if matches!(o.state.as_str(), "ACCEPTED" | "CANCELLED") {
@@ -650,6 +776,12 @@ impl Board {
             "approve" if user && o.state == "READY" => o.approval = false,
             "start" if owner && o.state == "READY" => o.state = "RUNNING".into(),
             "submit" if owner && o.state == "RUNNING" => {
+                if let Some(check) = &mut o.integration_check {
+                    if !r["passed"].is_boolean() {
+                        return invalid("verification_result_required");
+                    }
+                    check["passed"] = r["passed"].clone();
+                }
                 if o.verifying.is_some() {
                     let v = &r["observed"];
                     field(v, "version")?;
@@ -690,6 +822,21 @@ impl Board {
                 o.state = "READY".into();
             }
             "accept" | "rework" if manager && !owner && o.state == "SUBMITTED" => {
+                if op == "accept"
+                    && o.integration_check
+                        .as_ref()
+                        .is_some_and(|c| c["passed"] != true)
+                {
+                    return conflict("integration_checks_failed");
+                }
+                if op == "rework" {
+                    if let Some(g) = o.integration.as_mut().filter(|g| g["kind"] == "goal") {
+                        g["state"] = json!("stale");
+                    }
+                    if let Some(check) = &mut o.integration_check {
+                        check["passed"] = Value::Null;
+                    }
+                }
                 if user {
                     wake = o.parent.clone();
                 }
@@ -706,7 +853,7 @@ impl Board {
             "reassign" if manager && o.parent.is_some() && o.state != "RUNNING" => {
                 if o.handover.is_none() {
                     o.handover = Some(
-                        json!({"author":o.owner,"progress":o.result,"commit":o.commit,"blocker":o.note,
+                        json!({"author":o.owner,"progress":o.result,"commit":o.commit,"snapshot_id":o.snapshot_id,"blocker":o.note,
                         "remaining":"Unknown. Inspect the prior workspace and verify any unsynced changes before resuming."}),
                     );
                 }
@@ -737,6 +884,67 @@ fn log(
         params![project,actor,key,req.to_string(),res.to_string(),now_ms()])?;
     Ok(())
 }
+fn replay(
+    db: &Connection,
+    project: &str,
+    actor: &str,
+    key: &str,
+    req: &Value,
+) -> Result<Option<Value>> {
+    let prior: Option<(String, String)> = db
+        .query_row(
+            "SELECT request,response FROM work_log WHERE project=? AND actor=? AND request_id=?",
+            params![project, actor, key],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((before, response)) = prior else {
+        return Ok(None);
+    };
+    check_request_match(&decode::<Value>(before)?, req)?;
+    decode(response).map(Some)
+}
+
+/// Append the public receipt inside the operation's transaction. It is an
+/// audit entry only: no approval, order state, or board version is changed.
+pub(super) fn record_receipt(
+    db: &Connection,
+    project: &str,
+    action: &str,
+    request_id: &str,
+    mut receipt: Value,
+) -> Result<Value> {
+    let id = field(&receipt, "operation_id")?;
+    let key = format!("internal:receipt-{id}");
+    let request = json!({"action":action,"request_id":request_id,"operation_id":id,
+        "digest":receipt["digest"],"project_uid":receipt["project_uid"],
+        "source_commit":receipt["source_commit"],"commit":receipt["commit"]});
+    if let Some(previous) = replay(db, project, "0", &key, &request)? {
+        return Ok(previous);
+    }
+    if action == "git.apply" {
+        // Matching commits provide context only. Approval and acceptance
+        // remain independent. Never copy private Run output.
+        let mut stmt = db.prepare(
+            "SELECT id,order_id FROM work_runs
+             WHERE project=? AND ended_ms IS NOT NULL
+             AND CASE WHEN json_valid(result) THEN json_extract(result,'$.commit') END = ?
+             ORDER BY ended_ms DESC,id LIMIT 51",
+        )?;
+        let mut matches = stmt
+            .query_map(params![project, field(&receipt, "source_commit")?], |row| {
+                Ok(json!({"run":row.get::<_,String>(0)?,"order_id":row.get::<_,String>(1)?}))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        receipt["matching_runs_truncated"] = json!(matches.len() > 50);
+        matches.truncate(50);
+        receipt["matching_runs"] = json!(matches);
+    }
+    receipt["recorded_ms"] = json!(now_ms());
+    log(db, project, "0", &key, &request, &receipt)?;
+    Ok(receipt)
+}
+
 fn changed(project: &str, value: Value) -> ControlOutcome {
     let mut out = ControlOutcome::plain(value);
     out.events.push(StoreEvent {
@@ -747,12 +955,43 @@ fn changed(project: &str, value: Value) -> ControlOutcome {
     });
     out
 }
-fn history(db: &Connection, project: &str, req: &Value) -> Result<Value> {
-    let mut stmt=db.prepare("SELECT seq,actor,request,response,created_ms FROM work_log WHERE project=? AND seq>? ORDER BY seq LIMIT 50")?;
-    let rows=stmt.query_map(params![project,req["after"].as_i64().unwrap_or(0)],|r|Ok(json!({
-        "seq":r.get::<_,i64>(0)?,"actor":r.get::<_,String>(1)?,"request":stored_json(r.get(2)?)?,
-        "response":stored_json(r.get(3)?)?,"created_ms":r.get::<_,i64>(4)?
-    })))?.collect::<rusqlite::Result<Vec<_>>>()?;
+
+enum HistoryView {
+    Admin,
+    ProposalDevice,
+}
+
+fn history(db: &Connection, project: &str, req: &Value, view: HistoryView) -> Result<Value> {
+    // Runs may include nested actions, including private delivery targets.
+    // Project the event header at the database boundary for proposal devices.
+    let sql = match view {
+        HistoryView::Admin => {
+            "SELECT seq,actor,created_ms,request,response
+            FROM work_log WHERE project=? AND seq>? ORDER BY seq LIMIT 50"
+        }
+        HistoryView::ProposalDevice => {
+            "SELECT seq,actor,created_ms,
+            json_object('action',CASE WHEN json_type(request,'$.action')='text'
+                THEN json_extract(request,'$.action') END),NULL
+            FROM work_log WHERE project=? AND seq>? ORDER BY seq LIMIT 50"
+        }
+    };
+    let mut stmt = db.prepare(sql)?;
+    let after = req["after"].as_i64().unwrap_or(0);
+    let rows = stmt
+        .query_map(params![project, after], |r| {
+            let mut event = json!({
+                "seq": r.get::<_, i64>(0)?,
+                "actor": r.get::<_, String>(1)?,
+                "created_ms": r.get::<_, i64>(2)?,
+                "request": stored_json(r.get(3)?)?
+            });
+            if let Some(response) = r.get::<_, Option<String>>(4)? {
+                event["response"] = stored_json(response)?;
+            }
+            Ok(event)
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(json!({"events":rows,"cursor":rows.last().map(|r|&r["seq"])}))
 }
 impl Store {
@@ -771,6 +1010,31 @@ impl Store {
             return invalid("agent_not_in_project");
         }
         let action = field(req, "action")?;
+        if action.starts_with("delivery.") {
+            if p.snapshot_id.is_none() || !b.enabled {
+                return invalid("requires_snapshot_project");
+            }
+            if actor != "0" {
+                return invalid("requires_user");
+            }
+            if matches!(
+                action,
+                "delivery.get"
+                    | "delivery.list"
+                    | "delivery.history"
+                    | "delivery.steps"
+                    | "delivery.baselines"
+            ) {
+                return Ok(ControlOutcome::plain(delivery::read(
+                    &tx,
+                    &knowledge::uid(&tx, project)?,
+                    req,
+                )?));
+            }
+            if field(req, "expected_instance")? != knowledge::uid(&tx, project)? {
+                return conflict("stale_project_instance");
+            }
+        }
         if action.starts_with("issue.") || action.starts_with("relation.") {
             if actor != "0" || !b.enabled {
                 return invalid("requires_work_project");
@@ -823,19 +1087,65 @@ impl Store {
             return Ok(ControlOutcome::plain(view));
         }
         if action == "history" && actor == "0" {
-            return Ok(ControlOutcome::plain(history(&tx, project, req)?));
+            return Ok(ControlOutcome::plain(history(
+                &tx,
+                project,
+                req,
+                HistoryView::Admin,
+            )?));
+        }
+        if matches!(action, "run.history" | "runtime.set") {
+            if actor != "0" {
+                return invalid("requires_user");
+            }
+            if action == "run.history" {
+                return Ok(ControlOutcome::plain(environment::history(&tx, &p, req)?));
+            }
+            if req["expected_instance"] != knowledge::uid(&tx, project)? {
+                return conflict("stale_project_instance");
+            }
+        }
+        if action == "snapshot.run" && actor == "0" {
+            return Ok(ControlOutcome::plain(runs::inspect(
+                &tx,
+                &knowledge::uid(&tx, project)?,
+                field(req, "run")?,
+            )?));
+        }
+        if action == "integration.get" && actor == "0" {
+            return Ok(ControlOutcome::plain(composition::inspect(
+                &tx,
+                &knowledge::uid(&tx, project)?,
+                field(req, "id")?,
+            )?));
+        }
+        if action.starts_with("version.") {
+            if actor != "0" || p.snapshot_id.is_none() {
+                return invalid("requires_snapshot_admin");
+            }
+            return Ok(ControlOutcome::plain(promotion::read(
+                &tx,
+                &knowledge::uid(&tx, project)?,
+                req,
+            )?));
         }
         if req.to_string().len() > 65536 {
             return invalid("request_too_large");
         }
         let key = name(req.get("request_id"), "missing_request_id")?;
+        if let Some(instance) = req.get("expected_instance") {
+            if *instance != knowledge::uid(&tx, project)? {
+                return conflict("stale_project_instance");
+            }
+        }
         if key.starts_with("internal:") {
             return invalid("reserved_request_id");
         }
-        if let Some((before,result))=tx.query_row("SELECT request,response FROM work_log WHERE project=? AND actor=? AND request_id=?",
-            params![project,actor,key],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?))).optional()?{
-            if decode::<Value>(before)?!=*req{return conflict("request_id_conflict");}
-            return Ok(ControlOutcome::plain(decode(result)?));
+        if let Some(response) = replay(&tx, project, actor, key, req)? {
+            return Ok(ControlOutcome::plain(response));
+        }
+        if matches!(action, "automatic" | "start" | "enable") && migration_pending(&tx, project)? {
+            return conflict("migration_paused");
         }
         if req["version"].as_u64() != Some(b.version) {
             return conflict("stale_work_version");
@@ -858,7 +1168,17 @@ impl Store {
             return invalid("only_leader_can_delegate");
         }
         let before = b.resident_targets(&p);
-        let mut result = if action.starts_with("knowledge.") {
+        let mut result = if action == "runtime.set" {
+            b.set_runtime(&p, req)?
+        } else if action == "delivery.plan" {
+            delivery::plan::prepare(&tx, &p, &mut b, req)?
+        } else if action == "delivery.integrate" {
+            delivery::drift::integrate(&tx, &p, &mut b, req)?
+        } else if action.starts_with("delivery.") {
+            delivery::edit(&tx, &p, &b, actor, req)?
+        } else if action == "integration.retry" && actor == "0" {
+            composition::retry(&tx, &p, &mut b, field(req, "id")?)?
+        } else if action.starts_with("knowledge.") {
             knowledge::edit(&tx, &p, &b, actor, req)?
         } else if action.starts_with("relation.") {
             relation::edit(&tx, &p, actor, req)?
@@ -867,11 +1187,27 @@ impl Store {
         } else {
             b.apply(&p, actor, req)?
         };
-        knowledge::after_action(&tx, &p, &b, req)?;
+        b.after_action(&tx, &p, actor, req)?;
+        resolution::review(&tx, &p, &mut b)?;
+        if matches!(
+            action,
+            "revise"
+                | "rework"
+                | "leader"
+                | "leave"
+                | "reassign"
+                | "cancel"
+                | "hold"
+                | "release"
+                | "approve"
+        ) {
+            composition::invalidate(&tx, &p, &mut b)?;
+        }
         if action == "revise" && issue::cyclic(&tx, &p, &b)? {
             return conflict("circular_wait");
         }
         if matches!(action, "leave" | "leader") {
+            delivery::invalidate(&tx, &p, Some(&b))?;
             tx.execute(
                 "DELETE FROM kb_seen WHERE uid=? AND owner=?",
                 params![knowledge::uid(&tx, project)?, field(req, "agent")?],
@@ -890,12 +1226,27 @@ impl Store {
 
     fn next_work(&mut self) -> Result<ControlOutcome> {
         let tx = self.db.transaction()?;
+        if crate::storage::maintenance::blocked(&tx)? {
+            return Ok(ControlOutcome::plain(Value::Null));
+        }
+        if let Some(job) = delivery::next(&tx)? {
+            tx.commit()?;
+            return Ok(job);
+        }
+        if let Some(job) = composition::next(&tx)? {
+            tx.commit()?;
+            return Ok(ControlOutcome::plain(job));
+        }
         let mut selected = None;
         let mut best = (i64::MAX, i64::MAX);
         {
             let mut stmt = tx.prepare(
-                "SELECT project FROM work_boards JOIN projects ON name=project
-                WHERE status='active' AND json_extract(body,'$.automatic') ORDER BY project",
+                "SELECT work_boards.project FROM work_boards JOIN projects ON name=work_boards.project
+                JOIN project_instances i ON i.project=work_boards.project
+                WHERE status='active' AND json_extract(body,'$.automatic')
+                AND (hub_git_path!='' OR EXISTS(SELECT 1 FROM snapshot_projects s WHERE s.uid=i.uid))
+                AND NOT EXISTS(SELECT 1 FROM snapshot_migrations m WHERE m.uid=i.uid
+                    AND m.state IN ('paused','prepared')) ORDER BY work_boards.project",
             )?;
             let mut rows = stmt.query([])?;
             while let Some(row) = rows.next()? {
@@ -904,7 +1255,11 @@ impl Store {
                     .ok_or_else(|| Error::NotFound("project_not_found".into()))?;
                 let board = Board::load(&tx, &p)?;
                 for (idx, o) in board.orders.iter().enumerate() {
-                    if o.state != "READY" || !board.blockers(o, &p).is_empty() {
+                    if o.state != "READY" {
+                        continue;
+                    }
+                    let blockers = board.blockers(o, &p);
+                    if !blockers.is_empty() && blockers != ["requires_integration"] {
                         continue;
                     }
                     if tx.query_row(
@@ -930,6 +1285,30 @@ impl Store {
         let Some((p, mut b, idx)) = selected else {
             return Ok(ControlOutcome::plain(Value::Null));
         };
+        if b.orders[idx].integration.is_some() {
+            let uid = knowledge::uid(&tx, &p.name)?;
+            if let Err(err) = composition::check_input(&tx, &uid, &b, &b.orders[idx]) {
+                if matches!(err, Error::Storage(_)) {
+                    return Err(err);
+                }
+                composition::detach(&tx, &uid, &mut b.orders[idx])?;
+                resolution::retire(&mut b)?;
+                b.version += 1;
+                b.save(&tx, &p.name)?;
+                tx.commit()?;
+                return Ok(changed(&p.name, json!({"stale":true})));
+            }
+        }
+        if p.snapshot_id.is_some()
+            && b.orders[idx].depends_on.len() > 1
+            && b.orders[idx].integration.is_none()
+        {
+            let job = composition::dependencies(&tx, &p, &mut b, idx)?;
+            b.version += 1;
+            b.save(&tx, &p.name)?;
+            tx.commit()?;
+            return Ok(changed(&p.name, job));
+        }
         let run = mint_random_hex(16)?;
         let o = &mut b.orders[idx];
         o.state = "RUNNING".into();
@@ -965,13 +1344,26 @@ impl Store {
             result["order"]["verifying"] = issue::verification(&tx, &p.name, o)?
                 .ok_or_else(|| Error::Conflict("verification_requires_coordination".into()))?;
         }
+        if p.snapshot_id.is_some() {
+            result.as_object_mut().unwrap().remove("hub");
+            result["snapshot"] = runs::claim(&tx, &p, &b, o, &run)?;
+            if b.leader(&o.owner) {
+                let uid = knowledge::uid(&tx, &p.name)?;
+                result["versions"] =
+                    promotion::read(&tx, &uid, &json!({"action":"version.list"}))?["items"].clone();
+                result["deliveries"] = delivery::brief(&tx, &uid)?;
+                secretary::followups::brief(&tx, &uid, &o.id, &mut result["order"])?;
+                delivery::plan::annotate(&tx, &uid, std::slice::from_mut(&mut result["order"]))?;
+            }
+        }
+        environment::claim(&tx, &p, &result)?;
         log(
             &tx,
             &p.name,
             &o.owner,
             &format!("internal:start-{run}"),
             &json!({"action":"start","id":o.id}),
-            &json!({"run":run,"version":b.version}),
+            &json!({"run":run,"version":b.version,"snapshot":result["snapshot"]}),
         )?;
         b.save(&tx, &p.name)?;
         tx.commit()?;
@@ -993,15 +1385,32 @@ impl Store {
         b.orders[i].run = None;
         let reply: Value = decode(raw)?;
         let mut candidate = b.clone();
+        let retired = resolution::superseded(&b, &b.orders[i])?;
+        let detached = b.orders[i]
+            .integration
+            .as_ref()
+            .is_some_and(|g| g["state"] == "stale");
+        let current = p.snapshot_id.is_none()
+            || runs::delivery_is_current(&tx, &p, &mut candidate.orders[i], run, &reply)?;
         // Pausing prevents new claims but preserves in-flight deliveries.
         let mut completion_project = p.clone();
         if p.status == "paused" {
             completion_project.status = "active".into();
         }
         tx.execute_batch("SAVEPOINT completion")?;
-        let decision = candidate
-            .complete(&tx, &completion_project, &actor, &id, &reply)
-            .and_then(|()| knowledge::capture(&tx, &p, &mut candidate.orders[i], run, &reply));
+        let decision = if detached {
+            conflict("stale_integration")
+        } else if retired && b.orders[i].integration_check.is_some() {
+            conflict("superseded_integration_check")
+        } else if retired {
+            conflict("superseded_conflict_order")
+        } else if current {
+            candidate
+                .complete(&tx, &completion_project, &actor, &id, run, &reply)
+                .and_then(|()| knowledge::capture(&tx, &p, &mut candidate.orders[i], run, &reply))
+        } else {
+            conflict("snapshot_order_changed")
+        };
         if let Err(e @ Error::Storage(_)) = decision {
             return Err(e);
         }
@@ -1015,9 +1424,14 @@ impl Store {
                 json!({"id":id,"state":b.orders[i].state})
             }
             Err(err) => {
+                if detached {
+                    composition::detach(&tx, &knowledge::uid(&tx, &project)?, &mut b.orders[i])?;
+                }
                 let o = &mut b.orders[i];
-                o.state = if matches!(p.status.as_str(), "aborted" | "deleted") {
+                o.state = if retired || matches!(p.status.as_str(), "aborted" | "deleted") {
                     "CANCELLED"
+                } else if detached {
+                    "READY"
                 } else {
                     "FAILED"
                 }
@@ -1036,8 +1450,17 @@ impl Store {
                 json!({"id":id,"error":err.code(),"state":b.orders[i].state})
             }
         };
+        if let Some(seat) = b.pending_runtimes.remove(&actor) {
+            if let Some(current) = b.seats.get_mut(&actor) {
+                *current = seat;
+                res["runtime"] = json!(current);
+            }
+        }
         b.version += 1;
         res["version"] = json!(b.version);
+        if p.snapshot_id.is_some() {
+            runs::finish(&tx, run, &mut res)?;
+        }
         b.save(&tx, &project)?;
         tx.execute(
             "UPDATE work_runs SET ended_ms=? WHERE id=?",
@@ -1064,9 +1487,50 @@ impl Store {
 
     pub(super) fn work_control(&mut self, command: WorkCommand) -> Result<ControlOutcome> {
         match command {
+            WorkCommand::Snapshot(cmd) => self.snapshot_command(*cmd),
+            WorkCommand::Secretary { request } => self.secretary(&request),
+            WorkCommand::Conversation { request, device } => {
+                self.conversation(request, device.as_deref())
+            }
             WorkCommand::CheckResident { agent, project } => {
                 check_resident(&self.db, &agent, &project)?;
                 Ok(ControlOutcome::plain(json!({})))
+            }
+            WorkCommand::WorkMemory {
+                project,
+                instance,
+                agent,
+                runs,
+            } => {
+                validate_project_name(&project)?;
+                validate_ai_agent_id(&agent)?;
+                let db = &self.db;
+                let p = Self::query_project(db, &project)?
+                    .ok_or_else(|| Error::NotFound("project_not_found".into()))?;
+                if knowledge::uid(db, &project)? != instance {
+                    return conflict("stale_project_instance");
+                }
+                let b = Board::load(db, &p)?;
+                if !b.enabled
+                    || !matches!(p.status.as_str(), "active" | "paused")
+                    || !b.seats.contains_key(&agent)
+                {
+                    return invalid("requires_current_work_seat");
+                }
+                let mut stmt = db.prepare(
+                    "SELECT EXISTS(SELECT 1 FROM work_runs WHERE id=? AND order_id=?
+                       AND project=? AND owner=? AND ended_ms IS NOT NULL)",
+                )?;
+                for (run, order) in runs {
+                    if !stmt.query_row(params![run, order, project, agent], |row| {
+                        row.get::<_, bool>(0)
+                    })? {
+                        return conflict("work_memory_run_mismatch");
+                    }
+                }
+                Ok(ControlOutcome::plain(
+                    json!({"version":b.version, "memory_key":knowledge::memory_key(db,&project)?}),
+                ))
             }
             WorkCommand::Director {
                 request,
@@ -1101,7 +1565,12 @@ impl Store {
                     &self.db, &p, &b, &actor, &r,
                 )?))
             }
+            WorkCommand::Pause(pause) => {
+                crate::storage::maintenance::begin(&mut self.db, *pause)?;
+                Ok(ControlOutcome::plain(Value::Null))
+            }
             WorkCommand::Next => self.next_work(),
+            WorkCommand::ObserveRun { run, update } => environment::observe(&self.db, &run, update),
             WorkCommand::Active { run } => {
                 let active: bool = self.db.query_row(
                     "SELECT EXISTS(SELECT 1 FROM work_runs r JOIN projects p ON p.name=r.project
@@ -1111,7 +1580,8 @@ impl Store {
                 )?;
                 Ok(ControlOutcome::plain(json!(active)))
             }
-            WorkCommand::Stage { run, result } => {
+            WorkCommand::Stage { run, mut result } => {
+                runs::sanitize(&self.db, &run, &mut result)?;
                 let staged=self.db.execute(
                     "UPDATE work_runs SET result=? WHERE id=? AND result IS NULL AND ended_ms IS NULL",
                     params![result.to_string(),run])?;
@@ -1122,6 +1592,12 @@ impl Store {
             }
             WorkCommand::Finish { run } => self.finish_work(&run),
             WorkCommand::Recover => {
+                delivery::recover(&mut self.db)?;
+                runs::interrupt(&mut self.db)?;
+                self.db.execute(
+                    "UPDATE snapshot_compositions SET state='queued' WHERE state='building'",
+                    [],
+                )?;
                 self.db.execute(
                     "UPDATE work_runs SET result=? WHERE ended_ms IS NULL AND result IS NULL",
                     [json!({"error":"interrupted; inspect workspace before retry"}).to_string()],
@@ -1137,7 +1613,7 @@ impl Store {
                         )
                     })?
                     .collect::<rusqlite::Result<Vec<_>>>()?;
-                Ok(ControlOutcome::plain(json!(rows)))
+                Ok(ControlOutcome::plain(runs::pending(&self.db, rows)?))
             }
         }
     }
@@ -1152,12 +1628,19 @@ impl Board {
         p: &ProjectRecord,
         actor: &str,
         id: &str,
+        run: &str,
         reply: &Value,
     ) -> Result<()> {
+        if p.snapshot_id.is_some() && self.leader(actor) {
+            composition::validate_reviews(db, p, self, id, run, reply)?;
+        }
         if reply.get("actions").is_some_and(|a| !a.is_array()) {
             return invalid("invalid_leader_actions");
         }
-        if let Some(actions) = reply["actions"].as_array() {
+        let planned = p.snapshot_id.is_some()
+            && self.leader(actor)
+            && delivery::plan::complete(db, p, self, actor, id, reply)?;
+        if let Some(actions) = reply["actions"].as_array().filter(|_| !planned) {
             if (!self.leader(actor)
                 && actions.iter().any(|a| {
                     !matches!(
@@ -1173,6 +1656,10 @@ impl Board {
             for a in actions {
                 let mut a = a.clone();
                 let op = field(&a, "action")?.to_owned();
+                if op == "delivery.create" && self.leader(actor) {
+                    delivery::edit(db, p, self, actor, &a)?;
+                    continue;
+                }
                 if op.starts_with("issue.") {
                     if let Some(target) = a["order"].as_str().and_then(|k| refs.get(k)) {
                         a["order"] = Value::clone(target);
@@ -1218,7 +1705,7 @@ impl Board {
                     }
                 }
                 let res = self.apply(p, actor, &a)?;
-                knowledge::after_action(db, p, self, &a)?;
+                self.after_action(db, p, actor, &a)?;
                 if op == "revise" && issue::cyclic(db, p, self)? {
                     return conflict("circular_wait");
                 }
@@ -1252,11 +1739,26 @@ impl Board {
         let mut r = reply.clone();
         r["id"] = json!(id);
         self.apply(p, actor, &r)?;
+        resolution::review(db, p, self)?;
+        if reply["actions"].as_array().is_some_and(|actions| {
+            actions.iter().any(|a| {
+                matches!(
+                    a["action"].as_str(),
+                    Some("revise" | "reassign" | "cancel" | "hold" | "release")
+                )
+            })
+        }) {
+            composition::invalidate(db, p, self)?;
+        }
+        composition::complete(db, p, self, actor, id, reply)?;
         Ok(())
     }
 }
 
 pub(super) fn check_resident(db: &Connection, agent: &str, project: &str) -> Result<()> {
+    if migration_pending(db, project)? {
+        return conflict("migration_paused");
+    }
     if has_seat(db,agent)? || db.query_row(
         "SELECT EXISTS(SELECT 1 FROM work_boards WHERE project=? AND json_extract(body,'$.enabled'))",
         [project], |r|r.get::<_,bool>(0))? {

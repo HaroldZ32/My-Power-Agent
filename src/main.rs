@@ -11,15 +11,15 @@ use agent_channel::memory::service::{is_memory_op, MemoryService};
 use agent_channel::orchestrator::exec::{
     prepare_exec_unix_listener, serve_exec_connection, ControlPlaneExecHook, ExecManager,
 };
-use agent_channel::orchestrator::{GitSyncAction, ManagedPaths, OrchestratorState};
+use agent_channel::orchestrator::{GitSyncAction, OrchestratorState};
+use agent_channel::storage::{StorageGuard, FORMAT};
 use agent_channel::store::{sha256_bytes, Error, Store, Wake};
 use agent_channel::tui::{run_tui, TuiOptions};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::io::{self, BufRead, Write};
-use std::os::fd::AsRawFd;
-use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
 use std::os::unix::net::UnixStream as BlockingStream;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock as StdRwLock};
@@ -77,7 +77,9 @@ fn worker(
                         WorkerReply::Channel(failure(&code))
                     }
                     Err(Error::Storage(error)) => {
-                        eprintln!("mailbox storage error: {error}");
+                        // A launcher may close its pipe after reading the startup line.
+                        // Logging must never terminate the shared database worker.
+                        let _ = writeln!(io::stderr().lock(), "mailbox storage error: {error}");
                         WorkerReply::Channel(failure("storage_error"))
                     }
                 }
@@ -94,7 +96,7 @@ fn worker(
                 }
                 Err(err) => {
                     if matches!(err, Error::Storage(_)) {
-                        eprintln!("control plane storage error: {err}");
+                        let _ = writeln!(io::stderr().lock(), "control plane storage error: {err}");
                     }
                     WorkerReply::Control(Err(err))
                 }
@@ -162,6 +164,23 @@ impl Channel {
             if let Some(mut response) = self
                 .control
                 .scoped_run_call(agent, &provided_digest, &request)
+                .await
+            {
+                if response["ok"] != false {
+                    response["ok"] = json!(true);
+                }
+                return response;
+            }
+        }
+        // An already claimed Run keeps only its existing scoped capability
+        // until it returns its evidence. Resident clients may not start work.
+        if self.memory.draining() {
+            return failure("maintenance_active");
+        }
+        if !authorized {
+            if let Some(mut response) = self
+                .control
+                .scoped_service_call(agent, &provided_digest, &request)
                 .await
             {
                 if response["ok"] != false {
@@ -376,6 +395,7 @@ impl Channel {
             },
             Err(_) => return failure("storage_error"),
         };
+        let mut drain = self.memory.maintenance();
         let request = Arc::new(request);
         let deadline = tokio::time::Instant::now() + Duration::from_millis(wait);
         loop {
@@ -412,29 +432,35 @@ impl Channel {
             if !pending || tokio::time::Instant::now() >= deadline {
                 return value;
             }
-            match tokio::time::timeout_at(deadline, changes.changed()).await {
-                Ok(Ok(())) => {}
-                Ok(Err(_)) => return failure("unauthorized"),
-                Err(_) => return value,
+            if *drain.borrow() {
+                return value;
+            }
+            tokio::select! {
+                _=drain.changed()=>return value,
+                _=tokio::time::sleep_until(deadline)=>return value,
+                result=changes.changed()=>if result.is_err(){return failure("unauthorized");}
             }
         }
     }
 
-    async fn handle(&self, stream: UnixStream) -> io::Result<()> {
+    async fn handle(
+        &self,
+        stream: UnixStream,
+        mut shutdown: watch::Receiver<bool>,
+    ) -> io::Result<()> {
         let (read, mut write) = stream.into_split();
         let mut reader = BufReader::new(read);
         let mut frame = Vec::new();
         loop {
             frame.clear();
             let mut limited = (&mut reader).take((FRAME + 1) as u64);
-            let size = match tokio::time::timeout(
-                Duration::from_secs(75),
-                limited.read_until(b'\n', &mut frame),
-            )
-            .await
-            {
-                Ok(result) => result?,
-                Err(_) => return Ok(()),
+            if *shutdown.borrow() {
+                return Ok(());
+            }
+            let size = tokio::select! {
+                _=shutdown.changed()=>return Ok(()),
+                _=tokio::time::sleep(Duration::from_secs(75))=>return Ok(()),
+                n=limited.read_until(b'\n',&mut frame)=>n?,
             };
             if size == 0 {
                 return Ok(());
@@ -494,29 +520,10 @@ async fn serve(
         Some(path) => parse_roster(path)?,
         None => BTreeMap::new(),
     };
-    fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(directory)?;
-    let metadata = fs::symlink_metadata(directory)?;
-    if !metadata.is_dir()
-        || metadata.mode() & 0o077 != 0
-        || metadata.uid() != unsafe { libc::geteuid() }
-    {
-        return Err(
-            "state directory must be owned by the current user and private (chmod 700)".into(),
-        );
-    }
+    let mut storage =
+        StorageGuard::start(directory, data_dir.as_deref(), memory_dir.as_deref(), true)?;
 
-    let lock = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(directory.join("channel.lock"))?;
-    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-        return Err(io::Error::last_os_error().into());
-    }
-
+    storage.require_launch(!static_roster.is_empty())?;
     let path = directory.join("channel.sock");
     match fs::symlink_metadata(&path) {
         Ok(metadata) if metadata.file_type().is_socket() => fs::remove_file(&path)?,
@@ -536,7 +543,12 @@ async fn serve(
         auth_map.entry(id).or_insert(digest);
     }
     let roster_ids: BTreeSet<String> = auth_map.keys().cloned().collect();
-    let memory = MemoryService::open(directory, memory_dir, roster_ids.clone())?;
+    let memory = MemoryService::open_guarded(
+        directory,
+        memory_dir,
+        roster_ids.clone(),
+        Some(&mut storage),
+    )?;
     let (admin_unix_listener, admin_sock_path) = prepare_admin_unix_listener(directory)?;
     let (exec_unix_listener, exec_sock_path) = prepare_exec_unix_listener(directory)?;
     let admin_http_binding = match admin_http {
@@ -561,10 +573,7 @@ async fn serve(
             .collect(),
     ));
     let event_bus = EventBus::new(4096);
-    let orchestrator = Arc::new(OrchestratorState::new(ManagedPaths::resolve(
-        directory,
-        data_dir.as_deref(),
-    )));
+    let orchestrator = Arc::new(OrchestratorState::for_daemon(&storage));
     let pid_path = directory.join("daemon.pid");
     {
         let mut pid_file = OpenOptions::new()
@@ -604,19 +613,31 @@ async fn serve(
     ))));
 
     let (admin_shutdown_tx, admin_shutdown_rx) = watch::channel(false);
+    let snapshot_notice = match control_plane.recover_snapshots().await? {
+        0 => String::new(),
+        n => format!(", snapshot_attention={n}"),
+    };
+    control_plane.recover_secretary().await?;
     control_plane.attach_exec_manager(exec_manager.clone());
-    control_plane.start_runtime(admin_shutdown_rx.clone());
+    let mut maintenance = memory.maintenance();
+    let (background_tx, background_rx) = watch::channel(false);
+    control_plane.start_runtime(background_rx.clone());
     let manager_watch = {
         let cp = control_plane.clone();
-        let stop = admin_shutdown_rx.clone();
+        let stop = background_rx.clone();
         tokio::spawn(async move { cp.manager_watch(stop).await })
     };
-    let work_task = {
+    let secretary_watch = {
+        let cp = control_plane.clone();
+        let stop = background_rx.clone();
+        tokio::spawn(async move { cp.secretary_watch(stop).await })
+    };
+    let mut work_task = {
         let cp = control_plane.clone();
         let stop = admin_shutdown_rx.clone();
         tokio::spawn(async move { cp.run_work_scheduler(stop).await })
     };
-    let scheduler_task = memory.spawn_scheduler(admin_shutdown_rx.clone());
+    let scheduler_task = memory.spawn_scheduler(background_rx.clone());
     let admin_unix_task = {
         let mem = memory.clone();
         let cp = control_plane.clone();
@@ -644,7 +665,7 @@ async fn serve(
     let resolved_mem_dir = memory.resolved_memory_dir().await;
     if let Some((_, ref bound_addr)) = admin_http_task {
         eprintln!(
-            "Listening on {} (admin_sock={}, exec_sock={}, memory_dir={}, admin_http=http://{bound_addr}, admin_token={})",
+            "Listening on {} (admin_sock={}, exec_sock={}, memory_dir={}, admin_http=http://{bound_addr}, admin_token={}{snapshot_notice})",
             path.display(),
             admin_sock_path.display(),
             exec_sock_path.display(),
@@ -653,15 +674,26 @@ async fn serve(
         );
     } else {
         eprintln!(
-            "Listening on {} (admin_sock={}, exec_sock={}, memory_dir={})",
+            "Listening on {} (admin_sock={}, exec_sock={}, memory_dir={}{snapshot_notice})",
             path.display(),
             admin_sock_path.display(),
             exec_sock_path.display(),
             resolved_mem_dir.display()
         );
     }
+    let mut draining = false;
+    let mut drained = false;
     let result = loop {
         tokio::select! {
+            _ = maintenance.changed(), if !draining => {
+                draining=true;
+                background_tx.send_replace(true);
+                control_plane.stop_secretary();
+            }
+            joined=&mut work_task, if draining=>{
+                drained=true;
+                break joined.map_err(io::Error::other);
+            }
             _ = interrupt.recv() => break Ok(()),
             _ = terminate.recv() => break Ok(()),
             _ = clients.join_next(), if !clients.is_empty() => {}
@@ -670,9 +702,10 @@ async fn serve(
                 Ok((stream, _)) => {
                     if let Ok(permit) = limit.clone().try_acquire_owned() {
                         let channel = channel.clone();
+                        let shutdown=admin_shutdown_rx.clone();
                         clients.spawn(async move {
                             let _permit = permit;
-                            let _ = channel.handle(stream).await;
+                            let _ = channel.handle(stream,shutdown).await;
                         });
                     } else {
                         let _ = stream.try_write(b"{\"ok\":false,\"error\":\"busy\"}\n");
@@ -682,9 +715,11 @@ async fn serve(
             },
             accepted = exec_unix_listener.accept() => match accepted {
                 Ok((stream, _)) => {
-                    if let Ok(permit) = limit.clone().try_acquire_owned() {
+                    if memory.draining() {
+                        let _=stream.try_write(b"{\"ok\":false,\"error\":\"maintenance_active\"}\n");
+                    } else if let Ok(permit) = limit.clone().try_acquire_owned() {
                         let mgr = exec_manager.clone();
-                        let rx = admin_shutdown_rx.clone();
+                        let rx = background_rx.clone();
                         exec_clients.spawn(async move {
                             let _permit = permit;
                             let _ = serve_exec_connection(stream, mgr, rx).await;
@@ -697,18 +732,40 @@ async fn serve(
             }
         }
     };
+    background_tx.send_replace(true);
     let _ = admin_shutdown_tx.send(true);
+    control_plane.stop_secretary();
     drop(listener);
     drop(exec_unix_listener);
     exec_manager.shutdown_all().await;
-    clients.shutdown().await;
-    exec_clients.shutdown().await;
-    let _ = manager_watch.await;
-    let _ = work_task.await;
-    let _ = scheduler_task.await;
-    let _ = admin_unix_task.await;
+    if drained {
+        while let Some(joined) = clients.join_next().await {
+            joined?;
+        }
+        while let Some(joined) = exec_clients.join_next().await {
+            joined?;
+        }
+    } else {
+        clients.shutdown().await;
+        exec_clients.shutdown().await;
+        let _ = work_task.await;
+    }
+    for task in [
+        manager_watch,
+        secretary_watch,
+        scheduler_task,
+        admin_unix_task,
+    ] {
+        let joined = task.await;
+        if drained {
+            joined?;
+        }
+    }
     if let Some((task, _)) = admin_http_task {
-        let _ = task.await;
+        let joined = task.await;
+        if drained {
+            joined?;
+        }
     }
     control_plane.shutdown_runtime().await;
     drop(exec_manager);
@@ -722,6 +779,10 @@ async fn serve(
     let _ = fs::remove_file(&exec_sock_path);
     fs::remove_file(path)?;
     result?;
+    if drained {
+        memory.flush_for_maintenance().await?;
+        storage.finish_pause(&memory.resolved_memory_dir().await)?;
+    }
     Ok(())
 }
 
@@ -730,7 +791,9 @@ async fn admin_serve(
     listen: &str,
     memory_dir: Option<PathBuf>,
 ) -> MainResult<()> {
-    let memory = MemoryService::open(directory, memory_dir, BTreeSet::new())?;
+    let mut storage = StorageGuard::start(directory, None, memory_dir.as_deref(), false)?;
+    let memory =
+        MemoryService::open_guarded(directory, memory_dir, BTreeSet::new(), Some(&mut storage))?;
     let (unix_listener, unix_path) = prepare_admin_unix_listener(directory)?;
     let token = load_or_create_admin_token(directory)?;
     let tcp_listener = TcpListener::bind(listen).await?;
@@ -820,6 +883,26 @@ async fn run() -> MainResult<bool> {
         directory = args.next().ok_or("missing --state-dir path")?.into();
     }
     match args.next().as_deref() {
+        Some(mode @ ("storage-check" | "storage-migrate")) => {
+            let mut data = None;
+            let mut memory = None;
+            while let Some(flag) = args.next() {
+                let target = match flag.as_str() {
+                    "--memory-dir" => &mut memory,
+                    "--data-dir" => &mut data,
+                    _ => return Err(format!("unknown option: {flag}").into()),
+                };
+                *target = Some(PathBuf::from(args.next().ok_or("missing storage path")?));
+            }
+            let report = StorageGuard::offline(
+                &directory,
+                data.as_deref(),
+                memory.as_deref(),
+                mode == "storage-migrate",
+            )?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+            Ok(true)
+        }
         Some("serve") => {
             let mut roster = None;
             let mut capacity = 256;
@@ -828,6 +911,16 @@ async fn run() -> MainResult<bool> {
             let mut data_dir = None;
             while let Some(flag) = args.next() {
                 match flag.as_str() {
+                    "--require-storage-format" => {
+                        if args
+                            .next()
+                            .ok_or("missing storage version")?
+                            .parse::<i64>()?
+                            != FORMAT
+                        {
+                            return Err("incompatible_storage_client".into());
+                        }
+                    }
                     "--roster" => roster = args.next().map(PathBuf::from),
                     "--capacity" => capacity = args.next().ok_or("missing capacity")?.parse()?,
                     "--admin-http" => {
@@ -936,7 +1029,7 @@ async fn run() -> MainResult<bool> {
             call(&directory, &request)
         }
         Some("--help" | "-h") | None => {
-            println!("agent-channel [--state-dir DIR] serve [--roster FILE] [--capacity N] [--memory-dir DIR] [--data-dir DIR] [--admin-http 127.0.0.1:PORT]\nagent-channel [--state-dir DIR] admin-serve [--listen 127.0.0.1:PORT] [--memory-dir DIR]\nagent-channel [--state-dir DIR] tui [--memory-dir DIR] [--endpoint URL] [--token TOKEN] [--check]\nagent-channel [--state-dir DIR] call JSON|-\nagent-channel [--state-dir DIR] mcp\nagent-channel [--state-dir DIR] exec-mcp\nagent-channel fs-read-mcp --root DIR");
+            println!("agent-channel [--state-dir DIR] storage-check|storage-migrate [--data-dir DIR] [--memory-dir DIR]\nagent-channel [--state-dir DIR] serve [--roster FILE] [--capacity N] [--memory-dir DIR] [--data-dir DIR] [--admin-http 127.0.0.1:PORT]\nagent-channel [--state-dir DIR] admin-serve [--listen 127.0.0.1:PORT] [--memory-dir DIR]\nagent-channel [--state-dir DIR] tui [--memory-dir DIR] [--endpoint URL] [--token TOKEN] [--check]\nagent-channel [--state-dir DIR] call JSON|-\nagent-channel [--state-dir DIR] mcp\nagent-channel [--state-dir DIR] exec-mcp\nagent-channel fs-read-mcp --root DIR");
             Ok(true)
         }
         Some(command) => Err(format!("unknown command: {command}").into()),

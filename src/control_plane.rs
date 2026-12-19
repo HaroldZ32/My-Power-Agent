@@ -1,18 +1,21 @@
+mod git_operations;
+mod project_imports;
 use crate::memory::config::ensure_private_dir;
 use crate::memory::service::{FireSummary, HireContextSummary, MemoryService};
 use crate::memory::store::MemoryError;
 use crate::orchestrator::{
-    apply_hub_branch_to_origin, check_agent_fire_git_safety, clone_agent_workspace,
-    ensure_harness_binary_available, ensure_project_git_ready, git_workspace_status, init_bare_hub,
-    repo_git_log, repo_git_status, repo_tree, sync_agent_with_hub, validate_git_branch_name,
-    GitDetailedStatus, GitSyncAction, GitSyncResult, HarnessKind, HireLaunchContext, ManagedPaths,
-    OrchestratorState,
+    check_agent_fire_git_safety, clone_agent_workspace, clone_hub, ensure_harness_binary_available,
+    ensure_project_git_ready, git_workspace_status, repo_git_log, repo_git_status, repo_tree,
+    sync_agent_with_hub, validate_git_branch_name, GitDetailedStatus, GitSyncAction, GitSyncResult,
+    HarnessKind, HireLaunchContext, ManagedPaths, OrchestratorState, GIT_APPLY_GUIDANCE,
+    GIT_APPLY_TARGET_REQUIRED,
 };
 use crate::store::{
     mint_random_hex, sha256_bytes, validate_ai_agent_id, validate_project_name, AgentRecord,
     ControlCommand, Error as StoreError, ExecJobRecord, FireGuardStatus, GitGrantRecord,
     HumanQuestionRecord, ProjectRecord, StoreEvent, SubagentRecord,
 };
+pub use git_operations::GitAction;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -117,6 +120,22 @@ pub enum ControlError {
 impl fmt::Display for ControlError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Conflict(code) if code == GIT_APPLY_TARGET_REQUIRED => {
+                f.write_str(GIT_APPLY_GUIDANCE)
+            }
+            Self::Conflict(code)
+                if matches!(
+                    code.as_str(),
+                    "git_target_checked_out"
+                        | "git_merge_conflict"
+                        | "git_merge_unavailable"
+                        | "git_target_exists"
+                        | "git_target_changed"
+                        | "git_target_missing"
+                ) =>
+            {
+                write!(f,"{code}. Review the new baseline or request a new delivery branch with --target-ref refs/heads/delivery/NAME and omit --merge.")
+            }
             Self::Invalid(msg)
             | Self::Conflict(msg)
             | Self::NotFound(msg)
@@ -214,9 +233,12 @@ pub struct ControlPlaneHandle {
     memory: MemoryService,
     orchestrator: Arc<OrchestratorState>,
     pub(crate) secretary_lock: Arc<Mutex<()>>,
+    pub(crate) services: crate::secretary::Services,
     pub(crate) manager_lock: Arc<Mutex<()>>,
     pub(crate) run_tokens: Arc<tokio::sync::RwLock<BTreeMap<TokenDigest, Value>>>,
-    lifecycle_lock: Arc<Mutex<()>>,
+    pub(crate) lifecycle_lock: Arc<Mutex<()>>,
+    pub(crate) snapshot_lock: Arc<tokio::sync::RwLock<()>>,
+    pub(crate) git_publications: Arc<crate::delivery::GitLocks>,
 }
 
 impl ControlPlaneHandle {
@@ -238,9 +260,13 @@ impl ControlPlaneHandle {
             memory,
             orchestrator,
             secretary_lock: Default::default(),
+            services: Default::default(),
             manager_lock: Default::default(),
             run_tokens: Default::default(),
             lifecycle_lock: Arc::new(Mutex::new(())),
+            // Bound simultaneous restore workers and their scratch space.
+            snapshot_lock: Arc::new(tokio::sync::RwLock::with_max_readers((), 4)),
+            git_publications: Default::default(),
         };
         handle
             .orchestrator
@@ -574,14 +600,36 @@ impl ControlPlaneHandle {
         location: &Path,
         snapshot: bool,
     ) -> Result<ProjectRecord, ControlError> {
+        self.create_project_with_options(name, location, snapshot, false)
+            .await
+    }
+
+    pub(crate) async fn create_project_with_options(
+        &self,
+        name: &str,
+        location: &Path,
+        snapshot: bool,
+        head_only: bool,
+    ) -> Result<ProjectRecord, ControlError> {
         let _guard = self.lifecycle_lock.lock().await;
-        validate_project_name(name)?;
-        match self.get_project(name).await {
-            Ok(_) => return Err(ControlError::Conflict("project_already_exists".into())),
-            Err(ControlError::NotFound(_)) => {}
-            Err(e) => return Err(e),
+        self.check_project_available(name, location).await?;
+        if head_only {
+            if snapshot || !location.is_absolute() || !location.join(".git").exists() {
+                return Err(ControlError::Invalid(
+                    "head_only requires an absolute repository root and excludes snapshot".into(),
+                ));
+            }
+            let head = crate::orchestrator::git::run_git(
+                &["rev-parse", "--verify", "HEAD^{commit}"],
+                Some(location),
+            )
+            .map_err(ControlError::Conflict)?;
+            if !head.status.success() {
+                return Err(ControlError::Conflict("missing HEAD commit".into()));
+            }
+        } else {
+            ensure_project_git_ready(location, snapshot).map_err(ControlError::Conflict)?;
         }
-        ensure_project_git_ready(location, snapshot).map_err(ControlError::Conflict)?;
         let ws_root = self
             .orchestrator
             .paths
@@ -593,7 +641,7 @@ impl ControlPlaneHandle {
             .paths
             .hub_git_dir(name)
             .map_err(ControlError::Invalid)?;
-        init_bare_hub(location, &hub_git).map_err(ControlError::Internal)?;
+        clone_hub(location, &hub_git, head_only).map_err(ControlError::Internal)?;
 
         let canonical_loc = fs::canonicalize(location).unwrap_or_else(|_| location.to_path_buf());
         let val = match self
@@ -626,13 +674,34 @@ impl ControlPlaneHandle {
             .map_err(|e| ControlError::Internal(format!("invalid project record: {e}")))
     }
 
+    pub(crate) async fn snapshot_ledger(
+        &self,
+        ledger: crate::snapshot::Ledger,
+    ) -> Result<Value, ControlError> {
+        self.send_control(ControlCommand::Work(crate::store::WorkCommand::Snapshot(
+            Box::new(ledger),
+        )))
+        .await
+    }
+
     pub async fn work(&self, command: crate::store::WorkCommand) -> Result<Value, ControlError> {
         use crate::store::WorkCommand;
+        if let WorkCommand::User { project, request } = &command {
+            if crate::delivery::handled(request) {
+                return self.delivery_request(project, request).await;
+            }
+            if matches!(
+                request["action"].as_str(),
+                Some("version.promote" | "version.restore")
+            ) {
+                return self.update_version(project, request).await;
+            }
+        }
         // Serialize changes to seats with workspace creation during resident hire.
         let edits_seats = match &command {
             WorkCommand::User { request, .. } => matches!(
                 request["action"].as_str(),
-                Some("enable" | "join" | "leave" | "leader")
+                Some("enable" | "join" | "leave" | "leader" | "runtime.set")
             ),
             WorkCommand::Director { request, .. } => {
                 matches!(request["action"].as_str(), Some("appoint" | "dismiss"))
@@ -755,11 +824,14 @@ impl ControlPlaneHandle {
         force: bool,
     ) -> Result<Value, ControlError> {
         let _guard = self.lifecycle_lock.lock().await;
+        let _snapshots = self.snapshot_lock.write().await;
         validate_project_name(project_name)?;
         let proj = self.get_project(project_name).await?;
         if !proj.members.is_empty() && !force {
             return Err(ControlError::Conflict("project_has_active_members".into()));
         }
+        self.git_record(project_name, crate::store::GitCommand::CheckDeletion)
+            .await?;
         if force && !proj.members.is_empty() {
             for member in &proj.members {
                 let _ = self.revoke_session_nonces(&member.agent_id).await;
@@ -782,7 +854,9 @@ impl ControlPlaneHandle {
             .paths
             .project_workspace_root(project_name)
             .map_err(ControlError::Invalid)?;
-        if ws_root.exists() {
+        // Snapshot-native projects never claimed a name-based Hub. A
+        // directory placed there afterwards does not belong to this UID.
+        if !proj.hub_git_path.is_empty() && ws_root.exists() {
             fs::remove_dir_all(&ws_root).map_err(|e| {
                 ControlError::Internal(format!(
                     "failed to remove project workspace '{}': {e}",
@@ -826,6 +900,11 @@ impl ControlPlaneHandle {
             )));
         }
         let proj = self.get_project(&req.project_name).await?;
+        if proj.snapshot_id.is_some() {
+            return Err(ControlError::Conflict(
+                "snapshot_requires_on_demand_team".into(),
+            ));
+        }
         if proj.status == "deleted" || proj.status == "aborted" {
             return Err(ControlError::Conflict("project_not_hireable".into()));
         }
@@ -1346,6 +1425,12 @@ impl ControlPlaneHandle {
         role: Option<&str>,
         harness: Option<&str>,
     ) -> Result<Value, ControlError> {
+        if let Some(result) = self
+            .services
+            .verify(nonce, agent_id, project_name, role, harness)
+        {
+            return result;
+        }
         self.send_control(ControlCommand::VerifyAndConsumeNonce {
             nonce: nonce.to_owned(),
             agent_id: agent_id.map(str::to_owned),
@@ -1472,36 +1557,8 @@ impl ControlPlaneHandle {
         if check["allowed"].as_bool() != Some(true) {
             return Err(ControlError::Conflict("git_grant_required".into()));
         }
-        let hub_git = PathBuf::from(&proj.hub_git_path);
-        let location = PathBuf::from(&proj.location);
-        let branch_owned = branch.to_owned();
-        tokio::task::spawn_blocking(move || {
-            apply_hub_branch_to_origin(&hub_git, &location, &branch_owned)
-        })
-        .await
-        .map_err(|e| ControlError::Internal(format!("git apply task failed: {e}")))?
-        .map_err(ControlError::Conflict)?;
-
-        let consumed = self
-            .consume_git_grant(project_name, "merge_to_origin", Some(branch))
-            .await?;
-        self.event_bus.publish(
-            project_name,
-            "git_branch_applied",
-            None,
-            json!({
-                "branch": branch,
-                "location": proj.location,
-                "grant": consumed["grant"],
-            }),
-        );
-        Ok(json!({
-            "applied": true,
-            "project_name": project_name,
-            "branch": branch,
-            "location": proj.location,
-            "grant": consumed["grant"],
-        }))
+        // A legacy grant authorizes no specific target. Leave it unused.
+        Err(ControlError::Conflict(GIT_APPLY_TARGET_REQUIRED.into()))
     }
 
     pub async fn mpa_git_status(&self, agent_id: &str) -> Result<MpaGitStatusReport, ControlError> {

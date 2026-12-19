@@ -1,7 +1,13 @@
+mod git_operations;
+mod project_imports;
+pub use git_operations::GitCommand;
+pub use project_imports::{ImportCommand, ImportRequest};
 mod plan;
 mod work;
+pub(crate) use work::snapshot_record;
 pub use work::WorkCommand;
 mod queue;
+use crate::storage::database::{self, Kind};
 pub use queue::{WorkOrder, WorkQueue, WorkStatus};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -75,6 +81,22 @@ pub fn validate_ai_agent_id(id: &str) -> Result<()> {
 pub fn validate_project_name(name: &str) -> Result<()> {
     if crate::orchestrator::validate_project_segment(name).is_err() {
         return invalid("invalid_project_name");
+    }
+    Ok(())
+}
+
+// Existing work orders and proposals compare their JSON, while bound
+// operations persist a digest of the normalized parameters.
+fn check_request_match<T: PartialEq + ?Sized>(saved: &T, request: &T) -> Result<()> {
+    if saved != request {
+        return conflict("request_id_conflict");
+    }
+    Ok(())
+}
+
+fn validate_request_id(request: &str) -> Result<()> {
+    if request.trim().is_empty() || request.len() > 128 || request.chars().any(char::is_control) {
+        return invalid("invalid_request_id");
     }
     Ok(())
 }
@@ -187,6 +209,8 @@ pub struct ProjectRecord {
     pub name: String,
     pub location: String,
     pub hub_git_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_id: Option<String>,
     pub status: String,
     pub leader_id: Option<String>,
     pub members: Vec<ProjectMemberRecord>,
@@ -308,6 +332,11 @@ impl ControlOutcome {
 
 #[derive(Debug, Clone)]
 pub enum ControlCommand {
+    ProjectImport(ImportCommand),
+    GitOperation {
+        project: String,
+        command: GitCommand,
+    },
     SpawnAgent {
         id: String,
         name: String,
@@ -603,6 +632,7 @@ impl Store {
         mut roster: BTreeSet<String>,
     ) -> rusqlite::Result<Self> {
         let mut db = Connection::open(path)?;
+        database::before_write(&db, Kind::Mailbox)?;
         db.busy_timeout(std::time::Duration::from_secs(5))?;
         db.execute_batch(
             "PRAGMA journal_mode=WAL;
@@ -891,6 +921,24 @@ impl Store {
 
         work::initialize(&db)?;
         queue::initialize(&mut db)?;
+        database::finish(&db, Kind::Mailbox)?;
+        git_operations::initialize(&mut db)?;
+        project_imports::initialize(&mut db)?;
+        work::initialize_secretary(&mut db, &roster)?;
+        work::initialize_snapshots(&mut db)?;
+        work::initialize_baselines(&mut db)?;
+        work::initialize_migrations(&mut db)?;
+        work::initialize_runs(&mut db)?;
+        work::initialize_compositions(&mut db)?;
+        work::initialize_resolutions(&mut db)?;
+        work::initialize_versions(&mut db)?;
+        work::initialize_deliveries(&mut db)?;
+        crate::storage::maintenance::initialize(&mut db)?;
+        crate::storage::restore::handover::initialize(&mut db)?;
+        work::initialize_environments(&mut db)?;
+        work::initialize_secretary_goals(&mut db)?;
+        work::initialize_followups(&mut db)?;
+        work::initialize_delivery_plans(&mut db)?;
         Ok(Self {
             db,
             capacity,
@@ -2220,6 +2268,12 @@ impl Store {
 
     pub fn execute_control(&mut self, cmd: ControlCommand) -> Result<ControlOutcome> {
         match cmd {
+            ControlCommand::ProjectImport(command) => {
+                project_imports::execute(&mut self.db, command)
+            }
+            ControlCommand::GitOperation { project, command } => {
+                git_operations::execute(&mut self.db, project, command)
+            }
             ControlCommand::SpawnAgent {
                 id,
                 name,
@@ -2227,6 +2281,9 @@ impl Store {
                 credentials_path,
             } => {
                 validate_ai_agent_id(&id)?;
+                if work::secretary_id(&self.db)? == id {
+                    return conflict("reserved_secretary_identity");
+                }
                 if name.trim().is_empty() || name.len() > 128 {
                     return invalid("invalid_agent_name");
                 }
@@ -2518,35 +2575,11 @@ impl Store {
                 location,
                 hub_git_path,
             } => {
-                validate_project_name(&name)?;
-                let now = now_ms();
                 let tx = self.db.transaction()?;
-                let exists: bool = tx.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM projects WHERE name = ?1)",
-                    [&name],
-                    |r| r.get(0),
-                )?;
-                if exists {
-                    return conflict("project_already_exists");
-                }
-                tx.execute(
-                    "INSERT INTO projects(name, location, hub_git_path, status, created_ms, updated_ms)
-                     VALUES (?1, ?2, ?3, 'active', ?4, ?4)",
-                    params![name, location, hub_git_path, now],
-                )?;
-                let proj = Self::query_project(&tx, &name)?
-                    .ok_or_else(|| Error::NotFound("project_not_found".into()))?;
+                project_imports::available(&tx, &name, &location)?;
+                let out = project_imports::insert_project(&tx, &name, &location, &hub_git_path)?;
                 tx.commit()?;
-                Ok(ControlOutcome {
-                    value: serde_json::to_value(&proj).unwrap_or(Value::Null),
-                    wake: None,
-                    events: vec![StoreEvent {
-                        project_name: name,
-                        kind: "project_created".into(),
-                        agent_id: None,
-                        payload: json!({ "location": location }),
-                    }],
-                })
+                Ok(out)
             }
             ControlCommand::GetProject { name } => {
                 validate_project_name(&name)?;
@@ -2713,6 +2746,8 @@ impl Store {
                 let tx = self.db.transaction()?;
                 let proj = Self::query_project(&tx, &project_name)?
                     .ok_or_else(|| Error::NotFound("project_not_found".into()))?;
+                git_operations::check_deletion(&tx, &project_name)?;
+                work::prepare_delivery_deletion(&tx, &proj)?;
                 if tx.query_row(
                     "SELECT EXISTS(SELECT 1 FROM work_runs WHERE project=? AND ended_ms IS NULL)",
                     [&project_name],
@@ -4029,10 +4064,13 @@ impl Store {
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
+        let snapshot_id=conn.query_row("SELECT s.head FROM snapshot_projects s JOIN project_instances i USING(uid) WHERE i.project=?",
+            [&name],|r|r.get::<_,String>(0)).optional()?;
         Ok(Some(ProjectRecord {
             name,
             location,
             hub_git_path,
+            snapshot_id,
             status,
             leader_id,
             members,

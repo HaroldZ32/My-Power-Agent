@@ -254,6 +254,56 @@ os.chmod(out_path, 0o600)
 ' "$template" "$target_file" "$mem_dir" || return 1
 }
 
+# A legacy request has no approved target, even with a once or branch grant.
+e2e_assert_unbound_apply_rejected() {
+  local repo="$1" project="$2" branch="$3" before out
+  before="$(git -C "$repo" for-each-ref)" || return 1
+  if out="$("$E2E_BIN_DIR/mpa_project" apply --name "$project" --branch "$branch" 2>&1)"; then
+    echo "Unexpected legacy write to $repo" >&2
+    return 1
+  fi
+  e2e_assert_contains "$out" "git_apply_target_required" "legacy apply diagnostic" || return 1
+  e2e_assert_eq "$(git -C "$repo" for-each-ref)" "$before" "original refs unchanged" || return 1
+  e2e_assert_eq "$(git -C "$repo" status --porcelain)" "" "original checkout stays clean"
+}
+
+# Only for disposable project fixtures. Pin both sides independently of the
+# API response before simulating a human approval. A legacy grant is unused.
+e2e_assert_exact_delivery() {
+  local repo="$1" project="$2" branch="$3" expected="$4"
+  local target="refs/heads/delivery/$project"
+  local head checkout repository review op digest receipt retry blocked
+  local -a apply=("$E2E_BIN_DIR/mpa_project" --json apply --name "$project")
+  head="$(git -C "$repo" rev-parse HEAD)" || return 1
+  checkout="$(git -C "$repo" symbolic-ref HEAD)" || return 1
+  repository="$(cd "$repo/.git" && pwd -P)" || return 1
+  review="$("${apply[@]}" --branch "$branch" --target-ref "$target" --request-id "deliver-$project")" || return 1
+  jq -e --arg source "$expected" --arg target "$target" --arg dir "$repository" \
+    --arg head "$head" --arg ref "$checkout" --arg branch "$branch" '
+    .state == "pending" and .binding.source_commit == $source and .binding.branch == $branch and
+    .binding.operation == "create_branch" and .binding.expected_old == null and
+    .binding.target_ref == $target and .binding.repository == $dir and
+    .binding.checkout_commit == $head and .binding.checkout == $ref' <<<"$review" >/dev/null || return 1
+  op="$(jq -er '.operation_id' <<<"$review")" || return 1
+  digest="$(jq -er '.digest' <<<"$review")" || return 1
+  if blocked="$("${apply[@]}" --operation-id "$op" --execute 2>&1)"; then
+    echo "generic answer incorrectly approved a target" >&2
+    return 1
+  fi
+  e2e_assert_contains "$blocked" "git_grant_required" "require explicit operation approval" || return 1
+  "${apply[@]}" --operation-id "$op" --approve "$digest" | jq -e '.state=="approved"' >/dev/null || return 1
+  receipt="$("${apply[@]}" --operation-id "$op" --execute)" || return 1
+  retry="$("${apply[@]}" --operation-id "$op" --execute)" || return 1
+  e2e_assert_eq "$retry" "$receipt" "repeat must return the same receipt" || return 1
+  jq -e --arg src "$expected" --arg target "$target" '
+    .state=="applied" and .receipt.commit==$src and .receipt.target_ref==$target' <<<"$receipt" >/dev/null || return 1
+  e2e_assert_eq "$(git -C "$repo" rev-parse "$target")" "$expected" "exact delivery" || return 1
+  e2e_assert_eq "$(git -C "$repo" reflog show --format=%gs "$target")" "mpa:$op" "single write" || return 1
+  e2e_assert_eq "$(git -C "$repo" symbolic-ref HEAD)" "$checkout" "checkout unchanged" || return 1
+  e2e_assert_eq "$(git -C "$repo" rev-parse HEAD)" "$head" "original tip unchanged" || return 1
+  e2e_assert_eq "$(git -C "$repo" status --porcelain)" "" "original checkout stays clean"
+}
+
 e2e_init_git_repo() {
   local dir="$1"
   local mode="${2:-clean}"

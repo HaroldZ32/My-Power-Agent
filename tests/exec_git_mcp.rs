@@ -13,71 +13,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-const AGENT_CHANNEL_BIN: &str = env!("CARGO_BIN_EXE_agent-channel");
-const MPA_PROJECT_BIN: &str = env!("CARGO_BIN_EXE_mpa_project");
-const MPA_AGENT_BIN: &str = env!("CARGO_BIN_EXE_mpa_agent");
-static SEQ: AtomicU32 = AtomicU32::new(0);
-
-struct TempWorkspace {
-    root: PathBuf,
-}
-
-impl TempWorkspace {
-    fn new(label: &str) -> Self {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-        let root = std::env::temp_dir().join(format!(
-            "mpa-egm-{label}-{}-{nanos:x}-{seq:x}",
-            std::process::id()
-        ));
-        fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&root)
-            .unwrap();
-        Self { root }
-    }
-
-    fn state_dir(&self) -> PathBuf {
-        self.root.join("state")
-    }
-
-    fn memory_dir(&self) -> PathBuf {
-        self.root.join("memory")
-    }
-
-    fn data_dir(&self) -> PathBuf {
-        self.root.join("mpa-data")
-    }
-
-    fn repo_dir(&self, name: &str) -> PathBuf {
-        let p = self.root.join("repos").join(name);
-        fs::create_dir_all(&p).unwrap();
-        fs::write(p.join("README.md"), format!("# {name}\n")).unwrap();
-        p
-    }
-}
-
-impl Drop for TempWorkspace {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.root);
-    }
-}
-
-fn extract_field(line: &str, key: &str) -> Option<String> {
-    let start = line.find(key)? + key.len();
-    let rest = &line[start..];
-    let end = rest.find([',', ')']).unwrap_or(rest.len());
-    Some(rest[..end].trim().to_owned())
-}
-
-struct DaemonGuard {
-    child: Option<Child>,
-    exec_sock: PathBuf,
-}
+include!("fixtures/daemon.rs");
 
 impl DaemonGuard {
     fn spawn(
@@ -88,112 +24,6 @@ impl DaemonGuard {
     ) -> Self {
         Self::spawn_with_env(state_dir, memory_dir, data_dir, path_override, &[])
     }
-
-    fn spawn_with_env(
-        state_dir: &Path,
-        memory_dir: &Path,
-        data_dir: &Path,
-        path_override: Option<&std::ffi::OsStr>,
-        extra_env: &[(&str, &str)],
-    ) -> Self {
-        let mut cmd = Command::new(AGENT_CHANNEL_BIN);
-        cmd.arg("--state-dir")
-            .arg(state_dir)
-            .arg("serve")
-            .arg("--memory-dir")
-            .arg(memory_dir)
-            .arg("--data-dir")
-            .arg(data_dir)
-            .arg("--admin-http")
-            .arg("127.0.0.1:0")
-            .env_remove("AGENT_MEMORY_DIR")
-            .env_remove("MPA_DATA_DIR")
-            .env("MPA_HOST_MODE", "off")
-            .stderr(Stdio::piped());
-        if let Some(p) = path_override {
-            cmd.env("PATH", p);
-        }
-        for (k, v) in extra_env {
-            cmd.env(k, v);
-        }
-        let mut child = cmd.spawn().unwrap();
-        let mut line = String::new();
-        let mut reader = BufReader::new(child.stderr.take().unwrap());
-        reader.read_line(&mut line).unwrap();
-        assert!(
-            line.starts_with("Listening"),
-            "unexpected daemon banner: {line}"
-        );
-        std::thread::spawn(move || {
-            let mut l = String::new();
-            while reader.read_line(&mut l).unwrap_or(0) > 0 {
-                l.clear();
-            }
-        });
-        let exec_sock =
-            PathBuf::from(extract_field(&line, "exec_sock=").expect("missing exec_sock="));
-        Self {
-            child: Some(child),
-            exec_sock,
-        }
-    }
-
-    fn stop(&mut self) {
-        if let Some(mut c) = self.child.take() {
-            unsafe {
-                libc::kill(c.id() as libc::pid_t, libc::SIGTERM);
-            }
-            let _ = c.wait();
-        }
-    }
-}
-
-impl Drop for DaemonGuard {
-    fn drop(&mut self) {
-        self.stop();
-    }
-}
-
-fn create_stub_harness_bin_dir(root: &Path, names: &[&str]) -> std::ffi::OsString {
-    let stub_dir = root.join("stub-bin");
-    fs::create_dir_all(&stub_dir).unwrap();
-    for name in names {
-        let bin_path = stub_dir.join(name);
-        fs::write(&bin_path, "#!/bin/sh\nexit 0\n").unwrap();
-        let mut perms = fs::metadata(&bin_path).unwrap().permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(&bin_path, perms).unwrap();
-    }
-    let mut paths = vec![stub_dir];
-    if let Some(existing) = std::env::var_os("PATH") {
-        paths.extend(std::env::split_paths(&existing));
-    }
-    std::env::join_paths(paths).unwrap()
-}
-
-fn run_cli(
-    bin: &str,
-    state_dir: &Path,
-    memory_dir: &Path,
-    data_dir: &Path,
-    args: &[&str],
-    path_override: Option<&std::ffi::OsStr>,
-) -> std::process::Output {
-    let mut cmd = Command::new(bin);
-    cmd.arg("--state-dir")
-        .arg(state_dir)
-        .arg("--memory-dir")
-        .arg(memory_dir)
-        .arg("--data-dir")
-        .arg(data_dir)
-        .args(args)
-        .env("AGENT_CHANNEL_BIN", AGENT_CHANNEL_BIN)
-        .env_remove("AGENT_MEMORY_DIR")
-        .env_remove("MPA_DATA_DIR");
-    if let Some(p) = path_override {
-        cmd.env("PATH", p);
-    }
-    cmd.output().unwrap()
 }
 
 fn run_git_cmd(repo: &Path, args: &[&str]) -> std::process::Output {
@@ -870,7 +700,7 @@ fn hub_git_peer_sync_fire_guards_grants_and_conflict_rollback() {
     );
     assert!(!apply_no_grant.status.success());
 
-    // Answer with --grant-git-once, apply once succeeds, second apply fails
+    // A legacy once-grant leaves the target unbound.
     assert!(run_cli(
         MPA_PROJECT_BIN,
         &ws.state_dir(),
@@ -889,20 +719,7 @@ fn hub_git_peer_sync_fire_guards_grants_and_conflict_rollback() {
     )
     .status
     .success());
-    assert!(run_cli(
-        MPA_PROJECT_BIN,
-        &ws.state_dir(),
-        &ws.memory_dir(),
-        &ws.data_dir(),
-        &["apply", "--name", "p1", "--branch", "mpa/agent-1"],
-        Some(&path_override),
-    )
-    .status
-    .success());
-    assert_eq!(
-        fs::read_to_string(zzz.join("dirty.txt")).unwrap(),
-        "peer2 change\n"
-    );
+    assert!(!zzz.join("dirty.txt").exists());
     let apply_again = run_cli(
         MPA_PROJECT_BIN,
         &ws.state_dir(),
@@ -913,7 +730,10 @@ fn hub_git_peer_sync_fire_guards_grants_and_conflict_rollback() {
     );
     assert!(!apply_again.status.success());
 
-    // Conflict rollback on ZZZ with --grant-git-branch
+    assert!(String::from_utf8_lossy(&apply_again.stderr).contains("git_apply_target_required"));
+    assert!(!zzz.join("dirty.txt").exists());
+
+    // A conflicting branch grant cannot start a merge in ZZZ.
     git_commit_file(
         &zzz,
         "conflict.txt",
@@ -922,6 +742,10 @@ fn hub_git_peer_sync_fire_guards_grants_and_conflict_rollback() {
     );
     let st1 = mcp1.call("mpa_git_status", json!({}));
     let ws1_path = PathBuf::from(tool_sc(&st1)["workspace_path"].as_str().unwrap());
+    assert_eq!(
+        fs::read_to_string(ws1_path.join("dirty.txt")).unwrap(),
+        "peer2 change\n"
+    );
     git_commit_file(
         &ws1_path,
         "conflict.txt",
@@ -1254,6 +1078,12 @@ fn mcp_project_human_and_server_discover_contracts() {
     let qid = tool_sc(&ask)["question_id"].as_str().unwrap().to_owned();
     let qs_pending = mcp1.call("question_status", json!({"question_id": qid}));
     assert_eq!(tool_sc(&qs_pending)["question"]["status"], "pending");
+
+    let inbox = console(&ws, "inbox p1\nq\n", "/missing");
+    assert!(
+        inbox.contains(&qid) && inbox.contains("mpa_project answer"),
+        "{inbox}"
+    );
 
     assert!(run_cli(
         MPA_PROJECT_BIN,
@@ -2059,6 +1889,18 @@ for line in sys.stdin:
         assert!(begin.elapsed() < Duration::from_secs(15), "{board}");
         std::thread::sleep(Duration::from_millis(80));
     }
+    let attempts = work(json!({"action":"run.history"}));
+    let hub = ws.data_dir().join("workspaces/cold/hub.git");
+    let head = run_git_cmd(&hub, &["rev-parse", "HEAD"]);
+    assert!(head.status.success());
+    for row in attempts["items"].as_array().unwrap() {
+        assert_eq!(
+            row["host"]["workspace_commit"],
+            String::from_utf8_lossy(&head.stdout).trim()
+        );
+        assert!(row["claim"]["input"].is_null());
+    }
+    assert_eq!(attempts["items"].as_array().unwrap().len(), 2);
     // The short CLI must show the actual evidence and use the latest
     // version for human review, including projects created by mpa_project.
     let review = |args: &[&str]| {
@@ -2081,6 +1923,16 @@ for line in sys.stdin:
         .find(|s| s.starts_with("WO-"))
         .unwrap();
     assert!(review(&["accept", id, "checked"]).contains("ACCEPTED"));
+    // The second displayed task must use its own ID and preserve the first review.
+    let reviewed = console(&ws, "3\n1\n4\n1\nverified in menu\nb\nq\n", "/missing");
+    assert!(
+        reviewed.contains("process-") && reviewed.contains("Accepted"),
+        "{reviewed}"
+    );
+    let board = work(json!({"action":"list"}));
+    assert_eq!(board["orders"][0]["note"], "checked");
+    assert_eq!(board["orders"][1]["state"], "ACCEPTED");
+    assert_eq!(board["orders"][1]["note"], "verified in menu");
     let inbox = director(json!({"action":"inbox","project":"cold"}));
     assert_eq!(inbox["entries"].as_array().unwrap().len(), 2);
     let dir = fs::read_dir(ws.memory_dir().join("work/cold"))
@@ -2121,7 +1973,7 @@ fn mpa_first_run_from_installed_binaries_without_shell_helpers() {
         String::from_utf8(out.stdout).unwrap()
     };
     let instructions = install(&[]);
-    for hint in ["export PATH=", "mpa doctor", "mpa init", "mpa 查看完整用法"] {
+    for hint in ["export PATH=", "run mpa", "mpa --help", "mpa --lang zh"] {
         assert!(instructions.contains(hint), "{instructions}");
     }
     assert!(!home.join(".pi").exists());
@@ -2153,6 +2005,7 @@ fn mpa_first_run_from_installed_binaries_without_shell_helpers() {
     let cli = |args: &[&str], ok: bool| {
         let out = Command::new(bin.join("mpa"))
             .env_clear()
+            .env("MPA_LANG", "zh")
             .env("HOME", &home)
             .env("AGENT_CHANNEL_STATE_DIR", ws.state_dir())
             .env("PATH", std::env::var_os("PATH").unwrap())
@@ -2169,10 +2022,61 @@ fn mpa_first_run_from_installed_binaries_without_shell_helpers() {
     };
     assert!(cli(&[], true).contains("mpa init"));
     assert!(cli(&["doctor"], true).contains("mpa init codex"));
+    let help = cli(&["0", "--help"], true);
+    for hint in [
+        "0 号指挥台",
+        "答复 app WO-",
+        "停止 app",
+        "批准 app 7",
+        "mpa_project answer",
+    ] {
+        assert!(help.contains(hint), "{help}");
+    }
+    assert!(cli(&["--lang", "en", "0", "--help"], true).contains("Local console"));
+    assert!(cli(&["--lang", "en", "memory", "status"], true).contains("Task embeddings"));
+    assert!(cli(&["--lang", "invalid"], false).contains("en|zh"));
+    let status = cli(&["memory", "status"], true);
+    let fields: Vec<_> = status.split_whitespace().collect();
+    assert!(
+        fields.windows(2).any(|pair| pair == ["工单嵌入", "关闭"]),
+        "{status}"
+    );
+    assert!(cli(&["memory", "test"], false).contains("没有启用模型"));
     fs::write(repo.join("local.txt"), "private").unwrap();
-    assert!(cli(&["init"], false).contains("git status"));
-    fs::remove_file(repo.join("local.txt")).unwrap();
-    assert!(cli(&["init"], true).contains("mpa task"));
+    fs::write(repo.join("README.md"), "staged").unwrap();
+    assert!(run_git_cmd(&repo, &["add", "README.md"]).status.success());
+    fs::write(repo.join("README.md"), "unstaged").unwrap();
+    let status = run_git_cmd(&repo, &["status", "--porcelain"]).stdout;
+    let staged = run_git_cmd(&repo, &["rev-parse", ":README.md"]).stdout;
+    assert!(cli(&["doctor"], true).contains("HEAD"));
+    assert!(cli(&["init"], true).contains("HEAD"));
+    let hub = ws.data_dir().join("workspaces/sample-repo/hub.git");
+    assert_eq!(
+        run_git_cmd(&hub, &["show", "HEAD:README.md"]).stdout,
+        b"# sample"
+    );
+    assert!(!run_git_cmd(
+        &hub,
+        &[
+            "cat-file",
+            "-e",
+            std::str::from_utf8(&staged).unwrap().trim()
+        ]
+    )
+    .status
+    .success());
+    assert!(!run_git_cmd(&hub, &["show", "HEAD:local.txt"])
+        .status
+        .success());
+    assert_eq!(
+        run_git_cmd(&repo, &["status", "--porcelain"]).stdout,
+        status
+    );
+    assert_eq!(
+        run_git_cmd(&repo, &["rev-parse", ":README.md"]).stdout,
+        staged
+    );
+    assert_eq!(fs::read(repo.join("README.md")).unwrap(), b"unstaged");
     let before = cli(&["status"], true);
     assert!(before.contains("sample-repo"));
     assert_eq!(before.matches("codex").count(), 2);
@@ -2180,9 +2084,235 @@ fn mpa_first_run_from_installed_binaries_without_shell_helpers() {
     assert_eq!(cli(&["status"], true), before);
     let output = cli(&["task", "检查启动命令"], true);
     assert!(output.contains("READY") && output.contains("mpa start"));
+    assert!(cli(&["--lang", "en", "0", "status sample-repo"], true).contains("READY · Queued"));
     assert!(cli(&["start"], true).contains("mpa stop"));
     assert!(cli(&["stop"], true).contains("mpa start"));
-    assert!(run_git_cmd(&repo, &["status", "--porcelain"])
-        .stdout
-        .is_empty());
+    assert_eq!(
+        run_git_cmd(&repo, &["status", "--porcelain"]).stdout,
+        status
+    );
+    let empty = ws.root.join("empty project");
+    let unborn = ws.root.join("unborn");
+    fs::create_dir(&unborn).unwrap();
+    assert!(run_git_cmd(&unborn, &["init"]).status.success());
+    let batch = format!("初始化项目 {}、{}", empty.display(), unborn.display());
+    let result = cli(&["0", &batch], true);
+    assert_eq!(result.matches("首次空提交").count(), 2);
+    assert!(!cli(&["0", &batch], true).contains("首次空提交"));
+    for dir in [&empty, &unborn] {
+        assert_eq!(
+            run_git_cmd(dir, &["rev-list", "--count", "HEAD"]).stdout,
+            b"1\n"
+        );
+        assert!(run_git_cmd(dir, &["ls-tree", "-r", "HEAD"])
+            .stdout
+            .is_empty());
+    }
+    assert!(cli(&["projects"], true).contains("empty-project"));
+    assert!(cli(&["0", "下单 empty-project 初始化应用"], true).contains("READY"));
+    assert!(cli(&["-p", "empty-project", "status"], true).contains("初始化应用"));
+    assert!(cli(&["0", "收件箱 empty-project"], true).contains("收件箱"));
+    assert!(!cli(&["status"], true).contains("初始化应用"));
+    let loose = ws.repo_dir("loose");
+    assert!(cli(&["init", loose.to_str().unwrap()], false).contains("目录非空"));
+    assert!(!loose.join(".git").exists());
 }
+
+fn console(ws: &TempWorkspace, input: &str, client: &str) -> String {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_mpa"))
+        .env_clear()
+        .env("LANG", "zh_CN.UTF-8")
+        .env("LC_MESSAGES", "fr_FR.UTF-8")
+        .env("HOME", &ws.root)
+        .env("PATH", std::env::var_os("PATH").unwrap())
+        .env("AGENT_CHANNEL_STATE_DIR", ws.state_dir())
+        .env("AGENT_MEMORY_DIR", ws.memory_dir())
+        .env("MPA_DATA_DIR", ws.data_dir())
+        .env("MPA_CODEX_BIN", client)
+        .env("MPA_PI_BIN", "/missing")
+        .env("MPA_DSH_BIN", "/missing")
+        .env("MPA_AGY_BIN", "/missing")
+        .current_dir(&ws.root)
+        .arg("0")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(input.as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success() && out.stderr.is_empty(), "{out:?}");
+    String::from_utf8(out.stdout).unwrap()
+}
+
+#[test]
+fn mpa_guided_console_switches_language_and_requires_opt_in() {
+    let ws = TempWorkspace::new("guided");
+    let state = ws.state_dir();
+    let invoke = |input: &str, client: &str| console(&ws, input, client);
+    let practice = invoke("0\n1\n1\ny\nL\n0\n1\n2\nq\n", "/missing");
+    assert!(practice.contains("Agent 0 is you") && practice.contains("0 号就是你"));
+    assert!(practice.contains("Sample accepted") && practice.contains("模拟验收完成"));
+    assert!(!state.exists(), "practice should not start the daemon");
+
+    let _daemon = DaemonGuard::spawn(&state, &ws.memory_dir(), &ws.data_dir(), None);
+    let local = invoke("3\n2\n~/my app\nb\nq\n", "/missing");
+    assert!(
+        local.contains("No projects yet") && local.contains("No AI client found"),
+        "{local}"
+    );
+    let queued = invoke(
+        "3\n1\n1\n1\nInspect README\n2\n\nL\nb\nq\n",
+        AGENT_CHANNEL_BIN,
+    );
+    assert!(
+        queued.contains("Queued  Inspect README") && queued.contains("等待执行  Inspect README"),
+        "{queued}"
+    );
+    assert!(queued.contains("Charges may apply") && !queued.contains("Auto-run on"));
+    let stopped = invoke(
+        "3\n1\n2\ny\n1\nUnconfirmed\nn\n2\nb\nstatus my-app\n",
+        AGENT_CHANNEL_BIN,
+    );
+    assert!(
+        stopped.contains("Auto-run on") && stopped.contains("Running tasks can finish"),
+        "{stopped}"
+    );
+    assert!(!stopped.contains("Unconfirmed"));
+    let reopened = invoke("3\n1\n", AGENT_CHANNEL_BIN);
+    assert!(reopened.contains("Auto-run off") && reopened.contains("Queued  Inspect README"));
+}
+
+#[test]
+fn secretary_host_cannot_forge_user_actions_or_reuse_its_scoped_token() {
+    let ws = TempWorkspace::new("secretary");
+    let path = create_stub_harness_bin_dir(&ws.root, &["codex"]);
+    let fake = ws.root.join("stub-bin/codex");
+    let home = ws.root.join("private");
+    fs::create_dir_all(&home).unwrap();
+    fs::write(&fake,r#"#!/usr/bin/env python3
+import sys,os,json,subprocess
+def emit(**args):
+    print(json.dumps(args),flush=True)
+for line in sys.stdin:
+    r=json.loads(line)
+    if "id" not in r: continue
+    if r.get("method")=="thread/start":
+        emit(id=r["id"],result={"thread":{"id":"fixture"}})
+    elif r.get("method")=="turn/start":
+        assert "MPA_ADMIN_TOKEN" not in os.environ
+        assert not os.environ.get("MPA_PROJECT_NAME")
+        assert os.environ["MPA_PROJECT_ROLE"]=="secretary"
+        def call(**kw):
+            p=subprocess.run([os.environ["AGENT_CHANNEL_BIN"],"call",json.dumps(kw)],capture_output=True,timeout=4)
+            return json.loads(p.stdout)
+        identity=call(op="whoami")
+        assert identity["agent_id"]!="0" and identity["role"]=="secretary"
+        assert call(op="inbox")["error"]=="service_operation_denied"
+        assert call(op="mpa_git_sync",action="push")["error"]=="service_operation_denied"
+        assert call(op="project_plan",action="work",request={"action":"create"})["error"]=="service_operation_denied"
+        assert call(op="secretary_step",step_id="wrong")["error"]=="service_operation_denied"
+        ctx=call(op="secretary_context")
+        assert ctx["next"]["action"]=="create"
+        step=ctx["next"]["id"]
+        assert call(op="secretary_step",step_id=step,text="forged")["error"]=="service_operation_denied"
+        step_reply=call(op="secretary_step",step_id=step)
+        assert step_reply["status"]=="done"
+        assert call(op="secretary_step",step_id=step)["order_id"]==step_reply["order_id"]
+        with open(os.environ["MPA_TEST_MARKER"],"w") as f:
+            f.write(json.dumps({"agent_id":identity["agent_id"],"token":os.environ["AGENT_CHANNEL_TOKEN"]}))
+        emit(id=r["id"],result={"turn":{"id":"t","status":"inProgress"}})
+        msg={"threadId":"fixture","turn":{"id":"t","status":"inProgress"}}
+        emit(method="turn/started",params=msg)
+        emit(method="item/agentMessage/delta",params={"threadId":"fixture","turnId":"t","delta":"completed"})
+        msg["turn"]["status"]="completed"
+        emit(method="turn/completed",params=msg)
+    else:
+        emit(id=r["id"],result={"userAgent":"fixture"})
+"#).unwrap();
+    let marker = home.join("revoked.json");
+    let _daemon = DaemonGuard::spawn_with_env(
+        &ws.state_dir(),
+        &ws.memory_dir(),
+        &ws.data_dir(),
+        Some(&path),
+        &[
+            ("MPA_HOST_MODE", "on"),
+            ("MPA_CODEX_BIN", fake.to_str().unwrap()),
+            ("CODEX_HOME", home.to_str().unwrap()),
+            ("HOME", home.to_str().unwrap()),
+            ("AGENT_CHANNEL_BIN", AGENT_CHANNEL_BIN),
+            ("MPA_ADMIN_TOKEN", "do-not-forward"),
+            ("MPA_TEST_MARKER", marker.to_str().unwrap()),
+        ],
+    );
+    let cli = |bin, args: &[&str]| {
+        let o = run_cli(
+            bin,
+            &ws.state_dir(),
+            &ws.memory_dir(),
+            &ws.data_dir(),
+            args,
+            Some(&path),
+        );
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        serde_json::from_slice::<Value>(&o.stdout).unwrap()
+    };
+    let root = ws.repo_dir("sample");
+    cli(
+        MPA_PROJECT_BIN,
+        &[
+            "--json",
+            "new",
+            "--name",
+            "app",
+            "--location",
+            root.to_str().unwrap(),
+        ],
+    );
+    cli(
+        MPA_AGENT_BIN,
+        &["--json", "spawn", "--name", "lead", "--id", "17"],
+    );
+    let secretary = |r: Value| cli(MPA_PROJECT_BIN, &["secretary", &r.to_string()]);
+    secretary(json!({"action":"configure","version":0,"policy":{
+        "roots":{"app":root},"team":[{"agent":"17","harness":"pi"}],
+        "allow":["team","create"],"secretary":{"harness":"codex","model":"fixture"}}}));
+    assert_eq!(
+        secretary(json!({"action":"send","request_id":"team","text":"接管 app"}))["status"],
+        "done"
+    );
+    let req = json!({"action":"send","request_id":"goal","text":"app 交办 补测试","use_host":true});
+    let out = secretary(req.clone());
+    assert_eq!(out["status"], "done", "{out}");
+    let mut auth: Value = serde_json::from_slice(&fs::read(&marker).unwrap()).unwrap();
+    auth["op"] = json!("whoami");
+    let mut socket =
+        std::os::unix::net::UnixStream::connect(ws.state_dir().join("channel.sock")).unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    writeln!(socket, "{auth}").unwrap();
+    let mut raw = String::new();
+    BufReader::new(socket).read_line(&mut raw).unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&raw).unwrap()["error"],
+        "unauthorized"
+    );
+    assert_eq!(secretary(req), out);
+    assert_eq!(
+        cli(
+            MPA_PROJECT_BIN,
+            &["work", "--name", "app", r#"{"action":"list"}"#]
+        )["orders"][0]["outcome"],
+        "补测试"
+    );
+}
+
+#[path = "exec_git_mcp/snapshot_runs.rs"]
+mod snapshot_runs;

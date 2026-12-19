@@ -594,9 +594,11 @@ async fn admin_api_full_memos_llm_dedup_skills_scheduler_and_storage_switch() {
                 api_key: Some("sk-emb-secret-key-555555".into()),
                 clear_api_key: false,
                 model: Some("mock-embed-4d".into()),
+                space_revision: None,
                 dimensions: Some(Some(4)),
                 timeout_ms: Some(10_000),
             }),
+            rerank: None,
             consolidation: Some(ConsolidationConfigUpdate {
                 auto_l1_to_l2_threshold: Some(2),
                 auto_l2_to_l3_threshold: Some(1),
@@ -879,6 +881,15 @@ async fn text_edits_invalidate_vectors_but_metadata_and_feedback_preserve_them()
     mock.abort();
 }
 
+async fn confirm_rebuild(
+    client: &AdminClient,
+    request: &EmbeddingRequest,
+) -> Result<agent_channel::memory::store::embeddings::EmbeddingReport, String> {
+    let preview = client.preview_embeddings(request).await?;
+    assert_eq!(preview.request, *request);
+    client.rebuild_embeddings(&preview).await
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn embedding_maintenance_respects_model_scope_pagination_and_batch_integrity() {
     let (url, mock) = start_mock_openai_server().await;
@@ -914,13 +925,13 @@ async fn embedding_maintenance_respects_model_scope_pagination_and_batch_integri
         after_id: 0,
         limit: Some(1),
     };
-    let first = client.rebuild_embeddings(&req).await.unwrap();
+    let first = confirm_rebuild(&client, &req).await.unwrap();
     assert_eq!((first.updated, first.done), (1, false));
     req.after_id = first.next_after_id;
-    let second = client.rebuild_embeddings(&req).await.unwrap();
+    let second = confirm_rebuild(&client, &req).await.unwrap();
     assert_eq!((second.updated, second.done), (1, true));
     req.after_id = 0;
-    assert_eq!(client.rebuild_embeddings(&req).await.unwrap().processed, 0);
+    assert_eq!(confirm_rebuild(&client, &req).await.unwrap().processed, 0);
     assert_eq!(
         client
             .get_memory("2", 1)
@@ -934,7 +945,7 @@ async fn embedding_maintenance_respects_model_scope_pagination_and_batch_integri
     req.mode = EmbeddingMode::Rebuild;
     req.limit = Some(5);
     set_embedding(&client, &url, "duplicate-index", true, 4).await;
-    assert!(client.rebuild_embeddings(&req).await.is_err());
+    assert!(confirm_rebuild(&client, &req).await.is_err());
     assert_eq!(
         client
             .get_memory("1", 1)
@@ -946,25 +957,25 @@ async fn embedding_maintenance_respects_model_scope_pagination_and_batch_integri
         Some("b")
     );
     set_embedding(&client, &url, "b", true, 4).await;
-    assert_eq!(client.rebuild_embeddings(&req).await.unwrap().updated, 2);
+    assert_eq!(confirm_rebuild(&client, &req).await.unwrap().updated, 2);
     let semantic = search("superposition");
     assert_eq!(semantic["hits"].as_array().unwrap().len(), 1);
     assert_eq!(semantic["hits"][0]["content"], "qubit");
 
     req.mode = EmbeddingMode::Repair;
     req.scope = EmbeddingScope::Skill;
-    assert_eq!(client.rebuild_embeddings(&req).await.unwrap().updated, 1);
+    assert_eq!(confirm_rebuild(&client, &req).await.unwrap().updated, 1);
     req.scope = EmbeddingScope::Kb;
-    assert!(client.rebuild_embeddings(&req).await.is_err());
+    assert!(confirm_rebuild(&client, &req).await.is_err());
     req.agent_id = None;
-    assert_eq!(client.rebuild_embeddings(&req).await.unwrap().updated, 1);
+    assert_eq!(confirm_rebuild(&client, &req).await.unwrap().updated, 1);
     assert!(search("superposition")["hits"]
         .as_array()
         .unwrap()
         .iter()
         .any(|h| h["scope"] == "kb"));
     req.scope = EmbeddingScope::Memory;
-    assert!(client.rebuild_embeddings(&req).await.is_err());
+    assert!(confirm_rebuild(&client, &req).await.is_err());
     mock.abort();
 }
 
@@ -1001,7 +1012,17 @@ async fn slow_repair_never_overwrites_a_newer_edit() {
         after_id: 0,
         limit: None,
     };
-    let (repair, ()) = tokio::join!(client.rebuild_embeddings(&req), async {
+    let (repair, ()) = tokio::join!(confirm_rebuild(&client, &req), async {
+        tokio::time::timeout(Duration::from_secs(5), started.notified())
+            .await
+            .unwrap();
+        set_embedding(&client, &url, "b", true, 4).await;
+        set_embedding(&client, &url, "a", true, 4).await;
+        resume.notify_one();
+    });
+    assert!(repair.is_err());
+    assert!(!client.get_memory("1", 1).await.unwrap().item.has_embedding);
+    let (repair, ()) = tokio::join!(confirm_rebuild(&client, &req), async {
         tokio::time::timeout(Duration::from_secs(5), started.notified())
             .await
             .unwrap();
@@ -1217,3 +1238,75 @@ fn mcp_memory_skills_tasks_and_tui_check() {
     assert_eq!(standalone_json["stats"]["kb_documents"], 1);
     assert_eq!(standalone_json["stats"]["total_skills"], 1);
 }
+
+#[tokio::test]
+async fn secretary_keeps_offline_notes_and_due_work_across_a_crash() {
+    let mut f = MemoryFixture::new(false, true);
+    let client = AdminClient::connect_unix(f.state_dir().join(ADMIN_SOCK_FILE));
+    set_embedding(&client, "http://127.0.0.1:1/v1", "offline", true, 8).await;
+    let note = json!({"action":"remember","request_id":"note","kind":"preference","text":"按项目分组汇报"});
+    let saved = client.secretary(note.clone()).await.unwrap();
+    assert!(saved["memory_id"].is_number());
+    let due = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64
+        + 650;
+    let pending=client.secretary(json!({"action":"track","request_id":"later","text":"检查测试","due_ms":due,"timezone":"UTC+08:00"})).await.unwrap();
+    assert!(client
+        .secretary(json!({"action":"tick","now_ms":due+10_000}))
+        .await
+        .is_err());
+    f.crash();
+    f.start(false);
+    assert_eq!(client.secretary(note).await.unwrap(), saved);
+    let context = client
+        .secretary(json!({"action":"context","budget":4096}))
+        .await
+        .unwrap();
+    assert_eq!(context["notes"][0]["text"], "按项目分组汇报");
+    assert_eq!(
+        context["notes"][0]["source_message_id"],
+        saved["message_id"]
+    );
+    assert_eq!(context["open"][0]["matter_id"], pending["matter_id"]);
+    tokio::time::timeout(Duration::from_secs(6), async {
+        loop {
+            let messages = client
+                .secretary(json!({"action":"messages","matter_id":pending["matter_id"]}))
+                .await
+                .unwrap();
+            let count = messages["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|m| m["kind"] == "reminder")
+                .count();
+            if count > 0 {
+                assert_eq!(count, 1);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+    f.crash();
+    f.start(false);
+    let log = client
+        .secretary(json!({"action":"messages"}))
+        .await
+        .unwrap();
+    assert_eq!(
+        log["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|m| m["kind"] == "reminder")
+            .count(),
+        1
+    );
+}
+
+#[path = "memory/embedding_space.rs"]
+mod embedding_space;

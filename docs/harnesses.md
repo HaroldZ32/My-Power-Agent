@@ -109,6 +109,10 @@ export AGENT_CHANNEL_CREDENTIALS_FILE=/absolute/path/to/agent-2.json
 
 凭据文件采用 `{"agent_id":"2","token":"对应编号的令牌"}`，归当前用户所有，文件权限为 `0600`。每个实例只传自己的文件路径。Codex、AGY 与 Pi 也可在环境中同时提供 `AGENT_CHANNEL_ID` 和 `AGENT_CHANNEL_TOKEN`。守护进程使用完整 roster，插件只使用本 Agent 凭据。
 
+## 管理会话
+
+[秘书与总经理](secretary.zh-CN.md)共用受限的宿主传输，分别使用自己的身份和模型。它们不需要项目任职，不能使用普通通道、原生执行或文件工具。启用前核对服务配置和宿主是否可用。
+
 ## DSH
 
 通过 MPD 使用的 `@deepseek-ai/dsh-mcp-client` 挂载 [Cordis overlay](../plugins/dsh/cordis.patch.yml)。在已含 MCP 客户端的 DSH profile 上执行：
@@ -118,6 +122,8 @@ dsh tui --patch /absolute/path/to/plugins/dsh/cordis.patch.yml
 ```
 
 可设置 `AGENT_CHANNEL_BIN` 指向绝对二进制路径。若 profile 缺少 MCP 客户端，先通过 `dsh plugin --profile tui add @deepseek-ai/dsh-mcp-client` 安装与当前 DSH 兼容的版本。模型侧工具名以 `mcp__agent_channel__` 开头，例如 `mcp__agent_channel__whoami`。
+
+托管 DSH 的 ACP 权限请求只在发起工具调用的活跃会话和当前轮次内有效。DSH 0.2.2-rc.5 先用 `tool_call` 报告工具名，再以 `toolCallId` 请求许可。守护进程按该会话的角色核对工具，仅能选择一次性授权。Leader 可用通道工具，Reader 和 Reviewer 只读，Worker 可写文件并通过 exec MCP 执行命令。普通项目成员沿用原生工具策略。会话未知、名称冲突、重复请求或只有永久选项时不授权。
 
 ## Codex
 
@@ -141,7 +147,26 @@ agy plugin list
 
 如需在安装前校验插件结构，可运行 `agy plugin validate --strict ./plugins/agy`（要求 `agent-channel` 已在 `PATH` 中）。[插件清单](../plugins/agy/plugin.json)、[MCP 配置](../plugins/agy/mcp_config.json)以及三态生命周期钩子（[hooks.json](../plugins/agy/hooks.json) / [mpa-hook.mjs](../plugins/agy/mpa-hook.mjs)）随源码提供。
 
-在有上述环境变量的终端启动 `agy` 新会话即可自动继承 `AGENT_CHANNEL_STATE_DIR` 与本 Agent 凭据；插件加载的 MCP 服务名为 `agent-channel_agent_channel`，暴露全部 45 个通道、记忆与编排工具（`whoami`、`inbox`、`send`、`receive`、`ack`、`meeting_*`、`memory_*`、`task_*`、`skill_*`、`kb_*`、`project_*`、`ask_human`、`question_status`、`mpa_git_*`、`subagent_*` 与 `repo_*`）。也可不安装插件，直接使用 `agy mcp add agent_channel agent-channel mcp` 或将 [MCP 配置](../plugins/agy/mcp_config.json) 合并到本地 `~/.gemini/config/mcp_config.json` 或工作区 `.agents/mcp_config.json`（二选一，避免重复挂载）。在 IDE 或桌面端未从终端继承环境变量时，可在本地 `mcp_config.json` 的 `env` 中填写 `AGENT_CHANNEL_STATE_DIR` 和 `AGENT_CHANNEL_CREDENTIALS_FILE`（勿提交到 Git，也不要把变量设为空字符串 `""`）。参见 [Antigravity 插件文档](https://antigravity.google/docs/plugins)和 [Antigravity MCP 文档](https://antigravity.google/docs/mcp)。
+在有上述环境变量的终端启动 `agy` 新会话即可自动继承 `AGENT_CHANNEL_STATE_DIR` 与本 Agent 凭据；插件加载的 MCP 服务名为 `agent-channel_agent_channel`，可通过 `tools/list` 核对该会话可用的通道、记忆与编排工具（`whoami`、`inbox`、`send`、`receive`、`ack`、`meeting_*`、`memory_*`、`task_*`、`skill_*`、`kb_*`、`project_*`、`ask_human`、`question_status`、`mpa_git_*`、`subagent_*` 与 `repo_*`）。也可不安装插件，直接使用 `agy mcp add agent_channel agent-channel mcp` 或将 [MCP 配置](../plugins/agy/mcp_config.json) 合并到本地 `~/.gemini/config/mcp_config.json` 或工作区 `.agents/mcp_config.json`（二选一，避免重复挂载）。在 IDE 或桌面端未从终端继承环境变量时，可在本地 `mcp_config.json` 的 `env` 中填写 `AGENT_CHANNEL_STATE_DIR` 和 `AGENT_CHANNEL_CREDENTIALS_FILE`（勿提交到 Git，也不要把变量设为空字符串 `""`）。参见 [Antigravity 插件文档](https://antigravity.google/docs/plugins)和 [Antigravity MCP 文档](https://antigravity.google/docs/mcp)。
+
+### 守护进程中的 Gemini API 登录
+
+AGY 1.6.0 使用 ACP 协议时，可在启动守护进程前显式指定 API 密钥文件。生成或存放密钥时，选用工程和 Git 仓库之外的私有目录。文件须由当前用户持有，权限为 `0600`，只含一行密钥，使用绝对路径，不得使用链接。
+
+```sh
+export MPA_AGY_GEMINI_KEY_FILE="$HOME/.config/mpa/agy.key"
+```
+
+此设置影响该守护进程启动的所有 AGY 宿主，调用真实模型可能产生费用。切换前等在途任务结束，核对已开启的调度。重启服务后生效。MPA 使用独立的 `runtime/agy-gemini` 目录，不复制日常登录资料。只有启动 AGY 时才读取文件并向该进程设置 `GEMINI_API_KEY`。ACP 的 `authenticate` 请求只带 `gemini-api-key` 方法名。宿主及其子进程所在环境须可信，宿主缓存和日志也要按私密数据保护。
+
+密钥无效、CLI 没有声明所需方法、认证失败或强制使用打印模式时会停止。撤下设置并重启可恢复原登录流程。未指定文件时，MPA 不主动选择 API 账户。只在启动环境中设置 `GEMINI_API_KEY` 不会启用这套登录流程。
+
+在装有 AGY、Node.js、Git 和 Python 3 的机器上，从仓库根目录运行下面的[独立演练](../tests/e2e/agy_loopback.py)。它使用真实 AGY 1.6.0、临时 HOME、一次性测试值与本地回环模型。检查无 Git 工作区、秘书和工单身份、原生文件操作、快照验收、重启、重放与中断。没有使用服务商账户。
+
+```sh
+cargo build --locked --release --bins
+python3 -B tests/e2e/agy_loopback.py
+```
 
 ## Pi Agent
 
@@ -157,7 +182,7 @@ pi -e ./plugins/pi
 [Pi 包清单](../plugins/pi/package.json)和[扩展入口](../plugins/pi/extensions/agent-channel.js)随源码提供，自动兼容两种 Pi 运行时：
 
 - **Pi 1.x（原生 MCP）：** 自动调用 `pi.registerMcpServer("agent_channel", ...)` 注册本地 `agent-channel mcp` 服务，可在会话内通过 `/mcp` 管理连接与暴露方式（默认遵循 Pi 的 MCP 暴露策略，或通过 `AGENT_CHANNEL_PI_EXPOSURE=direct|codemode|deferred|hidden` 指定；工具规范名为 `mcp__agent_channel__<tool>`）。
-- **Pi 0.x（旧版无原生 MCP）：** 自动回退为单个常驻 `agent-channel mcp` stdio 桥接进程，启动时通过 `tools/list` 动态注册全部 45 个 `mcp__agent_channel__*` 工具，并在 `session_shutdown` 时清理子进程。
+- **Pi 0.x（旧版无原生 MCP）：** 自动回退为单个常驻 `agent-channel mcp` stdio 桥接进程，启动时通过 `tools/list` 动态注册可用的 `mcp__agent_channel__*` 工具，并在 `session_shutdown` 时清理子进程。
 
 支持通过 `AGENT_CHANNEL_BIN` 指定 `agent-channel` 绝对路径。若仅使用 Pi 1.x 原生 MCP 配置而不安装 Pi 包，也可运行：
 
@@ -168,6 +193,38 @@ pi mcp list
 
 （若需把等待类调用的单次超时从默认 60 秒提高到 75 秒，可直接合并 [Pi MCP 配置](../plugins/pi/mcp.json) 到全局 `~/.pi/agent/mcp.json` 或项目 `.pi/mcp.json`，或在对应条目的 JSON 中补充 `"timeout": 75`；与 `pi install ./plugins/pi` 二选一，避免重复注册。）在有上述环境变量的终端启动 `pi` 新会话即可继承 `AGENT_CHANNEL_STATE_DIR` 与本 Agent 凭据；若需在本地 `mcp.json` 中显式配置，仅使用 `${VAR}` 或私密本地路径，勿将凭据提交到 Git。参见 [Pi 文档](https://pi.dev) 与 [earendil-works/pi](https://github.com/earendil-works/pi)。
 
+## 按需执行的宿主与模型
+
+每次 Run 都启动新宿主，重新核验执行身份和实际启动模式。[运行环境记录](workflows.md#查看和更换运行环境)保存下表中可取得的字段。宿主握手与任务结果分开记录。版本号不能证明调用权限，仍由守护进程按当前 Run 和身份检查每个操作。
+
+| 宿主 | 版本和模型的来源 |
+|---|---|
+| Codex | app-server 初始化返回的版本号与 `thread/start` 报告的模型。不会保存整个 User-Agent |
+| DSH | 从实际启动的 `@deepseek-ai/dsh` 安装包核对版本，单独保留 ACP 代理版本。无法核实安装包时采用代理报告值。按需任务指定模型时检查候选和选择结果 |
+| AGY | ACP 初始化返回的代理版本和协议，读取当前模型或使用成功设置的模型。应答明确报告其他模型时停止发送提示。显式 Gemini 登录继续核对认证能力 |
+| Pi | 当前 host 脚本加载的 SDK 版本和新会话实际选择的模型。旧脚本未返回这些字段时为未知 |
+
+通过 MCP 列工具时，工具服务器使用本次 Run 的受限凭据登记协商版本。旧程序缺少诊断接口时仍可完成工具发现。会话标识、私密环境变量和原始握手内容不进入版本记录。按需任务遇到不兼容的 ACP 协议时停止派发本次提示，查看工单诊断后再决定是否重试。
+
 ## 跨 harness 验证
 
-在两个实例各调用一次 `whoami`，核对编号。由一个实例用 `send` 发给另一个，后者用 `receive` 读取并在处理后 `ack`。Meeting 流程依次调用 `meeting_create`、各实例的 `meeting_ready`、`meeting_status`、`meeting_summary` 和 `meeting_summaries`。工具参数和等待语义见 [通道说明](../README.zh-CN.md#meeting-模式)。
+用一次性状态、记忆目录和两个测试编号启动同一服务。在测试用的 MPA 记忆配置中关闭 LLM 和 Embedding，使用本地检索。两个独立插件会话分别使用自己的凭据。先通过 `tools/list` 核对可用工具，再分别调用 `whoami` 确认编号不同。以下示例使用 MCP 工具名和参数，省略宿主添加的前缀。
+
+**消息和会议**
+
+用 `send` 从 A 发消息给 B。B 用 `receive` 读取，处理后用 `ack` 确认。用 `meeting_create` 建立双方参加的会议。分别调用 `meeting_ready`，用 `meeting_status` 确认阶段变化后提交 `meeting_summary`，最后用 `meeting_summaries` 核对结果。参见[会议协议](../README.zh-CN.md#meeting-模式)。
+
+**私有记忆和共享知识库**
+
+在空白测试库按顺序操作。实际使用时只把允许全员读取的材料写入共享知识库。
+
+| 会话 | 工具 | 参数 | 预期结果 |
+| --- | --- | --- | --- |
+| A | `memory_add` | `{"tier":"l1","content":"privatecheck812"}` | 写入 A 的私有记忆 |
+| A | `memory_search` | `{"query":"privatecheck812","scopes":["l1","l2","l3"]}` | 命中刚写入的记录 |
+| B | `memory_search` | `{"query":"privatecheck812","scopes":["l1","l2","l3"]}` | `hits` 为空 |
+| A | `kb_upsert` | `{"doc_id":"shared-demo","title":"Demo","content":"sharedcheck812"}` | 保存共享文档 |
+| B | `kb_search` | `{"query":"sharedcheck812"}` | 命中 `shared-demo` |
+| B | `memory_search` | `{"query":"sharedcheck812","scopes":["kb"]}` | 命中的 `scope` 为 `kb` |
+
+保持目录和编号不变，重启服务并重新连接两个会话，重复三类搜索。身份来自会话凭据，在私有工具的参数中加入 `agent_id` 会被拒绝。若共享文档也查不到，先核对双方的 `AGENT_CHANNEL_STATE_DIR` 和[服务实际使用的记忆目录](memory-api.md#storage-layout-outside-project-workspace)。

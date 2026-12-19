@@ -1,4 +1,4 @@
-use crate::memory::config::{EmbeddingConfig, LlmConfig};
+use crate::memory::config::{EmbeddingConfig, LlmConfig, RerankConfig};
 use crate::memory::store::{MemoryError, MemoryItem, MemoryResult};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
@@ -98,6 +98,8 @@ impl Default for LlmClient {
 impl LlmClient {
     pub fn new() -> Self {
         let http = Client::builder()
+            // A 307/308 may replay a private prompt or work history to another URL.
+            .redirect(reqwest::redirect::Policy::none())
             .user_agent(concat!("agent-channel-memos/", env!("CARGO_PKG_VERSION")))
             .build()
             .expect("failed to build HTTP client");
@@ -175,7 +177,7 @@ impl LlmClient {
         if !cfg.enabled || texts.is_empty() {
             return Ok(Vec::new());
         }
-        let endpoint = format!("{}/embeddings", cfg.base_url.trim_end_matches('/'));
+        let endpoint = cfg.endpoint();
         let mut body = json!({
             "model": cfg.model,
             "input": texts,
@@ -193,23 +195,23 @@ impl LlmClient {
             req = req.bearer_auth(cfg.api_key.trim());
         }
 
-        let resp = req
-            .send()
-            .await
-            .map_err(|err| MemoryError::External(format!("Embedding request failed: {err}")))?;
-        let status = resp.status();
-        let text = resp.text().await.map_err(|err| {
-            MemoryError::External(format!("Embedding response read failed: {err}"))
+        let resp = req.send().await.map_err(|err| {
+            MemoryError::External(format!("Embedding request failed: {}", err.without_url()))
         })?;
-
+        let status = resp.status();
+        // Some providers echo the full input on failure.
         if !status.is_success() {
-            let preview: String = text.chars().take(300).collect();
             return Err(MemoryError::External(format!(
-                "Embedding HTTP {}: {}",
-                status.as_u16(),
-                preview
+                "Embedding HTTP {}",
+                status.as_u16()
             )));
         }
+        let text = resp.text().await.map_err(|err| {
+            MemoryError::External(format!(
+                "Embedding response read failed: {}",
+                err.without_url()
+            ))
+        })?;
 
         let parsed: Value = serde_json::from_str(&text).map_err(|err| {
             MemoryError::External(format!("Invalid embedding JSON response: {err}"))
@@ -264,6 +266,81 @@ impl LlmClient {
         Ok(vectors)
     }
 
+    // Request a complete permutation. Never accept provider-supplied text or
+    // partially change the local ordering on a malformed response.
+    pub(crate) async fn rerank(
+        &self,
+        cfg: &RerankConfig,
+        query: &str,
+        documents: &[String],
+    ) -> MemoryResult<Vec<usize>> {
+        let mut request = self.http
+            .post(format!("{}/rerank", cfg.base_url.trim_end_matches('/')))
+            .timeout(Duration::from_millis(cfg.timeout_ms))
+            .json(&json!({"model":cfg.model,"query":query,"documents":documents,"top_n":documents.len()}));
+        if !cfg.api_key.trim().is_empty() {
+            request = request.bearer_auth(cfg.api_key.trim());
+        }
+        let response = request
+            .send()
+            .await
+            .map_err(|_| MemoryError::External("Rerank request failed or timed out".into()))?;
+        if !response.status().is_success() {
+            return Err(MemoryError::External(format!(
+                "Rerank HTTP {}",
+                response.status().as_u16()
+            )));
+        }
+        #[derive(Deserialize)]
+        struct ResultItem {
+            index: usize,
+            relevance_score: f64,
+        }
+        #[derive(Deserialize)]
+        struct Ranking {
+            results: Vec<ResultItem>,
+        }
+        let invalid = || MemoryError::External("Invalid rerank results".into());
+        let mut rows = response
+            .json::<Ranking>()
+            .await
+            .map_err(|_| invalid())?
+            .results;
+        let mut seen = vec![false; documents.len()];
+        if rows.len() != documents.len() {
+            return Err(invalid());
+        }
+        for row in &rows {
+            let found = seen.get_mut(row.index).ok_or_else(invalid)?;
+            if *found || !row.relevance_score.is_finite() {
+                return Err(invalid());
+            }
+            *found = true;
+        }
+        rows.sort_by(|a, b| {
+            b.relevance_score
+                .total_cmp(&a.relevance_score)
+                .then(a.index.cmp(&b.index))
+        });
+        Ok(rows.into_iter().map(|r| r.index).collect())
+    }
+
+    pub async fn test_rerank(&self, cfg: &RerankConfig) -> ConnectivityTestResult {
+        let started = Instant::now();
+        let result = self
+            .rerank(cfg, "fruit", &["apple".into(), "train".into()])
+            .await;
+        ConnectivityTestResult {
+            target: "rerank".into(),
+            ok: result.is_ok(),
+            latency_ms: started.elapsed().as_millis() as u64,
+            model: cfg.model.clone(),
+            endpoint: format!("{}/rerank", cfg.base_url.trim_end_matches('/')),
+            detail: String::new(),
+            error: result.err().map(|e| e.to_string()),
+        }
+    }
+
     pub async fn test_llm(&self, cfg: &LlmConfig) -> ConnectivityTestResult {
         let endpoint = format!("{}/chat/completions", cfg.base_url.trim_end_matches('/'));
         let started = Instant::now();
@@ -303,7 +380,7 @@ impl LlmClient {
     }
 
     pub async fn test_embedding(&self, cfg: &EmbeddingConfig) -> ConnectivityTestResult {
-        let endpoint = format!("{}/embeddings", cfg.base_url.trim_end_matches('/'));
+        let endpoint = cfg.endpoint();
         let started = Instant::now();
         let mut probe = cfg.clone();
         probe.enabled = true;

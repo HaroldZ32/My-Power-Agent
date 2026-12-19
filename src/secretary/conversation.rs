@@ -1,0 +1,229 @@
+//! The shared transport accepts a typed subset of the local secretary API.
+//! Authorization for a device is repeated on the mailbox actor at commit.
+use super::*;
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+enum DeviceRequest {
+    Capabilities {
+        project: Option<String>,
+    },
+    Pair {
+        project: String,
+        label: String,
+        permissions: BTreeSet<String>,
+        expires_ms: Option<i64>,
+    },
+    Unpair {
+        project: String,
+        device_id: String,
+    },
+    Devices {
+        project: String,
+    },
+    DeliveryPreview {
+        project: String,
+        operation_id: String,
+        version: u64,
+    },
+    DeliveryDecide {
+        project: String,
+        operation_id: String,
+        version: u64,
+        review_id: String,
+        approve: bool,
+    },
+}
+
+fn normalize(mut input: Value) -> Result<Value, ControlError> {
+    let error = || invalid("invalid_conversation_request");
+    let action = input["action"].as_str().ok_or_else(error)?.to_owned();
+    if matches!(
+        action.as_str(),
+        "capabilities" | "pair" | "unpair" | "devices" | "delivery_preview" | "delivery_decide"
+    ) {
+        let typed: DeviceRequest = serde_json::from_value(input).map_err(|_| error())?;
+        return Ok(json!(typed));
+    }
+    if matches!(
+        action.as_str(),
+        "configure" | "profile" | "access" | "remember" | "status"
+    ) {
+        return Err(error());
+    }
+    if action == "follow_up" {
+        if !input["reply_to"].is_u64() {
+            return Err(error());
+        }
+        input["action"] = json!("chat");
+    }
+    let scoped = matches!(
+        action.as_str(),
+        "receipt" | "interrupt" | "confirm" | "cancel" | "revise" | "finish"
+    );
+    let project = if scoped {
+        input.as_object_mut().unwrap().remove("project")
+    } else {
+        None
+    };
+    let req: Request = serde_json::from_value(input).map_err(|_| error())?;
+    let mut out = json!(req);
+    if let Some(p) = project.filter(|p| !p.is_null()) {
+        if !p.is_string() {
+            return Err(error());
+        }
+        out["project"] = p;
+    }
+    Ok(out)
+}
+
+impl ControlPlaneHandle {
+    pub(crate) async fn conversation_store(
+        &self,
+        request: Value,
+        device: Option<&str>,
+    ) -> Result<Value, ControlError> {
+        self.work(WorkCommand::Conversation {
+            request,
+            device: device.map(str::to_owned),
+        })
+        .await
+    }
+
+    pub async fn conversation_request(
+        &self,
+        mut input: Value,
+        device: Option<String>,
+    ) -> Result<Value, ControlError> {
+        if input.to_string().len() > 65536 {
+            return Err(invalid("request_too_large"));
+        }
+        let policy = input
+            .as_object_mut()
+            .and_then(|v| v.remove("expected_policy_version"));
+        let expected = input
+            .as_object_mut()
+            .and_then(|v| v.remove("expected_instance"));
+        let mut req = normalize(input)?;
+        if let Some(version) = policy {
+            if !version.is_u64() || !matches!(req["action"].as_str(), Some("send" | "chat")) {
+                return Err(invalid("invalid_policy_version"));
+            }
+            req["expected_policy_version"] = version;
+        }
+        if let Some(instance) = expected {
+            if !instance.is_string() || !req["project"].is_string() {
+                return Err(invalid("invalid_project_instance"));
+            }
+            req["expected_instance"] = instance;
+        }
+        let op = req["action"].as_str().unwrap().to_owned();
+        let scoped = device.as_deref();
+        let caller_key = scoped.and_then(|_| req.get("request_id").cloned());
+        let mut result = if matches!(
+            op.as_str(),
+            "interrupt" | "cancel" | "revise" | "finish" | "pair" | "unpair"
+        ) {
+            let _guard = self.lifecycle_lock.lock().await;
+            let v = self.conversation_store(req.clone(), scoped).await?;
+            if op == "interrupt" {
+                let interrupted = self
+                    .services
+                    .interrupt(v["request_id"].as_str().unwrap_or_default())
+                    || v["interrupted"] == true;
+                return Ok(json!({"interrupted":interrupted,"operation_id":v["operation_id"]}));
+            }
+            v
+        } else {
+            self.conversation_store(req.clone(), scoped).await?
+        };
+        if matches!(op.as_str(), "delivery_preview" | "delivery_decide") {
+            if let Some(inspect) = result.get("inspect_delivery") {
+                let project = req["project"]
+                    .as_str()
+                    .ok_or_else(|| invalid("invalid_project"))?;
+                // Never hold the mailbox writer or the device lifecycle lock
+                // while checking the actual path, Git base or remote target.
+                result = match self.delivery_request(project, inspect).await {
+                    Ok(preview) => {
+                        req["_preview"] = preview;
+                        self.conversation_store(req, scoped).await?
+                    }
+                    Err(e) => {
+                        // A concurrent answer may have made the preview stale.
+                        let latest = self.conversation_store(req, scoped).await?;
+                        if latest.get("inspect_delivery").is_some() {
+                            return Err(e);
+                        }
+                        latest
+                    }
+                };
+            }
+        } else if op == "chat" && result["status"] == "generating" {
+            req["_shared"] = json!(true);
+            let cp = self.clone();
+            let work = req.clone();
+            result = tokio::spawn(async move { cp.complete_chat(work, result).await })
+                .await
+                .map_err(|_| invalid("secretary_turn_interrupted"))??;
+            if scoped.is_some() {
+                result = self
+                    .conversation_store(
+                        json!({"action":"receipt","project":req["project"],
+                    "request_id":req["request_id"]}),
+                        scoped,
+                    )
+                    .await?;
+            }
+        } else if matches!(op.as_str(), "send" | "confirm") && result["status"] == "running" {
+            if req["use_host"] == true {
+                let cp = self.clone();
+                result = tokio::spawn(async move { cp.hosted_delegation(req, result).await })
+                    .await
+                    .map_err(|_| invalid("secretary_turn_interrupted"))??;
+            } else {
+                for _ in 0..3 {
+                    if result["status"] != "running" {
+                        break;
+                    }
+                    let next = if scoped.is_some() {
+                        let _guard = self.lifecycle_lock.lock().await;
+                        self.conversation_store(
+                            json!({"action":"advance","project":req["project"],
+                            "operation_id":result["operation_id"],"step":result["next"]["id"]}),
+                            scoped,
+                        )
+                        .await
+                    } else {
+                        self.secretary_advance_for(&result, None).await
+                    };
+                    match next {
+                        Ok(after) => result = after,
+                        Err(e)
+                            if matches!(
+                                e.code(),
+                                "device_not_authorized" | "conversation_action_denied"
+                            ) =>
+                        {
+                            return Err(e)
+                        }
+                        Err(e) => {
+                            result = self.secretary_wait(&result, e.code()).await?;
+                            if matches!(e, ControlError::Conflict(_)) {
+                                return Err(e);
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if result["message_id"].is_number() {
+            result["cursor"] = result["message_id"].clone();
+        }
+        if let Some(key) = caller_key {
+            result["request_id"] = key;
+        }
+        Ok(result)
+    }
+}

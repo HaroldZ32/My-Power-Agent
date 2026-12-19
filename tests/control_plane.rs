@@ -2004,6 +2004,20 @@ fn run_cli_cmd_with_path(
     args: &[&str],
     path_override: Option<&std::ffi::OsStr>,
 ) -> std::process::Output {
+    let mut cmd = cli_command(bin, state_dir, memory_dir, data_dir, args);
+    if let Some(p) = path_override {
+        cmd.env("PATH", p);
+    }
+    cmd.output().unwrap()
+}
+
+fn cli_command(
+    bin: &str,
+    state_dir: &Path,
+    memory_dir: &Path,
+    data_dir: &Path,
+    args: &[&str],
+) -> Command {
     let mut cmd = Command::new(bin);
     cmd.arg("--state-dir")
         .arg(state_dir)
@@ -2015,10 +2029,7 @@ fn run_cli_cmd_with_path(
         .env("AGENT_CHANNEL_BIN", BIN)
         .env_remove("AGENT_MEMORY_DIR")
         .env_remove("MPA_DATA_DIR");
-    if let Some(p) = path_override {
-        cmd.env("PATH", p);
-    }
-    cmd.output().unwrap()
+    cmd
 }
 
 #[tokio::test]
@@ -2156,6 +2167,32 @@ async fn http_and_uds_rest_control_plane_bearer_auth_and_full_lifecycle() {
         .director(json!({"action":"pair","project":"proj-rest","label":"other"}))
         .await
         .is_err());
+    let denied = reqwest::Client::new()
+        .post(format!(
+            "{}/api/v1/projects/proj-rest/apply",
+            daemon.http_url.trim_end_matches('/')
+        ))
+        .bearer_auth(paired["token"].as_str().unwrap())
+        .json(&json!({"branch":"mpa/agent-1"}))
+        .send()
+        .await
+        .unwrap();
+    for client in [&no_auth, &device] {
+        let forbidden = client.outstanding_imports().await.unwrap_err();
+        assert!(forbidden.contains("401"), "{forbidden}");
+        let err = client
+            .git_operation(
+                "proj-rest",
+                &agent_channel::control_plane::GitAction::Approve {
+                    operation_id: "untrusted".into(),
+                    digest: "untrusted".into(),
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(err.contains("401"), "{err}");
+    }
+    assert_eq!(denied.status(), 401);
     unix.director(json!({"action":"unpair","project":"proj-rest","label":"tablet"}))
         .await
         .unwrap();
@@ -2330,19 +2367,31 @@ async fn http_and_uds_rest_control_plane_bearer_auth_and_full_lifecycle() {
         .unwrap()
         .success());
 
-    let applied = http
-        .apply_project_branch("proj-rest", "mpa/agent-1")
+    // An old client posting a moving branch must be stopped on the server.
+    let url = format!(
+        "{}/api/v1/projects/proj-rest/apply",
+        daemon.http_url.trim_end_matches('/')
+    );
+    let response = reqwest::Client::new()
+        .post(&url)
+        .bearer_auth(&daemon.token)
+        .json(&json!({"branch":"mpa/agent-1"}))
+        .send()
         .await
         .unwrap();
-    assert_eq!(applied["applied"], true);
-    assert_eq!(
-        fs::read_to_string(repo.join("api_file.txt")).unwrap(),
-        "from api\n"
-    );
+    assert_eq!(response.status(), 409);
+    let err: Value = response.json().await.unwrap();
+    assert_eq!(err["error"], "git_apply_target_required");
+    assert!(err["message"]
+        .as_str()
+        .unwrap()
+        .contains("mpa_project status"));
+    assert!(!repo.join("api_file.txt").exists());
 
     let detail = http.get_project_detail("proj-rest").await.unwrap();
     assert_eq!(detail.project.members.len(), 2);
     assert_eq!(detail.git_grants.len(), 1);
+    assert!(!detail.git_grants[0].used);
 
     // 8. Leader handoff, fire & kill guards, delete guards
     let handed = http.set_project_leader("proj-rest", "2").await.unwrap();
@@ -2529,6 +2578,40 @@ async fn sse_and_websocket_project_events_and_agent_gateway() {
     ws_gw.send_close().await;
 }
 
+// The CLI may start a daemon that outlives it. Wait for the CLI itself, not
+// EOF on pipes that a concurrent spawn could have inherited on macOS.
+async fn launch_list(ws: &TempWorkspace, phase: &str, args: &[&str]) -> std::process::Output {
+    let stdout = ws.root.join(format!("{phase}.out"));
+    let stderr = ws.root.join(format!("{phase}.err"));
+    let mut cmd = tokio::process::Command::from(cli_command(
+        MPA_PROJECT_BIN,
+        &ws.state_dir(),
+        &ws.memory_dir(),
+        &ws.data_dir(),
+        args,
+    ));
+    cmd.kill_on_drop(true)
+        .stdin(Stdio::null())
+        .stdout(fs::File::create(&stdout).unwrap())
+        .stderr(fs::File::create(&stderr).unwrap());
+
+    // Allow for lock acquisition (15s), startup (10s) and health probes.
+    let status = tokio::time::timeout(Duration::from_secs(40), cmd.status())
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "{phase}: mpa_project list timed out: {}",
+                fs::read_to_string(&stderr).unwrap_or_default()
+            )
+        })
+        .unwrap();
+    std::process::Output {
+        status,
+        stdout: fs::read(stdout).unwrap(),
+        stderr: fs::read(stderr).unwrap(),
+    }
+}
+
 #[tokio::test]
 async fn auto_daemon_launch_stale_socket_recovery_and_concurrent_race() {
     // 1. --no-auto-launch fails cleanly when absent
@@ -2551,13 +2634,7 @@ async fn auto_daemon_launch_stale_socket_recovery_and_concurrent_race() {
         "{no_launch_err}"
     );
 
-    let cli_no_launch = run_cli_cmd(
-        MPA_PROJECT_BIN,
-        &ws1.state_dir(),
-        &ws1.memory_dir(),
-        &ws1.data_dir(),
-        &["--no-auto-launch", "list"],
-    );
+    let cli_no_launch = launch_list(&ws1, "no-launch", &["--no-auto-launch", "list"]).await;
     assert!(!cli_no_launch.status.success());
 
     // 2. Cold auto-launch via AdminClient::connect_or_launch
@@ -2570,7 +2647,10 @@ async fn auto_daemon_launch_stale_socket_recovery_and_concurrent_race() {
     })
     .await
     .unwrap();
-    let health = client.health().await.unwrap();
+    let health = tokio::time::timeout(Duration::from_secs(5), client.health())
+        .await
+        .expect("cold launch health check timed out")
+        .unwrap();
     assert!(health.ok && health.control_plane);
     assert!(ws1.state_dir().join("admin.sock").exists());
     assert!(ws1.state_dir().join("channel.sock").exists());
@@ -2594,13 +2674,7 @@ async fn auto_daemon_launch_stale_socket_recovery_and_concurrent_race() {
     }
     assert!(ws1.state_dir().join("admin.sock").exists());
 
-    let recovered = run_cli_cmd(
-        MPA_PROJECT_BIN,
-        &ws1.state_dir(),
-        &ws1.memory_dir(),
-        &ws1.data_dir(),
-        &["list", "--json"],
-    );
+    let recovered = launch_list(&ws1, "recovery", &["list", "--json"]).await;
     assert!(
         recovered.status.success(),
         "stale socket recovery failed: {}",
@@ -2620,17 +2694,9 @@ async fn auto_daemon_launch_stale_socket_recovery_and_concurrent_race() {
     let _guard2 = AutoLaunchedDaemonGuard {
         state_dir: ws2.state_dir(),
     };
-    let mut handles = Vec::new();
-    for _ in 0..4 {
-        let s = ws2.state_dir();
-        let m = ws2.memory_dir();
-        let d = ws2.data_dir();
-        handles.push(std::thread::spawn(move || {
-            run_cli_cmd(MPA_PROJECT_BIN, &s, &m, &d, &["list", "--json"])
-        }));
-    }
-    for h in handles {
-        let out = h.join().unwrap();
+    let clients = ["race-1", "race-2", "race-3", "race-4"]
+        .map(|phase| launch_list(&ws2, phase, &["list", "--json"]));
+    for out in futures_util::future::join_all(clients).await {
         assert!(
             out.status.success(),
             "concurrent CLI failed: {}",
@@ -2762,6 +2828,16 @@ async fn compiled_mpa_project_and_mpa_agent_cli_e2e() {
         "{}",
         String::from_utf8_lossy(&new_snap.stderr)
     );
+
+    assert!(String::from_utf8_lossy(&new_snap.stderr).contains("may stage and commit"));
+    let committed = Command::new("git")
+        .arg("-C")
+        .arg(&repo)
+        .args(["show", "HEAD:dirty.txt"])
+        .output()
+        .unwrap();
+    assert!(committed.status.success());
+    assert_eq!(committed.stdout, b"uncommitted\n");
 
     // 3. Hire 1 (leader) & 2 (peer), seed memory files for purge check later
     let hire1 = run_cli_cmd(
@@ -2945,7 +3021,7 @@ async fn compiled_mpa_project_and_mpa_agent_cli_e2e() {
     assert_eq!(ans_json["question"]["answer_text"], "Approved merge");
     assert_eq!(ans_json["git_grant"]["scope"], "once");
 
-    // Agent 1 commits & pushes cli.txt, then `mpa_project apply` merges it to origin repo
+    // A legacy grant cannot authorize a commit pushed after approval.
     fs::write(ws1_path.join("cli.txt"), "cli work\n").unwrap();
     assert!(Command::new("git")
         .arg("-C")
@@ -2984,15 +3060,9 @@ async fn compiled_mpa_project_and_mpa_agent_cli_e2e() {
         &ws.data_dir(),
         &["apply", "--name", "cli-proj", "--branch", "mpa/agent-1"],
     );
-    assert!(
-        apply_out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&apply_out.stderr)
-    );
-    assert_eq!(
-        fs::read_to_string(repo.join("cli.txt")).unwrap(),
-        "cli work\n"
-    );
+    assert!(!apply_out.status.success());
+    assert!(String::from_utf8_lossy(&apply_out.stderr).contains("git_apply_target_required"));
+    assert!(!repo.join("cli.txt").exists());
 
     // 6. mpa_agent list, status, switch, restart, logs
     for args in [
@@ -3511,7 +3581,7 @@ async fn daemon_exec_sock_persistence_heartbeat_fire_guard_and_reconcile() {
 
     let job = exec_client
         .bash_start(BashStartRequest {
-            command: "echo tick; sleep 1.2; echo tock; sleep 60".into(),
+            command: "while true; do echo tick; sleep 1.1; done".into(),
             cwd: Some(repo.clone()),
             timeout_sec: Some(60),
             owner_agent_id: Some("1".into()),
@@ -3523,24 +3593,39 @@ async fn daemon_exec_sock_persistence_heartbeat_fire_guard_and_reconcile() {
     assert!(job.pgid > 1);
 
     let detail_running = http.get_orchestrator_agent_status("1").await.unwrap();
-    assert!(
-        detail_running.exec_jobs.iter().any(|j| j.id == job.job_id
-            && j.status == "running"
-            && j.pgid == Some(i64::from(job.pgid))),
-        "expected running exec_job in status: {:?}",
-        detail_running.exec_jobs
-    );
+    let running = detail_running
+        .exec_jobs
+        .iter()
+        .find(|j| j.id == job.job_id)
+        .expect("missing persisted exec job");
+    assert_eq!(running.status, "running");
+    assert_eq!(running.pgid, Some(i64::from(job.pgid)));
     let hb_start = detail_running.agent.last_heartbeat_ms.unwrap_or(0);
     assert!(hb_start >= before_hb && hb_start > 0);
 
-    // Wait > 1s so throttled output heartbeat advances last_heartbeat_ms
-    tokio::time::sleep(Duration::from_millis(1450)).await;
-    let detail_mid = http.get_orchestrator_agent_status("1").await.unwrap();
-    let hb_mid = detail_mid.agent.last_heartbeat_ms.unwrap_or(0);
-    assert!(
-        hb_mid > hb_start,
-        "expected output heartbeat to advance: hb_start={hb_start}, hb_mid={hb_mid}"
-    );
+    // Output is throttled, then persisted separately from the Agent heartbeat.
+    // A slow initial status request may already have observed several ticks.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let detail = http.get_orchestrator_agent_status("1").await.unwrap();
+            let current = detail
+                .exec_jobs
+                .iter()
+                .find(|j| j.id == job.job_id)
+                .expect("running exec job disappeared");
+            assert_eq!(current.status, "running");
+            let heartbeat = detail.agent.last_heartbeat_ms.unwrap_or(0);
+            if current.last_output_ms > running.last_output_ms
+                && heartbeat > hb_start
+                && heartbeat >= current.last_output_ms
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("timed out waiting for a new output heartbeat on the running job");
 
     // fire_agent must be blocked while exec_job is running (even with --force)
     let fire_blocked = http.fire_orchestrator_agent("1", true).await.unwrap_err();
@@ -3814,23 +3899,32 @@ async fn m3_2_git_hub_isolation_grants_apply_and_conflict_abort() {
     .await
     .unwrap();
 
-    // First apply succeeds and consumes the once-grant
-    let applied1 =
+    // Refusal must neither consume the grant nor emit a success event.
+    let mut events = h.cp.subscribe_events();
+    let refused =
         h.cp.apply_project_branch("proj-grants", "mpa/agent-1")
             .await
+            .unwrap_err();
+    assert_eq!(refused.code(), "git_apply_target_required");
+    assert!(matches!(
+        events.try_recv(),
+        Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+    ));
+    assert!(!repo.join("a1.txt").exists());
+    assert!(!h.cp.list_git_grants("proj-grants").await.unwrap()[0].used);
+    let consumed =
+        h.cp.consume_git_grant("proj-grants", "apply", Some("mpa/agent-1"))
+            .await
             .unwrap();
-    assert_eq!(applied1["applied"], true);
-    assert_eq!(applied1["grant"]["used"], true);
-    assert_eq!(fs::read_to_string(repo.join("a1.txt")).unwrap(), "one\n");
+    assert_eq!(consumed["grant"]["used"], true);
 
-    // Second apply fails because once-grant was consumed
     let second_err =
         h.cp.apply_project_branch("proj-grants", "mpa/agent-1")
             .await
             .unwrap_err();
     assert_eq!(second_err.code(), "git_grant_required");
 
-    // 4. Branch-scoped grant allows matching branch repeatedly and rejects mismatched branch
+    // 4. A branch grant can match the source but cannot specify a destination.
     let req2 =
         h.cp.mpa_git_request_merge("1", Some("mpa/agent-2"), "Apply agent 2", false, None)
             .await
@@ -3852,15 +3946,21 @@ async fn m3_2_git_hub_isolation_grants_apply_and_conflict_abort() {
             .unwrap_err();
     assert_eq!(mismatch_err.code(), "git_grant_required");
 
-    let applied2 =
-        h.cp.apply_project_branch("proj-grants", "mpa/agent-2")
+    let granted =
+        h.cp.check_git_grant("proj-grants", "apply", Some("mpa/agent-2"))
             .await
             .unwrap();
-    assert_eq!(applied2["applied"], true);
-    assert_eq!(applied2["grant"]["scope"], "branch");
-    assert_eq!(fs::read_to_string(repo.join("a2.txt")).unwrap(), "two\n");
+    assert_eq!(granted["grant"]["scope"], "branch");
+    assert_eq!(
+        h.cp.apply_project_branch("proj-grants", "mpa/agent-2")
+            .await
+            .unwrap_err()
+            .code(),
+        "git_apply_target_required"
+    );
+    assert!(!repo.join("a2.txt").exists());
 
-    // Branch grant remains reusable on subsequent commits to mpa/agent-2
+    // The same mutable branch must not authorize a subsequent commit.
     fs::write(hire2.workspace_path.join("a2_v2.txt"), "two-v2\n").unwrap();
     assert!(Command::new("git")
         .arg("-C")
@@ -3889,17 +3989,16 @@ async fn m3_2_git_hub_isolation_grants_apply_and_conflict_abort() {
     h.cp.mpa_git_sync("2", GitSyncAction::Push, None)
         .await
         .unwrap();
-    let applied2_again =
+    assert_eq!(
         h.cp.apply_project_branch("proj-grants", "mpa/agent-2")
             .await
-            .unwrap();
-    assert_eq!(applied2_again["applied"], true);
-    assert_eq!(
-        fs::read_to_string(repo.join("a2_v2.txt")).unwrap(),
-        "two-v2\n"
+            .unwrap_err()
+            .code(),
+        "git_apply_target_required"
     );
+    assert!(!repo.join("a2_v2.txt").exists());
 
-    // 5. Conflict during apply runs git merge --abort leaving ZZZ clean and does NOT consume once grant
+    // 5. A conflicting change must never start a merge in the user's repository.
     fs::write(repo.join("README.md"), "origin conflict edit\n").unwrap();
     assert!(Command::new("git")
         .arg("-C")
@@ -3984,10 +4083,7 @@ async fn m3_2_git_hub_isolation_grants_apply_and_conflict_abort() {
         h.cp.apply_project_branch("proj-grants", "mpa/agent-1")
             .await
             .unwrap_err();
-    assert!(
-        conflict_err.to_string().contains("aborted"),
-        "{conflict_err}"
-    );
+    assert_eq!(conflict_err.code(), "git_apply_target_required");
     let merge_head_out = Command::new("git")
         .arg("-C")
         .arg(&repo)
@@ -4403,3 +4499,394 @@ async fn non_leader_peer_cannot_consume_leader_git_grant() {
     assert_eq!(leader_consume["consumed"], true, "{leader_consume}");
     assert_eq!(leader_consume["grant"]["used"], true, "{leader_consume}");
 }
+
+#[tokio::test]
+async fn legacy_apply_rejects_switched_checkout_without_touching_user_state() {
+    let h = InProcessHarness::new("apply-target", 16);
+    let repo = h._ws.repo_dir("app");
+    let git = |dir: &Path, args: &[&str]| {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args([
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@local",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
+    git(&repo, &["init", "-b", "develop"]);
+    git(&repo, &["add", "README.md"]);
+    git(&repo, &["commit", "-m", "base"]);
+    git(&repo, &["remote", "add", "origin", "../external.git"]);
+    let project = h.cp.create_project("app", &repo, false).await.unwrap();
+    let hub = Path::new(&project.hub_git_path);
+    let branch = "mpa/delivery";
+    let publish = |label: &str| {
+        let parent = git(hub, &["rev-parse", branch]);
+        let commit = git(
+            hub,
+            &["commit-tree", "HEAD^{tree}", "-p", &parent, "-m", label],
+        );
+        git(
+            hub,
+            &["update-ref", "refs/heads/mpa/delivery", &commit, &parent],
+        );
+        commit
+    };
+    git(hub, &["branch", branch, "develop"]);
+    let approved = publish("A");
+    h.cp.create_git_grant("grant-A", "app", "once", Some(branch), "apply", None)
+        .await
+        .unwrap();
+
+    git(&repo, &["checkout", "-b", "unrelated"]);
+    fs::write(repo.join(".git/FETCH_HEAD"), "user fetch\n").unwrap();
+    let snapshot = || {
+        let mut state = BTreeMap::new();
+        for file in [
+            ".git/HEAD",
+            ".git/config",
+            ".git/index",
+            ".git/FETCH_HEAD",
+            ".git/MERGE_HEAD",
+            "README.md",
+            "notes",
+        ] {
+            state.insert(file, fs::read(repo.join(file)).ok());
+        }
+        state.insert("refs", Some(git(&repo, &["for-each-ref"]).into_bytes()));
+        state
+    };
+    for case in [
+        "switched",
+        "dirty",
+        "advanced-source",
+        "advanced-target",
+        "detached",
+        "replaced",
+    ] {
+        match case {
+            "switched" => {}
+            "dirty" => {
+                fs::write(repo.join("README.md"), "staged").unwrap();
+                git(&repo, &["add", "README.md"]);
+                fs::write(repo.join("README.md"), "unstaged").unwrap();
+                fs::write(repo.join("notes"), "untracked").unwrap();
+            }
+            "advanced-source" => {
+                git(&repo, &["add", "notes"]);
+                git(&repo, &["commit", "-am", "user edits"]);
+                git(&repo, &["checkout", "develop"]);
+                assert_ne!(publish("B"), approved);
+            }
+            "advanced-target" => {
+                git(hub, &["update-ref", "refs/heads/mpa/delivery", &approved]);
+                git(&repo, &["commit", "--allow-empty", "-m", "advance develop"]);
+            }
+            "detached" => {
+                git(&repo, &["checkout", "--detach", "HEAD"]);
+            }
+            "replaced" => {
+                fs::rename(&repo, repo.with_extension("old")).unwrap();
+                fs::create_dir(&repo).unwrap();
+                git(&repo, &["init", "-b", "develop"]);
+                git(&repo, &["commit", "--allow-empty", "-m", "replacement"]);
+            }
+            _ => unreachable!(),
+        }
+        let before = snapshot();
+        let result = h.cp.apply_project_branch("app", branch).await;
+        assert_eq!(snapshot(), before, "unexpected write in {case}");
+        assert_eq!(
+            result.unwrap_err().code(),
+            "git_apply_target_required",
+            "{case}"
+        );
+        assert!(!h.cp.list_git_grants("app").await.unwrap()[0].used);
+    }
+
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    h.jobs
+        .send(WorkerJob {
+            kind: WorkerOp::Control(ControlCommand::RevokeGitGrant {
+                project_name: "app".into(),
+                grant_id: "grant-A".into(),
+            }),
+            response: tx,
+        })
+        .await
+        .unwrap();
+    assert!(matches!(rx.await.unwrap(), WorkerReply::Control(Ok(_))));
+    let before = snapshot();
+    assert_eq!(
+        h.cp.apply_project_branch("app", branch)
+            .await
+            .unwrap_err()
+            .code(),
+        "git_grant_required"
+    );
+    h.cp.create_git_grant("grant-B", "app", "once", Some(branch), "apply", None)
+        .await
+        .unwrap();
+    h.cp.delete_project("app", false).await.unwrap();
+    h.cp.create_project("app", &repo, false).await.unwrap();
+    assert!(h.cp.list_git_grants("app").await.unwrap().is_empty());
+    assert_eq!(
+        h.cp.apply_project_branch("app", branch)
+            .await
+            .unwrap_err()
+            .code(),
+        "git_grant_required"
+    );
+    assert_eq!(snapshot(), before);
+}
+
+#[tokio::test]
+async fn legacy_apply_client_never_posts_to_an_old_daemon() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let client = AdminClient::connect_http(&endpoint, None).unwrap();
+    let result = tokio::time::timeout(
+        Duration::from_secs(1),
+        client.apply_project_branch("app", "mpa/agent-1"),
+    )
+    .await
+    .unwrap();
+    assert!(result.unwrap_err().contains("git_apply_target_required"));
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}
+
+#[tokio::test]
+async fn closed_log_pipe_does_not_kill_the_database_worker_on_storage_errors() {
+    let ws = TempWorkspace::new("log-pipe");
+    // The launcher reads the startup line and closes the stderr pipe.
+    let path = create_stub_harness_bin_dir(&ws.root, &["codex"]);
+    let _daemon = HttpDaemonProcess::spawn_serve_with_path(
+        &ws.state_dir(),
+        &ws.memory_dir(),
+        &ws.data_dir(),
+        Some(path.as_os_str()),
+    );
+    let admin = AdminClient::connect_unix(ws.state_dir().join(ADMIN_SOCK_FILE));
+    let db = rusqlite::Connection::open(ws.state_dir().join("mailbox.sqlite3")).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER deny_agent BEFORE INSERT ON agents
+        BEGIN SELECT RAISE(ABORT,'storage_fixture_denied_agent'); END;",
+    )
+    .unwrap();
+    let err = admin
+        .spawn_orchestrator_agent("801", "sender")
+        .await
+        .unwrap_err();
+    assert!(err.contains("storage_fixture_denied_agent"), "{err}");
+    db.execute_batch("DROP TRIGGER deny_agent").unwrap();
+    assert!(admin.list_orchestrator_agents().await.unwrap().is_empty());
+    let sender = admin
+        .spawn_orchestrator_agent("801", "sender")
+        .await
+        .unwrap();
+    admin
+        .spawn_orchestrator_agent("802", "receiver")
+        .await
+        .unwrap();
+    admin
+        .create_project("recover", &ws.repo_dir("recover"), false)
+        .await
+        .unwrap();
+    for (id, leader) in [("801", true), ("802", false)] {
+        admin
+            .hire_orchestrator_agent(&HireAgentRequest {
+                agent_id: id.into(),
+                project_name: "recover".into(),
+                harness: HarnessKind::Codex,
+                is_leader: leader,
+                role: "tester".into(),
+                model: None,
+                sub_model: None,
+            })
+            .await
+            .unwrap();
+    }
+    let credentials: Value =
+        serde_json::from_slice(&fs::read(sender.credentials_path).unwrap()).unwrap();
+    let send = || {
+        channel_call(
+            &ws.state_dir().join("channel.sock"),
+            "801",
+            credentials["token"].as_str().unwrap(),
+            json!({"op":"send","to":"802","request_id":"recover","payload":"once"}),
+        )
+    };
+    db.execute_batch(
+        "CREATE TRIGGER deny_message BEFORE INSERT ON submissions
+        BEGIN SELECT RAISE(ABORT,'storage_fixture_denied_message'); END;",
+    )
+    .unwrap();
+    assert_eq!(send()["error"], "storage_error");
+    db.execute_batch("DROP TRIGGER deny_message").unwrap();
+    let sent = send();
+    assert_eq!(sent["ok"], true, "{sent}");
+    assert_eq!(sent["submission_id"], send()["submission_id"]);
+    let count: i64 = db
+        .query_row(
+            "SELECT count(*) FROM submissions WHERE request_id='recover'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(count, 1);
+}
+
+#[tokio::test]
+async fn secretary_delegates_a_single_goal_without_manager_or_user_credentials() {
+    let ws = TempWorkspace::new("secretary");
+    let root = ws.repo_dir("app");
+    for args in [
+        &["init", "-q"][..],
+        &["add", "README.md"],
+        &[
+            "-c",
+            "user.name=fixture",
+            "-c",
+            "user.email=fixture@localhost",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-qm",
+            "initial",
+        ],
+    ] {
+        assert!(Command::new("git")
+            .current_dir(&root)
+            .args(args)
+            .status()
+            .unwrap()
+            .success());
+    }
+    let start =
+        || HttpDaemonProcess::spawn_serve(&ws.state_dir(), &ws.memory_dir(), &ws.data_dir());
+    let daemon = start();
+    let client = AdminClient::connect_unix(ws.state_dir().join(ADMIN_SOCK_FILE));
+    let status = client.secretary(json!({"action":"status"})).await.unwrap();
+    let id = status["agent_id"].as_str().unwrap();
+    assert!(id.parse::<u64>().unwrap() > 0);
+    assert!(client.spawn_orchestrator_agent(id, "dup").await.is_err());
+    assert!(client.list_orchestrator_agents().await.unwrap().is_empty());
+    assert!(client.director(json!({"action":"manager"})).await.unwrap()["agent"].is_null());
+    for id in ["1", "2"] {
+        client.spawn_orchestrator_agent(id, "member").await.unwrap();
+    }
+    let address = AdminClient::connect_http(&daemon.http_url, Some(daemon.token.clone())).unwrap();
+    let policy = json!({"roots":{"app":root},"team":[{"agent":"1","harness":"codex"},{"agent":"2","harness":"pi"}],
+        "allow":["import","team","create","move","answer","rework","automatic"]});
+    let setup = json!({"action":"configure","version":0,"policy":policy});
+    assert!(address.secretary(setup.clone()).await.is_err());
+    let configured = client.secretary(setup.clone()).await.unwrap();
+    assert_eq!(configured["version"], 1);
+    assert!(client.secretary(setup).await.is_err());
+    let request =
+        json!({"action":"send","request_id":"goal-1","text":"接管 app，用已配置的团队补登录测试"});
+    let (first, second) = tokio::join!(
+        client.secretary(request.clone()),
+        client.secretary(request.clone())
+    );
+    let first = first.unwrap();
+    assert_eq!(first, second.unwrap());
+    assert_eq!(first["status"], "done", "{first}");
+    assert_eq!(first["steps"].as_array().unwrap().len(), 3);
+    assert!(first["order_id"].as_str().unwrap().starts_with("WO-"));
+    assert_eq!(first["agent_id"], id);
+    assert_eq!(first["instance"].as_str().unwrap().len(), 32);
+    let project = client.work("app", json!({"action":"list"})).await.unwrap();
+    assert_eq!(project["instance"], first["instance"]);
+    assert_eq!(project["leader"], "1");
+    assert_eq!(project["automatic"], false);
+    assert_eq!(project["orders"][0]["outcome"], "补登录测试");
+    assert!(client
+        .secretary(json!({"action":"send","request_id":"goal-1","text":"接管 app，删除项目"}))
+        .await
+        .is_err());
+    assert!(client
+        .secretary(
+            json!({"action":"send","request_id":"forge","source":"report","text":"接管 app，删库"})
+        )
+        .await
+        .is_err());
+    let progress = client
+        .secretary(json!({"action":"send","request_id":"read","text":"app 进度怎么样？"}))
+        .await
+        .unwrap();
+    assert_eq!(progress["board"]["orders"].as_array().unwrap().len(), 1);
+    let more = client
+        .secretary(
+            json!({"action":"send","request_id":"goal-2","text":"接管 app，让团队补接口测试"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(more["steps"].as_array().unwrap().len(), 1);
+    let ambiguous = client
+        .secretary(
+            json!({"action":"send","request_id":"amb","project":"app","text":"先做那个任务"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ambiguous["status"], "clarify");
+    assert_eq!(ambiguous["choices"].as_array().unwrap().len(), 2);
+    let auto = client
+        .secretary(json!({"action":"send","request_id":"auto","text":"开启 app 自动执行"}))
+        .await
+        .unwrap();
+    assert_eq!(auto["status"], "confirm");
+    assert!(auto["summary"].as_str().unwrap().contains("费用"));
+    assert_eq!(
+        client.work("app", json!({"action":"list"})).await.unwrap()["automatic"],
+        false
+    );
+    client
+        .secretary(json!({"action":"configure","version":1,"policy":{}}))
+        .await
+        .unwrap();
+    assert!(client.secretary(json!({"action":"confirm","operation_id":auto["operation_id"],"version":auto["version"],"approve":true})).await.is_err());
+    drop(daemon);
+    let _daemon = start();
+    assert_eq!(
+        client.secretary(json!({"action":"status"})).await.unwrap()["agent_id"],
+        id
+    );
+    assert_eq!(
+        client
+            .secretary(json!({"action":"receipt","request_id":"goal-1"}))
+            .await
+            .unwrap(),
+        first
+    );
+    assert_eq!(client.secretary(request).await.unwrap(), first);
+    let after = client.work("app", json!({"action":"list"})).await.unwrap();
+    assert_eq!(after["orders"].as_array().unwrap().len(), 2);
+    assert_eq!(after["automatic"], false);
+}
+
+#[path = "control_plane/conversation.rs"]
+mod conversation;
+
+#[path = "control_plane/snapshots.rs"]
+mod snapshots;
+
+#[path = "control_plane/snapshot_import.rs"]
+mod snapshot_import;

@@ -22,6 +22,9 @@ use std::time::Duration;
 use tokio::sync::{watch, RwLock};
 
 pub(crate) mod automatic;
+mod embeddings;
+mod secretary;
+mod work;
 
 pub const MEMORY_OPS: &[&str] = &[
     "memory_add",
@@ -191,6 +194,7 @@ struct RosterState {
 #[derive(Clone)]
 pub struct MemoryService {
     state_dir: PathBuf,
+    drain: watch::Sender<bool>,
     memory_dir_override: Option<PathBuf>,
     storage: Arc<Mutex<MemoryStorageManager>>,
     config: Arc<RwLock<MemoryConfig>>,
@@ -199,6 +203,8 @@ pub struct MemoryService {
     roster: Arc<StdRwLock<RosterState>>,
     captures: automatic::Queue,
     vector_jobs: automatic::Queue,
+    embedding_confirmations: Arc<Mutex<embeddings::Confirmations>>,
+    work_stats: Arc<Mutex<crate::memory::store::WorkMemoryStats>>,
 }
 
 impl MemoryService {
@@ -207,13 +213,23 @@ impl MemoryService {
         memory_dir_override: Option<PathBuf>,
         roster: BTreeSet<String>,
     ) -> Result<Self, Box<dyn std::error::Error>> {
+        Self::open_guarded(state_dir, memory_dir_override, roster, None)
+    }
+
+    pub fn open_guarded(
+        state_dir: &Path,
+        memory_dir_override: Option<PathBuf>,
+        roster: BTreeSet<String>,
+        guard: Option<&mut crate::storage::StorageGuard>,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
         for id in &roster {
             validate_ai_agent_id(id).map_err(MemoryError::Invalid)?;
         }
         ensure_private_dir(state_dir)?;
         let config = MemoryConfig::load_or_default(state_dir)?;
         let (data_dir, _) = config.resolve_data_dir(memory_dir_override.as_deref());
-        let storage = MemoryStorageManager::open(data_dir)?;
+        let lease = guard.map(|g| g.take_memory_lock(&data_dir)).transpose()?;
+        let storage = MemoryStorageManager::open_with_lease(data_dir, lease)?;
         let generations = roster.iter().map(|id| (id.clone(), 1u64)).collect();
         let roster_state = RosterState {
             active: roster,
@@ -222,6 +238,7 @@ impl MemoryService {
         };
         Ok(Self {
             state_dir: state_dir.to_path_buf(),
+            drain: watch::channel(false).0,
             memory_dir_override,
             storage: Arc::new(Mutex::new(storage)),
             config: Arc::new(RwLock::new(config)),
@@ -230,6 +247,8 @@ impl MemoryService {
             roster: Arc::new(StdRwLock::new(roster_state)),
             captures: Default::default(),
             vector_jobs: Default::default(),
+            embedding_confirmations: Default::default(),
+            work_stats: Default::default(),
         })
     }
 
@@ -291,6 +310,59 @@ impl MemoryService {
         &self.state_dir
     }
 
+    pub fn maintenance(&self) -> watch::Receiver<bool> {
+        self.drain.subscribe()
+    }
+
+    pub fn draining(&self) -> bool {
+        *self.drain.borrow()
+    }
+
+    pub(crate) async fn pause_claims(
+        &self,
+        cp: &crate::control_plane::ControlPlaneHandle,
+        roots: crate::storage::maintenance::Roots,
+    ) -> Result<String, crate::control_plane::ControlError> {
+        use crate::control_plane::ControlError;
+        use crate::storage::{maintenance::Pause, resolve};
+        // Hold the config lock until both the durable claim fence and the
+        // live notification are visible. A concurrent storage switch must
+        // either finish first or observe the fence.
+        let config = self.config.write().await;
+        if self.draining() {
+            return Err(ControlError::Conflict("maintenance_active".into()));
+        }
+        let memory = self
+            .with_storage(|m| Ok(m.data_dir().to_owned()))
+            .await
+            .map_err(|e| ControlError::Internal(e.to_string()))?;
+        let configured = config
+            .resolve_data_dir(self.memory_dir_override.as_deref())
+            .0;
+        if self.state_dir.canonicalize().ok() != Some(roots.state.clone())
+            || roots.data != cp.orchestrator().paths.data_root
+            || resolve(&memory).ok().as_ref() != Some(&roots.memory)
+            || resolve(&configured).ok().as_ref() != Some(&roots.memory)
+        {
+            return Err(ControlError::Invalid("maintenance_root_mismatch".into()));
+        }
+        cp.orchestrator()
+            .claim_workspaces()
+            .map_err(ControlError::Conflict)?;
+        let pause = Pause::new(roots, config.consolidation.scheduler_enabled)
+            .map_err(|e| ControlError::Internal(e.to_string()))?;
+        cp.work(crate::store::WorkCommand::Pause(Box::new(pause.clone())))
+            .await?;
+        let protected = pause
+            .protect()
+            .map_err(|e| ControlError::Internal(e.to_string()));
+        // Start shutdown even on a partial marker write. A client losing
+        // its socket during shutdown can now identify the existing pause.
+        self.drain.send_replace(true);
+        protected?;
+        Ok(pause.id)
+    }
+
     pub async fn resolved_memory_dir(&self) -> PathBuf {
         let cfg = self.config.read().await;
         cfg.resolve_data_dir(self.memory_dir_override.as_deref()).0
@@ -312,7 +384,16 @@ impl MemoryService {
         update: ConfigUpdateRequest,
     ) -> MemoryResult<MaskedMemoryConfig> {
         let mut guard = self.config.write().await;
+        if self.draining() {
+            return Err(MemoryError::Conflict("maintenance_active".into()));
+        }
         let next = guard.apply_update(&update).map_err(MemoryError::Invalid)?;
+        if next.embedding != guard.embedding
+            || next.storage != guard.storage
+            || next.consolidation.work_embedding != guard.consolidation.work_embedding
+        {
+            self.confirmations()?.invalidate();
+        }
         let (next_data_dir, _) = next.resolve_data_dir(self.memory_dir_override.as_deref());
         // Switch storage manager first so an invalid/unwritable directory fails before saving config
         let target_dir = next_data_dir.clone();
@@ -339,6 +420,18 @@ impl MemoryService {
             "embedding" => {
                 results.push(self.llm.test_embedding(&effective.embedding).await);
             }
+            "rerank" => results.push(self.llm.test_rerank(&effective.rerank).await),
+            "enabled" => {
+                if effective.llm.enabled {
+                    results.push(self.llm.test_llm(&effective.llm).await);
+                }
+                if effective.embedding.enabled {
+                    results.push(self.llm.test_embedding(&effective.embedding).await);
+                }
+                if effective.rerank.enabled {
+                    results.push(self.llm.test_rerank(&effective.rerank).await);
+                }
+            }
             "both" => {
                 results.push(self.llm.test_llm(&effective.llm).await);
                 if effective.embedding.enabled || !effective.embedding.model.trim().is_empty() {
@@ -347,7 +440,7 @@ impl MemoryService {
             }
             _ => {
                 return Err(MemoryError::Invalid(
-                    "target must be 'llm', 'embedding', or 'both'".into(),
+                    "target must be llm, embedding, rerank, enabled or both".into(),
                 ));
             }
         }
@@ -420,7 +513,7 @@ impl MemoryService {
         }
         match self.llm.embed_texts(&emb_cfg, &[text.to_owned()]).await {
             Ok(mut vecs) => match vecs.pop() {
-                Some(v) => (Some((v, emb_cfg.model)), None),
+                Some(v) => (Some(EmbeddedVector::new(v, &emb_cfg)), None),
                 None => (None, Some("embedding API returned empty result".into())),
             },
             Err(err) => (None, Some(err.to_string())),
@@ -436,79 +529,14 @@ impl MemoryService {
             return (vec![None; texts.len()], None);
         }
         match self.llm.embed_texts(&emb_cfg, texts).await {
-            Ok(vecs) => {
-                let model = emb_cfg.model;
-                (
-                    vecs.into_iter().map(|v| Some((v, model.clone()))).collect(),
-                    None,
-                )
-            }
+            Ok(vecs) => (
+                vecs.into_iter()
+                    .map(|v| Some(EmbeddedVector::new(v, &emb_cfg)))
+                    .collect(),
+                None,
+            ),
             Err(err) => (vec![None; texts.len()], Some(err.to_string())),
         }
-    }
-
-    pub async fn rebuild_embeddings(
-        &self,
-        request: EmbeddingRequest,
-    ) -> MemoryResult<EmbeddingReport> {
-        let limit = request.batch_limit()?;
-        let agent = request
-            .agent_id
-            .as_deref()
-            .map(|id| {
-                validate_ai_agent_id(id).map_err(MemoryError::Invalid)?;
-                self.agent_generation(id)
-                    .map(|generation| (id.to_owned(), generation))
-            })
-            .transpose()?;
-        let cfg = self.config.read().await;
-        if !cfg.embedding.enabled {
-            return Err(MemoryError::Config("Embedding API is disabled".into()));
-        }
-        let embedding = cfg.embedding.clone();
-        let storage = cfg.storage.clone();
-        let read_request = request.clone();
-        let read_config = embedding.clone();
-        let read = move |m: &mut MemoryStorageManager| read_request.load_batch(m, &read_config);
-        let mut rows = match &agent {
-            Some((id, generation)) => self.with_agent_storage(id, Some(*generation), read).await?,
-            None => self.with_storage(read).await?,
-        };
-        drop(cfg);
-        let done = rows.len() <= limit;
-        rows.truncate(limit);
-        let processed = rows.len();
-        let next_after_id = rows.last().map_or(request.after_id, |r| r.0);
-        let updated = if rows.is_empty() {
-            0
-        } else {
-            // No storage or configuration locks during model calls.
-            let inputs: Vec<_> = rows.iter().map(|(_, text)| text.clone()).collect();
-            let vectors = self.llm.embed_texts(&embedding, &inputs).await?;
-            let current = self.config.read().await;
-            if current.embedding != embedding || current.storage != storage {
-                return Err(MemoryError::Conflict(
-                    "embedding or storage config changed during rebuild".into(),
-                ));
-            }
-            let write = move |m: &mut MemoryStorageManager| {
-                request.save_batch(m, &embedding.model, &rows, &vectors)
-            };
-            match &agent {
-                Some((id, generation)) => {
-                    self.with_agent_storage(id, Some(*generation), write)
-                        .await?
-                }
-                None => self.with_storage(write).await?,
-            }
-        };
-        Ok(EmbeddingReport {
-            processed,
-            updated,
-            skipped: processed - updated,
-            next_after_id,
-            done,
-        })
     }
 
     pub async fn stats(&self) -> MemoryResult<MemoryStats> {
@@ -519,7 +547,13 @@ impl MemoryService {
                 .map_err(|_| MemoryError::External("memory roster lock poisoned".into()))?;
             (guard.active.clone(), guard.purged.clone())
         };
-        self.with_storage(move |m| m.stats(&roster, &purged)).await
+        let mut stats = self
+            .with_storage(move |m| m.stats(&roster, &purged))
+            .await?;
+        if let Ok(counters) = self.work_stats.lock() {
+            stats.work = *counters;
+        }
+        Ok(stats)
     }
 
     pub async fn purge_agent_memory(&self, agent_id: &str) -> MemoryResult<bool> {

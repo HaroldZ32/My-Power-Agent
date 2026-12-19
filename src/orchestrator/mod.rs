@@ -1,6 +1,7 @@
 pub mod agy;
 pub mod codex;
 pub mod dsh;
+pub mod environment;
 pub mod exec;
 pub mod git;
 pub mod host;
@@ -436,18 +437,40 @@ impl OrchestratorHooks for SkeletonOrchestratorHooks {
 }
 
 pub struct OrchestratorState {
+    workspaces: crate::storage::WorkspaceLease,
     pub paths: ManagedPaths,
     hooks: Arc<dyn OrchestratorHooks>,
 }
 
 impl OrchestratorState {
+    pub fn for_daemon(storage: &crate::storage::StorageGuard) -> Self {
+        Self {
+            workspaces: storage.workspaces.clone(),
+            ..Self::new(storage.managed_paths())
+        }
+    }
+
+    pub(crate) fn claim_workspaces(&self) -> Result<(), String> {
+        self.workspaces
+            .claim(&self.paths.data_root, true)
+            .map_err(|e| e.to_string())
+    }
+
     pub fn new(paths: ManagedPaths) -> Self {
         let hooks = LiveOrchestratorHooks::new(paths.clone());
-        Self { paths, hooks }
+        Self {
+            paths,
+            hooks,
+            workspaces: Default::default(),
+        }
     }
 
     pub fn with_hooks(paths: ManagedPaths, hooks: Arc<dyn OrchestratorHooks>) -> Self {
-        Self { paths, hooks }
+        Self {
+            paths,
+            hooks,
+            workspaces: Default::default(),
+        }
     }
 
     pub fn hooks(&self) -> &Arc<dyn OrchestratorHooks> {

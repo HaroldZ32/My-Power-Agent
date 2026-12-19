@@ -1602,7 +1602,7 @@ async fn cross_harness_collaboration_meeting_ask_human_grant_and_apply_to_zzz() 
         .await;
     assert_eq!(peer_ask["ok"], false, "non-leader ask_human must fail");
 
-    // Leader requests merge via mpa_git_request_merge -> human grants once -> apply merges to ZZZ.
+    // A human answers the Leader, but grants no specific destination.
     let req_merge =
         h.cp.mpa_git_request_merge(
             "1",
@@ -1625,11 +1625,12 @@ async fn cross_harness_collaboration_meeting_ask_human_grant_and_apply_to_zzz() 
     .await
     .unwrap();
 
-    let applied =
+    let refused =
         h.cp.apply_project_branch("proj-collab", "mpa/agent-1")
             .await
-            .unwrap();
-    assert_eq!(applied["applied"], true);
+            .unwrap_err();
+    assert_eq!(refused.code(), "git_apply_target_required");
+    let leader = &workspaces["1"];
 
     for (f, expected) in [
         ("lead1_codex.txt", "from codex leader\n"),
@@ -1638,21 +1639,16 @@ async fn cross_harness_collaboration_meeting_ask_human_grant_and_apply_to_zzz() 
         ("peer3_pi.txt", "from peer3 pi\n"),
         ("peer4_dsh.txt", "from peer4 dsh\n"),
     ] {
+        assert!(!h.ws.repo_dir().join(f).exists());
         assert_eq!(
-            fs::read_to_string(h.ws.repo_dir().join(f)).unwrap(),
+            fs::read_to_string(leader.join(f)).unwrap(),
             expected,
-            "missing merged file {f} in ZZZ"
+            "missing merged file {f}"
         );
     }
-    let zzz_log = repo_git_log(&h.ws.repo_dir(), Some(10), None, None).unwrap();
-    assert!(zzz_log.to_string().contains("feat: leader"));
-
-    // Once-grant is consumed -> second apply must fail with git_grant_required.
-    let second_apply =
-        h.cp.apply_project_branch("proj-collab", "mpa/agent-1")
-            .await
-            .unwrap_err();
-    assert_eq!(second_apply.code(), "git_grant_required");
+    let log = repo_git_log(leader, Some(10), None, None).unwrap();
+    assert!(log.to_string().contains("feat: leader"));
+    assert!(!h.cp.list_git_grants("proj-collab").await.unwrap()[0].used);
 
     h.shutdown().await;
 }
@@ -3208,6 +3204,7 @@ async fn watchdog_pause_before_captain_resume_session_delivers_wakeup_after_proj
         .latest_alive_host(HarnessKind::Codex, HostRole::Captain)
         .unwrap();
     let orig_cap_handle = h.hooks.registry().captain_host("1").unwrap();
+    let previous_sid = h.cp.get_agent("1").await.unwrap().host_session_id.unwrap();
     orig_cap_host.simulate_crash(Some(137), Some("cap crash before pre-session pause"));
 
     tokio::time::timeout(Duration::from_secs(4), entered.wait_for(|n| *n >= 1))
@@ -3226,31 +3223,37 @@ async fn watchdog_pause_before_captain_resume_session_delivers_wakeup_after_proj
             .unwrap();
     assert_eq!(paused.status, "paused");
 
+    // The watchdog publishes the replacement PID before it attempts resume.
+    // The database and registry can still agree on the previous session here.
+    let ready_session = || async {
+        let agent = h.cp.get_agent("1").await.unwrap();
+        let slot = h.hooks.registry().slot_state("1")?;
+        let sid = slot.captain_session_id?;
+        (!slot.captain_session_initializing
+            && agent.pid == Some(new_cap_pid)
+            && agent.host_session_id.as_ref() == Some(&sid))
+        .then_some(sid)
+    };
+    assert_eq!(ready_session().await, None, "resume is still blocked");
+
     ctrl.behavior.lock().unwrap().resume_gate = None;
     let _ = release.send(true);
 
-    // Wait for cold start_session to initialize a real session on new_cap_handle and persist it.
-    let d_sess = tokio::time::Instant::now() + Duration::from_secs(4);
-    let initialized_sid = loop {
-        let agent = h.cp.get_agent("1").await.unwrap();
-        let slot_sid = h
-            .hooks
-            .registry()
-            .slot_state("1")
-            .and_then(|s| s.captain_session_id);
-        if agent.pid == Some(new_cap_pid)
-            && agent.host_session_id.is_some()
-            && agent.host_session_id == slot_sid
-        {
-            break slot_sid.unwrap();
+    let initialized_sid = tokio::time::timeout(Duration::from_secs(4), async {
+        loop {
+            if let Some(sid) = ready_session().await {
+                break sid;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
         }
-        assert!(
-            tokio::time::Instant::now() < d_sess,
-            "timed out waiting for paused cold start_session initialization: agent={agent:?}, slot_sid={slot_sid:?}"
-        );
-        tokio::time::sleep(Duration::from_millis(15)).await;
-    };
+    })
+    .await
+    .expect("paused cold start must initialize and persist the replacement session");
 
+    assert_ne!(
+        initialized_sid, previous_sid,
+        "forced cold start reused a stale session"
+    );
     assert!(new_cap_handle.host.is_alive());
     assert_eq!(
         h.cp.get_agent("1").await.unwrap().lifecycle_status,
@@ -4666,5 +4669,44 @@ async fn watchdog_pause_mid_recovery_turn_preserves_turn_active_no_concurrent_ov
     assert!(!final_slot.captain_session_initializing);
     assert!(final_slot.wakeup_queue.is_empty());
 
+    h.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn secretary_rebuilds_the_selected_project_after_host_and_model_switch() {
+    let h = RuntimeTestHarness::start("subjects", WatchdogConfig::default(), false).await;
+    for (i, project) in ["alpha", "beta"].iter().enumerate() {
+        let dir = h.ws.root.join(project);
+        init_git_repo(&dir);
+        h.cp.create_project(project, &dir, false).await.unwrap();
+        h.cp.secretary_request(json!({"action":"track","project":project,
+             "request_id":format!("goal-{i}"),"text":format!("private-{project}"),"waiting_for":"87"})).await.unwrap();
+        h.cp.secretary_request(json!({"action":"remember","project":project,
+             "request_id":format!("memory-{i}"),"kind":"experience","text":format!("prior-{project}")})).await.unwrap();
+    }
+    let agent =
+        h.cp.secretary_request(json!({"action":"status"}))
+            .await
+            .unwrap()["agent_id"]
+            .clone();
+    for (version, harness) in ["pi", "dsh", "codex", "agy"].iter().enumerate() {
+        let config =
+            h.cp.secretary_request(
+                json!({"action":"configure","version":version,"policy":{"secretary":{
+            "harness":harness,"model":format!("sample-{version}")}}}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(agent, config["agent_id"]);
+        for (chosen, other) in [("alpha", "beta"), ("beta", "alpha")] {
+            let context =
+                h.cp.secretary_request(json!({"action":"context","project":chosen,"budget":4096}))
+                    .await
+                    .unwrap();
+            assert_eq!(context["notes"][0]["text"], format!("prior-{chosen}"));
+            assert_eq!(context["open"][0]["goal"], format!("private-{chosen}"));
+            assert!(!context.to_string().contains(other));
+        }
+    }
     h.shutdown().await;
 }

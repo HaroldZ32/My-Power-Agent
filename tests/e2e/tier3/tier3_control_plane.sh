@@ -729,9 +729,8 @@ PYEOF
 )"
 
   "$bin_dir/mpa_project" answer --name p1 --qid "$qid" "Approved once" --grant-git-once >/dev/null
-  "$bin_dir/mpa_project" apply --name p1 --branch mpa/agent-2 >/dev/null
-
-  [[ -f "$zzz/feat2.txt" ]] || { echo "Expected ZZZ/feat2.txt after granted apply" >&2; return 1; }
+  e2e_assert_unbound_apply_rejected "$zzz" p1 mpa/agent-2
+  [[ ! -e "$zzz/feat2.txt" ]] || return 1
 
   local sql_grant
   sql_grant="$(python3 "$E2E_LIB_PY" sqlite-check \
@@ -740,13 +739,13 @@ PYEOF
   python3 - "$sql_grant" <<'PYEOF'
 import json, sys
 rows = json.loads(sys.argv[1])["query_result"]["rows"]
-assert len(rows) == 1 and rows[0][0] == "once" and rows[0][1] == 1, f"expected consumed once grant: {rows}"
+assert len(rows) == 1 and rows[0][0] == "once" and rows[0][1] == 0, f"expected unused once grant: {rows}"
 PYEOF
 
   # Second apply without a new grant must fail
   local second_apply_rc=0
   "$bin_dir/mpa_project" apply --name p1 --branch mpa/agent-2 >/dev/null 2>&1 || second_apply_rc=$?
-  [[ "$second_apply_rc" -ne 0 ]] || { echo "Expected second apply after consumed grant-once to fail" >&2; return 1; }
+  [[ "$second_apply_rc" -ne 0 ]] || { echo "Expected second apply with unbound grant-once to fail" >&2; return 1; }
 }
 
 t3_pw_18_admin_http_memos_tui_check() {
@@ -842,7 +841,7 @@ e2e_register_test "T3-PW-02" "3" "F04,F05" "t3_pw_02_store_ops_leader_guard_rest
 e2e_register_test "T3-PW-03" "3" "F06,F08" "t3_pw_03_memos_lifecycle_agent_cli" "MemOS lifecycle across spawn/hire/fire cross-project/kill purge vs shared KB"
 e2e_register_test "T3-PW-04" "3" "F07,F09" "t3_pw_04_project_cli_sse_ws_events" "mpa_project CLI mutations streamed over /api/v1 SSE and WebSocket"
 e2e_register_test "T3-PW-05" "3" "F08,F11" "t3_pw_05_fire_git_guards" "mpa_agent fire dirty/unpushed/force guards vs hub.git workspace"
-e2e_register_test "T3-PW-09" "3" "F11,F04" "t3_pw_09_hub_git_zzz_grant_ask_human" "hub.git ZZZ merge gated by ask_human and answer --grant-git-once"
+e2e_register_test "T3-PW-09" "3" "F11,F04" "t3_pw_09_hub_git_zzz_grant_ask_human" "legacy grant-once cannot select the target checkout"
 e2e_register_test "T3-PW-18" "3" "F09,F06" "t3_pw_18_admin_http_memos_tui_check" "/api/v1 Admin HTTP MemOS & /search pre/post kill + agent-memory-tui --check"
 
 if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then

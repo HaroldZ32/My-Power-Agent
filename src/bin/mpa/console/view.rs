@@ -1,0 +1,682 @@
+use super::*;
+use ratatui::{
+    layout::{Constraint, Layout, Rect},
+    style::{Color, Style, Stylize},
+    text::{Line, Span, Text},
+    widgets::{Block, BorderType, Clear, List, ListItem, ListState, Paragraph, Wrap},
+    Frame,
+};
+
+const ACCENT: Color = Color::Rgb(85, 218, 201);
+const MUTED: Color = Color::Rgb(148, 164, 185);
+const INK: Color = Color::Rgb(14, 21, 32);
+const EDGE: Color = Color::Rgb(69, 88, 113);
+const GOLD: Color = Color::Rgb(255, 201, 110);
+
+fn panel(title: &str, color: Color) -> Block<'_> {
+    Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(Style::new().fg(color))
+        .title(format!(" {title} ").bold())
+}
+
+fn order_row(board: &Value, order: &Value) -> Row {
+    let state = text(&order["state"]);
+    let child = !order["parent"].is_null();
+    let mut detail = format!(
+        "{}  ·  #{}\n\n{}",
+        text(&order["id"]),
+        text(&order["owner"]),
+        text(&order["outcome"])
+    );
+    for (key, label) in [
+        ("acceptance", tr("Acceptance criteria", "验收标准")),
+        ("note", tr("Note", "说明")),
+        ("result", tr("Result", "交付结果")),
+        ("commit", tr("Commit", "提交版本")),
+    ] {
+        let value = text(&order[key]);
+        if !value.is_empty() {
+            detail.push_str(&format!("\n\n{label}\n{value}"));
+        }
+    }
+    for blocker in items(&order["blockers"]) {
+        detail.push_str(&format!(
+            "\n{}  {}",
+            tr("Blocked by", "等待条件"),
+            text(blocker)
+        ));
+    }
+    let group = &order["integration"];
+    if state == "ACCEPTED" && group["kind"] == "goal" {
+        if let Some(version) = group["promoted_revision"].as_u64() {
+            detail.push_str(&format!(
+                "\n\n{} v{version}\n{}",
+                tr("Approved as", "验收时的正式版本"),
+                promotion::evidence(group)
+            ));
+        }
+    }
+    let ops = match state {
+        "SUBMITTED" if !child && group["kind"] == "goal" => {
+            if let Some(review) = promotion::Review::new(board, order) {
+                detail = review.detail();
+                vec![Op::Promote, Op::Rework]
+            } else {
+                detail.push_str(tr(
+                    "\n\nIntegration evidence is missing or stale. Refresh or request changes.",
+                    "\n\n联合验证证据缺失或已过期。请刷新或退回修改。",
+                ));
+                vec![Op::Rework]
+            }
+        }
+        "SUBMITTED" if !child => vec![Op::Accept, Op::Rework],
+        "WAITING" if !child => {
+            detail.push_str(tr(
+                "\n\nOnly reply if the leader needs your input.",
+                "\n\n负责人也可能在等待成员交付。需要你决定时再答复。",
+            ));
+            vec![Op::Answer]
+        }
+        "FAILED" => vec![Op::Retry],
+        _ => vec![],
+    };
+    Row {
+        title: text(&order["outcome"]).into(),
+        subtitle: format!(
+            "{}{}",
+            if child {
+                tr("Subtask · ", "子任务 · ")
+            } else {
+                ""
+            },
+            state_label(state)
+        ),
+        detail,
+        ops,
+        id: text(&order["id"]).into(),
+    }
+}
+
+impl App {
+    pub(super) fn legacy_rows(&self, tab: Tab) -> Vec<Row> {
+        let board = &self.data["board"];
+        let mut rows = Vec::new();
+        match tab {
+            Tab::Conversation | Tab::Settings => unreachable!(),
+            Tab::Home => {
+                for (i, p) in self.projects.iter().enumerate() {
+                    rows.push(Row {
+                        title: p.name.clone(),
+                        subtitle: format!(
+                            "{}  ·  {} {}",
+                            p.status,
+                            p.pending_questions,
+                            tr("questions", "条请示")
+                        ),
+                        detail: format!(
+                            "{}\n\n{}",
+                            p.location,
+                            tr(
+                                "Open to review tasks, check your inbox and see the team.",
+                                "打开项目，查看任务、收件箱和团队。"
+                            )
+                        ),
+                        ops: vec![Op::Open(i)],
+                        id: p.name.clone(),
+                    });
+                }
+                let sample = if self.revised {
+                    tr("Revised delivery\n\nREADME.md says “Start the app with npm start.”\n\nThe evidence is here. Accept when ready.",
+                        "修改后交付\n\nREADME.md 原文为“使用 npm start 启动应用”。\n\n现在有了依据，可以验收。")
+                } else {
+                    tr("You are Agent 0, the human reviewer.\n\nGoal\nFind the startup command. Cite the README.\n\nDelivery\nRun npm start.\n\nThe quote is missing. Press Enter to request changes or accept.",
+                        "你是 0 号，负责决定是否验收。\n\n任务目标\n找出启动命令，引用 README 原文。\n\n团队交付\n运行 npm start。\n\n还缺少引用。按回车选择退回或验收。")
+                };
+                rows.push(Row::action(
+                    Op::Practice,
+                    tr("Offline · No account", "离线模拟 · 无需账号"),
+                    sample,
+                ));
+                rows.push(Row::action(Op::Add,tr("New folder or Git repository","新文件夹或 Git 仓库"),tr("Use a folder such as ~/projects/app.\n\nEmpty folders get an initial Git commit. Only committed files and history are imported. Your local changes stay in place.\n\nChoose an AI client after setup.","输入文件夹路径，例如 ~/projects/app。\n\n空文件夹会创建首次 Git 提交。已有仓库只导入已提交的文件和历史，本地改动保留在原目录。\n\n添加后可选择 AI 客户端。")));
+                rows.push(Row::action(Op::Help,tr("How to step in","如何介入"),tr("You set goals and review deliveries.\n\nTasks\nStart or stop auto-run. Select a task to reply, retry or review. Stopping allows current work to finish.\n\nInbox\nRead reports, reply to questions and decide proposals.\n\nTeam\nChoose an installed client or inspect members.","你负责设定目标、做决定和验收交付。\n\n任务\n开启或停止自动执行。选中任务后可以答复、重试或验收。停止后当前任务仍会收尾。\n\n收件箱\n查看报告、回复请示、决定是否批准提案。\n\n团队\n选择客户端或查看成员。")));
+                rows.push(Row::action(
+                    Op::Memory,
+                    tr("Optional · Advanced", "可选 · 高级设置"),
+                    tr(
+                        "Configure memory and search models. Press q in settings to return.",
+                        "配置记忆与检索模型。在设置中按 q 返回。",
+                    ),
+                ));
+            }
+            Tab::Tasks if board["enabled"] == true && !board["leader"].is_null() => {
+                rows.push(Row::action(
+                    Op::New,
+                    tr("Describe your goal", "描述目标"),
+                    example(),
+                ));
+                rows.push(if board["automatic"] == true {
+                    Row::action(Op::Stop,tr("Running tasks can finish","进行中的任务可收尾"),tr("Auto-run stays on after you quit. Stop to prevent new tasks from starting.","退出面板后仍会自动执行。停止后将不再领取新任务。"))
+                } else {
+                    Row::action(Op::Start,tr("Applies to the whole queue","作用于整个队列"),cost())
+                });
+                rows.extend(items(&board["orders"]).iter().map(|o| order_row(board, o)));
+            }
+            Tab::Tasks => {}
+            Tab::Team if board["enabled"] == true && board["leader"].is_null() => {
+                for tool in &self.tools {
+                    rows.push(Row::action(Op::Join(*tool),tr("Set up team","组建团队"),tr("Choose an AI client you have signed in to. Creates a leader and a member. Tasks will not start yet.","请选择已登录的 AI 客户端。将创建一名负责人和一名成员，暂不启动任务。")));
+                }
+            }
+            Tab::Team => {
+                if let Some(seats) = board["seats"].as_object() {
+                    for (id, seat) in seats {
+                        let leader = board["leader"] == *id;
+                        rows.push(Row {title: if leader {tr("Leader","负责人")} else {tr("Member","成员")}.into(),subtitle:text(&seat["harness"]).into(),
+                            detail:format!("#{id}\n\n{}",if leader {tr("Plans work, reviews subtasks and submits results for your review.","拆解目标、复核子任务并向你提交结果。")} else {tr("Works in a separate workspace and reports to the leader.","在独立工作区执行任务，向负责人交付。")}),ops:vec![],id:id.clone()});
+                    }
+                }
+                if let Some(p) = self
+                    .projects
+                    .iter()
+                    .find(|p| p.name == self.project && p.leader_id.is_some())
+                {
+                    rows.push(Row::action(
+                        Op::Send,
+                        tr("Resident team", "常驻团队"),
+                        &format!(
+                            "#{}\n\n{}",
+                            p.leader_id.as_deref().unwrap_or_default(),
+                            tr(
+                                "Send a message to the resident leader.",
+                                "向常驻负责人发消息。"
+                            )
+                        ),
+                    ));
+                }
+            }
+            Tab::Inbox => {
+                for q in items(&self.data["questions"]) {
+                    rows.push(Row {
+                        title: text(&q["prompt"]).into(),
+                        subtitle: tr("Question · Reply needed", "请示 · 等待答复").into(),
+                        detail: format!(
+                            "#{}  ·  {}\n\n{}\n\n{}",
+                            text(&q["agent"]),
+                            text(&q["kind"]),
+                            text(&q["prompt"]),
+                            tr(
+                                "Text replies grant no Git permissions.",
+                                "文字回复不会授予 Git 权限。"
+                            )
+                        ),
+                        ops: vec![Op::Reply],
+                        id: text(&q["id"]).into(),
+                    });
+                }
+                for entry in items(&self.data["entries"]).iter().rev() {
+                    let pending = entry["status"] == "pending";
+                    let mut detail = text(&entry["reply"]["summary"]).to_owned();
+                    if let Some(operation) = entry["reply"]["operation"].as_object() {
+                        detail.push_str(&format!(
+                            "\n\n{}\n{:#}",
+                            tr("Proposed operation", "拟执行操作"),
+                            json!(operation)
+                        ));
+                    }
+                    rows.push(Row {
+                        title: text(&entry["reply"]["summary"]).into(),
+                        subtitle: format!("#{}  ·  {}", entry["seq"], text(&entry["status"])),
+                        detail,
+                        ops: if pending {
+                            vec![Op::Approve, Op::Reject]
+                        } else {
+                            vec![]
+                        },
+                        id: entry["seq"].to_string(),
+                    });
+                }
+                for report in items(&self.data["reports"]).iter().rev() {
+                    rows.push(Row {
+                        title: format!("{} #{}", tr("Report", "报告"), report["id"]),
+                        subtitle: format!("{} #{}", tr("From", "来自"), text(&report["sender"])),
+                        detail: format!("{:#}", report["payload"]),
+                        ops: vec![],
+                        id: report["id"].to_string(),
+                    });
+                }
+                if self.data["has_more"] == true {
+                    rows.push(Row::action(
+                        Op::More,
+                        tr("Inbox", "收件箱"),
+                        tr("Fetch the next page.", "获取下一页记录。"),
+                    ));
+                }
+                rows.push(Row::action(
+                    Op::Ask,
+                    tr("Codex · Charges may apply", "Codex · 可能收费"),
+                    tr(
+                        "Ask about project progress or blockers. Proposals require your approval.",
+                        "让秘书整理进展或阻塞项。秘书提案需你批准才会执行。",
+                    ),
+                ));
+            }
+        }
+        rows
+    }
+}
+
+fn key_hint<'a>(key: &'a str, label: &'a str) -> [Span<'a>; 2] {
+    [
+        format!(" {key} ").fg(ACCENT).bold(),
+        format!("{label} ").fg(MUTED),
+    ]
+}
+
+impl App {
+    pub(super) fn draw(&mut self, f: &mut Frame) {
+        let area = f.area();
+        f.render_widget(Block::new().bg(INK).fg(Color::White), area);
+        let modern = self.two_pages();
+        let (width, height) = if modern { (32, 12) } else { (44, 14) };
+        if area.width < width || area.height < height {
+            f.render_widget(
+                Paragraph::new(if modern {
+                    tr("32 × 12 · Ctrl+C quit", "请放大至 32 × 12 · Ctrl+C 退出")
+                } else {
+                    tr(
+                        "Expand to 44 × 14 · Ctrl+C quit",
+                        "请放大至 44 × 14 · Ctrl+C 退出",
+                    )
+                }),
+                area,
+            );
+            return;
+        }
+        let compact = area.width < 76;
+        let [header, nav, body, hint, footer] = Layout::vertical([
+            Constraint::Length(1),
+            Constraint::Length(2),
+            Constraint::Min(6),
+            Constraint::Length(1),
+            Constraint::Length(1),
+        ])
+        .areas(area);
+        let mut title = vec![" MPA ".bg(ACCENT).fg(INK).bold()];
+        if modern {
+            title.push(if self.room.stream.is_some() {
+                "  ● ".fg(ACCENT)
+            } else {
+                "  ○ ".fg(GOLD)
+            });
+            title.push(if self.project.is_empty() {
+                tr("All projects", "全部项目").bold()
+            } else {
+                self.project.as_str().bold()
+            });
+            if !self.project.is_empty() && !compact {
+                title.push(format!("  ·  {}", automatic(&self.data["board"])).fg(GOLD));
+            }
+        } else if self.tab != Tab::Home {
+            title.push("  Agent 0  ".bold());
+            title.push(format!(" {} ", automatic(&self.data["board"])).fg(GOLD));
+            title.push(format!("  /  {}", self.project).bold());
+        } else {
+            title.push(tr(" /  Project dashboard", " /  项目面板").fg(MUTED));
+        }
+        f.render_widget(Line::from(title), header);
+        let mut bar = vec![];
+        if modern {
+            for (t, label) in [
+                (Tab::Conversation, tr("Conversation", "对话")),
+                (Tab::Settings, tr("Settings", "配置")),
+            ] {
+                let tag = format!(" {label} ");
+                bar.push(if self.tab == t {
+                    tag.bg(ACCENT).fg(INK).bold()
+                } else {
+                    tag.fg(MUTED)
+                });
+            }
+            bar.push("  Tab".fg(MUTED));
+            if !compact {
+                bar.push(tr("   P Projects   / Browse", "   P 项目   / 快捷操作").fg(MUTED));
+            }
+        } else if self.tab == Tab::Home {
+            bar.push(
+                format!(" {}  {} ", tr("Projects", "本机项目"), self.projects.len())
+                    .fg(ACCENT)
+                    .bold(),
+            );
+            bar.push(
+                tr(
+                    "  Choose a project or get started below",
+                    "  选择项目或从下方开始",
+                )
+                .fg(MUTED),
+            );
+        } else {
+            for (tab, label) in [
+                (Tab::Tasks, tr("Tasks", "任务")),
+                (Tab::Inbox, tr("Inbox", "收件箱")),
+                (Tab::Team, tr("Team", "团队")),
+            ] {
+                let tab_title = format!(" {label} ");
+                bar.push(if tab == self.tab {
+                    tab_title.bg(ACCENT).fg(INK).bold()
+                } else {
+                    tab_title.fg(MUTED)
+                });
+            }
+            bar.push(tr("  ← → Switch", "  ← → 切换").fg(MUTED));
+        }
+        f.render_widget(
+            Line::from(bar),
+            Rect {
+                y: nav.y + 1,
+                height: 1,
+                ..nav
+            },
+        );
+        let [list, detail] = if compact {
+            Layout::vertical([Constraint::Percentage(44), Constraint::Fill(1)]).areas(body)
+        } else {
+            Layout::horizontal([Constraint::Percentage(36), Constraint::Fill(1)]).areas(body)
+        };
+        let label = match self.tab {
+            Tab::Home => tr("Workspace", "工作区"),
+            Tab::Tasks => tr("Task queue", "任务队列"),
+            Tab::Inbox => tr("Inbox", "收件箱"),
+            Tab::Team => tr("Team", "团队"),
+            Tab::Conversation => tr("Activity", "对话记录"),
+            Tab::Settings => tr("Preferences", "配置项"),
+        };
+        let heading = format!(
+            "{label}  {}/{}",
+            (self.selected + 1).min(self.rows.len()),
+            self.rows.len()
+        );
+        let entries = self.rows.iter().map(|row| {
+            let mut lines = vec![Line::from(row.title.replace(['\r', '\n'], " ")).bold()];
+            if compact && modern && row.id.starts_with("message:") {
+                let tag = row.subtitle.split('·').next().unwrap_or_default().trim();
+                lines[0].spans.insert(0, format!("{tag}  ").fg(GOLD));
+            } else if compact && matches!(self.tab, Tab::Tasks | Tab::Inbox) && !row.id.is_empty() {
+                lines[0]
+                    .spans
+                    .insert(0, format!("{} · ", row.subtitle).fg(GOLD));
+            } else if !compact && list.height >= 10 {
+                lines.push(Line::from(row.subtitle.clone()).fg(MUTED));
+            }
+            ListItem::new(lines)
+        });
+        let mut state = ListState::default().with_selected(Some(self.selected));
+        f.render_stateful_widget(
+            List::new(entries)
+                .block(panel(&heading, ACCENT))
+                .highlight_symbol(" ▸ ")
+                .highlight_style(Style::new().bg(Color::Rgb(30, 65, 79)).fg(ACCENT)),
+            list,
+            &mut state,
+        );
+        let selected = self.rows.get(self.selected);
+        let mut lines = Vec::new();
+        if let Some(row) = selected {
+            lines.push(Line::from(row.subtitle.clone()).fg(GOLD).bold());
+            lines.push(Line::default());
+            lines.extend(Text::from(row.detail.as_str()).lines);
+        } else {
+            let empty = if self.tab == Tab::Team {
+                no_tool()
+            } else {
+                tr(
+                    "Go to Team to set up a client, or Inbox for resident teams.",
+                    "请到团队页选择客户端，常驻团队请查看收件箱。",
+                )
+            };
+            lines.push(Line::from(empty));
+        }
+        let mut paragraph = Paragraph::new(lines).wrap(Wrap { trim: false });
+        let max = paragraph
+            .line_count(detail.width.saturating_sub(2))
+            .saturating_sub(detail.height.saturating_sub(2) as usize);
+        self.scroll = self.scroll.min(max.min(u16::MAX as usize) as u16);
+        let read = if max > 0 {
+            tr("Details · PgUp/PgDn", "详情 · PgUp/PgDn")
+        } else {
+            tr("Details", "详情")
+        };
+        paragraph = paragraph.block(panel(read, EDGE)).scroll((self.scroll, 0));
+        f.render_widget(paragraph, detail);
+        let action = match selected.map(|r| r.ops.as_slice()) {
+            Some([Op::Help]) | Some([]) | None => "",
+            Some([op]) => op.label(),
+            _ => tr("Choose action", "选择操作"),
+        };
+        if !self.notice.is_empty() {
+            f.render_widget(Line::from(format!(" {}", self.notice)).fg(GOLD), hint);
+        } else if !action.is_empty() {
+            f.render_widget(Line::from(Vec::from(key_hint("Enter", action))), hint);
+        }
+        let mut hints = vec![];
+        if modern && compact {
+            hints.extend(key_hint("P", tr("Project", "项目")));
+            if self.tab == Tab::Conversation {
+                hints.extend(key_hint("/", tr("Browse", "跳转")));
+            }
+        }
+        if !compact {
+            hints.extend(key_hint("↑↓", tr("Select", "选择")));
+        }
+        hints.extend(key_hint("R", tr("Refresh", "刷新")));
+        hints.extend(key_hint("L", tr("中文", "English")));
+        if self.tab != Tab::Home && !modern {
+            hints.extend(key_hint("Esc", tr("Projects", "项目")));
+        }
+        hints.extend(key_hint("Q", tr("Quit", "退出")));
+        if modern && area.width < 52 {
+            let hint = if self.tab == Tab::Conversation {
+                tr(
+                    "P Pick / Jump  R ↻  L 中  Q Exit",
+                    "P 项目 / 跳转 R 刷新 L EN Q 退",
+                )
+            } else {
+                tr(
+                    "P Pick  R Refresh  L 中  Q Exit",
+                    "P 项目  R 刷新  L EN  Q 退出",
+                )
+            };
+            f.render_widget(Line::from(hint).fg(ACCENT), footer);
+        } else {
+            f.render_widget(Line::from(hints), footer);
+        }
+        if let Some(dialog) = &self.dialog {
+            self.popup_scroll = self.popup(f, dialog);
+        }
+    }
+
+    fn popup(&self, f: &mut Frame, dialog: &Dialog) -> u16 {
+        let area = f.area();
+        let width = area.width.saturating_sub(4).min(76);
+        let extended = matches!(
+            dialog,
+            Dialog::Confirm(
+                Op::Promote | Op::Talk(Action::DecideDelivery(_) | Action::SaveTargets),
+                _
+            )
+        );
+        let height = match dialog {
+            Dialog::Pick(ops, _) => (ops.len().min(10) as u16 + 3).max(7),
+            Dialog::Write(..) => 8,
+            Dialog::Targets(_) => 10,
+            _ if extended => 30,
+            _ => 14,
+        }
+        .min(area.height - 2);
+        let rect = Rect::new(
+            (area.width - width) / 2,
+            (area.height - height) / 2,
+            width,
+            height,
+        );
+        // A double-width glyph starting just outside the popup would occupy
+        // its border cell. Clear a one-column gutter on each side.
+        f.render_widget(
+            Clear,
+            Rect::new(rect.x - 1, rect.y, rect.width + 2, rect.height),
+        );
+        let title = match dialog {
+            Dialog::Write(op, _) | Dialog::Confirm(op, _) => op.label(),
+            Dialog::Targets(_) => tr("Set destinations", "补充交付目标"),
+            Dialog::Pick(..) => tr("Choose action", "选择操作"),
+            Dialog::Notice(_) => tr("Notice", "提示"),
+        };
+        let block = panel(title, ACCENT).bg(INK).fg(Color::White);
+        let inner = block.inner(rect);
+        f.render_widget(block, rect);
+        let [content, footer] =
+            Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).areas(inner);
+        let mut scroll = 0;
+        let mut message = |f: &mut Frame, body: String| {
+            let trim = !extended;
+            let para = Paragraph::new(body).wrap(Wrap { trim });
+            let extra = para
+                .line_count(content.width)
+                .saturating_sub(content.height as usize);
+            scroll = self.popup_scroll.min(extra.min(u16::MAX as usize) as u16);
+            f.render_widget(para.scroll((scroll, 0)), content);
+            extra > 0
+        };
+        let hint = match dialog {
+            Dialog::Pick(ops, index) => {
+                let options = ops.iter().map(|op| ListItem::new(self.pick_label(*op)));
+                let mut state = ListState::default().with_selected(Some(*index));
+                f.render_stateful_widget(
+                    List::new(options)
+                        .highlight_symbol(" ▸ ")
+                        .highlight_style(Style::new().fg(INK).bg(ACCENT).bold()),
+                    content,
+                    &mut state,
+                );
+                tr(
+                    "↑↓ Select   Enter Next   Esc Cancel",
+                    "↑↓ 选择   Enter 下一步   Esc 取消",
+                )
+            }
+            Dialog::Write(..) | Dialog::Targets(_) => {
+                let (label, editor, lines, hint) = match dialog {
+                    Dialog::Targets(form) => (
+                        form.prompt(),
+                        form.editor(),
+                        5,
+                        tr(
+                            "Enter Next  ↑ Back  Esc Quit",
+                            "Enter 继续  ↑ 上一项  Esc 取消",
+                        ),
+                    ),
+                    Dialog::Write(op, editor) => (
+                        op.prompt().unwrap_or_default().to_owned(),
+                        editor,
+                        2,
+                        tr("Enter Continue   Esc Cancel", "Enter 继续   Esc 取消"),
+                    ),
+                    _ => unreachable!(),
+                };
+                let [prompt, field] =
+                    Layout::vertical([Constraint::Length(lines), Constraint::Length(1)])
+                        .areas(content);
+                f.render_widget(Paragraph::new(label).wrap(Wrap { trim: true }), prompt);
+                let prefix = &editor.text[..editor.cursor];
+                let mut x = 0;
+                let mut start = editor.cursor;
+                for (i, c) in prefix.char_indices().rev() {
+                    let w = Line::from(c.to_string()).width() as u16;
+                    if x + w >= field.width {
+                        break;
+                    }
+                    x += w;
+                    start = i;
+                }
+                f.render_widget(
+                    Paragraph::new(&editor.text[start..])
+                        .bg(EDGE)
+                        .fg(Color::White),
+                    field,
+                );
+                f.set_cursor_position((field.x + x, field.y));
+                hint
+            }
+            Dialog::Confirm(op, value) => {
+                let warning = match op {
+                    Op::Talk(a)=>a.warning(),
+                    Op::Start => cost(),
+                    Op::Stop => tr("Current tasks can finish.","当前任务仍会收尾。"),
+                    Op::Ask => tr("Codex receives project context, reports and questions. Charges may apply.","项目上下文、报告和请示将发送给 Codex，可能产生费用。"),
+                    Op::Join(_) => tr("Use this signed-in client to set up a leader and a member?","使用此已登录的客户端组建团队？"),
+                    Op::Add => tr("New or empty folders get an initial Git commit. Only committed files are imported.","新建或空目录会创建首次 Git 提交。已有仓库只导入已提交的文件。"),
+                    Op::Approve => tr("Apply the reviewed operation? This can start billable work.","确认应用已核对的提案？可能触发付费执行。"),
+                    Op::Reject => tr("Reject this proposal? This decision is final.","拒绝此提案？决定后无法反向操作。"),
+                    Op::Send | Op::Reply => tr("Send to the resident leader? This may wake the AI client.","发送给常驻负责人？可能唤醒 AI 客户端。"),
+                    Op::Promote => tr("Accept this goal and advance the MPA project version? No external delivery or merge is authorized.", "确认验收目标并推进 MPA 正式版本？本次不授权对外交付或合并。"),
+                    Op::Accept => tr("Accept this delivery without merging code?","确认验收本次交付？不会合并代码。"),
+                    _ if self.data["board"]["automatic"]==true => cost(),
+                    _ => tr("Check the workspace before retrying.","重试前请检查工作区。"),
+                };
+                let row = &self.rows[self.selected];
+                let preview = if matches!(op, Op::Approve | Op::Reject) {
+                    &row.detail
+                } else {
+                    value
+                };
+                let preview = if let Op::Talk(a) = op {
+                    format!("{warning}\n\n{}", self.review_text(*a, value))
+                } else if *op == Op::Promote {
+                    let auto = if self.data["board"]["automatic"] == true {
+                        tr(
+                            "\nAuto-run is on. Follow-up tasks may incur charges.",
+                            "\n自动执行已开启，后续任务可能产生费用。",
+                        )
+                    } else {
+                        ""
+                    };
+                    format!(
+                        "{warning}{auto}\n\n{} {value:?}\n\n{}",
+                        tr("Review note", "验收意见"),
+                        row.detail
+                    )
+                } else {
+                    format!("{}  {}\n\n{warning}\n\n{preview}", self.project, row.id)
+                };
+                let long = message(f, preview);
+                if long {
+                    tr(
+                        "↑↓ Scroll   Y Confirm   Esc Cancel",
+                        "↑↓ 滚动   Y 确认   Esc 取消",
+                    )
+                } else {
+                    tr("Y Confirm   N / Esc Cancel", "Y 确认   N / Esc 取消")
+                }
+            }
+            Dialog::Notice(body) => {
+                if message(f, body.clone()) {
+                    tr("↑↓ Scroll   Esc Close", "↑↓ 滚动   Esc 关闭")
+                } else {
+                    tr("Enter / Esc Close", "Enter / Esc 关闭")
+                }
+            }
+        };
+        let hint = if self.two_pages() && footer.width < 40 {
+            match dialog {
+                Dialog::Confirm(..) => tr("↑↓ Read  Y Yes  Esc No", "↑↓ 阅读 Y 确认 Esc 取消"),
+                Dialog::Pick(..) => tr("↑↓ Pick  Enter  Esc Back", "↑↓ 选择 Enter Esc 取消"),
+                Dialog::Targets(..) => tr("Enter Next ↑ Back Esc", "Enter 继续 ↑ 返回 Esc"),
+                Dialog::Write(..) => tr("Enter Next  Esc Cancel", "Enter 下一步 Esc 取消"),
+                Dialog::Notice(..) => tr("↑↓ Read  Esc Close", "↑↓ 阅读 Esc 关闭"),
+            }
+        } else {
+            hint
+        };
+        f.render_widget(Line::from(hint).fg(ACCENT), footer);
+        scroll
+    }
+}

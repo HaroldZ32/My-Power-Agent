@@ -194,8 +194,7 @@ _t2_m5_agent_status_json() {
 }
 
 _t2_m5_find_subagent_pid() {
-  local agent_id="$1"
-  local status_json="$2"
+  local status_json="$1"
   local sub_pid=""
   sub_pid="$(printf '%s' "$status_json" | jq -r '
     .body.subagent_pid // .body.subagent_host.pid // .body.subagent.pid // .body.hosts.subagent.pid // empty
@@ -204,22 +203,7 @@ _t2_m5_find_subagent_pid() {
     printf '%s\n' "$sub_pid"
     return 0
   fi
-  python3 - "$agent_id" "${MPA_DATA_DIR:-$XDG_DATA_HOME/my-power-agent}" "$AGENT_CHANNEL_STATE_DIR" <<'PYEOF'
-import subprocess, sys
-aid, data_dir, state_dir = sys.argv[1:4]
-out = subprocess.check_output(["ps", "-eo", "pid=,stat=,args="], text=True)
-for line in out.splitlines():
-    parts = line.strip().split(None, 2)
-    if len(parts) < 3:
-        continue
-    pid_s, stat, args = parts
-    if not pid_s.isdigit() or "Z" in stat:
-        continue
-    if "subagent" in args and (data_dir in args or state_dir in args or f"agent-{aid}" in args or f" {aid} " in args):
-        print(pid_s)
-        sys.exit(0)
-sys.exit(1)
-PYEOF
+  return 1
 }
 
 _t2_m5_require_live_host() {
@@ -303,7 +287,7 @@ test_t2_f13_01() {
   _t2_m5_has_mcp_tool "$ac_bin" "$AGENT_CHANNEL_STATE_DIR" "$cred1" "subagent_spawn" \
     || _t2_m5_skip "subagent_spawn MCP tool not yet implemented (M4)"
 
-  mpa_agent hire --harness "${harnesses[0]}" --id 1 --project p1 --leader >/dev/null
+  mpa_agent hire --harness "${harnesses[0]}" --id 1 --project p1 --sub-model fixture-worker >/dev/null
   _t2_m5_require_live_host 1
 
   python3 - "$E2E_LIB_DIR" "$ac_bin" "$AGENT_CHANNEL_STATE_DIR" "$cred1" <<'PYEOF'
@@ -493,7 +477,7 @@ test_t2_f13_03() {
   _t2_m5_has_mcp_tool "$ac_bin" "$AGENT_CHANNEL_STATE_DIR" "$cred1" "subagent_spawn" \
     || _t2_m5_skip "subagent_spawn MCP tool not yet implemented (M4)"
 
-  mpa_agent hire --harness "$harness" --id 1 --project p1 --leader >/dev/null
+  mpa_agent hire --harness "$harness" --id 1 --project p1 --leader --sub-model fixture-reader >/dev/null
   _t2_m5_require_live_host 1
 
   local ws="$MPA_DATA_DIR/workspaces/p1/agents/1"
@@ -604,12 +588,12 @@ test_t2_f13_04() {
   e2e_init_git_repo "$E2E_REPOS_DIR/zzz" clean 1
   mpa_project new --name p1 --location "$E2E_REPOS_DIR/zzz" >/dev/null
   mpa_agent spawn --name cap1 --id 1 >/dev/null
-  mpa_agent hire --harness "${harnesses[0]}" --id 1 --project p1 --leader >/dev/null
+  mpa_agent hire --harness "${harnesses[0]}" --id 1 --project p1 --sub-model fixture-worker >/dev/null
   _t2_m5_require_live_host 1
 
   local api_status sub_pid=""
   api_status="$(_t2_m5_agent_status_json 1)"
-  sub_pid="$(_t2_m5_find_subagent_pid 1 "$api_status" || true)"
+  sub_pid="$(_t2_m5_find_subagent_pid "$api_status" || true)"
   [[ "$sub_pid" =~ ^[0-9]+$ ]] && (( sub_pid > 0 )) \
     || _t2_m5_skip "live Subagent OS host process not yet spawned"
 
@@ -711,7 +695,7 @@ test_t2_f13_05() {
       || _t2_m5_skip "MCP tool $t not yet implemented (M4)"
   done
 
-  mpa_agent hire --harness "${harnesses[0]}" --id 1 --project p1 --leader >/dev/null
+  mpa_agent hire --harness "${harnesses[0]}" --id 1 --project p1 --sub-model fixture-worker >/dev/null
   _t2_m5_require_live_host 1
 
   python3 - "$E2E_LIB_DIR" "$ac_bin" "$AGENT_CHANNEL_STATE_DIR" "$cred1" <<'PYEOF'
@@ -922,12 +906,12 @@ test_t2_f14_02() {
   _t2_m5_has_mcp_tool "$ac_bin" "$AGENT_CHANNEL_STATE_DIR" "$cred1" "subagent_spawn" \
     || _t2_m5_skip "subagent_spawn MCP tool not yet implemented (M4)"
 
-  mpa_agent hire --harness "${harnesses[0]}" --id 1 --project p1 --leader >/dev/null
+  mpa_agent hire --harness "${harnesses[0]}" --id 1 --project p1 --sub-model fixture-worker >/dev/null
   _t2_m5_require_live_host 1
 
   local api_status old_sub_pid=""
   api_status="$(_t2_m5_agent_status_json 1)"
-  old_sub_pid="$(_t2_m5_find_subagent_pid 1 "$api_status" || true)"
+  old_sub_pid="$(_t2_m5_find_subagent_pid "$api_status" || true)"
   [[ "$old_sub_pid" =~ ^[0-9]+$ ]] && (( old_sub_pid > 1 )) \
     || _t2_m5_skip "live Subagent OS host process not yet spawned"
 
@@ -949,12 +933,20 @@ test_t2_f14_02() {
     --timeout 20
   local sse_pid="$E2E_LAST_PID"
 
+  # A stale PID must never target an unrelated process, even when the
+  # process table contains another test's Subagent.
+  local mock="$E2E_TMP_ROOT/mock_acp_harnesses/${harnesses[0]}"
+  if [[ -r "/proc/$old_sub_pid/cmdline" ]]; then
+    grep -azFxq -- "$mock" "/proc/$old_sub_pid/cmdline" || return 1
+  else
+    [[ " $(ps -ww -p "$old_sub_pid" -o command=) " == *" $mock "* ]] || return 1
+  fi
   kill -KILL "$old_sub_pid" 2>/dev/null || true
 
   local i new_sub_pid="" recovered=0
   for (( i=0; i<60; i++ )); do
     if ! kill -0 "$old_sub_pid" 2>/dev/null; then
-      new_sub_pid="$(_t2_m5_find_subagent_pid 1 "$(_t2_m5_agent_status_json 1)" || true)"
+      new_sub_pid="$(_t2_m5_find_subagent_pid "$(_t2_m5_agent_status_json 1)" || true)"
       if [[ "$new_sub_pid" =~ ^[0-9]+$ ]] && (( new_sub_pid > 1 )) && [[ "$new_sub_pid" != "$old_sub_pid" ]]; then
         if kill -0 "$new_sub_pid" 2>/dev/null; then
           recovered=1
@@ -1283,7 +1275,7 @@ test_t2_f17_01() {
   _t2_m5_has_mcp_tool "$ac_bin" "$AGENT_CHANNEL_STATE_DIR" "$cred1" "subagent_spawn" \
     || _t2_m5_skip "subagent_spawn MCP tool not yet implemented (M4)"
 
-  mpa_agent hire --harness "${harnesses[0]}" --id 1 --project p1 --leader --model "m-init" >/dev/null
+  mpa_agent hire --harness "${harnesses[0]}" --id 1 --project p1 --sub-model fixture-worker --model "m-init" >/dev/null
   _t2_m5_require_live_host 1
 
   local spawn_out sub_id

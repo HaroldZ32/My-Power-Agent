@@ -1,0 +1,422 @@
+//! Inspect SQLite without taking a write lock, checkpointing the source WAL,
+//! or creating -shm files beside a database under inspection.
+use rusqlite::{Connection, OpenFlags};
+use serde::Serialize;
+use std::fs;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+use std::path::{Path, PathBuf};
+
+use super::{Result, FORMAT};
+
+/// First mailbox writer that preserves issued operations across recovery.
+pub(crate) const GIT_WRITER: i64 = 2;
+/// Project imports reserve a name and a source before creating the UID.
+pub(crate) const IMPORT_WRITER: i64 = 3;
+/// Service identity, grants and partially completed user requests.
+pub(crate) const SECRETARY_WRITER: i64 = 4;
+/// Conversations, long-running matters and durable event cursors.
+pub(crate) const CONTINUITY_WRITER: i64 = 5;
+/// Project-incarnation-scoped conversation devices.
+pub(crate) const CONVERSATION_WRITER: i64 = 6;
+/// Immutable snapshots, leases and crash-recoverable publication intents.
+pub(crate) const SNAPSHOT_WRITER: i64 = 7;
+/// Recoverable, explicitly selected source baselines without a Git hub.
+pub(crate) const BASELINE_WRITER: i64 = 8;
+/// Legacy project claim fences, checked cutover and rollback receipts.
+pub(crate) const MIGRATION_WRITER: i64 = 9;
+/// Run inputs, quiescent workspace seals and pending capture receipts.
+pub(crate) const RUN_WRITER: i64 = 10;
+/// Accepted source versions, merge checkpoints and selected candidates.
+pub(crate) const COMPOSITION_WRITER: i64 = 11;
+/// Conflict inputs and the accepted resolutions of individual merge steps.
+pub(crate) const RESOLUTION_WRITER: i64 = 12;
+/// Exact promotion and restore receipts tied to reviewed candidate runs.
+pub(crate) const VERSION_WRITER: i64 = 13;
+/// Version-bound delivery orders, per-step authority and external receipts.
+pub(crate) const DELIVERY_WRITER: i64 = 14;
+/// Step identities for local and Git delivery, including pending operations.
+pub(crate) const STEP_WRITER: i64 = 15;
+/// Read-only external inputs and the authorized goals that combine them.
+pub(crate) const DRIFT_WRITER: i64 = 16;
+/// Split remote branch and pull request receipts.
+pub(crate) const PUBLICATION_WRITER: i64 = 17;
+/// Issue rounds linked to confirmed delivery receipts.
+pub(crate) const HANDOFF_WRITER: i64 = 18;
+/// Delivery reviews and project-scoped conversation cards.
+pub(crate) const DELIVERY_REVIEW_WRITER: i64 = 19;
+// A paused store must not be reopened by a writer that skips the maintenance fence.
+pub(crate) const MAINTENANCE_WRITER: i64 = 20;
+/// Require the signed transfer ledger and the restored launch policy.
+pub(crate) const HANDOVER_WRITER: i64 = 21;
+/// Preserve pending runtime settings and per-attempt observations.
+pub(crate) const ENVIRONMENT_WRITER: i64 = 22;
+/// Snapshot-bound secretary grants and the intake receipt for each goal.
+pub(crate) const SECRETARY_GOAL_WRITER: i64 = 23;
+/// Preserve post-acceptance delivery requests and scheduled progress reports.
+pub(crate) const FOLLOWUP_WRITER: i64 = 24;
+/// A Leader's read-only proposal run may refer to private user targets.
+pub(crate) const DELIVERY_PLAN_WRITER: i64 = 25;
+pub(crate) const MAILBOX_WRITER: i64 = DELIVERY_PLAN_WRITER;
+// Applies to per-agent stores (including work orders) and the shared KB.
+// An older writer could replace a vector but leave its origin untouched.
+const MEMORY_WRITER: i64 = 2;
+
+#[derive(Clone, Copy, Debug, Serialize, serde::Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Kind {
+    Mailbox,
+    Knowledge,
+    Memory,
+}
+
+impl Kind {
+    fn vector_tables(self) -> &'static [&'static str] {
+        match self {
+            Self::Mailbox => &[],
+            Self::Knowledge => &["kb_chunks"],
+            Self::Memory => &["memories", "skills"],
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Mailbox => "mailbox",
+            Self::Knowledge => "knowledge",
+            Self::Memory => "memory",
+        }
+    }
+
+    // Columns shared by supported legacy versions, before their additive migrations.
+    fn anchors(self) -> &'static [(&'static str, &'static str)] {
+        match self {
+            Self::Mailbox => &[
+                (
+                    "submissions",
+                    "id,sender,request_id,destination,payload,created_ms",
+                ),
+                ("messages", "id,submission,recipient,read_ms"),
+                ("meetings", "id,creator,revision"),
+                ("attendees", "meeting,agent,ready,summary"),
+            ],
+            Self::Knowledge => &[
+                (
+                    "kb_documents",
+                    "doc_id,title,content,content_hash,created_by",
+                ),
+                ("kb_chunks", "id,doc_id,chunk_index,content,content_hash"),
+            ],
+            Self::Memory => &[
+                (
+                    "memories",
+                    "id,agent_id,tier,content,content_hash,request_id,status",
+                ),
+                ("skills", "id,agent_id,slug,name,description,version"),
+            ],
+        }
+    }
+}
+
+#[derive(Serialize, serde::Deserialize, Clone, PartialEq, Eq)]
+pub(super) struct Database {
+    pub(super) path: PathBuf,
+    pub(super) kind: Kind,
+    pub(super) format: i64,
+    min_reader: i64,
+    pub(super) min_writer: i64,
+}
+
+fn incompatible(detail: &str) -> rusqlite::Error {
+    rusqlite::Error::SqliteFailure(
+        rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_MISMATCH),
+        Some(format!("unsupported_storage_format: {detail}")),
+    )
+}
+
+pub(crate) fn has_table(db: &Connection, name: &str) -> rusqlite::Result<bool> {
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?1)",
+        [name],
+        |r| r.get(0),
+    )
+}
+
+impl Database {
+    pub(super) fn inspect(db: &Connection, path: &Path, kind: Kind) -> rusqlite::Result<Self> {
+        let format: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
+        let application: i64 = db.pragma_query_value(None, "application_id", |r| r.get(0))?;
+        let marked = has_table(db, "mpa_format")?;
+        let (min_reader, min_writer) = match (format, application, marked) {
+            (0, 0, false) => (0, 0),
+            (FORMAT, APPLICATION_ID, true) => {
+                let (name, reader, writer): (String, i64, i64) = db
+                    .query_row(
+                        "SELECT kind,min_reader,min_writer FROM mpa_format WHERE slot=1",
+                        [],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    )
+                    .map_err(|_| incompatible("invalid format record"))?;
+                if name != kind.name() || !(1..=FORMAT).contains(&reader) || writer < reader {
+                    return Err(incompatible("incompatible database role or reader version"));
+                }
+                (reader, writer)
+            }
+            _ => {
+                return Err(incompatible(&format!(
+                    "{} version {format}, application {application}",
+                    kind.name()
+                )))
+            }
+        };
+        for (name, columns) in kind.anchors() {
+            if !has_table(db, name)?
+                || db
+                    .prepare(&format!("SELECT {columns} FROM {name} LIMIT 0"))
+                    .is_err()
+            {
+                return Err(incompatible(&format!("invalid {name} in {}", kind.name())));
+            }
+        }
+        if min_writer <= MEMORY_WRITER {
+            for table in kind.vector_tables() {
+                let tagged = db
+                    .prepare(&format!("SELECT embedding_space FROM {table} LIMIT 0"))
+                    .is_ok();
+                if tagged != (min_writer == MEMORY_WRITER) {
+                    return Err(incompatible(&format!(
+                        "invalid {table} embedding provenance"
+                    )));
+                }
+            }
+        }
+        if kind == Kind::Mailbox && min_writer <= MAILBOX_WRITER {
+            // Each marker and its ledger are installed atomically. Recreating
+            // a lost ledger would also forget unconfirmed external operations.
+            for (version, table, columns) in [
+                (
+                    GIT_WRITER,
+                    "git_operations",
+                    "id,uid,actor,request_id,request_hash,repository,
+                  target_ref,binding,digest,state,created_ms,approved_ms,reserved_ms,issued_ms,
+                  used_ms,revoked_ms,candidate,receipt",
+                ),
+                (
+                    IMPORT_WRITER,
+                    "project_imports",
+                    "id,actor,location,request_id,digest,name,
+                  source_id,hub,source_commit,snapshot,state,created_ms,uid,response",
+                ),
+                (
+                    SECRETARY_WRITER,
+                    "secretary_service",
+                    "slot,agent,version,policy,bindings",
+                ),
+                (
+                    SECRETARY_WRITER,
+                    "secretary_requests",
+                    "op,request_id,input,body,created_ms",
+                ),
+                (CONTINUITY_WRITER,"secretary_messages","seq,project,uid,origin,kind,op,matter,revision,body,created_ms"),
+                (CONTINUITY_WRITER,"secretary_matters","id,project,uid,revision,goal,state,waiting_for,next_action,due_ms,timezone,reminded,order_id,op,source_seq,receipt,updated_ms,since_event"),
+                (CONTINUITY_WRITER,"secretary_events","seq,uid,project,kind,body"),
+                (CONTINUITY_WRITER,"secretary_cursor","slot,seq"),
+                (CONTINUITY_WRITER,"secretary_subscriptions","uid,kind,enabled,after_seq,notified_seq,next_ms,minute,timezone,last_ms"),
+                (CONVERSATION_WRITER,"conversation_devices","id,digest,uid,label,permissions,expires_ms"),
+                (SNAPSHOT_WRITER,"snapshot_operations","id,uid,request_id,input,intent,state,updated_ms"),
+                (SNAPSHOT_WRITER,"snapshots","id,uid,format,root,parents,purpose,source,created_ms"),
+                (SNAPSHOT_WRITER,"snapshot_pins","uid,id,kind,binding"),
+                (SNAPSHOT_WRITER,"snapshot_mappings","uid,id,kind,identity,path,version,root"),
+                (BASELINE_WRITER,"snapshot_imports","id,uid,name,location,input,data,state,response"),
+                (BASELINE_WRITER,"snapshot_import_requests","name,request_id,id"),
+                (BASELINE_WRITER,"snapshot_projects","uid,baseline,head,revision,data"),
+                (MIGRATION_WRITER,"snapshot_migrations","seq,id,uid,request_id,state,enabled,automatic,prepared,activation,rollback,created_ms,prior_snapshots"),
+                (RUN_WRITER,"snapshot_runs","run,uid,claim,phase,identity,seal,output,artifact,reason"),
+                (COMPOSITION_WRITER,"snapshot_compositions","id,uid,plan,state,step,output,detail,created_ms"),
+                (RESOLUTION_WRITER,"snapshot_resolutions","uid,composition,step,order_id,context,accepted"),
+                (VERSION_WRITER,"snapshot_versions","uid,revision,snapshot_id,receipt"),
+                (DELIVERY_WRITER,"delivery_orders","uid,id,state,method,body,created_ms"),
+                (DELIVERY_WRITER,"delivery_events","seq,uid,id,operation_id,actor,event,record,created_ms"),
+                (DELIVERY_WRITER,"delivery_adapters","uid,method,enabled"),
+                (PUBLICATION_WRITER,"delivery_publications","uid,id,action,operation_id,receipt"),
+                (HANDOFF_WRITER,"issue_deliveries","issue,round,uid,delivery_id,operation_id,delivery_run"),
+                (MAINTENANCE_WRITER,"maintenance","id,phase,body,released_ms"),
+                (HANDOVER_WRITER,"handover_receipts","seq,id,kind,digest,recipient,proof,body,created_ms"),
+                (ENVIRONMENT_WRITER,"run_environments","run,claim,host,session,mcp_protocol"),
+                (SECRETARY_GOAL_WRITER,"secretary_snapshot_goals","op,uid,order_id,revision,snapshot_id,write_paths"),
+                (FOLLOWUP_WRITER,"secretary_followups","op,uid,order_id,deliveries"),
+                (DELIVERY_PLAN_WRITER,"delivery_plans","uid,goal,order_id,revision,snapshot_id,requests,targets,delivery_ids"),
+                (DELIVERY_REVIEW_WRITER,"delivery_reviews","uid,id,operation_id,serial,review_id,board_version,digest,expires_ms,device_id,response"),
+                (DRIFT_WRITER,"delivery_integrations","uid,goal,delivery_id,external_id,proof"),
+                (STEP_WRITER,"delivery_steps","uid,id,action,operation_id,attempt,state,receipt,updated_ms"),
+            ] {
+                let present = has_table(db, table)?;
+                if present != (min_writer >= version)
+                    || (present
+                        && db
+                            .prepare(&format!("SELECT {columns} FROM {table} LIMIT 0"))
+                            .is_err())
+                {
+                    return Err(incompatible(&format!("invalid {table} ledger")));
+                }
+            }
+            if min_writer >= CONTINUITY_WRITER && !db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM secretary_cursor WHERE slot=1 AND seq>=0)
+                AND EXISTS(SELECT 1 FROM sqlite_schema WHERE type='trigger' AND name='secretary_report')",
+                [], |r|r.get::<_,bool>(0))? {
+                return Err(incompatible("missing secretary event cursor or report trigger"));
+            }
+            if min_writer >= CONVERSATION_WRITER
+                && db
+                    .prepare("SELECT op FROM conversation_private LIMIT 0")
+                    .is_err()
+            {
+                return Err(incompatible("missing conversation visibility rules"));
+            }
+        }
+        Ok(Self {
+            path: path.to_owned(),
+            kind,
+            format,
+            min_reader,
+            min_writer,
+        })
+    }
+
+    fn writer(&self) -> i64 {
+        if self.kind == Kind::Mailbox {
+            MAILBOX_WRITER
+        } else {
+            MEMORY_WRITER
+        }
+    }
+
+    pub(super) fn writable(&self) -> bool {
+        self.min_writer <= self.writer()
+    }
+
+    pub(super) fn current(&self) -> bool {
+        self.format == FORMAT && self.min_writer == self.writer()
+    }
+}
+
+// ASCII "MPA1". A nonzero unknown application_id never denotes a legacy store.
+const APPLICATION_ID: i64 = 0x4d504131;
+
+/// Repeat compatibility checks on the actual connection before any DDL.
+/// A brand-new SQLite file has no schema objects or version markers.
+pub(crate) fn before_write(db: &Connection, kind: Kind) -> rusqlite::Result<()> {
+    let empty: bool = db.query_row(
+        "SELECT NOT EXISTS(SELECT 1 FROM sqlite_schema)
+            AND (SELECT user_version FROM pragma_user_version)=0
+            AND (SELECT application_id FROM pragma_application_id)=0",
+        [],
+        |r| r.get(0),
+    )?;
+    if !empty && !Database::inspect(db, Path::new(""), kind)?.writable() {
+        return Err(incompatible("newer writer required"));
+    }
+    Ok(())
+}
+
+/// Advance the marker only after the existing idempotent schema initialization
+/// finishes. Each database commits independently and can be retried after exit.
+pub(crate) fn finish(db: &Connection, kind: Kind) -> rusqlite::Result<()> {
+    let tx = db.unchecked_transaction()?;
+    if !has_table(&tx, "mpa_format")? {
+        tx.execute_batch(
+            "CREATE TABLE mpa_format(
+            slot INTEGER PRIMARY KEY CHECK(slot=1),kind TEXT NOT NULL,
+            min_reader INTEGER NOT NULL,min_writer INTEGER NOT NULL);",
+        )?;
+        tx.execute(
+            "INSERT INTO mpa_format VALUES(1,?1,?2,?2)",
+            rusqlite::params![kind.name(), FORMAT],
+        )?;
+        tx.pragma_update(None, "application_id", APPLICATION_ID)?;
+        tx.pragma_update(None, "user_version", FORMAT)?;
+    }
+    if kind != Kind::Mailbox
+        && tx.query_row(
+            "SELECT min_writer FROM mpa_format WHERE slot=1",
+            [],
+            |row| row.get::<_, i64>(0),
+        )? < MEMORY_WRITER
+    {
+        for table in kind.vector_tables() {
+            // NULL deliberately keeps existing vectors out of every space.
+            tx.execute_batch(&format!(
+                "ALTER TABLE {table} ADD COLUMN embedding_space TEXT"
+            ))?;
+        }
+        tx.execute(
+            "UPDATE mpa_format SET min_writer=? WHERE slot=1",
+            [MEMORY_WRITER],
+        )?;
+    }
+    tx.commit()
+}
+
+pub(super) fn regular_file(path: &Path) -> Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(m) if m.is_file() && m.nlink() == 1 => Ok(true),
+        Ok(_) => Err(format!("unsafe_storage_file: {}", path.display()).into()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}
+
+struct Scratch(PathBuf);
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+pub(super) fn inspect<T>(
+    path: &Path,
+    read: impl FnOnce(&Connection) -> Result<T>,
+) -> Result<Option<T>> {
+    let wal = path.with_extension("sqlite3-wal");
+    let journal = path.with_extension("sqlite3-journal");
+    let has_wal = regular_file(&wal)? && wal.metadata()?.len() > 0;
+    let has_journal = regular_file(&journal)? && journal.metadata()?.len() > 0;
+    regular_file(&path.with_extension("sqlite3-shm"))?;
+    if !regular_file(path)? {
+        if has_wal || has_journal {
+            return Err(format!("missing_database: {}", path.display()).into());
+        }
+        return Ok(None);
+    }
+    if has_journal {
+        return Err(format!("pending_rollback_journal: {}", journal.display()).into());
+    }
+    let scratch;
+    let db = if has_wal {
+        // immutable=1 ignores committed WAL frames. Replay a private copy and
+        // rebuild its transient SHM index, never the source's.
+        let root = std::env::temp_dir().join(format!(
+            "mpa-preflight-{}",
+            crate::store::mint_random_hex(16)?
+        ));
+        fs::DirBuilder::new().mode(0o700).create(&root)?;
+        scratch = Scratch(root);
+        let copy = scratch.0.join("copy.sqlite3");
+        fs::copy(path, &copy)?;
+        fs::copy(&wal, scratch.0.join("copy.sqlite3-wal"))?;
+        Connection::open_with_flags(copy, OpenFlags::SQLITE_OPEN_READ_WRITE)?
+    } else {
+        let path = path
+            .to_str()
+            .ok_or("non-UTF-8 storage path")?
+            .replace('%', "%25")
+            .replace('?', "%3F")
+            .replace('#', "%23");
+        Connection::open_with_flags(
+            format!("file:{path}?immutable=1"),
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
+        )?
+    };
+    db.pragma_update(None, "query_only", true)?;
+    read(&db)
+        .map(Some)
+        .map_err(|e| format!("{}: {e}", path.display()).into())
+}
