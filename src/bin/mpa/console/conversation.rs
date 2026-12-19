@@ -2,6 +2,7 @@
 //! classic console. Keep the snapshot unchanged for the lifetime of a dialog.
 use super::*;
 use agent_channel::admin_client::ProjectEventStream;
+mod delivery;
 mod rows;
 #[cfg(test)]
 mod tests;
@@ -16,11 +17,20 @@ pub(super) struct Room {
     pub(super) stream: Option<ProjectEventStream>,
     sections: Vec<(Section, usize)>,
     retry: Option<(Value, String)>,
+    delivery: delivery::Permissions,
+    review: Option<delivery::Review>,
+}
+
+impl Room {
+    pub(super) fn forget_review(&mut self) {
+        self.review = None;
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) enum Section {
     Messages,
+    Deliveries,
     Matters,
     Orders,
     Inbox,
@@ -34,6 +44,8 @@ pub(super) enum Access {
     Notes,
     Approvals,
     Work,
+    DeliveryView,
+    DeliveryConfirm,
 }
 
 impl Access {
@@ -43,6 +55,8 @@ impl Access {
             Self::Notes => json!(["read", "chat", "track", "revise", "cancel", "finish"]),
             Self::Approvals => json!(["read", "confirm"]),
             Self::Work => json!(["read", "create", "answer", "move", "rework"]),
+            Self::DeliveryView => json!(["read", "delivery_read"]),
+            Self::DeliveryConfirm => json!(["read", "delivery_read", "delivery_confirm"]),
         }
     }
 }
@@ -63,6 +77,8 @@ pub(super) enum Action {
     Finish,
     Cancel,
     Decide(bool),
+    ReviewDelivery(bool),
+    DecideDelivery(bool),
     Host(&'static str, Option<HarnessKind>),
     Model(&'static str),
     DefaultModel(&'static str),
@@ -78,6 +94,7 @@ impl Action {
             Projects => tr("Switch project", "切换项目"),
             All => tr("All projects", "全部项目"),
             Jump(Section::Messages) => tr("Messages", "近期消息"),
+            Jump(Section::Deliveries) => tr("Deliveries and receipts", "交付与回执"),
             Jump(Section::Matters) => tr("Open matters", "跟踪事项"),
             Jump(Section::Orders) => tr("Tasks and evidence", "工单和证据"),
             Jump(Section::Inbox) => tr("Questions, reports and proposals", "请示、报告和提案"),
@@ -95,6 +112,10 @@ impl Action {
             Cancel => tr("Stop tracking", "撤销跟踪"),
             Decide(true) => tr("Confirm action", "确认办理"),
             Decide(false) => tr("Decline action", "拒绝办理"),
+            ReviewDelivery(true) => tr("Review for approval", "核对后授权"),
+            ReviewDelivery(false) => tr("Review to decline", "核对后拒绝"),
+            DecideDelivery(true) => tr("Authorize delivery", "授权交付"),
+            DecideDelivery(false) => tr("Decline delivery", "拒绝交付"),
             Host(_, Some(tool)) => tool.as_str(),
             Host(_, None) => tr("Remove selection", "取消指定宿主"),
             Model(_) => tr("Choose model", "指定模型"),
@@ -105,6 +126,8 @@ impl Action {
             Pair(Access::Notes) => tr("Messages and matters", "聊天与跟踪"),
             Pair(Access::Approvals) => tr("Review and decide", "查看与确认"),
             Pair(Access::Work) => tr("Manage tasks", "办理工单"),
+            Pair(Access::DeliveryView) => tr("View deliveries", "查看交付与回执"),
+            Pair(Access::DeliveryConfirm) => tr("Authorize deliveries", "查看并授权交付"),
             Revoke => tr("Revoke device", "撤销设备"),
         }
     }
@@ -149,9 +172,13 @@ impl Action {
             ModelChat|AskFollow=>tr("Send shared context and your question to the model? Charges may apply.","把共享上下文和问题发送给模型？可能产生费用。"),
             Decide(true)=>tr("Approve the reviewed operation? Charges may apply.","同意这项操作？可能产生费用。"),
             Decide(false)=>tr("Decline this operation? This decision is final.","拒绝这项操作？决定后无法反向操作。"),
+            DecideDelivery(true)=>tr("Authorize only the listed steps?","仅授权下列交付动作？"),
+            DecideDelivery(false)=>tr("Cancel the remaining steps? Published results stay in place.","取消这张交付单的剩余步骤？已发布的内容保留。"),
             Grant(true)=>tr("Grant the displayed actions for this project? Automatic runs need confirmation.","允许本项目按下列授权办理？开启自动执行还需确认。"),
             Grant(false)=>tr("Invalidate pending delegation. Completed work stays recorded.","撤销本项目授权，已完成的操作保留回执。"),
             Host(..)|Model(..)|DefaultModel(..)=>tr("Change this service only. Pending requests using the previous settings become stale.","只修改这项服务。旧配置下尚未执行的请求将失效。"),
+            Pair(Access::DeliveryConfirm)=>tr("Use only on your own device. This token can authorize writes and cancel deliveries as user 0 for 24 hours.","仅限本人设备。持令牌者可在 24 小时内代表用户 0 授权写入目标或取消交付。"),
+            Pair(Access::DeliveryView)=>tr("Allow viewing delivery paths, targets and receipts for 24 hours?","允许设备在 24 小时内查看交付路径、目标和回执？"),
             Pair(_)=>tr("Issue a project token for 24 hours? Copy it privately when shown.","为当前项目生成 24 小时令牌？请在显示时私下保存。"),
             Revoke=>tr("Disconnect this device and revoke its access?","断开此设备并撤销权限？"),
             Revise|Cancel|Finish=>tr("Changing this matter invalidates pending steps. Existing tasks are kept.","更改跟踪会使未执行的步骤失效。已有工单保留。"),
@@ -340,6 +367,8 @@ impl App {
         let retry = if same { self.room.retry.take() } else { None };
         self.room = Room {
             status,
+            delivery: delivery::Permissions::from_caps(&caps),
+            review: None,
             devices,
             messages,
             matters,
@@ -357,7 +386,10 @@ impl App {
         if same {
             if let Some((id, ops)) = preserve {
                 if let Some(i) = self.rows.iter().position(|r| {
-                    r.id == id && (r.ops == ops || (self.tab == Tab::Settings && !id.is_empty()))
+                    r.id == id
+                        && (r.ops == ops
+                            || id.starts_with("delivery:")
+                            || (self.tab == Tab::Settings && !id.is_empty()))
                 }) {
                     self.selected = i;
                 }
@@ -368,7 +400,13 @@ impl App {
 
     pub(super) fn selected_source(&self) -> Option<&Value> {
         let id = self.rows.get(self.selected)?.id.as_str();
-        if let Some(seq) = id.strip_prefix("message:") {
+        if let Some(op) = id.strip_prefix("delivery:") {
+            self.room
+                .messages
+                .iter()
+                .rev()
+                .find(|m| m["kind"] == "delivery" && m["operation_id"] == op)
+        } else if let Some(seq) = id.strip_prefix("message:") {
             let seq = seq.parse::<u64>().ok()?;
             self.room.messages.iter().find(|m| m["message_id"] == seq)
         } else {
@@ -381,6 +419,28 @@ impl App {
         let row = self.rows.get(self.selected);
         let body = row.map_or("", |r| &r.detail);
         let mut out = match action {
+            Action::Revoke
+                if self.room.devices.iter().any(|d| {
+                    row.is_some_and(|r| d["device_id"] == r.id)
+                        && items(&d["permissions"])
+                            .iter()
+                            .any(|v| v == "delivery_confirm")
+                }) =>
+            {
+                format!(
+                    "{}\n\n{body}",
+                    tr(
+                        "Outstanding delivery steps authorized by this device will stop.",
+                        "此设备已授权但尚未发出的交付步骤也将停止。"
+                    )
+                )
+            }
+            Action::DecideDelivery(_) => self
+                .room
+                .review
+                .as_ref()
+                .map(|v| v.description.clone())
+                .unwrap_or_default(),
             Action::Pair(mode) => format!(
                 "{} · {value}\n{}\n{}",
                 self.project,
@@ -412,11 +472,16 @@ impl App {
         use Action::*;
         let selected = self.selected_source();
         let mut req = match action {
+            ReviewDelivery(_) => return self.delivery_preview(),
+            DecideDelivery(approve) => return self.delivery_decision(approve),
             Write => json!({"action":"send","text":value}),
             Chat | ModelChat => json!({"action":"chat","text":value,"use_host":action.hosted()}),
             Follow | AskFollow => {
+                let message = selected
+                    .filter(|m| m["kind"] != "delivery")
+                    .ok_or("missing message")?;
                 json!({"action":"follow_up","text":value,"use_host":action.hosted(),
-                "reply_to":selected.ok_or("missing message")?["message_id"]})
+                "reply_to":message["message_id"]})
             }
             Decide(approve) => {
                 let m = selected.ok_or("missing decision")?;
@@ -443,6 +508,9 @@ impl App {
                 r
             }
             Pair(access) => {
+                if !self.room.delivery.allows(access) || self.project.is_empty() {
+                    return Err("unsupported device permissions".into());
+                }
                 json!({"action":"pair","label":value,"permissions":access.permissions()})
             }
             Revoke => json!({"action":"unpair","device_id":self.rows[self.selected].id}),
@@ -520,6 +588,9 @@ impl App {
         let mut secret = None;
         match action {
             All => return self.load_room(client, String::new(), false).await,
+            ReviewDelivery(_) | DecideDelivery(_) => {
+                return self.handle_delivery(client, action).await
+            }
             Host(..) | Model(..) | DefaultModel(..) | Grant(_) => {
                 self.update_service(client, action, &value).await?;
             }

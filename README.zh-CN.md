@@ -45,6 +45,8 @@ export PATH="$HOME/.local/bin:$PATH"
 
 在输入框里直接写路径、目标或答复。用 Enter 继续，Esc 取消。看到确认框时按 Y 才会提交。建议使用 80 × 24 以上的终端，窄窗口会切换为上下布局。
 
+快照项目有交付单时，按 `/` 选择「交付与回执」。核对版本、目标和动作后按 Y 确认。在网页上办理需要[单独授予交付权限](docs/conversation.zh-CN.md#核对交付)。
+
 「配置」页可以为秘书和总经理分别选择宿主与模型，打开记忆设置，或为当前项目[授权直办和配对设备](docs/conversation.zh-CN.md)。查看记录无需安装模型宿主。`mpa --legacy` 可切回旧版面板。
 
 语言默认跟随系统，中文环境显示简体中文，其他环境显示英文。可用 `mpa --lang zh` 或 `mpa --lang en` 指定本次语言，也可在 shell 配置中设置 `export MPA_LANG=zh` 或 `export MPA_LANG=en`。
