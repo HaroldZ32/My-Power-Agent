@@ -200,6 +200,9 @@ fn consume(
             "waiting_member" => body["owner"].as_str(),
             _ => None,
         };
+        if state == "done" {
+            followups::accepted(tx, uid, field(&body, "order_id")?, seq, now)?;
+        }
         tx.execute(
             "UPDATE secretary_matters SET state=?,next_action=?,waiting_for=?,updated_ms=?
             WHERE uid=? AND order_id=? AND state NOT IN ('done','cancelled') AND since_event<?",
@@ -245,6 +248,7 @@ fn reminders(tx: &Transaction<'_>, now: i64) -> Result<()> {
         )? == 1
         {
             row["summary"] = json!(format!("提醒你{}", field(&row, "goal")?));
+            followups::report(tx, &mut row, now)?;
             message(tx, &row, "secretary", "reminder", &row, now)?;
         }
     }

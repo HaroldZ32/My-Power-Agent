@@ -279,6 +279,7 @@ impl Report {
             ("version_receipts","snapshot_versions","SELECT count(*) FROM snapshot_versions"),
             ("run_environments","run_environments","SELECT count(*) FROM run_environments"),
             ("secretary_snapshot_goals","secretary_snapshot_goals","SELECT count(*) FROM secretary_snapshot_goals"),
+            ("secretary_followups","secretary_followups","SELECT count(*) FROM secretary_followups"),
             ("deliveries","delivery_orders","SELECT count(*) FROM delivery_orders"),
             ("deliveries_pending","delivery_orders","SELECT count(*) FROM delivery_orders WHERE state IN ('QUEUED','PREPARING','ISSUED','UNCERTAIN')"),
             ("delivery_receipts","delivery_orders","SELECT count(*) FROM delivery_orders WHERE state='SUCCEEDED'"),

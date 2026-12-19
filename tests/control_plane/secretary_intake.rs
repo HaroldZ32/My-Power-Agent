@@ -368,3 +368,58 @@ async fn secretary_snapshot_intake_preserves_the_original_receipt_across_an_offl
         json!(["tests", "src/login"])
     );
 }
+
+#[tokio::test]
+async fn secretary_followup_intake_replays_without_delivery_or_schedule_authority() {
+    let ws = TempWorkspace::new("followup");
+    let d = start(&ws);
+    let c = AdminClient::connect_unix(ws.state_dir().join(ADMIN_SOCK_FILE));
+    let source = ws.repo_dir("app");
+    configure(&c, &source, None).await;
+    let mut policy = c.secretary(json!({"action":"status"})).await.unwrap()["policy"].clone();
+    for zone in ["Asia/Shanghai", "UTC+99:00", "UTC-08:65"] {
+        policy["timezone"] = json!(zone);
+        assert!(c
+            .secretary(json!({"action":"configure","version":1,"policy":policy}))
+            .await
+            .is_err());
+    }
+    policy["timezone"] = json!("UTC-03:30");
+    let cfg = c
+        .secretary(json!({"action":"configure","version":1,"policy":policy}))
+        .await
+        .unwrap();
+    assert!(cfg["capabilities"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("secretary.followups.v1")));
+    let req = json!({"action":"send","request_id":"roadmap","text":"接管这个项目，让团队补齐登录测试。通过后给我一个源码包，再向 develop 提一个 PR，先别合并。明天早上告诉我进度。"});
+    let mut bypass = req.clone();
+    bypass["follow_up"] = json!({"deliveries":[{"method":"archive","destination":"override"}]});
+    assert!(c.secretary(bypass).await.is_err());
+    let (x, y) = tokio::join!(c.secretary(req.clone()), c.secretary(req.clone()));
+    let result = x.unwrap();
+    assert_eq!(result["status"], "done", "{result}");
+    assert_eq!(result, y.unwrap());
+    assert_eq!(result["steps"].as_array().unwrap().len(), 3);
+    let next = &result["follow_up"];
+    assert_eq!(next["deliveries"][1]["merge"], false);
+    assert_eq!(next["timezone"], "UTC-03:30");
+    assert_eq!(next["due_ms"].as_i64().unwrap() % 86400000, 45000000);
+    let b = c.work("app", json!({"action":"list"})).await.unwrap();
+    assert_eq!(b["automatic"], false);
+    assert_eq!(b["deliveries"], json!([]));
+    assert_eq!(b["orders"][0]["delivery_requests"], next["deliveries"]);
+    assert_eq!(b["orders"][0]["outcome"], "补齐登录测试");
+    assert!(!source.join(".git").exists());
+    drop(d);
+    let _restart = start(&ws);
+    assert_eq!(c.secretary(req).await.unwrap(), result);
+    let items = c
+        .secretary(json!({"action":"matters","project":"app"}))
+        .await
+        .unwrap();
+    assert_eq!(items["matters"].as_array().unwrap().len(), 1);
+    assert_eq!(items["matters"][0]["due_ms"], next["due_ms"]);
+    assert_eq!(items["matters"][0]["order_id"], result["order_id"]);
+}

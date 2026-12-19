@@ -65,6 +65,30 @@ mpa_project secretary '{"action":"receipt","request_id":"intake-1"}'
 - 首次接管按导入、组队、建单顺序办理。`steps` 中的导入回执包含 `import_id` 和预览摘要，建单回执的 `intake` 记录当时的正式修订、快照和路径。通过 `operation_id`、项目实例和 `order_id` 可追溯原话。每次运行的实际输入另查 [Run 记录](workflows.md#查看和更换运行环境)。
 - 已绑定项目沿用内部版本，原目录后续修改不会自动进入工单。如果同名项目由其他操作抢先创建，旧交办不会接管它。核对实例和原始导入后，重新配置并以新请求交办。
 
+## 交付要求和次日进度
+
+在支持 `secretary.followups.v1` 的服务上，可以把交付要求和汇报时间放在目标后面。使用上一节的快照设置，按需在 `policy` 中加入 `"timezone":"UTC+08:00"`。下例可以作为该项目的第一条交办。已经下过同一张单的用户不要再换 ID 重发。
+
+```sh
+mpa_project secretary '{"action":"send","requires":"secretary.followups.v1","project":"app","request_id":"login-full","text":"接管这个项目，让团队补齐登录测试。通过后给我一个源码包，再向 develop 提一个 PR，先别合并。明天早上告诉我进度。"}'
+mpa_project secretary '{"action":"receipt","request_id":"login-full"}'
+mpa_project secretary '{"action":"matters","project":"app"}'
+```
+
+| 核对位置 | 示例中的结果 |
+|---|---|
+| 用户原话 | 在 `messages` 用 `message_id` 找到完整交办。重试使用同一请求 ID 和原话 |
+| 目标工单 | `outcome` 只写“补齐登录测试”。验收时检查具体成果、验证方法和遗留风险 |
+| 交付要求 | 回执的 `follow_up.deliveries` 和 Leader 工单的 `delivery_requests` 列出源码包及以 `refs/heads/develop` 为基线分支的 GitHub PR，`merge` 为 `false` |
+| 汇报时间 | `follow_up.local_time` 是收件日期的次日 09:00，`due_ms` 是同一时刻的 Unix 毫秒值。默认使用 UTC，可配置 `UTC±HH:MM` 固定偏移。改期后的实际时间以最新事项为准 |
+
+目标与后续要求之间用句号或换行分隔。可以单独说“通过后给我一个源码包”“通过后向 develop 提一个 PR，先别合并”或“明天早上告诉我进度”。服务端拒绝把自动合并、授权或不明确的分支要求当成上述交付要求。已有快照项目可以用“app 交办 补齐登录测试”开头。设备需要 `create` 和 `track`，不能接管项目。
+
+- 登记交付要求不会创建交付单或授予写权限。项目需要先[晋升正式版本](snapshots.zh-CN.md#联合验证和正式版本)，再按该版本逐项核对[目的地、基线与授权](delivery.zh-CN.md)。用户可以只授权源码包。
+- 到期时秘书按项目实例读取目标、成员任务和当前版本。汇报进入对话，不会调用模型。开发提前验收仍会按时汇报。只有汇报要求的已验收事项在汇报后结束，有交付要求的事项保留待核对状态。
+- 按[跟踪事项的修订规则](#长期交办与提醒)改期或撤销。取消提醒用 `clear_due:true`，停止跟踪用 `cancel`，核对交付后可用 `finish` 办结。停止跟踪不会撤销既有工单或交付授权。离线到期时重启后只补发一次。
+- 当前 CLI 会为此类请求添加 `requires`。直接调用 API 时先查能力并带上该字段，防止旧服务把整段话作为普通目标。旧请求的重放仍返回原始回执。
+
 ## 重试、中断和撤权
 
 - 同一 `request_id` 须保持原话、项目与参数一致。技术重试使用相同请求，主动再下一单使用新 ID。

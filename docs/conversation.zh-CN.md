@@ -52,11 +52,11 @@ HTTP 仅监听本机回环地址，远程使用受保护的隧道。监听端口
 
 ```json
 {"ok":true,"project":"app","instance":"项目实例编号","device":true,
- "capabilities":["conversation.v1","conversation.sse.v1","secretary.continuity.v1"],
+ "capabilities":["conversation.v1","conversation.sse.v1","secretary.continuity.v1","secretary.followups.v1"],
  "permissions":["cancel","chat","confirm","read","track"],"delivery_confirmation":false}
 ```
 
-按能力与动作权限的交集显示控件。管理端还会报告 `director.proposals`。旧版提案使用独立的 [director 端点和令牌](workflows.md#秘书总经理和设备)，在网页选择「旧版提案」。两种令牌不互通。未声明交付确认能力时，不能用普通确认办理对外操作。
+按能力与动作权限的交集显示控件。[交办后续要求](secretary.zh-CN.md#交付要求和次日进度)需要 `secretary.followups.v1`。设备同时需要 `create` 和 `track`，可用 `send` 把源码包、PR 要求或次日汇报与已有项目中的新目标关联起来。请求附带 `"requires":"secretary.followups.v1"`，避免旧服务把后续要求当成普通目标。登记以后仍需另外授权外部动作。管理端还会报告 `director.proposals`。旧版提案使用独立的 [director 端点和令牌](workflows.md#秘书总经理和设备)，在网页选择「旧版提案」。两种令牌不互通。未声明交付确认能力时，不能用普通确认办理对外操作。
 
 | 权限 | 请求及边界 |
 |---|---|

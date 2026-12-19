@@ -434,3 +434,67 @@ async fn console_settings_are_versioned_local_and_bound_to_the_reviewed_project(
     assert!(status["policy"]["secretary"].is_null());
     assert_eq!(status["policy"]["roots"], policy["policy"]["roots"]);
 }
+
+#[tokio::test]
+async fn secretary_followup_device_needs_both_create_and_track() {
+    let ws = TempWorkspace::new("sf-device");
+    let daemon = HttpDaemonProcess::spawn_serve(&ws.state_dir(), &ws.memory_dir(), &ws.data_dir());
+    let local = AdminClient::connect_unix(ws.state_dir().join(ADMIN_SOCK_FILE));
+    let root = ws.repo_dir("app");
+    local.create_project("app", &root, false).await.unwrap();
+    local
+        .spawn_orchestrator_agent("73121", "lead")
+        .await
+        .unwrap();
+    let policy = json!({"roots":{"app":root},"team":[{"agent":"73121","harness":"pi"}],"allow":["team","create"]});
+    local
+        .secretary(json!({"action":"configure","version":0,"policy":policy}))
+        .await
+        .unwrap();
+    local
+        .conversation(
+            json!({"action":"send","project":"app","request_id":"setup","text":"接管 app"}),
+        )
+        .await
+        .unwrap();
+    let req = json!({"action":"send","project":"app","request_id":"remote","text":"交办 补回归测试。明天早上告诉我进度。"});
+    for (name, permissions) in [
+        ("create", vec!["read", "create"]),
+        ("track", vec!["read", "track"]),
+        ("both", vec!["read", "track", "create"]),
+    ] {
+        let pair = local
+            .conversation(
+                json!({"action":"pair","project":"app","label":name,"permissions":permissions}),
+            )
+            .await
+            .unwrap();
+        let remote = device(&daemon, &pair);
+        let result = remote.conversation(req.clone()).await;
+        if name != "both" {
+            assert!(result.is_err(), "{name}");
+            continue;
+        }
+        let done = result.unwrap();
+        assert_eq!(done["status"], "done");
+        assert!(done["follow_up"]["due_ms"].is_number());
+        assert_eq!(remote.conversation(req.clone()).await.unwrap(), done);
+        let caps = remote
+            .conversation(json!({"action":"capabilities","project":"app"}))
+            .await
+            .unwrap();
+        assert!(caps["capabilities"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("secretary.followups.v1")));
+        assert!(remote.conversation(json!({"action":"send","project":"app","request_id":"forged","text":"交办 任务","requires":"secretary.not_supported"})).await.is_err());
+        local
+            .conversation(json!({"action":"unpair","project":"app","device_id":pair["device_id"]}))
+            .await
+            .unwrap();
+        assert!(remote.conversation(req.clone()).await.is_err());
+    }
+    let b = local.work("app", json!({"action":"list"})).await.unwrap();
+    assert_eq!(b["orders"].as_array().unwrap().len(), 1);
+    assert_eq!(b["automatic"], false);
+}

@@ -2,11 +2,15 @@
 //! memories and model output never enter this parser.
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
+mod follow_up;
+pub(crate) use follow_up::{require_support, FollowUp};
 
 pub(crate) struct Intent {
     pub project: Option<String>,
     pub takeover: bool,
     pub operation: Value,
+    pub follow_up: Option<FollowUp>,
+    pub invalid_follow_up: bool,
 }
 
 fn starts<'a>(s: &'a str, prefixes: &[&str]) -> Option<&'a str> {
@@ -27,6 +31,20 @@ pub(crate) fn parse(input: &Value, known: &BTreeSet<String>) -> Intent {
         .trim()
         .trim_end_matches(['。', '?', '？'])
         .trim();
+    let mut result = Intent {
+        project: None,
+        takeover: false,
+        operation: Value::Null,
+        follow_up: None,
+        invalid_follow_up: false,
+    };
+    let (text, follow_up) = match follow_up::split(text) {
+        Some(parts) => parts,
+        None => {
+            result.invalid_follow_up = true;
+            (text.split(['。', '\n']).next().unwrap_or(text), None)
+        }
+    };
     let named = input["project"].as_str();
     let matches: Vec<&str> = text
         .split(|c: char| !word(c))
@@ -34,11 +52,6 @@ pub(crate) fn parse(input: &Value, known: &BTreeSet<String>) -> Intent {
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
-    let mut result = Intent {
-        project: None,
-        takeover: false,
-        operation: Value::Null,
-    };
     if matches.len() > 1 || named.is_some_and(|p| matches.first().is_some_and(|m| *m != p)) {
         return result;
     }
@@ -49,6 +62,9 @@ pub(crate) fn parse(input: &Value, known: &BTreeSet<String>) -> Intent {
         return result;
     };
     result.project = Some(p.into());
+    if result.invalid_follow_up {
+        return result;
+    }
     let normalize = |s: &str| {
         s.trim_start_matches([' ', '，', ',', '：', ':'])
             .trim()
@@ -155,6 +171,11 @@ pub(crate) fn parse(input: &Value, known: &BTreeSet<String>) -> Intent {
                 result.operation = json!({"action":"team"});
             }
         }
+    }
+    if result.operation["action"] == "create" {
+        result.follow_up = follow_up;
+    } else if follow_up.is_some() {
+        result.operation = Value::Null;
     }
     result
 }
