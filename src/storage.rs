@@ -228,6 +228,7 @@ impl Report {
             ("delivery_steps","delivery_steps","SELECT count(*) FROM delivery_steps"),
             ("delivery_publications","delivery_publications","SELECT count(*) FROM delivery_publications"),
             ("issue_deliveries","issue_deliveries","SELECT count(*) FROM issue_deliveries"),
+            ("delivery_reviews","delivery_reviews","SELECT count(*) FROM delivery_reviews"),
             ("delivery_integrations","delivery_integrations","SELECT count(*) FROM delivery_integrations"),
             ("external_inputs","snapshots","SELECT count(*) FROM snapshots WHERE purpose='external'"),
             ("delivery_drift","delivery_orders","SELECT count(*) FROM delivery_orders WHERE state='DRIFTED'"),

@@ -31,6 +31,8 @@ const PERMISSIONS: &[&str] = &[
     "rework",
     "automatic",
     "confirm",
+    "delivery_read",
+    "delivery_confirm",
     "track",
     "revise",
     "cancel",
@@ -58,6 +60,7 @@ fn manage(tx: &Transaction<'_>, req: &Value) -> Result<ControlOutcome> {
     let uid = resolve(tx, project)?;
     let action = field(req, "action")?;
     let now = now_ms();
+    let mut deliveries_changed = false;
     let mut result = json!({"project":project,"instance":uid});
     match action {
         "devices" => {
@@ -81,6 +84,7 @@ fn manage(tx: &Transaction<'_>, req: &Value) -> Result<ControlOutcome> {
             if label.len() > 96
                 || label.chars().any(char::is_control)
                 || !allowed.contains("read")
+                || (allowed.contains("delivery_confirm") && !allowed.contains("delivery_read"))
                 || allowed.iter().any(|s| !PERMISSIONS.contains(&s.as_str()))
             {
                 return invalid("invalid_conversation_device");
@@ -121,18 +125,24 @@ fn manage(tx: &Transaction<'_>, req: &Value) -> Result<ControlOutcome> {
             result["permissions"] = json!(allowed);
         }
         "unpair" => {
+            let id = field(req, "device_id")?;
             if tx.execute(
                 "DELETE FROM conversation_devices WHERE id=? AND uid=?",
-                params![field(req, "device_id")?, uid],
+                params![id, uid],
             )? != 1
             {
                 return invalid("unknown_device");
             }
+            deliveries_changed = delivery::cards::unpair(tx, &uid, id)?;
             result["revoked"] = json!(true);
         }
         _ => return deny(),
     }
-    let mut out = ControlOutcome::plain(result);
+    let mut out = if deliveries_changed {
+        changed(project, result)
+    } else {
+        ControlOutcome::plain(result)
+    };
     out.events.push(StoreEvent {
         kind: "conversation_devices_changed".into(),
         project_name: project.to_owned(),
@@ -194,6 +204,10 @@ impl Device {
         match field(req, "action")? {
             "capabilities" | "messages" | "matters" | "receipt" | "subscriptions" | "context"
             | "stream_delta" => {}
+            "delivery_preview" | "delivery_decide" => {
+                self.require("delivery_read")?;
+                self.require("delivery_confirm")?;
+            }
             "chat" => {
                 self.require("chat")?;
                 if req["use_host"] == true {
@@ -288,9 +302,9 @@ fn check_cursor(tx: &Transaction<'_>, req: &Value, uid: Option<&str>) -> Result<
     }
     let valid: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM secretary_messages m
-        WHERE seq=?1 AND (?2 IS NULL OR uid=?2) AND NOT EXISTS(
+        WHERE seq=?1 AND (?2 IS NULL OR uid=?2) AND (?3 OR kind!='delivery') AND NOT EXISTS(
         SELECT 1 FROM conversation_private p WHERE p.op=m.op))",
-        params![req["after"].as_i64(), uid],
+        params![req["after"].as_i64(), uid, req["_delivery_read"] == true],
         |r| r.get(0),
     )?;
     if !valid {
@@ -305,7 +319,7 @@ fn check_reference(tx: &Transaction<'_>, req: &Value, uid: Option<&str>) -> Resu
     }
     let visible: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM secretary_messages m
-        WHERE seq=?1 AND uid IS ?2 AND project IS ?3
+        WHERE seq=?1 AND uid IS ?2 AND project IS ?3 AND kind!='delivery'
         AND NOT EXISTS(SELECT 1 FROM conversation_private x WHERE x.op=m.op))",
         params![req["reply_to"].as_i64(), uid, req["project"].as_str()],
         |r| r.get(0),
@@ -324,6 +338,7 @@ fn project_result(value: &mut Value) {
     if let Some(board) = value.get_mut("board").and_then(Value::as_object_mut) {
         board.remove("issues");
         board.remove("relations");
+        board.remove("deliveries");
     }
 }
 
@@ -371,6 +386,14 @@ impl Store {
             Some(p) => Some(resolve(&tx, p)?),
             None => None,
         };
+        if matches!(action.as_str(), "delivery_preview" | "delivery_decide") {
+            let scope = uid
+                .as_deref()
+                .ok_or_else(|| Error::Request("invalid_project".into()))?;
+            let out = delivery::cards::request(&tx, field(&req, "project")?, scope, &req)?;
+            tx.commit()?;
+            return Ok(out);
+        }
         if let Some(matter) = req["matter_id"].as_str() {
             if let Some(uid) = &uid {
                 let valid: bool = tx.query_row(
@@ -415,12 +438,38 @@ impl Store {
                 if device.is_none() {
                     names.push("director.proposals");
                 }
+                let available = if let Some(scope) = uid.as_deref() {
+                    tx.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM snapshot_projects WHERE uid=?)",
+                        [scope],
+                        |r| r.get::<_, bool>(0),
+                    )?
+                } else {
+                    device.is_none()
+                };
+                let read = available
+                    && device
+                        .as_ref()
+                        .is_none_or(|d| d.permissions.contains("delivery_read"));
+                let confirm = read
+                    && device
+                        .as_ref()
+                        .is_none_or(|d| d.permissions.contains("delivery_confirm"));
+                if read {
+                    names.push("delivery.cards.v1");
+                }
+                if confirm {
+                    names.push("delivery.confirm.v1");
+                }
                 ControlOutcome::plain(
                     json!({"capabilities":names,"project":project,"instance":uid,
-                    "permissions":permissions,"expires_ms":expires,"device":device.is_some(),"delivery_confirmation":false}),
+                    "permissions":permissions,"expires_ms":expires,"device":device.is_some(),"delivery_confirmation":confirm}),
                 )
             }
             "messages" => {
+                req["_delivery_read"] = json!(device
+                    .as_ref()
+                    .is_none_or(|d| d.permissions.contains("delivery_read")));
                 check_cursor(&tx, &req, uid.as_deref())?;
                 Self::secretary_tx(&tx, &req)?
             }

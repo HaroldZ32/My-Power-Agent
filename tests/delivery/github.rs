@@ -490,3 +490,102 @@ fn github_issue_handoff_requires_both_steps_and_leaves_the_caller_locked() {
     assert_eq!(h.count("push"), 1);
     assert_eq!(h.count("open_pr"), 1);
 }
+
+#[tokio::test]
+async fn cards_after_push_review_only_the_remaining_pr_and_preserve_the_receipt() {
+    let (p, d, v, bare, base) = fixture("sha1");
+    let h = Host::start(&p, &bare);
+    let o = p.write(github(&p, &v, &bare, &base));
+    let (phone, pair) = cards::pair(
+        &p,
+        &d,
+        "mobile",
+        json!(["read", "delivery_read", "delivery_confirm"]),
+    )
+    .await;
+    let first = phone.conversation(cards::preview(&o)).await.unwrap();
+    assert_eq!(
+        first["actions"],
+        json!(["create_branch", "push", "open_pr"])
+    );
+    assert_eq!(first["plan"]["base_commit"], base);
+    assert!(!first.to_string().contains("mpa-loopback-fixture"));
+    phone
+        .conversation(cards::decide(&first, true))
+        .await
+        .unwrap();
+    let q = p.work(request(&o, "get"));
+    assert_eq!(q["authorization"]["device_id"], pair["device_id"]);
+    h.scenario("denied");
+    let failed = p.work(request(&q, "execute"));
+    assert_eq!(failed["state"], "FAILED");
+    assert_eq!(h.count("push"), 1);
+    let messages = cards::messages(&phone).await;
+    assert!(!messages.to_string().contains("mpa-loopback-fixture"));
+    let card = &messages["messages"].as_array().unwrap().last().unwrap()["body"];
+    assert_eq!(card["receipt"]["commit"], first["plan"]["commit"]);
+    assert_eq!(card["actions"], json!(["open_pr"]));
+    h.scenario("");
+    let second = phone.conversation(cards::preview(&failed)).await.unwrap();
+    assert_eq!(second["actions"], json!(["open_pr"]));
+    assert_ne!(second["review_id"], first["review_id"]);
+    phone
+        .conversation(cards::decide(&second, true))
+        .await
+        .unwrap();
+    let queued = p.work(request(&o, "get"));
+    let done = p.work(request(&queued, "execute"));
+    assert_eq!(done["state"], "SUCCEEDED");
+    let messages = cards::messages(&phone).await;
+    let receipt = &messages["messages"].as_array().unwrap().last().unwrap()["body"]["receipt"];
+    assert_eq!(
+        receipt["pull_request"],
+        "https://github.com/fixture/example/pull/9"
+    );
+    assert_eq!(receipt["commit"], first["plan"]["commit"]);
+    assert_eq!(h.count("push"), 1);
+    assert_eq!(h.count("open_pr"), 2);
+}
+
+#[tokio::test]
+async fn cards_unpair_while_checking_the_pr_stops_the_last_step() {
+    let (p, d, v, bare, base) = fixture("sha1");
+    let h = Host::start(&p, &bare);
+    let o = p.write(github(&p, &v, &bare, &base));
+    let local = cards::admin(&p);
+    let (phone, pair) = cards::pair(
+        &p,
+        &d,
+        "mobile",
+        json!(["read", "delivery_read", "delivery_confirm"]),
+    )
+    .await;
+    let review = phone.conversation(cards::preview(&o)).await.unwrap();
+    phone
+        .conversation(cards::decide(&review, true))
+        .await
+        .unwrap();
+    let queued = p.work(request(&o, "get"));
+    h.scenario("pause");
+    let unpair = async {
+        let start = Instant::now();
+        while h.count("list") == 0 {
+            assert!(start.elapsed() < Duration::from_secs(15));
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        local
+            .conversation(json!({"action":"unpair","project":"snap","device_id":pair["device_id"]}))
+            .await
+            .unwrap();
+        h.scenario("");
+    };
+    let (out, ()) = tokio::join!(local.work("snap", request(&queued, "execute")), unpair);
+    assert_eq!(out.unwrap()["state"], "REVOKED");
+    let log = cards::messages(&local).await;
+    let latest = &log["messages"].as_array().unwrap().last().unwrap()["body"];
+    assert_eq!(latest["state"], "REVOKED");
+    assert_eq!(latest["revoked"], "delivery_device_revoked");
+    assert_eq!(latest["receipt"]["commit"], review["plan"]["commit"]);
+    assert_eq!(h.count("push"), 1);
+    assert_eq!(h.count("open_pr"), 0);
+}

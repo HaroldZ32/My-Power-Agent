@@ -2,6 +2,7 @@
 //! claims and external issue fences are serialized by the mailbox actor.
 use super::*;
 use crate::delivery::{Event, Report};
+pub(super) mod cards;
 pub(super) mod drift;
 pub(super) mod handoff;
 mod ledger;
@@ -13,7 +14,8 @@ pub(in crate::store) fn initialize_deliveries(db: &mut Connection) -> rusqlite::
     ledger::initialize(db)?;
     drift::initialize(db)?;
     ledger::initialize_publications(db)?;
-    handoff::initialize(db)
+    handoff::initialize(db)?;
+    cards::initialize(db)
 }
 
 fn initialize_orders(db: &mut Connection) -> rusqlite::Result<()> {
@@ -100,7 +102,9 @@ fn save(db: &Connection, order: &mut Value, actor: &str, event: &str) -> Result<
     }
     db.execute("INSERT INTO delivery_events(uid,id,operation_id,actor,event,record,created_ms) VALUES(?,?,?,?,?,?,?)",
         params![uid,id,field(order,"operation_id")?,actor,event,body,now_ms()])?;
-    ledger::sync(db, order)
+    ledger::sync(db, order)?;
+    cards::publish(db, order, event)?;
+    Ok(())
 }
 
 pub(super) fn brief(db: &Connection, uid: &str) -> Result<Value> {
@@ -360,7 +364,7 @@ pub(super) fn edit(
         }
         "delivery.retry" if o["state"] == "FAILED" => {
             current(db, p, b, &o)?;
-            steps::grant(&o)?;
+            steps::grant(db, &o)?;
             o["state"] = json!("QUEUED");
             save(db, &mut o, actor, "retry")?;
         }

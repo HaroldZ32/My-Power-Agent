@@ -86,7 +86,7 @@ pub(super) fn inspect(
         if o["state"] != "DRIFTED" {
             return conflict("invalid_delivery_transition");
         }
-        steps::grant(&o)?;
+        steps::grant(db, &o)?;
     } else if key.is_some() && r["version"] != b.version {
         return conflict("stale_work_version");
     }

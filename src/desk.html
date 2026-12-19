@@ -53,6 +53,23 @@ button:disabled{cursor:default}button:focus-visible,select:focus-visible,input:f
  #connect input{width:100%;min-width:0}
  #connect #token{grid-column:1/-1}
 }
+#feed .delivery .speech{display:block;border:1px solid var(--line);border-left:4px solid #238873;border-radius:9px;background:white;padding:12px 14px}
+#feed .delivery .pending{border-left-color:#b67711;background:#fffaf0}
+.delivery .target,#check dd{unicode-bidi:isolate;white-space:pre-wrap;overflow-wrap:anywhere}
+.delivery .target{font:13px/1.6 monospace;margin:4px 0}
+.delivery a{color:var(--accent);font-weight:600}#feed .delivery .entry{margin:0}
+#check{padding:0;border:none;border-radius:15px;color:inherit;width:min(560px,94vw);max-height:92vh;max-height:92dvh;overflow:hidden}
+#check[open]{display:flex;flex-direction:column}
+#check::backdrop{background:rgb(17 44 38 / .48)}
+#check header,#check footer{padding:13px 18px;flex:none}#check header{border-bottom:1px solid var(--line)}
+#check h2{margin:0}#inspection{padding:14px 18px;overflow:auto;overscroll-behavior:contain;overflow-wrap:anywhere}
+#check dl{margin:8px 0 14px}#check dt{margin-top:9px;font-size:13px;color:var(--label)}
+#check dd{margin:1px 0;font:14px/1.55 monospace}
+#check .notice{background:#f0f6f3;padding:10px 12px;border-radius:9px;font-size:14px;margin-bottom:9px}
+#check footer{border-top:1px solid var(--line);justify-content:flex-end}
+#check footer button{flex:auto}
+#check .decline{color:#9b362b}
+@media(max-width:455px){#check header,#inspection,#check footer{padding:10px 12px}#check button{padding:7px 9px}}
 </style>
 <main>
 <header>
@@ -105,6 +122,11 @@ button:disabled{cursor:default}button:focus-visible,select:focus-visible,input:f
 </div>
 </div>
 </main>
+<dialog id="check" aria-labelledby="reviewTitle">
+<header class="row end"><h2 id="reviewTitle">核对交付</h2><button type="button" id="dismiss" autofocus>稍后处理</button></header>
+<div id="inspection" tabindex="0" aria-live="polite"></div>
+<footer class="row" id="decision" hidden></footer>
+</dialog>
 <script>
 const el=id=>document.getElementById(id)
 function node(tag,text,parent,cls=''){
@@ -114,7 +136,7 @@ function node(tag,text,parent,cls=''){
   parent.appendChild(item)
   return item
 }
-const pretty=value=>JSON.stringify(value,null,2)
+const pretty=value=>JSON.stringify(value,null,2)?.replace(/[\u007f-\u009f\u061c\u200b-\u200f\u2028-\u202e\u2066-\u2069\ufeff]/g,c=>'\\u'+c.charCodeAt(0).toString(16).padStart(4,'0'))
 function details(parent,title,value){
   const box=node('details','',parent)
   node('summary',title,box)
@@ -224,15 +246,16 @@ el('ask').onsubmit=e=>{
 // For the shared API the project and the credential must stay paired for
 // the lifetime of a fetch. Switching either invalidates all pending callbacks.
 let active=null
-const kindNames={user:'你',decision:'决定',report:'成员报告',reply:'秘书',progress:'办理中',confirmation:'等待确认',clarification:'请说明',receipt:'办理回执',waiting:'已暂停',reminder:'到期提醒',blocked:'阻塞',accepted:'验收通过',failed:'执行失败',daily:'每日简报'}
+const kindNames={delivery:'交付',user:'你',decision:'决定',report:'成员报告',reply:'秘书',progress:'办理中',confirmation:'等待确认',clarification:'请说明',receipt:'办理回执',waiting:'已暂停',reminder:'到期提醒',blocked:'阻塞',accepted:'验收通过',failed:'执行失败',daily:'每日简报'}
 const states={waiting_member:'等成员',waiting_user:'等你答复',review:'待核对'}
-const permissions={read:'查看',chat:'聊天',model:'模型',create:'下单',answer:'答复',move:'改派',rework:'返工',automatic:'申请自动执行',confirm:'确认',track:'跟踪',revise:'修订',cancel:'撤销',finish:'办结',interrupt:'中断',subscribe:'订阅'}
+const permissions={delivery_read:'查看交付',delivery_confirm:'授权交付',read:'查看',chat:'聊天',model:'模型',create:'下单',answer:'答复',move:'改派',rework:'返工',automatic:'申请自动执行',confirm:'确认',track:'跟踪',revise:'修订',cancel:'撤销',finish:'办结',interrupt:'中断',subscribe:'订阅'}
 const uuid=()=>Array.from(crypto.getRandomValues(new Uint8Array(16)),n=>n.toString(16).padStart(2,'0')).join('')
 function status(text,bad=false){
   el('status').className=bad?'alert':''
   el('status').textContent=text
 }
 function reset(clear=false){
+  dismissReview()
   if(active)active.abort.abort()
   active=null
   pending=null
@@ -292,21 +315,143 @@ function changeMode(){
   el('text').placeholder=mode==='track'?'记录目标，选择可选的提醒时间':mode==='chat'?'写下消息，不会创建工单':'例如“进度怎么样”或“交办 补登录测试”'
   el('tip').textContent=mode==='track'?'只跟踪，不下单':mode==='chat'?'此项目内共享':'仅在项目授权范围内办理'
 }
+const deliveryStates={WAITING_APPROVAL:'待授权',QUEUED:'已排队',PREPARING:'正在准备',ISSUED:'已发出，等待回执',SUCCEEDED:'交付完成',FAILED:'执行失败',REVOKED:'已撤权',CANCELLED:'已取消',UNCERTAIN:'结果待核对',DRIFTED:'基线已变更'}
+const methods={archive:'源码包',directory:'还原目录',git:'本地 Git',github:'GitHub'}
+const actions={archive:'导出源码包',restore:'还原到新目录',create_branch:'创建新分支',push:'推送分支',open_pr:'创建 PR'}
+const when=ms=>new Date(ms).toLocaleString('zh-CN',{hour12:false})
+// Preserve path boundaries even for names containing line breaks or bidi controls.
+const visible=v=>pretty(v)
+function deliveryCard(s,box,m,events){
+  const b=m.body,d=b.destination,r=b.receipt
+  const pending=['WAITING_APPROVAL','REVOKED','FAILED'].includes(b.state)
+  if(pending)box.classList.add('pending')
+  node('b',methods[b.method]+' · V'+b.revision,box)
+  node('p',deliveryStates[b.state]||b.state,box,b.state==='UNCERTAIN'||b.state==='FAILED'?'alert':'')
+  node('p',typeof d==='string'?visible(d):visible(d.repository)+'\n'+visible(d.target_ref),box,'target')
+  if(b.step==='open_pr'&&!r?.pull_request)node('small','分支已推送 · PR 尚无成功回执',box)
+  if(r){
+    if(r.commit)node('small','提交 '+r.commit,box)
+    else node('small','SHA-256 '+r.digest,box)
+    if(/^https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/[1-9]\d*$/.test(r.pull_request)){
+      const a=node('a','查看 PR #'+r.number,box)
+      a.href=r.pull_request;a.rel='noopener noreferrer';a.target='_blank'
+    }
+    node('small',(r.reconciled?'已补记回执':'已核验')+' · '+when(r.confirmed_ms),box)
+    details(box,'查看回执',r)
+  }
+  if(b.state==='UNCERTAIN')node('small','请先核对目标结果，系统不会重复发送。',box)
+  if(b.state==='DRIFTED')node('small','等待重新集成、验证和授权。',box)
+  if(b.grant){
+    const grant=b.grant
+    const record=node('details','',box)
+    node('summary','授权记录'+(b.revoked?' · 已撤销':''),record)
+    node('small',when(grant.approved_ms)+(grant.via_device?' · 配对设备':' · 管理端'),record)
+    node('p',grant.actions.map(a=>actions[a]||a).join('、'),record)
+    node('small','授权截止 '+when(grant.expires_ms),record)
+    if(b.revoked)node('small',b.revoked,record)
+  }
+  if(pending){
+    node('small',b.actions.map(a=>actions[a]||a).join('、'),box)
+    if(s.canDeliver){
+      const btn=node('button','核对交付',box,'primary review')
+      btn.onclick=()=>reviewDelivery(s,m)
+    }else node('small','当前设备只能查看。',box)
+  }
+  const history=node('details','',box)
+  node('summary','交付记录 · '+events.length,history)
+  for(const e of events)node('small',when(e.created_ms)+' · '+(deliveryStates[e.body.state]||e.body.state)+(e.body.reason?' · '+e.body.reason:''),history,'entry')
+  details(history,'当前记录',{operation_id:m.operation_id,...b})
+}
+function dismissReview(){
+  if(active)active.review=null
+  if(el('check').open)el('check').close()
+  el('inspection').replaceChildren()
+  el('decision').replaceChildren()
+  el('decision').hidden=true
+}
+el('dismiss').onclick=dismissReview
+el('check').oncancel=e=>{e.preventDefault();dismissReview()}
+function inspectPlan(s,v,box){
+  const plan=v.plan,d=v.destination,source=v.source
+  box.replaceChildren()
+  node('b',s.project+' · V'+source.revision+' · '+methods[v.method],box)
+  node('p',v.actions.map(a=>actions[a]||a).join('、'),box)
+  const list=node('dl','',box)
+  function add(label,val){node('dt',label,list);node('dd',val,list)}
+  if(typeof d==='string')add('新路径 · 不覆盖已有内容',visible(d))
+  else{
+    add('目标仓库',visible(d.repository))
+    add('基线',visible(plan.base_ref)+'\n'+plan.base_commit)
+    add(v.step==='open_pr'?'已推送分支 · 仅创建 PR':'新分支 · 必须尚不存在',visible(plan.target_ref)+'\n'+plan.commit)
+    if(plan.pull_request)add('PR 标题',visible(plan.pull_request.title))
+    add('变更路径 · '+plan.changed_count+' 项'+(plan.truncated?'（仅部分显示）':''),plan.changed_paths.map(visible).join('\n'))
+  }
+  add('交付要求',visible(v.acceptance))
+  add('负责人 / 执行人',v.leader+' / '+v.executor)
+  add('快照 · '+plan.entry_count+' 项 · '+plan.bytes+' 字节',source.snapshot_id)
+  add('内容摘要',plan.digest)
+  add('授权截止',when(v.expires_ms))
+  if(s.expires)add('设备到期或撤权即停止后续步骤',when(s.expires))
+  node('p',(v.automatic?'当前开启自动调度，授权后可立即执行。':'当前为手动调度，授权后进入队列。')+
+    (typeof d==='string'?'':'不包含合并或部署。')+' 拒绝将取消此单尚未执行的步骤。',box,'notice')
+  details(box,'查看完整计划及校验值',v)
+}
+async function reviewDelivery(s,m){
+  if(s!==active||s.busy||s.review||!s.canDeliver)return
+  const box=el('inspection'),bar=el('decision')
+  const key={operation_id:m.operation_id,version:m.body.version,expected_instance:m.instance}
+  s.review=key
+  box.textContent='正在核对快照和当前目标…'
+  el('check').showModal()
+  try{
+    const v=await api(s,{action:'delivery_preview',...key})
+    if(s!==active||s.review!==key)return
+    if(v.instance!==m.instance||v.operation_id!==key.operation_id||v.version!==key.version||!v.review_id)throw Error('交付记录已变化，请重新核对。')
+    inspectPlan(s,v,box)
+    box.scrollTop=0
+    for(const approve of [false,true]){
+      const btn=node('button',approve?'授权并排队':'拒绝此单',bar,approve?'primary':'decline')
+      btn.onclick=()=>{
+        if(s!==active||s.review!==key||s.busy)return
+        dismissReview()
+        submit(s,{action:'delivery_decide',...key,review_id:v.review_id,approve})
+      }
+    }
+    bar.hidden=false
+  }catch(err){
+    if(s!==active||s.review!==key)return
+    dismissReview()
+    fail(s,err)
+    if(err.code===409){
+      status('交付条件已变化，无法沿用此计划。请核对最新记录。'+(err.reason||''),true)
+      await historyPage(s).catch(e=>fail(s,e))
+    }
+  }
+}
 function draw(s){
   const feed=el('feed')
   const near=feed.scrollHeight-feed.scrollTop-feed.clientHeight<90
-  const last=new Map(),revision=new Map()
+  const last=new Map(),revision=new Map(),deliveries=new Map()
   for(const m of s.log){
+    if(m.kind==='delivery'){
+      if(!deliveries.has(m.operation_id))deliveries.set(m.operation_id,[])
+      deliveries.get(m.operation_id).push(m)
+    }
     if(m.operation_id)last.set(m.operation_id,m)
     if(m.matter_id)revision.set(m.matter_id,Math.max(revision.get(m.matter_id)||0,m.revision||0))
   }
-  list('feed',s.log,(row,m)=>{
+  list('feed',s.log.filter(m=>m.kind!=='delivery'||last.get(m.operation_id)===m),(row,m)=>{
     const b=m.body
     const time=new Date(m.created_ms).toLocaleString('zh-CN',{month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit'})
     const action={track:'添加待办',revise:'修改待办',cancel:'撤销跟踪',finish:'办结',confirm:b.approve?'同意':'拒绝',subscribe:'更新订阅'}[b.action]
     row.className=m.origin==='user'?'user':m.kind==='confirmation'?'confirm':''
     node('small',(kindNames[m.kind]||m.kind)+' · '+time,row)
     const box=node('div','',row,'speech')
+    if(m.kind==='delivery'){
+      row.className='delivery'
+      deliveryCard(s,box,m,deliveries.get(m.operation_id))
+      return
+    }
     const next=b.next?.action
     node('p',b.text||b.summary||action||b.goal||(next?permissions[next]||({team:'安排团队',import:'导入项目'})[next]||next:b.next)||'操作已记录',box)
     if(b.board)for(const o of b.board.orders)node('p',o.state+' · '+o.outcome,box)
@@ -360,6 +505,10 @@ function accept(s,m){
   if(s!==active||m.message_id<=s.after)return
   s.after=m.message_id
   s.log.push(m)
+  if(m.kind==='delivery'&&s.review?.operation_id===m.operation_id){
+    dismissReview()
+    status('此交付已更新，请查看最新状态。')
+  }
   if(m.kind==='reply'||m.kind==='waiting'){el('partial').hidden=true;el('partial').textContent=''}
   scheduleDraw(s)
 }
@@ -378,6 +527,7 @@ async function stream(s){
       const resp=await fetch(url,{signal:s.abort.signal,headers:{Accept:'text/event-stream',Authorization:'Bearer '+s.token}})
       if(!resp.ok){
         if(resp.status===409){
+          if(s===active)dismissReview()
           s.after=0;s.log=[];quote(s,null);el('feed').replaceChildren()
           await historyPage(s)
           if(s===active)scheduleDraw(s)
@@ -427,6 +577,8 @@ async function connect(){
     if(active!==s)return
     if(!info.capabilities.includes('conversation.v1'))throw Error('当前服务不支持对话。')
     s.can=name=>info.permissions.includes(name)
+    s.expires=info.expires_ms
+    s.canDeliver=info.delivery_confirmation===true&&s.can('delivery_confirm')&&s.can('delivery_read')&&info.capabilities.includes('delivery.confirm.v1')
     el('mode').querySelector('[value=chat]').disabled=!s.can('chat')
     el('mode').querySelector('[value=track]').disabled=!s.can('track')
     el('mode').value='send'
@@ -460,7 +612,7 @@ async function submit(s,body){
       quote(s,null)
       s.pending=null
     }
-    status(result.summary||'已记录')
+    status(body.action==='delivery_decide'?(result.approved?'交付授权已记录，请查看最新状态。':'已拒绝此单。'):result.summary||'已记录')
     await historyPage(s)
     if(active===s)scheduleDraw(s)
   }catch(err){

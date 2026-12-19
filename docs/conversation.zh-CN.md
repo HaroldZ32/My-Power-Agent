@@ -63,10 +63,11 @@ HTTP 仅监听本机回环地址，远程使用受保护的隧道。监听端口
 | `chat`、`model` | `chat` 或 `follow_up` 只记录对话。调用已配置模型需另有 `model` 并显式提交 `use_host:true`，可能产生费用 |
 | `create`、`answer`、`move`、`rework` | 通过 `send` 交办、答复、调整优先级或退回，须同时满足项目授权。设备不能导入、接管或更改授权 |
 | `automatic`、`confirm` | 前者可请求开启自动执行，后者可以确认或拒绝本项目的待确认操作。确认自动执行后可能产生团队模型费用 |
+| `delivery_read`、`delivery_confirm` | 前者查看交付卡片及回执，后者还允许核对和决定交付，必须同时授予前者。普通 `confirm` 无此权限 |
 | `track`、`revise`、`finish`、`cancel` | 建立、修改、办结或撤销跟踪。修改、办结与撤销须提交当前 `matter_id` 和 `revision` |
 | `interrupt`、`subscribe` | 中断当前设备的一次生成，或调整项目的通知订阅 |
 
-每次新的写入分配一个唯一的 `request_id`，建议用随机 UUID，最长 128 字节。超时后用本设备原号查 `receipt` 或原样重发。新的设备会得到独立的请求号空间。跨设备对照消息中的 `operation_id`，不使用他人的请求号重放。发起请求返回的 `message_id` 指向原话，`cursor` 可从这条原话接着补读。处理消息时只保存已经消费到的游标。
+常规对话的每次新写入分配一个唯一的 `request_id`，建议用随机 UUID，最长 128 字节。超时后用本设备原号查 `receipt` 或原样重发。新的设备会得到独立的请求号空间。跨设备对照消息中的 `operation_id`，不使用他人的请求号重放。发起请求返回的 `message_id` 指向原话，`cursor` 可从这条原话接着补读。处理消息时只保存已经消费到的游标。
 
 ```json
 {"action":"messages","project":"app","after":0}
@@ -92,6 +93,28 @@ HTTP 仅监听本机回环地址，远程使用受保护的隧道。监听端口
 
 两端做出相同决定时只生效一次。相反决定返回冲突。终端用 `messages` 或原请求的 `receipt` 核对结果。客户端不能把报告文字或模型输出拼成授权操作。
 
+### 核对交付
+
+[正式版本交付](delivery.zh-CN.md)会写入本机路径或外部仓库。只向用户本人控制的设备开放授权。配对时显式选择权限。以下设备能看到本项目的全部交付目标和历史回执，还能代表用户 0 批准或拒绝交付。只看状态与回执时去掉 `delivery_confirm`。
+
+```sh
+mpa_project conversation '{"action":"pair","project":"app","label":"personal","permissions":["read","delivery_read","delivery_confirm"]}'
+```
+
+网页按交付单显示最新状态，展开「交付记录」可查过程。选「核对交付」，检查项目、版本、快照、目标、交付要求、执行人、动作与期限。Git 还需核对仓库、基线提交、新分支、候选提交、变更范围及 PR 标题。预览提示路径被截断时，可回管理端用 [`delivery.changes`](delivery.zh-CN.md#创建本机-git-交付分支) 翻页核对。选择「稍后处理」不会作出决定。「拒绝此单」会取消剩余步骤。已推送的分支不会被删除。
+
+客户端在快照项目上检查 `delivery.cards.v1`。显示确认入口还要求 `delivery.confirm.v1`、`delivery_confirmation:true` 及两项交付权限。仅对最新的 `WAITING_APPROVAL`、`FAILED` 或 `REVOKED` 卡片请求预览。使用消息的 `instance`、`operation_id` 和 `body.version`。这里的版本指交付单修订，正式版本在 `body.revision`。下例两行分别展示预览和批准，实际批准前务必核对预览并替换返回的 `review_id`。
+
+```json
+{"action":"delivery_preview","project":"app","expected_instance":"项目实例编号","operation_id":"交付操作编号","version":1}
+{"action":"delivery_decide","project":"app","expected_instance":"项目实例编号","operation_id":"交付操作编号","version":1,"review_id":"本次核对编号","approve":true}
+```
+
+- 预览会读取当前目标。服务端生成 `plan`、`actions`、`digest` 和 `expires_ms`。客户端只提交决定，不回传或修改计划。相同修订、工单板版本和摘要共享核对编号。首次核对起一小时内有效，重复预览不会延长期限。过期、工单板或目标变化时重新核对，禁止自动批准新预览。
+- 选择「授权并排队」后，已启用自动调度的项目可以立即执行。手动项目在管理端按[交付指南](delivery.zh-CN.md#建单与核准)执行。授权最晚到预览的截止时间。设备撤权或过期均阻止该设备授权的后续写入。其他设备再次提交相同决定会得到首次的决定回执，授权仍绑定最先批准的设备。相反决定返回 409。超时后原样重放，并按消息游标补读当前结果。
+- 交付消息的 `body.grant` 记录当时批准的动作和期限。`body.receipt` 可先给出分支提交，确认建 PR 后补上链接。分支已推送时再次授权仅含 `open_pr`，不含合并或部署。`UNCERTAIN` 需[核对已发出的动作](delivery.zh-CN.md#分步核对)，`DRIFTED` 需重新集成和验收。两种情况都没有直接重试按钮。
+- 原有配对不会新增权限。交付消息不进入模型上下文，不能用 `follow_up` 引用。不向未获交付权限的设备转发目标路径、授权记录或回执。
+
 ### 断线补读
 
 `messages` 按升序返回 `messages`、`more` 和 `cursor`，每页最多 50 项，通常以 512 KiB 分页，单条大消息独立成页。使用上页的 `cursor` 作为下次 `after`，直到 `more=false`。事项按 `offset` 每页取 50 项。
@@ -102,6 +125,7 @@ HTTP 仅监听本机回环地址，远程使用受保护的隧道。监听端口
 |---|---|
 | `user`、`decision` | 显示用户原话或决定 |
 | `progress`、`confirmation`、`clarification` | 显示办理进度、确认或追问。后续回执和事项修订使旧按钮失效 |
+| `delivery` | 按操作编号合并展示，保留各次修订。用最新修订查看授权、剩余动作与回执 |
 | `delta` | 按 `payload.operation_id` 拼接临时的 `payload.text`。没有 SSE 编号，不推进游标 |
 | `reply`、`waiting`、`receipt` | 用最终回复、中断原因或操作回执替换临时文字 |
 | `report`、`reminder`、`blocked`、`accepted`、`failed`、`daily` | 显示项目报告和按订阅产生的通知 |
@@ -120,4 +144,4 @@ HTTP 仅监听本机回环地址，远程使用受保护的隧道。监听端口
 | 409 版本或决定冲突 | 补读并显示最新事项和结果，交用户核对。禁止静默换成新版本批准 |
 | 409 `request_id_conflict` | 用原参数核对回执。只有独立的新意图才分配新的请求号 |
 
-关闭网页或切回旧版提案不会删除对话。状态库升级到最低写版本 6 后，旧守护进程应继续使用升级前保留的副本。详情见[存储预检](storage-preflight.zh-CN.md)。
+关闭网页或切回旧版提案不会删除对话。交付确认将状态库最低写版本提高到 19，升级后，旧守护进程应继续使用升级前保留的副本。详情见[存储预检](storage-preflight.zh-CN.md)。

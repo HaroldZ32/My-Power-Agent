@@ -62,6 +62,8 @@ fn extract_field(line: &str, key: &str) -> Option<String> {
 struct DaemonGuard {
     child: Option<Child>,
     exec_sock: PathBuf,
+    #[allow(dead_code)] // Only HTTP tests use the same daemon over both transports.
+    admin_http: String,
 }
 
 impl DaemonGuard {
@@ -111,6 +113,7 @@ impl DaemonGuard {
         Self {
             child: Some(child),
             exec_sock,
+            admin_http: extract_field(&line, "admin_http=").expect("missing admin_http="),
         }
     }
 
