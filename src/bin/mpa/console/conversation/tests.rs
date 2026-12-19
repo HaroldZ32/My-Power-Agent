@@ -381,3 +381,234 @@ fn delivery_access_needs_both_server_capabilities_and_explicit_permissions() {
     app.room.delivery = Default::default();
     assert!(!can_pair(&mut app, Access::DeliveryView));
 }
+
+fn requested() -> App {
+    let mut app = delivery_app();
+    app.room.messages.clear();
+    app.room.status["capabilities"] = json!(["delivery.plan.v1"]);
+    app.data["board"]["project"] = json!("demo");
+    app.data["board"]["status"] = json!("active");
+    app.data["board"]["automatic"] = json!(false);
+    app.data["board"]["orders"] = json!([{
+        "id":"WO-login","outcome":"Login tests","state":"ACCEPTED",
+        "delivery_requests":[{"method":"archive"},{"method":"github","base_ref":"refs/heads/develop",
+                               "pull_request":true,"merge":false}],
+        "integration":{"promoted_revision":2,"snapshot_id":"a".repeat(32)}
+    }]);
+    app.room.matters[0]["order_id"] = json!("WO-login");
+    app.room.matters[0]["receipt"] = json!({"steps":[{"receipt":{"intake":{"revision":1}}}]});
+    app.reset();
+    app.jump(Section::Deliveries);
+    app
+}
+
+#[test]
+fn delivery_targets_are_available_only_for_promoted_open_requests() {
+    let app = requested();
+    let row = &app.rows[app.selected];
+    assert_eq!(row.id, "targets:WO-login");
+    assert_eq!(row.ops.len(), 3);
+    assert!(row.detail.contains("refs/heads/develop"));
+    for i in 0..8 {
+        let mut app = requested();
+        match i {
+            0 => app.room.status["capabilities"] = json!([]),
+            1 => app.project.clear(),
+            2 => app.room.matters.clear(),
+            3 => app.room.matters[0]["instance"] = json!("old"),
+            4 => app.data["board"]["orders"][0]["state"] = json!("SUBMITTED"),
+            5 => app.data["board"]["orders"][0]["integration"]["promoted_revision"] = Value::Null,
+            6 => app.data["board"]["status"] = json!("paused"),
+            _ => app.room.delivery = delivery::Permissions::default(),
+        }
+        app.reset();
+        assert!(app.rows.iter().all(|r| !r.id.starts_with("targets:")));
+    }
+}
+
+fn field(app: &App) -> &Editor {
+    let Some(Dialog::Targets(form)) = &app.dialog else {
+        panic!("expected destination form")
+    };
+    form.editor()
+}
+
+fn paste(app: &mut App, value: &str) {
+    let Some(Dialog::Targets(form)) = &mut app.dialog else {
+        panic!("expected destination form")
+    };
+    form.paste(value);
+}
+
+fn source() -> Value {
+    json!({"uid":"u-1","action":"version.promote","order_id":"WO-login","revision":2,
+        "snapshot_id":"a".repeat(32),"verification":{"passed":true,"snapshot_id":"a".repeat(32)}})
+}
+
+#[test]
+fn delivery_targets_require_review_of_the_source_and_both_exact_destinations() {
+    let mut app = requested();
+    for _ in 0..2 {
+        assert!(key(&mut app, Enter).is_none());
+    }
+    for (i, s) in [
+        "/tmp/源码 包.tar",
+        "owner/story",
+        "delivery/login",
+        "Login tests",
+    ]
+    .iter()
+    .enumerate()
+    {
+        if i == 1 {
+            assert!(key(&mut app, KeyCode::Up).is_none());
+            assert_eq!(field(&app).text, "/tmp/源码 包.tar");
+            assert!(key(&mut app, Enter).is_none());
+        }
+        paste(&mut app, s);
+        assert!(key(&mut app, Enter).is_none());
+    }
+    assert_eq!(field(&app).text, "1");
+    assert!(key(&mut app, Enter).is_none());
+    paste(&mut app, &"F".repeat(40));
+    assert!(matches!(
+        key(&mut app, Enter),
+        Some((Op::Talk(Action::CheckTargets), _))
+    ));
+    let draft = app.room.targets.take().unwrap();
+    assert!(draft.get("request_id").is_none());
+    assert!(app.make_request(Action::SaveTargets, "overwrite").is_err());
+
+    let base = json!({"uid":"u-1","revision":1,"snapshot_id":"b".repeat(32)});
+    for k in [
+        "uid",
+        "action",
+        "revision",
+        "order_id",
+        "snapshot_id",
+        "verification",
+    ] {
+        let mut wrong = source();
+        wrong[k] = Value::Null;
+        assert!(app.show_targets(draft.clone(), &wrong, &base).is_err());
+    }
+    for k in ["uid", "revision", "snapshot_id"] {
+        let mut wrong = base.clone();
+        wrong[k] = Value::Null;
+        assert!(app.show_targets(draft.clone(), &source(), &wrong).is_err());
+    }
+    assert!(app.take_targets().is_err());
+    for cancel in [true, false] {
+        app.show_targets(draft.clone(), &source(), &base).unwrap();
+        let body = app.review_text(Action::SaveTargets, "overwrite");
+        for v in [
+            "demo",
+            "WO-login",
+            "u-1",
+            "V2",
+            "/tmp/源码 包.tar",
+            "owner/story",
+            "Login tests",
+            "refs/heads/develop",
+            "refs/heads/delivery/login",
+            &"f".repeat(40),
+            &"b".repeat(32),
+            &"a".repeat(32),
+        ] {
+            assert!(body.contains(v), "{v}");
+        }
+        for (width, height) in [(32, 12), (52, 18), (96, 28)] {
+            let mut term = Terminal::new(TestBackend::new(width, height)).unwrap();
+            for _ in 0..14 {
+                term.draw(|f| app.draw(f)).unwrap();
+                key(&mut app, KeyCode::Down);
+            }
+        }
+        assert!(key(&mut app, Enter).is_none());
+        if cancel {
+            assert!(key(&mut app, Char('n')).is_none());
+            assert!(app.take_targets().is_err());
+        }
+    }
+    assert!(matches!(
+        key(&mut app, Char('Y')),
+        Some((Op::Talk(Action::SaveTargets), _))
+    ));
+    let mut req = app.take_targets().unwrap();
+    assert!(req
+        .as_object_mut()
+        .unwrap()
+        .remove("request_id")
+        .unwrap()
+        .is_string());
+    assert_eq!(
+        req,
+        json!({"action":"delivery.plan","expected_instance":"u-1","version":9,
+       "order_id":"WO-login","revision":2,"snapshot_id":"a".repeat(32),
+       "targets":[{"method":"archive","destination":"/tmp/源码 包.tar"},
+            {"method":"github","destination":{"repository":"owner/story","base_ref":"refs/heads/develop",
+                "target_ref":"refs/heads/delivery/login","pull_request":{"title":"Login tests"}},
+             "baseline":{"revision":1,"snapshot_id":"b".repeat(32),"commit":"f".repeat(40)}}]})
+    );
+    assert!(app.take_targets().is_err());
+}
+
+#[test]
+fn delivery_targets_keep_methods_independent_and_fail_closed() {
+    let mut app = requested();
+    let plan = json!({"id":"WO-plan","state":"READY","delivery_plan":{
+        "order_id":"WO-login","revision":2,"requests":[{"method":"archive"}],"delivery_ids":null}});
+    app.data["board"]["orders"]
+        .as_array_mut()
+        .unwrap()
+        .push(plan);
+    app.reset();
+    app.jump(Section::Deliveries);
+    assert!(app.rows[app.selected].ops == [Op::Talk(Action::Prepare(Choice::Github))]);
+    key(&mut app, Enter);
+    for s in [
+        "https://owner:secret@example.invalid",
+        "a/b/c",
+        "user@host/test",
+        "line\nbreak",
+    ] {
+        paste(&mut app, s);
+        assert!(key(&mut app, Enter).is_none());
+        assert!(matches!(app.dialog, Some(Dialog::Targets(_))));
+        key(&mut app, Esc);
+        assert!(app.room.targets.is_none());
+        key(&mut app, Enter);
+    }
+    paste(&mut app, "demo/app");
+    key(&mut app, Enter);
+    paste(&mut app, "develop");
+    key(&mut app, Enter);
+    assert_eq!(field(&app).text, "develop");
+    key(&mut app, Esc);
+    app.data["board"]["orders"][1]["state"] = json!("CANCELLED");
+    app.reset();
+    app.jump(Section::Deliveries);
+    assert_eq!(app.rows[app.selected].ops.len(), 3);
+    app.data["board"]["orders"][1]["delivery_plan"]["delivery_ids"] = json!(["D-existing"]);
+    app.reset();
+    app.jump(Section::Deliveries);
+    assert!(app.rows[app.selected].ops == [Op::Talk(Action::Prepare(Choice::Github))]);
+
+    let mut app = requested();
+    app.begin_targets(Choice::Archive);
+    paste(&mut app, "../bad.tar");
+    assert!(key(&mut app, Enter).is_none());
+    assert_eq!(field(&app).text, "../bad.tar");
+    key(&mut app, Esc);
+    app.begin_targets(Choice::Archive);
+    paste(&mut app, "/tmp/ok.tar");
+    assert!(matches!(
+        key(&mut app, Enter),
+        Some((Op::Talk(Action::CheckTargets), _))
+    ));
+    let draft = app.room.targets.take().unwrap();
+    app.show_targets(draft, &source(), &Value::Null).unwrap();
+    assert!(!app.review_text(Action::SaveTargets, "").contains("develop"));
+    app.data["board"]["version"] = json!(10);
+    assert!(app.take_targets().is_err());
+}

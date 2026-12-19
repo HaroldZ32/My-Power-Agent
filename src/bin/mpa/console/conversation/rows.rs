@@ -76,10 +76,12 @@ impl App {
         }
         let (pending, history) = self.message_rows();
         rows.extend(pending);
-        let deliveries = self.delivery_rows();
-        let needs_review = deliveries
-            .first()
-            .is_some_and(|row| row.ops.contains(&Op::Talk(ReviewDelivery(true))));
+        let mut deliveries = self.delivery_rows();
+        let review = Op::Talk(ReviewDelivery(true));
+        let actionable = deliveries.partition_point(|r| r.ops.contains(&review));
+        let targets = self.target_rows();
+        let needs_review = actionable > 0 || !targets.is_empty();
+        deliveries.splice(actionable..actionable, targets);
         let mut sections = [
             (Section::Messages, history),
             (Section::Deliveries, deliveries),

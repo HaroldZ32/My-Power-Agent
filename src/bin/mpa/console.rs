@@ -152,6 +152,7 @@ impl Editor {
 enum Dialog {
     Pick(Vec<Op>, usize),
     Write(Op, Editor),
+    Targets(conversation::TargetForm),
     Confirm(Op, String),
     Notice(String),
 }
@@ -300,6 +301,7 @@ impl App {
                 }
             }
             Op::Talk(Action::Jump(g)) => self.jump(g),
+            Op::Talk(Action::Prepare(choice)) => self.begin_targets(choice),
             Op::Talk(Action::All | Action::ReviewDelivery(_)) => return Some((op, String::new())),
             Op::Talk(a) if a.hosted() && !self.room.status["policy"]["secretary"].is_object() => {
                 self.dialog = Some(Dialog::Notice(
@@ -375,6 +377,12 @@ impl App {
                     }
                 }
                 (Dialog::Write(_, editor), code) => editor.edit(code),
+                (Dialog::Targets(form), code) => {
+                    if let Some(request) = form.key(code) {
+                        self.room.targets = Some(request);
+                        return Some((Op::Talk(Action::CheckTargets), String::new()));
+                    }
+                }
                 (Dialog::Confirm(op, value), Char('y' | 'Y')) => {
                     return Some((*op, std::mem::take(value)))
                 }
@@ -619,8 +627,10 @@ async fn session(app: &mut App) -> io::Result<()> {
             }
             Input::Terminal(Event::Key(k)) if k.kind != KeyEventKind::Release => app.key(k),
             Input::Terminal(Event::Paste(s)) => {
-                if let Some(Dialog::Write(_, editor)) = &mut app.dialog {
-                    editor.insert(&s);
+                match &mut app.dialog {
+                    Some(Dialog::Write(_, editor)) => editor.insert(&s),
+                    Some(Dialog::Targets(form)) => form.paste(&s),
+                    _ => {}
                 }
                 None
             }
