@@ -2,7 +2,9 @@
 
 **从一句交办到可验证的工程交付**
 
-M17、[M18 本机直办](secretary.zh-CN.md)、[M19 长期交办](secretary.zh-CN.md#长期交办与提醒)、[M20 对话、配置与网页](conversation.zh-CN.md)和 [M25 停写、预检、备份、隔离还原与换机交接](recovery.zh-CN.md)已有实现，M21 已接入[本机快照、新项目导入、旧 Hub 迁移与恢复](snapshots.zh-CN.md)，M22 已接入[一次性工作区](snapshots.zh-CN.md#一次性工作区)，M23 已支持[组合候选、冲突工单、联合验证和正式版本](snapshots.zh-CN.md#联合验证和正式版本)，M24 已接入[本机目录、源码包和 Git 新分支交付](delivery.zh-CN.md)、[GitHub 新分支及 PR](delivery.zh-CN.md#推送到-github-并创建-pr)、[外部基线变化后的重新集成](delivery.zh-CN.md#外部基线变化后重新集成)和[跨项目回执复验](delivery.zh-CN.md#用交付回执发布修复)。其余内容仍为设计提案。本文接续 [M4–M9](roadmap.zh-CN.md) 和 [M10–M16](roadmap-m10-m16.zh-CN.md)。编号表示能力和依赖关系，未绑定发布日期。具体改动、测试与回退见 [实施 PLAN](plan-m17-m25.zh-CN.md)。当前可用功能见[工单使用指南](workflows.md)。
+M17–M25 已完成[实施计划](plan-m17-m25.zh-CN.md)中的 38 项任务。开篇场景与故障矩阵见[联合验收记录](acceptance-m17-m25.zh-CN.md)。本文接续 [M4–M9](roadmap.zh-CN.md) 和 [M10–M16](roadmap-m10-m16.zh-CN.md)，编号表示能力和依赖关系，未绑定发布日期。
+
+从[本机秘书](secretary.zh-CN.md)和[多端对话](conversation.zh-CN.md)开始，按[工程快照](snapshots.zh-CN.md)接管或迁移项目，再按[交付指南](delivery.zh-CN.md)选择目录、源码包、Git 新分支或 GitHub PR。旧库与设备切换见[升级恢复](recovery.zh-CN.md)。原生手机应用、SVN 和 Mercurial 写入仍属后续选项。
 
 ## 用户最终能做什么
 
@@ -16,15 +18,15 @@ M17、[M18 本机直办](secretary.zh-CN.md)、[M19 长期交办](secretary.zh-C
 
 这条流程是整轮验收主线。还要验证一个无外部仓库的项目可以从普通目录导入、开发、返工、恢复并导出，全程无需用户初始化 Git。
 
-## 当前基础与要补的能力
+## 当前能力与目标
 
 | 领域 | 当前工作树已有能力 | 本轮目标 |
 |---|---|---|
 | 指挥入口 | [秘书](secretary.zh-CN.md)可在本机按授权分步办理，总经理和旧提案入口保持独立 | 秘书有独立身份、可选宿主，按权限连续办理多步事务。总经理保持独立任期和授权 |
 | 客户端 | [两页控制台](conversation.zh-CN.md#终端操作)、CLI 和网页共用[管理接口](../src/admin.rs)，终端和网页可按权限[核对交付](conversation.zh-CN.md#核对交付)，旧面板可用 `mpa --legacy` 进入 | 日常 TUI 只保留对话和配置。进度、证据、审批进入对话。网页和未来的手机端复用服务端状态 |
 | 执行与记忆 | 常驻宿主有故障恢复，[按需工单](../src/orchestrator/work.rs)每次执行一单，交接和项目知识可持久化 | 秘书持续受理，按事件推理。用户历史、未结事务、记忆和模型上下文分别管理 |
-| 代码成果 | 按项目和 Agent 保留工作区，依赖与验收多处引用 Git 提交。[回写](workflows.md#把已核对的提交交到一个新分支)绑定项目实例、来源提交和目标引用，默认创建新交付分支 | 按 Run 分配工作区，工单引用快照。用户当前分支不决定交付目标 |
-| 升级恢复 | [已落库结果能补收尾](continuity.zh-CN.md)，无结果的中断执行需要检查工作区。三个目录支持[离线预检和增量升级](storage-preflight.zh-CN.md)、[停写、可核验备份与隔离还原](recovery.zh-CN.md) | 支持跨版本恢复演练、跨机迁移和外部操作对账 |
+| 代码成果 | 旧 Hub 项目按 Agent 保留工作区，快照项目使用[一次性工作区](snapshots.zh-CN.md#一次性工作区)。[回写](workflows.md#把已核对的提交交到一个新分支)绑定项目实例、来源提交和目标引用，默认创建新交付分支 | 按 Run 分配工作区，工单引用快照。用户当前分支不决定交付目标 |
+| 升级恢复 | [已落库结果能补收尾](continuity.zh-CN.md)，无结果的中断执行需要检查工作区。三个目录支持[离线预检和增量升级](storage-preflight.zh-CN.md)、[停写、可核验备份、隔离还原与换机交接](recovery.zh-CN.md) | 支持跨版本恢复演练、跨机迁移和外部操作对账 |
 
 ## 职责与数据归属
 
@@ -92,4 +94,4 @@ M17、[M18 本机直办](secretary.zh-CN.md)、[M19 长期交办](secretary.zh-C
 
 ## 如何判定这一轮完成
 
-使用临时工程完成开篇场景，中途更换一名成员、切换秘书宿主、制造一次合并冲突、一次外部回执丢失和一次升级中断。最后核对原话、有效授权、工单、快照、测试与两份交付回执。**没有丢失已验收的改动，没有重复的外部动作，没有未经批准的写入。** 按 [PLAN 的复跑说明](plan-m17-m25.zh-CN.md#roadmap-tests)执行两个临时项目的验收，分项故障矩阵见 [V1–V8](plan-m17-m25.zh-CN.md#verification)。
+使用临时工程完成开篇场景，中途更换一名成员、切换秘书宿主、制造一次合并冲突、一次外部回执丢失和一次升级中断。最后核对原话、有效授权、工单、快照、测试与两份交付回执。**没有丢失已验收的改动，没有重复的外部动作，没有未经批准的写入。** 按 [PLAN 的复跑说明](plan-m17-m25.zh-CN.md#roadmap-tests)验收两个临时项目。分项条件见 [V1–V8](plan-m17-m25.zh-CN.md#verification)，实际运行的客户端与验证范围见[验收记录](acceptance-m17-m25.zh-CN.md#hosts)。

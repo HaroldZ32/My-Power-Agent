@@ -108,12 +108,15 @@ impl TestProject {
         Self { ws, path, source }
     }
     fn start(&self) -> DaemonGuard {
+        self.start_at(&self.ws.state_dir(), &self.ws.memory_dir(), &self.ws.data_dir())
+    }
+    fn start_at(&self, state: &Path, memory: &Path, data: &Path) -> DaemonGuard {
         let ws = &self.ws;
         let home = ws.root.join("home");
         let daemon = DaemonGuard::spawn_with_env(
-            &ws.state_dir(),
-            &ws.memory_dir(),
-            &ws.data_dir(),
+            state,
+            memory,
+            data,
             Some(&self.path),
             &[
                 ("MPA_HOST_MODE", "on"),

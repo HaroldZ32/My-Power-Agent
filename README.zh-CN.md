@@ -173,7 +173,8 @@ AGY 快照工单使用[显式 Gemini API 登录](docs/harnesses.md#守护进程�
 - 默认状态目录为 `~/.local/state/my-power-agent`，服务日志是其中的 `daemon.log`。运行时、记忆和托管工作区默认位于 `~/.local/share/my-power-agent` 下。内置 Git 用于本地项目，访问远程仓库时请使用完整 Git 客户端。
 - `mpa` 按 Git 根目录找项目。使用旧命令管理同一服务时，先运行 `export AGENT_CHANNEL_STATE_DIR="$HOME/.local/state/my-power-agent"`，然后用 `mpa_project list` 查看项目名。已有自定义状态目录的用户请沿用原绝对路径。
 - [日常插件与常驻团队](docs/harnesses.md)适用于想在独立 AI 会话中接入通道的用户。按需团队无需手动安装插件、编写 roster 或管理令牌。
-- [进阶工单与项目指挥台](docs/workflows.md)介绍跨项目协作、审批和网页入口。另见[项目知识与交接](docs/project-knowledge.zh-CN.md)和[开发计划](docs/roadmap-m10-m16.zh-CN.md)。
+- [进阶工单与项目指挥台](docs/workflows.md)介绍跨项目协作、审批和网页入口。另见[项目知识与交接](docs/project-knowledge.zh-CN.md)、[M10–M16](docs/roadmap-m10-m16.zh-CN.md) 和 [M17–M25 路线图](docs/roadmap-m17-m25.zh-CN.md)。
+- [联合验收记录](docs/acceptance-m17-m25.zh-CN.md)列出了用一次性项目复跑交付、恢复和换机的命令及结果。
 
 ## 进阶用法 · 静态消息通道
 
