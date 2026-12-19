@@ -138,7 +138,7 @@ fn when(v: &Value) -> String {
         .unwrap_or_default()
 }
 
-fn target(v: &Value) -> String {
+pub(super) fn target(v: &Value) -> String {
     let d = &v["destination"];
     if d.is_string() {
         return format!("{}  {}", tr("New path", "新路径"), quoted(d));

@@ -4,6 +4,8 @@ use super::*;
 use agent_channel::admin_client::ProjectEventStream;
 mod delivery;
 mod rows;
+mod targets;
+pub(super) use targets::{Choice, TargetForm};
 #[cfg(test)]
 mod tests;
 
@@ -19,11 +21,13 @@ pub(super) struct Room {
     retry: Option<(Value, String)>,
     delivery: delivery::Permissions,
     review: Option<delivery::Review>,
+    pub(super) targets: Option<Value>,
 }
 
 impl Room {
     pub(super) fn forget_review(&mut self) {
         self.review = None;
+        self.targets = None;
     }
 }
 
@@ -77,6 +81,9 @@ pub(super) enum Action {
     Finish,
     Cancel,
     Decide(bool),
+    Prepare(Choice),
+    CheckTargets,
+    SaveTargets,
     ReviewDelivery(bool),
     DecideDelivery(bool),
     Host(&'static str, Option<HarnessKind>),
@@ -112,6 +119,9 @@ impl Action {
             Cancel => tr("Stop tracking", "撤销跟踪"),
             Decide(true) => tr("Confirm action", "确认办理"),
             Decide(false) => tr("Decline action", "拒绝办理"),
+            Prepare(choice) => choice.label(),
+            CheckTargets => tr("Check destinations", "核对交付目标"),
+            SaveTargets => tr("Send to the Leader", "交给 Leader 准备"),
             ReviewDelivery(true) => tr("Review for approval", "核对后授权"),
             ReviewDelivery(false) => tr("Review to decline", "核对后拒绝"),
             DecideDelivery(true) => tr("Authorize delivery", "授权交付"),
@@ -172,6 +182,7 @@ impl Action {
             ModelChat|AskFollow=>tr("Send shared context and your question to the model? Charges may apply.","把共享上下文和问题发送给模型？可能产生费用。"),
             Decide(true)=>tr("Approve the reviewed operation? Charges may apply.","同意这项操作？可能产生费用。"),
             Decide(false)=>tr("Decline this operation? This decision is final.","拒绝这项操作？决定后无法反向操作。"),
+            SaveTargets=>tr("Queue a read-only task for the Leader? Automatic runs may incur charges. Each delivery still needs approval.","给 Leader 排一张只读准备单？自动执行可能产生费用，每项交付仍需单独授权。"),
             DecideDelivery(true)=>tr("Authorize only the listed steps?","仅授权下列交付动作？"),
             DecideDelivery(false)=>tr("Cancel the remaining steps? Published results stay in place.","取消这张交付单的剩余步骤？已发布的内容保留。"),
             Grant(true)=>tr("Grant the displayed actions for this project? Automatic runs need confirmation.","允许本项目按下列授权办理？开启自动执行还需确认。"),
@@ -369,6 +380,7 @@ impl App {
             status,
             delivery: delivery::Permissions::from_caps(&caps),
             review: None,
+            targets: None,
             devices,
             messages,
             matters,
@@ -435,6 +447,7 @@ impl App {
                     )
                 )
             }
+            Action::SaveTargets => self.target_review(),
             Action::DecideDelivery(_) => self
                 .room
                 .review
@@ -588,6 +601,8 @@ impl App {
         let mut secret = None;
         match action {
             All => return self.load_room(client, String::new(), false).await,
+            CheckTargets => return self.review_targets(client).await,
+            SaveTargets => return self.save_targets(client).await,
             ReviewDelivery(_) | DecideDelivery(_) => {
                 return self.handle_delivery(client, action).await
             }

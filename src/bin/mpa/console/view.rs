@@ -479,7 +479,8 @@ impl App {
         let height = match dialog {
             Dialog::Pick(ops, _) => (ops.len().min(10) as u16 + 3).max(7),
             Dialog::Write(..) => 8,
-            Dialog::Confirm(Op::Talk(Action::DecideDelivery(_)), _) => 30,
+            Dialog::Targets(_) => 10,
+            Dialog::Confirm(Op::Talk(Action::DecideDelivery(_) | Action::SaveTargets), _) => 30,
             _ => 14,
         }
         .min(area.height - 2);
@@ -497,6 +498,7 @@ impl App {
         );
         let title = match dialog {
             Dialog::Write(op, _) | Dialog::Confirm(op, _) => op.label(),
+            Dialog::Targets(_) => tr("Set destinations", "补充交付目标"),
             Dialog::Pick(..) => tr("Choose action", "选择操作"),
             Dialog::Notice(_) => tr("Notice", "提示"),
         };
@@ -509,7 +511,7 @@ impl App {
         let mut message = |f: &mut Frame, body: String| {
             let trim = !matches!(
                 dialog,
-                Dialog::Confirm(Op::Talk(Action::DecideDelivery(_)), _)
+                Dialog::Confirm(Op::Talk(Action::DecideDelivery(_) | Action::SaveTargets), _)
             );
             let para = Paragraph::new(body).wrap(Wrap { trim });
             let extra = para
@@ -535,13 +537,29 @@ impl App {
                     "↑↓ 选择   Enter 下一步   Esc 取消",
                 )
             }
-            Dialog::Write(op, editor) => {
+            Dialog::Write(..) | Dialog::Targets(_) => {
+                let (label, editor, lines, hint) = match dialog {
+                    Dialog::Targets(form) => (
+                        form.prompt(),
+                        form.editor(),
+                        5,
+                        tr(
+                            "Enter Next  ↑ Back  Esc Quit",
+                            "Enter 继续  ↑ 上一项  Esc 取消",
+                        ),
+                    ),
+                    Dialog::Write(op, editor) => (
+                        op.prompt().unwrap_or_default().to_owned(),
+                        editor,
+                        2,
+                        tr("Enter Continue   Esc Cancel", "Enter 继续   Esc 取消"),
+                    ),
+                    _ => unreachable!(),
+                };
                 let [prompt, field] =
-                    Layout::vertical([Constraint::Length(2), Constraint::Length(1)]).areas(content);
-                f.render_widget(
-                    Paragraph::new(op.prompt().unwrap_or_default()).wrap(Wrap { trim: true }),
-                    prompt,
-                );
+                    Layout::vertical([Constraint::Length(lines), Constraint::Length(1)])
+                        .areas(content);
+                f.render_widget(Paragraph::new(label).wrap(Wrap { trim: true }), prompt);
                 let prefix = &editor.text[..editor.cursor];
                 let mut x = 0;
                 let mut start = editor.cursor;
@@ -560,7 +578,7 @@ impl App {
                     field,
                 );
                 f.set_cursor_position((field.x + x, field.y));
-                tr("Enter Continue   Esc Cancel", "Enter 继续   Esc 取消")
+                hint
             }
             Dialog::Confirm(op, value) => {
                 let warning = match op {
@@ -610,6 +628,7 @@ impl App {
             match dialog {
                 Dialog::Confirm(..) => tr("↑↓ Read  Y Yes  Esc No", "↑↓ 阅读 Y 确认 Esc 取消"),
                 Dialog::Pick(..) => tr("↑↓ Pick  Enter  Esc Back", "↑↓ 选择 Enter Esc 取消"),
+                Dialog::Targets(..) => tr("Enter Next ↑ Back Esc", "Enter 继续 ↑ 返回 Esc"),
                 Dialog::Write(..) => tr("Enter Next  Esc Cancel", "Enter 下一步 Esc 取消"),
                 Dialog::Notice(..) => tr("↑↓ Read  Esc Close", "↑↓ 阅读 Esc 关闭"),
             }
