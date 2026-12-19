@@ -2736,10 +2736,14 @@ async fn fast_completing_subagent_stays_completed_without_watchdog_or_active_lea
 
 #[tokio::test]
 async fn watchdog_l1_sleeping_aborts_cleanly_on_l2_host_respawn() {
+    // Drive only the original stall. A slow test client can otherwise trigger
+    // a fresh L1 timeout while waiting to complete the replacement's turn.
+    let stale = Duration::from_millis(90);
+    let backoff = Duration::from_millis(250);
     let cfg = WatchdogConfig::default()
-        .with_tick_interval(Duration::from_millis(25))
-        .with_stale_timeout(Duration::from_millis(90))
-        .with_base_backoff(Duration::from_millis(250))
+        .with_tick_interval(Duration::from_secs(30))
+        .with_stale_timeout(stale)
+        .with_base_backoff(backoff)
         .with_max_retries(2);
     let h = RuntimeTestHarness::start("l1-l2-race", cfg, false).await;
     let ctrl = MockHostController::new();
@@ -2768,6 +2772,8 @@ async fn watchdog_l1_sleeping_aborts_cleanly_on_l2_host_respawn() {
     let cap_sid = hired.agent.host_session_id.clone().unwrap();
 
     // Wait for Level-1 recovery to begin (it calls cancel_session on cap_host1, then sleeps 250ms)
+    tokio::time::sleep(stale * 2).await;
+    h.hooks.watchdog().check_tick().await;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
     loop {
         if cap_host1
@@ -2820,8 +2826,16 @@ async fn watchdog_l1_sleeping_aborts_cleanly_on_l2_host_respawn() {
         external_session_id: None,
     });
 
-    // Wait past Level-1's 250ms backoff sleep and confirm stale L1 exited without touching cap_host2
-    tokio::time::sleep(Duration::from_millis(400)).await;
+    // Check the idle host past the same threshold and allow a full L1 backoff.
+    wait_for_captain_idle(&h, &ctrl, 0, 0).await;
+    tokio::time::sleep(stale * 2).await;
+    h.hooks.watchdog().check_tick().await;
+    tokio::time::sleep(backoff).await;
+    assert!(cap_host2.is_alive());
+    assert!(Arc::ptr_eq(
+        &cap_host2,
+        &ctrl.latest_host(HostRole::Captain).unwrap()
+    ));
     assert!(
         cap_host2.cancelled_sessions.lock().unwrap().is_empty(),
         "stale L1 recovery must NOT call cancel_session on newly respawned host"
