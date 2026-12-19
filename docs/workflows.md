@@ -214,6 +214,8 @@ L0 只记录判断，L1 默认等待确认。L2 只允许在授权项目内移�
 
 网页通过同一守护进程的 `/desk` 接入。默认使用[项目对话](conversation.zh-CN.md)，对应 `mpa_project conversation JSON`。以下旧接口需要选择「旧版提案」，并先在服务端生成限项目的提案令牌。令牌仅返回一次，请通过私密渠道传递。设备只能收件、询问秘书和决定本项目提案，不能获取完整管理权限。
 
+旧版设备的工单历史每页至多 50 项，仅含序号、时间、操作人和动作名。分页仍使用 `history.cursor`。请在管理端查看完整请求与回执。提案设备的工单板和提案模型上下文不含交付单列表或准备单的交付关联。需要核对交付时，另用[项目对话的交付权限](conversation.zh-CN.md#核对交付)。
+
 ```bash
 mpa_project director '{"action":"pair","project":"demo","label":"laptop"}'
 ```

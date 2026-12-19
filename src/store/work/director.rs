@@ -50,6 +50,16 @@ fn entry(
     Ok(None)
 }
 
+// Proposal replies are shared with paired devices, including when the
+// question came from the administrator.
+fn proposal_board(db: &Connection, p: &ProjectRecord, b: &Board) -> Result<Value> {
+    let mut board = b.user_view(db, p)?;
+    if let Some(map) = board.as_object_mut() {
+        delivery::hide_from_board(map);
+    }
+    Ok(board)
+}
+
 fn feed(db: &Connection, p: &str, after: i64) -> Result<Value> {
     let mut stmt=db.prepare("SELECT seq,author,input,reply,status,created_ms,version FROM director_entries WHERE project=? AND seq>? ORDER BY seq LIMIT 50")?;
     let entries=stmt.query_map(params![p,after],|r| Ok(json!({"seq":r.get::<_,i64>(0)?,"author":r.get::<_,String>(1)?,
@@ -348,8 +358,13 @@ impl Store {
                 let reports=stmt.query_map(params![project,req["after_report"].as_i64().unwrap_or(0)],|r|Ok(json!({"id":r.get::<_,i64>(0)?,"sender":r.get::<_,String>(1)?,"payload":stored_json(r.get(2)?)?,"created_ms":r.get::<_,i64>(3)?})))?.collect::<rusqlite::Result<Vec<_>>>()?;
                 let mut questions=tx.prepare("SELECT id,asked_by,prompt,kind FROM human_questions WHERE project_name=? AND status='pending' ORDER BY created_ms LIMIT 100")?;
                 let pending=questions.query_map([project],|r|Ok(json!({"id":r.get::<_,String>(0)?,"agent":r.get::<_,String>(1)?,"prompt":r.get::<_,String>(2)?,"kind":r.get::<_,String>(3)?})))?.collect::<rusqlite::Result<Vec<_>>>()?;
+                let (board, view) = if device.is_some() {
+                    (proposal_board(&tx, &p, &b)?, HistoryView::ProposalDevice)
+                } else {
+                    (b.user_view(&tx, &p)?, HistoryView::Admin)
+                };
                 ControlOutcome::plain(
-                    json!({"board":b.user_view(&tx,&p)?,"reviews":knowledge::review_queue(&tx,&p,&b,"0")?,"reports":reports,"questions":pending,"history":history(&tx,project,req)?,
+                    json!({"board":board,"reviews":knowledge::review_queue(&tx,&p,&b,"0")?,"reports":reports,"questions":pending,"history":history(&tx,project,req,view)?,
                     "entries":feed(&tx,project,req["after_entry"].as_i64().unwrap_or(0))?}),
                 )
             }
@@ -396,7 +411,7 @@ impl Store {
                         })?
                         .collect::<rusqlite::Result<Vec<_>>>()?;
                     return Ok(ControlOutcome::plain(
-                        json!({"reports":reports,"questions":questions,"context":b.user_view(&tx,&p)?,"instance":knowledge::uid(&tx,project)?,"past":past,"author":author,"epoch":m["epoch"],"created_ms":p.created_ms}),
+                        json!({"reports":reports,"questions":questions,"context":proposal_board(&tx,&p,&b)?,"instance":knowledge::uid(&tx,project)?,"past":past,"author":author,"epoch":m["epoch"],"created_ms":p.created_ms}),
                     ));
                 };
                 if gen["instance"] != knowledge::uid(&tx, project)?

@@ -64,7 +64,7 @@ HTTP 仅监听本机回环地址，远程使用受保护的隧道。监听端口
 | `chat`、`model` | `chat` 或 `follow_up` 只记录对话。调用已配置模型需另有 `model` 并显式提交 `use_host:true`，可能产生费用 |
 | `create`、`answer`、`move`、`rework` | 通过 `send` 交办、答复、调整优先级或退回，须同时满足项目授权。设备不能导入、接管或更改授权 |
 | `automatic`、`confirm` | 前者可请求开启自动执行，后者可以确认或拒绝本项目的待确认操作。确认自动执行后可能产生团队模型费用 |
-| `delivery_read`、`delivery_confirm` | 前者查看交付卡片及回执，后者还允许核对和决定交付，必须同时授予前者。普通 `confirm` 无此权限 |
+| `delivery_read`、`delivery_confirm` | 前者查看交付卡片及回执，后者还允许核对和决定交付，必须同时授予前者。普通 `confirm` 无此权限。设备通过独立交付卡片读取交付状态。进度查询、回执和补读的工单板不含交付单列表及准备单的交付关联 |
 | `track`、`revise`、`finish`、`cancel` | 建立、修改、办结或撤销跟踪。修改、办结与撤销须提交当前 `matter_id` 和 `revision` |
 | `interrupt`、`subscribe` | 中断当前设备的一次生成，或调整项目的通知订阅 |
 

@@ -108,6 +108,17 @@ fn save(db: &Connection, order: &mut Value, actor: &str, event: &str) -> Result<
     Ok(())
 }
 
+// Device project boards may be replayed from older messages. Delivery
+// identifiers and states belong only in separately authorized cards.
+pub(super) fn hide_from_board(board: &mut serde_json::Map<String, Value>) {
+    board.remove("deliveries");
+    if let Some(orders) = board.get_mut("orders").and_then(Value::as_array_mut) {
+        for order in orders.iter_mut().filter_map(Value::as_object_mut) {
+            order.remove("delivery_plan");
+        }
+    }
+}
+
 pub(super) fn brief(db: &Connection, uid: &str) -> Result<Value> {
     let mut s = db.prepare(
         "SELECT id,state,method,json_extract(body,'$.source.revision'),

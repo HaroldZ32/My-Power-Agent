@@ -235,3 +235,123 @@ fn delivery_plan_can_split_the_request_and_wait_for_the_user() {
     assert_eq!(b["deliveries"][0]["method"], "github");
     assert!(!p.ws.root.join("private-name.tar").exists());
 }
+
+#[tokio::test]
+async fn devices_can_page_work_events_without_private_delivery_data() {
+    use agent_channel::admin_client::AdminClient;
+    let (p, mut daemon, plan, _) = setup();
+    p.work(plan);
+    daemon.stop();
+    // A legacy Run can include actions nested in a response or request.
+    {
+        let db = p.db();
+        for n in 0..51 {
+            db.execute("INSERT INTO work_log(project,actor,request_id,request,response,created_ms)
+                        VALUES('snap','61',?1,?2,?3,1)",
+                rusqlite::params![format!("internal:sample-{n}"),
+                    json!({"action":"finish","actions":[{"action":"delivery.create","destination":"private-run"}]}).to_string(),
+                    json!({"nested":{"destination":"private-response"}}).to_string()]).unwrap();
+        }
+    }
+    p.assignment(PROPOSE);
+    let d = p.start();
+    p.write(json!({"action":"automatic","on":true}));
+    let b = submitted(&p, 3);
+    let delivery = b["orders"][3]["delivery_plan"]["delivery_ids"][0]
+        .as_str()
+        .unwrap();
+    // A progress query and later message replay also use the project board.
+    let (ordinary, _) = cards::pair(&p, &d, "ordinary", json!(["read"])).await;
+    let result = ordinary
+        .conversation(json!({"action":"send","project":"snap",
+        "request_id":"probe","text":"进度怎么样？"}))
+        .await
+        .unwrap();
+    assert!(result["board"]["orders"][3].is_object());
+    assert!(!result.to_string().contains(delivery));
+    let receipt = ordinary
+        .conversation(json!({"action":"receipt","project":"snap","request_id":"probe"}))
+        .await
+        .unwrap();
+    assert_eq!(receipt["board"], result["board"]);
+    assert!(!cards::messages(&ordinary)
+        .await
+        .to_string()
+        .contains(delivery));
+
+    let admin = cards::admin(&p);
+    let paired = admin
+        .director(json!({"action":"pair","project":"snap","label":"tablet"}))
+        .await
+        .unwrap();
+    let device = AdminClient::connect_http(
+        &d.admin_http,
+        Some(paired["token"].as_str().unwrap().to_owned()),
+    )
+    .unwrap();
+    let inbox = json!({"action":"inbox","project":"snap"});
+    let full = admin.director(inbox.clone()).await.unwrap();
+    assert!(full["history"].to_string().contains("private-owner"));
+    assert_eq!(full["board"]["deliveries"].as_array().unwrap().len(), 2);
+    let mut next = inbox.clone();
+    let expected: i64 = p
+        .db()
+        .query_row(
+            "SELECT count(*) FROM work_log WHERE project='snap'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let mut count = 0;
+    loop {
+        let page = device.director(next.clone()).await.unwrap();
+        let local = admin.director(next.clone()).await.unwrap();
+        let events = page["history"]["events"].as_array().unwrap();
+        assert!(!page.to_string().contains("private-"));
+        assert!(!page.to_string().contains(delivery));
+        assert!(page["board"].get("deliveries").is_none());
+        assert_eq!(page["board"]["orders"][0]["id"], b["orders"][0]["id"]);
+        assert_eq!(page["history"]["cursor"], local["history"]["cursor"]);
+        assert_eq!(
+            events.len(),
+            local["history"]["events"].as_array().unwrap().len()
+        );
+        for (i, event) in events.iter().enumerate() {
+            let raw = &local["history"]["events"][i];
+            assert_eq!(
+                event,
+                &json!({"seq":raw["seq"],"created_ms":raw["created_ms"],"actor":raw["actor"],
+                "request":{"action":raw["request"]["action"]}})
+            );
+        }
+        count += events.len() as i64;
+        assert!(count <= expected, "history failed to advance");
+        if events.len() < 50 {
+            assert!(next["after"].is_number());
+            break;
+        }
+        next["after"] = page["history"]["cursor"].clone();
+    }
+    assert_eq!(count, expected);
+    assert_eq!(admin.director(inbox).await.unwrap(), full);
+
+    // Replies to both administrators and devices enter the same proposal feed.
+    fs::write(
+        p.ws.root.join("stub-bin/codex"),
+        r#"#!/usr/bin/env python3
+import json,sys
+board=json.load(sys.stdin)["context"]["context"]
+assert "deliveries" not in board and "delivery_plan" not in board["orders"][3]
+print(json.dumps({"summary":"checked","operation":None}))
+"#,
+    )
+    .unwrap();
+    for (id, client) in [("admin", &admin), ("device", &device)] {
+        let answer = client
+            .director(json!({"action":"ask","project":"snap",
+            "text":"progress","request_id":id}))
+            .await
+            .unwrap();
+        assert_eq!(answer["reply"]["summary"], "checked");
+    }
+}

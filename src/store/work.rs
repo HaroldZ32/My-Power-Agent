@@ -955,12 +955,43 @@ fn changed(project: &str, value: Value) -> ControlOutcome {
     });
     out
 }
-fn history(db: &Connection, project: &str, req: &Value) -> Result<Value> {
-    let mut stmt=db.prepare("SELECT seq,actor,request,response,created_ms FROM work_log WHERE project=? AND seq>? ORDER BY seq LIMIT 50")?;
-    let rows=stmt.query_map(params![project,req["after"].as_i64().unwrap_or(0)],|r|Ok(json!({
-        "seq":r.get::<_,i64>(0)?,"actor":r.get::<_,String>(1)?,"request":stored_json(r.get(2)?)?,
-        "response":stored_json(r.get(3)?)?,"created_ms":r.get::<_,i64>(4)?
-    })))?.collect::<rusqlite::Result<Vec<_>>>()?;
+
+enum HistoryView {
+    Admin,
+    ProposalDevice,
+}
+
+fn history(db: &Connection, project: &str, req: &Value, view: HistoryView) -> Result<Value> {
+    // Runs may include nested actions, including private delivery targets.
+    // Project the event header at the database boundary for proposal devices.
+    let sql = match view {
+        HistoryView::Admin => {
+            "SELECT seq,actor,created_ms,request,response
+            FROM work_log WHERE project=? AND seq>? ORDER BY seq LIMIT 50"
+        }
+        HistoryView::ProposalDevice => {
+            "SELECT seq,actor,created_ms,
+            json_object('action',CASE WHEN json_type(request,'$.action')='text'
+                THEN json_extract(request,'$.action') END),NULL
+            FROM work_log WHERE project=? AND seq>? ORDER BY seq LIMIT 50"
+        }
+    };
+    let mut stmt = db.prepare(sql)?;
+    let after = req["after"].as_i64().unwrap_or(0);
+    let rows = stmt
+        .query_map(params![project, after], |r| {
+            let mut event = json!({
+                "seq": r.get::<_, i64>(0)?,
+                "actor": r.get::<_, String>(1)?,
+                "created_ms": r.get::<_, i64>(2)?,
+                "request": stored_json(r.get(3)?)?
+            });
+            if let Some(response) = r.get::<_, Option<String>>(4)? {
+                event["response"] = stored_json(response)?;
+            }
+            Ok(event)
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(json!({"events":rows,"cursor":rows.last().map(|r|&r["seq"])}))
 }
 impl Store {
@@ -1056,7 +1087,12 @@ impl Store {
             return Ok(ControlOutcome::plain(view));
         }
         if action == "history" && actor == "0" {
-            return Ok(ControlOutcome::plain(history(&tx, project, req)?));
+            return Ok(ControlOutcome::plain(history(
+                &tx,
+                project,
+                req,
+                HistoryView::Admin,
+            )?));
         }
         if matches!(action, "run.history" | "runtime.set") {
             if actor != "0" {
