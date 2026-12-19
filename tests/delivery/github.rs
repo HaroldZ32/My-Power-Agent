@@ -589,3 +589,6 @@ async fn cards_unpair_while_checking_the_pr_stops_the_last_step() {
     assert_eq!(h.count("push"), 1);
     assert_eq!(h.count("open_pr"), 0);
 }
+
+#[path = "roadmap.rs"]
+mod roadmap;

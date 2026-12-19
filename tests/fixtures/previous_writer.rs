@@ -1,0 +1,100 @@
+// Construct an older schema only in an offline, disposable test database.
+const CURRENT_WRITER: i64 = 25;
+
+fn previous_writer(db: &Connection, version: i64) {
+    assert!((1..CURRENT_WRITER).contains(&version));
+    if version < 25 {
+        db.execute("DROP TABLE delivery_plans", []).unwrap();
+    }
+    if version < 24 {
+        db.execute("DROP TABLE secretary_followups", []).unwrap();
+    }
+    if version < 23 {
+        db.execute("DROP TABLE secretary_snapshot_goals", [])
+            .unwrap();
+    }
+    if version < 22 {
+        db.execute("DROP TABLE run_environments", []).unwrap();
+    }
+    if version < 21 {
+        db.execute("DROP TABLE handover_receipts", []).unwrap();
+    }
+    if version < 20 {
+        db.execute("DROP TABLE maintenance", []).unwrap();
+    }
+    if version < 19 {
+        db.execute("DROP TABLE delivery_reviews", []).unwrap();
+    }
+    if version < 18 {
+        db.execute("DROP TABLE issue_deliveries", []).unwrap();
+    }
+    if version < 17 {
+        db.execute_batch("DROP TABLE delivery_publications;")
+            .unwrap();
+    }
+    if version < 16 {
+        db.execute_batch("DROP TABLE delivery_integrations;")
+            .unwrap();
+    }
+    if version < 15 {
+        db.execute_batch("DROP TABLE delivery_steps;").unwrap();
+    }
+    if version < 14 {
+        db.execute_batch(
+            "DROP TABLE delivery_events; DROP TABLE delivery_adapters; DROP TABLE delivery_orders;",
+        )
+        .unwrap();
+    }
+    if version < 13 {
+        db.execute_batch("DROP TABLE snapshot_versions;").unwrap();
+    }
+    if version < 12 {
+        db.execute_batch("DROP TABLE snapshot_resolutions;")
+            .unwrap();
+    }
+    if version < 11 {
+        db.execute_batch("DROP TABLE snapshot_compositions;")
+            .unwrap();
+    }
+    if version < 10 {
+        db.execute_batch("DROP TABLE snapshot_runs;").unwrap();
+    }
+    if version < 9 {
+        db.execute_batch("DROP TABLE snapshot_migrations;").unwrap();
+    }
+    if version < 8 {
+        db.execute_batch("DROP TABLE snapshot_projects; DROP TABLE snapshot_import_requests; DROP TABLE snapshot_imports;")
+            .unwrap();
+    }
+    if version < 7 {
+        db.execute_batch(
+            "DROP TABLE snapshot_mappings; DROP TABLE snapshot_pins;
+            DROP TABLE snapshots; DROP TABLE snapshot_operations;",
+        )
+        .unwrap();
+    }
+    if version < 6 {
+        db.execute_batch("DROP TABLE conversation_devices; DROP VIEW conversation_private;")
+            .unwrap();
+    }
+    if version < 5 {
+        db.execute_batch(
+            "DROP TRIGGER secretary_report; DROP TABLE secretary_subscriptions;
+            DROP TABLE secretary_cursor; DROP TABLE secretary_events;
+            DROP TABLE secretary_matters; DROP TABLE secretary_messages;",
+        )
+        .unwrap();
+    }
+    if version < 4 {
+        db.execute_batch("DROP TABLE secretary_requests; DROP TABLE secretary_service;")
+            .unwrap();
+    }
+    if version < 3 {
+        db.execute("DROP TABLE project_imports", []).unwrap();
+    }
+    if version < 2 {
+        db.execute("DROP TABLE git_operations", []).unwrap();
+    }
+    db.execute("UPDATE mpa_format SET min_writer=?", [version])
+        .unwrap();
+}
