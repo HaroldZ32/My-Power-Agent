@@ -20,7 +20,7 @@ fn panel(title: &str, color: Color) -> Block<'_> {
         .title(format!(" {title} ").bold())
 }
 
-fn order_row(order: &Value) -> Row {
+fn order_row(board: &Value, order: &Value) -> Row {
     let state = text(&order["state"]);
     let child = !order["parent"].is_null();
     let mut detail = format!(
@@ -47,7 +47,29 @@ fn order_row(order: &Value) -> Row {
             text(blocker)
         ));
     }
+    let group = &order["integration"];
+    if state == "ACCEPTED" && group["kind"] == "goal" {
+        if let Some(version) = group["promoted_revision"].as_u64() {
+            detail.push_str(&format!(
+                "\n\n{} v{version}\n{}",
+                tr("Approved as", "验收时的正式版本"),
+                promotion::evidence(group)
+            ));
+        }
+    }
     let ops = match state {
+        "SUBMITTED" if !child && group["kind"] == "goal" => {
+            if let Some(review) = promotion::Review::new(board, order) {
+                detail = review.detail();
+                vec![Op::Promote, Op::Rework]
+            } else {
+                detail.push_str(tr(
+                    "\n\nIntegration evidence is missing or stale. Refresh or request changes.",
+                    "\n\n联合验证证据缺失或已过期。请刷新或退回修改。",
+                ));
+                vec![Op::Rework]
+            }
+        }
         "SUBMITTED" if !child => vec![Op::Accept, Op::Rework],
         "WAITING" if !child => {
             detail.push_str(tr(
@@ -138,7 +160,7 @@ impl App {
                 } else {
                     Row::action(Op::Start,tr("Applies to the whole queue","作用于整个队列"),cost())
                 });
-                rows.extend(items(&board["orders"]).iter().map(order_row));
+                rows.extend(items(&board["orders"]).iter().map(|o| order_row(board, o)));
             }
             Tab::Tasks => {}
             Tab::Team if board["enabled"] == true && board["leader"].is_null() => {
@@ -476,11 +498,18 @@ impl App {
     fn popup(&self, f: &mut Frame, dialog: &Dialog) -> u16 {
         let area = f.area();
         let width = area.width.saturating_sub(4).min(76);
+        let extended = matches!(
+            dialog,
+            Dialog::Confirm(
+                Op::Promote | Op::Talk(Action::DecideDelivery(_) | Action::SaveTargets),
+                _
+            )
+        );
         let height = match dialog {
             Dialog::Pick(ops, _) => (ops.len().min(10) as u16 + 3).max(7),
             Dialog::Write(..) => 8,
             Dialog::Targets(_) => 10,
-            Dialog::Confirm(Op::Talk(Action::DecideDelivery(_) | Action::SaveTargets), _) => 30,
+            _ if extended => 30,
             _ => 14,
         }
         .min(area.height - 2);
@@ -509,10 +538,7 @@ impl App {
             Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).areas(inner);
         let mut scroll = 0;
         let mut message = |f: &mut Frame, body: String| {
-            let trim = !matches!(
-                dialog,
-                Dialog::Confirm(Op::Talk(Action::DecideDelivery(_) | Action::SaveTargets), _)
-            );
+            let trim = !extended;
             let para = Paragraph::new(body).wrap(Wrap { trim });
             let extra = para
                 .line_count(content.width)
@@ -591,6 +617,7 @@ impl App {
                     Op::Approve => tr("Apply the reviewed operation? This can start billable work.","确认应用已核对的提案？可能触发付费执行。"),
                     Op::Reject => tr("Reject this proposal? This decision is final.","拒绝此提案？决定后无法反向操作。"),
                     Op::Send | Op::Reply => tr("Send to the resident leader? This may wake the AI client.","发送给常驻负责人？可能唤醒 AI 客户端。"),
+                    Op::Promote => tr("Accept this goal and advance the MPA project version? No external delivery or merge is authorized.", "确认验收目标并推进 MPA 正式版本？本次不授权对外交付或合并。"),
                     Op::Accept => tr("Accept this delivery without merging code?","确认验收本次交付？不会合并代码。"),
                     _ if self.data["board"]["automatic"]==true => cost(),
                     _ => tr("Check the workspace before retrying.","重试前请检查工作区。"),
@@ -603,6 +630,20 @@ impl App {
                 };
                 let preview = if let Op::Talk(a) = op {
                     format!("{warning}\n\n{}", self.review_text(*a, value))
+                } else if *op == Op::Promote {
+                    let auto = if self.data["board"]["automatic"] == true {
+                        tr(
+                            "\nAuto-run is on. Follow-up tasks may incur charges.",
+                            "\n自动执行已开启，后续任务可能产生费用。",
+                        )
+                    } else {
+                        ""
+                    };
+                    format!(
+                        "{warning}{auto}\n\n{} {value:?}\n\n{}",
+                        tr("Review note", "验收意见"),
+                        row.detail
+                    )
                 } else {
                     format!("{}  {}\n\n{warning}\n\n{preview}", self.project, row.id)
                 };

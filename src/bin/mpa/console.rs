@@ -1,6 +1,7 @@
 //! Full-screen human console. Selection and edits refer to one immutable inbox
 //! snapshot until the user refreshes or completes an action.
 mod conversation;
+mod promotion;
 mod view;
 use conversation::{Action, Room};
 
@@ -45,6 +46,7 @@ enum Op {
     Stop,
     Answer,
     Accept,
+    Promote,
     Rework,
     Retry,
     Reply,
@@ -64,6 +66,7 @@ impl Op {
             Self::Open(_) => tr("Open project", "打开项目"),
             Self::Practice => tr("Try a sample", "体验示例任务"),
             Self::SampleAccept | Self::Accept => tr("Accept delivery", "验收通过"),
+            Self::Promote => tr("Approve project version", "验收为正式版本"),
             Self::SampleReturn | Self::Rework => tr("Request changes", "退回修改"),
             Self::Help => tr("Your role · Agent 0", "我的角色 · 0 号"),
             Self::Memory => tr("Memory settings", "记忆设置"),
@@ -94,6 +97,7 @@ impl Op {
                 "Review note · acceptance will not merge code",
                 "验收意见 · 不会自动合并代码",
             )),
+            Self::Promote => Some(tr("Review note for this version", "本次正式版本验收意见")),
             Self::Rework => Some(tr("What needs changing?", "需要修改什么？")),
             Self::Answer | Self::Reply | Self::Send => Some(tr("Your message", "输入消息")),
             Self::Ask => Some(tr(
@@ -366,8 +370,10 @@ impl App {
                     let confirm = match *op {
                         Op::Talk(action) => action.confirm_input(),
                         _ => {
-                            matches!(op, Op::Ask | Op::Send | Op::Reply | Op::Accept | Op::Add)
-                                || self.data["board"]["automatic"] == true
+                            matches!(
+                                op,
+                                Op::Ask | Op::Send | Op::Reply | Op::Accept | Op::Promote | Op::Add
+                            ) || self.data["board"]["automatic"] == true
                         }
                     };
                     if confirm {
@@ -506,6 +512,28 @@ impl App {
                 .await?;
             }
             Op::Retry => change(&client, &name, board, &["retry", &id]).await?,
+            Op::Promote => {
+                let request = self.promotion_request(&value)?;
+                // edit pins the instance and work version from this same inbox.
+                let receipt = match edit(&client, &name, board, request).await {
+                    Ok(receipt) => receipt,
+                    Err(e) => {
+                        let _ = self.load_project(&client, name, false).await;
+                        return Err(e);
+                    }
+                };
+                let version = &receipt["revision"];
+                let status = if self.load_project(&client, name, false).await.is_err() {
+                    tr("Press R to refresh", "请按 R 刷新")
+                } else {
+                    ""
+                };
+                self.notice = format!(
+                    "✓  {} v{version}  {status}",
+                    tr("Approved version", "已验收正式版本")
+                );
+                return Ok(());
+            }
             Op::Accept | Op::Rework | Op::Answer => {
                 let cmd = match op {
                     Op::Accept => "accept",
@@ -653,7 +681,9 @@ async fn session(app: &mut App) -> io::Result<()> {
                 let long = model
                     || matches!(
                         op,
-                        Op::Ask | Op::Talk(Action::ReviewDelivery(_) | Action::DecideDelivery(_))
+                        Op::Ask
+                            | Op::Promote
+                            | Op::Talk(Action::ReviewDelivery(_) | Action::DecideDelivery(_))
                     );
                 let result = tokio::time::timeout(
                     Duration::from_secs(if long { 150 } else { 30 }),

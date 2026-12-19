@@ -612,3 +612,161 @@ fn delivery_targets_keep_methods_independent_and_fail_closed() {
     app.data["board"]["version"] = json!(10);
     assert!(app.take_targets().is_err());
 }
+
+fn submitted_goal() -> App {
+    let mut app = room();
+    let board = &mut app.data["board"];
+    board["project"] = json!("demo");
+    board["status"] = json!("active");
+    board["project_version"] = json!({"revision":3,"snapshot_id":"base"});
+    board["orders"] = json!([
+        {"id":"WO-login","state":"SUBMITTED","version":7,"owner":"41","outcome":"Login tests",
+         "acceptance":"existing and new tests","result":"Leader checked both changes","delivery_run":"lead-review",
+         "integration":{"kind":"goal","id":"group-2","state":"ready","check_id":"WO-check",
+           "revision":3,"submission_version":7,"snapshot_id":"candidate",
+           "verification":{"owner":"42","order_id":"WO-check","version":4,"run":"verified-run",
+               "checks":"unit + integration","evidence":"8 passed\nEsc\u{1b}","passed":true,
+               "snapshot_id":"candidate","root":"checked-root"}}},
+        {"id":"WO-1","parent":"WO-login","state":"ACCEPTED","owner":"43",
+         "outcome":"login failure","result":"negative tests","snapshot_id":"work-1"},
+        {"id":"WO-check","parent":"WO-login","state":"ACCEPTED","owner":"42","delivery_run":"verified-run",
+         "version":4,"result":"8 passed\nEsc\u{1b}","acceptance":"unit + integration"}
+    ]);
+    app.reset();
+    app.selected = app.rows.iter().position(|r| r.id == "WO-login").unwrap();
+    app
+}
+
+#[test]
+fn integrated_goal_never_offers_ordinary_acceptance() {
+    let app = submitted_goal();
+    let row = &app.rows[app.selected];
+    assert!(
+        !row.ops.contains(&Op::Accept),
+        "accept rejects integrated goals"
+    );
+    assert!(row.ops.contains(&Op::Rework));
+    assert!(row.detail.contains("verified-run") && row.detail.contains("8 passed"));
+}
+
+#[test]
+fn integrated_goal_pins_the_candidate_and_requires_explicit_review_on_both_consoles() {
+    for (tab, width, height) in [(Tab::Conversation, 32, 12), (Tab::Tasks, 44, 14)] {
+        let mut app = submitted_goal();
+        app.switch(tab);
+        app.selected = app.rows.iter().position(|r| r.id == "WO-login").unwrap();
+        let row = &app.rows[app.selected];
+        assert!(row.ops == [Op::Promote, Op::Rework]);
+        for s in [
+            "demo",
+            "u-1",
+            "v3 → v4",
+            "candidate",
+            "checked-root",
+            "verified-run",
+            "unit + integration",
+            "Lead",
+            "lead-review",
+            "WO-1",
+            "negative tests",
+            "8 passed\\nEsc",
+        ] {
+            assert!(row.detail.contains(s), "{s}");
+        }
+        assert!(!row.detail.contains('\u{1b}'));
+        assert!(app.promotion_request(" ").is_err());
+        let mut term = Terminal::new(TestBackend::new(width, height)).unwrap();
+        for cancel in [true, false] {
+            for _ in 0..3 {
+                assert!(key(&mut app, Enter).is_none());
+            }
+            let Some(Dialog::Write(Op::Promote, editor)) = &mut app.dialog else {
+                panic!("missing review note")
+            };
+            editor.insert(" reviewed Y\n通过 ");
+            assert!(key(&mut app, Enter).is_none());
+            assert!(matches!(app.dialog, Some(Dialog::Confirm(Op::Promote, _))));
+            assert!(key(&mut app, Enter).is_none());
+            let mut screens = String::new();
+            for _ in 0..36 {
+                term.draw(|f| app.draw(f)).unwrap();
+                screens.extend(term.backend().buffer().content.iter().map(|c| c.symbol()));
+                assert!(key(&mut app, KeyCode::Down).is_none());
+            }
+            for s in ["reviewed", "verified-run", "negative tests"] {
+                assert!(screens.contains(s), "{s}");
+            }
+            if cancel {
+                assert!(key(&mut app, Char('n')).is_none());
+                assert!(app.dialog.is_none());
+            }
+        }
+        let Some((Op::Promote, note)) = key(&mut app, Char('Y')) else {
+            panic!("not promoted")
+        };
+        assert_eq!(
+            app.promotion_request(&note).unwrap(),
+            json!({
+                "action":"version.promote","revision":3,"id":"WO-login","order_version":7,
+                "integration_id":"group-2","snapshot_id":"candidate","verification_run":"verified-run",
+                "note":"reviewed Y 通过"
+            })
+        );
+        app.project = "different".into();
+        assert!(app.promotion_request(&note).is_err());
+    }
+}
+
+#[test]
+fn integrated_goal_keeps_rework_when_proof_is_missing_or_stale() {
+    for (field, value) in [
+        ("/instance", Value::Null),
+        ("/project_version/revision", json!(4)),
+        ("/orders/0/acceptance", Value::Null),
+        ("/orders/0/outcome", json!("")),
+        ("/orders/0/version", json!(8)),
+        ("/orders/0/integration/verification", Value::Null),
+        ("/orders/0/integration/verification/passed", json!(false)),
+        (
+            "/orders/0/integration/verification/snapshot_id",
+            json!("different"),
+        ),
+        ("/orders/0/integration/verification/run", json!("")),
+        ("/orders/0/integration/verification/root", Value::Null),
+        ("/orders/0/integration/verification/owner", json!("41")),
+        ("/orders/2/delivery_run", json!("new-run")),
+        ("/orders/2/result", json!("retested")),
+        ("/orders/2/state", json!("SUBMITTED")),
+        ("/leader", json!("different")),
+    ] {
+        let mut app = submitted_goal();
+        *app.data["board"].pointer_mut(field).unwrap() = value;
+        assert!(app.promotion_request("yes").is_err(), "{field}");
+        app.reset();
+        assert!(app.rows[app.selected].ops == [Op::Rework], "{field}");
+        assert!(key(&mut app, Enter).is_none());
+        assert!(matches!(app.dialog, Some(Dialog::Write(Op::Rework, _))));
+    }
+    let mut app = submitted_goal();
+    app.data["board"]["orders"][0]["integration"] = Value::Null;
+    app.reset();
+    assert!(app.rows[app.selected].ops == [Op::Accept, Op::Rework]);
+}
+
+#[test]
+fn integrated_goal_shows_the_approved_version_after_the_project_moves_on() {
+    let mut app = submitted_goal();
+    let board = &mut app.data["board"];
+    board["project_version"]["revision"] = json!(6);
+    let goal = &mut board["orders"][0];
+    goal["state"] = json!("ACCEPTED");
+    goal["integration"]["promoted_revision"] = json!(4);
+    goal["note"] = json!("reviewed");
+    app.reset();
+    let row = &app.rows[app.selected];
+    assert!(row.ops.is_empty());
+    for s in ["v4", "candidate", "verified-run", "8 passed", "reviewed"] {
+        assert!(row.detail.contains(s), "{s}");
+    }
+    assert!(!row.detail.contains("v6"));
+}
