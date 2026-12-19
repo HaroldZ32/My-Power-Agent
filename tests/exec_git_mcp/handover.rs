@@ -455,3 +455,119 @@ fn interrupted_release_must_recheck_credentials_and_never_sign_a_return() {
     .unwrap();
     assert!(g.require_launch(true).is_err());
 }
+
+#[tokio::test]
+async fn handover_preserves_a_submitted_snapshot_and_its_locked_dependent() {
+    use agent_channel::admin_client::AdminClient;
+
+    let p = TestProject::new();
+    p.assignment(r#"
+    if info["is_leader"]:
+        children=[o for o in call("project_plan",action="queue")["orders"] if o["parent"]==job["id"]]
+        if not children:
+            return wait(create("patch",ref="fix",write_paths=["src/data"]),
+                        create("verify",depends_on=["fix"]))
+        patch,verify=children
+        assert patch["result"]=="both cases" and patch["snapshot_id"]
+        if patch["state"]=="SUBMITTED":
+            assert verify["state"]=="LOCKED"
+            return wait(dict(action="accept",id=patch["id"],note="reviewed"))
+        assert patch["state"]=="ACCEPTED" and verify["result"]=="checked both"
+        return dict(action="submit",evidence="verified",
+                    actions=[dict(action="accept",id=verify["id"],note="checked")])
+    if job["scope"]=="patch":
+        import time
+        Path("src/data").write_text("member and visitor")
+        gate=Path(__file__).resolve().parents[1]/"submit"
+        for _ in range(600):
+            if gate.exists():break
+            time.sleep(0.05)
+        else:raise RuntimeError("submission not released")
+        return dict(action="submit",evidence="both cases")
+    assert job["scope"]=="verify" and Path("src/data").read_text()=="member and visitor"
+    assert snap["input"]==snap["dependencies"][0]["snapshot_id"]
+    return dict(action="submit",evidence="checked both")
+"#);
+    let mut source = p.start();
+    p.init("transfer before review");
+    // Stop new claims while the member is running so the Leader cannot
+    // race the backup and approve the submission on the source.
+    p.until(|b| {
+        assert_ne!(b["orders"][0]["state"], "FAILED", "{b}");
+        b["active_runs"][0]["owner"] == "62"
+    });
+    p.write(json!({"action":"automatic","on":false}));
+    fs::write(p.ws.root.join("submit"), "").unwrap();
+    let before = p.until(|b| b["active_runs"] == json!([]));
+    let patch = &before["orders"][1];
+    assert_eq!(patch["state"], "SUBMITTED", "{before}");
+    assert_eq!(before["orders"][2]["state"], "LOCKED");
+    let earlier = p.work(json!({"action":"run.history"}));
+    assert_eq!(earlier["items"].as_array().unwrap().len(), 2);
+
+    run(&p, &["--pause"]);
+    assert!(source.child.take().unwrap().wait().unwrap().success());
+    let digest = backup(&p);
+    let staged = restore(&p, &digest, "new");
+    let handoff = run(&p, &retire(&digest, text(&staged["recipient"])));
+    let active = run(&p, &activate(&digest, "new", text(&handoff["proof"])));
+    assert_eq!(active["phase"], "active");
+
+    let copy = p.ws.root.join("new/copy");
+    let state = copy.join("state");
+    let _receiver = p.start_at(&state, &copy.join("memory"), &copy.join("data"));
+    let client = AdminClient::connect_unix(state.join("admin.sock"));
+    let work = |r| client.work("snap", r);
+    let restored = work(json!({"action":"list"})).await.unwrap();
+    assert_eq!(restored["instance"], before["instance"]);
+    assert_eq!(restored["automatic"], false);
+    assert_eq!(&restored["orders"][1], patch);
+    assert_eq!(restored["orders"][2]["state"], "LOCKED");
+    let switch = json!({"action":"runtime.set","agent":"61","harness":"codex","model":"fresh",
+        "version":restored["version"],"expected_instance":restored["instance"],"request_id":"review-runtime"});
+    let receipt = work(switch.clone()).await.unwrap();
+    let ready = work(json!({"action":"list"})).await.unwrap();
+    work(json!({"action":"automatic","on":true,"version":ready["version"],"request_id":"resume"}))
+        .await
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let done = loop {
+        let board = work(json!({"action":"list"})).await.unwrap();
+        assert!(
+            board["orders"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|o| o["state"] != "FAILED"),
+            "{board}"
+        );
+        if board["orders"][0]["state"] == "SUBMITTED" {
+            break board;
+        }
+        assert!(Instant::now() < deadline, "{board}");
+        tokio::time::sleep(Duration::from_millis(80)).await;
+    };
+    assert_eq!(work(switch).await.unwrap(), receipt);
+    for i in [1, 2] {
+        assert_eq!(done["orders"][i]["state"], "ACCEPTED");
+    }
+    assert_eq!(done["orders"][1]["delivery_run"], patch["delivery_run"]);
+    let history = work(json!({"action":"run.history"})).await.unwrap();
+    let runs = history["items"].as_array().unwrap();
+    assert_eq!(runs.len(), 5);
+    assert_eq!(&runs[..2], earlier["items"].as_array().unwrap());
+    assert_eq!(runs[1]["run"], patch["delivery_run"]);
+    assert_eq!(runs[2]["claim"]["requested_model"], "fresh");
+    assert_eq!(runs[3]["order_id"], done["orders"][2]["id"]);
+    assert_eq!(runs[3]["claim"]["input"], patch["snapshot_id"]);
+    assert_eq!(runs[4]["claim"]["requested_model"], "fresh");
+    println!(
+        "pending {}",
+        json!({
+            "instance": done["instance"], "order": patch["id"], "run": patch["delivery_run"],
+            "snapshot": patch["snapshot_id"], "review": runs[2]["run"],
+            "dependent": runs[3]["order_id"], "input": runs[3]["claim"]["input"]
+        })
+    );
+}

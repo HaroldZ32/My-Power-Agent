@@ -204,4 +204,4 @@ The [management API](docs/memory-api.md#transports--security) serves the standal
 
 ## Contribute
 
-See the [agent manual](AGENT.md) and the [GitHub branch and release workflow](docs/github.md). Run `cargo test --locked --release` to exercise access through the Unix socket and MCP.
+See the [agent manual](AGENT.md) and the [GitHub branch and release workflow](docs/github.md). Run `cargo test --locked --release` to exercise access through the Unix socket and MCP. The [M17–M25 acceptance report](docs/acceptance-m17-m25.zh-CN.md) (in Chinese) includes commands for testing delivery, recovery and handover with disposable projects.
