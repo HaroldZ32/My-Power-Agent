@@ -1,6 +1,7 @@
 //! Exclusive startup and offline inspection of the mailbox, workspaces and MemOS.
 //! The inspection phase must not initialize schemas or trigger Run recovery.
 pub(crate) mod database;
+pub mod maintenance;
 
 use crate::memory::config::{ensure_private_dir, validate_agent_id_segment, MemoryConfig};
 use crate::memory::store::{AgentMemoryStore, SharedKbStore, AGENT_DB_FILE, SHARED_KB_DB_FILE};
@@ -29,6 +30,10 @@ pub struct Report {
     workspace_errors: Vec<PathBuf>,
     missing: Vec<PathBuf>,
     writable: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    maintenance: Option<maintenance::Pause>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    protected_roots: Vec<PathBuf>,
 }
 
 pub(crate) fn resolve(path: &Path) -> Result<PathBuf> {
@@ -114,6 +119,7 @@ fn inspect_memory(root: &Path) -> Result<Vec<Database>> {
 pub(crate) fn lock_memory(root: &Path) -> Result<File> {
     ensure_private_dir(root)?;
     let guard = lock(File::open(root)?, root)?;
+    maintenance::ensure_unmarked(root)?;
     if !inspect_memory(root)?.iter().all(Database::writable) {
         return Err("unsupported_storage_format: newer memory writer required".into());
     }
@@ -127,6 +133,9 @@ impl Report {
             &self.state.join("mailbox.sqlite3"),
             Kind::Mailbox,
         )?);
+        if has_table(db, "maintenance")? {
+            self.maintenance = maintenance::active(db)?;
+        }
         if has_table(db, "projects")? {
             let paths = ManagedPaths {
                 data_root: self.data.clone(),
@@ -284,6 +293,9 @@ impl Report {
         if !self.databases.iter().all(Database::writable) {
             return Err("unsupported_storage_format: newer writer required".into());
         }
+        if self.maintenance.is_some() || !self.protected_roots.is_empty() {
+            return Err("maintenance_active: inspect with mpa doctor --storage".into());
+        }
         if workspaces && !self.workspace_errors.is_empty() {
             return Err(format!(
                 "workspace_mismatch: verify --data-dir and restore the recorded hub at {}",
@@ -326,7 +338,11 @@ impl WorkspaceLease {
             .read(true)
             .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
             .open(&path)?;
-        *held = Some(lock(dir, &path)?);
+        let guard = lock(dir, &path)?;
+        if create {
+            maintenance::ensure_unmarked(&path)?;
+        }
+        *held = Some(guard);
         Ok(())
     }
 }
@@ -334,11 +350,13 @@ impl WorkspaceLease {
 /// Hold the directory lock throughout startup and operation. The additional
 /// channel.lock interoperates with pre-M17 daemons on an existing state tree.
 pub struct StorageGuard {
-    _state: File,
     pub(crate) workspaces: WorkspaceLease,
     _channel: Option<File>,
     memory_lock: Option<File>,
     report: Report,
+    // Drop the state lease last. It also signals that readers may now
+    // acquire the channel and both data leases.
+    _state: File,
 }
 
 impl StorageGuard {
@@ -379,13 +397,31 @@ impl StorageGuard {
         offline: bool,
         manage_workspaces: bool,
     ) -> Result<Self> {
+        let state_lock = lock(Self::state_file(state)?, state)?;
+        Self::acquire_locked(state_lock, state, data, memory, offline, manage_workspaces)
+    }
+
+    fn state_file(state: &Path) -> Result<File> {
         let meta = fs::symlink_metadata(state)?;
         if !meta.is_dir() || meta.uid() != unsafe { libc::geteuid() } || meta.mode() & 0o077 != 0 {
             return Err(
                 "state directory must be owned by the current user and private (chmod 700)".into(),
             );
         }
-        let state_lock = lock(File::open(state)?, state)?;
+        Ok(OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(state)?)
+    }
+
+    fn acquire_locked(
+        state_lock: File,
+        state: &Path,
+        data: Option<&Path>,
+        memory: Option<&Path>,
+        offline: bool,
+        manage_workspaces: bool,
+    ) -> Result<Self> {
         let channel = state.join("channel.lock");
         let legacy = if database::regular_file(&channel)? || !offline {
             let file = OpenOptions::new()
@@ -422,6 +458,8 @@ impl StorageGuard {
             workspace_errors: vec![],
             missing: vec![],
             writable: false,
+            maintenance: None,
+            protected_roots: Vec::new(),
         };
         let mailbox = report.state.join("mailbox.sqlite3");
         let workspaces = WorkspaceLease::default();
@@ -461,6 +499,7 @@ impl StorageGuard {
             }
             report.mailbox(db, offline)
         })?;
+        report.protected_roots = maintenance::Roots::from(&report).protected()?;
         report.databases.extend(inspect_memory(&report.memory)?);
         report.writable = report.require_write(true).is_ok();
         Ok(Self {

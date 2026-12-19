@@ -3,6 +3,7 @@ mod console;
 mod desk;
 mod install;
 mod language;
+mod maintenance;
 mod memory;
 mod menu;
 mod setup;
@@ -61,6 +62,8 @@ First steps
   mpa 0 --help           How to step in as Agent 0
   mpa demo               Create a sample Git repository here without an AI account
   mpa doctor --storage   Inspect the state, workspace and memory directories offline
+  mpa doctor --pause     Drain the local daemon and keep its data offline
+  mpa doctor --resume ID Release a completed pause without starting the daemon
 
 From your project directory
   1  mpa doctor          Check the project and installed AI clients
@@ -98,6 +101,8 @@ More commands
   mpa 0 --help           查看 0 号如何介入、答复和验收
   mpa demo               在当前目录创建 mpa-demo 示例仓库，无需 AI 账号
   mpa doctor --storage   停服后只读检查状态、工作区和记忆目录
+  mpa doctor --pause     等待在途任务完成，停服并保持停写
+  mpa doctor --resume ID 解除已完成的停写，保持服务离线
 
 用自己的项目（在项目目录运行）
   1  mpa doctor          检查项目和可用的 AI 客户端
@@ -732,6 +737,10 @@ async fn run(args: &[&str]) -> Result<()> {
             Ok(())
         }
         ["doctor"] => doctor(&options()?),
+        ["doctor", "--pause"] => maintenance::pause(options()?).await,
+        ["doctor", flag @ ("--resume" | "--abort-pause"), id] => {
+            maintenance::resume(options()?, id, *flag == "--abort-pause")
+        }
         ["doctor", "--storage"] => {
             let opts = options()?;
             let report = agent_channel::storage::StorageGuard::offline(

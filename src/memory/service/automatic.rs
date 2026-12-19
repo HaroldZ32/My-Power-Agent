@@ -27,13 +27,13 @@ impl Queue {
         sender.try_send(Box::pin(job)).is_ok()
     }
 
-    async fn flush(&self) -> MemoryResult<()> {
+    async fn flush(&self, limit: Duration) -> MemoryResult<()> {
         let Some(sender) = self.0.get() else {
             return Ok(());
         };
         let (tx, rx) = oneshot::channel();
         let failed = || MemoryError::External("memory queue did not drain".into());
-        timeout(Duration::from_secs(3), async {
+        timeout(limit, async {
             sender
                 .send(Box::pin(async move {
                     let _ = tx.send(());
@@ -56,12 +56,19 @@ pub(crate) struct CaptureTicket {
 
 impl MemoryService {
     pub async fn flush_captures(&self) -> MemoryResult<()> {
-        self.captures.flush().await
+        self.captures.flush(Duration::from_secs(3)).await
+    }
+
+    pub async fn flush_for_maintenance(&self) -> MemoryResult<()> {
+        let limit = Duration::from_secs(300);
+        self.captures.flush(limit).await?;
+        self.vector_jobs.flush(limit).await?;
+        self.with_storage(|_| Ok(())).await
     }
 
     pub(crate) async fn drain_automatic(&self) {
         let _ = self.flush_captures().await;
-        let _ = self.vector_jobs.flush().await;
+        let _ = self.vector_jobs.flush(Duration::from_secs(3)).await;
     }
 
     pub(crate) async fn prepare_turn(

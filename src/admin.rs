@@ -163,6 +163,55 @@ pub fn load_or_create_admin_token(state_dir: &Path) -> io::Result<String> {
     Ok(token)
 }
 
+// Authentication may complete before the request body arrives. Admit an
+// operation only after its full, size-limited body is available. A pending
+// upload must neither outlive the claim fence nor keep shutdown open.
+async fn admit_request(State(state): State<AdminState>, req: Request, next: Next) -> Response {
+    use axum::{
+        body::{Body, Bytes},
+        extract::FromRequest,
+    };
+    let allowed = matches!(
+        req.uri().path(),
+        "/api/v1/health" | "/api/v1/orchestrator/sessions/verify" | "/api/v1/maintenance/pause"
+    );
+    let refused = || {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"ok":false,"error":"maintenance_active"})),
+        )
+            .into_response()
+    };
+    let mut draining = state.memory.maintenance();
+    if !allowed && *draining.borrow() {
+        return refused();
+    }
+    let req = if state.shutdown.is_some()
+        && matches!(
+            *req.method(),
+            Method::PUT | Method::POST | Method::PATCH | Method::DELETE
+        ) {
+        let (parts, body) = req.into_parts();
+        let mut shutdown = state.shutdown;
+        let bytes = tokio::select! {
+            biased;
+            _=wait_for_shutdown(&mut shutdown)=>return refused(),
+            _=draining.changed(),if !allowed=>return refused(),
+            result=Bytes::from_request(Request::from_parts(parts.clone(),body),&())=>match result{
+                Ok(bytes)=>bytes,
+                Err(err)=>return err.into_response(),
+            }
+        };
+        if !allowed && *draining.borrow() {
+            return refused();
+        }
+        Request::from_parts(parts, Body::from(bytes))
+    } else {
+        req
+    };
+    next.run(req).await
+}
+
 async fn bearer_auth(State(state): State<AdminState>, mut req: Request, next: Next) -> Response {
     if req.method() == Method::OPTIONS {
         return next.run(req).await;
@@ -256,6 +305,7 @@ fn build_router_inner(
 
     Router::new()
         .route("/api/v1/health", get(health))
+        .route("/api/v1/maintenance/pause",post(pause))
         .route("/api/v1/config", get(get_config).put(put_config))
         .route("/api/v1/config/test", post(test_config))
         .route("/api/v1/embeddings/rebuild", post(rebuild_embeddings))
@@ -392,6 +442,7 @@ fn build_router_inner(
             post(verify_orchestrator_session).get(verify_orchestrator_session_get),
         )
         .route("/api/v1/agents/{agent_id}/gateway", get(agent_gateway))
+        .layer(middleware::from_fn_with_state(state.clone(), admit_request))
         .layer(middleware::from_fn_with_state(state.clone(), bearer_auth))
         .layer(cors)
         .route("/desk",get(|| async {(
@@ -492,6 +543,24 @@ pub async fn serve_http_with_control(
             }
         })
         .await
+}
+
+async fn pause(
+    State(state): State<AdminState>,
+    Json(roots): Json<crate::storage::maintenance::Roots>,
+) -> Result<Json<Value>, ApiError> {
+    if state.mode != "live-unix" || state.bearer_token.is_some() || state.shutdown.is_none() {
+        return Err(ApiError::Unavailable(
+            "maintenance requires the local daemon socket".into(),
+        ));
+    }
+    let cp = require_control(&state)?.clone();
+    // Dropping the HTTP request cannot cancel a committed pause halfway
+    // between the mailbox barrier and the live shutdown notification.
+    let id = tokio::spawn(async move { state.memory.pause_claims(&cp, roots).await })
+        .await
+        .map_err(|e| ApiError::Unavailable(e.to_string()))??;
+    Ok(Json(json!({"ok":true,"id":id})))
 }
 
 async fn health(State(state): State<AdminState>) -> Json<Value> {

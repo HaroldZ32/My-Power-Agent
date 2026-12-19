@@ -932,6 +932,7 @@ impl Store {
         work::initialize_resolutions(&mut db)?;
         work::initialize_versions(&mut db)?;
         work::initialize_deliveries(&mut db)?;
+        crate::storage::maintenance::initialize(&mut db)?;
         Ok(Self {
             db,
             capacity,

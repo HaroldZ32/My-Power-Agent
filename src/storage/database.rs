@@ -44,7 +44,9 @@ pub(crate) const PUBLICATION_WRITER: i64 = 17;
 pub(crate) const HANDOFF_WRITER: i64 = 18;
 /// Delivery reviews and project-scoped conversation cards.
 pub(crate) const DELIVERY_REVIEW_WRITER: i64 = 19;
-pub(crate) const MAILBOX_WRITER: i64 = DELIVERY_REVIEW_WRITER;
+// A paused store must not be reopened by a writer that skips the maintenance fence.
+pub(crate) const MAINTENANCE_WRITER: i64 = 20;
+pub(crate) const MAILBOX_WRITER: i64 = MAINTENANCE_WRITER;
 
 #[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -203,6 +205,7 @@ impl Database {
                 (DELIVERY_WRITER,"delivery_adapters","uid,method,enabled"),
                 (PUBLICATION_WRITER,"delivery_publications","uid,id,action,operation_id,receipt"),
                 (HANDOFF_WRITER,"issue_deliveries","issue,round,uid,delivery_id,operation_id,delivery_run"),
+                (MAINTENANCE_WRITER,"maintenance","id,phase,body,released_ms"),
                 (DELIVERY_REVIEW_WRITER,"delivery_reviews","uid,id,operation_id,serial,review_id,board_version,digest,expires_ms,device_id,response"),
                 (DRIFT_WRITER,"delivery_integrations","uid,goal,delivery_id,external_id,proof"),
                 (STEP_WRITER,"delivery_steps","uid,id,action,operation_id,attempt,state,receipt,updated_ms"),
