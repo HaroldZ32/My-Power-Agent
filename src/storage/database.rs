@@ -46,7 +46,9 @@ pub(crate) const HANDOFF_WRITER: i64 = 18;
 pub(crate) const DELIVERY_REVIEW_WRITER: i64 = 19;
 // A paused store must not be reopened by a writer that skips the maintenance fence.
 pub(crate) const MAINTENANCE_WRITER: i64 = 20;
-pub(crate) const MAILBOX_WRITER: i64 = MAINTENANCE_WRITER;
+/// Require the signed transfer ledger and the restored launch policy.
+pub(crate) const HANDOVER_WRITER: i64 = 21;
+pub(crate) const MAILBOX_WRITER: i64 = HANDOVER_WRITER;
 
 #[derive(Clone, Copy, Debug, Serialize, serde::Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -206,6 +208,7 @@ impl Database {
                 (PUBLICATION_WRITER,"delivery_publications","uid,id,action,operation_id,receipt"),
                 (HANDOFF_WRITER,"issue_deliveries","issue,round,uid,delivery_id,operation_id,delivery_run"),
                 (MAINTENANCE_WRITER,"maintenance","id,phase,body,released_ms"),
+                (HANDOVER_WRITER,"handover_receipts","seq,id,kind,digest,recipient,proof,body,created_ms"),
                 (DELIVERY_REVIEW_WRITER,"delivery_reviews","uid,id,operation_id,serial,review_id,board_version,digest,expires_ms,device_id,response"),
                 (DRIFT_WRITER,"delivery_integrations","uid,goal,delivery_id,external_id,proof"),
                 (STEP_WRITER,"delivery_steps","uid,id,action,operation_id,attempt,state,receipt,updated_ms"),

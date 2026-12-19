@@ -7,10 +7,13 @@ use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
 const BIN: &str = env!("CARGO_BIN_EXE_agent-channel");
-const CURRENT_WRITER: i64 = 20;
+const CURRENT_WRITER: i64 = 21;
 
 fn previous_writer(db: &Connection, version: i64) {
     assert!((1..CURRENT_WRITER).contains(&version));
+    if version < 21 {
+        db.execute("DROP TABLE handover_receipts", []).unwrap();
+    }
     if version < 20 {
         db.execute("DROP TABLE maintenance", []).unwrap();
     }
@@ -355,6 +358,25 @@ fn missing_or_relocated_hub_blocks_recovery_and_offline_migration() {
     assert!(String::from_utf8_lossy(&f.run("serve").stderr).contains("workspace_mismatch"));
 }
 
+// Other tests start subprocesses concurrently. A fork can briefly share a
+// just-dropped open file description until exec closes inherited descriptors.
+fn assert_released(dir: &std::path::Path) {
+    let f = fs::File::open(dir).unwrap();
+    let end = Instant::now() + Duration::from_secs(2);
+    loop {
+        match f.try_lock() {
+            Ok(()) => {
+                f.unlock().unwrap();
+                return;
+            }
+            Err(fs::TryLockError::WouldBlock) if Instant::now() < end => {
+                std::thread::sleep(Duration::from_millis(5))
+            }
+            Err(e) => panic!("{} lease not released: {e}", dir.display()),
+        }
+    }
+}
+
 #[tokio::test]
 async fn standalone_memory_client_holds_the_same_maintenance_lock() {
     use agent_channel::admin_client::AdminClient;
@@ -372,6 +394,7 @@ async fn standalone_memory_client_holds_the_same_maintenance_lock() {
         );
     }
     drop(clone);
+    assert_released(&f.memory);
     assert_eq!(f.report("storage-check")["writable"], true);
 }
 
@@ -537,6 +560,7 @@ fn separate_state_and_memory_roots_cannot_take_over_the_same_workspaces() {
         );
     }
     drop(owner);
+    assert_released(&first.data.join("workspaces"));
     assert_eq!(second.report("storage-check")["writable"], true);
     assert!(before == second.snapshot());
 }
@@ -1237,3 +1261,41 @@ fn maintenance_fence_is_atomic_and_cannot_be_silently_recreated() {
 
 #[path = "storage/backup.rs"]
 mod backup;
+
+#[test]
+fn handover_receipts_upgrade_atomically_and_cannot_disappear() {
+    let f = Fixture::new();
+    f.report("storage-migrate");
+    let db = Connection::open(&f.mailbox).unwrap();
+    previous_writer(&db, 20);
+    db.execute_batch(
+        "CREATE TRIGGER crash BEFORE UPDATE OF min_writer ON mpa_format WHEN new.min_writer=21
+        BEGIN SELECT RAISE(ABORT,'interrupted'); END;",
+    )
+    .unwrap();
+    drop(db);
+    assert!(!f.run("storage-migrate").status.success());
+    let db = Connection::open(&f.mailbox).unwrap();
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM sqlite_schema WHERE name='handover_receipts'",
+            [],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        0
+    );
+    db.execute("DROP TRIGGER crash", []).unwrap();
+    drop(db);
+    assert_eq!(
+        f.report("storage-migrate")["databases"][0]["min_writer"],
+        CURRENT_WRITER
+    );
+    Connection::open(&f.mailbox)
+        .unwrap()
+        .execute("DROP TABLE handover_receipts", [])
+        .unwrap();
+    let before = f.snapshot();
+    assert!(!f.run("storage-migrate").status.success());
+    assert!(before == f.snapshot());
+}

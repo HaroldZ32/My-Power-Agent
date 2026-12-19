@@ -36,6 +36,8 @@ pub struct Report {
     maintenance: Option<maintenance::Pause>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     protected_roots: Vec<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    restored_host_mode_off: Option<bool>,
 }
 
 pub(crate) fn resolve(path: &Path) -> Result<PathBuf> {
@@ -137,6 +139,7 @@ impl Report {
         )?);
         if has_table(db, "maintenance")? {
             self.maintenance = maintenance::active(db)?;
+            self.restored_host_mode_off = restore::handover::launch_policy(db)?;
         }
         if has_table(db, "projects")? {
             let paths = ManagedPaths {
@@ -474,6 +477,7 @@ impl StorageGuard {
             writable: false,
             maintenance: None,
             protected_roots: Vec::new(),
+            restored_host_mode_off: None,
         };
         let mailbox = report.state.join("mailbox.sqlite3");
         let workspaces = WorkspaceLease::default();

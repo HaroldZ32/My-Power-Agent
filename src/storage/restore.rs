@@ -19,6 +19,7 @@ use std::io::{Seek, SeekFrom};
 use std::os::unix::fs::PermissionsExt;
 
 mod copy;
+pub mod handover;
 mod migration;
 mod verify;
 
@@ -31,6 +32,9 @@ enum Phase {
     Migrating,
     Verifying,
     Isolated,
+    Activating,
+    Active,
+    Abandoned,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -59,6 +63,12 @@ struct Progress {
     steps: Vec<Step>,
     copy_sha256: Option<String>,
     audit: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    recipient: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    activation: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    return_proof: Option<String>,
 }
 
 fn private_stage(parent: &Path, prefix: &str) -> Result<tempfile::TempDir> {
@@ -134,6 +144,9 @@ impl Session {
                 steps: vec![],
                 copy_sha256: None,
                 audit: None,
+                recipient: None,
+                activation: None,
+                return_proof: None,
             };
             private_dir(&stage.path().join("steps"))?;
             backup::write_private(&stage.path().join(JOURNAL), &serde_json::to_vec(&record)?)?;
@@ -164,6 +177,11 @@ impl Session {
     }
 
     async fn run(&mut self, package: &mut Package) -> Result<Value> {
+        match self.record.phase {
+            Phase::Migrating | Phase::Verifying | Phase::Isolated => {}
+            Phase::Abandoned => return Err("handover_abandoned".into()),
+            _ => return Err("handover_started".into()),
+        }
         let copy = self.dir.join("copy");
         if !directory(&copy)? {
             if self.record.phase == Phase::Isolated {
@@ -177,11 +195,20 @@ impl Session {
         let audit = self.verify(&package.manifest).await?;
         match self.record.phase {
             Phase::Verifying => {
+                if audit["maintenance"]["transfer_key"].is_string()
+                    && audit["source_pause"].is_string()
+                {
+                    self.record.recipient = Some(self.receiver(true)?);
+                }
                 self.record.audit = Some(audit);
                 self.record.phase = Phase::Isolated;
                 self.save()?;
             }
-            Phase::Isolated if self.record.audit.as_ref() == Some(&audit) => {}
+            Phase::Isolated if self.record.audit.as_ref() == Some(&audit) => {
+                if self.record.recipient.is_some() {
+                    self.receiver(false)?;
+                }
+            }
             _ => return Err("restore_audit_changed".into()),
         }
         Ok(serde_json::to_value(&self.record)?)

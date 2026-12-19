@@ -260,3 +260,6 @@ fn interrupted_drain_stays_locked_and_a_partial_release_is_retryable() {
         true
     );
 }
+
+#[path = "handover.rs"]
+mod handover;
