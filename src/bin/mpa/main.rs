@@ -67,6 +67,10 @@ First steps
   mpa doctor --verify-backup DIR [--digest SHA256]  Verify an independent backup
   mpa doctor --restore DIR --into NEW --digest SHA256  Restore and audit an isolated copy
   mpa doctor --restore-status NEW  Inspect the last durable restore checkpoint
+  mpa doctor --retire DIR --digest SHA256 --to RECIPIENT  Fence the source for one verified copy
+  mpa doctor --activate NEW --from DIR --digest SHA256 --proof PROOF  Rebind offline
+  mpa doctor --abandon NEW --proof PROOF  Permanently decline a transfer
+  mpa doctor --withdraw ID --proof RETURN_PROOF  Restore the source pause
   mpa doctor --resume ID Release a completed pause without starting the daemon
 
 From your project directory
@@ -110,6 +114,10 @@ More commands
   mpa doctor --verify-backup DIR [--digest SHA256]  独立核对备份
   mpa doctor --restore DIR --into NEW --digest SHA256  还原并核验隔离副本
   mpa doctor --restore-status NEW  查看已保存的迁移进度
+  mpa doctor --retire DIR --digest SHA256 --to RECIPIENT  停用原机，签发单一副本的交接凭证
+  mpa doctor --activate NEW --from DIR --digest SHA256 --proof PROOF  离线接手并重绑凭据
+  mpa doctor --abandon NEW --proof PROOF  永久放弃该副本的接手机会
+  mpa doctor --withdraw ID --proof RETURN_PROOF  将原机退回停写状态
   mpa doctor --resume ID 解除已完成的停写，保持服务离线
 
 用自己的项目（在项目目录运行）
@@ -751,6 +759,16 @@ async fn run(args: &[&str]) -> Result<()> {
             maintenance::restore(dir, dest, digest).await
         }
         ["doctor", "--restore-status", dest] => maintenance::status(dest),
+        ["doctor", "--retire", dir, "--digest", digest, "--to", recipient] => {
+            maintenance::retire(options()?, dir, digest, recipient)
+        }
+        ["doctor", "--activate", dest, "--from", dir, "--digest", digest, "--proof", proof] => {
+            maintenance::activate(dest, dir, digest, proof).await
+        }
+        ["doctor", "--abandon", dest, "--proof", proof] => maintenance::abandon(dest, proof),
+        ["doctor", "--withdraw", id, "--proof", proof] => {
+            maintenance::withdraw(options()?, id, proof)
+        }
         ["doctor", "--verify-backup", dir] => maintenance::verify(dir, None),
         ["doctor", "--verify-backup", dir, "--digest", digest] => {
             maintenance::verify(dir, Some(digest))

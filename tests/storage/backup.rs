@@ -151,6 +151,9 @@ fn backup_is_offline_private_atomic_and_rejects_aliases_and_unsafe_sources() {
     let lease = fs::File::open(&f.memory).unwrap();
     lease.try_lock().unwrap();
     refused(cli(&f).arg("--backup").arg(&dest), "storage_busy");
+    // Concurrent test subprocesses can briefly inherit this open file
+    // description before exec. Release our deliberate lock explicitly.
+    lease.unlock().unwrap();
     drop(lease);
     assert!(!dest.exists());
     let alias = f.root.join("alias");

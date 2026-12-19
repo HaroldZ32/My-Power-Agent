@@ -36,7 +36,7 @@ impl Roots {
         })
     }
 
-    fn directories(&self) -> [PathBuf; 3] {
+    pub(super) fn directories(&self) -> [PathBuf; 3] {
         [
             self.state.clone(),
             self.data.join("workspaces"),
@@ -90,12 +90,14 @@ struct Policy {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Pause {
     pub(crate) id: String,
-    phase: String,
+    pub(super) phase: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) transfer_key: Option<String>,
     #[serde(flatten)]
     roots: Roots,
     started_ms: i64,
     stopped_ms: Option<i64>,
-    host_mode_off: bool,
+    pub(super) host_mode_off: bool,
     memory_scheduler: bool,
     projects: BTreeMap<String, Policy>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -113,6 +115,7 @@ impl Pause {
         Ok(Self {
             id: mint_random_hex(16)?,
             phase: "draining".into(),
+            transfer_key: None,
             roots,
             started_ms: now_ms(),
             stopped_ms: None,
@@ -138,7 +141,7 @@ impl Pause {
         Ok(())
     }
 
-    fn check(&self, roots: &Roots, allow_partial: bool) -> Result<()> {
+    pub(super) fn check(&self, roots: &Roots, allow_partial: bool) -> Result<()> {
         if &self.roots != roots {
             return Err("maintenance_root_mismatch".into());
         }
@@ -249,7 +252,7 @@ pub(crate) fn begin(db: &mut Connection, mut pause: Pause) -> store::Result<()> 
     Ok(())
 }
 
-fn mailbox(roots: &Roots) -> Result<Connection> {
+pub(super) fn mailbox(roots: &Roots) -> Result<Connection> {
     let db = Connection::open_with_flags(
         roots.state.join("mailbox.sqlite3"),
         OpenFlags::SQLITE_OPEN_READ_WRITE,
@@ -282,6 +285,7 @@ impl StorageGuard {
         if current != p.projects {
             p.at_stop = Some(current);
         }
+        p.transfer_key = Some(restore::handover::source_key(&roots, &p.id)?);
         p.stopped_ms = Some(now_ms());
         p.phase = "paused".into();
         tx.execute(
@@ -351,13 +355,8 @@ impl StorageGuard {
         {
             return Err("maintenance_changed".into());
         }
-        for dir in roots.directories().into_iter().rev() {
-            let marker = dir.join(MARKER);
-            if database::regular_file(&marker)? {
-                fs::remove_file(marker)?;
-            }
-            File::open(dir)?.sync_all()?;
-        }
+        restore::handover::forget_source_key(roots, id)?;
+        remove_markers(roots)?;
         if db.execute(
             "UPDATE maintenance SET phase='released',released_ms=? WHERE id=? AND phase=?",
             rusqlite::params![now_ms(), id, releasing],
@@ -412,4 +411,15 @@ impl Pause {
         }
         self.check(roots, false)
     }
+}
+
+pub(super) fn remove_markers(roots: &Roots) -> Result<()> {
+    for dir in roots.directories().into_iter().rev() {
+        let marker = dir.join(MARKER);
+        if database::regular_file(&marker)? {
+            fs::remove_file(marker)?;
+        }
+        File::open(dir)?.sync_all()?;
+    }
+    Ok(())
 }

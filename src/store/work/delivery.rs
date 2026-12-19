@@ -399,3 +399,44 @@ pub(super) fn edit(
     }
     Ok(o)
 }
+
+// Handover keeps receipts and unresolved drift. No unissued operation may
+// retain a live approval, even if it was approved by the local operator.
+impl Store {
+    pub(crate) fn fence_deliveries(db: &Connection) -> Result<usize> {
+        let mut st = db.prepare("SELECT uid FROM project_instances ORDER BY uid")?;
+        let uids = st
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut count = 0;
+        for uid in uids {
+            for method in ["directory", "archive", "git", "github"] {
+                db.execute(
+                    "INSERT INTO delivery_adapters VALUES(?,?,0) ON CONFLICT(uid,method)
+                    DO UPDATE SET enabled=0",
+                    params![uid, method],
+                )?;
+            }
+            for mut order in pending(db, &uid)? {
+                if matches!(
+                    field(&order, "state")?,
+                    "ISSUED" | "PREPARING" | "UNCERTAIN"
+                ) {
+                    return conflict("handover_reconcile");
+                }
+                if order["state"] == "DRIFTED" || order["state"] == "WAITING_APPROVAL" {
+                    order["revoked"] = json!("instance_changed");
+                    save(db, &mut order, "system", "instance_changed")?;
+                } else {
+                    revoke(db, &mut order, "system", "instance_changed", false)?;
+                }
+                count += 1;
+            }
+        }
+        db.execute(
+            "UPDATE delivery_reviews SET expires_ms=0 WHERE response IS NULL",
+            [],
+        )?;
+        Ok(count)
+    }
+}

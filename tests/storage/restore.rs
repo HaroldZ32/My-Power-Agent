@@ -111,6 +111,7 @@ fn refuse_wrong_bundle_existing_destination_and_replaced_files_without_overwrite
     let lock = fs::File::open(&dest).unwrap();
     lock.try_lock().unwrap();
     refused(&mut restore(&f, &dest, &digest), "storage_busy");
+    lock.unlock().unwrap();
     drop(lock);
     let t = target(&dest);
     let path = t.data.join("workspaces/app/hub.git/HEAD");

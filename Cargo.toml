@@ -24,6 +24,7 @@ name = "mpa_agent"
 path = "src/bin/mpa_agent.rs"
 
 [dependencies]
+aws-lc-rs = { version = "1.19", default-features = false, features = ["non-fips"] }
 base64 = "0.22"
 axum = { version = "0.8", features = ["ws"] }
 crossterm = "0.29"

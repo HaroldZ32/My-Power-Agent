@@ -80,3 +80,34 @@ pub(super) fn status(dest: &str) -> Result<()> {
         agent_channel::storage::restore::status(Path::new(dest)).map_err(|e| e.to_string())?;
     print_json(&report)
 }
+
+pub(super) fn retire(
+    opts: GlobalCliOptions,
+    dir: &str,
+    digest: &str,
+    recipient: &str,
+) -> Result<()> {
+    let report = StorageGuard::retire(&roots(&opts)?, Path::new(dir), digest, recipient)
+        .map_err(|e| e.to_string())?;
+    print_json(&report)
+}
+pub(super) fn withdraw(opts: GlobalCliOptions, id: &str, proof: &str) -> Result<()> {
+    let report = StorageGuard::withdraw(&roots(&opts)?, id, proof).map_err(|e| e.to_string())?;
+    print_json(&report)
+}
+pub(super) async fn activate(dest: &str, dir: &str, digest: &str, proof: &str) -> Result<()> {
+    let report = agent_channel::storage::restore::handover::activate(
+        Path::new(dest),
+        Path::new(dir),
+        digest,
+        proof,
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+    print_json(&report)
+}
+pub(super) fn abandon(dest: &str, proof: &str) -> Result<()> {
+    let report = agent_channel::storage::restore::handover::abandon(Path::new(dest), proof)
+        .map_err(|e| e.to_string())?;
+    print_json(&report)
+}

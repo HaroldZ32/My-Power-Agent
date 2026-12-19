@@ -523,6 +523,7 @@ async fn serve(
     let mut storage =
         StorageGuard::start(directory, data_dir.as_deref(), memory_dir.as_deref(), true)?;
 
+    storage.require_launch(!static_roster.is_empty())?;
     let path = directory.join("channel.sock");
     match fs::symlink_metadata(&path) {
         Ok(metadata) if metadata.file_type().is_socket() => fs::remove_file(&path)?,

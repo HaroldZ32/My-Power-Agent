@@ -208,7 +208,23 @@ impl Progress {
 }
 
 pub(super) fn checksum(roots: &Roots, facts: &mut Facts) -> Result<String> {
-    let entries = files::capture(roots, &mut io::sink(), facts)?;
+    digest(roots, facts, false)
+}
+
+// Only the mailbox and the newly bound credentials may change while a
+// transfer is installing. Keep the remaining managed tree under audit.
+pub(super) fn unchanged(roots: &Roots) -> Result<String> {
+    digest(roots, &mut Facts::default(), true)
+}
+
+fn digest(roots: &Roots, facts: &mut Facts, installing: bool) -> Result<String> {
+    let mut entries = files::capture(roots, &mut io::sink(), facts)?;
+    if installing {
+        entries.retain(|e| {
+            e.root != Root::State
+                || !matches!(e.path.as_str(), "mailbox.sqlite3" | "mailbox.sqlite3-wal")
+        });
+    }
     facts.check_refs(&entries)?;
     // Capture intentionally redacts credentials. Detect injection into the
     // raw config too, before a handover can ever use this report.
@@ -216,6 +232,9 @@ pub(super) fn checksum(roots: &Roots, facts: &mut Facts) -> Result<String> {
     let mut config = backup::private_file(&state, "memory-config.json", u64::MAX)?;
     let (_, raw) = files::transfer(&mut config, &mut io::sink())?;
     for name in ["credentials", "admin.token", "credentials.github.json"] {
+        if installing && name == "credentials" {
+            continue;
+        }
         match roots.state.join(name).symlink_metadata() {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             _ => return Err("restore_unexpected_credentials".into()),

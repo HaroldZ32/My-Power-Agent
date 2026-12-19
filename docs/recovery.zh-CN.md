@@ -1,4 +1,4 @@
-# 离线备份、核验与隔离还原
+# 离线备份、隔离还原与换机交接
 
 先确认[状态、数据和记忆三个实际目录](storage-preflight.zh-CN.md)。备份包含私有对话、源码、工作历史和路径信息。选用本机受保护的存储，另行做好介质加密和访问控制，禁止将备份提交到 Git。把从可信原机得到的 SHA-256 另存到独立位置。
 
@@ -67,13 +67,62 @@ mpa doctor --restore-status /srv/private/transfer-01
 | `restore_copy_changed`、标记或检查点不一致 | 须核对。保留副本及日志，查明发生过哪些写入。命令拒绝覆盖副本 |
 | 摘要错误、缺少必需数据库、提交或快照对象损坏 | 这份备份无法独立完成还原。重新取得原始数据和可信摘要，在新目录中操作 |
 
-若在接管前决定放弃副本，保持副本隔离，在原机核对原停写 ID、原始数据和外部操作后，按[原机流程](storage-preflight.zh-CN.md#等待在途任务完成)解除停写。已经产生新写入时必须保留增量和操作回执，不能直接恢复旧进度。
+## 换机交接
+
+在两台由同一所有者控制、文件系统支持排他锁的主机上操作。提前停掉独立写入者，保留可信备份摘要和原始目录。全程使用可信渠道核对两端的回执。签名将指定备份与指定接收副本绑定，不能防止有权替换整机磁盘、密钥或数据库的人绕过停写。禁止克隆接收目录或恢复整机旧快照来启动第二个实例。没有预检能力的旧程序需从物理上隔离。
+
+1. **原机停写。** 使用支持写入版本 21 的守护进程完成 `--pause` 和备份，保存 `maintenance.id`。原机在状态目录单独保管 `.mpa-transfer-ID` 私钥，备份只包含公钥。旧包仍可隔离还原。若原机还在用旧版，先备份并验证迁移，保留原程序及配套数据。升级原机后用当前程序重新停写，制作有交接公钥的新包。
+2. **新机核验。** 在新机执行上面的 `--restore`。逐项核对项目、任务、最新授权、外部操作与 `audit.pending`。确认 `phase=isolated` 后，将完整的 `recipient` 交给原机所有者。它包含新机对摘要和此目录身份的签名。新机单独保管 `receiver.key`、迁移检查点和 `restore.json`。私钥、临时凭据和完整数据目录都不随回执发送。此后保持目录、挂载位置和文件系统身份不变。
+3. **原机停用。** 用新机提供的原样字符串设置 `MPA_RECIPIENT`。在原机执行以下命令。原机会在目录锁下复查源文件、数据库、工作区和待核对动作。成功后，原机写入 `retired` 回执，保持停写，再返回 `proof`。同一组参数可取回原回执，另一接收方会被拒绝。
+
+```sh
+mpa doctor --retire /mnt/private/mpa-01 --digest "$MPA_BACKUP_SHA256" --to "$MPA_RECIPIENT"
+```
+
+4. **新机接手。** 用原机的 `proof` 设置 `MPA_PROOF`。使用制作备份时独立保存的摘要，在新机复核备份和隔离副本。成功时输出 `phase=active` 和 `activation`。命令不会启动服务。
+
+```sh
+mpa doctor --activate /srv/private/transfer-01 --from /mnt/private/mpa-01 --digest "$MPA_BACKUP_SHA256" --proof "$MPA_PROOF"
+export AGENT_CHANNEL_STATE_DIR=/srv/private/transfer-01/copy/state
+export MPA_DATA_DIR=/srv/private/transfer-01/copy/data
+export AGENT_MEMORY_DIR=/srv/private/transfer-01/copy/memory
+mpa doctor --storage
+```
+
+5. **核对后启动。** 核对三个目录和 `writable`，保留原项目、记忆调度和宿主开关。原机关闭了宿主时，新机应明确设置 `MPA_HOST_MODE=off`。省略会阻止启动，显式 `on` 会启用宿主。若需要先检查授权，可保持 `off` 并启动 `agent-channel serve`。新机拒绝传入静态名册。
+6. **重新授权。** Agent ID 不变，凭据在 `copy/state/credentials/agent-ID.json` 重新生成。丢弃旧启动环境，重新绑定本机凭据和所需模型服务。管理令牌在新机启动时生成。旧会话、设备、秘书和总管授权失效，设备需要重新配对。Git 待批准或已批准的操作失效。每个项目的目录、源码包、Git 和 GitHub 交付均关闭。核对历史回执与外部当前状态后，按需重新启用[交付方式](delivery.zh-CN.md)并批准具体操作。不要复制旧的授权文件。
+
+## 中断与回退
+
+| 最后能确认的状态 | 下一步 |
+|---|---|
+| 原机仍为 `paused`，尚未停用 | 可继续核验，也可保持副本隔离，在原机核对数据后 `--resume ID`。若源数据改变，重新制作备份 |
+| `handover_reconcile` | 须回到原机检查在途 Run、[建项首次提交](workflows.md#可重试的建项)、外部 Git 引用和交付回执。核对结果后，重新停写、备份、还原。不可因缺少回执而重发 |
+| 原机为 `retired`，新机为 `isolated` | 带原参数重试接手。决定退回时执行下方的放弃和退回流程 |
+| 新机进度为 `activating` | 保留现场和临时凭据，用同一份备份、摘要和凭证重试。若新机状态库仍为 `isolated`，还可放弃。若已到 `installing`，凭据已提交，只允许前向完成。期间普通启动和解除停写均被拒绝 |
+| 新机已接手或已接受新写入 | 原机继续停用。保留新机全部增量、交付回执和外部事实。在新机停写并另做完整备份，核对新增记录后前向修复。回迁须重新核验并交接，禁止覆盖新进度 |
+| 原机失联、私钥或隔离标记丢失、接收目录身份改变 | 无法自动证明写入权归属。两端保持停写，隔离所有写入者并保存现场和外部审计凭据。不要手动删标记或伪造回执 |
+
+**退回时先在新机永久放弃。** 使用原机返回的同一份 `MPA_PROOF`。新机落库并保持隔离后，输出 `abandoned` 和 `return_proof`。即使无法继续还原损坏的工作区，只要三处隔离标记、私钥、进度和必要数据库仍完整，也可尝试放弃。新机一旦提交凭据就会拒绝放弃。
+
+```sh
+mpa doctor --abandon /srv/private/transfer-01 --proof "$MPA_PROOF"
+```
+
+**再在原机取回。** 使用最初的原机停写 ID 和新机给出的 `return_proof`。核对 `paused` 后单独解除停写，按原策略启动。再次换机时先取得新的停写 ID，再重新备份。若回执传送中断，在对应机器使用原参数重试。恢复数据不会撤销已经完成的外部动作。
+
+```sh
+mpa doctor --withdraw "$MPA_PAUSE_ID" --proof "$MPA_RETURN_PROOF"
+mpa doctor --storage
+mpa doctor --resume "$MPA_PAUSE_ID"
+```
 
 ## 一次性演练
 
-构建所有本机程序后，运行[故障演练](../tests/e2e/offline_backup.py)。脚本在临时目录使用万文件、8 MiB 二进制、文件大小限额、强制终止、外部编辑和 8 个并发备份请求，还会在 18 个数据库的迁移途中终止进程、修改检查点并限制副本大小，核对重试结果。它不连接真实模型账户或外部仓库。
+构建所有本机程序后，运行[故障演练](../tests/e2e/offline_backup.py)。脚本在临时目录使用万文件、8 MiB 二进制、文件大小限额、强制终止、外部编辑和 8 个并发备份请求，还会在 18 个数据库的迁移途中终止进程、修改检查点并限制副本大小，核对重试结果。另用[交接演练](../tests/e2e/handover.py)并发争取两个副本的接管权、接手或永久放弃，并验证原先关闭的宿主不会被自动开启。两个脚本都不连接真实模型账户或外部仓库。
 
 ```sh
 cargo build --locked --release --bins
 python3 -B tests/e2e/offline_backup.py
+python3 -B tests/e2e/handover.py
 ```
