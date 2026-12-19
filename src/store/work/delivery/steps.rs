@@ -165,6 +165,11 @@ fn claim(db: &Connection, p: &ProjectRecord, mut o: Value) -> Result<ControlOutc
     if o["state"] != "QUEUED" {
         return Ok(ControlOutcome::plain(o));
     }
+    // Manual execution and the scheduler share this boundary. A request
+    // submitted before a pause may still be queued behind it in the actor.
+    if crate::storage::maintenance::blocked(db)? {
+        return conflict("maintenance_active");
+    }
     let b = Board::load(db, p)?;
     if let Err(err) = current(db, p, &b, &o).and_then(|_| grant(db, &o)) {
         if matches!(err, Error::Storage(_)) {

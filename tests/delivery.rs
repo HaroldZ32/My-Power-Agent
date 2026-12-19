@@ -512,3 +512,52 @@ mod handoff;
 
 #[path = "delivery/cards.rs"]
 mod cards;
+
+#[tokio::test]
+async fn maintenance_rejects_a_delivery_whose_body_arrives_after_the_pause() {
+    use agent_channel::{
+        admin_client::AdminClient,
+        storage::{maintenance::Roots, StorageGuard},
+    };
+    use std::{io::Write, net::TcpStream};
+    let (p, mut daemon, v) = ready();
+    let state = p.ws.state_dir();
+    let roots = Roots::resolve(&state, Some(&p.ws.data_dir()), Some(&p.ws.memory_dir())).unwrap();
+    let dest = p.ws.root.join("later");
+    let order = p.write(authorization(&p, &create(&p, &v, "directory", &dest)));
+    let body = request(&order, "execute").to_string();
+    let token = fs::read_to_string(state.join("admin.token")).unwrap();
+    let mut pending = BufReader::new(
+        TcpStream::connect(daemon.admin_http.strip_prefix("http://").unwrap()).unwrap(),
+    );
+    pending
+        .get_ref()
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    write!(pending.get_mut(),"POST /api/v1/projects/snap/work HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nExpect: 100-continue\r\nConnection: close\r\n\r\n",token.trim(),body.len()).unwrap();
+    let mut line = String::new();
+    pending.read_line(&mut line).unwrap();
+    assert!(line.contains("100 Continue"));
+    loop {
+        line.clear();
+        assert_ne!(pending.read_line(&mut line).unwrap(), 0);
+        if line.trim().is_empty() {
+            break;
+        }
+    }
+    let id = AdminClient::connect_unix(state.join("admin.sock"))
+        .pause(&roots)
+        .await
+        .unwrap();
+    let _ = pending.get_mut().write_all(body.as_bytes());
+    line.clear();
+    pending.read_line(&mut line).unwrap();
+    assert!(line.contains("503"), "{line}");
+    drop(pending);
+    assert!(daemon.child.take().unwrap().wait().unwrap().success());
+    assert!(!dest.exists());
+    StorageGuard::resume(&roots, &id, false).unwrap();
+    let _daemon = p.start();
+    assert_eq!(p.work(request(&order, "get"))["state"], "QUEUED");
+    assert_eq!(p.work(request(&order, "execute"))["state"], "SUCCEEDED");
+}
