@@ -350,3 +350,64 @@ mod environment;
 
 #[path = "work_embeddings.rs"]
 mod work_embeddings;
+
+#[tokio::test]
+async fn snapshot_import_distinguishes_a_failed_ref_probe_from_a_collision() {
+    use agent_channel::admin_client::AdminClient;
+    let p = TestProject::new();
+    let git = p.ws.root.join("stub-bin/git");
+    // The Git subprocess uses the daemon's PATH. Exercise a normal match,
+    // fatal exits, and a signal without modifying any actual references.
+    fs::write(
+        &git,
+        r#"#!/bin/sh
+for arg do
+    case "$arg" in
+        show-ref)
+            echo private-probe-diagnostic >&2
+            read -r status < "$0.status"
+            if [ "$status" = signal ]; then kill -TERM "$$"; fi
+            exit "$status" ;;
+        fast-import) : > "$0.wrote" ;;
+    esac
+done
+exit 128
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&git, fs::Permissions::from_mode(0o700)).unwrap();
+    let _daemon = p.start();
+    let c = AdminClient::connect_unix(p.ws.state_dir().join("admin.sock"));
+    let mut request = json!({"action":"preview_import","project":"snap","location":p.source});
+    let preview = c.snapshots(request.clone()).await.unwrap();
+    request["action"] = json!("import");
+    request["request_id"] = json!("same-attempt");
+    request["digest"] = preview["digest"].clone();
+    let mut reserved = None;
+    for (status, reason) in [
+        ("0", "snapshot_ref_exists"),
+        ("127", "snapshot_ref_probe_failed"),
+        ("128", "snapshot_ref_probe_failed"),
+        ("signal", "snapshot_ref_probe_failed"),
+    ] {
+        fs::write(git.with_extension("status"), format!("{status}\n")).unwrap();
+        let error = c.snapshots(request.clone()).await.unwrap_err();
+        assert!(error.contains(reason), "{status}: {error}");
+        assert!(!error.contains("private-probe-diagnostic"));
+        assert!(!git.with_extension("wrote").exists());
+        assert!(c.list_projects().await.unwrap().is_empty());
+        let pending = c
+            .snapshots(json!({"action":"pending_imports","project":"snap"}))
+            .await
+            .unwrap();
+        let snapshot = &pending["imports"][0]["snapshot"];
+        assert_eq!(snapshot["root"], preview["root"]);
+        assert_eq!(reserved.get_or_insert_with(|| snapshot.clone()), snapshot);
+    }
+    // With real Git the ref is absent. Resume using the original reservation.
+    fs::remove_file(&git).unwrap();
+    let receipt = c.snapshots(request.clone()).await.unwrap();
+    assert_eq!(receipt["snapshot"], reserved.unwrap());
+    assert_eq!(c.snapshots(request).await.unwrap(), receipt);
+    assert!(!p.source.join(".git").exists());
+}

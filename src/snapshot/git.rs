@@ -159,16 +159,15 @@ impl BareGit {
 
     pub async fn store(&self, snap: &Snapshot, archive: Archive) -> io::Result<()> {
         let name = self.check(snap)?;
-        if self
+        let probe = self
             .repo
             .run(&["show-ref", "--verify", "--quiet", &name])
             .await
-            .map_err(Error::other)?
-            .status
-            .code()
-            != Some(1)
-        {
-            return Err(Error::other("snapshot_ref_exists"));
+            .map_err(Error::other)?;
+        match probe.status.code() {
+            Some(1) => {} // Only a missing ref permits the import.
+            Some(0) => return Err(Error::other("snapshot_ref_exists")),
+            _ => return Err(Error::other("snapshot_ref_probe_failed")),
         }
         let record = serde_json::to_vec(snap)?;
         let root = snap.root.clone();
