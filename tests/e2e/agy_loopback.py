@@ -58,9 +58,11 @@ class Model(BaseHTTPRequestHandler):
         if run.stage == "secretary":
             if n == 1:
                 return mcp("secretary_context")
-            if n == 2:
-                return mcp("secretary_step", step_id=json.loads(results[1])["next"]["id"])
-            assert n == 3 and "WO-" in results[2]
+            step = json.loads(results[-1])
+            if step.get("next"):
+                assert n <= 4
+                return mcp("secretary_step", step_id=step["next"]["id"])
+            assert step["status"] == "done" and step["order_id"].startswith("WO-")
             return {"text": "Done"}
 
         files = list(run.work.glob("*/*/README.md"))
@@ -163,14 +165,26 @@ def exercise(root, api):
     with daemon():
         spec = dict(project="snap", location=str(source))
         preview = project("snapshots", action="preview_import", **spec)
-        project("snapshots", action="import", request_id="import", digest=preview["digest"], **spec)
         for agent in (LEAD, MEMBER):
             execute("mpa_agent", "spawn", "--name", agent, "--id", agent)
-            write(action="join", agent=agent, **profile)
-        write(action="leader", agent=LEAD)
+        api.stage = "secretary"
+        api.secretary = secretary(action="status")["agent_id"]
+        policy = dict(secretary=profile, roots={"snap": str(source)},
+                      snapshots={"snap": dict(digest=preview["digest"], write_paths=["README.md"])},
+                      team=[dict(agent=agent, **profile) for agent in (LEAD, MEMBER)],
+                      allow=["import", "team", "create"])
+        secretary(action="configure", policy=policy, version=0)
+        take = dict(action="send", text="接管这个项目，让团队补文档。", request_id="take", use_host=True)
+        intake = secretary(**take)
+        assert intake["status"] == "done", intake.get("reason")
+        steps = intake["steps"]
+        assert [s["action"] for s in steps] == ["import", "team", "create"]
+        assert steps[2]["receipt"]["intake"]["snapshot_id"] == steps[0]["receipt"]["import_id"]
+        assert api.calls == [(api.secretary, n) for n in range(6)]
+        assert not api.board()["automatic"]
+        print("Verified hosted intake, team and goal", intake["order_id"])
+        api.calls.clear()
         api.stage = "work"
-        write(action="create", outcome="review", scope="docs", acceptance="verified",
-              write_paths=["README.md"])
         write(action="automatic", on=True)
         deadline = time.monotonic() + 90
         while True:
@@ -191,9 +205,6 @@ def exercise(root, api):
         print("Verified scoped tools, file collection and review", orders[1]["snapshot_id"])
 
         api.stage = "secretary"
-        api.secretary = secretary(action="status")["agent_id"]
-        policy = dict(secretary=profile, roots={"snap": str(source)}, allow=["create"])
-        secretary(action="configure", policy=policy, version=0)
         request = dict(action="send", text="snap 交办 补测试", request_id="task", use_host=True)
         receipt = secretary(**request)
         assert receipt["status"] == "done", receipt.get("reason")
@@ -201,6 +212,7 @@ def exercise(root, api):
 
     with daemon():
         assert secretary(action="status")["agent_id"] == api.secretary
+        assert secretary(**take) == intake
         assert secretary(**request) == receipt and len(api.calls) == 14
         api.stage = "cancel"
         with concurrent.futures.ThreadPoolExecutor(1) as pool:

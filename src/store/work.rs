@@ -20,7 +20,7 @@ mod runs;
 pub(super) use runs::initialize_runs;
 mod secretary;
 mod snapshots;
-pub(super) use secretary::{initialize_secretary, secretary_id};
+pub(super) use secretary::{initialize_secretary, initialize_secretary_goals, secretary_id};
 pub(crate) use snapshots::record as snapshot_record;
 pub(super) use snapshots::{
     initialize_baselines, initialize_migrations, initialize_snapshots, migration_pending,

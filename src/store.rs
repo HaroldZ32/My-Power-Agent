@@ -936,6 +936,7 @@ impl Store {
         crate::storage::maintenance::initialize(&mut db)?;
         crate::storage::restore::handover::initialize(&mut db)?;
         work::initialize_environments(&mut db)?;
+        work::initialize_secretary_goals(&mut db)?;
         Ok(Self {
             db,
             capacity,

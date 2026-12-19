@@ -18,7 +18,7 @@ mpa_project secretary '{"action":"send","request_id":"progress-1","text":"app �
 mpa_project secretary '{"action":"receipt","request_id":"login-1"}'
 ```
 
-`roots` 把项目名绑定到绝对目录。新建时要求干净且有提交的仓库，秘书不能在源目录初始化或提交。第一次登记后授权跟随该项目实例。同名重建需重新配置。已有 Leader 的项目保留原团队。新团队使用按需工单，数组第一人为 Leader。可配置未在常驻项目任职且没有总经理任期的 Agent。
+`roots` 把项目名绑定到绝对目录。未登记快照输入的新项目要求干净且有提交的仓库，秘书不能在源目录初始化或提交。第一次登记后授权跟随该项目实例。同名重建需重新配置。已有 Leader 的项目保留原团队。新团队使用按需工单，数组第一人为 Leader。可配置未在常驻项目任职且没有总经理任期的 Agent。
 
 默认只开放查询。按需在 `allow` 中分别列出导入、组队和工单动作。下单后可以先核对工单，费用和自动执行范围由用户决定。已有自动调度的项目接单后可能立即开始工作。若需开启调度，发送「开启 app 自动执行」，核实项目、费用提示和版本后，提交服务端给出的操作 ID 与版本。拒绝时将 `approve` 设为 `false`。
 
@@ -35,6 +35,35 @@ mpa_project secretary '{"action":"receipt","request_id":"login-1"}'
 | app 退回 补登录测试：增加过期会话用例 | 退回已提交的工单并附上意见 |
 
 本地解析器识别明确句式。可用 `project` 限定项目。目标不唯一时返回 `clarify` 和候选，用明确的工单标题或 ID 发起新请求。报告、个人记忆、模型生成的操作和引用内容都不能替用户扩大授权。删除、外部仓库操作和总经理提案审批不在直办工具中。原 `ask` 仍只产生报告或待决提案。
+
+## 按预览接管快照项目
+
+本机 `status.capabilities` 包含 `secretary.snapshots.v1` 时，可以在 `policy.snapshots` 中为指定项目登记一次核对过的[快照输入](snapshots.zh-CN.md#从目录或提交新建项目)。以下示例使用新的状态目录、已有的 11 和 12 号成员、普通目录 `/work/app` 及 `jq`。先预览，再核对路径、排除项和敏感文件。
+
+```sh
+preview=$(mpa_project snapshots '{"action":"preview_import","project":"app","location":"/work/app"}')
+printf '%s\n' "$preview" | jq '{source,paths,excluded,issues,digest}'
+```
+
+确认后登记摘要及允许写入的相对路径。只登记授权不会创建项目。已有配置时合并完整策略并使用当前版本。
+
+```sh
+digest=$(printf '%s\n' "$preview" | jq -er 'select(.issues==[]) | .digest')
+mpa_project secretary "$(jq -nc --arg digest "$digest" '{
+  action:"configure",version:0,policy:{
+    roots:{app:"/work/app"},snapshots:{app:{digest:$digest,write_paths:["tests","src/login"]}},
+    team:[{agent:"11",harness:"codex"},{agent:"12",harness:"pi"}],
+    allow:["import","team","create"]
+  }
+}')"
+mpa_project secretary '{"action":"send","request_id":"intake-1","text":"接管这个项目，让团队补齐登录测试。"}'
+mpa_project secretary '{"action":"receipt","request_id":"intake-1"}'
+```
+
+- 指定 Git 提交时，在预览参数和 `snapshots.app` 中填入同一完整 `commit`。未指定时采集目录中实际存在的文件。重读的输入与摘要不符时暂停。普通目录不会被初始化为 Git 仓库。
+- `write_paths` 是该授权下每张新目标单的写入上限。省略表示只读。仅在允许修改整个工程时使用 `["."]`。撤销项目访问后，重新打开普通访问不会恢复原路径授权。快照授权不包括自动执行、外部写入或合并。
+- 首次接管按导入、组队、建单顺序办理。`steps` 中的导入回执包含 `import_id` 和预览摘要，建单回执的 `intake` 记录当时的正式修订、快照和路径。通过 `operation_id`、项目实例和 `order_id` 可追溯原话。每次运行的实际输入另查 [Run 记录](workflows.md#查看和更换运行环境)。
+- 已绑定项目沿用内部版本，原目录后续修改不会自动进入工单。如果同名项目由其他操作抢先创建，旧交办不会接管它。核对实例和原始导入后，重新配置并以新请求交办。
 
 ## 重试、中断和撤权
 
