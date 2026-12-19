@@ -388,7 +388,10 @@ impl MemoryService {
             return Err(MemoryError::Conflict("maintenance_active".into()));
         }
         let next = guard.apply_update(&update).map_err(MemoryError::Invalid)?;
-        if next.embedding != guard.embedding || next.storage != guard.storage {
+        if next.embedding != guard.embedding
+            || next.storage != guard.storage
+            || next.consolidation.work_embedding != guard.consolidation.work_embedding
+        {
             self.confirmations()?.invalidate();
         }
         let (next_data_dir, _) = next.resolve_data_dir(self.memory_dir_override.as_deref());

@@ -347,3 +347,6 @@ mod maintenance;
 
 #[path = "environment.rs"]
 mod environment;
+
+#[path = "work_embeddings.rs"]
+mod work_embeddings;

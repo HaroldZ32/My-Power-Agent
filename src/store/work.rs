@@ -41,6 +41,13 @@ pub enum WorkCommand {
         agent: String,
         project: String,
     },
+    // Internal lookup only. The memory directory key never comes from a client.
+    WorkMemory {
+        project: String,
+        instance: String,
+        agent: String,
+        runs: Vec<(String, String)>,
+    },
     Director {
         request: Value,
         generated: Option<Value>,
@@ -1442,6 +1449,42 @@ impl Store {
             WorkCommand::CheckResident { agent, project } => {
                 check_resident(&self.db, &agent, &project)?;
                 Ok(ControlOutcome::plain(json!({})))
+            }
+            WorkCommand::WorkMemory {
+                project,
+                instance,
+                agent,
+                runs,
+            } => {
+                validate_project_name(&project)?;
+                validate_ai_agent_id(&agent)?;
+                let db = &self.db;
+                let p = Self::query_project(db, &project)?
+                    .ok_or_else(|| Error::NotFound("project_not_found".into()))?;
+                if knowledge::uid(db, &project)? != instance {
+                    return conflict("stale_project_instance");
+                }
+                let b = Board::load(db, &p)?;
+                if !b.enabled
+                    || !matches!(p.status.as_str(), "active" | "paused")
+                    || !b.seats.contains_key(&agent)
+                {
+                    return invalid("requires_current_work_seat");
+                }
+                let mut stmt = db.prepare(
+                    "SELECT EXISTS(SELECT 1 FROM work_runs WHERE id=? AND order_id=?
+                       AND project=? AND owner=? AND ended_ms IS NOT NULL)",
+                )?;
+                for (run, order) in runs {
+                    if !stmt.query_row(params![run, order, project, agent], |row| {
+                        row.get::<_, bool>(0)
+                    })? {
+                        return conflict("work_memory_run_mismatch");
+                    }
+                }
+                Ok(ControlOutcome::plain(
+                    json!({"version":b.version, "memory_key":knowledge::memory_key(db,&project)?}),
+                ))
             }
             WorkCommand::Director {
                 request,

@@ -257,6 +257,28 @@ mpa_project work --name app '{"action":"runtime.set","agent":"72","harness":"pi"
 - 同一 Agent 在其他项目的设置保持原样。更换模型不会重派已验收成果，也不会打开已关闭的自动执行。显式报告不兼容的 ACP 版本或拒绝选择目标模型时，先查看工单诊断和 Run 记录，修正配置后再按原单重试。快照项目仍需满足[一次性工作区](snapshots.zh-CN.md#一次性工作区)的宿主要求。
 - 宿主的上下文和授权不会随 Run 重用。交接依据是已保存的工单、版本、依赖和可见的项目知识。查看[秘书持续服务与工程升级恢复](continuity.zh-CN.md#工程如何跨版本接续)了解宿主丢失时的处理方法。
 
+### 重建一名成员的工作记忆
+
+换向量服务或模型时，旧记录仍可用关键词检索。同一地址下的同名模型换版，先调高 `embedding.space_revision`。默认关闭工作向量服务。只有目标服务可以接收过滤后的工单结果和查询时，才同时打开 `embedding.enabled` 和 `consolidation.work_embedding`。这两个开关允许处理新的查询与结果。重建历史记录还要逐批确认。
+
+1. 从本机管理套接字执行 `mpa_project work --name demo '{"action":"list"}'`，核对 `instance`、成员和项目状态。使用当前项目实例与仍在任的 Agent。已中止的项目不接受请求。旧库先按[离线升级步骤](storage-preflight.zh-CN.md)处理。
+2. 替换下例的实例 ID 和成员。预览在本机完成。每页默认 16 条，范围为 1 到 64 条。
+
+   ```sh
+   mpa_project work --name demo '{"action":"embedding.preview","selection":{"expected_instance":"替换为实例ID","agent_id":"71","mode":"repair","after_id":0,"limit":8}}'
+   ```
+
+3. 核对 `preview.request` 下的项目、看板版本、`selection` 和 `runs`。用 [Run 记录](#查看和更换运行环境)核对任务来源。查看 `endpoint`、模型、修订号、行 ID 和正文总字节数。模型只接收这些工作记录的过滤后正文。不要外传 `confirmation`。放弃本批时直接丢弃预览。
+4. 同意发送时，将返回的 **整个 `preview` 对象** 原样用作 `embedding.rebuild` 的 `preview` 字段。下例中的 `PREVIEW` 为该对象的 JSON 字符串，不含外层的 `ok`。预览和确认之间留出人工核对步骤。
+
+   ```sh
+   mpa_project work --name demo "{\"action\":\"embedding.rebuild\",\"preview\":$PREVIEW}"
+   ```
+
+5. 查看 `report.updated` 和 `skipped`。若 `done` 为 `false`，用 `next_after_id` 作为下次预览的 `after_id`。配置变动、看板版本改变、记录改写、服务重启和确认过期都需要重新预览。已发出的原文无法收回。服务响应期间若成员离任会丢弃响应，若原文改变会跳过该行。
+
+`repair` 只选缺失或不兼容的向量，`rebuild` 刷新范围内的全部记录。每次确认仅在本次服务运行的五分钟内有效，最多保留 64 个待确认批次。HTTP 管理令牌、配对设备和模型工具都不能发起工作记忆重建。个人记忆、技能与共享知识单独使用[管理接口](memory-api.md#embedding-maintenance)。
+
 ## 按需协作和恢复
 
 - Leader 用结构化结果派单并休眠。子单提交、提问或失败会唤醒父单。批量操作在一次事务内校验，任何一项不合法都不会部分生效。例子中的 `ref` 只在本次批次内有效。

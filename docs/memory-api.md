@@ -240,6 +240,31 @@ Example partial update to `PUT /api/v1/config` for two hypothetical local endpoi
 }
 ```
 
-Both work model switches default to false. Work embedding also requires the shared embedding service to be enabled. New filtered results and queries go to `/embeddings`. Existing work rows remain searchable by text. The resident embedding repair endpoint excludes work stores. Work reranking operates independently of embedding and sends the query and 2–12 filtered candidate snippets to `POST <base_url>/rerank` as `model`, `query`, `documents` and `top_n`. Each item in the response's `results` array must provide a unique zero-based `index` and finite `relevance_score`. The client orders the original snippets by descending score and returns up to four. Invalid or late rankings retain local order. Automatic recall shares a deadline of 750 ms by default, with at most half for query embedding. A failed embedding still permits text capture and retrieval.
+Both work model switches default to false. Work embedding also requires the shared embedding service to be enabled. New filtered results and queries go to `/embeddings`. Existing work rows remain searchable by text. Work stores use [a separate confirmation](#confirming-a-work-history-repair). Work reranking operates independently of embedding and sends the query and 2–12 filtered candidate snippets to `POST <base_url>/rerank` as `model`, `query`, `documents` and `top_n`. Each item in the response's `results` array must provide a unique zero-based `index` and finite `relevance_score`. The client orders the original snippets by descending score and returns up to four. Invalid or late rankings retain local order. Automatic recall shares a deadline of 750 ms by default, with at most half for query embedding. A failed embedding still permits text capture and retrieval.
 
 Filtering is best effort. Enable providers only if they can receive this data. Use the TUI for separate API keys. The private configuration file uses mode 0600. Changing any provider URL clears its saved key unless a replacement is supplied in the same update. In the TUI, choose the endpoint before typing its key. Configure the final URL directly. Model requests reject redirects, including redirects that would resend work history. `GET /api/v1/stats` includes `work.embeddings`, `work.embedding_failures`, `work.reranks` and `work.rerank_failures` since daemon startup. Connectivity probes do not count.
+
+### Confirming a work history repair
+
+Work history uses `POST /api/v1/projects/{name}/work` on the live local Unix
+socket. HTTP admin tokens, paired devices and model tools cannot use it.
+Enable both embedding switches and choose a current seat in an active or
+paused work project. Migrate older databases first. See the
+[CLI walkthrough](workflows.md#重建一名成员的工作记忆).
+
+```json
+{"action":"embedding.preview","selection":{"expected_instance":"project-uid","agent_id":"71","mode":"repair","after_id":0,"limit":8}}
+```
+
+Check the destination, model, revision, byte count, row IDs, project, board
+version, selection and `preview.request.runs`. The daemon resolves the directory
+from the project record. It checks each completed Run against its order and seat.
+Only filtered result text goes to the provider. Current filtering must still
+accept every record. Cancel by discarding the local preview.
+
+To proceed, submit `action` set to `embedding.rebuild` and `preview` set to the
+unchanged inner preview object. The [same batch rules](#embedding-maintenance)
+apply. A changed board, including a departure followed by a reappointment,
+invalidates the approval. Switching work embedding also invalidates outstanding
+previews. Recheck the project before retrying. The provider may already have
+received a batch if a change occurred in flight.

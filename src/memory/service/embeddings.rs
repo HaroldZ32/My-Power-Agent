@@ -5,6 +5,8 @@ use super::*;
 use crate::memory::store::embeddings::EmbeddingPreview;
 use std::time::Instant;
 
+mod work;
+
 const LIFETIME: Duration = Duration::from_secs(300);
 
 #[derive(Default)]
@@ -50,6 +52,41 @@ fn stale() -> MemoryError {
     )
 }
 
+fn confirmation_key() -> MemoryResult<String> {
+    crate::store::mint_random_hex(16)
+        .map_err(|_| MemoryError::External("cannot prepare embedding confirmation".into()))
+}
+
+fn preview<S>(
+    cfg: &MemoryConfig,
+    after: i64,
+    request: S,
+    rows: impl Iterator<Item = (i64, usize)>,
+    done: bool,
+    confirmation: String,
+) -> EmbeddingPreview<S> {
+    let embedding = &cfg.embedding;
+    let mut ids = Vec::new();
+    let mut bytes = 0;
+    for (id, size) in rows {
+        ids.push(id);
+        bytes += size;
+    }
+    EmbeddingPreview {
+        next_after_id: ids.last().copied().unwrap_or(after),
+        request,
+        endpoint: embedding.endpoint(),
+        provider: embedding.provider.clone(),
+        model: embedding.model.clone(),
+        dimensions: embedding.dimensions,
+        space_revision: embedding.space_revision,
+        ids,
+        bytes,
+        done,
+        confirmation,
+    }
+}
+
 struct Batch {
     owner: Option<(String, u64)>,
     rows: Vec<(i64, String)>,
@@ -64,13 +101,7 @@ impl MemoryService {
             .map_err(|_| MemoryError::External("embedding confirmation lock poisoned".into()))
     }
 
-    async fn embedding_batch(
-        &self,
-        cfg: &MemoryConfig,
-        request: EmbeddingRequest,
-        confirmation: String,
-    ) -> MemoryResult<Batch> {
-        let limit = request.batch_limit()?;
+    fn check_embedding_service(&self, cfg: &MemoryConfig) -> MemoryResult<()> {
         if self.draining() {
             return Err(MemoryError::Conflict("maintenance_active".into()));
         }
@@ -93,6 +124,18 @@ impl MemoryService {
         {
             return Err(invalid());
         }
+        Ok(())
+    }
+
+    async fn embedding_batch(
+        &self,
+        cfg: &MemoryConfig,
+        request: EmbeddingRequest,
+        confirmation: String,
+    ) -> MemoryResult<Batch> {
+        let limit = request.batch_limit()?;
+        self.check_embedding_service(cfg)?;
+        let embedding = &cfg.embedding;
         let owner = request
             .agent_id
             .as_deref()
@@ -106,9 +149,7 @@ impl MemoryService {
         let selector = request.clone();
         let config = embedding.clone();
         let read = move |m: &mut MemoryStorageManager| {
-            if m.data_dir() != root {
-                return Err(stale());
-            }
+            m.check_embedding_directory(&root)?;
             selector.load_batch(m, &config)
         };
         let mut rows = match &owner {
@@ -117,19 +158,14 @@ impl MemoryService {
         };
         let done = rows.len() <= limit;
         rows.truncate(limit);
-        let preview = EmbeddingPreview {
-            next_after_id: rows.last().map_or(request.after_id, |r| r.0),
+        let preview = preview(
+            cfg,
+            request.after_id,
             request,
-            endpoint,
-            provider: embedding.provider.clone(),
-            model: embedding.model.clone(),
-            dimensions: embedding.dimensions,
-            space_revision: embedding.space_revision,
-            ids: rows.iter().map(|r| r.0).collect(),
-            bytes: rows.iter().map(|r| r.1.len()).sum(),
+            rows.iter().map(|r| (r.0, r.1.len())),
             done,
             confirmation,
-        };
+        );
         // Only a digest, an opaque nonce and its expiry remain between calls.
         let fingerprint = crate::store::sha256_bytes(
             &serde_json::to_string(&(&preview, &owner, &rows)).map_err(|_| stale())?,
@@ -147,8 +183,7 @@ impl MemoryService {
         request: EmbeddingRequest,
     ) -> MemoryResult<EmbeddingPreview> {
         let cfg = self.config.read().await;
-        let key = crate::store::mint_random_hex(16)
-            .map_err(|_| MemoryError::External("cannot prepare embedding confirmation".into()))?;
+        let key = confirmation_key()?;
         let batch = self.embedding_batch(&cfg, request, key.clone()).await?;
         self.confirmations()?.issue(key, batch.fingerprint);
         Ok(batch.preview)
@@ -187,9 +222,7 @@ impl MemoryService {
                 return Err(stale());
             }
             let write = move |m: &mut MemoryStorageManager| {
-                if m.data_dir() != directory {
-                    return Err(stale());
-                }
+                m.check_embedding_directory(&directory)?;
                 approved
                     .request
                     .save_batch(m, &embedding, &batch.rows, &vectors)

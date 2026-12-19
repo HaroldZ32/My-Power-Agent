@@ -3,6 +3,26 @@ use crate::memory::config::EmbeddingConfig;
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 
+pub(crate) mod work;
+
+impl MemoryStorageManager {
+    pub(crate) fn check_embedding_directory(&self, expected: &std::path::Path) -> MemoryResult<()> {
+        use std::os::unix::fs::MetadataExt;
+        let changed = || MemoryError::Conflict("embedding storage changed".into());
+        if self.data_dir() != expected {
+            return Err(changed());
+        }
+        if let Some(lease) = &self.lease {
+            let held = lease.metadata().map_err(|_| changed())?;
+            let actual = expected.symlink_metadata().map_err(|_| changed())?;
+            if !actual.is_dir() || (actual.dev(), actual.ino()) != (held.dev(), held.ino()) {
+                return Err(changed());
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum EmbeddingScope {
@@ -33,8 +53,8 @@ pub struct EmbeddingRequest {
 /// only after reviewing the destination, owner and identifiers.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
-pub struct EmbeddingPreview {
-    pub request: EmbeddingRequest,
+pub struct EmbeddingPreview<S = EmbeddingRequest> {
+    pub request: S,
     pub endpoint: String,
     pub provider: String,
     pub model: String,
@@ -56,14 +76,26 @@ pub struct EmbeddingReport {
     pub done: bool,
 }
 
+pub(crate) fn checked_limit(after_id: i64, limit: Option<usize>) -> MemoryResult<usize> {
+    let limit = limit.unwrap_or(16);
+    if !(1..=64).contains(&limit) || after_id < 0 {
+        return Err(MemoryError::Invalid(
+            "expected limit 1..=64 and nonnegative after_id".into(),
+        ));
+    }
+    Ok(limit)
+}
+
+const SELECTED: &str = "id > ?1 AND (
+                ?2 OR embedding IS NULL OR embedding_model IS NOT ?3 OR embedding_space IS NOT ?6
+                OR embedding_dim IS NULL OR embedding_dim <= 0
+                OR length(embedding) != embedding_dim * 4
+                OR (?4 IS NOT NULL AND embedding_dim != ?4)
+             )";
+
 impl EmbeddingRequest {
     pub(crate) fn batch_limit(&self) -> MemoryResult<usize> {
-        let limit = self.limit.unwrap_or(16);
-        if !(1..=64).contains(&limit) || self.after_id < 0 {
-            return Err(MemoryError::Invalid(
-                "expected limit 1..=64 and nonnegative after_id".into(),
-            ));
-        }
+        let limit = checked_limit(self.after_id, self.limit)?;
         if (self.scope == EmbeddingScope::Kb) == self.agent_id.is_some() {
             return Err(MemoryError::Invalid(
                 "agent_id is required for memory and skill and forbidden for kb".into(),
@@ -112,12 +144,7 @@ impl EmbeddingRequest {
         let (table, active, text) = self.source();
         let sql = format!(
             "SELECT id, {text} FROM {table}
-             WHERE id > ?1 AND {active} AND (
-                ?2 OR embedding IS NULL OR embedding_model IS NOT ?3 OR embedding_space IS NOT ?6
-                OR embedding_dim IS NULL OR embedding_dim <= 0
-                OR length(embedding) != embedding_dim * 4
-                OR (?4 IS NOT NULL AND embedding_dim != ?4)
-             ) ORDER BY id LIMIT ?5"
+             WHERE {active} AND {SELECTED} ORDER BY id LIMIT ?5"
         );
         let limit = self.batch_limit()?;
         let mut stmt = self.connection(manager)?.prepare(&sql)?;
