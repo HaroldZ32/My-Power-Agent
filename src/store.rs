@@ -938,6 +938,7 @@ impl Store {
         work::initialize_environments(&mut db)?;
         work::initialize_secretary_goals(&mut db)?;
         work::initialize_followups(&mut db)?;
+        work::initialize_delivery_plans(&mut db)?;
         Ok(Self {
             db,
             capacity,

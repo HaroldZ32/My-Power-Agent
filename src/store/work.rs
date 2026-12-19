@@ -8,6 +8,7 @@ pub(super) use environment::initialize_environments;
 mod promotion;
 mod resolution;
 pub(super) use composition::initialize_compositions;
+pub(super) use delivery::plan::initialize_delivery_plans;
 pub(super) use delivery::{initialize_deliveries, prepare_delivery_deletion};
 pub(super) use promotion::initialize_versions;
 pub(super) use resolution::initialize_resolutions;
@@ -381,6 +382,7 @@ impl Board {
             view["project_version"] = promotion::head(db, &scope)?;
             view["deliveries"] = delivery::brief(db, &scope)?;
             secretary::followups::annotate(db, &scope, &mut view)?;
+            delivery::plan::annotate(db, &scope, view["orders"].as_array_mut().unwrap())?;
         }
         if migration_pending(db, &p.name)? {
             view["migration_paused"] = json!(true);
@@ -607,6 +609,7 @@ impl Board {
         actor: &str,
         r: &Value,
     ) -> Result<()> {
+        delivery::plan::guard(db, p, r)?;
         if r["action"] == "accept" {
             issue::review(db, p, &self.orders[self.index(field(r, "id")?)?], actor)?;
         }
@@ -1131,6 +1134,8 @@ impl Store {
         let before = b.resident_targets(&p);
         let mut result = if action == "runtime.set" {
             b.set_runtime(&p, req)?
+        } else if action == "delivery.plan" {
+            delivery::plan::prepare(&tx, &p, &mut b, req)?
         } else if action == "delivery.integrate" {
             delivery::drift::integrate(&tx, &p, &mut b, req)?
         } else if action.starts_with("delivery.") {
@@ -1312,6 +1317,7 @@ impl Store {
                     promotion::read(&tx, &uid, &json!({"action":"version.list"}))?["items"].clone();
                 result["deliveries"] = delivery::brief(&tx, &uid)?;
                 secretary::followups::brief(&tx, &uid, &o.id, &mut result["order"])?;
+                delivery::plan::annotate(&tx, &uid, std::slice::from_mut(&mut result["order"]))?;
             }
         }
         environment::claim(&tx, &p, &result)?;
@@ -1595,7 +1601,10 @@ impl Board {
         if reply.get("actions").is_some_and(|a| !a.is_array()) {
             return invalid("invalid_leader_actions");
         }
-        if let Some(actions) = reply["actions"].as_array() {
+        let planned = p.snapshot_id.is_some()
+            && self.leader(actor)
+            && delivery::plan::complete(db, p, self, actor, id, reply)?;
+        if let Some(actions) = reply["actions"].as_array().filter(|_| !planned) {
             if (!self.leader(actor)
                 && actions.iter().any(|a| {
                     !matches!(

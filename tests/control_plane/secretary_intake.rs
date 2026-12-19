@@ -393,6 +393,16 @@ async fn secretary_followup_intake_replays_without_delivery_or_schedule_authorit
         .as_array()
         .unwrap()
         .contains(&json!("secretary.followups.v1")));
+    assert!(cfg["capabilities"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("delivery.plan.v1")));
+    let remote = AdminClient::connect_http(&d.http_url, Some(d.token.clone())).unwrap();
+    assert!(remote
+        .work("app", json!({"action":"delivery.plan"}))
+        .await
+        .unwrap_err()
+        .contains("delivery_plan_local_only"));
     let req = json!({"action":"send","request_id":"roadmap","text":"接管这个项目，让团队补齐登录测试。通过后给我一个源码包，再向 develop 提一个 PR，先别合并。明天早上告诉我进度。"});
     let mut bypass = req.clone();
     bypass["follow_up"] = json!({"deliveries":[{"method":"archive","destination":"override"}]});

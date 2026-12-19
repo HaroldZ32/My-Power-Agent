@@ -57,6 +57,50 @@ delivery_work "$execute" | jq '{state,receipt,reason}'
 delivery_work "$(jq -c '.+{action:"delivery.verify"}' <<<"$base")"
 ```
 
+## 让 Leader 处理已登记的交付要求
+
+秘书收到[源码包和 PR 的要求](secretary.zh-CN.md#交付要求和次日进度)后，只记录意向。正式版本晋升后，用户在本机补充交付目标。没有仓库信息时可以先填源码包，稍后单独填 PR。填目标不需要访问 GitHub，也不会打开目标路径。
+
+以下示例接续项目 `app` 的交办 `login-full`，使用 Bash 和 jq。先核对版本验收记录、[GitHub 仓库绑定](#绑定仓库)和导入基线。示例假设项目 v1 对应目标仓库 `develop` 的确切提交。将其完整 SHA-1 放入 `BASE_COMMIT`，将新源码包的绝对路径放入 `ARCHIVE`。替换示例仓库、交付分支和标题。勿在参数中填写访问令牌。
+
+```bash
+app_work() {
+  mpa_project work --name app "$1"
+}
+mpa_project secretary '{"action":"status"}' | jq -e '.capabilities | index("delivery.plan.v1") != null'
+intake=$(mpa_project secretary '{"action":"receipt","request_id":"login-full"}')
+board=$(app_work '{"action":"list"}')
+approved=$(jq -er --argjson r "$intake" '
+  .orders[] | select(.id==$r.order_id and .state=="ACCEPTED") |
+  .integration.promoted_revision' <<<"$board")
+source=$(app_work "$(jq -nc --argjson v "$approved" '{action:"version.get",revision:$v}')")
+base=$(app_work '{"action":"version.get","revision":1}')
+jq '{order_id,revision,snapshot_id,verification}' <<<"$source"
+plan=$(jq -enc --argjson b "$board" --argjson s "$source" --argjson base "$base" \
+    --arg tar "${ARCHIVE:?}" --arg commit "${BASE_COMMIT:?}" '
+  select($s.uid==$b.instance and $base.uid==$b.instance and $s.action=="version.promote") |
+  {action:"delivery.plan",expected_instance:$b.instance,version:$b.version,
+   request_id:"login-targets-1",order_id:$s.order_id,revision:$s.revision,snapshot_id:$s.snapshot_id,
+   targets:[{method:"archive",destination:$tar},
+            {method:"github",destination:{repository:"example/library",base_ref:"refs/heads/develop",
+             target_ref:"refs/heads/delivery/login",pull_request:{title:"补齐登录测试"}},
+             baseline:{revision:$base.revision,snapshot_id:$base.snapshot_id,commit:$commit}}]}')
+printf '%s\n' "$plan" | jq .
+```
+
+核对无误后，提交同一份请求。断线重试时保留原始 `plan`，包括工单板版本和请求 ID。其他客户端只能按各自权限核对已提出的交付。
+
+```bash
+prepared=$(app_work "$plan")
+app_work '{"action":"list"}' | jq --argjson p "$prepared" '
+  .orders[] | select(.id==$p.id) | {state,note,delivery_plan}'
+```
+
+- 仅本机管理套接字接受 `delivery.plan`。原事项须仍在跟踪，目标已验收且与晋升记录匹配。按原话的顺序选择部分或全部出口。同一目标、正式版本和方式只登记一次。主动再次交付请用[独立建单](#建单与核准)。
+- 服务给当前 Leader 排一张只读准备单。关闭自动执行时继续等待。模型收到来源、版本、快照、方式和 PR 基线分支。导出路径、仓库和提交等目标参数由服务保存。Leader 可用 `wait` 说明阻塞，或用 `submit`、核对证据和唯一动作 `{"action":"delivery.propose"}` 提案。
+- 提交成功后，准备单的 `delivery_plan.delivery_ids` 列出交付单。先核对每张单的预览，再分别授权。项目切换版本后来源保持不变。源码包可单独交付，PR 止于创建。
+- 目标填错时，提案前可取消准备单并重新登记。办结或停止跟踪原事项后，未提交的准备单不能再建单。已提出的交付单需单独取消或撤权。执行失败或结果不明时，按[核验和恢复](#核验和恢复)处理原单。
+
 ## 创建本机 Git 交付分支
 
 用 `method:"git"` 向本机已有的裸仓库创建一个新分支。唯一可授权的动作是 `create_branch`。目标引用必须不存在，预览的 `expected_old` 为 `null`。选定一个已知的项目版本作为外部基线，服务会核对对应快照与外部提交的文件树。不能把当前工作区内容当作基线。请使用同一用户控制、无链接工作树的完整裸仓库，避免在交付期间替换仓库目录或更改仓库配置。适配器不会执行目标的钩子、检出、使用外部对象池或连接远端。

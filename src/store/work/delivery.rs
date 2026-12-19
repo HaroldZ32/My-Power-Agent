@@ -6,6 +6,7 @@ pub(super) mod cards;
 pub(super) mod drift;
 pub(super) mod handoff;
 mod ledger;
+pub(super) mod plan;
 mod steps;
 pub(super) use steps::{execute, next, recover};
 

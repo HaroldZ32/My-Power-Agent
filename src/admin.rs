@@ -1317,6 +1317,11 @@ async fn work_request(
     AxumPath(project): AxumPath<String>,
     Json(request): Json<Value>,
 ) -> Result<Json<Value>, ApiError> {
+    if request["action"] == "delivery.plan"
+        && (state.mode != "live-unix" || state.bearer_token.is_some())
+    {
+        return Err(ControlError::Invalid("delivery_plan_local_only".into()).into());
+    }
     if matches!(
         request["action"].as_str(),
         Some("embedding.preview" | "embedding.rebuild")
