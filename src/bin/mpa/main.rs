@@ -86,6 +86,7 @@ Manage tasks
   mpa stop               Stop claiming tasks. Current work can finish
   mpa answer ID "reply"  Answer a question
   mpa accept ID "note"   Accept work without merging code
+                         For integrated goals, open mpa → Tasks and evidence
   mpa rework ID "note"   Request changes
   mpa retry ID           Retry after checking the workspace
 
@@ -133,6 +134,7 @@ More commands
   mpa stop               停止领取新任务，正在执行的任务可收尾
   mpa answer ID "答复"   回复提问
   mpa accept ID "意见"   验收交付，代码不会自动合并
+                         需联合验收的目标请打开 mpa → 工单和证据
   mpa rework ID "意见"   退回修改
   mpa retry ID           检查工作区后重试失败任务
 
@@ -475,6 +477,13 @@ fn automatic(board: &Value) -> &'static str {
     }
 }
 
+fn integration_review_hint() -> &'static str {
+    tr(
+        "Open mpa and press / → Tasks and evidence to review the integration",
+        "打开 mpa，按 / 选择「工单和证据」核对联合验证结果并验收",
+    )
+}
+
 fn show(name: &str, board: &Value, named: bool) {
     let cli = if named {
         format!("mpa -p {name}")
@@ -510,9 +519,13 @@ fn show(name: &str, board: &Value, named: bool) {
         details(order);
         match state {
             "SUBMITTED" if order["parent"].is_null() => {
+                let review = if order["integration"]["kind"] == "goal" {
+                    integration_review_hint().to_owned()
+                } else {
+                    format!("{cli} accept {id} \"{}\"", tr("Approved", "验收通过"))
+                };
                 println!(
-                    "  {cli} accept {id} \"{}\"  {}  {cli} rework {id} \"{}\"",
-                    tr("Approved", "验收通过"),
+                    "  {review}  {}  {cli} rework {id} \"{}\"",
                     tr("or", "或"),
                     tr("Changes requested", "修改意见")
                 )
