@@ -1,5 +1,5 @@
-//! One read transaction for a local staffing decision. All queries operate on
-//! sets, independent of the number of people. Never contact an inference host.
+//! One read transaction for a local staffing decision. Load people in sets,
+//! then check project and order dependencies. Never contact an inference host.
 use super::*;
 use crate::orchestrator::sources::SourceRef;
 
@@ -24,6 +24,7 @@ struct Load {
 }
 
 type Loads = BTreeMap<String, Load>;
+type ResidentSeats = BTreeMap<String, BTreeMap<String, Seat>>;
 
 fn pending(db: &Connection, loads: &mut Loads) -> Result<()> {
     let mut st = db.prepare(
@@ -216,7 +217,12 @@ impl<'a> Evidence<'a> {
     }
 }
 
-fn residents(db: &Connection, loads: &mut Loads, evidence: &mut Evidence<'_>) -> Result<()> {
+fn residents(
+    db: &Connection,
+    loads: &mut Loads,
+    evidence: &mut Evidence<'_>,
+) -> Result<ResidentSeats> {
+    let mut seats = ResidentSeats::new();
     let mut st=db.prepare("SELECT a.id,a.lifecycle_status,pm.project_name,pm.is_leader,pm.role,
         pm.harness,pm.model,i.uid,r.runtime,p.status,pm.hired_ms FROM agents a
         LEFT JOIN project_members pm ON pm.agent_id=a.id LEFT JOIN project_instances i ON i.project=pm.project_name
@@ -243,6 +249,7 @@ fn residents(db: &Connection, loads: &mut Loads, evidence: &mut Evidence<'_>) ->
                 None => Seat::native(&r.get::<_, String>(5)?, r.get(6)?),
             };
             let model = evidence.describe(&id, &uid, &seat, false);
+            seats.entry(project.clone()).or_default().insert(id, seat);
             load.appointments.push(
                 json!({"project":project,"instance":uid,"mode":"resident","role":role,
                 "status":r.get::<_,String>(9)?,"runtime":model}),
@@ -251,7 +258,7 @@ fn residents(db: &Connection, loads: &mut Loads, evidence: &mut Evidence<'_>) ->
                 .push(format!("resident:{}", r.get::<_, i64>(10)?));
         }
     }
-    Ok(())
+    Ok(seats)
 }
 
 fn service_roles(
@@ -286,12 +293,13 @@ fn service_roles(
 fn projects(
     db: &Connection,
     target: Option<&str>,
+    mut seats: ResidentSeats,
     loads: &mut Loads,
     evidence: &mut Evidence<'_>,
 ) -> Result<Value> {
     let mut selected = Value::Null;
     let mut st = db.prepare(
-        "SELECT p.name,p.status,i.uid,s.head IS NOT NULL,b.body,
+        "SELECT p.name,p.status,i.uid,s.head,b.body,
         p.leader_id, EXISTS(SELECT 1 FROM project_members m WHERE m.project_name=p.name)
         FROM projects p JOIN project_instances i ON p.name=i.project
         LEFT JOIN snapshot_projects s ON s.uid=i.uid LEFT JOIN work_boards b ON b.project=p.name
@@ -302,7 +310,8 @@ fn projects(
         let project: String = r.get(0)?;
         let status: String = r.get(1)?;
         let uid: String = r.get(2)?;
-        let snapshot: bool = r.get(3)?;
+        let head: Option<String> = r.get(3)?;
+        let snapshot = head.is_some();
         let mut board: Board = r
             .get::<_, Option<String>>(4)?
             .map(decode)
@@ -310,6 +319,7 @@ fn projects(
             .unwrap_or_default();
         if !board.enabled {
             board.leader = r.get(5)?;
+            board.seats = seats.remove(&project).unwrap_or_default();
         }
         if target == Some(&project) {
             selected = json!({"project":project,"instance":uid,"version":board.version,"status":status,
@@ -334,6 +344,9 @@ fn projects(
                     board.appointments.get(id).map_or("", String::as_str)
                 ));
             }
+        }
+        if !board.orders.is_empty() {
+            board.hydrate_orders(db, &project, head.as_deref())?;
         }
         for order in &board.orders {
             if matches!(order.state.as_str(), "ACCEPTED" | "CANCELLED" | "RUNNING") {
@@ -430,9 +443,9 @@ pub(in crate::store) fn snapshot(
     let now = now_ms();
     let mut loads = Loads::new();
     let mut evidence = Evidence::load(db, installed)?;
-    residents(db, &mut loads, &mut evidence)?;
+    let seats = residents(db, &mut loads, &mut evidence)?;
     pending(db, &mut loads)?;
-    let target = projects(db, project, &mut loads, &mut evidence)?;
+    let target = projects(db, project, seats, &mut loads, &mut evidence)?;
     if req
         .get("expected_instance")
         .is_some_and(|v| v != &target["instance"])

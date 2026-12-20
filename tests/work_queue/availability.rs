@@ -168,3 +168,20 @@ fn availability_separates_host_requirements_from_workload_and_rejects_stale_quer
     write(&mut s, "a", goal());
     assert!(s.execute_control(ControlCommand::People(json!({"action":"availability","project":"a","expected_observation":target["observation"]}))).is_err());
 }
+
+#[test]
+fn availability_counts_runnable_resident_work() {
+    let f = Fixture::new();
+    let mut s = f.open();
+    write(&mut s, "demo", goal());
+    // A resident appointment can postdate the last saved work board.
+    f.db()
+        .execute(
+            "UPDATE work_boards SET body=json_set(body,'$.seats',json('{}')) WHERE project='demo'",
+            [],
+        )
+        .unwrap();
+    let screen = people(&mut s);
+    assert_eq!(person(&screen, "1")["queued"], 1);
+    assert_eq!(person(&screen, "1")["blocked"], 0);
+}

@@ -1032,6 +1032,9 @@ fn snapshot_missing_accepted_input_blocks_only_that_order() {
     let third = write(&mut s, "a", goal())["id"].clone();
     let blocked = user(&mut s, "a", json!({"action":"list"}));
     assert_eq!(blocked["orders"][1]["state"], "LOCKED");
+    let screen = availability::people(&mut s);
+    assert_eq!(availability::person(&screen, "1")["blocked"], 1);
+    assert_eq!(availability::person(&screen, "1")["queued"], 1);
     assert_eq!(internal(&mut s, W::Next)["order_id"], third);
     assert!(
         db.query_row(

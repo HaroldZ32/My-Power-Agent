@@ -289,18 +289,25 @@ impl Board {
                 .collect();
         }
         board.hydrate_runtimes(db, &project.name)?;
-        for o in &mut board.orders {
+        board.hydrate_orders(db, &project.name, project.snapshot_id.as_deref())?;
+        Ok(board)
+    }
+
+    // Derived blockers are deliberately absent from the serialized board.
+    // All readers must use the current appointments and the same checks.
+    fn hydrate_orders(&mut self, db: &Connection, project: &str, head: Option<&str>) -> Result<()> {
+        for o in &mut self.orders {
             if o.verifying.is_some() && !matches!(o.state.as_str(), "CANCELLED" | "ACCEPTED") {
-                o.verification_blocked = issue::verification(db, &project.name, o)?.is_none();
+                o.verification_blocked = issue::verification(db, project, o)?.is_none();
             }
             if o.parent.is_none() && !matches!(o.state.as_str(), "ACCEPTED" | "CANCELLED") {
-                o.owner = board.leader.clone().unwrap_or_default();
+                o.owner = self.leader.clone().unwrap_or_default();
             }
         }
-        if project.snapshot_id.is_some() {
-            runs::hydrate(db, project, &mut board)?;
+        if let Some(head) = head {
+            runs::hydrate(db, project, head, self)?;
         }
-        Ok(board)
+        Ok(())
     }
 
     pub(super) fn on_status(db: &Connection, p: &ProjectRecord) -> Result<()> {
