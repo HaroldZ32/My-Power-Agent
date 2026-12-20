@@ -376,6 +376,21 @@ impl Store {
         let device = token
             .map(|d| Device::load(&tx, d, project.as_deref()))
             .transpose()?;
+        if matches!(
+            req["action"].as_str(),
+            Some("preview" | "progress" | "private")
+        ) || req.get("review_id").is_some() && req["action"] == "send"
+        {
+            if device.is_some() {
+                return deny();
+            }
+            if !req["expected_instance"].is_string()
+                || (matches!(req["action"].as_str(), Some("preview" | "send"))
+                    && !req["expected_policy_version"].is_u64())
+            {
+                return invalid("missing_action_scope");
+            }
+        }
         if req["action"]
             .as_str()
             .is_some_and(|a| a.starts_with("meeting."))
@@ -495,7 +510,7 @@ impl Store {
                     names.extend(["meetings.v1", "meetings.events.v1", "meetings.search.v1"]);
                 }
                 if device.is_none() {
-                    names.push("director.proposals");
+                    names.extend(["director.proposals", "secretary.cards.v1"]);
                 }
                 let available = if let Some(scope) = uid.as_deref() {
                     tx.query_row(
@@ -524,6 +539,32 @@ impl Store {
                     json!({"capabilities":names,"project":project,"instance":uid,
                     "permissions":permissions,"expires_ms":expires,"device":device.is_some(),"delivery_confirmation":confirm}),
                 )
+            }
+            "private" => {
+                // Store this local-only note through the existing private chat path.
+                req["action"] = json!("chat");
+                req["use_host"] = json!(false);
+                Self::secretary_tx(&tx, &req)?
+            }
+            "progress" => ControlOutcome::plain(cards::progress(&tx, field(&req, "project")?, "")?),
+            "preview" => {
+                let service = Service::load(&tx)?;
+                let result = match service.prepare(&tx, &req) {
+                    Ok(mut plan) if plan["pending"].is_array() => {
+                        cards::review(&tx, &req, &mut plan)?
+                    }
+                    Ok(view) => view,
+                    Err(err)
+                        if matches!(
+                            err.code(),
+                            "secretary_authority_changed" | "secretary_action_not_granted"
+                        ) =>
+                    {
+                        json!({"project":req["project"],"status":"needs_access","reason":err.code(),"summary":"请先核对本项目的秘书权限。原任务保留在输入框。"})
+                    }
+                    Err(err) => return Err(err),
+                };
+                ControlOutcome::plain(result)
             }
             "messages" => {
                 req["_delivery_read"] = json!(device

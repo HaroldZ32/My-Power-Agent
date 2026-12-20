@@ -52,6 +52,7 @@ impl App {
         self.timeline(f, activity);
         let mode = match draft.action() {
             Action::ModelChat => tr("Send to model · charges may apply", "发送给模型 · 可能计费"),
+            Action::Private => tr("Local only · no model", "仅本机 · 不调用模型"),
             Action::Chat => tr("Shared message · no model", "共享原话 · 不调用模型"),
             Action::Track => tr("Track a shared matter", "共享待办"),
             _ => tr("Secretary · review before sending", "秘书 · 发送前核对"),
@@ -204,6 +205,17 @@ impl App {
                 ))
                 .lines,
             );
+        }
+        // Only one live projection per goal. Historical messages remain immutable.
+        let mut goals = items(&self.data["progress"]["cards"])
+            .iter()
+            .filter(|v| v["parent"].is_null())
+            .collect::<Vec<_>>();
+        goals.sort_by_key(|v| v["updated_ms"].as_i64());
+        for goal in goals.iter().rev().take(3).rev() {
+            let detail = conversation::cards::progress(goal);
+            lines.push(Line::from(visible(text(&goal["outcome"]))).fg(ACCENT));
+            lines.extend(Text::from(visible(&detail)).lines);
         }
         if !self.composer.live.is_empty() {
             lines.push(Line::from(tr("Secretary · generating", "秘书 · 生成中")).fg(ACCENT));

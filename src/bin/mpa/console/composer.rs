@@ -55,7 +55,7 @@ impl Draft {
 
     pub fn sent(&mut self, action: Action, value: &str) {
         if action == self.action() && self.editor.text.trim() == value {
-            if self.history.front().is_none_or(|t| t != value) {
+            if action != Action::Private && self.history.front().is_none_or(|t| t != value) {
                 self.history.push_front(value.to_owned());
                 self.history.truncate(50);
             }
@@ -146,7 +146,9 @@ impl App {
             }
             if let Some(seats) = self.data["board"]["seats"].as_object() {
                 for (id, seat) in seats {
-                    let name = text(&seat["display_name"]);
+                    let name = self.data["board"]["display_names"][id]
+                        .as_str()
+                        .unwrap_or_else(|| text(&seat["display_name"]));
                     if !name.is_empty() {
                         names.insert(id.clone(), name.to_owned());
                     } else {
@@ -177,7 +179,12 @@ impl App {
             }
             add("project", Op::Talk(Action::Projects));
             add("new", Op::Add);
-            add("status", Op::Refresh);
+            if self.data["cards_supported"] == true {
+                add("private", Op::Talk(Action::Private));
+                add("status", Op::Preview);
+            } else {
+                add("status", Op::Refresh);
+            }
             add("write", Op::Talk(Action::Write));
             add("chat", Op::Talk(Action::Chat));
             add("ask", Op::Talk(Action::ModelChat));
@@ -227,7 +234,11 @@ impl App {
                             self.composer.draft.editor.insert(&format!("@{id} "))
                         }
                         Choice::Perform(Op::Talk(
-                            a @ (Action::Write | Action::Chat | Action::ModelChat | Action::Track),
+                            a @ (Action::Write
+                            | Action::Chat
+                            | Action::Private
+                            | Action::ModelChat
+                            | Action::Track),
                         )) => {
                             self.composer.draft.mode = Some(a);
                         }
@@ -291,6 +302,8 @@ impl App {
                     let mut projects = (0..self.projects.len()).map(Op::Open).collect::<Vec<_>>();
                     projects.push(Op::Add);
                     self.dialog = Some(Dialog::Pick(projects, 0));
+                } else if action == Action::Write && self.data["cards_supported"] == true {
+                    return Some((Op::Preview, value));
                 } else if action.hosted() && !self.room.status["policy"]["secretary"].is_object() {
                     return self.begin(Op::Talk(action));
                 } else {
@@ -355,6 +368,21 @@ mod tests {
 
     fn press(app: &mut App, code: KeyCode) {
         assert!(app.key(KeyEvent::new(code, KeyModifiers::NONE)).is_none());
+    }
+
+    #[test]
+    fn reviewed_write_goes_to_the_server_and_display_names_are_from_the_board() {
+        let mut app = app();
+        app.data["cards_supported"] = json!(true);
+        app.data["board"]["display_names"] = json!({"42":"New Name","53":"Other Name"});
+        press(&mut app, Char('@'));
+        app.paste("New Name");
+        assert_eq!(app.composer.menu.as_ref().unwrap().matches().len(), 1);
+        press(&mut app, Esc);
+        app.paste("补上登录测试");
+        let pending = app.key(KeyEvent::new(Enter, KeyModifiers::NONE));
+        assert!(pending.is_some() && app.dialog.is_none());
+        assert_eq!(app.composer.draft.editor.text, "补上登录测试");
     }
 
     #[test]

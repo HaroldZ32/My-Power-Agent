@@ -545,7 +545,10 @@ impl App {
             Dialog::Confirm(
                 Op::Promote
                     | Op::Talk(
-                        Action::DecideDelivery(_) | Action::SaveTargets | Action::Meeting(_)
+                        Action::Write
+                            | Action::DecideDelivery(_)
+                            | Action::SaveTargets
+                            | Action::Meeting(_)
                     ),
                 _
             )
@@ -682,6 +685,19 @@ impl App {
                 };
                 let preview = if let Op::Talk(a) = op {
                     format!("{warning}\n\n{}", self.review_text(*a, value))
+                } else if *op == Op::Start {
+                    let queued = items(&self.data["board"]["orders"])
+                        .iter()
+                        .filter(|o| o["state"] == "READY")
+                        .count();
+                    format!(
+                        "{warning}\n{} · {queued} {}",
+                        self.project,
+                        tr(
+                            "ready. Applies to the entire project queue.",
+                            "张已就绪。影响整个项目队列。"
+                        )
+                    )
                 } else if let Op::Join(h) = op {
                     format!(
                         "{warning}\n\n{}",
