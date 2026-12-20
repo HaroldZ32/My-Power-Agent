@@ -4,6 +4,7 @@
 use super::*;
 mod advice;
 mod intake_link;
+mod recommend;
 pub(super) use advice::check_dispatch;
 
 pub(in crate::store) fn initialize_staffing(db: &mut Connection) -> rusqlite::Result<()> {
@@ -136,7 +137,11 @@ impl Review<'_> {
     }
 
     fn team(&self, b: &mut Board, plan: &Value) -> Result<Value> {
-        fields(plan, &["kind", "leader", "add", "template", "need_id"])?;
+        fields(
+            plan,
+            &["kind", "leader", "add", "template", "need_id", "budget"],
+        )?;
+        let budget = recommend::Budget::parse(plan)?;
         let mut team = self.roster(b)?;
         let original = b.leader.clone();
         let mut leader = plan
@@ -224,6 +229,9 @@ impl Review<'_> {
             }
             item["role"] = json!(role);
             let binding = b.join_runtime(self.tx, self.p, &item)?;
+            if let Some(budget) = &budget {
+                budget.check(&binding["runtime"])?;
+            }
             let mut member = candidate(row);
             member["role"] = json!(role);
             member["on_team"] = json!(false);
@@ -241,9 +249,11 @@ impl Review<'_> {
                 }
             }
         }
-        Ok(
-            json!({"kind":"team","initialize":initialize,"leader":leader,"team":team,"ready":ready(&team),"added":added}),
-        )
+        let mut effect = json!({"kind":"team","initialize":initialize,"leader":leader,"team":team,"ready":ready(&team),"added":added});
+        if budget.is_some() {
+            effect["budget"] = plan["budget"].clone();
+        }
+        Ok(effect)
     }
 
     fn goal(&self, b: &Board, plan: &Value) -> Result<Value> {
@@ -366,7 +376,7 @@ pub(super) fn handle(tx: &Transaction<'_>, service: &Service, r: &Value) -> Resu
             return Err(Error::NotFound("staffing_receipt_not_found".into()));
         }
     }
-    if !matches!(step, "preview" | "apply" | "list") {
+    if !matches!(step, "preview" | "apply" | "list" | "recommend") {
         return invalid("invalid_staffing_step");
     }
     if p.status != "active" || !p.members.is_empty() {
@@ -390,6 +400,12 @@ pub(super) fn handle(tx: &Transaction<'_>, service: &Service, r: &Value) -> Resu
         )?,
     };
     let linked = intake_link::read(tx, input, &p, &uid, service)?;
+    if step == "recommend" {
+        if linked.is_some() && input["plan"].get("need_id").is_some() {
+            return invalid("invalid_staffing_need_plan");
+        }
+        return Ok(ControlOutcome::plain(review.recommend(&b, &input["plan"])?));
+    }
     if step == "list" {
         let mut list = review.list(&b)?;
         if let Some(d) = &linked {
