@@ -291,22 +291,6 @@ impl LlmClient {
             Err(e) => ModelDiscovery::failed(target, e.code, e.detail),
         }
     }
-    fn probe_body(cfg: &LlmConfig) -> Value {
-        let mut body = Self::chat_body(
-            cfg,
-            "You are a connectivity probe. Reply with exactly: OK",
-            "Ping",
-            None,
-        );
-        // This option is specific to DeepSeek's official chat endpoint.
-        if matches!(
-            cfg.base_url.trim_end_matches('/'),
-            "https://api.deepseek.com" | "https://api.deepseek.com/v1"
-        ) {
-            body["thinking"] = json!({"type":"disabled"});
-        }
-        body
-    }
 
     pub async fn test_llm(&self, cfg: &LlmConfig) -> ConnectivityTestResult {
         let started = Instant::now();
@@ -314,7 +298,12 @@ impl LlmClient {
         probe.timeout_ms = probe.timeout_ms.min(PROBE_TIMEOUT_MS);
         let mut evidence = json!({"max_tokens":cfg.max_tokens});
         let result = self
-            .chat_response(&probe, Self::probe_body(&probe))
+            .chat_response(
+                &probe,
+                "You are a connectivity probe. Reply with exactly: OK",
+                "Ping",
+                None,
+            )
             .await
             .and_then(|response| {
                 // Never return untrusted strings, provider bodies or generated text.
@@ -343,13 +332,8 @@ impl LlmClient {
                 evidence["nonempty_text"] = true.into();
                 Ok(("Received non-empty chat text.".into(), Value::Null))
             });
-        let mut row = ConnectivityTestResult::finish(
-            "llm",
-            &cfg.model,
-            &format!("{}/chat/completions", cfg.base_url.trim_end_matches('/')),
-            started,
-            result,
-        );
+        let mut row =
+            ConnectivityTestResult::finish("llm", &cfg.model, &cfg.endpoint(), started, result);
         row.evidence = evidence;
         row
     }
@@ -383,45 +367,5 @@ impl LlmClient {
                 )
             });
         ConnectivityTestResult::finish("rerank", &cfg.model, &cfg.endpoint(), started, result)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn thinking_switch_is_limited_to_official_deepseek_probes() {
-        let mut cfg = LlmConfig {
-            base_url: "https://api.deepseek.com/v1/".into(),
-            max_tokens: 393216,
-            ..Default::default()
-        };
-        let body = LlmClient::probe_body(&cfg);
-        assert_eq!(body["thinking"]["type"], "disabled");
-        assert_eq!(body["max_tokens"], 393216);
-        assert!(LlmClient::chat_body(&cfg, "system", "user", None)
-            .get("thinking")
-            .is_none());
-        cfg.base_url = "https://api.deepseek.com.example/v1".into();
-        assert!(LlmClient::probe_body(&cfg).get("thinking").is_none());
-    }
-
-    #[test]
-    fn siliconflow_rerank_uses_one_operation_suffix() {
-        let base = "https://api.siliconflow.cn/v1";
-        for suffix in ["", "/", "/rerank", "/rerank/"] {
-            let cfg = RerankConfig {
-                base_url: format!("{base}{suffix}"),
-                ..Default::default()
-            };
-            assert_eq!(cfg.base(), base);
-            assert_eq!(cfg.endpoint(), format!("{base}/rerank"));
-        }
-        let private = RerankConfig {
-            base_url: "https://gateway.example/v1/rerank".into(),
-            ..Default::default()
-        };
-        assert_eq!(private.base(), private.base_url);
     }
 }

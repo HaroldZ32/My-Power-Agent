@@ -308,7 +308,9 @@ My-Power-Agent `0.2.0` 打通了从项目接管、隔离验证、外部交付到
 守护进程参考 [MemTensor/MemOS](https://github.com/MemTensor/MemOS) 实现分层记忆，运行 **`mpa memory`** 打开配置与浏览界面（方向键选择，`Enter` 修改，`t` 连通性测试，`s` 保存热加载，`q` 退出），也可用 `mpa memory status` 查看工单模型调用计数、`mpa memory test` 测试已启用服务（模型默认关闭，测试可能产生费用）。
 
 > [!NOTE]
-> 请先选定服务地址再填写密钥（切换地址会清除未保存密钥）；填写最终服务地址（不含末尾 `/embeddings` 或 `/rerank`），请求不跟随重定向。
+> 可填写基础地址或对应的完整接口地址（以 `/chat/completions`、`/embeddings` 或 `/rerank` 结尾）。请先选定地址再填写密钥，切换地址会清除未保存密钥。请求不跟随重定向。
+
+LLM 测试和正式调用共用请求参数。`LLM Max Output Tokens` 控制单次输出上限，输入上下文窗口由模型决定。默认沿用模型的推理设置。若服务支持自定义参数，可在 `LLM Extra JSON` 中填写 JSON 对象。按 `x` 清空，按 `s` 保存。更换服务商、地址或模型会清除原有扩展参数。
 
 ### 记忆目录优先级与物理隔离布局
 

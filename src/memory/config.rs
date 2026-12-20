@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
@@ -152,6 +153,32 @@ pub struct StorageConfig {
     pub data_dir: String,
 }
 
+/// Interpret only the exact operation suffix of this slot. Keep the original
+/// configured address for credential comparisons and all gateway path prefixes.
+pub(crate) struct ApiOperation(&'static str);
+
+impl ApiOperation {
+    pub(crate) const CHAT: Self = Self("/chat/completions");
+    pub(crate) const EMBED: Self = Self("/embeddings");
+    pub(crate) const RERANK: Self = Self("/rerank");
+
+    pub(crate) fn base<'a>(&self, configured: &'a str) -> &'a str {
+        let address = configured.trim_end_matches('/');
+        address
+            .strip_suffix(self.0)
+            .filter(|_| {
+                reqwest::Url::parse(address).is_ok_and(|u| {
+                    u.query().is_none() && u.fragment().is_none() && u.path().ends_with(self.0)
+                })
+            })
+            .unwrap_or(address)
+    }
+
+    fn endpoint(&self, configured: &str) -> String {
+        format!("{}{}", self.base(configured), self.0)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct LlmConfig {
@@ -162,7 +189,54 @@ pub struct LlmConfig {
     pub model: String,
     pub temperature: f32,
     pub max_tokens: u32,
+    #[serde(skip_serializing_if = "Map::is_empty")]
+    pub extra_body: Map<String, Value>,
     pub timeout_ms: u64,
+}
+
+impl LlmConfig {
+    pub(crate) fn endpoint(&self) -> String {
+        ApiOperation::CHAT.endpoint(&self.base_url)
+    }
+
+    fn validate_extra_body(&self) -> Result<(), String> {
+        if self.extra_body.is_empty() {
+            return Ok(());
+        }
+        if self.extra_body.keys().any(|key| {
+            key.trim().is_empty()
+                || key.chars().any(char::is_control)
+                || matches!(
+                    key.trim().to_ascii_lowercase().as_str(),
+                    "model"
+                        | "messages"
+                        | "temperature"
+                        | "max_tokens"
+                        | "max_completion_tokens"
+                        | "stream"
+                        | "stream_options"
+                        | "n"
+                        | "tools"
+                        | "tool_choice"
+                        | "functions"
+                        | "function_call"
+                        | "api_key"
+                        | "authorization"
+                        | "base_url"
+                        | "headers"
+                )
+        }) {
+            return Err("llm.extra_body contains an invalid or reserved parameter".into());
+        }
+        let body = serde_json::to_string(&self.extra_body).map_err(|_| "Invalid llm.extra_body")?;
+        if body.len() > 8192 {
+            return Err("llm.extra_body exceeds 8192 bytes".into());
+        }
+        if !self.api_key.trim().is_empty() && body.contains(self.api_key.trim()) {
+            return Err("Keep the API key in its own field.".into());
+        }
+        Ok(())
+    }
 }
 
 impl Default for LlmConfig {
@@ -175,6 +249,7 @@ impl Default for LlmConfig {
             model: "gpt-4o-mini".into(),
             temperature: 0.2,
             max_tokens: 2048,
+            extra_body: Map::new(),
             timeout_ms: 30_000,
         }
     }
@@ -195,7 +270,7 @@ pub struct EmbeddingConfig {
 
 impl EmbeddingConfig {
     pub(crate) fn endpoint(&self) -> String {
-        format!("{}/embeddings", self.base_url.trim_end_matches('/'))
+        ApiOperation::EMBED.endpoint(&self.base_url)
     }
 
     // Keys, timeouts and the enabled flag do not identify the vector space.
@@ -240,17 +315,8 @@ pub struct RerankConfig {
 }
 
 impl RerankConfig {
-    // Also accept SiliconFlow's published operation URL in existing configs.
-    // Never move a private gateway's credential to a parent path.
-    pub(crate) fn base(&self) -> &str {
-        match self.base_url.trim_end_matches('/') {
-            "https://api.siliconflow.cn/v1/rerank" => "https://api.siliconflow.cn/v1",
-            base => base,
-        }
-    }
-
     pub(crate) fn endpoint(&self) -> String {
-        format!("{}/rerank", self.base())
+        ApiOperation::RERANK.endpoint(&self.base_url)
     }
 }
 
@@ -349,6 +415,8 @@ pub struct MaskedStorageConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct MaskedLlmConfig {
+    #[serde(default)]
+    pub extra_body_set: bool,
     pub enabled: bool,
     pub provider: String,
     pub base_url: String,
@@ -394,6 +462,8 @@ pub struct StorageConfigUpdate {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct LlmConfigUpdate {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extra_body: Option<Map<String, Value>>,
     pub enabled: Option<bool>,
     pub provider: Option<String>,
     pub base_url: Option<String>,
@@ -522,7 +592,11 @@ impl MemoryConfig {
     pub fn masked(&self, cli_override: Option<&Path>) -> MaskedMemoryConfig {
         let (resolved, overridden) = self.resolve_data_dir(cli_override);
         MaskedMemoryConfig {
-            capabilities: vec!["model_discovery".into(), "single_model_probe".into()],
+            capabilities: vec![
+                "model_discovery".into(),
+                "single_model_probe".into(),
+                "llm_extra_body".into(),
+            ],
             storage: MaskedStorageConfig {
                 data_dir: self.storage.data_dir.clone(),
                 resolved_data_dir: resolved.display().to_string(),
@@ -537,6 +611,7 @@ impl MemoryConfig {
                 model: self.llm.model.clone(),
                 temperature: self.llm.temperature,
                 max_tokens: self.llm.max_tokens,
+                extra_body_set: !self.llm.extra_body.is_empty(),
                 timeout_ms: self.llm.timeout_ms,
             },
             embedding: MaskedEmbeddingConfig {
@@ -592,6 +667,14 @@ impl MemoryConfig {
             );
             if let Some(v) = &llm.model {
                 next.llm.model = v.trim().to_owned();
+            }
+            if let Some(params) = &llm.extra_body {
+                next.llm.extra_body.clone_from(params);
+            } else if next.llm.base_url != self.llm.base_url
+                || next.llm.model != self.llm.model
+                || next.llm.provider != self.llm.provider
+            {
+                next.llm.extra_body.clear();
             }
             if let Some(v) = llm.temperature {
                 next.llm.temperature = v;
@@ -763,6 +846,7 @@ impl MemoryConfig {
 
     pub(super) fn validate_llm(&self, require_model: bool) -> Result<(), String> {
         validate_url("llm.base_url", &self.llm.base_url, require_model)?;
+        self.llm.validate_extra_body()?;
         if require_model && self.llm.model.trim().is_empty() {
             return Err("llm.model must not be empty when llm is enabled".into());
         }
@@ -891,6 +975,34 @@ fn validate_url(field: &str, url: &str, required: bool) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::{validate_agent_id_segment, validate_ai_agent_id, MemoryConfig};
+
+    #[test]
+    fn operation_suffixes_are_path_segments_not_hostnames_or_partial_matches() {
+        use super::ApiOperation;
+        for op in [
+            ApiOperation::CHAT,
+            ApiOperation::EMBED,
+            ApiOperation::RERANK,
+        ] {
+            let prefix = "https://example.net/teams/demo/api/v2";
+            let full = op.endpoint(prefix);
+            assert_eq!(op.base(&format!("{full}/")), prefix);
+            assert_eq!(op.endpoint(&full), full);
+            assert_eq!(op.base(&format!("{full}-proxy")), format!("{full}-proxy"));
+        }
+        assert_eq!(
+            ApiOperation::RERANK.base("https://rerank/"),
+            "https://rerank"
+        );
+        assert_eq!(
+            ApiOperation::CHAT.base("https://chat/completions"),
+            "https://chat/completions"
+        );
+        assert_eq!(
+            ApiOperation::EMBED.base("https://example.net/custom/rerank"),
+            "https://example.net/custom/rerank"
+        );
+    }
 
     #[test]
     fn work_provider_keys_are_scoped_to_the_configured_endpoint() {

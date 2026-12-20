@@ -127,30 +127,28 @@ impl LlmClient {
                 "LLM API is disabled; configure and enable it via agent-memory-tui or PUT /api/v1/config".into(),
             ));
         }
-        let body = Self::chat_body(cfg, system_prompt, user_prompt, max_tokens_override);
-        let response = self.chat_response(cfg, body).await?;
+        let response = self
+            .chat_response(cfg, system_prompt, user_prompt, max_tokens_override)
+            .await?;
         Ok(Self::chat_text(&response)?.to_owned())
     }
 
-    fn chat_body(
+    async fn chat_response(
+        &self,
         cfg: &LlmConfig,
         system_prompt: &str,
         user_prompt: &str,
         max_tokens_override: Option<u32>,
-    ) -> Value {
-        json!({
-            "model": cfg.model,
-            "temperature": cfg.temperature,
-            "max_tokens": max_tokens_override.unwrap_or(cfg.max_tokens),
-            "messages": [
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_prompt}
-            ]
-        })
-    }
-
-    async fn chat_response(&self, cfg: &LlmConfig, body: Value) -> ProviderResult<Value> {
-        let endpoint = format!("{}/chat/completions", cfg.base_url.trim_end_matches('/'));
+    ) -> ProviderResult<Value> {
+        let mut body = Value::Object(cfg.extra_body.clone());
+        body["model"] = json!(cfg.model);
+        body["temperature"] = json!(cfg.temperature);
+        body["max_tokens"] = json!(max_tokens_override.unwrap_or(cfg.max_tokens));
+        body["messages"] = json!([
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt}
+        ]);
+        let endpoint = cfg.endpoint();
         let mut req = self
             .http
             .post(&endpoint)

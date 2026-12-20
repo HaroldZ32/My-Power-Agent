@@ -89,17 +89,33 @@ See [embedding maintenance](#embedding-maintenance) before changing models.
 
 The LLM output setting `llm.max_tokens` applies to probes, feedback,
 deduplication and memory generation. Set at least 64 tokens and stay within
-the provider's output limit. Large values can increase cost. The synthetic
-ping disables thinking at the official DeepSeek endpoint only. Normal calls
-keep the model's default behavior. A truncated reply (`length`) and reasoning
+the provider's output limit. This setting is separate from the input context
+window. Large values can increase cost. The synthetic ping uses the same
+request settings as normal chat, including the model's default reasoning
+behavior unless explicitly overridden. A truncated reply (`length`) and reasoning
 without final text (`reasoning_only`) are reported separately. LLM evidence
 includes the requested output limit, recognized finish reasons and numeric
 token counts when available.
 
-For SiliconFlow reranking, set the base URL to `https://api.siliconflow.cn/v1`.
-The official full URL ending in `/v1/rerank` is also accepted for existing
-settings. Both use `/v1/models` for discovery and `/v1/rerank` for scoring.
-Private gateways retain the exact configured base path.
+Each service accepts a base URL or its full operation URL. Discovery removes
+the matching `/chat/completions`, `/embeddings` or `/rerank` suffix and appends
+`/models`. For example, `https://example.org/team/v1/rerank` in the rerank
+slot uses `https://example.org/team/v1/models` for discovery. The gateway
+prefix stays intact.
+
+If `config.capabilities` includes `llm_extra_body`, use **LLM Extra JSON** in
+`mpa memory` or set `llm.extra_body` in an API update. Supply a JSON object
+such as `{"reasoning_effort":"low"}` only if the model supports it. Its fields
+go directly into chat and probe requests. Discovery sends none of them.
+The compact object can contain up to 8192 bytes. Core fields such as
+`model`, `messages`, `temperature`, `max_tokens`, streaming and tool controls
+are reserved. Keep credentials in the API key field.
+
+Omit the object to keep the saved settings for the same provider, address
+and model. Changing any of these resets the object unless you supply a new
+one. Use `{}` to clear it, or press `x` on the TUI field and `s` to save.
+The private configuration stores the object. The admin read API reports
+only `llm.extra_body_set`, and portable backups exclude the object.
 
 Check `config.capabilities` for `model_discovery` and `single_model_probe`.
 An older service still supports manual entry and its original enabled test.

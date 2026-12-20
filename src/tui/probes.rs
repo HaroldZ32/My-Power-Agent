@@ -1,6 +1,7 @@
 //! A slot owns the outstanding requests for exactly one draft. Dropping its
 //! JoinSets aborts requests and discards already completed but unread replies.
 use super::*;
+use crate::memory::config::ApiOperation;
 use crate::memory::llm::{ModelCandidate, ModelDiscovery};
 use crate::memory::service::ConfigTestResponse;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -44,7 +45,7 @@ impl ConfigField {
         use ConfigField::*;
         Some(match self {
             LlmProvider | LlmEnabled | LlmApiKey | LlmBaseUrl | LlmTemperature | LlmMaxTokens
-            | LlmTimeoutMs | LlmModel => Llm,
+            | LlmTimeoutMs | LlmModel | LlmExtraBody => Llm,
             EmbProvider | EmbEnabled | EmbApiKey | EmbBaseUrl | EmbDimensions | EmbTimeoutMs
             | EmbRevision | EmbModel | WorkEmbedding => Embedding,
             RankEnabled | RankBaseUrl | RankApiKey | RankModel | RankTimeoutMs => Rerank,
@@ -100,6 +101,12 @@ impl ConfigForm {
                             .parse()
                             .map_err(|_| "Invalid LLM max tokens.")?,
                     );
+                    if !self.llm_extra_input.trim().is_empty() {
+                        update.extra_body = Some(
+                            serde_json::from_str(&self.llm_extra_input)
+                                .map_err(|_| "LLM Extra JSON must be a JSON object.")?,
+                        );
+                    }
                     update.enabled = Some(self.llm_enabled);
                     update.provider = Some(self.llm_provider.clone());
                     update.model = Some(self.llm_model.clone());
@@ -174,10 +181,16 @@ impl ConfigForm {
         if base.is_empty() {
             return false;
         }
+        let base = match target {
+            Llm => ApiOperation::CHAT,
+            Embedding => ApiOperation::EMBED,
+            Rerank => ApiOperation::RERANK,
+        }
+        .base(base);
         let needs_key = self
             .presets
             .iter()
-            .any(|p| p.requires_api_key && p.base_url == base.trim_end_matches('/'));
+            .any(|p| p.requires_api_key && p.base_url == base);
         !needs_key || !input.trim().is_empty() || (stored && !clear)
     }
 }
@@ -344,7 +357,7 @@ impl Picker {
 }
 
 impl App {
-    fn supports(&self, cap: &str) -> bool {
+    pub(super) fn supports(&self, cap: &str) -> bool {
         self.config_form.capabilities.iter().any(|c| c == cap)
     }
 
@@ -643,6 +656,60 @@ mod tests {
         atomic::{AtomicUsize, Ordering},
         Arc,
     };
+
+    #[test]
+    fn extra_options_belong_only_to_the_selected_chat_model() {
+        let mut cfg = MemoryConfig::default();
+        cfg.llm.extra_body.insert("variant".into(), json!("hidden"));
+        let mut f = ConfigForm::from_masked(&cfg.masked(None));
+        let field = ConfigField::LlmExtraBody;
+        assert!(f.display_value(field).contains("stored"));
+        assert!(f
+            .draft(Llm, false)
+            .unwrap()
+            .llm
+            .unwrap()
+            .extra_body
+            .is_none());
+        f.set_value(field, "not-json".into());
+        assert!(f.draft(Llm, false).is_err());
+        assert!(f
+            .draft(Llm, true)
+            .unwrap()
+            .llm
+            .unwrap()
+            .extra_body
+            .is_none());
+        f.set_value(field, r#"{"reasoning_effort":"low"}"#.into());
+        assert_eq!(
+            f.draft(Llm, false)
+                .unwrap()
+                .llm
+                .unwrap()
+                .extra_body
+                .unwrap()["reasoning_effort"],
+            "low"
+        );
+        f.set_value(ConfigField::LlmModel, "another".into());
+        assert!(f
+            .draft(Llm, false)
+            .unwrap()
+            .llm
+            .unwrap()
+            .extra_body
+            .unwrap()
+            .is_empty());
+        f.set_value(field, r#"{"flag":true}"#.into());
+        f.set_value(ConfigField::LlmBaseUrl, "https://other.example/v1".into());
+        assert!(f
+            .draft(Llm, false)
+            .unwrap()
+            .llm
+            .unwrap()
+            .extra_body
+            .unwrap()
+            .is_empty());
+    }
 
     #[test]
     fn only_the_selected_draft_is_parsed_and_sent() {

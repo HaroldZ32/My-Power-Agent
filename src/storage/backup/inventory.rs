@@ -62,6 +62,10 @@ impl Facts {
         }
         let mut cfg: MemoryConfig = serde_json::from_reader(file)?;
         cfg.validate()?;
+        if !cfg.llm.extra_body.is_empty() {
+            self.rebind.insert("llm".into());
+            cfg.llm.extra_body.clear();
+        }
         for (name, key, url, on) in [
             (
                 "llm",
