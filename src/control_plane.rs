@@ -701,8 +701,17 @@ impl ControlPlaneHandle {
         let edits_seats = match &command {
             WorkCommand::User { request, .. } => matches!(
                 request["action"].as_str(),
-                Some("enable" | "join" | "leave" | "leader" | "runtime.set")
+                Some(
+                    "enable"
+                        | "join"
+                        | "leave"
+                        | "leader"
+                        | "runtime.set"
+                        | "runtime.batch"
+                        | "runtime.forget"
+                )
             ),
+            WorkCommand::Models { .. } => true,
             WorkCommand::Director { request, .. } => {
                 matches!(request["action"].as_str(), Some("appoint" | "dismiss"))
             }
@@ -712,6 +721,29 @@ impl ControlPlaneHandle {
             Some(self.lifecycle_lock.lock().await)
         } else {
             None
+        };
+        let command = match command {
+            WorkCommand::User { project, request }
+                if matches!(
+                    request["action"].as_str(),
+                    Some("runtime.preview" | "runtime.batch")
+                ) =>
+            {
+                use crate::orchestrator::{ensure_harness_binary_available, HarnessKind::*};
+                // Resolve executables outside the SQLite transaction. The store
+                // still checks replay before inspecting current availability.
+                let installed = [Codex, Dsh, Agy, Pi]
+                    .into_iter()
+                    .filter(|h| ensure_harness_binary_available(*h).is_ok())
+                    .map(|h| h.as_str())
+                    .collect();
+                WorkCommand::CheckedRuntime {
+                    project,
+                    request,
+                    installed,
+                }
+            }
+            other => other,
         };
         self.send_control(ControlCommand::Work(command)).await
     }
