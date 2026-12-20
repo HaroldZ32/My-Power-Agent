@@ -259,6 +259,32 @@ mpa_project work --name app '{"action":"runtime.set","agent":"72","harness":"pi"
 - 同一 Agent 在其他项目的设置保持原样。更换模型不会重派已验收成果，也不会打开已关闭的自动执行。显式报告不兼容的 ACP 版本或拒绝选择目标模型时，先查看工单诊断和 Run 记录，修正配置后再按原单重试。快照项目仍需满足[一次性工作区](snapshots.zh-CN.md#一次性工作区)的宿主要求。
 - 宿主的上下文和授权不会随 Run 重用。交接依据是已保存的工单、版本、依赖和可见的项目知识。查看[秘书持续服务与工程升级恢复](continuity.zh-CN.md#工程如何跨版本接续)了解宿主丢失时的处理方法。
 
+### 模型实例和团队批次
+
+在本机打开 `mpa`，从配置页选择项目和「实例与批量配置」。[键盘操作](conversation.zh-CN.md#实例与批量配置)与以下命令共用本机 Unix 套接字。配对设备、HTTP 管理和 Agent 工具不能提交模型批次。配置团队使用的宿主模型与记忆设置相互独立。
+
+先用 `mpa models` 查询本机目录的 `version`、`profiles`、`defaults` 和 `capabilities`。以下命令对应 `POST /api/v1/models`，示例中的版本需按上一步的结果替换。只填写显示名、稳定 ID、宿主和模型标识。不要在名称或模型中填写登录材料、私有路径或服务地址。
+
+```sh
+mpa models '{"action":"create","profile_id":"daily","name":"日常","harness":"pi","model":"provider/model","version":0,"request_id":"daily-1"}'
+mpa models '{"action":"references","profile_id":"daily"}'
+mpa models '{"action":"default.set","harness":"pi","profile_id":"daily","revision":1,"version":1,"request_id":"default-1"}'
+```
+
+- `get` 和 `references` 可指定历史 `revision`。编辑用 `edit`，保留 ID 和宿主，带上当前修订、名称、模型、目录版本及新请求 ID。编辑产生新修订，已选的修订保持不变。核对引用后选择受影响的席位重新预览。重发同号同参请求可查原回执，同号改参会报冲突。
+- `disable`、`enable`、`delete` 都带上实例 ID、当前修订、目录版本及新请求 ID。停用会阻止选择和后续领取，已领取的 Run 保留原输入。删除前先解除当前、待生效、其他宿主偏好、默认值和建队模板引用。删除保留历史，ID 不复用。
+- 全局默认按宿主保存。项目默认在 `default.set` 加上 `project`、`expected_instance` 与 `role`（`leader` 或 `member`）。清除默认值时传 `"profile_id":null` 并去掉修订。查看项目 `list` 的 `runtime_defaults` 可核对建队来源。新席位省略模型时，先用项目角色默认，再用全局默认，最后用宿主默认。显式 `model:null` 直接使用宿主默认。已有席位的旧式 `join` 覆盖仍可清空模型。秘书模板可指定 `profile_id` 和 `revision`，或用 `inherit:true` 继承默认值。旧模板保留原选择。
+- 按需项目支持 `runtime.batch.v1`。从项目 `list` 取 `instance` 和看板 `version`，与目录版本分开使用。每个项目的批次单独预览、提交。下例需要相应宿主已安装且席位已存在。
+
+```sh
+mpa_project work --name app '{"action":"runtime.preview","expected_instance":"替换为项目实例","version":24,"changes":[{"agent":"71","profile_id":"daily","revision":1},{"agent":"72","harness":"dsh","model":null}]}'
+mpa_project work --name app '{"action":"runtime.batch","expected_instance":"替换为项目实例","version":24,"changes":[{"agent":"71","profile_id":"daily","revision":1},{"agent":"72","harness":"dsh","model":null}],"preview":"替换为预览返回的摘要","request_id":"apply-1"}'
+```
+
+`effects` 列出各席位的旧值、原待生效配置、目标、来源和 `after_run`。每批提交 1 至 256 个明确 ID，不接收角色通配符。名单、版本、预览内容或目标修订过期时整批拒绝。成功只推进一次看板版本。空闲席位立即生效，忙碌席位在指定 Run 收尾后切换。查看 `pending_after`、`runtime_errors` 和 `runtime_observations` 可核对延迟生效、无法启动的原因和最近一次报告。`run.history` 的 `claim.profile_id` 和 `claim.profile_revision` 固定领取时的选择，`claim.revision` 仍表示快照项目的正式版本。宿主没有报告时实际模型未知。
+
+只传 `agent` 和 `harness` 可恢复本次任职在这个项目对该宿主的选择，未选过则解析默认。加 `inherit:true` 可跳过历史偏好、重新解析默认。已绑定实例失效时需明确替换。改为 `{"agent":"72","cancel_pending":true}` 预览并撤回当前待生效项。已生效的设置用新批次恢复。清除未使用的宿主偏好可用 `runtime.forget`，传 `agent`、`harness`、`expected_instance`、看板 `version` 和新 `request_id`。离任会清除个人的项目偏好。
+
 ### 重建一名成员的工作记忆
 
 换向量服务或模型时，旧记录仍可用关键词检索。同一地址下的同名模型换版，先调高 `embedding.space_revision`。默认关闭工作向量服务。只有目标服务可以接收过滤后的工单结果和查询时，才同时打开 `embedding.enabled` 和 `consolidation.work_embedding`。这两个开关允许处理新的查询与结果。重建历史记录还要逐批确认。

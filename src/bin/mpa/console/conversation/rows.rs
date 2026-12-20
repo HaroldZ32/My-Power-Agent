@@ -320,6 +320,14 @@ impl App {
             ),
         ));
         rows.push(Row::action(
+            Op::Models,
+            tr("Profiles and batch changes", "实例与批量配置"),
+            tr(
+                "Pick a project with P. Enter manages profiles, defaults and team selections.",
+                "按 P 选择项目。Enter 管理实例、默认值和团队多选。",
+            ),
+        ));
+        rows.push(Row::action(
             Op::Talk(Projects),
             if self.project.is_empty() {
                 All.label()
