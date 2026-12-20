@@ -8,6 +8,7 @@ use ratatui::{
     Frame,
 };
 use std::collections::BTreeSet;
+mod selection;
 
 fn display(s: &Value) -> String {
     if s.is_null() {
@@ -351,6 +352,8 @@ impl Audience {
 pub(super) struct Panel {
     audience: Audience,
     clear_sub: bool,
+    bind_after_create: bool,
+    sub_model: Option<String>,
     project: String,
     board: Value,
     catalog: Value,
@@ -386,6 +389,11 @@ impl Panel {
     fn targets(&self) -> Vec<Value> {
         let mut rows = items(&self.catalog["profiles"]).to_vec();
         rows.extend(HARNESSES.iter().map(|h| json!({"harness":h.as_str()})));
+        if self.supports_discovery() {
+            rows.extend(items(&self.catalog["sources"]).iter().map(|source|json!({
+                "harness":source["harness"],"source_ref":source["source_ref"],"name":describe_source(&self.catalog,&source["source_ref"])
+            })));
+        }
         rows
     }
 
@@ -436,8 +444,12 @@ impl Panel {
             .map(|id| {
                 let mut row = choice.clone();
                 row["agent"] = json!(id);
-                if self.audience == Audience::Resident && self.clear_sub {
-                    row["sub_model"] = Value::Null;
+                if self.audience == Audience::Resident {
+                    if self.clear_sub {
+                        row["sub_model"] = Value::Null;
+                    } else if let Some(model) = &self.sub_model {
+                        row["sub_model"] = json!(model);
+                    }
                 }
                 row
             })
@@ -472,6 +484,7 @@ impl Panel {
         if let Some((_, r)) = &mut self.review {
             match key {
                 Esc | Char('n') => {
+                    self.bind_after_create = false;
                     self.review = None;
                     self.scroll = 0;
                 }
@@ -503,7 +516,7 @@ impl Panel {
                 Enter => {
                     let value = entry.text.trim().to_owned();
                     self.manual = None;
-                    return self.preview(json!({"harness":self.current()["harness"],"model":(!value.is_empty()).then_some(value)}));
+                    return self.choose_model((!value.is_empty()).then_some(value));
                 }
                 k => entry.edit(k),
             }
@@ -570,6 +583,7 @@ impl Panel {
                 )
             }
             Char('s') if self.audience == Audience::Resident => {
+                self.sub_model = None;
                 self.clear_sub = !self.clear_sub;
                 self.message = if self.clear_sub {
                     tr("Clear sub-model on restart.", "重启时清空子模型。")
@@ -641,6 +655,7 @@ impl Panel {
             Char('u') if self.audience == Audience::Work => {
                 return self.preview(json!({"cancel_pending":true}))
             }
+            Char('d') | F(5) if self.profiles => return self.discover(false, key == F(5)),
             Char('n') => self.form = Some(Form::new(Value::Null)),
             Char('e') if self.profiles && has_profile => self.form = Some(Form::new(target)),
             Char('v') if self.profiles && has_profile => {
@@ -694,6 +709,14 @@ impl Panel {
                 );
             }
             Char('g' | '1' | '2') if self.profiles => {
+                if !has_profile && target["source_ref"].is_object() {
+                    self.message = tr(
+                        "Save or choose a bound profile first.",
+                        "请先保存或选择绑定来源的实例。",
+                    )
+                    .into();
+                    return None;
+                }
                 if has_profile
                     && (target["disabled"] == true || unavailable(&self.catalog, &target))
                 {
@@ -717,16 +740,28 @@ impl Panel {
             }
             Enter | Char('0' | 'i' | 'm') if self.profiles => {
                 let installed = self.installed.iter().any(|kind| kind.as_str() == h);
-                if !installed
-                    || (target["disabled"] == true || unavailable(&self.catalog, &target))
-                        && key == Enter
-                {
+                if !installed || target["disabled"] == true || unavailable(&self.catalog, &target) {
                     self.message = tr(
                         "Host or login unavailable, or profile disabled. Refresh after repair.",
                         "未安装宿主、来源不可用或实例已停用。修复后请刷新。",
                     )
                     .into();
                     return None;
+                }
+                if target["source_ref"].is_object() {
+                    match key {
+                        Enter if !has_profile => return self.discover(false, false),
+                        Char('0') => return self.choose_model(None),
+                        Char('i') => {
+                            self.message = tr(
+                                "Choose a host row to inherit its defaults.",
+                                "请在宿主行继承默认值。",
+                            )
+                            .into();
+                            return None;
+                        }
+                        _ => {}
+                    }
                 }
                 if key == Char('m') {
                     self.manual = Some(Editor::default());
@@ -1001,6 +1036,34 @@ impl App {
                     };
                     focus_profile = false;
                 }
+                "create" if panel.bind_after_create => {
+                    let created = client.models(req).await?;
+                    panel.bind_after_create = false;
+                    panel.review = None;
+                    panel.catalog = client.models(json!({"action":"list"})).await?;
+                    panel.index = items(&panel.catalog["profiles"])
+                        .iter()
+                        .position(|p| {
+                            p["profile_id"] == created["profile_id"]
+                                && p["revision"] == created["revision"]
+                        })
+                        .ok_or("profile_revision_changed")?;
+                    panel.profiles = true;
+                    if audience == Audience::Resident {
+                        if panel.board["version"].as_i64().map(|v| v + 1)
+                            != created["version"].as_i64()
+                        {
+                            return Err("profile_saved_reload_resident_seats".into());
+                        }
+                        panel.board["version"] = created["version"].clone();
+                    }
+                    panel.message = tr(
+                        "Profile saved. Enter reviews seat changes.",
+                        "已保存实例。回车核对席位改动。",
+                    )
+                    .into();
+                    return Ok(());
+                }
                 "resident.apply" | "service.apply" => {
                     let result = client.models(req).await?;
                     receipt = Some(format!(
@@ -1239,6 +1302,58 @@ mod tests {
         p.selected.insert("1".into());
         assert!(p.key(Enter).is_none());
         assert!(!p.message.is_empty());
+    }
+
+    #[test]
+    fn manual_model_on_a_private_profile_never_drops_the_source_or_uses_an_alias() {
+        let mut p = panel();
+        let revision = json!({"kind":"pi","source_id":"primary","revision":2});
+        p.catalog["profiles"][0]["source_ref"] = revision.clone();
+        p.catalog["sources"] =
+            json!([{"harness":"pi","alias":"Same","available":true,"source_ref":revision}]);
+        p.selected.insert("1".into());
+        p.profiles = true;
+        p.key(Char('m'));
+        p.paste("mock/daily");
+        let preview = p.key(Enter).unwrap();
+        assert_eq!(
+            preview["changes"][0],
+            json!({"agent":"1","profile_id":"daily","revision":1})
+        );
+        p.key(Char('m'));
+        p.paste("secondary/daily");
+        assert!(p.key(Enter).is_none());
+        let create = p.key(Char('Y')).unwrap();
+        assert_eq!(create["action"], "create");
+        assert_eq!(create["source_ref"], revision);
+        assert_eq!(create["model"], "secondary/daily");
+        assert!(create["changes"].is_null());
+        assert_eq!(p.key(Char('Y')).unwrap(), create);
+        p.key(Esc);
+        p.catalog["sources"][0]["available"] = json!(false);
+        p.key(Char('m'));
+        assert!(p.manual.is_none());
+    }
+
+    #[test]
+    fn explicit_discovery_uses_current_scope_and_never_downgrades_a_private_login() {
+        let mut p = panel();
+        p.profiles = true;
+        p.selected.insert("1".into());
+        let source = json!({"kind":"pi","source_id":"current","revision":3});
+        p.catalog["capabilities"] = json!(["models.discover.v1"]);
+        p.catalog["sources"] =
+            json!([{"harness":"pi","alias":"fixture","available":true,"source_ref":source}]);
+        p.catalog["profiles"][0]["source_ref"] = source.clone();
+        let req = p.key(Char('d')).unwrap();
+        assert_eq!(req["action"], "discover");
+        assert_eq!(req["source_ref"], source);
+        assert_eq!(req["instance"], "u");
+        assert_eq!(req["project"], "demo");
+        assert_eq!(req["role"], "leader");
+        assert_eq!(req["scene"], "work");
+        p.catalog["sources"][0]["available"] = json!(false);
+        assert!(p.key(Char('d')).is_none());
     }
 
     #[test]
