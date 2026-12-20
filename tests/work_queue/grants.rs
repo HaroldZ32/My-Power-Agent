@@ -268,6 +268,92 @@ fn changing_queue_mode_requires_separate_reviews_and_cannot_overwrite_an_open_gr
 }
 
 #[test]
+fn enabling_the_queue_waits_for_an_inflight_run_even_before_expiry_is_reconciled() {
+    let (f, mut s, a, other) = setup();
+    let g = allow(&mut s, &a, 3, "scope", false);
+    let run = internal(&mut s, W::Next);
+    assert_eq!(run["order_id"], a);
+    let b = board(&mut s);
+    f.db()
+        .execute(
+            "UPDATE goal_grants SET expires_ms=1,body=json_set(body,'$.deadline_ms',1) WHERE id=?",
+            [g["grant_id"].as_str().unwrap()],
+        )
+        .unwrap();
+    let result = call(
+        &mut s,
+        json!({"action":"automatic","version":b["version"],"on":true,"request_id":"switch-at-expiry"}),
+    );
+    assert!(
+        matches!(result, Err(ref message) if message.contains("wait_for_goal_runs_to_finish")),
+        "{result:?}"
+    );
+    assert_eq!(board(&mut s)["automatic"], false);
+    assert_eq!(latest(&mut s)["state"], "expired");
+    assert!(internal(&mut s, W::Next).is_null());
+    complete(
+        &mut s,
+        &run,
+        json!({"action":"submit","evidence":"finished after deadline"}),
+    );
+    write(&mut s, "a", json!({"action":"automatic","on":true}));
+    assert_eq!(internal(&mut s, W::Next)["order_id"], other);
+}
+
+#[test]
+fn enabling_the_queue_waits_for_a_granted_composition_to_finish_after_revocation() {
+    let (f, mut s, a, _) = setup();
+    let g = allow(&mut s, &a, 3, "scope", false);
+    // Freeze the ledger between a local composition claim and its completion.
+    let db = f.db();
+    let uid = g["instance"].as_str().unwrap();
+    db.execute(
+        "INSERT INTO snapshot_operations VALUES('out',?,'build','{}','{}','writing',1)",
+        [uid],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO snapshots VALUES('out',?,'v1','root','[]','test','{}',1)",
+        [uid],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO snapshot_compositions VALUES('job',?,'{}','building',0,'out','{}',1)",
+        [uid],
+    )
+    .unwrap();
+    let claim = json!({"id":"job","kind":"composition","target":a,"started_ms":1});
+    db.execute(
+        "UPDATE goal_grants SET body=json_insert(body,'$.claims[#]',json(?)) WHERE id=?",
+        [&claim.to_string(), g["grant_id"].as_str().unwrap()],
+    )
+    .unwrap();
+    let receipt = user(
+        &mut s,
+        "a",
+        json!({"action":"grant.stop","grant_id":g["grant_id"],"request_id":"stop","expected_instance":uid}),
+    );
+    assert_eq!(receipt["in_flight"], json!(["job"]));
+    let b = board(&mut s);
+    let result = call(
+        &mut s,
+        json!({"action":"automatic","version":b["version"],"on":true,"request_id":"enable"}),
+    );
+    assert!(
+        matches!(result, Err(ref message) if message.contains("wait_for_goal_runs_to_finish")),
+        "{result:?}"
+    );
+    assert_eq!(board(&mut s)["automatic"], false);
+    db.execute(
+        "UPDATE snapshot_compositions SET state='ready' WHERE id='job'",
+        [],
+    )
+    .unwrap();
+    write(&mut s, "a", json!({"action":"automatic","on":true}));
+    assert_eq!(board(&mut s)["automatic"], true);
+}
+
+#[test]
 fn pauses_approval_and_expiry_never_spend_an_attempt_or_restore_authority() {
     let (f, mut s, a, _) = setup();
     let mut query = preview(&mut s, &a, 3, "scope", false);
