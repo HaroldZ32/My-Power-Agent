@@ -96,7 +96,7 @@
 ### 安装
 
 > [!IMPORTANT]
-> **从 0.1.0 升级前**，请先停服并备份状态、托管数据和记忆三个目录。`0.2.0` 首次启动会自动升级旧库，请勿再用旧程序打开升级后的数据。详见[升级说明](docs/releases/v0.2.0.md#从-010-升级)。
+> **从 0.2.0 升级前**，请先停写，备份并核验状态、托管数据和记忆三个目录。0.2.1 将状态库最低写入版本从 25 提升到 29。详见[升级步骤](docs/releases/v0.2.1.md#从-020-升级)。
 
 - **Linux x86_64 完整包**已在 Debian 12 slim 和 Ubuntu 24.04 空容器验证，内置本地 Git 和 Node，普通用户即可安装，无需 Rust、Python 或预装 AI 客户端。
 - **macOS 包**需自行准备 Git 和相应运行环境。安装和试用本地示例无需 AI 客户端或账号。
@@ -231,7 +231,7 @@ mpa init --snapshot-store my-app ~/projects/my-app --confirm <预览摘要>
 
 在输入框中直接输入路径、目标或答复（`Enter` 继续，`Esc` 取消，确认框需按 `Y` 才会提交）。
 
-`develop` 提供以下入口。从 v0.2.0 升级前，先保留兼容副本，再按[存储预检](docs/storage-preflight.zh-CN.md)迁移到状态库写入版本 29。
+完成[存储升级](docs/storage-preflight.zh-CN.md)后，可使用 0.2.1 新增的以下入口。
 
 - 在「配置 → 实例与批量配置」[多选席位并预览变更](docs/workflows.md#模型实例和团队批次)。忙碌成员等当前 Run 收尾后切换。常驻成员与服务角色分别确认。
 - 在「配置 → 记忆与检索」[查找和试调模型](docs/memory-api.md#discover-and-test-before-saving)。按 `d` 查列表或手填模型 ID，`T` 单测当前服务，`s` 保存。试调可能产生费用。
@@ -439,7 +439,7 @@ target/release/agent-channel call '{"op":"meeting_summaries","meeting_id":"revie
 | **MemOS 记忆系统** | [MemOS 通用管理接口文档（`/api/v1`）](docs/memory-api.md) |
 | **升级、备份与换机** | [离线检查和升级旧库](docs/storage-preflight.zh-CN.md) · [本机停写、备份、核验、隔离还原与换机交接](docs/recovery.zh-CN.md) |
 | **M26–M28** | [路线图](docs/roadmap-m26-m28.zh-CN.md) · [实施计划](docs/plan-m26-m28.zh-CN.md) · [联合验收](docs/acceptance-m26-m28.zh-CN.md) |
-| **版本记录与路线图** | [v0.2.0 发布与升级说明](docs/releases/v0.2.0.md) · [M17–M25 联合验收记录](docs/acceptance-m17-m25.zh-CN.md) · [M10–M16](docs/roadmap-m10-m16.zh-CN.md) · [M17–M25 路线图](docs/roadmap-m17-m25.zh-CN.md) |
+| **版本记录与路线图** | [v0.2.1 发布与升级说明](docs/releases/v0.2.1.md) · [M26–M28 联合验收记录](docs/acceptance-m26-m28.zh-CN.md) · [v0.2.0 发布与升级说明](docs/releases/v0.2.0.md) · [M17–M25 联合验收记录](docs/acceptance-m17-m25.zh-CN.md) · [M10–M16](docs/roadmap-m10-m16.zh-CN.md) · [M17–M25 路线图](docs/roadmap-m17-m25.zh-CN.md) |
 | **工程规范与贡献** | [Agent 工程指南（`AGENT.md`）](AGENT.md) · [GitHub 分支与发布流程](docs/github.md) |
 
 ---

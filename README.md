@@ -96,7 +96,7 @@ Installing My-Power-Agent places **5 Rust binaries** in `~/.local/bin`:
 ### Install
 
 > [!IMPORTANT]
-> **Upgrading from 0.1.0?** Finish active work, stop the old service, and back up your state, managed data, and memory directories before starting `0.2.0`. Startup upgrades existing databases automatically — keep older binaries away from upgraded data. See the [v0.2.0 upgrade notes](docs/releases/v0.2.0.md#english).
+> **Upgrading from 0.2.0?** Pause writes and verify a backup of state, managed data and memory before starting 0.2.1. The minimum mailbox writer version rises from 25 to 29. See the [upgrade steps](docs/releases/v0.2.1.md#english).
 
 - **Linux x86_64** prebuilt archives bundle local **Git** and **Node** and run on clean Debian 12 slim or Ubuntu 24.04 containers with no compiler, Python, or preinstalled AI client.
 - **macOS** archives require local Git and the appropriate runtime.
@@ -228,7 +228,7 @@ Run **`mpa`** (or **`mpa 0`**) in an interactive terminal to open **Conversation
 
 Type paths, goals, and replies directly in the input field (`Enter` continues, `Esc` cancels, `Y` approves confirmation dialogs).
 
-On `develop`, the following controls are available after the [storage upgrade](docs/storage-preflight.zh-CN.md) to mailbox writer 29. Keep a compatible backup before switching from v0.2.0.
+Version 0.2.1 adds these controls after the [storage upgrade](docs/storage-preflight.zh-CN.md).
 
 - **Settings → Profiles and batch changes** lets you [select seats and preview a model change](docs/workflows.md#模型实例和团队批次). A busy seat switches after its current Run finishes. Resident hosts and service roles have separate confirmations.
 - **Settings → Memory and search** lets you [discover and test a draft](docs/memory-api.md#discover-and-test-before-saving). Use `d` to list models or type an ID, `T` to test the selected service and `s` to save. Tests can incur charges.
@@ -367,7 +367,7 @@ See the [full static channel & Meeting protocol specification](README.zh-CN.md#�
 | **MemOS Memory Engine** | [MemOS Universal Management API (`/api/v1`)](docs/memory-api.md) |
 | **Upgrades, Backups & Handover** | [Offline storage preflight & upgrade](docs/storage-preflight.zh-CN.md) · [Offline backup, restore & handover](docs/recovery.zh-CN.md) |
 | **M26–M28** | [Roadmap](docs/roadmap-m26-m28.zh-CN.md) · [Plan](docs/plan-m26-m28.zh-CN.md) · [Acceptance report](docs/acceptance-m26-m28.zh-CN.md) |
-| **Releases & Verification** | [v0.2.0 release notes](docs/releases/v0.2.0.md) · [M17–M25 acceptance report](docs/acceptance-m17-m25.zh-CN.md) · [M17–M25 roadmap](docs/roadmap-m17-m25.zh-CN.md) |
+| **Releases & Verification** | [v0.2.1 release notes](docs/releases/v0.2.1.md) · [M26–M28 acceptance report](docs/acceptance-m26-m28.zh-CN.md) · [v0.2.0 release notes](docs/releases/v0.2.0.md) · [M17–M25 acceptance report](docs/acceptance-m17-m25.zh-CN.md) · [M17–M25 roadmap](docs/roadmap-m17-m25.zh-CN.md) |
 | **Engineering & Contributing** | [Repository manual (`AGENT.md`)](AGENT.md) · [GitHub branch & release workflow](docs/github.md) |
 
 ---
