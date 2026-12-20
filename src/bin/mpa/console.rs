@@ -419,19 +419,22 @@ impl App {
         if self.grant.is_some() {
             return self.grant_key(key.code);
         }
+        if let Some(panel) = &mut self.models {
+            let action = panel.input(key)?;
+            if action["action"] == "close" {
+                self.models = None;
+                if let Some(panel) = self.staffing.as_mut() {
+                    return panel.suggest();
+                }
+                return Some((Op::Refresh, String::new()));
+            }
+            return Some((Op::Models, action.to_string()));
+        }
         if self.staffing.is_some() {
             return self.staffing_key(key.code);
         }
         if self.intake.is_some() {
             return self.intake_key(key.code);
-        }
-        if let Some(panel) = &mut self.models {
-            let action = panel.input(key)?;
-            if action["action"] == "close" {
-                self.models = None;
-                return Some((Op::Refresh, String::new()));
-            }
-            return Some((Op::Models, action.to_string()));
         }
         if self.composer.menu.is_some() {
             return self.menu_key(key.code);
@@ -461,7 +464,10 @@ impl App {
                         self.composer.draft.editor = std::mem::take(editor);
                         return self.start_intake(&value);
                     }
-                    if *op == Op::Talk(Action::Write) && staffing::leader_hint(&value).is_some() {
+                    if *op == Op::Talk(Action::Write)
+                        && (staffing::leader_hint(&value).is_some()
+                            || staffing::recommend_hint(&value))
+                    {
                         self.composer.draft.editor = std::mem::take(editor);
                         return self.lead_by_name(&value);
                     }
@@ -875,11 +881,11 @@ async fn session(app: &mut App) -> io::Result<()> {
                 app.notice.clear();
                 if let Some(panel) = &mut app.grant {
                     panel.failed(e);
+                } else if let Some(panel) = &mut app.models {
+                    panel.message = e;
                 } else if let Some(panel) = &mut app.staffing {
                     panel.failed(e);
                 } else if let Some(panel) = &mut app.intake {
-                    panel.message = e;
-                } else if let Some(panel) = &mut app.models {
                     panel.message = e;
                 } else {
                     app.dialog = Some(Dialog::Notice(e));
