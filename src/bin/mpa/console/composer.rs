@@ -177,6 +177,9 @@ impl App {
                 };
                 add(alias, Op::Talk(Action::Jump(*section)));
             }
+            if self.meeting_center_available() {
+                add("meeting", Op::Talk(Action::Jump(Section::Meetings)));
+            }
             add("project", Op::Talk(Action::Projects));
             add("new", Op::Add);
             if self.data["cards_supported"] == true {

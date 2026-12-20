@@ -293,6 +293,15 @@ impl App {
         op.label().to_owned()
     }
 
+    pub(super) fn meeting_center_available(&self) -> bool {
+        self.room.meetings.read
+            && !self
+                .room
+                .sections
+                .iter()
+                .any(|(s, _)| *s == Section::Meetings)
+    }
+
     pub(super) fn browse(&mut self) {
         let groups = self
             .room
