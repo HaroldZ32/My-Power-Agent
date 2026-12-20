@@ -5,6 +5,7 @@ mod conversation;
 mod intake;
 mod models;
 mod promotion;
+mod staffing;
 mod view;
 use conversation::{Action, Room};
 
@@ -35,6 +36,7 @@ enum Tab {
 #[derive(Clone, Copy, PartialEq)]
 enum Op {
     Talk(Action),
+    Staffing,
     Intake,
     Drafts,
     Preview,
@@ -68,6 +70,7 @@ impl Op {
     fn label(self) -> &'static str {
         match self {
             Self::Talk(action) => action.label(),
+            Self::Staffing => tr("Project team", "项目组队"),
             Self::Intake => tr("Review a local project", "接入本机项目"),
             Self::Drafts => tr("Resume intake", "续办项目"),
             Self::Preview => tr("Review action", "核对操作"),
@@ -200,6 +203,7 @@ struct App {
     conference: Option<conversation::Conference>,
     composer: composer::Composer,
     models: Option<models::Panel>,
+    staffing: Option<staffing::Panel>,
     intake: Option<intake::Panel>,
     projects: Vec<ProjectRecord>,
     project: String,
@@ -337,6 +341,7 @@ impl App {
             }
             Op::Talk(Action::Model(role)) => return Some((Op::Models, role.into())),
             Op::Talk(Action::Projects) => self.choose_project(),
+            Op::Staffing => return self.start_staffing(Value::Null),
             Op::Preview => return Some((op, "status".into())),
             Op::Talk(Action::Inspect) => {
                 if let Some(source) = self.selected_source() {
@@ -394,6 +399,9 @@ impl App {
             return None;
         }
         self.notice.clear();
+        if self.staffing.is_some() {
+            return self.staffing_key(key.code);
+        }
         if self.intake.is_some() {
             return self.intake_key(key.code);
         }
@@ -432,6 +440,10 @@ impl App {
                     if *op == Op::Talk(Action::Write) && intake::explicit(&value) {
                         self.composer.draft.editor = std::mem::take(editor);
                         return self.start_intake(&value);
+                    }
+                    if *op == Op::Talk(Action::Write) && staffing::leader_hint(&value).is_some() {
+                        self.composer.draft.editor = std::mem::take(editor);
+                        return self.lead_by_name(&value);
                     }
                     if *op == Op::Talk(Action::Write) && self.data["cards_supported"] == true {
                         self.composer.draft.editor = std::mem::take(editor);
@@ -564,6 +576,7 @@ impl App {
         // A failed reload must never pair a newer version with stale UI data.
         let board = &mut self.data["board"].clone();
         match op {
+            Op::Staffing => return self.staffing_action(&client, &value).await,
             Op::Intake | Op::Drafts => return self.intake_action(&client, &value).await,
             Op::Models => return self.model_action(&client, &value).await,
             Op::Preview => return self.preview_message(&client, value).await,
@@ -714,6 +727,7 @@ async fn read_input(app: &mut App) -> io::Result<Input> {
     }
     let Some(stream) = app.room.stream.as_mut().filter(|_| {
         app.dialog.is_none()
+            && app.staffing.is_none()
             && app.intake.is_none()
             && app.models.is_none()
             && app.composer.menu.is_none()
@@ -791,7 +805,8 @@ async fn session(app: &mut App) -> io::Result<()> {
                 let long = model
                     || matches!(
                         op,
-                        Op::Intake
+                        Op::Staffing
+                            | Op::Intake
                             | Op::Ask
                             | Op::Promote
                             | Op::Talk(Action::ReviewDelivery(_) | Action::DecideDelivery(_))
@@ -830,7 +845,9 @@ async fn session(app: &mut App) -> io::Result<()> {
                     app.composer.disconnected = true;
                 }
                 app.notice.clear();
-                if let Some(panel) = &mut app.intake {
+                if let Some(panel) = &mut app.staffing {
+                    panel.failed(e);
+                } else if let Some(panel) = &mut app.intake {
                     panel.message = e;
                 } else if let Some(panel) = &mut app.models {
                     panel.message = e;

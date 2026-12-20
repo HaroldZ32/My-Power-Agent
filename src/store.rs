@@ -956,6 +956,7 @@ impl Store {
         work::initialize_meetings(&mut db)?;
         people::initialize(&mut db)?;
         work::initialize_drafts(&mut db)?;
+        work::initialize_staffing(&mut db)?;
         Ok(Self {
             db,
             capacity,
@@ -2291,6 +2292,46 @@ impl Store {
         ))
     }
 
+    fn check_new_agent(tx: &Connection, id: &str, name: &str) -> Result<()> {
+        validate_ai_agent_id(id)?;
+        if work::secretary_id(tx)? == id {
+            return conflict("reserved_secretary_identity");
+        }
+        if name.trim().is_empty() || name.len() > 128 {
+            return invalid("invalid_agent_name");
+        }
+
+        let exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM agents WHERE id = ?1)",
+            [id],
+            |r| r.get(0),
+        )?;
+        if exists {
+            return conflict("agent_id_already_exists");
+        }
+        Ok(())
+    }
+
+    fn insert_agent_record(
+        tx: &Connection,
+        id: &str,
+        name: &str,
+        token_hash: &str,
+        credentials_path: &str,
+    ) -> Result<AgentRecord> {
+        Self::check_new_agent(tx, id, name)?;
+        let now = now_ms();
+        tx.execute(
+            "INSERT INTO agents(id, name, token_hash, credentials_path, lifecycle_status, created_ms, updated_ms)
+             VALUES (?1, ?2, ?3, ?4, 'idle', ?5, ?5)",
+            params![id, name.trim(), token_hash, credentials_path, now],
+        )?;
+        people::insert(tx, id, name.trim())?;
+        let rec =
+            Self::query_agent(tx, id)?.ok_or_else(|| Error::NotFound("agent_not_found".into()))?;
+        Ok(rec)
+    }
+
     pub fn execute_control(&mut self, cmd: ControlCommand) -> Result<ControlOutcome> {
         match cmd {
             ControlCommand::ProjectImport(command) => {
@@ -2305,31 +2346,9 @@ impl Store {
                 token_hash,
                 credentials_path,
             } => {
-                validate_ai_agent_id(&id)?;
-                if work::secretary_id(&self.db)? == id {
-                    return conflict("reserved_secretary_identity");
-                }
-                if name.trim().is_empty() || name.len() > 128 {
-                    return invalid("invalid_agent_name");
-                }
-                let now = now_ms();
                 let tx = self.db.transaction()?;
-                let exists: bool = tx.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM agents WHERE id = ?1)",
-                    [&id],
-                    |r| r.get(0),
-                )?;
-                if exists {
-                    return conflict("agent_id_already_exists");
-                }
-                tx.execute(
-                    "INSERT INTO agents(id, name, token_hash, credentials_path, lifecycle_status, created_ms, updated_ms)
-                     VALUES (?1, ?2, ?3, ?4, 'idle', ?5, ?5)",
-                    params![id, name.trim(), token_hash, credentials_path, now],
-                )?;
-                people::insert(&tx, &id, name.trim())?;
-                let rec = Self::query_agent(&tx, &id)?
-                    .ok_or_else(|| Error::NotFound("agent_not_found".into()))?;
+                let rec =
+                    Self::insert_agent_record(&tx, &id, &name, &token_hash, &credentials_path)?;
                 tx.commit()?;
                 self.roster.insert(id.clone());
                 Ok(ControlOutcome {

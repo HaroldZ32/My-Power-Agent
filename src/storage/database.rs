@@ -63,7 +63,8 @@ pub(crate) const ROLE_WRITER: i64 = 28;
 pub(crate) const MEETING_WRITER: i64 = 29;
 pub(crate) const PEOPLE_WRITER: i64 = 30;
 pub(crate) const INTAKE_WRITER: i64 = 31;
-pub(crate) const MAILBOX_WRITER: i64 = INTAKE_WRITER;
+pub(crate) const STAFFING_WRITER: i64 = 32;
+pub(crate) const MAILBOX_WRITER: i64 = STAFFING_WRITER;
 // Applies to per-agent stores (including work orders) and the shared KB.
 // An older writer could replace a vector but leave its origin untouched.
 const VECTOR_WRITER: i64 = 2;
@@ -274,6 +275,7 @@ impl Database {
                 (PEOPLE_WRITER,"person_signatures","kind,seq,agent,display_name"),
                 (PEOPLE_WRITER,"person_profiles","agent,identity,display_name,origin,revision"),
                 (PEOPLE_WRITER,"person_receipts","request_id,digest,reply,created_ms"),
+                (STAFFING_WRITER,"staffing_steps","uid,request_id,digest,kind,state,body,created_ms"),
                 (MEETING_WRITER,"meeting_policy","uid,body"),
                 (MEETING_WRITER,"requirement_meetings","uid,id,goal,phase,due_ms,body,created_ms,updated_ms"),
                 (MEETING_WRITER,"meeting_runs","run,uid,meeting,cell,round,stage,owner,material,receipt"),

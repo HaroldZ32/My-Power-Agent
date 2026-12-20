@@ -6,6 +6,8 @@ use rusqlite::Transaction;
 mod continuity;
 pub(in crate::store::work) use continuity::message as meeting_message;
 mod cards;
+mod staffing;
+pub(in crate::store) use staffing::initialize_staffing;
 mod conversation;
 mod events;
 pub(super) mod followups;
@@ -101,7 +103,7 @@ impl Service {
     fn status(&self) -> Value {
         json!({"agent_id":self.id,"version":self.version,"policy":self.policy,
                "bound_instances":self.bindings["instances"],
-               "capabilities":["secretary.v1","director.proposals","secretary.continuity.v1","secretary.settings.v1","secretary.snapshots.v1","secretary.intake.v1","secretary.followups.v1","delivery.plan.v1"]})
+               "capabilities":["secretary.v1","director.proposals","secretary.continuity.v1","secretary.settings.v1","secretary.snapshots.v1","secretary.intake.v1","secretary.staffing.v1","secretary.followups.v1","delivery.plan.v1"]})
     }
 
     fn configure(&mut self, tx: &Transaction<'_>, r: &Value) -> Result<Value> {
@@ -694,6 +696,11 @@ impl Store {
         let tx = self.db.transaction()?;
         let outcome = Self::secretary_tx(&tx, req)?;
         tx.commit()?;
+        if req["action"] == "staffing" && req["phase"] == "issue" {
+            if let Some(id) = outcome.value["id"].as_str() {
+                self.roster.insert(id.to_owned());
+            }
+        }
         Ok(outcome)
     }
 
@@ -712,6 +719,11 @@ impl Store {
         let value = match action {
             "intake" => return drafts::handle(tx, &service, req),
             "status" => service.status(),
+            "staffing_check" => staffing::check_dispatch(tx, &service, &req["context"])?,
+            "staffing" => {
+                outcome = staffing::handle(tx, &service, req)?;
+                outcome.value.take()
+            }
             "configure" => service.configure(tx, req)?,
             "profile" | "access" => service.update_settings(tx, req)?,
             "tick" => events::tick(tx, req["now_ms"].as_i64().unwrap_or_else(now_ms))?,

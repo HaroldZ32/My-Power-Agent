@@ -25,7 +25,7 @@ pub(super) fn appointment(db: &Connection) -> Result<Value> {
         Ok(json!({"epoch":r.get::<_,i64>(0)?,"agent":r.get::<_,Option<String>>(1)?,"policy":stored_json(r.get(2)?)?})))?)
 }
 
-fn check_scope(db: &Connection, policy: &Value, project: &ProjectRecord) -> Result<()> {
+pub(super) fn check_scope(db: &Connection, policy: &Value, project: &ProjectRecord) -> Result<()> {
     if policy["projects"][&project.name] != knowledge::uid(db, &project.name)?
         || policy["expires_ms"].as_i64().unwrap_or_default() <= now_ms()
     {
@@ -209,6 +209,29 @@ fn execute_proposal(
     Ok(out)
 }
 
+// Any change of scope starts a new epoch. Superseded decisions and
+// meeting memberships must follow the ordinary appointment path.
+pub(super) fn replace_appointment(
+    tx: &Connection,
+    id: Option<&str>,
+    policy: &Value,
+) -> Result<ControlOutcome> {
+    tx.execute(
+        "UPDATE director_manager SET epoch=epoch+1,agent=?,policy=?",
+        params![id, policy.to_string()],
+    )?;
+    tx.execute("UPDATE director_entries SET status='revoked' WHERE author!='secretary' AND status='pending'",[])?;
+    let mut out = ControlOutcome::plain(appointment(tx)?);
+    out.events.extend(meetings::manager_changed(tx)?);
+    out.events.push(StoreEvent {
+        project_name: String::new(),
+        kind: "manager_changed".into(),
+        agent_id: None,
+        payload: json!({}),
+    });
+    Ok(out)
+}
+
 impl Store {
     pub(in crate::store) fn director(
         &mut self,
@@ -306,22 +329,8 @@ impl Store {
                         "remaining":integer(grant.get("quota"),1,100,"invalid_quota")?});
                 }
             }
-            tx.execute(
-                "UPDATE director_manager SET epoch=epoch+1,agent=?,policy=?",
-                params![id, policy.to_string()],
-            )?;
-            tx.execute("UPDATE director_entries SET status='revoked' WHERE author!='secretary' AND status='pending'",[])?;
-            let result = appointment(&tx)?;
-            let changes = meetings::manager_changed(&tx)?;
+            let out = replace_appointment(&tx, id, &policy)?;
             tx.commit()?;
-            let mut out = ControlOutcome::plain(result);
-            out.events.extend(changes);
-            out.events.push(StoreEvent {
-                project_name: String::new(),
-                kind: "manager_changed".into(),
-                agent_id: None,
-                payload: json!({}),
-            });
             return Ok(out);
         }
         let project = field(req, "project")?;

@@ -158,6 +158,7 @@ fn check_is_read_only_and_offline_upgrade_never_recovers_runs() {
     assert_eq!(report["counts"]["pending_proposals"], 1);
     assert_eq!(report["counts"]["unfinished_runs"], 1);
     assert_eq!(report["counts"]["open_issues"], 1);
+    assert_eq!(report["counts"]["staffing_steps"], 0);
     for _ in 0..2 {
         let new = f.report("storage-migrate");
         assert_eq!(new["counts"], report["counts"]);
@@ -1626,4 +1627,27 @@ fn intake_receipts_upgrade_atomically_and_missing_ledgers_stop_open() {
         .execute("DROP TABLE intake_receipts", [])
         .unwrap();
     assert!(!f.run("storage-migrate").status.success());
+}
+
+#[test]
+fn staffing_ledger_migration_resumes_at_the_previous_writer_without_partial_receipts() {
+    let f = Fixture::new();
+    f.report("storage-migrate");
+    let db = Connection::open(&f.mailbox).unwrap();
+    previous_writer(&db, 31);
+    db.execute_batch("CREATE TRIGGER crash BEFORE UPDATE OF min_writer ON mpa_format WHEN new.min_writer=32 BEGIN SELECT RAISE(ABORT,'interrupted'); END;").unwrap();
+    drop(db);
+    assert!(!f.run("storage-migrate").status.success());
+    let db = Connection::open(&f.mailbox).unwrap();
+    assert!(db.prepare("SELECT * FROM staffing_steps").is_err());
+    db.execute("DROP TRIGGER crash", []).unwrap();
+    drop(db);
+    f.report("storage-migrate");
+    let db = Connection::open(&f.mailbox).unwrap();
+    assert_eq!(
+        db.query_row("SELECT COUNT(*) FROM staffing_steps", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
 }
