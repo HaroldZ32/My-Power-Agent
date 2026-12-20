@@ -58,6 +58,7 @@ Inside the configured `<memory-dir>`, shared knowledge and per-Agent memories ar
 | `GET` | `/api/v1/health` | Version, API version (`v1`), mode, `state_dir`, resolved `memory_data_dir`, LLM/Embedding status |
 | `GET` | `/api/v1/config` | Masked `storage`, `llm`, `embedding`, `rerank`, `consolidation` (dedup/MMR/scheduler) config + presets |
 | `PUT` | `/api/v1/config` | Validate, hot-switch `storage.data_dir` if changed, persist (`0600`), and hot-reload |
+| `POST` | `/api/v1/config/models` | Discover model IDs at one selected provider, including disabled drafts |
 | `POST` | `/api/v1/config/test` | Live model connectivity test for `llm`, `embedding`, `rerank`, `enabled` or legacy `both` (LLM and embedding) (supports unsaved `draft` overrides) |
 | `POST` | `/api/v1/embeddings/preview` | Inspect one local batch of memory, skills or shared knowledge for re-indexing |
 | `POST` | `/api/v1/embeddings/rebuild` | Confirm and submit the exact previewed batch once |
@@ -65,6 +66,71 @@ Inside the configured `<memory-dir>`, shared knowledge and per-Agent memories ar
 | `GET` | `/api/v1/scheduler` | `MemScheduler` background status (`enabled`, `interval_secs`, `runs_completed`, `last_summary`) |
 | `POST` | `/api/v1/scheduler/run` | Trigger an immediate `MemScheduler` consolidation pass (`{"allow_local": false}`) |
 | `GET` | `/api/v1/agents` | List known Agent IDs with per-tier counts and isolated storage directory paths |
+
+### Discover and test before saving
+
+Run `mpa memory` or `agent-memory-tui`. Opening the settings makes no provider
+requests. Select a field under LLM, Embedding or Rerank. Edit the base URL
+first, then the key. The TUI coalesces edits for 450 ms before requesting
+the model list. A preset requiring credentials waits for its key. Use
+`a` to turn automatic discovery off for this session, `d` to refresh and
+`/` to filter candidates. Enter applies a candidate to the draft. You can
+always type an ID in the model field. A missing list says nothing about
+inference support.
+
+**Tests may incur charges.** Press `T` for the selected service, even if
+disabled, or `t` for enabled drafts. Each receives one synthetic request.
+Esc cancels pending requests, though a provider may have already received
+the sample. Edits invalidate the affected test. Only `s` validates and saves
+the entire form. Reloading with `r` clears the results. `mpa memory test`
+tests saved enabled services. `mpa memory status` shows actual work usage.
+A passing sample neither enables a service nor indexes any stored text.
+See [embedding maintenance](#embedding-maintenance) before changing models.
+
+Check `config.capabilities` for `model_discovery` and `single_model_probe`.
+An older service still supports manual entry and its original enabled test.
+A single-service request uses the existing nested draft shape. Send this
+body to `POST /api/v1/config/models`, choose an ID, then send the edited body
+to `POST /api/v1/config/test`.
+
+```json
+{
+  "target": "rerank",
+  "draft": {
+    "rerank": {
+      "base_url": "http://127.0.0.1:8001/v1",
+      "timeout_ms": 2500,
+      "model": ""
+    }
+  }
+}
+```
+
+- The daemon overlays only the selected provider's draft on its saved
+  settings. Omit `api_key` to keep it at the same address, supply a new
+  value in the authenticated request body, or use `clear_api_key: true`.
+  Changing the URL drops the old key. Trailing slashes are ignored.
+  Use a final base URL without credentials, query or fragment. A local
+  keyless server is supported. Set `embedding.dimensions` to `null` to
+  restore automatic dimensions, or omit it to preserve the setting.
+- Discovery sends one `GET <base_url>/models`. The response includes
+  `models`, `truncated`, `code` and `error`. At most the first 512 entries
+  in a 1 MiB response are considered. Empty, repeated or control-bearing
+  IDs and IDs longer than 256 bytes are ignored. Only declared capabilities
+  are displayed. An empty capability list means unknown. There is no
+  redirect, endpoint scan or automatic inference.
+- Tests report `target`, `ok`, `model`, `latency_ms`, `detail`, `code`,
+  `error` and `evidence` per service. Evidence records nonempty text,
+  the actual size of a finite nonzero vector, or a complete permutation
+  of two indices with finite scores. Replies and provider error bodies
+  stay out of diagnostics. A 401 calls for checking the key, 403 the
+  access scope and 429 the rate limit. Retry explicitly after an error.
+  Probes accept up to 4 MiB and use the smaller of the target timeout
+  and 30 seconds. The client allows another five seconds for transport.
+- `target: "enabled"` tests enabled services concurrently. Omitting the
+  target or using `"both"` retains the legacy LLM and optional embedding
+  selection. Rerank is never added to that request. Probe traffic does
+  not read memories, update work counters, persist drafts or start repairs.
 
 ### Per-Agent L1 / L2 / L3 Memories, Conversations, Tasks & Skills
 
