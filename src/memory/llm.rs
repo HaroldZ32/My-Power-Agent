@@ -3,7 +3,11 @@ use crate::memory::store::{MemoryError, MemoryItem, MemoryResult};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+mod probes;
+use probes::{read_json, ProviderFailure, ProviderResult};
+pub use probes::{ModelCandidate, ModelDiscovery, PROBE_TIMEOUT_MS};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ConnectivityTestResult {
@@ -14,6 +18,10 @@ pub struct ConnectivityTestResult {
     pub endpoint: String,
     pub detail: String,
     pub error: Option<String>,
+    #[serde(default)]
+    pub code: Option<String>,
+    #[serde(default)]
+    pub evidence: Value,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -100,6 +108,7 @@ impl LlmClient {
         let http = Client::builder()
             // A 307/308 may replay a private prompt or work history to another URL.
             .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
             .user_agent(concat!("agent-channel-memos/", env!("CARGO_PKG_VERSION")))
             .build()
             .expect("failed to build HTTP client");
@@ -118,6 +127,18 @@ impl LlmClient {
                 "LLM API is disabled; configure and enable it via agent-memory-tui or PUT /api/v1/config".into(),
             ));
         }
+        Ok(self
+            .chat_response(cfg, system_prompt, user_prompt, max_tokens_override)
+            .await?)
+    }
+
+    async fn chat_response(
+        &self,
+        cfg: &LlmConfig,
+        system_prompt: &str,
+        user_prompt: &str,
+        max_tokens_override: Option<u32>,
+    ) -> ProviderResult<String> {
         let endpoint = format!("{}/chat/completions", cfg.base_url.trim_end_matches('/'));
         let body = json!({
             "model": cfg.model,
@@ -138,33 +159,13 @@ impl LlmClient {
             req = req.bearer_auth(cfg.api_key.trim());
         }
 
-        let resp = req
-            .send()
-            .await
-            .map_err(|err| MemoryError::External(format!("LLM request failed: {err}")))?;
-        let status = resp.status();
-        let text = resp
-            .text()
-            .await
-            .map_err(|err| MemoryError::External(format!("LLM response read failed: {err}")))?;
-
-        if !status.is_success() {
-            let preview: String = text.chars().take(300).collect();
-            return Err(MemoryError::External(format!(
-                "LLM HTTP {}: {}",
-                status.as_u16(),
-                preview
-            )));
-        }
-
-        let parsed: Value = serde_json::from_str(&text)
-            .map_err(|err| MemoryError::External(format!("Invalid LLM JSON response: {err}")))?;
+        let parsed: Value = read_json(req, probes::RESPONSE_LIMIT).await?;
         let content = parsed["choices"][0]["message"]["content"]
             .as_str()
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .ok_or_else(|| {
-                MemoryError::External("LLM response missing choices[0].message.content".into())
+                ProviderFailure::invalid("Expected non-empty chat text in choices[0].message.content. Check the chat model.".into())
             })?;
         Ok(content.to_owned())
     }
@@ -177,6 +178,14 @@ impl LlmClient {
         if !cfg.enabled || texts.is_empty() {
             return Ok(Vec::new());
         }
+        Ok(self.vector_response(cfg, texts).await?)
+    }
+
+    async fn vector_response(
+        &self,
+        cfg: &EmbeddingConfig,
+        texts: &[String],
+    ) -> ProviderResult<Vec<Vec<f32>>> {
         let endpoint = cfg.endpoint();
         let mut body = json!({
             "model": cfg.model,
@@ -195,33 +204,15 @@ impl LlmClient {
             req = req.bearer_auth(cfg.api_key.trim());
         }
 
-        let resp = req.send().await.map_err(|err| {
-            MemoryError::External(format!("Embedding request failed: {}", err.without_url()))
+        // Batch indexing can return many vectors. Probes always request one.
+        let limit = probes::RESPONSE_LIMIT.saturating_mul(texts.len().min(16));
+        let parsed: Value = read_json(req, limit).await?;
+        let data = parsed["data"].as_array().ok_or_else(|| {
+            ProviderFailure::invalid("Embedding response missing data array".into())
         })?;
-        let status = resp.status();
-        // Some providers echo the full input on failure.
-        if !status.is_success() {
-            return Err(MemoryError::External(format!(
-                "Embedding HTTP {}",
-                status.as_u16()
-            )));
-        }
-        let text = resp.text().await.map_err(|err| {
-            MemoryError::External(format!(
-                "Embedding response read failed: {}",
-                err.without_url()
-            ))
-        })?;
-
-        let parsed: Value = serde_json::from_str(&text).map_err(|err| {
-            MemoryError::External(format!("Invalid embedding JSON response: {err}"))
-        })?;
-        let data = parsed["data"]
-            .as_array()
-            .ok_or_else(|| MemoryError::External("Embedding response missing data array".into()))?;
 
         if data.len() != texts.len() {
-            return Err(MemoryError::External(format!(
+            return Err(ProviderFailure::invalid(format!(
                 "Embedding count mismatch: expected {}, got {}",
                 texts.len(),
                 data.len()
@@ -235,32 +226,36 @@ impl LlmClient {
                 Some(value) => value
                     .as_u64()
                     .and_then(|i| usize::try_from(i).ok())
-                    .ok_or_else(|| MemoryError::External("Invalid embedding index".into()))?,
+                    .ok_or_else(|| ProviderFailure::invalid("Invalid embedding index".into()))?,
             };
             let vector = vectors
                 .get_mut(index)
                 .filter(|v| v.is_empty())
                 .ok_or_else(|| {
-                    MemoryError::External("Duplicate or out-of-range embedding index".into())
+                    ProviderFailure::invalid("Duplicate or out-of-range embedding index".into())
                 })?;
             let values = item["embedding"].as_array().ok_or_else(|| {
-                MemoryError::External("Embedding entry missing numeric vector".into())
+                ProviderFailure::invalid("Embedding entry missing numeric vector".into())
             })?;
-            if values.is_empty() || values.len() != *dimensions.get_or_insert(values.len()) {
-                return Err(MemoryError::External(
-                    "Empty or mismatched embedding dimensions".into(),
+            if values.is_empty() || values.len() > 16_384 {
+                return Err(ProviderFailure::invalid(
+                    "Expected 1 to 16384 vector dimensions.".into(),
                 ));
+            }
+            let expected = *dimensions.get_or_insert(values.len());
+            if values.len() != expected {
+                return Err(ProviderFailure::invalid(format!("Expected {expected} vector dimensions, received {}. Check the model or dimensions.", values.len())));
             }
             for value in values {
                 let number = value
                     .as_f64()
                     .map(|n| n as f32)
                     .filter(|n| n.is_finite())
-                    .ok_or_else(|| MemoryError::External("Invalid embedding element".into()))?;
+                    .ok_or_else(|| ProviderFailure::invalid("Invalid embedding element".into()))?;
                 vector.push(number);
             }
             if vector.iter().all(|x| *x == 0.0) {
-                return Err(MemoryError::External("Zero embedding vector".into()));
+                return Err(ProviderFailure::invalid("Zero embedding vector".into()));
             }
         }
         Ok(vectors)
@@ -274,22 +269,21 @@ impl LlmClient {
         query: &str,
         documents: &[String],
     ) -> MemoryResult<Vec<usize>> {
+        Ok(self.rank_response(cfg, query, documents).await?)
+    }
+
+    async fn rank_response(
+        &self,
+        cfg: &RerankConfig,
+        query: &str,
+        documents: &[String],
+    ) -> ProviderResult<Vec<usize>> {
         let mut request = self.http
             .post(format!("{}/rerank", cfg.base_url.trim_end_matches('/')))
             .timeout(Duration::from_millis(cfg.timeout_ms))
             .json(&json!({"model":cfg.model,"query":query,"documents":documents,"top_n":documents.len()}));
         if !cfg.api_key.trim().is_empty() {
             request = request.bearer_auth(cfg.api_key.trim());
-        }
-        let response = request
-            .send()
-            .await
-            .map_err(|_| MemoryError::External("Rerank request failed or timed out".into()))?;
-        if !response.status().is_success() {
-            return Err(MemoryError::External(format!(
-                "Rerank HTTP {}",
-                response.status().as_u16()
-            )));
         }
         #[derive(Deserialize)]
         struct ResultItem {
@@ -300,20 +294,23 @@ impl LlmClient {
         struct Ranking {
             results: Vec<ResultItem>,
         }
-        let invalid = || MemoryError::External("Invalid rerank results".into());
-        let mut rows = response
-            .json::<Ranking>()
-            .await
-            .map_err(|_| invalid())?
+        let mut rows = read_json::<Ranking>(request, probes::RESPONSE_LIMIT)
+            .await?
             .results;
         let mut seen = vec![false; documents.len()];
         if rows.len() != documents.len() {
-            return Err(invalid());
+            return Err(ProviderFailure::invalid(
+                "Rerank must return one score per document.".into(),
+            ));
         }
         for row in &rows {
-            let found = seen.get_mut(row.index).ok_or_else(invalid)?;
+            let found = seen
+                .get_mut(row.index)
+                .ok_or_else(|| ProviderFailure::invalid("Rerank index out of range.".into()))?;
             if *found || !row.relevance_score.is_finite() {
-                return Err(invalid());
+                return Err(ProviderFailure::invalid(
+                    "Duplicate rerank index or non-finite score.".into(),
+                ));
             }
             *found = true;
         }
@@ -323,97 +320,6 @@ impl LlmClient {
                 .then(a.index.cmp(&b.index))
         });
         Ok(rows.into_iter().map(|r| r.index).collect())
-    }
-
-    pub async fn test_rerank(&self, cfg: &RerankConfig) -> ConnectivityTestResult {
-        let started = Instant::now();
-        let result = self
-            .rerank(cfg, "fruit", &["apple".into(), "train".into()])
-            .await;
-        ConnectivityTestResult {
-            target: "rerank".into(),
-            ok: result.is_ok(),
-            latency_ms: started.elapsed().as_millis() as u64,
-            model: cfg.model.clone(),
-            endpoint: format!("{}/rerank", cfg.base_url.trim_end_matches('/')),
-            detail: String::new(),
-            error: result.err().map(|e| e.to_string()),
-        }
-    }
-
-    pub async fn test_llm(&self, cfg: &LlmConfig) -> ConnectivityTestResult {
-        let endpoint = format!("{}/chat/completions", cfg.base_url.trim_end_matches('/'));
-        let started = Instant::now();
-        let mut probe = cfg.clone();
-        probe.enabled = true;
-        match self
-            .chat_completion(
-                &probe,
-                "You are a connectivity probe. Reply with exactly: OK",
-                "Ping",
-                Some(32),
-            )
-            .await
-        {
-            Ok(reply) => {
-                let preview: String = reply.chars().take(120).collect();
-                ConnectivityTestResult {
-                    target: "llm".into(),
-                    ok: true,
-                    latency_ms: started.elapsed().as_millis() as u64,
-                    model: cfg.model.clone(),
-                    endpoint,
-                    detail: format!("Reply: {preview}"),
-                    error: None,
-                }
-            }
-            Err(err) => ConnectivityTestResult {
-                target: "llm".into(),
-                ok: false,
-                latency_ms: started.elapsed().as_millis() as u64,
-                model: cfg.model.clone(),
-                endpoint,
-                detail: String::new(),
-                error: Some(err.to_string()),
-            },
-        }
-    }
-
-    pub async fn test_embedding(&self, cfg: &EmbeddingConfig) -> ConnectivityTestResult {
-        let endpoint = cfg.endpoint();
-        let started = Instant::now();
-        let mut probe = cfg.clone();
-        probe.enabled = true;
-        match self
-            .embed_texts(&probe, &["MemOS connectivity test".to_owned()])
-            .await
-        {
-            Ok(vectors) => {
-                let dim = vectors.first().map_or(0, Vec::len);
-                ConnectivityTestResult {
-                    target: "embedding".into(),
-                    ok: dim > 0,
-                    latency_ms: started.elapsed().as_millis() as u64,
-                    model: cfg.model.clone(),
-                    endpoint,
-                    detail: format!("Vector dimensions: {dim}"),
-                    error: if dim > 0 {
-                        None
-                    } else {
-                        Some("Empty embedding vector returned".into())
-                    },
-                }
-            }
-            Err(err) => ConnectivityTestResult {
-                target: "embedding".into(),
-                ok: false,
-                latency_ms: started.elapsed().as_millis() as u64,
-                model: cfg.model.clone(),
-                endpoint,
-                detail: String::new(),
-                error: Some(err.to_string()),
-            },
-        }
     }
 
     pub async fn consolidate_l1_to_l2(

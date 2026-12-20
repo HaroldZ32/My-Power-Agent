@@ -23,6 +23,7 @@ use tokio::sync::{watch, RwLock};
 
 pub(crate) mod automatic;
 mod embeddings;
+mod probes;
 mod secretary;
 mod work;
 
@@ -403,49 +404,6 @@ impl MemoryService {
             .map_err(|err| MemoryError::Config(format!("failed to save memory config: {err}")))?;
         *guard = next;
         Ok(guard.masked(self.memory_dir_override.as_deref()))
-    }
-
-    pub async fn test_config(&self, req: ConfigTestRequest) -> MemoryResult<ConfigTestResponse> {
-        let base = self.config.read().await.clone();
-        let effective = match req.draft {
-            Some(draft) => base.apply_update(&draft).map_err(MemoryError::Invalid)?,
-            None => base,
-        };
-        let target = req.target.as_deref().unwrap_or("both").to_ascii_lowercase();
-        let mut results = Vec::new();
-        match target.as_str() {
-            "llm" => {
-                results.push(self.llm.test_llm(&effective.llm).await);
-            }
-            "embedding" => {
-                results.push(self.llm.test_embedding(&effective.embedding).await);
-            }
-            "rerank" => results.push(self.llm.test_rerank(&effective.rerank).await),
-            "enabled" => {
-                if effective.llm.enabled {
-                    results.push(self.llm.test_llm(&effective.llm).await);
-                }
-                if effective.embedding.enabled {
-                    results.push(self.llm.test_embedding(&effective.embedding).await);
-                }
-                if effective.rerank.enabled {
-                    results.push(self.llm.test_rerank(&effective.rerank).await);
-                }
-            }
-            "both" => {
-                results.push(self.llm.test_llm(&effective.llm).await);
-                if effective.embedding.enabled || !effective.embedding.model.trim().is_empty() {
-                    results.push(self.llm.test_embedding(&effective.embedding).await);
-                }
-            }
-            _ => {
-                return Err(MemoryError::Invalid(
-                    "target must be llm, embedding, rerank, enabled or both".into(),
-                ));
-            }
-        }
-        let ok = !results.is_empty() && results.iter().all(|r| r.ok);
-        Ok(ConfigTestResponse { ok, results })
     }
 
     async fn with_storage<T, F>(&self, f: F) -> MemoryResult<T>

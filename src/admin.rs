@@ -313,6 +313,7 @@ fn build_router_inner(
         .route("/api/v1/maintenance/pause",post(pause))
         .route("/api/v1/config", get(get_config).put(put_config))
         .route("/api/v1/config/test", post(test_config))
+        .route("/api/v1/config/models", post(discover_models))
         .route("/api/v1/embeddings/preview", post(preview_embeddings))
         .route("/api/v1/embeddings/rebuild", post(rebuild_embeddings))
         .route("/api/v1/stats", get(get_stats))
@@ -650,10 +651,19 @@ async fn put_config(
     })))
 }
 
+async fn discover_models(
+    State(state): State<AdminState>,
+    Json(input): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    let req = ConfigTestRequest::from_wire(input, true)?;
+    Ok(Json(json!(state.memory.discover_models(req).await?)))
+}
+
 async fn test_config(
     State(state): State<AdminState>,
-    Json(req): Json<ConfigTestRequest>,
+    Json(input): Json<Value>,
 ) -> Result<Json<Value>, ApiError> {
+    let req = ConfigTestRequest::from_wire(input, false)?;
     let resp = state.memory.test_config(req).await?;
     Ok(Json(json!({
         "ok": resp.ok,

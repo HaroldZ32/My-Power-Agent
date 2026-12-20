@@ -31,6 +31,7 @@ pub(super) async fn run(args: &[&str]) -> Result<()> {
     }
     let rank = cfg.rerank.unwrap();
     let settings = cfg.consolidation;
+    let diagnostics = cfg.capabilities.iter().any(|v| v == "single_model_probe");
     if args == ["test"] {
         if !cfg.llm.enabled && !cfg.embedding.enabled && !rank.enabled {
             return Err(tr(
@@ -57,6 +58,9 @@ pub(super) async fn run(args: &[&str]) -> Result<()> {
                 },
                 r.latency_ms
             );
+            if diagnostics {
+                println!("  {}", r.error.as_deref().unwrap_or(&r.detail));
+            }
         }
         if !report.ok {
             return Err(tr(
