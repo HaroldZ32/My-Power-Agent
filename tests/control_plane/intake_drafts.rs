@@ -309,3 +309,44 @@ async fn intake_recreated_name_never_resumes_the_deleted_instance() {
     assert_eq!(stale["instance"], d["instance"]);
     assert_eq!(stale["next"], "stop");
 }
+
+#[tokio::test]
+async fn intake_recovers_created_directory_before_digest_and_rejects_replacement() {
+    for replaced in [false, true] {
+        let ws = TempWorkspace::new("mkdir-interrupt");
+        let target = ws.root.join("target-dir");
+        let daemon = start(&ws);
+        let c = client(&ws);
+        let first=c.secretary(json!({"action":"intake","step":"start","project":"app","request_id":"new","location":target})).await.unwrap();
+        let req = import(&first, "approved");
+        let db = rusqlite::Connection::open(ws.state_dir().join("mailbox.sqlite3")).unwrap();
+        db.execute_batch("CREATE TRIGGER crash BEFORE UPDATE ON intake_drafts WHEN json_extract(new.body,'$.created_directory')=1
+            BEGIN SELECT RAISE(ABORT,'interrupted'); END;").unwrap();
+        assert!(c.secretary(req.clone()).await.is_err());
+        assert!(target.is_dir());
+        assert!(c.list_projects().await.unwrap().is_empty());
+        drop(daemon);
+        db.execute("DROP TRIGGER crash", []).unwrap();
+        if replaced {
+            fs::rename(&target, ws.root.join("saved")).unwrap();
+            fs::create_dir(&target).unwrap();
+        }
+        let _daemon = start(&ws);
+        let c = client(&ws);
+        if replaced {
+            assert!(c.secretary(req).await.is_err());
+            assert!(c.list_projects().await.unwrap().is_empty());
+        } else {
+            let done = c.secretary(req.clone()).await.unwrap();
+            assert_eq!(done["status"], "imported");
+            assert_eq!(done, c.secretary(req).await.unwrap());
+            assert_eq!(done["created_directory"], true);
+            assert_eq!(fs::read_dir(&target).unwrap().count(), 0);
+            assert!(!fs::read_dir(&ws.root).unwrap().any(|e| e
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".mpa-intake-")));
+        }
+    }
+}

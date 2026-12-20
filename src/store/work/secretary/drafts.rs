@@ -222,11 +222,16 @@ pub(super) fn handle(
             if req["phase"] == "finish" {
                 return conflict("intake_receipt_mismatch");
             }
+            if req["phase"] == "prepared" {
+                d["pending"]["directory_id"] = json!(field(req, "directory_id")?);
+                save(tx, &d)?;
+                return reply(d);
+            }
             // Until the snapshot ledger has reserved the import we must
             // repeat the same source and name checks after a restart.
             if pending.is_none() && req["phase"] != "directory" {
                 project_imports::available(tx, field(&d, "project")?, field(&d, "location")?)?;
-                if d["created_directory"] != true {
+                if !d["pending"]["directory_id"].is_string() {
                     if req["phase"] == "check" {
                         return Ok(ControlOutcome::plain(json!({"preview":d})));
                     }

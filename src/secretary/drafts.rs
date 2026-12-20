@@ -1,5 +1,6 @@
 //! Only the local management socket may start intake. The mailbox actor
 //! keeps revisions and receipts. Filesystem work stays outside SQLite.
+mod directory;
 use super::*;
 use crate::orchestrator::git::local::Repo;
 use std::path::Path;
@@ -187,22 +188,11 @@ impl ControlPlaneHandle {
             let digest = if let Some(digest) = pending["digest"].as_str() {
                 digest.to_owned()
             } else {
-                if work["source"]["kind"] != "new" {
-                    return Err(conflict("intake_source_changed"));
-                }
-                let parent = parent_of(path)?;
-                if parent.id != work["source"]["parent_identity"] {
-                    return Err(conflict("intake_parent_changed"));
-                }
-                self.check_snapshot_location(path).await?;
-                parent
-                    .create_private_child(
-                        path.file_name()
-                            .ok_or_else(|| invalid("invalid_project_source"))?,
-                    )
-                    .map_err(conflict)?;
+                let expected = self.publish_intake_directory(work, &input, path).await?;
                 let created = self.intake_source(work).await?;
-                if created["kind"] != "empty" {
+                let identity = expected.rsplit_once(':').map(|(dir, _)| dir);
+                if created["kind"] != "empty" || created["source"]["identity"].as_str() != identity
+                {
                     return Err(conflict("intake_directory_changed"));
                 }
                 let digest = value(&created, "digest")?.to_owned();

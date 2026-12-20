@@ -39,16 +39,8 @@ impl Repo {
         })
     }
 
-    /// Create only the single reviewed leaf under the pinned directory.
-    pub(crate) fn create_private_child(&self, name: &std::ffi::OsStr) -> Result<()> {
-        if !matches!(Path::new(name).components().next(),Some(std::path::Component::Normal(s)) if s==name)
-        {
-            return Err("invalid_project_source");
-        }
-        self.still_here()?;
-        rustix::fs::mkdirat(&*self.dir, name, rustix::fs::Mode::RWXU)
-            .map_err(|_| "intake_directory_changed")?;
-        self.still_here()
+    pub(crate) fn directory(&self) -> &File {
+        &self.dir
     }
 
     pub fn path(&self) -> Result<&str> {
