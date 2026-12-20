@@ -1460,8 +1460,16 @@ impl Store {
                         params![o.owner, project],
                         |r| r.get::<_, i64>(0),
                     )?;
-                    if (-board.priority, last) < best {
-                        best = (-board.priority, last);
+                    // A nonzero rowid identifies a single owner and project.
+                    // On that exact tie alternate ordinary work and attendance,
+                    // so a Leader can finish an independent order mid-round.
+                    let rank = (-board.priority, last);
+                    let ordinary_turn = meeting.is_some() && rank == best && last > 0
+                        && tx.query_row(
+                            "SELECT EXISTS(SELECT 1 FROM work_runs w JOIN meeting_runs m ON m.run=w.id WHERE w.rowid=?)",
+                            [last], |r|r.get::<_,bool>(0))?;
+                    if rank < best || ordinary_turn {
+                        best = rank;
                         meeting = None;
                         selected = Some((p, board, idx));
                     }

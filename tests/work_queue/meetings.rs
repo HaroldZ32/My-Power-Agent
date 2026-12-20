@@ -936,3 +936,34 @@ fn decision_letters_select_by_position_even_if_a_different_option_is_named_a() {
     let decision = op(&mut s, &m, json!({"action":"meeting.decide","choice":"A"}));
     assert_eq!(decision["selection"], "Only this device");
 }
+
+#[test]
+fn single_slot_leader_alternates_between_attendance_and_independent_work() {
+    let (_f, mut s, spec) = setup(2);
+    let m = open(&mut s, &spec);
+    let help = write(
+        &mut s,
+        "a",
+        json!({"action":"create","outcome":"Review help page",
+        "scope":"help","acceptance":"No change to login"}),
+    );
+    for _ in 0..2 {
+        let current = step(&mut s, "ready");
+        complete(&mut s, &current, json!({"action":"ready"}));
+    }
+    let independent = internal(&mut s, W::Next);
+    assert_eq!(independent["order_id"], help["id"]);
+    complete(
+        &mut s,
+        &independent,
+        json!({"action":"submit","evidence":"help reviewed"}),
+    );
+    let current = get(&mut s, &m);
+    assert_eq!(current["phase"], "EXCHANGE");
+    assert_eq!(current["opinions"], 0);
+    for _ in 0..2 {
+        let job = step(&mut s, "opinion");
+        complete(&mut s, &job, opinion(&job["owner"]));
+    }
+    assert_eq!(step(&mut s, "review")["owner"], "1");
+}
