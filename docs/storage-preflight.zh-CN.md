@@ -74,6 +74,10 @@ agent-channel storage-check
 
 本工具检查存储格式、项目 Hub 路径、快照项目目录与身份标记和部分业务计数。[隔离还原](recovery.zh-CN.md#还原隔离副本)会重映射目录，核对 Git 提交和快照内容。外部操作仍需对账。恢复时不要用旧备份覆盖已经接受新写入的目录。
 
+### 人员显示名
+
+状态库最低写版本 30 增加人员资料、署名与本机改名回执。检查 `counts.person_profiles`（含秘书）、`counts.person_signatures` 和 `counts.person_receipts`。升级在同一事务中为原 Agent 和秘书补齐资料并安装署名触发器。中断后重新执行迁移。备份清单和还原核对涵盖三张表。升级后旧程序不得写入，回退请用停写前的完整副本。历史记录未保存姓名时只显示编号。
+
 ## 在临时目录验证跨版本兼容
 
 [离线演练脚本](../tests/e2e/m17_compat.py)使用 Python 3.9 或更高版本、本机 Git 和两个版本的程序。以下命令在当前检出目录构建新版，并在临时目录中从 M16 源码构建旧版。已备好旧版二进制时，可直接把含有 `agent-channel` 和 `mpa_project` 的目录传给 `--legacy-bin-dir`。

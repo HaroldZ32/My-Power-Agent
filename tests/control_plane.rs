@@ -4898,3 +4898,79 @@ mod snapshots;
 
 #[path = "control_plane/snapshot_import.rs"]
 mod snapshot_import;
+
+#[tokio::test]
+async fn local_names_are_unambiguous_replayable_and_bound_to_the_agent_incarnation() {
+    let ws = TempWorkspace::new("display");
+    let daemon = HttpDaemonProcess::spawn_serve(&ws.state_dir(), &ws.memory_dir(), &ws.data_dir());
+    let http = AdminClient::connect_http(&daemon.http_url, Some(daemon.token.clone())).unwrap();
+    let local = AdminClient::connect_unix(ws.state_dir().join(ADMIN_SOCK_FILE));
+    assert!(http
+        .people(json!({"action":"list"}))
+        .await
+        .unwrap_err()
+        .contains("people_local_only"));
+    let list = local.people(json!({"action":"list"})).await.unwrap();
+    assert_eq!(list["people"][0]["role"], "secretary");
+    for (id, label) in [("10", "Testan Carter"), ("11", "Testan Brook")] {
+        let agent = local
+            .spawn_orchestrator_agent(id, label)
+            .await
+            .unwrap()
+            .agent;
+        assert_eq!(agent.display_name, label);
+    }
+    let ambiguous = local
+        .people(json!({"action":"resolve","query":"TESTAN"}))
+        .await
+        .unwrap();
+    assert_eq!(ambiguous["ambiguous"], true);
+    assert_eq!(ambiguous["people"].as_array().unwrap().len(), 2);
+    let exact = local
+        .people(json!({"action":"resolve","query":"testan   carter"}))
+        .await
+        .unwrap();
+    assert_eq!(exact["people"][0]["id"], "10");
+    assert!(local
+        .people(json!({"action":"preview_rename","id":"10","display_name":"x\ny"}))
+        .await
+        .is_err());
+    let mut apply = local
+        .people(json!({"action":"preview_rename","id":"10","display_name":"Sophia Reed"}))
+        .await
+        .unwrap()["apply"]
+        .take();
+    apply["request_id"] = "rename-once".into();
+    let reply = local.people(apply.clone()).await.unwrap();
+    assert_eq!(reply["person"]["revision"], 2);
+    assert_eq!(reply, local.people(apply.clone()).await.unwrap());
+    let mut stale = apply.clone();
+    stale["display_name"] = "Another".into();
+    assert!(local
+        .people(stale.clone())
+        .await
+        .unwrap_err()
+        .contains("request_id_conflict"));
+    stale["request_id"] = "stale".into();
+    assert!(local
+        .people(stale.clone())
+        .await
+        .unwrap_err()
+        .contains("stale_person_revision"));
+    let agents = local.list_orchestrator_agents().await.unwrap();
+    assert_eq!(agents[0].name, "Testan Carter");
+    assert_eq!(agents[0].display_name, "Sophia Reed");
+    local.kill_orchestrator_agent("10", "10").await.unwrap();
+    let other = local
+        .spawn_orchestrator_agent("10", "Testan Carter")
+        .await
+        .unwrap();
+    assert_ne!(other.agent.identity, agents[0].identity);
+    for request in [stale, apply] {
+        assert!(local
+            .people(request)
+            .await
+            .unwrap_err()
+            .contains("stale_person_identity"));
+    }
+}

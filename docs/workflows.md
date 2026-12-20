@@ -25,6 +25,20 @@ mpa_project list
 
 若之前设置过自定义目录，请保留原值。`mpa_agent list` 的常驻职位和按需团队分开记录。按需成员请查看 `mpa status`，或用 `mpa_project work --name 项目名 '{"action":"list"}'` 查看 `seats`。
 
+## 按姓名找人和改名
+
+在本机使用 `mpa_agent people` 查看姓名、编号和职位。快速组队时自动分配英文姓名。已有自定义名称优先保留。秘书有自己的姓名，总经理沿用任职人员的姓名。切换项目、运行环境或职务不改名。
+
+```sh
+mpa_agent people Ethan
+mpa_agent people '#123'
+mpa_agent rename 123 'Ethan Chen'
+```
+
+完整姓名优先于短名，同名时先核对编号。改名预览后输入 `y` 确认。`--json` 模式只取预览。显示名最多 64 个字符，不接受控制字符。改名不改变内部标签、身份、凭据、记忆目录和已留存的署名。新会议创建时固定姓名。编号回收再用会产生不同的身份代次。
+
+本机管理端经 UDS 调用 `POST /api/v1/people`，`list` 和 `resolve`（`query`）返回 `people.v1` 能力。`preview_rename` 提交 `id` 与 `display_name`。用户核对后给返回的 `apply` 补上唯一 `request_id` 原样提交。重试沿用请求号，身份或姓名修订变化时重新预览。远程设备不能使用此接口。
+
 ## 手动配置独立项目和网页服务
 
 以下示例适用于需要自己指定 Agent 编号、宿主和 HTTP 端口的用户。请准备安装好的程序、一个有初始提交的干净 Git 仓库和已配置的宿主。下例假设使用新状态目录、空闲的 Agent ID 和新项目。在两个终端中使用相同的 `AGENT_CHANNEL_STATE_DIR`。先在终端一启动守护进程，只有使用网页时才需要 HTTP 端口。

@@ -106,7 +106,8 @@ fn source(v: &Value) -> &str {
 pub(super) fn seat_detail(board: &Value, id: &str) -> String {
     let mut lines = vec![
         format!(
-            "#{id}  {}",
+            "{}  {}",
+            person(board, id),
             if id == "secretary" {
                 tr("Secretary", "秘书")
             } else if id == "manager" {
@@ -159,7 +160,7 @@ pub(super) fn seat_detail(board: &Value, id: &str) -> String {
     lines.join("\n")
 }
 
-fn preview_text(p: &Value) -> String {
+fn preview_text(board: &Value, p: &Value) -> String {
     let mut lines = vec![format!(
         "{} · v{}",
         tr("Review changes", "核对改动"),
@@ -175,8 +176,8 @@ fn preview_text(p: &Value) -> String {
             None => tr("immediately", "立即生效").into(),
         };
         lines.push(format!(
-            "\n#{}  {when}\n  {}\n→ {} · {}",
-            text(&effect["agent"]),
+            "\n{}  {when}\n  {}\n→ {} · {}",
+            person(board, text(&effect["agent"])),
             display(&effect["old"]),
             display(&effect["new"]),
             source(&effect["source"])
@@ -452,7 +453,7 @@ impl Panel {
         if self.audience != Audience::Service {
             r["expected_instance"] = preview["instance"].clone();
         }
-        self.inspect(preview_text(&preview), r);
+        self.inspect(preview_text(&self.board, &preview), r);
     }
 
     pub(super) fn paste(&mut self, value: &str) {
@@ -774,11 +775,13 @@ impl Panel {
                     ));
                 }
             }
-            lines.extend(
-                self.selected
-                    .iter()
-                    .map(|id| format!("#{id}  {}", display(&self.board["seats"][id]))),
-            );
+            lines.extend(self.selected.iter().map(|id| {
+                format!(
+                    "{}  {}",
+                    person(&self.board, id),
+                    display(&self.board["seats"][id])
+                )
+            }));
             lines.join("\n")
         } else {
             self.members()
@@ -1004,7 +1007,7 @@ impl App {
                         "{} {}\n{}",
                         tr("Receipt", "回执"),
                         text(&result["request_id"]),
-                        preview_text(&result)
+                        preview_text(&panel.board, &result)
                     ));
                     focus_profile = false;
                 }

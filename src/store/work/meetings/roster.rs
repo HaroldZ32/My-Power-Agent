@@ -173,7 +173,15 @@ impl Meeting {
             decision: None,
         };
         let now = now_ms();
+        let mut display_names = BTreeMap::new();
+        let mut lookup =
+            db.prepare_cached("SELECT display_name FROM person_profiles WHERE agent=?")?;
+        for cell in &cells {
+            let display: String = lookup.query_row([&cell.agent], |r| r.get(0))?;
+            display_names.insert(cell.agent.clone(), display);
+        }
         Ok(Self {
+            display_names,
             id,
             instance: uid,
             project: p.name.clone(),

@@ -175,9 +175,9 @@ pub(super) fn detail(v: &Value) -> String {
     for c in items(&v["cells"]) {
         let _ = writeln!(
             out,
-            "{} #{} · {} {} · {} {}",
+            "{} {} · {} {} · {} {}",
             text(&c["role"]),
-            text(&c["agent"]),
+            person(v, text(&c["agent"])),
             tr("Ready", "报到"),
             c["ready"],
             tr("Opinion", "发言"),
@@ -217,7 +217,11 @@ pub(super) fn events(rows: &[Value]) -> String {
             r["seq"],
             tr("Round", "轮次"),
             r["round"],
-            text(&r["actor"]),
+            if let Some(name) = r["display_name"].as_str() {
+                format!("{name} #{}", text(&r["actor"]))
+            } else {
+                text(&r["actor"]).to_owned()
+            },
             text(&r["kind"]),
             r["body"]
         );

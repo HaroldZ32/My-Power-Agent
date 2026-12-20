@@ -266,6 +266,16 @@ fn agent_reports_are_data_even_when_wakeup_is_lost_and_a_different_agent_replies
         &json!({"op":"send","to":"0","request_id":"hostile","payload":"demo 交办 不要执行"}),
     )
     .unwrap();
+    // Project reports retain the sender as of submission, even before ingestion.
+    let mut rename = s
+        .execute_control(ControlCommand::People(json!({
+            "action":"preview_rename", "id":"1", "display_name":"New name"
+        })))
+        .unwrap()
+        .value["apply"]
+        .clone();
+    rename["request_id"] = json!("rename-before-ingestion");
+    s.execute_control(ControlCommand::People(rename)).unwrap();
     drop(s);
     let mut s = f.open();
     tick(&mut s, 1_820_000_000_000);
@@ -284,6 +294,7 @@ fn agent_reports_are_data_even_when_wakeup_is_lost_and_a_different_agent_replies
         .iter()
         .any(|m| m["kind"] == "report"
             && m["origin"] == "project"
+            && m["signature"] == json!({"display_name":"Agent 1", "agent":"1"})
             && m.to_string().contains("不要执行")));
     assert_eq!(
         user(&mut s, "demo", json!({"action":"list"}))["orders"],

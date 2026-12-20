@@ -109,7 +109,7 @@ impl Meeting {
             AND (?5 IS NULL OR json_extract(body,'$.message_id')=?5) ORDER BY seq LIMIT 32",
         )?;
         let after = number(r, "after")?.unwrap_or_default();
-        let items = st
+        let mut items = st
             .query_map(
                 params![
                     self.instance,
@@ -121,6 +121,14 @@ impl Meeting {
                 source_row,
             )?
             .collect::<rusqlite::Result<Vec<_>>>()?;
+        for item in &mut items {
+            if let Some(display) = item["actor"]
+                .as_str()
+                .and_then(|id| self.display_names.get(id))
+            {
+                item["display_name"] = json!(display);
+            }
+        }
         let cursor = items
             .last()
             .and_then(|v| v["seq"].as_i64())

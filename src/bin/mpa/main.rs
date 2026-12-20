@@ -426,12 +426,20 @@ async fn init(
         json!({"action":"leader","agent":ids[0]}),
     )
     .await?;
+    let updated = read_board(client, name).await?;
     Ok(msg!(
-        "Team ready for {name} · {harness} · Leader #{} · Member #{}",
-        "已为 {name} 组队 · {harness} · 负责人 #{} · 成员 #{}",
-        ids[0],
-        ids[1]
+        "Team ready for {name} · {harness} · Leader {} · Member {}",
+        "已为 {name} 组队 · {harness} · 负责人 {} · 成员 {}",
+        person(&updated, &ids[0]),
+        person(&updated, &ids[1])
     ))
+}
+
+fn person(board: &Value, id: &str) -> String {
+    board["display_names"][id]
+        .as_str()
+        .map(|name| format!("{name} #{id}"))
+        .unwrap_or_else(|| format!("#{id}"))
 }
 
 fn state_label(state: &str) -> &str {
@@ -508,15 +516,15 @@ fn show(name: &str, board: &Value, named: bool) {
         } else {
             tr("Member", "成员")
         };
-        println!("  {role} #{id}  {}", text(&seat["harness"]));
+        println!("  {role} {}  {}", person(board, id), text(&seat["harness"]));
     }
     for order in orders {
         let id = text(&order["id"]);
         let state = text(&order["state"]);
         println!(
-            "\n{id}  {state} · {}  #{}  {}",
+            "\n{id}  {state} · {}  {}  {}",
             state_label(state),
-            text(&order["owner"]),
+            person(board, text(&order["owner"])),
             text(&order["outcome"])
         );
         details(order);

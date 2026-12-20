@@ -183,6 +183,7 @@ async fn upgrade_defers_busy_jobs_and_recovers_before_migration_on_copy_failure(
     let db = rusqlite::Connection::open(state.join("mailbox.sqlite3")).unwrap();
     db.execute_batch("INSERT INTO agents(id,name,token_hash,credentials_path,created_ms,updated_ms)
         VALUES ('92','disposable',hex(zeroblob(32)),'unused',1,1);
+        INSERT INTO person_profiles VALUES('92','temporary-92','disposable','custom',1);
         INSERT INTO exec_jobs(id,owner_agent_id,command,cwd,status,last_output_ms,timeout_sec,created_ms)
         VALUES('sample','92','sample','/','running',1,1,1);").unwrap();
     let busy = failed_install();

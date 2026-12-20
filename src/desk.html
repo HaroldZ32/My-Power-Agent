@@ -629,7 +629,7 @@ async function openMeeting(s,id,receipt){
 function meetingRecords(s,open,box){
   const history=node('details','',box),m=open.card
   node('summary','讨论原文与纪要',history)
-  node('small',m.cells.map(c=>'#'+c.agent+' · '+({manager:'总经理',leader:'主持人',member:'成员'}[c.role]||c.role)).join(' / '),history)
+  node('small',m.cells.map(c=>(m.display_names?.[c.agent]||'')+' #'+c.agent+' · '+({manager:'总经理',leader:'主持人',member:'成员'}[c.role]||c.role)).join(' / '),history)
   const tools=node('div','',history,'row')
   const more=node('button','加载原文',tools)
   const records=node('div','',history,'material')
@@ -642,7 +642,7 @@ function meetingRecords(s,open,box){
       if(!currentMeeting(s,open))return
       for(const e of page.items){
         const row=node('article','',records),body=e.body
-        node('small','#'+e.seq+' · 第 '+e.round+' 轮 · '+e.actor+' · '+e.kind+' · '+when(e.created_ms),row)
+        node('small','#'+e.seq+' · 第 '+e.round+' 轮 · '+(e.display_name?e.display_name+' #':'')+e.actor+' · '+e.kind+' · '+when(e.created_ms),row)
         const line=body.opinion?.position||body.message?.text||body.selection||body.summary||body.conclusion
         if(line)node('p',safeText(line),row)
         details(row,'查看依据',body)

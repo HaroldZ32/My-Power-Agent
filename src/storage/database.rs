@@ -61,7 +61,8 @@ pub(crate) const MODEL_WRITER: i64 = 26;
 pub(crate) const SOURCE_WRITER: i64 = 27;
 pub(crate) const ROLE_WRITER: i64 = 28;
 pub(crate) const MEETING_WRITER: i64 = 29;
-pub(crate) const MAILBOX_WRITER: i64 = MEETING_WRITER;
+pub(crate) const PEOPLE_WRITER: i64 = 30;
+pub(crate) const MAILBOX_WRITER: i64 = PEOPLE_WRITER;
 // Applies to per-agent stores (including work orders) and the shared KB.
 // An older writer could replace a vector but leave its origin untouched.
 const MEMORY_WRITER: i64 = 2;
@@ -248,6 +249,9 @@ impl Database {
                 (ENVIRONMENT_WRITER,"run_environments","run,claim,host,session,mcp_protocol"),
                 (SECRETARY_GOAL_WRITER,"secretary_snapshot_goals","op,uid,order_id,revision,snapshot_id,write_paths"),
                 (FOLLOWUP_WRITER,"secretary_followups","op,uid,order_id,deliveries"),
+                (PEOPLE_WRITER,"person_signatures","kind,seq,agent,display_name"),
+                (PEOPLE_WRITER,"person_profiles","agent,identity,display_name,origin,revision"),
+                (PEOPLE_WRITER,"person_receipts","request_id,digest,reply,created_ms"),
                 (MEETING_WRITER,"meeting_policy","uid,body"),
                 (MEETING_WRITER,"requirement_meetings","uid,id,goal,phase,due_ms,body,created_ms,updated_ms"),
                 (MEETING_WRITER,"meeting_runs","run,uid,meeting,cell,round,stage,owner,material,receipt"),
@@ -274,6 +278,13 @@ impl Database {
                 {
                     return Err(incompatible(&format!("invalid {table} ledger")));
                 }
+            }
+            if min_writer>=PEOPLE_WRITER && db.query_row(
+                "SELECT (SELECT count(*) FROM sqlite_schema WHERE type='trigger' AND name IN ('person_report','person_secretary')) != 2
+                OR EXISTS(SELECT id FROM agents UNION SELECT agent FROM secretary_service EXCEPT SELECT agent FROM person_profiles)
+                OR EXISTS(SELECT agent FROM person_profiles EXCEPT SELECT id FROM agents EXCEPT SELECT agent FROM secretary_service)",
+                [],|r|r.get::<_,bool>(0))?{
+                return Err(incompatible("mismatched person profiles"));
             }
             if min_writer >= MEETING_WRITER && !db.query_row(
                 "SELECT EXISTS(SELECT 1 FROM pragma_index_list('meeting_runs') WHERE name='meeting_live' AND [unique]=1 AND partial=1)
