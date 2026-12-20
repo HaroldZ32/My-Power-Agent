@@ -318,6 +318,12 @@ impl App {
             Op::Talk(Action::Meeting(m)) if m.read_only() && m.prompt().is_none() => {
                 return Some((op, String::new()))
             }
+            Op::Talk(Action::DefaultModel(role))
+                if self.room.status["policy"][role]["profile_id"].is_string() =>
+            {
+                return Some((Op::Models, format!("{role}.default")))
+            }
+            Op::Talk(Action::Model(role)) => return Some((Op::Models, role.into())),
             Op::Talk(Action::Projects) => self.choose_project(),
             Op::Talk(Action::Inspect) => {
                 if let Some(source) = self.selected_source() {
@@ -370,7 +376,7 @@ impl App {
         }
         self.notice.clear();
         if let Some(panel) = &mut self.models {
-            let action = panel.key(key.code)?;
+            let action = panel.input(key)?;
             if action["action"] == "close" {
                 self.models = None;
                 return Some((Op::Refresh, String::new()));
@@ -649,6 +655,7 @@ impl Drop for Screen {
 }
 
 enum Input {
+    Redraw,
     Terminal(Event),
     Update,
     Disconnected,
@@ -657,6 +664,17 @@ enum Input {
 // Keep stdin in the foreground. During confirmation, do not replace the
 // snapshot or change the action under the cursor, even if a peer acts.
 async fn read_input(app: &mut App) -> io::Result<Input> {
+    if let Some(panel) = app.models.as_mut().filter(|p| p.loading()) {
+        loop {
+            if event::poll(Duration::ZERO)? {
+                return event::read().map(Input::Terminal);
+            }
+            if panel.poll_discovery() {
+                return Ok(Input::Redraw);
+            }
+            tokio::time::sleep(Duration::from_millis(60)).await;
+        }
+    }
     let Some(stream) =
         app.room.stream.as_mut().filter(|_| {
             app.dialog.is_none() && app.models.is_none() && app.composer.menu.is_none()
@@ -702,6 +720,7 @@ async fn session(app: &mut App) -> io::Result<()> {
             continue;
         }
         let action = match next {
+            Input::Redraw => None,
             Input::Update => Some((Op::Refresh, String::new())),
             Input::Disconnected => {
                 app.room.stream = None;

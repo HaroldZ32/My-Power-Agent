@@ -3,6 +3,44 @@
 use super::*;
 
 impl Panel {
+    pub(super) fn allowed(&mut self, target: &Value) -> bool {
+        if self.audience == Audience::Work
+            && self.board["project_version"].is_object()
+            && target["source_ref"]["kind"] == "agy-oauth"
+        {
+            self.message = tr(
+                "Snapshot work requires AGY Gemini.",
+                "快照执行需要 AGY Gemini 来源。",
+            )
+            .into();
+            return false;
+        }
+        true
+    }
+
+    pub(super) fn select_service(&mut self, role: &str) {
+        let old = &self.board["seats"][role];
+        self.selected.insert(role.to_owned());
+        self.profiles = true;
+        let targets = self.targets();
+        let same =
+            |p: &&Value| p["harness"] == old["harness"] && p["source_ref"] == old["source_ref"];
+        self.index = targets
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| same(p))
+            .min_by_key(|(_, p)| {
+                (
+                    p["profile_id"] != old["profile_id"],
+                    p["profile_id"].is_string(),
+                )
+            })
+            .map_or(targets.len(), |(i, _)| i);
+        if self.index == targets.len() {
+            self.message = tr("Select a login before discovery.", "请先选择登录来源。").into();
+        }
+    }
+
     pub(super) fn supports_discovery(&self) -> bool {
         items(&self.catalog["capabilities"])
             .iter()
@@ -23,6 +61,9 @@ impl Panel {
         } else {
             self.current()
         };
+        if !self.allowed(&target) {
+            return None;
+        }
         if unavailable(&self.catalog, &target) || target["disabled"] == true {
             self.message = tr(
                 "Check this login or profile first.",
@@ -70,6 +111,12 @@ impl Panel {
                 ),
             }
         };
+        let scene = if self.audience == Audience::Work && self.board["project_version"].is_object()
+        {
+            "snapshot"
+        } else {
+            scene
+        };
         let mut req = json!({"action":"discover","role":role,"scene":scene,"harness":target["harness"],
             "refresh":refresh,"source_ref":target["source_ref"]});
         if self.audience != Audience::Service
@@ -86,6 +133,9 @@ impl Panel {
         let target = self.current();
         let h = &target["harness"];
         let source = &target["source_ref"];
+        if !self.allowed(&target) {
+            return None;
+        }
         if unavailable(&self.catalog, &target) || target["disabled"] == true {
             self.message = tr("Login or profile unavailable.", "来源或实例不可用。").into();
             return None;

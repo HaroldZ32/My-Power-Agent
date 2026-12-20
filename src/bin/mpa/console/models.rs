@@ -8,6 +8,7 @@ use ratatui::{
     Frame,
 };
 use std::collections::BTreeSet;
+mod picker;
 mod selection;
 
 fn display(s: &Value) -> String {
@@ -34,10 +35,7 @@ fn source_id(binding: &Value) -> String {
     format!(
         "{}·{}@{}",
         text(&binding["kind"]),
-        text(&binding["source_id"])
-            .chars()
-            .take(8)
-            .collect::<String>(),
+        text(&binding["source_id"]),
         binding["revision"]
     )
 }
@@ -230,6 +228,7 @@ fn preview_text(board: &Value, p: &Value) -> String {
 
 #[derive(Default)]
 struct Form {
+    picked: bool,
     original: Value,
     binding: Value,
     fields: [Editor; 4],
@@ -267,6 +266,11 @@ impl Form {
         } else {
             (i + 1) % sources.len()
         };
+        if self.picked && self.binding != sources[next] {
+            self.fields[3] = Editor::default();
+            self.picked = false;
+            self.index = 3;
+        }
         self.binding = sources[next].clone();
     }
     fn body(&self, catalog: &Value) -> String {
@@ -353,7 +357,9 @@ pub(super) struct Panel {
     audience: Audience,
     clear_sub: bool,
     bind_after_create: bool,
-    sub_model: Option<String>,
+    sub_model: Option<(Value, String)>,
+    picker: Option<picker::Picker>,
+    manual_sub: bool,
     project: String,
     board: Value,
     catalog: Value,
@@ -447,7 +453,7 @@ impl Panel {
                 if self.audience == Audience::Resident {
                     if self.clear_sub {
                         row["sub_model"] = Value::Null;
-                    } else if let Some(model) = &self.sub_model {
+                    } else if let Some((_, model)) = &self.sub_model {
                         row["sub_model"] = json!(model);
                     }
                 }
@@ -469,6 +475,10 @@ impl Panel {
     }
 
     pub(super) fn paste(&mut self, value: &str) {
+        if let Some(p) = &mut self.picker {
+            p.paste(value);
+            return;
+        }
         if let Some(entry) = &mut self.manual {
             entry.insert(value)
         } else if let Some(f) = &mut self.form {
@@ -512,15 +522,30 @@ impl Panel {
         }
         if let Some(entry) = &mut self.manual {
             match key {
-                Esc => self.manual = None,
+                Esc => {
+                    self.manual = None;
+                    self.manual_sub = false;
+                }
                 Enter => {
                     let value = entry.text.trim().to_owned();
                     self.manual = None;
+                    if std::mem::take(&mut self.manual_sub) {
+                        self.sub_choice((!value.is_empty()).then_some(value));
+                        return None;
+                    }
                     return self.choose_model((!value.is_empty()).then_some(value));
                 }
                 k => entry.edit(k),
             }
             return None;
+        }
+        if self.supports_discovery()
+            && self.form.as_ref().is_some_and(|f| {
+                (key == F(5) && f.index >= 3)
+                    || (key == Enter && f.index == 3 && f.fields[3].text.is_empty())
+            })
+        {
+            return self.discover(false, key == F(5));
         }
         if let Some(f) = &mut self.form {
             let source = items(&self.catalog["capabilities"]).contains(&json!("model.sources.v1"));
@@ -558,6 +583,10 @@ impl Panel {
                         entry.edit(k);
                         if f.index == 2 && entry.text != prior {
                             f.binding = Value::Null;
+                            if f.picked {
+                                f.fields[3] = Editor::default();
+                                f.picked = false;
+                            }
                         }
                     }
                 }
@@ -655,6 +684,9 @@ impl Panel {
             Char('u') if self.audience == Audience::Work => {
                 return self.preview(json!({"cancel_pending":true}))
             }
+            Char('b') if self.profiles && self.audience == Audience::Resident => {
+                return self.discover(true, false)
+            }
             Char('d') | F(5) if self.profiles => return self.discover(false, key == F(5)),
             Char('n') => self.form = Some(Form::new(Value::Null)),
             Char('e') if self.profiles && has_profile => self.form = Some(Form::new(target)),
@@ -717,6 +749,9 @@ impl Panel {
                     .into();
                     return None;
                 }
+                if key != Char('g') && !self.allowed(&target) {
+                    return None;
+                }
                 if has_profile
                     && (target["disabled"] == true || unavailable(&self.catalog, &target))
                 {
@@ -740,6 +775,9 @@ impl Panel {
             }
             Enter | Char('0' | 'i' | 'm') if self.profiles => {
                 let installed = self.installed.iter().any(|kind| kind.as_str() == h);
+                if !self.allowed(&target) {
+                    return None;
+                }
                 if !installed || target["disabled"] == true || unavailable(&self.catalog, &target) {
                     self.message = tr(
                         "Host or login unavailable, or profile disabled. Refresh after repair.",
@@ -784,11 +822,21 @@ impl Panel {
     fn details(&self) -> String {
         if self.profiles {
             let p = self.current();
+            if p.is_null() {
+                return tr(
+                    "Choose a login with the arrow keys.",
+                    "请用方向键选择登录来源。",
+                )
+                .into();
+            }
             let h = text(&p["harness"]);
             let mut lines = vec![
                 display(&p),
                 describe_source(&self.catalog, &p["source_ref"]),
             ];
+            if let Some((_, model)) = &self.sub_model {
+                lines.push(format!("{}  {model}", tr("Staged sub-model", "待选子模型")));
+            }
             if !self.installed.iter().any(|v| v.as_str() == h) {
                 lines.push(tr("Host not detected", "未检测到宿主").into())
             }
@@ -833,6 +881,10 @@ impl Panel {
     }
 
     pub(super) fn draw(&self, f: &mut Frame) {
+        if let Some(picker) = &self.picker {
+            picker.draw(f, &self.catalog);
+            return;
+        }
         let area = f.area();
         let narrow = area.width < 82;
         let [title, body, foot] = Layout::vertical([
@@ -891,10 +943,14 @@ impl Panel {
                 &format!(
                     "{}  {}\n\n{value}",
                     text(&self.current()["harness"]),
-                    tr(
-                        "Model ID (blank uses host default)",
-                        "模型 ID（留空使用宿主默认）"
-                    )
+                    if self.manual_sub {
+                        tr("Sub-model ID · blank clears", "子模型 ID · 留空清除")
+                    } else {
+                        tr(
+                            "Model ID (blank uses host default)",
+                            "模型 ID（留空使用宿主默认）",
+                        )
+                    }
                 ),
                 f,
             );
@@ -902,21 +958,23 @@ impl Panel {
         } else if let Some(form) = &self.form {
             message(body, &form.body(&self.catalog), f);
             hint = tr(
-                "Enter Next · ↑ Back · Esc Cancel",
-                "Enter 下一项 · ↑ 上一项 · Esc 取消",
+                "F5 Models · Tab Next · ↑ Back · Esc",
+                "F5 模型 · Tab 下一项 · ↑ 上一项 · Esc",
             );
         } else {
             let (name, rows): (String, Vec<String>) = if self.profiles {
                 hint = tr(
-                    "Enter Preview · Tab Team · w On demand · R Resident · S Services · ? Help",
-                    "Enter 预览 Tab 团队 w 按需 R 常驻 S 服务 ? 帮助",
+                    "d Models · m ID · Enter Preview · Tab Team · R Resident · S Services · ?",
+                    "d 模型 m 手填 Enter 预览 Tab 团队 R 常驻 S 服务 ? 帮助",
                 );
                 (
                     if self.audience == Audience::Resident {
                         if self.clear_sub {
-                            tr("s Clear sub-model", "s 清空子模型")
+                            tr("b Select · s Clear sub-model", "b 选子模型 · s 清空")
+                        } else if self.sub_model.is_some() {
+                            tr("b Change · s Reset sub-model", "b 重选子模型 · s 重置")
                         } else {
-                            tr("s Keep sub-model", "s 保留子模型")
+                            tr("b Select · s Keep sub-model", "b 选子模型 · s 保留")
                         }
                     } else {
                         tr("Profiles", "模型实例")
@@ -988,7 +1046,8 @@ impl Panel {
                 Layout::horizontal([Constraint::Percentage(48), Constraint::Percentage(52)])
                     .areas(body)
             };
-            let mut state = ListState::default().with_selected(Some(self.index));
+            let mut state =
+                ListState::default().with_selected((self.index < rows.len()).then_some(self.index));
             f.render_stateful_widget(
                 List::new(rows)
                     .block(Block::bordered().title(name))
@@ -1013,14 +1072,27 @@ impl Panel {
 }
 
 fn help() -> &'static str {
-    tr("Select a project in Settings. w On demand, R Resident, S Services. In resident mode s toggles keeping or clearing the sub-model. Review the affected jobs and sessions before restarting. In Services select one role at a time. U removes its model.\n\nSpace toggles one seat. f/h filter role and host. a toggles visible seats, c clears all, Tab opens profiles. Enter previews the selected profile or last choice. m enters a model ID, F forgets an inactive host for one seat, 0 uses host default, i inherits project/global defaults, u withdraws pending choices. Only Y applies a reviewed change.\n\nn New, e Edit, v References, x Disable/enable, D Delete. g Global default, 1 Leader default, 2 Member default. On a host row these keys clear that default. PgUp/PgDn read details. r Reload, l Language. Esc returns.",
-       "在配置页先选项目。w 按需席位，R 常驻成员，S 服务角色。常驻模式用 s 切换保留或清空子模型，重启前核对将终止的会话和作业。服务模式一次选择一个角色，U 解除该角色的模型。\n\n空格切换单人，f/h 筛选角色和宿主，a 切换可见成员，c 清空，Tab 查看实例。Enter 预览所选实例或该宿主上次选择。m 输入模型 ID，F 清除单人未在用的宿主偏好，0 使用宿主原生默认，i 重新继承项目或全局默认，u 撤回待生效项。核对后按 Y 才写入。\n\nn 新建，e 编辑，v 查引用，x 停用或启用，D 删除。g 设全局默认，1 设负责人默认，2 设成员默认。在宿主行操作可清除对应默认值。PgUp/PgDn 阅读详情，r 刷新，l 切换语言，Esc 返回。")
+    tr("Select a project in Settings. w On demand, R Resident, S Services. d opens candidates for the selected login. F5 refreshes, Ctrl+E enters an ID. In resident mode b selects a sub-model and s toggles keep or clear. Review the affected jobs and sessions before restarting. In Services select one role at a time. U removes its model.\n\nSpace toggles one seat. f/h filter role and host. a toggles visible seats, c clears all, Tab opens profiles. Enter previews the selected profile or last choice. m enters a model ID, F forgets an inactive host for one seat, 0 uses host default, i inherits project/global defaults, u withdraws pending choices. Only Y applies a reviewed change.\n\nn New, e Edit, v References, x Disable/enable, D Delete. g Global default, 1 Leader default, 2 Member default. On a host row these keys clear that default. PgUp/PgDn read details. r Reload, l Language. Esc returns.",
+       "在配置页先选项目。w 按需席位，R 常驻成员，S 服务角色。d 查所选来源候选，F5 刷新，Ctrl+E 手填。常驻模式 b 选子模型，s 切换保留或清空，重启前核对将终止的会话和作业。服务模式一次选择一个角色，U 解除该角色的模型。\n\n空格切换单人，f/h 筛选角色和宿主，a 切换可见成员，c 清空，Tab 查看实例。Enter 预览所选实例或该宿主上次选择。m 输入模型 ID，F 清除单人未在用的宿主偏好，0 使用宿主原生默认，i 重新继承项目或全局默认，u 撤回待生效项。核对后按 Y 才写入。\n\nn 新建，e 编辑，v 查引用，x 停用或启用，D 删除。g 设全局默认，1 设负责人默认，2 设成员默认。在宿主行操作可清除对应默认值。PgUp/PgDn 阅读详情，r 刷新，l 切换语言，Esc 返回。")
 }
 
 impl App {
     pub(super) async fn model_action(&mut self, client: &AdminClient, raw: &str) -> Result<()> {
         let mut focus_profile = false;
-        let mut audience = Audience::Work;
+        let role = if self.models.is_none() {
+            match raw.trim_end_matches(".default") {
+                "secretary" => Some("secretary"),
+                "manager" => Some("manager"),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let mut audience = if role.is_some() {
+            Audience::Service
+        } else {
+            Audience::Work
+        };
         let mut receipt = None;
         let mut note = String::new();
         if let Some(panel) = &mut self.models {
@@ -1028,6 +1100,10 @@ impl App {
             focus_profile = panel.profiles;
             audience = panel.audience;
             match text(&req["action"]) {
+                "discover" => {
+                    panel.start(client, req);
+                    return Ok(());
+                }
                 "audience" => {
                     audience = match text(&req["value"]) {
                         "resident" => Audience::Resident,
@@ -1057,10 +1133,17 @@ impl App {
                         }
                         panel.board["version"] = created["version"].clone();
                     }
-                    panel.message = tr(
-                        "Profile saved. Enter reviews seat changes.",
-                        "已保存实例。回车核对席位改动。",
-                    )
+                    panel.message = if panel.selected.is_empty() {
+                        tr(
+                            "Saved · g Global · 1 Leader · 2 Member",
+                            "已保存 · g 全局 · 1 负责人 · 2 成员",
+                        )
+                    } else {
+                        tr(
+                            "Profile saved. Enter reviews seat changes.",
+                            "已保存实例。回车核对席位改动。",
+                        )
+                    }
                     .into();
                     return Ok(());
                 }
@@ -1087,6 +1170,7 @@ impl App {
                     if !p["preview"].is_string() || !p["effects"].is_array() {
                         return Err("invalid_runtime_preview".into());
                     }
+                    panel.check_sub(&p)?;
                     panel.show_preview(p);
                     return Ok(());
                 }
@@ -1148,6 +1232,15 @@ impl App {
             )
             .into());
         }
+        if let Some(role) = role {
+            if !items(&catalog["capabilities"]).contains(&json!("service.models.v1")) {
+                self.dialog = Some(Dialog::Write(
+                    Op::Talk(Action::Model(role)),
+                    Editor::default(),
+                ));
+                return Ok(());
+            }
+        }
         let board = match audience {
             Audience::Work if self.project.is_empty() => Value::Null,
             Audience::Work => client.work(&self.project, json!({"action":"list"})).await?,
@@ -1190,6 +1283,25 @@ impl App {
             message: note,
             ..Default::default()
         });
+        if let Some(role) = role {
+            let panel = self.models.as_mut().unwrap();
+            panel.select_service(role);
+            if panel.current().is_null() {
+                return Ok(());
+            }
+            if raw.ends_with(".default") {
+                if let Some(r) = panel.choose_model(None) {
+                    let preview = client.models(r).await?;
+                    panel.show_preview(preview);
+                }
+            } else if panel.supports_discovery() {
+                if let Some(request) = panel.discover(false, false) {
+                    panel.start(client, request);
+                }
+            } else {
+                panel.key(KeyCode::Char('m'));
+            }
+        }
         Ok(())
     }
 }
