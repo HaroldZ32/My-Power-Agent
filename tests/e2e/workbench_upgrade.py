@@ -6,7 +6,6 @@ import json
 from pathlib import Path
 import shutil
 import sqlite3
-import subprocess
 import tempfile
 import threading
 import time
@@ -134,22 +133,12 @@ def migrate(lab, old):
     box = lab.root / "state/mailbox.sqlite3"
     memory = lab.root / "memory/agents" / LEAD / "memory.sqlite3"
     assert writer(box) == 29 and writer(memory) == 2
-    # Pause the second store at its write boundary. Inspection is read-only.
+    # Force an interruption after the mailbox has committed. SQLite may reject
+    # a read-to-write upgrade immediately, before a polling parent can kill it.
     with closing(sqlite3.connect(memory)) as locked:
         locked.execute("BEGIN IMMEDIATE")
-        with subprocess.Popen([BINS / "agent-channel", "storage-migrate"], cwd=lab.home,
-                              env=lab.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
-            deadline = time.monotonic() + 20
-            try:
-                while writer(box) < 35:
-                    assert process.poll() is None, process.communicate()[1][:160]
-                    assert time.monotonic() < deadline
-                    time.sleep(.002)
-                assert writer(memory) == 2 and process.poll() is None
-            finally:
-                if process.poll() is None:
-                    process.kill()
-                process.wait(timeout=5)
+        error = lab.invoke("agent-channel", "storage-migrate", fail=True, timeout=20)
+        assert b"memory storage error: database is locked" in error, error[:160]
         locked.rollback()
     assert writer(box) == 35 and writer(memory) == 2
     assert not lab.cli("agent-channel", "storage-check", bins=old)["writable"]
