@@ -1,6 +1,8 @@
 # M29–M35 联合验收
 
-以 v0.2.2 合回 `develop` 的 `6bb16e4` 为起点，按 [ROADMAP](roadmap-m29-m35.zh-CN.md) 和 [PLAN](plan-m29-m35.zh-CN.md) 核对。下表的提交是各 PR 经评审后的功能版本。联合用例的提交和复跑方法见 [H1–H3](#joint) 与[复跑](#rerun)。
+以 v0.2.2 合回 `develop` 的 `6bb16e4` 为起点，按 [ROADMAP](roadmap-m29-m35.zh-CN.md) 和 [PLAN](plan-m29-m35.zh-CN.md) 核对。各节列出功能提交和对应的评审记录。联合用例的提交和复跑方法见 [H1–H3](#joint) 与[复跑](#rerun)。
+
+在联合提交 `e96cd3a` 上，格式检查、发布模式 Clippy、698 项 Rust 测试和 5 个程序的构建全部通过。端到端实跑 38 组，含 16 组客户端与联合场景、16 组真实宿主组合、6 组旧版兼容与备份回归。另见[复跑说明](#rerun)中的离线测试与更早版本升级。
 
 ## 环境与证据范围
 
@@ -50,6 +52,8 @@
 | DSH 0.2.2-rc.5 | `complete`，1 个 | `deepseek-official/deepseek-v4-flash` | 2025-11-25 |
 | Pi 1.10.0 | `complete`，1 个 | `fixture/bench` | 2025-11-25 |
 | AGY 1.6.1 | `complete`，33 个，Gemini 测试来源 | `gemini-3.1-pro-low` | 2025-11-25 |
+
+另跑 [AGY 独立演练](../tests/e2e/agy_loopback.py)，核对接入与选人、受限工具、文件收集、审核、秘书身份和中断后重放。
 
 首轮 Codex 试验选择了宿主通用目录里的 `gpt-6.3-astra`，试验网关没有收到业务请求。复跑使用该来源明确配置的 `gpt-5.4`，核对了实际请求。通用候选只能说明宿主列出了该名称，服务可用性仍需单独验证。
 
@@ -110,7 +114,7 @@
 <a id="g"></a>
 ## G　单目标授权、推荐和补员委托
 
-[执行授权](../src/store/work/grants.rs) 见 [#101](https://github.com/HaroldZ32/My-Power-Agent/pull/101) `e3c7d69`，[人员与模型建议](../src/store/work/secretary/staffing/recommend.rs) 见 `b2d0c54`，[总经理补员委托](../src/store/work/secretary/staffing/delegate.rs) 见 `406aade`。两个开关默认关闭，授予其中一项不会自动授予另一项。
+[执行授权](../src/store/work/grants.rs) 见 [#101](https://github.com/HaroldZ32/My-Power-Agent/pull/101) `e3c7d69`，[人员与模型建议](../src/store/work/secretary/staffing/recommend.rs) 见 [#103](https://github.com/HaroldZ32/My-Power-Agent/pull/103) `01409cd`，[总经理补员委托](../src/store/work/secretary/staffing/delegate.rs) 见 [#104](https://github.com/HaroldZ32/My-Power-Agent/pull/104) `912c671`。两个开关默认关闭，授予其中一项不会自动授予另一项。
 
 | 编号 | 核对项与入口 | 观察 |
 |---|---|---|
@@ -118,7 +122,7 @@
 | G2 | [快照与交付](../tests/delivery.rs)、`goal_grants_apply_to_only_opted_in_meetings_and_share_the_call_limit` | 指定目标完成合成与验证，合成记录归属且不扣模型次数。预先排队的导出仍在队列，外部目标不存在。授权外的依赖和会议未被启动，获准参会仍受会议预算约束 |
 | G3 | `charges_and_claims_commit_together_and_restart_never_restores_a_budget`、`enabling_the_queue_waits_for_an_inflight_run_even_before_expiry_is_reconciled` 和 H2 | 5 次授权领取 1 次后剩 4 次，撤销后原 Run 可收尾，重启未补额。超时、修订、提交和退回不延续旧授权。刚过期但还有在途 Run，或撤销后仍有合成在构建时，整队调度不能提前开启 |
 | G4 | [比较用例](../tests/work_queue/staffing/recommendations.rs)和[真实选择](../tests/e2e/staffing_recommendations.py) | 两个私有来源均报告 `fixture/bench`。设定上限后，无报价与超额候选不能入选。符合价格条件的修订可预填，仍需人工核对。人员变化会重排，同名或缺失来源不会触发替代调用。比较阶段推理数为 0。改名后保留成绩，删除并复用同一编号后个人成绩为 0，原模型的成功提交仍为 1 |
-| G5 | [委托事务](../tests/work_queue/staffing/delegated.rs)和[实测](../tests/e2e/delegated_staffing.py) | 仅有效委托之后的合格申请可进入总经理流程。越权职位、超额、跨项目撤人、过期、人工先行处理和撤销任期均未自动变更名单。在途撤销后保留已扣调用和审计，不重发。暂停期间仍可撤销。H3 验证换机时旧授权和委托同时失效 |
+| G5 | [委托事务](../tests/work_queue/staffing/delegated.rs)和[实测](../tests/e2e/delegated_staffing.py) | 仅有效委托之后的合格申请可进入总经理流程。越权职位、超额、跨项目撤人、过期、人工先行处理和撤销任期均未自动变更名单。在途撤销后保留已扣调用和审计，不重发。切换负责人再换回，不恢复委托。待派请求调用次数为 0，已领取的请求保留 1 次调用，迟到的结果没有加入人员。暂停期间仍可撤销。H3 验证换机时旧授权和委托同时失效 |
 
 <a id="joint"></a>
 ## H　联合场景
@@ -164,6 +168,7 @@
 | 为在途快照子单挂接或拒绝缺员等待 | 保留已经领取的版本，执行结果仍可按原 Run 收尾 |
 | 授权过期回收前开启整个项目 | 两条回归覆盖未结束 Run 与仍在构建的快照合成，均需等到收尾后才能开启 |
 | 直接复制旧状态到另一目录时工作区绑定不匹配 | 改用兼容版本的备份、核验和隔离还原命令，保留停写标记与完整性检查 |
+| 两次转移负责人之间未查看委托记录，旧委托会重新生效 | 在转移事务中关闭旧委托。覆盖无申请、待派遣和已派遣未回复三种情况 |
 | 复用编号使新成员继承前任的成功次数和模型实测状态 | [领取时记录身份](../src/store/work/environment.rs)，只按同一人统计。旧运行仍可查阅，缺少身份的记录只用于模型级汇总 |
 | 旧会议用例误把 `/rerank` 同时当作网关和操作名 | 在 v0.2.2 和本轮基线均复现。用[完整地址](../tests/e2e/model_meeting.py)核对 `/rerank/v1/models` 与 `/rerank/v1/rerank`，两版均通过原三种决策路径。见 [#102](https://github.com/HaroldZ32/My-Power-Agent/pull/102) |
 | 发布构建的迁移进程可能先于测试发出终止信号而退出 | 延后检查 250 毫秒复现 SQLite 写锁冲突。改为持有写锁，明确断言失败原因、各库版本、重复迁移与交接后的证据。连续四轮通过 |
@@ -218,6 +223,7 @@ for host in codex pi dsh agy; do
   python3 -B tests/e2e/harness_profiles.py "$host" --roles
   python3 -B tests/e2e/harness_profiles.py "$host" --meeting
 done
+python3 -B tests/e2e/agy_loopback.py
 ```
 
 ### 前序版本与备份
@@ -242,3 +248,21 @@ for filter in 'T[12]-F0[3-9]-*' 'T[12]-F11-*' 'T3-PW-0[1-59]' 'T3-PW-18' 'T4-SC-
   bash tests/e2e/run.sh --bin-dir "$MPA_E2E_BIN_DIR" --filter "$filter" --strict
 done
 ```
+
+### 更早版本的连续迁移
+
+在独立临时目录中还用 [v0.1.0](https://github.com/HaroldZ32/My-Power-Agent/releases/tag/v0.1.0) 与 [v0.2.2](https://github.com/HaroldZ32/My-Power-Agent/releases/tag/v0.2.2) 的 Linux x86_64 发布包复核迁移。两包都先对照各自的 SHA-256。H3 也用发布的 v0.2.2 复跑。下面的命令在 Linux 上把 v0.1.0 从同版本源码构建。也可将 `--legacy-bin-dir` 指向已校验并解压的旧版目录。
+
+```bash
+mkdir "$lab/v0.1.0"
+git archive v0.1.0 | tar -x -C "$lab/v0.1.0"
+cargo build --locked --release --manifest-path "$lab/v0.1.0/Cargo.toml" \
+  --target-dir "$lab/v0.1.0/target" --bin agent-channel --bin mpa_project
+python3 -B tests/e2e/m17_compat.py --legacy-bin-dir "$lab/v0.1.0/target/release" \
+  --bin-dir "$MPA_E2E_BIN_DIR" --earlier-writer "$older/agent-channel" \
+  --earlier-writer "$old/agent-channel" --migrate-hub
+python3 -B tests/e2e/m17_compat.py --legacy-bin-dir "$lab/v0.1.0/target/release" \
+  --bin-dir "$MPA_E2E_BIN_DIR" --migrate-hub
+```
+
+旧版临时项目含 256 个小文件、一个 8 MiB 二进制文件及一个可执行文件。按 v0.2.0、v0.2.2、本轮程序、本轮程序的顺序离线迁移，观察到状态库最低写版本依次为 25、29、35、35。两个中间版本能只读检查新库，尝试迁移均被拒绝。另一次从 v0.1.0 直接迁移两次，结果为 35、35。两条路径得到同一二进制文件摘要和交付提交。切换快照、服务重启、回放交付回执和退回原 Hub 后，文件内容、权限及原工作区的未提交改动保持。
