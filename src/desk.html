@@ -522,10 +522,33 @@ function meetingProgress(host,m){
   for(const f of m.failures)node('small','#'+f.agent+' 执行失败 · '+safeText(f.reason||f.run),host,'alert')
   if(m.stopped||m.cancelled_for)node('small',m.stopped||m.cancelled_for,host,'alert')
 }
+function meetingReceipt(box,r,archivedAt=false){
+  if(!r)return
+  const host=node('div','',box,'returnReceipt')
+  if(r.minutes){
+    node('b',(archivedAt?'归档时':'当前')+' · 纪要 v'+r.minutes+' · 来源 #'+r.source+' · 决定人 @'+r.decided_by,host)
+    node('p','结论 · '+safeText(r.conclusion),host)
+    node('p','实施条件 · '+safeText(r.conditions),host)
+    if(r.decision_source)node('small','决定来源 #'+r.decision_source,host)
+  }else if(r.pending)node('b','未决事项 · '+safeText(r.pending.question),host)
+  const labels={queued:'已排队',starting:'正在启动',running:'执行中',finishing:'正在收尾',waiting:'等待中',
+    user_review:'待验收',leader_review:'待 Leader 复核',draft:'草稿',accepted:'已验收',failed:'失败',cancelled:'已取消'}
+  const blockers={automatic_off:'自动执行关闭',executor_off:'执行器关闭',manual:'人工暂停',owner_busy:'负责人忙碌',
+    approval:'等待审批',project_paused:'项目暂停'}
+  for(const t of r.targets||[]){
+    const parts=[t.id,t.claimable?'可领取':labels[t.phase]||'刷新核对']
+    if(t.released)parts.push('已解除本会等待')
+    for(const b of t.blockers||[])parts.push(blockers[b]||b)
+    if(t.more_blockers)parts.push('另有 '+t.more_blockers+' 项')
+    node('p',safeText(parts.join(' · ')),host)
+  }
+  if(r.affected>r.targets.length)node('small','共影响 '+r.affected+' 张工单，打开会议查看详情',host)
+}
 function meetingMessage(s,box,m){
   const b=m.body,d=b.data||{}
   node('b',(meetingEvents[b.event]||'会议进展')+' · #'+m.message_id,box)
   node('p',safeText(d.selection||d.text||d.conclusion||d.question?.text||d.topic||b.goal),box)
+  meetingReceipt(box,d.return_receipt,true)
   if(s.meetings)node('button','查看会议',box).onclick=()=>openMeeting(s,b.meeting_id,'',true)
   details(box,'消息原文',b)
 }
@@ -556,6 +579,7 @@ function drawMeetings(s){
     const matched=q&&s.hits?.get(m.meeting_id)
     if(matched)node('small','命中纪要 v'+matched,row)
     meetingProgress(row,m)
+    meetingReceipt(row,m.return_receipt)
     if(needsChoice(m))node('p',safeText(m.question.text),row)
     if(m.question.decision)node('small','已决定 · '+safeText(m.question.decision.selection),row)
     node('button',needsChoice(m)&&s.can('meeting_decide')?'查看并决定':'查看会议',row,needsChoice(m)?'primary':'').onclick=()=>openMeeting(s,m.meeting_id)
@@ -605,7 +629,7 @@ async function loadMeetings(s){
     if(page.after<=after)throw Error('会议游标无效。')
     after=page.after
   }
-  const rank=m=>archived(m)?2:needsChoice(m)?0:1
+  const rank=m=>needsChoice(m)?0:archived(m)?(m.phase==='CLOSED'?4:3):(m.stopped||m.failures.length)?1:2
   s.cards=cards.reverse().sort((a,b)=>rank(a)-rank(b))
   // History and meeting pages load independently. Patch only the task
   // links, leaving open evidence, draft text and scroll position intact.
@@ -622,6 +646,13 @@ async function loadMeetings(s){
     open.progress.replaceChildren()
     meetingProgress(open.progress,current)
     pinMeeting(s,current)
+  }
+  if(current?.phase==='CLOSED'&&open.card?.phase==='CLOSED'&&!open.invalid&&open.receipt){
+    const detail=await meetingQuery(s,open.id,'get')
+    if(currentMeeting(s,open)&&ticket===s.meetingFetch&&detail.instance===s.instance&&detail.meeting_id===open.id){
+      open.receipt.replaceChildren()
+      meetingReceipt(open.receipt,detail.return_receipt)
+    }
   }
 }
 function invalidateMeeting(s,open,reason){
@@ -687,6 +718,8 @@ async function openMeeting(s,id,receipt,follow=false){
     node('h3',safeText(m.topic),box)
     open.progress=node('div','',box)
     meetingProgress(open.progress,m)
+    open.receipt=node('div','',box)
+    meetingReceipt(open.receipt,m.return_receipt)
     node('small','目标 '+m.goal+' · 主持人 #'+m.leader+' · 轮次 '+m.round+'/'+m.policy.max_rounds+' · 已调用 '+m.calls+'/'+m.policy.max_calls,box)
     if(Object.keys(m.unavailable||{}).length)details(box,'运行环境不可用',m.unavailable)
     if(m.redirect)node('button','转到关联会议',box).onclick=()=>openMeeting(s,m.redirect)

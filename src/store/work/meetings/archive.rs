@@ -354,13 +354,27 @@ impl Meeting {
         self.phase = Closed;
         self.stopped = None;
         self.retire_invitation(db, "done")?;
-        self.message(db, "closed", excerpt.clone())?;
         self.event(
             db,
             "secretary",
             "archived",
             &json!({"revision":revision,"excerpt":excerpt,"authority":authority}),
         )?;
+        let project = Store::query_project(db, &self.project)?
+            .ok_or_else(|| Error::NotFound("project_not_found".into()))?;
+        let mut receipt = self.return_receipt(db, b, &project)?;
+        // Keep the inbox bounded even on large dependency graphs. meeting.get
+        // projects the full, current list without changing this saved snapshot.
+        for target in receipt["targets"].as_array_mut().unwrap() {
+            let blockers = target["blockers"].as_array_mut();
+            if let Some(blockers) = blockers.filter(|v| v.len() > 4) {
+                let remaining = blockers.len() - 4;
+                blockers.truncate(4);
+                target["more_blockers"] = json!(remaining);
+            }
+        }
+        excerpt["return_receipt"] = receipt;
+        self.message(db, "closed", excerpt)?;
         Ok(())
     }
 

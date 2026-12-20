@@ -6,6 +6,7 @@ use rusqlite::Transaction;
 mod archive;
 mod execution;
 mod questions;
+mod receipt;
 mod roster;
 pub(super) use execution::{active, candidate, claim, deadline, expire, finish, recover, stage};
 pub(super) use roster::{manager_changed, reconcile};

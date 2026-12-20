@@ -61,7 +61,21 @@ impl Meetings {
         }
         meeting.cards = pages(client, request, 16).await?;
         meeting.cards.reverse();
-        meeting.cards.sort_by_key(|m| (ended(m), !can_decide(m)));
+        meeting.cards.sort_by_key(|m| {
+            if can_decide(m) {
+                0
+            } else if ended(m) {
+                if m["phase"] == "CLOSED" {
+                    4
+                } else {
+                    3
+                }
+            } else if m["stopped"].is_string() || !items(&m["failures"]).is_empty() {
+                1
+            } else {
+                2
+            }
+        });
         Ok(meeting)
     }
 }

@@ -474,7 +474,12 @@ impl Board {
         view["runtime_defaults"] = models::defaults_preview(db, &scope)?;
         view["runtime_observations"] = environment::observations(db, p, self)?;
         if self.enabled {
-            view["capabilities"] = json!(["runtime.batch.v1", "models.v1", "meetings.v1"]);
+            view["capabilities"] = json!([
+                "runtime.batch.v1",
+                "models.v1",
+                "meetings.v1",
+                "meetings.receipts.v1"
+            ]);
             view["preferences"] = json!(self.preferences);
             view["runtime_errors"] = json!(self.runtime_errors);
         } else if !p.members.is_empty() {

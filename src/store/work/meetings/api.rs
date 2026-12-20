@@ -83,9 +83,18 @@ fn list(db: &Connection, uid: &str, r: &Value, b: &Board, p: &ProjectRecord) -> 
         number(r, "message_id")?,
         search
     ])?;
+    let mut status = None;
     while let Some(row) = rows.next()? {
         after = row.get(0)?;
-        let mut card = decode::<Meeting>(row.get(1)?)?.status_card(b, p);
+        let meeting = decode::<Meeting>(row.get(1)?)?;
+        let mut card = meeting.status_card(b, p);
+        if meeting.terminal() {
+            let activity = match &status {
+                Some(v) => v,
+                None => status.insert(receipt::Status::load(db, &p.name)?),
+            };
+            card["return_receipt"] = meeting.receipt(db, b, p, activity, true)?;
+        }
         if let Some(rev) = row.get::<_, Option<i64>>(2)? {
             card["matched_minutes"] = json!(rev);
         }
@@ -116,6 +125,7 @@ impl Meeting {
         let mut row = self.status_card(b, p);
         row["cells"] = json!(self.cells);
         row["targets"] = json!(self.targets);
+        row["return_receipt"] = self.return_receipt(db, b, p)?;
         row["draft"] = json!(self.draft);
         row["review"] = json!(self.review);
         row["initiator"] = json!(self.initiator);

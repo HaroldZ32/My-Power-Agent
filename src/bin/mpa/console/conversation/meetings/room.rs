@@ -162,7 +162,16 @@ impl App {
         let last = self.rows.len().saturating_sub(1);
         match code {
             Esc | Char('q' | 'Q') => {
+                let status = self
+                    .room
+                    .meetings
+                    .cards
+                    .get(self.selected)
+                    .map(render::return_line);
                 *self = *self.conference.take()?.origin;
+                if let Some(receipt) = status {
+                    self.notice = receipt;
+                }
                 return None;
             }
             Char('/') if self.room.meetings.search => {
