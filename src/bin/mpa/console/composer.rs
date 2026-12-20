@@ -209,6 +209,9 @@ impl App {
             }
             if self.staffing_supported() && self.data["board"]["instance"].is_string() {
                 add("staff", Op::Staffing);
+                if self.delegation_supported() {
+                    add("delegate", Op::Delegations);
+                }
             }
             add("model", Op::Models);
             options.push((
@@ -242,6 +245,9 @@ impl App {
             }
             Char(c) => menu.insert(&c.to_string()),
             Enter => {
+                if !menu.mention && menu.query.eq_ignore_ascii_case("delegate") {
+                    return self.begin(Op::Delegations);
+                }
                 if !menu.mention && menu.query.eq_ignore_ascii_case("run") {
                     // Do not let substring search turn /run into /start
                     // against a daemon that only supports the whole queue.
@@ -313,6 +319,14 @@ impl App {
                     return None;
                 }
                 let action = draft.action();
+                if action == Action::Write
+                    && matches!(
+                        value.as_str(),
+                        "/delegate" | "补员委托" | "staffing delegation"
+                    )
+                {
+                    return self.begin(Op::Delegations);
+                }
                 if action == Action::Write && grants::explicit(&value) {
                     return self.begin(Op::GoalGrant);
                 }

@@ -40,6 +40,7 @@ enum Op {
     GoalGrant,
     Staffing,
     StaffingNeed,
+    Delegations,
     Intake,
     Drafts,
     Preview,
@@ -74,6 +75,7 @@ impl Op {
         match self {
             Self::Talk(action) => action.label(),
             Self::GoalGrant => tr("Run one goal", "单目标执行"),
+            Self::Delegations => tr("Staffing delegation", "补员委托"),
             Self::StaffingNeed => tr("Review request", "核对缺员"),
             Self::Staffing => tr("Project team", "项目组队"),
             Self::Intake => tr("Review a local project", "接入本机项目"),
@@ -357,6 +359,7 @@ impl App {
                 ))
             }
             Op::GoalGrant => return self.open_goal_grant(),
+            Op::Delegations => return self.open_delegations(),
             Op::StaffingNeed => return self.open_staffing_need(),
             Op::Staffing => return self.start_staffing(Value::Null),
             Op::Preview => return Some((op, "status".into())),

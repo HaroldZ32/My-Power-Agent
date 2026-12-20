@@ -1,5 +1,6 @@
 //! Local team reviews. This panel never forwards user input to chat.
 use super::*;
+mod delegations;
 mod recommendations;
 mod view;
 pub(super) use recommendations::recommend_hint;
@@ -51,6 +52,7 @@ enum Page {
     Team,
     Needs,
     Recommend,
+    Delegations,
     Closing,
     Models,
     History,
@@ -66,6 +68,8 @@ pub(super) struct Panel {
     list: Value,
     catalog: Vec<Value>,
     recommendations: bool,
+    delegating: bool,
+    limits: delegations::Limits,
     wanted: Option<u8>,
     budget: Value,
     page: Page,
@@ -206,6 +210,13 @@ impl Panel {
         self.scroll = 0;
         self.selection = 0;
         match step {
+            "delegations" => {
+                self.view = value;
+                self.page = Page::Delegations;
+                self.add.clear();
+                self.filter.clear();
+                self.need = Value::Null;
+            }
             "list" => {
                 if self.list.is_object() && self.list["version"] != value["version"] {
                     self.message = format!(
@@ -233,6 +244,9 @@ impl Panel {
                 self.add.clear();
                 self.need = Value::Null;
                 let needs = items(&self.list["needs"]);
+                if self.delegating {
+                    return;
+                }
                 if !self.pin.is_empty() {
                     let pin = std::mem::take(&mut self.pin);
                     if let Some(i) = needs.iter().position(|n| n["id"] == pin) {
@@ -284,6 +298,7 @@ impl Panel {
             .iter()
             .filter(|v| {
                 v["eligible"] == true
+                    && (!self.delegating || v["availability"] == "idle")
                     && v["active"] == 0
                     && if id {
                         text(&v["id"]) == needle
@@ -327,6 +342,7 @@ impl Panel {
             return None;
         }
         match key {
+            "people" | "calls" | "minutes" => return self.limit(key, &s),
             "filter" => {
                 self.filter = s;
                 self.selection = 0;
@@ -505,6 +521,9 @@ impl Panel {
             return self.retry.clone().and_then(|r| self.send(r));
         }
         if key == F(5) {
+            if self.delegating {
+                return self.ledger(0);
+            }
             if self.page == Page::Recommend {
                 return self.suggest();
             }
@@ -521,10 +540,10 @@ impl Panel {
                 self.scroll = 0;
                 self.selection = 0;
             }
-            (Down, Page::Review | Page::Receipt | Page::Recommend) => {
+            (Down, Page::Review | Page::Receipt | Page::Recommend | Page::Delegations) => {
                 self.scroll = self.scroll.saturating_add(1)
             }
-            (Up, Page::Review | Page::Receipt | Page::Recommend) => {
+            (Up, Page::Review | Page::Receipt | Page::Recommend | Page::Delegations) => {
                 self.scroll = self.scroll.saturating_sub(1)
             }
             (Down, _) => self.selection = (self.selection + 1) % self.count().max(1),
@@ -544,6 +563,11 @@ impl Panel {
             {
                 return self.preview(json!({"kind":"team","advice_id":self.view["request_id"]}))
             }
+            (Enter | Esc, Page::Receipt) if self.delegating => return self.ledger(0),
+            (Esc, Page::Team) if self.delegating => return self.ledger(0),
+            (Esc, Page::Review) if self.delegating && self.view["kind"] == "delegate.stop" => {
+                return self.ledger(0)
+            }
             (Enter | Esc, Page::Receipt) => return self.send(self.request("list")),
             (Esc, _) => {
                 self.page = Page::Team;
@@ -559,6 +583,8 @@ impl Panel {
                 return self.send(r);
             }
             (Enter, Page::Models) => return self.choose_model(),
+            (_, Page::Delegations) => return self.ledger_key(key),
+            (_, Page::Team) if self.delegating => return self.delegation_key(key),
             (_, Page::Team) => return self.team_key(key),
             _ => {}
         }
@@ -662,7 +688,9 @@ impl App {
             let v = panel.view.clone();
             return self.review_goal_receipt(&v);
         }
-        let back = key == KeyCode::Esc && panel.editor.is_none() && panel.page == Page::Team;
+        let back = key == KeyCode::Esc
+            && panel.editor.is_none()
+            && (panel.page == Page::Delegations || !panel.delegating && panel.page == Page::Team);
         let finished = matches!(key, KeyCode::Esc | KeyCode::Enter)
             && panel.page == Page::Receipt
             && panel.view["kind"] == "goal"
@@ -866,5 +894,57 @@ mod tests {
         assert_eq!(req["step"], "preview");
         assert_eq!(req["plan"]["name"], "Audrey");
         assert!(agent_channel::store::validate_ai_agent_id(text(&req["plan"]["agent"])).is_ok());
+    }
+    #[test]
+    fn delegated_staffing_uses_its_own_manager_term_and_never_enables_the_queue() {
+        let mut p = Panel {
+            instance: "p".into(),
+            project: "team".into(),
+            delegating: true,
+            ..Default::default()
+        };
+        p.show("delegations", json!({"history":[],"decisions":[]}));
+        assert!(p.key(KeyCode::Char('Y')).is_none());
+        let (_, raw) = p.key(KeyCode::Char('n')).unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&raw).unwrap()["step"], "list");
+        p.show("list",json!({"installed":["pi"],"leader":"2","manager":{"agent":"7","available":true,"level":1,"epoch":3},
+            "people":[{"id":"4","active":0,"eligible":true,"availability":"shareable"},
+                      {"id":"5","active":0,"eligible":true,"availability":"idle"}]}));
+        assert_eq!(p.count(), 1);
+        assert!(p.key(KeyCode::Enter).is_none());
+        p.key(KeyCode::Char('m'));
+        p.key(KeyCode::Enter);
+        p.key(KeyCode::Char('3'));
+        for (key, n) in [('p', "1"), ('c', "2"), ('t', "5")] {
+            p.key(KeyCode::Char(key));
+            p.paste(n);
+            p.key(KeyCode::Enter);
+        }
+        let (_, raw) = p.key(KeyCode::Enter).unwrap();
+        let r: Value = serde_json::from_str(&raw).unwrap();
+        let plan = &r["plan"];
+        assert_eq!(r["step"], "preview");
+        assert_eq!(plan["kind"], "delegate");
+        assert_eq!(plan["agent"], "7");
+        assert_eq!(plan["epoch"], 3);
+        assert_eq!(plan["roles"], json!(["tester"]));
+        assert_eq!(plan["pool"], json!([{"agent":"5","harness":"pi"}]));
+        assert_eq!(plan["max_people"], 1);
+        assert_eq!(plan["max_calls"], 2);
+        assert!(plan.get("automatic").is_none());
+        assert!(p.key(KeyCode::Char('Y')).is_none());
+        p.show("preview", json!({"kind":"delegate","review_id":"check"}));
+        let (_, raw) = p.key(KeyCode::Char('Y')).unwrap();
+        let approve: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(approve["step"], "apply");
+        assert_eq!(approve["plan"], *plan);
+        p.show("delegations", json!({"active":{"delegation_id":"SD-1"}}));
+        let (_, raw) = p.key(KeyCode::Char('x')).unwrap();
+        let stop: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(stop["step"], "preview");
+        assert_eq!(
+            stop["plan"],
+            json!({"kind":"delegate.stop","delegation_id":"SD-1"})
+        );
     }
 }

@@ -119,7 +119,67 @@ def exercise(lab, revoke):
         print("Pi Leader + manager ·", "revoked in flight" if revoke else "automatic fill", "one charge, restart OK")
 
 
+def terminal(lab):
+    with ExitStack() as stack:
+        manager, leader = base(lab, stack)
+        with lab.serve():
+            params = setup(lab)
+
+            def current():
+                return lab.api("secretary", step="delegations", **params)["active"]
+
+            with Terminal(lab).open("en", 94, 34) as tty:
+                tty.type("/delegate")
+                tty.keys("Enter")
+                tty.wait("Off · reviewed by you")
+                tty.keys("n")
+                tty.wait("Select idle workers")
+                tty.keys("m")
+                tty.wait("Choose a model")
+                tty.keys("Enter")
+                tty.wait("+ @" + RESERVE)
+                tty.keys("3")
+                for key, label, count in [("p", "People limit", "1"), ("c", "Manager calls", "2"),
+                                          ("t", "Minutes within", "30")]:
+                    tty.keys(key)
+                    tty.wait(label)
+                    tty.type(count)
+                    tty.keys("Enter")
+                tty.keys("Enter")
+                view = tty.wait("Approve staffing delegation")
+                assert "Test" in view and "Manager calls 0/2" in view and RESERVE in view, view
+                assert not current()
+                tty.keys("Y")
+                tty.wait("Delegation approved")
+                assert current()["roles"] == ["tester"] and current()["max_people"] == 1
+                tty.keys("Enter")
+                tty.wait("Active · x")
+            assert RESERVE not in lab.board()["seats"] and not manager.calls and not leader.calls
+        with lab.serve():
+            with Terminal(lab).open("zh", 32, 12) as tty:
+                tty.type("/delegate")
+                tty.keys("Enter")
+                tty.wait("已启用")
+                tty.keys("x")
+                tty.wait("撤销补员委托")
+                assert current()
+                tty.keys("Escape")
+                tty.wait("已启用")
+                tty.keys("x")
+                tty.wait("撤销补员委托")
+                tty.keys("Y")
+                tty.wait("已撤销")
+                assert not current()
+                tty.keys("Enter")
+                tty.wait("未启用")
+            assert RESERVE not in lab.board()["seats"] and not lab.board()["automatic"]
+            assert not manager.calls and not leader.calls
+        print("EN + 中文 32x12 · explicit pool, roles, budgets, restart and reviewed revocation OK")
+
+
 if __name__ == "__main__":
+    with tempfile.TemporaryDirectory(prefix="mpa-delegate-") as home:
+        terminal(Lab(Path(home)))
     for revoke in (False, True):
         with tempfile.TemporaryDirectory(prefix="mpa-ds-") as home:
             exercise(Lab(Path(home)), revoke)
