@@ -312,6 +312,13 @@ impl App {
             panel.draw(f);
             return;
         }
+        if self.conference.is_some() {
+            self.draw_conference(f);
+            if let Some(dialog) = &self.dialog {
+                self.popup_scroll = self.popup(f, dialog);
+            }
+            return;
+        }
         let compact = area.width < 76;
         let [header, nav, body, hint, footer] = Layout::vertical([
             Constraint::Length(1),

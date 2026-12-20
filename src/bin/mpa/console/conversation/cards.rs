@@ -237,8 +237,7 @@ impl App {
                 return Ok(());
             }
             "打开会议" | "会议" => {
-                self.jump(Section::Meetings);
-                return Ok(());
+                return self.handle_meeting(client, Meet::Center, "").await;
             }
             "申请交付" | "核对交付" => {
                 self.jump(Section::Deliveries);

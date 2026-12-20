@@ -201,6 +201,39 @@ fn leader_meets_first_one_slot_three_people_gated_exchange_and_versioned_minutes
     assert_eq!(final_copy["revision"], 2);
     assert_eq!(final_copy["question"]["decision"], decision);
     assert_eq!(final_copy["review"]["sources"][1], decision["source"]);
+    for (query, found) in [
+        ("Five Failed", true),
+        ("跨设备登录", true),
+        ("Lock after five", false),
+        ("Counter is global", true),
+        ("monotonic", true),
+        ("never recorded", false),
+        ("%_not_a_wildcard", false),
+    ] {
+        let result = user(
+            &mut s,
+            "a",
+            json!({"action":"meeting.list","expected_instance":b["instance"],"search":query}),
+        );
+        assert_eq!(
+            !result["items"].as_array().unwrap().is_empty(),
+            found,
+            "{query}"
+        );
+        if found {
+            let row = &result["items"][0];
+            assert_eq!(row["goal_outcome"], "先开会，再处理跨设备登录");
+            assert_eq!(row["roster"].as_array().unwrap().len(), 3);
+            assert!(row.get("draft").is_none());
+            if query == "monotonic" {
+                assert_eq!(row["matched_minutes"], 2);
+            }
+        }
+    }
+    rejected(
+        &mut s,
+        json!({"action":"meeting.list","expected_instance":b["instance"],"search":"x".repeat(257)}),
+    );
     let job = internal(&mut s, W::Next);
     assert_eq!(job["order_id"], spec["goal"]);
     assert!(job["order"]["meeting_first"].is_null());
