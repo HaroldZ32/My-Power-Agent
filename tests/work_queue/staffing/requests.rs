@@ -278,3 +278,72 @@ fn partial_join_lost_before_fulfilment_is_discounted_and_receipt_failure_rolls_b
     assert_eq!(done["need"]["added"], json!(["4", "5"]));
     assert_eq!(messages(&f, "filled"), 1);
 }
+
+#[test]
+fn attaching_or_declining_a_staffing_wait_preserves_an_inflight_snapshot_delivery() {
+    // Model the capture worker committing a stopped, unchanged workspace.
+    // Both admission and Finish use the real snapshot order/version checks.
+    fn captured(f: &Fixture, s: &mut Store, job: &Value, mut reply: Value) -> Value {
+        let db = f.db();
+        let run = job["run"].as_str().unwrap();
+        let input = job["snapshot"]["input"].as_str().unwrap();
+        reply["snapshot_id"] = json!(input);
+        reply["_changed_paths"] = json!([]);
+        assert_eq!(db.execute("UPDATE snapshot_runs SET phase='captured',output=? WHERE run=? AND phase='claimed'",params![input,run]).unwrap(),1);
+        assert_eq!(
+            db.execute(
+                "UPDATE work_runs SET result=? WHERE id=? AND result IS NULL",
+                params![reply.to_string(), run]
+            )
+            .unwrap(),
+            1
+        );
+        internal(s, W::Finish { run: run.into() })
+    }
+    for decline in [true, false] {
+        let (f, mut s, _) = setup();
+        snapshot_project(&f, &mut s, "snap");
+        write(
+            &mut s,
+            "snap",
+            json!({"action":"join","agent":"3","harness":"pi"}),
+        );
+        goal(&mut s, "snap", "auth");
+        let lead = internal(&mut s, W::Next);
+        let r = captured(
+            &f,
+            &mut s,
+            &lead,
+            json!({"action":"wait","note":"parallel","actions":[
+            {"action":"create","owner":"2","outcome":"first","scope":"A","acceptance":"report"},
+            {"action":"create","owner":"3","outcome":"second","scope":"B","acceptance":"report"}]}),
+        );
+        assert_eq!(r["state"], "WAITING", "{r}");
+        let done = internal(&mut s, W::Next);
+        let inflight = internal(&mut s, W::Next);
+        let submit = json!({"action":"submit","evidence":"verified"});
+        let r = captured(&f, &mut s, &done, submit.clone());
+        assert_eq!(r["state"], "SUBMITTED", "{r}");
+        let review = internal(&mut s, W::Next);
+        assert_eq!(review["owner"], "1");
+        let mut ask = need(1);
+        ask["affected"] = json!([inflight["order_id"]]);
+        let r = captured(&f, &mut s, &review, ask);
+        assert_eq!(r["state"], "READY", "{r}");
+        let b = user(&mut s, "snap", json!({"action":"list"}));
+        let q = json!({"action":"staffing","step":"list","project":"snap","expected_instance":b["instance"]});
+        let id = needs(&mut s, &q)[0]["id"].clone();
+        if decline {
+            let req = approve(
+                &mut s,
+                &q,
+                json!({"kind":"decline","need_id":id}),
+                "early-decline",
+            );
+            staff(&mut s, req).unwrap();
+        }
+        let r = captured(&f, &mut s, &inflight, submit);
+        assert_eq!(r["state"], "SUBMITTED", "early decline={decline} {r}");
+        assert_eq!(needs(&mut s, &q).is_empty(), decline);
+    }
+}

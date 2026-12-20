@@ -95,7 +95,11 @@ impl Need {
         if self.state != "partial" {
             for o in &mut b.orders {
                 if o.staffing_waits.remove(&self.id) {
-                    o.version += 1;
+                    // A hold gates future claims. An in-flight child must
+                    // still match its immutable snapshot assignment.
+                    if o.run.is_none() {
+                        o.version += 1;
+                    }
                     if o.id == self.goal {
                         o.staffing_result = Some(self.public());
                     }
@@ -244,7 +248,9 @@ pub(super) fn request(
                 o.pending = false;
                 o.staffing_result = None;
             }
-            o.version += 1;
+            if o.run.is_none() {
+                o.version += 1;
+            }
         }
     }
     need.announce(db, &p.name, "requested")
