@@ -488,7 +488,10 @@ impl Store {
                     "secretary.continuity.v1",
                     "secretary.followups.v1",
                 ];
-                if meeting_read {
+                if meeting_read && tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM work_boards WHERE project=? AND json_extract(body,'$.enabled')=1)",
+                    [project.as_deref()], |r| r.get::<_,bool>(0),
+                )? {
                     names.push("meetings.v1");
                 }
                 if device.is_none() {

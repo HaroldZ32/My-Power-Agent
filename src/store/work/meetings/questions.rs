@@ -206,13 +206,14 @@ impl Meeting {
             } else {
                 None
             };
-            self.question
-                .options
-                .iter()
-                .find(|s| **s == choice)
-                .or_else(|| index.and_then(|i| self.question.options.get(i)))
-                .cloned()
-                .ok_or_else(|| Error::Request("unknown_meeting_option".into()))?
+            // A button always refers to its displayed position, even if
+            // another option happens to use the same letter as its label.
+            match index {
+                Some(i) => self.question.options.get(i),
+                None => self.question.options.iter().find(|s| **s == choice),
+            }
+            .cloned()
+            .ok_or_else(|| Error::Request("unknown_meeting_option".into()))?
         };
         if let Some(existing) = &self.question.decision {
             if existing["selection"] == selection && existing["text"] == json!(text) {

@@ -510,6 +510,14 @@ async fn meeting_devices_revalidate_read_speech_and_decision_at_commit_and_on_re
         .create_project("app", &ws.repo_dir("app"), false)
         .await
         .unwrap();
+    let before = local
+        .conversation(json!({"action":"capabilities","project":"app"}))
+        .await
+        .unwrap();
+    assert!(!before["capabilities"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("meetings.v1")));
     let mut goal = Value::Null;
     let mut version = 0;
     for mut item in [
@@ -563,6 +571,10 @@ async fn meeting_devices_revalidate_read_speech_and_decision_at_commit_and_on_re
         .conversation(json!({"action":"capabilities","project":"app"}))
         .await
         .unwrap();
+    assert!(caps["capabilities"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("meetings.v1")));
     let mut sub = phone.subscribe_conversation(Some("app"), 0).await.unwrap();
     let instance = &caps["instance"];
     let mut req = json!({"action":"meeting.preview","goal":goal["id"],"expected_instance":instance,

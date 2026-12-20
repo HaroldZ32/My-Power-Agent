@@ -927,3 +927,12 @@ fn last_paid_review_waits_for_the_user_without_silently_increasing_the_call_budg
     assert_eq!(latest["matters"][0]["state"], "cancelled");
     assert!(board(&mut s)["orders"][0]["meeting_waits"].is_null());
 }
+
+#[test]
+fn decision_letters_select_by_position_even_if_a_different_option_is_named_a() {
+    let (_f, mut s, mut spec) = setup(2);
+    spec["options"] = json!(["Only this device", "A"]);
+    let m = open(&mut s, &spec);
+    let decision = op(&mut s, &m, json!({"action":"meeting.decide","choice":"A"}));
+    assert_eq!(decision["selection"], "Only this device");
+}
