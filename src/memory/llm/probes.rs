@@ -79,7 +79,7 @@ impl ProviderFailure {
 
 impl From<ProviderFailure> for MemoryError {
     fn from(value: ProviderFailure) -> Self {
-        Self::External(value.detail)
+        Self::External(format!("[{}] {}", value.code, value.detail))
     }
 }
 
@@ -158,6 +158,11 @@ pub(super) async fn read_json<T: DeserializeOwned>(
 pub struct ModelCandidate {
     pub id: String,
     pub capabilities: Vec<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "crate::memory::config::TokenLimits::unknown"
+    )]
+    pub limits: crate::memory::config::TokenLimits,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -215,6 +220,7 @@ fn candidates(body: Value, key: &str) -> ProviderResult<(Vec<ModelCandidate>, bo
         models.push(ModelCandidate {
             id: id.into(),
             capabilities,
+            limits: crate::memory::config::TokenLimits::from_model(row),
         });
     }
     Ok((models, rows.len() > MODEL_COUNT))
@@ -242,7 +248,13 @@ impl ConnectivityTestResult {
             "",
             Instant::now(),
             Err(ProviderFailure {
-                code: "configuration",
+                code: if detail.starts_with("output_limit:") {
+                    "output_limit"
+                } else if detail.starts_with("input_too_long:") {
+                    "input_too_long"
+                } else {
+                    "configuration"
+                },
                 evidence: Value::Null,
                 detail,
             }),
@@ -365,9 +377,16 @@ impl LlmClient {
     }
 
     pub async fn test_llm(&self, cfg: &LlmConfig) -> ConnectivityTestResult {
+        self.llm_sample(cfg, false).await
+    }
+    pub(crate) async fn llm_sample(&self, cfg: &LlmConfig, quick: bool) -> ConnectivityTestResult {
         let started = Instant::now();
         let mut probe = cfg.clone();
         probe.timeout_ms = probe.timeout_ms.min(PROBE_TIMEOUT_MS);
+        if quick {
+            probe.max_tokens = 64;
+            probe.budget.automatic = false;
+        }
         let result = self
             .generate(
                 &probe,
@@ -377,11 +396,17 @@ impl LlmClient {
             )
             .await
             .map(|response| ("Received non-empty chat text.".into(), response.evidence));
-        let mut row =
-            ConnectivityTestResult::finish("llm", &cfg.model, &cfg.endpoint(), started, result);
+        let mut row = ConnectivityTestResult::finish(
+            if quick { "quick_llm" } else { "llm" },
+            &cfg.model,
+            &cfg.endpoint(),
+            started,
+            result,
+        );
         if row.evidence.is_null() {
-            row.evidence = json!({"max_tokens":cfg.max_tokens,"protocol":cfg.protocol});
+            row.evidence = json!({"max_tokens":probe.max_tokens,"protocol":cfg.protocol});
         }
+        row.evidence["sample"] = json!(if quick { "quick" } else { "configured" });
         row
     }
     pub async fn test_embedding(&self, cfg: &EmbeddingConfig) -> ConnectivityTestResult {

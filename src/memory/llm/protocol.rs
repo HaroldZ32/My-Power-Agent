@@ -19,7 +19,9 @@ impl LlmClient {
         let started = Instant::now();
         cfg.validate_protocol()
             .map_err(|e| ProviderFailure::new("configuration", &e))?;
-        let budget = output.unwrap_or(cfg.max_tokens);
+        let input = batch::estimate(cfg, system, user.len());
+        let budget=cfg.limits.output(input,output.unwrap_or(cfg.max_tokens),output.is_none()&&cfg.budget.automatic)
+            .map_err(|code|ProviderFailure::new(code,&format!("{code}: estimated {input} input tokens (UTF-8 bytes + framing), reserve 512. Review the model limits and requested output.")))?;
         let mut body = Value::Object(cfg.extra_body.clone());
         body["model"] = json!(cfg.model);
         body[cfg.output_policy.field()] = budget.into();
@@ -51,7 +53,7 @@ impl LlmClient {
             probes::RESPONSE_LIMIT,
         )
         .await?;
-        let mut evidence = json!({"protocol":cfg.protocol,"output_parameter":cfg.output_policy,"max_tokens":budget,"latency_ms":started.elapsed().as_millis() as u64});
+        let mut evidence = json!({"estimated_input":input,"count_method":"utf8_bytes","reserved":512,"protocol":cfg.protocol,"output_parameter":cfg.output_policy,"max_tokens":budget,"latency_ms":started.elapsed().as_millis() as u64});
         // Only numeric counters and known status codes are safe diagnostics.
         for field in [
             "prompt_tokens",

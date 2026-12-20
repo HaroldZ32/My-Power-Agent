@@ -305,6 +305,8 @@ struct ConfigForm {
     llm_model: String,
     llm_temperature: String,
     llm_max_tokens: String,
+    llm_limits: crate::memory::config::TokenLimits,
+    llm_budget: crate::memory::config::TokenBudget,
     llm_timeout_ms: String,
     llm_extra_input: String,
     llm_extra_set: bool,
@@ -368,6 +370,8 @@ impl ConfigForm {
             llm_model: cfg.llm.model.clone(),
             llm_temperature: cfg.llm.temperature.to_string(),
             llm_max_tokens: cfg.llm.max_tokens.to_string(),
+            llm_limits: cfg.llm.limits.clone(),
+            llm_budget: cfg.llm.budget.clone(),
             llm_timeout_ms: cfg.llm.timeout_ms.to_string(),
             llm_extra_input: String::new(),
             llm_extra_set: cfg.llm.extra_body_set,
@@ -474,6 +478,9 @@ impl ConfigForm {
             }
             ConfigField::LlmModel => self.llm_model.clone(),
             ConfigField::LlmTemperature => self.llm_temperature.clone(),
+            ConfigField::LlmMaxTokens if self.capabilities.iter().any(|c| c == "llm_budget_v1") => {
+                self.budget_label()
+            }
             ConfigField::LlmMaxTokens => self.llm_max_tokens.clone(),
             ConfigField::LlmExtraBody => match self.llm_extra_input.trim() {
                 "{}" => "(clear on save)".into(),
@@ -630,7 +637,31 @@ impl ConfigForm {
         }
     }
 
+    fn budget_label(&self) -> String {
+        let limits = &self.llm_limits;
+        let mode = if self.llm_budget.automatic {
+            "auto"
+        } else {
+            "fixed"
+        };
+        let value = |v: Option<u32>| v.map_or_else(|| "?".to_string(), |n| n.to_string());
+        let source = match limits.source {
+            Some(crate::memory::config::tokens::LimitSource::ModelList) => "catalog",
+            Some(crate::memory::config::tokens::LimitSource::Manual) => "manual",
+            None => "unknown",
+        };
+        format!(
+            "{} {mode} · B auto {} · {source} · in {} / window {} / out {}",
+            self.llm_max_tokens,
+            limits.suggested(),
+            value(limits.max_input_tokens),
+            value(limits.context_window),
+            value(limits.max_output_tokens)
+        )
+    }
+
     fn reset_llm_options(&mut self) {
+        self.llm_limits = Default::default();
         self.llm_extra_input = if self.llm_extra_set {
             "{}".into()
         } else {
@@ -658,12 +689,16 @@ impl ConfigForm {
                 }
             }
             ConfigField::LlmApiKey => {
+                self.llm_limits = Default::default();
                 self.llm_api_key_input = val;
                 self.llm_clear_key = false;
             }
             ConfigField::LlmModel => self.llm_model = val,
             ConfigField::LlmTemperature => self.llm_temperature = val,
-            ConfigField::LlmMaxTokens => self.llm_max_tokens = val,
+            ConfigField::LlmMaxTokens => {
+                self.llm_budget.automatic = false;
+                self.llm_max_tokens = val;
+            }
             ConfigField::LlmTimeoutMs => self.llm_timeout_ms = val,
             ConfigField::LlmExtraBody => self.llm_extra_input = val,
             ConfigField::EmbProvider => self.emb_provider = val,
@@ -1296,6 +1331,7 @@ impl App {
                 }
                 ConfigField::LlmApiKey => {
                     self.config_form.llm_api_key_input.clear();
+                    self.config_form.llm_limits = Default::default();
                     self.config_form.llm_clear_key = true;
                     self.config_form.dirty = true;
                     self.set_status("Marked LLM API key to be cleared on save.", false);
@@ -1398,7 +1434,21 @@ impl App {
                 }
             },
             KeyCode::Char('s') => self.save_config().await,
-            KeyCode::Char('t' | 'T' | 'a' | '/' | 'd') | KeyCode::Esc => {
+            KeyCode::Char('B')
+                if self.supports("llm_budget_v1") && field.target() == Some(Target::Llm) =>
+            {
+                let suggested = self.config_form.llm_limits.suggested();
+                if suggested < 64 {
+                    self.set_status("This model cannot provide 64 output tokens.", true);
+                } else {
+                    self.config_form.llm_max_tokens = suggested.to_string();
+                    self.config_form.llm_budget.automatic = true;
+                    self.config_form.dirty = true;
+                    self.draft_changed(ConfigField::LlmMaxTokens);
+                    self.set_status(self.config_form.budget_label(), false);
+                }
+            }
+            KeyCode::Char('t' | 'T' | 'a' | '/' | 'd' | 'Q') | KeyCode::Esc => {
                 self.probe_key(key.code, field)
             }
             _ => {}

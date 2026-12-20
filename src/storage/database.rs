@@ -65,7 +65,10 @@ pub(crate) const PEOPLE_WRITER: i64 = 30;
 pub(crate) const MAILBOX_WRITER: i64 = PEOPLE_WRITER;
 // Applies to per-agent stores (including work orders) and the shared KB.
 // An older writer could replace a vector but leave its origin untouched.
-const MEMORY_WRITER: i64 = 2;
+const VECTOR_WRITER: i64 = 2;
+// Replaying an interrupted provider call can duplicate charges. Never open
+// the database for writing without checking the private journal.
+const MEMORY_WRITER: i64 = 3;
 
 #[derive(Clone, Copy, Debug, Serialize, serde::Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -187,12 +190,28 @@ impl Database {
                 let tagged = db
                     .prepare(&format!("SELECT embedding_space FROM {table} LIMIT 0"))
                     .is_ok();
-                if tagged != (min_writer == MEMORY_WRITER) {
+                if tagged != (min_writer >= VECTOR_WRITER) {
                     return Err(incompatible(&format!(
                         "invalid {table} embedding provenance"
                     )));
                 }
             }
+        }
+        if kind == Kind::Memory && min_writer <= MEMORY_WRITER {
+            let present = has_table(db, "llm_batches")?;
+            if has_table(db, "llm_batch_retries")? != present
+                || present
+                    && db
+                        .prepare(
+                            "SELECT request_id,digest,created_ms FROM llm_batch_retries LIMIT 0",
+                        )
+                        .is_err()
+            {
+                return Err(incompatible("invalid batch retry ledger"));
+            }
+            if present!=(min_writer>=MEMORY_WRITER) || present && db.prepare(
+                "SELECT job,ordinal,operation,sources,state,answer,revision,created_ms,updated_ms FROM llm_batches LIMIT 0"
+            ).is_err(){return Err(incompatible("invalid LLM batch journal"));}
         }
         if kind == Kind::Mailbox && min_writer <= MAILBOX_WRITER {
             // Each marker and its ledger are installed atomically. Recreating
@@ -331,10 +350,10 @@ impl Database {
     }
 
     fn writer(&self) -> i64 {
-        if self.kind == Kind::Mailbox {
-            MAILBOX_WRITER
-        } else {
-            MEMORY_WRITER
+        match self.kind {
+            Kind::Mailbox => MAILBOX_WRITER,
+            Kind::Knowledge => VECTOR_WRITER,
+            Kind::Memory => MEMORY_WRITER,
         }
     }
 
@@ -388,7 +407,7 @@ pub(crate) fn finish(db: &Connection, kind: Kind) -> rusqlite::Result<()> {
             "SELECT min_writer FROM mpa_format WHERE slot=1",
             [],
             |row| row.get::<_, i64>(0),
-        )? < MEMORY_WRITER
+        )? < VECTOR_WRITER
     {
         for table in kind.vector_tables() {
             // NULL deliberately keeps existing vectors out of every space.
@@ -396,6 +415,21 @@ pub(crate) fn finish(db: &Connection, kind: Kind) -> rusqlite::Result<()> {
                 "ALTER TABLE {table} ADD COLUMN embedding_space TEXT"
             ))?;
         }
+        tx.execute(
+            "UPDATE mpa_format SET min_writer=? WHERE slot=1",
+            [VECTOR_WRITER],
+        )?;
+    }
+    if kind == Kind::Memory && !has_table(&tx, "llm_batches")? {
+        tx.execute_batch(
+            "CREATE TABLE llm_batches(
+            job TEXT NOT NULL, ordinal INTEGER NOT NULL, operation TEXT NOT NULL,
+            sources TEXT NOT NULL, state TEXT NOT NULL, answer TEXT,revision INTEGER NOT NULL DEFAULT 1,
+            created_ms INTEGER NOT NULL, updated_ms INTEGER NOT NULL,
+            PRIMARY KEY(job,ordinal));
+            CREATE INDEX llm_batch_pending ON llm_batches(operation) WHERE state='unknown';
+            CREATE TABLE llm_batch_retries(request_id TEXT PRIMARY KEY,digest TEXT NOT NULL,created_ms INTEGER NOT NULL);",
+        )?;
         tx.execute(
             "UPDATE mpa_format SET min_writer=? WHERE slot=1",
             [MEMORY_WRITER],

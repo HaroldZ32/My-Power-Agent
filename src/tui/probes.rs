@@ -96,6 +96,10 @@ impl ConfigForm {
                     }
                 }
                 if !list {
+                    if self.capabilities.iter().any(|c| c == "llm_budget_v1") {
+                        update.limits = Some(self.llm_limits.clone());
+                        update.budget = Some(self.llm_budget.clone());
+                    }
                     let temp = self
                         .llm_temperature
                         .trim()
@@ -280,6 +284,9 @@ impl Slot {
 #[derive(Default)]
 pub(super) struct Probes {
     slots: [Slot; 3],
+    quick: JoinSet<Result<ConfigTestResponse, String>>,
+    quick_note: String,
+    confirm_quick: bool,
     legacy: JoinSet<Result<ConfigTestResponse, String>>,
     pub(super) auto_off: bool,
 }
@@ -292,6 +299,20 @@ impl Probes {
         };
     }
     pub(super) fn poll(&mut self) {
+        if let Some(done) = self.quick.try_join_next() {
+            self.quick_note = done
+                .ok()
+                .and_then(Result::ok)
+                .and_then(|v| v.results.into_iter().find(|r| r.target == "quick_llm"))
+                .map(|r| {
+                    format!(
+                        "Quick {} · {}",
+                        if r.ok { "PASS" } else { "FAIL" },
+                        r.diagnostic()
+                    )
+                })
+                .unwrap_or_else(|| "Quick test interrupted".into());
+        }
         for target in Target::ALL {
             self.slots[target as usize].poll(target)
         }
@@ -304,6 +325,11 @@ impl Probes {
         }
     }
     fn cancel(&mut self) {
+        self.confirm_quick = false;
+        if !self.quick.is_empty() {
+            self.quick = JoinSet::new();
+            self.quick_note = "Quick test cancelled".into();
+        }
         self.legacy = JoinSet::new();
         for slot in &mut self.slots {
             if !slot.list.is_empty() {
@@ -373,6 +399,11 @@ impl App {
     pub(super) fn draft_changed(&mut self, field: ConfigField) {
         let Some(target) = field.target() else { return };
         let endpoint = field.endpoint();
+        if target == Llm {
+            self.probes.quick = JoinSet::new();
+            self.probes.quick_note.clear();
+            self.probes.confirm_quick = false;
+        }
         self.probes.legacy = JoinSet::new();
         self.probes.slots[target as usize].changed(endpoint);
         if endpoint
@@ -492,6 +523,38 @@ impl App {
         }
     }
 
+    fn quick_llm(&mut self) {
+        if !self.probes.quick.is_empty() {
+            return;
+        }
+        if !self.probes.confirm_quick {
+            self.probes.confirm_quick = true;
+            self.set_status(
+                "Q again sends a fixed sample (64 output tokens). Charges may apply. Esc cancels.",
+                false,
+            );
+            return;
+        }
+        self.probes.confirm_quick = false;
+        let draft = match self.config_form.draft(Llm, false) {
+            Ok(draft) => draft,
+            Err(msg) => {
+                self.set_status(msg, true);
+                return;
+            }
+        };
+        let client = self.client.clone();
+        self.probes.quick_note = "Quick test running…".into();
+        self.probes.quick.spawn(async move {
+            client
+                .test_config(&ConfigTestRequest {
+                    target: Some("quick_llm".into()),
+                    draft: Some(draft),
+                })
+                .await
+        });
+        self.set_status("Quick sample only. T tests the configured budget.", false);
+    }
     pub(super) fn probe_key(&mut self, key: KeyCode, field: ConfigField) {
         match key {
             KeyCode::Esc => {
@@ -511,6 +574,9 @@ impl App {
                         }
                     }
                 }
+            }
+            KeyCode::Char('Q') if field.target() == Some(Llm) && self.supports("llm_budget_v1") => {
+                self.quick_llm()
             }
             KeyCode::Char('t') => self.probe_models(None),
             _ => {
@@ -563,9 +629,18 @@ impl App {
             KeyCode::Enter => {
                 if let Some(row) = picker.rows(&self.probes).get(picker.selected) {
                     let field = picker.target.model();
+                    let limits = row.limits.clone();
                     self.config_form.set_value(field, row.id.clone());
                     self.draft_changed(field);
-                    self.set_status("Draft changed. T tests this model. Press s to save.", false);
+                    if picker.target == Llm && self.supports("llm_budget_v1") {
+                        self.config_form.llm_limits = limits;
+                        self.set_status(self.config_form.budget_label(), false);
+                    } else {
+                        self.set_status(
+                            "Draft changed. T tests this model. Press s to save.",
+                            false,
+                        );
+                    }
                     return;
                 }
             }
@@ -600,7 +675,16 @@ impl App {
                 Span::raw(format!("  {}", slot.tested)),
             ]));
         }
-        lines.push(Line::from("T Test current · t Enabled · may incur charges"));
+        if self.supports("llm_budget_v1") && active == Some(Llm) {
+            lines.push(Line::from(
+                "Q Quick · T Configured · t Enabled · charges may apply",
+            ));
+            if !self.probes.quick_note.is_empty() {
+                lines.push(Line::from(self.probes.quick_note.clone()));
+            }
+        } else {
+            lines.push(Line::from("T Test current · t Enabled · may incur charges"));
+        }
         lines.push(Line::from(format!(
             "d Refresh · / Search · a Auto {} · Esc Cancel",
             if self.probes.auto_off || !self.supports("model_discovery") {

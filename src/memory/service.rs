@@ -22,7 +22,9 @@ use std::time::Duration;
 use tokio::sync::{watch, RwLock};
 
 pub(crate) mod automatic;
+mod batches;
 mod embeddings;
+use crate::memory::llm::batch::Kind as BatchKind;
 mod probes;
 mod secretary;
 mod work;
@@ -207,6 +209,7 @@ pub struct MemoryService {
     captures: automatic::Queue,
     vector_jobs: automatic::Queue,
     embedding_confirmations: Arc<Mutex<embeddings::Confirmations>>,
+    active_batches: Arc<Mutex<HashSet<(String, String)>>>,
     work_stats: Arc<Mutex<crate::memory::store::WorkMemoryStats>>,
 }
 
@@ -251,6 +254,7 @@ impl MemoryService {
             captures: Default::default(),
             vector_jobs: Default::default(),
             embedding_confirmations: Default::default(),
+            active_batches: Default::default(),
             work_stats: Default::default(),
         })
     }
@@ -666,7 +670,7 @@ impl MemoryService {
             let tid_tr = task.task_id.clone();
             let traces = self
                 .with_agent_storage(agent_id, Some(expected_gen), move |m| {
-                    m.agent_mut(&aid_tr)?.task_traces(&tid_tr, 100)
+                    m.agent_mut(&aid_tr)?.task_traces(&tid_tr, 1)
                 })
                 .await?;
             if traces.is_empty() {
@@ -1193,7 +1197,7 @@ impl MemoryService {
         let tid = task_id.clone();
         let traces = self
             .with_agent_storage(&agent_id, Some(expected_gen), move |m| {
-                m.agent_mut(&aid)?.task_traces(&tid, 100)
+                m.agent_mut(&aid)?.summary_traces(&tid)
             })
             .await?;
         if traces.is_empty() {
@@ -1203,17 +1207,66 @@ impl MemoryService {
         }
 
         let draft = if use_llm {
-            self.llm.summarize_task(&cfg.llm, &task_id, &traces).await?
+            self.batches(
+                &agent_id,
+                expected_gen,
+                &cfg.llm,
+                BatchKind::Summary(&task_id),
+                &traces,
+            )
+            .await?
+            .summary()?
         } else {
             local_task_summary(&task_id, &traces)
         };
 
+        let l2_content = format!(
+            "Goal: {}\nSummary: {}\nSteps: {}\nOutcome: {}",
+            draft.goal,
+            draft.summary,
+            draft.key_steps.join(" -> "),
+            draft.outcome
+        );
+        if promote_to_l2 {
+            use crate::memory::store::{sanitize_tags, MAX_MEMORY_CONTENT_BYTES, MAX_TITLE_BYTES};
+            if l2_content.len() > MAX_MEMORY_CONTENT_BYTES
+                || draft.title.len() > MAX_TITLE_BYTES
+                || json!({"task_id":task_id,"artifacts":draft.artifacts})
+                    .to_string()
+                    .len()
+                    > 16 * 1024
+                || sanitize_tags(&draft.tags).is_err()
+            {
+                return Err(MemoryError::Invalid(
+                    "task_promotion_too_large: review the summary without L2 promotion".into(),
+                ));
+            }
+        }
+        let summary_request = format!(
+            "task-summary-{}",
+            crate::memory::store::sha256_hex(
+                &json!([
+                    task_id,
+                    draft,
+                    traces.iter().map(|t| t.id).collect::<Vec<_>>()
+                ])
+                .to_string()
+            )
+        );
+        let snapshot = BatchKind::Summary(&task_id).digest(&cfg.llm, &traces);
+        let check = cfg.llm.clone();
         let aid_up = agent_id.clone();
         let tid_up = task_id.clone();
         let d_clone = draft.clone();
         let task = self
             .with_agent_storage(&agent_id, Some(expected_gen), move |m| {
-                m.agent_mut(&aid_up)?.update_task_summary(
+                let store = m.agent_mut(&aid_up)?;
+                if BatchKind::Summary(&tid_up).digest(&check, &store.summary_traces(&tid_up)?)
+                    != snapshot
+                {
+                    return Err(MemoryError::Conflict("task_events_changed".into()));
+                }
+                store.update_task_summary(
                     &tid_up,
                     &d_clone.title,
                     &d_clone.goal,
@@ -1228,13 +1281,6 @@ impl MemoryService {
 
         let promoted_l2 = if promote_to_l2 {
             let src_ids: Vec<i64> = traces.iter().map(|t| t.id).collect();
-            let l2_content = format!(
-                "Goal: {}\nSummary: {}\nSteps: {}\nOutcome: {}",
-                draft.goal,
-                draft.summary,
-                draft.key_steps.join(" -> "),
-                draft.outcome
-            );
             let out = self
                 .add_memory(
                     agent_id,
@@ -1245,7 +1291,7 @@ impl MemoryService {
                     json!({"task_id": task_id, "artifacts": draft.artifacts}),
                     Some(task.session_id.clone()),
                     Some(task_id),
-                    None,
+                    Some(summary_request),
                     0.8,
                     src_ids,
                     Some(false),
@@ -1460,12 +1506,15 @@ impl MemoryService {
                 .await?;
             if !traces.is_empty() {
                 let distilled = if use_llm {
-                    self.llm.consolidate_l1_to_l2(&cfg.llm, &traces).await?
+                    self.batches(&agent_id, expected_gen, &cfg.llm, BatchKind::L1, &traces)
+                        .await?
+                        .memories
                 } else {
                     local_distill(&traces, MemoryTier::L2)
                 };
                 report.l1_consumed = traces.len();
                 for d in distilled {
+                    let request = batches::receipt(MemoryTier::L2, &d);
                     let src_ids = d.source_ids.clone();
                     let created = self
                         .add_memory(
@@ -1477,7 +1526,7 @@ impl MemoryService {
                             json!({"consolidated_by": report.mode, "source_tier": "l1"}),
                             None,
                             None,
-                            None,
+                            Some(request),
                             d.importance,
                             src_ids.clone(),
                             Some(false),
@@ -1506,12 +1555,15 @@ impl MemoryService {
                 .await?;
             if !policies.is_empty() {
                 let distilled = if use_llm {
-                    self.llm.consolidate_l2_to_l3(&cfg.llm, &policies).await?
+                    self.batches(&agent_id, expected_gen, &cfg.llm, BatchKind::L2, &policies)
+                        .await?
+                        .memories
                 } else {
                     local_distill(&policies, MemoryTier::L3)
                 };
                 report.l2_consumed = policies.len();
                 for d in distilled {
+                    let request = batches::receipt(MemoryTier::L3, &d);
                     let src_ids = d.source_ids.clone();
                     let created = self
                         .add_memory(
@@ -1523,7 +1575,7 @@ impl MemoryService {
                             json!({"consolidated_by": report.mode, "source_tier": "l2"}),
                             None,
                             None,
-                            None,
+                            Some(request),
                             d.importance,
                             src_ids.clone(),
                             Some(false),
@@ -1610,7 +1662,15 @@ impl MemoryService {
         }
 
         let drafts = if use_llm {
-            self.llm.crystallize_skills(&cfg.llm, &sources).await?
+            self.batches(
+                &agent_id,
+                expected_gen,
+                &cfg.llm,
+                BatchKind::Skills,
+                &sources,
+            )
+            .await?
+            .skills
         } else {
             local_crystallize_skills(&sources)
         };

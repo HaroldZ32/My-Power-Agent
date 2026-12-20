@@ -342,6 +342,7 @@ fn build_router_inner(
             "/api/v1/agents/{agent_id}/consolidate",
             post(consolidate_agent_memories),
         )
+        .route("/api/v1/agents/{agent_id}/llm-batches",get(batch_status).post(release_batch))
         .route("/api/v1/agents/{agent_id}/tasks", get(list_agent_tasks))
         .route("/api/v1/agents/{agent_id}/episodes", get(list_agent_tasks))
         .route(
@@ -898,6 +899,39 @@ async fn get_episode(
         )
         .await?;
     Ok(Json(json!({"ok":true,"page":page})))
+}
+
+#[derive(Deserialize)]
+struct BatchPage {
+    job: Option<String>,
+    offset: Option<usize>,
+}
+
+async fn batch_status(
+    State(state): State<AdminState>,
+    AxumPath(id): AxumPath<String>,
+    Query(q): Query<BatchPage>,
+) -> Result<Json<Value>, ApiError> {
+    Ok(Json(
+        state
+            .memory
+            .batch_status(&id, q.job, q.offset.unwrap_or_default())
+            .await?,
+    ))
+}
+
+async fn release_batch(
+    State(state): State<AdminState>,
+    AxumPath(id): AxumPath<String>,
+    Json(request): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    if state.bearer_token.is_some()
+        || !state.mode.ends_with("unix")
+        || request["action"] != "release_retry"
+    {
+        return Err(ControlError::Invalid("local_batch_confirmation_required".into()).into());
+    }
+    Ok(Json(state.memory.release_batch(&id, request).await?))
 }
 
 async fn list_agent_tasks(
