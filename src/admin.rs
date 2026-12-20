@@ -1380,6 +1380,11 @@ async fn models_request(
         return Err(ControlError::Invalid("model_settings_local_only".into()).into());
     }
     let control = require_control(&state)?;
+    if request["action"] == "discover" {
+        return Ok(Json(with_ok(
+            crate::orchestrator::discovery::discover(control, request).await?,
+        )));
+    }
     let enumerate = request["action"] == "list";
     let mut result = control
         .work(crate::store::WorkCommand::Models { request })

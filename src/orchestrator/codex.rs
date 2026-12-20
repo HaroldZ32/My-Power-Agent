@@ -114,6 +114,18 @@ fn is_single_line_toml_value(val: &str) -> bool {
     !in_double && !in_single && brackets == 0 && braces == 0
 }
 
+/// Provider and configured model are distinct. Never expose arbitrary TOML
+/// (including provider credentials, headers and URLs) to a discovery caller.
+pub(super) fn discovery_defaults(raw: &str) -> (Option<String>, Option<String>) {
+    let parsed = parse_safe_source_codex_config(raw);
+    let value = |key: &str| {
+        let raw = parsed.top_level.get(key)?;
+        let plain = raw.strip_prefix('"')?.strip_suffix('"')?;
+        super::environment::model(plain)
+    };
+    (value("model_provider"), value("model"))
+}
+
 fn parse_safe_source_codex_config(raw: &str) -> InheritedCodexConfig {
     const SAFE_TOP_KEYS: &[&str] = &[
         "model",
@@ -519,7 +531,7 @@ impl CodexHost {
         Ok(fs::canonicalize(&resolved).unwrap_or(resolved))
     }
 
-    fn source_codex_home(target_codex_home: &Path) -> Option<PathBuf> {
+    pub(super) fn source_codex_home(target_codex_home: &Path) -> Option<PathBuf> {
         if let Some(custom) = std::env::var_os("MPA_CODEX_SOURCE_HOME").filter(|v| !v.is_empty()) {
             return Some(PathBuf::from(custom));
         }

@@ -197,6 +197,32 @@ try {
   process.exit(12);
 }
 
+async function localModelRuntime(agentDir) {
+  const modelsJson = path.join(agentDir, "models.json");
+  return sdk.ModelRuntime.create({
+    authPath: path.join(agentDir, "auth.json"),
+    modelsPath: existsSync(modelsJson) ? modelsJson : null,
+    modelsStorePath: path.join(agentDir, "models-store.json"),
+    allowModelNetwork: false,
+    refreshOnCreate: true,
+  });
+
+}
+
+// No sessions, MCP transport, nonce check or prompt on this path. Only export
+// model identities from an isolated, offline registry snapshot.
+if (process.argv[2] === "--discover-models") {
+  try {
+    const runtime = await localModelRuntime(process.env.PI_CODING_AGENT_DIR);
+    const models = runtime.getAvailableSnapshot().slice(0, 257);
+    writeJsonLine({ models: models.map(({ provider, id, name }) => ({ provider, id, name })) });
+    await flushStdout();
+    process.exit(0);
+  } catch {
+    process.exit(13);
+  }
+}
+
 const activeTransports = new Set();
 const sessions = new Map();
 let modelRuntime = null;
@@ -759,14 +785,7 @@ async function handleInit(msg) {
     }
   }
 
-  const modelsJson = path.join(agentDir, "models.json");
-  modelRuntime = await sdk.ModelRuntime.create({
-    authPath: path.join(agentDir, "auth.json"),
-    modelsPath: existsSync(modelsJson) ? modelsJson : null,
-    modelsStorePath: path.join(agentDir, "models-store.json"),
-    allowModelNetwork: false,
-    refreshOnCreate: true,
-  });
+  modelRuntime = await localModelRuntime(agentDir);
 
   initState = {
     role,

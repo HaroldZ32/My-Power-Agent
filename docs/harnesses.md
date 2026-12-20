@@ -252,6 +252,24 @@ DSH 和 Gemini 的单独地址文件只支持 HTTPS 或本机回环 HTTP，无�
 
 在[实例与批量配置](conversation.zh-CN.md#实例与批量配置)里选择来源。启动时复查文件权限和内容摘要，分开使用登录目录、缓存与会话。私有登录仅支持托管会话，不接受强制无头模式或跨来源续接。缺失、损坏或被停用时请修复来源或明确切换。旧的宿主登录方式（包括进程级 `MPA_AGY_GEMINI_KEY_FILE`）仍供未指定来源的配置使用。
 
+### 本机只读发现
+
+`mpa models` 的 `capabilities` 包含 `models.discover.v1` 时，本机可单独读取候选。
+
+    mpa models '{"action":"discover","harness":"pi","role":"leader","scene":"work"}'
+
+通过本机 UDS 的 `POST /api/v1/models` 调用同一动作。缺省使用宿主原登录，私有来源传入导入时得到的完整 `source_ref`。可同时传 `project` 和 `instance` 核对项目。执行场景有 `work`、`snapshot`、`resident`、`service`、`meeting`、`default`。只有常驻场景可选 `subagent`。AGY 快照执行需要 Gemini 来源。
+
+| 返回范围 | 含义 |
+| --- | --- |
+| `complete` | 此次宿主枚举到的可选项。DSH 读取嵌套 ACP 选项，Pi 读取隔离 SDK 离线登记表，AGY 读取 ACP 模型选项 |
+| `partial` | 候选有限。Codex 的 `model/list` 来自宿主内置目录，私有网关的配置值另以 `current` 标出。网关可能拒绝某些内置项 |
+| `current_only` | 只取得当前选项，可手填 |
+| `unsupported` | 无只读枚举入口，或额外插件和命令配置不适合只读探测 |
+| `unavailable` | 检查 `reason` 提示的来源、安装、超时或登录问题后重试 |
+
+明确选中后把 `selection` 与原 `harness`、`source_ref` 一起用于模型实例。显示名只供阅读。`observed_ms` 是取列表的时间，`verified_ms` 为空表示未验证推理。查看列表不会切换实例，也不会发送提示词、绑定身份或领取 Run。每次使用临时目录，子进程探测限时 15 秒，最多 4 个并发、256 个候选。同源并发共享结果，私有登录按二进制版本、来源修订、角色及场景隔离缓存 60 秒。默认登录不复用已完成的结果。`refresh: true` 强制刷新。切换来源后应重新选择。
+
 本机回环验证使用 Codex CLI 0.179.0、DSH 0.2.2-rc.5、Pi 1.10.0 和 AGY 1.6.1（Gemini）。运行 `python3 -B tests/e2e/harness_profiles.py codex`，或将最后一项换为 `dsh`、`pi`、`agy`，可复测双来源并发、认证的 `whoami`、切换、重启和来源丢失。加 `--legacy` 验证原有登录路径。AGY OAuth 使用脚本宿主测试，未登录真实账号。
 
 同一脚本加 `--roles` 可验证常驻 Leader 从原登录切到私有实例、重启后维持登录、离任、秘书与 Manager 分别使用两个来源。测试向本机服务发送工具调用并核对身份、请求模型和会话报告。常驻子模型使用同一来源，切换主模型前也要确认新来源提供该子模型。测试不会修改个人客户端配置。

@@ -261,7 +261,7 @@ impl SourceRef {
         Ok(path)
     }
 
-    fn material(&self, state: &Path) -> Result<Material> {
+    pub(super) fn material(&self, state: &Path) -> Result<Material> {
         let dir = self.dir(state)?;
         let m = manifest(&dir)?;
         if m.source_ref != *self {
