@@ -1255,6 +1255,43 @@ fn run_environments_upgrade_atomically_and_cannot_disappear() {
 }
 
 #[test]
+fn private_batch_journal_is_atomic_and_never_recreated_when_missing() {
+    let f = Fixture::new();
+    f.report("storage-migrate");
+    let path = f.memory.join("agents/801/memory.sqlite3");
+    {
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch(
+            "DROP TABLE llm_batches; DROP TABLE llm_batch_retries; UPDATE mpa_format SET min_writer=2;
+            CREATE TRIGGER crash BEFORE UPDATE OF min_writer ON mpa_format WHEN new.min_writer=3
+            BEGIN SELECT RAISE(ABORT, 'interrupted'); END;",
+        )
+        .unwrap();
+    }
+    assert!(!f.run("storage-migrate").status.success());
+    {
+        let db = Connection::open(&path).unwrap();
+        assert!(db.prepare("SELECT * FROM llm_batches").is_err());
+        assert_eq!(
+            db.query_row("SELECT min_writer FROM mpa_format", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            2
+        );
+        db.execute_batch("DROP TRIGGER crash").unwrap();
+    }
+    f.report("storage-migrate");
+    f.report("storage-migrate");
+    Connection::open(&path)
+        .unwrap()
+        .execute("DROP TABLE llm_batches", [])
+        .unwrap();
+    let before = f.snapshot();
+    assert!(!f.run("storage-migrate").status.success());
+    assert!(before == f.snapshot());
+}
+
+#[test]
 fn embedding_space_migration_is_atomic_and_never_labels_legacy_vectors() {
     let f = Fixture::new();
     let migrated = f.report("storage-migrate");
@@ -1263,11 +1300,11 @@ fn embedding_space_migration_is_atomic_and_never_labels_legacy_vectors() {
         .unwrap()
         .iter()
         .filter(|d| d["kind"] != "mailbox")
-        .all(|d| d["min_writer"] == 2));
+        .all(|d| d["min_writer"] == if d["kind"] == "memory" { 3 } else { 2 }));
     let path = f.memory.join("agents/801/memory.sqlite3");
     {
         let db = Connection::open(&path).unwrap();
-        db.execute_batch("ALTER TABLE memories DROP COLUMN embedding_space;
+        db.execute_batch("DROP TABLE llm_batches; DROP TABLE llm_batch_retries; ALTER TABLE memories DROP COLUMN embedding_space;
             ALTER TABLE skills DROP COLUMN embedding_space;
             UPDATE mpa_format SET min_writer=1;
             INSERT INTO memories(agent_id,tier,content,content_hash,embedding_model,embedding,embedding_dim,created_ms,updated_ms,last_accessed_ms)

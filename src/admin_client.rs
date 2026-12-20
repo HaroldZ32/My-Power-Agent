@@ -547,6 +547,21 @@ impl AdminClient {
     }
 
     async fn check_protocol(&self, update: Option<&ConfigUpdateRequest>) -> Result<(), String> {
+        if update
+            .and_then(|d| d.llm.as_ref())
+            .is_some_and(|l| l.limits.is_some() || l.budget.is_some())
+        {
+            if !self
+                .get_config()
+                .await?
+                .capabilities
+                .iter()
+                .any(|c| c == "llm_budget_v1")
+            {
+                return Err("Upgrade the daemon before using model budgets.".into());
+            }
+            return Ok(());
+        }
         if update.and_then(|d| d.llm.as_ref()).is_some_and(|llm| {
             llm.protocol.is_some() || llm.output_policy.is_some() || llm.send_temperature.is_some()
         }) && !self
@@ -602,11 +617,41 @@ impl AdminClient {
     }
 
     pub async fn test_config(&self, req: &ConfigTestRequest) -> Result<ConfigTestResponse, String> {
+        if req.target.as_deref() == Some("quick_llm")
+            && !self
+                .get_config()
+                .await?
+                .capabilities
+                .iter()
+                .any(|c| c == "llm_budget_v1")
+        {
+            return Err("Quick test unavailable on this daemon.".into());
+        }
         self.probe("/api/v1/config/test", req).await
     }
 
     pub async fn discover_models(&self, req: &ConfigTestRequest) -> Result<ModelDiscovery, String> {
         self.probe("/api/v1/config/models", req).await
+    }
+
+    pub async fn llm_batches(&self, agent: &str, offset: usize) -> Result<Value, String> {
+        crate::memory::config::validate_agent_id_segment(agent)?;
+        self.request_json(
+            Method::GET,
+            &format!("/api/v1/agents/{agent}/llm-batches?offset={offset}"),
+            None,
+        )
+        .await
+    }
+
+    pub async fn release_llm_batch(&self, agent: &str, request: Value) -> Result<Value, String> {
+        crate::memory::config::validate_agent_id_segment(agent)?;
+        self.request_json(
+            Method::POST,
+            &format!("/api/v1/agents/{agent}/llm-batches"),
+            Some(request),
+        )
+        .await
     }
 
     pub async fn preview_embeddings(
