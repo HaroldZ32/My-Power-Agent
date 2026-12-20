@@ -1,0 +1,219 @@
+use super::*;
+use unicode_segmentation::UnicodeSegmentation;
+
+fn visible(value: &str) -> String {
+    value
+        .chars()
+        .filter(|c| {
+            *c == '\n'
+                || !(c.is_control()
+                    || matches!(*c,'\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
+        })
+        .collect()
+}
+
+fn wrapped(editor: &Editor, width: usize) -> (Vec<String>, usize, usize) {
+    let mut lines = vec![String::new()];
+    let (mut x, mut cursor) = (0, (0, 0));
+    for (i, g) in editor.text.grapheme_indices(true) {
+        let w = Line::from(g).width();
+        if g != "\n" && x + w > width {
+            lines.push(String::new());
+            x = 0;
+        }
+        if i <= editor.cursor {
+            cursor = (x, lines.len() - 1);
+        }
+        if g == "\n" {
+            lines.push(String::new());
+            x = 0;
+        } else {
+            lines.last_mut().unwrap().push_str(g);
+            x += w;
+        }
+    }
+    if editor.cursor == editor.text.len() {
+        if x >= width {
+            lines.push(String::new());
+            x = 0;
+        }
+        cursor = (x, lines.len() - 1);
+    }
+    (lines, cursor.0, cursor.1)
+}
+
+impl App {
+    pub(super) fn draw_composer(&self, f: &mut Frame, body: Rect, hint: Rect, footer: Rect) {
+        let draft = &self.composer.draft;
+        let (lines, x, y) = wrapped(&draft.editor, body.width as usize - 2);
+        let height = (lines.len().min(5) as u16 + 2).min(body.height.saturating_sub(3));
+        let [activity, input] =
+            Layout::vertical([Constraint::Fill(1), Constraint::Length(height)]).areas(body);
+        self.timeline(f, activity);
+        let mode = match draft.action() {
+            Action::ModelChat => tr("Send to model · charges may apply", "发送给模型 · 可能计费"),
+            Action::Chat => tr("Shared message · no model", "共享原话 · 不调用模型"),
+            Action::Track => tr("Track a shared matter", "共享待办"),
+            _ => tr("Secretary · review before sending", "秘书 · 发送前核对"),
+        };
+        let border = panel(mode, ACCENT);
+        let inside = border.inner(input);
+        f.render_widget(border, input);
+        let top = (y + 1).saturating_sub(inside.height as usize);
+        if draft.editor.text.is_empty() {
+            f.render_widget(
+                Line::from(tr("Try “status” or /help", "试试「进度怎么样？」或 /help")).fg(MUTED),
+                inside,
+            );
+        } else {
+            let rendered = lines
+                .into_iter()
+                .skip(top)
+                .take(inside.height as usize)
+                .map(Line::from)
+                .collect::<Vec<_>>();
+            f.render_widget(Paragraph::new(rendered), inside);
+        }
+        if self.dialog.is_none() && self.composer.menu.is_none() && self.composer.live.is_empty() {
+            f.set_cursor_position((inside.x + x as u16, inside.y + (y - top) as u16));
+        }
+        let narrow = body.width < 60;
+        let status = if !self.notice.is_empty() {
+            self.notice.as_str()
+        } else if self.composer.disconnected {
+            tr("Offline · Ctrl+R reconnect", "已断线 · Ctrl+R 重连")
+        } else if narrow {
+            tr("Enter Send  Ctrl+N Newline", "Enter 发送  Ctrl+N 换行")
+        } else {
+            tr(
+                " Enter Send   Ctrl+N Newline   ↑↓ History   Ctrl+R Refresh",
+                " Enter 发送   Ctrl+N 换行   ↑↓ 历史   Ctrl+R 刷新",
+            )
+        };
+        f.render_widget(Line::from(status).fg(GOLD), hint);
+        let keys = if narrow {
+            tr(
+                "/ Menu  @ Who  Esc Read  ^C Quit",
+                "/ 命令 @ 选人 Esc 浏览 ^C 退出",
+            )
+        } else {
+            tr(
+                " Esc Browse   Ctrl+P Project   Tab Settings   Ctrl+C Quit",
+                " Esc 浏览记录   Ctrl+P 项目   Tab 配置   Ctrl+C 退出",
+            )
+        };
+        f.render_widget(Line::from(keys).fg(ACCENT), footer);
+        if let Some(menu) = &self.composer.menu {
+            let h = (body.height + 1).min(12);
+            let popup = Rect::new(body.x, body.bottom() - h.min(body.height), body.width, h);
+            f.render_widget(Clear, popup);
+            let sign = if menu.mention { '@' } else { '/' };
+            let title = format!(
+                "{sign}{}  ·  {}",
+                menu.query,
+                tr("↑↓ Enter  Esc Cancel", "↑↓ 回车 Esc 取消")
+            );
+            let border = panel(&title, ACCENT).bg(INK);
+            let hits = menu.matches();
+            if hits.is_empty() {
+                f.render_widget(
+                    Paragraph::new(tr("No match · Esc to return", "无匹配项，按 Esc 返回"))
+                        .block(border),
+                    popup,
+                );
+            } else {
+                let rows = hits.iter().map(|(title, _)| ListItem::new(title.as_str()));
+                f.render_stateful_widget(
+                    List::new(rows)
+                        .block(border)
+                        .highlight_symbol("› ")
+                        .highlight_style(Style::new().fg(INK).bg(ACCENT).bold()),
+                    popup,
+                    &mut ListState::default().with_selected(Some(menu.selected)),
+                );
+            }
+        }
+    }
+
+    fn timeline(&self, f: &mut Frame, rect: Rect) {
+        let mut lines = Vec::new();
+        if self.room.messages.is_empty() {
+            let welcome = if self.projects.is_empty() {
+                tr("/new Open a local project", "/new 打开本机项目")
+            } else if self.project.is_empty() {
+                tr("/project Choose a project", "/project 选择项目")
+            } else {
+                tr(
+                    "Ask for progress or assign a task",
+                    "查进度、交办目标或跟进待办",
+                )
+            };
+            lines.push(Line::from(welcome).fg(ACCENT).bold());
+            lines.push(
+                Line::from(tr(
+                    "/help Examples  /chat Message",
+                    "/help 示例   /chat 共享消息",
+                ))
+                .fg(MUTED),
+            );
+        }
+        for message in self
+            .room
+            .messages
+            .iter()
+            .rev()
+            .take(rect.height as usize)
+            .rev()
+        {
+            let body = &message["body"];
+            let value = ["text", "summary", "goal", "title", "reason"]
+                .into_iter()
+                .find_map(|k| body[k].as_str());
+            let speaker = match text(&message["kind"]) {
+                "user" => tr("You", "你"),
+                "reply" => tr("Secretary", "秘书"),
+                "confirmation" => tr("Review", "待确认"),
+                "receipt" => tr("Receipt", "回执"),
+                "decision" => tr("Decision", "决定"),
+                "report" => tr("Report", "汇报"),
+                "meeting" => tr("Meeting", "会议"),
+                "delivery" => tr("Delivery", "交付"),
+                _ => tr("Activity", "动态"),
+            };
+            let mut header = vec![speaker.fg(ACCENT).bold()];
+            if let Some(name) = message["signature"]["display_name"].as_str() {
+                header.push(
+                    format!(
+                        "  {} #{}",
+                        visible(name),
+                        text(&message["signature"]["agent"])
+                    )
+                    .fg(MUTED),
+                );
+            }
+            if self.project.is_empty() {
+                header.push(format!("  {}", text(&message["project"])).fg(GOLD));
+            }
+            if let Some(ms) = message["created_ms"].as_i64() {
+                header.push(format!("  {}", conversation::time_label(ms)).fg(MUTED));
+            }
+            lines.push(Line::from(header));
+            lines.extend(
+                Text::from(visible(
+                    value.unwrap_or(tr("Esc to inspect", "按 Esc 查看详情")),
+                ))
+                .lines,
+            );
+        }
+        if !self.composer.live.is_empty() {
+            lines.push(Line::from(tr("Secretary · generating", "秘书 · 生成中")).fg(ACCENT));
+            lines.extend(Text::from(visible(&self.composer.live)).lines);
+        }
+        let history = Paragraph::new(lines).wrap(Wrap { trim: false });
+        let scroll = history
+            .line_count(rect.width)
+            .saturating_sub(rect.height.into())
+            .min(u16::MAX as usize) as u16;
+        f.render_widget(history.scroll((scroll, 0)), rect);
+    }
+}

@@ -1,5 +1,6 @@
 //! Full-screen human console. Selection and edits refer to one immutable inbox
 //! snapshot until the user refreshes or completes an action.
+mod composer;
 mod conversation;
 mod models;
 mod promotion;
@@ -129,15 +130,16 @@ impl Editor {
     }
 
     fn edit(&mut self, key: KeyCode) {
+        use unicode_segmentation::UnicodeSegmentation;
         let prev = self.text[..self.cursor]
-            .char_indices()
+            .grapheme_indices(true)
             .next_back()
             .map_or(0, |(i, _)| i);
         let next = self.cursor
             + self.text[self.cursor..]
-                .chars()
+                .graphemes(true)
                 .next()
-                .map_or(0, char::len_utf8);
+                .map_or(0, str::len);
         match key {
             KeyCode::Char(c) => self.insert(&c.to_string()),
             KeyCode::Left => self.cursor = prev,
@@ -188,6 +190,7 @@ impl Row {
 #[derive(Default)]
 struct App {
     room: Room,
+    composer: composer::Composer,
     models: Option<models::Panel>,
     projects: Vec<ProjectRecord>,
     project: String,
@@ -221,9 +224,17 @@ impl App {
     }
 
     fn switch(&mut self, tab: Tab) {
+        if self.tab == Tab::Conversation {
+            self.composer.position = (self.selected, self.scroll);
+        }
         self.tab = tab;
         self.selected = 0;
         self.reset();
+        if self.tab == Tab::Conversation {
+            let (i, y) = self.composer.position;
+            self.selected = i.min(self.rows.len().saturating_sub(1));
+            self.scroll = y;
+        }
     }
 
     fn home(&mut self) {
@@ -366,6 +377,9 @@ impl App {
             }
             return Some((Op::Models, action.to_string()));
         }
+        if self.composer.menu.is_some() {
+            return self.menu_key(key.code);
+        }
         if self.dialog.is_none() {
             self.popup_scroll = 0;
         }
@@ -373,6 +387,7 @@ impl App {
             match (&mut dialog, key.code) {
                 (_, Esc) | (Dialog::Notice(_), Enter) | (Dialog::Confirm(..), Char('n' | 'N')) => {
                     self.room.forget_review();
+                    self.composer.locating = false;
                     return None;
                 }
                 (Dialog::Notice(_) | Dialog::Confirm(..), PageDown | Down) => {
@@ -421,18 +436,18 @@ impl App {
             self.dialog = Some(dialog);
             return None;
         }
+        if self.editing() && !matches!(key.code, Tab | BackTab) {
+            return self.compose_key(key);
+        }
         match key.code {
             Char('q' | 'Q') => self.quit = true,
             Char('p' | 'P') if self.two_pages() => self.choose_project(),
             Char('/') if self.tab == self::Tab::Conversation => self.browse(),
             Char('i' | 'I') if self.tab == self::Tab::Conversation => {
-                return self.begin(Op::Talk(Action::Write))
+                self.composer.browsing = false
             }
             Esc if self.tab == self::Tab::Settings => self.switch(self::Tab::Conversation),
-            Esc if self.tab == self::Tab::Conversation => {
-                self.selected = 0;
-                self.scroll = 0;
-            }
+            Esc if self.tab == self::Tab::Conversation => self.composer.browsing = false,
             Tab | BackTab | Right | Left if self.two_pages() => {
                 self.switch(if self.tab == self::Tab::Settings {
                     self::Tab::Conversation
@@ -487,7 +502,12 @@ impl App {
         None
     }
 
-    async fn execute(&mut self, op: Op, value: String) -> Result<()> {
+    async fn execute(
+        &mut self,
+        op: Op,
+        value: String,
+        terminal: &mut ConsoleTerminal,
+    ) -> Result<()> {
         if op == Op::Refresh {
             self.refresh().await?;
             self.notice = tr("Refreshed", "已刷新").into();
@@ -504,7 +524,7 @@ impl App {
         let board = &mut self.data["board"].clone();
         match op {
             Op::Models => return self.model_action(&client, &value).await,
-            Op::Talk(action) => return self.talk_action(&client, action, value).await,
+            Op::Talk(action) => return self.talk_action(&client, action, value, terminal).await,
             Op::Open(i) => {
                 return self
                     .load_project(&client, self.projects[i].name.clone(), false)
@@ -637,11 +657,10 @@ enum Input {
 // Keep stdin in the foreground. During confirmation, do not replace the
 // snapshot or change the action under the cursor, even if a peer acts.
 async fn read_input(app: &mut App) -> io::Result<Input> {
-    let Some(stream) = app
-        .room
-        .stream
-        .as_mut()
-        .filter(|_| app.dialog.is_none() && app.models.is_none())
+    let Some(stream) =
+        app.room.stream.as_mut().filter(|_| {
+            app.dialog.is_none() && app.models.is_none() && app.composer.menu.is_none()
+        })
     else {
         return event::read().map(Input::Terminal);
     };
@@ -660,14 +679,20 @@ async fn read_input(app: &mut App) -> io::Result<Input> {
     }
 }
 
+type ConsoleTerminal = Terminal<CrosstermBackend<io::Stdout>>;
+
 async fn session(app: &mut App) -> io::Result<()> {
     enable_raw_mode()?;
     let _screen = Screen;
     execute!(io::stdout(), EnterAlternateScreen, EnableBracketedPaste)?;
     let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
+    let mut pending = std::collections::VecDeque::new();
     while !app.quit {
         terminal.draw(|f| app.draw(f))?;
-        let next = read_input(app).await?;
+        let next = match pending.pop_front() {
+            Some(event) => Input::Terminal(event),
+            None => read_input(app).await?,
+        };
         let size = terminal.size()?;
         let (width, height) = if app.two_pages() { (32, 12) } else { (44, 14) };
         if (size.width < width || size.height < height)
@@ -680,21 +705,13 @@ async fn session(app: &mut App) -> io::Result<()> {
             Input::Update => Some((Op::Refresh, String::new())),
             Input::Disconnected => {
                 app.room.stream = None;
+                app.composer.disconnected = true;
                 app.notice = tr("Disconnected · R reconnect", "连接中断 · R 重连").into();
                 None
             }
             Input::Terminal(Event::Key(k)) if k.kind != KeyEventKind::Release => app.key(k),
             Input::Terminal(Event::Paste(s)) => {
-                if let Some(panel) = &mut app.models {
-                    panel.paste(&s);
-                    continue;
-                }
-                match &mut app.dialog {
-                    Some(Dialog::Write(_, editor)) => editor.insert(&s),
-                    Some(Dialog::Targets(form)) => form.paste(&s),
-                    Some(Dialog::Meeting(form)) => form.paste(&s),
-                    _ => {}
-                }
+                app.paste(&s);
                 None
             }
             _ => None,
@@ -712,6 +729,7 @@ async fn session(app: &mut App) -> io::Result<()> {
             .into();
             terminal.draw(|f| app.draw(f))?;
             app.notice.clear();
+            let typing = op == Op::Refresh && app.editing();
             let result = {
                 let long = model
                     || matches!(
@@ -722,20 +740,25 @@ async fn session(app: &mut App) -> io::Result<()> {
                     );
                 let result = tokio::time::timeout(
                     Duration::from_secs(if long { 150 } else { 30 }),
-                    app.execute(op, value),
+                    app.execute(op, value, &mut terminal),
                 );
                 tokio::pin!(result);
                 loop {
                     tokio::select! {
                         outcome = &mut result => break outcome,
                         _ = tokio::time::sleep(Duration::from_millis(100)), if !model => {
-                            if event::poll(Duration::ZERO)? && matches!(event::read()?, Event::Key(k) if k.modifiers.contains(KeyModifiers::CONTROL) && k.code == KeyCode::Char('c')) {
-                                return Err(io::Error::new(io::ErrorKind::Interrupted, tr("Exited. Check task status before retrying.", "已退出，请在重试前核对任务状态。")));
+                            if event::poll(Duration::ZERO)? {
+                                let event = event::read()?;
+                                if matches!(event, Event::Key(k) if k.modifiers.contains(KeyModifiers::CONTROL) && k.code == KeyCode::Char('c')) {
+                                    return Err(io::Error::new(io::ErrorKind::Interrupted, tr("Exited. Check task status before retrying.", "已退出，请在重试前核对任务状态。")));
+                                }
+                                if typing { pending.push_back(event); }
                             }
                         }
                     }
                 }
             };
+            app.composer.live.clear();
             if let Err(e) = result.unwrap_or_else(|_| {
                 Err(tr(
                     "Timed out. Refresh before retrying.",
@@ -743,6 +766,11 @@ async fn session(app: &mut App) -> io::Result<()> {
                 )
                 .into())
             }) {
+                app.composer.locating = false;
+                if op == Op::Refresh {
+                    app.room.stream = None;
+                    app.composer.disconnected = true;
+                }
                 app.notice.clear();
                 if let Some(panel) = &mut app.models {
                     panel.message = e;
@@ -765,6 +793,7 @@ pub(super) async fn run(legacy: bool) -> Result<()> {
         match tokio::time::timeout(Duration::from_secs(8), app.refresh()).await {
             Ok(Ok(())) => {}
             _ => {
+                app.composer.disconnected = true;
                 app.notice = tr(
                     "Press R to reconnect or use mpa --legacy.",
                     "按 R 重新连接，旧版可用 mpa --legacy。",
@@ -899,6 +928,7 @@ mod tests {
         assert!(app.rows.iter().any(|r| r.id == "WO-second"
             && r.detail.contains("Tests passed")
             && r.ops.contains(&Op::Accept)));
+        press(&mut app, Esc);
         press(&mut app, Right);
         assert!(app.tab == Tab::Settings);
         assert!(app.rows.iter().any(|r| r.ops.contains(&Op::Memory)));
