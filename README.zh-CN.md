@@ -1,16 +1,118 @@
+<div align="center">
+
+<img src="docs/assets/logo.svg" alt="My-Power-Agent 图标" width="124" height="124" />
+
 # My-Power-Agent
 
-[English](README.md)
+**本地优先的多 Agent 编排、快照隔离、受控交付与 MemOS 持久化记忆平台 —— 由你以 0 号身份全局把关。**
 
-你用一句话描述目标，负责人拆分任务，成员在独立工作区执行。用 `mpa status` 看进度和交付依据，最后由你验收。任务保存在本机，关掉终端也能回来继续看。
+[![Release](https://img.shields.io/github/v/release/HaroldZ32/My-Power-Agent?style=flat-square&color=056657&label=Release)](https://github.com/HaroldZ32/My-Power-Agent/releases)
+[![CI](https://img.shields.io/github/actions/workflow/status/HaroldZ32/My-Power-Agent/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/HaroldZ32/My-Power-Agent/actions/workflows/ci.yml)
+[![License: GPL-3.0](https://img.shields.io/github/license/HaroldZ32/My-Power-Agent?style=flat-square&color=0d7a68&label=License)](LICENSE)
+[![Rust 2021](https://img.shields.io/badge/Rust-2021-dea584?style=flat-square&logo=rust&logoColor=white)](Cargo.toml)
+[![Platform](https://img.shields.io/badge/Platform-Linux%20%7C%20macOS-152e33?style=flat-square)](#安装)
+[![Protocol](https://img.shields.io/badge/Protocol-MCP%20%C2%B7%20UDS%20%C2%B7%20HTTP-238873?style=flat-square)](#系统架构)
 
-## 安装
+[English](README.md) | **简体中文**
 
-**从 0.1.0 升级前**，请先停服并备份状态、托管数据和记忆三个目录。0.2.0 首次启动会升级旧库，请勿再用旧程序打开升级后的数据。详见[升级说明](docs/releases/v0.2.0.md#从-010-升级)。
+[核心特性](#核心特性) · [系统架构](#系统架构) · [快速开始](#快速开始) · [终端面板](#终端面板) · [Agent 0 介入](#agent-0-如何介入) · [MemOS 记忆](#memos-持久化记忆与共享知识库) · [文档索引](#文档索引)
 
-**Linux x86_64 完整包**已在 Debian 12 slim 和 Ubuntu 24.04 空容器验证。包含本地服务、Git 和 Node，普通用户即可安装。macOS 包需自行准备 Git 和相应运行环境。**所有平台均由你自行选择和安装 AI 客户端。** 安装和试用本地项目无需 AI 客户端或账号。
+</div>
 
-在[发布页](https://github.com/HaroldZ32/My-Power-Agent/releases)选择对应系统的二进制包。以 Linux 为例，进入下载目录执行以下命令。若已解压，直接从 `./mpa install` 开始。
+---
+
+你用一句话描述目标，只读 **Leader（负责人）** 拆分原子工单，**成员**在独立工作区或一次性快照中执行，最后由 **你（0 号）** 核对实测证据并验收交付。所有任务、对话、快照和记忆均持久化保存在本地 Rust 守护进程（SQLite WAL）中 —— 关掉终端也能随时回来继续。
+
+## 核心特性
+
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="docs/assets/icons/helm.svg" width="20" height="20" align="absmiddle" alt="" />&nbsp;<strong>Agent 0 全局把关与秘书跟进</strong><br/>
+      运行 <code>mpa</code> 打开中英双语终端面板，通过内置秘书交办目标和追踪事项，或通过 <code>/desk</code> 配对网页与手机客户端远程确认。
+    </td>
+    <td width="50%" valign="top">
+      <img src="docs/assets/icons/snapshot.svg" width="20" height="20" align="absmiddle" alt="" />&nbsp;<strong>工程快照与一次性隔离工作区</strong><br/>
+      支持从普通目录（无需 <code>.git</code>）或指定 Git 提交只读预览并导入；每轮任务在独立副本中执行，受 <code>write_paths</code> 写入边界约束。
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="docs/assets/icons/delivery.svg" width="20" height="20" align="absmiddle" alt="" />&nbsp;<strong>受控多目标交付与回执</strong><br/>
+      同一验收版本可分别核准导出到本机新目录、<code>.tar</code> 源码包、本机 Git 新分支或 GitHub PR —— 逐单授权，绝不自动合并。
+    </td>
+    <td width="50%" valign="top">
+      <img src="docs/assets/icons/harnesses.svg" width="20" height="20" align="absmiddle" alt="" />&nbsp;<strong>多宿主混合组队，零厂商锁定</strong><br/>
+      通过统一的本地 Rust stdio MCP 服务自由组合 <strong>Codex</strong>、<strong>DSH</strong>、<strong>AGY</strong> 与 <strong>Pi</strong>；自行安装并登录偏好的 AI 客户端即可接入。
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="docs/assets/icons/memory.svg" width="20" height="20" align="absmiddle" alt="" />&nbsp;<strong>MemOS 持久化记忆与共享知识库</strong><br/>
+      按 Agent ID 物理隔离 L1/L2/L3 分层记忆、任务轨迹与固化技能，内置共享知识库、FTS5 + 向量 RRF + MMR 混合检索及独立配置 TUI。
+    </td>
+    <td width="50%" valign="top">
+      <img src="docs/assets/icons/recovery.svg" width="20" height="20" align="absmiddle" alt="" />&nbsp;<strong>持久邮箱、会议屏障与换机交接</strong><br/>
+      SQLite WAL 事务消息与 Ready 屏障会议模式；完整支持离线预检、完整性备份、隔离还原及带签名的单实例换机交接。
+    </td>
+  </tr>
+</table>
+
+## 系统架构
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/architecture-zh-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/architecture-zh-light.svg" />
+    <img src="docs/assets/architecture-zh-light.svg" alt="My-Power-Agent 系统架构图" width="100%" />
+  </picture>
+</p>
+
+### 支持的 AI 宿主与安装包组件
+
+所有平台的 AI 客户端均由你自行选择、安装并登录；安装器不会强制下载或默认绑定特定厂商。
+
+| 宿主客户端 | 接入协议 / 适配方式 | 说明 |
+| --- | --- | --- |
+| **Codex** | `app-server` | 支持按需团队、快照工作区及可选日常插件（`plugins/codex/`） |
+| **DSH** | ACP 宿主 | 支持托管团队、快照工作区及可选日常插件（`plugins/dsh/`） |
+| **AGY** | ACP / 显式 Gemini API | 快照工单支持通过 `MPA_AGY_GEMINI_KEY_FILE`（`0600` 密钥）显式登录 |
+| **Pi** | 原生扩展（Extension） | 支持按需团队、快照工作区及可选日常插件（`plugins/pi/`） |
+
+安装后会在 `~/.local/bin` 提供 **5 个 Rust 二进制程序**：
+
+| 二进制 | 用途 |
+| --- | --- |
+| `mpa` | 交互式对话与配置 TUI（`mpa` / `mpa 0`）、快捷项目命令、`mpa demo` 与 `mpa doctor` 运维 |
+| `agent-channel` | 本地守护进程（`serve`）、stdio MCP 服务（`mcp`）、独立管理 API（`admin-serve`）与底层 `call` |
+| `agent-memory-tui` | 独立记忆配置与浏览 TUI（`mpa memory`），支持模型测试、L1/L2/L3、技能与共享库管理 |
+| `mpa_project` | 进阶项目、工单、快照、秘书、跨端对话、项目知识库与交付管理 CLI |
+| `mpa_agent` | 进阶 Agent 生命周期 CLI（`spawn` / `hire` / `list`），用于自定义与常驻团队 |
+
+---
+
+## 快速开始
+
+### 安装
+
+> [!IMPORTANT]
+> **从 0.1.0 升级前**，请先停服并备份状态、托管数据和记忆三个目录。`0.2.0` 首次启动会自动升级旧库，请勿再用旧程序打开升级后的数据。详见[升级说明](docs/releases/v0.2.0.md#从-010-升级)。
+
+- **Linux x86_64 完整包**已在 Debian 12 slim 和 Ubuntu 24.04 空容器验证，内置本地 Git 和 Node，普通用户即可安装，无需 Rust、Python 或预装 AI 客户端。
+- **macOS 包**需自行准备 Git 和相应运行环境。安装和试用本地示例无需 AI 客户端或账号。
+
+#### 在线安装（推荐）
+
+自动下载对应平台最新的预编译包并核对 SHA-256（需要 `sh`、`curl`、`tar`、`sha256sum` 或 `shasum`）：
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/HaroldZ32/My-Power-Agent/main/install.sh | sh
+export PATH="$HOME/.local/bin:$PATH"
+```
+
+#### 离线安装包
+
+在[发布页](https://github.com/HaroldZ32/My-Power-Agent/releases)下载对应系统的二进制包（以 Linux 为例）：
 
 ```sh
 mkdir -p mpa-release
@@ -20,74 +122,150 @@ cd mpa-release
 export PATH="$HOME/.local/bin:$PATH"
 ```
 
-也可用以下命令在线安装。脚本下载对应平台最新的预编译包，检查 SHA-256，失败时会停止。系统需要 `sh`、`curl`、`tar`、`sha256sum` 或 `shasum` 等基础工具。
+<details>
+<summary><strong>从源码构建与常用安装参数</strong></summary>
+
+安装器默认不会改动 shell 启动文件和个人 AI 客户端配置。若新终端找不到 `mpa`，可将 `export PATH="$HOME/.local/bin:$PATH"` 加入 `~/.bashrc` 或 `~/.zshrc`。
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/HaroldZ32/My-Power-Agent/main/install.sh | sh
-export PATH="$HOME/.local/bin:$PATH"
+# 在源码目录编译安装当前工作树（需要 Rust 工具链与 C 编译器）
+./install.sh --from-source --no-plugins
+
+# 仅只读检查 PATH 和本机客户端环境
+./install.sh --check-only
+
+# 在解压目录中交互式配置日常插件（面向独立 AI 会话）
+./mpa install --interactive
 ```
 
-安装器不会改 shell 启动文件。新终端找不到 `mpa` 时，把上面的 `export` 行加入 `~/.bashrc` 或 `~/.zshrc`。运行 `mpa --help` 查看常用命令。
+直接执行 `./install.sh`（不带 `--from-source`）会下载已发布的预编译包。
 
-在源码目录直接执行 `./install.sh` 也会下载已发布版本。要使用当前工作树的功能，请执行 `./install.sh --from-source --no-plugins`。
+</details>
 
-## 第一次使用
+### 1. 无需 AI 账号先体验（零费用）
 
-在终端运行 **`mpa`** 进入「对话」。按 `/` 选择「入门与示例」，再选「体验示例任务」，练习退回和验收。示例无需账号，不会调用模型或修改项目。
+以下两种方式都不会调用模型或改动你的真实项目：
+
+- **面板内置沙盒**：在终端运行 `mpa`，按 `/` 选择「入门与示例」→「体验示例任务」，直接练习退回修改与验收交付。
+- **命令行创建示例队列**：
+  ```sh
+  cd "$HOME"
+  mpa demo
+  cd mpa-demo
+  mpa status
+  mpa doctor
+  ```
+  看到“本地队列已就绪”或 `Local queue ready` 即代表本地服务已可用。已有 `~/mpa-demo` 目录时会直接保留，进入目录运行 `mpa status` 即可。
+
+### 2. 接入你自己的 AI 客户端并跑通第一单
+
+1. 自行安装并登录 `codex`、`dsh`、`agy` 或 `pi` 中任意一个。
+2. 运行 `mpa doctor` 检查检测结果，再初始化团队并创建第一张只读验证任务：
+
+```sh
+mpa doctor
+mpa init                 # 检测到多个客户端时可显式指定：mpa init codex | dsh | agy | pi
+mpa task "只读查看 README.md，引用文件中的一句原文，说明这个示例的用途。"
+mpa status
+```
+
+确认队列中已有两名 Agent 与一条 `READY` 工单（`WO-` 编号）后，再决定是否启动执行。
+
+> [!WARNING]
+> **费用与隐私提示：** 执行 `mpa start`（或在面板开启自动执行）会把任务与相关项目上下文发给模型服务，可能产生费用。开启后新任务也会自动执行，直到运行 `mpa stop`。请仅在可信项目中开启。
+
+```sh
+mpa start
+mpa status
+```
+
+| 看到的状态 | 接下来做什么 |
+| --- | --- |
+| `READY` / `RUNNING` | 等待领取或执行；自动执行关闭时可用 `mpa start` 开启 |
+| `LOCKED` / `WAITING` | 查看等待条件和说明；确需你答复时，运行 `mpa answer 编号 "你的答复"` |
+| `SUBMITTED` | 核对实测证据，按提示运行 `mpa accept 编号 "意见"` 或 `mpa rework 编号 "修改要求"` |
+| `FAILED` | 查看失败原因，排查客户端登录、模型选择和工作区后用 `mpa retry 编号` 重试 |
+| `ACCEPTED` | 验收完成；代码合并与外部推送仍需单独授权 |
+
+只想试跑一单时，等负责人提交后执行 `mpa stop` 停止领取新任务；正在运行的任务可以收尾，此后仍可正常验收。
+
+### 3. 接入自己的工程
+
+进入空目录或已有本地提交的 Git 仓库（Linux 完整包可用 `mpa git status` 检查工作区）：
+
+```sh
+mpa doctor
+mpa init
+mpa task "只读检查项目，列出启动命令和每条命令的文件依据，不要修改代码"
+mpa status
+```
+
+也可以对任意**普通目录（无需 `.git`）**或指定提交使用**只读工程快照**导入：
+
+```sh
+mpa init --snapshot-store my-app ~/projects/my-app
+# 核对预览清单、排除项与摘要后确认导入：
+mpa init --snapshot-store my-app ~/projects/my-app --confirm <预览摘要>
+```
+
+> [!TIP]
+> - 默认状态目录为 `~/.local/state/my-power-agent`（启动异常可查看其中的 `daemon.log`）；运行时、记忆和托管工作区默认位于 `~/.local/share/my-power-agent`。
+> - `mpa` 按 Git 根目录定位项目。使用 `mpa_project` 操作同一服务时，请先设置 `export AGENT_CHANNEL_STATE_DIR="$HOME/.local/state/my-power-agent"`（如有自定义请沿用原绝对路径），再用 `mpa_project list` 查看项目名。
+> - **AGY 快照工单**使用[显式 Gemini API 登录](docs/harnesses.md#守护进程中的-gemini-api-登录)：启动守护进程前设置 `MPA_AGY_GEMINI_KEY_FILE` 指向当前用户持有的 `0600` 私有密钥绝对路径。
+
+---
+
+## 终端面板
+
+在交互终端运行 **`mpa`**（或 **`mpa 0`**）进入「对话」与「配置」。建议使用 80 × 24 以上终端窗口（窄窗口自动切换为上下布局）。
 
 | 按键 | 用途 |
 | --- | --- |
-| ↑ ↓ / Enter | 移动选择、查看详情和执行操作 |
-| ← → / Tab | 切换对话与配置 |
-| P / I | 选择或添加项目 / 写给秘书 |
-| `/` | 跳转到消息、待办、工单证据、请示、报告和团队 |
-| PgUp / PgDn | 滚动长内容 |
-| R / L | 刷新当前数据 / 切换中英文 |
-| Esc / Q | 取消弹窗、中断模型回复或回到对话 / 退出面板 |
+| `↑` `↓` / `Enter` | 移动选择、查看详情并执行当前可用操作 |
+| `←` `→` / `Tab` | 在「对话」与「配置」两页间切换 |
+| `P` / `I` | 选择或添加项目 / 写给秘书 |
+| `/` | 跳转到消息、待办、工单与证据、交付与回执、请示、报告或团队 |
+| `PgUp` / `PgDn` | 滚动长详情和回执 |
+| `R` / `L` | 刷新当前数据 / 实时切换简体中文与英文 |
+| `Esc` / `Q` | 取消弹窗、中断模型回复或返回 / 退出面板 |
 
-在输入框里直接写路径、目标或答复。用 Enter 继续，Esc 取消。看到确认框时按 Y 才会提交。建议使用 80 × 24 以上的终端，窄窗口会切换为上下布局。
+在输入框中直接输入路径、目标或答复（`Enter` 继续，`Esc` 取消，确认框需按 `Y` 才会提交）。
 
-快照项目有交付单时，按 `/` 选择「交付与回执」。核对版本、目标和动作后按 Y 确认。在网页上办理需要[单独授予交付权限](docs/conversation.zh-CN.md#核对交付)。
+- **在面板里交办第一项任务**：按 `P` →「添加项目」→ 按 `/` 跳到「团队」选定已登录客户端 → 按 `/` 跳到「工单和证据」→「添加任务」→ 核对队列后选择「开启自动执行」并按 `Y`。
+- **核对交付**：快照项目出现交付单时，按 `/` 选择「交付与回执」，核对版本、目标与动作后按 `Y` 确认。网页办理需[单独授予交付权限](docs/conversation.zh-CN.md#核对交付)。
+- **配置与语言**：「配置」页可为秘书和总经理分别指定宿主与模型、打开记忆设置、授权项目直办或配对设备。查看历史记录无需模型宿主。语言默认跟随系统，也可用 `mpa --lang zh|en` 或 `export MPA_LANG=zh|en` 指定；`mpa --legacy` 可切回旧版面板。
 
-「配置」页可以为秘书和总经理分别选择宿主与模型，打开记忆设置，或为当前项目[授权直办和配对设备](docs/conversation.zh-CN.md)。查看记录无需安装模型宿主。`mpa --legacy` 可切回旧版面板。
-
-语言默认跟随系统，中文环境显示简体中文，其他环境显示英文。可用 `mpa --lang zh` 或 `mpa --lang en` 指定本次语言，也可在 shell 配置中设置 `export MPA_LANG=zh` 或 `export MPA_LANG=en`。
-
-### 交给团队第一项任务
-
-1. 按 P 选择「添加项目」，输入文件夹路径，例如 `~/projects/app`。用 `.` 表示当前目录。空目录会自动初始化 Git，已有仓库只导入已提交的版本。
-2. 按 `/` 跳到「团队」，选择已安装并登录的 AI 客户端，确认组队。暂时没有客户端也能先建项目，安装后按 R 刷新。
-3. 按 `/` 跳到「工单和证据」，选择「添加任务」，例如输入“只读查看 README，列出启动步骤和原文依据”。
-4. 核对队列，选择「开启自动执行」并按 Y。**任务和项目上下文会发给模型服务，可能产生费用。** 退出面板后仍会执行。选择「停止自动执行」可停止领取新任务，已经开始的任务可以收尾。
+---
 
 ## Agent 0 如何介入
 
-**0 号就是你。** `mpa` 和 `mpa 0` 打开同一个面板。无需额外创建 Agent、设置令牌或输入指令。负责人负责分配和复核子任务，你决定目标并验收最终结果。按 `/` 跳到「入门与示例」可查看操作说明。
+**0 号就是你。** `mpa` 和 `mpa 0` 打开同一个面板，无需额外创建 Agent、设置令牌或记忆指令。负责人负责拆分和复核子任务，你决定目标方向并验收最终结果。按 `/` 跳到「入门与示例」可随时查看指引。
 
-### 团队做首页时，你想改成先适配手机
+### 示例：团队做首页时，你想改成先适配手机
 
-打开项目，按 `/` 跳到「工单和证据」，停止自动执行，按 R 刷新，选中负责人的任务。右侧显示目标、验收标准和已有依据。按 Enter 查看当前可用的操作。
+打开项目，按 `/` 跳到「工单和证据」，先停止自动执行，按 `R` 刷新并选中负责人的任务。右侧展示目标、验收标准与已有依据，按 `Enter` 查看可用操作：
 
 | 任务状态 | 你可以做什么 |
 | --- | --- |
-| 等待执行 | 核对目标。如需改原单，按[修改原工单](docs/workflows.md#修改原工单)操作。再次添加任务会创建新单 |
-| 正在执行 | 等本轮结束。当前不能向正在运行的一轮直接插话 |
-| 条件未满足 | 查看等待条件，先处理前置任务或审批 |
-| 等待答复或成员交付 | 若负责人询问优先级，选择答复任务，输入“先做手机端，保留桌面布局”。若只在等成员交付，通常无需答复 |
-| 等待验收 | 选「退回修改」并要求补充移动端测试，或核对结果后选「验收通过」填写意见。验收不会合并代码 |
-| 执行失败 | 查看错误，排查客户端登录和工作区问题，再选「重试任务」 |
+| **等待执行** | 核对目标。如需修改原单，请按[修改原工单](docs/workflows.md#修改原工单)操作；再次添加任务会创建新单 |
+| **正在执行** | 等待本轮结束，当前不会向运行中的一轮直接插话 |
+| **条件未满足** | 查看阻塞条件，优先处理前置依赖或待审批项 |
+| **等待答复或成员交付** | 若负责人询问优先级，选择答复并输入“先做手机端，保留桌面布局”；仅在等待成员交付时通常无需答复 |
+| **等待验收** | 选「退回修改」要求补充移动端测试，或核对依据后选「验收通过」填写意见（验收不会合并代码） |
+| **执行失败** | 查看报错，排查客户端登录与工作区问题后选择「重试任务」 |
 
-答复、退回、重试通常会让任务重新排队。若自动执行已开启，可能立即调用模型。若已关闭，先检查整个队列，再决定是否重新开启。
+答复、退回与重试通常会让任务重新排队。若自动执行已开启，可能立即调用模型；若已关闭，可先检查整个队列再决定是否重新开启。
 
-### 收件箱和团队
+### 收件箱、秘书与团队
 
-- 按 `/` 跳到「请示、报告和提案」。选中待答请示按 Enter 即可回复常驻负责人。文字回复不会授予 Git 权限。验收时跳到「工单和证据」。
-- **询问秘书**会调用指定宿主，未指定时默认调用 Codex，可能收费。看到待决定的提案时，先查看拟执行操作，按 Enter 选择批准或拒绝。批准会应用该操作。若提示 `stale_work_version`，按 R 核对新状态后重新提出请求。
-- **团队**显示按需团队的负责人和成员。项目使用常驻负责人时，可选择「联系负责人」主动发送消息。消息送达队列不代表已读。普通按需项目通过任务和答复沟通。
+- **请示、报告和提案**（`/`）：选中待答请示按 `Enter` 回复常驻负责人。文字回复不会授予 Git 权限；交付验收请在「工单和证据」办理。
+- **询问秘书**：调用配置的宿主（未指定时默认 Codex，可能产生费用）。处理待决提案前请先核对拟执行操作，按 `Enter` 批准或拒绝。若提示 `stale_work_version`，按 `R` 刷新后重新发起。
+- **团队**：展示按需团队的负责人和成员。常驻负责人项目额外提供「联系负责人」主动发信（送达队列不代表已读）。
 
-## 可选的命令行用法
+<details>
+<summary><strong>可选的命令行批量用法（空工程 / 已有仓库 / 只建队列）</strong></summary>
 
-在系统终端执行以下命令。将 `app` 替换成实际项目名。旧版 `mpa 0 "状态 app"` 等单条命令仍兼容。
+将 `app` 替换为实际项目名；旧版 `mpa 0 "状态 app"` 等单条命令仍保持兼容：
 
 ```sh
 mpa init --local ~/projects/app ~/projects/api
@@ -98,204 +276,66 @@ mpa -p app status
 mpa 0 "inbox app"
 ```
 
-- **空工程** 支持不存在的路径、空目录和没有提交的空 Git 仓库。首次创建一个空提交。非空且没有提交的目录请先自行提交要导入的文件。
-- **已有仓库** 取本地 HEAD 及其历史，保留原目录的暂存、未提交改动和未跟踪文件。未提交的生成物、evidence 不会进入团队工作区。重复初始化保留原项目和工单，不会重新同步 HEAD。
-- **只建队列** 用 `mpa init --local ~/projects/app`。新项目未指定客户端且检测到零个或多个客户端时，也会先建队列。只有一个可用客户端时自动组队。运行 `mpa -p app start` 前请核对任务和费用。
+- **空工程**：支持不存在的路径、空目录和无提交的空 Git 仓库，首次创建一个空提交。非空且无提交的目录请先提交要导入的文件。
+- **已有仓库**：仅导入本地 `HEAD` 及其历史，原目录的暂存、未提交改动与未跟踪文件原样保留，不进入团队工作区。重复初始化保留原项目与工单。
+- **只建队列**：使用 `mpa init --local ~/projects/app`；未指定客户端且检测到零个或多个客户端时也会先只建队列。开启 `mpa -p app start` 前请核对队列和费用。
 
-## 记忆设置
+</details>
 
-运行 `mpa memory` 打开与工单服务共用的设置界面。方向键选项，Enter 修改，`t` 用样例测试已启用的模型，`s` 保存并热加载，`q` 退出。运行 `mpa memory status` 查看本次服务启动后的工单模型调用计数，`mpa memory test` 单独测试连通性。测试可能产生费用。
+---
 
-请先选定服务地址，再填写对应的密钥。切换地址会清除原密钥和表单里未保存的密钥。请填写最终服务地址，模型请求不会跟随重定向。
+## 快照隔离、受控交付与离线恢复
 
-工单默认按本次目标在同一项目实例、同一成员的历史结果中检索，最多带入 4 条，缺额用近期记录补足。模型默认关闭。
+My-Power-Agent `0.2.0` 打通了从项目接管、隔离验证、外部交付到换机迁移的完整闭环：
 
-- 语义检索需要配置 `Embedding Base URL`、模型和可选密钥，同时开启 `Embedding Enabled` 与 `Embed work orders`。新结果和查询会发给该服务。旧记录仍可按文本查找。
-- 独立模型重排需要配置 `Rerank base URL`、模型和可选密钥，并开启 `Work rerank enabled`。服务会收到查询和最多 12 条候选摘要。失败或超时保留本地排序。配置地址不含末尾的 `/embeddings` 或 `/rerank`。详见[接口说明](docs/memory-api.md#work-order-retrieval)。
-- TUI 的 Agent 和共享库浏览页用于常驻会话与全局知识库。按需工单私有历史单独存储。项目知识使用 `mpa knowledge` 查询。
+- **本机工程快照（[快照指南](docs/snapshots.zh-CN.md)）**：只读预览并导入普通目录或指定提交，每轮执行在独立一次性副本中运行，严格校检 `write_paths`、隔离构建产物，支持冲突工单、联合验证与正式版本晋升。
+- **受控多目标交付（[交付指南](docs/delivery.zh-CN.md)）**：从已验收的正式版本出发，分别为**本机新目录**、**源码包（`.tar`）**、**本机 Git 新分支**与 **GitHub PR** 预览摘要、独立授权并留存回执；基线漂移时自动拦截复核，PR 止于创建不自动合并。
+- **跨设备共享对话（[对话协议](docs/conversation.zh-CN.md)）**：通过本地 HTTP / SSH 隧道为网页和手机配对细粒度令牌（`read` / `chat` / `track` / `confirm` / `delivery_read` / `delivery_confirm`），跨端补读原话并安全审批交付。
+- **离线备份与换机交接（[恢复与换机](docs/recovery.zh-CN.md) · [升级预检](docs/storage-preflight.zh-CN.md)）**：完整支持 `mpa doctor --pause` 停写、`--storage` 预检、`--backup` / `--verify-backup` 校验备份、`--restore` 隔离还原升级，以及 `--retire` / `--activate` 带签名的单实例换机。
 
-## 用命令行创建本地示例，不用账号
+---
 
-在有写权限的目录执行。命令会创建 `mpa-demo` 示例仓库、启动本地服务并建立一个空工单队列。已有同名目录会保留。
+## MemOS 持久化记忆与共享知识库
 
-```sh
-cd "$HOME"
-mpa demo
-cd mpa-demo
-mpa status
-mpa doctor
-```
+守护进程参考 [MemTensor/MemOS](https://github.com/MemTensor/MemOS) 实现分层记忆，运行 **`mpa memory`** 打开配置与浏览界面（方向键选择，`Enter` 修改，`t` 连通性测试，`s` 保存热加载，`q` 退出），也可用 `mpa memory status` 查看工单模型调用计数、`mpa memory test` 测试已启用服务（模型默认关闭，测试可能产生费用）。
 
-看到“本地队列已就绪”或“Local queue ready”就说明项目已经能用了。此时没有绑定任何 AI 客户端。下次直接进入 `~/mpa-demo` 运行 `mpa status`。
+> [!NOTE]
+> 请先选定服务地址再填写密钥（切换地址会清除未保存密钥）；填写最终服务地址（不含末尾 `/embeddings` 或 `/rerank`），请求不跟随重定向。
 
-## 接入你自己的 AI 客户端
+### 记忆目录优先级与物理隔离布局
 
-1. 自行安装并登录 `codex`、`dsh`、`agy` 或 `pi` 中任意一个。已有可用客户端可跳过。
-2. 在示例目录运行 `mpa doctor`。按输出选择组队命令，只有一个客户端时可以直接运行 `mpa init`。安装器不会下载或默认指定任何 AI 客户端。
-3. 创建第一张任务并检查队列。
-
-```sh
-mpa init
-mpa task "只读查看 README.md，引用文件中的一句原文，说明这个示例的用途。"
-mpa status
-```
-
-看到两名 Agent 和 `READY` 工单后，由你决定是否启动。**执行会把任务和相关上下文交给模型服务，可能产生费用。** 只在可信的项目中开启。开启后，新任务也会自动执行。
-
-```sh
-mpa start
-mpa status
-```
-
-| 看到的状态 | 接下来做什么 |
-| --- | --- |
-| `READY` / `RUNNING` | 等待领取或执行。自动执行关闭时用 `mpa start` 开启 |
-| `LOCKED` / `WAITING` | 查看等待条件和说明。负责人可能在等成员交付。确需你答复时，复制界面给出的 `mpa answer` 命令 |
-| `SUBMITTED` | 核对交付结果，示例应引用 README 原文。按提示复制带真实编号的 `mpa accept` 或 `mpa rework` 命令 |
-| `FAILED` | 查看失败原因，检查登录、模型选择和工作区，再用 `mpa retry` 重试 |
-| `ACCEPTED` | 验收完成。代码合并仍需单独授权 |
-
-只想试一单时，等负责人提交后执行 `mpa stop`。这会停止领取新任务，已开始的任务可以收尾。此后仍可验收。
-
-## 用自己的项目
-
-进入空目录或已有本地提交的 Git 仓库，运行以下命令。Linux 完整包可用 `mpa git status` 检查工作区。
-
-```sh
-mpa doctor
-mpa init
-mpa task "只读检查项目，列出启动命令和每条命令的文件依据，不要修改代码"
-mpa status
-```
-
-AGY 快照工单使用[显式 Gemini API 登录](docs/harnesses.md#守护进程中的-gemini-api-登录)。启动守护进程前，用 `MPA_AGY_GEMINI_KEY_FILE` 指向当前用户持有的 `0600` 私有密钥文件的绝对路径。调用真实模型可能产生费用。
-
-`mpa doctor` 只检查本地环境，不验证登录。检测到多个工具时，用 `mpa init pi`、`mpa init codex`、`mpa init dsh` 或 `mpa init agy` 选一个已登录的工具。再次初始化已有团队会保留成员和工单。核对任务后再运行 `mpa start`。
-
-- 默认状态目录为 `~/.local/state/my-power-agent`，服务日志是其中的 `daemon.log`。运行时、记忆和托管工作区默认位于 `~/.local/share/my-power-agent` 下。内置 Git 用于本地项目，访问远程仓库时请使用完整 Git 客户端。
-- `mpa` 按 Git 根目录找项目。使用旧命令管理同一服务时，先运行 `export AGENT_CHANNEL_STATE_DIR="$HOME/.local/state/my-power-agent"`，然后用 `mpa_project list` 查看项目名。已有自定义状态目录的用户请沿用原绝对路径。
-- [日常插件与常驻团队](docs/harnesses.md)适用于想在独立 AI 会话中接入通道的用户。按需团队无需手动安装插件、编写 roster 或管理令牌。
-- [进阶工单与项目指挥台](docs/workflows.md)介绍跨项目协作、审批和网页入口。另见[项目知识与交接](docs/project-knowledge.zh-CN.md)、[M10–M16](docs/roadmap-m10-m16.zh-CN.md) 和 [M17–M25 路线图](docs/roadmap-m17-m25.zh-CN.md)。
-- [联合验收记录](docs/acceptance-m17-m25.zh-CN.md)列出了用一次性项目复跑交付、恢复和换机的命令及结果。
-
-## 进阶用法 · 静态消息通道
-
-以下内容供自行接入客户端的开发者参考。编号 0 留给人类，AI 使用固定正整数编号和独立凭据。消息投递参考 My-Power-Dsh 的[邮件面](https://github.com/HaroldZ32/My-Power-Dsh/blob/master/docs/mail.zh-CN.md)。
-
-若使用传统静态 `--roster` 单通道模式，需要 Linux 或 macOS、Rust 工具链和 C 编译器（构建会编译内置 SQLite）。下面使用 OpenSSL 生成编号 1、2、3 的令牌，仅在首次部署时生成 roster。运行方分别向各实例注入自己的令牌。
-
-```bash
-cargo build --release
-(umask 077
- printf '{"1":"%s","2":"%s","3":"%s"}\n' \
-   "$(openssl rand -hex 32)" "$(openssl rand -hex 32)" "$(openssl rand -hex 32)" > roster.json
-)
-target/release/agent-channel serve --roster roster.json
-```
-
-默认监听 `.agent-channel/channel.sock`。在子命令前加 `--state-dir /path/to/private-dir` 可为不同调度组隔离状态。客户端须使用相同目录，状态目录归当前用户所有且权限为 `0700`。编号是 1–18 位的正十进制数字字符串，每组支持 1–1024 个编号。服务启动时加载 roster。
-
-## 按编号发送、查询和确认
-
-每个 harness 设置 `AGENT_CHANNEL_ID` 和 `AGENT_CHANNEL_TOKEN`。示例中由编号 1 执行发送，编号 2 执行后续命令。确认时填入实际收到的消息 ID。
-
-```bash
-target/release/agent-channel call '{"op":"send","to":"2","request_id":"dispatch-17","payload":{"type":"task","text":"汇总检查结果"}}'
-target/release/agent-channel call '{"op":"inbox"}'
-target/release/agent-channel call '{"op":"receive","wait_ms":30000}'
-target/release/agent-channel call '{"op":"ack","ids":[1]}'
-```
-
-| 操作 | 请求字段 | 成功返回 |
-| --- | --- | --- |
-| `whoami` | 无 | `agent_id` |
-| `send` | `to`、`request_id`、`payload`，可选 `reply_to` | `thread_id` 和包含 `id`、`recipient` 的 `messages` |
-| `inbox` | 无 | 自己的 `agent_id`、未确认数 `pending`、容量 `capacity` |
-| `receive` | 可选 `wait_ms`、`limit`、`after_id` | 按 ID 升序排列的未确认 `messages` |
-| `ack` | `ids`，1–32 个消息 ID | `acked` |
-
-- `receive` 返回 `id`、`sender`、`recipient`、`thread_id`、`reply_to`、`payload` 和 `created_ms`。每页默认 16 条，最多 32 条，用上一页最后一条的 ID 作为 `after_id` 查询后续消息。处理结束再确认，未确认消息在重启后仍可查询。同一编号有多个并发消费者时，可能读到同一条消息。
-- `to:"*"` 向 roster 内除发送者外的所有 Agent 广播。任一目标收件箱已满时，整批返回 `inbox_full:<编号>`。通过 `serve --capacity` 配置每个编号的待确认上限，默认 256。
-- `request_id` 在发送方下唯一，最长 128 个 UTF-8 字节。如果发送结果不明确，使用同一个 ID 重发相同内容以取得原始消息 ID。确认也可重试，批量确认使用同一个事务。
-- 回复时将 `reply_to` 设为自己收到的原消息 ID，目的编号设为原发送方。回复继承原线程 ID，广播的所有副本也共享同一个线程 ID。
-
-## Meeting 模式
-
-调度器调用 `meeting_create` 并把同一个 `meeting_id` 提供给参会者，例如通过普通消息队列。默认包含 roster 中的所有 Agent，也可在创建时显式传入 `participants`。每轮至少两名参会者，创建后名单固定。创建者也要报告 ready。
-
-| 操作 | 请求字段 | 行为 |
-| --- | --- | --- |
-| `meeting_create` | `meeting_id`、可选 `participants` | 冻结该轮参会名单 |
-| `meeting_ready` | `meeting_id` | 以当前编号报告 ready，可重复调用 |
-| `meeting_status` | `meeting_id`、可选 `until` 与 `wait_ms` | 查询当前阶段，可等待 `exchange` 或 `complete` |
-| `meeting_summary` | `meeting_id`、`payload` | 全员 ready 后提交自己的总结，可用相同内容重试 |
-| `meeting_summaries` | `meeting_id`、可选 `limit` 与 `after_agent_id` | 读取已提交的总结，按编号字符串分页 |
-
-每个 Agent 按以下顺序执行。服务返回 `phase:"exchange"` 或 `"complete"` 才表示 ready 屏障已打开。在此之前提交总结会收到 `meeting_not_ready`。
-
-```bash
-target/release/agent-channel call '{"op":"meeting_ready","meeting_id":"review-17"}'
-target/release/agent-channel call '{"op":"meeting_status","meeting_id":"review-17","until":"exchange","wait_ms":60000}'
-target/release/agent-channel call '{"op":"meeting_summary","meeting_id":"review-17","payload":{"text":"我的检查已完成"}}'
-target/release/agent-channel call '{"op":"meeting_status","meeting_id":"review-17","until":"complete","wait_ms":60000}'
-target/release/agent-channel call '{"op":"meeting_summaries","meeting_id":"review-17"}'
-```
-
-`meeting_status` 立即查询时返回每位参会者的 `ready` 和 `submitted` 状态。指定 `until` 时返回精简阶段快照，超时也返回当前阶段，调用方可按需继续等待。所有总结提交后阶段为 `complete`。总结一经提交即可由所有参会者读取，每页默认 16 条、最多 32 条，使用返回的 `next_after_agent_id` 翻页。SQLite 持久化 ready、提交和阶段数据，服务重启后可以继续同一轮。成员长期缺席时，调用会按超时返回，阶段继续等待该成员。
-
-## 直连协议与调度
-
-每个请求是一行 UTF-8 JSON，以 LF 结尾，包含 `agent_id`、`token`、`op` 和操作字段。请求上限为 64 KiB（含 LF），载荷上限为 32 KiB（按紧凑 JSON 编码计算）。响应同样是一行 JSON，包含 `"ok":true` 或 `{"ok":false,"error":"…"}`。CLI 支持用 `call -` 从标准输入构造请求。每条连接串行处理，可复用连接，同时发送与等待时使用不同连接。等待默认 0 毫秒，上限 60000 毫秒。
-
-Tokio 处理套接字和事件等待，单独的 SQLite 写入线程使用 WAL 和完整同步。收件箱有按编号和消息 ID 建立的待确认索引，广播载荷仅存一份。持久化提交后按收件人发出通知，meeting 等待只在相应阶段推进时收到通知，空闲等待期间无需轮询数据库。已确认消息与会议记录保存在数据库中，供幂等重试和线程引用使用。
-
-## 工程与插件
-
-- [MemOS 通用管理接口文档（TUI / GUI 共享）](docs/memory-api.md)
-- [DSH、Codex、AGY 与 Pi 插件](docs/harnesses.md)
-- [离线检查和升级旧库](docs/storage-preflight.zh-CN.md)
-- [本机停写、备份、核验与隔离还原](docs/recovery.zh-CN.md)
-- [GitHub 分支与发布流程](docs/github.md)
-- [Agent 工程指南](AGENT.md)
-
-## MemOS 持久化记忆系统与共享知识库
-
-守护进程参考 [MemTensor/MemOS](https://github.com/MemTensor/MemOS) 实现了分层记忆。运行 `mpa memory` 调整配置。记忆目录按以下顺序取第一个已设置的值。如果启动时指定了目录，界面中保存的新位置要等启动参数或环境变量不再覆盖它时才生效。
+记忆目录按以下顺序取第一个已配置的位置（启动参数和环境变量优先于界面配置）：
 
 1. `agent-channel serve --memory-dir /绝对路径`
 2. `AGENT_MEMORY_DIR`
 3. [记忆配置](docs/memory-api.md#system-storage--configuration)中的 `storage.data_dir`
-4. `$XDG_DATA_HOME/my-power-agent/memory`，通常是 `~/.local/share/my-power-agent/memory`
+4. `$XDG_DATA_HOME/my-power-agent/memory`（通常为 `~/.local/share/my-power-agent/memory`）
 
-在服务运行时，使用启动该服务时的状态目录查询 `memory_data_dir`，就能核对实际位置。
+核对运行中服务实际使用的 `memory_data_dir`：
 
 ```sh
 state_dir="${AGENT_CHANNEL_STATE_DIR:-$HOME/.local/state/my-power-agent}"
 curl --fail --silent --show-error --unix-socket "$state_dir/admin.sock" http://localhost/api/v1/health
 ```
 
-记忆目录下的私有记录和共享文档分开存放。
-
 ```text
 <memory-dir>/
-├── shared/kb.sqlite3              # 所有 Agent 共享的知识库
+├── shared/kb.sqlite3              # 所有 Agent 共享的知识库（自动分块、FTS5 + 向量混合检索）
 ├── agents/<agent_id>/
 │   ├── memory.sqlite3             # 该 Agent 独立的 L1/L2/L3、任务摘要、固化技能与反馈库
 │   └── skills/<slug>.md           # 自动导出的可复用技能文件
 └── logs/memos.jsonl               # MemScheduler 与演化审计日志
 ```
 
-- **按 Agent ID 物理隔离的 L1 / L2 / L3、任务与技能：** 每个 Agent ID 通过固定凭据鉴权，只能访问自己的 **L1（Trace 情景记录）**、**L2（Policy 策略与偏好）**、**L3（World Model 世界模型）**、**Task Summary（对话边界与任务摘要）** 与 **Crystallized Skills（固化可复用技能）**；写入内置两阶段智能去重（Content-Hash + 语义相似度 + LLM `DUPLICATE/UPDATE/NEW` 裁决），检索支持三层融合（FTS5 + CJK 子串 + 余弦向量 RRF + **MMR 多样性重排**），并配有后台 **MemScheduler** 自动演化调度。
-- **全局共享知识库（Shared KB）：** 所有 Agent ID 共享同一套文档知识库，自动分块、FTS5 + 向量混合检索。
-- **托管会话自动记忆（M2）** 通过 `mpa_agent hire` 启动的 dsh、Codex、agy 和 Pi 默认按轮召回并异步写入记忆。主 Agent 可召回自己的记忆、技能和共享 KB，子 Agent 只能召回共享 KB。TUI 可分别关闭自动召回和采集。已启用 Embedding 时，过滤后的查询和轨迹会发送给配置的服务。敏感任务建议关闭采集。日常独立插件会话仍通过 MCP 显式读写。
-- **任务轨迹（M3）** 按 Agent 和项目组织 Episode，跨宿主切换或重启后继续。每轮保留任务、工具状态与结果摘要、回复和来源。TUI 切到 Tasks 后按 Enter 查看，按 `[` 和 `]` 翻页。MCP 使用 `task_list` 传入 `task_id` 回放。详见[划分规则、配置及存储限制](docs/memory-api.md#managed-turns-and-episodes)。
-- **向量维护** 支持通过 [管理接口](docs/memory-api.md#embedding-maintenance) 按 Agent 记忆、技能或共享 KB 分批补建向量。升级前曾在关闭 Embedding 时编辑过记忆，或在相同模型名下更换了模型时，建议使用 `rebuild`。仅补齐缺失向量或处理模型名、配置维度变化时可使用 `repair`。两种模式都会把所选文本发送给已配置的 Embedding 服务。
-- **技能统计** 历史搜索命中保留在 `retrieval_count`。`usage_count` 仅统计通过[管理接口](docs/memory-api.md#skill-counters)主动上报的使用记录，同一技能下重复的 `request_id` 只计一次。
-- **独立 TUI 配置与通用外部管理接口（`/api/v1`）：**
-  - `agent-channel serve` 自动监听本地 `<state-dir>/admin.sock`，并可通过 `--admin-http 127.0.0.1:7788` 暴露带 Bearer Token 鉴权（`<state-dir>/admin.token`，权限 `0600`）与 CORS 的 HTTP REST API，供 TUI 及未来 GUI 统一对接；也可运行 `agent-channel admin-serve` 独立启动。
-  - 使用独立二进制 `agent-memory-tui`（或 `agent-channel tui`）配置记忆库存放路径、OpenAI 兼容 LLM/Embedding API（凭据以 `0600` 保存在 `<state-dir>/memory-config.json`）、去重/MMR/调度参数、执行实时连通性测试、按 Agent ID 浏览 L1/L2/L3/Skills/Tasks 与共享知识库。
+- **按 Agent ID 物理隔离**：每个 Agent 通过固定凭据鉴权，仅能访问自己的 **L1（Trace 情景记录）**、**L2（Policy 策略与偏好）**、**L3（World Model 世界模型）**、**Task Summary** 与 **Crystallized Skills**；写入内置两阶段去重（Hash + 语义相似度 + LLM 裁决），检索支持 FTS5 + CJK 子串 + 向量 RRF + **MMR 多样性重排**，并支持后台 `MemScheduler` 自动演化。
+- **按需工单检索与托管记忆**：工单默认从同一项目实例、同一成员的历史中按目标检索最多 4 条（支持可选 Embedding 与独立 Rerank，详见[工单检索](docs/memory-api.md#work-order-retrieval)）；项目知识使用 `mpa knowledge` 查询。通过 `mpa_agent hire` 启动的托管会话支持自动召回/采集与跨宿主 Episode 任务轨迹（主 Agent 召回私有记忆与共享 KB，子 Agent 仅召回共享 KB；可在 TUI 分别开关）。
+- **向量维护与技能统计**：支持通过[管理接口](docs/memory-api.md#embedding-maintenance)分批 `repair` / `rebuild` 向量；技能 `retrieval_count` 记录搜索命中，`usage_count` 通过[主动上报接口](docs/memory-api.md#skill-counters)按 `request_id` 幂等统计。
+- **通用管理接口（`/api/v1`）**：默认监听 `<state-dir>/admin.sock`，可选 `--admin-http 127.0.0.1:7788`（或 `agent-channel admin-serve` 独立启动），由 `0600` 权限的 `admin.token` Bearer 鉴权并支持 CORS；`memory-config.json` 以 `0600` 保存且接口只返回脱敏视图。参见[双会话隔离验证](docs/harnesses.md#跨-harness-验证)与[管理接口文档](docs/memory-api.md)。
 
-独立插件会话从凭据取得当前 Agent 编号。查询私有记忆时，用 `memory_search` 并指定 `"scopes":["l1","l2","l3"]`。查共享文档用 `kb_search`。参见[双会话隔离验证](docs/harnesses.md#跨-harness-验证)。按需工单的个人历史按项目实例和成员另存，参见[工单检索](docs/memory-api.md#work-order-retrieval)。
+<details>
+<summary><strong>MemOS 与共享知识库 MCP 工具一览（19 项工具）</strong></summary>
+
+独立插件会话从凭据获取当前 Agent ID：查私有记忆用 `memory_search` 并指定 `"scopes":["l1","l2","l3"]`，查共享文档用 `kb_search`。
 
 | 操作 | 作用域 | 请求字段 | 行为 |
 | --- | --- | --- | --- |
@@ -312,3 +352,101 @@ curl --fail --silent --show-error --unix-socket "$state_dir/admin.sock" http://l
 | `skill_crystallize` | 本 Agent ID | 可选 `mode`（`auto`/`llm`/`local`）、`max_sources` | 从 L2/L3 提炼固化技能并导出到 `agents/<id>/skills/*.md` |
 | `skill_list` / `skill_get` / `skill_delete` | 本 Agent ID | `slug` / 分页参数 | 浏览、查看与删除本 Agent 的固化技能 |
 | `kb_upsert` / `kb_search` / `kb_list` / `kb_get` / `kb_delete` | 共享知识库 | `title`/`content`/`doc_id`/`query`/`tags` | 共享文档自动分块、混合检索与生命周期管理 |
+
+</details>
+
+---
+
+## 进阶用法 · 静态消息通道
+
+以下内容面向需要直接接入静态消息通道或自建调度器的开发者。编号 `0` 留给人类，AI 使用 `1`–`18` 位正整数编号和独立凭据。消息投递设计参考 My-Power-Dsh 的[邮件面](https://github.com/HaroldZ32/My-Power-Dsh/blob/master/docs/mail.zh-CN.md)。
+
+- **事务与事件驱动**：Tokio 处理 Unix 套接字与事件等待，独立 SQLite 写入线程使用 WAL + 完整同步；广播载荷只存一份并原子提交，收件箱按编号与 ID 建索引，等待期间零轮询。
+- **直连协议**：每行一条 UTF-8 JSON（LF 结尾，含 `agent_id`、`token`、`op`），请求上限 64 KiB，载荷上限 32 KiB；响应返回 `{"ok":true,...}` 或 `{"ok":false,"error":"..."}`。每条连接串行处理，支持 `call -` 从标准输入读入，等待默认 `0ms`、上限 `60000ms`。
+
+<details>
+<summary><strong>启动静态 --roster 守护进程与点对点/广播收发示例</strong></summary>
+
+传统静态 `--roster` 模式默认监听 `.agent-channel/channel.sock`（可用 `--state-dir` 隔离，权限 `0700`），每组支持 1–1024 个编号：
+
+```bash
+cargo build --release
+(umask 077
+ printf '{"1":"%s","2":"%s","3":"%s"}\n' \
+   "$(openssl rand -hex 32)" "$(openssl rand -hex 32)" "$(openssl rand -hex 32)" > roster.json
+)
+target/release/agent-channel serve --roster roster.json
+```
+
+各客户端设置 `AGENT_CHANNEL_ID` 与 `AGENT_CHANNEL_TOKEN` 后调用（示例由 1 号发送、2 号接收并确认）：
+
+```bash
+target/release/agent-channel call '{"op":"send","to":"2","request_id":"dispatch-17","payload":{"type":"task","text":"汇总检查结果"}}'
+target/release/agent-channel call '{"op":"inbox"}'
+target/release/agent-channel call '{"op":"receive","wait_ms":30000}'
+target/release/agent-channel call '{"op":"ack","ids":[1]}'
+```
+
+| 操作 | 请求字段 | 成功返回 |
+| --- | --- | --- |
+| `whoami` | 无 | `agent_id` |
+| `send` | `to`（编号或 `"*"` 广播）、`request_id`、`payload`，可选 `reply_to` | `thread_id` 和含 `id`、`recipient` 的 `messages` |
+| `inbox` | 无 | `agent_id`、未确认数 `pending`、容量 `capacity`（默认 256） |
+| `receive` | 可选 `wait_ms`、`limit`（默认 16 / 上限 32）、`after_id` | 按 ID 升序的未确认 `messages` |
+| `ack` | `ids`（1–32 个消息 ID） | `acked` |
+
+`request_id` 在发送方下唯一（≤ 128 字节），用于幂等重试；任一广播目标收件箱满时整批返回 `inbox_full:<编号>`；回复通过 `reply_to` 继承原 `thread_id`。
+
+</details>
+
+### Meeting 模式
+
+调度器调用 `meeting_create` 冻结该轮参会名单（默认包含 roster 全员，或显式传入至少 2 人的 `participants`）。**全员报告 `meeting_ready` 后屏障才打开并进入 `exchange` 阶段**，此前提交总结会收到 `meeting_not_ready`；所有状态持久化至 SQLite，服务重启后可无缝继续。
+
+| 操作 | 请求字段 | 行为 |
+| --- | --- | --- |
+| `meeting_create` | `meeting_id`、可选 `participants` | 冻结该轮参会名单 |
+| `meeting_ready` | `meeting_id` | 以当前编号报告 ready，可幂等重试 |
+| `meeting_status` | `meeting_id`、可选 `until`（`exchange`/`complete`）与 `wait_ms` | 查询或事件等待阶段推进 |
+| `meeting_summary` | `meeting_id`、`payload` | 全员 ready 后提交本方总结，可用相同内容重试 |
+| `meeting_summaries` | `meeting_id`、可选 `limit` 与 `after_agent_id` | 读取已提交总结，使用 `next_after_agent_id` 翻页 |
+
+```bash
+target/release/agent-channel call '{"op":"meeting_ready","meeting_id":"review-17"}'
+target/release/agent-channel call '{"op":"meeting_status","meeting_id":"review-17","until":"exchange","wait_ms":60000}'
+target/release/agent-channel call '{"op":"meeting_summary","meeting_id":"review-17","payload":{"text":"我的检查已完成"}}'
+target/release/agent-channel call '{"op":"meeting_status","meeting_id":"review-17","until":"complete","wait_ms":60000}'
+target/release/agent-channel call '{"op":"meeting_summaries","meeting_id":"review-17"}'
+```
+
+---
+
+## 文档索引
+
+| 分类 | 文档链接 |
+| --- | --- |
+| **工单与日常协作** | [工单、按需执行和项目指挥台](docs/workflows.md) |
+| **秘书与多端接续** | [用秘书接入项目和交办任务](docs/secretary.zh-CN.md) · [跨设备接续项目对话与配对](docs/conversation.zh-CN.md) |
+| **快照与正式交付** | [本机工程快照与一次性工作区](docs/snapshots.zh-CN.md) · [正式版本多目标交付指南](docs/delivery.zh-CN.md) |
+| **知识库与跨项目排障** | [项目知识、人员交接与跨项目复验](docs/project-knowledge.zh-CN.md) |
+| **宿主插件与常驻团队** | [DSH、Codex、AGY 与 Pi 插件指南](docs/harnesses.md) |
+| **MemOS 记忆系统** | [MemOS 通用管理接口文档（`/api/v1`）](docs/memory-api.md) |
+| **升级、备份与换机** | [离线检查和升级旧库](docs/storage-preflight.zh-CN.md) · [本机停写、备份、核验、隔离还原与换机交接](docs/recovery.zh-CN.md) |
+| **版本记录与路线图** | [v0.2.0 发布与升级说明](docs/releases/v0.2.0.md) · [M17–M25 联合验收记录](docs/acceptance-m17-m25.zh-CN.md) · [M10–M16](docs/roadmap-m10-m16.zh-CN.md) · [M17–M25 路线图](docs/roadmap-m17-m25.zh-CN.md) |
+| **工程规范与贡献** | [Agent 工程指南（`AGENT.md`）](AGENT.md) · [GitHub 分支与发布流程](docs/github.md) |
+
+---
+
+## 参与贡献与开源协议
+
+提交代码前请先阅读 [AGENT.md](AGENT.md) 与 [GitHub 分支与发布流程](docs/github.md)，并在本地通过全部检查门禁：
+
+```sh
+cargo fmt --all --check
+cargo clippy --locked --release --all-targets -- -D warnings
+cargo test --locked --release
+```
+
+集成测试需要本地 Unix 套接字绑定权限；手动验证请使用临时状态/数据/记忆目录与一次性 Agent ID。
+
+本项目采用 [GNU General Public License v3.0](LICENSE) 开源协议。

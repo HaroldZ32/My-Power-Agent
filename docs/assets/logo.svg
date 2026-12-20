@@ -1,0 +1,127 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-label="My-Power-Agent Logo">
+  <defs>
+    <!-- Deep obsidian-emerald squircle background -->
+    <linearGradient id="bgGrad" x1="20" y1="16" x2="236" y2="240" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0f2f2a"/>
+      <stop offset="52%" stop-color="#091f1c"/>
+      <stop offset="100%" stop-color="#061412"/>
+    </linearGradient>
+
+    <!-- Subtle radial emerald aura -->
+    <radialGradient id="auraGrad" cx="128" cy="112" r="108" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#14b8a6" stop-opacity="0.24"/>
+      <stop offset="55%" stop-color="#0d9488" stop-opacity="0.08"/>
+      <stop offset="100%" stop-color="#061412" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Outer bezel gradient -->
+    <linearGradient id="bezelGrad" x1="24" y1="16" x2="232" y2="240" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#2dd4bf" stop-opacity="0.55"/>
+      <stop offset="45%" stop-color="#0d9488" stop-opacity="0.28"/>
+      <stop offset="100%" stop-color="#f59e0b" stop-opacity="0.45"/>
+    </linearGradient>
+
+    <!-- Sovereign gold gradient (Agent 0) -->
+    <linearGradient id="goldGrad" x1="104" y1="36" x2="152" y2="88" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#fde68a"/>
+      <stop offset="48%" stop-color="#f59e0b"/>
+      <stop offset="100%" stop-color="#b45309"/>
+    </linearGradient>
+
+    <!-- Emerald core gradient (Leader / Channel Hub) -->
+    <linearGradient id="emeraldGrad" x1="92" y1="96" x2="164" y2="176" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#5eead4"/>
+      <stop offset="45%" stop-color="#14b8a6"/>
+      <stop offset="100%" stop-color="#056657"/>
+    </linearGradient>
+
+    <!-- Signal conduit gradient -->
+    <linearGradient id="linkGoldToTeal" x1="128" y1="78" x2="128" y2="126" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#fbbf24"/>
+      <stop offset="100%" stop-color="#2dd4bf"/>
+    </linearGradient>
+
+    <linearGradient id="linkBranch" x1="128" y1="132" x2="128" y2="202" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#2dd4bf"/>
+      <stop offset="100%" stop-color="#0d9488"/>
+    </linearGradient>
+
+    <!-- Soft shadow for depth -->
+    <filter id="softGlow" x="-25%" y="-25%" width="150%" height="150%">
+      <feGaussianBlur stdDeviation="4.5" result="blur"/>
+      <feMerge>
+        <feMergeNode in="blur"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+  </defs>
+
+  <!-- Main rounded squircle tile -->
+  <rect x="10" y="10" width="236" height="236" rx="54" fill="url(#bgGrad)"/>
+  <rect x="10" y="10" width="236" height="236" rx="54" fill="url(#auraGrad)"/>
+  <rect x="11.5" y="11.5" width="233" height="233" rx="52.5" fill="none" stroke="url(#bezelGrad)" stroke-width="2.5"/>
+
+  <!-- Precision subtle hex frame & orbital control arc -->
+  <polygon points="128,28 214,78 214,178 128,228 42,178 42,78"
+           fill="none" stroke="#2dd4bf" stroke-opacity="0.14" stroke-width="1.5"/>
+  <path d="M 56 178 A 88 88 0 0 0 200 178"
+        fill="none" stroke="#2dd4bf" stroke-opacity="0.22" stroke-width="2" stroke-linecap="round" stroke-dasharray="4 7"/>
+
+  <!-- Outer M-arch structural conduits (Orchestration Mesh) -->
+  <path d="M 68 184 L 68 112 L 128 144 L 188 112 L 188 184"
+        fill="none" stroke="#0d9488" stroke-opacity="0.32" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M 68 184 L 68 112 L 128 144 L 188 112 L 188 184"
+        fill="none" stroke="url(#linkBranch)" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
+
+  <!-- Vertical command bus: Agent 0 -> Leader Core -> Center Worker -->
+  <line x1="128" y1="84" x2="128" y2="112" stroke="url(#linkGoldToTeal)" stroke-width="4" stroke-linecap="round"/>
+  <line x1="128" y1="168" x2="128" y2="190" stroke="#2dd4bf" stroke-width="3.2" stroke-linecap="round"/>
+
+  <!-- Diagonal delegation channels: Leader Core -> Left & Right Workers -->
+  <line x1="104" y1="154" x2="78" y2="178" stroke="#2dd4bf" stroke-width="2.6" stroke-linecap="round" stroke-opacity="0.85"/>
+  <line x1="152" y1="154" x2="178" y2="178" stroke="#2dd4bf" stroke-width="2.6" stroke-linecap="round" stroke-opacity="0.85"/>
+
+  <!-- Secondary telemetry arcs from Agent 0 to upper shoulders -->
+  <path d="M 104 68 Q 74 78 68 104" fill="none" stroke="#fbbf24" stroke-opacity="0.45" stroke-width="2" stroke-dasharray="3 5" stroke-linecap="round"/>
+  <path d="M 152 68 Q 182 78 188 104" fill="none" stroke="#fbbf24" stroke-opacity="0.45" stroke-width="2" stroke-dasharray="3 5" stroke-linecap="round"/>
+
+  <!-- TOP NODE: Agent 0 (Human Helm & Sovereign Approval) -->
+  <g filter="url(#softGlow)">
+    <circle cx="128" cy="62" r="23" fill="#091d1a" stroke="url(#goldGrad)" stroke-width="4"/>
+    <!-- Clean geometric "0" mark inside Agent 0 node -->
+    <rect x="120.5" y="51.5" width="15" height="21" rx="7.5" fill="none" stroke="#fde68a" stroke-width="3.4"/>
+    <circle cx="128" cy="62" r="2.2" fill="#f59e0b"/>
+  </g>
+
+  <!-- Upper shoulder relay pins -->
+  <circle cx="68" cy="112" r="6.5" fill="#0b2320" stroke="#5eead4" stroke-width="2.4"/>
+  <circle cx="188" cy="112" r="6.5" fill="#0b2320" stroke="#5eead4" stroke-width="2.4"/>
+
+  <!-- CENTER CORE: Leader & Durable Channel / Verified Seal -->
+  <g filter="url(#softGlow)">
+    <polygon points="128,110 156,126 156,158 128,174 100,158 100,126"
+             fill="#0b2723" stroke="url(#emeraldGrad)" stroke-width="3.8" stroke-linejoin="round"/>
+    <polygon points="128,119 148,130.5 148,153.5 128,165 108,153.5 108,130.5"
+             fill="url(#emeraldGrad)" fill-opacity="0.22"/>
+    <!-- Verified delivery / approval checkmark inside the Leader Core -->
+    <path d="M 116 142.5 L 124.5 151 L 141.5 133.5"
+          fill="none" stroke="#ccfbf1" stroke-width="4.4" stroke-linecap="round" stroke-linejoin="round"/>
+  </g>
+
+  <!-- BOTTOM WORKER NODES: Isolated Ephemeral Agent Workspaces -->
+  <!-- Left Worker -->
+  <g>
+    <rect x="54" y="176" width="28" height="28" rx="8" fill="#0b2521" stroke="#2dd4bf" stroke-width="2.6"/>
+    <circle cx="68" cy="190" r="4.5" fill="#5eead4"/>
+  </g>
+  <!-- Center Worker -->
+  <g>
+    <rect x="114" y="190" width="28" height="28" rx="8" fill="#0b2521" stroke="#2dd4bf" stroke-width="2.6"/>
+    <circle cx="128" cy="204" r="4.5" fill="#5eead4"/>
+  </g>
+  <!-- Right Worker -->
+  <g>
+    <rect x="174" y="176" width="28" height="28" rx="8" fill="#0b2521" stroke="#2dd4bf" stroke-width="2.6"/>
+    <circle cx="188" cy="190" r="4.5" fill="#5eead4"/>
+  </g>
+</svg>

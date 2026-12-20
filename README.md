@@ -1,16 +1,118 @@
+<div align="center">
+
+<img src="docs/assets/logo.svg" alt="My-Power-Agent Logo" width="124" height="124" />
+
 # My-Power-Agent
 
-[简体中文](README.zh-CN.md)
+**Local-first multi-agent orchestration, snapshot isolation, controlled delivery, and MemOS persistent memory — with you in charge as Agent 0.**
 
-Give a team a goal in plain language. A leader delegates work, members work in their own checkouts, and you review the evidence before accepting a delivery. The local service keeps the queue when you close your terminal.
+[![Release](https://img.shields.io/github/v/release/HaroldZ32/My-Power-Agent?style=flat-square&color=056657&label=Release)](https://github.com/HaroldZ32/My-Power-Agent/releases)
+[![CI](https://img.shields.io/github/actions/workflow/status/HaroldZ32/My-Power-Agent/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/HaroldZ32/My-Power-Agent/actions/workflows/ci.yml)
+[![License: GPL-3.0](https://img.shields.io/github/license/HaroldZ32/My-Power-Agent?style=flat-square&color=0d7a68&label=License)](LICENSE)
+[![Rust 2021](https://img.shields.io/badge/Rust-2021-dea584?style=flat-square&logo=rust&logoColor=white)](Cargo.toml)
+[![Platform](https://img.shields.io/badge/Platform-Linux%20%7C%20macOS-152e33?style=flat-square)](#install)
+[![Protocol](https://img.shields.io/badge/Protocol-MCP%20%C2%B7%20UDS%20%C2%B7%20HTTP-238873?style=flat-square)](#architecture)
 
-## Install
+**English** | [简体中文](README.zh-CN.md)
 
-**Upgrading from 0.1.0?** Stop the old service and back up your state, managed data and memory before starting 0.2.0. Startup upgrades existing databases. Keep older binaries away from upgraded data. See the [upgrade notes](docs/releases/v0.2.0.md#english).
+[Highlights](#highlights) · [Architecture](#architecture) · [Quick Start](#quick-start) · [Dashboard](#terminal-dashboard) · [Agent 0](#how-to-step-in-as-agent-0) · [MemOS Memory](#memos-persistent-memory--shared-knowledge-base) · [Docs](#documentation)
 
-The **Linux x86_64** release includes Git for local repositories and Node. It runs on a clean Debian 12 slim or Ubuntu 24.04 image without a compiler, package manager, Python or a preinstalled AI client. The macOS package requires Git and the appropriate runtime. All AI clients are installed separately by the user.
+</div>
 
-Download the binary archive for your platform from [Releases](https://github.com/HaroldZ32/My-Power-Agent/releases). On Linux, run the following from your downloads directory.
+---
+
+Give a team a goal in plain language. A read-only **Leader** breaks work into atomic tasks, **Members** execute in isolated checkouts or ephemeral snapshots, and **you (Agent 0)** review the evidence before approving any delivery. Everything persists in a local Rust daemon backed by SQLite WAL — close your terminal and come back anytime without losing queues, conversations, or memory.
+
+## Highlights
+
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="docs/assets/icons/helm.svg" width="20" height="20" align="absmiddle" alt="" />&nbsp;<strong>Agent 0 Control &amp; Secretary Desk</strong><br/>
+      Run <code>mpa</code> for a bilingual terminal UI, talk to the built-in Secretary to track goals and follow-ups, or pair a browser/phone via <code>/desk</code> with scoped device permissions.
+    </td>
+    <td width="50%" valign="top">
+      <img src="docs/assets/icons/snapshot.svg" width="20" height="20" align="absmiddle" alt="" />&nbsp;<strong>Project Snapshots &amp; Isolated Runs</strong><br/>
+      Preview and import plain directories (no <code>.git</code> required) or exact Git commits. Each run executes in a clean ephemeral workspace guarded by <code>write_paths</code>.
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="docs/assets/icons/delivery.svg" width="20" height="20" align="absmiddle" alt="" />&nbsp;<strong>Controlled Multi-Target Delivery</strong><br/>
+      Promote one verified project version, then independently review and approve exports to a local folder, <code>.tar</code> archive, local Git branch, or GitHub PR — never auto-merged.
+    </td>
+    <td width="50%" valign="top">
+      <img src="docs/assets/icons/harnesses.svg" width="20" height="20" align="absmiddle" alt="" />&nbsp;<strong>Mix-and-Match AI Harnesses</strong><br/>
+      Combine <strong>Codex</strong>, <strong>DSH</strong>, <strong>AGY</strong>, and <strong>Pi</strong> in the same team over one unified local Rust stdio MCP server. Bring your own installed AI clients with zero lock-in.
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="docs/assets/icons/memory.svg" width="20" height="20" align="absmiddle" alt="" />&nbsp;<strong>MemOS Persistent Memory &amp; Shared KB</strong><br/>
+      Per-Agent physically isolated L1/L2/L3 memory tiers, task episodes, and crystallized skills, plus a shared knowledge base with FTS5 + vector RRF + MMR search and <code>mpa memory</code> TUI.
+    </td>
+    <td width="50%" valign="top">
+      <img src="docs/assets/icons/recovery.svg" width="20" height="20" align="absmiddle" alt="" />&nbsp;<strong>Durable Channel, Backups &amp; Handover</strong><br/>
+      Transactional SQLite WAL mailbox, barrier-synced Meeting Mode, offline storage preflight, verified backups, isolated restore, and signed machine-to-machine handover.
+    </td>
+  </tr>
+</table>
+
+## Architecture
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/architecture-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/architecture-light.svg" />
+    <img src="docs/assets/architecture-light.svg" alt="My-Power-Agent System Architecture" width="100%" />
+  </picture>
+</p>
+
+### Supported AI Harnesses & Binaries
+
+All AI clients are installed and signed in to separately by you — the installer never downloads or forces a specific vendor.
+
+| Harness | Runtime Adapter | Notes |
+| --- | --- | --- |
+| **Codex** | `app-server` | On-demand teams, snapshots, and optional daily plugin (`plugins/codex/`) |
+| **DSH** | ACP host | Managed teams, snapshots, and optional daily plugin (`plugins/dsh/`) |
+| **AGY** | ACP / Gemini API | Supports explicit Gemini API key (`MPA_AGY_GEMINI_KEY_FILE`, mode `0600`) for snapshot runs |
+| **Pi** | Native extension | On-demand teams, snapshots, and optional daily plugin (`plugins/pi/`) |
+
+Installing My-Power-Agent places **5 Rust binaries** in `~/.local/bin`:
+
+| Binary | Role |
+| --- | --- |
+| `mpa` | Interactive Conversation & Settings TUI (`mpa` / `mpa 0`), quick project CLI, demo, and `mpa doctor` maintenance |
+| `agent-channel` | Local daemon (`serve`), stdio MCP server (`mcp`), standalone Admin API (`admin-serve`), and low-level `call` CLI |
+| `agent-memory-tui` | Standalone TUI (`mpa memory`) for MemOS provider setup, connectivity tests, and memory/KB inspection |
+| `mpa_project` | Advanced project, work order, snapshot, secretary, conversation, knowledge, and delivery CLI |
+| `mpa_agent` | Advanced agent lifecycle CLI (`spawn`, `hire`, `list`) for custom and resident teams |
+
+---
+
+## Quick Start
+
+### Install
+
+> [!IMPORTANT]
+> **Upgrading from 0.1.0?** Finish active work, stop the old service, and back up your state, managed data, and memory directories before starting `0.2.0`. Startup upgrades existing databases automatically — keep older binaries away from upgraded data. See the [v0.2.0 upgrade notes](docs/releases/v0.2.0.md#english).
+
+- **Linux x86_64** prebuilt archives bundle local **Git** and **Node** and run on clean Debian 12 slim or Ubuntu 24.04 containers with no compiler, Python, or preinstalled AI client.
+- **macOS** archives require local Git and the appropriate runtime.
+
+#### Online Installer (Recommended)
+
+Downloads the latest archive for your platform and verifies its SHA-256 checksum (requires `sh`, `curl`, `tar`, and `sha256sum` or `shasum`):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/HaroldZ32/My-Power-Agent/main/install.sh | sh
+export PATH="$HOME/.local/bin:$PATH"
+```
+
+#### Offline Archive
+
+Download the binary archive for your platform from [GitHub Releases](https://github.com/HaroldZ32/My-Power-Agent/releases), then run:
 
 ```sh
 mkdir -p mpa-release
@@ -20,85 +122,162 @@ cd mpa-release
 export PATH="$HOME/.local/bin:$PATH"
 ```
 
-The online installer downloads the latest archive for your platform and verifies its SHA-256 checksum. It uses standard shell utilities, curl, tar and sha256sum or shasum.
+<details>
+<summary><strong>Build from source or customize install flags</strong></summary>
+
+The installer leaves your shell profile and daily AI client configuration untouched by default. Add `export PATH="$HOME/.local/bin:$PATH"` to `~/.bashrc` or `~/.zshrc` if needed.
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/HaroldZ32/My-Power-Agent/main/install.sh | sh
-export PATH="$HOME/.local/bin:$PATH"
+# Build and install local changes from a source checkout (requires Rust + C compiler)
+./install.sh --from-source --no-plugins
+
+# Inspect PATH and installed AI clients without modifying anything
+./install.sh --check-only
+
+# Opt into daily plugins for standalone AI client sessions
+./mpa install --interactive
 ```
 
-Add the export line to your shell profile if needed. The installer leaves your shell profile and daily AI client configuration alone by default.
+Running `./install.sh` without `--from-source` downloads the latest published release.
 
-For changes in a source checkout, use `./install.sh --from-source --no-plugins`. Running `./install.sh` alone downloads the latest published release.
+</details>
 
-## First steps
+### 1. Try Without an AI Account (Zero Cost)
 
-Run **`mpa`** in a terminal to open **Conversation**. Press `/` and jump to **Get started**, then select **Try a sample** to practice requesting changes and accepting a delivery without an account, model calls or project changes.
+You can explore the entire review and approval workflow with **no AI client, account, model calls, or project changes**:
+
+- **Interactive sandbox**: Run `mpa`, press `/`, jump to **Get started**, and choose **Try a sample** to practice requesting changes and accepting a delivery.
+- **CLI sample queue**:
+  ```sh
+  cd "$HOME"
+  mpa demo
+  cd mpa-demo
+  mpa status
+  ```
+  This creates a sample repository, starts the local daemon, and prepares an empty queue. If `~/mpa-demo` already exists, enter it and run `mpa status`.
+
+### 2. Connect Your AI Client & Run a Task
+
+Install and sign in to any of `codex`, `dsh`, `agy`, or `pi`, then run `mpa doctor` to verify detection:
+
+```sh
+mpa doctor
+mpa init                 # or pick explicitly: mpa init codex | dsh | agy | pi
+mpa task "Read README.md and explain the sample with one exact quote. Leave all files unchanged."
+mpa status
+```
+
+Confirm you see two agents and a `READY` order with a `WO-` ID before enabling execution.
+
+> [!WARNING]
+> **Cost & privacy notice:** Running `mpa start` (or enabling auto-run in `mpa`) sends task context to your model provider and may incur charges. Auto-run stays active for future tasks until you run `mpa stop`. Only enable it in trusted projects.
+
+```sh
+mpa start
+mpa status
+```
+
+| Queue State | What It Means & Next Step |
+| --- | --- |
+| `READY` / `RUNNING` | Queued or actively executing. Run `mpa status` again to check progress |
+| `WAITING` / `LOCKED` | Waiting on a dependency or your input. Reply with `mpa answer ID "your answer"` when prompted |
+| `SUBMITTED` | Evidence is ready for review. Inspect it, then run `mpa accept ID "note"` or `mpa rework ID "note"` (acceptance does not merge code) |
+| `FAILED` | Check the error, client login, and workspace, then run `mpa retry ID` |
+
+For a single trial, run `mpa stop` once the leader submits. In-flight tasks can finish, and you can still review and accept submissions.
+
+### 3. Bring Your Own Project
+
+In an empty folder or a Git repository with at least one commit:
+
+```sh
+mpa doctor
+mpa init
+mpa task "List the startup commands and cite the files that document them. Do not change any files."
+mpa status
+```
+
+Or import any plain folder (without initializing `.git`) or a specific commit via **read-only snapshots**:
+
+```sh
+mpa init --snapshot-store my-app ~/projects/my-app
+# Review the preview paths, exclusions, and digest, then confirm:
+mpa init --snapshot-store my-app ~/projects/my-app --confirm <DIGEST>
+```
+
+> [!TIP]
+> - Default state lives under `~/.local/state/my-power-agent` (check `daemon.log` for startup issues); managed data and memory default to `~/.local/share/my-power-agent`.
+> - To use `mpa_project` against the same daemon, set `export AGENT_CHANNEL_STATE_DIR="$HOME/.local/state/my-power-agent"` and run `mpa_project list`.
+> - For **AGY** snapshot runs, export `MPA_AGY_GEMINI_KEY_FILE` pointing to an absolute path of a user-owned `0600` key file before starting the daemon. This opts managed AGY sessions into Gemini API billing — see [AGY setup and loopback rehearsal](docs/harnesses.md#守护进程中的-gemini-api-登录).
+
+---
+
+## Terminal Dashboard
+
+Run **`mpa`** (or **`mpa 0`**) in an interactive terminal to open **Conversation** and **Settings**. Use an 80 × 24 or larger terminal for side-by-side panes (narrow windows stack vertically).
 
 | Keys | Action |
 | --- | --- |
-| ↑ ↓ / Enter | Select an item and act on it |
-| ← → / Tab | Switch between Conversation and Settings |
-| P / I | Pick or add a project / write to the secretary |
-| `/` | Jump to messages, matters, tasks, reports or team members |
-| PgUp / PgDn | Scroll long details |
-| R / L | Refresh data / switch languages |
-| Esc / Q | Cancel a dialog, interrupt a model reply or return to Conversation / quit |
+| `↑` `↓` / `Enter` | Move selection, inspect details, and act on an item |
+| `←` `→` / `Tab` | Switch between **Conversation** and **Settings** |
+| `P` / `I` | Pick or add a project / write to the Secretary |
+| `/` | Jump to messages, matters, tasks & evidence, deliveries, reports, or team |
+| `PgUp` / `PgDn` | Scroll long details and receipts |
+| `R` / `L` | Refresh data / switch English ↔ Simplified Chinese |
+| `Esc` / `Q` | Cancel dialog, interrupt model reply, or return / quit |
 
-Type paths, goals and replies directly in the input field. Enter continues, Esc cancels. Press Y to approve a confirmation dialog. Use 80 × 24 or larger for side-by-side panes. Narrow terminals stack the panes vertically.
+Type paths, goals, and replies directly in the input field (`Enter` continues, `Esc` cancels, `Y` approves confirmation dialogs).
 
-For a snapshot project, press `/` and choose **Deliveries and receipts** when an order appears. Review the version, destination and actions before pressing Y. A device needs [explicit delivery permissions](docs/conversation.zh-CN.md#核对交付) to do this in the browser.
+- **Add a task from the TUI**: Press `P` → **Add project** → press `/` → **Team** to assign your AI client → press `/` → **Tasks and evidence** → **New task** → review the queue → **Enable auto-run** (`Y`).
+- **Review deliveries**: For snapshot projects, press `/` → **Deliveries and receipts**, inspect the version, destination, and actions, then press `Y`. Browser approvals require [explicit delivery permissions](docs/conversation.zh-CN.md#核对交付).
+- **Settings & Language**: Pick Secretary/Manager hosts and models, open memory settings, or pair devices. Defaults to Simplified Chinese for Chinese locales and English otherwise; override with `mpa --lang en|zh` or `MPA_LANG=en|zh`. Use `mpa --legacy` to open the classic console.
 
-**Settings** lets you select a secretary or manager host, choose a model, open memory settings and pair project devices. Reading records works offline. Use `mpa --legacy` to switch back to the classic console. See the [shared conversation protocol](docs/conversation.zh-CN.md) for device permissions and resuming a conversation in the browser.
-
-The dashboard uses Simplified Chinese for Chinese locales and English otherwise. Use `mpa --lang en` or `mpa --lang zh` for one invocation, or add `export MPA_LANG=en` or `export MPA_LANG=zh` to your shell profile.
-
-### Give the team a task
-
-1. Press P, select **Add project** and enter a folder such as `~/projects/app` or `.` for the current directory. Empty folders get a Git repository. Existing repositories import committed files only.
-2. Press `/` and jump to **Team**. Select an installed AI client you have signed in to and confirm. You can add the project first and press R after installing a client.
-3. Press `/` and jump to **Tasks and evidence**. Select **New task** and describe the goal. Try “Read the README and cite the startup steps. Leave files unchanged.”
-4. Review the queue, select **Enable auto-run** and press Y. **Tasks and project context go to your provider and may incur charges.** Auto-run stays on after you quit. Choose **Stop auto-run** to prevent further claims. Current tasks can finish.
+---
 
 ## How to step in as Agent 0
 
-**Agent 0 is you.** Both `mpa` and `mpa 0` open the same dashboard. You need no separate agent or token. The leader delegates and reviews subtasks. You set goals and review deliveries. Use `/` and choose **Get started** for guidance.
+**Agent 0 is you.** Both `mpa` and `mpa 0` open the same dashboard with no separate agent or token required. The Leader decomposes and reviews subtasks; you set goals, answer clarifications, and approve deliveries. Press `/` → **Get started** for built-in guidance.
 
-### Example — prioritize mobile while the team builds a home page
+### Example — Prioritize mobile while the team builds a home page
 
-Jump to **Tasks and evidence**, stop auto-run, press R to refresh and select the leader’s task. Review the goal, criteria and evidence in the detail pane. Enter shows available actions.
+Open your project, press `/` → **Tasks and evidence**, stop auto-run, press `R` to refresh, and select the leader's task. Inspect the goal, criteria, and evidence in the detail pane, then press `Enter` to act:
 
-| State | What you can do |
+| State | What You Can Do |
 | --- | --- |
-| Queued | Check the goal. To change the original order use the advanced revision instructions below. Adding a task creates a separate order. |
-| In progress | Wait for this run to finish. The dashboard cannot inject instructions into an active run. |
-| Blocked | Inspect blockers and resolve dependencies or required approvals. |
-| Waiting for input or work | If the leader asks which layout to prioritize, answer “Mobile first, preserve the desktop layout.” If waiting on a member, a reply is usually unnecessary. |
-| Ready for review | Choose **Request changes** and ask for mobile tests, or **Accept delivery** and enter a review note. Acceptance does not merge code. |
-| Failed | Check the error, login and workspace before choosing **Retry task**. |
+| **Queued** | Check the goal. To revise the original order in place, use the revision command below. Adding a task creates a separate order. |
+| **In progress** | Wait for the active run to finish — the dashboard does not inject instructions mid-run. |
+| **Blocked** | Inspect blockers and resolve upstream dependencies or required approvals. |
+| **Waiting for input or work** | If the leader asks which layout comes first, reply `"Mobile first, preserve the desktop layout."` If waiting on a member, no reply is usually needed. |
+| **Ready for review** | Choose **Request changes** to ask for mobile tests, or **Accept delivery** with a review note. Acceptance does not merge code. |
+| **Failed** | Inspect the error, client login, and workspace before choosing **Retry task**. |
 
-Answers, changes and retries normally requeue the task. If auto-run is on, work can resume immediately. If off, review the whole queue before enabling it again.
+Answers, change requests, and retries requeue the task automatically. If auto-run is enabled, work may resume right away; if off, review the whole queue before re-enabling it.
 
-### Inbox and Team
+### Inbox, Secretary & Team
 
-- Use `/` and select **Questions, reports and proposals**. Select a pending question and press Enter to reply to the resident leader. Text replies grant no Git permissions. Check **Tasks and evidence** for deliveries.
-- **Ask assistant** uses the selected host or defaults to Codex and may incur charges. Read the proposed operation before choosing approve or reject. Approval applies the operation. If you see `stale_work_version`, refresh and request a fresh proposal.
-- **Team** shows on-demand team members. Projects with a resident leader offer **Message leader**. Delivery confirms a queued message. Use task actions for on-demand teams.
+- **Questions, reports & proposals** (`/`): Reply to a resident leader's pending question directly. Text replies never grant Git permissions; check **Tasks and evidence** for deliveries.
+- **Ask assistant**: Calls the configured host (defaults to Codex; may incur charges). Inspect the proposed operation before approving or rejecting. If `stale_work_version` appears, press `R` and request a fresh proposal.
+- **Team**: Lists on-demand members. Resident-leader projects also offer **Message leader** (delivery confirms queuing, not read status).
 
-### Changing the original goal
+<details>
+<summary><strong>Revising an original goal &amp; optional shell batch commands</strong></summary>
 
-To change the goal or acceptance criteria of an on-demand task, stop new claims with `mpa -p app stop`. Set `export AGENT_CHANNEL_STATE_DIR="${AGENT_CHANNEL_STATE_DIR:-$HOME/.local/state/my-power-agent}"` and run `mpa_project work --name app '{"action":"list"}'`. Wait for related runs to finish. Replace the task ID and top-level board version in this example. Use a unique request ID for each new change.
+#### Revise an existing on-demand order
+
+Stop new claims with `mpa -p app stop`, wait for related runs to finish, then inspect the board version and submit a revision with a unique `request_id`:
 
 ```sh
+export AGENT_CHANNEL_STATE_DIR="${AGENT_CHANNEL_STATE_DIR:-$HOME/.local/state/my-power-agent}"
+mpa_project work --name app '{"action":"list"}'
 mpa_project work --name app '{"action":"revise","id":"WO-REPLACE","outcome":"Prioritize mobile while preserving the desktop layout","acceptance":"Provide evidence for both layouts","version":12,"request_id":"homepage-mobile-1"}'
 mpa -p app status
 ```
 
-Review the returned `affected` IDs. Revision reopens the task and downstream dependents, clearing their current results, commits and notes while retaining history. Drafts remain drafts. If the version changed, refresh and review the new state. Restart only after reviewing the queue and potential charges.
+Review the returned `affected` IDs: revision reopens the order and downstream dependents while retaining history. Restart auto-run only after checking the queue and potential charges.
 
-## Optional shell commands
+#### Optional shell commands
 
-Use `mpa --help` for shell commands or `mpa 0 "status app"` to run one console command. The separate browser desk still requires HTTP and device pairing.
+Use `mpa --help` for the full command list or `mpa 0 "status app"` for single-command invocation:
 
 ```sh
 mpa init --local ~/projects/app ~/projects/api
@@ -108,102 +287,94 @@ mpa -p app task "Design a home page and propose acceptance criteria"
 mpa -p app status
 ```
 
-Missing paths and empty directories get a Git repository and an empty first commit. Existing projects import the current local HEAD and its history. Staged, modified and untracked files stay in the original directory. For a nonempty directory without a commit, commit the intended files first. Repeating setup keeps the existing team and hub.
+Missing or empty directories receive a Git repo with an empty initial commit. Existing repositories import local `HEAD` and history while leaving staged, modified, and untracked files untouched in your working directory.
 
-Open `mpa memory` to configure retrieval. Use `mpa memory status` for work model call counters and `mpa memory test` to probe enabled services with sample data. Model use is optional and may incur charges. See [work order retrieval](docs/memory-api.md#work-order-retrieval).
+</details>
 
-## Try the queue without a model account
+---
 
-```sh
-cd "$HOME"
-mpa demo
-cd mpa-demo
-mpa status
-```
+## Snapshots, Controlled Delivery & Recovery
 
-The demo creates a sample repository, starts the local service and sets up an empty queue. No AI client is selected. If the directory already exists, enter it and run `mpa status`.
+My-Power-Agent `0.2.0` introduces end-to-end isolation and durability from project intake to machine migration:
 
-## Connect your own AI client
+- **Project Snapshots ([Guide](docs/snapshots.zh-CN.md))**: Import plain folders or exact commits with a read-only preview digest. Each agent run gets a clean disposable workspace with `write_paths` enforcement, build artifact separation, conflict handling, joint integration verification, and formal version promotion.
+- **Controlled Delivery ([Guide](docs/delivery.zh-CN.md))**: From a promoted version, approve each destination independently — **Local Directory**, **Source Archive (`.tar`)**, **Local Git Branch**, or **GitHub Branch + PR**. Every target generates a preview digest and receipt, detects upstream baseline drift, and stops at PR creation.
+- **Cross-Device Desk ([Guide](docs/conversation.zh-CN.md))**: Pair web or mobile clients over loopback HTTP / SSH tunnel with fine-grained permissions (`read`, `chat`, `track`, `confirm`, `delivery_read`, `delivery_confirm`).
+- **Offline Backup & Handover ([Guide](docs/recovery.zh-CN.md))**: Safely drain writes (`mpa doctor --pause`), audit stores (`mpa doctor --storage`), create integrity-verified backups (`--backup` / `--verify-backup`), test isolated restores (`--restore`), and perform signed single-instance machine handover (`--retire` / `--activate`).
 
-Install and sign in to one of `codex`, `dsh`, `agy` or `pi`. Run `mpa doctor` to see which clients are available. With a single client you can use the commands below. With several, specify your choice, for example `mpa init codex`.
+---
 
-```sh
-mpa init
-mpa task "Read README.md and explain the sample with one exact quote. Leave all files unchanged."
-mpa status
-```
+## MemOS Persistent Memory & Shared Knowledge Base
 
-Look for two agents and a **READY** order with a `WO-` ID.
+Inspired by [MemTensor/MemOS](https://github.com/MemTensor/MemOS), the daemon runs a local persistent memory engine with strict per-Agent physical isolation and a shared knowledge base. Run **`mpa memory`** to configure providers, **`mpa memory status`** to inspect model call counts, and **`mpa memory test`** to probe enabled services (optional; model calls may incur charges).
 
-**Starting execution sends task context to your provider and may incur charges.** This setting also applies to future tasks until you run `mpa stop`. Only enable it in trusted projects.
+### Storage Precedence & Layout
 
-```sh
-mpa start
-mpa status
-```
+The first configured path wins (launch flags and environment variables take precedence over TUI settings):
 
-- **RUNNING** means an agent has started. Run `mpa status` again for updates.
-- **WAITING** or **LOCKED** shows a question or dependency. If the leader needs your input, use `mpa answer ID "your answer"`.
-- **SUBMITTED** includes evidence. Check the README quote, then copy the suggested `mpa accept` or `mpa rework` command with the actual ID. Acceptance does not merge code.
-- **FAILED** includes a reason. Check provider access and the workspace before using `mpa retry ID`.
+1. `agent-channel serve --memory-dir /absolute/path/to/memory`
+2. `AGENT_MEMORY_DIR`
+3. `storage.data_dir` in [memory settings](docs/memory-api.md#system-storage--configuration)
+4. `$XDG_DATA_HOME/my-power-agent/memory` (typically `~/.local/share/my-power-agent/memory`)
 
-For a single trial, run `mpa stop` once the leader submits. In-flight tasks can finish. You can still review and accept submissions.
-
-## Bring your own project
-
-In an empty directory or a Git checkout with a commit, run the following.
-
-```sh
-mpa doctor
-mpa init
-mpa task "List the startup commands and cite the files that document them. Do not change any files."
-mpa status
-```
-
-If several tools are available, pick one with `mpa init pi`, `mpa init codex`, `mpa init agy` or `mpa init dsh`. The check detects executables only. Sign in before starting work. Running init again keeps your existing team. Run `mpa start` when the queue looks right.
-
-The short commands identify projects by Git root and keep state under `~/.local/state/my-power-agent` by default. See `daemon.log` there for startup failures. To use the advanced CLIs against the same daemon, set `export AGENT_CHANNEL_STATE_DIR="$HOME/.local/state/my-power-agent"` or keep your existing absolute override. Run `mpa_project list` to see project names.
-
-For AGY snapshot work, set `MPA_AGY_GEMINI_KEY_FILE` to an absolute path to a private, user-owned file with mode `0600` before starting the daemon. This opts managed AGY sessions into Gemini API billing. [AGY setup and local rehearsal](docs/harnesses.md#守护进程中的-gemini-api-登录) covers the verified ACP mode and a loopback test.
-
-See [plugin setup and resident teams](docs/harnesses.md), [work orders and the project desk](docs/workflows.md) and the [channel protocol](README.zh-CN.md). Developers can build explicitly with `./install.sh --from-source`.
-
-## Delivery and meetings
-
-- Messages and acknowledgements use SQLite transactions. Broadcasts commit atomically and store their payload once. A sender can retry with the same request ID after an uncertain response.
-- Inbox readers can query immediately, paginate, or wait for a recipient event. Unacknowledged messages survive daemon restarts.
-- Meeting participants are fixed at creation. The last ready report opens the exchange phase. Summary submissions survive restarts and are available to participants through the meeting tools.
-
-The delivery design draws on the [My-Power-Dsh mailbox](https://github.com/HaroldZ32/My-Power-Dsh/blob/master/docs/mail.md).
-
-## MemOS persistent memory & shared knowledge base
-
-[MemOS](https://github.com/MemTensor/MemOS) inspired the local memory engine. To configure it, run `mpa memory`. To check which directory a running service actually uses, read `memory_data_dir` in its health response. Use the same state directory you selected when starting the daemon.
+Verify the live path via the local Admin API:
 
 ```sh
 state_dir="${AGENT_CHANNEL_STATE_DIR:-$HOME/.local/state/my-power-agent}"
 curl --fail --silent --show-error --unix-socket "$state_dir/admin.sock" http://localhost/api/v1/health
 ```
 
-The first configured location wins in this order. A launch override takes precedence over changes saved in the TUI.
-
-1. `agent-channel serve --memory-dir /absolute/path/to/memory`
-2. `AGENT_MEMORY_DIR`
-3. `storage.data_dir` in the [memory settings](docs/memory-api.md#system-storage--configuration)
-4. `$XDG_DATA_HOME/my-power-agent/memory`, normally `~/.local/share/my-power-agent/memory`
-
-| What you want to find | Where to look |
+| What You Want to Find | Storage Location |
 | --- | --- |
-| One Agent's traces (L1), policies (L2), world models (L3), tasks and skills | `agents/<id>/memory.sqlite3` and `agents/<id>/skills/*.md` under the memory directory |
-| Documents explicitly shared with every Agent on this service | `shared/kb.sqlite3` in the same directory |
-| A member's work order history | [Work order retrieval](docs/memory-api.md#work-order-retrieval) for the project instance and owner |
+| One Agent's **L1** traces, **L2** policies, **L3** world models, tasks & skills | `<memory-dir>/agents/<id>/memory.sqlite3` & `agents/<id>/skills/*.md` |
+| Documents shared across all Agents on the daemon | `<memory-dir>/shared/kb.sqlite3` |
+| A member's project-scoped work order history | [Work order retrieval](docs/memory-api.md#work-order-retrieval) |
+| `MemScheduler` & evolution audit trail | `<memory-dir>/logs/memos.jsonl` |
 
-An independent plugin session uses the authenticated Agent ID for private tools. Use `memory_search` with `{"query":"build","scopes":["l1","l2","l3"]}` to search its private tiers or `kb_search` to search shared documents. [Check isolation with two sessions](docs/harnesses.md#跨-harness-验证).
+- **Per-Agent isolation & hybrid search**: Standalone plugin sessions bind private tools (`memory_search`, `memory_add`, `skill_crystallize`) strictly to their authenticated Agent ID, and use `kb_search` for shared documents. Local FTS5 + CJK search works offline; optional embeddings and rerankers add vector RRF + MMR diversity ranking. See [cross-harness isolation verification](docs/harnesses.md#跨-harness-验证).
+- **Managed turns & episodes**: [Managed Captains](docs/memory-api.md#managed-turns-and-episodes) recall private memory and shared KB by default; subagents recall shared KB only. Open **Tasks** in `mpa memory` and press `Enter` to replay episodes. Recall and capture can be toggled independently.
+- **Universal `/api/v1` Admin API**: Serves `agent-memory-tui` over `<state-dir>/admin.sock` and optional loopback HTTP (`--admin-http`) protected by a `0600` bearer token (`admin.token`) and masked provider config (`memory-config.json`). See the [Memory Management API reference](docs/memory-api.md).
 
-[Managed Captains](docs/memory-api.md#managed-turns-and-episodes) recall private memory and shared knowledge by default. Subagents recall shared knowledge only. Open Tasks in the memory TUI and press Enter to replay an episode. Recall and capture have separate settings. When embeddings are enabled, the configured provider receives filtered queries and captured text.
+---
 
-The [management API](docs/memory-api.md#transports--security) serves the standalone `agent-memory-tui` over the local socket. Optional loopback HTTP uses a bearer token. Keep `admin.token` and `memory-config.json` private in the state directory.
+## Delivery Channel & Meeting Protocol
 
-## Contribute
+Under the hood, `agent-channel` provides a transactional local messaging bus (drawing on the [My-Power-Dsh mailbox](https://github.com/HaroldZ32/My-Power-Dsh/blob/master/docs/mail.md)):
 
-See the [agent manual](AGENT.md) and the [GitHub branch and release workflow](docs/github.md). Run `cargo test --locked --release` to exercise access through the Unix socket and MCP. The [M17–M25 acceptance report](docs/acceptance-m17-m25.zh-CN.md) (in Chinese) includes commands for testing delivery, recovery and handover with disposable projects.
+- **Atomic mailboxes & idempotent retries**: Messages and acknowledgements commit in SQLite WAL transactions. Broadcasts (`to: "*"`) store payloads once and commit atomically; senders safely retry with the same `request_id`.
+- **Event-driven waiting**: Inbox readers query immediately, paginate, or block on recipient events with zero SQLite polling. Unacknowledged messages survive restarts.
+- **Barrier-synchronized Meeting Mode**: Participants are frozen at `meeting_create`; summaries unlock only after every participant marks `meeting_ready`, and all state survives daemon restarts.
+
+See the [full static channel & Meeting protocol specification](README.zh-CN.md#进阶用法--静态消息通道), [plugin setup & resident teams](docs/harnesses.md), and [work orders & project desk](docs/workflows.md).
+
+---
+
+## Documentation
+
+| Topic | Guide |
+| --- | --- |
+| **Workflows & Work Orders** | [Work orders, on-demand execution & project desk](docs/workflows.md) |
+| **Secretary & Cross-Device Desk** | [Secretary intake & follow-ups](docs/secretary.zh-CN.md) · [Cross-device conversation & pairing](docs/conversation.zh-CN.md) |
+| **Snapshots & Controlled Delivery** | [Local project snapshots & ephemeral runs](docs/snapshots.zh-CN.md) · [Verified multi-target delivery](docs/delivery.zh-CN.md) |
+| **Project Knowledge & Cross-Project** | [Project knowledge, handover & cross-project issues](docs/project-knowledge.zh-CN.md) |
+| **Harnesses & Plugins** | [DSH, Codex, AGY & Pi plugins and resident teams](docs/harnesses.md) |
+| **MemOS Memory Engine** | [MemOS Universal Management API (`/api/v1`)](docs/memory-api.md) |
+| **Upgrades, Backups & Handover** | [Offline storage preflight & upgrade](docs/storage-preflight.zh-CN.md) · [Offline backup, restore & handover](docs/recovery.zh-CN.md) |
+| **Releases & Verification** | [v0.2.0 release notes](docs/releases/v0.2.0.md) · [M17–M25 acceptance report](docs/acceptance-m17-m25.zh-CN.md) · [M17–M25 roadmap](docs/roadmap-m17-m25.zh-CN.md) |
+| **Engineering & Contributing** | [Repository manual (`AGENT.md`)](AGENT.md) · [GitHub branch & release workflow](docs/github.md) |
+
+---
+
+## Contributing & License
+
+Read [AGENT.md](AGENT.md) and the [GitHub branch and release workflow](docs/github.md) before opening a PR. Run the full verification gates locally:
+
+```sh
+cargo fmt --all --check
+cargo clippy --locked --release --all-targets -- -D warnings
+cargo test --locked --release
+```
+
+Integration tests require permission to bind local Unix sockets. Use disposable Agent IDs and temporary state/data/memory directories for manual runs.
+
+Licensed under the [GNU General Public License v3.0](LICENSE).
