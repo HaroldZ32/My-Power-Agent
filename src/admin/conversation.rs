@@ -9,9 +9,21 @@ pub(super) async fn request(
     Json(input): Json<Value>,
 ) -> Result<Json<Value>, ApiError> {
     let token = device.map(|axum::Extension(Device(d))| d);
-    let reply = require_control(&state)?
+    let local = state.mode == "live-unix" && state.bearer_token.is_none() && token.is_none();
+    if !local
+        && (matches!(input["action"].as_str(), Some("preview" | "progress"))
+            || input["action"] == "send" && input.get("review_id").is_some())
+    {
+        return Err(ControlError::Invalid("action_cards_local_only".into()).into());
+    }
+    let mut reply = require_control(&state)?
         .conversation_request(input, token)
         .await?;
+    if !local {
+        if let Some(caps) = reply.get_mut("capabilities").and_then(Value::as_array_mut) {
+            caps.retain(|v| v != "secretary.cards.v1");
+        }
+    }
     Ok(Json(with_ok(reply)))
 }
 

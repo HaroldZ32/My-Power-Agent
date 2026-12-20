@@ -708,3 +708,89 @@ async fn meeting_devices_revalidate_read_speech_and_decision_at_commit_and_on_re
         .is_err());
     assert!(record(&mut resumed).await.is_none());
 }
+
+#[tokio::test]
+async fn reviewed_actions_bind_original_message_and_are_not_available_to_paired_writers() {
+    let ws = TempWorkspace::new("reviewed");
+    let daemon = HttpDaemonProcess::spawn_serve(&ws.state_dir(), &ws.memory_dir(), &ws.data_dir());
+    let local = AdminClient::connect_unix(ws.state_dir().join(ADMIN_SOCK_FILE));
+    local
+        .create_project("app", &ws.repo_dir("app"), false)
+        .await
+        .unwrap();
+    let caps = local
+        .conversation(json!({"action":"capabilities","project":"app"}))
+        .await
+        .unwrap();
+    assert!(caps["capabilities"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("secretary.cards.v1")));
+    let mut version = 0;
+    for mut step in [
+        json!({"action":"enable"}),
+        json!({"action":"join","agent":"71","harness":"pi"}),
+        json!({"action":"join","agent":"72","harness":"dsh"}),
+        json!({"action":"leader","agent":"71"}),
+    ] {
+        if step["action"] == "join" {
+            local
+                .spawn_orchestrator_agent(step["agent"].as_str().unwrap(), "fixture")
+                .await
+                .unwrap();
+        }
+        step["version"] = json!(version);
+        step["request_id"] = json!(format!("seed-{version}"));
+        version = local.work("app", step).await.unwrap()["version"]
+            .as_u64()
+            .unwrap();
+    }
+    let grant=local.secretary(json!({"action":"access","project":"app","version":0,"instance":caps["instance"],"enabled":true})).await.unwrap();
+    let mut req = json!({"action":"preview","project":"app","request_id":"review","text":"补上登录测试",
+        "expected_instance":caps["instance"],"expected_policy_version":grant["version"]});
+    let before = local
+        .conversation(json!({"action":"messages","project":"app"}))
+        .await
+        .unwrap();
+    let remote = AdminClient::connect_http(&daemon.http_url, Some(daemon.token.clone())).unwrap();
+    assert!(!remote
+        .conversation(json!({"action":"capabilities","project":"app"}))
+        .await
+        .unwrap()["capabilities"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("secretary.cards.v1")));
+    assert!(remote.conversation(req.clone()).await.is_err());
+    let view = local.conversation(req.clone()).await.unwrap();
+    assert_eq!(view["status"], "review", "{view}");
+    assert_eq!(view["card"]["may_charge"], false);
+    assert_eq!(
+        before,
+        local
+            .conversation(json!({"action":"messages","project":"app"}))
+            .await
+            .unwrap()
+    );
+    let pair=local.conversation(json!({"action":"pair","project":"app","label":"tablet","permissions":["read","chat","create","confirm"]})).await.unwrap();
+    let mobile = device(&daemon, &pair);
+    assert!(mobile.conversation(req.clone()).await.is_err());
+    req["action"] = json!("send");
+    req["review_id"] = view["review_id"].clone();
+    assert!(mobile.conversation(req.clone()).await.is_err());
+    let receipt = local.conversation(req.clone()).await.unwrap();
+    assert_eq!(receipt["status"], "done", "{receipt}");
+    assert_eq!(receipt["review_id"], view["review_id"]);
+    assert_eq!(local.conversation(req.clone()).await.unwrap(), receipt);
+    let progress =
+        json!({"action":"progress","project":"app","expected_instance":caps["instance"]});
+    assert!(mobile.conversation(progress.clone()).await.is_err());
+    let current = local.conversation(progress).await.unwrap();
+    assert_eq!(current["cards"][0]["id"], receipt["order_id"]);
+    assert_eq!(current["cards"][0]["phase"], "queued");
+    assert!(current["cards"][0]["blockers"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("automatic_off")));
+    req["use_host"] = json!(true);
+    assert!(local.conversation(req).await.is_err());
+}
