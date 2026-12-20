@@ -3,6 +3,7 @@ use crate::control_plane::{
     FireAgentResult, HireAgentRequest, HireAgentResult, ProjectEvent, SpawnAgentResult,
 };
 use crate::memory::config::{ensure_private_dir, ConfigUpdateRequest, MaskedMemoryConfig};
+use crate::memory::llm::{ModelDiscovery, PROBE_TIMEOUT_MS};
 use crate::memory::service::{
     ConfigTestRequest, ConfigTestResponse, ConsolidationReport, MemoryService, SchedulerRunReport,
     SchedulerStatus, SearchRequest, SearchResponse, SkillCrystallizeReport,
@@ -119,6 +120,8 @@ impl AdminClient {
             return Err("endpoint must start with http:// or https://".into());
         }
         let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
             .timeout(Duration::from_secs(60))
             .build()
             .map_err(|err| err.to_string())?;
@@ -500,12 +503,28 @@ impl AdminClient {
         parse_value(val["config"].clone())
     }
 
+    async fn probe<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        req: &ConfigTestRequest,
+    ) -> Result<T, String> {
+        let body = serde_json::to_value(req).map_err(|_| "Invalid model draft")?;
+        // Leave transport headroom beyond the concurrent per-target server budget.
+        let response = tokio::time::timeout(
+            Duration::from_millis(PROBE_TIMEOUT_MS + 5000),
+            self.request_json(Method::POST, path, Some(body)),
+        )
+        .await
+        .map_err(|_| "Model request timed out. Check the service before retrying.")??;
+        parse_value(response)
+    }
+
     pub async fn test_config(&self, req: &ConfigTestRequest) -> Result<ConfigTestResponse, String> {
-        let body = serde_json::to_value(req).map_err(|e| e.to_string())?;
-        let val = self
-            .request_json(Method::POST, "/api/v1/config/test", Some(body))
-            .await?;
-        parse_value(val)
+        self.probe("/api/v1/config/test", req).await
+    }
+
+    pub async fn discover_models(&self, req: &ConfigTestRequest) -> Result<ModelDiscovery, String> {
+        self.probe("/api/v1/config/models", req).await
     }
 
     pub async fn preview_embeddings(
