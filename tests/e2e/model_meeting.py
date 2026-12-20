@@ -145,6 +145,9 @@ def check_probes(lab):
                 key = "fixture-only-" + target
                 cfg = dict(model="", enabled=False, api_key=key,
                            base_url=f"http://127.0.0.1:{server.server_port}/{target}")
+                if target == "rerank":
+                    # Keep the gateway prefix distinct from the operation suffix.
+                    cfg["base_url"] += "/v1/rerank"
                 data = dict(target=target, draft={target: cfg})
                 listing = lab.request("config/models", data)
                 assert listing["ok"] == (target != "rerank") and key not in str(listing)
@@ -161,7 +164,7 @@ def check_probes(lab):
         calls = server.calls
         assert [x[0] for x in calls] == ["/llm/models", "/llm/chat/completions",
                                          "/embedding/models", "/embedding/embeddings",
-                                         "/rerank/models", "/rerank/rerank"]
+                                         "/rerank/v1/models", "/rerank/v1/rerank"]
         for path, data, auth in calls:
             name = path.split("/")[1]
             assert auth == "Bearer fixture-only-" + name
