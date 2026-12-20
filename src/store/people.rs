@@ -119,11 +119,22 @@ fn profile(row: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
     )
 }
 
-const SELECT:&str="SELECT p.agent,p.display_name,p.identity,p.origin,p.revision,
+// A person may lead one on-demand project and be a member of another.
+// Show the highest responsibility once, independent of project sort order.
+const SELECT:&str="WITH appointments AS (
+    SELECT seat.key AS agent, max(json_extract(b.body,'$.leader')=seat.key) AS leads
+    FROM work_boards b JOIN projects project ON project.name=b.project,
+        json_each(b.body,'$.seats') seat
+    WHERE json_extract(b.body,'$.enabled') AND project.status='active'
+    GROUP BY seat.key)
+    SELECT p.agent,p.display_name,p.identity,p.origin,p.revision,
     CASE WHEN p.agent=(SELECT agent FROM secretary_service WHERE slot=1) THEN 'secretary'
     WHEN p.agent=(SELECT agent FROM director_manager WHERE slot=1 AND json_extract(policy,'$.expires_ms')>CAST(unixepoch('subsec')*1000 AS INTEGER)) THEN 'manager'
-    WHEN pm.is_leader=1 THEN 'leader' ELSE coalesce(pm.role,'agent') END
-    FROM person_profiles p LEFT JOIN project_members pm ON pm.agent_id=p.agent";
+    WHEN pm.is_leader=1 OR a.leads=1 THEN 'leader'
+    WHEN pm.agent_id IS NOT NULL THEN coalesce(nullif(pm.role,''),'member')
+    WHEN a.agent IS NOT NULL THEN 'member' ELSE 'agent' END
+    FROM person_profiles p LEFT JOIN project_members pm ON pm.agent_id=p.agent
+    LEFT JOIN appointments a ON a.agent=p.agent";
 
 fn by_id(db: &Connection, id: &str) -> Result<Value> {
     db.query_row(&format!("{SELECT} WHERE p.agent=?"), [id], profile)
