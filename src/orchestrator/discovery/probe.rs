@@ -257,8 +257,14 @@ async fn enumerate(
                     "DEEPSEEK_API_KEY",
                     "MPA_PI_SDK_PATH",
                     "PI_CODING_AGENT_SDK_PATH",
+                    "PI_PACKAGE_DIR",
                 ],
             );
+            // Match the launcher's SDK fallback without exposing a daily
+            // install root to a private source or changing the auth store.
+            if let Some(source) = &login.ambient {
+                node.env("MPA_PI_SOURCE_AGENT_DIR", source);
+            }
             let line = Process::start(&mut node, 512 * 1024)?.next().await?;
             let data: Value = serde_json::from_str(&line).map_err(|_| UNSUPPORTED)?;
             for m in data["models"].as_array().ok_or(UNSUPPORTED)? {

@@ -48,6 +48,10 @@ esac
             .env("HOME", root)
             .env("MPA_CODEX_BIN", &bin)
             .env("MPA_PI_BIN", root.join("missing"))
+            .env("MPA_NODE_BIN", root.join("missing"))
+            .env("MPA_PI_HOST_SCRIPT", &bin)
+            .env("PI_PACKAGE_DIR", root.join("package"))
+            .env("MPA_PI_SOURCE_AGENT_DIR", root.join("daily"))
             .env("MPA_SESSION_NONCE", "never-export")
             .env("AGENT_CHANNEL_TOKEN", "never-export")
             .env("AGENT_CHANNEL_STATE_DIR", &state)
@@ -96,6 +100,30 @@ esac
         .await
         .unwrap();
     assert_eq!(missing["reason"], "host_not_installed");
+    // A separately installed launcher needs both SDK override lookups.
+    // They must not redirect the isolated auth store or receive a nonce.
+    let launcher = root.join("missing");
+    fs::write(
+        &launcher,
+        r#"#!/bin/sh
+set -eu
+if [ "$1" = "--version" ]; then echo 1.10.0; exit; fi
+test "$2" = --discover-models
+test "$PI_PACKAGE_DIR" = "$(dirname "$0")/package"
+test "$MPA_PI_SOURCE_AGENT_DIR" = "$(dirname "$0")/daily"
+test "$PI_CODING_AGENT_DIR" = "$HOME"
+test "$PI_CODING_AGENT_DIR" != "$MPA_PI_SOURCE_AGENT_DIR"
+test -z "${MPA_SESSION_NONCE:-}"
+echo '{"models":[{"provider":"custom","id":"choice"}]}'
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&launcher, fs::Permissions::from_mode(0o700)).unwrap();
+    let split = local
+        .models(json!({"action":"discover","harness":"pi"}))
+        .await
+        .unwrap();
+    assert_eq!(split["models"][0]["selection"], "custom/choice");
     assert!(local
         .models(json!({"action":"discover","harness":"pi","source_ref":{}}))
         .await
