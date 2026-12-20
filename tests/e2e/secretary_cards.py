@@ -1,0 +1,84 @@
+"""Review a live project in a terminal while another client changes its queue."""
+from pathlib import Path
+import tempfile
+import time
+
+from roadmap_lab import Lab
+from secretary_composer import Terminal
+
+
+def exercise(lab):
+    lab.env.update(TERM="xterm-256color", MPA_HOST_MODE="off")
+    with lab.serve():
+        lab.new_project("a")
+        for key in ["8101", "8102"]:
+            lab.spawn(key)
+            lab.write(action="join", agent=key, harness="pi")
+        lab.write(action="leader", agent="8101")
+        instance = lab.board()["instance"]
+        grant = lab.api("secretary", action="access", project="a", version=0,
+                        instance=instance, enabled=True)
+
+        def messages():
+            return lab.api("conversation", action="messages", project="a")["messages"]
+
+        with Terminal(lab).open("zh", 94, 28) as tty:
+            tty.type("给登录补测试")
+            tty.keys("Enter")
+            view = tty.wait("新建目标")
+            assert "8101" in view and "验收" in view and not messages()
+            tty.keys("Escape")
+            tty.wait("给登录补测试")
+            assert not lab.board()["orders"]
+            tty.keys("Enter")
+            tty.wait("新建目标")
+            # A second client acts between review and confirmation.
+            other = lab.write(action="create", outcome="并发任务", scope="docs", acceptance="checks")
+            tty.keys("Y")
+            assert "queued  0 → 1" in tty.wait("action_review_changed")
+            assert not messages()
+            tty.keys("Escape")
+            tty.wait("给登录补测试")
+            tty.keys("Enter")
+            tty.wait("1 张就绪")
+            tty.keys("Y")
+            tty.wait("已排队")
+            board = lab.until(lab.board, lambda current: len(current["orders"]) == 2, timeout=5)
+            tty.wait("试试")
+            assert not board["automatic"]
+            assert board["orders"][0]["id"] == other["id"]
+            user = [m for m in messages() if m["kind"] == "user"]
+            assert len(user) == 1 and user[0]["body"]["text"] == "给登录补测试"
+            tty.type("登录做到哪了？")
+            tty.keys("Enter")
+            assert "执行器关闭" in tty.wait("Enter / Esc 关闭")
+            tty.keys("Escape")
+            deadline = time.monotonic() + 4
+            while "Enter / Esc 关闭" in tty.run("capture-pane", "-p"):
+                assert time.monotonic() < deadline
+                time.sleep(.05)
+            tty.type("开工")
+            tty.wait("开工")
+            tty.keys("Enter")
+            view = tty.wait("整个项目队列")
+            assert "费用" in view and "2 张就绪" in view
+            tty.keys("n")
+            assert not lab.board()["automatic"]
+            assert lab.api("secretary", action="status")["version"] == grant["version"]
+        with Terminal(lab).open() as tty:
+            tty.type("/private")
+            tty.keys("Enter")
+            tty.wait("Local only")
+            tty.type("local-note")
+            tty.keys("Enter")
+            tty.wait("Save only on this machine")
+            tty.keys("Y")
+            tty.wait("Try")
+            assert "local-note" not in str(messages())
+            assert "local-note" in str(lab.api("secretary", action="messages", project="a"))
+    print("Reviewed create, stale confirmation, evidence, cost, cancellation and local note OK")
+
+
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory(prefix="cards-") as home:
+        exercise(Lab(Path(home)))

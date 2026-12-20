@@ -230,7 +230,7 @@ Run **`mpa`** (or **`mpa 0`**) in an interactive terminal to open **Conversation
 | PgUp / PgDn | Scroll details and receipts |
 | Ctrl+R / Ctrl+C | Refresh or reconnect / quit. In browse mode R, L and Q refresh, change language and quit |
 
-Start typing directly. Plain letters are part of your message. Choose /chat for a shared note or /ask for a model reply. Review the scope before confirming with Y. Drafts and input history stay in this terminal session.
+Start typing directly. Plain letters are part of your message. Choose /private for a local note, /chat to share a message or /ask for a model reply. Type status or open /tasks for progress and evidence. The project queue review shows how many other orders could start. Review the scope before confirming with Y. Drafts and input history stay in this terminal session.
 
 Version 0.2.1 adds these controls after the [storage upgrade](docs/storage-preflight.zh-CN.md).
 

@@ -63,6 +63,8 @@ fn describe_source(catalog: &Value, binding: &Value) -> String {
     format!("{label} · {}", source_id(binding))
 }
 
+mod redirect;
+
 pub(super) fn team_preview(board: &Value, h: &str) -> String {
     ["leader", "member"]
         .into_iter()

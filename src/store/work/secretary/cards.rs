@@ -111,6 +111,7 @@ pub(super) fn progress(db: &Connection, project: &str, query: &str) -> Result<Va
     let board = Board::load(db, &p)?;
     let counts = totals(&board);
     let activity = Activity::load(db, project)?;
+    let query = if query == project { "" } else { query };
     let exact = board.orders.iter().any(|o| o.id == query);
     let needle = query.to_lowercase();
     let mut names = BTreeMap::<String, String>::new();
@@ -174,6 +175,9 @@ pub(super) fn review(tx: &Transaction<'_>, input: &Value, plan: &mut Value) -> R
             json!({"id":id,"display_name":name,"leader":board.leader(id),"harness":seat.harness,
             "model":seat.model}),
         );
+    }
+    if p.snapshot_id.is_some() && card["action"] == "create" && card["write_paths"].is_null() {
+        card["write_paths"] = json!([]);
     }
     card["members"] = json!(people);
     card["leader"] = json!(board.leader);
