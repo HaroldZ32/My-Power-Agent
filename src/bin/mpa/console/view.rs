@@ -304,6 +304,10 @@ impl App {
             );
             return;
         }
+        if let Some(panel) = &self.staffing {
+            panel.draw(f);
+            return;
+        }
         if let Some(panel) = &self.models {
             panel.draw(f);
             return;

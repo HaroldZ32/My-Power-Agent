@@ -5,6 +5,7 @@ import json
 import tempfile
 
 from roadmap_lab import Lab, nonce
+from terminal_lab import Terminal
 
 MANAGER, LEAD, WORKER, ALT = "7830", "7831", "7832", "7833"
 
@@ -75,6 +76,62 @@ def exercise(lab):
         print("Pi manager · scoped review, whoami, no implicit seat, explicit team, draft and restart OK")
 
 
+def terminal(lab):
+    lab.env.update(TERM="xterm-256color", MPA_HOST_MODE="off")
+    with lab.serve():
+        lab.new_project("a")
+        lab.spawn(LEAD)
+        lab.spawn(WORKER)
+        with Terminal(lab).open("en", 94, 28) as tty:
+            tty.type("/staff")
+            tty.keys("Enter")
+            tty.wait("Project team")
+            tty.keys("l")
+            tty.wait("Choose a model")
+            tty.keys("Enter")
+            tty.wait("Leader @")
+            tty.keys("Down", "m")
+            tty.wait("Choose a model")
+            tty.keys("Enter")
+            tty.wait("Member @")
+            tty.keys("Enter")
+            tty.wait("Y Apply")
+            assert not lab.board()["seats"]
+            tty.keys("Y")
+            tty.wait("Receipt")
+            assert set(lab.board()["seats"]) == {LEAD, WORKER}
+            tty.keys("Enter")
+            tty.wait("Ready for a goal")
+            tty.keys("g")
+            tty.wait("Goal text")
+            tty.paste("Login tests")
+            tty.keys("Enter", "a")
+            tty.wait("How to verify")
+            tty.paste("Run local tests")
+            tty.keys("Enter", "d")
+            tty.wait("Y Apply")
+            assert not lab.board()["orders"]
+            tty.keys("Y")
+            assert "DRAFT" in tty.wait("Receipt")
+            b = lab.board()
+            assert len(b["orders"]) == 1 and not b["automatic"]
+        with Terminal(lab).open("zh", 32, 12) as tty:
+            tty.type("/staff")
+            tty.keys("Enter")
+            tty.wait("项目组队")
+            tty.keys("i")
+            tty.wait("步骤回执")
+            tty.keys("Enter")
+            tty.wait("DRAFT")
+            tty.keys("Escape")
+            tty.wait("项目组队")
+            tty.keys("Escape")
+            tty.wait("对话")
+    print("Manual team · review, no early seats, draft only and Chinese narrow receipt OK")
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="mpa-staff-") as root:
         exercise(Lab(Path(root)))
+    with tempfile.TemporaryDirectory(prefix="mpa-team-") as root:
+        terminal(Lab(Path(root)))

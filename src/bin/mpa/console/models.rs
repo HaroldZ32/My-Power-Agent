@@ -9,7 +9,7 @@ use ratatui::{
 };
 use std::collections::BTreeSet;
 
-fn display(s: &Value) -> String {
+pub(super) fn display(s: &Value) -> String {
     if s.is_null() {
         return "—".into();
     }

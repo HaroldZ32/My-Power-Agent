@@ -196,6 +196,9 @@ impl App {
                     }
                 }
             }
+            if self.staffing_supported() && self.data["board"]["instance"].is_string() {
+                add("staff", Op::Staffing);
+            }
             add("model", Op::Models);
             options.push((
                 format!("/settings  {}", tr("Settings", "配置")),
@@ -316,6 +319,10 @@ impl App {
     }
 
     pub(super) fn paste(&mut self, value: &str) {
+        if let Some(panel) = &mut self.staffing {
+            panel.paste(value);
+            return;
+        }
         if let Some(panel) = &mut self.models {
             panel.paste(value);
         } else if let Some(menu) = &mut self.composer.menu {

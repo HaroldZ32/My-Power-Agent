@@ -4,6 +4,7 @@ mod composer;
 mod conversation;
 mod models;
 mod promotion;
+mod staffing;
 mod view;
 use conversation::{Action, Room};
 
@@ -34,6 +35,7 @@ enum Tab {
 #[derive(Clone, Copy, PartialEq)]
 enum Op {
     Talk(Action),
+    Staffing,
     Preview,
     Add,
     Open(usize),
@@ -65,6 +67,7 @@ impl Op {
     fn label(self) -> &'static str {
         match self {
             Self::Talk(action) => action.label(),
+            Self::Staffing => tr("Project team", "项目组队"),
             Self::Preview => tr("Review action", "核对操作"),
             Self::Refresh => tr("Refresh", "刷新"),
             Self::Add => tr("Add project", "添加项目"),
@@ -194,6 +197,7 @@ struct App {
     room: Room,
     composer: composer::Composer,
     models: Option<models::Panel>,
+    staffing: Option<staffing::Panel>,
     projects: Vec<ProjectRecord>,
     project: String,
     data: Value,
@@ -321,6 +325,7 @@ impl App {
                 return Some((op, String::new()))
             }
             Op::Talk(Action::Projects) => self.choose_project(),
+            Op::Staffing => return self.start_staffing(Value::Null),
             Op::Preview => return Some((op, "status".into())),
             Op::Talk(Action::Inspect) => {
                 if let Some(source) = self.selected_source() {
@@ -372,6 +377,9 @@ impl App {
             return None;
         }
         self.notice.clear();
+        if self.staffing.is_some() {
+            return self.staffing_key(key.code);
+        }
         if let Some(panel) = &mut self.models {
             let action = panel.key(key.code)?;
             if action["action"] == "close" {
@@ -530,6 +538,7 @@ impl App {
         // A failed reload must never pair a newer version with stale UI data.
         let board = &mut self.data["board"].clone();
         match op {
+            Op::Staffing => return self.staffing_action(&client, &value).await,
             Op::Models => return self.model_action(&client, &value).await,
             Op::Preview => return self.preview_message(&client, value).await,
             Op::Talk(action) => return self.talk_action(&client, action, value, terminal).await,
@@ -742,7 +751,8 @@ async fn session(app: &mut App) -> io::Result<()> {
                 let long = model
                     || matches!(
                         op,
-                        Op::Ask
+                        Op::Staffing
+                            | Op::Ask
                             | Op::Promote
                             | Op::Talk(Action::ReviewDelivery(_) | Action::DecideDelivery(_))
                     );
@@ -780,7 +790,9 @@ async fn session(app: &mut App) -> io::Result<()> {
                     app.composer.disconnected = true;
                 }
                 app.notice.clear();
-                if let Some(panel) = &mut app.models {
+                if let Some(panel) = &mut app.staffing {
+                    panel.failed(e);
+                } else if let Some(panel) = &mut app.models {
                     panel.message = e;
                 } else {
                     app.dialog = Some(Dialog::Notice(e));

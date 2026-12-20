@@ -107,8 +107,18 @@ impl Review<'_> {
             .iter()
             .map(candidate)
             .collect();
+        let mut st = self.tx.prepare("SELECT request_id,kind,state,created_ms FROM staffing_steps WHERE uid=? ORDER BY created_ms DESC,rowid DESC LIMIT 100")?;
+        let history = st
+            .query_map([self.uid], |r| {
+                Ok(
+                    json!({"request_id":r.get::<_,String>(0)?,"kind":r.get::<_,String>(1)?,
+            "status":r.get::<_,String>(2)?,"created_ms":r.get::<_,i64>(3)?}),
+                )
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(
             json!({"project":self.p.name,"instance":self.uid,"version":b.version,"enabled":b.enabled,
+            "history":history,"snapshot":self.p.snapshot_id.is_some(),
             "automatic":b.automatic,"leader":b.leader,"ready":ready(&team),"team":team,"people":choices,
             "candidates":self.availability["candidates"],"template":template(self.service),
             "manager":self.manager_info()?,"policy_version":self.service.version,"installed":self.installed}),
