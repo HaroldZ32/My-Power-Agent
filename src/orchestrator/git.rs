@@ -133,7 +133,12 @@ fn git_identity_missing(repo: &Path) -> bool {
 }
 
 fn git_commit_with_fallback(repo: &Path, message: &str, allow_empty: bool) -> Result<(), String> {
-    let mut args: Vec<&str> = vec!["-c", "commit.gpgsign=false"];
+    let mut args: Vec<&str> = vec![
+        "--git-dir=.git",
+        "--work-tree=.",
+        "-c",
+        "commit.gpgsign=false",
+    ];
     if git_identity_missing(repo) {
         args.extend([
             "-c",
@@ -502,7 +507,30 @@ pub fn ensure_project_git_ready(location: &Path, snapshot: bool) -> Result<(), S
             location.display()
         ));
     }
+    // Git normally walks up from -C. Even "git add -A" from an empty
+    // child would then stage the entire parent, including unrelated files.
+    if [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_COMMON_DIR",
+        "GIT_OBJECT_DIRECTORY",
+    ]
+    .iter()
+    .any(|key| std::env::var_os(key).is_some())
+    {
+        return Err("unset Git workspace variables before importing a project".into());
+    }
+    let prefix = run_git(&["rev-parse", "--show-prefix"], Some(location))?;
+    if prefix.status.success() && (prefix.stdout != b"\n" || !location.join(".git").exists()) {
+        return Err("project_import_requires_repository_root".into());
+    }
     let status = inspect_git_workspace(location, None)?;
+    if !status.is_git_repo
+        && (prefix.status.success() || location.join(".git").symlink_metadata().is_ok())
+    {
+        return Err("project_import_requires_repository_root".into());
+    }
     if !status.is_git_repo {
         let init = run_git(&["init"], Some(location))?;
         if !init.status.success() {
@@ -511,7 +539,10 @@ pub fn ensure_project_git_ready(location: &Path, snapshot: bool) -> Result<(), S
                 String::from_utf8_lossy(&init.stderr).trim()
             ));
         }
-        let add = run_git(&["add", "-A"], Some(location))?;
+        let add = run_git(
+            &["--git-dir=.git", "--work-tree=.", "add", "-A"],
+            Some(location),
+        )?;
         if !add.status.success() {
             return Err(format!(
                 "git add failed: {}",
@@ -529,7 +560,10 @@ pub fn ensure_project_git_ready(location: &Path, snapshot: bool) -> Result<(), S
                     .into(),
             );
         }
-        let add = run_git(&["add", "-A"], Some(location))?;
+        let add = run_git(
+            &["--git-dir=.git", "--work-tree=.", "add", "-A"],
+            Some(location),
+        )?;
         if !add.status.success() {
             return Err(format!(
                 "git add failed: {}",
@@ -547,7 +581,10 @@ pub fn ensure_project_git_ready(location: &Path, snapshot: bool) -> Result<(), S
                     .into(),
             );
         }
-        let add = run_git(&["add", "-A"], Some(location))?;
+        let add = run_git(
+            &["--git-dir=.git", "--work-tree=.", "add", "-A"],
+            Some(location),
+        )?;
         if !add.status.success() {
             return Err(format!(
                 "git add failed: {}",
@@ -1312,6 +1349,28 @@ mod tests {
     impl Drop for TempDir {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn snapshot_does_not_stage_or_commit_in_an_enclosing_project() {
+        let root = TempDir::new("parent");
+        ensure_project_git_ready(&root.0, false).unwrap();
+        let child = root.0.join("nested");
+        std::fs::create_dir(&child).unwrap();
+        std::fs::write(child.join("input"), "snapshot candidate").unwrap();
+        std::fs::write(root.0.join("private"), "keep outside snapshot").unwrap();
+        let git = |args: &[&str]| git_stdout_trimmed(args, Some(&root.0)).unwrap();
+        let head = git(&["rev-parse", "HEAD"]);
+        for snapshot in [true, false] {
+            let result = ensure_project_git_ready(&child, snapshot);
+            assert_eq!(git(&["rev-parse", "HEAD"]), head);
+            assert_eq!(git(&["diff", "--cached", "--name-only"]), "");
+            assert!(!child.join(".git").exists());
+            assert_eq!(
+                result.unwrap_err(),
+                "project_import_requires_repository_root"
+            );
         }
     }
 
