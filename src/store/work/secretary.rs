@@ -6,7 +6,6 @@ use rusqlite::Transaction;
 mod continuity;
 pub(in crate::store::work) use continuity::message as meeting_message;
 mod cards;
-pub(in crate::store::work) use cards::Activity;
 mod conversation;
 mod events;
 pub(super) mod followups;
@@ -14,6 +13,7 @@ pub(in crate::store) use followups::initialize_followups;
 mod drafts;
 pub(in crate::store) use drafts::initialize_drafts;
 mod intake;
+pub(in crate::store::work) use cards::Activity;
 pub(super) use events::board_changes;
 pub(in crate::store) use intake::initialize_secretary_goals;
 
