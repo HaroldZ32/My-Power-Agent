@@ -236,6 +236,9 @@ pub struct ControlPlaneHandle {
     orchestrator: Arc<OrchestratorState>,
     pub(crate) secretary_lock: Arc<Mutex<()>>,
     pub(crate) services: crate::secretary::Services,
+    // Claimed meeting Runs drain with work. Their leases must outlive
+    // the background management services stopped by a maintenance pause.
+    pub(crate) meeting_services: crate::secretary::Services,
     pub(crate) manager_lock: Arc<Mutex<()>>,
     pub(crate) run_tokens: Arc<tokio::sync::RwLock<BTreeMap<TokenDigest, Value>>>,
     pub(crate) lifecycle_lock: Arc<Mutex<()>>,
@@ -263,6 +266,7 @@ impl ControlPlaneHandle {
             orchestrator,
             secretary_lock: Default::default(),
             services: Default::default(),
+            meeting_services: Default::default(),
             manager_lock: Default::default(),
             run_tokens: Default::default(),
             lifecycle_lock: Arc::new(Mutex::new(())),
@@ -1471,11 +1475,10 @@ impl ControlPlaneHandle {
         role: Option<&str>,
         harness: Option<&str>,
     ) -> Result<Value, ControlError> {
-        if let Some(result) = self
-            .services
-            .verify(nonce, agent_id, project_name, role, harness)
-        {
-            return result;
+        for sessions in [&self.services, &self.meeting_services] {
+            if let Some(result) = sessions.verify(nonce, agent_id, project_name, role, harness) {
+                return result;
+            }
         }
         self.send_control(ControlCommand::VerifyAndConsumeNonce {
             nonce: nonce.to_owned(),

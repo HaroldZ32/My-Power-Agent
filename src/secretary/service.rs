@@ -155,6 +155,54 @@ impl Services {
 }
 
 impl ControlPlaneHandle {
+    pub(crate) async fn scoped_meeting_call(
+        &self,
+        agent: &str,
+        token: &TokenDigest,
+        req: &Value,
+    ) -> Option<Value> {
+        let scope = self.meeting_services.lookup(token)?;
+        let denied = || json!({"ok":false,"error":"service_operation_denied"});
+        if scope.role != ServiceRole::Meeting
+            || scope.agent != agent
+            || scope.nonce.is_some()
+            || Instant::now() >= scope.expires
+        {
+            return Some(denied());
+        }
+        let run = scope.context["run"].as_str()?.to_owned();
+        let op = req["op"].as_str()?;
+        if !req.as_object()?.keys().all(|k| {
+            matches!(k.as_str(), "op" | "agent_id" | "token")
+                || (op == "run_protocol" && k == "protocol")
+        }) || self
+            .work(WorkCommand::Active { run: run.clone() })
+            .await
+            .ok()
+            != Some(json!(true))
+        {
+            return Some(denied());
+        }
+        if op == "whoami" {
+            let mut live = self.meeting_services.0.lock().ok()?;
+            let session = live.get_mut(token)?;
+            session.identified = true;
+            return Some(json!({"agent_id":agent,"role":"meeting"}));
+        }
+        if op == "run_protocol" {
+            let protocol = req["protocol"].as_str()?;
+            return Some(
+                self.work(WorkCommand::ObserveRun {
+                    run,
+                    update: crate::orchestrator::environment::RunUpdate::Mcp(protocol.into()),
+                })
+                .await
+                .unwrap_or_else(|_| denied()),
+            );
+        }
+        Some(denied())
+    }
+
     pub async fn scoped_service_call(
         &self,
         agent: &str,
@@ -164,39 +212,6 @@ impl ControlPlaneHandle {
         let scope = self.services.lookup(token)?;
         let denied = || json!({"ok":false,"error":"service_operation_denied"});
         if scope.agent != agent || scope.nonce.is_some() || Instant::now() >= scope.expires {
-            return Some(denied());
-        }
-        if scope.role == ServiceRole::Meeting {
-            let run = scope.context["run"].as_str()?.to_owned();
-            let op = req["op"].as_str()?;
-            if !req.as_object()?.keys().all(|k| {
-                matches!(k.as_str(), "op" | "agent_id" | "token")
-                    || (op == "run_protocol" && k == "protocol")
-            }) || self
-                .work(WorkCommand::Active { run: run.clone() })
-                .await
-                .ok()
-                != Some(json!(true))
-            {
-                return Some(denied());
-            }
-            if op == "whoami" {
-                let mut live = self.services.0.lock().ok()?;
-                let session = live.get_mut(token)?;
-                session.identified = true;
-                return Some(json!({"agent_id":agent,"role":"meeting"}));
-            }
-            if op == "run_protocol" {
-                let protocol = req["protocol"].as_str()?;
-                return Some(
-                    self.work(WorkCommand::ObserveRun {
-                        run,
-                        update: crate::orchestrator::environment::RunUpdate::Mcp(protocol.into()),
-                    })
-                    .await
-                    .unwrap_or_else(|_| denied()),
-                );
-            }
             return Some(denied());
         }
         if !req
