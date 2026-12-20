@@ -8,7 +8,9 @@ pub(in crate::store::work) use continuity::message as meeting_message;
 pub(in crate::store::work) use continuity::message as staffing_message;
 mod cards;
 mod staffing;
-pub(in crate::store::work) use staffing::delegate::admit as admit_delegation;
+pub(in crate::store::work) use staffing::delegate::{
+    admit as admit_delegation, retire_delegations,
+};
 pub(in crate::store) use staffing::{delegate::initialize_delegation, initialize_staffing};
 mod conversation;
 mod events;

@@ -308,3 +308,89 @@ fn dispatch_is_durable_before_inference_and_a_receipt_failure_rolls_back_the_sea
     assert_eq!(ledger(&mut s, &q)["history"][0]["calls_used"], 1);
     assert!(take(&mut s).is_null());
 }
+
+#[test]
+fn revoking_on_a_paused_project_and_replacing_a_term_close_pending_requests_without_charging() {
+    for revoke in [true, false] {
+        let (f, mut s, q, plan) = configure();
+        let d = enable(&mut s, &q, plan);
+        request(&mut s, &q, "reviewer", 1);
+        let watch = internal(
+            &mut s,
+            direct(json!({"action":"manager","include_staffing":true})),
+        );
+        assert_eq!(watch["staffing_pending"], true);
+        if revoke {
+            s.execute_control(ControlCommand::SetProjectStatus {
+                project_name: "demo".into(),
+                status: "paused".into(),
+            })
+            .unwrap();
+            let stop = approve(
+                &mut s,
+                &q,
+                json!({"kind":"delegate.stop","delegation_id":d["delegation_id"]}),
+                "paused-revoke",
+            );
+            assert_eq!(staff(&mut s, stop).unwrap()["state"], "revoked");
+        } else {
+            internal(
+                &mut s,
+                direct(
+                    json!({"action":"appoint","agent":"3","level":1,"epoch":1,"projects":["demo"],"expires_ms":4102444800000i64}),
+                ),
+            );
+        }
+        let states:(String,String)=f.db().query_row("SELECT d.state,w.state FROM staffing_delegations d JOIN staffing_decisions w ON w.delegation_id=d.id",[],|r|Ok((r.get(0)?,r.get(1)?))).unwrap();
+        assert_eq!(states.1, "manual");
+        assert_eq!(
+            states.0,
+            if revoke {
+                "revoked"
+            } else {
+                "appointment_changed"
+            }
+        );
+        assert!(!internal(
+            &mut s,
+            direct(json!({"action":"manager","include_staffing":true}))
+        )["staffing_pending"]
+            .as_bool()
+            .unwrap());
+        assert!(take(&mut s).is_null());
+        let report = ledger(&mut s, &q);
+        assert!(report["active"].is_null());
+        assert_eq!(report["history"][0]["calls_used"], 0);
+    }
+}
+
+#[test]
+fn manual_fulfillment_invalidates_a_late_response_without_refunding_its_call() {
+    let (_f, mut s, q, mut plan) = configure();
+    plan["max_calls"] = json!(2);
+    plan["max_people"] = json!(2);
+    enable(&mut s, &q, plan);
+    let need = request(&mut s, &q, "tester", 1);
+    let first = take(&mut s);
+    let manual = approve(
+        &mut s,
+        &q,
+        json!({"kind":"team","need_id":need["id"],
+        "add":[{"agent":"6","harness":"pi"}]}),
+        "human-filled",
+    );
+    staff(&mut s, manual).unwrap();
+    let stale = finish(&mut s, &first, answer());
+    assert_eq!(stale["state"], "manual");
+    let run = internal(&mut s, W::Next);
+    complete(&mut s, &run, json!({"action":"submit","evidence":"OK"}));
+    request(&mut s, &q, "reviewer", 1);
+    let last = take(&mut s);
+    let done = finish(&mut s, &last, answer());
+    assert_eq!(done["state"], "added");
+    let audit = ledger(&mut s, &q);
+    assert_eq!(audit["history"][0]["people_used"], 1);
+    assert_eq!(audit["history"][0]["calls_used"], 2);
+    assert_eq!(audit["history"][0]["state"], "exhausted");
+    assert!(take(&mut s).is_null());
+}

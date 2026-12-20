@@ -125,20 +125,26 @@ impl ControlPlaneHandle {
     pub async fn manager_watch(&self, mut stop: watch::Receiver<bool>) {
         let mut events = self.subscribe_events();
         while !*stop.borrow() {
-            // A separate user mandate is required even if watch is on.
-            // Scan once on startup and on work/term changes, never on a timer.
-            tokio::select! {
-                _=stop.changed()=>return,
-                result=self.staff_shortage()=>match result {
-                    Ok(true)=>continue,
-                    Ok(false)=>{},
-                    Err(e)=>eprintln!("staffing review: {e}"),
-                }
-            }
             let config = self
-                .director_call(json!({"action":"manager"}), None, None)
+                .director_call(
+                    json!({"action":"manager","include_staffing":true}),
+                    None,
+                    None,
+                )
                 .await
                 .unwrap_or_default();
+            // The default path never takes the adviser lock or inspects
+            // installed hosts. New requests wake this task via work_changed.
+            if config["staffing_pending"] == true {
+                tokio::select! {
+                    _=stop.changed()=>return,
+                    result=self.staff_shortage()=>match result {
+                        Ok(true)=>continue,
+                        Ok(false)=>{},
+                        Err(e)=>eprintln!("staffing review: {e}"),
+                    }
+                }
+            }
             if config["policy"]["watch"] == true {
                 if let Some(projects) = config["policy"]["projects"].as_object() {
                     for project in projects.keys() {

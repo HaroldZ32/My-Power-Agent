@@ -58,6 +58,19 @@ fn close(db: &Connection, d: &mut Value, state: &str) -> Result<()> {
     Ok(())
 }
 
+// The manager epoch is global. Close every live mandate in the same
+// transaction, including same-agent renewals and pending replies.
+pub(in crate::store::work) fn retire_delegations(db: &Connection) -> Result<()> {
+    let mut q = db.prepare("SELECT body FROM staffing_delegations WHERE state='active'")?;
+    let rows = q
+        .query_map([], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for raw in rows {
+        close(db, &mut decode(raw)?, "appointment_changed")?;
+    }
+    Ok(())
+}
+
 // Never look up a replacement by project name, model name or manager ID.
 // Even a reappointment of the same person advances the epoch.
 fn active(db: &Connection, uid: &str, b: &Board) -> Result<Option<Value>> {

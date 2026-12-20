@@ -222,6 +222,7 @@ pub(super) fn replace_appointment(
     )?;
     tx.execute("UPDATE director_entries SET status='revoked' WHERE author!='secretary' AND status='pending'",[])?;
     let mut out = ControlOutcome::plain(appointment(tx)?);
+    secretary::retire_delegations(tx)?;
     out.events.extend(meetings::manager_changed(tx)?);
     out.events.push(StoreEvent {
         project_name: String::new(),
@@ -273,7 +274,15 @@ impl Store {
             return Ok(ControlOutcome::plain(json!({"projects":projects})));
         }
         if action == "manager" {
-            return Ok(ControlOutcome::plain(m));
+            let mut status = m;
+            if req["include_staffing"] == true {
+                status["staffing_pending"] = json!(tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM staffing_decisions WHERE state='pending')",
+                    [],
+                    |r| r.get::<_, bool>(0)
+                )?);
+            }
+            return Ok(ControlOutcome::plain(status));
         }
         if matches!(action, "appoint" | "dismiss") {
             if req["epoch"] != m["epoch"] {
