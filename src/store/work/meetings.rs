@@ -1,0 +1,406 @@
+//! A requirement discussion belongs to a project instance and an immutable
+//! set of assignments. A cell has two short attempts (attendance and opinion).
+//! Neither the ordinary work queue nor the resident channel owns its replies.
+use super::*;
+use rusqlite::Transaction;
+mod archive;
+mod execution;
+mod questions;
+mod roster;
+pub(super) use execution::{active, candidate, claim, deadline, expire, finish, recover, stage};
+pub(super) use roster::{manager_changed, reconcile};
+
+pub(in crate::store) fn initialize(db: &mut Connection) -> rusqlite::Result<()> {
+    if database::has_table(db, "requirement_meetings")? {
+        return Ok(());
+    }
+    let tx = db.transaction()?;
+    tx.execute_batch(include_str!("meetings/schema.sql"))?;
+    tx.execute(
+        "UPDATE mpa_format SET min_writer=? WHERE slot=1 AND min_writer<?",
+        [database::MEETING_WRITER; 2],
+    )?;
+    tx.commit()
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+enum Phase {
+    Preparing,
+    Exchange,
+    Review,
+    WaitingUser,
+    Finalizing,
+    Closed,
+    Cancelled,
+}
+use Phase::*;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct Policy {
+    enabled: bool,
+    max_rounds: u32,
+    round_seconds: u32,
+    max_calls: u32,
+    timeout_seconds: u32,
+}
+impl Default for Policy {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            max_rounds: 3,
+            round_seconds: 1800,
+            max_calls: 128,
+            timeout_seconds: 120,
+        }
+    }
+}
+impl Policy {
+    fn get(db: &Connection, uid: &str) -> Result<Self> {
+        db.query_row("SELECT body FROM meeting_policy WHERE uid=?", [uid], |r| {
+            r.get(0)
+        })
+        .optional()?
+        .map(decode)
+        .transpose()
+        .map(Option::unwrap_or_default)
+    }
+    fn validate(&self) -> Result<()> {
+        if !(1..=12).contains(&self.max_rounds)
+            || !(1..=604800).contains(&self.round_seconds)
+            || !(1..=4096).contains(&self.max_calls)
+            || !(1..=900).contains(&self.timeout_seconds)
+        {
+            return invalid("invalid_meeting_limits");
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+struct Appointment {
+    agent: String,
+    epoch: i64,
+    expires_ms: i64,
+    // Existing authority to reorder or commission work is never reused.
+    technical: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct Question {
+    question_id: String,
+    revision: i64,
+    text: String,
+    options: Vec<String>,
+    impact: String,
+    required: bool,
+    invitation: Option<i64>,
+    decision: Option<Value>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct Cell {
+    id: String,
+    agent: String,
+    role: String,
+    appointment: String,
+    ready: Option<i64>,
+    opinion: Option<i64>,
+    failed: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct Meeting {
+    id: String,
+    instance: String,
+    project: String,
+    goal: String,
+    initiator: String,
+    topic: String,
+    leader: String,
+    manager: Option<Appointment>,
+    previous: Option<String>,
+    targets: BTreeMap<String, Value>,
+    cells: Vec<Cell>,
+    phase: Phase,
+    round: u32,
+    focus: String,
+    focus_agent: Option<String>,
+    previous_sources: Vec<i64>,
+    policy: Policy,
+    calls: u32,
+    deadline_ms: i64,
+    question: Question,
+    reserved: bool,
+    material: i64,
+    revision: i64,
+    inputs: Vec<i64>,
+    draft: Option<Value>,
+    review: Option<Value>,
+    stopped: Option<String>,
+    cancelled_for: Option<String>,
+    redirect: Option<String>,
+    minutes: Option<i64>,
+    created_ms: i64,
+    updated_ms: i64,
+}
+
+fn check_fields(r: &Value, fields: &[&str]) -> Result<()> {
+    if r.as_object()
+        .is_none_or(|m| m.keys().any(|key| !fields.contains(&key.as_str())))
+    {
+        return invalid("invalid_meeting_fields");
+    }
+    Ok(())
+}
+
+fn label(r: &Value, key: &str, max: usize) -> Result<String> {
+    let s = field(r, key)?;
+    if s.len() > max
+        || s.chars()
+            .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+    {
+        return invalid("invalid_meeting_text");
+    }
+    Ok(s.to_owned())
+}
+
+pub(super) fn requirement(o: &Order) -> Value {
+    let body = json!({"outcome":o.outcome,"scope":o.scope,"acceptance":o.acceptance,
+        "write_paths":o.write_paths,"inputs":o.depends_on,"baseline":o.input_baseline});
+    json!({"order":o.id,"revision":sha256_hex(&body.to_string()),"requirement":body})
+}
+
+impl Meeting {
+    fn load(db: &Connection, uid: &str, id: &str) -> Result<Self> {
+        let raw = db
+            .query_row(
+                "SELECT body FROM requirement_meetings WHERE uid=? AND id=?",
+                [uid, id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .ok_or_else(|| Error::NotFound("meeting_not_found".into()))?;
+        decode(raw)
+    }
+    fn terminal(&self) -> bool {
+        matches!(self.phase, Closed | Cancelled)
+    }
+    fn save(&mut self, db: &Connection) -> Result<()> {
+        self.revision += 1;
+        self.updated_ms = now_ms();
+        let mut due = (!self.terminal() && self.phase != WaitingUser && self.stopped.is_none())
+            .then_some(self.deadline_ms);
+        if let Some(m) = &self.manager {
+            if !self.terminal() {
+                due = Some(due.unwrap_or(i64::MAX).min(m.expires_ms));
+            }
+        }
+        db.execute("INSERT INTO requirement_meetings VALUES(?,?,?,?,?,?,?,?)
+            ON CONFLICT(uid,id) DO UPDATE SET phase=excluded.phase,due_ms=excluded.due_ms,body=excluded.body,updated_ms=excluded.updated_ms",
+            params![self.instance,self.id,self.goal,json!(self.phase).as_str(),due,json!(self).to_string(),self.created_ms,self.updated_ms])?;
+        Ok(())
+    }
+    fn event(&self, db: &Connection, actor: &str, kind: &str, body: &Value) -> Result<i64> {
+        db.execute(
+            "INSERT INTO meeting_events(uid,meeting,round,actor,kind,body,created_ms)
+            VALUES(?,?,?,?,?,?,?)",
+            params![
+                self.instance,
+                self.id,
+                self.round,
+                actor,
+                kind,
+                body.to_string(),
+                now_ms()
+            ],
+        )?;
+        Ok(db.last_insert_rowid())
+    }
+    fn source(&self, db: &Connection, seq: i64) -> Result<Value> {
+        db.query_row("SELECT seq,round,actor,kind,body,created_ms FROM meeting_events WHERE uid=? AND meeting=? AND seq=?",
+            params![self.instance,self.id,seq],source_row).optional()?.ok_or_else(||Error::Request("unknown_meeting_source".into()))
+    }
+    fn card(&self) -> Value {
+        let pending = self
+            .cells
+            .iter()
+            .filter(|c| match self.phase {
+                Preparing => c.ready.is_none(),
+                Exchange => c.opinion.is_none(),
+                _ => false,
+            })
+            .map(|c| &c.agent)
+            .collect::<Vec<_>>();
+        json!({"meeting_id":self.id,"goal":self.goal,"instance":self.instance,"project":self.project,
+            "topic":self.topic,"round":self.round,"revision":self.revision,"phase":self.phase,
+            "leader":self.leader,"manager":self.manager,"participants":self.cells.len(),
+            "ready":self.cells.iter().filter(|c|c.ready.is_some()).count(),
+            "opinions":self.cells.iter().filter(|c|c.opinion.is_some()).count(),"waiting_for":pending,
+            "failures":self.cells.iter().filter_map(|c|c.failed.as_ref().map(|run|json!({"agent":c.agent,"run":run}))).collect::<Vec<_>>(),
+            "question":self.question,"focus":self.focus,"focus_agent":self.focus_agent,"stopped":self.stopped,
+            "previous":self.previous,"redirect":self.redirect,"minutes":self.minutes,"calls":self.calls,
+            "policy":self.policy,"deadline_ms":self.deadline_ms,"created_ms":self.created_ms,"updated_ms":self.updated_ms,
+            "next":self.next_step(),"cancelled_for":self.cancelled_for,"draft_ready":self.draft.is_some()})
+    }
+    fn next_step(&self) -> &'static str {
+        if self.phase == Cancelled
+            && self.redirect.is_none()
+            && self.minutes.is_none()
+            && !matches!(
+                self.cancelled_for.as_deref(),
+                Some("goal_cancelled" | "project_deleted")
+            )
+        {
+            return "reopen_or_resolve";
+        }
+        if self.terminal() {
+            return "archive";
+        }
+        if self.stopped.is_some() || self.cells.iter().any(|c| c.failed.is_some()) {
+            return "retry_takeover_or_cancel";
+        }
+        match self.phase {
+            Preparing => "ready",
+            Exchange => "opinion",
+            Review if self.draft.is_none() => "summary",
+            Review => "leader_review",
+            WaitingUser => "decision",
+            Finalizing => "archive",
+            _ => "done",
+        }
+    }
+}
+
+fn source_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
+    Ok(
+        json!({"seq":row.get::<_,i64>(0)?,"round":row.get::<_,u32>(1)?,"actor":row.get::<_,String>(2)?,
+        "kind":row.get::<_,String>(3)?,"body":stored_json(row.get(4)?)?,"created_ms":row.get::<_,i64>(5)?}),
+    )
+}
+
+fn open_ids(db: &Connection, uid: &str) -> Result<Vec<String>> {
+    let mut st=db.prepare("SELECT id FROM requirement_meetings WHERE uid=? AND phase NOT IN ('CLOSED','CANCELLED') ORDER BY created_ms,id")?;
+    let items = st
+        .query_map([uid], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(items)
+}
+
+mod api;
+pub(super) use api::{hide, request};
+
+fn notify(project: &str, value: Value) -> ControlOutcome {
+    // Both the scheduler and the project conversation consume work_changed.
+    // A broadcast conveys no authority, transcript or private decision.
+    changed(project, value)
+}
+
+pub(super) fn requested(r: &Value) -> bool {
+    ["outcome", "scope", "acceptance", "text"]
+        .iter()
+        .filter_map(|k| r[*k].as_str())
+        .any(|s| s.contains("先开会") || s.to_ascii_lowercase().contains("meet first"))
+}
+
+pub(super) fn leader_open(
+    db: &Connection,
+    p: &ProjectRecord,
+    b: &mut Board,
+    actor: &str,
+    id: &str,
+    run: &str,
+    reply: &Value,
+) -> Result<bool> {
+    let i = b.index(id)?;
+    let o = &mut b.orders[i];
+    if !o.meeting_waits.is_empty() {
+        // A user requested discussion while this engineering run was live.
+        // Preserve its captured candidate and evidence, never apply a plan
+        // computed before the hold or treat a pending submission as accepted.
+        if !matches!(
+            reply["action"].as_str(),
+            Some("submit" | "wait" | "meeting.open")
+        ) {
+            return invalid("invalid_work_reply");
+        }
+        o.state = "READY".into();
+        o.pending = false;
+        o.result = reply["evidence"]
+            .as_str()
+            .map(|s| s.chars().take(4096).collect());
+        o.note = "Review the prior attempt against the meeting decision before continuing.".into();
+        o.handover = Some(
+            json!({"author":actor,"run":run,"progress":o.result,"snapshot_id":o.snapshot_id,
+            "artifact_id":o.artifact_id,"remaining":o.note}),
+        );
+        o.version += 1;
+        return Ok(true);
+    }
+    let direct = reply["action"] == "meeting.open";
+    let actions = reply["actions"].as_array();
+    let nested = actions.is_some_and(|a| a.iter().any(|v| v["action"] == "meeting.open"));
+    if !direct && !nested {
+        if o.meeting_first {
+            return conflict("meeting_required");
+        }
+        return Ok(false);
+    }
+    if o.parent.is_some()
+        || o.owner != actor
+        || !b.leader(actor)
+        || reply.get("integrate").is_some()
+        || reply.get("knowledge").is_some()
+        || reply.get("project_handoff").is_some()
+        || (direct && reply.get("actions").is_some())
+        || (nested && (reply["action"] != "wait" || actions.unwrap().len() != 1))
+    {
+        return invalid("invalid_meeting_action");
+    }
+    let mut spec = if direct {
+        reply.clone()
+    } else {
+        reply["actions"][0].clone()
+    };
+    if spec.get("goal").is_some_and(|v| v != id) {
+        return invalid("wrong_parent");
+    }
+    for k in ["snapshot_id", "artifact_id", "_changed_paths"] {
+        spec.as_object_mut().unwrap().remove(k);
+    }
+    check_fields(
+        &spec,
+        &[
+            "action",
+            "goal",
+            "topic",
+            "question",
+            "options",
+            "impact",
+            "participants",
+            "kind",
+            "affected",
+        ],
+    )?;
+    spec["goal"] = json!(id);
+    let mut meeting = Meeting::new(db, p, b, actor, &spec, None)?;
+    b.orders[i].state = "READY".into();
+    b.orders[i].pending = false;
+    meeting.open(db, b, false)?;
+    Ok(true)
+}
+
+pub(in crate::store) fn prepare_meeting_deletion(db: &Connection, p: &ProjectRecord) -> Result<()> {
+    let uid = knowledge::uid(db, &p.name)?;
+    let mut b = Board::load(db, p)?;
+    for id in open_ids(db, &uid)? {
+        let mut m = Meeting::load(db, &uid, &id)?;
+        m.cancel(db, &mut b, "project_deleted", true)?;
+    }
+    // The project board is removed in the same transaction. Immutable
+    // records retain their old uid, even if that project name is reused.
+    db.execute("UPDATE secretary_matters SET state='cancelled',waiting_for=NULL,next_action='project_deleted',
+        updated_ms=? WHERE uid=? AND id GLOB 'RM-*' AND state NOT IN ('done','cancelled')",params![now_ms(),uid])?;
+    Ok(())
+}

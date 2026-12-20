@@ -27,7 +27,7 @@ pub(super) fn claim(db: &Connection, p: &ProjectRecord, job: &Value) -> Result<(
         json!({"id":d["id"],"version":d["version"],"commit":d["commit"],"snapshot_id":d["snapshot_id"]})
     ).collect();
     let seat = &job["seat"];
-    let claim = json!({
+    let mut claim = json!({
         "instance":knowledge::uid(db,&p.name)?,"order_version":job["order"]["version"],
         "acceptance":job["order"]["acceptance"],"dependencies":deps,
         "baseline":snapshot["baseline"],"input":snapshot["input"],"revision":snapshot["revision"],
@@ -36,6 +36,11 @@ pub(super) fn claim(db: &Connection, p: &ProjectRecord, job: &Value) -> Result<(
         "profile_id":seat["profile_id"],"profile_revision":seat["revision"],
         "harness":seat["harness"],"requested_model":seat["model"].as_str().and_then(crate::orchestrator::environment::model)
     });
+    if let Some(m) = job.get("meeting") {
+        claim["meeting"] = json!({"meeting_id":m["meeting_id"],"round":m["round"],
+            "cell":m["cell"],"stage":m["stage"],"role":m["role"],"material":m["material"],
+            "service_version":job["service_version"]});
+    }
     db.execute(
         "INSERT INTO run_environments(run,claim) VALUES(?,?)",
         params![field(job, "run")?, claim.to_string()],

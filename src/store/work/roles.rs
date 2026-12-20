@@ -618,3 +618,13 @@ pub(super) fn recover(db: &mut Connection) -> Result<()> {
     tx.commit()?;
     Ok(())
 }
+
+pub(super) fn service_seat(db: &Connection, role: &str) -> Result<(i64, Seat)> {
+    let state = services(db)?;
+    if !state["seats"][role].is_object() {
+        return conflict("service_host_not_configured");
+    }
+    let seat: Seat = decode(state["seats"][role].to_string())?;
+    seat.available(db)?;
+    Ok((state["version"].as_i64().unwrap(), seat))
+}

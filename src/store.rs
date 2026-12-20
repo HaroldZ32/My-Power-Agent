@@ -941,6 +941,7 @@ impl Store {
         work::initialize_delivery_plans(&mut db)?;
         work::initialize_models(&mut db)?;
         work::roles::initialize_roles(&mut db)?;
+        work::initialize_meetings(&mut db)?;
         Ok(Self {
             db,
             capacity,
@@ -1319,6 +1320,13 @@ impl Store {
                 },
             )
             .optional()?;
+        if existing.is_none()
+            && id
+                .strip_prefix("RM-")
+                .is_some_and(|s| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        {
+            return invalid("reserved_meeting_id");
+        }
         let mut wake = None;
         let mut revision;
         let mut events = Vec::new();
@@ -2750,6 +2758,7 @@ impl Store {
                     .ok_or_else(|| Error::NotFound("project_not_found".into()))?;
                 git_operations::check_deletion(&tx, &project_name)?;
                 work::prepare_delivery_deletion(&tx, &proj)?;
+                work::prepare_meeting_deletion(&tx, &proj)?;
                 if tx.query_row(
                     "SELECT EXISTS(SELECT 1 FROM work_runs WHERE project=? AND ended_ms IS NULL)",
                     [&project_name],

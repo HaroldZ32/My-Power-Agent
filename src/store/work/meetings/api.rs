@@ -1,0 +1,338 @@
+use super::*;
+
+// Keep meeting identifiers and excerpts out of the pre-existing proposal
+// channel. A paired client must separately negotiate meeting access.
+pub(in crate::store::work) fn hide(board: &mut serde_json::Map<String, Value>) {
+    for item in board
+        .get_mut("orders")
+        .and_then(Value::as_array_mut)
+        .into_iter()
+        .flatten()
+    {
+        if let Some(fields) = item.as_object_mut() {
+            fields.remove("meeting_waits");
+            fields.remove("decisions");
+            if let Some(reasons) = fields.get_mut("blockers").and_then(Value::as_array_mut) {
+                reasons
+                    .retain(|reason| !reason.as_str().is_some_and(|s| s.starts_with("meeting:")));
+            }
+        }
+    }
+    if let Some(runs) = board.get_mut("active_runs").and_then(Value::as_array_mut) {
+        runs.retain(|r| {
+            !r["order_id"]
+                .as_str()
+                .is_some_and(|s| s.starts_with("MC-RM-"))
+        });
+    }
+}
+
+fn number(r: &Value, key: &str) -> Result<Option<i64>> {
+    r.get(key)
+        .map(|v| {
+            v.as_i64()
+                .filter(|v| *v >= 0)
+                .ok_or_else(|| Error::Request("invalid_meeting_cursor".into()))
+        })
+        .transpose()
+}
+
+fn list(db: &Connection, uid: &str, r: &Value) -> Result<Value> {
+    let filter = |key| r.get(key).map(|_| field(r, key)).transpose();
+    let mut st=db.prepare("SELECT m.rowid,m.body FROM requirement_meetings m WHERE uid=?1 AND rowid>?2
+        AND (?3 IS NULL OR goal=?3) AND (?4 IS NULL OR created_ms>=?4)
+        AND (?5 IS NULL OR created_ms<=?5) AND (?6 IS NULL OR id=?6)
+        AND (?7 IS NULL OR json_extract(body,'$.question.question_id')=?7)
+        AND (?8 IS NULL OR EXISTS(SELECT 1 FROM meeting_events e WHERE e.uid=?1 AND e.meeting=m.id AND
+            json_extract(e.body,'$.message_id')=?8)) ORDER BY rowid LIMIT 16")?;
+    let mut items = vec![];
+    let mut after = number(r, "after")?.unwrap_or_default();
+    let mut rows = st.query(params![
+        uid,
+        after,
+        filter("goal")?,
+        number(r, "from_ms")?,
+        number(r, "to_ms")?,
+        filter("meeting_id")?,
+        filter("question_id")?,
+        number(r, "message_id")?
+    ])?;
+    while let Some(row) = rows.next()? {
+        after = row.get(0)?;
+        items.push(decode::<Meeting>(row.get(1)?)?.card());
+    }
+    Ok(json!({"items":items,"after":after,"instance":uid}))
+}
+
+impl Meeting {
+    fn detail(&self, db: &Connection, b: &Board) -> Result<Value> {
+        let mut row = self.card();
+        row["cells"] = json!(self.cells);
+        row["targets"] = json!(self.targets);
+        row["draft"] = json!(self.draft);
+        row["review"] = json!(self.review);
+        row["initiator"] = json!(self.initiator);
+        if !self.terminal() {
+            let mut missing = json!({});
+            for cell in &self.cells {
+                if let Some(e) = b.runtime_errors.get(&cell.agent) {
+                    missing[&cell.agent] = json!(e)
+                }
+                if cell.role == "manager" {
+                    if let Err(e) = roles::service_seat(db, "manager") {
+                        missing[&cell.agent] = json!(e.code());
+                    }
+                }
+            }
+            row["unavailable"] = missing;
+        }
+        let mut st=db.prepare("SELECT run,owner,stage FROM meeting_runs WHERE uid=? AND meeting=? AND receipt IS NULL ORDER BY rowid")?;
+        let active = st
+            .query_map([&self.instance, &self.id], |r| {
+                Ok(json!({"run":r.get::<_,String>(0)?,
+            "owner":r.get::<_,String>(1)?,"stage":r.get::<_,String>(2)?}))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        row["active"] = json!(active);
+        Ok(row)
+    }
+    fn events(&self, db: &Connection, r: &Value) -> Result<Value> {
+        let mut st = db.prepare(
+            "SELECT seq,round,actor,kind,body,created_ms FROM meeting_events
+            WHERE uid=?1 AND meeting=?2 AND seq>?3 AND (?4 IS NULL OR seq=?4)
+            AND (?5 IS NULL OR json_extract(body,'$.message_id')=?5) ORDER BY seq LIMIT 32",
+        )?;
+        let after = number(r, "after")?.unwrap_or_default();
+        let items = st
+            .query_map(
+                params![
+                    self.instance,
+                    self.id,
+                    after,
+                    number(r, "source")?,
+                    number(r, "message_id")?
+                ],
+                source_row,
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let cursor = items
+            .last()
+            .and_then(|v| v["seq"].as_i64())
+            .unwrap_or(after);
+        Ok(json!({"items":items,"after":cursor,"meeting_id":self.id,"instance":self.instance}))
+    }
+    fn minutes(&self, db: &Connection, r: &Value) -> Result<Value> {
+        let body = db
+            .query_row(
+                "SELECT body FROM meeting_minutes WHERE uid=?1 AND meeting=?2 AND
+            (?3 IS NULL OR revision=?3) ORDER BY revision DESC LIMIT 1",
+                params![self.instance, self.id, number(r, "revision")?],
+                |row| row.get(0),
+            )
+            .optional()?
+            .ok_or_else(|| Error::NotFound("no_meeting_minutes".into()))?;
+        decode(body)
+    }
+    fn retry(&mut self, db: &Connection, r: &Value) -> Result<()> {
+        if self.terminal()
+            || self.calls >= self.policy.max_calls
+            || self.phase == WaitingUser
+            || self.stopped.as_deref() == Some("discussion_limit")
+        {
+            return conflict("meeting_retry_unavailable");
+        }
+        if let Some(run) = r.get("run").and_then(Value::as_str) {
+            let cell = self
+                .cells
+                .iter_mut()
+                .find(|c| c.failed.as_deref() == Some(run))
+                .ok_or_else(|| Error::Conflict("stale_meeting_attempt".into()))?;
+            cell.failed = None;
+        } else if self.stopped.is_none() {
+            return conflict("failed_run_required");
+        }
+        if self.stopped.is_some() {
+            if db.query_row("SELECT EXISTS(SELECT 1 FROM meeting_runs WHERE uid=? AND meeting=? AND receipt IS NULL)",
+                [&self.instance,&self.id],|r|r.get::<_,bool>(0))?{return conflict("meeting_run_closing")}
+            self.deadline_ms = now_ms() + i64::from(self.policy.round_seconds) * 1000;
+            self.stopped = None;
+        }
+        self.event(
+            db,
+            "0",
+            "retry",
+            &json!({"run":r["run"],"deadline_ms":self.deadline_ms}),
+        )?;
+        Ok(())
+    }
+
+    fn edit(
+        &mut self,
+        db: &Connection,
+        p: &ProjectRecord,
+        b: &mut Board,
+        r: &Value,
+        actor: &str,
+        op: &str,
+    ) -> Result<Value> {
+        if !self.terminal() && (!self.targets_match(b) || !self.valid_authority(db, b)?) {
+            return conflict("meeting_changed");
+        }
+        if !matches!(op, "meeting.decide" | "meeting.speak" | "meeting.amend")
+            && r["meeting_revision"] != self.revision
+        {
+            return conflict("stale_meeting_revision");
+        }
+        let mut result = None;
+        match op {
+            "meeting.speak" => result = Some(self.speak(db, r, actor)?),
+            "meeting.decide" => {
+                let already = self.question.decision.is_some();
+                let answer = self.decide(db, r, actor)?;
+                if already {
+                    return Ok(answer);
+                }
+                result = Some(answer);
+            }
+            "meeting.amend" => self.amend(db, r, actor)?,
+            "meeting.retry" => self.retry(db, r)?,
+            "meeting.cancel" => {
+                self.cancel(db, b, "cancelled_by_user", false)?;
+                self.unresolved(db, b)?;
+                return Ok(self.card());
+            }
+            "meeting.reopen" => return self.reopen(db, p, b, r, "reopened_by_user"),
+            "meeting.takeover" => {
+                if self.redirect.is_some() || self.minutes.is_some() {
+                    return conflict("meeting_closed");
+                }
+                let review = json!({"conclusion":label(r,"conclusion",2048)?,"basis":label(r,"basis",2048)?,
+                    "conditions":label(r,"conditions",2048)?});
+                self.event(db, actor, "takeover", &review)?;
+                self.review = Some(review.clone());
+                self.close(db, b, "user", &review)?;
+            }
+            _ => return invalid("invalid_meeting_action"),
+        }
+        if !self.terminal()&&self.phase!=WaitingUser&&self.calls>=self.policy.max_calls&&
+            !db.query_row("SELECT EXISTS(SELECT 1 FROM meeting_runs WHERE uid=? AND meeting=? AND receipt IS NULL)",
+                [&self.instance,&self.id],|row|row.get::<_,bool>(0))?{
+            self.stop(db,"call_limit")?;
+        }
+        self.save(db)?;
+        Ok(result.unwrap_or_else(|| self.card()))
+    }
+}
+
+pub(in crate::store::work) fn request(
+    tx: &Transaction<'_>,
+    p: &ProjectRecord,
+    b: &mut Board,
+    actor: &str,
+    r: &Value,
+    installed: Option<&[&str]>,
+) -> Result<ControlOutcome> {
+    if !b.enabled {
+        return invalid("requires_work_project");
+    }
+    let uid = knowledge::uid(tx, &p.name)?;
+    if r["expected_instance"] != uid {
+        return conflict("stale_project_instance");
+    }
+    if r.to_string().len() > 65536 {
+        return invalid("request_too_large");
+    }
+    if [
+        "actor",
+        "agent",
+        "agent_id",
+        "author",
+        "device",
+        "decided_by",
+        "manager",
+        "leader",
+        "role",
+    ]
+    .iter()
+    .any(|k| r.get(*k).is_some())
+    {
+        return invalid("caller_identity_forbidden");
+    }
+    let op = field(r, "action")?;
+    let meeting = || Meeting::load(tx, &uid, field(r, "meeting_id")?);
+    let data = match op {
+        "meeting.list" => Some(list(tx, &uid, r)?),
+        "meeting.get" => Some(meeting()?.detail(tx, b)?),
+        "meeting.events" => Some(meeting()?.events(tx, r)?),
+        "meeting.minutes" => Some(meeting()?.minutes(tx, r)?),
+        "meeting.policy.get" => Some(json!({"policy":Policy::get(tx,&uid)?,"version":b.version})),
+        "meeting.preview" => {
+            Some(Meeting::new(tx, p, b, actor, r, None)?.preview(tx, b, installed)?)
+        }
+        _ => None,
+    };
+    if let Some(v) = data {
+        return Ok(ControlOutcome::plain(v));
+    }
+    if !matches!(p.status.as_str(), "active" | "paused") {
+        return conflict("project_not_active");
+    }
+    if actor != "0" && !matches!(op, "meeting.speak" | "meeting.decide") {
+        return invalid("requires_user");
+    }
+    let key = field(r, "request_id")?;
+    validate_request_id(key)?;
+    let digest = sha256_hex(&r.to_string());
+    if let Some((prior, reply)) = tx
+        .query_row(
+            "SELECT digest,reply FROM meeting_receipts WHERE uid=? AND actor=? AND request_id=?",
+            params![uid, actor, key],
+            |row| Ok((row.get::<_, String>(0)?, row.get(1)?)),
+        )
+        .optional()?
+    {
+        check_request_match(&prior, &digest)?;
+        return Ok(ControlOutcome::plain(decode(reply)?));
+    }
+    if matches!(op, "meeting.open" | "meeting.policy") && r["version"] != b.version {
+        return conflict("stale_work_version");
+    }
+    let mut update = true;
+    let result = match op {
+        "meeting.open" => {
+            let mut m = Meeting::new(tx, p, b, actor, r, None)?;
+            if r["preview"] != m.preview(tx, b, installed)?["preview"] {
+                return conflict("stale_meeting_preview");
+            }
+            m.open(tx, b, false)?;
+            m.card()
+        }
+        "meeting.policy" => {
+            let policy: Policy = decode(r["policy"].to_string())?;
+            policy.validate()?;
+            tx.execute("INSERT INTO meeting_policy VALUES(?,?) ON CONFLICT(uid) DO UPDATE SET body=excluded.body",
+                params![uid,json!(policy).to_string()])?;
+            json!({"policy":policy})
+        }
+        _ => {
+            let mut m = meeting()?;
+            let previous = m.revision;
+            let value = m.edit(tx, p, b, r, actor, op)?;
+            update = previous != m.revision;
+            value
+        }
+    };
+    if update {
+        b.version += 1;
+        b.save(tx, &p.name)?;
+    }
+    tx.execute(
+        "INSERT INTO meeting_receipts VALUES(?,?,?,?,?)",
+        params![uid, actor, key, digest, result.to_string()],
+    )?;
+    Ok(if update {
+        notify(&p.name, result)
+    } else {
+        ControlOutcome::plain(result)
+    })
+}

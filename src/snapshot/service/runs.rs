@@ -295,7 +295,7 @@ impl ControlPlaneHandle {
             }
         }
         if row["phase"] == "sealed" {
-            let kind = if reply["action"] == "wait" {
+            let kind = if matches!(reply["action"].as_str(), Some("wait" | "meeting.open")) {
                 "working"
             } else {
                 "candidate"

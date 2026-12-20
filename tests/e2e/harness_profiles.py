@@ -79,6 +79,11 @@ def dsh_events(name, text, model):
 
 
 def agy_events(name, text):
+    if isinstance(name, dict):
+        part = dict(functionCall=name, thoughtSignature="dGVzdA==")
+        response = dict(candidates=[dict(content=dict(role="model", parts=[part]),
+                                         finishReason="STOP", index=0)])
+        return f"data: {json.dumps(response)}\n\n"
     part = (dict(functionCall=dict(name="call_mcp_tool",
                  args=dict(ServerName="agent_channel", ToolName="whoami", Arguments={})),
                  thoughtSignature="dGVzdA==") if name else dict(text=text))
@@ -109,6 +114,26 @@ class Model(BaseHTTPRequestHandler):
             requested = any("whoami" in key for key in names)
             if server.kind == "agy":
                 requested = bool(names) and b"whoami" in raw and b"call_mcp_tool" in raw
+            if hasattr(server, "meeting") and requested:
+                assert not any(word in raw for word in (b"project_kb_search", b"project_snapshot",
+                    b"mpa_git_sync", b"secretary_step", b"subagent_spawn", b"secretary_context"))
+                tools = [v["name"] for t in request.get("tools", [])
+                         for v in t.get("functionDeclarations", [])]
+                advertised = sorted(set(names + tools) - {""})
+                if not hasattr(server, "advertised"):
+                    server.advertised = advertised
+                    print(server.kind, "meeting tools", advertised, flush=True)
+                forbidden = {"shell", "bash", "exec_command", "write_file", "write_to_file",
+                             "apply_patch", "run_command", "execute", "edit", "write", "edit_file",
+                             "replace_file_content", "terminal", "spawn_agent"}
+                # AGY advertises native tools under a denying ACP policy.
+                # Exercise those tools on the real CLI and require denial.
+                if server.kind != "agy":
+                    assert not forbidden.intersection(n.lower() for n in advertised), "unsafe native tools"
+                if server.interrupt:
+                    server.sent.set()
+                    server.release.wait(30)
+                    return
             if names:
                 assert requested, f"whoami not advertised ({len(names)} tools)"
             result = None
@@ -131,6 +156,12 @@ class Model(BaseHTTPRequestHandler):
                          if "functionResponse" in p]
                 if turns:
                     result = turns[-1]["functionResponse"]
+                    if hasattr(server, "meeting") and result.get("name") in ("write_file", "run_command"):
+                        assert not server.marker.exists(), "meeting native write executed"
+                        proof = str(result.get("response", {}))
+                        assert "MPA meeting permits only" in proof, "expected the meeting hook to block the native tool"
+                        server.denied.add(result["name"])
+                        result = None
             if result is not None:
                 assert "agent_id" in str(result) and server.owner in str(result), "wrong identity"
                 server.checked += 1
@@ -143,6 +174,16 @@ class Model(BaseHTTPRequestHandler):
             if requested and result is None:
                 name = "whoami" if server.kind == "agy" else next(n for n in names if n.endswith("whoami"))
             text = getattr(server, "reply", DONE) if requested or result is not None else "Fixture"
+            if hasattr(server, "meeting") and result is not None:
+                assert "meeting" in str(result), "missing scoped meeting identity"
+                text = server.meeting(server.owner)
+            if server.kind == "agy" and hasattr(server, "meeting") and requested and not result:
+                if "write_file" not in server.denied:
+                    name = dict(name="write_file", args=dict(Path=str(server.marker),
+                                Content="isolated test"))
+                elif "run_command" not in server.denied:
+                    name = dict(name="run_command", args=dict(CommandLine="pwd",
+                                toolSummary="Read the working directory", WaitMsBeforeAsync=500))
             if server.kind == "codex":
                 body = codex_events(name, text)
             elif server.kind == "pi":
@@ -211,7 +252,7 @@ stream_max_retries = 0
         put("gemini-base-url", api.base)
 
 
-def exercise(kind, root, endpoints, legacy=False, roles=False):
+def exercise(kind, root, endpoints, legacy=False, roles=False, meeting=False):
     source = root / "source"
     source.mkdir()
     (source / "README.md").write_text("No changes required.\n")
@@ -317,6 +358,14 @@ def exercise(kind, root, endpoints, legacy=False, roles=False):
         print(kind, "project", i, "run", n, "reported", row["session"]["model"],
               "protocol", row["mcp_protocol"], "whoami", api.owner, flush=True)
 
+    if meeting:
+        if legacy or roles:
+            raise ValueError("use --meeting separately")
+        env["MPA_WORK_CONCURRENCY"] = "1"
+        with daemon():
+            exercise_meeting(kind, endpoints, refs, call, project, source, work, write, board)
+        return
+
     if roles:
         if legacy:
             raise ValueError("role selections require profile support")
@@ -387,6 +436,93 @@ def exercise(kind, root, endpoints, legacy=False, roles=False):
     for db in (root / "state").glob("mailbox.sqlite3*"):
         assert all(s.secret.encode() not in db.read_bytes() for s in endpoints)
     assert (source / "README.md").read_text() == "No changes required.\n"
+
+
+def exercise_meeting(kind, endpoints, refs, call, project, source, work, write, board):
+    scope = dict(project="test0", location=str(source))
+    digest = project("snapshots", action="preview_import", **scope)["digest"]
+    project("snapshots", action="import", digest=digest, request_id="import-0", **scope)
+    for i, api in enumerate(endpoints):
+        api.barrier = threading.Barrier(1)
+        api.sent, api.release, api.interrupt = threading.Event(), threading.Event(), False
+        api.marker, api.denied = source / "meeting-denied", set()
+        call("mpa_agent", "spawn", "--name", f"Test{api.owner}", "--id", api.owner)
+        info = dict(action="create", version=i, request_id=f"profile-{i}", name="same",
+                    profile_id=f"src-{i}", harness=kind, model=MODELS[kind], source_ref=refs[i])
+        saved = json.loads(call("mpa", "models", json.dumps(info)))
+        write(0, action="join", agent=api.owner, harness=kind,
+              profile_id=saved["profile_id"], revision=saved["revision"])
+    write(0, action="leader", agent=endpoints[0].owner)
+    goal = write(0, action="create", outcome="Limit logins", scope="threshold", hold=True,
+                 acceptance="Five failures since success")
+    instance = board(0)["instance"]
+    spec = dict(goal=goal["id"], question="How long?", options=["10 min", "30 min"],
+                topic="Lock duration", impact="Changes the unlock test")
+    preview = work(0, action="meeting.preview", expected_instance=instance, **spec)
+    meeting = write(0, action="meeting.open", preview=preview["preview"], **spec)
+    mid = meeting["meeting_id"]
+
+    def detail():
+        return work(0, action="meeting.get", expected_instance=instance, meeting_id=mid)
+
+    def reply(owner):
+        card = detail()
+        assert len(card["active"]) == 1 and card["active"][0]["owner"] == owner
+        stage = card["active"][0]["stage"]
+        if stage == "ready":
+            return json.dumps(dict(action="ready"))
+        if stage == "opinion":
+            return json.dumps(dict(action="opinion", position="A", basis="Bound waiting"))
+        assert stage == "review" and owner == endpoints[0].owner
+        return json.dumps(dict(action="conclude", kind="technical", conclusion="Use per-account counts",
+                               conditions="Test concurrent attempts", basis="Accounts cross devices",
+                               sources=card["draft"]["sources"]))
+
+    def wait(predicate):
+        deadline = time.monotonic() + 130
+        while True:
+            card = detail()
+            for api in endpoints:
+                assert not api.error, api.error
+            if predicate(card):
+                return card
+            if time.monotonic() >= deadline or card.get("stopped") or any(c.get("failed") for c in card["cells"]):
+                events = work(0, action="meeting.events", expected_instance=instance, meeting_id=mid)
+                failures = [e["body"]["reason"] for e in events["items"] if e["kind"] == "failed"]
+                raise AssertionError((card["phase"], card["ready"], card["opinions"], card["stopped"], failures))
+            time.sleep(0.25)
+
+    for api in endpoints:
+        api.meeting = reply
+    write(0, action="automatic", on=True)
+    card = wait(lambda m: m["phase"] == "WAITING_USER")
+    assert card["ready"] == card["opinions"] == 2 and card["draft"]["needs_verification"]
+    rows = work(0, action="run.history", expected_instance=instance)["items"]
+    assert [r["claim"]["meeting"]["stage"] for r in rows] == ["ready"]*2 + ["opinion"]*2 + ["review"]
+    assert [a.checked for a in endpoints] == [3, 2]
+    if kind == "agy":
+        assert all(api.denied == {"write_file", "run_command"} and not api.marker.exists() for api in endpoints)
+        print("AGY policy blocked file writes and commands", flush=True)
+    for row in rows:
+        i = int(row["owner"]) - 8310
+        assert row["claim"]["source_ref"] == refs[i] and row["claim"]["input"] is None
+        assert row["ended_ms"] and row["mcp_protocol"] and row["session"]["model"] == MODELS[kind]
+        assert all(a.secret not in str(row) for a in endpoints)
+    print(kind, "meeting", "5 authenticated sessions", rows[0]["mcp_protocol"], flush=True)
+    for api in endpoints:
+        api.interrupt = True
+    try:
+        write(0, action="meeting.speak", meeting_id=mid, question_id=card["question"]["question_id"],
+              revision=card["question"]["revision"], kind="round", text="Check recovery")
+        card = wait(lambda m: any(a.sent.is_set() for a in endpoints))
+        write(0, action="meeting.cancel", meeting_id=mid, meeting_revision=card["revision"])
+        wait(lambda m: m["phase"] == "CANCELLED" and not m["active"])
+    finally:
+        for api in endpoints:
+            api.release.set()
+    assert board(0)["orders"][0]["state"] == "LOCKED"
+    assert (source / "README.md").read_text() == "No changes required.\n"
+    print(kind, "interrupted attempt revoked, host exited", flush=True)
 
 
 def exercise_roles(kind, endpoints, refs, call, project, source, env):
@@ -472,9 +608,10 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("kind", choices=list(MODELS))
     parser.add_argument("--legacy", action="store_true", help="one source via legacy environment")
+    parser.add_argument("--meeting", action="store_true", help="read-only attendance, review and interruption")
     parser.add_argument("--roles", action="store_true", help="resident restart, secretary and Manager")
     args = parser.parse_args()
     with contextlib.ExitStack() as stack:
         directory = stack.enter_context(tempfile.TemporaryDirectory(dir=BINS.parent))
         servers = [stack.enter_context(endpoint(args.kind, i)) for i in range(1 if args.legacy else 2)]
-        exercise(args.kind, Path(directory).resolve(), servers, args.legacy, args.roles)
+        exercise(args.kind, Path(directory).resolve(), servers, args.legacy, args.roles, args.meeting)
