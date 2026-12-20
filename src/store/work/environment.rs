@@ -135,7 +135,7 @@ pub(super) fn observations(db: &Connection, p: &ProjectRecord, board: &Board) ->
 impl Seat {
     pub(super) fn native(harness: &str, model: Option<String>) -> Self {
         Self {
-            harness: harness.to_ascii_lowercase(),
+            harness: harness.trim().to_ascii_lowercase(),
             model,
             profile: None,
             source_ref: None,

@@ -346,10 +346,10 @@ impl ControlPlaneHandle {
                 version: status["version"].as_i64(),
             })
             .await?;
-        if selected["harness"] != profile.harness || selected["model"] != json!(profile.model) {
+        let harness = HarnessKind::parse(&profile.harness).map_err(ControlError::Invalid)?;
+        if selected["harness"] != harness.as_str() || selected["model"] != json!(profile.model) {
             return Err(invalid("secretary_policy_changed"));
         }
-        let harness = HarnessKind::parse(&profile.harness).map_err(ControlError::Invalid)?;
         let agent = match role {
             ServiceRole::Secretary => field(status, "agent_id")?,
             ServiceRole::Manager => field(&context["context"], "author")?,

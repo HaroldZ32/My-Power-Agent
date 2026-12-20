@@ -127,7 +127,8 @@ impl Service {
         for m in &policy.team {
             if m.profile_id.is_some() || m.revision.is_some() {
                 let selected = models::Binding::from_request(&json!(m))?.resolve(tx)?;
-                if m.model.is_some() || m.inherit || m.harness != selected.harness {
+                if m.model.is_some() || m.inherit || models::harness(&json!(m))? != selected.harness
+                {
                     return invalid("ambiguous_model_setting");
                 }
             }

@@ -2282,7 +2282,7 @@ for line in sys.stdin:
     let secretary = |r: Value| cli(MPA_PROJECT_BIN, &["secretary", &r.to_string()]);
     secretary(json!({"action":"configure","version":0,"policy":{
         "roots":{"app":root},"team":[{"agent":"17","harness":"pi"}],
-        "allow":["team","create"],"secretary":{"harness":"codex","model":"fixture"}}}));
+        "allow":["team","create"],"secretary":{"harness":" CoDeX ","model":"fixture"}}}));
     assert_eq!(
         secretary(json!({"action":"send","request_id":"team","text":"接管 app"}))["status"],
         "done"

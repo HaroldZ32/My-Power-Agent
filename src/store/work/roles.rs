@@ -84,8 +84,9 @@ pub(in crate::store) fn sync_switch(
         .ok_or_else(|| Error::Conflict("agent_not_hired".into()))?;
     let uid = knowledge::uid(db, project)?;
     if let Some(old) = &agent.harness {
-        if !preferences(db, &uid, &agent.id)?.contains_key(old) {
-            remember(db, &uid, &agent.id, &Seat::native(old, agent.model.clone()))?;
+        let seat = Seat::native(old, agent.model.clone());
+        if !preferences(db, &uid, &agent.id)?.contains_key(&seat.harness) {
+            remember(db, &uid, &agent.id, &seat)?;
         }
     }
     if explicit {
@@ -110,8 +111,9 @@ pub(super) fn sync_service(
 ) -> Result<()> {
     if let Some(old) = old {
         let slots = preferences(db, "", role)?;
-        if !slots.contains_key(&old.harness) {
-            remember(db, "", role, &service_profile(old)?)?;
+        let prior = service_profile(old)?;
+        if !slots.contains_key(&prior.harness) {
+            remember(db, "", role, &prior)?;
         }
     }
     if let Some(profile) = profile {
@@ -208,11 +210,12 @@ fn resident(
     member: &ProjectMemberRecord,
 ) -> Result<(Seat, BTreeMap<String, Seat>)> {
     let mut slots = preferences(db, uid, &member.agent_id)?;
+    let current = Seat::native(&member.harness, member.model.clone());
     let old = slots
-        .entry(member.harness.clone())
-        .or_insert_with(|| Seat::native(&member.harness, member.model.clone()))
+        .entry(current.harness.clone())
+        .or_insert_with(|| current.clone())
         .clone();
-    if old.harness != member.harness || old.model != member.model {
+    if old.harness != current.harness || old.model != current.model {
         return conflict("profile_binding_mismatch");
     }
     Ok((old, slots))
