@@ -211,7 +211,9 @@ pub(crate) async fn discover(
         if view["instance"].as_str() != r.instance.as_deref() {
             return Err(ControlError::Conflict("stale_project_instance".into()));
         }
-        if view.get("project_version").is_some() {
+        // Residents use their own launcher even when the same project
+        // also has snapshot-backed on-demand work. Still pin the instance.
+        if r.scene.as_deref() != Some("resident") && view["project_version"].is_object() {
             r.scene = Some("snapshot".into());
             r.validate()?;
         }
