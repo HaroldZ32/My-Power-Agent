@@ -103,7 +103,7 @@ function readPackageVersion() {
   } catch {
     // Fall back to default version when bundled without package.json.
   }
-  return "0.2.0";
+  return "0.2.1";
 }
 
 export const EXTENSION_VERSION = readPackageVersion();
