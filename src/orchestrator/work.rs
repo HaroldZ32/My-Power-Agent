@@ -554,7 +554,10 @@ impl ControlPlaneHandle {
 
     pub async fn scoped_run_call(&self, agent: &str, token: &[u8; 32], r: &Value) -> Option<Value> {
         let tokens = self.run_tokens.read().await;
-        let job = tokens.get(token)?;
+        let Some(job) = tokens.get(token) else {
+            drop(tokens);
+            return self.scoped_meeting_call(agent, token, r).await;
+        };
         if job["owner"] != agent {
             return None;
         }

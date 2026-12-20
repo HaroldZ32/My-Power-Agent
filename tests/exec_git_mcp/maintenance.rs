@@ -276,3 +276,57 @@ fn interrupted_drain_stays_locked_and_a_partial_release_is_retryable() {
 
 #[path = "handover.rs"]
 mod handover;
+
+#[test]
+fn pause_preserves_scoped_authentication_for_claimed_meeting_runs_only() {
+    let p = TestProject::new();
+    let started = p.ws.root.join("attending");
+    let release = p.ws.root.join("finish");
+    let custom = format!(
+        r#"
+    if os.environ.get("MPA_PROJECT_ROLE")!="meeting":
+        return dict(action="meeting.open",topic="Login",question="Duration?",impact="Lock",options=["10 min","30 min"])
+    import time
+    Path({started:?}).touch()
+    for _ in range(500):
+        if Path({release:?}).exists():break
+        time.sleep(.05)
+    else: raise RuntimeError("expected maintenance")
+    assert call("whoami")["role"]=="meeting"
+    for op in ("project_info","secretary_context","memory_add","send"):
+        assert call(op)["error"]=="service_operation_denied"
+    return dict(action="ready")
+"#
+    );
+    let (before, _) = HOST.split_once("def assignment():").unwrap();
+    let tail = HOST.rfind("for line in sys.stdin:").unwrap();
+    fs::write(
+        p.ws.root.join("stub-bin/codex"),
+        format!("{before}def assignment():\n{custom}\n{}", &HOST[tail..]),
+    )
+    .unwrap();
+    let mut daemon = p.start();
+    p.init("先开会，确认锁定时长");
+    wait(|| started.exists());
+    let mut request = doctor(&p, &["--pause"]).spawn().unwrap();
+    wait(|| p.ws.state_dir().join(".mpa-maintenance").exists());
+    assert!(request.try_wait().unwrap().is_none());
+    fs::write(release, "").unwrap();
+    wait(|| request.try_wait().unwrap().is_some());
+    let paused = report(request.wait_with_output().unwrap());
+    assert_eq!(paused["maintenance"]["phase"], "paused");
+    assert!(daemon.child.take().unwrap().wait().unwrap().success());
+    let db = p.db();
+    let count = |sql| db.query_row(sql, [], |row| row.get::<_, i64>(0)).unwrap();
+    let runs = count("SELECT count(*) FROM meeting_runs");
+    assert!((1..=2).contains(&runs));
+    assert_eq!(
+        count("SELECT count(*) FROM meeting_events WHERE kind='ready'"),
+        runs
+    );
+    assert_eq!(count("SELECT count(*) FROM meeting_runs WHERE stage='ready' AND json_extract(receipt,'$.state')='recorded'"), runs);
+    assert_eq!(
+        count("SELECT count(*) FROM work_runs WHERE ended_ms IS NULL"),
+        0
+    );
+}

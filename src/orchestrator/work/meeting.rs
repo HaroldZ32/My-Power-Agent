@@ -141,7 +141,7 @@ impl ControlPlaneHandle {
         let harness = HarnessKind::parse(seat["harness"].as_str().ok_or("invalid_host")?)
             .map_err(|_| "invalid_host")?;
         let (nonce, token, lease) = self
-            .services
+            .meeting_services
             .meeting(owner, harness, run, lifetime)
             .map_err(|_| "session_unavailable")?;
         let empty = base.join("empty");
