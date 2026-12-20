@@ -488,7 +488,8 @@ impl Board {
                 "runtime.batch.v1",
                 "models.v1",
                 "meetings.v1",
-                "staffing.requests.v1"
+                "staffing.requests.v1",
+                "meetings.receipts.v1"
             ]);
             view["preferences"] = json!(self.preferences);
             view["runtime_errors"] = json!(self.runtime_errors);

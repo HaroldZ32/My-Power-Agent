@@ -9,6 +9,7 @@ pub(in crate::store::work) use continuity::message as staffing_message;
 mod cards;
 mod staffing;
 pub(in crate::store) use staffing::initialize_staffing;
+pub(in crate::store::work) use cards::Activity;
 mod conversation;
 mod events;
 pub(super) mod followups;
