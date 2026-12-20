@@ -158,6 +158,7 @@ fn check_is_read_only_and_offline_upgrade_never_recovers_runs() {
     assert_eq!(report["counts"]["pending_proposals"], 1);
     assert_eq!(report["counts"]["unfinished_runs"], 1);
     assert_eq!(report["counts"]["open_issues"], 1);
+    assert_eq!(report["counts"]["staffing_steps"], 0);
     for _ in 0..2 {
         let new = f.report("storage-migrate");
         assert_eq!(new["counts"], report["counts"]);
