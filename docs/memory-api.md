@@ -126,7 +126,7 @@ to `POST /api/v1/config/test`.
   stay out of diagnostics. A 401 calls for checking the key, 403 the
   access scope and 429 the rate limit. Retry explicitly after an error.
   Probes accept up to 4 MiB and use the smaller of the target timeout
-  and 30 seconds. The client allows another five seconds for transport.
+  and 30 seconds. The client allows another five seconds for transport. With older services that run tests sequentially, the client allows up to 635 seconds for the combined request, covering their three maximum timeouts and transport.
 - `target: "enabled"` tests enabled services concurrently. Omitting the
   target or using `"both"` retains the legacy LLM and optional embedding
   selection. Rerank is never added to that request. Probe traffic does

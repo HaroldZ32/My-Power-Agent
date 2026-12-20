@@ -33,6 +33,10 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 use std::time::{Duration, Instant};
 use tokio::net::UnixStream;
 use tower::ServiceExt;
@@ -108,6 +112,7 @@ enum Transport {
 #[derive(Clone)]
 pub struct AdminClient {
     transport: Transport,
+    concurrent_probes: Arc<AtomicBool>,
 }
 
 impl AdminClient {
@@ -130,6 +135,7 @@ impl AdminClient {
             .build()
             .map_err(|err| err.to_string())?;
         Ok(Self {
+            concurrent_probes: Default::default(),
             transport: Transport::Http {
                 base_url,
                 token: token.filter(|t| !t.trim().is_empty()),
@@ -141,6 +147,7 @@ impl AdminClient {
 
     pub fn connect_unix(socket_path: PathBuf) -> Self {
         Self {
+            concurrent_probes: Default::default(),
             transport: Transport::Unix { socket_path },
         }
     }
@@ -296,6 +303,7 @@ impl AdminClient {
         .map_err(|e| e.to_string())?;
         let router = build_router(memory, "standalone", None);
         Ok(Self {
+            concurrent_probes: Default::default(),
             transport: Transport::Standalone {
                 router,
                 _storage: std::sync::Arc::new(storage),
@@ -333,6 +341,9 @@ impl AdminClient {
                 let mut builder = client.request(req_method, &url);
                 if matches!(path, "/api/v1/director" | "/api/v1/conversation") {
                     builder = builder.timeout(Duration::from_secs(150));
+                } else if path == "/api/v1/config/test" {
+                    // Do not let reqwest's general 60s limit pre-empt a legacy batch.
+                    builder = builder.timeout(Self::LEGACY_TEST_BUDGET);
                 }
                 if let Some(tok) = token {
                     builder = builder.bearer_auth(tok);
@@ -489,7 +500,7 @@ impl AdminClient {
         let val = self
             .request_json(Method::GET, "/api/v1/config", None)
             .await?;
-        parse_value(val["config"].clone())
+        self.read_masked_config(val)
     }
 
     pub async fn update_config(
@@ -500,7 +511,30 @@ impl AdminClient {
         let val = self
             .request_json(Method::PUT, "/api/v1/config", Some(body))
             .await?;
-        parse_value(val["config"].clone())
+        self.read_masked_config(val)
+    }
+
+    // The older endpoint runs LLM (up to 300s), embedding (300s) and
+    // rerank (30s) serially. Unknown peers get the same bounded allowance.
+    const LEGACY_TEST_BUDGET: Duration = Duration::from_secs(300 + 300 + 30 + 5);
+
+    fn read_masked_config(&self, value: Value) -> Result<MaskedMemoryConfig, String> {
+        let cfg: MaskedMemoryConfig = parse_value(value["config"].clone())?;
+        self.concurrent_probes.store(
+            cfg.capabilities
+                .iter()
+                .any(|cap| cap == "single_model_probe"),
+            Ordering::Relaxed,
+        );
+        Ok(cfg)
+    }
+
+    fn probe_budget(&self, path: &str) -> Duration {
+        if path == "/api/v1/config/test" && !self.concurrent_probes.load(Ordering::Relaxed) {
+            Self::LEGACY_TEST_BUDGET
+        } else {
+            Duration::from_millis(PROBE_TIMEOUT_MS + 5000)
+        }
     }
 
     async fn probe<T: DeserializeOwned>(
@@ -511,7 +545,7 @@ impl AdminClient {
         let body = serde_json::to_value(req).map_err(|_| "Invalid model draft")?;
         // Leave transport headroom beyond the concurrent per-target server budget.
         let response = tokio::time::timeout(
-            Duration::from_millis(PROBE_TIMEOUT_MS + 5000),
+            self.probe_budget(path),
             self.request_json(Method::POST, path, Some(body)),
         )
         .await
@@ -1517,4 +1551,27 @@ fn url_encode(raw: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod probe_tests {
+    use super::*;
+    #[test]
+    fn probe_deadline_tracks_capability_across_reloads_and_clones() {
+        let client = AdminClient::connect_unix("unused".into());
+        let worker = client.clone();
+        let test = "/api/v1/config/test";
+        let list = "/api/v1/config/models";
+        assert_eq!(worker.probe_budget(test), Duration::from_secs(635));
+        let mut cfg = json!({"config":crate::memory::config::MemoryConfig::default().masked(None)});
+        client.read_masked_config(cfg.clone()).unwrap();
+        assert_eq!(worker.probe_budget(test), Duration::from_secs(35));
+        cfg["config"]
+            .as_object_mut()
+            .unwrap()
+            .remove("capabilities");
+        client.read_masked_config(cfg).unwrap();
+        assert_eq!(worker.probe_budget(test), Duration::from_secs(635));
+        assert_eq!(worker.probe_budget(list), Duration::from_secs(35));
+    }
 }
