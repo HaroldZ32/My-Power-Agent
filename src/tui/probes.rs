@@ -1,5 +1,6 @@
 //! A slot owns the outstanding requests for exactly one draft. Dropping its
 //! JoinSets aborts requests and discards already completed but unread replies.
+use super::model_picker::{MenuEvent, ModelMenu, OptionRow};
 use super::*;
 use crate::memory::config::ApiOperation;
 use crate::memory::llm::{ModelCandidate, ModelDiscovery};
@@ -41,6 +42,9 @@ impl Target {
 }
 
 impl ConfigField {
+    pub(super) fn is_model(self) -> bool {
+        self.target().is_some_and(|t| t.model() == self)
+    }
     pub(super) fn target(self) -> Option<Target> {
         use ConfigField::*;
         Some(match self {
@@ -209,6 +213,10 @@ struct Slot {
     test: JoinSet<Result<ConfigTestResponse, String>>,
     list: JoinSet<Result<ModelDiscovery, String>>,
     candidates: Vec<ModelCandidate>,
+    listed: bool,
+    list_error: bool,
+    truncated: bool,
+    recent: Vec<(String, String)>,
     note: String,
     feedback: String,
     passed: Option<bool>,
@@ -224,6 +232,10 @@ impl Slot {
         if endpoint {
             self.list = JoinSet::new();
             self.candidates.clear();
+            self.recent.clear();
+            self.listed = false;
+            self.list_error = false;
+            self.truncated = false;
             self.note.clear();
         }
     }
@@ -240,6 +252,12 @@ impl Slot {
             t / 60 % 60,
             t % 60
         );
+        if row.ok && !legacy && !row.model.is_empty() {
+            self.recent.retain(|(id, _)| id != &row.model);
+            self.recent
+                .insert(0, (row.model.clone(), self.tested.clone()));
+            self.recent.truncate(8);
+        }
         // Older daemons include generated text or provider response bodies.
         self.feedback = if legacy {
             "Legacy service. Upgrade for safe diagnostics.".into()
@@ -249,8 +267,14 @@ impl Slot {
     }
     fn poll(&mut self, target: Target) {
         if let Some(done) = self.list.try_join_next() {
+            self.listed = true;
+            self.list_error = true;
+            self.truncated = false;
+            self.candidates.clear();
             self.note = match done {
-                Ok(Ok(out)) if out.target == target.key() => {
+                Ok(Ok(out)) if out.target == target.key() && out.ok => {
+                    self.list_error = false;
+                    self.truncated = out.truncated;
                     self.candidates = out.models;
                     out.error.unwrap_or_else(|| {
                         format!(
@@ -260,7 +284,10 @@ impl Slot {
                         )
                     })
                 }
-                _ => "List unavailable. Enter the model manually.".into(),
+                Ok(Ok(out)) if out.target == target.key() => out
+                    .error
+                    .unwrap_or_else(|| "List unavailable. Use e for a manual ID.".into()),
+                _ => "List unavailable. Use e for a manual ID.".into(),
             };
         }
         if let Some(done) = self.test.try_join_next() {
@@ -320,48 +347,83 @@ impl Probes {
 
 pub(super) struct Picker {
     target: Target,
-    query: String,
-    selected: usize,
+    menu: ModelMenu,
 }
 
 impl Picker {
-    fn rows<'a>(&self, probes: &'a Probes) -> Vec<&'a ModelCandidate> {
-        let query = self.query.to_lowercase();
-        probes.slots[self.target as usize]
-            .candidates
+    pub(super) fn paste(&mut self, value: &str) {
+        self.menu.paste(value);
+    }
+    fn rows(&self, app: &App) -> Vec<OptionRow> {
+        let slot = &app.probes.slots[self.target as usize];
+        let current = app.config_form.editable_value(self.target.model());
+        slot.candidates
             .iter()
-            .filter(|m| m.id.to_lowercase().contains(&query))
+            .map(|item| {
+                let compatible = (!item.capabilities.is_empty())
+                    .then(|| item.capabilities.iter().any(|cap| cap == self.target.key()));
+                OptionRow {
+                    key: item.id.clone(),
+                    label: item.id.clone(),
+                    provider: item
+                        .id
+                        .split_once('/')
+                        .map_or("", |(provider, _)| provider)
+                        .into(),
+                    current: item.id == current,
+                    compatible,
+                    detail: item.capabilities.join(", "),
+                    recent: slot
+                        .recent
+                        .iter()
+                        .find(|(model, _)| model == &item.id)
+                        .map(|(_, time)| time.clone()),
+                }
+            })
             .collect()
     }
-    pub(super) fn draw(&self, probes: &Probes, frame: &mut Frame<'_>) {
-        let area = centered_rect(90, 75, frame.area());
-        frame.render_widget(Clear, area);
-        let rows = self.rows(probes);
-        let items = rows.iter().map(|r| {
-            ListItem::new(format!(
-                "{}  {}",
-                r.id,
-                if r.capabilities.is_empty() {
-                    "unknown".into()
-                } else {
-                    r.capabilities.join(", ")
-                }
-            ))
-        });
-        let mut selection = ListState::default().with_selected(Some(self.selected));
-        let view = List::new(items)
-            .block(
-                Block::bordered()
-                    .title(format!(
-                        " {} candidates · search {}_ ",
-                        self.target.key(),
-                        self.query
-                    ))
-                    .title_bottom(" ↑↓ Select | Enter Apply to draft | Esc Close "),
-            )
-            .highlight_style(Style::default().bg(Color::DarkGray))
-            .highlight_symbol("› ");
-        frame.render_stateful_widget(view, area, &mut selection);
+
+    pub(super) fn draw(&self, app: &App, frame: &mut Frame<'_>) {
+        let slot = &app.probes.slots[self.target as usize];
+        let status = if !slot.list.is_empty() {
+            if app.zh {
+                "正在加载候选…"
+            } else {
+                "Loading…"
+            }
+        } else if slot.list_error {
+            &slot.note
+        } else if !slot.listed && app.probes.auto_off {
+            if app.zh {
+                "自动发现已关闭"
+            } else {
+                "Auto discovery off"
+            }
+        } else if slot.truncated {
+            if app.zh {
+                "仅显示部分候选"
+            } else {
+                "Partial list"
+            }
+        } else if slot.candidates.is_empty() {
+            if app.zh {
+                "空列表，按 d 刷新或 e 手填"
+            } else {
+                "Empty list · d Refresh or e Edit"
+            }
+        } else if app.zh {
+            "只更新草稿，按 s 保存"
+        } else {
+            "Draft only · s saves settings"
+        };
+        let f = &app.config_form;
+        let source = match self.target {
+            Llm => format!("LLM {} · {:?}", f.llm_provider, f.llm_protocol),
+            Embedding => format!("Embedding {}", f.emb_provider),
+            Rerank => "Rerank".into(),
+        };
+        self.menu
+            .draw(frame, &self.rows(app), &source, status, app.zh);
     }
 }
 
@@ -384,6 +446,89 @@ impl App {
         }
     }
 
+    pub(super) fn open_picker(&mut self, target: Target) {
+        if !self.supports("model_discovery") {
+            self.manual_model(target);
+            return;
+        }
+        self.picker = Some(Picker {
+            target,
+            menu: ModelMenu::default(),
+        });
+        let slot = &mut self.probes.slots[target as usize];
+        if !slot.listed && !self.probes.auto_off {
+            if self.config_form.ready_to_list(target) {
+                self.refresh_models(target, true);
+            } else {
+                slot.list_error = true;
+                slot.note = if self.zh {
+                    "请先核对地址和密钥"
+                } else {
+                    "Check endpoint and API key"
+                }
+                .into();
+            }
+        }
+    }
+
+    fn manual_model(&mut self, target: Target) {
+        let field = target.model();
+        self.modal = Some(InputModal::EditConfigField {
+            field,
+            buffer: self.config_form.editable_value(field),
+            reveal_secret: false,
+        });
+    }
+
+    pub(super) fn model_line(
+        &self,
+        field: ConfigField,
+        value: String,
+        width: u16,
+    ) -> ListItem<'static> {
+        let target = field.target().unwrap();
+        let slot = &self.probes.slots[target as usize];
+        let badge = if !self.supports("model_discovery") {
+            "e".into()
+        } else if !slot.list.is_empty() {
+            "…".into()
+        } else if slot.list_error {
+            if self.zh { "错误" } else { "error" }.into()
+        } else if slot.listed {
+            format!(
+                "{}{}",
+                slot.candidates.len(),
+                if slot.truncated { "+" } else { "" }
+            )
+        } else if self.probes.auto_off {
+            "d".into()
+        } else {
+            "↵".into()
+        };
+        let label = if width < 46 && self.zh {
+            format!("{} 模型", target.key())
+        } else {
+            field.label().to_owned()
+        };
+        let label = if width >= 46 {
+            format!("{label:<24}")
+        } else {
+            format!("{label} ")
+        };
+        ListItem::new(Line::from(vec![
+            Span::styled(label, Style::default().fg(Color::Cyan)),
+            Span::styled(
+                format!("[{badge}] "),
+                Style::default().fg(if slot.list_error {
+                    Color::LightRed
+                } else {
+                    Color::Yellow
+                }),
+            ),
+            Span::raw(value),
+        ]))
+    }
+
     fn refresh_models(&mut self, target: Target, auto: bool) {
         if !self.supports("model_discovery") {
             self.set_status(
@@ -400,10 +545,12 @@ impl App {
             Ok(v) => v,
             Err(e) => {
                 slot.note = e;
+                slot.list_error = true;
                 return;
             }
         };
         let client = self.client.clone();
+        slot.list_error = false;
         slot.note = "Loading model list…".into();
         slot.list.spawn(async move {
             if auto {
@@ -521,53 +668,64 @@ impl App {
                 match key {
                     KeyCode::Char('T') => self.probe_models(Some(target)),
                     KeyCode::Char('d') => self.refresh_models(target, false),
-                    KeyCode::Char('/') => {
-                        if self.probes.slots[target as usize].candidates.is_empty() {
-                            self.set_status(
-                                "No candidates. Use d to refresh or Enter on Model to type an ID.",
-                                false,
-                            );
-                        } else {
-                            self.picker = Some(Picker {
-                                target,
-                                query: String::new(),
-                                selected: 0,
-                            });
-                        }
-                    }
+                    KeyCode::Char('/') => self.open_picker(target),
                     _ => {}
                 }
             }
         }
     }
 
-    pub(super) fn picker_key(&mut self, key: KeyCode) {
+    fn cancel_picker(&mut self, target: Target) {
+        let slot = &mut self.probes.slots[target as usize];
+        if !slot.list.is_empty() {
+            slot.list = JoinSet::new();
+            slot.note = "List cancelled.".into();
+        }
+        if !slot.test.is_empty() {
+            slot.test = JoinSet::new();
+            slot.feedback = "Test cancelled.".into();
+        }
+        self.probes.legacy = JoinSet::new();
+    }
+
+    pub(super) fn picker_key(&mut self, key: KeyEvent) {
         let Some(mut picker) = self.picker.take() else {
             return;
         };
-        match key {
-            KeyCode::Esc => return,
-            KeyCode::Up => picker.selected = picker.selected.saturating_sub(1),
-            KeyCode::Down => {
-                picker.selected =
-                    (picker.selected + 1).min(picker.rows(&self.probes).len().saturating_sub(1))
+        let target = picker.target;
+        let rows = picker.rows(self);
+        let loading = !self.probes.slots[target as usize].list.is_empty();
+        if loading && key.modifiers.is_empty() && matches!(key.code, KeyCode::Char('d' | 'e')) {
+            if let KeyCode::Char(c) = key.code {
+                picker.menu.paste(&c.to_string());
             }
-            KeyCode::Char(c) => {
-                picker.query.push(c);
-                picker.selected = 0;
+            self.picker = Some(picker);
+            return;
+        }
+        match picker.menu.key(key, &rows) {
+            MenuEvent::Cancel => {
+                self.cancel_picker(target);
+                return;
             }
-            KeyCode::Backspace => {
-                picker.query.pop();
-                picker.selected = 0;
+            MenuEvent::Manual => {
+                self.cancel_picker(target);
+                self.manual_model(target);
+                return;
             }
-            KeyCode::Enter => {
-                if let Some(row) = picker.rows(&self.probes).get(picker.selected) {
-                    let field = picker.target.model();
-                    self.config_form.set_value(field, row.id.clone());
-                    self.draft_changed(field);
-                    self.set_status("Draft changed. T tests this model. Press s to save.", false);
-                    return;
-                }
+            MenuEvent::Refresh => self.refresh_models(target, false),
+            MenuEvent::Pick(index) if !loading => {
+                let field = target.model();
+                self.config_form.set_value(field, rows[index].key.clone());
+                self.draft_changed(field);
+                self.set_status(
+                    if self.zh {
+                        "已写入草稿，T 测试当前模型，s 保存。"
+                    } else {
+                        "Draft changed. T tests this model. Press s to save."
+                    },
+                    false,
+                );
+                return;
             }
             _ => {}
         }
@@ -641,7 +799,7 @@ impl App {
                 );
             }
         }
-        lines.extend([Line::from(""),Line::from("Enter edits a field. p cycles presets. x clears a key. s saves all settings."),
+        lines.extend([Line::from(""),Line::from("Enter picks models. e edits. p cycles presets. x clears a key. s saves all settings."),
             Line::from("Discovery lists candidates. Tests send samples only. Work models can receive order text and private results.")]);
         frame.render_widget(
             Paragraph::new(lines)
@@ -770,6 +928,140 @@ mod tests {
         .unwrap()
     }
 
+    async fn press(app: &mut App, code: KeyCode) {
+        app.handle_key(KeyEvent::new(code, KeyModifiers::NONE))
+            .await;
+    }
+
+    #[tokio::test]
+    async fn enter_on_each_blank_model_opens_an_isolated_picker_then_saves_only_explicit_choices() {
+        let temp = tempfile::tempdir().unwrap();
+        let client =
+            AdminClient::connect_auto(&temp.path().join("state"), Some(temp.path().join("memory")))
+                .await
+                .unwrap();
+        let mut app = App::init(client.clone()).await.unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let lists = calls.clone();
+        let api=Router::new().route("/models",get(move||async move{
+            lists.fetch_add(1,Ordering::SeqCst);
+            Json(json!({"data":[{"id":"first","capabilities":["llm"]},{"id":"second"},{"id":"second"}]}))
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, api).await.unwrap() });
+        let before = client.get_config().await.unwrap();
+        for (i, (target, base)) in [
+            (Llm, ConfigField::LlmBaseUrl),
+            (Embedding, ConfigField::EmbBaseUrl),
+            (Rerank, ConfigField::RankBaseUrl),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let field = target.model();
+            app.config_idx = ConfigField::ALL.iter().position(|f| *f == field).unwrap();
+            app.config_form.set_value(base, url.clone());
+            app.config_form.set_value(field, String::new());
+            let enabled = target.enabled(&app.config_form);
+            press(&mut app, KeyCode::Enter).await;
+            assert!(
+                app.picker.is_some() && app.modal.is_none(),
+                "{}",
+                target.key()
+            );
+            wait(&mut app, |p| p.slots[target as usize].list.is_empty()).await;
+            assert_eq!(calls.load(Ordering::SeqCst), i + 1);
+            assert_eq!(app.probes.slots[target as usize].candidates.len(), 2);
+            assert_eq!(app.config_form.editable_value(field), "");
+            press(&mut app, KeyCode::Esc).await;
+            assert!(app.picker.is_none());
+            assert_eq!(app.config_form.editable_value(field), "");
+            press(&mut app, KeyCode::Enter).await;
+            for c in "SeC".chars() {
+                press(&mut app, KeyCode::Char(c)).await;
+            }
+            press(&mut app, KeyCode::Enter).await;
+            assert_eq!(app.config_form.editable_value(field), "second");
+            assert_eq!(target.enabled(&app.config_form), enabled);
+            press(&mut app, KeyCode::Char('e')).await;
+            assert!(app.modal.is_some() && app.picker.is_none());
+            press(&mut app, KeyCode::Esc).await;
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        assert_eq!(
+            client.get_config().await.unwrap().llm.model,
+            before.llm.model
+        );
+        press(&mut app, KeyCode::Char('s')).await;
+        assert!(!app.status_is_error, "{}", app.status_line);
+        app.refresh_all().await;
+        for t in Target::ALL {
+            assert_eq!(app.config_form.editable_value(t.model()), "second");
+        }
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn disabled_auto_discovery_and_cancel_leave_no_stale_result() {
+        let temp = tempfile::tempdir().unwrap();
+        let client =
+            AdminClient::connect_auto(&temp.path().join("state"), Some(temp.path().join("memory")))
+                .await
+                .unwrap();
+        let mut app = App::init(client).await.unwrap();
+        app.config_idx = ConfigField::ALL
+            .iter()
+            .position(|f| *f == Llm.model())
+            .unwrap();
+        app.probes.auto_off = true;
+        let before = app.config_form.llm_model.clone();
+        for zh in [true, false] {
+            app.zh = zh;
+            let mut t = Terminal::new(TestBackend::new(32, 12)).unwrap();
+            let mut screen = |app: &App| {
+                t.draw(|f| app.draw(f))
+                    .unwrap()
+                    .buffer
+                    .content
+                    .iter()
+                    .map(|c| c.symbol())
+                    .collect::<String>()
+                    .replace(' ', "")
+            };
+            let original = screen(&app);
+            assert!(
+                original.contains(if zh { "手填" } else { "eEdit" }),
+                "{original}"
+            );
+            press(&mut app, KeyCode::Enter).await;
+            assert!(app.probes.slots[0].list.is_empty());
+            let opened = screen(&app);
+            assert!(
+                opened.contains(if zh {
+                    "自动发现已关闭"
+                } else {
+                    "Autodiscoveryoff"
+                }),
+                "{opened}"
+            );
+            assert!(opened.contains("Esc"));
+            // A completed worker that hasn't been polled must also be discarded.
+            let slot = &mut app.probes.slots[0];
+            slot.list.spawn(async { Err("stale".into()) });
+            slot.test.spawn(async { Err("stale".into()) });
+            tokio::task::yield_now().await;
+            press(&mut app, KeyCode::Esc).await;
+            app.probes.poll();
+            let slot = &app.probes.slots[0];
+            assert!(!slot.listed && slot.list.is_empty() && slot.test.is_empty());
+            assert_eq!(app.config_form.llm_model, before);
+        }
+        app.config_form.capabilities.clear();
+        press(&mut app, KeyCode::Enter).await;
+        assert!(app.modal.is_some() && app.picker.is_none());
+    }
+
     #[tokio::test]
     async fn standalone_picker_cancels_stale_requests_and_retains_other_results() {
         let temp = tempfile::tempdir().unwrap();
@@ -803,8 +1095,8 @@ mod tests {
         wait(&mut app, |s| !s.slots[2].candidates.is_empty()).await;
         assert_eq!(count.load(Ordering::SeqCst), 1);
         app.probe_key(KeyCode::Char('/'), ConfigField::RankModel);
-        app.picker_key(KeyCode::Char('W'));
-        app.picker_key(KeyCode::Enter);
+        press(&mut app, KeyCode::Char('W')).await;
+        press(&mut app, KeyCode::Enter).await;
         assert_eq!(app.config_form.rank_model, "two");
         assert_eq!(app.probes.slots[2].passed, None);
         app.probe_key(KeyCode::Char('a'), ConfigField::RankModel);

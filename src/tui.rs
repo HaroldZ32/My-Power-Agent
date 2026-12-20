@@ -27,6 +27,7 @@ use std::io;
 use std::path::PathBuf;
 use std::time::Duration;
 
+pub mod model_picker;
 mod probes;
 use probes::{Picker, Probes, Target};
 
@@ -902,6 +903,7 @@ struct App {
     config_idx: usize,
     probes: Probes,
     picker: Option<Picker>,
+    zh: bool,
 
     agents: Vec<AgentStats>,
     agent_idx: usize,
@@ -944,6 +946,7 @@ impl App {
             config_idx: 0,
             probes:Default::default(),
             picker:None,
+            zh:false,
             agents,
             agent_idx: 0,
             mem_focus_right: false,
@@ -1164,7 +1167,7 @@ impl App {
             return;
         }
         if self.picker.is_some() {
-            self.picker_key(key.code);
+            self.picker_key(key);
             return;
         }
         if self.modal.is_some() {
@@ -1308,6 +1311,9 @@ impl App {
                 }
                 _ => {}
             },
+            KeyCode::Enter if field.is_model() && self.supports("model_discovery") => {
+                self.open_picker(field.target().unwrap());
+            }
             KeyCode::Enter | KeyCode::Char('e' | ' ') => match field {
                 ConfigField::EmbRevision if self.config_form.emb_revision.is_none() => {
                     self.set_status(
@@ -1915,7 +1921,7 @@ impl App {
         if let Some(modal) = &self.modal {
             self.draw_modal(frame, modal);
         } else if let Some(picker) = &self.picker {
-            picker.draw(&self.probes, frame);
+            picker.draw(self, frame);
         }
     }
 
@@ -1930,6 +1936,9 @@ impl App {
             .iter()
             .map(|&field| {
                 let value = self.config_form.display_value(field);
+                if field.is_model() {
+                    return self.model_line(field, value, chunks[0].width);
+                }
                 let line = Line::from(vec![
                     Span::styled(
                         format!("{:<24}", field.label()),
@@ -1948,9 +1957,23 @@ impl App {
             ""
         };
         let list = List::new(items)
-            .block(Block::default().borders(Borders::ALL).title(format!(
-                " Model Config{dirty_tag} · Enter Edit | p Preset | s Save | x Clear key "
-            )))
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .title(format!(
+                        " {}{dirty_tag} · Enter · p · s · x ",
+                        if self.zh {
+                            "模型设置"
+                        } else {
+                            "Model Config"
+                        }
+                    ))
+                    .title_bottom(if self.zh {
+                        " Enter 选模型  e 手填  s 保存 "
+                    } else {
+                        " Enter Pick   e Edit   s Save "
+                    }),
+            )
             .highlight_style(
                 Style::default()
                     .bg(Color::DarkGray)
@@ -2511,7 +2534,11 @@ impl App {
     }
 
     fn draw_modal(&self, frame: &mut Frame<'_>, modal: &InputModal) {
-        let popup = centered_rect(70, 40, frame.area());
+        let popup = if frame.area().width < 60 || frame.area().height < 18 {
+            frame.area()
+        } else {
+            centered_rect(70, 40, frame.area())
+        };
         frame.render_widget(Clear, popup);
         let (title, lines) = match modal {
             InputModal::EditConfigField {
@@ -2528,6 +2555,8 @@ impl App {
                     "JSON object · {} clears · no credentials · Enter Confirm | Esc Cancel"
                 } else if field.is_secret() {
                     "Enter Confirm | Esc Cancel | Ctrl+V Show/Hide Secret"
+                } else if self.zh {
+                    "回车确认 | Esc 取消"
                 } else {
                     "Enter Confirm | Esc Cancel"
                 };
@@ -2677,11 +2706,30 @@ pub async fn run_tui(opts: TuiOptions) -> Result<(), Box<dyn std::error::Error>>
 }
 
 pub async fn run_connected_tui(client: AdminClient) -> Result<(), Box<dyn std::error::Error>> {
+    let zh = ["MPA_LANG", "LC_ALL", "LC_MESSAGES", "LANG"]
+        .into_iter()
+        .filter_map(|name| std::env::var(name).ok())
+        .find(|value| !value.trim().is_empty())
+        .is_some_and(|locale| {
+            locale
+                .trim()
+                .split(['_', '-', '.', '@'])
+                .next()
+                .is_some_and(|language| language.eq_ignore_ascii_case("zh"))
+        });
+    run_connected_tui_in(client, zh).await
+}
+
+pub async fn run_connected_tui_in(
+    client: AdminClient,
+    zh: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
     let mut app = App::init(client).await.map_err(io::Error::other)?;
+    app.zh = zh;
 
     enable_raw_mode()?;
     let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen)?;
+    execute!(stdout, EnterAlternateScreen, event::EnableBracketedPaste)?;
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
 
@@ -2700,8 +2748,37 @@ pub async fn run_connected_tui(client: AdminClient) -> Result<(), Box<dyn std::e
             })
             .await
             .map_err(io::Error::other)??;
-            if let Some(Event::Key(key)) = input {
-                app.handle_key(key).await;
+            match input {
+                Some(Event::Key(key)) => app.handle_key(key).await,
+                Some(Event::Paste(contents)) => {
+                    if let Some(picker) = &mut app.picker {
+                        picker.paste(&contents);
+                    } else if let Some(modal) = &mut app.modal {
+                        let buffer = match modal {
+                            InputModal::EditConfigField { buffer, .. }
+                            | InputModal::SearchQuery { buffer } => buffer,
+                            InputModal::AddMemory {
+                                step,
+                                title,
+                                content,
+                                tags,
+                                ..
+                            }
+                            | InputModal::AddKb {
+                                step,
+                                title,
+                                content,
+                                tags,
+                            } => match *step {
+                                0 => title,
+                                1 => content,
+                                _ => tags,
+                            },
+                        };
+                        buffer.extend(contents.chars().filter(|c| !c.is_control()));
+                    }
+                }
+                _ => {}
             }
         }
         Ok(())
@@ -2709,7 +2786,11 @@ pub async fn run_connected_tui(client: AdminClient) -> Result<(), Box<dyn std::e
     .await;
 
     let _ = disable_raw_mode();
-    let _ = execute!(terminal.backend_mut(), LeaveAlternateScreen);
+    let _ = execute!(
+        terminal.backend_mut(),
+        event::DisableBracketedPaste,
+        LeaveAlternateScreen
+    );
     let _ = terminal.show_cursor();
 
     run_result?;
