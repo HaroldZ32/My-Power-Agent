@@ -887,22 +887,32 @@ impl DshHost {
         if let Some((val, _)) = choices.iter().find(|(v, _)| v == t) {
             return Some(val.clone());
         }
-        // 2. Match provider/model, provider:model, or bare model from JSON tuple
+        // A display name does not identify a provider. Require a unique
+        // match for bare IDs and never treat a label as a qualified ID.
+        let mut found = None;
         for (val, name) in choices {
-            if let Ok(arr) = serde_json::from_str::<Vec<String>>(val) {
-                if arr.len() == 2 {
-                    let slash = format!("{}/{}", arr[0], arr[1]);
-                    let colon = format!("{}:{}", arr[0], arr[1]);
-                    if t == slash || t == colon || t == arr[1] {
-                        return Some(val.clone());
-                    }
+            let matches = match serde_json::from_str::<[String; 2]>(val) {
+                Ok([provider, id]) => {
+                    t == format!("{provider}/{id}")
+                        || t == format!("{provider}:{id}")
+                        || (!t.contains(['/', ':']) && t == id)
                 }
-            }
-            if name == t {
-                return Some(val.clone());
+                Err(_) => !t.contains(['/', ':']) && t == name,
+            };
+            if matches {
+                if found.is_some_and(|v| v != val) {
+                    return None;
+                }
+                found = Some(val);
             }
         }
-        None
+        found.cloned()
+    }
+
+    fn display_model(name: &str) -> String {
+        serde_json::from_str::<[String; 2]>(name)
+            .map(|pair| pair.join("/"))
+            .unwrap_or_else(|_| name.to_owned())
     }
 
     fn format_fallback_model_value(target: &str) -> String {
@@ -923,12 +933,14 @@ impl DshHost {
         t.to_owned()
     }
 
-    fn selected_model(reply: &Value, expected: &str) -> Result<Option<String>, HostError> {
+    fn selected_model(&self, reply: &Value, expected: &str) -> Result<Option<String>, HostError> {
         let mut selected = None;
         for option in reply["configOptions"].as_array().into_iter().flatten() {
             if option["id"] == "model" || option["category"] == "model" {
                 if let Some(v) = option.get("currentValue") {
                     if v != expected {
+                        self.probe
+                            .session(v.as_str().map(Self::display_model).as_deref(), None);
                         return Err(HostError::Unavailable(
                             "DSH did not select the requested model".into(),
                         ));
@@ -982,14 +994,10 @@ impl DshHost {
                         ACP_CONTROL_TIMEOUT,
                     )
                     .await?;
-                selected = Self::selected_model(&reply, &target)?;
+                selected = self.selected_model(&reply, &target)?;
             }
         }
-        let selected = selected.map(|name| {
-            serde_json::from_str::<[String; 2]>(&name)
-                .map(|pair| pair.join("/"))
-                .unwrap_or(name)
-        });
+        let selected = selected.as_deref().map(Self::display_model);
         self.probe.session(selected.as_deref(), None);
 
         if let Ok(raw_effort) = std::env::var("MPA_DSH_REASONING_EFFORT") {
@@ -2689,6 +2697,19 @@ impl HarnessHost for DshHost {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn provider_tuple_wins_over_labels_and_ambiguous_bare_names_are_rejected() {
+        let choices = [
+            (r#"["other","same"]"#.to_string(), "right/same".to_string()),
+            (r#"["right","same"]"#.to_string(), "right model".to_string()),
+        ];
+        let pick = |s| DshHost::match_model_option_value(s, &choices);
+        assert_eq!(pick("right/same"), Some(choices[1].0.clone()));
+        assert_eq!(pick("right:same"), Some(choices[1].0.clone()));
+        assert_eq!(pick("same"), None);
+        assert_eq!(pick("missing/same"), None);
+    }
 
     #[tokio::test]
     async fn spawn_acp_prompt_rejects_when_host_not_alive_without_leaking_pending() {

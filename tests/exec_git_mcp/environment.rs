@@ -160,7 +160,11 @@ for line in sys.stdin:
         assert_eq!(row["host"]["compatible"], protocol == 1);
         assert_eq!(row["host"]["resume_reported"], false);
         assert!(!prompted.exists(), "{protocol} {wanted} {row}");
-        assert!(row["session"].is_null());
+        if protocol == 1 && wanted == "alternate" {
+            assert_eq!(row["session"]["model"], "original");
+        } else {
+            assert!(row["session"].is_null());
+        }
         assert_eq!(row["claim"]["acceptance"], "verified");
     }
 }

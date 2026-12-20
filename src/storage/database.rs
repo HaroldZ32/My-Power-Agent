@@ -57,7 +57,9 @@ pub(crate) const FOLLOWUP_WRITER: i64 = 24;
 /// A Leader's read-only proposal run may refer to private user targets.
 pub(crate) const DELIVERY_PLAN_WRITER: i64 = 25;
 pub(crate) const MODEL_WRITER: i64 = 26;
-pub(crate) const MAILBOX_WRITER: i64 = MODEL_WRITER;
+/// Older writers would ignore the private source and start the wrong account.
+pub(crate) const SOURCE_WRITER: i64 = 27;
+pub(crate) const MAILBOX_WRITER: i64 = SOURCE_WRITER;
 // Applies to per-agent stores (including work orders) and the shared KB.
 // An older writer could replace a vector but leave its origin untouched.
 const MEMORY_WRITER: i64 = 2;
@@ -261,6 +263,11 @@ impl Database {
                 {
                     return Err(incompatible(&format!("invalid {table} ledger")));
                 }
+            }
+            if min_writer >= SOURCE_WRITER && !db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='index' AND name='model_profile_sources' AND tbl_name='model_profiles')",
+                [],|r|r.get::<_,bool>(0))? {
+                return Err(incompatible("missing model source binding index"));
             }
             if min_writer >= MODEL_WRITER && !db.query_row(
                 "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='trigger' AND name='model_default_cleanup' AND tbl_name='project_instances')",

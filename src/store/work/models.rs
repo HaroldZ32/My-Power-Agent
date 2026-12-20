@@ -2,11 +2,11 @@
 //! choices in the project board always contain the resolved harness/model,
 //! so upgrading never reinterprets an old null or explicit model string.
 use super::*;
-use crate::orchestrator::HarnessKind;
+use crate::orchestrator::{sources::SourceRef, HarnessKind};
 
 pub(in crate::store) fn initialize_models(db: &mut Connection) -> rusqlite::Result<()> {
     if database::has_table(db, "model_profiles")? {
-        return Ok(());
+        return initialize_sources(db);
     }
     let tx = db.transaction()?;
     tx.execute_batch(
@@ -29,6 +29,27 @@ pub(in crate::store) fn initialize_models(db: &mut Connection) -> rusqlite::Resu
         "UPDATE mpa_format SET min_writer=? WHERE slot=1 AND min_writer<?",
         [database::MODEL_WRITER; 2],
     )?;
+    tx.commit()?;
+    initialize_sources(db)
+}
+
+fn initialize_sources(db: &mut Connection) -> rusqlite::Result<()> {
+    if db.query_row("SELECT min_writer FROM mpa_format WHERE slot=1", [], |r| {
+        r.get::<_, i64>(0)
+    })? >= database::SOURCE_WRITER
+    {
+        return Ok(());
+    }
+    let tx = db.transaction()?;
+    tx.execute_batch(
+        "CREATE INDEX model_profile_sources ON model_profiles(
+        json_extract(body,'$.source_ref.source_id'),json_extract(body,'$.source_ref.revision'))
+        WHERE json_type(body,'$.source_ref')='object';",
+    )?;
+    tx.execute(
+        "UPDATE mpa_format SET min_writer=? WHERE slot=1",
+        [database::SOURCE_WRITER],
+    )?;
     tx.commit()
 }
 
@@ -45,6 +66,8 @@ pub(super) struct Profile {
     pub name: String,
     pub harness: String,
     pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_ref: Option<SourceRef>,
     pub disabled: bool,
     pub deleted: bool,
 }
@@ -129,11 +152,33 @@ impl Binding {
                 .filter(|p| !p.deleted && !p.disabled)
                 .ok_or_else(|| Error::NotFound("profile_revision_not_found".into()))?
         };
+        revision.check_source(db)?;
         Ok(Seat {
             harness: revision.harness,
             model: revision.model,
+            source_ref: revision.source_ref,
             profile: Some(self.clone()),
         })
+    }
+}
+
+impl Profile {
+    fn check_source(&self, db: &Connection) -> Result<()> {
+        if let Some(s) = &self.source_ref {
+            if !crate::orchestrator::sources::supports_private_sources() {
+                return conflict("model_source_requires_managed_session");
+            }
+            s.validate(HarnessKind::parse(&self.harness).map_err(Error::Request)?)
+                .map_err(|_| Error::Request("invalid_source_ref".into()))?;
+            if !db
+                .path()
+                .and_then(|p| std::path::Path::new(p).parent())
+                .is_some_and(|state| s.installed(state))
+            {
+                return conflict("model_source_unavailable");
+            }
+        }
+        Ok(())
     }
 }
 
@@ -243,7 +288,7 @@ fn list(db: &Connection, version: i64) -> Result<Value> {
     let mut st=db.prepare("SELECT scope,role,harness,profile_id,revision FROM model_defaults ORDER BY scope,role,harness")?;
     let defaults=st.query_map([],|r|Ok(json!({"instance":r.get::<_,String>(0)?,"role":r.get::<_,String>(1)?,"harness":r.get::<_,String>(2)?,"profile_id":r.get::<_,String>(3)?,"revision":r.get::<_,i64>(4)?})))?.collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(
-        json!({"capabilities":["models.v1","runtime.batch.v1"],"version":version,"profiles":profiles,"defaults":defaults}),
+        json!({"capabilities":["models.v1","runtime.batch.v1","model.sources.v1"],"version":version,"profiles":profiles,"defaults":defaults}),
     )
 }
 
@@ -310,6 +355,7 @@ fn revise(db: &Connection, r: &Value) -> Result<Value> {
             },
             harness: harness(r)?,
             model: None,
+            source_ref: None,
             name: String::new(),
             disabled: false,
             deleted: false,
@@ -336,6 +382,7 @@ fn revise(db: &Connection, r: &Value) -> Result<Value> {
                 "name",
                 "harness",
                 "model",
+                "source_ref",
             ],
         )?;
         if harness(r)? != profile.harness {
@@ -347,6 +394,11 @@ fn revise(db: &Connection, r: &Value) -> Result<Value> {
         }
         profile.name = display.into();
         profile.model = model(r)?;
+        if let Some(value) = r.get("source_ref") {
+            profile.source_ref = serde_json::from_value(value.clone())
+                .map_err(|_| Error::Request("invalid_source_ref".into()))?;
+        }
+        profile.check_source(db)?;
     } else {
         check_fields(
             r,
@@ -354,7 +406,10 @@ fn revise(db: &Connection, r: &Value) -> Result<Value> {
         )?;
         match action {
             "disable" => profile.disabled = true,
-            "enable" => profile.disabled = false,
+            "enable" => {
+                profile.check_source(db)?;
+                profile.disabled = false;
+            }
             "delete" => {
                 if !references(db, id)?.is_empty() {
                     return conflict("profile_in_use");

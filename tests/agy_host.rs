@@ -1585,6 +1585,43 @@ async fn agy_gemini_login_is_explicit_private_and_never_falls_back() {
         fs::write(&key, invalid).unwrap();
         assert!(host.start_host(&cfg).await.is_err());
     }
+    // An OAuth source cannot be switched to the daemon-wide API login.
+    use agent_channel::orchestrator::sources::{import_source, SourceKind};
+    let incoming = ws.root.join("source");
+    fs::create_dir(&incoming).unwrap();
+    fs::create_dir_all(ws.state_dir()).unwrap();
+    fs::set_permissions(ws.state_dir(), fs::Permissions::from_mode(0o700)).unwrap();
+    let file = incoming.join("antigravity-oauth-token");
+    fs::write(&file, "oauth-fixture").unwrap();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+    let login = import_source(
+        &ws.state_dir(),
+        SourceKind::AgyOauth,
+        "private",
+        &incoming,
+        None,
+    )
+    .unwrap();
+    let isolated = HostConfig {
+        source_ref: Some(login.source_ref.clone()),
+        ..cfg.clone()
+    };
+    let info = host.start_host(&isolated).await.unwrap();
+    assert_eq!(requests(info.pid.unwrap()).len(), 1);
+    let chosen = host.isolated_agy_home().unwrap();
+    assert_ne!(chosen, standard_home);
+    assert_eq!(
+        fs::read_to_string(chosen.join(".gemini/antigravity-cli/antigravity-oauth-token")).unwrap(),
+        "oauth-fixture"
+    );
+    host.stop_host().await.unwrap();
+    fs::remove_dir_all(
+        ws.state_dir()
+            .join("model-sources")
+            .join(login.source_ref.source_id),
+    )
+    .unwrap();
+    assert!(host.start_host(&isolated).await.is_err());
     assert!(!host.is_alive());
 }
 

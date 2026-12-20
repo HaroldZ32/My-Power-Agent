@@ -1443,3 +1443,26 @@ fn model_catalog_upgrade_is_atomic_and_rejects_missing_history() {
     assert!(!f.run("storage-migrate").status.success());
     assert!(before == f.snapshot());
 }
+
+#[test]
+fn source_aware_writer_is_required_even_if_no_sources_are_on_this_machine() {
+    let f = Fixture::new();
+    f.report("storage-migrate");
+    let db = Connection::open(&f.mailbox).unwrap();
+    previous_writer(&db, 26);
+    db.execute_batch("CREATE TRIGGER crash BEFORE UPDATE OF min_writer ON mpa_format WHEN new.min_writer=27 BEGIN SELECT RAISE(ABORT,'interrupted'); END;").unwrap();
+    drop(db);
+    assert!(!f.run("storage-migrate").status.success());
+    let db = Connection::open(&f.mailbox).unwrap();
+    assert!(db.prepare("SELECT * FROM model_profiles INDEXED BY model_profile_sources WHERE json_type(body,'$.source_ref')='object'").is_err());
+    db.execute("DROP TRIGGER crash", []).unwrap();
+    drop(db);
+    let report = f.report("storage-migrate");
+    assert_eq!(report["databases"][0]["min_writer"], CURRENT_WRITER);
+    assert_eq!(f.report("storage-migrate"), report);
+    Connection::open(&f.mailbox)
+        .unwrap()
+        .execute("DROP INDEX model_profile_sources", [])
+        .unwrap();
+    assert!(!f.run("storage-migrate").status.success());
+}

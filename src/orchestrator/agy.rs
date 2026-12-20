@@ -35,9 +35,12 @@ const GEMINI_KEY_FILE: &str = "MPA_AGY_GEMINI_KEY_FILE";
 
 // The mailbox worker only checks the selected mode. The host opens and
 // validates the key file at launch, before sending any part of the Run.
-pub(crate) fn snapshot_enabled() -> bool {
+pub(crate) fn snapshot_enabled(source: Option<&super::sources::SourceRef>) -> bool {
     !AgyHost::is_force_headless()
-        && std::env::var_os(GEMINI_KEY_FILE).is_some_and(|p| Path::new(&p).is_absolute())
+        && match source {
+            Some(reference) => reference.kind == super::sources::SourceKind::AgyGemini,
+            None => std::env::var_os(GEMINI_KEY_FILE).is_some_and(|p| Path::new(&p).is_absolute()),
+        }
 }
 
 // This operator setting is deliberately independent of whatever credentials
@@ -1341,6 +1344,8 @@ impl AgyHost {
         .flatten()
         {
             if reported.as_str() != Some(model) {
+                self.probe
+                    .session(reported.as_str(), reply["modelVersion"].as_str());
                 return Err(HostError::Protocol(
                     "AGY did not select the requested model".into(),
                 ));

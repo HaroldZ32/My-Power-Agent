@@ -282,14 +282,15 @@ impl SourceRef {
     // Adapters load the sealed bytes again immediately before launch.
     pub(crate) fn installed(&self, state: &Path) -> bool {
         self.dir(state).is_ok_and(|d| {
-            ["source.json", self.kind.files()[0]].iter().all(|name| {
-                fs::symlink_metadata(d.join(name)).is_ok_and(|m| {
-                    m.is_file()
-                        && m.nlink() == 1
-                        && m.mode() & 0o7777 == 0o600
-                        && m.uid() == unsafe { libc::geteuid() }
+            manifest(&d).is_ok_and(|m| m.source_ref == *self)
+                && ["source.json", self.kind.files()[0]].iter().all(|name| {
+                    fs::symlink_metadata(d.join(name)).is_ok_and(|m| {
+                        m.is_file()
+                            && m.nlink() == 1
+                            && m.mode() & 0o7777 == 0o600
+                            && m.uid() == unsafe { libc::geteuid() }
+                    })
                 })
-            })
         })
     }
 }
@@ -369,8 +370,13 @@ pub fn import_source(
         source_ref,
         alias: alias.to_owned(),
         harness: kind.harness(),
-        available: true,
+        available: supports_private_sources(),
     })
+}
+
+pub(crate) fn supports_private_sources() -> bool {
+    !std::env::var("MPA_FORCE_HEADLESS")
+        .is_ok_and(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
 }
 
 pub fn sources(state: &Path) -> Result<Vec<SourceInfo>> {
@@ -402,7 +408,7 @@ pub fn sources(state: &Path) -> Result<Vec<SourceInfo>> {
                 continue;
             }
             entries.push(SourceInfo {
-                available: source_ref.available(state),
+                available: supports_private_sources() && source_ref.available(state),
                 harness: source_ref.kind.harness(),
                 source_ref,
                 alias: m.alias,
@@ -419,6 +425,31 @@ pub fn sources(state: &Path) -> Result<Vec<SourceInfo>> {
 }
 
 impl HostConfig {
+    /// Host errors may include a login path or raw provider response. Keep
+    /// actionable states, never include the private session's diagnostics.
+    pub(crate) fn launch_error(&self, error: &impl std::fmt::Display) -> String {
+        let text = error.to_string();
+        if self.source_ref.is_none() {
+            return text;
+        }
+        for status in [
+            "model_source_unavailable",
+            "invalid_model_source",
+            "model_source_requires_managed_session",
+            "host_model_mismatch",
+            "pi_model_mismatch",
+            "DSH did not select the requested model",
+            "requested model not offered by DSH",
+            "DSH has no model selector",
+            "AGY did not select the requested model",
+        ] {
+            if text.contains(status) {
+                return status.into();
+            }
+        }
+        "private_model_session_failed".into()
+    }
+
     pub(crate) fn material(&self) -> Result<Option<Material>> {
         self.source_ref
             .as_ref()

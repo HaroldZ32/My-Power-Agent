@@ -32,6 +32,7 @@ pub(super) fn claim(db: &Connection, p: &ProjectRecord, job: &Value) -> Result<(
         "acceptance":job["order"]["acceptance"],"dependencies":deps,
         "baseline":snapshot["baseline"],"input":snapshot["input"],"revision":snapshot["revision"],
         "mpa_version":env!("CARGO_PKG_VERSION"),"writer":database::MAILBOX_WRITER,
+        "source_ref":seat["source_ref"],
         "profile_id":seat["profile_id"],"profile_revision":seat["revision"],
         "harness":seat["harness"],"requested_model":seat["model"].as_str().and_then(crate::orchestrator::environment::model)
     });
@@ -132,10 +133,19 @@ impl Seat {
             harness: harness.to_ascii_lowercase(),
             model,
             profile: None,
+            source_ref: None,
         }
     }
 
+    pub(super) fn snapshot_allowed(&self) -> bool {
+        !self.harness.trim().eq_ignore_ascii_case("agy")
+            || crate::orchestrator::agy::snapshot_enabled(self.source_ref.as_ref())
+    }
+
     fn available(&self, db: &Connection) -> Result<()> {
+        if self.source_ref.is_some() && self.profile.is_none() {
+            return conflict("profile_binding_mismatch");
+        }
         if let Some(binding) = &self.profile {
             if binding.resolve(db)? != *self {
                 return conflict("profile_binding_mismatch");
@@ -251,6 +261,9 @@ impl Board {
         p: &ProjectRecord,
         r: &Value,
     ) -> Result<Value> {
+        if r.get("source_ref").is_some() {
+            return invalid("source_requires_profile");
+        }
         let agent = field(r, "agent")?;
         let h = models::harness(r)?;
         let (seat, source) = if r.get("profile_id").is_some() || r.get("revision").is_some() {
@@ -428,11 +441,7 @@ impl Board {
             if !cancel && installed.is_some_and(|hosts| !hosts.contains(&new.harness.as_str())) {
                 return invalid("harness_not_installed");
             }
-            if !cancel
-                && p.snapshot_id.is_some()
-                && new.harness == "agy"
-                && !crate::orchestrator::agy::snapshot_enabled()
-            {
+            if !cancel && p.snapshot_id.is_some() && !new.snapshot_allowed() {
                 return invalid("snapshot_harness_unverified");
             }
             let latest = new.profile.as_ref().map(|b| b.latest(db)).transpose()?;

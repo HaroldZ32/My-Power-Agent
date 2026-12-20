@@ -1320,9 +1320,20 @@ async fn models_request(
     if state.mode != "live-unix" || state.bearer_token.is_some() {
         return Err(ControlError::Invalid("model_settings_local_only".into()).into());
     }
-    let result = require_control(&state)?
+    let control = require_control(&state)?;
+    let enumerate = request["action"] == "list";
+    let mut result = control
         .work(crate::store::WorkCommand::Models { request })
         .await?;
+    if enumerate {
+        let root = control.state_dir().to_owned();
+        let sources =
+            tokio::task::spawn_blocking(move || crate::orchestrator::sources::sources(&root))
+                .await
+                .map_err(|_| ControlError::Conflict("model_source_catalog_unavailable".into()))?
+                .map_err(|_| ControlError::Conflict("model_source_catalog_unavailable".into()))?;
+        result["sources"] = json!(sources);
+    }
     Ok(Json(with_ok(result)))
 }
 

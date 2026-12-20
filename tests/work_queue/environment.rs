@@ -445,3 +445,56 @@ fn secretary_template_reuses_pinned_profiles_without_granting_more_actions() {
         .iter()
         .any(|v| v["kind"] == "template" && v["agent"] == "1"));
 }
+
+#[test]
+fn a_private_source_binds_an_immutable_revision_and_same_alias_is_not_a_fallback() {
+    use agent_channel::orchestrator::sources::{import_source, SourceKind};
+    use std::{fs, os::unix::fs::PermissionsExt};
+    let (f, mut s) = setup();
+    let root = f.0.parent().unwrap();
+    fs::set_permissions(root, fs::Permissions::from_mode(0o700)).unwrap();
+    let key = root.join("auth.json");
+    fs::write(&key, r#"{"unused":"private-test-key"}"#).unwrap();
+    fs::set_permissions(&key, fs::Permissions::from_mode(0o600)).unwrap();
+    let reference = import_source(root, SourceKind::Pi, "one", root, None)
+        .unwrap()
+        .source_ref;
+    let make = json!({"action":"create","profile_id":"pi-1","harness":"pi","name":"daily","model":"fixture/same","source_ref":reference});
+    let saved = catalog_write(&mut s, make);
+    assert_eq!(saved["source_ref"], json!(reference));
+    let change = preview(
+        &mut s,
+        "a",
+        json!([{"agent":"1","profile_id":"pi-1","revision":1}]),
+    );
+    user(&mut s, "a", batch(&change, "private"));
+    let job = internal(&mut s, W::Next);
+    assert_eq!(job["seat"]["source_ref"], json!(reference));
+    assert!(!job.to_string().contains("private-test-key"));
+    fs::remove_dir_all(root.join("model-sources").join(&reference.source_id)).unwrap();
+    let replacement = import_source(root, SourceKind::Pi, "one", root, None)
+        .unwrap()
+        .source_ref;
+    assert_ne!(reference.source_id, replacement.source_id);
+    complete(&mut s, &job, json!({"action":"fail","error":"interrupted"}));
+    let row = user(&mut s, "a", json!({"action":"run.history"}))["items"][0].clone();
+    assert_eq!(row["claim"]["source_ref"], json!(reference));
+    write(&mut s, "a", json!({"action":"retry","id":job["order_id"]}));
+    assert!(internal(&mut s, W::Next).is_null());
+    let board = user(&mut s, "a", json!({"action":"list"}));
+    assert_eq!(board["runtime_errors"]["1"], "model_source_unavailable");
+    assert!(!board.to_string().contains(root.to_str().unwrap()));
+    let edit = json!({"action":"edit","profile_id":"pi-1","revision":1,"harness":"pi","name":"daily","model":"fixture/same","source_ref":replacement});
+    catalog_write(&mut s, edit);
+    assert!(internal(&mut s, W::Next).is_null());
+    let change = preview(
+        &mut s,
+        "a",
+        json!([{"agent":"1","profile_id":"pi-1","revision":2}]),
+    );
+    user(&mut s, "a", batch(&change, "repair"));
+    assert_eq!(
+        internal(&mut s, W::Next)["seat"]["source_ref"],
+        json!(replacement)
+    );
+}
