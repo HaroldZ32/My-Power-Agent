@@ -5,7 +5,7 @@ use agent_channel::admin_client::ProjectEventStream;
 pub(super) mod cards;
 mod delivery;
 mod meetings;
-pub(super) use meetings::{Meet, MeetingForm};
+pub(super) use meetings::{Conference, Meet, MeetingForm};
 mod rows;
 pub(super) use rows::timestamp as time_label;
 mod targets;
@@ -293,6 +293,15 @@ impl App {
         op.label().to_owned()
     }
 
+    pub(super) fn meeting_center_available(&self) -> bool {
+        self.room.meetings.read
+            && !self
+                .room
+                .sections
+                .iter()
+                .any(|(s, _)| *s == Section::Meetings)
+    }
+
     pub(super) fn browse(&mut self) {
         let groups = self
             .room
@@ -419,7 +428,22 @@ impl App {
         } else {
             None
         };
-        let meetings = meetings::Meetings::load(client, &caps).await?;
+        if self.conference.is_some() && !reuse {
+            return Err(tr(
+                "Project changed. Leave the room.",
+                "项目已更新，请退出会议室。",
+            )
+            .into());
+        }
+        let meetings = meetings::Meetings::load(
+            client,
+            &caps,
+            self.conference
+                .as_ref()
+                .map(|c| c.filter.as_str())
+                .unwrap_or_default(),
+        )
+        .await?;
         let preserve = self
             .rows
             .get(self.selected)

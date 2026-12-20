@@ -4,12 +4,15 @@ use super::*;
 use rows::{shared, timestamp};
 
 mod form;
+mod room;
+pub(in crate::console) use room::Conference;
 pub(super) mod render;
 pub(in crate::console) use form::MeetingForm;
 
 #[derive(Default)]
 pub(super) struct Meetings {
     pub(super) read: bool,
+    pub(super) search: bool,
     pub(super) speak: bool,
     pub(super) decide: bool,
     pub(super) manage: bool,
@@ -28,7 +31,7 @@ impl Meetings {
         }
     }
 
-    pub(super) async fn load(client: &AdminClient, caps: &Value) -> Result<Self> {
+    pub(super) async fn load(client: &AdminClient, caps: &Value, filter: &str) -> Result<Self> {
         let has = |key: &str, p: &str| items(&caps[key]).iter().any(|x| x == p);
         if !has("capabilities", "meetings.v1")
             || !has("permissions", "meeting_read")
@@ -39,18 +42,24 @@ impl Meetings {
         }
         let mut meeting = Self {
             read: true,
+            search: has("capabilities", "meetings.search.v1"),
             manage: caps["device"] == false,
             speak: has("permissions", "meeting_speak"),
             decide: has("permissions", "meeting_decide"),
             ..Self::default()
         };
-        meeting.cards = pages(
-            client,
-            json!({"action":"meeting.list","project":caps["project"],
-            "expected_instance":caps["instance"]}),
-            16,
-        )
-        .await?;
+        let mut request = json!({"action":"meeting.list","project":caps["project"],"expected_instance":caps["instance"]});
+        if !filter.is_empty() {
+            if !meeting.search {
+                return Err(tr(
+                    "Update daemon to search minutes.",
+                    "更新守护进程后可检索纪要。",
+                )
+                .into());
+            }
+            request["search"] = json!(filter);
+        }
+        meeting.cards = pages(client, request, 16).await?;
         meeting.cards.reverse();
         meeting.cards.sort_by_key(|m| (ended(m), !can_decide(m)));
         Ok(meeting)
@@ -88,6 +97,8 @@ async fn pages(client: &AdminClient, mut r: Value, limit: usize) -> Result<Vec<V
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(in crate::console) enum Meet {
+    Center,
+    Goal,
     Locate,
     Inspect,
     Events,
@@ -109,6 +120,8 @@ impl Meet {
     pub(in crate::console) fn label(self) -> &'static str {
         use Meet::*;
         match self {
+            Center => tr("Meeting room", "会议室"),
+            Goal => tr("Meetings for this task", "此工单的会议"),
             Locate => tr("Open current meeting", "转到当前会议"),
             Inspect => tr("Progress and summary", "进度与汇总"),
             Events => tr("Read original discussion", "查看讨论原文"),
@@ -189,7 +202,13 @@ impl Meet {
     pub(in crate::console) fn read_only(self) -> bool {
         matches!(
             self,
-            Self::Inspect | Self::Events | Self::Minutes | Self::Locate | Self::Version
+            Self::Center
+                | Self::Goal
+                | Self::Inspect
+                | Self::Events
+                | Self::Minutes
+                | Self::Locate
+                | Self::Version
         )
     }
 }
@@ -345,36 +364,6 @@ impl App {
         Ok(r)
     }
 
-    async fn locate_meeting(&mut self, client: &AdminClient) -> Result<()> {
-        let msg = self
-            .selected_source()
-            .or_else(|| self.selected_card().ok())
-            .ok_or("missing message")?;
-        let id = msg["body"]["meeting_id"]
-            .as_str()
-            .or_else(|| msg["matter_id"].as_str())
-            .or_else(|| msg["redirect"].as_str())
-            .ok_or("missing meeting")?;
-        let key = format!("meeting:{id}");
-        let instance = msg["instance"].clone();
-        let name = msg["project"].as_str().ok_or("missing project")?.to_owned();
-        self.load_room(client, name, false).await?;
-        if self.data["board"]["instance"] != instance {
-            return Err(tr(
-                "Project changed. Reopen from this project.",
-                "项目已变更，请从本项目重新进入。",
-            )
-            .into());
-        }
-        self.selected = self
-            .rows
-            .iter()
-            .position(|r| r.id == key)
-            .ok_or("meeting unavailable")?;
-        self.scroll = 0;
-        Ok(())
-    }
-
     pub(super) async fn handle_meeting(
         &mut self,
         client: &AdminClient,
@@ -382,8 +371,8 @@ impl App {
         value: &str,
     ) -> Result<()> {
         use Meet::*;
-        if action == Locate {
-            return self.locate_meeting(client).await;
+        if matches!(action, Center | Goal | Locate) {
+            return self.enter_conference(client, action).await;
         }
         let mut r = self.meeting_request(action, value)?;
         if action == Preview {
@@ -426,6 +415,9 @@ impl App {
         };
         self.room.retry = None;
         self.room.meetings.proposal = None;
+        if let Some(c) = &mut self.conference {
+            c.filter.clear();
+        }
         let key = format!("meeting:{}", text(&result["meeting_id"]));
         let receipt = if let Some(seq) = result["message_id"].as_u64() {
             format!(

@@ -1015,3 +1015,52 @@ async fn delayed_receipt_retries_only_the_lookup_and_filters_buffered_output() {
     .is_none());
     assert_eq!(attempts, 5);
 }
+
+#[test]
+fn meeting_room_command_and_goal_open_an_independent_view() {
+    let mut app = discussion();
+    let task = app.rows.iter().find(|r| r.id == "WO-login").unwrap();
+    assert!(task.ops.contains(&Op::Talk(Action::Meeting(Meet::Goal))));
+    assert!(matches!(
+        app.begin(Op::Talk(Action::Jump(Section::Meetings))),
+        Some((Op::Talk(Action::Meeting(Meet::Center)), _))
+    ));
+    let mut previous = room();
+    previous.project = String::new();
+    previous.scroll = 11;
+    previous.selected = 1;
+    previous.composer.draft.editor.insert("带回原项目");
+    app.room.meetings.search = true;
+    app.room.meetings.cards.extend([
+        json!({"meeting_id":"old","redirect":"second","phase":"CANCELLED"}),
+        json!({"meeting_id":"second","redirect":"RM-sample","phase":"CANCELLED"}),
+    ]);
+    let index = app.current_meeting("old").unwrap();
+    assert_eq!(index, 0);
+    app.room.meetings.cards[2]["redirect"] = json!("old");
+    assert!(app.current_meeting("old").is_err());
+    app.set_conference(&mut previous, index);
+    for (w, h) in [(32, 12), (84, 26), (46, 15)] {
+        Terminal::new(TestBackend::new(w, h))
+            .unwrap()
+            .draw(|frame| app.draw(frame))
+            .unwrap();
+    }
+    key(&mut app, Char('/'));
+    app.paste("会议\n材料");
+    key(&mut app, Esc);
+    assert!(app.conference.is_some());
+    assert!(matches!(
+        key(&mut app, Char('t')),
+        Some((Op::Talk(Action::Meeting(Meet::Events)), _))
+    ));
+    assert_eq!(
+        app.meeting_request(Meet::Choose(1), "").unwrap()["revision"],
+        2
+    );
+    key(&mut app, Esc);
+    assert!(app.project.is_empty());
+    assert_eq!((app.selected, app.scroll), (1, 11));
+    assert_eq!(app.composer.draft.editor.text, "带回原项目");
+    assert!(app.composer.browsing);
+}
