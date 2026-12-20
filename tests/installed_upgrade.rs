@@ -123,8 +123,11 @@ fn install_leaves_manual_serve_alone() {
     );
 }
 
-#[test]
-fn upgrade_defers_busy_jobs_and_recovers_before_migration_on_copy_failure() {
+#[tokio::test]
+async fn upgrade_defers_busy_jobs_and_recovers_before_migration_on_copy_failure() {
+    use agent_channel::orchestrator::exec::{BashStartRequest, ExecClient};
+    use std::time::Duration;
+
     let tmp = tempfile::tempdir().unwrap();
     let home = tmp.path();
     let state = home.join(".local/state/my-power-agent");
@@ -171,6 +174,43 @@ fn upgrade_defers_busy_jobs_and_recovers_before_migration_on_copy_failure() {
     )
     .unwrap();
     drop(db);
+
+    // The failed database check must reopen admission. An ownerless socket
+    // job never gets an exec_jobs row, but must still prevent replacement.
+    let exec = ExecClient::connect_unix(state.join("exec.sock"))
+        .await
+        .unwrap();
+    let job = exec
+        .bash_start(BashStartRequest {
+            command: "while [ ! -e finish ]; do sleep 0.05; done".into(),
+            cwd: Some(home.to_owned()),
+            timeout_sec: Some(30),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let busy = failed_install();
+    assert!(busy.contains("upgrade_busy"), "{busy}");
+    assert_eq!(pid(), initial);
+    assert_eq!(
+        exec.bash_status(&job.job_id).await.unwrap().state,
+        "running"
+    );
+    fs::write(home.join("finish"), b"").unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let status = exec.bash_status(&job.job_id).await.unwrap();
+            if status.state != "running" {
+                assert_eq!(status.state, "exited");
+                assert_eq!(status.exit_code, Some(0));
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("ownerless job did not finish");
+    drop(exec);
 
     // A malformed destination forces a copy error after the verified backup.
     let plugin = home.join(".local/share/my-power-agent/plugins/agy");

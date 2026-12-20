@@ -582,6 +582,9 @@ async fn pause(
                 cp.lifecycle_lock.try_lock().map_err(|_| busy())?,
                 cp.secretary_lock.try_lock().map_err(|_| busy())?,
                 cp.manager_lock.try_lock().map_err(|_| busy())?,
+                // Readers span spawn through supervision, including jobs with
+                // no exec_jobs row. Fence new readers until draining is visible.
+                cp.exec_admission.try_write().map_err(|_| busy())?,
             );
             let hooks = cp.orchestrator().hooks();
             if cp.list_agents().await?.iter().any(|a| {
