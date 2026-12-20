@@ -2,6 +2,7 @@
 //! message or change the policy. A model may never construct a command.
 mod continuity;
 mod conversation;
+mod drafts;
 pub(crate) mod intent;
 mod service;
 use crate::control_plane::{ControlError, ControlPlaneHandle};
@@ -282,6 +283,9 @@ impl ControlPlaneHandle {
     pub async fn secretary_request(&self, request: Value) -> Result<Value, ControlError> {
         if request.to_string().len() > 65536 {
             return Err(invalid("request_too_large"));
+        }
+        if request["action"] == "intake" {
+            return self.intake_request(request).await;
         }
         let input: Request =
             serde_json::from_value(request).map_err(|_| invalid("invalid_secretary_request"))?;

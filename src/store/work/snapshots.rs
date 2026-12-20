@@ -3,6 +3,7 @@
 use super::*;
 use crate::snapshot::{Ledger, Op, Snapshot, FORMAT};
 mod import;
+pub(super) use import::cancel_import;
 mod migration;
 pub(in crate::store) use import::initialize_baselines;
 pub(in crate::store) use migration::{initialize_migrations, migration_pending};

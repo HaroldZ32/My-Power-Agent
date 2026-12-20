@@ -28,7 +28,8 @@ pub(super) use runs::initialize_runs;
 mod secretary;
 mod snapshots;
 pub(super) use secretary::{
-    initialize_followups, initialize_secretary, initialize_secretary_goals, secretary_id,
+    initialize_drafts, initialize_followups, initialize_secretary, initialize_secretary_goals,
+    secretary_id,
 };
 pub(crate) use snapshots::record as snapshot_record;
 pub(super) use snapshots::{

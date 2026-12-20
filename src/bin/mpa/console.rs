@@ -2,6 +2,7 @@
 //! snapshot until the user refreshes or completes an action.
 mod composer;
 mod conversation;
+mod intake;
 mod models;
 mod promotion;
 mod view;
@@ -34,6 +35,8 @@ enum Tab {
 #[derive(Clone, Copy, PartialEq)]
 enum Op {
     Talk(Action),
+    Intake,
+    Drafts,
     Preview,
     Add,
     Open(usize),
@@ -65,6 +68,8 @@ impl Op {
     fn label(self) -> &'static str {
         match self {
             Self::Talk(action) => action.label(),
+            Self::Intake => tr("Review a local project", "接入本机项目"),
+            Self::Drafts => tr("Resume intake", "续办项目"),
             Self::Preview => tr("Review action", "核对操作"),
             Self::Refresh => tr("Refresh", "刷新"),
             Self::Add => tr("Add project", "添加项目"),
@@ -195,6 +200,7 @@ struct App {
     conference: Option<conversation::Conference>,
     composer: composer::Composer,
     models: Option<models::Panel>,
+    intake: Option<intake::Panel>,
     projects: Vec<ProjectRecord>,
     project: String,
     data: Value,
@@ -322,6 +328,8 @@ impl App {
             Op::Talk(Action::Meeting(m)) if m.read_only() && m.prompt().is_none() => {
                 return Some((op, String::new()))
             }
+            Op::Intake => return self.start_intake(""),
+            Op::Drafts => return self.resume_intake(),
             Op::Talk(Action::DefaultModel(role))
                 if self.room.status["policy"][role]["profile_id"].is_string() =>
             {
@@ -386,6 +394,9 @@ impl App {
             return None;
         }
         self.notice.clear();
+        if self.intake.is_some() {
+            return self.intake_key(key.code);
+        }
         if let Some(panel) = &mut self.models {
             let action = panel.input(key)?;
             if action["action"] == "close" {
@@ -418,6 +429,10 @@ impl App {
                 (Dialog::Pick(ops, i), Enter) => return self.begin(ops[*i]),
                 (Dialog::Write(op, editor), Enter) if !editor.text.trim().is_empty() => {
                     let value = editor.text.trim().to_owned();
+                    if *op == Op::Talk(Action::Write) && intake::explicit(&value) {
+                        self.composer.draft.editor = std::mem::take(editor);
+                        return self.start_intake(&value);
+                    }
                     if *op == Op::Talk(Action::Write) && self.data["cards_supported"] == true {
                         self.composer.draft.editor = std::mem::take(editor);
                         return Some((Op::Preview, value));
@@ -549,6 +564,7 @@ impl App {
         // A failed reload must never pair a newer version with stale UI data.
         let board = &mut self.data["board"].clone();
         match op {
+            Op::Intake | Op::Drafts => return self.intake_action(&client, &value).await,
             Op::Models => return self.model_action(&client, &value).await,
             Op::Preview => return self.preview_message(&client, value).await,
             Op::Talk(action) => return self.talk_action(&client, action, value, terminal).await,
@@ -696,11 +712,12 @@ async fn read_input(app: &mut App) -> io::Result<Input> {
             tokio::time::sleep(Duration::from_millis(60)).await;
         }
     }
-    let Some(stream) =
-        app.room.stream.as_mut().filter(|_| {
-            app.dialog.is_none() && app.models.is_none() && app.composer.menu.is_none()
-        })
-    else {
+    let Some(stream) = app.room.stream.as_mut().filter(|_| {
+        app.dialog.is_none()
+            && app.intake.is_none()
+            && app.models.is_none()
+            && app.composer.menu.is_none()
+    }) else {
         return event::read().map(Input::Terminal);
     };
     loop {
@@ -774,7 +791,8 @@ async fn session(app: &mut App) -> io::Result<()> {
                 let long = model
                     || matches!(
                         op,
-                        Op::Ask
+                        Op::Intake
+                            | Op::Ask
                             | Op::Promote
                             | Op::Talk(Action::ReviewDelivery(_) | Action::DecideDelivery(_))
                     );
@@ -812,7 +830,9 @@ async fn session(app: &mut App) -> io::Result<()> {
                     app.composer.disconnected = true;
                 }
                 app.notice.clear();
-                if let Some(panel) = &mut app.models {
+                if let Some(panel) = &mut app.intake {
+                    panel.message = e;
+                } else if let Some(panel) = &mut app.models {
                     panel.message = e;
                 } else {
                     app.dialog = Some(Dialog::Notice(e));
