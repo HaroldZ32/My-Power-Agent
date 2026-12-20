@@ -10,12 +10,13 @@ use std::{
     path::{Path, PathBuf},
 };
 
+// Publish the daemon last so a failed copy can still use the old writer.
 const BINS: &[&str] = &[
-    "agent-channel",
     "agent-memory-tui",
     "mpa_project",
     "mpa_agent",
     "mpa",
+    "agent-channel",
 ];
 macro_rules! assets {
     ($($file:literal),* $(,)?) => { &[$(($file, include_str!(concat!("../../../plugins/", $file)))),*] };
@@ -327,33 +328,35 @@ fn install(prefix: &Path, bin: &Path, home: &Path) -> io::Result<()> {
     if runtime_dir.join("bin/git").is_file() {
         runtime(&runtime_dir, home)?;
     }
-    for name in BINS {
-        write_file(&bin.join(name), fs::File::open(src.join(name))?, 0o755)?;
-    }
     let shared = home.join(".local/share/my-power-agent/plugins");
     copy_assets(&shared, "")?;
     let extra = prefix.join("share/my-power-agent/plugins");
     if extra != shared && bin.starts_with(prefix) {
         copy_assets(&extra, "")?;
     }
+    for name in BINS {
+        write_file(&bin.join(name), fs::File::open(src.join(name))?, 0o755)?;
+    }
     Ok(())
 }
 
-pub fn run(mut args: &[&str]) -> super::Result<()> {
+pub async fn run(mut args: &[&str]) -> super::Result<()> {
     let home = home()?;
     let mut prefix = env_path("PREFIX").unwrap_or_else(|| home.join(".local"));
     let mut bin = env_path("BIN_DIR");
     let mut choice = None;
+    let mut restart = true;
     let mut all = false;
     let mut interactive = false;
     while let Some((&arg, rest)) = args.split_first() {
         args = rest;
         match arg {
             "-h" | "--help" => {
-                println!("{}", tr("mpa install [--prefix DIR] [--bin-dir DIR] [--harnesses all|none|dsh,codex,agy,pi]\nInstalls into ~/.local/bin by default. Use --interactive to choose plugins or --yes for all detected clients.", "mpa install [--prefix DIR] [--bin-dir DIR] [--harnesses all|none|dsh,codex,agy,pi]\n默认安装到 ~/.local/bin，保留日常工具配置。--interactive 可选择插件，--yes 配置全部已检测的插件。"));
+                println!("{}", tr("mpa install [--no-restart] [--prefix DIR] [--bin-dir DIR] [--harnesses all|none|dsh,codex,agy,pi]\nInstalls into ~/.local/bin by default. Use --interactive to choose plugins or --yes for all detected clients. --no-restart leaves the running daemon alone.", "mpa install [--no-restart] [--prefix DIR] [--bin-dir DIR] [--harnesses all|none|dsh,codex,agy,pi]\n默认安装到 ~/.local/bin，保留日常工具配置。--interactive 可选择插件，--yes 配置全部已检测的插件。--no-restart 保留运行中的服务。"));
                 return Ok(());
             }
             "--interactive" => interactive = true,
+            "--no-restart" => restart = false,
             "--no-plugins" | "--skip-plugins" => choice = Some("none"),
             "-y" | "--yes" | "--non-interactive" => all = true,
             "--skip-build" | "--from-source" => (),
@@ -389,8 +392,65 @@ pub fn run(mut args: &[&str]) -> super::Result<()> {
         None if interactive => prompt(&tools)?,
         None => vec![],
     };
-    install(&prefix, &bin, &home)
-        .map_err(|e| format!("cannot create installation in {}: {e}", bin.display()))?;
+    let copy = || {
+        install(&prefix, &bin, &home)
+            .map_err(|e| format!("cannot create installation in {}: {e}", bin.display()))
+    };
+    #[cfg(target_os = "linux")]
+    if let Some(opts) = super::options().ok().filter(|opts| {
+        restart
+            && bin.join("agent-channel").is_file()
+            && opts.admin_socket.is_none()
+            && opts
+                .state_dir
+                .join(agent_channel::admin::ADMIN_SOCK_FILE)
+                .exists()
+    }) {
+        eprintln!(
+            "{}",
+            tr(
+                "Checking local daemon. A changed managed daemon will drain, back up and restart.",
+                "正在检查本机服务。若托管程序已更新，将等待工单收尾，备份后重启。"
+            )
+        );
+        let src = env::current_exe()
+            .map_err(|e| e.to_string())?
+            .with_file_name("agent-channel");
+        if let Some(path) = agent_channel::admin_client::AdminClient::install_with_upgrade(
+            &opts.launch_options(),
+            &bin.join("agent-channel"),
+            &src,
+            copy,
+        )
+        .await
+        .map_err(|e| msg!("Service update incomplete. {e}", "服务更新未完成。{e}"))?
+        {
+            println!(
+                "{}",
+                msg!(
+                    "Daemon updated to {}. Verified backup at {}",
+                    "守护进程已更新至 {}，备份已验证并保存到 {}",
+                    env!("CARGO_PKG_VERSION"),
+                    path.display()
+                )
+            );
+        }
+    } else {
+        copy()?;
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        copy()?;
+        if restart {
+            eprintln!(
+                "{}",
+                tr(
+                    "Restart any running service separately.",
+                    "请单独重启运行中的服务。"
+                )
+            );
+        }
+    }
     println!(
         "{}",
         msg!(

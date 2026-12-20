@@ -127,9 +127,10 @@ impl LlmClient {
                 "LLM API is disabled; configure and enable it via agent-memory-tui or PUT /api/v1/config".into(),
             ));
         }
-        Ok(self
+        let response = self
             .chat_response(cfg, system_prompt, user_prompt, max_tokens_override)
-            .await?)
+            .await?;
+        Ok(Self::chat_text(&response)?.to_owned())
     }
 
     async fn chat_response(
@@ -138,18 +139,16 @@ impl LlmClient {
         system_prompt: &str,
         user_prompt: &str,
         max_tokens_override: Option<u32>,
-    ) -> ProviderResult<String> {
-        let endpoint = format!("{}/chat/completions", cfg.base_url.trim_end_matches('/'));
-        let body = json!({
-            "model": cfg.model,
-            "temperature": cfg.temperature,
-            "max_tokens": max_tokens_override.unwrap_or(cfg.max_tokens),
-            "messages": [
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_prompt}
-            ]
-        });
-
+    ) -> ProviderResult<Value> {
+        let mut body = Value::Object(cfg.extra_body.clone());
+        body["model"] = json!(cfg.model);
+        body["temperature"] = json!(cfg.temperature);
+        body["max_tokens"] = json!(max_tokens_override.unwrap_or(cfg.max_tokens));
+        body["messages"] = json!([
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt}
+        ]);
+        let endpoint = cfg.endpoint();
         let mut req = self
             .http
             .post(&endpoint)
@@ -159,15 +158,53 @@ impl LlmClient {
             req = req.bearer_auth(cfg.api_key.trim());
         }
 
-        let parsed: Value = read_json(req, probes::RESPONSE_LIMIT).await?;
-        let content = parsed["choices"][0]["message"]["content"]
+        read_json(req, probes::RESPONSE_LIMIT).await
+    }
+
+    fn chat_text(parsed: &Value) -> ProviderResult<&str> {
+        let choice = &parsed["choices"][0];
+        match choice["finish_reason"].as_str() {
+            Some("length") => {
+                return Err(ProviderFailure::new(
+                    "length",
+                    "Generation truncated. Check max_tokens and context length.",
+                ))
+            }
+            Some("content_filter") => {
+                return Err(ProviderFailure::new(
+                    "content_filter",
+                    "The provider filtered the reply.",
+                ))
+            }
+            Some("aborted" | "insufficient_system_resource") => {
+                return Err(ProviderFailure::new(
+                    "interrupted",
+                    "The provider interrupted generation.",
+                ))
+            }
+            _ => {}
+        }
+        let message = &choice["message"];
+        if let Some(text) = message["content"]
             .as_str()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .ok_or_else(|| {
-                ProviderFailure::invalid("Expected non-empty chat text in choices[0].message.content. Check the chat model.".into())
-            })?;
-        Ok(content.to_owned())
+        {
+            return Ok(text);
+        }
+        if message["reasoning_content"]
+            .as_str()
+            .is_some_and(|s| !s.trim().is_empty())
+        {
+            return Err(ProviderFailure::new(
+                "reasoning_only",
+                "Received reasoning without final text. Check the model's thinking settings.",
+            ));
+        }
+        Err(ProviderFailure::invalid(
+            "Expected non-empty chat text in choices[0].message.content. Check the chat model."
+                .into(),
+        ))
     }
 
     pub async fn embed_texts(
@@ -279,7 +316,7 @@ impl LlmClient {
         documents: &[String],
     ) -> ProviderResult<Vec<usize>> {
         let mut request = self.http
-            .post(format!("{}/rerank", cfg.base_url.trim_end_matches('/')))
+            .post(cfg.endpoint())
             .timeout(Duration::from_millis(cfg.timeout_ms))
             .json(&json!({"model":cfg.model,"query":query,"documents":documents,"top_n":documents.len()}));
         if !cfg.api_key.trim().is_empty() {
@@ -390,7 +427,7 @@ impl LlmClient {
             item.content,
             feedback
         );
-        self.chat_completion(cfg, system, &user, Some(1024)).await
+        self.chat_completion(cfg, system, &user, None).await
     }
 
     pub async fn judge_dedup(
@@ -423,7 +460,7 @@ impl LlmClient {
             "existing_candidates": cand_json,
         }))
         .unwrap_or_default();
-        let raw = self.chat_completion(cfg, system, &user, Some(1024)).await?;
+        let raw = self.chat_completion(cfg, system, &user, None).await?;
         let cleaned = strip_code_fences(&raw);
         let parsed: Value = serde_json::from_str(cleaned)
             .or_else(|_| {

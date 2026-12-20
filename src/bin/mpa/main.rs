@@ -759,7 +759,7 @@ async fn run(args: &[&str]) -> Result<()> {
             println!("mpa {}", env!("CARGO_PKG_VERSION"));
             Ok(())
         }
-        ["install", tail @ ..] => install::run(tail),
+        ["install", tail @ ..] => install::run(tail).await,
         ["models", "-h" | "--help"] => {
             println!("{}",tr("mpa models [JSON]   Local profiles and defaults. Run mpa models to read the version before editing. See docs/workflows.md.","mpa models [JSON]   本机模型实例和默认值。修改前用 mpa models 查询目录版本，详见 docs/workflows.md。"));
             Ok(())

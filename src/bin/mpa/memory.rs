@@ -24,6 +24,17 @@ pub(super) async fn run(args: &[&str]) -> Result<()> {
         )
         .into());
     }
+    if !cfg.capabilities.iter().any(|v| v == "model_discovery") {
+        let version = client.health().await?.version;
+        eprintln!(
+            "{}",
+            msg!(
+                "Daemon {version} lacks model discovery. Upgrade the service to match mpa {}.",
+                "守护进程 {version} 不支持模型发现，请更新服务以匹配 mpa {}。",
+                env!("CARGO_PKG_VERSION")
+            )
+        );
+    }
     if args.is_empty() && interactive {
         return agent_channel::tui::run_connected_tui(client)
             .await
@@ -59,7 +70,7 @@ pub(super) async fn run(args: &[&str]) -> Result<()> {
                 r.latency_ms
             );
             if diagnostics {
-                println!("  {}", r.error.as_deref().unwrap_or(&r.detail));
+                println!("  {}", r.diagnostic());
             }
         }
         if !report.ok {

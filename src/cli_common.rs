@@ -43,14 +43,17 @@ impl GlobalCliOptions {
                 .or_else(|| read_token_file(&self.state_dir));
             return AdminClient::connect_http(endpoint, token);
         }
-        AdminClient::connect_or_launch(&DaemonLaunchOptions {
+        AdminClient::connect_or_launch(&self.launch_options()).await
+    }
+
+    pub fn launch_options(&self) -> DaemonLaunchOptions {
+        DaemonLaunchOptions {
             state_dir: self.state_dir.clone(),
             admin_socket: self.admin_socket.clone(),
             memory_dir: self.memory_dir.clone(),
             data_dir: self.data_dir.clone(),
             auto_launch: !self.no_auto_launch,
-        })
-        .await
+        }
     }
 }
 

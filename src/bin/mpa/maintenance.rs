@@ -32,18 +32,10 @@ pub(super) async fn pause(opts: GlobalCliOptions) -> Result<()> {
                 .ok_or("maintenance_request_timeout: inspect with mpa doctor --storage")?,
         }
     };
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(65 * 60);
-    let mut delay = Duration::from_millis(25);
-    loop {
-        if let Some(report) = StorageGuard::try_paused(&roots, &id).map_err(|e| e.to_string())? {
-            return print_json(&report);
-        }
-        if tokio::time::Instant::now() >= deadline {
-            return Err("maintenance_timeout: inspect with mpa doctor --storage".into());
-        }
-        tokio::time::sleep(delay).await;
-        delay = (delay * 2).min(Duration::from_millis(500));
-    }
+    let report = StorageGuard::wait_paused(&roots, &id)
+        .await
+        .map_err(|e| e.to_string())?;
+    print_json(&report)
 }
 
 pub(super) fn resume(opts: GlobalCliOptions, id: &str, abort: bool) -> Result<()> {

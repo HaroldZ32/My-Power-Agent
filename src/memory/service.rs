@@ -323,6 +323,7 @@ impl MemoryService {
         &self,
         cp: &crate::control_plane::ControlPlaneHandle,
         roots: crate::storage::maintenance::Roots,
+        upgrade: bool,
     ) -> Result<String, crate::control_plane::ControlError> {
         use crate::control_plane::ControlError;
         use crate::storage::{maintenance::Pause, resolve};
@@ -350,8 +351,9 @@ impl MemoryService {
         cp.orchestrator()
             .claim_workspaces()
             .map_err(ControlError::Conflict)?;
-        let pause = Pause::new(roots, config.consolidation.scheduler_enabled)
+        let mut pause = Pause::new(roots, config.consolidation.scheduler_enabled)
             .map_err(|e| ControlError::Internal(e.to_string()))?;
+        pause.upgrade = upgrade;
         cp.work(crate::store::WorkCommand::Pause(Box::new(pause.clone())))
             .await?;
         let protected = pause

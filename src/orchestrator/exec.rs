@@ -19,7 +19,7 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::unix::OwnedWriteHalf;
 use tokio::net::{UnixListener, UnixStream};
 use tokio::process::Command;
-use tokio::sync::{oneshot, watch, Mutex as AsyncMutex, Semaphore};
+use tokio::sync::{oneshot, watch, Mutex as AsyncMutex, OwnedRwLockReadGuard, Semaphore};
 use tokio::task::JoinSet;
 
 pub const EXEC_SOCK_FILE: &str = "exec.sock";
@@ -198,6 +198,10 @@ pub struct ExecJobFinishInfo {
 pub type ExecHookFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, String>> + Send + 'a>>;
 
 pub trait ExecPersistenceHook: Send + Sync {
+    fn admit_job(&self) -> Result<Option<OwnedRwLockReadGuard<()>>, ExecError> {
+        Ok(None)
+    }
+
     fn on_job_started<'a>(&'a self, info: ExecJobStartInfo) -> ExecHookFuture<'a, bool>;
     fn on_job_output<'a>(
         &'a self,
@@ -249,6 +253,20 @@ impl ControlPlaneExecHook {
 }
 
 impl ExecPersistenceHook for ControlPlaneExecHook {
+    fn admit_job(&self) -> Result<Option<OwnedRwLockReadGuard<()>>, ExecError> {
+        let guard = self
+            .cp
+            .exec_admission
+            .clone()
+            .try_read_owned()
+            .map_err(|_| ExecError::Conflict("upgrade_busy".into()))?;
+        // A request on an already connected socket can outlive the pause.
+        if self.cp.memory().draining() {
+            return Err(ExecError::Conflict("maintenance_active".into()));
+        }
+        Ok(Some(guard))
+    }
+
     fn on_job_started<'a>(&'a self, info: ExecJobStartInfo) -> ExecHookFuture<'a, bool> {
         Box::pin(async move {
             let Some(ref owner_id) = info.owner_agent_id else {
@@ -587,6 +605,9 @@ impl ExecManager {
             .env_remove("CHANNEL_STATE_DIR")
             .process_group(0);
 
+        // Acquire before spawning and move the guard into the supervisor.
+        // Disconnecting during on_job_started must not release a live job.
+        let admission = self.inner.hook.admit_job()?;
         let mut child = cmd
             .spawn()
             .map_err(|e| ExecError::Io(format!("failed to spawn bash process: {e}")))?;
@@ -675,6 +696,7 @@ impl ExecManager {
         });
 
         tokio::spawn(supervise_job(
+            admission,
             child,
             pgid,
             timeout_sec,
@@ -1078,6 +1100,7 @@ async fn drain_pipe<R>(
 
 #[allow(clippy::too_many_arguments)]
 async fn supervise_job(
+    _admission: Option<OwnedRwLockReadGuard<()>>,
     mut child: tokio::process::Child,
     pgid: i32,
     timeout_sec: u64,
@@ -2090,6 +2113,51 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         panic!("process group -{pgid} still has live processes");
+    }
+
+    #[tokio::test]
+    async fn upgrade_fence_blocks_starts_on_an_existing_exec_client() {
+        use crate::control_plane::EventBus;
+        use crate::memory::service::MemoryService;
+        use crate::orchestrator::{ManagedPaths, OrchestratorState};
+
+        let temp = TempDir::new("admission");
+        let state = temp.path.join("state");
+        let memory =
+            MemoryService::open(&state, Some(temp.path.join("memory")), Default::default())
+                .unwrap();
+        let paths = ManagedPaths::resolve(&state, Some(&temp.path.join("data")));
+        let cp = ControlPlaneHandle::new(
+            state,
+            tokio::sync::mpsc::channel(1).0,
+            Default::default(),
+            Default::default(),
+            EventBus::new(8),
+            memory,
+            Arc::new(OrchestratorState::new(paths)),
+        );
+        let manager = Arc::new(ExecManager::with_hook(Arc::new(ControlPlaneExecHook::new(
+            cp.clone(),
+        ))));
+        let client = ExecClient::in_process(manager.clone());
+        let req = BashStartRequest {
+            command: "true".into(),
+            cwd: Some(temp.path.clone()),
+            ..Default::default()
+        };
+        let fence = cp.exec_admission.try_write().unwrap();
+        assert!(matches!(
+            client.bash_start(req.clone()).await,
+            Err(ExecError::Conflict(reason)) if reason == "upgrade_busy"
+        ));
+        assert!(manager.inner.jobs.lock().unwrap().is_empty());
+        drop(fence);
+        let job = client.bash_start(req).await.unwrap();
+        assert_eq!(
+            wait_terminal(&manager, &job.job_id).await.exit_code,
+            Some(0)
+        );
+        assert!(cp.exec_admission.try_write().is_ok());
     }
 
     #[tokio::test]

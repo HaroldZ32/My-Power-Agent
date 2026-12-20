@@ -156,6 +156,7 @@ enum ConfigField {
     LlmTemperature,
     LlmMaxTokens,
     LlmTimeoutMs,
+    LlmExtraBody,
     EmbEnabled,
     EmbProvider,
     EmbBaseUrl,
@@ -187,7 +188,7 @@ enum ConfigField {
 }
 
 impl ConfigField {
-    const ALL: [ConfigField; 37] = [
+    const ALL: [ConfigField; 38] = [
         ConfigField::StorageDataDir,
         ConfigField::LlmEnabled,
         ConfigField::LlmProvider,
@@ -197,6 +198,7 @@ impl ConfigField {
         ConfigField::LlmTemperature,
         ConfigField::LlmMaxTokens,
         ConfigField::LlmTimeoutMs,
+        ConfigField::LlmExtraBody,
         ConfigField::EmbEnabled,
         ConfigField::EmbProvider,
         ConfigField::EmbBaseUrl,
@@ -236,8 +238,9 @@ impl ConfigField {
             Self::LlmApiKey => "LLM API Key",
             Self::LlmModel => "LLM Model",
             Self::LlmTemperature => "LLM Temperature",
-            Self::LlmMaxTokens => "LLM Max Tokens",
+            Self::LlmMaxTokens => "LLM Max Output Tokens",
             Self::LlmTimeoutMs => "LLM Timeout (ms)",
+            Self::LlmExtraBody => "LLM Extra JSON",
             Self::EmbEnabled => "Embedding Enabled",
             Self::EmbProvider => "Embedding Provider",
             Self::EmbBaseUrl => "Embedding Base URL",
@@ -290,6 +293,8 @@ struct ConfigForm {
     llm_temperature: String,
     llm_max_tokens: String,
     llm_timeout_ms: String,
+    llm_extra_input: String,
+    llm_extra_set: bool,
 
     emb_enabled: bool,
     emb_provider: String,
@@ -345,9 +350,11 @@ impl ConfigForm {
             llm_api_key_preview: cfg.llm.api_key_preview.clone(),
             llm_clear_key: false,
             llm_model: cfg.llm.model.clone(),
-            llm_temperature: format!("{:.2}", cfg.llm.temperature),
+            llm_temperature: cfg.llm.temperature.to_string(),
             llm_max_tokens: cfg.llm.max_tokens.to_string(),
             llm_timeout_ms: cfg.llm.timeout_ms.to_string(),
+            llm_extra_input: String::new(),
+            llm_extra_set: cfg.llm.extra_body_set,
 
             emb_enabled: cfg.embedding.enabled,
             emb_provider: cfg.embedding.provider.clone(),
@@ -445,6 +452,12 @@ impl ConfigForm {
             ConfigField::LlmModel => self.llm_model.clone(),
             ConfigField::LlmTemperature => self.llm_temperature.clone(),
             ConfigField::LlmMaxTokens => self.llm_max_tokens.clone(),
+            ConfigField::LlmExtraBody => match self.llm_extra_input.trim() {
+                "{}" => "(clear on save)".into(),
+                "" if self.llm_extra_set => "(stored · x clears)".into(),
+                "" => "(model defaults)".into(),
+                _ => "(new parameters)".into(),
+            },
             ConfigField::LlmTimeoutMs => self.llm_timeout_ms.clone(),
             ConfigField::EmbEnabled => {
                 if self.emb_enabled {
@@ -556,6 +569,7 @@ impl ConfigForm {
             ConfigField::LlmModel => self.llm_model.clone(),
             ConfigField::LlmTemperature => self.llm_temperature.clone(),
             ConfigField::LlmMaxTokens => self.llm_max_tokens.clone(),
+            ConfigField::LlmExtraBody => self.llm_extra_input.clone(),
             ConfigField::LlmTimeoutMs => self.llm_timeout_ms.clone(),
             ConfigField::EmbBaseUrl => self.emb_base_url.clone(),
             ConfigField::EmbApiKey => self.emb_api_key_input.clone(),
@@ -590,7 +604,20 @@ impl ConfigForm {
         }
     }
 
+    fn reset_llm_options(&mut self) {
+        self.llm_extra_input = if self.llm_extra_set {
+            "{}".into()
+        } else {
+            String::new()
+        };
+    }
+
     fn set_value(&mut self, field: ConfigField, val: String) {
+        if matches!(field, ConfigField::LlmProvider | ConfigField::LlmModel)
+            && self.editable_value(field).trim() != val.trim()
+        {
+            self.reset_llm_options();
+        }
         match field {
             ConfigField::StorageDataDir => self.storage_data_dir = val,
             ConfigField::LlmProvider => self.llm_provider = val,
@@ -601,6 +628,7 @@ impl ConfigForm {
                     &val,
                 ) {
                     self.llm_clear_key = self.llm_api_key_set;
+                    self.reset_llm_options();
                 }
             }
             ConfigField::LlmApiKey => {
@@ -611,6 +639,7 @@ impl ConfigForm {
             ConfigField::LlmTemperature => self.llm_temperature = val,
             ConfigField::LlmMaxTokens => self.llm_max_tokens = val,
             ConfigField::LlmTimeoutMs => self.llm_timeout_ms = val,
+            ConfigField::LlmExtraBody => self.llm_extra_input = val,
             ConfigField::EmbProvider => self.emb_provider = val,
             ConfigField::EmbBaseUrl => {
                 if crate::memory::config::set_provider_url(
@@ -675,6 +704,7 @@ impl ConfigForm {
             .iter()
             .position(|p| p.id == self.llm_provider)
             .map_or(0, |i| (i + 1) % self.presets.len());
+        self.reset_llm_options();
         let preset = &self.presets[next_idx];
         self.llm_provider = preset.id.clone();
         if !preset.default_llm_model.is_empty() {
@@ -1196,7 +1226,19 @@ impl App {
                     );
                 }
             }
+            KeyCode::Char('x' | 'e' | ' ') | KeyCode::Enter
+                if field == ConfigField::LlmExtraBody && !self.supports("llm_extra_body") =>
+            {
+                self.set_status(
+                    "Upgrade the service before setting extra LLM parameters.",
+                    true,
+                );
+            }
             KeyCode::Char('x') => match field {
+                ConfigField::LlmExtraBody => {
+                    self.config_form.set_value(field, "{}".into());
+                    self.draft_changed(field);
+                }
                 ConfigField::RankApiKey => {
                     self.config_form.rank_key_input.clear();
                     self.config_form.rank_clear = true;
@@ -2393,7 +2435,9 @@ impl App {
                 } else {
                     buffer.clone()
                 };
-                let hint = if field.is_secret() {
+                let hint = if *field == ConfigField::LlmExtraBody {
+                    "JSON object · {} clears · no credentials · Enter Confirm | Esc Cancel"
+                } else if field.is_secret() {
                     "Enter Confirm | Esc Cancel | Ctrl+V Show/Hide Secret"
                 } else {
                     "Enter Confirm | Esc Cancel"

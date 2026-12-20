@@ -1,4 +1,5 @@
 use super::*;
+use crate::memory::config::ApiOperation;
 use crate::memory::llm::ModelDiscovery;
 
 const TARGETS: [&str; 3] = ["llm", "embedding", "rerank"];
@@ -48,47 +49,66 @@ struct Endpoint<'a> {
 
 impl MemoryConfig {
     fn probe_endpoint(&self, target: &str, list: bool) -> Result<Endpoint<'_>, String> {
-        let (base, key, model, timeout) = match target {
+        let (address, operation, key, model, timeout) = match target {
             "llm" => {
                 self.validate_llm(!list)?;
                 let c = &self.llm;
-                (&c.base_url, &c.api_key, &c.model, c.timeout_ms)
+                (
+                    &c.base_url,
+                    ApiOperation::CHAT,
+                    &c.api_key,
+                    &c.model,
+                    c.timeout_ms,
+                )
             }
             "embedding" => {
                 self.validate_embedding(!list)?;
                 let c = &self.embedding;
-                (&c.base_url, &c.api_key, &c.model, c.timeout_ms)
+                (
+                    &c.base_url,
+                    ApiOperation::EMBED,
+                    &c.api_key,
+                    &c.model,
+                    c.timeout_ms,
+                )
             }
             "rerank" => {
                 self.validate_rerank(!list)?;
                 let c = &self.rerank;
-                (&c.base_url, &c.api_key, &c.model, c.timeout_ms)
+                (
+                    &c.base_url,
+                    ApiOperation::RERANK,
+                    &c.api_key,
+                    &c.model,
+                    c.timeout_ms,
+                )
             }
             _ => return Err("Select llm, embedding or rerank.".into()),
         };
         let invalid = "Use an HTTP(S) base URL without credentials, query or fragment.";
-        let url = reqwest::Url::parse(base).map_err(|_| invalid)?;
+        let url = reqwest::Url::parse(address).map_err(|_| invalid)?;
         if !matches!(url.scheme(), "http" | "https")
             || url.host().is_none()
             || url.query().is_some()
             || url.fragment().is_some()
             || !url.username().is_empty()
             || url.password().is_some()
-            || base.chars().any(char::is_control)
+            || address.chars().any(char::is_control)
         {
             return Err(invalid.into());
         }
         let key = key.trim();
-        if !key.is_empty() && (base.contains(key) || (!list && model.contains(key))) {
+        if !key.is_empty() && (address.contains(key) || (!list && model.contains(key))) {
             return Err("Keep the API key in its own field.".into());
         }
         if !list && (model.chars().any(char::is_control) || model.len() > 256) {
             return Err("Enter a valid model ID of up to 256 bytes.".into());
         }
+        let base = operation.base(address);
         if key.is_empty()
             && crate::memory::config::provider_presets()
                 .iter()
-                .any(|p| p.requires_api_key && p.base_url == base.trim_end_matches('/'))
+                .any(|p| p.requires_api_key && p.base_url == base)
         {
             return Err("Enter an API key for this endpoint.".into());
         }

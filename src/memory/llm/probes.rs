@@ -16,7 +16,7 @@ pub(super) struct ProviderFailure {
     detail: String,
 }
 impl ProviderFailure {
-    fn new(code: &'static str, message: &str) -> Self {
+    pub(super) fn new(code: &'static str, message: &str) -> Self {
         Self {
             code,
             detail: message.into(),
@@ -197,6 +197,20 @@ fn candidates(body: Value, key: &str) -> ProviderResult<(Vec<ModelCandidate>, bo
 }
 
 impl ConnectivityTestResult {
+    /// Only call for peers that advertise redacted single-model diagnostics.
+    pub fn diagnostic(&self) -> String {
+        let mut text = self.error.as_ref().unwrap_or(&self.detail).clone();
+        if let Some(limit) = self.evidence["max_tokens"].as_u64() {
+            text.push_str(&format!(" max_tokens={limit}"));
+            for field in ["completion_tokens", "reasoning_tokens"] {
+                if let Some(n) = self.evidence["usage"][field].as_u64() {
+                    text.push_str(&format!(" {field}={n}"));
+                }
+            }
+        }
+        text
+    }
+
     pub(crate) fn invalid(target: &str, detail: String) -> Self {
         Self::finish(
             target,
@@ -277,31 +291,51 @@ impl LlmClient {
             Err(e) => ModelDiscovery::failed(target, e.code, e.detail),
         }
     }
+
     pub async fn test_llm(&self, cfg: &LlmConfig) -> ConnectivityTestResult {
         let started = Instant::now();
         let mut probe = cfg.clone();
         probe.timeout_ms = probe.timeout_ms.min(PROBE_TIMEOUT_MS);
+        let mut evidence = json!({"max_tokens":cfg.max_tokens});
         let result = self
             .chat_response(
                 &probe,
                 "You are a connectivity probe. Reply with exactly: OK",
                 "Ping",
-                Some(32),
+                None,
             )
             .await
-            .map(|_| {
-                (
-                    "Received non-empty chat text.".into(),
-                    json!({"nonempty_text":true}),
-                )
+            .and_then(|response| {
+                // Never return untrusted strings, provider bodies or generated text.
+                if let Some(
+                    reason @ ("stop"
+                    | "length"
+                    | "content_filter"
+                    | "tool_calls"
+                    | "aborted"
+                    | "insufficient_system_resource"),
+                ) = response["choices"][0]["finish_reason"].as_str()
+                {
+                    evidence["finish_reason"] = reason.into();
+                }
+                for name in ["prompt_tokens", "completion_tokens", "total_tokens"] {
+                    if let Some(n) = response["usage"][name].as_u64() {
+                        evidence["usage"][name] = n.into();
+                    }
+                }
+                if let Some(n) =
+                    response["usage"]["completion_tokens_details"]["reasoning_tokens"].as_u64()
+                {
+                    evidence["usage"]["reasoning_tokens"] = n.into();
+                }
+                Self::chat_text(&response)?;
+                evidence["nonempty_text"] = true.into();
+                Ok(("Received non-empty chat text.".into(), Value::Null))
             });
-        ConnectivityTestResult::finish(
-            "llm",
-            &cfg.model,
-            &format!("{}/chat/completions", cfg.base_url.trim_end_matches('/')),
-            started,
-            result,
-        )
+        let mut row =
+            ConnectivityTestResult::finish("llm", &cfg.model, &cfg.endpoint(), started, result);
+        row.evidence = evidence;
+        row
     }
     pub async fn test_embedding(&self, cfg: &EmbeddingConfig) -> ConnectivityTestResult {
         let started = Instant::now();
@@ -332,12 +366,6 @@ impl LlmClient {
                     json!({"documents":2,"indices":indices}),
                 )
             });
-        ConnectivityTestResult::finish(
-            "rerank",
-            &cfg.model,
-            &format!("{}/rerank", cfg.base_url.trim_end_matches('/')),
-            started,
-            result,
-        )
+        ConnectivityTestResult::finish("rerank", &cfg.model, &cfg.endpoint(), started, result)
     }
 }
