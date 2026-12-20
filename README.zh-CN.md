@@ -224,12 +224,18 @@ mpa init --snapshot-store my-app ~/projects/my-app --confirm <预览摘要>
 | `↑` `↓` / `Enter` | 移动选择、查看详情并执行当前可用操作 |
 | `←` `→` / `Tab` | 在「对话」与「配置」两页间切换 |
 | `P` / `I` | 选择或添加项目 / 写给秘书 |
-| `/` | 跳转到消息、待办、工单与证据、交付与回执、请示、报告或团队 |
+| `/` | 跳转到需求会议、消息、待办、工单和证据、交付与回执、请示、报告或团队 |
 | `PgUp` / `PgDn` | 滚动长详情和回执 |
 | `R` / `L` | 刷新当前数据 / 实时切换简体中文与英文 |
 | `Esc` / `Q` | 取消弹窗、中断模型回复或返回 / 退出面板 |
 
 在输入框中直接输入路径、目标或答复（`Enter` 继续，`Esc` 取消，确认框需按 `Y` 才会提交）。
+
+`develop` 提供以下入口。从 v0.2.0 升级前，先保留兼容副本，再按[存储预检](docs/storage-preflight.zh-CN.md)迁移到状态库写入版本 29。
+
+- 在「配置 → 实例与批量配置」[多选席位并预览变更](docs/workflows.md#模型实例和团队批次)。忙碌成员等当前 Run 收尾后切换。常驻成员与服务角色分别确认。
+- 在「配置 → 记忆与检索」[查找和试调模型](docs/memory-api.md#discover-and-test-before-saving)。按 `d` 查列表或手填模型 ID，`T` 单测当前服务，`s` 保存。试调可能产生费用。
+- 在「对话 → 工单和证据」选中目标[发起需求会议](docs/meetings.zh-CN.md)。通过「需求会议」或具有相应权限的配对设备跟进讨论和决定。
 
 - **在面板里交办第一项任务**：按 `P` →「添加项目」→ 按 `/` 跳到「团队」选定已登录客户端 → 按 `/` 跳到「工单和证据」→「添加任务」→ 核对队列后选择「开启自动执行」并按 `Y`。
 - **核对交付**：快照项目出现交付单时，按 `/` 选择「交付与回执」，核对版本、目标与动作后按 `Y` 确认。网页办理需[单独授予交付权限](docs/conversation.zh-CN.md#核对交付)。
@@ -432,6 +438,7 @@ target/release/agent-channel call '{"op":"meeting_summaries","meeting_id":"revie
 | **宿主插件与常驻团队** | [DSH、Codex、AGY 与 Pi 插件指南](docs/harnesses.md) |
 | **MemOS 记忆系统** | [MemOS 通用管理接口文档（`/api/v1`）](docs/memory-api.md) |
 | **升级、备份与换机** | [离线检查和升级旧库](docs/storage-preflight.zh-CN.md) · [本机停写、备份、核验、隔离还原与换机交接](docs/recovery.zh-CN.md) |
+| **M26–M28** | [路线图](docs/roadmap-m26-m28.zh-CN.md) · [实施计划](docs/plan-m26-m28.zh-CN.md) · [联合验收](docs/acceptance-m26-m28.zh-CN.md) |
 | **版本记录与路线图** | [v0.2.0 发布与升级说明](docs/releases/v0.2.0.md) · [M17–M25 联合验收记录](docs/acceptance-m17-m25.zh-CN.md) · [M10–M16](docs/roadmap-m10-m16.zh-CN.md) · [M17–M25 路线图](docs/roadmap-m17-m25.zh-CN.md) |
 | **工程规范与贡献** | [Agent 工程指南（`AGENT.md`）](AGENT.md) · [GitHub 分支与发布流程](docs/github.md) |
 
