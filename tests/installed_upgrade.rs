@@ -19,13 +19,31 @@ fn command(home: &Path, bin: &Path) -> Command {
 }
 
 fn install(home: &Path, args: &[&str]) -> String {
+    install_with_mode(home, args, "off")
+}
+
+fn install_with_mode(home: &Path, args: &[&str], mode: &str) -> String {
     let out = command(home, Path::new(INSTALLER))
+        .env("MPA_HOST_MODE", mode)
         .args(["install", "--no-plugins"])
         .args(args)
         .output()
         .unwrap();
     assert!(out.status.success(), "{out:?}");
     String::from_utf8(out.stdout).unwrap()
+}
+
+fn check_paused_modes(state: &Path, expected: &[bool]) {
+    let db = rusqlite::Connection::open(state.join("mailbox.sqlite3")).unwrap();
+    let mut stmt = db
+        .prepare("SELECT json_extract(body,'$.host_mode_off') FROM maintenance ORDER BY rowid")
+        .unwrap();
+    let modes = stmt
+        .query_map([], |row| row.get::<_, bool>(0))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert_eq!(modes, expected);
 }
 
 #[test]
@@ -72,7 +90,7 @@ fn install_replaces_only_changed_managed_daemons_and_preserves_state() {
     let old = pid();
     install(home, &["--no-restart"]);
     assert_eq!(old, pid());
-    let report = install(home, &[]);
+    let report = install_with_mode(home, &[], "on");
     assert!(report.contains("Verified backup"), "{report}");
     let new = pid();
     assert_ne!(old, new);
@@ -89,6 +107,7 @@ fn install_replaces_only_changed_managed_daemons_and_preserves_state() {
     let id = fs::read(&marker).unwrap();
     install(home, &[]);
     assert_eq!(fs::read(marker).unwrap(), id);
+    check_paused_modes(&state, &[true, true]);
 }
 
 #[test]
@@ -143,6 +162,7 @@ async fn upgrade_defers_busy_jobs_and_recovers_before_migration_on_copy_failure(
         .unwrap();
     let size = fs::metadata(&channel).unwrap().len();
     assert!(command(home, &mpa)
+        .env("MPA_HOST_MODE", "on")
         .args(["memory", "status"])
         .output()
         .unwrap()
@@ -227,6 +247,9 @@ async fn upgrade_defers_busy_jobs_and_recovers_before_migration_on_copy_failure(
         .output()
         .unwrap();
     assert!(stopped.status.success(), "{stopped:?}");
+    // The original, restored and upgraded daemons all ran with hosts enabled
+    // even though both installer invocations had MPA_HOST_MODE=off.
+    check_paused_modes(&state, &[false, false, false]);
     let db = rusqlite::Connection::open(state.join("mailbox.sqlite3")).unwrap();
     let job: String = db
         .query_row(
