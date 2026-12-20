@@ -1,5 +1,7 @@
 use crate::memory::config::{EmbeddingConfig, LlmConfig, RerankConfig};
-use crate::memory::store::{MemoryError, MemoryItem, MemoryResult};
+use crate::memory::store::{
+    sanitize_tags, validate_memory_fields, MemoryError, MemoryItem, MemoryResult, MAX_TITLE_BYTES,
+};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -422,7 +424,11 @@ fn business_error(kind: &str) -> MemoryError {
 fn parse_summary(raw: &str) -> MemoryResult<TaskSummaryDraft> {
     let draft: TaskSummaryDraft =
         serde_json::from_str(strip_code_fences(raw)).map_err(|_| business_error("task summary"))?;
-    if draft.title.trim().is_empty() || draft.summary.trim().is_empty() {
+    if draft.title.trim().is_empty()
+        || draft.title.len() > MAX_TITLE_BYTES
+        || sanitize_tags(&draft.tags).is_err()
+        || draft.summary.trim().is_empty()
+    {
         return Err(business_error("task summary"));
     }
     Ok(draft)
@@ -459,8 +465,8 @@ fn parse_distilled_memories(
     if list.is_empty()
         || list.iter().any(|item| {
             item.title.trim().is_empty()
-                || item.content.trim().is_empty()
-                || !(0.0..=1.0).contains(&item.importance)
+                || validate_memory_fields(&item.title, &item.content, item.importance, &item.tags)
+                    .is_err()
                 || item.source_ids.is_empty()
                 || item.source_ids.iter().any(|id| !valid_ids.contains(id))
         })
@@ -492,6 +498,7 @@ fn parse_crystallized_skills(
     for skill in &mut list {
         if skill.name.trim().is_empty()
             || skill.description.trim().is_empty()
+            || sanitize_tags(&skill.tags).is_err()
             || !(0.0..=1.0).contains(&skill.quality_score)
             || skill.source_memory_ids.is_empty()
             || skill

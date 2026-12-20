@@ -17,6 +17,22 @@ enum Answer {
     Summary(TaskSummaryDraft),
 }
 
+impl Answer {
+    fn check_slugs(self, slugs: &mut HashSet<String>) -> MemoryResult<Self> {
+        if let Self::Skills(skills) = &self {
+            if skills
+                .iter()
+                .any(|skill| !slugs.insert(sanitize_slug(&skill.slug)))
+            {
+                return Err(MemoryError::External(
+                    "conflicting skill slugs across batches".into(),
+                ));
+            }
+        }
+        Ok(self)
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Collected {
     pub(super) memories: Vec<DistilledMemory>,
@@ -120,6 +136,7 @@ impl MemoryService {
         })
         .await?;
         let mut all = Collected::default();
+        let mut slugs = HashSet::new();
         for (index, range) in ranges.into_iter().enumerate() {
             let rows = &items[range.clone()];
             let (agent, key) = (id.to_owned(), job.clone());
@@ -129,10 +146,9 @@ impl MemoryService {
                 })
                 .await?;
             if let Step::Replay(stored) = step {
-                all.merge(
-                    serde_json::from_str(&stored)
-                        .map_err(|_| MemoryError::Invalid("invalid_batch_record".into()))?,
-                );
+                let answer: Answer = serde_json::from_str(&stored)
+                    .map_err(|_| MemoryError::Invalid("invalid_batch_record".into()))?;
+                all.merge(answer.check_slugs(&mut slugs)?);
                 continue;
             }
             // No SQLite or storage guard while awaiting a provider.
@@ -157,7 +173,8 @@ impl MemoryService {
                     .summarize_task(cfg, task, rows)
                     .await
                     .map(Answer::Summary),
-            };
+            }
+            .and_then(|answer| answer.check_slugs(&mut slugs));
             let (agent, key) = (id.to_owned(), job.clone());
             let (state, stored) = match &answer {
                 Ok(a) => (
@@ -188,16 +205,6 @@ impl MemoryService {
                         ids(&items[..range.start]),
                         ids(&items[range.start..])
                     )));
-                }
-            }
-        }
-        if matches!(kind, Kind::Skills) {
-            let mut slugs = HashSet::new();
-            for skill in &all.skills {
-                if !slugs.insert(sanitize_slug(&skill.slug)) {
-                    return Err(MemoryError::External(
-                        "conflicting skill slugs across batches".into(),
-                    ));
                 }
             }
         }

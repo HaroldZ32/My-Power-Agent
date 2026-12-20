@@ -210,3 +210,66 @@ async fn killed_during_a_paid_step_is_unknown_even_if_the_task_grows() {
     assert!(replay.to_string().contains("batch_unknown"), "{replay}");
     assert_eq!(client.llm_batches("1", 0).await.unwrap(), page);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rejected_distillation_is_retryable_before_any_source_is_consumed() {
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = calls.clone();
+    let app = Router::new().fallback(post(move || {
+        let step = count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        async move {
+            let mut item = json!({"title":"Second","content":"Recovered","source_ids":[2]});
+            match step {
+                0 => item["title"] = json!("中".repeat(86)),
+                1 => item["tags"] = json!(["a".repeat(65)]),
+                2 => item["content"] = json!("x".repeat(32769)),
+                _ => {}
+            }
+            let out =
+                json!({"memories":[{"title":"First","content":"Keep","source_ids":[1]},item]});
+            Json(
+                json!({"choices":[{"finish_reason":"stop","message":{"content":out.to_string()}}]}),
+            )
+        }
+    }));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let mut f = MemoryFixture::new(true, true);
+    let client = AdminClient::connect_unix(f.state_dir().join(ADMIN_SOCK_FILE));
+    client
+        .update_config(
+            &serde_json::from_value(
+                json!({"llm":{"base_url":url,"enabled":true,"model":"fixture"}}),
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    for line in ["one", "two"] {
+        let r = f.call("1",json!({"op":"memory_add_messages","session_id":"test","messages":[{"role":"user","content":line}]}));
+        assert_eq!(r["ok"], true, "{r}");
+    }
+    let request = json!({"op":"memory_consolidate","mode":"llm","direction":"l1_to_l2"});
+    for step in 1..=3 {
+        let r = f.call("1", request.clone());
+        assert_eq!(r["ok"], false, "{r}");
+        let page = client.llm_batches("1", 0).await.unwrap();
+        let batch = &page["batches"][0];
+        assert_eq!(batch["state"], "failed", "{page} · {r}");
+        assert_eq!(page["batches"].as_array().unwrap().len(), 1);
+        f.crash();
+        f.start(true);
+        assert_eq!(f.call("1", request.clone())["ok"], false);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), step);
+        client.release_llm_batch("1",json!({"action":"release_retry","job":batch["job"],"ordinal":0,"revision":batch["revision"],"request_id":format!("retry-{step}"),"accept_possible_charge":true})).await.unwrap();
+    }
+    let done = f.call("1", request);
+    assert_eq!(done["ok"], true, "{done}");
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 4);
+    assert_eq!(
+        client.llm_batches("1", 0).await.unwrap()["batches"][0]["state"],
+        "complete"
+    );
+    server.abort();
+}
