@@ -327,7 +327,9 @@ impl App {
                     let mut projects = (0..self.projects.len()).map(Op::Open).collect::<Vec<_>>();
                     projects.push(Op::Add);
                     self.dialog = Some(Dialog::Pick(projects, 0));
-                } else if action == Action::Write && staffing::leader_hint(&value).is_some() {
+                } else if action == Action::Write
+                    && (staffing::leader_hint(&value).is_some() || staffing::recommend_hint(&value))
+                {
                     return self.lead_by_name(&value);
                 } else if action == Action::Write && self.data["cards_supported"] == true {
                     return Some((Op::Preview, value));
@@ -347,13 +349,15 @@ impl App {
             panel.paste(value);
             return;
         }
+        if let Some(panel) = &mut self.models {
+            panel.paste(value);
+            return;
+        }
         if let Some(panel) = &mut self.staffing {
             panel.paste(value);
             return;
         }
         if let Some(panel) = &mut self.intake {
-            panel.paste(value);
-        } else if let Some(panel) = &mut self.models {
             panel.paste(value);
         } else if let Some(menu) = &mut self.composer.menu {
             menu.insert(value);

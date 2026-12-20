@@ -1,6 +1,8 @@
 //! Local team reviews. This panel never forwards user input to chat.
 use super::*;
+mod recommendations;
 mod view;
+pub(super) use recommendations::recommend_hint;
 
 pub(super) fn summary(n: &Value) -> String {
     let state = match text(&n["state"]) {
@@ -48,6 +50,7 @@ enum Page {
     #[default]
     Team,
     Needs,
+    Recommend,
     Closing,
     Models,
     History,
@@ -62,6 +65,9 @@ pub(super) struct Panel {
     draft: Value,
     list: Value,
     catalog: Vec<Value>,
+    recommendations: bool,
+    wanted: Option<u8>,
+    budget: Value,
     page: Page,
     pin: String,
     need: Value,
@@ -111,6 +117,15 @@ impl Panel {
     }
 
     fn preview(&mut self, mut plan: Value) -> Dispatch {
+        if plan["kind"] == "team" && self.budget.is_object() {
+            if plan.get("add").is_none() {
+                return self.error(tr(
+                    "v then Delete to clear your price cap",
+                    "按 v 再按 Delete 清除价格上限",
+                ));
+            }
+            plan["budget"] = self.budget.clone();
+        }
         if self.need["id"].is_string() && plan["kind"] == "team" {
             plan["need_id"] = self.need["id"].clone();
             if items(&plan["add"]).len()
@@ -172,6 +187,19 @@ impl Panel {
         }
     }
 
+    fn update_catalog(&mut self, installed: &Value, profiles: &Value) {
+        self.catalog = items(installed)
+            .iter()
+            .map(|h| json!({"harness":h}))
+            .collect();
+        self.catalog.extend(
+            items(profiles)
+                .iter()
+                .filter(|p| p["disabled"] != true && items(installed).contains(&p["harness"]))
+                .cloned(),
+        );
+    }
+
     fn show(&mut self, step: &str, mut value: Value) {
         self.retry = None;
         self.message.clear();
@@ -189,19 +217,7 @@ impl Panel {
                     );
                 }
                 self.page = Page::Team;
-                self.catalog = items(&value["installed"])
-                    .iter()
-                    .map(|h| json!({"harness":h}))
-                    .collect();
-                self.catalog.extend(
-                    items(&value["profiles"])
-                        .iter()
-                        .filter(|p| {
-                            p["disabled"] != true
-                                && items(&value["installed"]).contains(&p["harness"])
-                        })
-                        .cloned(),
-                );
+                self.update_catalog(&value["installed"], &value["profiles"]);
                 let initial = self.list.is_null();
                 self.list = value;
                 if initial && !self.original.is_empty() {
@@ -235,6 +251,13 @@ impl Panel {
                 {
                     self.page = Page::Needs;
                 }
+            }
+            "recommend" => {
+                if value["profiles"].is_array() {
+                    self.update_catalog(&self.list["installed"].clone(), &value["profiles"]);
+                }
+                self.page = Page::Recommend;
+                self.view = value;
             }
             "preview" => {
                 self.page = if value["status"] == "closing" {
@@ -274,6 +297,7 @@ impl Panel {
     fn count(&self) -> usize {
         match self.page {
             Page::Team => self.people().len(),
+            Page::Recommend => items(&self.view["models"]).len(),
             Page::Models if self.assigning["kind"] == "advice" => {
                 items(&self.list["installed"]).len()
             }
@@ -299,7 +323,7 @@ impl Panel {
     fn submit(&mut self) -> Dispatch {
         let (key, editor) = self.editor.take()?;
         let s = editor.text.trim().to_owned();
-        if s.is_empty() && !matches!(key, "filter" | "paths") {
+        if s.is_empty() && !matches!(key, "filter" | "paths" | "id") {
             return None;
         }
         match key {
@@ -307,7 +331,16 @@ impl Panel {
                 self.filter = s;
                 self.selection = 0;
             }
+            "target" | "cap" | "quote" => return self.adjust(key, &s),
             "id" => {
+                let s = if s.is_empty() {
+                    match mint_random_hex(6) {
+                        Ok(id) => (u64::from_str_radix(&id, 16).unwrap() + 1).to_string(),
+                        Err(e) => return self.error(e.to_string()),
+                    }
+                } else {
+                    s
+                };
                 if !s.bytes().all(|c| c.is_ascii_digit()) {
                     return self.error(tr("Numeric ID required", "请输入数字 ID"));
                 }
@@ -405,6 +438,7 @@ impl Panel {
                     }
                 }
             }
+            Char('v') if self.recommendations => return self.suggest(),
             Char('n') => self.edit("id", String::new()),
             Char('i') => {
                 self.selection = 0;
@@ -471,6 +505,9 @@ impl Panel {
             return self.retry.clone().and_then(|r| self.send(r));
         }
         if key == F(5) {
+            if self.page == Page::Recommend {
+                return self.suggest();
+            }
             if self.waiting() {
                 return self.recheck();
             }
@@ -484,8 +521,12 @@ impl Panel {
                 self.scroll = 0;
                 self.selection = 0;
             }
-            (Down, Page::Review | Page::Receipt) => self.scroll = self.scroll.saturating_add(1),
-            (Up, Page::Review | Page::Receipt) => self.scroll = self.scroll.saturating_sub(1),
+            (Down, Page::Review | Page::Receipt | Page::Recommend) => {
+                self.scroll = self.scroll.saturating_add(1)
+            }
+            (Up, Page::Review | Page::Receipt | Page::Recommend) => {
+                self.scroll = self.scroll.saturating_sub(1)
+            }
             (Down, _) => self.selection = (self.selection + 1) % self.count().max(1),
             (Up, _) => self.selection = self.selection.saturating_sub(1),
             (Enter | Char('x'), Page::Needs) => {
@@ -510,6 +551,7 @@ impl Panel {
                 self.scroll = 0;
                 self.selection = 0;
             }
+            (_, Page::Recommend) => return self.suggestion_key(key),
             (Enter, Page::History) => {
                 let mut r = self.request("receipt");
                 r["request_id"] =
@@ -532,8 +574,14 @@ impl App {
     }
 
     pub(super) fn lead_by_name(&mut self, raw: &str) -> Dispatch {
-        let name = leader_hint(raw)?;
-        if !self.staffing_supported() {
+        let suggest = recommend_hint(raw);
+        let name = if suggest { "" } else { leader_hint(raw)? };
+        if !self.staffing_supported()
+            || (suggest
+                && !items(&self.room.status["capabilities"])
+                    .iter()
+                    .any(|cap| cap == "staffing.recommend.v1"))
+        {
             self.dialog = Some(Dialog::Notice(
                 tr(
                     "Update the daemon to choose a team.",
@@ -578,6 +626,9 @@ impl App {
             return None;
         }
         let panel = self.staffing.insert(Panel {
+            recommendations: items(&self.room.status["capabilities"])
+                .iter()
+                .any(|cap| cap == "staffing.recommend.v1"),
             project,
             instance,
             outcome: text(&draft["goal"]).into(),
@@ -594,6 +645,15 @@ impl App {
 
     pub(super) fn staffing_key(&mut self, key: KeyCode) -> Dispatch {
         let panel = self.staffing.as_mut()?;
+        if key == KeyCode::Char('M') && panel.page == Page::Recommend && panel.editor.is_none() {
+            if self.project != panel.project || self.data["board"]["instance"] != panel.instance {
+                return panel.error(tr(
+                    "Open this project to review model changes",
+                    "请先打开此项目，再核对模型变更",
+                ));
+            }
+            return Some((Op::Models, String::new()));
+        }
         if key == KeyCode::Char('r')
             && panel.page == Page::Receipt
             && panel.view["kind"] == "goal"
@@ -626,7 +686,7 @@ impl App {
         let request: Value = serde_json::from_str(raw).map_err(|e| e.to_string())?;
         let step = text(&request["step"]).to_owned();
         let mut value = c.secretary(request).await?;
-        if step == "list" {
+        if matches!(step.as_str(), "list" | "recommend") {
             value["profiles"] = c.models(json!({"action":"list"})).await?["profiles"].take();
         }
         if let Some(panel) = self.staffing.as_mut() {
@@ -639,7 +699,13 @@ impl App {
                 self.composer.draft.editor = Editor::default();
                 panel.original.clear();
             }
-            panel.show(&step, value)
+            let first = step == "list" && panel.list.is_null() && recommend_hint(&panel.original);
+            panel.show(&step, value);
+            if first {
+                let request = panel.suggestion_request();
+                panel.retry = Some(request.clone());
+                panel.show("recommend", c.secretary(request).await?);
+            }
         }
         Ok(())
     }
@@ -746,5 +812,59 @@ mod tests {
         panel.show("preview", json!({"kind":"decline","review_id":"review"}));
         panel.key(KeyCode::Esc);
         assert!(panel.key(KeyCode::Char('Y')).is_none());
+    }
+    #[test]
+    fn a_local_recommendation_only_prefills_vacancies_and_cannot_confirm() {
+        let line = "看看谁有空，给我安排一个负责人和两名工程成员。";
+        assert!(recommend_hint(line));
+        assert!(!recommend_hint(&format!("有人说{line}")));
+        let mut app = App {
+            tab: Tab::Conversation,
+            project: "demo".into(),
+            data: json!({"board":{"instance":"p"},"cards_supported":true}),
+            ..Default::default()
+        };
+        app.room.status = json!({"capabilities":["secretary.staffing.v1","staffing.recommend.v1"]});
+        app.paste(line);
+        let (op, raw) = app
+            .key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+            .unwrap();
+        assert!(op == Op::Staffing);
+        assert_eq!(serde_json::from_str::<Value>(&raw).unwrap()["step"], "list");
+        let p = app.staffing.as_mut().unwrap();
+        p.show("list", json!({"version":1}));
+        p.leader = "91".into();
+        p.add.push(json!({"agent":"91","harness":"pi"}));
+        let (_, s) = p.key(KeyCode::Char('v')).unwrap();
+        let request: Value = serde_json::from_str(&s).unwrap();
+        assert_eq!(request["plan"]["reserved"], json!(["91"]));
+        assert_eq!(request["plan"]["members"], 2);
+        p.show(
+            "recommend",
+            json!({"suggestion":{"add":[{"agent":"42","harness":"pi"}]}}),
+        );
+        assert!(p.key(KeyCode::Char('Y')).is_none());
+        assert_eq!(p.add.len(), 1);
+        assert!(p.key(KeyCode::Enter).is_none());
+        assert_eq!(p.add.len(), 2);
+        assert_eq!(p.leader, "91");
+        let (_, s) = p.key(KeyCode::Enter).unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&s).unwrap()["step"],
+            "preview"
+        );
+    }
+
+    #[test]
+    fn creating_people_does_not_require_typing_an_agent_number() {
+        let mut panel = Panel::default();
+        panel.key(KeyCode::Char('n'));
+        panel.key(KeyCode::Enter);
+        panel.paste("Audrey");
+        let (_, raw) = panel.key(KeyCode::Enter).unwrap();
+        let req: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(req["step"], "preview");
+        assert_eq!(req["plan"]["name"], "Audrey");
+        assert!(agent_channel::store::validate_ai_agent_id(text(&req["plan"]["agent"])).is_ok());
     }
 }

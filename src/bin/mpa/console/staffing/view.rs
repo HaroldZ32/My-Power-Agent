@@ -1,3 +1,4 @@
+use super::recommendations::amount;
 use super::*;
 use ratatui::{
     layout::{Constraint, Layout},
@@ -9,7 +10,13 @@ use ratatui::{
 fn prompt(k: &str) -> &'static str {
     match k {
         "filter" => tr("Find by name or @ID", "按姓名或 @ID 查找"),
-        "id" => tr("New numeric Agent ID", "新 Agent 数字 ID"),
+        "id" => tr(
+            "New Agent ID · blank for auto",
+            "新 Agent 编号 · 留空自动生成",
+        ),
+        "cap" => tr("Max/call · e.g. CNY 0.25", "单次上限 · 例如 CNY 0.25"),
+        "quote" => tr("Quoted cost per call", "该实例每次调用报价"),
+        "target" => tr("Team members · 0–16", "执行成员总数 · 0–16"),
         "name" => tr("Display name", "显示姓名"),
         "outcome" => tr("Goal text", "目标描述"),
         "acceptance" => tr("How to verify", "验收方法"),
@@ -134,6 +141,14 @@ impl Panel {
         } else if !items(&self.list["needs"]).is_empty() && !self.draft["draft_id"].is_string() {
             lines.push(tr("h Review open requests", "h 查看缺员申请").into());
         }
+        if self.recommendations && self.budget.is_object() {
+            lines.push(format!(
+                "{} {} {} · v / Delete",
+                tr("Maximum per call", "单次上限"),
+                text(&self.budget["currency"]),
+                amount(&self.budget["max_per_call_micros"])
+            ));
+        }
         if self.list["ready"] == true {
             lines.push(tr("Ready for a goal", "人员齐备，可登记目标").into());
         } else {
@@ -205,7 +220,128 @@ impl Panel {
         lines.join("\n")
     }
 
+    fn comparison(&self) -> String {
+        let v = &self.view;
+        let title = match text(&v["status"]) {
+            "complete" => tr("Seats already filled", "已有人员满足人数"),
+            "suggested" => tr("Ready to review", "可选入草稿"),
+            "partial" => tr("Partial team", "部分满足"),
+            _ => tr("Waiting for people or a model", "等待人员或模型配置"),
+        };
+        let mut lines = vec![format!(
+            "{title} · {} {} · v{}",
+            tr("Missing", "尚缺"),
+            v["missing"],
+            v["version"]
+        )];
+        if v["closing"] == true {
+            lines.push(tr("Wait for current runs to finish", "等在途工作收尾").into());
+        }
+        if self.budget.is_object() {
+            lines.push(format!(
+                "{} {} {} · {}",
+                tr("Max/call", "单次上限"),
+                text(&self.budget["currency"]),
+                amount(&self.budget["max_per_call_micros"]),
+                tr("Your quotes only", "仅按用户报价筛选")
+            ));
+        }
+        let m = &v["models"][self.selection];
+        if m.is_object() {
+            lines.push(format!(
+                "← {} / {} → {}",
+                self.selection + 1,
+                self.count(),
+                models::display(&m["runtime"])
+            ));
+            let condition = match text(&m["issue"]) {
+                "price_unknown" => tr("No quote", "未报价"),
+                "over_budget" => tr("Over budget", "超过预算"),
+                "model_source_unavailable" => tr("Source unavailable", "来源不可用"),
+                "host_unavailable" => tr("Host unavailable", "宿主不可用"),
+                "profile_disabled" => tr("Disabled", "已禁用"),
+                "agy_snapshot_requires_gemini" => tr("Snapshot needs Gemini", "快照需 Gemini"),
+                "" => tr("Eligible", "符合配置"),
+                other => other,
+            };
+            lines.push(format!(
+                "{condition} · {} {} · {} {}",
+                tr("price", "单价"),
+                amount(&m["micros_per_call"]),
+                tr("verified submissions", "核验提交"),
+                m["verified_submissions"]
+            ));
+            if let Some(ms) = m["last_verified_ms"].as_i64() {
+                let age = (v["observed_ms"].as_i64().unwrap_or(ms) - ms).max(0) / 86400000;
+                lines.push(format!(
+                    "{} {age} {}",
+                    tr("Last verified", "最近核验距今"),
+                    tr("days ago", "天")
+                ));
+            }
+        } else {
+            lines.push(
+                tr(
+                    "No runtime · M set up a model",
+                    "无可用运行环境 · M 配置模型",
+                )
+                .into(),
+            );
+        }
+        for p in items(&v["people"]) {
+            let leader = p["role"] == "leader";
+            let pick = if p["selected"] == true {
+                role(leader)
+            } else {
+                tr("Alternate", "备选")
+            };
+            let choice = &p[if leader { "leader" } else { "member" }];
+            lines.push(format!(
+                "{pick} · {} @{} · {} {}",
+                text(&p["name"]),
+                text(&p["id"]),
+                text(&p["availability"]),
+                p["load"]
+            ));
+            if let Some(i) = choice["model"].as_u64() {
+                let model = &v["models"][i as usize];
+                lines.push(format!(
+                    "  {} · {} {} · {}",
+                    models::display(&model["runtime"]),
+                    tr("own submissions", "本人提交"),
+                    choice["verified_submissions"],
+                    model[if leader { "leader" } else { "member" }]
+                        .as_str()
+                        .unwrap_or(tr("profile", "实例"))
+                ));
+            }
+            lines.push(format!(
+                "  {} · {} {}",
+                load(p),
+                tr("seats", "任职"),
+                p["appointments"]
+            ));
+        }
+        for p in items(&v["excluded"]) {
+            lines.push(format!(
+                "− {} @{} · {}",
+                text(&p["name"]),
+                text(&p["id"]),
+                text(&p["reason"])
+            ));
+        }
+        lines.extend(items(&v["team"]).iter().map(member));
+        lines.push(tr("Sources · local roster and work queue, model bindings and observed sessions. Up to 256 verified submissions here in 30 days. A submission is not acceptance. No estimates for expertise or duration.",
+            "依据本机任职、队列、模型绑定与实测会话，统计本项目 30 天内最近 256 次核验提交。验收需另行确认。专长和工期未知。").into());
+        lines.push(tr("Esc Wait at no extra cost · Shared seats queue behind current work · n New identity requires setup. New seats take effect on confirmation. M reviews changes for existing seats.",
+            "Esc 等待不新增费用 · 兼任者需等待当前工作 · n 新建身份需配置。新增席位确认后生效，已有席位按 M 核对模型变更。").into());
+        lines.join("\n")
+    }
+
     fn detail(&self) -> String {
+        if self.page == Page::Recommend {
+            return self.comparison();
+        }
         if self.page == Page::Team {
             return self.team_detail();
         }
@@ -242,6 +378,15 @@ impl Panel {
         let v = &self.view;
         let mut lines = vec![];
         let done = self.page == Page::Receipt;
+        if v["budget"].is_object() {
+            lines.push(format!(
+                "{} {} {} · {}",
+                tr("Max/call", "单次上限"),
+                text(&v["budget"]["currency"]),
+                amount(&v["budget"]["max_per_call_micros"]),
+                tr("User quotes · filter only", "用户报价 · 仅筛选")
+            ));
+        }
         if !done && v["expected_version"].is_number() && v["expected_version"] != v["version"] {
             lines.push(format!(
                 "{} v{} → v{}",
@@ -447,11 +592,12 @@ impl Panel {
 
     fn keys(&self) -> &'static str {
         match self.page{
+            Page::Recommend=>tr("↑↓ Details  ←→ Models  c Count  Enter Pick  Esc Back\nb Cap  p Quote  Del Clear  M Models  n New  F5 Refresh","↑↓ 详情 ←→ 模型 c 人数 回车选用 Esc 返回\nb 上限 p 报价 Del 清除 M 配置 n 新建 F5 刷新"),
             Page::Needs=>tr("↑↓ Enter Add · x Decline\nPgDn Details · Esc Team","↑↓ 回车选人 · x 拒绝\nPgDn 详情 · Esc 组队"),
             Page::Closing=>tr("F5 Check again · Esc Back","F5 重新检查 · Esc 返回"),
-            Page::Team if self.need.is_object()=>tr("m Add · / Find · ⌫ Undo\nEnter Review · h Requests\nn New · i Log · PgDn Details","m 增补 · / 查找 · ⌫ 移除\n回车核对 · h 申请列表\nn 新建 · i 回执 · PgDn 详情"),
-            Page::Team=>tr("↑↓  l Leader  m Member  / Find  ⌫ Undo  Enter Review\nn New  i History  g Goal  a Verify  w Scope  b Meeting\nd Draft  q Queue  PgDn Details  F5 Reload  Esc Later",
-                "↑↓ l 领队 m 成员 / 查找 ⌫ 移除 回车核对\nn 新建 i 回执 g 目标 a 验收 w 范围 b 先开会\nd 登记 q 排队 PgDn 详情 F5 刷新 Esc 稍后"),
+            Page::Team if self.need.is_object()=>tr("m Add · / Find · ⌫ Undo\nEnter Review · h Requests\nv Suggest · n New · i Log · PgDn Details","m 增补 · / 查找 · ⌫ 移除\n回车核对 · h 申请列表\nv 推荐 · n 新建 · i 回执 · PgDn 详情"),
+            Page::Team=>tr("↑↓  l Leader  m Member  / Find  ⌫ Undo  Enter Review\nn New  i History  g Goal  a Verify  w Scope  b Meeting\nv Suggest  d Draft  q Queue  PgDn Details  F5 Reload  Esc Later",
+                "↑↓ l 领队 m 成员 / 查找 ⌫ 移除 回车核对\nn 新建 i 回执 g 目标 a 验收 w 范围 b 先开会\nv 推荐 d 登记 q 排队 PgDn 详情 F5 刷新 Esc 稍后"),
             Page::Review=>tr("Y Apply · ↑↓ Details · Esc Back","Y 确认 · ↑↓ 详情 · Esc 返回"),
             Page::Receipt if self.view["kind"]=="goal" && self.view["grant_supported"]==true=>tr("r Run one goal · Esc Later","r 单目标执行 · Esc 稍后"),
             Page::Receipt if self.view["kind"]=="advice" && self.view["status"]=="done"=>tr("t Review team · Esc Manual","t 核对建议名单 · Esc 自选"),
@@ -464,6 +610,7 @@ impl Panel {
         let area = f.area();
         let compact = area.width < 57;
         let title = match self.page {
+            Page::Recommend => tr("Team suggestions", "人选与模型建议"),
             Page::Needs => tr("Staffing requests", "缺员申请"),
             Page::Closing => tr("Finishing runs", "待收尾"),
             Page::Team if self.need.is_object() => tr("Add members", "增补成员"),
@@ -477,7 +624,10 @@ impl Panel {
             Constraint::Length(1),
             Constraint::Min(5),
             Constraint::Length(
-                if self.editor.is_some() || !self.message.is_empty() || self.page == Page::Team {
+                if self.editor.is_some()
+                    || !self.message.is_empty()
+                    || matches!(self.page, Page::Team | Page::Recommend)
+                {
                     if compact {
                         4
                     } else {
@@ -495,7 +645,10 @@ impl Panel {
                 .bold(),
             header,
         );
-        let detail = if matches!(self.page, Page::Review | Page::Receipt | Page::Closing) {
+        let detail = if matches!(
+            self.page,
+            Page::Review | Page::Receipt | Page::Closing | Page::Recommend
+        ) {
             body
         } else {
             let [choices, rest] = Layout::vertical([
@@ -532,9 +685,11 @@ impl Panel {
             )
         } else if !self.message.is_empty() {
             self.message.clone()
+        } else if compact && self.page == Page::Recommend {
+            tr("↑↓ More ←→ Model Enter Pick\nc Count b Cap p Quote Del Clear\nM Models n New F5 Refresh\nEsc Back","↑↓ 详情 ←→ 模型 回车选用\nc 人数 b 上限 p 报价 Del 清除\nM 配置 n 新建 F5 刷新\nEsc 返回").into()
         } else if compact && self.page == Page::Team && !self.need.is_object() {
-            tr("l Lead m Join / Find n New\ng Goal a Verify w Scope b Meet\nd Draft q Queue i Log Enter OK\nPgDn More · Esc Later",
-               "l 领队 m 成员 / 搜索 n 新建\ng 目标 a 验收 w 范围 b 先开会\nd 草稿 q 排队 i 回执 回车核对\nPgDn 详情 · Esc 稍后").into()
+            tr("l Lead m Join / Find n New\ng Goal a Verify w Scope b Meet\nd Draft q Queue i Log Enter OK\nv Suggest · PgDn More · Esc",
+               "l 领队 m 成员 / 搜索 n 新建\ng 目标 a 验收 w 范围 b 先开会\nd 草稿 q 排队 i 回执 回车核对\nv 推荐 · PgDn 详情 · Esc 稍后").into()
         } else {
             self.keys().into()
         };
