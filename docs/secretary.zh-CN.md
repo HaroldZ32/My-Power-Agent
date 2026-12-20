@@ -4,6 +4,22 @@
 
 如需在网页或手机补读、确认和追问，请先了解[共享对话与设备配对](conversation.zh-CN.md)。本地 `chat` 和 `remember` 仅供本机秘书使用。项目交办、报告与跟踪事项可被该项目的获准设备查看。
 
+## 先核对本机目录
+
+在 `mpa` 输入 `/new`，也可以直接粘贴绝对路径，或输入 `接入 app /work/app，补齐登录测试`。秘书先在本机单独保存草稿。只给项目名或路径时会继续询问。用 `n` 改项目名、`p` 改目录、`g` 补目标、`a` 补验收方法、`w` 填将来目标的写入上限。空白表示只读，多个相对路径用逗号分开，`.` 表示整个快照内的可用路径。核对时用方向键或翻页键查看清单。
+
+- 已有 Git 仓库默认读取核对过的 HEAD 提交，列出未纳入的工作区差异。普通目录按[快照规则](snapshots.zh-CN.md)采集列出的文件，排除 `.env` 等敏感项，不运行 `git add`，不初始化 Git 或提交。
+- 新目录的父目录须已存在。明确确认后仅创建最后一级私有目录，并建立空快照。空目录沿用同一套快照流程。源目录、密钥和聊天记录不会被拼进工单。
+- 大写 `Y` 仅批准这一次接入。不会套用全局团队、启动模型或改变项目调度。按 Esc 稍后处理，使用 `/drafts` 选择最近的本机草稿。`F5` 核对最新修订，`r` 重新读取来源，`F6` 重试原请求。`x` 后按 `Y` 放弃剩余步骤，已创建的目录与项目会保留。来源、策略或项目实例改变时，请重新核对。
+
+本机 `POST /api/v1/secretary` 的 `status.capabilities` 包含 `secretary.intake.v1` 时可使用 `action=intake`。`preview` 只读，不存草稿。`start`、`edit` 保存用户输入。`approve` 绑定 `draft_id`、`revision`、`review_id`，同号同参可读原回执。`list` 返回最近 128 条摘要，`get` 返回单条草稿及步骤。`cancel` 只停止未完成的部分。每次修改用新 `request_id`，断线重试沿用原请求。草稿与路径只在本机管理套接字开放，不向配对设备或模型提供。
+
+```sh
+mpa_project secretary '{"action":"intake","step":"preview","project":"app","location":"/work/app"}'
+mpa_project secretary '{"action":"intake","step":"start","request_id":"intake-01","project":"app","location":"/work/app","goal":"补齐登录测试","write_paths":["tests"]}'
+mpa_project secretary '{"action":"intake","step":"list"}'
+```
+
 ## 从一句话开始
 
 使用本机 Unix 套接字上的 `POST /api/v1/secretary`。脚本可调用 `mpa_project secretary JSON`。下例假设已有一个干净且有提交的 Git 仓库 `/work/app`，状态目录是新建的。使用已有团队时跳过创建人员的命令。已有配置时先读当前 `version`，修改时提交新配置的完整内容。

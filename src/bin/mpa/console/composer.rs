@@ -176,7 +176,8 @@ impl App {
                 add(alias, Op::Talk(Action::Jump(*section)));
             }
             add("project", Op::Talk(Action::Projects));
-            add("new", Op::Add);
+            add("new", Op::Intake);
+            add("drafts", Op::Drafts);
             add("status", Op::Refresh);
             add("write", Op::Talk(Action::Write));
             add("chat", Op::Talk(Action::Chat));
@@ -283,6 +284,9 @@ impl App {
                     return None;
                 }
                 let action = draft.action();
+                if action == Action::Write && intake::explicit(&value) {
+                    return self.start_intake(&value);
+                }
                 if self.project.is_empty() {
                     self.composer.locating = true;
                     if self.projects.is_empty() {
@@ -303,7 +307,9 @@ impl App {
     }
 
     pub(super) fn paste(&mut self, value: &str) {
-        if let Some(panel) = &mut self.models {
+        if let Some(panel) = &mut self.intake {
+            panel.paste(value);
+        } else if let Some(panel) = &mut self.models {
             panel.paste(value);
         } else if let Some(menu) = &mut self.composer.menu {
             menu.insert(value);
@@ -413,6 +419,22 @@ mod tests {
         assert_eq!(app.composer.draft.editor.text, "draft");
         press(&mut app, Up);
         assert_eq!(app.composer.draft.editor.text, "private");
+    }
+
+    #[test]
+    fn intake_precedes_active_project_without_reinterpreting_quoted_text() {
+        for raw in [
+            "/tmp/example",
+            "接入 /tmp/example，补登录",
+            "接管新项目 plain",
+            "import project plain",
+        ] {
+            let mut app = app();
+            app.paste(raw);
+            let result = app.key(KeyEvent::from(Enter));
+            assert!(result.is_some() && app.dialog.is_none(), "{raw}");
+            assert!(!matches!(result, Some((Op::Talk(_), _))));
+        }
     }
 
     #[test]

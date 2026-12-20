@@ -2,6 +2,7 @@
 //! snapshot until the user refreshes or completes an action.
 mod composer;
 mod conversation;
+mod intake;
 mod models;
 mod promotion;
 mod view;
@@ -34,6 +35,8 @@ enum Tab {
 #[derive(Clone, Copy, PartialEq)]
 enum Op {
     Talk(Action),
+    Intake,
+    Drafts,
     Add,
     Open(usize),
     Practice,
@@ -64,6 +67,8 @@ impl Op {
     fn label(self) -> &'static str {
         match self {
             Self::Talk(action) => action.label(),
+            Self::Intake => tr("Review a local project", "接入本机项目"),
+            Self::Drafts => tr("Resume intake", "续办项目"),
             Self::Refresh => tr("Refresh", "刷新"),
             Self::Add => tr("Add project", "添加项目"),
             Self::Open(_) => tr("Open project", "打开项目"),
@@ -192,6 +197,7 @@ struct App {
     room: Room,
     composer: composer::Composer,
     models: Option<models::Panel>,
+    intake: Option<intake::Panel>,
     projects: Vec<ProjectRecord>,
     project: String,
     data: Value,
@@ -318,6 +324,8 @@ impl App {
             Op::Talk(Action::Meeting(m)) if m.read_only() && m.prompt().is_none() => {
                 return Some((op, String::new()))
             }
+            Op::Intake => return self.start_intake(""),
+            Op::Drafts => return self.resume_intake(),
             Op::Talk(Action::Projects) => self.choose_project(),
             Op::Talk(Action::Inspect) => {
                 if let Some(source) = self.selected_source() {
@@ -369,6 +377,9 @@ impl App {
             return None;
         }
         self.notice.clear();
+        if self.intake.is_some() {
+            return self.intake_key(key.code);
+        }
         if let Some(panel) = &mut self.models {
             let action = panel.key(key.code)?;
             if action["action"] == "close" {
@@ -523,6 +534,7 @@ impl App {
         // A failed reload must never pair a newer version with stale UI data.
         let board = &mut self.data["board"].clone();
         match op {
+            Op::Intake | Op::Drafts => return self.intake_action(&client, &value).await,
             Op::Models => return self.model_action(&client, &value).await,
             Op::Talk(action) => return self.talk_action(&client, action, value, terminal).await,
             Op::Open(i) => {
@@ -657,11 +669,12 @@ enum Input {
 // Keep stdin in the foreground. During confirmation, do not replace the
 // snapshot or change the action under the cursor, even if a peer acts.
 async fn read_input(app: &mut App) -> io::Result<Input> {
-    let Some(stream) =
-        app.room.stream.as_mut().filter(|_| {
-            app.dialog.is_none() && app.models.is_none() && app.composer.menu.is_none()
-        })
-    else {
+    let Some(stream) = app.room.stream.as_mut().filter(|_| {
+        app.dialog.is_none()
+            && app.intake.is_none()
+            && app.models.is_none()
+            && app.composer.menu.is_none()
+    }) else {
         return event::read().map(Input::Terminal);
     };
     loop {
@@ -734,7 +747,8 @@ async fn session(app: &mut App) -> io::Result<()> {
                 let long = model
                     || matches!(
                         op,
-                        Op::Ask
+                        Op::Intake
+                            | Op::Ask
                             | Op::Promote
                             | Op::Talk(Action::ReviewDelivery(_) | Action::DecideDelivery(_))
                     );
@@ -772,7 +786,9 @@ async fn session(app: &mut App) -> io::Result<()> {
                     app.composer.disconnected = true;
                 }
                 app.notice.clear();
-                if let Some(panel) = &mut app.models {
+                if let Some(panel) = &mut app.intake {
+                    panel.message = e;
+                } else if let Some(panel) = &mut app.models {
                     panel.message = e;
                 } else {
                     app.dialog = Some(Dialog::Notice(e));
