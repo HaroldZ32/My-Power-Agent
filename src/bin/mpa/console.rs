@@ -213,6 +213,7 @@ struct App {
     grant: Option<grants::Panel>,
     staffing: Option<staffing::Panel>,
     intake: Option<intake::Panel>,
+    imports: std::collections::BTreeMap<String, Value>,
     projects: Vec<ProjectRecord>,
     project: String,
     data: Value,
@@ -473,6 +474,14 @@ impl App {
                     {
                         self.composer.draft.editor = std::mem::take(editor);
                         return self.lead_by_name(&value);
+                    }
+                    if *op == Op::Talk(Action::Write)
+                        && staffing::goal_hint(&value)
+                        && self.linked_intake().is_some()
+                        && self.staffing_supported()
+                    {
+                        self.composer.draft.editor = std::mem::take(editor);
+                        return self.open_import_goal(&value);
                     }
                     if *op == Op::Talk(Action::Write) && self.data["cards_supported"] == true {
                         self.composer.draft.editor = std::mem::take(editor);

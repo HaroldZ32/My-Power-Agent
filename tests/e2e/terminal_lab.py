@@ -16,9 +16,9 @@ class Terminal:
                               capture_output=True, text=True, timeout=6, check=check, input=data).stdout
 
     @contextlib.contextmanager
-    def open(self, lang="en", width=86, height=24, legacy=False, args=(), ready=None):
+    def open(self, lang="en", width=86, height=24, legacy=False, args=(), ready=None, bins=BINS):
         self.run("new-session", "-d", "-x", str(width), "-y", str(height),
-                 str(BINS / "mpa"), "--lang", lang, *(["--legacy"] if legacy else []), *args)
+                 str(bins / "mpa"), "--lang", lang, *(["--legacy"] if legacy else []), *args)
         try:
             self.wait(ready or ("Workspace" if legacy else ("对话" if lang == "zh" else "Conversation")))
             yield self

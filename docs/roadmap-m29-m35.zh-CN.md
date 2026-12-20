@@ -2,7 +2,7 @@
 
 **让用户选好模型，把项目交给秘书，看清谁在做、卡在哪里、何时需要自己决定。**
 
-本轮为规划稿，接续 [M26–M28 联合验收](acceptance-m26-m28.zh-CN.md)，以 [v0.2.2](releases/v0.2.2.md) 合回 `develop` 的 `6bb16e4` 为基线。下文界面、命令和交互是设计目标。实施拆分、权限、数据兼容和验收用例见 [PLAN](plan-m29-m35.zh-CN.md)。暂不绑定发布日期或版本号。
+本轮接续 [M26–M28 联合验收](acceptance-m26-m28.zh-CN.md)，以 [v0.2.2](releases/v0.2.2.md) 合回 `develop` 的 `6bb16e4` 为基线。下文保留基线问题和设计目标。实施拆分、权限、数据兼容和验收要求见 [PLAN](plan-m29-m35.zh-CN.md)。实际行为和限制见[联合验收](acceptance-m29-m35.zh-CN.md)，第一次使用可从[三句话接入项目](secretary.zh-CN.md#从三句话开始)开始。
 
 <a id="scenario"></a>
 ## 从三句话开始

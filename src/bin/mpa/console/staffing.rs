@@ -25,6 +25,18 @@ pub(super) fn summary(n: &Value) -> String {
 
 type Dispatch = Option<(Op, String)>;
 
+pub(super) fn goal_hint(raw: &str) -> bool {
+    let line = raw.trim().trim_end_matches('。');
+    let line = line.strip_suffix("，有问题再来问我").unwrap_or(line);
+    line.strip_prefix("先把")
+        .and_then(|s| s.strip_suffix("做好"))
+        .is_some_and(|s| {
+            !s.trim().is_empty()
+                && s.chars()
+                    .all(|c| c.is_alphanumeric() || matches!(c, ' ' | '-' | '_'))
+        })
+}
+
 // Match only a complete instruction written by the local user. A hint
 // filters the list. It does not select an ID or create a seat.
 pub(super) fn leader_hint(raw: &str) -> Option<&str> {
@@ -80,6 +92,8 @@ pub(super) struct Panel {
     editor: Option<(&'static str, Editor)>,
     filter: String,
     original: String,
+    from_goal: bool,
+    reload_draft: bool,
     leader: String,
     add: Vec<Value>,
     assigning: Value,
@@ -171,6 +185,22 @@ impl Panel {
     }
 
     pub(super) fn failed(&mut self, message: String) {
+        if self.draft["draft_id"].is_string()
+            && [
+                "stale_draft_revision",
+                "stale_intake_project",
+                "stale_secretary_policy",
+            ]
+            .into_iter()
+            .any(|code| message.contains(code))
+        {
+            self.reload_draft = true;
+            self.message = format!(
+                "{} · {message}",
+                tr("Changed · F5 review intake", "已变化 · F5 核对接入草稿")
+            );
+            return;
+        }
         if self.waiting() {
             self.page = Page::Team;
             self.add.clear();
@@ -205,6 +235,7 @@ impl Panel {
     }
 
     fn show(&mut self, step: &str, mut value: Value) {
+        self.reload_draft = false;
         self.retry = None;
         self.message.clear();
         self.scroll = 0;
@@ -231,7 +262,9 @@ impl Panel {
                 self.update_catalog(&value["installed"], &value["profiles"]);
                 let initial = self.list.is_null();
                 self.list = value;
-                if initial && !self.original.is_empty() {
+                if initial && self.from_goal && self.acceptance.is_empty() {
+                    self.edit("acceptance", String::new());
+                } else if initial && !self.from_goal && !self.original.is_empty() {
                     self.message = tr(
                         "Choose by ID · l Leader · / Filter",
                         "按编号选择 · l 领队 · / 筛选",
@@ -599,6 +632,17 @@ impl App {
             .any(|cap| cap == "secretary.staffing.v1")
     }
 
+    pub(super) fn open_import_goal(&mut self, raw: &str) -> Dispatch {
+        let link = self.linked_intake()?.clone();
+        let r = self.start_staffing(link);
+        if let Some(p) = self.staffing.as_mut() {
+            p.outcome = raw.into();
+            p.original = raw.into();
+            p.from_goal = true;
+        }
+        r
+    }
+
     pub(super) fn lead_by_name(&mut self, raw: &str) -> Dispatch {
         let suggest = recommend_hint(raw);
         let name = if suggest { "" } else { leader_hint(raw)? };
@@ -617,7 +661,7 @@ impl App {
             ));
             return None;
         }
-        let r = self.start_staffing(Value::Null);
+        let r = self.start_staffing(self.linked_intake().cloned().unwrap_or_default());
         if let Some(p) = self.staffing.as_mut() {
             p.filter = name.into();
             p.original = raw.into();
@@ -696,10 +740,12 @@ impl App {
             && panel.view["kind"] == "goal"
             && panel.view["draft_id"].is_string()
             && panel.view["draft_id"] == panel.draft["draft_id"];
-        if back || finished {
+        let refresh = key == KeyCode::F(5) && panel.reload_draft && panel.editor.is_none();
+        if back || finished || refresh {
             let id = panel.draft["draft_id"].clone();
             self.staffing = None;
-            if id.is_string() {
+            if id.is_string() && (self.intake.is_some() || refresh) {
+                self.intake.get_or_insert_default();
                 return Some((
                     Op::Intake,
                     json!({"action":"intake","step":"get","draft_id":id}).to_string(),
@@ -719,7 +765,21 @@ impl App {
         }
         if let Some(panel) = self.staffing.as_mut() {
             if step == "apply"
-                && value["kind"] == "team"
+                && value["draft_revision"].is_number()
+                && value["status"] == "done"
+                && self
+                    .imports
+                    .get(&panel.instance)
+                    .is_some_and(|d| d["draft_id"] == panel.draft["draft_id"])
+            {
+                if value["kind"] == "goal" {
+                    self.imports.remove(&panel.instance);
+                } else if let Some(d) = self.imports.get_mut(&panel.instance) {
+                    d["revision"] = value["draft_revision"].clone();
+                }
+            }
+            if step == "apply"
+                && value["kind"] == if panel.from_goal { "goal" } else { "team" }
                 && value["status"] == "done"
                 && !panel.original.is_empty()
                 && self.composer.draft.editor.text.trim() == panel.original
