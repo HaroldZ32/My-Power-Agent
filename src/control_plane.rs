@@ -475,6 +475,10 @@ impl ControlPlaneHandle {
             .map_err(|e| ControlError::Internal(format!("invalid agent record: {e}")))
     }
 
+    pub async fn people(&self, request: Value) -> Result<Value, ControlError> {
+        self.send_control(ControlCommand::People(request)).await
+    }
+
     pub async fn list_agents(&self) -> Result<Vec<AgentRecord>, ControlError> {
         let val = self.send_control(ControlCommand::ListAgents).await?;
         serde_json::from_value(val)

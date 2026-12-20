@@ -223,6 +223,12 @@ impl App {
                 .find_map(|k| b[k].as_str())
                 .unwrap_or_else(|| action_label(b, label));
             let mut detail = title.to_owned();
+            if let Some(name) = m["signature"]["display_name"].as_str() {
+                detail = format!(
+                    "{label} · {name} #{}\n\n{detail}",
+                    text(&m["signature"]["agent"])
+                );
+            }
             if let Some(orders) = b["board"]["orders"].as_array() {
                 for o in orders {
                     detail.push_str(&format!(

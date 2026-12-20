@@ -1514,3 +1514,55 @@ fn meeting_ledger_upgrade_is_atomic_and_requires_exclusive_attempts() {
         .unwrap();
     assert!(!f.run("storage-migrate").status.success());
 }
+
+#[test]
+fn display_names_migrate_atomically_with_a_distinct_secretary_identity() {
+    let f = Fixture::new();
+    f.report("storage-migrate");
+    let db = Connection::open(&f.mailbox).unwrap();
+    previous_writer(&db, 29);
+    let label = "app-lead-app-instance";
+    let lead = (u64::from_str_radix(&agent_channel::store::sha256_hex(label)[..12], 16).unwrap()
+        + 1)
+    .to_string();
+    for (id, name) in [("41", "Custom User"), (&lead[..], label)] {
+        db.execute("INSERT INTO agents(id,name,token_hash,credentials_path,lifecycle_status,created_ms,updated_ms) VALUES(?1,?2,?3,'/unused','idle',1,1)",rusqlite::params![id,name,agent_channel::store::sha256_hex(id)]).unwrap();
+    }
+    db.execute_batch("CREATE TRIGGER crash BEFORE UPDATE OF min_writer ON mpa_format WHEN new.min_writer=30 BEGIN SELECT RAISE(ABORT,'interrupted'); END;").unwrap();
+    drop(db);
+    assert!(!f.run("storage-migrate").status.success());
+    let db = Connection::open(&f.mailbox).unwrap();
+    assert!(db.prepare("SELECT * FROM person_profiles").is_err());
+    db.execute("DROP TRIGGER crash", []).unwrap();
+    drop(db);
+    f.report("storage-migrate");
+    let names = || {
+        let db = Connection::open(&f.mailbox).unwrap();
+        let mut stmt = db
+            .prepare(
+                "SELECT agent,display_name,origin,identity FROM person_profiles ORDER BY agent",
+            )
+            .unwrap();
+        stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+            ))
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap()
+    };
+    let people = names();
+    assert_eq!(people.len(), 3);
+    assert!(people
+        .iter()
+        .any(|(id, n, src, _)| id == "41" && n == "Custom User" && src == "custom"));
+    assert!(people
+        .iter()
+        .any(|(id, n, src, _)| id == &lead && n != label && src == "generated"));
+    f.report("storage-migrate");
+    assert_eq!(people, names());
+}

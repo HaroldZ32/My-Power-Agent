@@ -481,6 +481,17 @@ impl Board {
             view["pending_runtimes"] = json!(self.pending_runtimes);
             view["pending_after"] = json!(self.pending_after);
         }
+        if let Some(seats) = view["seats"].as_object() {
+            let mut names = BTreeMap::new();
+            let mut stmt =
+                db.prepare_cached("SELECT display_name FROM person_profiles WHERE agent=?")?;
+            for id in seats.keys() {
+                if let Some(display) = stmt.query_row([id], |r| r.get::<_, String>(0)).optional()? {
+                    names.insert(id, display);
+                }
+            }
+            view["display_names"] = json!(names);
+        }
         Ok(view)
     }
     pub(super) fn view(&self, p: &ProjectRecord, actor: &str) -> Value {

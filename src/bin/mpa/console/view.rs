@@ -24,9 +24,9 @@ fn order_row(board: &Value, order: &Value) -> Row {
     let state = text(&order["state"]);
     let child = !order["parent"].is_null();
     let mut detail = format!(
-        "{}  ·  #{}\n\n{}",
+        "{}  ·  {}\n\n{}",
         text(&order["id"]),
-        text(&order["owner"]),
+        person(board, text(&order["owner"])),
         text(&order["outcome"])
     );
     for (key, label) in [
@@ -179,7 +179,7 @@ impl App {
                                 tr("Member", "成员")
                             }
                             .into(),
-                            subtitle: text(&seat["harness"]).into(),
+                            subtitle: format!("{} · {}", person(board, id), text(&seat["harness"])),
                             detail: models::seat_detail(board, id),
                             ops: vec![Op::Models],
                             id: id.clone(),
