@@ -49,7 +49,7 @@ pub struct RunProbe(Mutex<Sample>);
 
 // Never preserve the full user agent, platform, command line, or credentials
 // that may accompany a version string in a native initialization reply.
-fn version(raw: &str) -> Option<String> {
+pub(super) fn version(raw: &str) -> Option<String> {
     let raw = raw.strip_prefix('v').unwrap_or(raw);
     if raw.is_empty() || raw.len() > 48 {
         return None;

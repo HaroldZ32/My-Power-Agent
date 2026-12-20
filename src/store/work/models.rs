@@ -289,7 +289,7 @@ fn list(db: &Connection, version: i64) -> Result<Value> {
     let mut st=db.prepare("SELECT scope,role,harness,profile_id,revision FROM model_defaults ORDER BY scope,role,harness")?;
     let defaults=st.query_map([],|r|Ok(json!({"instance":r.get::<_,String>(0)?,"role":r.get::<_,String>(1)?,"harness":r.get::<_,String>(2)?,"profile_id":r.get::<_,String>(3)?,"revision":r.get::<_,i64>(4)?})))?.collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(
-        json!({"capabilities":["models.v1","runtime.batch.v1","model.sources.v1","resident.models.v1","service.models.v1"],"version":version,"profiles":profiles,"defaults":defaults}),
+        json!({"capabilities":["models.v1","models.discover.v1","runtime.batch.v1","model.sources.v1","resident.models.v1","service.models.v1"],"version":version,"profiles":profiles,"defaults":defaults}),
     )
 }
 

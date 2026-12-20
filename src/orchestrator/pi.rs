@@ -204,7 +204,7 @@ impl PiHost {
         None
     }
 
-    fn resolve_node_binary() -> Option<PathBuf> {
+    pub(super) fn resolve_node_binary() -> Option<PathBuf> {
         if let Some(p) = std::env::var_os("MPA_NODE_BIN").filter(|v| !v.is_empty()) {
             let pb = PathBuf::from(p);
             if Self::is_executable(&pb) {
@@ -215,7 +215,7 @@ impl PiHost {
         Self::find_in_path("node")
     }
 
-    fn resolve_pi_binary() -> Option<PathBuf> {
+    pub(super) fn resolve_pi_binary() -> Option<PathBuf> {
         if let Some(p) = std::env::var_os("MPA_PI_BIN").filter(|v| !v.is_empty()) {
             let pb = PathBuf::from(p);
             if Self::is_executable(&pb) {
@@ -278,7 +278,7 @@ impl PiHost {
         None
     }
 
-    fn resolve_pi_host_script() -> Option<PathBuf> {
+    pub(super) fn resolve_pi_host_script() -> Option<PathBuf> {
         Self::resolve_plugin_file("MPA_PI_HOST_SCRIPT", "plugins/pi/host.mjs")
     }
 
@@ -289,7 +289,7 @@ impl PiHost {
         )
     }
 
-    fn source_agent_dir() -> Option<PathBuf> {
+    pub(super) fn source_agent_dir() -> Option<PathBuf> {
         if let Some(custom) = std::env::var_os("MPA_PI_SOURCE_AGENT_DIR").filter(|v| !v.is_empty())
         {
             return Some(PathBuf::from(custom));
