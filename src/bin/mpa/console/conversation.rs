@@ -710,6 +710,50 @@ impl App {
     }
 }
 
+// A failed receipt lookup is safe to retry. Never resend the paid turn.
+// The lookup runs alongside the keyboard and the SSE reader, so it cannot
+// prevent interrupting generation or accidentally display a peer's text.
+async fn lookup_turn<F, Fut>(mut read: F) -> Option<String>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<Value>>,
+{
+    for delay in [0, 100, 200, 400, 800] {
+        tokio::time::sleep(Duration::from_millis(delay)).await;
+        if let Ok(Ok(record)) = tokio::time::timeout(Duration::from_secs(1), read()).await {
+            if let Some(id) = record["operation_id"].as_str().filter(|id| !id.is_empty()) {
+                return Some(id.to_owned());
+            }
+        }
+    }
+    None
+}
+
+#[derive(Default)]
+struct PendingDeltas {
+    entries: std::collections::BTreeMap<String, String>,
+    bytes: usize,
+}
+
+impl PendingDeltas {
+    fn push(&mut self, id: &str, chunk: &str) {
+        let cost = chunk.len().saturating_add(id.len());
+        if !chunk.is_empty() && self.bytes.saturating_add(cost) <= 64 * 1024 {
+            self.entries
+                .entry(id.to_owned())
+                .or_default()
+                .push_str(chunk);
+            self.bytes += cost;
+        }
+    }
+
+    fn take(&mut self, id: &str) -> String {
+        let value = self.entries.remove(id).unwrap_or_default();
+        *self = Self::default();
+        value
+    }
+}
+
 async fn model_reply(
     client: &AdminClient,
     req: Value,
@@ -726,7 +770,8 @@ async fn model_reply(
     .ok()
     .and_then(std::result::Result::ok);
     let mut operation = None;
-    let mut last = None;
+    let mut pending = PendingDeltas::default();
+    let mut finished = false;
     let mut interrupt =
         json!({"action":"interrupt","request_id":req["request_id"],"project":req["project"]});
     if req["expected_instance"].is_string() {
@@ -735,11 +780,23 @@ async fn model_reply(
     let mut receipt = interrupt.clone();
     receipt["action"] = json!("receipt");
     let turn = client.conversation(req);
-    tokio::pin!(turn);
+    let lookup = lookup_turn(|| client.conversation(receipt.clone()));
+    tokio::pin!(turn, lookup);
     let mut input = tokio::time::interval(Duration::from_millis(80));
     loop {
         tokio::select! {
             result=&mut turn=>return result,
+            resolved=&mut lookup, if !finished && pending.bytes>0=>{
+                finished = true;
+                operation = resolved;
+                if let Some(id) = operation.as_deref() {
+                    let initial = pending.take(id);
+                    if !initial.is_empty() {display(&initial)?;}
+                } else {
+                    // The persisted answer can still arrive on the original request.
+                    stream = None;
+                }
+            }
             next = async {
                 match stream.as_mut() {
                     Some(s) => s.next_event().await,
@@ -749,14 +806,11 @@ async fn model_reply(
                 let Ok(Some(e)) = next else { stream = None; continue; };
                 if e.kind != "delta" { continue; }
                 let Some(id) = e.payload["operation_id"].as_str() else {continue;};
-                if operation.is_none() && last.as_deref()!=Some(id) {
-                    last = Some(id.to_owned());
-                    if let Ok(Ok(record)) = tokio::time::timeout(Duration::from_secs(1),client.conversation(receipt.clone())).await {
-                        operation = record["operation_id"].as_str().map(str::to_owned);
-                    }
-                }
-                if operation.as_deref()==Some(id) {
-                    display(text(&e.payload["text"]))?;
+                let chunk = text(&e.payload["text"]);
+                if !finished {
+                    pending.push(id,chunk);
+                } else if operation.as_deref()==Some(id) {
+                    display(chunk)?;
                 }
             }
             _=input.tick()=>{

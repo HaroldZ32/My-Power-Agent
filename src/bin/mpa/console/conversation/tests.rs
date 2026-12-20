@@ -982,3 +982,36 @@ fn start_in_composer_keeps_hotkeys_and_pasted_commands_literal() {
         matches!(app.dialog, Some(Dialog::Confirm(Op::Talk(Action::Write), ref s)) if s=="qPriL9中文")
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn delayed_receipt_retries_only_the_lookup_and_filters_buffered_output() {
+    let mut attempts = 0;
+    let mut buffered = PendingDeltas::default();
+    buffered.push("other", "foreign");
+    buffered.push("mine", "首");
+    buffered.push("mine", "尾");
+    let op = lookup_turn(|| {
+        attempts += 1;
+        let attempt = attempts;
+        async move {
+            match attempt {
+                1 => std::future::pending().await,
+                2 => Err("transient".into()),
+                _ => Ok(json!({"operation_id":"mine"})),
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(attempts, 3);
+    assert_eq!(buffered.take(&op), "首尾");
+    assert_eq!(buffered.take("other"), "");
+    let mut attempts = 0;
+    assert!(lookup_turn(|| {
+        attempts += 1;
+        async { Err("still offline".into()) }
+    })
+    .await
+    .is_none());
+    assert_eq!(attempts, 5);
+}
