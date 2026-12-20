@@ -2,6 +2,7 @@
 //! message or change the policy. A model may never construct a command.
 mod continuity;
 mod conversation;
+mod drafts;
 pub(crate) mod intent;
 mod service;
 mod staffing;
@@ -293,6 +294,9 @@ impl ControlPlaneHandle {
                     .map_err(|_| ControlError::Internal("staffing_request_interrupted".into()))?;
             }
             return self.staffing_request(request).await;
+        }
+        if request["action"] == "intake" {
+            return self.intake_request(request).await;
         }
         let input: Request =
             serde_json::from_value(request).map_err(|_| invalid("invalid_secretary_request"))?;

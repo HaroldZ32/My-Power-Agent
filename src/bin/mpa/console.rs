@@ -2,6 +2,7 @@
 //! snapshot until the user refreshes or completes an action.
 mod composer;
 mod conversation;
+mod intake;
 mod models;
 mod promotion;
 mod staffing;
@@ -36,6 +37,8 @@ enum Tab {
 enum Op {
     Talk(Action),
     Staffing,
+    Intake,
+    Drafts,
     Preview,
     Add,
     Open(usize),
@@ -68,6 +71,8 @@ impl Op {
         match self {
             Self::Talk(action) => action.label(),
             Self::Staffing => tr("Project team", "项目组队"),
+            Self::Intake => tr("Review a local project", "接入本机项目"),
+            Self::Drafts => tr("Resume intake", "续办项目"),
             Self::Preview => tr("Review action", "核对操作"),
             Self::Refresh => tr("Refresh", "刷新"),
             Self::Add => tr("Add project", "添加项目"),
@@ -198,6 +203,7 @@ struct App {
     composer: composer::Composer,
     models: Option<models::Panel>,
     staffing: Option<staffing::Panel>,
+    intake: Option<intake::Panel>,
     projects: Vec<ProjectRecord>,
     project: String,
     data: Value,
@@ -324,6 +330,14 @@ impl App {
             Op::Talk(Action::Meeting(m)) if m.read_only() && m.prompt().is_none() => {
                 return Some((op, String::new()))
             }
+            Op::Intake => return self.start_intake(""),
+            Op::Drafts => return self.resume_intake(),
+            Op::Talk(Action::DefaultModel(role))
+                if self.room.status["policy"][role]["profile_id"].is_string() =>
+            {
+                return Some((Op::Models, format!("{role}.default")))
+            }
+            Op::Talk(Action::Model(role)) => return Some((Op::Models, role.into())),
             Op::Talk(Action::Projects) => self.choose_project(),
             Op::Staffing => return self.start_staffing(Value::Null),
             Op::Preview => return Some((op, "status".into())),
@@ -380,8 +394,11 @@ impl App {
         if self.staffing.is_some() {
             return self.staffing_key(key.code);
         }
+        if self.intake.is_some() {
+            return self.intake_key(key.code);
+        }
         if let Some(panel) = &mut self.models {
-            let action = panel.key(key.code)?;
+            let action = panel.input(key)?;
             if action["action"] == "close" {
                 self.models = None;
                 return Some((Op::Refresh, String::new()));
@@ -412,6 +429,10 @@ impl App {
                 (Dialog::Pick(ops, i), Enter) => return self.begin(ops[*i]),
                 (Dialog::Write(op, editor), Enter) if !editor.text.trim().is_empty() => {
                     let value = editor.text.trim().to_owned();
+                    if *op == Op::Talk(Action::Write) && intake::explicit(&value) {
+                        self.composer.draft.editor = std::mem::take(editor);
+                        return self.start_intake(&value);
+                    }
                     if *op == Op::Talk(Action::Write) && self.data["cards_supported"] == true {
                         self.composer.draft.editor = std::mem::take(editor);
                         return Some((Op::Preview, value));
@@ -539,6 +560,7 @@ impl App {
         let board = &mut self.data["board"].clone();
         match op {
             Op::Staffing => return self.staffing_action(&client, &value).await,
+            Op::Intake | Op::Drafts => return self.intake_action(&client, &value).await,
             Op::Models => return self.model_action(&client, &value).await,
             Op::Preview => return self.preview_message(&client, value).await,
             Op::Talk(action) => return self.talk_action(&client, action, value, terminal).await,
@@ -666,6 +688,7 @@ impl Drop for Screen {
 }
 
 enum Input {
+    Redraw,
     Terminal(Event),
     Update,
     Disconnected,
@@ -674,11 +697,24 @@ enum Input {
 // Keep stdin in the foreground. During confirmation, do not replace the
 // snapshot or change the action under the cursor, even if a peer acts.
 async fn read_input(app: &mut App) -> io::Result<Input> {
-    let Some(stream) =
-        app.room.stream.as_mut().filter(|_| {
-            app.dialog.is_none() && app.models.is_none() && app.composer.menu.is_none()
-        })
-    else {
+    if let Some(panel) = app.models.as_mut().filter(|p| p.loading()) {
+        loop {
+            if event::poll(Duration::ZERO)? {
+                return event::read().map(Input::Terminal);
+            }
+            if panel.poll_discovery() {
+                return Ok(Input::Redraw);
+            }
+            tokio::time::sleep(Duration::from_millis(60)).await;
+        }
+    }
+    let Some(stream) = app.room.stream.as_mut().filter(|_| {
+        app.dialog.is_none()
+            && app.staffing.is_none()
+            && app.intake.is_none()
+            && app.models.is_none()
+            && app.composer.menu.is_none()
+    }) else {
         return event::read().map(Input::Terminal);
     };
     loop {
@@ -719,6 +755,7 @@ async fn session(app: &mut App) -> io::Result<()> {
             continue;
         }
         let action = match next {
+            Input::Redraw => None,
             Input::Update => Some((Op::Refresh, String::new())),
             Input::Disconnected => {
                 app.room.stream = None;
@@ -752,6 +789,7 @@ async fn session(app: &mut App) -> io::Result<()> {
                     || matches!(
                         op,
                         Op::Staffing
+                            | Op::Intake
                             | Op::Ask
                             | Op::Promote
                             | Op::Talk(Action::ReviewDelivery(_) | Action::DecideDelivery(_))
@@ -792,6 +830,8 @@ async fn session(app: &mut App) -> io::Result<()> {
                 app.notice.clear();
                 if let Some(panel) = &mut app.staffing {
                     panel.failed(e);
+                } else if let Some(panel) = &mut app.intake {
+                    panel.message = e;
                 } else if let Some(panel) = &mut app.models {
                     panel.message = e;
                 } else {

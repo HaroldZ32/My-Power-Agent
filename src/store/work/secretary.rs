@@ -12,6 +12,8 @@ mod conversation;
 mod events;
 pub(super) mod followups;
 pub(in crate::store) use followups::initialize_followups;
+mod drafts;
+pub(in crate::store) use drafts::initialize_drafts;
 mod intake;
 pub(super) use events::board_changes;
 pub(in crate::store) use intake::initialize_secretary_goals;
@@ -101,7 +103,7 @@ impl Service {
     fn status(&self) -> Value {
         json!({"agent_id":self.id,"version":self.version,"policy":self.policy,
                "bound_instances":self.bindings["instances"],
-               "capabilities":["secretary.v1","director.proposals","secretary.continuity.v1","secretary.settings.v1","secretary.staffing.v1","secretary.snapshots.v1","secretary.followups.v1","delivery.plan.v1"]})
+               "capabilities":["secretary.v1","director.proposals","secretary.continuity.v1","secretary.settings.v1","secretary.snapshots.v1","secretary.intake.v1","secretary.staffing.v1","secretary.followups.v1","delivery.plan.v1"]})
     }
 
     fn configure(&mut self, tx: &Transaction<'_>, r: &Value) -> Result<Value> {
@@ -715,6 +717,7 @@ impl Store {
         let before = watermark()?;
         let mut outcome = ControlOutcome::plain(Value::Null);
         let value = match action {
+            "intake" => return drafts::handle(tx, &service, req),
             "status" => service.status(),
             "staffing_check" => staffing::check_dispatch(tx, &service, &req["context"])?,
             "staffing" => {

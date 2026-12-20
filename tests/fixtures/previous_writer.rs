@@ -6,6 +6,9 @@ fn previous_writer(db: &Connection, version: i64) {
     if version < 32 {
         db.execute_batch("DROP TABLE staffing_steps;").unwrap();
     }
+    if version < 31 {
+        db.execute_batch("DROP TABLE intake_receipts; DROP TABLE intake_drafts;").unwrap();
+    }
     if version < 30 {
         db.execute_batch("DROP TRIGGER person_report; DROP TRIGGER person_secretary; DROP TABLE person_signatures; DROP TABLE person_receipts; DROP TABLE person_profiles;").unwrap();
     }

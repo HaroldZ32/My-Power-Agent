@@ -955,6 +955,7 @@ impl Store {
         work::roles::initialize_roles(&mut db)?;
         work::initialize_meetings(&mut db)?;
         people::initialize(&mut db)?;
+        work::initialize_drafts(&mut db)?;
         work::initialize_staffing(&mut db)?;
         Ok(Self {
             db,

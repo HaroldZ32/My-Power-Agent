@@ -1605,6 +1605,30 @@ fn display_names_migrate_atomically_with_a_distinct_secretary_identity() {
 }
 
 #[test]
+fn intake_receipts_upgrade_atomically_and_missing_ledgers_stop_open() {
+    let f = Fixture::new();
+    f.report("storage-migrate");
+    let db = Connection::open(&f.mailbox).unwrap();
+    previous_writer(&db, 30);
+    db.execute_batch("CREATE TRIGGER crash BEFORE UPDATE OF min_writer ON mpa_format WHEN new.min_writer=31 BEGIN SELECT RAISE(ABORT,'interrupted'); END;").unwrap();
+    drop(db);
+    assert!(!f.run("storage-migrate").status.success());
+    let db = Connection::open(&f.mailbox).unwrap();
+    assert!(db.prepare("SELECT * FROM intake_drafts").is_err());
+    assert!(db.prepare("SELECT * FROM intake_receipts").is_err());
+    db.execute("DROP TRIGGER crash", []).unwrap();
+    drop(db);
+    let report = f.report("storage-migrate");
+    assert_eq!(report["databases"][0]["min_writer"], CURRENT_WRITER);
+    assert_eq!(report, f.report("storage-migrate"));
+    Connection::open(&f.mailbox)
+        .unwrap()
+        .execute("DROP TABLE intake_receipts", [])
+        .unwrap();
+    assert!(!f.run("storage-migrate").status.success());
+}
+
+#[test]
 fn staffing_ledger_migration_resumes_at_the_previous_writer_without_partial_receipts() {
     let f = Fixture::new();
     f.report("storage-migrate");

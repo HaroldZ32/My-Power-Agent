@@ -67,15 +67,7 @@ async fn preview(
         ));
     }
     let path = location.canonicalize().map_err(io_err)?;
-    let memory = cp.memory().resolved_memory_dir().await;
-    for protected in [data_root(cp)?, cp.state_dir().to_owned(), memory] {
-        let protected = crate::storage::resolve(&protected)
-            .map_err(|_| Error::Conflict("invalid_snapshot_data".into()))?;
-        if protected.starts_with(&path) || path.starts_with(protected) {
-            return Err(Error::Conflict("snapshot_protected_source".into()));
-        }
-    }
-    source::check_location(&path).map_err(io_err)?;
+    cp.check_snapshot_location(&path).await?;
     let opened = Repo::open(&path).map_err(|e| Error::Conflict(e.into()))?;
     let mut external = External {
         kind: "directory".into(),
@@ -312,4 +304,20 @@ pub(super) async fn recover(cp: &ControlPlaneHandle) -> Result<usize> {
         }
     }
     Ok(blocked)
+}
+
+impl ControlPlaneHandle {
+    pub(crate) async fn check_snapshot_location(&self, path: &Path) -> Result<()> {
+        let memory = self.memory().resolved_memory_dir().await;
+        for protected in [data_root(self)?, self.state_dir().to_owned(), memory] {
+            let protected = crate::storage::resolve(&protected)
+                .map_err(|_| Error::Conflict("invalid_snapshot_data".into()))?;
+            if protected.starts_with(path) || path.starts_with(protected) {
+                return Err(Error::Conflict("snapshot_protected_source".into()));
+            }
+        }
+        source::check_location(path).map_err(io_err)?;
+
+        Ok(())
+    }
 }

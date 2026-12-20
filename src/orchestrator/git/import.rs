@@ -51,7 +51,7 @@ impl Source {
         Ok(out.stdout)
     }
 
-    async fn head(&self) -> Result<Option<String>> {
+    pub(crate) async fn head(&self) -> Result<Option<String>> {
         let result = self
             .0
             .worktree(&[

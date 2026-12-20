@@ -288,6 +288,8 @@ impl Report {
             ("meeting_policy","meeting_policy","SELECT count(*) FROM meeting_policy"),
             ("requirement_meetings","requirement_meetings","SELECT count(*) FROM requirement_meetings"),
             ("person_signatures", "person_signatures", "SELECT count(*) FROM person_signatures"),
+            ("intake_drafts","intake_drafts","SELECT count(*) FROM intake_drafts"),
+            ("intake_receipts","intake_receipts","SELECT count(*) FROM intake_receipts"),
             ("person_receipts", "person_receipts", "SELECT count(*) FROM person_receipts"),
             ("meeting_runs","meeting_runs","SELECT count(*) FROM meeting_runs"),
             ("meeting_events","meeting_events","SELECT count(*) FROM meeting_events"),

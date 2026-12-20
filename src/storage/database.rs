@@ -62,6 +62,7 @@ pub(crate) const SOURCE_WRITER: i64 = 27;
 pub(crate) const ROLE_WRITER: i64 = 28;
 pub(crate) const MEETING_WRITER: i64 = 29;
 pub(crate) const PEOPLE_WRITER: i64 = 30;
+pub(crate) const INTAKE_WRITER: i64 = 31;
 pub(crate) const STAFFING_WRITER: i64 = 32;
 pub(crate) const MAILBOX_WRITER: i64 = STAFFING_WRITER;
 // Applies to per-agent stores (including work orders) and the shared KB.
@@ -269,6 +270,8 @@ impl Database {
                 (ENVIRONMENT_WRITER,"run_environments","run,claim,host,session,mcp_protocol"),
                 (SECRETARY_GOAL_WRITER,"secretary_snapshot_goals","op,uid,order_id,revision,snapshot_id,write_paths"),
                 (FOLLOWUP_WRITER,"secretary_followups","op,uid,order_id,deliveries"),
+                (INTAKE_WRITER,"intake_drafts","id,owner,body,updated_ms"),
+                (INTAKE_WRITER,"intake_receipts","owner,request_id,digest,draft_id,reply,created_ms"),
                 (PEOPLE_WRITER,"person_signatures","kind,seq,agent,display_name"),
                 (PEOPLE_WRITER,"person_profiles","agent,identity,display_name,origin,revision"),
                 (PEOPLE_WRITER,"person_receipts","request_id,digest,reply,created_ms"),
