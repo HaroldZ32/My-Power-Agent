@@ -84,6 +84,11 @@ pub(super) fn detail(v: &Value) -> String {
                 "暂停新领取。已经开始的工作继续。",
             )
         }
+    } else if c["mode"] == "resident" {
+        tr(
+            "Resident team. Confirmation can notify the owner and start work immediately.",
+            "常驻团队。确认后可能立即通知负责人并开始工作。",
+        )
     } else if c["automatic"] == true {
         tr(
             "After confirmation, this project can claim work immediately.",

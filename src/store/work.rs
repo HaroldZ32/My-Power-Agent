@@ -1855,13 +1855,13 @@ impl Store {
                     return Ok(out);
                 }
                 runs::sanitize(&self.db, &run, &mut result)?;
-                let staged=self.db.execute(
-                    "UPDATE work_runs SET result=? WHERE id=? AND result IS NULL AND ended_ms IS NULL",
-                    params![result.to_string(),run])?;
-                if staged != 1 {
+                let project: Option<String> = self.db.query_row(
+                    "UPDATE work_runs SET result=? WHERE id=? AND result IS NULL AND ended_ms IS NULL RETURNING project",
+                    params![result.to_string(),run],|r| r.get(0)).optional()?;
+                let Some(project) = project else {
                     return conflict("stale_run");
-                }
-                Ok(ControlOutcome::plain(json!({})))
+                };
+                Ok(changed(&project, json!({})))
             }
             WorkCommand::Finish { run } => self.finish_work(&run),
             WorkCommand::Recover => {

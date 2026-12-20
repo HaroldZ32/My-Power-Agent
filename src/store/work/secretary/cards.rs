@@ -186,13 +186,20 @@ pub(super) fn review(tx: &Transaction<'_>, input: &Value, plan: &mut Value) -> R
         .iter()
         .filter(|o| o.state == "READY" && board.blockers(o, &p).is_empty())
         .count());
+    card["mode"] = json!(if board.enabled {
+        "on_demand"
+    } else {
+        "resident"
+    });
     card["automatic"] = json!(board.automatic);
     card["may_charge"] = json!(if card["action"] == "automatic" {
         card["on"] == true
     } else {
         board.automatic || !board.enabled
     });
-    card["executor"] = json!(!crate::orchestrator::is_host_mode_off_env());
+    if board.enabled {
+        card["executor"] = json!(!crate::orchestrator::is_host_mode_off_env());
+    }
     card["follow_up"] = plan["follow_up"].clone();
     if let Some(o) = board.orders.iter().find(|o| card["id"] == o.id) {
         card["outcome"] = json!(o.outcome);

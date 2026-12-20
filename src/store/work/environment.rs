@@ -59,15 +59,20 @@ pub(super) fn observe(db: &Connection, run: &str, update: RunUpdate) -> Result<C
             ("mcp_protocol", version)
         }
     };
-    let n=db.execute(&format!(
+    let project:Option<String>=db.query_row(&format!(
         "UPDATE run_environments SET {column}=? WHERE run=? AND {column} IS NULL
          AND EXISTS(SELECT 1 FROM work_runs w JOIN projects p ON p.name=w.project
-            WHERE w.id=run_environments.run AND w.ended_ms IS NULL AND w.result IS NULL AND p.status IN ('active','paused'))"
-    ), params![value,run])?;
-    if n != 1 {
+            WHERE w.id=run_environments.run AND w.ended_ms IS NULL AND w.result IS NULL AND p.status IN ('active','paused'))
+         RETURNING (SELECT project FROM work_runs w WHERE w.id=run_environments.run)"
+    ), params![value,run], |row|row.get(0)).optional()?;
+    let Some(project) = project else {
         return conflict("stale_run_observation");
-    }
-    Ok(ControlOutcome::plain(json!({})))
+    };
+    Ok(if column == "session" {
+        changed(&project, json!({}))
+    } else {
+        ControlOutcome::plain(json!({}))
+    })
 }
 
 pub(super) fn history(db: &Connection, p: &ProjectRecord, req: &Value) -> Result<Value> {

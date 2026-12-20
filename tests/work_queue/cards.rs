@@ -142,7 +142,22 @@ fn live_progress_distinguishes_queued_startup_finishing_and_user_review() {
     let job = internal(&mut s, W::Next);
     assert_eq!(read(&mut s)["phase"], "starting");
     let run = job["run"].as_str().unwrap().to_owned();
-    internal(
+    let assert_update = |s: &mut Store, cmd| {
+        let events = s.execute_control(ControlCommand::Work(cmd)).unwrap().events;
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].project_name, "app");
+        assert_eq!(events[0].kind, "work_changed");
+        assert_eq!(events[0].payload, json!({}));
+    };
+    assert_update(
+        &mut s,
+        W::ObserveRun {
+            run: run.clone(),
+            update: agent_channel::orchestrator::environment::RunUpdate::Session(Default::default()),
+        },
+    );
+    assert_eq!(read(&mut s)["phase"], "running");
+    assert_update(
         &mut s,
         W::Stage {
             run: run.clone(),
@@ -160,4 +175,23 @@ fn live_progress_distinguishes_queued_startup_finishing_and_user_review() {
         json!({"action":"accept","id":id,"note":"reviewed"}),
     );
     assert_eq!(read(&mut s)["phase"], "accepted");
+}
+
+#[test]
+fn resident_review_warns_of_direct_dispatch_with_automatic_off() {
+    let f = Fixture::new();
+    let mut s = f.open();
+    let b = user(&mut s, "demo", json!({"action":"list"}));
+    let policy = internal(
+        &mut s,
+        delegation(
+            json!({"action":"access","version":0,"project":"demo","instance":b["instance"],"enabled":true}),
+        ),
+    );
+    let r = json!({"action":"preview","project":"demo","expected_instance":b["instance"],"expected_policy_version":policy["version"],"request_id":"direct","text":"给登录补测试"});
+    let view = internal(&mut s, conversation(r));
+    assert_eq!(view["status"], "review", "{view}");
+    assert_eq!(view["card"]["mode"], "resident");
+    assert_eq!(view["card"]["automatic"], false);
+    assert_eq!(view["card"]["may_charge"], true);
 }
