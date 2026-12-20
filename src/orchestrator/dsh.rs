@@ -416,7 +416,7 @@ impl DshHost {
         config: &HostConfig,
     ) -> Result<(PathBuf, PathBuf, PathBuf, Option<PathBuf>), HostError> {
         let base = config
-            .data_dir
+            .runtime_root()
             .join("runtime")
             .join("dsh")
             .join(&config.project)
@@ -438,7 +438,10 @@ impl DshHost {
 
         let target_creds = dsh_home.join(".credentials.yaml");
         let mut has_creds = false;
-        if let Some(src_home) = Self::source_dsh_home().filter(|p| p.is_dir()) {
+        if let Some(source) = config.material()? {
+            source.install(".credentials.yaml", &dsh_home)?;
+            has_creds = true;
+        } else if let Some(src_home) = Self::source_dsh_home().filter(|p| p.is_dir()) {
             let src_creds = src_home.join(".credentials.yaml");
             if src_creds.is_file() {
                 if let Ok(bytes) = fs::read(&src_creds) {
@@ -920,18 +923,21 @@ impl DshHost {
         t.to_owned()
     }
 
-    fn verify_work_model(reply: &Value, expected: &str) -> Result<(), HostError> {
-        if reply["configOptions"].as_array().is_some_and(|options| {
-            options.iter().any(|v| {
-                (v["id"] == "model" || v["category"] == "model")
-                    && v.get("currentValue").is_some_and(|value| value != expected)
-            })
-        }) {
-            return Err(HostError::Unavailable(
-                "DSH did not select the requested work model".into(),
-            ));
+    fn selected_model(reply: &Value, expected: &str) -> Result<Option<String>, HostError> {
+        let mut selected = None;
+        for option in reply["configOptions"].as_array().into_iter().flatten() {
+            if option["id"] == "model" || option["category"] == "model" {
+                if let Some(v) = option.get("currentValue") {
+                    if v != expected {
+                        return Err(HostError::Unavailable(
+                            "DSH did not select the requested model".into(),
+                        ));
+                    }
+                    selected = Some(expected.to_owned());
+                }
+            }
         }
-        Ok(())
+        Ok(selected)
     }
 
     async fn apply_session_config_options(
@@ -941,7 +947,6 @@ impl DshHost {
         ext_id: &str,
         config_options: Option<&Value>,
         target_model: Option<&str>,
-        work_run: bool,
     ) -> Result<(), HostError> {
         let opts_arr = config_options.and_then(Value::as_array);
         let model_opt = opts_arr.and_then(|arr| {
@@ -952,76 +957,40 @@ impl DshHost {
         let mut selected = model_opt
             .and_then(|opt| opt["currentValue"].as_str())
             .map(str::to_owned);
-
         if let Some(model) = target_model.map(str::trim).filter(|s| !s.is_empty()) {
-            if let Some(opt) = model_opt {
-                let mut choices = Vec::new();
-                if let Some(options_field) = opt.get("options") {
-                    Self::collect_option_choices(options_field, &mut choices);
-                }
-                let chosen = if choices.is_empty() {
-                    Some(Self::format_fallback_model_value(model))
-                } else {
-                    Self::match_model_option_value(model, &choices)
-                };
-                if let Some(chosen_val) = chosen {
-                    let current_val = opt["currentValue"].as_str();
-                    if current_val != Some(chosen_val.as_str()) {
-                        let reply = self
-                            .send_acp_request(
-                                stdin_tx,
-                                pending,
-                                "session/set_config_option",
-                                json!({
-                                    "sessionId": ext_id,
-                                    "configId": "model",
-                                    "value": chosen_val,
-                                }),
-                                ACP_CONTROL_TIMEOUT,
-                            )
-                            .await?;
-                        if work_run {
-                            Self::verify_work_model(&reply, &chosen_val)?;
-                        }
-                    }
-                    selected = Some(chosen_val);
-                } else if work_run {
-                    return Err(HostError::Unavailable(
-                        "requested work model not offered by DSH".into(),
-                    ));
-                }
-            } else if opts_arr.is_some_and(|arr| arr.is_empty()) || opts_arr.is_none() {
-                // Only when configOptions is absent/empty (e.g. minimal mock), attempt model config
-                let chosen_val = Self::format_fallback_model_value(model);
+            if model_opt.is_none() && opts_arr.is_some_and(|arr| !arr.is_empty()) {
+                return Err(HostError::Unavailable("DSH has no model selector".into()));
+            }
+            let mut choices = Vec::new();
+            if let Some(options) = model_opt.and_then(|opt| opt.get("options")) {
+                Self::collect_option_choices(options, &mut choices);
+            }
+            let target = if choices.is_empty() {
+                Self::format_fallback_model_value(model)
+            } else {
+                Self::match_model_option_value(model, &choices).ok_or_else(|| {
+                    HostError::Unavailable("requested model not offered by DSH".into())
+                })?
+            };
+            if selected.as_deref() != Some(target.as_str()) {
                 let reply = self
                     .send_acp_request(
                         stdin_tx,
                         pending,
                         "session/set_config_option",
-                        json!({
-                            "sessionId": ext_id,
-                            "configId": "model",
-                            "value": chosen_val,
-                        }),
+                        json!({"sessionId":ext_id,"configId":"model","value":target}),
                         ACP_CONTROL_TIMEOUT,
                     )
-                    .await;
-                if work_run {
-                    Self::verify_work_model(&reply?, &chosen_val)?;
-                    selected = Some(chosen_val);
-                }
-            } else if work_run {
-                return Err(HostError::Unavailable("DSH has no model selector".into()));
+                    .await?;
+                selected = Self::selected_model(&reply, &target)?;
             }
         }
-        if work_run {
-            let selected = selected.map(|name| {
-                serde_json::from_str::<[String; 2]>(&name)
-                    .map(|pair| pair.join("/"))
-                    .unwrap_or(name)
-            });
-            self.probe.session(selected.as_deref(), None);
-        }
+        let selected = selected.map(|name| {
+            serde_json::from_str::<[String; 2]>(&name)
+                .map(|pair| pair.join("/"))
+                .unwrap_or(name)
+        });
+        self.probe.session(selected.as_deref(), None);
 
         if let Ok(raw_effort) = std::env::var("MPA_DSH_REASONING_EFFORT") {
             if let Some(effort) = normalize_reasoning_effort(&raw_effort)? {
@@ -1250,11 +1219,15 @@ impl DshHost {
         let abs_mcp_bin = Self::resolve_abs_mcp_bin(config)?;
 
         let mut cmd = Command::new(&dsh_bin);
+        config.isolate_login(&mut cmd, dsh_home);
         cmd.arg("--profile")
             .arg("acp")
             .arg("--patch")
             .arg(&role_patch);
-        if let Ok(extra_patch) = std::env::var("MPA_DSH_EXTRA_PATCH") {
+        if let Some(extra_patch) = std::env::var("MPA_DSH_EXTRA_PATCH")
+            .ok()
+            .filter(|_| config.source_ref.is_none())
+        {
             let trimmed = extra_patch.trim();
             if !trimmed.is_empty() {
                 cmd.arg("--patch").arg(trimmed);
@@ -1267,6 +1240,12 @@ impl DshHost {
             .kill_on_drop(true)
             .process_group(0);
 
+        if let Some(source) = config.material()? {
+            cmd.current_dir(dsh_home);
+            if let Some(base) = source.endpoint()? {
+                cmd.env("DEEPSEEK_BASE_URL", base);
+            }
+        }
         cmd.env("DSH_HOME", dsh_home);
         cmd.env("DSH_PERMISSION_MODE", Self::permission_mode(config));
         cmd.env("DSH_TELEMETRY_DISABLED", "1");
@@ -1991,6 +1970,7 @@ impl HarnessHost for DshHost {
                 }
             }
 
+            config.check_fallback()?;
             if Self::resolve_dsh_binary().is_none() {
                 return Err(HostError::Unavailable(
                     "dsh CLI binary not found for HeadlessFallback".into(),
@@ -2047,6 +2027,9 @@ impl HarnessHost for DshHost {
                 .role_map_path()
                 .ok_or_else(|| HostError::HostStopped("dsh role_map_path missing".into()))?;
 
+            if cfg.source_ref.is_some() && spec.resume_from.is_some() {
+                return Err(HostError::InvalidConfig("use_bound_resume_session".into()));
+            }
             let resolved_model = self
                 .resolve_model(spec.model.as_deref(), &cfg)
                 .map(str::to_owned);
@@ -2139,9 +2122,6 @@ impl HarnessHost for DshHost {
                         &ext_id,
                         new_res.get("configOptions"),
                         resolved_model.as_deref(),
-                        cfg.channel_env
-                            .get("MPA_WORK_RUN")
-                            .is_some_and(|v| v == "1"),
                     )
                     .await
                 {
@@ -2292,6 +2272,15 @@ impl HarnessHost for DshHost {
             })
             .or(disk_meta);
 
+            if cfg.source_ref.is_some()
+                && external_id.is_some()
+                && cached_meta
+                    .as_ref()
+                    .and_then(|m| m.external_session_id.as_deref())
+                    != external_id
+            {
+                return Err(HostError::InvalidConfig("foreign_source_session".into()));
+            }
             let effective_ext = external_id
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
@@ -2442,7 +2431,6 @@ impl HarnessHost for DshHost {
                         &ext_id,
                         config_opts.as_ref(),
                         model_owned.as_deref(),
-                        false,
                     )
                     .await
                 {

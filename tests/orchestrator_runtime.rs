@@ -2003,6 +2003,7 @@ async fn headless_fallback_and_m4_1_stub_host_contracts() {
         state_dir: ws.state_dir(),
         data_dir: ws.data_dir(),
         model: Some("sub-m".into()),
+        source_ref: None,
         sub_model: Some("sub-m".into()),
         session_nonce: None,
         daemon_api_base: None,

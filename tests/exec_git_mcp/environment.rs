@@ -38,13 +38,14 @@ fn each_attempt_rechecks_host_handshake_and_records_authenticated_tool_discovery
     p.setup("first");
     let board = p.board();
     p.write(
-        json!({"action":"runtime.set","agent":"61","harness":"codex","model":"requested",
+        json!({"action":"runtime.set","agent":"61","harness":"codex","model":"reported-a",
         "expected_instance":board["instance"]}),
     );
     p.write(json!({"action":"automatic","on":true}));
     for (index, version, model) in [(0, "0.180.1", "reported-a"), (1, "0.181.0", "reported-b")] {
         if index == 1 {
             install(&p, version, model);
+            p.write(json!({"action":"runtime.set","agent":"61","harness":"codex","model":model,"expected_instance":p.board()["instance"]}));
             p.write(json!({"action":"create","scope":"other","outcome":"second","acceptance":"verified"}));
         }
         let b = p.until(|b| {
@@ -58,7 +59,7 @@ fn each_attempt_rechecks_host_handshake_and_records_authenticated_tool_discovery
         let rows = p.work(json!({"action":"run.history","run":order["delivery_run"]}));
         assert_eq!(rows["items"].as_array().unwrap().len(), 1);
         let row = &rows["items"][0];
-        assert_eq!(row["claim"]["requested_model"], "requested");
+        assert_eq!(row["claim"]["requested_model"], model);
         let snapshot = p.work(json!({"action":"snapshot.run","run":order["delivery_run"]}));
         assert_eq!(row["claim"]["input"], snapshot["claim"]["input"]);
         assert_eq!(row["host"]["version"], version);
@@ -162,4 +163,29 @@ for line in sys.stdin:
         assert!(row["session"].is_null());
         assert_eq!(row["claim"]["acceptance"], "verified");
     }
+}
+
+#[test]
+fn codex_contradictory_handshake_is_recorded_without_a_work_turn() {
+    let p = TestProject::new();
+    let _daemon = p.start();
+    install(&p, "0.181.0", "unexpected");
+    let bin = p.ws.root.join("stub-bin/codex");
+    let prompted = p.ws.root.join("unexpected-turn");
+    let script = fs::read_to_string(&bin).unwrap().replace(
+        "try: result=assignment()",
+        &format!("Path({prompted:?}).touch()\n        try: result=assignment()"),
+    );
+    fs::write(bin, script).unwrap();
+    p.setup("private prompt");
+    p.write(json!({"action":"runtime.set","agent":"61","harness":"codex","model":"chosen","expected_instance":p.board()["instance"]}));
+    p.write(json!({"action":"automatic","on":true}));
+    p.until(|b| {
+        matches!(b["orders"][0]["state"].as_str(), Some("FAILED" | "LOCKED")) || prompted.exists()
+    });
+    assert!(!prompted.exists());
+    let row = p.work(json!({"action":"run.history"}))["items"][0].clone();
+    assert_eq!(row["claim"]["requested_model"], "chosen");
+    assert_eq!(row["session"]["model"], "unexpected");
+    assert!(row["mcp_protocol"].is_null());
 }

@@ -350,6 +350,7 @@ impl ControlPlaneHandle {
                 .join(project)
                 .join(job["memory_key"].as_str().unwrap()),
             model: model.clone(),
+            source_ref: None,
             sub_model: None,
             session_nonce: nonce["nonce"].as_str().map(String::from),
             daemon_api_base: None,
@@ -427,13 +428,16 @@ impl ControlPlaneHandle {
             working_dir: workspace,
             resume_from: None,
         };
-        host.start_session(&spec).await.map_err(|e| e.to_string())?;
-        self.work(W::ObserveRun {
-            run: run.into(),
-            update: probe.opened(),
-        })
-        .await
-        .map_err(|e| e.to_string())?;
+        let opened = host.start_session(&spec).await;
+        if opened.is_ok() || probe.observed() {
+            self.work(W::ObserveRun {
+                run: run.into(),
+                update: probe.opened(),
+            })
+            .await
+            .map_err(|e| e.to_string())?;
+        }
+        opened.map_err(|e| e.to_string())?;
         loop {
             match rx.recv().await.map_err(|e| e.to_string())? {
                 HostEvent::Completed { output, .. } => {

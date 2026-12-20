@@ -7,6 +7,7 @@ mod maintenance;
 mod memory;
 mod menu;
 mod setup;
+mod sources;
 
 use language::{msg, tr};
 
@@ -750,6 +751,7 @@ async fn project_command(args: &[&str], named: Option<&str>) -> Result<()> {
 async fn run(args: &[&str]) -> Result<()> {
     match args {
         ["demo"] => demo().await,
+        ["models", "source", rest @ ..] => sources::run(rest),
         ["git", tail @ ..] => Err(Command::new("git").args(tail).exec().to_string()),
         ["--version" | "-V"] => {
             println!("mpa {}", env!("CARGO_PKG_VERSION"));

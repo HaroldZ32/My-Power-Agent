@@ -823,7 +823,7 @@ impl CodexHost {
         &self,
         config: &HostConfig,
     ) -> Result<(PathBuf, PathBuf, PathBuf, PathBuf, PathBuf), HostError> {
-        let abs_data_dir = Self::abs_path(&config.data_dir);
+        let abs_data_dir = Self::abs_path(&config.runtime_root());
         let codex_home = abs_data_dir
             .join("runtime")
             .join("codex")
@@ -841,7 +841,30 @@ impl CodexHost {
         let target_auth = codex_home.join("auth.json");
         let mut copied_auth = false;
         let mut inherited_cfg = InheritedCodexConfig::default();
-        if let Some(src_home) = Self::source_codex_home(&codex_home) {
+        if let Some(source) = config.material()? {
+            source.install("auth.json", &codex_home)?;
+            copied_auth = true;
+            if let Some(bytes) = source.get("config.toml") {
+                let raw = std::str::from_utf8(bytes)
+                    .map_err(|_| HostError::InvalidConfig("invalid_source_config".into()))?;
+                inherited_cfg = parse_safe_source_codex_config(raw);
+                for (_, entries) in &mut inherited_cfg.model_providers_sections {
+                    entries.retain(|(key, _)| {
+                        matches!(
+                            key.as_str(),
+                            "base_url"
+                                | "name"
+                                | "wire_api"
+                                | "requires_openai_auth"
+                                | "supports_websockets"
+                                | "request_max_retries"
+                                | "stream_max_retries"
+                                | "stream_idle_timeout_ms"
+                        )
+                    });
+                }
+            }
+        } else if let Some(src_home) = Self::source_codex_home(&codex_home) {
             let src_auth = src_home.join("auth.json");
             if src_auth.is_file() {
                 let bytes = fs::read(&src_auth).map_err(|e| {
@@ -1427,6 +1450,7 @@ impl CodexHost {
             .ok_or_else(|| HostError::Unavailable("codex binary not found".into()))?;
 
         let mut cmd = Command::new(&codex_bin);
+        config.isolate_login(&mut cmd, codex_home);
         cmd.arg("app-server")
             .current_dir(&config.working_dir)
             .stdin(Stdio::piped())
@@ -1436,6 +1460,9 @@ impl CodexHost {
             .process_group(0);
 
         cmd.env("CODEX_HOME", codex_home);
+        if config.source_ref.is_some() {
+            cmd.env("AGENT_CHANNEL_BIN", Self::resolve_abs_mcp_bin(config)?);
+        }
         cmd.env("MPA_ROLE", config.role.as_str());
         cmd.env("MPA_STATE_DIR", &config.state_dir);
 
@@ -2508,6 +2535,7 @@ impl HarnessHost for CodexHost {
                 }
             }
 
+            config.check_fallback()?;
             if Self::resolve_codex_binary().is_none() {
                 return Err(HostError::Unavailable(
                     "codex CLI binary not found for HeadlessFallback".into(),
@@ -2575,6 +2603,9 @@ impl HarnessHost for CodexHost {
                 .runtime_state_path()
                 .ok_or_else(|| HostError::HostStopped("codex runtime_state_path missing".into()))?;
 
+            if cfg.source_ref.is_some() && spec.resume_from.is_some() {
+                return Err(HostError::InvalidConfig("use_bound_resume_session".into()));
+            }
             let resolved_model = self
                 .resolve_model(spec.model.as_deref(), &cfg)
                 .map(str::to_owned);
@@ -2615,10 +2646,11 @@ impl HarnessHost for CodexHost {
                     )
                     .await?;
 
-                self.probe.session(
+                self.probe.checked_model(
+                    resolved_model.as_deref(),
                     start_res["model"].as_str(),
                     start_res["modelVersion"].as_str(),
-                );
+                )?;
                 let thread_id = start_res["thread"]["id"]
                     .as_str()
                     .or_else(|| start_res["threadId"].as_str())
@@ -2795,6 +2827,15 @@ impl HarnessHost for CodexHost {
             })
             .or(disk_meta);
 
+            if cfg.source_ref.is_some()
+                && external_id.is_some()
+                && cached_meta
+                    .as_ref()
+                    .and_then(|m| m.external_session_id.as_deref())
+                    != external_id
+            {
+                return Err(HostError::InvalidConfig("foreign_source_session".into()));
+            }
             let effective_ext = external_id
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
@@ -2854,6 +2895,11 @@ impl HarnessHost for CodexHost {
                             CODEX_CONTROL_TIMEOUT,
                         )
                         .await?;
+                    self.probe.checked_model(
+                        model_owned.as_deref(),
+                        res["model"].as_str(),
+                        res["modelVersion"].as_str(),
+                    )?;
                     res["thread"]["id"]
                         .as_str()
                         .or_else(|| res["threadId"].as_str())
@@ -2883,6 +2929,11 @@ impl HarnessHost for CodexHost {
                             CODEX_CONTROL_TIMEOUT,
                         )
                         .await?;
+                    self.probe.checked_model(
+                        model_owned.as_deref(),
+                        res["model"].as_str(),
+                        res["modelVersion"].as_str(),
+                    )?;
                     res["thread"]["id"]
                         .as_str()
                         .or_else(|| res["threadId"].as_str())

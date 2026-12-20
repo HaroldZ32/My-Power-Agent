@@ -386,6 +386,10 @@ function openSessionManager({ cwd, sessionDir, resumeFrom }) {
   if (resumeFrom && String(resumeFrom).trim()) {
     const target = String(resumeFrom).trim();
     if (existsSync(target)) {
+      if (process.env.MPA_ISOLATED_MODEL === "1" &&
+          !realpathSync(target).startsWith(realpathSync(sessionDir) + path.sep)) {
+        throw new Error("foreign_source_session");
+      }
       return sdk.SessionManager.open(target, sessionDir, cwd);
     }
     const foundPath = sdk.SessionManager.findById(cwd, target, sessionDir);
@@ -516,6 +520,12 @@ async function createAndBindSession({
       ...(resumeFrom ? { previousSessionFile: resumeFrom } : {}),
     },
   });
+
+  if (model && session.model && (model.id !== session.model.id ||
+      (model.provider && session.model.provider && model.provider !== session.model.provider))) {
+    await session.dispose?.();
+    throw new Error("pi_model_mismatch");
+  }
 
   const entry = {
     sessionId,
@@ -674,6 +684,15 @@ async function createAndBindSession({
 
   sessions.set(sessionId, entry);
   return { entry, externalSessionId: extId };
+}
+
+function modelReport(entry) {
+  const model = entry.session.model;
+  return {
+    model: model?.id ?? null,
+    provider: model?.provider ?? null,
+    model_version: model?.version ?? null,
+  };
 }
 
 function dispatchPromptAsync(entry, promptText) {
@@ -868,8 +887,7 @@ async function handleMessage(msg) {
       replyOk({
         session_id: sessionId,
         external_session_id: externalSessionId,
-        model: entry.session.model?.id ?? null,
-        model_version: entry.session.model?.version ?? null,
+        ...modelReport(entry),
       });
       dispatchPromptAsync(entry, msg.initial_prompt);
       return;
@@ -892,7 +910,7 @@ async function handleMessage(msg) {
           existing.sessionManager.getSessionFile?.() ||
           existing.session.sessionId ||
           resumeTarget;
-        replyOk({ session_id: sessionId, external_session_id: extId });
+        replyOk({ session_id: sessionId, external_session_id: extId, ...modelReport(existing) });
         dispatchPromptAsync(existing, msg.prompt);
         return;
       }
@@ -906,7 +924,7 @@ async function handleMessage(msg) {
         workingDir: msg.working_dir ?? meta?.working_dir ?? initState?.workingDir,
         resumeFrom: resumeTarget,
       });
-      replyOk({ session_id: sessionId, external_session_id: externalSessionId });
+      replyOk({ session_id: sessionId, external_session_id: externalSessionId, ...modelReport(entry) });
       dispatchPromptAsync(entry, msg.prompt);
       return;
     }

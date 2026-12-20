@@ -277,6 +277,7 @@ impl ControlPlaneHandle {
             state_dir: self.state_dir().into(),
             data_dir: base.clone(),
             model: profile.model.clone(),
+            source_ref: None,
             sub_model: None,
             session_nonce: Some(nonce.clone()),
             daemon_api_base: None,
