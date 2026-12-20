@@ -1090,3 +1090,6 @@ fn directory_resolves_on_demand_leaders_and_members_once_across_projects() {
     appointments[1].1 = "member".into();
     assert_eq!(roles(&mut s), appointments);
 }
+
+#[path = "work_queue/availability.rs"]
+mod availability;

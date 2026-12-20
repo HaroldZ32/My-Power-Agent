@@ -171,7 +171,7 @@ pub(super) fn observe(
     Ok(ControlOutcome::plain(json!({})))
 }
 
-fn services(db: &Connection) -> Result<Value> {
+pub(super) fn services(db: &Connection) -> Result<Value> {
     let (version, policy): (i64, Value) = db.query_row(
         "SELECT version,policy FROM secretary_service WHERE slot=1",
         [],

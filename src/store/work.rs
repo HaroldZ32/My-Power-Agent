@@ -1,6 +1,7 @@
 //! Durable, opt-in work orders. All decisions run on the mailbox actor.
 //! The caller identity is supplied by the transport, never taken from JSON.
 use super::*;
+pub(super) mod availability;
 mod composition;
 mod delivery;
 mod environment;
@@ -344,13 +345,16 @@ impl Board {
         self.leader.as_deref() == Some(actor)
     }
     fn blockers(&self, o: &Order, project: &ProjectRecord) -> Vec<String> {
+        self.blockers_for_status(o, &project.status)
+    }
+    fn blockers_for_status(&self, o: &Order, status: &str) -> Vec<String> {
         let mut b: Vec<_> = o.issues.iter().map(|id| format!("issue:{id}")).collect();
         b.extend(o.meeting_waits.iter().map(|id| format!("meeting:{id}")));
         if o.verification_blocked {
             b.push("verification_requires_coordination".into());
         }
-        if project.status != "active" {
-            b.push(format!("project_{}", project.status));
+        if status != "active" {
+            b.push(format!("project_{status}"));
         }
         if let Some(reason) = self.runtime_errors.get(&o.owner) {
             b.push(reason.clone());
@@ -1336,6 +1340,9 @@ impl Store {
         }
         if action == "join" {
             let id = field(req, "agent")?;
+            if let Some(review) = req.get("person_review") {
+                availability::recheck(&tx, project, req, review, installed)?;
+            }
             let agent = Self::query_agent(&tx, id)?
                 .ok_or_else(|| Error::NotFound("agent_not_found".into()))?;
             if agent.project_name.is_some()

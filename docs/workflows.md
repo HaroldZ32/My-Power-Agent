@@ -39,6 +39,29 @@ mpa_agent rename 123 'Ethan Chen'
 
 本机管理端经 UDS 调用 `POST /api/v1/people`，`list` 和 `resolve`（`query`）返回 `people.v1` 能力。`preview_rename` 提交 `id` 与 `display_name`。用户核对后给返回的 `apply` 补上唯一 `request_id` 原样提交。重试沿用请求号，身份或姓名修订变化时重新预览。远程设备不能使用此接口。
 
+## 查看人员负载
+
+本机运行 `mpa_agent availability`。可指定待补员的项目、职位和宿主。以下命令分别查看全员状态、为 app 筛选 Pi 工程成员。
+
+```sh
+mpa_agent availability
+mpa_agent --json availability app member pi
+```
+
+| 状态 | 含义 |
+| --- | --- |
+| `ineligible` | 不能担任所选职位，查看 `reason` 处理常驻任职、管理任期、已有席位或宿主要求 |
+| `running` | 存在未收尾的工程或会议 Run。`finishing` 为真表示已有结果，仍占用执行名额 |
+| `scheduled` | 有排队、等待、阻塞、待审、会议或需要成员答复的事项 |
+| `shareable` | 已有按需任职，当前没有未了工作 |
+| `idle` | 没有任职或工作。选择后仍需检查宿主和模型 |
+
+使用本机 `POST /api/v1/people`，先从 `list` 检查 `people.availability.v1`，再发送 `{"action":"availability","project":"app","role":"member","harness":"pi"}`。职位可选 `leader` 或 `member`。可附 `expected_instance` 固定项目，选择 `model` 或用 `profile_id`、`revision` 引用实例。省略模型时按既有默认设置解析。`candidates` 只列可选编号，`people` 解释每个人的资格与当前负载，`appointments` 分项目给出职责和宿主证据。管理与常驻职位不进入工程候选。`meetings` 包含进行中的会议，不能与 `active` 相加。查看人员不启动宿主，也不运行推理。
+
+`observed_ms` 和 `observation` 标识本次观察。对同一筛选条件带 `expected_observation` 可检查变化。用户为目标项目选择人员后，将其 `review` 原样放进本机 `join` 请求的 `person_review`，保持项目实例、职位、宿主和模型选择不变，同时传入板版本和唯一请求号。身份、任职、模型或跨项目排期改变时重新核对。按需加入和任命 Leader 仍是两项操作。全局名单只通过本机套接字提供。
+
+模型单列 `model_state`。未配置、宿主默认、已配置但未核实、实际观测、观测不符和不可用分别显示为 `unconfigured`、`host_default`、`unverified`、`observed`、`mismatch` 和 `unavailable`。已有观测只对应当时的宿主、模型与实例修订。私有来源缺失时重新导入并复核绑定，不能依赖默认登录。
+
 ## 手动配置独立项目和网页服务
 
 以下示例适用于需要自己指定 Agent 编号、宿主和 HTTP 端口的用户。请准备安装好的程序、一个有初始提交的干净 Git 仓库和已配置的宿主。下例假设使用新状态目录、空闲的 Agent ID 和新项目。在两个终端中使用相同的 `AGENT_CHANNEL_STATE_DIR`。先在终端一启动守护进程，只有使用网页时才需要 HTTP 端口。
