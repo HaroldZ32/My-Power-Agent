@@ -1413,3 +1413,33 @@ fn delivery_plan_upgrade_is_atomic_and_preserves_existing_requests() {
     assert!(!f.run("storage-migrate").status.success());
     assert!(before == f.snapshot());
 }
+
+#[test]
+fn model_catalog_upgrade_is_atomic_and_rejects_missing_history() {
+    let f = Fixture::new();
+    let first = f.report("storage-migrate");
+    assert_eq!(first["counts"]["model_profiles"], 0);
+    let db = Connection::open(&f.mailbox).unwrap();
+    previous_writer(&db, 25);
+    db.execute_batch(
+        "CREATE TRIGGER crash BEFORE UPDATE OF min_writer ON mpa_format WHEN new.min_writer=26
+    BEGIN SELECT RAISE(ABORT,'interrupted'); END;",
+    )
+    .unwrap();
+    drop(db);
+    assert!(!f.run("storage-migrate").status.success());
+    let db = Connection::open(&f.mailbox).unwrap();
+    assert!(db.prepare("SELECT * FROM model_profiles").is_err());
+    db.execute("DROP TRIGGER crash", []).unwrap();
+    drop(db);
+    let now = f.report("storage-migrate");
+    assert_eq!(now["databases"][0]["min_writer"], CURRENT_WRITER);
+    assert_eq!(f.report("storage-migrate"), now);
+    Connection::open(&f.mailbox)
+        .unwrap()
+        .execute("DROP TABLE model_receipts", [])
+        .unwrap();
+    let before = f.snapshot();
+    assert!(!f.run("storage-migrate").status.success());
+    assert!(before == f.snapshot());
+}

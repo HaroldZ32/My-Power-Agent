@@ -172,8 +172,18 @@ impl App {
                 if let Some(seats) = board["seats"].as_object() {
                     for (id, seat) in seats {
                         let leader = board["leader"] == *id;
-                        rows.push(Row {title: if leader {tr("Leader","负责人")} else {tr("Member","成员")}.into(),subtitle:text(&seat["harness"]).into(),
-                            detail:format!("#{id}\n\n{}",if leader {tr("Plans work, reviews subtasks and submits results for your review.","拆解目标、复核子任务并向你提交结果。")} else {tr("Works in a separate workspace and reports to the leader.","在独立工作区执行任务，向负责人交付。")}),ops:vec![],id:id.clone()});
+                        rows.push(Row {
+                            title: if leader {
+                                tr("Leader", "负责人")
+                            } else {
+                                tr("Member", "成员")
+                            }
+                            .into(),
+                            subtitle: text(&seat["harness"]).into(),
+                            detail: models::seat_detail(board, id),
+                            ops: vec![Op::Models],
+                            id: id.clone(),
+                        });
                     }
                 }
                 if let Some(p) = self
@@ -291,6 +301,10 @@ impl App {
                 }),
                 area,
             );
+            return;
+        }
+        if let Some(panel) = &self.models {
+            panel.draw(f);
             return;
         }
         let compact = area.width < 76;
@@ -630,6 +644,11 @@ impl App {
                 };
                 let preview = if let Op::Talk(a) = op {
                     format!("{warning}\n\n{}", self.review_text(*a, value))
+                } else if let Op::Join(h) = op {
+                    format!(
+                        "{warning}\n\n{}",
+                        models::team_preview(&self.data["board"], h.as_str())
+                    )
                 } else if *op == Op::Promote {
                     let auto = if self.data["board"]["automatic"] == true {
                         tr(

@@ -97,6 +97,7 @@ More commands
   mpa init --local ~/app ~/api   Set up several projects
   mpa init --snapshot-store NAME PATH [--commit HASH]   Preview a read-only import
   mpa knowledge WORD     Search published project knowledge
+  mpa models [JSON]      List or manage local team model profiles
   mpa memory             Configure optional memory models
   mpa git status         Check the workspace with Git
   mpa --lang en|zh       Select English or Chinese, or set MPA_LANG
@@ -145,6 +146,7 @@ More commands
   mpa init --local ~/app ~/api   批量初始化项目
   mpa init --snapshot-store 项目名 路径 [--commit 哈希]   预览只读导入
   mpa knowledge 关键词   搜索已发布的项目知识
+  mpa models [JSON]      列出或管理本机团队模型实例
   mpa memory             配置可选的记忆模型
   mpa git status         使用 Git 查看工作区
   mpa --lang en|zh       选择语言，也可以设置 MPA_LANG
@@ -406,15 +408,15 @@ async fn init(
         }
         ids.push(id);
     }
-    for id in &ids {
+    for (index, id) in ids.iter().enumerate() {
         if board["seats"][id]["harness"] != harness {
-            edit(
-                client,
-                name,
-                board,
-                json!({"action":"join","agent":id,"harness":harness}),
-            )
-            .await?;
+            let role = if index == 0 { "leader" } else { "member" };
+            let mut join = json!({"action":"join","agent":id,"harness":harness,"role":role});
+            if board["runtime_defaults"][role][harness].is_object() && board["seats"][id].is_null()
+            {
+                join["expected_default"] = board["runtime_defaults"][role][harness].clone();
+            }
+            edit(client, name, board, join).await?;
         }
     }
     edit(
@@ -758,6 +760,21 @@ async fn run(args: &[&str]) -> Result<()> {
             Ok(())
         }
         ["install", tail @ ..] => install::run(tail),
+        ["models", "-h" | "--help"] => {
+            println!("{}",tr("mpa models [JSON]   Local profiles and defaults. Run mpa models to read the version before editing. See docs/workflows.md.","mpa models [JSON]   本机模型实例和默认值。修改前用 mpa models 查询目录版本，详见 docs/workflows.md。"));
+            Ok(())
+        }
+        ["models"] | ["models", _] => {
+            let request = match args.get(1) {
+                Some(raw) => {
+                    serde_json::from_str(raw).map_err(|_| "Invalid model settings request.")?
+                }
+                None => json!({"action":"list"}),
+            };
+            let result = options()?.connect_client().await?.models(request).await?;
+            println!("{result:#}");
+            Ok(())
+        }
         ["memory", tail @ ..] => memory::run(tail).await,
         ["--legacy"] => desk::run(args).await,
         ["0" | "desk", tail @ ..] => desk::run(tail).await,

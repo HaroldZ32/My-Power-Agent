@@ -280,6 +280,8 @@ impl Report {
             ("run_environments","run_environments","SELECT count(*) FROM run_environments"),
             ("secretary_snapshot_goals","secretary_snapshot_goals","SELECT count(*) FROM secretary_snapshot_goals"),
             ("secretary_followups","secretary_followups","SELECT count(*) FROM secretary_followups"),
+            ("model_profiles","model_profiles","SELECT count(DISTINCT id) FROM model_profiles"),
+            ("model_receipts","model_receipts","SELECT count(*) FROM model_receipts"),
             ("delivery_plans","delivery_plans","SELECT count(*) FROM delivery_plans"),
             ("deliveries","delivery_orders","SELECT count(*) FROM delivery_orders"),
             ("deliveries_pending","delivery_orders","SELECT count(*) FROM delivery_orders WHERE state IN ('QUEUED','PREPARING','ISSUED','UNCERTAIN')"),
