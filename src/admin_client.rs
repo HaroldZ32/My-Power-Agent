@@ -207,13 +207,13 @@ impl AdminClient {
             return Ok(client);
         }
 
-        Self::launch_locked(opts, &resolve_agent_channel_binary(), false).await
+        Self::launch_locked(opts, &resolve_agent_channel_binary(), None).await
     }
 
     async fn launch_locked(
         opts: &DaemonLaunchOptions,
         bin: &Path,
-        host_off: bool,
+        paused_host_off: Option<bool>,
     ) -> Result<Self, String> {
         let sock = opts.state_dir.join(ADMIN_SOCK_FILE);
         let log_path = opts.state_dir.join("daemon.log");
@@ -228,8 +228,9 @@ impl AdminClient {
             .map_err(|e| format!("failed to clone daemon log handle: {e}"))?;
 
         let mut cmd = Command::new(bin);
-        if host_off {
-            cmd.env("MPA_HOST_MODE", "off");
+        // Only a fresh launch inherits the caller's host policy.
+        if let Some(off) = paused_host_off {
+            cmd.env("MPA_HOST_MODE", if off { "off" } else { "on" });
         }
         // A pre-M17 executable rejects this option before opening any database.
         cmd.arg("--state-dir")

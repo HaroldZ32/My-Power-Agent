@@ -163,6 +163,7 @@ impl AdminClient {
         let report = StorageGuard::wait_paused(&roots, &id)
             .await
             .map_err(recover)?;
+        let paused_host_off = Some(report.paused_host_mode_off());
         let backup = roots
             .state
             .with_file_name(format!("mpa-before-upgrade-{id}"));
@@ -179,7 +180,7 @@ impl AdminClient {
             // verified build. After a migration, never try an old writer.
             if digest(&bin).ok() == Some(old) {
                 StorageGuard::resume(&roots, &id, false).map_err(recover)?;
-                Self::launch_locked(opts, &bin, report.paused_host_mode_off())
+                Self::launch_locked(opts, &bin, paused_host_off)
                     .await
                     .map_err(|_| "old daemon restart failed. Inspect daemon.log")?;
                 return Err(format!("upgrade failed, previous service restored: {e}"));
@@ -192,7 +193,7 @@ impl AdminClient {
             ));
         }
         StorageGuard::resume(&roots, &id, false).map_err(recover)?;
-        let client = Self::launch_locked(opts, &bin, report.paused_host_mode_off())
+        let client = Self::launch_locked(opts, &bin, paused_host_off)
             .await
             .map_err(|_| {
                 format!(

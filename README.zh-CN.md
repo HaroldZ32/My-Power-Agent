@@ -96,7 +96,7 @@
 ### 安装
 
 > [!IMPORTANT]
-> **从 0.2.0 升级前**，请先停写，备份并核验状态、托管数据和记忆三个目录。0.2.1 将状态库最低写入版本从 25 提升到 29。详见[升级步骤](docs/releases/v0.2.1.md#从-020-升级)。
+> **从 0.2.0 升级前**，请先停写，备份并核验状态、托管数据和记忆三个目录。从 0.2.0 升至 0.2.2 时，状态库最低写入版本从 25 提升到 29。从 0.2.1 升级无需迁移。详见[升级步骤](docs/releases/v0.2.1.md#从-020-升级)。
 
 - **Linux x86_64 完整包**已在 Debian 12 slim 和 Ubuntu 24.04 空容器验证，内置本地 Git 和 Node，普通用户即可安装，无需 Rust、Python 或预装 AI 客户端。
 - **macOS 包**需自行准备 Git 和相应运行环境。安装和试用本地示例无需 AI 客户端或账号。
@@ -140,7 +140,7 @@ export PATH="$HOME/.local/bin:$PATH"
 
 直接执行 `./install.sh`（不带 `--from-source`）会下载已发布的预编译包。
 
-本分支的 Linux 安装器会在托管服务程序变化时等待工单收尾、核验备份并重启服务。遇到常驻会话或执行作业时会推迟升级，待其结束后重新安装。要保留原进程，请加 `--no-restart`。手动启动的服务需单独升级。详见[安装时更新托管服务](docs/storage-preflight.zh-CN.md#安装时更新托管服务)。
+0.2.2 的 Linux 安装器会在托管服务程序变化时等待工单收尾、核验备份并重启服务。遇到常驻会话或执行作业时会推迟升级，待其结束后重新安装。要保留原进程，请加 `--no-restart`。手动启动的服务需单独升级。详见[安装时更新托管服务](docs/storage-preflight.zh-CN.md#安装时更新托管服务)。
 
 </details>
 
@@ -443,7 +443,7 @@ target/release/agent-channel call '{"op":"meeting_summaries","meeting_id":"revie
 | **MemOS 记忆系统** | [MemOS 通用管理接口文档（`/api/v1`）](docs/memory-api.md) |
 | **升级、备份与换机** | [离线检查和升级旧库](docs/storage-preflight.zh-CN.md) · [本机停写、备份、核验、隔离还原与换机交接](docs/recovery.zh-CN.md) |
 | **M26–M28** | [路线图](docs/roadmap-m26-m28.zh-CN.md) · [实施计划](docs/plan-m26-m28.zh-CN.md) · [联合验收](docs/acceptance-m26-m28.zh-CN.md) |
-| **版本记录与路线图** | [v0.2.1 发布与升级说明](docs/releases/v0.2.1.md) · [M26–M28 联合验收记录](docs/acceptance-m26-m28.zh-CN.md) · [v0.2.0 发布与升级说明](docs/releases/v0.2.0.md) · [M17–M25 联合验收记录](docs/acceptance-m17-m25.zh-CN.md) · [M10–M16](docs/roadmap-m10-m16.zh-CN.md) · [M17–M25 路线图](docs/roadmap-m17-m25.zh-CN.md) |
+| **版本记录与路线图** | [v0.2.2 发布与升级说明](docs/releases/v0.2.2.md) · [v0.2.1 发布与升级说明](docs/releases/v0.2.1.md) · [M26–M28 联合验收记录](docs/acceptance-m26-m28.zh-CN.md) · [v0.2.0 发布与升级说明](docs/releases/v0.2.0.md) · [M17–M25 联合验收记录](docs/acceptance-m17-m25.zh-CN.md) · [M10–M16](docs/roadmap-m10-m16.zh-CN.md) · [M17–M25 路线图](docs/roadmap-m17-m25.zh-CN.md) |
 | **工程规范与贡献** | [Agent 工程指南（`AGENT.md`）](AGENT.md) · [GitHub 分支与发布流程](docs/github.md) |
 
 ---

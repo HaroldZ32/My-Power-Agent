@@ -2,6 +2,6 @@
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "agent-channel",
   "displayName": "Agent Channel",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "description": "Send, receive, and exchange meeting summaries with other local agents."
 }
