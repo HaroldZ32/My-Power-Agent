@@ -220,15 +220,17 @@ Run **`mpa`** (or **`mpa 0`**) in an interactive terminal to open **Conversation
 
 | Keys | Action |
 | --- | --- |
-| `↑` `↓` / `Enter` | Move selection, inspect details, and act on an item |
-| `←` `→` / `Tab` | Switch between **Conversation** and **Settings** |
-| `P` / `I` | Pick or add a project / write to the Secretary |
-| `/` | Jump to requirement meetings, messages, matters, tasks & evidence, deliveries, reports, or team |
-| `PgUp` / `PgDn` | Scroll long details and receipts |
-| `R` / `L` | Refresh data / switch English ↔ Simplified Chinese |
-| `Esc` / `Q` | Cancel dialog, interrupt model reply, or return / quit |
+| Enter / Ctrl+N | Review the draft / insert a newline. Bracketed paste never submits |
+| ↑ ↓ / @ | Recall sent drafts for this project instance / pick a member by ID |
+| / or Ctrl+K | Search commands, including /chat, /ask, /tasks and /settings |
+| Ctrl+P / Tab | Pick or add a project / switch pages without losing your draft |
+| Esc | Browse activity, dismiss a preview or interrupt the current model reply |
+| I or Esc while browsing | Resume typing |
+| ↑ ↓ / Enter while browsing | Select an item and inspect its actions |
+| PgUp / PgDn | Scroll details and receipts |
+| Ctrl+R / Ctrl+C | Refresh or reconnect / quit. In browse mode R, L and Q refresh, change language and quit |
 
-Type paths, goals, and replies directly in the input field (`Enter` continues, `Esc` cancels, `Y` approves confirmation dialogs).
+Start typing directly. Plain letters are part of your message. Choose /chat for a shared note or /ask for a model reply. Review the scope before confirming with Y. Drafts and input history stay in this terminal session.
 
 Version 0.2.1 adds these controls after the [storage upgrade](docs/storage-preflight.zh-CN.md).
 
@@ -236,7 +238,7 @@ Version 0.2.1 adds these controls after the [storage upgrade](docs/storage-prefl
 - **Settings → Memory and search** lets you [discover and test a draft](docs/memory-api.md#discover-and-test-before-saving). Use `d` to list models or type an ID, `T` to test the selected service and `s` to save. Tests can incur charges.
 - **Conversation → Tasks and evidence** lets you [start a requirement meeting](docs/meetings.zh-CN.md) from a goal. Follow progress and decide in **Requirement meetings** or on a paired device with the corresponding permissions.
 
-- **Add a task from the TUI**: Press `P` → **Add project** → press `/` → **Team** to assign your AI client → press `/` → **Tasks and evidence** → **New task** → review the queue → **Enable auto-run** (`Y`).
+- **Add a task from the TUI**: Press `Ctrl+P` → **Add project** → press `/` → **Team** to assign your AI client → press `/` → **Tasks and evidence** → **New task** → review the queue → **Enable auto-run** (`Y`).
 - **Review deliveries**: For snapshot projects, press `/` → **Deliveries and receipts**, inspect the version, destination, and actions, then press `Y`. Browser approvals require [explicit delivery permissions](docs/conversation.zh-CN.md#核对交付).
 - **Settings & Language**: Pick Secretary/Manager hosts and models, open memory settings, or pair devices. Defaults to Simplified Chinese for Chinese locales and English otherwise; override with `mpa --lang en|zh` or `MPA_LANG=en|zh`. Use `mpa --legacy` to open the classic console.
 

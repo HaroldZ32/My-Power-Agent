@@ -1,4 +1,5 @@
 use super::*;
+mod composer_view;
 use ratatui::{
     layout::{Constraint, Layout, Rect},
     style::{Color, Style, Stylize},
@@ -318,11 +319,13 @@ impl App {
         .areas(area);
         let mut title = vec![" MPA ".bg(ACCENT).fg(INK).bold()];
         if modern {
-            title.push(if self.room.stream.is_some() {
-                "  ● ".fg(ACCENT)
-            } else {
-                "  ○ ".fg(GOLD)
-            });
+            title.push(
+                if self.room.stream.is_some() && !self.composer.disconnected {
+                    "  ● ".fg(ACCENT)
+                } else {
+                    "  ○ ".fg(GOLD)
+                },
+            );
             title.push(if self.project.is_empty() {
                 tr("All projects", "全部项目").bold()
             } else {
@@ -354,7 +357,15 @@ impl App {
             }
             bar.push("  Tab".fg(MUTED));
             if !compact {
-                bar.push(tr("   P Projects   / Browse", "   P 项目   / 快捷操作").fg(MUTED));
+                let help = if self.editing() {
+                    tr(
+                        "   Ctrl+P Projects   / Commands   @ Member",
+                        "   Ctrl+P 项目   / 命令   @ 选人",
+                    )
+                } else {
+                    tr("   P Projects   / Browse", "   P 项目   / 快捷操作")
+                };
+                bar.push(help.fg(MUTED));
             }
         } else if self.tab == Tab::Home {
             bar.push(
@@ -392,6 +403,13 @@ impl App {
                 ..nav
             },
         );
+        if self.editing() || !self.composer.live.is_empty() {
+            self.draw_composer(f, body, hint, footer);
+            if let Some(dialog) = &self.dialog {
+                self.popup_scroll = self.popup(f, dialog);
+            }
+            return;
+        }
         let [list, detail] = if compact {
             Layout::vertical([Constraint::Percentage(44), Constraint::Fill(1)]).areas(body)
         } else {
@@ -479,6 +497,9 @@ impl App {
                 hints.extend(key_hint("/", tr("Browse", "跳转")));
             }
         }
+        if self.tab == Tab::Conversation {
+            hints.extend(key_hint("I", tr("Write", "输入")));
+        }
         if !compact {
             hints.extend(key_hint("↑↓", tr("Select", "选择")));
         }
@@ -491,8 +512,8 @@ impl App {
         if modern && area.width < 52 {
             let hint = if self.tab == Tab::Conversation {
                 tr(
-                    "P Pick / Jump  R ↻  L 中  Q Exit",
-                    "P 项目 / 跳转 R 刷新 L EN Q 退",
+                    "I Write P Pick / Go R ↻ L 中 Q",
+                    "I 输入 P 项目 / 跳转 R ↻ L EN Q",
                 )
             } else {
                 tr(

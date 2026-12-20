@@ -1,0 +1,448 @@
+//! Drafts are local to this terminal and one immutable project instance.
+//! Only the explicit project chooser can move a new, unscoped request.
+use super::*;
+use std::collections::{BTreeMap, VecDeque};
+
+#[derive(Default)]
+pub(super) struct Composer {
+    pub draft: Draft,
+    saved: BTreeMap<(String, String), Draft>,
+    pub browsing: bool,
+    pub live: String,
+    pub menu: Option<Search>,
+    pub position: (usize, u16),
+    pub locating: bool,
+    pub disconnected: bool,
+}
+
+#[derive(Default)]
+pub(super) struct Draft {
+    pub editor: Editor,
+    history: VecDeque<String>,
+    recalled: Option<(usize, Editor)>,
+    mode: Option<Action>,
+}
+
+impl Draft {
+    pub fn action(&self) -> Action {
+        self.mode.unwrap_or(Action::Write)
+    }
+
+    fn recall(&mut self, older: bool) {
+        if self.history.is_empty() {
+            return;
+        }
+        let (index, original) = self
+            .recalled
+            .take()
+            .unwrap_or_else(|| (0, std::mem::take(&mut self.editor)));
+        let next = if older {
+            (index + 1).min(self.history.len())
+        } else {
+            index.saturating_sub(1)
+        };
+        if next == 0 {
+            self.editor = original;
+        } else {
+            let text = self.history[next - 1].clone();
+            self.editor = Editor {
+                cursor: text.len(),
+                text,
+            };
+            self.recalled = Some((next, original));
+        }
+    }
+
+    pub fn sent(&mut self, action: Action, value: &str) {
+        if action == self.action() && self.editor.text.trim() == value {
+            if self.history.front().is_none_or(|t| t != value) {
+                self.history.push_front(value.to_owned());
+                self.history.truncate(50);
+            }
+            self.editor = Editor::default();
+            self.mode = None;
+            self.recalled = None;
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(super) enum Choice {
+    Mention(String),
+    Perform(Op),
+    Settings,
+}
+
+pub(super) struct Search {
+    pub mention: bool,
+    pub query: String,
+    pub selected: usize,
+    options: Vec<(String, Choice)>,
+}
+
+impl Search {
+    pub fn matches(&self) -> Vec<&(String, Choice)> {
+        let filter = self.query.to_lowercase();
+        let mut hits: Vec<_> = self
+            .options
+            .iter()
+            .filter(|(label, _)| label.to_lowercase().contains(&filter))
+            .collect();
+        if !filter.is_empty() {
+            hits.sort_by_key(|(label, _)| !label.trim_start_matches('/').starts_with(&filter));
+        }
+        hits
+    }
+
+    pub fn insert(&mut self, text: &str) {
+        self.query.extend(text.chars().filter(|c| !c.is_control()));
+        self.selected = 0;
+    }
+}
+
+impl App {
+    pub(super) fn editing(&self) -> bool {
+        self.tab == Tab::Conversation && !self.composer.browsing
+    }
+
+    pub(super) fn scope_changed(&mut self, project: &str, instance: &str) {
+        let previous = (
+            self.project.clone(),
+            text(&self.data["board"]["instance"]).to_owned(),
+        );
+        let next = (project.to_owned(), instance.to_owned());
+        self.composer.menu = None;
+        self.composer.disconnected = false;
+        if next == previous {
+            return;
+        }
+        self.composer.position = (0, 0);
+        let mut current = self.composer.saved.remove(&next).unwrap_or_default();
+        let mut leaving = std::mem::take(&mut self.composer.draft);
+        if std::mem::take(&mut self.composer.locating)
+            && previous.0.is_empty()
+            && !project.is_empty()
+        {
+            if current.editor.text.is_empty() {
+                current.editor = std::mem::take(&mut leaving.editor);
+                current.mode = leaving.mode.take();
+                leaving.recalled = None;
+            } else {
+                self.notice = tr("Draft retained in All projects", "原草稿仍在全部项目").into();
+            }
+        }
+        self.composer.saved.insert(previous, leaving);
+        self.composer.draft = current;
+    }
+
+    fn search(&mut self, mention: bool) {
+        let mut options = Vec::new();
+        if mention {
+            let mut names = BTreeMap::new();
+            if let Some(p) = self.projects.iter().find(|p| p.name == self.project) {
+                for member in &p.members {
+                    names.insert(member.agent_id.clone(), member.agent_name.clone());
+                }
+            }
+            if let Some(seats) = self.data["board"]["seats"].as_object() {
+                for (id, seat) in seats {
+                    let name = text(&seat["display_name"]);
+                    if !name.is_empty() {
+                        names.insert(id.clone(), name.to_owned());
+                    } else {
+                        names.entry(id.clone()).or_default();
+                    }
+                }
+            }
+            for (id, name) in names {
+                options.push((format!("@{id}  {name}"), Choice::Mention(id)));
+            }
+        } else {
+            let mut add = |alias: &str, op: Op| {
+                options.push((format!("/{alias}  {}", op.label()), Choice::Perform(op)))
+            };
+            use conversation::Section;
+            for (section, _) in &self.room.sections {
+                let alias = match section {
+                    Section::Messages => "messages",
+                    Section::Meetings => "meeting",
+                    Section::Matters => "matters",
+                    Section::Deliveries => "delivery",
+                    Section::Orders => "tasks",
+                    Section::Team => "team",
+                    Section::Inbox => "inbox",
+                    Section::Help => "help",
+                };
+                add(alias, Op::Talk(Action::Jump(*section)));
+            }
+            add("project", Op::Talk(Action::Projects));
+            add("new", Op::Add);
+            add("status", Op::Refresh);
+            add("write", Op::Talk(Action::Write));
+            add("chat", Op::Talk(Action::Chat));
+            add("ask", Op::Talk(Action::ModelChat));
+            add("track", Op::Talk(Action::Track));
+            if !self.project.is_empty() {
+                for (alias, op) in [("start", Op::Start), ("stop", Op::Stop), ("task", Op::New)] {
+                    if self.rows.iter().any(|row| row.ops.contains(&op)) {
+                        add(alias, op);
+                    }
+                }
+            }
+            add("model", Op::Models);
+            options.push((
+                format!("/settings  {}", tr("Settings", "配置")),
+                Choice::Settings,
+            ));
+        }
+        self.composer.menu = Some(Search {
+            mention,
+            query: String::new(),
+            selected: 0,
+            options,
+        });
+    }
+
+    pub(super) fn menu_key(&mut self, code: KeyCode) -> Option<(Op, String)> {
+        use KeyCode::*;
+        let mut menu = self.composer.menu.take()?;
+        match code {
+            Esc => return None,
+            Backspace if menu.query.is_empty() => return None,
+            Backspace => {
+                menu.query.pop();
+                menu.selected = 0;
+            }
+            Up => menu.selected = menu.selected.saturating_sub(1),
+            Down | Tab => menu.selected = (menu.selected + 1) % menu.matches().len().max(1),
+            Char(c) if menu.query.is_empty() && c == (if menu.mention { '@' } else { '/' }) => {
+                self.composer.draft.editor.insert(&c.to_string());
+                return None;
+            }
+            Char(c) => menu.insert(&c.to_string()),
+            Enter => {
+                if let Some((_, choice)) = menu.matches().get(menu.selected) {
+                    match choice.clone() {
+                        Choice::Mention(id) => {
+                            self.composer.draft.editor.insert(&format!("@{id} "))
+                        }
+                        Choice::Perform(Op::Talk(
+                            a @ (Action::Write | Action::Chat | Action::ModelChat | Action::Track),
+                        )) => {
+                            self.composer.draft.mode = Some(a);
+                        }
+                        Choice::Perform(op) => return self.begin(op),
+                        Choice::Settings => self.switch(self::Tab::Settings),
+                    }
+                    return None;
+                }
+            }
+            _ => {}
+        }
+        self.composer.menu = Some(menu);
+        None
+    }
+
+    pub(super) fn compose_key(&mut self, key: KeyEvent) -> Option<(Op, String)> {
+        use KeyCode::*;
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let draft = &mut self.composer.draft;
+        match key.code {
+            Esc => {
+                self.composer.browsing = true;
+            }
+            Char('n' | 'j') if ctrl => draft.editor.multiline("\n"),
+            Enter
+                if key
+                    .modifiers
+                    .intersects(KeyModifiers::ALT | KeyModifiers::SHIFT) =>
+            {
+                draft.editor.multiline("\n")
+            }
+            Char('k') if ctrl => self.search(false),
+            Char('p') if ctrl => self.choose_project(),
+            Char('r') if ctrl => return Some((Op::Refresh, String::new())),
+            Char(_) if ctrl => {}
+            Char('@')
+                if draft.editor.text[..draft.editor.cursor]
+                    .chars()
+                    .next_back()
+                    .is_none_or(char::is_whitespace) =>
+            {
+                self.search(true)
+            }
+            Char('/') if draft.editor.text.is_empty() => self.search(false),
+            Up | Down => draft.recall(key.code == Up),
+            PageUp | PageDown => {
+                self.composer.browsing = true;
+                return self.key(key);
+            }
+            Enter => {
+                let value = draft.editor.text.trim().to_owned();
+                if value.is_empty() {
+                    return None;
+                }
+                let action = draft.action();
+                if self.project.is_empty() {
+                    self.composer.locating = true;
+                    if self.projects.is_empty() {
+                        return self.begin(Op::Add);
+                    }
+                    let mut projects = (0..self.projects.len()).map(Op::Open).collect::<Vec<_>>();
+                    projects.push(Op::Add);
+                    self.dialog = Some(Dialog::Pick(projects, 0));
+                } else if action.hosted() && !self.room.status["policy"]["secretary"].is_object() {
+                    return self.begin(Op::Talk(action));
+                } else {
+                    self.dialog = Some(Dialog::Confirm(Op::Talk(action), value));
+                }
+            }
+            code => draft.editor.edit(code),
+        }
+        None
+    }
+
+    pub(super) fn paste(&mut self, value: &str) {
+        if let Some(panel) = &mut self.models {
+            panel.paste(value);
+        } else if let Some(menu) = &mut self.composer.menu {
+            menu.insert(value);
+        } else {
+            let editing = self.editing();
+            match &mut self.dialog {
+                Some(Dialog::Write(_, editor)) => editor.insert(value),
+                Some(Dialog::Targets(form)) => form.paste(value),
+                Some(Dialog::Meeting(form)) => form.paste(value),
+                None if editing => self.composer.draft.editor.multiline(value),
+                _ => {}
+            }
+        }
+    }
+}
+
+impl Editor {
+    fn multiline(&mut self, value: &str) {
+        let value = value
+            .replace("\r\n", "\n")
+            .replace('\r', "\n")
+            .replace('\t', " ");
+        let clean: String = value
+            .chars()
+            .filter(|c| *c == '\n' || !c.is_control())
+            .collect();
+        self.text.insert_str(self.cursor, &clean);
+        self.cursor += clean.len();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use KeyCode::{Char, Down, Enter, Esc, Tab as Next, Up};
+
+    fn app() -> App {
+        let mut app = App {
+            tab: Tab::Conversation,
+            project: "demo".into(),
+            data: json!({"board":{"instance":"first","seats":{"42":{"display_name":"李英"},"53":{"display_name":"李英"}}}}),
+            ..App::default()
+        };
+        app.room.status = json!({"version":1});
+        app.reset();
+        app
+    }
+
+    fn press(app: &mut App, code: KeyCode) {
+        assert!(app.key(KeyEvent::new(code, KeyModifiers::NONE)).is_none());
+    }
+
+    #[test]
+    fn search_and_mention_keep_exact_ids_and_never_dispatch_paste() {
+        let mut app = app();
+        press(&mut app, Char('/'));
+        app.paste("chat\n");
+        assert!(app.composer.menu.is_some());
+        press(&mut app, Enter);
+        assert_eq!(app.composer.draft.action(), Action::Chat);
+        press(&mut app, Char('@'));
+        app.paste("李英");
+        assert_eq!(app.composer.menu.as_ref().unwrap().matches().len(), 2);
+        press(&mut app, Down);
+        press(&mut app, Enter);
+        app.paste("/start\r\nq\tY\u{1b}");
+        app.key(KeyEvent::new(Char('n'), KeyModifiers::CONTROL));
+        app.paste("👨‍👩‍👧");
+        press(&mut app, KeyCode::Backspace);
+        assert_eq!(app.composer.draft.editor.text, "@53 /start\nq Y\n");
+        assert!(!app.quit && app.dialog.is_none());
+        press(&mut app, Enter);
+        assert!(matches!(
+            app.dialog,
+            Some(Dialog::Confirm(Op::Talk(Action::Chat), _))
+        ));
+        press(&mut app, Esc);
+        assert_eq!(app.composer.draft.editor.text, "@53 /start\nq Y\n");
+        assert!(!app.quit);
+    }
+
+    #[test]
+    fn drafts_history_and_position_follow_the_instance_and_survive_disconnect() {
+        let mut app = app();
+        app.paste("private");
+        app.composer.draft.sent(Action::Write, "private");
+        app.paste("draft");
+        press(&mut app, Up);
+        assert_eq!(app.composer.draft.editor.text, "private");
+        press(&mut app, Down);
+        app.composer.disconnected = true;
+        app.reset();
+        assert_eq!(app.composer.draft.editor.text, "draft");
+        press(&mut app, Esc);
+        app.selected = 1;
+        app.scroll = 12;
+        press(&mut app, Next);
+        press(&mut app, Next);
+        assert_eq!((app.selected, app.scroll), (1, 12));
+        press(&mut app, Esc);
+        app.scope_changed("demo", "replacement");
+        app.data["board"]["instance"] = json!("replacement");
+        press(&mut app, Up);
+        assert_eq!(app.composer.draft.editor.text, "");
+        app.paste("new");
+        app.scope_changed("demo", "first");
+        assert_eq!(app.composer.draft.editor.text, "draft");
+        press(&mut app, Up);
+        assert_eq!(app.composer.draft.editor.text, "private");
+    }
+
+    #[test]
+    fn unscoped_enter_requires_an_explicit_destination_without_sending() {
+        let mut app = App {
+            tab: Tab::Conversation,
+            ..App::default()
+        };
+        app.reset();
+        app.paste("design the new flow");
+        press(&mut app, Enter);
+        assert!(matches!(app.dialog, Some(Dialog::Write(Op::Add, _))));
+        press(&mut app, Esc);
+        app.scope_changed("x", "other");
+        assert!(app.composer.draft.editor.text.is_empty());
+        app.project = "x".into();
+        app.data = json!({"board":{"instance":"other"}});
+        app.scope_changed("", "");
+        app.project.clear();
+        app.data = Value::Null;
+        app.projects=serde_json::from_value(json!(["x","y"].map(|n|json!({"name":n,"location":"local","hub_git_path":"","status":"active","members":[],"pending_questions":0,"created_ms":0,"updated_ms":0})))).unwrap();
+        press(&mut app, Enter);
+        assert!(matches!(app.dialog, Some(Dialog::Pick(_, 0))));
+        press(&mut app, Down);
+        assert!(matches!(
+            app.key(KeyEvent::new(Enter, KeyModifiers::NONE)),
+            Some((Op::Open(1), _))
+        ));
+        app.scope_changed("y", "selected");
+        assert_eq!(app.composer.draft.editor.text, "design the new flow");
+        assert!(app.dialog.is_none());
+    }
+}

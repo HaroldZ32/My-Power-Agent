@@ -51,6 +51,7 @@ tower = { version = "0.5", features = ["util"] }
 tower-http = { version = "0.6", features = ["cors"] }
 unicase = "2.9.0"
 unicode-normalization = "0.1.26"
+unicode-segmentation = "1.13.3"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["test-util"] }
