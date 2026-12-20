@@ -204,12 +204,7 @@ function render(data){
     if(o.note)node('p',o.note,row)
     if(o.result)node('p',o.result,row)
     details(row,o.id,o)
-    const s=active
-    if(s?.meetings&&s.instance===data.board.instance&&s.project===data.board.project){
-      for(const m of s.cards.filter(m=>m.goal===o.id||m.affected?.includes(o.id))){
-        node('button','查看会议 · '+safeText(m.topic),row).onclick=()=>openMeeting(s,m.meeting_id,'',true)
-      }
-    }
+    if(data.board.instance)meetingTask(row,data.board.project,data.board.instance,o.id)
   })
   list('issues',data.board.issues||[],(row,v)=>{
     const next={caller:'调用方',provider:'提供方',0:'0 号协调',closed:'已结束'}
@@ -534,6 +529,21 @@ function meetingMessage(s,box,m){
   if(s.meetings)node('button','查看会议',box).onclick=()=>openMeeting(s,b.meeting_id,'',true)
   details(box,'消息原文',b)
 }
+function meetingTask(box,project,instance,id){
+  const host=node('div','',box,'meetingTask')
+  Object.assign(host.dataset,{project,instance,id})
+  taskButtons(active,host)
+}
+function taskButtons(s,host){
+  host.replaceChildren()
+  if(!s?.meetings||s.project!==host.dataset.project||s.instance!==host.dataset.instance)return
+  const id=host.dataset.id
+  for(const m of s.cards){
+    if(m.goal===id||m.affected?.includes(id)){
+      node('button','查看会议 · '+safeText(m.topic),host).onclick=()=>openMeeting(s,m.meeting_id,'',true)
+    }
+  }
+}
 function drawMeetings(s){
   if(s!==active||!s.meetings)return
   const q=el('meetingSearch').value.trim().toLowerCase()
@@ -597,6 +607,9 @@ async function loadMeetings(s){
   }
   const rank=m=>archived(m)?2:needsChoice(m)?0:1
   s.cards=cards.reverse().sort((a,b)=>rank(a)-rank(b))
+  // History and meeting pages load independently. Patch only the task
+  // links, leaving open evidence, draft text and scroll position intact.
+  for(const host of document.querySelectorAll('.meetingTask'))taskButtons(s,host)
   searchMeetings(s)
   const open=s.meeting
   if(!open?.card||open.saving)return
@@ -861,11 +874,7 @@ function draw(s){
     node('p',b.text||b.summary||action||b.goal||(next?permissions[next]||({team:'安排团队',import:'导入项目'})[next]||next:b.next)||'操作已记录',box)
     if(b.board)for(const o of b.board.orders){
       node('p',o.state+' · '+o.outcome,box)
-      if(s.meetings&&m.instance===s.instance){
-        for(const meeting of s.cards.filter(item=>item.goal===o.id||item.affected?.includes(o.id))){
-          node('button','查看会议 · '+safeText(meeting.topic),box).onclick=()=>openMeeting(s,meeting.meeting_id,'',true)
-        }
-      }
+      if(s.meetings&&m.instance===s.instance)meetingTask(box,s.project,m.instance,o.id)
     }
     if(b.link)node('small',b.order_id,box)
     if(m.kind==='confirmation'&&s.can('confirm')&&last.get(m.operation_id)===m&&b.status==='confirm'&&(!m.matter_id||revision.get(m.matter_id)===m.revision)){

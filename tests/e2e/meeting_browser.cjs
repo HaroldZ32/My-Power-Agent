@@ -51,10 +51,19 @@ async function connect(browser, label, permissions, width) {
 }
 
 async function run(browser) {
+  const status = await conversation({ action: 'send', text: 'status login', request_id: 'work-history' })
+  assert.equal(status.board.orders[0].id, card.goal)
   const legacy = await connect(browser, 'legacy', ['chat', 'confirm'], 375)
   assert.equal(await legacy.page.isVisible('#meetingPanel'), false)
   assert.doesNotMatch(await legacy.page.locator('#room').innerText(), /跨设备登录|锁定多久/)
   const viewer = await connect(browser, 'reviewer', ['meeting_read'], 960)
+  const taskLink = viewer.page.locator('#feed').getByRole('button', { name: '查看会议 · 跨设备登录', exact: true })
+  assert.equal(await taskLink.count(), 1, 'first history page links to its meeting')
+  await viewer.page.evaluate(() => loadMeetings(active))
+  assert.equal(await taskLink.count(), 1, 'refresh never duplicates links')
+  await taskLink.click()
+  await viewer.page.locator('#conference .question').waitFor()
+  await close(viewer.page)
   const search = viewer.page.locator('#meetingSearch')
   await search.fill('No matching minutes')
   await viewer.page.locator('#meetings button').waitFor({ state: 'hidden' })
