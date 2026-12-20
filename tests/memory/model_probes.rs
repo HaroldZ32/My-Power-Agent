@@ -59,6 +59,11 @@ async fn respond(State(calls): State<Calls>, req: Request) -> Response {
         ("models", _) => {
             json!({"data":[{"id":"  alpha  "},{"id":"alpha"},{"id":"bad\nid"},{"id":"beta","capabilities":["embedding","bogus"]},{"id":"  "},{"id":"echo-private"},{"id":"x".repeat(257)}]})
         }
+        ("chat/completions", "length" | "reasoning" | "content_filter") => json!({
+            "choices":[{"finish_reason":if scenario=="reasoning" {"echo-private"} else {scenario},
+                "message":{"content":if scenario=="length" {"partial"} else {""},"reasoning_content":"echo-private"}}],
+            "usage":{"completion_tokens":32,"prompt_tokens":"echo-private","completion_tokens_details":{"reasoning_tokens":31}}
+        }),
         ("chat/completions", "blank") => json!({"choices":[{"message":{"content":"  "}}]}),
         ("chat/completions", _) => json!({"choices":[{"message":{"content":"echo-private"}}]}),
         ("embeddings", "empty") => json!({"data":[{"embedding":[]}]}),
@@ -316,4 +321,45 @@ async fn discovery_and_probes_reject_misplaced_keys_and_url_parameters_before_co
         assert_eq!(probe["results"][0]["model"], "");
     }
     assert!(server.calls.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn llm_limits_survive_save_and_draft_and_failures_keep_safe_evidence() {
+    let f = MemoryFixture::new(true, true);
+    let client = AdminClient::connect_unix(f.state_dir().join(ADMIN_SOCK_FILE));
+    let server = ProbeServer::start().await;
+    let mut saved = server.draft("llm", "v1")["draft"].take();
+    saved["llm"]["max_tokens"] = json!(393216);
+    client
+        .update_config(&serde_json::from_value(saved).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(client.get_config().await.unwrap().llm.max_tokens, 393216);
+    let result = send(&f, "test", json!({"target":"llm"})).await;
+    assert_eq!(result["ok"], true);
+    for (scenario, code) in [
+        ("length", "length"),
+        ("reasoning", "reasoning_only"),
+        ("content_filter", "content_filter"),
+    ] {
+        let mut req = server.draft("llm", scenario);
+        req["draft"]["llm"]["max_tokens"] = json!(131072);
+        let result = send(&f, "test", req).await;
+        let row = &result["results"][0];
+        assert_eq!(row["ok"], false);
+        assert_eq!(row["code"], code);
+        assert_eq!(
+            row["evidence"]["usage"],
+            json!({"completion_tokens":32,"reasoning_tokens":31})
+        );
+        if scenario != "reasoning" {
+            assert_eq!(row["evidence"]["finish_reason"], scenario);
+        }
+    }
+    let calls = server.calls.lock().unwrap();
+    assert_eq!(calls.len(), 4);
+    assert_eq!(calls[0].2["max_tokens"], 393216);
+    assert!(calls[1..]
+        .iter()
+        .all(|(_, _, b)| b["max_tokens"] == 131072 && b.get("thinking").is_none()));
 }

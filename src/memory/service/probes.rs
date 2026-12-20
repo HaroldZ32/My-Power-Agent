@@ -52,17 +52,17 @@ impl MemoryConfig {
             "llm" => {
                 self.validate_llm(!list)?;
                 let c = &self.llm;
-                (&c.base_url, &c.api_key, &c.model, c.timeout_ms)
+                (c.base_url.as_str(), &c.api_key, &c.model, c.timeout_ms)
             }
             "embedding" => {
                 self.validate_embedding(!list)?;
                 let c = &self.embedding;
-                (&c.base_url, &c.api_key, &c.model, c.timeout_ms)
+                (c.base_url.as_str(), &c.api_key, &c.model, c.timeout_ms)
             }
             "rerank" => {
                 self.validate_rerank(!list)?;
                 let c = &self.rerank;
-                (&c.base_url, &c.api_key, &c.model, c.timeout_ms)
+                (c.base(), &c.api_key, &c.model, c.timeout_ms)
             }
             _ => return Err("Select llm, embedding or rerank.".into()),
         };

@@ -236,7 +236,7 @@ impl ConfigField {
             Self::LlmApiKey => "LLM API Key",
             Self::LlmModel => "LLM Model",
             Self::LlmTemperature => "LLM Temperature",
-            Self::LlmMaxTokens => "LLM Max Tokens",
+            Self::LlmMaxTokens => "LLM Max Output Tokens",
             Self::LlmTimeoutMs => "LLM Timeout (ms)",
             Self::EmbEnabled => "Embedding Enabled",
             Self::EmbProvider => "Embedding Provider",

@@ -87,6 +87,20 @@ tests saved enabled services. `mpa memory status` shows actual work usage.
 A passing sample neither enables a service nor indexes any stored text.
 See [embedding maintenance](#embedding-maintenance) before changing models.
 
+The LLM output setting `llm.max_tokens` applies to probes, feedback,
+deduplication and memory generation. Set at least 64 tokens and stay within
+the provider's output limit. Large values can increase cost. The synthetic
+ping disables thinking at the official DeepSeek endpoint only. Normal calls
+keep the model's default behavior. A truncated reply (`length`) and reasoning
+without final text (`reasoning_only`) are reported separately. LLM evidence
+includes the requested output limit, recognized finish reasons and numeric
+token counts when available.
+
+For SiliconFlow reranking, set the base URL to `https://api.siliconflow.cn/v1`.
+The official full URL ending in `/v1/rerank` is also accepted for existing
+settings. Both use `/v1/models` for discovery and `/v1/rerank` for scoring.
+Private gateways retain the exact configured base path.
+
 Check `config.capabilities` for `model_discovery` and `single_model_probe`.
 An older service still supports manual entry and its original enabled test.
 A single-service request uses the existing nested draft shape. Send this

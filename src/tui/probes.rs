@@ -222,7 +222,7 @@ impl Slot {
         self.feedback = if legacy {
             "Legacy service. Upgrade for safe diagnostics.".into()
         } else {
-            row.error.unwrap_or(row.detail)
+            row.diagnostic()
         };
     }
     fn poll(&mut self, target: Target) {
@@ -606,7 +606,18 @@ impl App {
             )));
         }
         if !self.supports("model_discovery") {
-            lines.push(Line::from("Older service. Enter model IDs manually."))
+            if let Some(health) = &self.health {
+                lines.insert(
+                    0,
+                    Line::styled(
+                        format!(
+                            "Daemon {} lacks discovery. Upgrade and restart the service.",
+                            health.version
+                        ),
+                        Style::default().fg(Color::Yellow),
+                    ),
+                );
+            }
         }
         lines.extend([Line::from(""),Line::from("Enter edits a field. p cycles presets. x clears a key. s saves all settings."),
             Line::from("Discovery lists candidates. Tests send samples only. Work models can receive order text and private results.")]);

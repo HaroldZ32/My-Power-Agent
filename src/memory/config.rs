@@ -31,7 +31,7 @@ pub fn provider_presets() -> Vec<ProviderPreset> {
             id: "deepseek".into(),
             label: "DeepSeek".into(),
             base_url: "https://api.deepseek.com/v1".into(),
-            default_llm_model: "deepseek-chat".into(),
+            default_llm_model: "deepseek-flash".into(),
             default_embedding_model: "".into(),
             requires_api_key: true,
         },
@@ -237,6 +237,21 @@ pub struct RerankConfig {
     pub api_key: String,
     pub model: String,
     pub timeout_ms: u64,
+}
+
+impl RerankConfig {
+    // Also accept SiliconFlow's published operation URL in existing configs.
+    // Never move a private gateway's credential to a parent path.
+    pub(crate) fn base(&self) -> &str {
+        match self.base_url.trim_end_matches('/') {
+            "https://api.siliconflow.cn/v1/rerank" => "https://api.siliconflow.cn/v1",
+            base => base,
+        }
+    }
+
+    pub(crate) fn endpoint(&self) -> String {
+        format!("{}/rerank", self.base())
+    }
 }
 
 impl Default for RerankConfig {
@@ -754,8 +769,8 @@ impl MemoryConfig {
         if !(0.0..=2.0).contains(&self.llm.temperature) || !self.llm.temperature.is_finite() {
             return Err("llm.temperature must be between 0.0 and 2.0".into());
         }
-        if !(64..=65_536).contains(&self.llm.max_tokens) {
-            return Err("llm.max_tokens must be between 64 and 65536".into());
+        if self.llm.max_tokens < 64 {
+            return Err("llm.max_tokens must be at least 64".into());
         }
         if !(1_000..=300_000).contains(&self.llm.timeout_ms) {
             return Err("llm.timeout_ms must be between 1000 and 300000".into());
