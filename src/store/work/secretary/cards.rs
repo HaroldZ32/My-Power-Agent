@@ -20,12 +20,20 @@ fn totals(board: &Board) -> BTreeMap<&str, (usize, usize)> {
 pub(in crate::store::work) struct Activity {
     // Run ID, closing, and whether the host has actually joined the session.
     active: BTreeMap<String, (String, bool, bool)>,
+    execution: grants::Gate,
     occupied: BTreeSet<String>,
     updated: BTreeMap<String, i64>,
 }
 impl Activity {
-    pub(in crate::store::work) fn current(db: &Connection, project: &str) -> Result<Self> {
-        let mut activity = Self::default();
+    pub(in crate::store::work) fn current(
+        db: &Connection,
+        project: &str,
+        b: &Board,
+    ) -> Result<Self> {
+        let mut activity = Self {
+            execution: grants::Gate::load(db, project, b)?,
+            ..Self::default()
+        };
         let mut st = db.prepare(
             "SELECT w.project,w.owner,w.id,w.result IS NOT NULL,e.session IS NOT NULL
              FROM work_runs w LEFT JOIN run_environments e ON e.run=w.id WHERE w.ended_ms IS NULL",
@@ -43,8 +51,8 @@ impl Activity {
         Ok(activity)
     }
 
-    fn load(db: &Connection, project: &str) -> Result<Self> {
-        let mut activity = Self::current(db, project)?;
+    fn load(db: &Connection, project: &str, b: &Board) -> Result<Self> {
+        let mut activity = Self::current(db, project, b)?;
         let mut st=db.prepare(
             "SELECT item, max(time) FROM (
                SELECT order_id AS item, coalesce(ended_ms,started_ms) AS time FROM work_runs WHERE project=?1
@@ -70,7 +78,7 @@ impl Activity {
         match order.state.as_str() {
             "READY" => {
                 if board.enabled {
-                    if !board.automatic {
+                    if !self.execution.order(board, order) {
                         blockers.push("automatic_off".into());
                     }
                     if crate::orchestrator::is_host_mode_off_env() {
@@ -115,7 +123,7 @@ pub(super) fn progress(db: &Connection, project: &str, query: &str) -> Result<Va
     let uid = knowledge::uid(db, project)?;
     let board = Board::load(db, &p)?;
     let counts = totals(&board);
-    let activity = Activity::load(db, project)?;
+    let activity = Activity::load(db, project, &board)?;
     let query = if query == project { "" } else { query };
     let exact = board.orders.iter().any(|o| o.id == query);
     let needle = query.to_lowercase();
@@ -196,11 +204,22 @@ pub(super) fn review(tx: &Transaction<'_>, input: &Value, plan: &mut Value) -> R
     } else {
         "resident"
     });
+    let execution = grants::Gate::load(tx, project, &board)?;
+    if card["action"] == "automatic" && card["on"] == true && execution.summary().is_some() {
+        return Ok(
+            json!({"status":"clarify","project":project,"summary":"当前还有单目标授权，请先用 /run 查看并停止，再核对整个项目队列。"}),
+        );
+    }
     card["automatic"] = json!(board.automatic);
     card["may_charge"] = json!(if card["action"] == "automatic" {
         card["on"] == true
     } else {
-        board.automatic || !board.enabled
+        board.automatic
+            || !board.enabled
+            || board
+                .orders
+                .iter()
+                .any(|o| o.id == card["id"] && execution.order(&board, o))
     });
     if board.enabled {
         card["executor"] = json!(!crate::orchestrator::is_host_mode_off_env());

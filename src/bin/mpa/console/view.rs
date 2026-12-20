@@ -58,7 +58,7 @@ fn order_row(board: &Value, order: &Value) -> Row {
             ));
         }
     }
-    let ops = match state {
+    let mut ops = match state {
         "SUBMITTED" if !child && group["kind"] == "goal" => {
             if let Some(review) = promotion::Review::new(board, order) {
                 detail = review.detail();
@@ -82,6 +82,12 @@ fn order_row(board: &Value, order: &Value) -> Row {
         "FAILED" => vec![Op::Retry],
         _ => vec![],
     };
+    if !child
+        && matches!(state, "READY" | "WAITING" | "DRAFT" | "RUNNING")
+        && grants::supported(board)
+    {
+        ops.push(Op::GoalGrant);
+    }
     Row {
         title: text(&order["outcome"]).into(),
         subtitle: format!(
@@ -302,6 +308,10 @@ impl App {
                 }),
                 area,
             );
+            return;
+        }
+        if let Some(panel) = &self.grant {
+            panel.draw(f);
             return;
         }
         if let Some(panel) = &self.staffing {

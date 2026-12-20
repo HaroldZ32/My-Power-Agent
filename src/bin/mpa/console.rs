@@ -2,6 +2,7 @@
 //! snapshot until the user refreshes or completes an action.
 mod composer;
 mod conversation;
+mod grants;
 mod intake;
 mod models;
 mod promotion;
@@ -36,6 +37,7 @@ enum Tab {
 #[derive(Clone, Copy, PartialEq)]
 enum Op {
     Talk(Action),
+    GoalGrant,
     Staffing,
     StaffingNeed,
     Intake,
@@ -71,6 +73,7 @@ impl Op {
     fn label(self) -> &'static str {
         match self {
             Self::Talk(action) => action.label(),
+            Self::GoalGrant => tr("Run one goal", "单目标执行"),
             Self::StaffingNeed => tr("Review request", "核对缺员"),
             Self::Staffing => tr("Project team", "项目组队"),
             Self::Intake => tr("Review a local project", "接入本机项目"),
@@ -205,6 +208,7 @@ struct App {
     conference: Option<conversation::Conference>,
     composer: composer::Composer,
     models: Option<models::Panel>,
+    grant: Option<grants::Panel>,
     staffing: Option<staffing::Panel>,
     intake: Option<intake::Panel>,
     projects: Vec<ProjectRecord>,
@@ -343,6 +347,16 @@ impl App {
             }
             Op::Talk(Action::Model(role)) => return Some((Op::Models, role.into())),
             Op::Talk(Action::Projects) => self.choose_project(),
+            Op::Start if self.data["board"]["goal_execution"].is_object() => {
+                self.dialog = Some(Dialog::Notice(
+                    tr(
+                        "Stop the active grant in /run before enabling the entire queue.",
+                        "请用 /run 停止当前单目标授权，再核对整个项目队列。",
+                    )
+                    .into(),
+                ))
+            }
+            Op::GoalGrant => return self.open_goal_grant(),
             Op::StaffingNeed => return self.open_staffing_need(),
             Op::Staffing => return self.start_staffing(Value::Null),
             Op::Preview => return Some((op, "status".into())),
@@ -402,6 +416,9 @@ impl App {
             return None;
         }
         self.notice.clear();
+        if self.grant.is_some() {
+            return self.grant_key(key.code);
+        }
         if self.staffing.is_some() {
             return self.staffing_key(key.code);
         }
@@ -579,6 +596,7 @@ impl App {
         // A failed reload must never pair a newer version with stale UI data.
         let board = &mut self.data["board"].clone();
         match op {
+            Op::GoalGrant => return self.grant_action(&client, &value).await,
             Op::Staffing => return self.staffing_action(&client, &value).await,
             Op::Intake | Op::Drafts => return self.intake_action(&client, &value).await,
             Op::Models => return self.model_action(&client, &value).await,
@@ -730,6 +748,7 @@ async fn read_input(app: &mut App) -> io::Result<Input> {
     }
     let Some(stream) = app.room.stream.as_mut().filter(|_| {
         app.dialog.is_none()
+            && app.grant.is_none()
             && app.staffing.as_ref().is_none_or(staffing::Panel::waiting)
             && app.intake.is_none()
             && app.models.is_none()
@@ -854,7 +873,9 @@ async fn session(app: &mut App) -> io::Result<()> {
                     app.composer.disconnected = true;
                 }
                 app.notice.clear();
-                if let Some(panel) = &mut app.staffing {
+                if let Some(panel) = &mut app.grant {
+                    panel.failed(e);
+                } else if let Some(panel) = &mut app.staffing {
                     panel.failed(e);
                 } else if let Some(panel) = &mut app.intake {
                     panel.message = e;

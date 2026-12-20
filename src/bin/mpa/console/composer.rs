@@ -204,6 +204,9 @@ impl App {
                     }
                 }
             }
+            if grants::supported(&self.data["board"]) {
+                add("run", Op::GoalGrant);
+            }
             if self.staffing_supported() && self.data["board"]["instance"].is_string() {
                 add("staff", Op::Staffing);
             }
@@ -239,6 +242,11 @@ impl App {
             }
             Char(c) => menu.insert(&c.to_string()),
             Enter => {
+                if !menu.mention && menu.query.eq_ignore_ascii_case("run") {
+                    // Do not let substring search turn /run into /start
+                    // against a daemon that only supports the whole queue.
+                    return self.begin(Op::GoalGrant);
+                }
                 if let Some((_, choice)) = menu.matches().get(menu.selected) {
                     match choice.clone() {
                         Choice::Mention(id) => {
@@ -305,6 +313,9 @@ impl App {
                     return None;
                 }
                 let action = draft.action();
+                if action == Action::Write && grants::explicit(&value) {
+                    return self.begin(Op::GoalGrant);
+                }
                 if action == Action::Write && intake::explicit(&value) {
                     return self.start_intake(&value);
                 }
@@ -332,6 +343,10 @@ impl App {
     }
 
     pub(super) fn paste(&mut self, value: &str) {
+        if let Some(panel) = &mut self.grant {
+            panel.paste(value);
+            return;
+        }
         if let Some(panel) = &mut self.staffing {
             panel.paste(value);
             return;

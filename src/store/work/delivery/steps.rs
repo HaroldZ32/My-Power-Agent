@@ -190,6 +190,8 @@ fn claim(db: &Connection, p: &ProjectRecord, mut o: Value) -> Result<ControlOutc
 }
 
 pub(in crate::store::work) fn next(db: &Connection) -> Result<Option<ControlOutcome>> {
+    // Only the project switch can schedule a previously approved
+    // delivery. A goal grant cannot start even its preparation step.
     let item = db
         .query_row(
             "SELECT i.project,o.body FROM delivery_orders o JOIN project_instances i USING(uid)

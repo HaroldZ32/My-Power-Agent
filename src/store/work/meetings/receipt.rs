@@ -9,9 +9,9 @@ pub(super) struct Status {
 }
 
 impl Status {
-    pub(super) fn load(db: &Connection, project: &str) -> Result<Self> {
+    pub(super) fn load(db: &Connection, project: &str, b: &Board) -> Result<Self> {
         Ok(Self {
-            activity: secretary::Activity::current(db, project)?,
+            activity: secretary::Activity::current(db, project, b)?,
             maintenance: crate::storage::maintenance::blocked(db)?,
             migrating: migration_pending(db, project)?,
         })
@@ -25,7 +25,7 @@ impl Meeting {
         b: &Board,
         p: &ProjectRecord,
     ) -> Result<Value> {
-        let status = Status::load(db, &self.project)?;
+        let status = Status::load(db, &self.project, b)?;
         self.receipt(db, b, p, &status, false)
     }
 

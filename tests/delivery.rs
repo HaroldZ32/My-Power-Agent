@@ -564,3 +564,50 @@ async fn maintenance_rejects_a_delivery_whose_body_arrives_after_the_pause() {
     assert_eq!(p.work(request(&order, "get"))["state"], "QUEUED");
     assert_eq!(p.work(request(&order, "execute"))["state"], "SUCCEEDED");
 }
+
+#[test]
+fn goal_grant_allows_verified_local_composition_without_claiming_a_queued_export() {
+    let (p, _daemon, v) = ready();
+    let dest = p.ws.root.join("keep-queued");
+    let waiting = create(&p, &v, "directory", &dest);
+    let order = p.write(authorization(&p, &waiting));
+    assert_eq!(p.work(request(&order, "get"))["state"], "QUEUED");
+    let other=p.write(json!({"action":"create","outcome":"bad","scope":"unrelated","write_paths":["src"],"acceptance":"proof"}));
+    let selected=p.write(json!({"action":"create","outcome":"b","scope":"chosen","write_paths":["src"],"acceptance":"proof","draft":true}));
+    let before = p.board();
+    let index = before["orders"].as_array().unwrap().len() - 1;
+    let mut r = json!({"action":"grant.preview","expected_instance":before["instance"],"goal":selected["id"],
+        "deadline_ms":SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as i64+600_000,
+        "max_calls":16,"meetings":false,"children":"scope"});
+    let plan = p.work(r.clone());
+    assert_eq!(plan["step"], "authorize");
+    r["action"] = json!("grant.apply");
+    r["review_id"] = plan["review_id"].clone();
+    r["request_id"] = json!("apply-once");
+    let receipt = p.work(r.clone());
+    assert_eq!(p.work(r), receipt);
+    let after = submitted(&p, index);
+    assert_eq!(after["automatic"], false);
+    assert_eq!(after["project_version"], before["project_version"]);
+    assert_eq!(after["orders"][index]["integration"]["state"], "ready");
+    assert_eq!(after["orders"][index - 1]["id"], other["id"]);
+    assert_eq!(after["orders"][index - 1]["state"], "READY");
+    let history = p.work(json!({"action":"grant.list","expected_instance":v["uid"]}));
+    let g = &history["grants"][0];
+    assert_eq!(g["state"], "submitted");
+    assert_eq!(g["grant_id"], receipt["grant_id"]);
+    let claims = g["claims"].as_array().unwrap();
+    assert!(claims
+        .iter()
+        .any(|c| c["kind"] == "composition" && c["target"] == selected["id"]));
+    let calls = claims.iter().filter(|c| c["kind"] == "work").count();
+    assert!(calls >= 5);
+    assert_eq!(g["remaining"], 16 - calls);
+    for c in claims.iter().filter(|c| c["kind"] == "work") {
+        let h = p.work(json!({"action":"run.history","run":c["id"]}));
+        assert_eq!(h["items"][0]["claim"]["grant_id"], g["grant_id"]);
+        assert_ne!(c["target"], other["id"]);
+    }
+    assert!(!dest.exists());
+    assert_eq!(p.work(request(&order, "get"))["state"], "QUEUED");
+}

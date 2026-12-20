@@ -160,6 +160,7 @@ fn check_is_read_only_and_offline_upgrade_never_recovers_runs() {
     assert_eq!(report["counts"]["open_issues"], 1);
     assert_eq!(report["counts"]["staffing_steps"], 0);
     assert_eq!(report["counts"]["staffing_needs"], 0);
+    assert_eq!(report["counts"]["goal_grants"], 0);
     for _ in 0..2 {
         let new = f.report("storage-migrate");
         assert_eq!(new["counts"], report["counts"]);
@@ -1672,6 +1673,29 @@ fn unmet_staffing_needs_and_writer_upgrade_cannot_be_split() {
     Connection::open(&f.mailbox)
         .unwrap()
         .execute("DROP TABLE staffing_needs", [])
+        .unwrap();
+    assert!(!f.run("storage-migrate").status.success());
+}
+
+#[test]
+fn goal_grants_and_writer_upgrade_cannot_be_split() {
+    let f = Fixture::new();
+    f.report("storage-migrate");
+    let db = Connection::open(&f.mailbox).unwrap();
+    previous_writer(&db, 33);
+    db.execute_batch("CREATE TRIGGER stop BEFORE UPDATE OF min_writer ON mpa_format WHEN new.min_writer=34 BEGIN SELECT RAISE(ABORT,'stop'); END;").unwrap();
+    drop(db);
+    assert!(!f.run("storage-migrate").status.success());
+    let db = Connection::open(&f.mailbox).unwrap();
+    assert!(db.prepare("SELECT * FROM goal_grants").is_err());
+    db.execute("DROP TRIGGER stop", []).unwrap();
+    drop(db);
+    let report = f.report("storage-migrate");
+    assert_eq!(report, f.report("storage-migrate"));
+    assert_eq!(report["databases"][0]["min_writer"], CURRENT_WRITER);
+    Connection::open(&f.mailbox)
+        .unwrap()
+        .execute("DROP TABLE goal_grants", [])
         .unwrap();
     assert!(!f.run("storage-migrate").status.success());
 }
