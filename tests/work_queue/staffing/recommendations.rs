@@ -191,3 +191,105 @@ fn recommendations_preserve_manual_picks_and_reject_unavailable_targets_and_bad_
     r["plan"]["budget"]["quotes"][1]["profile_id"] = json!("a");
     assert!(staff(&mut s, r).is_err());
 }
+
+#[test]
+fn reusing_an_agent_number_does_not_inherit_another_persons_model_history() {
+    let (f, mut s, q) = setup();
+    profile(&mut s, "exact", None);
+    let team = approve(
+        &mut s,
+        &q,
+        json!({"kind":"team","leader":"1","add":[
+            {"agent":"1","harness":"pi","profile_id":"exact","revision":1},
+            {"agent":"2","harness":"pi"}]}),
+        "initial",
+    );
+    staff(&mut s, team).unwrap();
+    write(&mut s, "demo", goal());
+    write(&mut s, "demo", json!({"action":"automatic","on":true}));
+    let run = internal(&mut s, W::Next);
+    let id = run["run"].as_str().unwrap();
+    f.db()
+        .execute(
+            "UPDATE run_environments SET session=? WHERE run=?",
+            params![json!({"model":"fixture/same"}).to_string(), id],
+        )
+        .unwrap();
+    complete(&mut s, &run, json!({"action":"submit","evidence":"proof"}));
+    write(
+        &mut s,
+        "demo",
+        json!({"action":"accept","id":run["order_id"],"note":"checked"}),
+    );
+    write(&mut s, "demo", json!({"action":"leader","agent":"2"}));
+    write(&mut s, "demo", json!({"action":"leave","agent":"1"}));
+    let compare = |s: &mut Store| {
+        let v = staff(s, suggest(&q, 1)).unwrap();
+        assert_eq!(v["models"][0]["verified_submissions"], 1);
+        v["people"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["id"] == "1")
+            .unwrap()["member"]["verified_submissions"]
+            .clone()
+    };
+    assert_eq!(compare(&mut s), 1);
+    let db = f.db();
+    let claim: String = db
+        .query_row(
+            "SELECT claim FROM run_environments WHERE run=?",
+            [id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    db.execute(
+        "UPDATE run_environments SET claim=json_remove(claim,'$.owner_identity') WHERE run=?",
+        [id],
+    )
+    .unwrap();
+    assert_eq!(compare(&mut s), 0);
+    db.execute(
+        "UPDATE run_environments SET claim=? WHERE run=?",
+        params![claim, id],
+    )
+    .unwrap();
+    db.execute(
+        "UPDATE person_profiles SET display_name='Updated', revision=revision+1 WHERE agent='1'",
+        [],
+    )
+    .unwrap();
+    assert_eq!(compare(&mut s), 1);
+    s.execute_control(ControlCommand::KillAgent {
+        id: "1".into(),
+        confirm_id: "1".into(),
+    })
+    .unwrap();
+    s.execute_control(ControlCommand::SpawnAgent {
+        id: "1".into(),
+        name: "Second incarnation".into(),
+        token_hash: sha256_hex("new-person"),
+        credentials_path: "/unused".into(),
+    })
+    .unwrap();
+    assert_eq!(compare(&mut s), 0);
+    let rejoin = approve(
+        &mut s,
+        &q,
+        json!({"kind":"team","add":[{"agent":"1","harness":"pi","profile_id":"exact","revision":1}]}),
+        "replacement",
+    );
+    staff(&mut s, rejoin).unwrap();
+    let roster = staff(&mut s, q).unwrap();
+    let person = roster["team"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == "1")
+        .unwrap();
+    assert_eq!(person["observed"]["model_state"], "unverified");
+    let board = user(&mut s, "demo", json!({"action":"list"}));
+    assert!(board["runtime_observations"]["1"].is_null());
+    let log = user(&mut s, "demo", json!({"action":"run.history","run":id}));
+    assert_eq!(log["items"][0]["session"]["model"], "fixture/same");
+}
