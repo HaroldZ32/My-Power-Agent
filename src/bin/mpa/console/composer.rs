@@ -102,7 +102,7 @@ impl Search {
 
 impl App {
     pub(super) fn editing(&self) -> bool {
-        self.tab == Tab::Conversation && !self.composer.browsing
+        self.tab == Tab::Conversation && self.conference.is_none() && !self.composer.browsing
     }
 
     pub(super) fn scope_changed(&mut self, project: &str, instance: &str) {
@@ -313,6 +313,7 @@ impl App {
                 Some(Dialog::Write(_, editor)) => editor.insert(value),
                 Some(Dialog::Targets(form)) => form.paste(value),
                 Some(Dialog::Meeting(form)) => form.paste(value),
+                None if self.conference.is_some() => self.conference_paste(value),
                 None if editing => self.composer.draft.editor.multiline(value),
                 _ => {}
             }

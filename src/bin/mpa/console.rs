@@ -190,6 +190,7 @@ impl Row {
 #[derive(Default)]
 struct App {
     room: Room,
+    conference: Option<conversation::Conference>,
     composer: composer::Composer,
     models: Option<models::Panel>,
     projects: Vec<ProjectRecord>,
@@ -215,6 +216,7 @@ impl App {
     fn reset(&mut self) {
         self.room.forget_review();
         self.rows = match self.tab {
+            Tab::Conversation if self.conference.is_some() => self.meeting_rows(),
             Tab::Conversation => self.conversation_rows(),
             Tab::Settings => self.settings_rows(),
             other => self.legacy_rows(other),
@@ -323,6 +325,12 @@ impl App {
                 if let Some(source) = self.selected_source() {
                     self.dialog = Some(Dialog::Notice(format!("{source:#}")));
                 }
+            }
+            Op::Talk(Action::Jump(conversation::Section::Meetings)) => {
+                return Some((
+                    Op::Talk(Action::Meeting(conversation::Meet::Center)),
+                    String::new(),
+                ));
             }
             Op::Talk(Action::Jump(g)) => self.jump(g),
             Op::Talk(Action::Prepare(choice)) => self.begin_targets(choice),
@@ -436,6 +444,9 @@ impl App {
             self.dialog = Some(dialog);
             return None;
         }
+        if self.conference.is_some() {
+            return self.conference_key(key.code);
+        }
         if self.editing() && !matches!(key.code, Tab | BackTab) {
             return self.compose_key(key);
         }
@@ -510,7 +521,9 @@ impl App {
     ) -> Result<()> {
         if op == Op::Refresh {
             self.refresh().await?;
-            self.notice = tr("Refreshed", "已刷新").into();
+            if self.conference.is_none() {
+                self.notice = tr("Refreshed", "已刷新").into();
+            }
             return Ok(());
         }
         let client = options()?.connect_client().await?;
@@ -729,7 +742,7 @@ async fn session(app: &mut App) -> io::Result<()> {
             .into();
             terminal.draw(|f| app.draw(f))?;
             app.notice.clear();
-            let typing = op == Op::Refresh && app.editing();
+            let typing = op == Op::Refresh && (app.editing() || app.conference.is_some());
             let result = {
                 let long = model
                     || matches!(

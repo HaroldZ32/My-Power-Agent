@@ -25,6 +25,7 @@ enum DeviceRequest {
     MeetingList {
         project: String,
         after: Option<i64>,
+        search: Option<String>,
         goal: Option<String>,
         meeting_id: Option<String>,
         question_id: Option<String>,
