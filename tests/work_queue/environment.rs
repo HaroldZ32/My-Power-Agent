@@ -483,6 +483,21 @@ fn a_private_source_binds_an_immutable_revision_and_same_alias_is_not_a_fallback
     assert!(internal(&mut s, W::Next).is_null());
     let board = user(&mut s, "a", json!({"action":"list"}));
     assert_eq!(board["runtime_errors"]["1"], "model_source_unavailable");
+    let list = availability::people(&mut s);
+    let member = availability::person(&list, "1");
+    assert_eq!(member["model_state"], "unavailable");
+    assert_eq!(
+        member["appointments"][0]["runtime"]["model_issue"],
+        "model_source_unavailable"
+    );
+    for hidden in [
+        "private-test-key",
+        "source_ref",
+        root.to_str().unwrap(),
+        &reference.source_id,
+    ] {
+        assert!(!list.to_string().contains(hidden));
+    }
     assert!(!board.to_string().contains(root.to_str().unwrap()));
     let edit = json!({"action":"edit","profile_id":"pi-1","revision":1,"harness":"pi","name":"daily","model":"fixture/same","source_ref":replacement});
     catalog_write(&mut s, edit);

@@ -355,6 +355,10 @@ pub enum ControlCommand {
     },
     ListAgents,
     People(Value),
+    CheckedAvailability {
+        request: Value,
+        installed: Vec<&'static str>,
+    },
     UpdateAgentRuntime {
         id: String,
         lifecycle_status: Option<String>,
@@ -2341,7 +2345,10 @@ impl Store {
                     serde_json::to_value(rec).unwrap_or(Value::Null),
                 ))
             }
-            ControlCommand::People(req) => people::execute(&mut self.db, req),
+            ControlCommand::People(req) => people::execute(&mut self.db, req, None),
+            ControlCommand::CheckedAvailability { request, installed } => {
+                people::execute(&mut self.db, request, Some(&installed))
+            }
             ControlCommand::ListAgents => {
                 let list = Self::query_all_agents(&self.db)?;
                 Ok(ControlOutcome::plain(

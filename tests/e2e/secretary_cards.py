@@ -23,6 +23,12 @@ def exercise(lab):
             return lab.api("conversation", action="messages", project="a")["messages"]
 
         with Terminal(lab).open("zh", 94, 28) as tty:
+            tty.type("谁有空？")
+            tty.keys("Enter")
+            people = tty.wait("当前负载")
+            assert "#8101" in people and "#8102" in people and not messages()
+
+        with Terminal(lab).open("zh", 94, 28) as tty:
             tty.type("给登录补测试")
             tty.keys("Enter")
             view = tty.wait("新建目标")

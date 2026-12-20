@@ -475,8 +475,25 @@ impl ControlPlaneHandle {
             .map_err(|e| ControlError::Internal(format!("invalid agent record: {e}")))
     }
 
+    fn installed_harnesses() -> Vec<&'static str> {
+        use crate::orchestrator::{ensure_harness_binary_available, HarnessKind::*};
+        [Codex, Dsh, Agy, Pi]
+            .into_iter()
+            .filter(|h| ensure_harness_binary_available(*h).is_ok())
+            .map(|h| h.as_str())
+            .collect()
+    }
+
     pub async fn people(&self, request: Value) -> Result<Value, ControlError> {
-        self.send_control(ControlCommand::People(request)).await
+        let command = if request["action"] == "availability" {
+            ControlCommand::CheckedAvailability {
+                request,
+                installed: Self::installed_harnesses(),
+            }
+        } else {
+            ControlCommand::People(request)
+        };
+        self.send_control(command).await
     }
 
     pub async fn list_agents(&self) -> Result<Vec<AgentRecord>, ControlError> {
@@ -747,16 +764,11 @@ impl ControlPlaneHandle {
                 if matches!(
                     request["action"].as_str(),
                     Some("runtime.preview" | "runtime.batch" | "meeting.preview" | "meeting.open")
-                ) =>
+                ) || (request["action"] == "join" && request.get("person_review").is_some()) =>
             {
-                use crate::orchestrator::{ensure_harness_binary_available, HarnessKind::*};
                 // Resolve executables outside the SQLite transaction. The store
                 // still checks replay before inspecting current availability.
-                let installed = [Codex, Dsh, Agy, Pi]
-                    .into_iter()
-                    .filter(|h| ensure_harness_binary_available(*h).is_ok())
-                    .map(|h| h.as_str())
-                    .collect();
+                let installed = Self::installed_harnesses();
                 WorkCommand::CheckedRuntime {
                     project,
                     request,

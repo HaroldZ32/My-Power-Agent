@@ -1,6 +1,7 @@
 //! Durable, opt-in work orders. All decisions run on the mailbox actor.
 //! The caller identity is supplied by the transport, never taken from JSON.
 use super::*;
+pub(super) mod availability;
 mod composition;
 mod delivery;
 mod environment;
@@ -288,18 +289,25 @@ impl Board {
                 .collect();
         }
         board.hydrate_runtimes(db, &project.name)?;
-        for o in &mut board.orders {
+        board.hydrate_orders(db, &project.name, project.snapshot_id.as_deref())?;
+        Ok(board)
+    }
+
+    // Derived blockers are deliberately absent from the serialized board.
+    // All readers must use the current appointments and the same checks.
+    fn hydrate_orders(&mut self, db: &Connection, project: &str, head: Option<&str>) -> Result<()> {
+        for o in &mut self.orders {
             if o.verifying.is_some() && !matches!(o.state.as_str(), "CANCELLED" | "ACCEPTED") {
-                o.verification_blocked = issue::verification(db, &project.name, o)?.is_none();
+                o.verification_blocked = issue::verification(db, project, o)?.is_none();
             }
             if o.parent.is_none() && !matches!(o.state.as_str(), "ACCEPTED" | "CANCELLED") {
-                o.owner = board.leader.clone().unwrap_or_default();
+                o.owner = self.leader.clone().unwrap_or_default();
             }
         }
-        if project.snapshot_id.is_some() {
-            runs::hydrate(db, project, &mut board)?;
+        if let Some(head) = head {
+            runs::hydrate(db, project, head, self)?;
         }
-        Ok(board)
+        Ok(())
     }
 
     pub(super) fn on_status(db: &Connection, p: &ProjectRecord) -> Result<()> {
@@ -344,13 +352,16 @@ impl Board {
         self.leader.as_deref() == Some(actor)
     }
     fn blockers(&self, o: &Order, project: &ProjectRecord) -> Vec<String> {
+        self.blockers_for_status(o, &project.status)
+    }
+    fn blockers_for_status(&self, o: &Order, status: &str) -> Vec<String> {
         let mut b: Vec<_> = o.issues.iter().map(|id| format!("issue:{id}")).collect();
         b.extend(o.meeting_waits.iter().map(|id| format!("meeting:{id}")));
         if o.verification_blocked {
             b.push("verification_requires_coordination".into());
         }
-        if project.status != "active" {
-            b.push(format!("project_{}", project.status));
+        if status != "active" {
+            b.push(format!("project_{status}"));
         }
         if let Some(reason) = self.runtime_errors.get(&o.owner) {
             b.push(reason.clone());
@@ -1336,6 +1347,9 @@ impl Store {
         }
         if action == "join" {
             let id = field(req, "agent")?;
+            if let Some(review) = req.get("person_review") {
+                availability::recheck(&tx, project, req, review, installed)?;
+            }
             let agent = Self::query_agent(&tx, id)?
                 .ok_or_else(|| Error::NotFound("agent_not_found".into()))?;
             if agent.project_name.is_some()

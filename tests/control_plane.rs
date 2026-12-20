@@ -4912,6 +4912,35 @@ async fn local_names_are_unambiguous_replayable_and_bound_to_the_agent_incarnati
         .contains("people_local_only"));
     let list = local.people(json!({"action":"list"})).await.unwrap();
     assert_eq!(list["people"][0]["role"], "secretary");
+    assert!(http
+        .people(json!({"action":"availability"}))
+        .await
+        .unwrap_err()
+        .contains("people_local_only"));
+    assert!(list["capabilities"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("people.availability.v1")));
+    let first = local
+        .people(json!({"action":"availability"}))
+        .await
+        .unwrap();
+    assert_eq!(first["people"][0]["reason"], "reserved_secretary");
+    assert_eq!(first["candidates"], json!([]));
+    let cli = std::process::Command::new(MPA_AGENT_BIN)
+        .arg("--state-dir")
+        .arg(ws.state_dir())
+        .args(["--no-auto-launch", "--json", "availability"])
+        .output()
+        .unwrap();
+    assert!(
+        cli.status.success(),
+        "{}",
+        String::from_utf8_lossy(&cli.stderr)
+    );
+    let content: Value = serde_json::from_slice(&cli.stdout).unwrap();
+    assert_eq!(content["observation"], first["observation"]);
+    assert_eq!(content["people"], first["people"]);
     for (id, label) in [("10", "Testan Carter"), ("11", "Testan Brook")] {
         let agent = local
             .spawn_orchestrator_agent(id, label)
