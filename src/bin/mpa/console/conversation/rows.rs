@@ -17,7 +17,7 @@ pub(super) fn shared(
         ops: actions.into_iter().map(Op::Talk).collect(),
     }
 }
-pub(super) fn timestamp(ms: i64) -> String {
+pub(in crate::console) fn timestamp(ms: i64) -> String {
     let seconds = ms.div_euclid(1000) as libc::time_t;
     let mut time = std::mem::MaybeUninit::<libc::tm>::uninit();
     // SAFETY: localtime_r writes a complete tm on success. No static
@@ -63,19 +63,7 @@ impl App {
     pub(in crate::console) fn conversation_rows(&mut self) -> Vec<Row> {
         use Action::*;
         self.room.sections.clear();
-        let mut rows=vec![shared(
-            tr("Write a message","写给秘书"),
-            tr("I Write   / Browse","I 直接输入   / 快捷操作"),
-            tr("Choose a goal, leave a message or track a matter.\n\nP selects a project. Use Tab to choose a host, grant access or pair a device.\n\nPress / to jump to tasks, evidence, reports or people. No model runs until you ask.","选择交办、聊天或添加待办。\n\n按 P 选择或添加项目，按 Tab 配置宿主、直办权限和设备。\n\n按 / 跳到工单、证据、报告和团队。查看记录无需模型。").into(),
-            "compose".into(),vec![Write,Chat,ModelChat,Track])];
-        if !self.project.is_empty()
-            && self.data["board"]["enabled"] == true
-            && !self.data["board"]["leader"].is_null()
-        {
-            rows[0].ops.push(Op::New);
-        }
-        let (pending, history) = self.message_rows();
-        rows.extend(pending);
+        let (mut rows, history) = self.message_rows();
         let meetings = self.meeting_rows();
         if !meetings.is_empty() {
             self.room.sections.push((Section::Meetings, rows.len()));

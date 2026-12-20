@@ -6,6 +6,7 @@ mod delivery;
 mod meetings;
 pub(super) use meetings::{Meet, MeetingForm};
 mod rows;
+pub(super) use rows::timestamp as time_label;
 mod targets;
 pub(super) use targets::{Choice, TargetForm};
 #[cfg(test)]
@@ -15,11 +16,11 @@ mod tests;
 pub(super) struct Room {
     pub(super) status: Value,
     devices: Vec<Value>,
-    messages: Vec<Value>,
+    pub(super) messages: Vec<Value>,
     matters: Vec<Value>,
     cursor: u64,
     pub(super) stream: Option<ProjectEventStream>,
-    sections: Vec<(Section, usize)>,
+    pub(super) sections: Vec<(Section, usize)>,
     retry: Option<(Value, String)>,
     delivery: delivery::Permissions,
     meetings: meetings::Meetings,
@@ -208,6 +209,7 @@ impl Action {
             Pair(Access::MeetingFull|Access::MeetingDecide)=>tr("Use only on your own device. This token can make project decisions as user 0 for 24 hours.","仅限本人设备。持令牌者可在 24 小时内代表用户 0 决定本项目的会议问题。"),
             Pair(Access::MeetingRead|Access::MeetingSpeak)=>tr("Share original meeting discussions and minutes for 24 hours?","允许设备在 24 小时内查看本项目的完整讨论和纪要？"),
             Write=>tr("Only the current request can change tasks. Auto-run may incur costs.","只按本次原话办理。项目已开启自动执行时可能产生费用。"),
+            Chat | Track =>tr("Shared with this project. No model call.", "本项目共享，不调用模型。"),
             ModelChat|AskFollow=>tr("Send shared context and your question to the model? Charges may apply.","把共享上下文和问题发送给模型？可能产生费用。"),
             Decide(true)=>tr("Approve the reviewed operation? Charges may apply.","同意这项操作？可能产生费用。"),
             Decide(false)=>tr("Decline this operation? This decision is final.","拒绝这项操作？决定后无法反向操作。"),
@@ -297,6 +299,7 @@ impl App {
 
     pub(super) fn jump(&mut self, group: Section) {
         if let Some((_, i)) = self.room.sections.iter().find(|(g, _)| *g == group) {
+            self.composer.browsing = true;
             self.selected = *i;
             self.scroll = 0;
         }
@@ -410,7 +413,9 @@ impl App {
             std::mem::take(&mut self.room.messages)
         };
         messages.extend(continuation);
-        let retry = if same { self.room.retry.take() } else { None };
+        let retry = if reuse { self.room.retry.take() } else { None };
+        let scroll = self.scroll;
+        self.scope_changed(&name, text(&caps["instance"]));
         self.room = Room {
             status,
             delivery: delivery::Permissions::from_caps(&caps),
@@ -431,7 +436,7 @@ impl App {
         self.tools = detected();
         self.selected = 0;
         self.reset();
-        if same {
+        if reuse {
             if let Some((id, ops)) = preserve {
                 if let Some(i) = self.rows.iter().position(|r| {
                     r.id == id
@@ -441,6 +446,7 @@ impl App {
                             || (self.tab == Tab::Settings && !id.is_empty()))
                 }) {
                     self.selected = i;
+                    self.scroll = scroll;
                 }
             }
         }
@@ -504,8 +510,9 @@ impl App {
             Action::Host(role, _) | Action::Model(role) | Action::DefaultModel(role) => {
                 format!("{}\n{}  {value}", role_name(role), action.label())
             }
-            Action::Write => format!("{}\n{value}", self.project),
-            Action::ModelChat => format!("{}\n{value}", self.project),
+            Action::Write | Action::Chat | Action::Track | Action::ModelChat => {
+                format!("{}\n{value}", self.project)
+            }
             _ => format!("{}\n{body}\n{value}", row.map_or("", |r| &r.subtitle)),
         };
         if action.hosted() {
@@ -636,6 +643,7 @@ impl App {
         client: &AdminClient,
         action: Action,
         value: String,
+        terminal: &mut ConsoleTerminal,
     ) -> Result<()> {
         use Action::*;
         let mut notice = format!("✓  {}", action.label());
@@ -654,11 +662,25 @@ impl App {
             _ => {
                 let request = self.make_request(action, &value)?;
                 let response = if action.hosted() {
-                    model_reply(client, request).await?
+                    self.notice = tr("Generating…  Esc interrupt", "正在生成…  Esc 中断").into();
+                    let cursor = if request["project"].as_str() == Some(&self.project) {
+                        self.room.cursor
+                    } else {
+                        0
+                    };
+                    model_reply(client, request, cursor, |chunk| {
+                        if self.composer.live.len().saturating_add(chunk.len()) <= 32768 {
+                            self.composer.live.push_str(chunk);
+                        }
+                        terminal.draw(|f| self.draw(f)).map_err(|e| e.to_string())?;
+                        Ok(())
+                    })
+                    .await?
                 } else {
                     client.conversation(request).await?
                 };
                 self.room.retry = None;
+                self.composer.draft.sent(action, &value);
                 if let Some(token) = response["token"].as_str() {
                     secret = Some(format!(
                         "{} · {value}\n{}\n\n{token}",
@@ -681,25 +703,63 @@ impl App {
         self.load_room(client, self.project.clone(), false).await?;
         self.notice = notice;
         if self.tab == Tab::Conversation {
-            self.selected = 1.min(self.rows.len().saturating_sub(1));
+            self.selected = 0;
             self.scroll = 0;
         }
         Ok(())
     }
 }
 
-async fn model_reply(client: &AdminClient, req: Value) -> Result<Value> {
+async fn model_reply(
+    client: &AdminClient,
+    req: Value,
+    cursor: u64,
+    mut display: impl FnMut(&str) -> Result<()>,
+) -> Result<Value> {
+    // Meeting streams can omit transient conversation deltas. Use a separate
+    // subscription and bind to the operation of this particular user turn.
+    let mut stream = tokio::time::timeout(
+        Duration::from_secs(2),
+        client.subscribe_conversation(req["project"].as_str(), cursor),
+    )
+    .await
+    .ok()
+    .and_then(std::result::Result::ok);
+    let mut operation = None;
+    let mut last = None;
     let mut interrupt =
         json!({"action":"interrupt","request_id":req["request_id"],"project":req["project"]});
     if req["expected_instance"].is_string() {
         interrupt["expected_instance"] = req["expected_instance"].clone();
     }
+    let mut receipt = interrupt.clone();
+    receipt["action"] = json!("receipt");
     let turn = client.conversation(req);
     tokio::pin!(turn);
+    let mut input = tokio::time::interval(Duration::from_millis(80));
     loop {
         tokio::select! {
             result=&mut turn=>return result,
-            _=tokio::time::sleep(Duration::from_millis(80))=>{
+            next = async {
+                match stream.as_mut() {
+                    Some(s) => s.next_event().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                let Ok(Some(e)) = next else { stream = None; continue; };
+                if e.kind != "delta" { continue; }
+                let Some(id) = e.payload["operation_id"].as_str() else {continue;};
+                if operation.is_none() && last.as_deref()!=Some(id) {
+                    last = Some(id.to_owned());
+                    if let Ok(Ok(record)) = tokio::time::timeout(Duration::from_secs(1),client.conversation(receipt.clone())).await {
+                        operation = record["operation_id"].as_str().map(str::to_owned);
+                    }
+                }
+                if operation.as_deref()==Some(id) {
+                    display(text(&e.payload["text"]))?;
+                }
+            }
+            _=input.tick()=>{
                 if event::poll(Duration::ZERO).map_err(|e|e.to_string())? {
                     if let Event::Key(k)=event::read().map_err(|e|e.to_string())?{
                         if k.kind!=KeyEventKind::Release && (k.code==KeyCode::Esc ||

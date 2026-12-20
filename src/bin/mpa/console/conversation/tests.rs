@@ -21,6 +21,7 @@ fn room() -> App {
         json!({"project":"demo","instance":"u-1","matter_id":"tracked","revision":5,"goal":"demo","state":"waiting_user"}),
     ];
     app.reset();
+    key(&mut app, Esc);
     app
 }
 
@@ -31,7 +32,7 @@ fn key(app: &mut App, code: KeyCode) -> Option<(Op, String)> {
 #[test]
 fn choices_use_original_message_and_version_and_never_replace_approval_with_text() {
     let mut app = room();
-    app.selected = 1;
+    app.selected = 0;
     assert!(key(&mut app, Enter).is_none());
     assert!(key(&mut app, Enter).is_none());
     assert!(matches!(
@@ -98,17 +99,15 @@ fn paste_and_narrow_dialogs_never_convert_input_to_actions() {
     for (width, height) in [(28, 10), (32, 12), (36, 14), (52, 17), (88, 25)] {
         let mut term = Terminal::new(TestBackend::new(width, height)).unwrap();
         app.switch(Tab::Conversation);
-        key(&mut app, Char('i'));
-        if let Some(Dialog::Write(_, editor)) = &mut app.dialog {
-            editor.insert("检查\n登录\tQyL\u{1b}");
-        } else {
-            panic!("missing input field");
-        }
+        app.composer.browsing = false;
+        app.composer.draft = Default::default();
+        app.paste("检查\n登录\tQyL\u{1b}");
+        assert!(app.dialog.is_none());
         term.draw(|f| app.draw(f)).unwrap();
         key(&mut app, Enter);
         term.draw(|f| app.draw(f)).unwrap();
         assert!(
-            matches!(app.dialog,Some(Dialog::Confirm(Op::Talk(Action::Write),ref s)) if s=="检查 登录 QyL")
+            matches!(app.dialog,Some(Dialog::Confirm(Op::Talk(Action::Write),ref s)) if s=="检查\n登录 QyL")
         );
         key(&mut app, Esc);
         key(&mut app, Switch);
@@ -955,4 +954,31 @@ fn meeting_retries_only_the_selected_participant_and_displays_project_pauses() {
     assert_eq!(r["run"], "r2");
     assert_eq!(r["meeting_revision"], 14);
     assert!(app.meeting_request(Meet::Retry(Some(2)), "").is_err());
+}
+
+#[test]
+fn start_in_composer_keeps_hotkeys_and_pasted_commands_literal() {
+    let mut app = App {
+        tab: Tab::Conversation,
+        project: "demo".to_owned(),
+        data: json!({"board":{"instance":"u-1"}}),
+        ..App::default()
+    };
+    app.reset();
+    for c in "qPriL9中文".chars() {
+        assert!(key(&mut app, Char(c)).is_none());
+    }
+    assert!(!app.quit);
+    assert!(app.dialog.is_none());
+    key(&mut app, Enter);
+    assert!(
+        matches!(app.dialog, Some(Dialog::Confirm(Op::Talk(Action::Write), ref s)) if s=="qPriL9中文")
+    );
+    key(&mut app, Esc);
+    key(&mut app, Switch);
+    key(&mut app, Switch);
+    key(&mut app, Enter);
+    assert!(
+        matches!(app.dialog, Some(Dialog::Confirm(Op::Talk(Action::Write), ref s)) if s=="qPriL9中文")
+    );
 }
