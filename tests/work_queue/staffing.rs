@@ -340,3 +340,6 @@ fn approved_intake_caps_goal_scope_and_rolls_back_both_step_and_order_on_a_recei
         1
     );
 }
+
+#[path = "staffing/requests.rs"]
+mod requests;

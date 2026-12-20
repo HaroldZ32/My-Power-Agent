@@ -26,6 +26,7 @@ mod relation;
 mod runs;
 pub(super) use runs::initialize_runs;
 mod secretary;
+pub(in crate::store) mod shortages;
 mod snapshots;
 pub(super) use secretary::{
     initialize_drafts, initialize_followups, initialize_secretary, initialize_secretary_goals,
@@ -166,6 +167,10 @@ struct Order {
     depends_on: Vec<String>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     meeting_waits: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    staffing_waits: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    staffing_result: Option<Value>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     decisions: Vec<Value>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -337,6 +342,9 @@ impl Board {
                 .ok_or_else(|| Error::NotFound("project_not_found".into()))?;
             meetings::reconcile(db, &p, self)?;
         }
+        if self.orders.iter().any(|o| !o.staffing_waits.is_empty()) {
+            shortages::reconcile(db, project, self)?;
+        }
         secretary::board_changes(db, project, self)?;
         db.execute("INSERT INTO work_boards VALUES(?,?) ON CONFLICT(project) DO UPDATE SET body=excluded.body",
             params![project,json!(self).to_string()])?;
@@ -358,6 +366,7 @@ impl Board {
     fn blockers_for_status(&self, o: &Order, status: &str) -> Vec<String> {
         let mut b: Vec<_> = o.issues.iter().map(|id| format!("issue:{id}")).collect();
         b.extend(o.meeting_waits.iter().map(|id| format!("meeting:{id}")));
+        b.extend(o.staffing_waits.iter().map(|id| format!("staffing:{id}")));
         if o.verification_blocked {
             b.push("verification_requires_coordination".into());
         }
@@ -467,6 +476,7 @@ impl Board {
             view["migration_paused"] = json!(true);
         }
         if self.enabled {
+            view["staffing_needs"] = json!(shortages::list(db, &scope)?);
             view["issues"] = json!(issue::list(db, &scope)?);
             view["relations"] = json!(relation::list(db, &scope)?);
         }
@@ -474,7 +484,12 @@ impl Board {
         view["runtime_defaults"] = models::defaults_preview(db, &scope)?;
         view["runtime_observations"] = environment::observations(db, p, self)?;
         if self.enabled {
-            view["capabilities"] = json!(["runtime.batch.v1", "models.v1", "meetings.v1"]);
+            view["capabilities"] = json!([
+                "runtime.batch.v1",
+                "models.v1",
+                "meetings.v1",
+                "staffing.requests.v1"
+            ]);
             view["preferences"] = json!(self.preferences);
             view["runtime_errors"] = json!(self.runtime_errors);
         } else if !p.members.is_empty() {
@@ -621,6 +636,8 @@ impl Board {
         let meeting_first = actor == "0" && (flag(r, "meeting_first")? || meetings::requested(r));
         self.orders.push(Order {
             meeting_waits: BTreeSet::new(),
+            staffing_waits: BTreeSet::new(),
+            staffing_result: None,
             decisions: Vec::new(),
             input_baseline: r
                 .get("input_baseline")
@@ -873,6 +890,9 @@ impl Board {
             && matches!(op, "start" | "accept" | "submit" | "answer" | "wait")
         {
             return conflict("meeting_required");
+        }
+        if !o.staffing_waits.is_empty() && matches!(op, "start" | "accept" | "answer") {
+            return conflict("staffing_required");
         }
         if o.meeting_first && matches!(op, "accept" | "submit") {
             return conflict("meeting_required");
@@ -1921,6 +1941,9 @@ impl Board {
         run: &str,
         reply: &Value,
     ) -> Result<()> {
+        if reply["action"] == "staffing.request" {
+            return shortages::request(db, p, self, actor, id, run, reply);
+        }
         if meetings::leader_open(db, p, self, actor, id, run, reply)? {
             return Ok(());
         }

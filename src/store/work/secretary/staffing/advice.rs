@@ -153,7 +153,7 @@ impl Review<'_> {
     }
 
     pub(super) fn adopt(&self, b: &mut Board, plan: &Value) -> Result<Value> {
-        fields(plan, &["kind", "advice_id"])?;
+        fields(plan, &["kind", "advice_id", "need_id"])?;
         let advice_id = field(plan, "advice_id")?;
         let Some(prior) = receipt(self.tx, self.uid, advice_id, None)? else {
             return conflict("missing_advice");
