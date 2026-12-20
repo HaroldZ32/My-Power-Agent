@@ -71,6 +71,16 @@ pub(in crate::store::work) fn retire_delegations(db: &Connection) -> Result<()> 
     Ok(())
 }
 
+// Check during the transfer itself. A later transfer back to the original
+// seat must not revive the term or any outstanding manager request.
+pub(in crate::store::work) fn reconcile_delegation(
+    db: &Connection,
+    uid: &str,
+    b: &Board,
+) -> Result<()> {
+    active(db, uid, b).map(drop)
+}
+
 // Never look up a replacement by project name, model name or manager ID.
 // Even a reappointment of the same person advances the epoch.
 fn active(db: &Connection, uid: &str, b: &Board) -> Result<Option<Value>> {
