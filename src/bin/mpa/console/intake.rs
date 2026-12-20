@@ -3,7 +3,29 @@
 use super::*;
 mod view;
 
+fn local_path(input: &str) -> Option<std::path::PathBuf> {
+    if let Some(rest) = input.strip_prefix("~/") {
+        let home = std::path::PathBuf::from(std::env::var_os("HOME")?);
+        return home
+            .is_absolute()
+            .then(|| home.join(rest.trim_start_matches('/')));
+    }
+    Path::new(input).is_absolute().then(|| input.into())
+}
+
+fn import_phrase(raw: &str) -> Option<&str> {
+    let path = raw
+        .trim_end_matches('。')
+        .strip_prefix("帮我把")?
+        .strip_suffix("加进来")?
+        .trim();
+    (path.starts_with('/') || path.starts_with("~/")).then_some(path)
+}
+
 fn subject(raw: &str) -> Option<&str> {
+    if let Some(path) = import_phrase(raw) {
+        return Some(path);
+    }
     for prefix in [
         "接管新项目",
         "接入新项目",
@@ -23,7 +45,9 @@ fn subject(raw: &str) -> Option<&str> {
             }
         }
     }
-    if raw.starts_with('/') && (raw[1..].contains('/') || Path::new(raw).is_dir()) {
+    if raw.starts_with("~/")
+        || raw.starts_with('/') && (raw[1..].contains('/') || Path::new(raw).is_dir())
+    {
         return Some(raw);
     }
     None
@@ -39,6 +63,19 @@ fn initial(text: &str) -> Value {
         return r;
     }
     r["text"] = json!(text);
+    if let Some(item) = import_phrase(text) {
+        if let Some(path) = local_path(item) {
+            if let Some(name) = path
+                .file_name()
+                .and_then(|v| v.to_str())
+                .filter(|n| agent_channel::store::validate_project_name(n).is_ok())
+            {
+                r["project"] = json!(name);
+            }
+            r["location"] = json!(path);
+        }
+        return r;
+    }
     let arg = subject(text).unwrap_or(text);
     let (item, goal) = arg.split_once(['，', ',', '\n', '；']).unwrap_or((arg, ""));
     let item = item.trim().trim_matches(['"', '“', '”']);
@@ -50,8 +87,8 @@ fn initial(text: &str) -> Value {
         r["goal"] = json!(goal);
     }
     if !item.is_empty() {
-        if item.starts_with('/') {
-            r["location"] = json!(item);
+        if let Some(path) = local_path(item) {
+            r["location"] = json!(path);
         } else if let Some((name, path)) = item.split_once(" /") {
             r["project"] = json!(name.trim());
             r["location"] = json!(format!("/{path}"));
@@ -152,11 +189,12 @@ impl Panel {
                         return None;
                     }
                     let mut r = self.request("edit");
-                    if field == "project"
-                        && input.starts_with('/')
-                        && self.view["location"].is_null()
+                    if field == "location"
+                        || (field == "project"
+                            && self.view["location"].is_null()
+                            && local_path(&input).is_some())
                     {
-                        r["location"] = json!(input);
+                        r["location"] = json!(local_path(&input).unwrap_or_else(|| input.into()));
                     } else if field == "write_paths" {
                         r[field] = json!(input
                             .split([',', '，'])
@@ -239,6 +277,35 @@ impl Panel {
 }
 
 impl App {
+    // Keep only the approved continuation. The source and original transcript stay in intake.
+    fn remember_import(&mut self, d: &Value) {
+        if let Some(id) = d["instance"].as_str() {
+            if d["status"] == "imported" {
+                let mut link = json!({});
+                for key in [
+                    "project",
+                    "instance",
+                    "draft_id",
+                    "revision",
+                    "write_paths",
+                    "goal",
+                    "acceptance",
+                ] {
+                    link[key] = d[key].clone();
+                }
+                self.imports.insert(id.to_string(), link);
+            } else {
+                self.imports.remove(id);
+            }
+        }
+    }
+
+    pub(super) fn linked_intake(&self) -> Option<&Value> {
+        self.imports
+            .get(self.data["board"]["instance"].as_str()?)
+            .filter(|d| d["project"] == self.project)
+    }
+
     pub(super) fn intake_supported(&self) -> bool {
         items(&self.room.status["capabilities"])
             .iter()
@@ -293,7 +360,9 @@ impl App {
                 return Err("stale_project_instance".into());
             }
             self.load_project(c, project.into(), false).await?;
-            self.intake = None;
+            if let Some(panel) = self.intake.take() {
+                self.remember_import(&panel.view);
+            }
             return Ok(());
         }
         let value = c.secretary(req).await.map_err(|e| {
@@ -314,6 +383,9 @@ impl App {
                 e
             }
         })?;
+        if value["status"] == "cancelled" || value["status"] == "ordered" {
+            self.remember_import(&value);
+        }
         let staffing_enabled = self.staffing_supported();
         if let Some(panel) = self.intake.as_mut() {
             panel.staffing_enabled = staffing_enabled;
@@ -363,5 +435,96 @@ mod tests {
         ] {
             assert!(!explicit(raw));
         }
+    }
+    #[test]
+    fn onboarding_accepts_the_three_local_requests_on_one_imported_instance() {
+        let mut app = App {
+            tab: Tab::Conversation,
+            ..Default::default()
+        };
+        app.room.status = json!({"capabilities":["secretary.intake.v1","secretary.staffing.v1","staffing.recommend.v1"]});
+        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        app.paste("帮我把 ~/projects/my-app 加进来。");
+        let (op, raw) = app.key(enter).unwrap();
+        assert!(op == Op::Intake);
+        let r: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(r["project"], "my-app");
+        assert_eq!(
+            r["location"],
+            json!(
+                std::path::PathBuf::from(std::env::var_os("HOME").unwrap()).join("projects/my-app")
+            )
+        );
+        app.intake = None;
+        app.project = "my-app".into();
+        app.data = json!({"board":{"instance":"A"},"cards_supported":true});
+        app.remember_import(&json!({"status":"imported","project":"my-app","instance":"A","draft_id":"DI-01","revision":3,"write_paths":["src"]}));
+        for line in [
+            "看看谁有空，给我安排一个负责人和两名工程成员。",
+            "先把登录功能做好，有问题再来问我。",
+        ] {
+            app.composer.draft.editor = Editor::default();
+            app.paste(line);
+            let (op, raw) = app.key(enter).unwrap();
+            assert!(op == Op::Staffing);
+            let r: Value = serde_json::from_str(&raw).unwrap();
+            assert_eq!(r["step"], "list");
+            assert_eq!(r["expected_instance"], "A");
+            assert_eq!(r["draft_id"], "DI-01");
+            assert_eq!(r["revision"], 3);
+            app.staffing = None;
+        }
+        app.data["board"]["instance"] = json!("B");
+        app.composer.draft.editor = Editor::default();
+        app.paste("先把登录功能做好，有问题再来问我。");
+        assert!(matches!(app.key(enter), Some((Op::Preview, _))));
+    }
+
+    #[test]
+    fn a_stale_team_review_reopens_the_bound_draft_without_losing_the_request() {
+        let mut app = App {
+            tab: Tab::Conversation,
+            project: "my-app".into(),
+            data: json!({"board":{"instance":"A"}}),
+            ..Default::default()
+        };
+        app.room.status = json!({"capabilities":["secretary.intake.v1","secretary.staffing.v1"]});
+        app.remember_import(&json!({"status":"imported","project":"my-app","instance":"A","draft_id":"DI-bound","revision":2,"location":"/private/source","text":"not for a model"}));
+        let link = app.linked_intake().unwrap();
+        assert!(link.get("location").is_none() && link.get("text").is_none());
+        let line = "先把登录功能做好，有问题再来问我。";
+        app.paste(line);
+        let dispatch = app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(matches!(dispatch, Some((Op::Staffing, _))));
+        app.staffing
+            .as_mut()
+            .unwrap()
+            .failed("stale_draft_revision".into());
+        let (op, body) = app
+            .key(KeyEvent::new(KeyCode::F(5), KeyModifiers::NONE))
+            .unwrap();
+        assert!(op == Op::Intake);
+        assert_eq!(
+            serde_json::from_str::<Value>(&body).unwrap(),
+            json!({"action":"intake","step":"get","draft_id":"DI-bound"})
+        );
+        assert!(app.intake.is_some() && app.staffing.is_none());
+        assert_eq!(app.composer.draft.editor.text, line);
+    }
+
+    #[test]
+    fn a_local_import_expands_only_a_home_prefix_and_never_evaluates_shell_text() {
+        assert!(!explicit("转发：帮我把 ~/projects/my-app 加进来。"));
+        assert!(!explicit("帮我把 ~/projects/my-app 加进来？"));
+        assert_eq!(
+            initial("帮我把 /tmp/one two 加进来。")["location"],
+            "/tmp/one two"
+        );
+        let literal = initial("接入 ~/projects/$MY_FOLDER");
+        assert!(literal["location"]
+            .as_str()
+            .unwrap()
+            .ends_with("/projects/$MY_FOLDER"));
+        assert!(initial("接入 ~someone/private")["location"].is_null());
     }
 }

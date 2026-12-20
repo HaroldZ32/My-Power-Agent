@@ -345,6 +345,12 @@ impl App {
                     && (staffing::leader_hint(&value).is_some() || staffing::recommend_hint(&value))
                 {
                     return self.lead_by_name(&value);
+                } else if action == Action::Write
+                    && staffing::goal_hint(&value)
+                    && self.linked_intake().is_some()
+                    && self.staffing_supported()
+                {
+                    return self.open_import_goal(&value);
                 } else if action == Action::Write && self.data["cards_supported"] == true {
                     return Some((Op::Preview, value));
                 } else if action.hosted() && !self.room.status["policy"]["secretary"].is_object() {
