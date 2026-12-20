@@ -594,6 +594,14 @@ impl App {
 
     pub(super) fn staffing_key(&mut self, key: KeyCode) -> Dispatch {
         let panel = self.staffing.as_mut()?;
+        if key == KeyCode::Char('r')
+            && panel.page == Page::Receipt
+            && panel.view["kind"] == "goal"
+            && panel.view["grant_supported"] == true
+        {
+            let v = panel.view.clone();
+            return self.review_goal_receipt(&v);
+        }
         let back = key == KeyCode::Esc && panel.editor.is_none() && panel.page == Page::Team;
         let finished = matches!(key, KeyCode::Esc | KeyCode::Enter)
             && panel.page == Page::Receipt

@@ -516,7 +516,8 @@ function meetingProgress(host,m){
   node('small',progressText(m),host)
   if(!archived(m)){
     if(m.project_status==='paused')node('small','项目已暂停',host)
-    else if(!m.automatic)node('small','手动队列 · 在终端开启自动执行后继续',host)
+    else if(m.goal_execution)node('small','当前单目标授权包含本会',host)
+    else if(!m.automatic)node('small','手动队列 · 在终端核对执行授权',host)
   }
   if(m.waiting_for.length)node('small','等待 '+m.waiting_for.map(id=>'#'+id).join('、'),host)
   for(const f of m.failures)node('small','#'+f.agent+' 执行失败 · '+safeText(f.reason||f.run),host,'alert')
@@ -640,7 +641,7 @@ async function loadMeetings(s){
   const current=cards.find(m=>m.meeting_id===open.id)
   if(!current||!sameQuestion(open.card,current)){
     invalidateMeeting(s,open,'问题或决定已更新。请重新核对。')
-  }else if(current.revision!==open.card.revision||current.automatic!==open.card.automatic||current.project_status!==open.card.project_status){
+  }else if(current.revision!==open.card.revision||current.automatic!==open.card.automatic||current.goal_execution!==open.card.goal_execution||current.project_status!==open.card.project_status){
     el('meetingNote').textContent='进度有更新。重新打开可查看最新材料。'
     open.card=current
     open.progress.replaceChildren()

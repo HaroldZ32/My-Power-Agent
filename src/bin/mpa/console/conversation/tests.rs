@@ -1064,3 +1064,25 @@ fn meeting_room_command_and_goal_open_an_independent_view() {
     assert_eq!(app.composer.draft.editor.text, "带回原项目");
     assert!(app.composer.browsing);
 }
+
+#[test]
+fn one_goal_intent_never_broadens_to_project_execution_on_old_daemons() {
+    let mut app = room();
+    app.composer.browsing = false;
+    app.paste("只运行这个目标");
+    let result = key(&mut app, Enter);
+    assert!(result.is_none());
+    assert!(matches!(app.dialog, Some(Dialog::Notice(_))));
+    assert_eq!(app.composer.draft.editor.text, "只运行这个目标");
+    key(&mut app, Esc);
+    app.data["board"]["capabilities"] = json!(["execution.grants.v1"]);
+    let (op, body) = key(&mut app, Enter).unwrap();
+    assert!(op == Op::GoalGrant);
+    assert_eq!(
+        serde_json::from_str::<Value>(&body).unwrap(),
+        json!({"action":"grant.list","expected_instance":"u-1"})
+    );
+    app.paste("Y");
+    assert_eq!(app.composer.draft.editor.text, "只运行这个目标");
+    assert!(key(&mut app, Char('Y')).is_none());
+}
