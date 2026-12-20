@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 import shutil
 import sqlite3
+import sys
 import tempfile
 import threading
 import time
@@ -277,6 +278,46 @@ def restore_legacy(lab, context, old):
     print("v0.2.2 verified the compatible backup and restored it in isolation with writes blocked", flush=True)
 
 
+def managed_upgrade(home, old):
+    """Exercise Linux's managed daemon replacement with real installed v0.2.2 files."""
+    lab = Lab(home)
+    installed = home / ".local/bin"
+    state = home / "state"
+    lab.env.update(AGENT_CHANNEL_BIN=str(installed / "agent-channel"), MPA_HOST_MODE="off", MPA_LANG="en")
+    lab.invoke("mpa", "install", "--no-plugins", bins=old)
+    assert lab.invoke("mpa", "--version", bins=installed).strip() == b"mpa 0.2.2"
+    lab.invoke("mpa", "memory", "status", bins=installed)
+    try:
+        lab.spawn(LEAD, bins=installed)
+        account = credentials(lab)
+        env = dict(lab.env, AGENT_CHANNEL_ID=LEAD, AGENT_CHANNEL_TOKEN=account["token"])
+        req = dict(op="memory_add", tier="l1", title="Carry", content="Retained across install", request_id=nonce())
+        assert lab.cli("agent-channel", "call", json.dumps(req), env=env, bins=installed)["ok"]
+        box = state / "mailbox.sqlite3"
+        memory = home / "memory/agents" / LEAD / "memory.sqlite3"
+        pid = state / "daemon.pid"
+        initial = pid.read_text()
+        assert writer(box) == 29 and writer(memory) == 2
+        report = lab.invoke("mpa", "install", "--no-plugins", timeout=90)
+        assert b"Verified backup" in report and pid.read_text() != initial, report[:240]
+        assert lab.invoke("mpa", "--version", bins=installed) == lab.invoke("mpa", "--version")
+        assert credentials(lab) == account and whoami(lab, account)["agent_id"] == LEAD
+        query = json.dumps(dict(op="memory_search", query="Retained", scopes=["l1"]))
+        hits = lab.cli("agent-channel", "call", query, env=env, bins=installed)["hits"]
+        assert len(hits) == 1 and "Retained across install" in str(hits[0])
+        assert writer(memory) == 3
+        backup, = home.glob("mpa-before-upgrade-*")
+        digest = hashlib.sha256((backup / "manifest.json").read_bytes()).hexdigest()
+        assert doctor(lab, "--verify-backup", backup, "--digest", digest)["sha256"] == digest
+        current = pid.read_text()
+        assert b"Verified backup" not in lab.invoke("mpa", "install", "--no-plugins")
+        assert pid.read_text() == current
+        assert writer(box) == 35
+        print("Linux · upgraded installed v0.2.2, verified backup and identity, repeat install kept PID", flush=True)
+    finally:
+        lab.invoke("mpa", "doctor", "--pause", bins=installed, timeout=90)
+
+
 def exercise(lab, stack, old):
     context = capture(lab, stack, old)
     lab.select(BINS)
@@ -291,6 +332,10 @@ def exercise(lab, stack, old):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--legacy-bin-dir", type=Path, required=True)
+    legacy_bins = parser.parse_args().legacy_bin_dir.resolve()
     with ExitStack() as stack:
         home = stack.enter_context(tempfile.TemporaryDirectory(prefix="upgrade-"))
-        exercise(UpgradeLab(Path(home)), stack, parser.parse_args().legacy_bin_dir.resolve())
+        exercise(UpgradeLab(Path(home)), stack, legacy_bins)
+    if sys.platform.startswith("linux"):
+        with tempfile.TemporaryDirectory(prefix="managed-") as home:
+            managed_upgrade(Path(home), legacy_bins)
