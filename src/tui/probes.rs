@@ -44,8 +44,9 @@ impl ConfigField {
     pub(super) fn target(self) -> Option<Target> {
         use ConfigField::*;
         Some(match self {
-            LlmProvider | LlmEnabled | LlmApiKey | LlmBaseUrl | LlmTemperature | LlmMaxTokens
-            | LlmTimeoutMs | LlmModel | LlmExtraBody => Llm,
+            LlmProtocol | LlmOutputPolicy | LlmSendTemperature | LlmProvider | LlmEnabled
+            | LlmApiKey | LlmBaseUrl | LlmTemperature | LlmMaxTokens | LlmTimeoutMs | LlmModel
+            | LlmExtraBody => Llm,
             EmbProvider | EmbEnabled | EmbApiKey | EmbBaseUrl | EmbDimensions | EmbTimeoutMs
             | EmbRevision | EmbModel | WorkEmbedding => Embedding,
             RankEnabled | RankBaseUrl | RankApiKey | RankModel | RankTimeoutMs => Rerank,
@@ -57,6 +58,7 @@ impl ConfigField {
         matches!(
             self,
             LlmBaseUrl
+                | LlmProtocol
                 | LlmProvider
                 | LlmApiKey
                 | EmbBaseUrl
@@ -86,6 +88,13 @@ impl ConfigForm {
                     timeout_ms: Some(timeout(&self.llm_timeout_ms)?),
                     ..Default::default()
                 };
+                if self.capabilities.iter().any(|c| c == "llm_protocols_v1") {
+                    update.protocol = Some(self.llm_protocol);
+                    if !list {
+                        update.output_policy = Some(self.llm_output_policy);
+                        update.send_temperature = Some(self.llm_send_temperature);
+                    }
+                }
                 if !list {
                     let temp = self
                         .llm_temperature
@@ -182,7 +191,7 @@ impl ConfigForm {
             return false;
         }
         let base = match target {
-            Llm => ApiOperation::CHAT,
+            Llm => self.llm_protocol.operation(),
             Embedding => ApiOperation::EMBED,
             Rerank => ApiOperation::RERANK,
         }

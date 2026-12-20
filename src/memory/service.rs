@@ -69,6 +69,8 @@ pub struct ConfigTestResponse {
 pub struct AddMemoryOutcome {
     pub memory: MemoryItem,
     pub dedup_action: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dedup_warning: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub embedding_warning: Option<String>,
 }
@@ -908,6 +910,7 @@ impl MemoryService {
                 return Ok(AddMemoryOutcome {
                     memory: existing,
                     dedup_action: "duplicate".into(),
+                    dedup_warning: None,
                     embedding_warning: None,
                 });
             }
@@ -920,6 +923,7 @@ impl MemoryService {
         };
         let (embedding, warning) = self.try_embed_one(&embed_text).await;
 
+        let mut dedup_warning = None;
         // Stage 2: Semantic similarity + LLM-in-the-loop Dedup Judge (DUPLICATE / UPDATE / NEW)
         if dedup_enabled && cfg.llm.enabled {
             let aid = agent_id.clone();
@@ -940,12 +944,16 @@ impl MemoryService {
                 })
                 .await?;
             if !similar.is_empty() {
-                if let Ok(decision) = self
+                match self
                     .llm
                     .judge_dedup(&cfg.llm, &title, &content, &tags, &similar)
                     .await
                 {
-                    match decision {
+                    Err(e) => {
+                        dedup_warning =
+                            Some(format!("Deduplication skipped. Stored separately. {e}"))
+                    }
+                    Ok(decision) => match decision {
                         DedupDecision::Duplicate { existing_id } => {
                             let existing = self.get_memory(agent_id.clone(), existing_id).await?;
                             let log_detail = json!({"agent_id": agent_id, "existing_id": existing_id, "action": "duplicate"});
@@ -958,6 +966,7 @@ impl MemoryService {
                             return Ok(AddMemoryOutcome {
                                 memory: existing.item,
                                 dedup_action: "duplicate".into(),
+                                dedup_warning: None,
                                 embedding_warning: warning,
                             });
                         }
@@ -1002,11 +1011,12 @@ impl MemoryService {
                             return Ok(AddMemoryOutcome {
                                 memory: updated,
                                 dedup_action: "updated".into(),
+                                dedup_warning: None,
                                 embedding_warning: emb_warn.or(warning),
                             });
                         }
                         DedupDecision::New => {}
-                    }
+                    },
                 }
             }
         }
@@ -1033,6 +1043,7 @@ impl MemoryService {
         Ok(AddMemoryOutcome {
             memory: item,
             dedup_action: "created".into(),
+            dedup_warning,
             embedding_warning: warning,
         })
     }

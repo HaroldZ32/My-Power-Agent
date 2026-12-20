@@ -538,11 +538,27 @@ impl AdminClient {
         &self,
         update: &ConfigUpdateRequest,
     ) -> Result<MaskedMemoryConfig, String> {
+        self.check_protocol(Some(update)).await?;
         let body = serde_json::to_value(update).map_err(|e| e.to_string())?;
         let val = self
             .request_json(Method::PUT, "/api/v1/config", Some(body))
             .await?;
         self.read_masked_config(val)
+    }
+
+    async fn check_protocol(&self, update: Option<&ConfigUpdateRequest>) -> Result<(), String> {
+        if update.and_then(|d| d.llm.as_ref()).is_some_and(|llm| {
+            llm.protocol.is_some() || llm.output_policy.is_some() || llm.send_temperature.is_some()
+        }) && !self
+            .get_config()
+            .await?
+            .capabilities
+            .iter()
+            .any(|c| c == "llm_protocols_v1")
+        {
+            return Err("Upgrade the daemon before using protocol-specific LLM settings.".into());
+        }
+        Ok(())
     }
 
     // The older endpoint runs LLM (up to 300s), embedding (300s) and
@@ -573,6 +589,7 @@ impl AdminClient {
         path: &str,
         req: &ConfigTestRequest,
     ) -> Result<T, String> {
+        self.check_protocol(req.draft.as_ref()).await?;
         let body = serde_json::to_value(req).map_err(|_| "Invalid model draft")?;
         // Leave transport headroom beyond the concurrent per-target server budget.
         let response = tokio::time::timeout(

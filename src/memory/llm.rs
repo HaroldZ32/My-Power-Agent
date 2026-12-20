@@ -6,6 +6,7 @@ use serde_json::{json, Value};
 use std::time::Duration;
 
 mod probes;
+mod protocol;
 use probes::{read_json, ProviderFailure, ProviderResult};
 pub use probes::{ModelCandidate, ModelDiscovery, PROBE_TIMEOUT_MS};
 
@@ -127,84 +128,10 @@ impl LlmClient {
                 "LLM API is disabled; configure and enable it via agent-memory-tui or PUT /api/v1/config".into(),
             ));
         }
-        let response = self
-            .chat_response(cfg, system_prompt, user_prompt, max_tokens_override)
-            .await?;
-        Ok(Self::chat_text(&response)?.to_owned())
-    }
-
-    async fn chat_response(
-        &self,
-        cfg: &LlmConfig,
-        system_prompt: &str,
-        user_prompt: &str,
-        max_tokens_override: Option<u32>,
-    ) -> ProviderResult<Value> {
-        let mut body = Value::Object(cfg.extra_body.clone());
-        body["model"] = json!(cfg.model);
-        body["temperature"] = json!(cfg.temperature);
-        body["max_tokens"] = json!(max_tokens_override.unwrap_or(cfg.max_tokens));
-        body["messages"] = json!([
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": user_prompt}
-        ]);
-        let endpoint = cfg.endpoint();
-        let mut req = self
-            .http
-            .post(&endpoint)
-            .timeout(Duration::from_millis(cfg.timeout_ms))
-            .json(&body);
-        if !cfg.api_key.trim().is_empty() {
-            req = req.bearer_auth(cfg.api_key.trim());
-        }
-
-        read_json(req, probes::RESPONSE_LIMIT).await
-    }
-
-    fn chat_text(parsed: &Value) -> ProviderResult<&str> {
-        let choice = &parsed["choices"][0];
-        match choice["finish_reason"].as_str() {
-            Some("length") => {
-                return Err(ProviderFailure::new(
-                    "length",
-                    "Generation truncated. Check max_tokens and context length.",
-                ))
-            }
-            Some("content_filter") => {
-                return Err(ProviderFailure::new(
-                    "content_filter",
-                    "The provider filtered the reply.",
-                ))
-            }
-            Some("aborted" | "insufficient_system_resource") => {
-                return Err(ProviderFailure::new(
-                    "interrupted",
-                    "The provider interrupted generation.",
-                ))
-            }
-            _ => {}
-        }
-        let message = &choice["message"];
-        if let Some(text) = message["content"]
-            .as_str()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            return Ok(text);
-        }
-        if message["reasoning_content"]
-            .as_str()
-            .is_some_and(|s| !s.trim().is_empty())
-        {
-            return Err(ProviderFailure::new(
-                "reasoning_only",
-                "Received reasoning without final text. Check the model's thinking settings.",
-            ));
-        }
-        Err(ProviderFailure::invalid(
-            "Expected non-empty chat text in choices[0].message.content. Check the chat model."
-                .into(),
-        ))
+        Ok(self
+            .generate(cfg, system_prompt, user_prompt, max_tokens_override)
+            .await?
+            .text)
     }
 
     pub async fn embed_texts(
@@ -364,7 +291,7 @@ impl LlmClient {
         cfg: &LlmConfig,
         traces: &[MemoryItem],
     ) -> MemoryResult<Vec<DistilledMemory>> {
-        let system = "You are MemOS L1->L2 Policy Distiller. Analyze raw episodic L1 traces for a single agent and extract reusable L2 policies, behavioral rules, user/task preferences, and sub-task strategies. Return ONLY valid JSON matching: {\"memories\":[{\"title\":\"...\",\"content\":\"...\",\"tags\":[\"...\"],\"importance\":0.8,\"source_ids\":[1,2]}]}. Preserve provenance via source_ids.";
+        let system = "You are MemOS L1->L2 Policy Distiller. Analyze raw episodic L1 traces for a single agent and extract reusable L2 policies, behavioral rules, user/task preferences, and sub-task strategies. Return ONLY valid JSON matching: {\"memories\":[{\"title\":\"...\",\"content\":\"...\",\"tags\":[\"...\"],\"importance\":0.8,\"source_ids\":[1,2]}]}. Cite all supplied IDs across the results. Use only the supplied IDs.";
         let payload = traces
             .iter()
             .map(|m| {
@@ -391,7 +318,7 @@ impl LlmClient {
         cfg: &LlmConfig,
         policies: &[MemoryItem],
     ) -> MemoryResult<Vec<DistilledMemory>> {
-        let system = "You are MemOS L2->L3 World Model & Skill Crystallizer. Synthesize L2 policies into compressed L3 world models, environmental invariants, and crystallized reusable skills for this agent. Return ONLY valid JSON matching: {\"memories\":[{\"title\":\"...\",\"content\":\"...\",\"tags\":[\"...\"],\"importance\":0.9,\"source_ids\":[3,4]}]}. Preserve provenance via source_ids.";
+        let system = "You are MemOS L2->L3 World Model & Skill Crystallizer. Synthesize L2 policies into compressed L3 world models, environmental invariants, and crystallized reusable skills for this agent. Return ONLY valid JSON matching: {\"memories\":[{\"title\":\"...\",\"content\":\"...\",\"tags\":[\"...\"],\"importance\":0.9,\"source_ids\":[3,4]}]}. Cite all supplied IDs across the results. Use only the supplied IDs.";
         let payload = policies
             .iter()
             .map(|m| {
@@ -461,55 +388,39 @@ impl LlmClient {
         }))
         .unwrap_or_default();
         let raw = self.chat_completion(cfg, system, &user, None).await?;
-        let cleaned = strip_code_fences(&raw);
-        let parsed: Value = serde_json::from_str(cleaned)
-            .or_else(|_| {
-                let start = cleaned.find('{').unwrap_or(0);
-                let end = cleaned.rfind('}').map_or(cleaned.len(), |i| i + 1);
-                serde_json::from_str(&cleaned[start..end])
-            })
-            .map_err(|e| MemoryError::External(format!("Failed to parse dedup judge JSON: {e}")))?;
-
-        let valid_ids: Vec<i64> = candidates.iter().map(|(m, _)| m.id).collect();
-        let action = parsed["action"]
-            .as_str()
-            .unwrap_or("NEW")
-            .trim()
-            .to_ascii_uppercase();
-        let existing_id = parsed["existing_id"]
-            .as_i64()
-            .filter(|id| valid_ids.contains(id));
-
-        match (action.as_str(), existing_id) {
-            ("DUPLICATE", Some(id)) => Ok(DedupDecision::Duplicate { existing_id: id }),
-            ("UPDATE", Some(id)) => {
-                let merged_content = parsed["merged_content"]
-                    .as_str()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or(incoming_content)
-                    .to_owned();
-                let merged_title = parsed["merged_title"]
-                    .as_str()
-                    .map(str::trim)
-                    .unwrap_or(incoming_title)
-                    .to_owned();
-                let merged_tags = parsed["merged_tags"]
-                    .as_array()
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(|v| v.as_str().map(str::to_owned))
-                            .collect()
-                    })
-                    .unwrap_or_else(|| incoming_tags.to_vec());
-                Ok(DedupDecision::Update {
-                    existing_id: id,
-                    merged_title,
-                    merged_content,
-                    merged_tags,
-                })
-            }
-            _ => Ok(DedupDecision::New),
+        #[derive(Deserialize)]
+        struct Judgment {
+            action: String,
+            existing_id: Option<i64>,
+            merged_title: Option<String>,
+            merged_content: Option<String>,
+            merged_tags: Option<Vec<String>>,
+        }
+        let invalid = || business_error("dedup judge");
+        let verdict: Judgment =
+            serde_json::from_str(strip_code_fences(&raw)).map_err(|_| invalid())?;
+        let id = verdict
+            .existing_id
+            .filter(|id| candidates.iter().any(|(m, _)| m.id == *id));
+        match verdict.action.trim().to_ascii_uppercase().as_str() {
+            "NEW" => Ok(DedupDecision::New),
+            "DUPLICATE" => Ok(DedupDecision::Duplicate {
+                existing_id: id.ok_or_else(invalid)?,
+            }),
+            "UPDATE" => Ok(DedupDecision::Update {
+                existing_id: id.ok_or_else(invalid)?,
+                merged_content: verdict
+                    .merged_content
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or_else(invalid)?,
+                merged_title: verdict
+                    .merged_title
+                    .unwrap_or_else(|| incoming_title.to_owned()),
+                merged_tags: verdict
+                    .merged_tags
+                    .unwrap_or_else(|| incoming_tags.to_owned()),
+            }),
+            _ => Err(invalid()),
         }
     }
 
@@ -563,18 +474,23 @@ impl LlmClient {
             serde_json::to_string_pretty(&payload).unwrap_or_default()
         );
         let raw = self.chat_completion(cfg, system, &user, None).await?;
-        let cleaned = strip_code_fences(&raw);
-        let parsed: TaskSummaryDraft = serde_json::from_str(cleaned)
-            .or_else(|_| {
-                let start = cleaned.find('{').unwrap_or(0);
-                let end = cleaned.rfind('}').map_or(cleaned.len(), |i| i + 1);
-                serde_json::from_str(&cleaned[start..end])
-            })
-            .map_err(|e| {
-                MemoryError::External(format!("Failed to parse task summary JSON: {e}"))
-            })?;
-        Ok(parsed)
+        parse_summary(&raw)
     }
+}
+
+fn business_error(kind: &str) -> MemoryError {
+    MemoryError::External(format!(
+        "Invalid {kind} JSON or missing fields. Check the selected model."
+    ))
+}
+
+fn parse_summary(raw: &str) -> MemoryResult<TaskSummaryDraft> {
+    let draft: TaskSummaryDraft =
+        serde_json::from_str(strip_code_fences(raw)).map_err(|_| business_error("task summary"))?;
+    if draft.title.trim().is_empty() || draft.summary.trim().is_empty() {
+        return Err(business_error("task summary"));
+    }
+    Ok(draft)
 }
 
 fn strip_code_fences(raw: &str) -> &str {
@@ -601,31 +517,24 @@ fn parse_distilled_memories(
         memories: Vec<DistilledMemory>,
     }
 
-    let mut list = if let Ok(wrapper) = serde_json::from_str::<Wrapper>(cleaned) {
-        wrapper.memories
-    } else if let Ok(items) = serde_json::from_str::<Vec<DistilledMemory>>(cleaned) {
-        items
-    } else if let (Some(start), Some(end)) = (cleaned.find('{'), cleaned.rfind('}')) {
-        let slice = &cleaned[start..=end];
-        serde_json::from_str::<Wrapper>(slice)
-            .map(|w| w.memories)
-            .map_err(|err| {
-                MemoryError::External(format!("Failed to parse distilled memory JSON: {err}"))
-            })?
-    } else {
-        return Err(MemoryError::External(
-            "LLM did not return valid distilled memory JSON".into(),
-        ));
-    };
-
-    for item in &mut list {
-        item.importance = item.importance.clamp(0.0, 1.0);
-        item.source_ids.retain(|id| valid_ids.contains(id));
-        if item.source_ids.is_empty() {
-            item.source_ids = valid_ids.clone();
-        }
+    let list = serde_json::from_str::<Wrapper>(cleaned)
+        .map(|w| w.memories)
+        .or_else(|_| serde_json::from_str::<Vec<DistilledMemory>>(cleaned))
+        .map_err(|_| business_error("distilled memory"))?;
+    if list.is_empty()
+        || list.iter().any(|item| {
+            item.title.trim().is_empty()
+                || item.content.trim().is_empty()
+                || !(0.0..=1.0).contains(&item.importance)
+                || item.source_ids.is_empty()
+                || item.source_ids.iter().any(|id| !valid_ids.contains(id))
+        })
+        || !valid_ids
+            .iter()
+            .all(|id| list.iter().any(|item| item.source_ids.contains(id)))
+    {
+        return Err(business_error("distilled memory or source coverage"));
     }
-    list.retain(|m| !m.content.trim().is_empty());
     Ok(list)
 }
 
@@ -641,32 +550,25 @@ fn parse_crystallized_skills(
         skills: Vec<CrystallizedSkillDraft>,
     }
 
-    let mut list = if let Ok(wrapper) = serde_json::from_str::<Wrapper>(cleaned) {
-        wrapper.skills
-    } else if let Ok(items) = serde_json::from_str::<Vec<CrystallizedSkillDraft>>(cleaned) {
-        items
-    } else if let (Some(start), Some(end)) = (cleaned.find('{'), cleaned.rfind('}')) {
-        serde_json::from_str::<Wrapper>(&cleaned[start..=end])
-            .map(|w| w.skills)
-            .map_err(|err| {
-                MemoryError::External(format!("Failed to parse crystallized skills JSON: {err}"))
-            })?
-    } else {
-        return Err(MemoryError::External(
-            "LLM did not return valid crystallized skills JSON".into(),
-        ));
-    };
-
-    for s in &mut list {
-        s.quality_score = s.quality_score.clamp(0.0, 1.0);
-        if s.slug.trim().is_empty() {
-            s.slug = s.name.clone();
+    let mut list = serde_json::from_str::<Wrapper>(cleaned)
+        .map(|w| w.skills)
+        .or_else(|_| serde_json::from_str::<Vec<CrystallizedSkillDraft>>(cleaned))
+        .map_err(|_| business_error("crystallized skills"))?;
+    for skill in &mut list {
+        if skill.name.trim().is_empty()
+            || skill.description.trim().is_empty()
+            || !(0.0..=1.0).contains(&skill.quality_score)
+            || skill.source_memory_ids.is_empty()
+            || skill
+                .source_memory_ids
+                .iter()
+                .any(|id| !valid_ids.contains(id))
+        {
+            return Err(business_error("skill or source reference"));
         }
-        s.source_memory_ids.retain(|id| valid_ids.contains(id));
-        if s.source_memory_ids.is_empty() {
-            s.source_memory_ids = valid_ids.clone();
+        if skill.slug.trim().is_empty() {
+            skill.slug = skill.name.clone();
         }
     }
-    list.retain(|s| !s.name.trim().is_empty() && !s.description.trim().is_empty());
     Ok(list)
 }

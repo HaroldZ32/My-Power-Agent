@@ -87,6 +87,31 @@ tests saved enabled services. `mpa memory status` shows actual work usage.
 A passing sample neither enables a service nor indexes any stored text.
 See [embedding maintenance](#embedding-maintenance) before changing models.
 
+### LLM protocols
+
+Look for `llm_protocols_v1` in `config.capabilities`. Select **LLM Protocol**
+with Enter and check the full operation URL shown next to it. Changing
+protocol clears extra parameters and resets the output field. Verify the
+model again. The OpenAI preset selects Responses, Anthropic selects Messages,
+and compatible gateways start with Chat and the legacy output field.
+
+| `llm.protocol` | POST suffix | `llm.output_policy` | Authentication |
+| --- | --- | --- | --- |
+| `chat_completions` | `/chat/completions` | `max_completion_tokens` or `max_tokens` | Bearer |
+| `responses` | `/responses` | `max_output_tokens` | Bearer |
+| `anthropic_messages` | `/messages` | `max_tokens` | `x-api-key` and `anthropic-version: 2023-06-01` |
+
+Unversioned Chat configurations keep the previous temperature and output
+behavior. When specifying a protocol in a PUT or a draft, include the
+desired output field and `send_temperature` to preserve any overrides.
+Explicit protocols default to the first field above and omit temperature.
+A legacy client cannot update a non-legacy LLM configuration.
+The Responses adapter sends a self-contained input with `store: false`.
+All three adapters reject refusals, truncated generations and missing
+final text. A failed deduplication check stores the new item separately
+and returns `dedup_warning`. Invalid source references cannot consolidate
+the original records.
+
 The LLM output setting `llm.max_tokens` applies to probes, feedback,
 deduplication and memory generation. Set at least 64 tokens and stay within
 the provider's output limit. This setting is separate from the input context
@@ -98,7 +123,7 @@ includes the requested output limit, recognized finish reasons and numeric
 token counts when available.
 
 Each service accepts a base URL or its full operation URL. Discovery removes
-the matching `/chat/completions`, `/embeddings` or `/rerank` suffix and appends
+the matching LLM operation, `/embeddings` or `/rerank` suffix and appends
 `/models`. For example, `https://example.org/team/v1/rerank` in the rerank
 slot uses `https://example.org/team/v1/models` for discovery. The gateway
 prefix stays intact.
@@ -112,7 +137,7 @@ The compact object can contain up to 8192 bytes. Core fields such as
 are reserved. Keep credentials in the API key field.
 
 Omit the object to keep the saved settings for the same provider, address
-and model. Changing any of these resets the object unless you supply a new
+protocol and model. Changing any of these resets the object unless you supply a new
 one. Use `{}` to clear it, or press `x` on the TUI field and `s` to save.
 The private configuration stores the object. The admin read API reports
 only `llm.extra_body_set`, and portable backups exclude the object.
