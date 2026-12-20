@@ -197,6 +197,6 @@ mpa_project conversation '{"action":"pair","project":"app","label":"personal","p
 
 ## 记忆与检索模型
 
-在配置页打开「记忆与检索」，或运行 `mpa memory`。选中 LLM、Embedding 或 Rerank 的任一配置项，先填地址，再填该服务的密钥。按 `a` 切换本次自动发现，`d` 刷新，`/` 搜索。未提供列表时可在模型栏按 Enter 手填。按 `T` 单测当前项，`t` 测试所有已启用草稿。样例可能计费。Esc 取消等待，`r` 重载，`s` 保存，`q` 返回。
+在配置页打开「记忆与检索」，或运行 `mpa memory`。选中 LLM、Embedding 或 Rerank 的任一配置项，先填地址，再填该服务的密钥。按 `a` 切换本次自动发现，`d` 刷新，`/` 搜索。模型栏按 Enter 打开候选列表。需要手填时在表单中按 `e`，或在列表中按 Ctrl+E。LLM 可按 `Q` 快速测试，按 `B` 采用自动预算。按 `T` 用当前配置单测所选服务，`t` 测试所有已启用草稿。样例可能计费。Esc 取消等待，`r` 重载，`s` 保存，`q` 返回。
 
 发现候选、通过样例、启用服务和实际用于工单是四个独立状态。试调不会发送记忆或工程资料。用 `mpa memory status` 核对生产调用计数。切换向量配置后旧记录仍可按关键词查找，重建要另行预览和确认。详见[记忆管理接口](memory-api.md#discover-and-test-before-saving)。

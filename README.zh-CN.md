@@ -233,15 +233,17 @@ mpa init --snapshot-store my-app ~/projects/my-app --confirm <预览摘要>
 | PgUp / PgDn | 滚动长详情和回执 |
 | Ctrl+R / Ctrl+C | 刷新或重连 / 退出。浏览时也可按 R 刷新、L 切换语言、Q 退出 |
 
-打开即可输入，普通字母直接写进草稿。选 /private 在本机记录，/chat 共享原话，/ask 请模型回答。输入「登录做到哪了？」查看[进度和行动预览](docs/secretary.zh-CN.md)。先核对范围，再按 Y 确认。草稿与输入历史只保留在本次终端会话中。
+打开即可输入，普通字母直接写进草稿。选 /private 在本机记录，/chat 共享原话，/ask 请模型回答。输入「登录做到哪了？」查看[进度和行动预览](docs/secretary.zh-CN.md)。先核对范围，再按 Y 确认。未提交的输入与输入历史仅在本次终端会话中保留。
 
-完成[存储升级](docs/storage-preflight.zh-CN.md)后，可使用 0.2.1 新增的以下入口。
+第一次交办可按[三句话示例](docs/secretary.zh-CN.md#从三句话开始)操作。输入 `/new` 接入项目，`/drafts` 接续已保存的草稿，`/staff` 选人。用 `/run` 单独核准一个目标的调用次数、期限与范围。`/delegate` 可另行授权总经理补员。两项授权默认关闭。
+
+从旧版本升级请先完成[存储检查](docs/storage-preflight.zh-CN.md)。
 
 - 在「配置 → 实例与批量配置」[多选席位并预览变更](docs/workflows.md#模型实例和团队批次)。忙碌成员等当前 Run 收尾后切换。常驻成员与服务角色分别确认。
-- 在「配置 → 记忆与检索」[查找和试调模型](docs/memory-api.md#discover-and-test-before-saving)。按 `d` 查列表或手填模型 ID，`T` 单测当前服务，`s` 保存。试调可能产生费用。
+- 在「配置 → 记忆与检索」[查找和试调模型](docs/memory-api.md#discover-and-test-before-saving)。模型栏按 Enter 选模型，`d` 刷新，`e` 手填。LLM 可按 `Q` 快速测试。`T` 用当前配置单测所选服务，`s` 保存。试调可能产生费用。
 - 在「对话 → 工单和证据」选中目标[发起需求会议](docs/meetings.zh-CN.md)。通过「需求会议」或具有相应权限的配对设备跟进讨论和决定。
 
-- **在面板里交办第一项任务**：按 `Ctrl+P` →「添加项目」→ 按 `/` 跳到「团队」选定已登录客户端 → 按 `/` 跳到「工单和证据」→「添加任务」→ 核对队列后选择「开启自动执行」并按 `Y`。
+- **启用整个项目的自动执行**。按 `Ctrl+P` →「添加项目」→ 按 `/` 跳到「团队」选定已登录客户端 → 按 `/` 跳到「工单和证据」→「添加任务」→ 核对队列后选择「开启自动执行」并按 `Y`。
 - **核对交付**：快照项目出现交付单时，按 `/` 选择「交付与回执」，核对版本、目标与动作后按 `Y` 确认。网页办理需[单独授予交付权限](docs/conversation.zh-CN.md#核对交付)。
 - **配置与语言**：「配置」页可为秘书和总经理分别指定宿主与模型、打开记忆设置、授权项目直办或配对设备。查看历史记录无需模型宿主。语言默认跟随系统，也可用 `mpa --lang zh|en` 或 `export MPA_LANG=zh|en` 指定；`mpa --legacy` 可切回旧版面板。
 
@@ -444,7 +446,7 @@ target/release/agent-channel call '{"op":"meeting_summaries","meeting_id":"revie
 | **宿主插件与常驻团队** | [DSH、Codex、AGY 与 Pi 插件指南](docs/harnesses.md) |
 | **MemOS 记忆系统** | [MemOS 通用管理接口文档（`/api/v1`）](docs/memory-api.md) |
 | **升级、备份与换机** | [离线检查和升级旧库](docs/storage-preflight.zh-CN.md) · [本机停写、备份、核验、隔离还原与换机交接](docs/recovery.zh-CN.md) |
-| **M29–M35（规划中）** | [模型选择、秘书工作台与团队调度路线图](docs/roadmap-m29-m35.zh-CN.md) · [实施计划与验收矩阵](docs/plan-m29-m35.zh-CN.md) |
+| **M29–M35** | [模型选择、秘书工作台与团队调度路线图](docs/roadmap-m29-m35.zh-CN.md) · [实施计划与验收矩阵](docs/plan-m29-m35.zh-CN.md) · [联合验收](docs/acceptance-m29-m35.zh-CN.md) |
 | **M26–M28** | [路线图](docs/roadmap-m26-m28.zh-CN.md) · [实施计划](docs/plan-m26-m28.zh-CN.md) · [联合验收](docs/acceptance-m26-m28.zh-CN.md) |
 | **版本记录与路线图** | [v0.2.2 发布与升级说明](docs/releases/v0.2.2.md) · [v0.2.1 发布与升级说明](docs/releases/v0.2.1.md) · [M26–M28 联合验收记录](docs/acceptance-m26-m28.zh-CN.md) · [v0.2.0 发布与升级说明](docs/releases/v0.2.0.md) · [M17–M25 联合验收记录](docs/acceptance-m17-m25.zh-CN.md) · [M10–M16](docs/roadmap-m10-m16.zh-CN.md) · [M17–M25 路线图](docs/roadmap-m17-m25.zh-CN.md) |
 | **工程规范与贡献** | [Agent 工程指南（`AGENT.md`）](AGENT.md) · [GitHub 分支与发布流程](docs/github.md) |

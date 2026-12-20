@@ -230,15 +230,17 @@ Run **`mpa`** (or **`mpa 0`**) in an interactive terminal to open **Conversation
 | PgUp / PgDn | Scroll details and receipts |
 | Ctrl+R / Ctrl+C | Refresh or reconnect / quit. In browse mode R, L and Q refresh, change language and quit |
 
-Start typing directly. Plain letters are part of your message. Choose /private for a local note, /chat to share a message or /ask for a model reply. Type status or open /tasks for progress and evidence. The project queue review shows how many other orders could start. Review the scope before confirming with Y. Drafts and input history stay in this terminal session.
+Start typing directly. Plain letters are part of your message. Choose /private for a local note, /chat to share a message or /ask for a model reply. Type status or open /tasks for progress and evidence. The project queue review shows how many other orders could start. Review the scope before confirming with Y. Unsent input and typing history stay in this terminal session.
 
-Version 0.2.1 adds these controls after the [storage upgrade](docs/storage-preflight.zh-CN.md).
+For your [first project](docs/secretary.zh-CN.md#从三句话开始), type `/new` to review a directory, `/drafts` to resume a saved intake or `/staff` to choose a team. Use `/run` to approve a single goal with a call limit, deadline and scope. Use `/delegate` to let the manager fill staffing requests under a separate approval. Both grants are off by default.
+
+When upgrading, run the [storage checks](docs/storage-preflight.zh-CN.md) first.
 
 - **Settings → Profiles and batch changes** lets you [select seats and preview a model change](docs/workflows.md#模型实例和团队批次). A busy seat switches after its current Run finishes. Resident hosts and service roles have separate confirmations.
-- **Settings → Memory and search** lets you [discover and test a draft](docs/memory-api.md#discover-and-test-before-saving). Use `d` to list models or type an ID, `T` to test the selected service and `s` to save. Tests can incur charges.
+- **Settings → Memory and search** lets you [discover and test a draft](docs/memory-api.md#discover-and-test-before-saving). Press Enter on a model field to pick an ID, `d` to refresh or `e` to enter it manually. Use `Q` for a quick LLM test, `T` to test the selected service with its current settings and `s` to save. Tests can incur charges.
 - **Conversation → Tasks and evidence** lets you [start a requirement meeting](docs/meetings.zh-CN.md) from a goal. Follow progress and decide in **Requirement meetings** or on a paired device with the corresponding permissions.
 
-- **Add a task from the TUI**: Press `Ctrl+P` → **Add project** → press `/` → **Team** to assign your AI client → press `/` → **Tasks and evidence** → **New task** → review the queue → **Enable auto-run** (`Y`).
+- **Enable auto-run for the full project queue** by pressing `Ctrl+P` → **Add project** → press `/` → **Team** to assign your AI client → press `/` → **Tasks and evidence** → **New task** → review the queue → **Enable auto-run** (`Y`).
 - **Review deliveries**: For snapshot projects, press `/` → **Deliveries and receipts**, inspect the version, destination, and actions, then press `Y`. Browser approvals require [explicit delivery permissions](docs/conversation.zh-CN.md#核对交付).
 - **Settings & Language**: Pick Secretary/Manager hosts and models, open memory settings, or pair devices. Defaults to Simplified Chinese for Chinese locales and English otherwise; override with `mpa --lang en|zh` or `MPA_LANG=en|zh`. Use `mpa --legacy` to open the classic console.
 
@@ -370,7 +372,7 @@ See the [full static channel & Meeting protocol specification](README.zh-CN.md#�
 | **Harnesses & Plugins** | [DSH, Codex, AGY & Pi plugins and resident teams](docs/harnesses.md) |
 | **MemOS Memory Engine** | [MemOS Universal Management API (`/api/v1`)](docs/memory-api.md) |
 | **Upgrades, Backups & Handover** | [Offline storage preflight & upgrade](docs/storage-preflight.zh-CN.md) · [Offline backup, restore & handover](docs/recovery.zh-CN.md) |
-| **M29–M35 (planned)** | [Model selection, secretary workspace and staffing roadmap](docs/roadmap-m29-m35.zh-CN.md) · [Implementation plan and acceptance criteria](docs/plan-m29-m35.zh-CN.md) |
+| **M29–M35** | [Model selection, secretary workspace and staffing roadmap](docs/roadmap-m29-m35.zh-CN.md) · [Implementation plan and acceptance criteria](docs/plan-m29-m35.zh-CN.md) · [Acceptance report](docs/acceptance-m29-m35.zh-CN.md) |
 | **M26–M28** | [Roadmap](docs/roadmap-m26-m28.zh-CN.md) · [Plan](docs/plan-m26-m28.zh-CN.md) · [Acceptance report](docs/acceptance-m26-m28.zh-CN.md) |
 | **Releases & Verification** | [v0.2.2 release notes](docs/releases/v0.2.2.md) · [v0.2.1 release notes](docs/releases/v0.2.1.md) · [M26–M28 acceptance report](docs/acceptance-m26-m28.zh-CN.md) · [v0.2.0 release notes](docs/releases/v0.2.0.md) · [M17–M25 acceptance report](docs/acceptance-m17-m25.zh-CN.md) · [M17–M25 roadmap](docs/roadmap-m17-m25.zh-CN.md) |
 | **Engineering & Contributing** | [Repository manual (`AGENT.md`)](AGENT.md) · [GitHub branch & release workflow](docs/github.md) |
