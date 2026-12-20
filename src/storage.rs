@@ -253,6 +253,7 @@ impl Report {
                 "director_entries",
                 "SELECT count(*) FROM director_entries WHERE status='pending'",
             ),
+            ("staffing_steps", "staffing_steps", "SELECT count(*) FROM staffing_steps"),
             ("person_profiles", "person_profiles", "SELECT count(*) FROM person_profiles"),
             (
                 "unfinished_runs",

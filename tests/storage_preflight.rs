@@ -1603,3 +1603,26 @@ fn display_names_migrate_atomically_with_a_distinct_secretary_identity() {
     f.report("storage-migrate");
     assert_eq!(people, names());
 }
+
+#[test]
+fn staffing_ledger_migration_resumes_at_the_previous_writer_without_partial_receipts() {
+    let f = Fixture::new();
+    f.report("storage-migrate");
+    let db = Connection::open(&f.mailbox).unwrap();
+    previous_writer(&db, 31);
+    db.execute_batch("CREATE TRIGGER crash BEFORE UPDATE OF min_writer ON mpa_format WHEN new.min_writer=32 BEGIN SELECT RAISE(ABORT,'interrupted'); END;").unwrap();
+    drop(db);
+    assert!(!f.run("storage-migrate").status.success());
+    let db = Connection::open(&f.mailbox).unwrap();
+    assert!(db.prepare("SELECT * FROM staffing_steps").is_err());
+    db.execute("DROP TRIGGER crash", []).unwrap();
+    drop(db);
+    f.report("storage-migrate");
+    let db = Connection::open(&f.mailbox).unwrap();
+    assert_eq!(
+        db.query_row("SELECT COUNT(*) FROM staffing_steps", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+}
