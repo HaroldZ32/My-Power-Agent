@@ -315,8 +315,8 @@ impl App {
             Op::Memory,
             tr("Memory and search", "记忆与检索"),
             tr(
-                "Configure memory and embedding models. Press Q in the memory tool to return.",
-                "配置记忆、向量和检索模型。在独立记忆工具按 Q 返回。",
+                "LLM · Embedding · Rerank. d lists models, T tests one, t tests enabled drafts. q returns.",
+                "LLM、Embedding、Rerank。按 d 查模型，T 单测，t 测已启用草稿，q 返回。",
             ),
         ));
         rows.push(Row::action(

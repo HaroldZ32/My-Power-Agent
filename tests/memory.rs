@@ -1310,3 +1310,6 @@ async fn secretary_keeps_offline_notes_and_due_work_across_a_crash() {
 
 #[path = "memory/embedding_space.rs"]
 mod embedding_space;
+
+#[path = "memory/model_probes.rs"]
+mod model_probes;
