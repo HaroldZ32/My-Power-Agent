@@ -314,16 +314,16 @@ impl App {
             panel.draw(f);
             return;
         }
+        if let Some(panel) = &self.models {
+            panel.draw(f);
+            return;
+        }
         if let Some(panel) = &self.staffing {
             panel.draw(f);
             return;
         }
         if let Some(panel) = &self.intake {
             panel.draw(f, &self.notice);
-            return;
-        }
-        if let Some(panel) = &self.models {
-            panel.draw(f);
             return;
         }
         if self.conference.is_some() {

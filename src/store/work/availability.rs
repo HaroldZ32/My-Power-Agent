@@ -78,7 +78,7 @@ fn pending(db: &Connection, loads: &mut Loads) -> Result<()> {
 
 /// Evidence belongs to the exact harness, profile revision and selected model.
 /// An installed binary or a host default is not proof of a usable account.
-struct Evidence<'a> {
+pub(super) struct Evidence<'a> {
     installed: Option<&'a [&'a str]>,
     profiles: BTreeMap<(String, i64), models::Profile>,
     latest: BTreeMap<String, i64>,
@@ -88,7 +88,7 @@ struct Evidence<'a> {
 }
 
 impl<'a> Evidence<'a> {
-    fn load(db: &'a Connection, installed: Option<&'a [&'a str]>) -> Result<Self> {
+    pub(super) fn load(db: &'a Connection, installed: Option<&'a [&'a str]>) -> Result<Self> {
         let mut profiles = BTreeMap::new();
         let mut latest = BTreeMap::new();
         let mut st = db.prepare("SELECT body FROM model_profiles ORDER BY id,revision")?;
@@ -107,6 +107,7 @@ impl<'a> Evidence<'a> {
                'profile_id',e.claim->>'profile_id','profile_revision',e.claim->>'profile_revision')
              FROM last JOIN work_runs w ON w.rowid=last.n
              JOIN project_instances i ON w.project=i.project JOIN run_environments e ON e.run=w.id
+             JOIN person_profiles p ON p.agent=w.owner AND p.identity=e.claim->>'owner_identity'
              WHERE e.claim->>'instance'=i.uid
              UNION ALL SELECT scope,owner,body FROM role_observations",
         )?;
@@ -124,6 +125,12 @@ impl<'a> Evidence<'a> {
         })
     }
 
+    pub(super) fn current_profiles(&self) -> impl Iterator<Item = &models::Profile> {
+        self.profiles.iter().filter_map(|((id, rev), p)| {
+            (!p.deleted && self.latest.get(id) == Some(rev)).then_some(p)
+        })
+    }
+
     fn source_present(&mut self, source: &SourceRef) -> bool {
         *self
             .sources
@@ -134,7 +141,7 @@ impl<'a> Evidence<'a> {
             })
     }
 
-    fn error(&mut self, seat: &Seat, snapshot: bool) -> Option<&'static str> {
+    pub(super) fn error(&mut self, seat: &Seat, snapshot: bool) -> Option<&'static str> {
         if snapshot && !seat.snapshot_allowed() {
             return Some("agy_snapshot_requires_gemini");
         }
