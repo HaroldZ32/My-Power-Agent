@@ -498,6 +498,10 @@ fn independent_holds_survive_an_inflight_goal_a_manual_queue_and_multiple_meetin
     );
     let cancelled = op(&mut s, &other, json!({"action":"meeting.cancel"}));
     assert_eq!(cancelled["phase"], "CANCELLED");
+    let pending = get(&mut s, &cancelled)["return_receipt"].clone();
+    assert_eq!(pending["pending"]["reason"], "cancelled_by_user");
+    assert_eq!(pending["targets"][0]["released"], false);
+    assert_eq!(pending["targets"][0]["waiting_on_meeting"], true);
     assert_eq!(
         board(&mut s)["orders"][0]["meeting_waits"],
         json!([other["meeting_id"]])
@@ -1073,6 +1077,11 @@ fn return_receipt_reloads_archive_and_separates_release_eligibility_and_real_pro
     assert!(receipt["source"].is_number());
     assert!(!receipt.to_string().contains("xyz"));
     assert!(receipt["pending"].is_null());
+    let cards = op(&mut s, &m, json!({"action":"meeting.list"}));
+    assert_eq!(
+        cards["items"][0]["return_receipt"]["source"],
+        receipt["source"]
+    );
     let target = &receipt["targets"][0];
     assert_eq!(target["id"], spec["goal"]);
     assert_eq!(target["released"], true);

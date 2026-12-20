@@ -2,6 +2,22 @@
 //! the explicit excerpt crosses into engineering context in archive::close.
 use super::*;
 
+pub(super) struct Status {
+    activity: secretary::Activity,
+    maintenance: bool,
+    migrating: bool,
+}
+
+impl Status {
+    pub(super) fn load(db: &Connection, project: &str) -> Result<Self> {
+        Ok(Self {
+            activity: secretary::Activity::current(db, project)?,
+            maintenance: crate::storage::maintenance::blocked(db)?,
+            migrating: migration_pending(db, project)?,
+        })
+    }
+}
+
 impl Meeting {
     pub(super) fn return_receipt(
         &self,
@@ -9,11 +25,23 @@ impl Meeting {
         b: &Board,
         p: &ProjectRecord,
     ) -> Result<Value> {
-        let activity = secretary::Activity::current(db, &self.project)?;
-        let maintenance = crate::storage::maintenance::blocked(db)?;
-        let migrating = migration_pending(db, &self.project)?;
-        let mut targets = Vec::with_capacity(self.targets.len());
+        let status = Status::load(db, &self.project)?;
+        self.receipt(db, b, p, &status, false)
+    }
+
+    pub(super) fn receipt(
+        &self,
+        db: &Connection,
+        b: &Board,
+        p: &ProjectRecord,
+        status: &Status,
+        compact: bool,
+    ) -> Result<Value> {
+        let mut targets = Vec::new();
         for (id, input) in &self.targets {
+            if compact && *id != self.goal {
+                continue;
+            }
             let Some(o) = b.orders.iter().find(|o| o.id == *id) else {
                 targets.push(json!({"id":id,"phase":"unavailable","claimable":false}));
                 continue;
@@ -25,23 +53,31 @@ impl Meeting {
                 b.blockers(o, p)
             };
             if o.state == "READY" {
-                if maintenance {
+                if status.maintenance {
                     blockers.push("maintenance".into());
                 }
-                if migrating {
+                if status.migrating {
                     blockers.push("migration_paused".into());
                 }
             }
-            let (phase, next) = activity.phase(b, o, &mut blockers);
+            let (phase, next) = status.activity.phase(b, o, &mut blockers);
+            let remaining = if compact {
+                blockers.len().saturating_sub(4)
+            } else {
+                0
+            };
+            if compact {
+                blockers.truncate(4);
+            }
             targets.push(
-                json!({"id":id,"requirement_revision":input["revision"],"owner":o.owner,
+                json!({"id":id,"more_blockers":remaining,"requirement_revision":input["revision"],"owner":o.owner,
                 "released":self.minutes.is_some() && !o.meeting_waits.contains(&self.id),
                 "waiting_on_meeting":o.meeting_waits.contains(&self.id),
                 "phase":phase,"claimable":next=="claim","next":next,"blockers":blockers}),
             );
         }
         let mut receipt = json!({"instance":self.instance,"meeting_id":self.id,"goal":self.goal,
-            "phase":self.phase,"round":self.round,"minutes":self.minutes,"targets":targets});
+            "phase":self.phase,"round":self.round,"minutes":self.minutes,"targets":targets,"affected":self.targets.len()});
         if let Some(revision) = self.minutes {
             let (raw,seq):(String,i64)=db.query_row(
                 "SELECT m.excerpt,e.seq FROM meeting_minutes m JOIN meeting_events e

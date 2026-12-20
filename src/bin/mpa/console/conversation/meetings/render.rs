@@ -82,6 +82,100 @@ fn options(out: &mut String, opts: &Value) {
     }
 }
 
+fn target_status(t: &Value) -> String {
+    let phase = if t["claimable"] == true {
+        tr("Eligible to start", "可领取")
+    } else {
+        match text(&t["phase"]) {
+            "queued" => tr("Queued", "已排队"),
+            "starting" => tr("Starting", "正在启动"),
+            "running" => tr("Running", "执行中"),
+            "finishing" => tr("Finishing", "正在收尾"),
+            "waiting" => tr("Waiting", "等待中"),
+            "user_review" => tr("Review due", "待验收"),
+            "leader_review" => tr("Leader review", "待 Leader 复核"),
+            "draft" => tr("Draft", "草稿"),
+            "accepted" => tr("Accepted", "已验收"),
+            "failed" => tr("Failed", "失败"),
+            "cancelled" => tr("Cancelled", "已取消"),
+            _ => tr("Refresh to check", "刷新核对"),
+        }
+    };
+    let mut parts = vec![phase];
+    if t["released"] == true {
+        parts.push(tr("Meeting hold released", "已解除本会等待"));
+    }
+    for b in items(&t["blockers"]) {
+        parts.push(match text(b) {
+            "automatic_off" => tr("Automatic off", "自动执行关闭"),
+            "executor_off" => tr("Executor off", "执行器关闭"),
+            "manual" => tr("Manual hold", "人工暂停"),
+            "approval" => tr("Awaiting approval", "等待审批"),
+            "owner_busy" => tr("Owner busy", "负责人忙碌"),
+            "project_paused" => tr("Project paused", "项目暂停"),
+            code => code,
+        });
+    }
+    let mut label = parts.join(" · ");
+    if let Some(n) = t["more_blockers"].as_u64().filter(|n| *n > 0) {
+        let _ = write!(label, " · +{n}");
+    }
+    label
+}
+
+pub(super) fn return_line(m: &Value) -> String {
+    let receipt = &m["return_receipt"];
+    if receipt["minutes"].is_number() {
+        let t = items(&receipt["targets"])
+            .iter()
+            .find(|v| v["id"] == receipt["goal"]);
+        if let Some(t) = t {
+            return format!("{} · {}", target_status(t), text(&receipt["goal"]));
+        }
+    }
+    format!("{} · {} · {}", stage(m), next(m), text(&m["goal"]))
+}
+
+fn return_text(r: &Value) -> String {
+    let mut out = String::new();
+    if let Some(rev) = r["minutes"].as_i64() {
+        let _ = writeln!(
+            out,
+            "{} v{rev} · #{} · {} @{}\n{}\n{} · {}",
+            tr("Archived", "已归档"),
+            r["source"],
+            tr("Decided by", "决定人"),
+            text(&r["decided_by"]),
+            text(&r["conclusion"]),
+            tr("Conditions", "实施条件"),
+            text(&r["conditions"])
+        );
+        if let Some(seq) = r["decision_source"].as_i64() {
+            let _ = writeln!(out, "{} #{seq}", tr("Decision", "决定来源"));
+        }
+    } else if r["pending"].is_object() {
+        let _ = writeln!(
+            out,
+            "{} · {}",
+            tr("Unresolved", "未决事项"),
+            text(&r["pending"]["question"])
+        );
+    }
+    for t in items(&r["targets"]) {
+        let _ = writeln!(out, "{} · {}", text(&t["id"]), target_status(t));
+    }
+    let n = r["affected"].as_u64().unwrap_or_default();
+    if n > items(&r["targets"]).len() as u64 {
+        let _ = writeln!(
+            out,
+            "{} {n} · {}",
+            tr("Affected", "受影响工单"),
+            tr("Inspect for details", "进度与汇总查看详情")
+        );
+    }
+    out
+}
+
 pub(super) fn card(m: &Value) -> String {
     let q = &m["question"];
     let mut out = format!(
@@ -91,6 +185,9 @@ pub(super) fn card(m: &Value) -> String {
         tr("Next", "下一步"),
         next(m)
     );
+    if m["return_receipt"].is_object() {
+        out.push_str(&return_text(&m["return_receipt"]));
+    }
     if !ended(m) {
         let _ = writeln!(
             out,
@@ -471,6 +568,7 @@ pub(in crate::console::conversation) fn message(m: &Value) -> Row {
     let event = match text(&b["event"]) {
         "invitation" => tr("Meeting invitation", "会议邀请"),
         "decision" => tr("Decision receipt", "决定回执"),
+        "closed" => tr("Meeting receipt", "会议回执"),
         "user" => tr("User contribution", "用户发言"),
         "deferred" => tr("Deferred", "暂缓决定"),
         "unresolved" => tr("Unresolved", "仍待解决"),
@@ -490,7 +588,18 @@ pub(in crate::console::conversation) fn message(m: &Value) -> Row {
     shared(
         &format!("{event} · {}", short(body)),
         &format!("{} #{}", text(&m["project"]), m["message_id"]),
-        format!("{body}\n\n{b:#}"),
+        if data["return_receipt"].is_object() {
+            format!(
+                "{}\n{}",
+                tr(
+                    "At archive · reopen for current status",
+                    "归档时状态 · 进入会议查看最新进度"
+                ),
+                return_text(&data["return_receipt"])
+            )
+        } else {
+            format!("{body}\n\n{b:#}")
+        },
         format!("message:{}", m["message_id"]),
         vec![Action::Meeting(Locate), Action::Inspect],
     )
@@ -514,4 +623,27 @@ fn meeting_summary_and_timeline_keep_author_role_evidence_and_open_issues_visibl
     for label in ["retry", "choice", "deadline", "claim", "missing_host"] {
         assert!(body.contains(label), "{body}");
     }
+}
+
+#[test]
+fn archived_status_retains_the_source_and_separates_release_from_eligibility() {
+    let mut r = json!({"goal":"WO-main","phase":"CLOSED","minutes":3,"source":19,"decided_by":"0",
+        "conditions":"only after tests","conclusion":"use UTC","affected":2,
+        "targets":[{"id":"WO-main","phase":"queued","claimable":false,"released":true,
+        "blockers":["manual","dependency:WO-b"]}]});
+    let status = return_text(&r);
+    for piece in [
+        "#19",
+        "@0",
+        "only after tests",
+        "dependency:WO-b",
+        "WO-main",
+        tr("Manual hold", "人工暂停"),
+    ] {
+        assert!(status.contains(piece), "{status}");
+    }
+    assert!(!status.contains(tr("Eligible to start", "可领取")));
+    r["targets"][0]["blockers"] = json!([]);
+    r["targets"][0]["claimable"] = json!(true);
+    assert!(return_line(&json!({"return_receipt":r})).contains(tr("Eligible to start", "可领取")));
 }
