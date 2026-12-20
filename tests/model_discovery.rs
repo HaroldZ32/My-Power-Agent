@@ -132,6 +132,32 @@ echo '{"models":[{"provider":"custom","id":"choice"}]}'
         .models(json!({"action":"discover","harness":"pi","role":"subagent","scene":"meeting"}))
         .await
         .is_err());
+    let files = root.join("input");
+    fs::create_dir(&files).unwrap();
+    fs::write(files.join("doc"), "snapshot").unwrap();
+    let preview = local
+        .snapshots(json!({"action":"preview_import","project":"sample","location":files}))
+        .await
+        .unwrap();
+    local.snapshots(json!({"action":"import","project":"sample","location":files,"request_id":"discovery-import","digest":preview["digest"]})).await.unwrap();
+    let board = local
+        .work("sample", json!({"action":"list"}))
+        .await
+        .unwrap();
+    assert!(board["project_version"].is_object());
+    for (role, scene, expected) in [
+        ("captain", "resident", "resident"),
+        ("subagent", "resident", "resident"),
+        ("member", "work", "snapshot"),
+    ] {
+        let mut request = json!({"action":"discover","project":"sample","instance":board["instance"],
+            "harness":"pi","role":role,"scene":scene});
+        let response = local.models(request.clone()).await.unwrap();
+        assert_eq!(response["scene"], expected);
+        assert_eq!(response["models"][0]["selection"], "custom/choice");
+        request["instance"] = json!("replaced");
+        assert!(local.models(request).await.is_err());
+    }
     fs::write(&bin, "#!/bin/sh\nexit 1\n").unwrap();
     assert_eq!(local.models(req).await.unwrap()["scope"], "current_only");
     assert_eq!(

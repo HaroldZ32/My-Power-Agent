@@ -254,7 +254,7 @@ DSH 和 Gemini 的单独地址文件只支持 HTTPS 或本机回环 HTTP，无�
 
 ### 本机只读发现
 
-`mpa models` 的 `capabilities` 包含 `models.discover.v1` 时，本机可单独读取候选。
+`mpa models` 的 `capabilities` 包含 `models.discover.v1` 时，本机可单独读取候选。也可进入[实例与批量配置](conversation.zh-CN.md#实例与批量配置)，在登录或实例上按 `d`。服务角色的「指定模型」会定位到该角色的登录，常驻子模型用 `b`。
 
     mpa models '{"action":"discover","harness":"pi","role":"leader","scene":"work"}'
 
@@ -273,3 +273,5 @@ DSH 和 Gemini 的单独地址文件只支持 HTTPS 或本机回环 HTTP，无�
 本机回环验证使用 Codex CLI 0.179.0、DSH 0.2.2-rc.5、Pi 1.10.0 和 AGY 1.6.1（Gemini）。运行 `python3 -B tests/e2e/harness_profiles.py codex`，或将最后一项换为 `dsh`、`pi`、`agy`，可复测双来源并发、认证的 `whoami`、切换、重启和来源丢失。加 `--legacy` 验证原有登录路径。AGY OAuth 使用脚本宿主测试，未登录真实账号。
 
 同一脚本加 `--roles` 可验证常驻 Leader 从原登录切到私有实例、重启后维持登录、离任、秘书与 Manager 分别使用两个来源。测试向本机服务发送工具调用并核对身份、请求模型和会话报告。常驻子模型使用同一来源，切换主模型前也要确认新来源提供该子模型。测试不会修改个人客户端配置。
+
+`python3 -B tests/e2e/model_selection.py` 用真实 Pi 和两个仅连接回环端点的临时来源，演练取消、刷新、实例保存、席位选择、服务角色预览以及一次带身份核对的工单。验证时比对 `claim.requested_model`、`claim.source_ref`、`session.model` 和实际收到请求的端点。宿主未报告时显示未知。明确冲突会中止正文派发。
