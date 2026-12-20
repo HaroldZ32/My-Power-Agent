@@ -575,6 +575,8 @@ async fn meeting_devices_revalidate_read_speech_and_decision_at_commit_and_on_re
         .as_array()
         .unwrap()
         .contains(&json!("meetings.v1")));
+    assert!(old.subscribe_meeting_updates("app", 0).await.is_err());
+    let mut updates = phone.subscribe_meeting_updates("app", 0).await.unwrap();
     let mut sub = phone.subscribe_conversation(Some("app"), 0).await.unwrap();
     let instance = &caps["instance"];
     let mut req = json!({"action":"meeting.preview","goal":goal["id"],"expected_instance":instance,
@@ -586,7 +588,13 @@ async fn meeting_devices_revalidate_read_speech_and_decision_at_commit_and_on_re
     req["request_id"] = json!("open");
     let card = local.work("app", req).await.unwrap();
     let m = &card["meeting_id"];
+    let ping = record(&mut updates).await.unwrap();
+    assert_eq!(ping.kind, "meeting_update");
+    assert_eq!(ping.seq, 0);
+    assert_eq!(ping.payload, json!({}));
     let invitation = record(&mut sub).await.unwrap();
+    assert_eq!(record(&mut updates).await.unwrap().seq, invitation.seq);
+    drop(updates);
     assert_eq!(
         invitation.seq,
         card["question"]["invitation"].as_u64().unwrap()

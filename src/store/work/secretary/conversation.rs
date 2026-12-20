@@ -492,7 +492,7 @@ impl Store {
                     "SELECT EXISTS(SELECT 1 FROM work_boards WHERE project=? AND json_extract(body,'$.enabled')=1)",
                     [project.as_deref()], |r| r.get::<_,bool>(0),
                 )? {
-                    names.push("meetings.v1");
+                    names.extend(["meetings.v1", "meetings.events.v1"]);
                 }
                 if device.is_none() {
                     names.push("director.proposals");

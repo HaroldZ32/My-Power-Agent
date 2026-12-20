@@ -76,6 +76,11 @@ impl App {
         }
         let (pending, history) = self.message_rows();
         rows.extend(pending);
+        let meetings = self.meeting_rows();
+        if !meetings.is_empty() {
+            self.room.sections.push((Section::Meetings, rows.len()));
+            rows.extend(meetings);
+        }
         let mut deliveries = self.delivery_rows();
         let review = Op::Talk(ReviewDelivery(true));
         let actionable = deliveries.partition_point(|r| r.ops.contains(&review));
@@ -101,6 +106,15 @@ impl App {
             .iter()
             .map(|m| {
                 let project = text(&m["project"]);
+                if text(&m["matter_id"]).starts_with("RM-") {
+                    return shared(
+                        &short(text(&m["goal"])),
+                        &format!("{} · {project}", tr("Meeting", "需求会议")),
+                        text(&m["next"]).into(),
+                        format!("matter:{}", text(&m["matter_id"])),
+                        vec![Meeting(Meet::Locate)],
+                    );
+                }
                 let state = match text(&m["state"]) {
                     "waiting_user" => tr("Waiting for you", "等你答复"),
                     "waiting_member" => tr("Waiting for member", "等成员"),
@@ -135,7 +149,7 @@ impl App {
                 ));
             }
             groups.extend([
-                (Section::Orders, self.legacy_rows(Tab::Tasks)),
+                (Section::Orders, self.meeting_order_rows()),
                 (Section::Inbox, self.legacy_rows(Tab::Inbox)),
                 (Section::Team, team),
             ]);
@@ -178,6 +192,10 @@ impl App {
             .collect::<BTreeMap<_, _>>();
         for m in self.room.messages.iter().rev() {
             let kind = text(&m["kind"]);
+            if kind == "meeting" {
+                history.push(meetings::render::message(m));
+                continue;
+            }
             if kind == "delivery" {
                 continue;
             }
@@ -376,9 +394,13 @@ impl App {
                 Access::Work,
                 Access::DeliveryView,
                 Access::DeliveryConfirm,
+                Access::MeetingRead,
+                Access::MeetingSpeak,
+                Access::MeetingDecide,
+                Access::MeetingFull,
             ]
             .into_iter()
-            .filter(|mode| self.room.delivery.allows(*mode))
+            .filter(|mode| self.room.delivery.allows(*mode) && self.room.meetings.allows(*mode))
             .map(Pair)
             .collect(),
         ));
