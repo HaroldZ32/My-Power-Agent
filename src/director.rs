@@ -125,6 +125,16 @@ impl ControlPlaneHandle {
     pub async fn manager_watch(&self, mut stop: watch::Receiver<bool>) {
         let mut events = self.subscribe_events();
         while !*stop.borrow() {
+            // A separate user mandate is required even if watch is on.
+            // Scan once on startup and on work/term changes, never on a timer.
+            tokio::select! {
+                _=stop.changed()=>return,
+                result=self.staff_shortage()=>match result {
+                    Ok(true)=>continue,
+                    Ok(false)=>{},
+                    Err(e)=>eprintln!("staffing review: {e}"),
+                }
+            }
             let config = self
                 .director_call(json!({"action":"manager"}), None, None)
                 .await

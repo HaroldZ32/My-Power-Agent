@@ -8,7 +8,8 @@ pub(in crate::store::work) use continuity::message as meeting_message;
 pub(in crate::store::work) use continuity::message as staffing_message;
 mod cards;
 mod staffing;
-pub(in crate::store) use staffing::initialize_staffing;
+pub(in crate::store::work) use staffing::delegate::admit as admit_delegation;
+pub(in crate::store) use staffing::{delegate::initialize_delegation, initialize_staffing};
 mod conversation;
 mod events;
 pub(super) mod followups;
@@ -105,7 +106,7 @@ impl Service {
     fn status(&self) -> Value {
         json!({"agent_id":self.id,"version":self.version,"policy":self.policy,
                "bound_instances":self.bindings["instances"],
-               "capabilities":["secretary.v1","director.proposals","secretary.continuity.v1","secretary.settings.v1","secretary.snapshots.v1","secretary.intake.v1","secretary.staffing.v1","staffing.recommend.v1","staffing.requests.v1","secretary.followups.v1","delivery.plan.v1"]})
+               "capabilities":["secretary.v1","director.proposals","secretary.continuity.v1","secretary.settings.v1","secretary.snapshots.v1","secretary.intake.v1","secretary.staffing.v1","staffing.recommend.v1","staffing.delegation.v1","staffing.requests.v1","secretary.followups.v1","delivery.plan.v1"]})
     }
 
     fn configure(&mut self, tx: &Transaction<'_>, r: &Value) -> Result<Value> {
@@ -721,6 +722,13 @@ impl Store {
         let value = match action {
             "intake" => return drafts::handle(tx, &service, req),
             "status" => service.status(),
+            "staffing_claim" | "staffing_finish" => {
+                outcome = staffing::delegate::dispatch(tx, &service, req)?;
+                outcome.value.take()
+            }
+            "staffing_check" if req["context"]["delegation_id"].is_string() => {
+                staffing::delegate::check(tx, &service, req)?
+            }
             "staffing_check" => staffing::check_dispatch(tx, &service, &req["context"])?,
             "staffing" => {
                 outcome = staffing::handle(tx, &service, req)?;

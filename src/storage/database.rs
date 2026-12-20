@@ -66,7 +66,8 @@ pub(crate) const INTAKE_WRITER: i64 = 31;
 pub(crate) const STAFFING_WRITER: i64 = 32;
 pub(crate) const NEEDS_WRITER: i64 = 33;
 pub(crate) const GRANTS_WRITER: i64 = 34;
-pub(crate) const MAILBOX_WRITER: i64 = GRANTS_WRITER;
+pub(crate) const DELEGATION_WRITER: i64 = 35;
+pub(crate) const MAILBOX_WRITER: i64 = DELEGATION_WRITER;
 // Applies to per-agent stores (including work orders) and the shared KB.
 // An older writer could replace a vector but leave its origin untouched.
 const VECTOR_WRITER: i64 = 2;
@@ -277,6 +278,8 @@ impl Database {
                 (PEOPLE_WRITER,"person_signatures","kind,seq,agent,display_name"),
                 (PEOPLE_WRITER,"person_profiles","agent,identity,display_name,origin,revision"),
                 (PEOPLE_WRITER,"person_receipts","request_id,digest,reply,created_ms"),
+                (DELEGATION_WRITER,"staffing_delegations","uid,id,state,expires_ms,body,created_ms"),
+                (DELEGATION_WRITER,"staffing_decisions","uid,need_id,delegation_id,state,body,created_ms"),
                 (GRANTS_WRITER,"goal_grants","uid,id,goal,state,expires_ms,body,created_ms"),
                 (NEEDS_WRITER,"staffing_needs","uid,id,signature,goal,state,body,created_ms,updated_ms"),
                 (STAFFING_WRITER,"staffing_steps","uid,request_id,digest,kind,state,body,created_ms"),

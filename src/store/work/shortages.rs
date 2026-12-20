@@ -247,6 +247,7 @@ pub(super) fn request(
             o.version += 1;
         }
     }
+    secretary::admit_delegation(db, p, b, &need.public())?;
     need.announce(db, &p.name, "requested")
 }
 

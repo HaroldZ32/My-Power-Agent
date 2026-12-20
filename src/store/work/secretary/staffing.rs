@@ -3,6 +3,7 @@
 //! board edit (including the local receipt) share one mailbox transaction.
 use super::*;
 mod advice;
+pub(in crate::store::work::secretary) mod delegate;
 mod intake_link;
 mod recommend;
 pub(super) use advice::check_dispatch;
@@ -76,7 +77,28 @@ fn template(service: &Service) -> Vec<Value> {
         .collect()
 }
 
-impl Review<'_> {
+impl<'a> Review<'a> {
+    fn load(
+        tx: &'a Transaction<'a>,
+        p: &'a ProjectRecord,
+        uid: &'a str,
+        service: &'a Service,
+        installed: &'a [&'a str],
+    ) -> Result<Self> {
+        Ok(Self {
+            tx,
+            p,
+            uid,
+            service,
+            installed,
+            availability: availability::snapshot(
+                tx,
+                &json!({"project":p.name,"expected_instance":uid}),
+                Some(installed),
+            )?,
+        })
+    }
+
     fn roster(&self, b: &Board) -> Result<Vec<Value>> {
         let mut team = vec![];
         for (id, seat) in &b.seats {
@@ -350,6 +372,7 @@ pub(super) fn handle(tx: &Transaction<'_>, service: &Service, r: &Value) -> Resu
             "plan",
             "draft_id",
             "revision",
+            "offset",
         ],
     )?;
     let project = field(input, "project")?;
@@ -360,6 +383,9 @@ pub(super) fn handle(tx: &Transaction<'_>, service: &Service, r: &Value) -> Resu
         return conflict("stale_project_instance");
     }
     let step = field(input, "step")?;
+    if step != "delegations" && input.get("offset").is_some() {
+        return invalid("invalid_staffing_fields");
+    }
     if matches!(step, "apply" | "receipt") {
         if let Some(reply) = receipt(
             tx,
@@ -376,10 +402,16 @@ pub(super) fn handle(tx: &Transaction<'_>, service: &Service, r: &Value) -> Resu
             return Err(Error::NotFound("staffing_receipt_not_found".into()));
         }
     }
+    if step == "delegations" {
+        return Ok(ControlOutcome::plain(delegate::ledger(
+            tx, &p, &uid, service, input,
+        )?));
+    }
     if !matches!(step, "preview" | "apply" | "list" | "recommend") {
         return invalid("invalid_staffing_step");
     }
-    if p.status != "active" || !p.members.is_empty() {
+    let stopping = matches!(step, "preview" | "apply") && input["plan"]["kind"] == "delegate.stop";
+    if !stopping && (p.status != "active" || !p.members.is_empty()) {
         return conflict("staffing_requires_active_on_demand_project");
     }
     let mut b = Board::load(tx, &p)?;
@@ -387,18 +419,7 @@ pub(super) fn handle(tx: &Transaction<'_>, service: &Service, r: &Value) -> Resu
         .iter()
         .filter_map(Value::as_str)
         .collect::<Vec<_>>();
-    let review = Review {
-        tx,
-        p: &p,
-        uid: &uid,
-        service,
-        installed: &installed,
-        availability: availability::snapshot(
-            tx,
-            &json!({"project":project,"expected_instance":uid}),
-            Some(&installed),
-        )?,
-    };
+    let review = Review::load(tx, &p, &uid, service, &installed)?;
     let linked = intake_link::read(tx, input, &p, &uid, service)?;
     if step == "recommend" {
         if linked.is_some() && input["plan"].get("need_id").is_some() {
@@ -449,6 +470,7 @@ pub(super) fn handle(tx: &Transaction<'_>, service: &Service, r: &Value) -> Resu
             }
             json!({"kind":"person","agent":id,"name":name,"on_team":false})
         }
+        "delegate" | "delegate.stop" if linked.is_none() => review.delegation(&b, plan)?,
         "manager_scope" => review.extend_scope(plan)?,
         "advice" => review.advice(&b, plan)?,
         "team" if plan.get("advice_id").is_some() => review.adopt(&mut b, plan)?,
@@ -491,6 +513,9 @@ pub(super) fn handle(tx: &Transaction<'_>, service: &Service, r: &Value) -> Resu
     }
     effect["request_id"] = input["request_id"].clone();
     effect["status"] = json!("done");
+    if matches!(kind, "delegate" | "delegate.stop") {
+        return delegate::commit(tx, input, effect);
+    }
     if kind == "person" {
         // The control plane stages a private credential outside this
         // transaction. Only its trusted wrapper may supply a token digest.
