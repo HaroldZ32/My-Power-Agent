@@ -314,3 +314,6 @@ async fn cancelled_snapshot_import_never_rebinds_and_cannot_modify_a_replacement
 
 #[path = "secretary_intake.rs"]
 mod secretary_intake;
+
+#[path = "intake_drafts.rs"]
+mod intake_drafts;

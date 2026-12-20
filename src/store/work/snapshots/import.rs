@@ -146,12 +146,7 @@ pub(super) fn execute(
             ControlOutcome::plain(json!({"state":"pending","snapshot":snapshot,"data":data}))
         }
         Import::Cancel { id } => {
-            let n=tx.execute("UPDATE snapshot_imports SET state='cancelled' WHERE name=? AND id=? AND state IN ('pending','cancelled')",
-                params![project,id])?;
-            if n != 1 {
-                return conflict("snapshot_import_not_pending");
-            }
-            tx.execute("UPDATE snapshot_operations SET state='quarantined',updated_ms=? WHERE id=? AND state='writing'",params![now_ms(),id])?;
+            cancel_import(&tx, project, &id)?;
             ControlOutcome::plain(json!({"state":"cancelled","id":id}))
         }
         Import::Publish { id } => {
@@ -191,4 +186,18 @@ pub(super) fn execute(
     };
     tx.commit()?;
     Ok(out)
+}
+
+pub(in crate::store::work) fn cancel_import(
+    tx: &Connection,
+    project: &str,
+    id: &str,
+) -> Result<()> {
+    let n=tx.execute("UPDATE snapshot_imports SET state='cancelled' WHERE name=? AND id=? AND state IN ('pending','cancelled')",
+                params![project,id])?;
+    if n != 1 {
+        return conflict("snapshot_import_not_pending");
+    }
+    tx.execute("UPDATE snapshot_operations SET state='quarantined',updated_ms=? WHERE id=? AND state='writing'",params![now_ms(),id])?;
+    Ok(())
 }
