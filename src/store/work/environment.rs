@@ -36,6 +36,9 @@ pub(super) fn claim(db: &Connection, p: &ProjectRecord, job: &Value) -> Result<(
         "profile_id":seat["profile_id"],"profile_revision":seat["revision"],
         "harness":seat["harness"],"requested_model":seat["model"].as_str().and_then(crate::orchestrator::environment::model)
     });
+    if let Some(id) = job.get("grant_id") {
+        claim["grant_id"] = id.clone()
+    }
     if let Some(m) = job.get("meeting") {
         claim["meeting"] = json!({"meeting_id":m["meeting_id"],"round":m["round"],
             "cell":m["cell"],"stage":m["stage"],"role":m["role"],"material":m["material"],

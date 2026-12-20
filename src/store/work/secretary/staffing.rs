@@ -278,7 +278,7 @@ impl Review<'_> {
             return invalid("requires_snapshot_project");
         }
         Ok(
-            json!({"kind":"goal","team":team,"owner":b.leader,"ready":ready(&team),
+            json!({"kind":"goal","grant_supported":true,"team":team,"owner":b.leader,"ready":ready(&team),
             "create":request,"may_start":!draft&&b.automatic}),
         )
     }
@@ -447,6 +447,13 @@ pub(super) fn handle(tx: &Transaction<'_>, service: &Service, r: &Value) -> Resu
             return invalid("too_many_staffing_additions");
         }
         effect["remaining_after"] = json!(remaining - added);
+        if let Some(active) = grants::Gate::load(tx, project, &b)?
+            .summary()
+            .filter(|g| g["goal"] == need["goal"])
+        {
+            effect["goal_execution"] = active;
+            effect["may_start"] = json!(true);
+        }
         effect["need"] = need;
     }
     effect["project"] = json!(project);
