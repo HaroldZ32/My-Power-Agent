@@ -2,7 +2,7 @@
 
 以 v0.2.2 合回 `develop` 的 `6bb16e4` 为起点，按 [ROADMAP](roadmap-m29-m35.zh-CN.md) 和 [PLAN](plan-m29-m35.zh-CN.md) 核对。各节列出功能提交和对应的评审记录。联合用例的提交和复跑方法见 [H1–H3](#joint) 与[复跑](#rerun)。
 
-在联合提交 `e96cd3a` 上，格式检查、发布模式 Clippy、698 项 Rust 测试和 5 个程序的构建全部通过。端到端实跑 38 组，含 16 组客户端与联合场景、16 组真实宿主组合、6 组旧版兼容与备份回归。另见[复跑说明](#rerun)中的离线测试与更早版本升级。
+在联合提交 `e96cd3a` 上，格式检查、发布模式 Clippy、698 项 Rust 测试和 5 个程序的构建全部通过。加上 `edccaca` 的旧项目复跑，端到端共实跑 39 组，含 17 组客户端与联合场景、16 组真实宿主组合、6 组旧版兼容与备份回归。另见[复跑说明](#rerun)中的离线测试与更早版本升级。
 
 ## 环境与证据范围
 
@@ -137,6 +137,8 @@
 4. 原样输入「先把登录功能做好，有问题再来问我。」用户补充仅做登录、连续失败 5 次后锁定 10 分钟和测试条件。排队后只有 1 个目标，仍为 `READY`，自动执行关闭，Pi 调用为 0。
 5. 从回执单独授权。5 个 Run 依次完成拆单、实现、代码审核、验证、最终审核。实现成员写入临时快照，另一成员执行 `python3 -B verify_login.py`，核对跨设备、并发、第五次失败和 600 秒解锁边界。用户查看证据、输入意见并确认后，目标从 `SUBMITTED` 进入 `ACCEPTED`，正式快照为第 2 版。原目录的文件仍为初始内容。
 
+**从 v0.2.2 的旧项目复跑。** `edccaca` 先在已发布的 v0.2.2 中建立项目 A，配好私有来源、负责人和两名成员，留下一张 `READY` 工单。用新程序启动同一实例，重走上面三句话。从 A 的对话接入 my-app，选用原有三人和同一登录来源。组队与建单各有一条回执，未重复创建身份。再次完成 5 次 Run 并验收第 2 版后，A 的实例、席位、负责人、调度开关和工单内容仍与升级前一致。
+
 ### H2　一个成员两个项目
 
 [跨项目脚本](../tests/e2e/cross_project.py) `aaeb789`。预期是 A 的局部授权与会议能推进自身目标，B 的既有计划和结果保持不变。
@@ -211,6 +213,7 @@ for case_name in discovery_fallbacks first_project cross_project model_console \
     staffing_recommendations delegated_staffing; do
   python3 -B "tests/e2e/$case_name.py"
 done
+python3 -B tests/e2e/first_project.py --legacy-bin-dir "$old"
 python3 -B tests/e2e/workbench_upgrade.py --legacy-bin-dir "$old"
 ```
 
