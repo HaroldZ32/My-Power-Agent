@@ -140,6 +140,8 @@ export PATH="$HOME/.local/bin:$PATH"
 
 直接执行 `./install.sh`（不带 `--from-source`）会下载已发布的预编译包。
 
+本分支的 Linux 安装器会在托管服务程序变化时等待工单收尾、核验备份并重启服务。遇到常驻会话或执行作业时会推迟升级，待其结束后重新安装。要保留原进程，请加 `--no-restart`。手动启动的服务需单独升级。详见[安装时更新托管服务](docs/storage-preflight.zh-CN.md#安装时更新托管服务)。
+
 </details>
 
 ### 1. 无需 AI 账号先体验（零费用）

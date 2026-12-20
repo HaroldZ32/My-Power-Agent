@@ -140,6 +140,8 @@ The installer leaves your shell profile and daily AI client configuration untouc
 
 Running `./install.sh` without `--from-source` downloads the latest published release.
 
+On Linux the installer in this branch drains a changed, locally managed daemon, verifies a private backup next to the state directory, then restarts and checks the installed program. Busy resident sessions and execution jobs defer the upgrade. Retry the installation after they finish. Pass `--no-restart` to keep the current process. Restart manually managed services separately.
+
 </details>
 
 ### 1. Try Without an AI Account (Zero Cost)

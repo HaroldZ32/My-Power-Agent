@@ -89,6 +89,8 @@ struct Policy {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Pause {
+    #[serde(skip)]
+    pub(crate) upgrade: bool,
     pub(crate) id: String,
     pub(super) phase: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -104,6 +106,13 @@ pub struct Pause {
     at_stop: Option<BTreeMap<String, Policy>>,
 }
 
+impl Report {
+    #[cfg(target_os = "linux")]
+    pub(crate) fn paused_host_mode_off(&self) -> bool {
+        self.maintenance.as_ref().is_none_or(|p| p.host_mode_off)
+    }
+}
+
 impl Pause {
     pub(super) fn require_paused(&self, roots: &Roots) -> Result<()> {
         if self.phase != "paused" || self.stopped_ms.is_none() {
@@ -113,6 +122,7 @@ impl Pause {
     }
     pub(crate) fn new(roots: Roots, memory_scheduler: bool) -> store::Result<Self> {
         Ok(Self {
+            upgrade: false,
             id: mint_random_hex(16)?,
             phase: "draining".into(),
             transfer_key: None,
@@ -241,6 +251,19 @@ pub(crate) fn begin(db: &mut Connection, mut pause: Pause) -> store::Result<()> 
     if blocked(&tx)? {
         return store::conflict("maintenance_active");
     }
+    // Check process-bound work in the same transaction as the claim fence.
+    // Claimed work_runs continue through the regular drain path.
+    if pause.upgrade
+        && tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM exec_jobs WHERE status='running')
+             OR EXISTS(SELECT 1 FROM subagents WHERE status IN ('queued','running'))
+             OR EXISTS(SELECT 1 FROM agents WHERE pid IS NOT NULL OR subagent_pid IS NOT NULL)",
+            [],
+            |r| r.get::<_, bool>(0),
+        )?
+    {
+        return store::conflict("upgrade_busy: retry after resident sessions and jobs finish");
+    }
     pause.projects = policies(&tx)?;
     let body = serde_json::to_string(&pause)
         .map_err(|_| store::Error::Request("maintenance_invalid_path".into()))?;
@@ -294,6 +317,21 @@ impl StorageGuard {
         )?;
         tx.commit()?;
         Ok(())
+    }
+
+    pub async fn wait_paused(roots: &Roots, id: &str) -> Result<Report> {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(65 * 60);
+        let mut delay = std::time::Duration::from_millis(25);
+        loop {
+            if let Some(report) = Self::try_paused(roots, id)? {
+                return Ok(report);
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err("maintenance_timeout: inspect with mpa doctor --storage".into());
+            }
+            tokio::time::sleep(delay).await;
+            delay = (delay * 2).min(std::time::Duration::from_millis(500));
+        }
     }
 
     pub fn try_paused(roots: &Roots, id: &str) -> Result<Option<Report>> {

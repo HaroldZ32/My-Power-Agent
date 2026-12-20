@@ -553,8 +553,15 @@ pub async fn serve_http_with_control(
         .await
 }
 
+#[derive(Deserialize, Default)]
+struct PauseOptions {
+    #[serde(default)]
+    upgrade: bool,
+}
+
 async fn pause(
     State(state): State<AdminState>,
+    Query(options): Query<PauseOptions>,
     Json(roots): Json<crate::storage::maintenance::Roots>,
 ) -> Result<Json<Value>, ApiError> {
     if state.mode != "live-unix" || state.bearer_token.is_some() || state.shutdown.is_none() {
@@ -565,9 +572,34 @@ async fn pause(
     let cp = require_control(&state)?.clone();
     // Dropping the HTTP request cannot cancel a committed pause halfway
     // between the mailbox barrier and the live shutdown notification.
-    let id = tokio::spawn(async move { state.memory.pause_claims(&cp, roots).await })
-        .await
-        .map_err(|e| ApiError::Unavailable(e.to_string()))??;
+    let id = tokio::spawn(async move {
+        // Ordinary maintenance is explicitly requested. An automatic update
+        // must not interrupt a live resident, service turn or subprocess.
+        let busy =
+            || ControlError::Conflict("upgrade_busy: retry when sessions and jobs are idle".into());
+        let _guards = if options.upgrade {
+            let guards = (
+                cp.lifecycle_lock.try_lock().map_err(|_| busy())?,
+                cp.secretary_lock.try_lock().map_err(|_| busy())?,
+                cp.manager_lock.try_lock().map_err(|_| busy())?,
+            );
+            let hooks = cp.orchestrator().hooks();
+            if cp.list_agents().await?.iter().any(|a| {
+                hooks.is_host_running(&a.id)
+                    || hooks.is_subagent_host_running(&a.id)
+                    || hooks.captain_turn_active(&a.id)
+                    || hooks.captain_wakeup_queue_len(&a.id) > 0
+            }) {
+                return Err(busy());
+            }
+            Some(guards)
+        } else {
+            None
+        };
+        state.memory.pause_claims(&cp, roots, options.upgrade).await
+    })
+    .await
+    .map_err(|e| ApiError::Unavailable(e.to_string()))??;
     Ok(Json(json!({"ok":true,"id":id})))
 }
 
@@ -581,6 +613,7 @@ async fn health(State(state): State<AdminState>) -> Json<Value> {
         "mode": state.mode,
         "control_plane": state.control.is_some(),
         "head_only_import": state.control.is_some(),
+        "upgrade_pause": state.control.is_some(),
         "state_dir": state.memory.state_dir().display().to_string(),
         "memory_data_dir": mem_dir.display().to_string(),
         "llm_enabled": cfg.llm.enabled,

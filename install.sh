@@ -25,6 +25,7 @@ My-Power-Agent
   --harnesses LIST                 Optional daily plugins (all, none, or dsh,codex,agy,pi)
   --plugins LIST, --plugin LIST    Aliases for --harnesses
   --no-plugins, --skip-plugins     Leave personal configuration alone
+  --no-restart                     Leave a running daemon on its current version
   --interactive                    Choose daily plugins by number
   --yes, -y, --non-interactive     Configure all detected daily plugins
 HELP
