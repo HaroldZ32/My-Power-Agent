@@ -72,11 +72,21 @@ Inside the configured `<memory-dir>`, shared knowledge and per-Agent memories ar
 Run `mpa memory` or `agent-memory-tui`. Opening the settings makes no provider
 requests. Select a field under LLM, Embedding or Rerank. Edit the base URL
 first, then the key. The TUI coalesces edits for 450 ms before requesting
-the model list. A preset requiring credentials waits for its key. Use
-`a` to turn automatic discovery off for this session, `d` to refresh and
-`/` to filter candidates. Enter applies a candidate to the draft. You can
-always type an ID in the model field. A missing list says nothing about
-inference support.
+the model list. A preset requiring credentials waits for its key.
+
+Press Enter on any **Model** row or `/` on a service field. Type to search,
+use the arrow keys, then press Enter to update only the draft. Esc keeps
+the previous ID. A number in brackets shows the list size, `+` indicates
+a partial list and `?` marks unknown types. Models of a known incompatible
+type cannot be picked. The list marks the current ID and recent successful
+tests for this endpoint. Switching credentials, protocol or address clears
+these results.
+
+Use `a` on the form to turn automatic discovery off for this session,
+`d` to refresh or `e` to type an ID. In the picker use F5 to refresh or
+Ctrl+E for manual entry. If a highlighted ID disappears, choose again.
+A missing list says nothing about inference support. Use
+`mpa --lang zh memory` for Chinese picker hints.
 
 **Tests may incur charges.** Press `T` for the selected service, even if
 disabled, or `t` for enabled drafts. Each receives one synthetic request.
