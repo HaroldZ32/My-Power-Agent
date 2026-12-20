@@ -142,7 +142,7 @@ fn by_id(db: &Connection, id: &str) -> Result<Value> {
         .ok_or_else(|| Error::NotFound("agent_not_found".into()))
 }
 
-fn matches(db: &Connection, query: &str) -> Result<Vec<Value>> {
+pub(super) fn matches(db: &Connection, query: &str) -> Result<Vec<Value>> {
     let mut all = db
         .prepare(&format!("{SELECT} ORDER BY CAST(p.agent AS INTEGER)"))?
         .query_map([], profile)?
@@ -170,9 +170,18 @@ fn matches(db: &Connection, query: &str) -> Result<Vec<Value>> {
     Ok(all)
 }
 
-pub(super) fn execute(db: &mut Connection, req: Value) -> Result<ControlOutcome> {
+pub(super) fn execute(
+    db: &mut Connection,
+    req: Value,
+    installed: Option<&[&str]>,
+) -> Result<ControlOutcome> {
     let tx = db.transaction()?;
     let action = name(req.get("action"), "missing_action")?;
+    if action == "availability" {
+        return Ok(ControlOutcome::plain(work::availability::snapshot(
+            &tx, &req, installed,
+        )?));
+    }
     if matches!(action, "list" | "resolve") {
         let query = if action == "resolve" {
             name(req.get("query"), "missing_person")?
@@ -181,7 +190,7 @@ pub(super) fn execute(db: &mut Connection, req: Value) -> Result<ControlOutcome>
         };
         let people = matches(&tx, query)?;
         return Ok(ControlOutcome::plain(
-            json!({"capabilities":["people.v1"],"ambiguous":people.len()>1 && action=="resolve","people":people}),
+            json!({"capabilities":["people.v1","people.availability.v1"],"ambiguous":people.len()>1 && action=="resolve","people":people}),
         ));
     }
     if !matches!(action, "preview_rename" | "rename") {

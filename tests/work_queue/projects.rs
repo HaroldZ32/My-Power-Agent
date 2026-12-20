@@ -325,12 +325,21 @@ fn release_workflow(revoke: bool) {
             json!({"action":"wait","note":"test","actions":[check,verify]}),
         );
         if revoke {
+            let before = availability::people(&mut s);
+            let prior = availability::person(&before, "2");
+            assert_eq!(prior["queued"], 1);
             write(&mut s, "a", json!({"action":"relation.revoke","id":link}));
             assert!(internal(&mut s, W::Next).is_null());
             let board = list(&mut s, "a");
             assert_eq!(
                 board["orders"][4]["blockers"],
                 json!(["verification_requires_coordination"])
+            );
+            let screen = availability::people(&mut s);
+            assert_eq!(availability::person(&screen, "2")["queued"], 0);
+            assert_eq!(
+                availability::person(&screen, "2")["blocked"],
+                prior["blocked"].as_u64().unwrap() + 1
             );
             assert!(!board.to_string().contains("artifact-1"));
             return;

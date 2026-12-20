@@ -48,8 +48,8 @@ pub(super) fn validate_grants(paths: &[String], parent: Option<&Order>) -> Resul
 
 // A migrated SHA must have an exact mapping. Never substitute HEAD for an
 // unavailable dependency or a missing candidate on rework.
-pub(super) fn hydrate(db: &Connection, p: &ProjectRecord, b: &mut Board) -> Result<()> {
-    let uid = knowledge::uid(db, &p.name)?;
+pub(super) fn hydrate(db: &Connection, project: &str, head: &str, b: &mut Board) -> Result<()> {
+    let uid = knowledge::uid(db, project)?;
     delivery::drift::block_stale(db, &uid, b)?;
     let migration: Value = db
         .query_row(
@@ -75,7 +75,7 @@ pub(super) fn hydrate(db: &Connection, p: &ProjectRecord, b: &mut Board) -> Resu
         verified.insert(id.to_owned(), ok);
         Ok(ok)
     };
-    let ready = readable(p.snapshot_id.as_deref().unwrap())?;
+    let ready = readable(head)?;
     for o in &mut b.orders {
         if !ready {
             o.snapshot_blockers.push("missing_baseline".into());

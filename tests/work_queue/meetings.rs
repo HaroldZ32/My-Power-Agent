@@ -970,3 +970,40 @@ fn single_slot_leader_alternates_between_attendance_and_independent_work() {
 
 #[path = "meeting_crash.rs"]
 mod crash;
+
+#[test]
+fn availability_counts_live_meeting_once_and_includes_other_invitees() {
+    let (_f, mut s, spec) = setup(3);
+    open(&mut s, &spec);
+    let job = step(&mut s, "ready");
+    let list = availability::people(&mut s);
+    let live = availability::person(&list, job["owner"].as_str().unwrap());
+    assert_eq!(live["active"], 1);
+    assert_eq!(live["active_kind"], "meeting");
+    assert_eq!(live["meetings"], 1);
+    assert_eq!(live["availability"], "running");
+    let other = if job["owner"] == "2" { "3" } else { "2" };
+    let invited = availability::person(&list, other);
+    assert_eq!(invited["availability"], "scheduled");
+    assert_eq!(invited["meetings"], 1);
+    assert!(!list.to_string().contains("failed attempts"));
+}
+
+#[test]
+fn availability_describes_service_hosts_without_making_them_engineering_candidates() {
+    let (_f, mut s, _) = setup(3);
+    service(&mut s, "secretary");
+    appoint(&mut s, false);
+    let list = availability::people(&mut s);
+    for role in ["secretary", "manager"] {
+        let row = list["people"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["role"] == role)
+            .unwrap();
+        assert_eq!(row["eligible"], false);
+        assert_eq!(row["model_state"], "unverified");
+        assert_eq!(row["appointments"][0]["runtime"]["model"], "review");
+    }
+}
