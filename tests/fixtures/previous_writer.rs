@@ -1,8 +1,11 @@
 // Construct an older schema only in an offline, disposable test database.
-const CURRENT_WRITER: i64 = 25;
+const CURRENT_WRITER: i64 = 26;
 
 fn previous_writer(db: &Connection, version: i64) {
     assert!((1..CURRENT_WRITER).contains(&version));
+    if version<26 {
+        db.execute_batch("DROP TRIGGER model_default_cleanup; DROP TABLE model_defaults; DROP TABLE model_profiles; DROP TABLE model_receipts;").unwrap();
+    }
     if version < 25 {
         db.execute("DROP TABLE delivery_plans", []).unwrap();
     }

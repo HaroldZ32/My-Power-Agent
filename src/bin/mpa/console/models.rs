@@ -1,0 +1,931 @@
+//! The settings dialog owns its project snapshot and explicit selection.
+//! Changes are sent only from the confirmation view, with the preview digest.
+use super::*;
+use ratatui::{
+    layout::{Constraint, Layout},
+    style::{Color, Style, Stylize},
+    widgets::{Block, List, ListState, Paragraph, Wrap},
+    Frame,
+};
+use std::collections::BTreeSet;
+
+fn display(s: &Value) -> String {
+    if s.is_null() {
+        return "—".into();
+    }
+    let h = text(&s["harness"]);
+    let model = s["model"]
+        .as_str()
+        .unwrap_or(tr("host default", "宿主默认"));
+    if let Some(id) = s["profile_id"].as_str() {
+        format!("{h} · {model}  {id}@{}", s["revision"])
+    } else {
+        format!("{h} · {model}")
+    }
+}
+
+pub(super) fn team_preview(board: &Value, h: &str) -> String {
+    ["leader", "member"]
+        .into_iter()
+        .map(|role| {
+            let label = if role == "leader" {
+                tr("Leader", "负责人")
+            } else {
+                tr("Member", "成员")
+            };
+            let d = &board["runtime_defaults"][role][h];
+            if let Some(error) = d["error"].as_str() {
+                return format!("{label}  ⚠ {error}");
+            }
+            if d.is_null() {
+                return format!("{label}  {h} · {}", tr("host default", "宿主默认"));
+            }
+            format!(
+                "{label}  {} · {}",
+                display(&d["runtime"]),
+                source(&d["source"])
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn source(v: &Value) -> &str {
+    match text(v) {
+        "host_default" => tr("host default", "宿主默认"),
+        "global_default" => tr("global default", "全局默认"),
+        "project_default" => tr("project default", "项目默认"),
+        "profile" => tr("profile", "指定实例"),
+        "preference" => tr("last choice", "上次选择"),
+        "explicit" => tr("explicit", "显式设置"),
+        "cancel_pending" => tr("withdraw pending change", "撤回待生效项"),
+        other => other,
+    }
+}
+
+pub(super) fn seat_detail(board: &Value, id: &str) -> String {
+    let mut lines = vec![
+        format!(
+            "#{id}  {}",
+            if board["leader"] == id {
+                tr("Leader", "负责人")
+            } else {
+                tr("Member", "成员")
+            }
+        ),
+        format!(
+            "{}  {}",
+            tr("Current", "当前"),
+            display(&board["seats"][id])
+        ),
+    ];
+    let last = &board["runtime_observations"][id];
+    if let Some(run) = last["run"].as_str() {
+        lines.push(format!(
+            "{} {run} · {}\n{}  {} · {}  {}",
+            tr("Last Run", "上次执行"),
+            text(&last["harness"]),
+            tr("Requested", "请求模型"),
+            last["requested"].as_str().unwrap_or("—"),
+            tr("Reported", "实际报告"),
+            last["actual"].as_str().unwrap_or(tr("unknown", "未知"))
+        ))
+    }
+    if let Some(error) = board["runtime_errors"][id].as_str() {
+        lines.push(format!("⚠ {error}"))
+    }
+    if let Some(run) = board["pending_after"][id].as_str() {
+        lines.push(format!(
+            "{} {run}\n  {}",
+            tr("After Run", "收尾后切换"),
+            display(&board["pending_runtimes"][id])
+        ));
+    }
+    if let Some(prefs) = board["preferences"][id].as_object() {
+        lines.push(tr("Saved choices", "各宿主偏好").into());
+        lines.extend(prefs.values().map(display));
+    }
+    lines.join("\n")
+}
+
+fn preview_text(p: &Value) -> String {
+    let mut lines = vec![format!(
+        "{} · v{}",
+        tr("Review changes", "核对改动"),
+        p["version"]
+    )];
+    for effect in items(&p["effects"]) {
+        let when = match effect["after_run"].as_str() {
+            Some(id) => format!("{} {id}", tr("after Run", "收尾后")),
+            None => tr("immediately", "立即生效").into(),
+        };
+        lines.push(format!(
+            "\n#{}  {when}\n  {}\n→ {} · {}",
+            text(&effect["agent"]),
+            display(&effect["old"]),
+            display(&effect["new"]),
+            source(&effect["source"])
+        ));
+        if !effect["pending"].is_null() {
+            lines.push(format!(
+                "{}  {}",
+                tr("Replaces pending", "替换待生效项"),
+                display(&effect["pending"])
+            ));
+        }
+    }
+    lines.join("\n")
+}
+
+#[derive(Default)]
+struct Form {
+    original: Value,
+    fields: [Editor; 4],
+    index: usize,
+}
+
+impl Form {
+    fn new(original: Value) -> Self {
+        let mut form = Self::default();
+        for (i, key) in ["profile_id", "name", "harness", "model"]
+            .into_iter()
+            .enumerate()
+        {
+            form.fields[i].insert(text(&original[key]));
+        }
+        if !original.is_null() {
+            form.index = 1
+        }
+        form.original = original;
+        form
+    }
+    fn body(&self) -> String {
+        let mut lines = vec![tr(
+            "Blank model uses the host default.",
+            "模型留空表示宿主默认。",
+        )
+        .into()];
+        for (idx, label) in [
+            "ID",
+            tr("Name", "名称"),
+            "codex/dsh/agy/pi",
+            tr("Model", "模型"),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let mut value = self.fields[idx].text.clone();
+            if idx == self.index {
+                value.insert(self.fields[idx].cursor, '│');
+            }
+            lines.push(format!(
+                "{} {label}   {value}",
+                if idx == self.index { "›" } else { " " }
+            ));
+        }
+        lines.join("\n")
+    }
+    fn request(&self) -> Value {
+        let values = self.fields.each_ref().map(|v| v.text.trim());
+        let mut r = json!({"action":"create","profile_id":values[0],"name":values[1],"harness":values[2],"model":(!values[3].is_empty()).then_some(values[3])});
+        if !self.original.is_null() {
+            r["action"] = json!("edit");
+            r["revision"] = self.original["revision"].clone()
+        }
+        r
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Panel {
+    project: String,
+    board: Value,
+    catalog: Value,
+    installed: Vec<HarnessKind>,
+    selected: BTreeSet<String>,
+    profiles: bool,
+    role: usize,
+    harness: usize,
+    index: usize,
+    scroll: u16,
+    form: Option<Form>,
+    manual: Option<Editor>,
+    review: Option<(String, Value)>,
+    pub(super) message: String,
+}
+
+impl Panel {
+    fn members(&self) -> Vec<&str> {
+        self.board["seats"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter(|(id, seat)| {
+                let leader = self.board["leader"] == **id;
+                (self.role == 0 || leader == (self.role == 1))
+                    && (self.harness == 0
+                        || seat["harness"] == HARNESSES[self.harness - 1].as_str())
+            })
+            .map(|(id, _)| id.as_str())
+            .collect()
+    }
+
+    fn targets(&self) -> Vec<Value> {
+        let mut rows = items(&self.catalog["profiles"]).to_vec();
+        rows.extend(HARNESSES.iter().map(|h| json!({"harness":h.as_str()})));
+        rows
+    }
+
+    fn current(&self) -> Value {
+        self.targets().get(self.index).cloned().unwrap_or_default()
+    }
+
+    fn inspect(&mut self, body: String, request: Value) {
+        self.scroll = 0;
+        self.review = Some((body, request));
+    }
+
+    fn catalog_review(&mut self, mut request: Value) {
+        request["version"] = self.catalog["version"].clone();
+        let body = format!(
+            "{}\n\n{request:#}",
+            tr(
+                "New settings apply only when selected. Existing Runs keep their inputs.",
+                "保存后需另行选用。已领取的 Run 保持原配置。"
+            )
+        );
+        self.inspect(body, request);
+    }
+
+    fn preview(&mut self, choice: Value) -> Option<Value> {
+        if self.selected.is_empty() {
+            self.message = tr(
+                "Select team members with Space first.",
+                "先按空格选择团队成员。",
+            )
+            .into();
+            return None;
+        }
+        let changes = self
+            .selected
+            .iter()
+            .map(|id| {
+                let mut row = choice.clone();
+                row["agent"] = json!(id);
+                row
+            })
+            .collect::<Vec<_>>();
+        Some(
+            json!({"action":"runtime.preview","expected_instance":self.board["instance"],"version":self.board["version"],"changes":changes}),
+        )
+    }
+    fn show_preview(&mut self, preview: Value) {
+        let r = json!({"action":"runtime.batch","preview":preview["preview"],"changes":preview["changes"],"version":preview["version"],"expected_instance":preview["instance"]});
+        self.inspect(preview_text(&preview), r);
+    }
+
+    pub(super) fn paste(&mut self, value: &str) {
+        if let Some(entry) = &mut self.manual {
+            entry.insert(value)
+        } else if let Some(f) = &mut self.form {
+            f.fields[f.index].insert(value)
+        }
+    }
+
+    pub(super) fn key(&mut self, key: KeyCode) -> Option<Value> {
+        use KeyCode::*;
+        self.message.clear();
+        if let Some((_, r)) = &mut self.review {
+            match key {
+                Esc | Char('n') => {
+                    self.review = None;
+                    self.scroll = 0;
+                }
+                Enter if r.is_null() => {
+                    self.review = None;
+                    self.scroll = 0;
+                }
+                Down | PageDown => self.scroll = self.scroll.saturating_add(3),
+                Up | PageUp => self.scroll = self.scroll.saturating_sub(3),
+                Char('y' | 'Y') if !r.is_null() => {
+                    if r.get("request_id").is_none() {
+                        match mint_random_hex(16) {
+                            Ok(k) => r["request_id"] = json!(k),
+                            Err(e) => {
+                                self.message = e.to_string();
+                                return None;
+                            }
+                        }
+                    }
+                    return Some(r.clone());
+                }
+                _ => {}
+            }
+            return None;
+        }
+        if let Some(entry) = &mut self.manual {
+            match key {
+                Esc => self.manual = None,
+                Enter => {
+                    let value = entry.text.trim().to_owned();
+                    self.manual = None;
+                    return self.preview(json!({"harness":self.current()["harness"],"model":(!value.is_empty()).then_some(value)}));
+                }
+                k => entry.edit(k),
+            }
+            return None;
+        }
+        if let Some(f) = &mut self.form {
+            match key {
+                Esc => self.form = None,
+                Up | BackTab => {
+                    f.index = f.index.saturating_sub(1);
+                    if !f.original.is_null() {
+                        f.index = 1
+                    }
+                }
+                Enter | Tab if f.index < 3 => {
+                    f.index += 1;
+                    if !f.original.is_null() {
+                        f.index = 3
+                    }
+                }
+                Enter | Tab => {
+                    let r = f.request();
+                    self.form = None;
+                    self.catalog_review(r)
+                }
+                k => f.fields[f.index].edit(k),
+            }
+            return None;
+        }
+        let n = if self.profiles {
+            self.targets().len()
+        } else {
+            self.members().len()
+        };
+        let target = self.current();
+        let has_profile = target["profile_id"].is_string();
+        let h = &target["harness"];
+        let id = &target["profile_id"];
+        let revision = &target["revision"];
+        match key {
+            Esc | Char('q') => return Some(json!({"action":"close"})),
+            Char('r') => return Some(json!({"action":"reload"})),
+            Char('l') => language::toggle(),
+            Tab | BackTab => {
+                self.profiles = !self.profiles;
+                self.index = 0;
+                self.scroll = 0;
+            }
+            Up => {
+                self.index = self.index.saturating_sub(1);
+                self.scroll = 0;
+            }
+            Down => {
+                self.index = (self.index + 1).min(n.saturating_sub(1));
+                self.scroll = 0;
+            }
+            PageUp => self.scroll = self.scroll.saturating_sub(3),
+            PageDown => self.scroll = self.scroll.saturating_add(3),
+            Char('f') if !self.profiles => {
+                self.role = (self.role + 1) % 3;
+                self.index = 0;
+            }
+            Char('h') if !self.profiles => {
+                self.harness = (self.harness + 1) % 5;
+                self.index = 0;
+            }
+            Char(' ') if !self.profiles => {
+                let id = self.members().get(self.index)?.to_string();
+                if !self.selected.remove(&id) {
+                    self.selected.insert(id);
+                }
+            }
+            Char('a') if !self.profiles => {
+                let visible = self
+                    .members()
+                    .into_iter()
+                    .map(String::from)
+                    .collect::<Vec<_>>();
+                let clear = visible.iter().all(|id| self.selected.contains(id));
+                for id in visible {
+                    if clear {
+                        self.selected.remove(&id);
+                    } else {
+                        self.selected.insert(id);
+                    }
+                }
+            }
+            Char('c') => self.selected.clear(),
+            Enter if !self.profiles => {
+                if self.selected.is_empty() {
+                    self.selected
+                        .insert(self.members().get(self.index)?.to_string());
+                }
+                self.profiles = true;
+                self.index = 0;
+            }
+            Char('u') => return self.preview(json!({"cancel_pending":true})),
+            Char('n') => self.form = Some(Form::new(Value::Null)),
+            Char('e') if self.profiles && has_profile => self.form = Some(Form::new(target)),
+            Char('v') if self.profiles && has_profile => {
+                return Some(json!({"action":"references","profile_id":id}))
+            }
+            Char('x' | 'D') if self.profiles && has_profile => {
+                let action = if key == Char('D') {
+                    "delete"
+                } else if target["disabled"] == true {
+                    "enable"
+                } else {
+                    "disable"
+                };
+                return Some(
+                    json!({"action":"references","profile_id":id,"next":action,"revision":revision}),
+                );
+            }
+            Char('F') if self.profiles => {
+                if self.selected.len() != 1 {
+                    self.message = tr(
+                        "Select one seat to forget a saved choice.",
+                        "请先选择一名成员再清除其偏好。",
+                    )
+                    .into();
+                    return None;
+                }
+                let agent = self.selected.first()?;
+                let old = &self.board["preferences"][agent][text(h)];
+                if old.is_null()
+                    || self.board["seats"][agent]["harness"] == *h
+                    || self.board["pending_runtimes"][agent]["harness"] == *h
+                {
+                    self.message = tr(
+                        "Choose an inactive host with a saved choice.",
+                        "请选择已保存偏好且未在用的宿主。",
+                    )
+                    .into();
+                    return None;
+                }
+                self.inspect(format!("{}  #{agent}\n{}",tr("Forget saved choice","清除已保存的偏好"),display(old)),json!({"action":"runtime.forget","harness":h,"agent":agent,"version":self.board["version"],"expected_instance":self.board["instance"]}));
+            }
+            Char('g' | '1' | '2') if self.profiles => {
+                if has_profile && target["disabled"] == true {
+                    self.message = tr("This profile is disabled.", "此实例已停用。").into();
+                    return None;
+                }
+                let mut r = json!({"action":"default.set","harness":h,"profile_id":id});
+                if has_profile {
+                    r["revision"] = revision.clone()
+                }
+                if key != Char('g') {
+                    if self.project.is_empty() {
+                        self.message = tr("Choose a project first.", "请先选择项目。").into();
+                        return None;
+                    }
+                    r["project"] = json!(self.project);
+                    r["expected_instance"] = self.board["instance"].clone();
+                    r["role"] = json!(if key == Char('1') { "leader" } else { "member" });
+                }
+                self.catalog_review(r)
+            }
+            Enter | Char('0' | 'i' | 'm') if self.profiles => {
+                let installed = self.installed.iter().any(|kind| kind.as_str() == h);
+                if !installed || target["disabled"] == true && key == Enter {
+                    self.message = tr(
+                        "Host missing or profile disabled. Refresh after repair.",
+                        "未安装宿主或实例已停用。修复后请刷新。",
+                    )
+                    .into();
+                    return None;
+                }
+                if key == Char('m') {
+                    self.manual = Some(Editor::default());
+                    return None;
+                }
+                let choice = match key {
+                    Char('0') => json!({"harness":h,"model":null}),
+                    Char('i') => json!({"harness":h,"inherit":true}),
+                    _ if has_profile => json!({"profile_id":id,"revision":revision}),
+                    _ => json!({"harness":h}),
+                };
+                return self.preview(choice);
+            }
+            Char('?') => self.inspect(help().into(), Value::Null),
+            _ => {}
+        }
+        None
+    }
+
+    fn details(&self) -> String {
+        if self.profiles {
+            let p = self.current();
+            let h = text(&p["harness"]);
+            let mut lines = vec![display(&p)];
+            if !self.installed.iter().any(|v| v.as_str() == h) {
+                lines.push(tr("Host not detected", "未检测到宿主").into())
+            }
+            if p["disabled"] == true {
+                lines.push(tr("Disabled", "已停用").into())
+            }
+            for d in items(&self.catalog["defaults"]) {
+                if d["harness"] == h
+                    && (d["instance"] == "" || d["instance"] == self.board["instance"])
+                {
+                    lines.push(format!(
+                        "{}  {}@{}",
+                        d["role"]
+                            .as_str()
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or(tr("Global", "全局")),
+                        text(&d["profile_id"]),
+                        d["revision"]
+                    ));
+                }
+            }
+            lines.extend(
+                self.selected
+                    .iter()
+                    .map(|id| format!("#{id}  {}", display(&self.board["seats"][id]))),
+            );
+            lines.join("\n")
+        } else {
+            self.members()
+                .get(self.index)
+                .map(|id| seat_detail(&self.board, id))
+                .unwrap_or_else(|| {
+                    tr(
+                        "No matching seats. Tab opens profiles.",
+                        "无匹配席位。Tab 可管理实例。",
+                    )
+                    .into()
+                })
+        }
+    }
+
+    pub(super) fn draw(&self, f: &mut Frame) {
+        let area = f.area();
+        let narrow = area.width < 82;
+        let [title, body, foot] = Layout::vertical([
+            Constraint::Length(1),
+            Constraint::Min(5),
+            Constraint::Length(if narrow { 3 } else { 2 }),
+        ])
+        .areas(area);
+        f.render_widget(
+            Paragraph::new(format!(
+                "{}  {}  ·  {} {}",
+                tr("Models", "模型与团队"),
+                self.project,
+                self.selected.len(),
+                tr("selected", "已选")
+            ))
+            .bold()
+            .fg(Color::Cyan),
+            title,
+        );
+        let mut hint = tr(
+            "↑↓ · Space Pick · a Visible · f Role · h Host · Tab Profiles · ? Help · Esc",
+            "↑↓ 空格选择 a 可见全部 f 角色 h 宿主 Tab 实例 ? 帮助 Esc 返回",
+        );
+        let message = |area: ratatui::layout::Rect, body: &str, f: &mut Frame| {
+            let panel = Paragraph::new(body)
+                .wrap(Wrap { trim: false })
+                .block(Block::bordered());
+            let extra = panel
+                .line_count(area.width)
+                .saturating_sub(area.height as usize);
+            f.render_widget(
+                panel.scroll((self.scroll.min(extra.min(u16::MAX as usize) as u16), 0)),
+                area,
+            );
+        };
+        if let Some((summary, r)) = &self.review {
+            message(body, summary, f);
+            hint = if r.is_null() {
+                tr("↑↓ Read · Esc Back", "↑↓ 阅读 · Esc 返回")
+            } else {
+                tr(
+                    "↑↓ Read · Y Confirm · Esc Cancel",
+                    "↑↓ 阅读 · Y 确认 · Esc 取消",
+                )
+            };
+        } else if let Some(entry) = &self.manual {
+            let mut value = entry.text.clone();
+            value.insert(entry.cursor, '│');
+            message(
+                body,
+                &format!(
+                    "{}  {}\n\n{value}",
+                    text(&self.current()["harness"]),
+                    tr(
+                        "Model ID (blank uses host default)",
+                        "模型 ID（留空使用宿主默认）"
+                    )
+                ),
+                f,
+            );
+            hint = tr("Enter Preview · Esc Cancel", "Enter 预览 · Esc 取消");
+        } else if let Some(form) = &self.form {
+            message(body, &form.body(), f);
+            hint = tr(
+                "Enter Next · ↑ Back · Esc Cancel",
+                "Enter 下一项 · ↑ 上一项 · Esc 取消",
+            );
+        } else {
+            let (name, rows): (String, Vec<String>) = if self.profiles {
+                hint = tr(
+                    "Enter Preview · n New · e Edit · v References · Tab Team · ? Help · Esc",
+                    "Enter 预览 n 新建 e 编辑 v 引用 Tab 团队 ? 帮助 Esc 返回",
+                );
+                (
+                    tr("Profiles", "模型实例").into(),
+                    self.targets()
+                        .iter()
+                        .map(|p| {
+                            if let Some(label) = p["name"].as_str() {
+                                format!(
+                                    "{}{} · {}",
+                                    if p["disabled"] == true { "× " } else { "" },
+                                    label,
+                                    display(p)
+                                )
+                            } else {
+                                format!(
+                                    "{} · {}",
+                                    text(&p["harness"]),
+                                    tr("Last choice", "恢复上次选择")
+                                )
+                            }
+                        })
+                        .collect(),
+                )
+            } else {
+                let role = [
+                    tr("All", "全部"),
+                    tr("Leader", "负责人"),
+                    tr("Member", "成员"),
+                ][self.role];
+                let h = if self.harness == 0 {
+                    "*"
+                } else {
+                    HARNESSES[self.harness - 1].as_str()
+                };
+                (
+                    format!("{role} · {h}"),
+                    self.members()
+                        .iter()
+                        .map(|id| {
+                            format!(
+                                "{} #{} {}  {}",
+                                if self.selected.contains(*id) {
+                                    "[x]"
+                                } else {
+                                    "[ ]"
+                                },
+                                id,
+                                if self.board["leader"] == **id {
+                                    "★"
+                                } else {
+                                    ""
+                                },
+                                display(&self.board["seats"][*id])
+                            )
+                        })
+                        .collect(),
+                )
+            };
+            let [list, detail] = if narrow {
+                Layout::vertical([Constraint::Percentage(46), Constraint::Percentage(54)])
+                    .areas(body)
+            } else {
+                Layout::horizontal([Constraint::Percentage(48), Constraint::Percentage(52)])
+                    .areas(body)
+            };
+            let mut state = ListState::default().with_selected(Some(self.index));
+            f.render_stateful_widget(
+                List::new(rows)
+                    .block(Block::bordered().title(name))
+                    .highlight_style(Style::default().fg(Color::Cyan).bold())
+                    .highlight_symbol("› "),
+                list,
+                &mut state,
+            );
+            message(detail, &self.details(), f);
+        }
+        f.render_widget(
+            Paragraph::new(if self.message.is_empty() {
+                hint
+            } else {
+                &self.message
+            })
+            .wrap(Wrap { trim: true })
+            .fg(Color::Yellow),
+            foot,
+        );
+    }
+}
+
+fn help() -> &'static str {
+    tr("Select a project in Settings. Space toggles one seat. f/h filter role and host. a toggles visible seats, c clears all, Tab opens profiles. Enter previews the selected profile or last choice. m enters a model ID, F forgets an inactive host for one seat, 0 uses host default, i inherits project/global defaults, u withdraws pending choices. Only Y applies a reviewed change.\n\nn New, e Edit, v References, x Disable/enable, D Delete. g Global default, 1 Leader default, 2 Member default. On a host row these keys clear that default. PgUp/PgDn read details. r Reload, l Language. Esc returns.",
+       "在配置页先选项目。空格切换单人，f/h 筛选角色和宿主，a 切换可见成员，c 清空，Tab 查看实例。Enter 预览所选实例或该宿主上次选择。m 输入模型 ID，F 清除单人未在用的宿主偏好，0 使用宿主原生默认，i 重新继承项目或全局默认，u 撤回待生效项。核对后按 Y 才写入。\n\nn 新建，e 编辑，v 查引用，x 停用或启用，D 删除。g 设全局默认，1 设负责人默认，2 设成员默认。在宿主行操作可清除对应默认值。PgUp/PgDn 阅读详情，r 刷新，l 切换语言，Esc 返回。")
+}
+
+impl App {
+    pub(super) async fn model_action(&mut self, client: &AdminClient, raw: &str) -> Result<()> {
+        let mut focus_profile = false;
+        let mut note = String::new();
+        if let Some(panel) = &mut self.models {
+            let req: Value = serde_json::from_str(raw).map_err(|e| e.to_string())?;
+            focus_profile = panel.profiles;
+            match text(&req["action"]) {
+                "runtime.preview" => {
+                    let p = client.work(&panel.project, req).await?;
+                    if !p["preview"].is_string() || !p["effects"].is_array() {
+                        return Err("invalid_runtime_preview".into());
+                    }
+                    panel.show_preview(p);
+                    return Ok(());
+                }
+                "runtime.forget" => {
+                    client.work(&panel.project, req).await?;
+                    note = tr("Saved choice cleared.", "已清除偏好。").into();
+                }
+                "runtime.batch" => {
+                    let result = client.work(&panel.project, req).await?;
+                    note = format!(
+                        "{}  {}",
+                        tr("Applied batch", "已应用批次"),
+                        text(&result["batch_id"])
+                    );
+                }
+                "references" => {
+                    let mut lookup = json!({"action":"references","profile_id":req["profile_id"]});
+                    let response = client.models(lookup.clone()).await?;
+                    let mut body = format!(
+                        "{}\n\n{:#}",
+                        tr("Current references", "当前引用"),
+                        response["references"]
+                    );
+                    if let Some(next) = req["next"].as_str() {
+                        lookup["action"] = json!(next);
+                        lookup["revision"] = req["revision"].clone();
+                        lookup["version"] = panel.catalog["version"].clone();
+                        body = format!(
+                            "{next}  {}@{}\n{body}",
+                            text(&req["profile_id"]),
+                            req["revision"]
+                        );
+                        panel.inspect(body, lookup);
+                    } else {
+                        panel.inspect(body, Value::Null)
+                    }
+                    return Ok(());
+                }
+                "reload" => {}
+                _ => {
+                    let result = client.models(req).await?;
+                    note = format!("{} v{}", tr("Saved", "已保存"), result["version"]);
+                }
+            }
+        }
+        let catalog = client.models(json!({"action":"list"})).await.map_err(|e| {
+            format!(
+                "{}  {e}",
+                tr(
+                    "Use a local daemon supporting model profiles.",
+                    "请连接支持模型实例的本机守护进程。"
+                )
+            )
+        })?;
+        if !items(&catalog["capabilities"]).contains(&json!("models.v1")) {
+            return Err(tr(
+                "Upgrade the daemon before editing models.",
+                "修改模型前请升级守护进程。",
+            )
+            .into());
+        }
+        let board = if self.project.is_empty() {
+            Value::Null
+        } else {
+            client.work(&self.project, json!({"action":"list"})).await?
+        };
+        if board["enabled"] == true
+            && !items(&board["capabilities"]).contains(&json!("runtime.batch.v1"))
+        {
+            return Err(tr(
+                "Batch settings unavailable. Upgrade the daemon.",
+                "服务不支持批量配置，请先升级。",
+            )
+            .into());
+        }
+        self.models = Some(Panel {
+            project: self.project.clone(),
+            profiles: focus_profile || board["enabled"] != true,
+            catalog,
+            board,
+            installed: detected(),
+            message: note,
+            ..Default::default()
+        });
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::backend::TestBackend;
+    use KeyCode::{Char, Enter, Esc, Tab as Switch};
+    fn panel() -> Panel {
+        Panel {
+            project: "demo".into(),
+            board: json!({"instance":"u","version":7,"leader":"1","seats":{
+                "1":{"harness":"dsh","model":null},"2":{"harness":"pi","model":"custom"},"3":{"harness":"pi","model":null}
+            }}),
+            catalog: json!({"version":5,"profiles":[{"harness":"pi","name":"daily","model":"mock/daily","profile_id":"daily","revision":1}]}),
+            installed: vec![HarnessKind::Pi],
+            ..Default::default()
+        }
+    }
+    #[test]
+    fn filters_only_produce_explicit_ids_and_preview_is_not_a_write() {
+        let mut p = panel();
+        for k in [Char('f'), Char('f'), Char('a'), Char(' '), Switch] {
+            assert!(p.key(k).is_none())
+        }
+        let req = p.key(Enter).unwrap();
+        assert_eq!(req["action"], "runtime.preview");
+        assert_eq!(
+            req["changes"],
+            json!([{"agent":"3","profile_id":"daily","revision":1}])
+        );
+        assert!(req["request_id"].is_null());
+        let mut preview = req;
+        preview["instance"] = json!("u");
+        preview["preview"] = json!("bound");
+        preview["effects"] = json!([{"agent":"3","old":{"harness":"pi"},"new":{"harness":"pi","model":"mock/daily"},"after_run":"running"}]);
+        p.show_preview(preview.clone());
+        assert!(p.key(Esc).is_none());
+        assert!(p.review.is_none());
+        p.show_preview(preview);
+        let edit = p.key(Char('y')).unwrap();
+        assert_eq!(edit["version"], 7);
+        assert_eq!(edit["preview"], "bound");
+        assert_eq!(edit["action"], "runtime.batch");
+        assert_eq!(p.key(Char('y')).unwrap(), edit);
+    }
+    #[test]
+    fn manual_model_default_and_forget_have_distinct_previews() {
+        let mut p = panel();
+        p.key(Char(' '));
+        p.key(Switch);
+        p.key(Char('m'));
+        p.paste("local/model");
+        assert_eq!(
+            p.key(Enter).unwrap()["changes"][0],
+            json!({"agent":"1","harness":"pi","model":"local/model"})
+        );
+        assert_eq!(
+            p.key(Char('0')).unwrap()["changes"][0],
+            json!({"agent":"1","harness":"pi","model":null})
+        );
+        assert_eq!(
+            p.key(Char('i')).unwrap()["changes"][0],
+            json!({"agent":"1","harness":"pi","inherit":true})
+        );
+        p.board["preferences"]["1"]["pi"] = json!({"harness":"pi","model":"local/old"});
+        assert!(p.key(Char('F')).is_none());
+        assert!(p.review.as_ref().unwrap().0.contains("local/old"));
+        assert_eq!(p.key(Char('Y')).unwrap()["action"], "runtime.forget");
+        p.key(Esc);
+        assert!(p.key(Char('2')).is_none());
+        let request = p.key(Char('Y')).unwrap();
+        assert_eq!(request["version"], 5);
+        assert_eq!(request["expected_instance"], "u");
+        assert_eq!(request["role"], "member");
+        assert_eq!(request["profile_id"], "daily");
+    }
+
+    #[test]
+    fn missing_host_and_small_screens_are_safe() {
+        let mut p = panel();
+        p.installed.clear();
+        p.key(Char('a'));
+        p.key(Switch);
+        assert!(p.key(Enter).is_none() && !p.message.is_empty());
+        p.key(Char('n'));
+        p.paste("safe-id");
+        for width in [32, 55, 120] {
+            let mut term = Terminal::new(TestBackend::new(width, 18)).unwrap();
+            term.draw(|f| p.draw(f)).unwrap();
+            let text = term
+                .backend()
+                .buffer()
+                .content
+                .iter()
+                .map(|c| c.symbol())
+                .collect::<String>();
+            assert!(text.contains("safe-id"));
+        }
+    }
+}

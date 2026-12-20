@@ -891,6 +891,11 @@ impl AdminClient {
         parse_value(val["project"].clone())
     }
 
+    pub async fn models(&self, request: Value) -> Result<Value, String> {
+        self.request_json(Method::POST, "/api/v1/models", Some(request))
+            .await
+    }
+
     pub async fn director(&self, request: Value) -> Result<Value, String> {
         self.request_json(Method::POST, "/api/v1/director", Some(request))
             .await

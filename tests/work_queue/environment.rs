@@ -133,3 +133,315 @@ fn runtime_changes_require_the_current_instance_user_and_an_existing_seat() {
     assert!(job["seat"]["model"].is_null());
     assert_eq!(job["order"]["acceptance"], "verified");
 }
+
+fn rejected(s: &mut Store, project: &str, r: Value) -> String {
+    match s.execute_control(ControlCommand::Work(W::User {
+        project: project.into(),
+        request: r,
+    })) {
+        Err(e) => e.code().to_string(),
+        Ok(out) => panic!("unexpected success: {}", out.value),
+    }
+}
+fn preview(s: &mut Store, project: &str, changes: Value) -> Value {
+    let view = user(s, project, json!({"action":"list"}));
+    user(
+        s,
+        project,
+        json!({"action":"runtime.preview","changes":changes,"expected_instance":view["instance"],"version":view["version"]}),
+    )
+}
+fn batch(preview: &Value, key: &str) -> Value {
+    json!({"action":"runtime.batch","expected_instance":preview["instance"],"version":preview["version"],"changes":preview["changes"],"preview":preview["preview"],"request_id":key})
+}
+
+#[test]
+fn runtime_batch_is_bound_atomic_retryable_and_project_local() {
+    let (f, mut s) = setup();
+    automatic(&mut s, "b");
+    let original = user(&mut s, "b", json!({"action":"list"}));
+    let job = internal(&mut s, W::Next);
+    let changes = json!([{"agent":"1","harness":"pi","model":"local/next"},{"agent":"2","harness":"dsh","model":null}]);
+    let board = user(&mut s, "a", json!({"action":"list"}));
+    let proposal = preview(&mut s, "a", changes.clone());
+    assert_eq!(proposal["effects"][0]["after_run"], job["run"]);
+    assert_eq!(proposal["effects"][0]["old"], job["seat"]);
+    assert_eq!(proposal["effects"][1]["new"]["harness"], "dsh");
+    assert_eq!(proposal["effects"][1]["after_run"], Value::Null);
+    let req = batch(&proposal, "a1");
+    for (k, v) in [
+        ("agent", json!("1")),
+        ("agent", json!("3")),
+        ("harness", json!("unknown")),
+        ("model", json!("--invalid")),
+        ("api_key", json!("invalid")),
+    ] {
+        let mut bad = req.clone();
+        bad["changes"][1][k] = v;
+        rejected(&mut s, "a", bad);
+    }
+    let mut bad = req.clone();
+    bad["changes"][0]["model"] = json!("other");
+    rejected(&mut s, "a", bad.clone());
+    assert_eq!(user(&mut s, "a", json!({"action":"list"})), board);
+    let receipt = user(&mut s, "a", req.clone());
+    assert_eq!(user(&mut s, "a", req.clone()), receipt);
+    assert_eq!(rejected(&mut s, "a", bad), "request_id_conflict");
+    let changed = user(&mut s, "a", json!({"action":"list"}));
+    assert_eq!(
+        changed["version"].as_u64(),
+        board["version"].as_u64().map(|v| v + 1)
+    );
+    assert_eq!(changed["seats"]["2"]["harness"], "dsh");
+    assert_eq!(changed["seats"]["1"], job["seat"]);
+    assert_eq!(changed["pending_runtimes"]["1"]["model"], "local/next");
+    assert_eq!(changed["pending_after"]["1"], job["run"]);
+    assert_eq!(user(&mut s, "b", json!({"action":"list"})), original);
+    let stale = preview(&mut s, "a", changes);
+    drop(s);
+    let mut s = f.open();
+    internal(&mut s, W::Recover);
+    internal(
+        &mut s,
+        W::Finish {
+            run: job["run"].as_str().unwrap().to_owned(),
+        },
+    );
+    assert_eq!(user(&mut s, "a", req), receipt);
+    assert_eq!(
+        rejected(&mut s, "a", batch(&stale, "a2")),
+        "stale_work_version"
+    );
+    let changed = user(&mut s, "a", json!({"action":"list"}));
+    assert!(changed["pending_runtimes"]["1"].is_null());
+    assert_eq!(changed["seats"]["1"]["model"], "local/next");
+    assert_eq!(changed["preferences"]["1"]["codex"], job["seat"]);
+    assert_eq!(user(&mut s, "b", json!({"action":"list"})), original);
+}
+
+#[test]
+fn runtime_withdrawal_and_rehire_are_bound_to_the_preview() {
+    let (_f, mut s) = setup();
+    let job = internal(&mut s, W::Next);
+    let first = preview(
+        &mut s,
+        "a",
+        json!([{"agent":"1","harness":"pi","model":null}]),
+    );
+    user(&mut s, "a", batch(&first, "switch"));
+    let withdraw = preview(&mut s, "a", json!([{"agent":"1","cancel_pending":true}]));
+    assert_eq!(withdraw["effects"][0]["pending"]["harness"], "pi");
+    user(&mut s, "a", batch(&withdraw, "withdraw"));
+    complete(&mut s, &job, json!({"action":"submit","evidence":"ok"}));
+    let before = preview(
+        &mut s,
+        "a",
+        json!([{"agent":"2","harness":"pi","model":null}]),
+    );
+    write(&mut s, "a", json!({"action":"leave","agent":"2"}));
+    write(
+        &mut s,
+        "a",
+        json!({"action":"join","agent":"2","harness":"dsh"}),
+    );
+    assert_eq!(
+        rejected(&mut s, "a", batch(&before, "stale")),
+        "stale_work_version"
+    );
+    let b = user(&mut s, "a", json!({"action":"list"}));
+    assert_eq!(b["seats"]["1"], job["seat"]);
+    assert!(b["preferences"]["2"]["codex"].is_null());
+}
+
+fn models(s: &mut Store, r: Value) -> Value {
+    internal(s, W::Models { request: r })
+}
+fn catalog_write(s: &mut Store, mut r: Value) -> Value {
+    r["version"] = models(s, json!({"action":"list"}))["version"].clone();
+    r["request_id"] = json!(mint_random_hex(8).unwrap());
+    models(s, r)
+}
+#[test]
+fn profiles_preserve_personal_choices_defaults_and_pinned_revisions() {
+    let (f, mut s) = setup();
+    let create = json!({"action":"create","version":0,"profile_id":"daily","name":"日常","harness":"pi","model":"mock/dev","request_id":"create"});
+    let profile = models(&mut s, create.clone());
+    assert_eq!(profile["revision"], 1);
+    assert_eq!(models(&mut s, create), profile);
+    let choice = json!({"agent":"1","profile_id":"daily","revision":1});
+    let proposal = preview(&mut s, "a", json!([choice]));
+    let newer = catalog_write(
+        &mut s,
+        json!({"action":"edit","profile_id":"daily","revision":1,"name":"新版","harness":"pi","model":"mock/v2"}),
+    );
+    assert_eq!(newer["revision"], 2);
+    assert_eq!(
+        rejected(&mut s, "a", batch(&proposal, "changed")),
+        "runtime_preview_changed"
+    );
+    let proposal = preview(&mut s, "a", json!([choice]));
+    user(&mut s, "a", batch(&proposal, "apply"));
+    let uid = instance(&mut s);
+    write(
+        &mut s,
+        "a",
+        json!({"action":"runtime.set","agent":"1","expected_instance":uid,"harness":"dsh","model":"low"}),
+    );
+    drop(s);
+    let mut s = f.open();
+    let back = preview(&mut s, "a", json!([{"agent":"1","harness":"pi"}]));
+    assert_eq!(back["effects"][0]["new"]["model"], "mock/dev");
+    assert_eq!(back["effects"][0]["new"]["revision"], 1);
+    user(&mut s, "a", batch(&back, "restore"));
+    catalog_write(
+        &mut s,
+        json!({"action":"default.set","harness":"pi","profile_id":"daily","revision":2}),
+    );
+    write(
+        &mut s,
+        "a",
+        json!({"action":"join","agent":"3","harness":"pi"}),
+    );
+    let b = user(&mut s, "a", json!({"action":"list"}));
+    assert_eq!(b["seats"]["3"]["model"], "mock/v2");
+    assert_eq!(b["seats"]["1"]["model"], "mock/dev");
+    catalog_write(
+        &mut s,
+        json!({"action":"default.set","harness":"pi","project":"a","expected_instance":uid,"role":"member","profile_id":"daily","revision":1}),
+    );
+    let defaults = preview(
+        &mut s,
+        "a",
+        json!([{"agent":"3","harness":"pi","inherit":true},{"agent":"2","harness":"pi","model":null}]),
+    );
+    assert_eq!(defaults["effects"][0]["source"], "project_default");
+    assert_eq!(defaults["effects"][0]["new"]["revision"], 1);
+    assert!(defaults["effects"][1]["new"]["profile_id"].is_null());
+    let refs = models(&mut s, json!({"action":"references","profile_id":"daily"}));
+    assert!(refs["references"].as_array().unwrap().len() >= 4);
+    let v = models(&mut s, json!({"action":"list"}))["version"].clone();
+    assert!(s.execute_control(ControlCommand::Work(W::Models{request:json!({"action":"delete","request_id":"del","profile_id":"daily","revision":2,"version":v})})).is_err());
+    let job = internal(&mut s, W::Next);
+    assert_eq!(job["seat"]["profile_id"], "daily");
+    assert_eq!(job["seat"]["revision"], 1);
+    catalog_write(
+        &mut s,
+        json!({"action":"disable","profile_id":"daily","revision":2}),
+    );
+    complete(&mut s, &job, json!({"action":"fail","error":"interrupted"}));
+    let history = user(&mut s, "a", json!({"action":"run.history"}));
+    assert_eq!(history["items"][0]["claim"]["profile_id"], "daily");
+    assert_eq!(history["items"][0]["claim"]["profile_revision"], 1);
+    write(&mut s, "a", json!({"action":"retry","id":job["order_id"]}));
+    assert!(internal(&mut s, W::Next).is_null());
+    let board = user(&mut s, "a", json!({"action":"list"}));
+    assert_eq!(board["runtime_errors"]["1"], "profile_disabled");
+    let explicit = preview(
+        &mut s,
+        "a",
+        json!([{"agent":"1","harness":"pi","model":null}]),
+    );
+    user(&mut s, "a", batch(&explicit, "native"));
+    let next = internal(&mut s, W::Next);
+    assert!(next["seat"]["model"].is_null());
+    assert!(next["seat"]["profile_id"].is_null());
+}
+
+#[test]
+fn default_preview_cannot_change_during_setup_and_unused_bindings_can_be_cleared() {
+    let (_f, mut s) = setup();
+    let old = user(&mut s, "a", json!({"action":"list"}));
+    let mut join = json!({"action":"join","agent":"3","role":"leader","harness":"pi","request_id":"first",
+        "version":old["version"],"expected_instance":old["instance"],"expected_default":old["runtime_defaults"]["leader"]["pi"]});
+    assert_eq!(join["expected_default"]["source"], "host_default");
+    let create = json!({"action":"create","profile_id":"team","name":"Team","harness":"pi","model":"p/model"});
+    catalog_write(&mut s, create);
+    let set = json!({"action":"default.set","harness":"pi","project":"a","role":"leader","expected_instance":old["instance"],"profile_id":"team","revision":1});
+    catalog_write(&mut s, set);
+    assert_eq!(rejected(&mut s, "a", join.clone()), "default_changed");
+    let now = user(&mut s, "a", json!({"action":"list"}));
+    join["expected_default"] = now["runtime_defaults"]["leader"]["pi"].clone();
+    assert_eq!(user(&mut s, "a", join)["source"], "project_default");
+    catalog_write(
+        &mut s,
+        json!({"action":"default.set","harness":"pi","project":"a","role":"leader","expected_instance":old["instance"],"profile_id":null}),
+    );
+    let next = preview(
+        &mut s,
+        "a",
+        json!([{"agent":"3","harness":"codex","model":null}]),
+    );
+    user(&mut s, "a", batch(&next, "codex"));
+    let refs = models(&mut s, json!({"action":"references","profile_id":"team"}));
+    assert_eq!(refs["references"][0]["kind"], "preference");
+    let b = user(&mut s, "a", json!({"action":"list"}));
+    let forget = json!({"action":"runtime.forget","agent":"3","harness":"pi","expected_instance":b["instance"],"version":b["version"],"request_id":"forget"});
+    assert_eq!(user(&mut s, "a", forget)["forgotten"]["profile_id"], "team");
+    let removed = catalog_write(
+        &mut s,
+        json!({"action":"delete","profile_id":"team","revision":1}),
+    );
+    assert_eq!(removed["deleted"], true);
+    assert_eq!(
+        models(
+            &mut s,
+            json!({"action":"get","profile_id":"team","revision":1})
+        )["profile"]["model"],
+        "p/model"
+    );
+    assert_eq!(
+        models(&mut s, json!({"action":"list"}))["profiles"],
+        json!([])
+    );
+}
+
+#[test]
+fn secretary_template_reuses_pinned_profiles_without_granting_more_actions() {
+    let f = Fixture::new();
+    f.db().execute("DELETE FROM project_members", []).unwrap();
+    let mut s = f.open();
+    s.execute_control(ControlCommand::CreateProject {
+        name: "app".into(),
+        location: "/source".into(),
+        hub_git_path: "/work".into(),
+    })
+    .unwrap();
+    catalog_write(
+        &mut s,
+        json!({"action":"create","profile_id":"p","name":"Pi","harness":"pi","model":"test/v1"}),
+    );
+    let policy = json!({"roots":{"app":"/source"},"team":[
+        {"agent":"1","harness":"pi","profile_id":"p","revision":1},
+        {"agent":"2","harness":"pi","inherit":true}],
+        "allow":["team","create"]});
+    internal(
+        &mut s,
+        delegation(json!({"action":"configure","version":0,"policy":policy})),
+    );
+    catalog_write(
+        &mut s,
+        json!({"action":"edit","profile_id":"p","revision":1,"name":"Pi","harness":"pi","model":"test/v2"}),
+    );
+    catalog_write(
+        &mut s,
+        json!({"action":"default.set","profile_id":"p","revision":2,"harness":"pi"}),
+    );
+    let first = internal(
+        &mut s,
+        delegation(
+            json!({"action":"send","request_id":"teams","text":"接管 app，让团队补登录测试"}),
+        ),
+    );
+    let done = internal(&mut s, step(&first));
+    assert_eq!(done["steps"][0]["receipt"]["leader"], "1");
+    let board = user(&mut s, "app", json!({"action":"list"}));
+    assert_eq!(board["seats"]["1"]["model"], "test/v1");
+    assert_eq!(board["seats"]["2"]["model"], "test/v2");
+    assert_eq!(board["automatic"], false);
+    let refs = models(&mut s, json!({"action":"references","profile_id":"p"}));
+    assert!(refs["references"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|v| v["kind"] == "template" && v["agent"] == "1"));
+}

@@ -124,6 +124,15 @@ impl Service {
             }
         }
         for m in &policy.team {
+            if m.profile_id.is_some() || m.revision.is_some() {
+                let selected = models::Binding::from_request(&json!(m))?.resolve(tx)?;
+                if m.model.is_some() || m.inherit || m.harness != selected.harness {
+                    return invalid("ambiguous_model_setting");
+                }
+            }
+            if m.inherit && m.model.is_some() {
+                return invalid("ambiguous_model_setting");
+            }
             bindings["agents"][&m.agent] = json!(team_member(tx, &m.agent)?);
         }
         self.version += 1;
@@ -517,7 +526,16 @@ impl Service {
             if self.bindings["agents"][&member.agent] != team_member(tx, &member.agent)? {
                 return conflict("secretary_team_member_changed");
             }
-            b.apply(p,"0",&json!({"action":"join","agent":member.agent,"harness":member.harness,"model":member.model}))?;
+            let mut selection = json!(member);
+            selection["role"] = json!(if member.agent == leader.agent {
+                "leader"
+            } else {
+                "member"
+            });
+            if member.profile_id.is_some() || member.inherit {
+                selection.as_object_mut().unwrap().remove("model");
+            }
+            b.join_runtime(tx, p, &selection)?;
         }
         b.apply(p, "0", &json!({"action":"leader","agent":leader.agent}))?;
         Ok(json!({"leader":leader.agent,"members":b.seats.keys().collect::<Vec<_>>() }))

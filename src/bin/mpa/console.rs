@@ -1,6 +1,7 @@
 //! Full-screen human console. Selection and edits refer to one immutable inbox
 //! snapshot until the user refreshes or completes an action.
 mod conversation;
+mod models;
 mod promotion;
 mod view;
 use conversation::{Action, Room};
@@ -39,6 +40,7 @@ enum Op {
     SampleReturn,
     Help,
     Memory,
+    Models,
     Refresh,
     Join(HarnessKind),
     New,
@@ -69,6 +71,7 @@ impl Op {
             Self::Promote => tr("Approve project version", "验收为正式版本"),
             Self::SampleReturn | Self::Rework => tr("Request changes", "退回修改"),
             Self::Help => tr("Your role · Agent 0", "我的角色 · 0 号"),
+            Self::Models => tr("Team models", "模型与团队"),
             Self::Memory => tr("Memory settings", "记忆设置"),
             Self::Join(tool) => tool.as_str(),
             Self::New => tr("New task", "添加任务"),
@@ -184,6 +187,7 @@ impl Row {
 #[derive(Default)]
 struct App {
     room: Room,
+    models: Option<models::Panel>,
     projects: Vec<ProjectRecord>,
     project: String,
     data: Value,
@@ -333,7 +337,9 @@ impl App {
                 self.reset();
             }
             Op::Help => self.scroll = 0,
-            Op::Open(_) | Op::More | Op::Memory | Op::Refresh => return Some((op, String::new())),
+            Op::Open(_) | Op::More | Op::Memory | Op::Models | Op::Refresh => {
+                return Some((op, String::new()))
+            }
             _ if op.prompt().is_some() => self.dialog = Some(Dialog::Write(op, Editor::default())),
             _ => self.dialog = Some(Dialog::Confirm(op, String::new())),
         }
@@ -347,6 +353,14 @@ impl App {
             return None;
         }
         self.notice.clear();
+        if let Some(panel) = &mut self.models {
+            let action = panel.key(key.code)?;
+            if action["action"] == "close" {
+                self.models = None;
+                return Some((Op::Refresh, String::new()));
+            }
+            return Some((Op::Models, action.to_string()));
+        }
         if self.dialog.is_none() {
             self.popup_scroll = 0;
         }
@@ -479,6 +493,7 @@ impl App {
         // A failed reload must never pair a newer version with stale UI data.
         let board = &mut self.data["board"].clone();
         match op {
+            Op::Models => return self.model_action(&client, &value).await,
             Op::Talk(action) => return self.talk_action(&client, action, value).await,
             Op::Open(i) => {
                 return self
@@ -612,7 +627,12 @@ enum Input {
 // Keep stdin in the foreground. During confirmation, do not replace the
 // snapshot or change the action under the cursor, even if a peer acts.
 async fn read_input(app: &mut App) -> io::Result<Input> {
-    let Some(stream) = app.room.stream.as_mut().filter(|_| app.dialog.is_none()) else {
+    let Some(stream) = app
+        .room
+        .stream
+        .as_mut()
+        .filter(|_| app.dialog.is_none() && app.models.is_none())
+    else {
         return event::read().map(Input::Terminal);
     };
     loop {
@@ -655,6 +675,10 @@ async fn session(app: &mut App) -> io::Result<()> {
             }
             Input::Terminal(Event::Key(k)) if k.kind != KeyEventKind::Release => app.key(k),
             Input::Terminal(Event::Paste(s)) => {
+                if let Some(panel) = &mut app.models {
+                    panel.paste(&s);
+                    continue;
+                }
                 match &mut app.dialog {
                     Some(Dialog::Write(_, editor)) => editor.insert(&s),
                     Some(Dialog::Targets(form)) => form.paste(&s),
@@ -709,7 +733,11 @@ async fn session(app: &mut App) -> io::Result<()> {
                 .into())
             }) {
                 app.notice.clear();
-                app.dialog = Some(Dialog::Notice(e));
+                if let Some(panel) = &mut app.models {
+                    panel.message = e;
+                } else {
+                    app.dialog = Some(Dialog::Notice(e));
+                }
             }
         }
     }

@@ -375,6 +375,7 @@ fn build_router_inner(
         )
         .route("/api/v1/search", post(search_all))
         // Control plane: Projects
+        .route("/api/v1/models",post(models_request))
         .route("/api/v1/director", post(director_request))
         .route("/api/v1/secretary",post(secretary_request))
         .route("/api/v1/snapshots",post(snapshot_request))
@@ -1322,11 +1323,35 @@ async fn director_request(
     Ok(Json(with_ok(result)))
 }
 
+async fn models_request(
+    State(state): State<AdminState>,
+    Json(request): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    if state.mode != "live-unix" || state.bearer_token.is_some() {
+        return Err(ControlError::Invalid("model_settings_local_only".into()).into());
+    }
+    let result = require_control(&state)?
+        .work(crate::store::WorkCommand::Models { request })
+        .await?;
+    Ok(Json(with_ok(result)))
+}
+
 async fn work_request(
     State(state): State<AdminState>,
     AxumPath(project): AxumPath<String>,
     Json(request): Json<Value>,
 ) -> Result<Json<Value>, ApiError> {
+    if (matches!(
+        request["action"].as_str(),
+        Some("runtime.preview" | "runtime.batch" | "runtime.forget")
+    ) || (request["action"] == "join"
+        && ["profile_id", "revision", "inherit", "expected_default"]
+            .iter()
+            .any(|k| request.get(*k).is_some())))
+        && (state.mode != "live-unix" || state.bearer_token.is_some())
+    {
+        return Err(ControlError::Invalid("model_settings_local_only".into()).into());
+    }
     if request["action"] == "delivery.plan"
         && (state.mode != "live-unix" || state.bearer_token.is_some())
     {

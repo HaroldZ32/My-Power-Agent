@@ -4,7 +4,9 @@ use super::*;
 mod composition;
 mod delivery;
 mod environment;
+mod models;
 pub(super) use environment::initialize_environments;
+pub(super) use models::initialize_models;
 mod promotion;
 mod resolution;
 pub(super) use composition::initialize_compositions;
@@ -31,6 +33,14 @@ pub(super) use snapshots::{
 
 #[derive(Debug, Clone)]
 pub enum WorkCommand {
+    CheckedRuntime {
+        project: String,
+        request: Value,
+        installed: Vec<&'static str>,
+    },
+    Models {
+        request: Value,
+    },
     Pause(Box<crate::storage::maintenance::Pause>),
     Snapshot(Box<crate::snapshot::Ledger>),
     Secretary {
@@ -95,12 +105,20 @@ pub(super) struct Board {
     seats: BTreeMap<String, Seat>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pending_runtimes: BTreeMap<String, Seat>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pending_after: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    preferences: BTreeMap<String, BTreeMap<String, Seat>>,
+    #[serde(skip)]
+    runtime_errors: BTreeMap<String, String>,
     orders: Vec<Order>,
 }
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct Seat {
     harness: String,
     model: Option<String>,
+    #[serde(flatten)]
+    profile: Option<models::Binding>,
 }
 #[derive(Clone, Serialize, Deserialize)]
 struct Order {
@@ -222,14 +240,12 @@ impl Board {
                 .map(|m| {
                     (
                         m.agent_id.clone(),
-                        Seat {
-                            harness: m.harness.clone(),
-                            model: m.model.clone(),
-                        },
+                        Seat::native(&m.harness, m.model.clone()),
                     )
                 })
                 .collect();
         }
+        board.hydrate_runtimes(db, &project.name)?;
         for o in &mut board.orders {
             if o.verifying.is_some() && !matches!(o.state.as_str(), "CANCELLED" | "ACCEPTED") {
                 o.verification_blocked = issue::verification(db, &project.name, o)?.is_none();
@@ -287,6 +303,9 @@ impl Board {
         }
         if project.status != "active" {
             b.push(format!("project_{}", project.status));
+        }
+        if let Some(reason) = self.runtime_errors.get(&o.owner) {
+            b.push(reason.clone());
         }
         if self.leader.is_none() {
             b.push("missing_leader".into());
@@ -392,8 +411,16 @@ impl Board {
             view["relations"] = json!(relation::list(db, &scope)?);
         }
         view["active_runs"] = json!(runs);
+        view["runtime_defaults"] = models::defaults_preview(db, &scope)?;
+        view["runtime_observations"] = environment::observations(db, p, self)?;
+        if self.enabled {
+            view["capabilities"] = json!(["runtime.batch.v1", "models.v1"]);
+            view["preferences"] = json!(self.preferences);
+            view["runtime_errors"] = json!(self.runtime_errors);
+        }
         if !self.pending_runtimes.is_empty() {
             view["pending_runtimes"] = json!(self.pending_runtimes);
+            view["pending_after"] = json!(self.pending_after);
         }
         Ok(view)
     }
@@ -646,12 +673,9 @@ impl Board {
                     if op == "join" {
                         let harness = field(r, "harness")?;
                         crate::orchestrator::HarnessKind::parse(harness).map_err(Error::Request)?;
-                        self.seats.insert(
-                            id.into(),
-                            Seat {
-                                harness: harness.into(),
-                                model: r["model"].as_str().map(String::from),
-                            },
+                        self.activate(
+                            id,
+                            Seat::native(harness, r["model"].as_str().map(String::from)),
                         );
                     } else if !self.seats.contains_key(id) {
                         return invalid("agent_not_in_project");
@@ -663,6 +687,9 @@ impl Board {
                             self.leader = None;
                         }
                         self.seats.remove(id);
+                        self.preferences.remove(id);
+                        self.pending_runtimes.remove(id);
+                        self.pending_after.remove(id);
                         let mut roots = BTreeSet::new();
                         for o in &self.orders {
                             if o.owner == id
@@ -1001,6 +1028,16 @@ impl Store {
         actor: &str,
         req: &Value,
     ) -> Result<ControlOutcome> {
+        self.checked_work_request(project, actor, req, None)
+    }
+
+    fn checked_work_request(
+        &mut self,
+        project: &str,
+        actor: &str,
+        req: &Value,
+        installed: Option<&[&str]>,
+    ) -> Result<ControlOutcome> {
         validate_project_name(project)?;
         let tx = self.db.transaction()?;
         let p = Self::query_project(&tx, project)?
@@ -1094,7 +1131,7 @@ impl Store {
                 HistoryView::Admin,
             )?));
         }
-        if matches!(action, "run.history" | "runtime.set") {
+        if action == "run.history" || action.starts_with("runtime.") {
             if actor != "0" {
                 return invalid("requires_user");
             }
@@ -1104,6 +1141,11 @@ impl Store {
             if req["expected_instance"] != knowledge::uid(&tx, project)? {
                 return conflict("stale_project_instance");
             }
+        }
+        if action == "runtime.preview" {
+            return Ok(ControlOutcome::plain(
+                b.runtime_batch(&tx, &p, req, false, installed)?,
+            ));
         }
         if action == "snapshot.run" && actor == "0" {
             return Ok(ControlOutcome::plain(runs::inspect(
@@ -1150,6 +1192,15 @@ impl Store {
         if req["version"].as_u64() != Some(b.version) {
             return conflict("stale_work_version");
         }
+        if matches!(action, "join" | "leave" | "leader")
+            && tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM work_runs WHERE project=? AND ended_ms IS NULL)",
+                [project],
+                |row| row.get::<_, bool>(0),
+            )?
+        {
+            return conflict("active_work_run");
+        }
         if action == "join" {
             let id = field(req, "agent")?;
             let agent = Self::query_agent(&tx, id)?
@@ -1169,7 +1220,13 @@ impl Store {
         }
         let before = b.resident_targets(&p);
         let mut result = if action == "runtime.set" {
-            b.set_runtime(&p, req)?
+            b.set_runtime(&tx, &p, req)?
+        } else if action == "runtime.batch" {
+            b.runtime_batch(&tx, &p, req, true, installed)?
+        } else if action == "runtime.forget" {
+            b.forget_runtime(req)?
+        } else if action == "join" && actor == "0" {
+            b.join_runtime(&tx, &p, req)?
         } else if action == "delivery.plan" {
             delivery::plan::prepare(&tx, &p, &mut b, req)?
         } else if action == "delivery.integrate" {
@@ -1450,12 +1507,7 @@ impl Store {
                 json!({"id":id,"error":err.code(),"state":b.orders[i].state})
             }
         };
-        if let Some(seat) = b.pending_runtimes.remove(&actor) {
-            if let Some(current) = b.seats.get_mut(&actor) {
-                *current = seat;
-                res["runtime"] = json!(current);
-            }
-        }
+        b.promote_runtime(&actor, run, &mut res);
         b.version += 1;
         res["version"] = json!(b.version);
         if p.snapshot_id.is_some() {
@@ -1487,6 +1539,12 @@ impl Store {
 
     pub(super) fn work_control(&mut self, command: WorkCommand) -> Result<ControlOutcome> {
         match command {
+            WorkCommand::Models { request } => self.models(&request),
+            WorkCommand::CheckedRuntime {
+                project,
+                request,
+                installed,
+            } => self.checked_work_request(&project, "0", &request, Some(&installed)),
             WorkCommand::Snapshot(cmd) => self.snapshot_command(*cmd),
             WorkCommand::Secretary { request } => self.secretary(&request),
             WorkCommand::Conversation { request, device } => {
