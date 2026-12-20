@@ -64,6 +64,13 @@ fn rotate(db: &Connection, new: &Agents) -> Result<usize> {
         UPDATE human_questions SET status='cancelled' WHERE kind IN ('git_merge','git_push') AND status='pending';
         UPDATE director_manager SET epoch=epoch+1,agent=NULL,policy='{}';
         UPDATE secretary_service SET version=version+1,policy='{}',bindings='{}';")?;
+    db.execute_batch(
+        "UPDATE staffing_delegations SET state='transferred',
+        body=json_set(body,'$.state','transferred') WHERE state='active';
+        UPDATE staffing_decisions SET state='manual',
+        body=json_set(body,'$.state','manual','$.reason','transferred')
+        WHERE state IN ('pending','unknown');",
+    )?;
     // Retain the grant ledger for audit. A transferred backup must not
     // replay the former machine's authority or remaining model budget.
     db.execute(

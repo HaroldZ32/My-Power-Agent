@@ -471,7 +471,7 @@ impl ControlPlaneHandle {
                 }
             }
             if let Some(context) = staffing {
-                self.secretary_store(json!({"action":"staffing_check","context":context}))
+                self.secretary_store(json!({"action":"staffing_check","context":context,"installed":Self::installed_harnesses()}))
                     .await?;
             }
             host.start_session(&spec).await.map_err(|_| unavailable())?;

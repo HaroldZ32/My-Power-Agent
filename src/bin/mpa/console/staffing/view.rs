@@ -10,6 +10,9 @@ use ratatui::{
 fn prompt(k: &str) -> &'static str {
     match k {
         "filter" => tr("Find by name or @ID", "按姓名或 @ID 查找"),
+        "people" => tr("People limit · 1–pool size", "人数上限 · 不超过名单"),
+        "calls" => tr("Manager calls · 1–1024", "总经理调用 · 1–1024"),
+        "minutes" => tr("Minutes within this term", "有效分钟数 · 任期内"),
         "id" => tr(
             "New Agent ID · blank for auto",
             "新 Agent 编号 · 留空自动生成",
@@ -339,6 +342,20 @@ impl Panel {
     }
 
     fn detail(&self) -> String {
+        if self.page == Page::Delegations {
+            return self.ledger_detail();
+        }
+        if self.delegating && self.page == Page::Team {
+            return self.pool_detail();
+        }
+        if matches!(
+            self.view["kind"].as_str(),
+            Some("delegate" | "delegate.stop")
+        ) && matches!(self.page, Page::Receipt | Page::Review)
+        {
+            return self.delegation_review();
+        }
+
         if self.page == Page::Recommend {
             return self.comparison();
         }
@@ -592,6 +609,9 @@ impl Panel {
 
     fn keys(&self) -> &'static str {
         match self.page{
+            Page::Delegations=>tr("n New · x Revoke · F5 Reload\n↑↓ Details · ←→ Pages · Esc","n 新委托 · x 撤销 · F5 刷新\n↑↓ 详情 · ←→ 翻页 · Esc"),
+            Page::Team if self.delegating=>tr("m Add · ⌫ Undo · 1–5 Roles\np People · c Calls · t Minutes\nEnter Review · PgDn More · Esc","m 选人 · ⌫ 移除 · 1–5 职位\np 人数 · c 调用 · t 分钟\n回车核对 · PgDn 详情 · Esc"),
+            Page::Receipt if self.delegating=>tr("Enter Audit · ↑↓ Details","回车查看记录 · ↑↓ 详情"),
             Page::Recommend=>tr("↑↓ Details  ←→ Models  c Count  Enter Pick  Esc Back\nb Cap  p Quote  Del Clear  M Models  n New  F5 Refresh","↑↓ 详情 ←→ 模型 c 人数 回车选用 Esc 返回\nb 上限 p 报价 Del 清除 M 配置 n 新建 F5 刷新"),
             Page::Needs=>tr("↑↓ Enter Add · x Decline\nPgDn Details · Esc Team","↑↓ 回车选人 · x 拒绝\nPgDn 详情 · Esc 组队"),
             Page::Closing=>tr("F5 Check again · Esc Back","F5 重新检查 · Esc 返回"),
@@ -610,6 +630,8 @@ impl Panel {
         let area = f.area();
         let compact = area.width < 57;
         let title = match self.page {
+            Page::Delegations => tr("Staffing delegation", "补员委托"),
+            Page::Team if self.delegating => tr("Select idle workers", "选择空闲人员"),
             Page::Recommend => tr("Team suggestions", "人选与模型建议"),
             Page::Needs => tr("Staffing requests", "缺员申请"),
             Page::Closing => tr("Finishing runs", "待收尾"),
@@ -647,7 +669,7 @@ impl Panel {
         );
         let detail = if matches!(
             self.page,
-            Page::Review | Page::Receipt | Page::Closing | Page::Recommend
+            Page::Review | Page::Receipt | Page::Closing | Page::Recommend | Page::Delegations
         ) {
             body
         } else {
@@ -687,7 +709,7 @@ impl Panel {
             self.message.clone()
         } else if compact && self.page == Page::Recommend {
             tr("↑↓ More ←→ Model Enter Pick\nc Count b Cap p Quote Del Clear\nM Models n New F5 Refresh\nEsc Back","↑↓ 详情 ←→ 模型 回车选用\nc 人数 b 上限 p 报价 Del 清除\nM 配置 n 新建 F5 刷新\nEsc 返回").into()
-        } else if compact && self.page == Page::Team && !self.need.is_object() {
+        } else if compact && self.page == Page::Team && !self.need.is_object() && !self.delegating {
             tr("l Lead m Join / Find n New\ng Goal a Verify w Scope b Meet\nd Draft q Queue i Log Enter OK\nv Suggest · PgDn More · Esc",
                "l 领队 m 成员 / 搜索 n 新建\ng 目标 a 验收 w 范围 b 先开会\nd 草稿 q 排队 i 回执 回车核对\nv 推荐 · PgDn 详情 · Esc 稍后").into()
         } else {
