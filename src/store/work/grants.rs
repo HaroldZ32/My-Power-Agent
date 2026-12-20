@@ -340,22 +340,33 @@ impl Gate {
 }
 
 pub(super) fn reconcile(db: &Connection, project: &str, b: &Board) -> Result<bool> {
+    let mut closed = false;
     if let Some(mut grant) = Grant::open(db, project)? {
         let state = grant.state(b).to_owned();
         if state != "active" {
             grant.close(&state);
             grant.save(db)?;
-            return Ok(true);
-        }
-        if b.automatic {
+            closed = true;
+        } else if b.automatic {
             return conflict("stop_goal_grant_before_automatic");
         }
     }
-    if b.automatic && db.query_row("SELECT EXISTS(SELECT 1 FROM work_runs w JOIN run_environments e ON e.run=w.id
-        WHERE w.project=? AND w.ended_ms IS NULL AND json_extract(e.claim,'$.grant_id') IS NOT NULL)",[project],|r|r.get::<_,bool>(0))?{
+    // Expiry stops new claims. Already claimed runs and local compositions
+    // can outlive a grant, including one closed in this transaction.
+    if b.automatic && db.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM work_runs w JOIN run_environments e ON e.run=w.id
+            WHERE w.project=?1 AND w.ended_ms IS NULL AND json_extract(e.claim,'$.grant_id') IS NOT NULL
+            UNION ALL
+            SELECT 1 FROM snapshot_compositions s JOIN project_instances i ON i.uid=s.uid
+            WHERE i.project=?1 AND s.state='building' AND EXISTS(
+                SELECT 1 FROM goal_grants g, json_each(g.body,'$.claims') c
+                WHERE g.uid=s.uid AND json_extract(c.value,'$.id')=s.id
+                  AND json_extract(c.value,'$.kind')='composition'))",
+        [project],|r|r.get::<_,bool>(0))? {
         return conflict("wait_for_goal_runs_to_finish");
     }
-    Ok(false)
+    Ok(closed)
 }
 
 pub(super) fn failed(db: &Connection, project: &str, id: &str) -> Result<()> {
