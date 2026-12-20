@@ -1090,7 +1090,15 @@ async fn hire_and_fire_memos_hooks_local_and_llm_modes() {
     // 5. Mock LLM on_agent_fire path
     let app = Router::new().route(
         "/v1/chat/completions",
-        post(|| async move {
+        post(|Json(body): Json<Value>| async move {
+            let payload = body["messages"][1]["content"]
+                .as_str()
+                .unwrap()
+                .split_once('\n')
+                .unwrap()
+                .1;
+            let rows: Vec<Value> = serde_json::from_str(payload).unwrap();
+            let source_ids = rows.iter().map(|r| &r["id"]).collect::<Vec<_>>();
             Json(json!({
                 "choices": [{
                     "message": {
@@ -1107,7 +1115,7 @@ async fn hire_and_fire_memos_hooks_local_and_llm_modes() {
                                 "content": "Verified with mock LLM",
                                 "tags": ["llm"],
                                 "importance": 0.9,
-                                "source_ids": [1]
+                                "source_ids": source_ids
                             }]
                         }).to_string()
                     }

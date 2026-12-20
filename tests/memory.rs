@@ -585,8 +585,8 @@ async fn admin_api_full_memos_llm_dedup_skills_scheduler_and_storage_switch() {
                 model: Some("mock-llm-1".into()),
                 temperature: Some(0.1),
                 max_tokens: Some(1024),
-                extra_body: None,
                 timeout_ms: Some(10_000),
+                ..Default::default()
             }),
             embedding: Some(EmbeddingConfigUpdate {
                 enabled: Some(true),
@@ -1314,3 +1314,5 @@ mod embedding_space;
 
 #[path = "memory/model_probes.rs"]
 mod model_probes;
+#[path = "memory/protocols.rs"]
+mod protocols;

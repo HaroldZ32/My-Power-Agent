@@ -2,7 +2,8 @@ use crate::admin::ADMIN_TOKEN_FILE;
 use crate::admin_client::{AdminClient, HealthInfo};
 use crate::memory::config::{
     provider_presets, ConfigUpdateRequest, ConsolidationConfigUpdate, EmbeddingConfigUpdate,
-    LlmConfigUpdate, MaskedMemoryConfig, ProviderPreset, RerankConfigUpdate, StorageConfigUpdate,
+    LlmConfigUpdate, LlmProtocol, MaskedMemoryConfig, OutputPolicy, ProviderPreset,
+    RerankConfigUpdate, StorageConfigUpdate,
 };
 use crate::memory::llm::ConnectivityTestResult;
 use crate::memory::service::{ConfigTestRequest, SchedulerStatus, SearchRequest};
@@ -150,6 +151,9 @@ enum ConfigField {
     StorageDataDir,
     LlmEnabled,
     LlmProvider,
+    LlmProtocol,
+    LlmOutputPolicy,
+    LlmSendTemperature,
     LlmBaseUrl,
     LlmApiKey,
     LlmModel,
@@ -188,10 +192,13 @@ enum ConfigField {
 }
 
 impl ConfigField {
-    const ALL: [ConfigField; 38] = [
+    const ALL: [ConfigField; 41] = [
         ConfigField::StorageDataDir,
         ConfigField::LlmEnabled,
         ConfigField::LlmProvider,
+        ConfigField::LlmProtocol,
+        ConfigField::LlmOutputPolicy,
+        ConfigField::LlmSendTemperature,
         ConfigField::LlmBaseUrl,
         ConfigField::LlmApiKey,
         ConfigField::LlmModel,
@@ -234,6 +241,9 @@ impl ConfigField {
             Self::StorageDataDir => "Memory Data Dir",
             Self::LlmEnabled => "LLM Enabled",
             Self::LlmProvider => "LLM Provider Preset",
+            Self::LlmProtocol => "LLM Protocol",
+            Self::LlmOutputPolicy => "LLM Output Field",
+            Self::LlmSendTemperature => "Send Temperature",
             Self::LlmBaseUrl => "LLM Base URL",
             Self::LlmApiKey => "LLM API Key",
             Self::LlmModel => "LLM Model",
@@ -282,6 +292,9 @@ struct ConfigForm {
     storage_data_dir: String,
     storage_resolved_dir: String,
 
+    llm_protocol: LlmProtocol,
+    llm_output_policy: OutputPolicy,
+    llm_send_temperature: bool,
     llm_enabled: bool,
     llm_provider: String,
     llm_base_url: String,
@@ -342,6 +355,9 @@ impl ConfigForm {
             storage_data_dir: cfg.storage.data_dir.clone(),
             storage_resolved_dir: cfg.storage.resolved_data_dir.clone(),
 
+            llm_protocol: cfg.llm.protocol,
+            llm_output_policy: cfg.llm.output_policy,
+            llm_send_temperature: cfg.llm.send_temperature,
             llm_enabled: cfg.llm.enabled,
             llm_provider: cfg.llm.provider.clone(),
             llm_base_url: cfg.llm.base_url.clone(),
@@ -433,6 +449,13 @@ impl ConfigForm {
                     "[ ] Disabled".into()
                 }
             }
+            ConfigField::LlmProtocol => format!(
+                "{:?} · {}",
+                self.llm_protocol,
+                self.llm_protocol.operation().endpoint(&self.llm_base_url)
+            ),
+            ConfigField::LlmOutputPolicy => self.llm_output_policy.field().into(),
+            ConfigField::LlmSendTemperature => self.llm_send_temperature.to_string(),
             ConfigField::LlmProvider => self.llm_provider.clone(),
             ConfigField::LlmBaseUrl => self.llm_base_url.clone(),
             ConfigField::LlmApiKey => {
@@ -593,7 +616,10 @@ impl ConfigForm {
             ConfigField::RrfK => self.rrf_k.clone(),
             ConfigField::LlmProvider => self.llm_provider.clone(),
             ConfigField::EmbProvider => self.emb_provider.clone(),
-            ConfigField::LlmEnabled
+            ConfigField::LlmProtocol
+            | ConfigField::LlmOutputPolicy
+            | ConfigField::LlmSendTemperature
+            | ConfigField::LlmEnabled
             | ConfigField::EmbEnabled
             | ConfigField::WorkEmbedding
             | ConfigField::RankEnabled
@@ -683,7 +709,10 @@ impl ConfigForm {
             ConfigField::MaxL1Batch => self.max_l1_batch = val,
             ConfigField::RecencyDecayDays => self.recency_decay_days = val,
             ConfigField::RrfK => self.rrf_k = val,
-            ConfigField::LlmEnabled
+            ConfigField::LlmProtocol
+            | ConfigField::LlmOutputPolicy
+            | ConfigField::LlmSendTemperature
+            | ConfigField::LlmEnabled
             | ConfigField::EmbEnabled
             | ConfigField::WorkEmbedding
             | ConfigField::RankEnabled
@@ -692,6 +721,14 @@ impl ConfigForm {
             | ConfigField::AutoRecall
             | ConfigField::SchedulerEnabled => {}
         }
+        self.dirty = true;
+    }
+
+    fn select_protocol(&mut self, protocol: LlmProtocol) {
+        self.llm_protocol = protocol;
+        self.llm_output_policy = OutputPolicy::recommended(protocol);
+        self.llm_send_temperature = false;
+        self.reset_llm_options();
         self.dirty = true;
     }
 
@@ -705,11 +742,20 @@ impl ConfigForm {
             .position(|p| p.id == self.llm_provider)
             .map_or(0, |i| (i + 1) % self.presets.len());
         self.reset_llm_options();
+        if self.capabilities.iter().any(|c| c == "llm_protocols_v1") {
+            let protocol = match self.presets[next_idx].id.as_str() {
+                "openai" => LlmProtocol::Responses,
+                "anthropic" => LlmProtocol::AnthropicMessages,
+                _ => LlmProtocol::ChatCompletions,
+            };
+            self.select_protocol(protocol);
+            if protocol == LlmProtocol::ChatCompletions {
+                self.llm_output_policy = OutputPolicy::MaxTokens;
+            }
+        }
         let preset = &self.presets[next_idx];
         self.llm_provider = preset.id.clone();
-        if !preset.default_llm_model.is_empty() {
-            self.llm_model = preset.default_llm_model.clone();
-        }
+        self.llm_model = preset.default_llm_model.clone();
         self.set_value(ConfigField::LlmBaseUrl, preset.base_url.clone());
     }
 
@@ -722,7 +768,11 @@ impl ConfigForm {
             .iter()
             .position(|p| p.id == self.emb_provider)
             .map_or(0, |i| (i + 1) % self.presets.len());
-        let preset = &self.presets[next_idx];
+        let preset = &self.presets[if self.presets[next_idx].id == "anthropic" {
+            (next_idx + 1) % self.presets.len()
+        } else {
+            next_idx
+        }];
         self.emb_provider = preset.id.clone();
         if !preset.default_embedding_model.is_empty() {
             self.emb_model = preset.default_embedding_model.clone();
@@ -1296,6 +1346,45 @@ impl App {
                 ConfigField::SchedulerEnabled => {
                     self.config_form.scheduler_enabled = !self.config_form.scheduler_enabled;
                     self.config_form.dirty = true;
+                }
+                ConfigField::LlmProtocol
+                | ConfigField::LlmOutputPolicy
+                | ConfigField::LlmSendTemperature
+                    if !self.supports("llm_protocols_v1") =>
+                {
+                    self.set_status("Upgrade the daemon before changing the LLM protocol.", true);
+                }
+                ConfigField::LlmProtocol => {
+                    self.config_form
+                        .select_protocol(match self.config_form.llm_protocol {
+                            LlmProtocol::ChatCompletions => LlmProtocol::Responses,
+                            LlmProtocol::Responses => LlmProtocol::AnthropicMessages,
+                            LlmProtocol::AnthropicMessages => LlmProtocol::ChatCompletions,
+                        });
+                    self.draft_changed(field);
+                    self.set_status(
+                        "Extra parameters reset. Check the endpoint, model and output budget.",
+                        false,
+                    );
+                }
+                ConfigField::LlmOutputPolicy => {
+                    if self.config_form.llm_protocol == LlmProtocol::ChatCompletions {
+                        self.config_form.llm_output_policy =
+                            if self.config_form.llm_output_policy == OutputPolicy::MaxTokens {
+                                OutputPolicy::MaxCompletionTokens
+                            } else {
+                                OutputPolicy::MaxTokens
+                            };
+                        self.config_form.dirty = true;
+                        self.draft_changed(field);
+                    } else {
+                        self.set_status("This protocol has one output field.", false);
+                    }
+                }
+                ConfigField::LlmSendTemperature => {
+                    self.config_form.llm_send_temperature = !self.config_form.llm_send_temperature;
+                    self.config_form.dirty = true;
+                    self.draft_changed(field);
                 }
                 ConfigField::LlmProvider => self.config_form.cycle_llm_preset(),
                 ConfigField::EmbProvider => self.config_form.cycle_emb_preset(),
