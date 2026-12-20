@@ -34,6 +34,16 @@ mpa_project secretary '{"action":"intake","step":"list"}'
 
 本机 `POST /api/v1/secretary` 声明 `secretary.staffing.v1`。使用 `action=staffing` 和 `step=list|preview|apply|receipt`，带 `project`、`expected_instance`。从接入草稿续办还需 `draft_id` 与 `revision`。预览时 `plan.kind` 取 `person`、`team`、`goal`、`manager_scope` 或 `advice`。提交使用相同计划、`review_id` 和新的 `request_id`，技术重试保留原号。`receipt` 用项目实例和请求号回查。身份、团队、任期调整、模型调用和目标各有独立回执。取消剩余步骤不会移除已创建的人和席位。
 
+### 处理 Leader 的缺员申请
+
+成员先用工单的等待理由向 Leader 说明人手不足。只有当前目标的 Leader 能在本次执行结果里返回 `staffing.request`。申请写明职位、缺额（1 至 16）、原因、优先级和受影响的直属子单。根目标与这些子单进入缺员等待，其他工单保留原调度。申请不能创建身份、替换 Leader 或直接任命成员。
+
+打开通知或在项目里输入 `/staff`。用方向键核对目标、原因与剩余缺额，回车后按 `m` 选成员和模型，再按回车预览。项目还有执行中的 Run 时显示「待收尾」。收尾事件只触发重新核对。断线后用 `F5` 刷新。核对通过后按 `Y` 才加入，之前已在项目的人员不计入增补。只补一部分可稍后继续。补齐之前有人离开，会重新计算缺额。选人时按 `h` 回到申请，按 `Esc` 可改办普通组队。
+
+在申请列表按 `x` 预览拒绝，按 `Y` 确认后由 Leader 调整计划。同一需求反复申请相同缺口会停下等待人工处理。补齐或拒绝都只解除该笔缺员等待，会议、审批、依赖和手动暂停仍然有效。界面显示的申请理由是 Leader 提供的说明。
+
+服务声明 `staffing.requests.v1`。本机组队接口的 `list` 返回 `needs` 和 `closing`。计划使用 `{"kind":"team","need_id":"SR-…","add":[{"agent":"3","harness":"pi"}]}` 或 `{"kind":"decline","need_id":"SR-…"}`。处于 `closing` 的预览没有 `review_id`。重试已提交的请求沿用原号，补足剩余缺额使用新的预览与请求号。团队、工单与回执按实例核对。历史通知不会指向同名项目或下一笔申请。
+
 ## 在终端核对行动和进度
 
 打开 `mpa`，用 `Ctrl+P` 选项目，输入「给登录补测试」。服务端按当前项目核对目标、验收标准、席位、写入范围和队列状态。按 `Y` 后才共享原话并交办，`Esc` 保留输入。缺权限时在配置页核对「允许本项目直办」，按 `Tab` 回到原草稿。需求不明确时会先请你补充。

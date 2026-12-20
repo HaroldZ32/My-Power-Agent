@@ -37,6 +37,7 @@ enum Tab {
 enum Op {
     Talk(Action),
     Staffing,
+    StaffingNeed,
     Intake,
     Drafts,
     Preview,
@@ -70,6 +71,7 @@ impl Op {
     fn label(self) -> &'static str {
         match self {
             Self::Talk(action) => action.label(),
+            Self::StaffingNeed => tr("Review request", "核对缺员"),
             Self::Staffing => tr("Project team", "项目组队"),
             Self::Intake => tr("Review a local project", "接入本机项目"),
             Self::Drafts => tr("Resume intake", "续办项目"),
@@ -339,6 +341,7 @@ impl App {
             }
             Op::Talk(Action::Model(role)) => return Some((Op::Models, role.into())),
             Op::Talk(Action::Projects) => self.choose_project(),
+            Op::StaffingNeed => return self.open_staffing_need(),
             Op::Staffing => return self.start_staffing(Value::Null),
             Op::Preview => return Some((op, "status".into())),
             Op::Talk(Action::Inspect) => {
@@ -714,7 +717,7 @@ async fn read_input(app: &mut App) -> io::Result<Input> {
     }
     let Some(stream) = app.room.stream.as_mut().filter(|_| {
         app.dialog.is_none()
-            && app.staffing.is_none()
+            && app.staffing.as_ref().is_none_or(staffing::Panel::waiting)
             && app.intake.is_none()
             && app.models.is_none()
             && app.composer.menu.is_none()
@@ -760,9 +763,15 @@ async fn session(app: &mut App) -> io::Result<()> {
         }
         let action = match next {
             Input::Redraw => None,
+            Input::Update if app.staffing.is_some() => {
+                app.staffing.as_mut().and_then(staffing::Panel::recheck)
+            }
             Input::Update => Some((Op::Refresh, String::new())),
             Input::Disconnected => {
                 app.room.stream = None;
+                if let Some(panel) = &mut app.staffing {
+                    panel.failed(tr("Disconnected", "连接中断").into());
+                }
                 app.composer.disconnected = true;
                 app.notice = tr("Disconnected · R reconnect", "连接中断 · R 重连").into();
                 None

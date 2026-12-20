@@ -2,6 +2,24 @@
 use super::*;
 mod view;
 
+pub(super) fn summary(n: &Value) -> String {
+    let state = match text(&n["state"]) {
+        "filled" => tr("Filled", "已补齐"),
+        "declined" => tr("Declined", "已拒绝"),
+        "stale" => tr("Expired", "已失效"),
+        _ => tr("Still needed", "尚缺"),
+    };
+    format!(
+        "{} · {} · {state} {}/{} · {}\n{}",
+        text(&n["goal"]),
+        text(&n["role"]),
+        n["remaining"],
+        n["count"],
+        text(&n["priority"]),
+        text(&n["reason"])
+    )
+}
+
 type Dispatch = Option<(Op, String)>;
 
 // Match only a complete instruction written by the local user. A hint
@@ -29,6 +47,8 @@ pub(super) fn leader_hint(raw: &str) -> Option<&str> {
 enum Page {
     #[default]
     Team,
+    Needs,
+    Closing,
     Models,
     History,
     Review,
@@ -43,6 +63,8 @@ pub(super) struct Panel {
     list: Value,
     catalog: Vec<Value>,
     page: Page,
+    pin: String,
+    need: Value,
     selection: usize,
     scroll: u16,
     editor: Option<(&'static str, Editor)>,
@@ -77,7 +99,29 @@ impl Panel {
         Some((Op::Staffing, request.to_string()))
     }
 
-    fn preview(&mut self, plan: Value) -> Dispatch {
+    pub(super) fn waiting(&self) -> bool {
+        self.page == Page::Closing
+    }
+
+    pub(super) fn recheck(&mut self) -> Dispatch {
+        if !self.waiting() {
+            return None;
+        }
+        self.preview(self.plan.clone())
+    }
+
+    fn preview(&mut self, mut plan: Value) -> Dispatch {
+        if self.need["id"].is_string() && plan["kind"] == "team" {
+            plan["need_id"] = self.need["id"].clone();
+            if items(&plan["add"]).len()
+                > self.need["remaining"].as_u64().unwrap_or_default() as usize
+            {
+                return self.error(tr(
+                    "Remove excess members with Backspace",
+                    "人数超过缺额，请按退格移除",
+                ));
+            }
+        }
         let mut r = self.request("preview");
         self.plan = plan.clone();
         r["plan"] = plan;
@@ -108,6 +152,16 @@ impl Panel {
     }
 
     pub(super) fn failed(&mut self, message: String) {
+        if self.waiting() {
+            self.page = Page::Team;
+            self.add.clear();
+            self.retry = None;
+            self.message = format!(
+                "{} · {message}",
+                tr("F5 reload and choose again", "请按 F5 重新选人")
+            );
+            return;
+        }
         self.message = if message.contains("stale_") || message.contains("changed") {
             format!(
                 "{} · {message}",
@@ -161,9 +215,33 @@ impl Panel {
                 }
                 self.leader.clear();
                 self.add.clear();
+                self.need = Value::Null;
+                let needs = items(&self.list["needs"]);
+                if !self.pin.is_empty() {
+                    let pin = std::mem::take(&mut self.pin);
+                    if let Some(i) = needs.iter().position(|n| n["id"] == pin) {
+                        self.selection = i;
+                        self.page = Page::Needs;
+                    } else {
+                        self.message = tr(
+                            "That request has closed. See history.",
+                            "这项申请已关闭，请查回执",
+                        )
+                        .into();
+                    }
+                } else if !needs.is_empty()
+                    && !self.draft["draft_id"].is_string()
+                    && self.original.is_empty()
+                {
+                    self.page = Page::Needs;
+                }
             }
             "preview" => {
-                self.page = Page::Review;
+                self.page = if value["status"] == "closing" {
+                    Page::Closing
+                } else {
+                    Page::Review
+                };
                 self.view = value;
             }
             _ => {
@@ -200,6 +278,7 @@ impl Panel {
                 items(&self.list["installed"]).len()
             }
             Page::Models => self.catalog.len(),
+            Page::Needs => items(&self.list["needs"]).len(),
             Page::History => items(&self.list["history"]).len(),
             _ => 0,
         }
@@ -301,6 +380,20 @@ impl Panel {
     fn team_key(&mut self, key: KeyCode) -> Dispatch {
         use KeyCode::*;
         match key {
+            Char('h')
+                if !items(&self.list["needs"]).is_empty()
+                    && !self.draft["draft_id"].is_string() =>
+            {
+                self.page = Page::Needs;
+                self.need = Value::Null;
+                self.selection = 0;
+                self.scroll = 0;
+                self.leader.clear();
+                self.add.clear();
+            }
+            Char('d' | 'q' | 'b' | 'a' | 'w') if self.need.is_object() => {
+                return self.error(tr("h then Esc for a new goal", "h 再按 Esc 可新建目标"))
+            }
             Char('/') => self.edit("filter", self.filter.clone()),
             Char('l' | 'm') => return self.assign(key == Char('l')),
             Delete | Backspace => {
@@ -378,6 +471,9 @@ impl Panel {
             return self.retry.clone().and_then(|r| self.send(r));
         }
         if key == F(5) {
+            if self.waiting() {
+                return self.recheck();
+            }
             return self.send(self.request("list"));
         }
         self.message.clear();
@@ -392,6 +488,15 @@ impl Panel {
             (Up, Page::Review | Page::Receipt) => self.scroll = self.scroll.saturating_sub(1),
             (Down, _) => self.selection = (self.selection + 1) % self.count().max(1),
             (Up, _) => self.selection = self.selection.saturating_sub(1),
+            (Enter | Char('x'), Page::Needs) => {
+                self.need = items(&self.list["needs"]).get(self.selection)?.clone();
+                self.selection = 0;
+                self.scroll = 0;
+                self.page = Page::Team;
+                if key == Char('x') {
+                    return self.preview(json!({"kind":"decline","need_id":self.need["id"]}));
+                }
+            }
             (Char('Y'), Page::Review) => return self.apply(),
             (Char('t'), Page::Receipt)
                 if self.view["kind"] == "advice" && self.view["status"] == "done" =>
@@ -444,6 +549,17 @@ impl App {
             p.original = raw.into();
         }
         r
+    }
+
+    pub(super) fn open_staffing_need(&mut self) -> Dispatch {
+        let n = &self.selected_source()?["body"]["need"];
+        if n["instance"] != self.data["board"]["instance"] || !n["id"].is_string() {
+            return None;
+        }
+        let id = text(&n["id"]).to_owned();
+        let query = self.start_staffing(Value::Null)?;
+        self.staffing.as_mut()?.pin = id;
+        Some(query)
     }
 
     pub(super) fn start_staffing(&mut self, draft: Value) -> Dispatch {
@@ -567,5 +683,60 @@ mod tests {
         p.key(KeyCode::Esc);
         assert!(p.key(KeyCode::F(6)).is_none());
         assert!(p.key(KeyCode::Char('Y')).is_none());
+    }
+
+    #[test]
+    fn a_closing_run_can_refresh_a_staffing_preview_but_never_confirm_it() {
+        let mut panel = Panel {
+            instance: "instance".into(),
+            project: "demo".into(),
+            ..Panel::default()
+        };
+        panel.show(
+            "list",
+            json!({"leader":"1","needs":[{"id":"SR-1","remaining":2,"reason":"QA"}],
+            "people":[{"id":"3","name":"Sam","eligible":true,"active":0}],"installed":["pi"]}),
+        );
+        assert!(panel.page == Page::Needs);
+        panel.key(KeyCode::Enter);
+        panel.key(KeyCode::Char('m'));
+        panel.key(KeyCode::Enter);
+        let preview = panel.key(KeyCode::Enter).unwrap().1;
+        let r: Value = serde_json::from_str(&preview).unwrap();
+        assert_eq!(
+            r["plan"],
+            json!({"kind":"team","need_id":"SR-1","add":[{"agent":"3","harness":"pi"}]})
+        );
+        panel.show("preview", json!({"status":"closing","need":{"id":"SR-1"}}));
+        assert!(panel.waiting());
+        assert!(panel.key(KeyCode::Char('Y')).is_none());
+        assert_eq!(panel.recheck().unwrap().1, preview);
+        panel.show("preview", json!({"review_id":"new","need":{"id":"SR-1"}}));
+        assert!(!panel.waiting());
+        assert!(panel.recheck().is_none());
+        assert!(panel.key(KeyCode::Enter).is_none());
+        let r: Value = serde_json::from_str(&panel.key(KeyCode::Char('Y')).unwrap().1).unwrap();
+        assert_eq!(r["step"], "apply");
+        assert_eq!(r["review_id"], "new");
+    }
+
+    #[test]
+    fn refusal_requires_confirmation_and_a_missing_reference_never_selects_a_different_need() {
+        let mut panel = Panel {
+            pin: "SR-old".into(),
+            ..Panel::default()
+        };
+        let list = json!({"needs":[{"id":"SR-new","remaining":1}]});
+        panel.show("list", list.clone());
+        assert!(panel.page == Page::Team);
+        assert!(!panel.message.is_empty());
+        assert!(panel.key(KeyCode::Char('x')).is_none());
+        panel.key(KeyCode::Char('h'));
+        let r: Value = serde_json::from_str(&panel.key(KeyCode::Char('x')).unwrap().1).unwrap();
+        assert_eq!(r["step"], "preview");
+        assert_eq!(r["plan"], json!({"kind":"decline","need_id":"SR-new"}));
+        panel.show("preview", json!({"kind":"decline","review_id":"review"}));
+        panel.key(KeyCode::Esc);
+        assert!(panel.key(KeyCode::Char('Y')).is_none());
     }
 }

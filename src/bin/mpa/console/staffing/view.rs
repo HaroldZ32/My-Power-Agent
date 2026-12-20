@@ -68,6 +68,18 @@ fn member(v: &Value) -> String {
 impl Panel {
     fn rows(&self) -> Vec<String> {
         match self.page {
+            Page::Needs => items(&self.list["needs"])
+                .iter()
+                .map(|n| {
+                    format!(
+                        "{} · {} × {} · {}",
+                        text(&n["goal"]),
+                        text(&n["role"]),
+                        n["remaining"],
+                        text(&n["priority"])
+                    )
+                })
+                .collect(),
             Page::Team => self
                 .people()
                 .iter()
@@ -117,6 +129,11 @@ impl Panel {
     }
     fn team_detail(&self) -> String {
         let mut lines = vec![];
+        if self.need.is_object() {
+            lines.push(summary(&self.need));
+        } else if !items(&self.list["needs"]).is_empty() && !self.draft["draft_id"].is_string() {
+            lines.push(tr("h Review open requests", "h 查看缺员申请").into());
+        }
         if self.list["ready"] == true {
             lines.push(tr("Ready for a goal", "人员齐备，可登记目标").into());
         } else {
@@ -192,6 +209,26 @@ impl Panel {
         if self.page == Page::Team {
             return self.team_detail();
         }
+        if self.page == Page::Needs {
+            let Some(n) = items(&self.list["needs"]).get(self.selection) else {
+                return String::new();
+            };
+            return format!(
+                "{}\nLeader @{} · {}\n{} {}\n{} · {}",
+                summary(n),
+                text(&n["requested_by"]),
+                text(&n["id"]),
+                tr("Affected", "影响工单"),
+                n["affected"],
+                tr("Revision", "需求修订"),
+                text(&n["revision"])
+            );
+        }
+        if self.waiting() {
+            return format!("{}\n{}",
+                tr("Waiting for active runs. The next review will recheck availability. No seats have changed.",
+                "待收尾。结束后重新核对人选，尚未增补席位。"),summary(&self.view["need"]));
+        }
         if self.page == Page::History {
             return tr("Enter · open the original receipt", "回车 · 查看原步骤回执").into();
         }
@@ -213,7 +250,35 @@ impl Panel {
                 v["version"]
             ));
         }
+        if v["need"].is_object() {
+            lines.push(summary(&v["need"]));
+            if !done && v["kind"] == "team" {
+                lines.push(format!(
+                    "{} {}",
+                    tr("Still needed after this change", "本次补员后尚缺"),
+                    v["remaining_after"]
+                ));
+            }
+        }
         match text(&v["kind"]) {
+            "decline" => {
+                lines.push(
+                    tr(
+                        "Decline and let the Leader replan. Existing restrictions stay in force.",
+                        "拒绝补员，交回 Leader 调整计划。其他限制保留。",
+                    )
+                    .into(),
+                );
+                if v["may_start"] == true {
+                    lines.push(
+                        tr(
+                            "Automatic execution may incur charges.",
+                            "自动执行可能立即计费。",
+                        )
+                        .into(),
+                    );
+                }
+            }
             "person" => lines.push(format!(
                 "{} @{} · {}\n{}",
                 text(&v["name"]),
@@ -373,6 +438,9 @@ impl Panel {
 
     fn keys(&self) -> &'static str {
         match self.page{
+            Page::Needs=>tr("↑↓ Enter Add · x Decline\nPgDn Details · Esc Team","↑↓ 回车选人 · x 拒绝\nPgDn 详情 · Esc 组队"),
+            Page::Closing=>tr("F5 Check again · Esc Back","F5 重新检查 · Esc 返回"),
+            Page::Team if self.need.is_object()=>tr("m Add · / Find · ⌫ Undo\nEnter Review · h Requests\nn New · i Log · PgDn Details","m 增补 · / 查找 · ⌫ 移除\n回车核对 · h 申请列表\nn 新建 · i 回执 · PgDn 详情"),
             Page::Team=>tr("↑↓  l Leader  m Member  / Find  ⌫ Undo  Enter Review\nn New  i History  g Goal  a Verify  w Scope  b Meeting\nd Draft  q Queue  PgDn Details  F5 Reload  Esc Later",
                 "↑↓ l 领队 m 成员 / 查找 ⌫ 移除 回车核对\nn 新建 i 回执 g 目标 a 验收 w 范围 b 先开会\nd 登记 q 排队 PgDn 详情 F5 刷新 Esc 稍后"),
             Page::Review=>tr("Y Apply · ↑↓ Details · Esc Back","Y 确认 · ↑↓ 详情 · Esc 返回"),
@@ -386,6 +454,9 @@ impl Panel {
         let area = f.area();
         let compact = area.width < 57;
         let title = match self.page {
+            Page::Needs => tr("Staffing requests", "缺员申请"),
+            Page::Closing => tr("Finishing runs", "待收尾"),
+            Page::Team if self.need.is_object() => tr("Add members", "增补成员"),
             Page::Team => tr("Project team", "项目组队"),
             Page::Models => tr("Choose a model", "选择模型"),
             Page::History => tr("Step history", "步骤回执"),
@@ -414,7 +485,7 @@ impl Panel {
                 .bold(),
             header,
         );
-        let detail = if matches!(self.page, Page::Review | Page::Receipt) {
+        let detail = if matches!(self.page, Page::Review | Page::Receipt | Page::Closing) {
             body
         } else {
             let [choices, rest] = Layout::vertical([
@@ -451,7 +522,7 @@ impl Panel {
             )
         } else if !self.message.is_empty() {
             self.message.clone()
-        } else if compact && self.page == Page::Team {
+        } else if compact && self.page == Page::Team && !self.need.is_object() {
             tr("l Lead m Join / Find n New\ng Goal a Verify w Scope b Meet\nd Draft q Queue i Log Enter OK\nPgDn More · Esc Later",
                "l 领队 m 成员 / 搜索 n 新建\ng 目标 a 验收 w 范围 b 先开会\nd 草稿 q 排队 i 回执 回车核对\nPgDn 详情 · Esc 稍后").into()
         } else {
