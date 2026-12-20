@@ -221,12 +221,18 @@ Run **`mpa`** (or **`mpa 0`**) in an interactive terminal to open **Conversation
 | `↑` `↓` / `Enter` | Move selection, inspect details, and act on an item |
 | `←` `→` / `Tab` | Switch between **Conversation** and **Settings** |
 | `P` / `I` | Pick or add a project / write to the Secretary |
-| `/` | Jump to messages, matters, tasks & evidence, deliveries, reports, or team |
+| `/` | Jump to requirement meetings, messages, matters, tasks & evidence, deliveries, reports, or team |
 | `PgUp` / `PgDn` | Scroll long details and receipts |
 | `R` / `L` | Refresh data / switch English ↔ Simplified Chinese |
 | `Esc` / `Q` | Cancel dialog, interrupt model reply, or return / quit |
 
 Type paths, goals, and replies directly in the input field (`Enter` continues, `Esc` cancels, `Y` approves confirmation dialogs).
+
+On `develop`, the following controls are available after the [storage upgrade](docs/storage-preflight.zh-CN.md) to mailbox writer 29. Keep a compatible backup before switching from v0.2.0.
+
+- **Settings → Profiles and batch changes** lets you [select seats and preview a model change](docs/workflows.md#模型实例和团队批次). A busy seat switches after its current Run finishes. Resident hosts and service roles have separate confirmations.
+- **Settings → Memory and search** lets you [discover and test a draft](docs/memory-api.md#discover-and-test-before-saving). Use `d` to list models or type an ID, `T` to test the selected service and `s` to save. Tests can incur charges.
+- **Conversation → Tasks and evidence** lets you [start a requirement meeting](docs/meetings.zh-CN.md) from a goal. Follow progress and decide in **Requirement meetings** or on a paired device with the corresponding permissions.
 
 - **Add a task from the TUI**: Press `P` → **Add project** → press `/` → **Team** to assign your AI client → press `/` → **Tasks and evidence** → **New task** → review the queue → **Enable auto-run** (`Y`).
 - **Review deliveries**: For snapshot projects, press `/` → **Deliveries and receipts**, inspect the version, destination, and actions, then press `Y`. Browser approvals require [explicit delivery permissions](docs/conversation.zh-CN.md#核对交付).
@@ -360,6 +366,7 @@ See the [full static channel & Meeting protocol specification](README.zh-CN.md#�
 | **Harnesses & Plugins** | [DSH, Codex, AGY & Pi plugins and resident teams](docs/harnesses.md) |
 | **MemOS Memory Engine** | [MemOS Universal Management API (`/api/v1`)](docs/memory-api.md) |
 | **Upgrades, Backups & Handover** | [Offline storage preflight & upgrade](docs/storage-preflight.zh-CN.md) · [Offline backup, restore & handover](docs/recovery.zh-CN.md) |
+| **M26–M28** | [Roadmap](docs/roadmap-m26-m28.zh-CN.md) · [Plan](docs/plan-m26-m28.zh-CN.md) · [Acceptance report](docs/acceptance-m26-m28.zh-CN.md) |
 | **Releases & Verification** | [v0.2.0 release notes](docs/releases/v0.2.0.md) · [M17–M25 acceptance report](docs/acceptance-m17-m25.zh-CN.md) · [M17–M25 roadmap](docs/roadmap-m17-m25.zh-CN.md) |
 | **Engineering & Contributing** | [Repository manual (`AGENT.md`)](AGENT.md) · [GitHub branch & release workflow](docs/github.md) |
 

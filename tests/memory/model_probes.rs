@@ -48,6 +48,9 @@ async fn respond(State(calls): State<Calls>, req: Request) -> Response {
     if scenario == "slow" {
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
+    if (route, scenario) == ("chat/completions", "listed") && body["model"] == "alpha" {
+        return (http::StatusCode::FORBIDDEN, "echo-private").into_response();
+    }
     let result = match (route, scenario) {
         ("models", "empty") => json!({"data":[]}),
         ("models", "many") => {
@@ -58,6 +61,7 @@ async fn respond(State(calls): State<Calls>, req: Request) -> Response {
         }
         ("chat/completions", "blank") => json!({"choices":[{"message":{"content":"  "}}]}),
         ("chat/completions", _) => json!({"choices":[{"message":{"content":"echo-private"}}]}),
+        ("embeddings", "empty") => json!({"data":[{"embedding":[]}]}),
         ("embeddings", "zero") => json!({"data":[{"embedding":[0,0]}]}),
         ("embeddings", "overflow") => json!({"data":[{"embedding":[1e50,1]}]}),
         ("embeddings", "missing") => json!({"data":[]}),
@@ -242,4 +246,74 @@ async fn all_probe_results_are_independent_bounded_and_redacted() {
         assert_eq!(r["ok"], true);
     }
     assert_eq!(server.calls.lock().unwrap().len(), 18);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn published_id_needs_a_real_probe_and_offline_keyword_search_stays_local() {
+    let f = MemoryFixture::new(true, true);
+    let server = ProbeServer::start().await;
+    let mut llm = server.draft("llm", "listed");
+    llm["draft"]["llm"]["model"] = json!("");
+    let list = send(&f, "models", llm.clone()).await;
+    assert_eq!(list["models"][0]["id"], "alpha");
+    llm["draft"]["llm"]["model"] = list["models"][0]["id"].clone();
+    let denied = send(&f, "test", llm.clone()).await;
+    assert_eq!(denied["results"][0]["code"], "permission");
+    llm["draft"]["llm"]["model"] = json!("manual");
+    assert_eq!(send(&f, "test", llm).await["ok"], true);
+    for scenario in ["empty", "v1"] {
+        let mut draft = server.draft("embedding", scenario);
+        draft["draft"]["embedding"]["dimensions"] = json!(3);
+        let result = send(&f, "test", draft).await;
+        assert_eq!(result["results"][0]["code"], "invalid_response");
+    }
+    let client = AdminClient::connect_unix(f.state_dir().join(ADMIN_SOCK_FILE));
+    set_embedding(&client, &format!("{}/v1", server.url), "beta", false, 2).await;
+    let added = f.call(
+        "1",
+        json!({"op":"memory_add", "tier":"l1","content":"cobalt"}),
+    );
+    assert_eq!(added["memory"]["has_embedding"], false);
+    let found = f.call("1", json!({"op":"memory_search","query":"cobalt"}));
+    assert_eq!(found["hits"][0]["content"], "cobalt");
+    assert!(found["hits"][0]["vector_score"].is_null());
+    let calls = server.calls.lock().unwrap();
+    assert_eq!(calls.len(), 5);
+    assert!(calls
+        .iter()
+        .all(|(_, _, body)| !body.to_string().contains("cobalt")));
+}
+
+#[tokio::test]
+async fn discovery_and_probes_reject_misplaced_keys_and_url_parameters_before_contact() {
+    let f = MemoryFixture::new(true, true);
+    let server = ProbeServer::start().await;
+    for target in ["llm", "embedding", "rerank"] {
+        for url in [
+            format!("{}/v1?token=private-query", server.url),
+            format!("{}/v1#private-fragment", server.url),
+            server.url.replacen("://", "://user:password@", 1),
+            format!("{}/v1/echo-private", server.url),
+        ] {
+            let mut req = server.draft(target, "v1");
+            req["draft"][target]["base_url"] = json!(url);
+            let list = send(&f, "models", req.clone()).await;
+            assert_eq!(list["code"], "configuration");
+            assert_eq!(list["models"], json!([]));
+            let probe = send(&f, "test", req).await;
+            let row = &probe["results"][0];
+            assert_eq!(row["code"], "configuration");
+            assert_eq!(row["endpoint"], "");
+            for marker in ["private-query", "private-fragment", "user:password"] {
+                assert!(!list.to_string().contains(marker));
+                assert!(!probe.to_string().contains(marker));
+            }
+        }
+        let mut req = server.draft(target, "v1");
+        req["draft"][target]["model"] = json!("mistyped-echo-private");
+        let probe = send(&f, "test", req).await;
+        assert_eq!(probe["results"][0]["code"], "configuration");
+        assert_eq!(probe["results"][0]["model"], "");
+    }
+    assert!(server.calls.lock().unwrap().is_empty());
 }

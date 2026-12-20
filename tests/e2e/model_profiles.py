@@ -126,6 +126,14 @@ def exercise(root, old, new):
         assert work(new, action="list")["seats"] == before["seats"]
     env["AGENT_CHANNEL_STATE_DIR"] = str(preserved)
     assert offline(old)["writable"]
+    with serve(old):
+        assert work(old, action="list")["seats"] == before["seats"]
+        write(action="runtime.set", expected_instance=before["instance"], agent="752",
+              harness="pi", model="example/old")
+        assert work(old, action="list")["seats"]["752"]["model"] == "example/old"
+    env["AGENT_CHANNEL_STATE_DIR"] = str(state)
+    with serve(new):
+        assert work(new, action="list")["seats"] == before["seats"]
     print("two seats, absent host, atomic change, daemon restart, preferences and compatible copy passed")
 
 

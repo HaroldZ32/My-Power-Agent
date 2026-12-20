@@ -374,14 +374,16 @@ mod tests {
         let url = format!("http://{}/v1", listener.local_addr().unwrap());
         let started = Arc::new(tokio::sync::Notify::new());
         let resume = Arc::new(tokio::sync::Notify::new());
-        let signals = (started.clone(), resume.clone());
+        let query_started = Arc::new(tokio::sync::Notify::new());
+        let signals = (query_started.clone(), started.clone(), resume.clone());
         let app = Router::new().route(
             "/v1/embeddings",
             post(move |Json(body): Json<Value>| {
-                let (started, resume) = signals.clone();
+                let (query_started, started, resume) = signals.clone();
                 async move {
                     if body["input"][0] == "quasar" {
-                        tokio::time::sleep(Duration::from_secs(5)).await;
+                        query_started.notify_one();
+                        std::future::pending::<()>().await;
                     } else {
                         started.notify_one();
                         resume.notified().await;
@@ -400,12 +402,18 @@ mod tests {
         )
         .await
         .unwrap();
-        let (ticket, context, _) = timeout(
-            Duration::from_secs(2),
-            svc.prepare_turn("9899", "quasar", false),
-        )
+        // Use real time for loopback I/O. Once the request is blocked, let
+        // Tokio advance to the embedding deadline. The local SQLite worker
+        // uses spawn_blocking, so CI scheduling cannot consume its FTS budget.
+        let ((ticket, context, _), ()) = timeout(Duration::from_secs(2), async {
+            tokio::join!(svc.prepare_turn("9899", "quasar", false), async {
+                query_started.notified().await;
+                tokio::time::pause();
+            })
+        })
         .await
-        .unwrap();
+        .expect("the query must reach the provider and fall back to local search");
+        tokio::time::resume();
         assert!(context.contains("offline evidence") && context.chars().count() <= 256);
         assert!(svc.enqueue_turn(ticket.unwrap(), sample("one")));
         timeout(Duration::from_secs(2), started.notified())
