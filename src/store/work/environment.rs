@@ -36,6 +36,18 @@ pub(super) fn claim(db: &Connection, p: &ProjectRecord, job: &Value) -> Result<(
         "profile_id":seat["profile_id"],"profile_revision":seat["revision"],
         "harness":seat["harness"],"requested_model":seat["model"].as_str().and_then(crate::orchestrator::environment::model)
     });
+    // Numeric IDs may be reassigned after a person is removed. Preserve
+    // the identity observed at admission for attribution across renames.
+    let identity: Option<String> = db
+        .query_row(
+            "SELECT identity FROM person_profiles WHERE agent=?",
+            [field(job, "owner")?],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if let Some(identity) = identity {
+        claim["owner_identity"] = json!(identity);
+    }
     if let Some(id) = job.get("grant_id") {
         claim["grant_id"] = id.clone()
     }
@@ -123,7 +135,9 @@ pub(super) fn observations(db: &Connection, p: &ProjectRecord, board: &Board) ->
     let mut out = json!({});
     let mut st=db.prepare(
         "SELECT w.id,json_extract(e.claim,'$.requested_model'),json_extract(e.session,'$.model'),json_extract(e.claim,'$.harness')
-         FROM work_runs w LEFT JOIN run_environments e ON e.run=w.id
+         FROM work_runs w JOIN run_environments e ON e.run=w.id
+         JOIN person_profiles p ON p.agent=w.owner AND p.identity=e.claim->>'owner_identity'
+         JOIN project_instances i ON i.project=w.project AND i.uid=e.claim->>'instance'
          WHERE w.owner=? AND w.project=? ORDER BY w.started_ms DESC,w.rowid DESC LIMIT 1")?;
     for agent in board.seats.keys() {
         if let Some(last) = st

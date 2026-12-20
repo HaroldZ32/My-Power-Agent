@@ -107,6 +107,7 @@ impl<'a> Evidence<'a> {
                'profile_id',e.claim->>'profile_id','profile_revision',e.claim->>'profile_revision')
              FROM last JOIN work_runs w ON w.rowid=last.n
              JOIN project_instances i ON w.project=i.project JOIN run_environments e ON e.run=w.id
+             JOIN person_profiles p ON p.agent=w.owner AND p.identity=e.claim->>'owner_identity'
              WHERE e.claim->>'instance'=i.uid
              UNION ALL SELECT scope,owner,body FROM role_observations",
         )?;

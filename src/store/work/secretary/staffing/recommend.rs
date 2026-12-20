@@ -83,7 +83,7 @@ impl Review<'_> {
     // committed finish response. Never return prompt, task or evidence text.
     fn track(&self) -> Result<BTreeMap<String, Track>> {
         let mut q=self.tx.prepare(
-            "SELECT r.owner, e.claim, r.ended_ms FROM work_runs r
+            "SELECT e.claim, r.ended_ms FROM work_runs r
              JOIN run_environments e ON e.run=r.id
              JOIN work_log l ON l.project=r.project AND l.actor=r.owner AND l.request_id='internal:finish-'||r.id
              WHERE r.project=?1 AND e.claim->>'instance'=?2 AND r.ended_ms>=?3
@@ -94,7 +94,7 @@ impl Review<'_> {
         let mut rows = q.query(params![self.p.name, self.uid, now_ms() - 30_i64 * 86400000])?;
         let mut counts = BTreeMap::<String, Track>::new();
         while let Some(row) = rows.next()? {
-            let c: Value = decode(row.get(1)?)?;
+            let c: Value = decode(row.get(0)?)?;
             let key = json!([
                 c["harness"],
                 c["requested_model"],
@@ -104,8 +104,12 @@ impl Review<'_> {
             ]);
             let track = counts.entry(key.to_string()).or_default();
             track.total += 1;
-            track.last_ms.get_or_insert(row.get(2)?);
-            *track.owners.entry(row.get(0)?).or_default() += 1;
+            track.last_ms.get_or_insert(row.get(1)?);
+            // Legacy claims identify a model but cannot prove who owns
+            // a reused number. Only credit a matching person.
+            if let Some(identity) = c["owner_identity"].as_str() {
+                *track.owners.entry(identity.to_owned()).or_default() += 1;
+            }
         }
         Ok(counts)
     }
@@ -267,6 +271,7 @@ impl Review<'_> {
                 Some("shareable") => 1,
                 _ => 2,
             };
+            let identity = field(row, "identity")?;
             let mut best_score = 0;
             for role in ["leader", "member"] {
                 let selected = models
@@ -274,7 +279,7 @@ impl Review<'_> {
                     .enumerate()
                     .filter(|(_, m)| m["issue"].is_null())
                     .min_by_key(|(i, m)| {
-                        let count = tracks[*i].owners.get(id).copied().unwrap_or(0);
+                        let count = tracks[*i].owners.get(identity).copied().unwrap_or(0);
                         let default = match m[role].as_str() {
                             Some("project_default") => 0,
                             Some("global_default") => 1,
@@ -289,7 +294,7 @@ impl Review<'_> {
                         )
                     });
                 if let Some((i, _)) = selected {
-                    let count = tracks[i].owners.get(id).copied().unwrap_or(0);
+                    let count = tracks[i].owners.get(identity).copied().unwrap_or(0);
                     best_score = best_score.max(count);
                     item[role] = json!({"model":i,"verified_submissions":count});
                 }
