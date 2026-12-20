@@ -433,6 +433,10 @@ impl App {
                         self.composer.draft.editor = std::mem::take(editor);
                         return self.start_intake(&value);
                     }
+                    if *op == Op::Talk(Action::Write) && staffing::leader_hint(&value).is_some() {
+                        self.composer.draft.editor = std::mem::take(editor);
+                        return self.lead_by_name(&value);
+                    }
                     if *op == Op::Talk(Action::Write) && self.data["cards_supported"] == true {
                         self.composer.draft.editor = std::mem::take(editor);
                         return Some((Op::Preview, value));

@@ -205,6 +205,14 @@ impl Panel {
         let v = &self.view;
         let mut lines = vec![];
         let done = self.page == Page::Receipt;
+        if !done && v["expected_version"].is_number() && v["expected_version"] != v["version"] {
+            lines.push(format!(
+                "{} v{} → v{}",
+                tr("Board changed", "项目状态已变"),
+                v["expected_version"],
+                v["version"]
+            ));
+        }
         match text(&v["kind"]) {
             "person" => lines.push(format!(
                 "{} @{} · {}\n{}",
@@ -282,6 +290,19 @@ impl Panel {
             }
             "goal" => {
                 let c = &v["create"];
+                for (previous, key) in [
+                    ("original_goal", "outcome"),
+                    ("original_acceptance", "acceptance"),
+                ] {
+                    if !done && v[previous].is_string() && v[previous] != c[key] {
+                        lines.push(format!(
+                            "{} {} → {}",
+                            tr("Changed", "已改动"),
+                            text(&v[previous]),
+                            text(&c[key])
+                        ));
+                    }
+                }
                 lines.push(format!(
                     "{} @{} · {} {}",
                     tr("Leader", "负责人"),
@@ -308,6 +329,15 @@ impl Panel {
                 ));
             }
             "team" => {
+                if v["automatic"] == true {
+                    lines.push(
+                        tr(
+                            "Automatic is ON. Unblocked work may incur charges.",
+                            "自动执行已开启，解除阻塞的工单可能立即计费。",
+                        )
+                        .into(),
+                    );
+                }
                 lines.push(format!(
                     "{} · Leader @{}",
                     if v["initialize"] == true {

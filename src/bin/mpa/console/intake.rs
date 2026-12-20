@@ -65,6 +65,7 @@ fn initial(text: &str) -> Value {
 #[derive(Default)]
 pub(super) struct Panel {
     view: Value,
+    staffing_enabled: bool,
     index: usize,
     scroll: u16,
     editor: Option<(&'static str, Editor)>,
@@ -205,7 +206,10 @@ impl Panel {
                 return self
                     .dispatch(json!({"action":"intake","step":"get","draft_id":d["draft_id"]}))
             }
-            Char('x') if d["draft_id"].is_string() && d["status"] != "cancelled" => {
+            Char('x')
+                if d["draft_id"].is_string()
+                    && !matches!(text(&d["status"]), "cancelled" | "ordered" | "stale") =>
+            {
                 self.cancel = true
             }
             Enter if d["instance"].is_string() && d["status"] != "stale" => {
@@ -264,6 +268,15 @@ impl App {
     }
     pub(super) fn intake_key(&mut self, key: KeyCode) -> Option<(Op, String)> {
         let panel = self.intake.as_mut()?;
+        if key == KeyCode::Char('t')
+            && panel.staffing_enabled
+            && panel.editor.is_none()
+            && !panel.cancel
+            && panel.view["status"] == "imported"
+        {
+            let draft = panel.view.clone();
+            return self.start_staffing(draft);
+        }
         if key == KeyCode::Esc && panel.editor.is_none() && !panel.cancel {
             self.intake = None;
             return Some((Op::Refresh, String::new()));
@@ -301,7 +314,9 @@ impl App {
                 e
             }
         })?;
+        let staffing_enabled = self.staffing_supported();
         if let Some(panel) = self.intake.as_mut() {
+            panel.staffing_enabled = staffing_enabled;
             if !panel.original.is_empty()
                 && self.composer.draft.editor.text.trim() == panel.original
             {

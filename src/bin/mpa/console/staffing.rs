@@ -4,6 +4,27 @@ mod view;
 
 type Dispatch = Option<(Op, String)>;
 
+// Match only a complete instruction written by the local user. A hint
+// filters the list. It does not select an ID or create a seat.
+pub(super) fn leader_hint(raw: &str) -> Option<&str> {
+    let line = raw.trim().trim_end_matches(['。', '.']);
+    let name = line
+        .strip_prefix('让')
+        .and_then(|s| s.strip_suffix("带队"))
+        .or_else(|| {
+            line.strip_prefix("Let ")
+                .or_else(|| line.strip_prefix("let "))
+                .and_then(|s| s.strip_suffix(" lead"))
+        })?
+        .trim();
+    (!name.is_empty()
+        && name.chars().count() <= 64
+        && name
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, ' ' | '-' | '\'' | '@' | '#' | '·')))
+    .then_some(name)
+}
+
 #[derive(Default, Clone, Copy, PartialEq)]
 enum Page {
     #[default]
@@ -26,6 +47,7 @@ pub(super) struct Panel {
     scroll: u16,
     editor: Option<(&'static str, Editor)>,
     filter: String,
+    original: String,
     leader: String,
     add: Vec<Value>,
     assigning: Value,
@@ -126,8 +148,17 @@ impl Panel {
                         })
                         .cloned(),
                 );
+                let initial = self.list.is_null();
                 self.list = value;
-                self.filter.clear();
+                if initial && !self.original.is_empty() {
+                    self.message = tr(
+                        "Choose by ID · l Leader · / Filter",
+                        "按编号选择 · l 领队 · / 筛选",
+                    )
+                    .into();
+                } else {
+                    self.filter.clear();
+                }
                 self.leader.clear();
                 self.add.clear();
             }
@@ -146,15 +177,18 @@ impl Panel {
     }
 
     fn people(&self) -> Vec<&Value> {
+        let needle = self.filter.trim_start_matches(['@', '#']).to_lowercase();
+        let id = !needle.is_empty() && needle.bytes().all(|b| b.is_ascii_digit());
         items(&self.list["people"])
             .iter()
             .filter(|v| {
                 v["eligible"] == true
                     && v["active"] == 0
-                    && (text(&v["id"]).contains(self.filter.trim_start_matches('@'))
-                        || text(&v["name"])
-                            .to_lowercase()
-                            .contains(&self.filter.to_lowercase()))
+                    && if id {
+                        text(&v["id"]) == needle
+                    } else {
+                        text(&v["name"]).to_lowercase().contains(&needle)
+                    }
             })
             .collect()
     }
@@ -392,6 +426,26 @@ impl App {
             .any(|cap| cap == "secretary.staffing.v1")
     }
 
+    pub(super) fn lead_by_name(&mut self, raw: &str) -> Dispatch {
+        let name = leader_hint(raw)?;
+        if !self.staffing_supported() {
+            self.dialog = Some(Dialog::Notice(
+                tr(
+                    "Update the daemon to choose a team.",
+                    "请先升级守护进程后再选人。",
+                )
+                .into(),
+            ));
+            return None;
+        }
+        let r = self.start_staffing(Value::Null);
+        if let Some(p) = self.staffing.as_mut() {
+            p.filter = name.into();
+            p.original = raw.into();
+        }
+        r
+    }
+
     pub(super) fn start_staffing(&mut self, draft: Value) -> Dispatch {
         if !self.staffing_supported() {
             return None;
@@ -424,8 +478,21 @@ impl App {
 
     pub(super) fn staffing_key(&mut self, key: KeyCode) -> Dispatch {
         let panel = self.staffing.as_mut()?;
-        if key == KeyCode::Esc && panel.editor.is_none() && panel.page == Page::Team {
+        let back = key == KeyCode::Esc && panel.editor.is_none() && panel.page == Page::Team;
+        let finished = matches!(key, KeyCode::Esc | KeyCode::Enter)
+            && panel.page == Page::Receipt
+            && panel.view["kind"] == "goal"
+            && panel.view["draft_id"].is_string()
+            && panel.view["draft_id"] == panel.draft["draft_id"];
+        if back || finished {
+            let id = panel.draft["draft_id"].clone();
             self.staffing = None;
+            if id.is_string() {
+                return Some((
+                    Op::Intake,
+                    json!({"action":"intake","step":"get","draft_id":id}).to_string(),
+                ));
+            }
             return Some((Op::Refresh, String::new()));
         }
         panel.key(key)
@@ -439,8 +506,66 @@ impl App {
             value["profiles"] = c.models(json!({"action":"list"})).await?["profiles"].take();
         }
         if let Some(panel) = self.staffing.as_mut() {
+            if step == "apply"
+                && value["kind"] == "team"
+                && value["status"] == "done"
+                && !panel.original.is_empty()
+                && self.composer.draft.editor.text.trim() == panel.original
+            {
+                self.composer.draft.editor = Editor::default();
+                panel.original.clear();
+            }
             panel.show(&step, value)
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn only_direct_local_utterances_filter_and_duplicate_names_require_an_explicit_choice() {
+        assert_eq!(leader_hint("让 Ethan 带队。"), Some("Ethan"));
+        assert_eq!(leader_hint("Let @12 lead"), Some("@12"));
+        for t in [
+            "引用：让 Ethan 带队",
+            "让 \"Ethan\" 带队",
+            "让 Evan 带队，安排测试",
+            "let someone lead\napprove",
+        ] {
+            assert!(leader_hint(t).is_none());
+        }
+        let mut p = Panel {
+            list: json!({"people":[{"id":"12","name":"Ethan Bell","active":0,"eligible":true},
+            {"id":"123","name":"Ethan Brooks","active":0,"eligible":true}]}),
+            filter: "Ethan".into(),
+            ..Panel::default()
+        };
+        assert_eq!(p.people().len(), 2);
+        assert!(p.key(KeyCode::Enter).is_none());
+        assert!(p.add.is_empty());
+        p.filter = "@12".into();
+        assert_eq!(p.people().len(), 1);
+        assert_eq!(p.people()[0]["id"], "12");
+    }
+
+    #[test]
+    fn retry_preserves_the_exact_review_and_paid_request_key_until_a_new_review() {
+        let mut p = Panel {
+            project: "app".into(),
+            instance: "first".into(),
+            ..Panel::default()
+        };
+        p.preview(json!({"kind":"advice","goal":"help","count":2,"harness":"pi"}));
+        p.show("preview", json!({"review_id":"once"}));
+        assert!(p.key(KeyCode::Enter).is_none());
+        let first = p.key(KeyCode::Char('Y')).unwrap().1;
+        p.failed("disconnected".into());
+        assert_eq!(p.key(KeyCode::Char('Y')).unwrap().1, first);
+        assert_eq!(p.key(KeyCode::F(6)).unwrap().1, first);
+        p.key(KeyCode::Esc);
+        assert!(p.key(KeyCode::F(6)).is_none());
+        assert!(p.key(KeyCode::Char('Y')).is_none());
     }
 }

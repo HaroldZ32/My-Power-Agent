@@ -82,10 +82,15 @@ def terminal(lab):
         lab.new_project("a")
         lab.spawn(LEAD)
         lab.spawn(WORKER)
+        for agent, name in [(LEAD, "Ethan Brooks"), (WORKER, "Ethan Bell")]:
+            rename = lab.api("people", action="preview_rename", id=agent, display_name=name)["apply"]
+            lab.api("people", request_id=nonce(), **rename)
         with Terminal(lab).open("en", 94, 28) as tty:
-            tty.type("/staff")
+            tty.paste("让 Ethan 带队")
             tty.keys("Enter")
-            tty.wait("Project team")
+            matches = tty.wait("Choose by ID")
+            assert "Ethan Brooks" in matches and "Ethan Bell" in matches
+            assert not lab.board()["seats"] and not lab.board()["orders"]
             tty.keys("l")
             tty.wait("Choose a model")
             tty.keys("Enter")
@@ -130,8 +135,77 @@ def terminal(lab):
     print("Manual team · review, no early seats, draft only and Chinese narrow receipt OK")
 
 
+def intake_flow(lab):
+    lab.env.update(TERM="xterm-256color", MPA_HOST_MODE="off")
+    source = lab.home / "intake"
+    source.mkdir()
+
+    def draft(step, **kw):
+        return lab.api("secretary", action="intake", step=step, **kw)
+
+    with lab.serve():
+        lab.spawn(LEAD)
+        v = draft("start", request_id=nonce(), text="Add tests", project="a", goal="Login coverage",
+                  acceptance="Unit and workflow", write_paths=["tests"], location=str(source))
+        d = draft("approve", draft_id=v["draft_id"], revision=v["revision"],
+                  review_id=v["review_id"], request_id=nonce())
+
+        def read():
+            return draft("get", draft_id=d["draft_id"])
+
+        def req(revision, **plan):
+            return dict(action="staffing", step="preview", project="a", expected_instance=d["instance"],
+                        draft_id=d["draft_id"], revision=revision, plan=plan)
+
+        new = req(d["revision"], kind="person", agent=WORKER, name="Robin")
+        new.update(step="apply", request_id=nonce(), review_id=lab.api("secretary", **new)["review_id"])
+        receipt = lab.api("secretary", **new)
+        assert read()["revision"] == d["revision"] + 1 == receipt["draft_revision"]
+    with lab.serve():
+        assert lab.api("secretary", **new) == receipt
+        saved = read()
+        assert saved["steps"][1]["identity"] == receipt["identity"]
+        plan = dict(kind="team", leader=LEAD, add=[dict(agent=a, harness="pi") for a in [LEAD, WORKER]])
+        lab.request("secretary", req(d["revision"], **plan), code=409)
+        team = req(saved["revision"], **plan)
+        team.update(step="apply", request_id=nonce(), review_id=lab.api("secretary", **team)["review_id"])
+        assert lab.api("secretary", **team)["ready"]
+        approved = read()
+        assert approved["next"] == "goal" and len(approved["members"]) == 2
+        goal = req(approved["revision"], kind="goal", draft=True, outcome="Login coverage",
+                   acceptance="Unit and workflow", write_paths=["."])
+        lab.request("secretary", goal, code=409)
+        assert not lab.board()["orders"]
+        with Terminal(lab).open("en", 90, 29) as tty:
+            tty.type("/drafts")
+            tty.keys("Enter")
+            tty.wait("Local drafts")
+            tty.keys("Enter")
+            tty.wait("t Team")
+            tty.keys("t")
+            assert "Login coverage" in tty.wait("Project team")
+            tty.keys("d")
+            assert "tests" in tty.wait("Y Apply")
+            tty.keys("Y")
+            assert "DRAFT" in tty.wait("Receipt")
+            tty.keys("Enter")
+            tty.wait("Order saved")
+        completed = read()
+        assert completed["next"] == "done"
+        assert completed["order"] == lab.board()["orders"][0]["id"]
+        assert [s["action"] for s in completed["steps"]] == ["import", "person", "team", "goal"]
+        assert lab.board()["orders"][0]["write_paths"] == ["tests"]
+        goal.update(revision=completed["revision"])
+        goal["plan"]["write_paths"] = []
+        lab.request("secretary", goal, code=409)
+        assert len(lab.board()["orders"]) == 1 and not lab.board()["automatic"]
+    print("Intake · step receipts, restart, scoped team, no path expansion or duplicate goal OK")
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="mpa-staff-") as root:
         exercise(Lab(Path(root)))
     with tempfile.TemporaryDirectory(prefix="mpa-team-") as root:
         terminal(Lab(Path(root)))
+    with tempfile.TemporaryDirectory(prefix="mpa-rejoin-") as root:
+        intake_flow(Lab(Path(root)))

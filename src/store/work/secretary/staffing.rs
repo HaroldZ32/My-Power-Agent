@@ -3,6 +3,7 @@
 //! board edit (including the local receipt) share one mailbox transaction.
 use super::*;
 mod advice;
+mod intake_link;
 pub(super) use advice::check_dispatch;
 
 pub(in crate::store) fn initialize_staffing(db: &mut Connection) -> rusqlite::Result<()> {
@@ -267,7 +268,7 @@ impl Review<'_> {
             .unwrap_or("project");
         let request = json!({"action":"create","scope":scope,"outcome":field(plan,"outcome")?,
             "acceptance":field(plan,"acceptance")?,"draft":draft,"write_paths":runs::grants(plan,None)?,
-            "meeting_first":flag(plan,"meeting_first")?});
+            "meeting_first":flag(plan,"meeting_first")? || meetings::requested(plan)});
         if self.p.snapshot_id.is_none() && !rows(&request["write_paths"]).is_empty() {
             return invalid("requires_snapshot_project");
         }
@@ -303,7 +304,8 @@ fn receipt(tx: &Connection, uid: &str, key: &str, input: Option<&Value>) -> Resu
     Ok(Some(decode(raw)?))
 }
 
-fn record(tx: &Connection, uid: &str, input: &Value, body: &Value) -> Result<()> {
+fn record(tx: &Transaction<'_>, uid: &str, input: &Value, body: &Value) -> Result<()> {
+    intake_link::advance(tx, input, body)?;
     tx.execute(
         "INSERT INTO staffing_steps VALUES(?,?,?,?,?,?,?)",
         params![
@@ -382,8 +384,13 @@ pub(super) fn handle(tx: &Transaction<'_>, service: &Service, r: &Value) -> Resu
             Some(&installed),
         )?,
     };
+    let linked = intake_link::read(tx, input, &p, &uid, service)?;
     if step == "list" {
-        return Ok(ControlOutcome::plain(review.list(&b)?));
+        let mut list = review.list(&b)?;
+        if let Some(d) = &linked {
+            list["expected_version"] = d["expected_version"].clone();
+        }
+        return Ok(ControlOutcome::plain(list));
     }
     let before = b.resident_targets(&p);
     let plan = &input["plan"];
@@ -412,6 +419,9 @@ pub(super) fn handle(tx: &Transaction<'_>, service: &Service, r: &Value) -> Resu
     effect["automatic"] = json!(b.automatic);
     effect["snapshot_id"] = json!(p.snapshot_id);
     effect["policy_version"] = json!(service.version);
+    if let Some(d) = linked {
+        intake_link::bind(&d, plan, &mut effect)?;
+    }
     let digest = sha256_hex(&json!([plan, effect]).to_string());
     if step == "preview" {
         effect["review_id"] = json!(digest);

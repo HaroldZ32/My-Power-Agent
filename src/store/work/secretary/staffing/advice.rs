@@ -23,7 +23,8 @@ pub(in crate::store::work::secretary) fn check_dispatch(
     current(tx, &p, &context["epoch"], &context["author"])?;
     let saved = receipt(tx, &uid, field(context, "request_id")?, None)?
         .ok_or_else(|| Error::Conflict("missing_advice".into()))?;
-    if saved["kind"] != "advice"
+    if !intake_link::current(tx, &saved)?
+        || saved["kind"] != "advice"
         || saved["status"] != "unknown"
         || context["instance"] != uid
         || context["policy_version"] != service.version
@@ -157,7 +158,8 @@ impl Review<'_> {
         let Some(prior) = receipt(self.tx, self.uid, advice_id, None)? else {
             return conflict("missing_advice");
         };
-        if prior["kind"] != "advice"
+        if !intake_link::current(self.tx, &prior)?
+            || prior["kind"] != "advice"
             || prior["status"] != "done"
             || prior["version"] != b.version
             || prior["policy_version"] != self.service.version
@@ -233,7 +235,8 @@ pub(super) fn finish(
     mut effect: Value,
     answer: &Value,
 ) -> Result<ControlOutcome> {
-    let fresh = effect["policy_version"] == service.version
+    let fresh = intake_link::current(tx, &effect)?
+        && effect["policy_version"] == service.version
         && current(tx, p, &effect["epoch"], &effect["agent"]).is_ok()
         && Board::load(tx, p)?.version == effect["version"];
     if !fresh {

@@ -274,3 +274,69 @@ fn issuance_and_recovery_share_a_transaction_and_never_admit_public_auth_fields(
     drop(s);
     assert_eq!(staff(&mut f.open(), request).unwrap(), receipt);
 }
+
+#[test]
+fn approved_intake_caps_goal_scope_and_rolls_back_both_step_and_order_on_a_receipt_fault() {
+    let (f, mut s, _) = setup();
+    let snapshot = snapshot_project(&f, &mut s, "fresh");
+    let board = user(&mut s, "fresh", json!({"action":"list"}));
+    let d = json!({"draft_id":"local","instance":board["instance"],"project":"fresh","status":"imported","revision":4,
+        "policy_version":0,"expected_version":board["version"],"write_paths":["tests"],"goal":"Login tests",
+        "steps":[{"action":"import","snapshot_id":snapshot}]});
+    let db = f.db();
+    db.execute(
+        "INSERT INTO intake_drafts VALUES('local','0',?,1)",
+        [d.to_string()],
+    )
+    .unwrap();
+    let query = json!({"action":"staffing","project":"fresh","expected_instance":board["instance"],
+        "draft_id":"local","revision":4,"step":"list"});
+    let plan = json!({"kind":"goal","outcome":"Meet first then test","acceptance":"Check two devices",
+        "draft":false,"write_paths":["tests/subdir"]});
+    let mut invalid = query.clone();
+    invalid["step"] = json!("preview");
+    invalid["plan"] = plan.clone();
+    invalid["plan"]["write_paths"] = json!(["tests-neighbor"]);
+    assert!(staff(&mut s, invalid.clone()).is_err());
+    invalid["plan"] = plan.clone();
+    let preview = staff(&mut s, invalid).unwrap();
+    assert_eq!(preview["may_start"], true);
+    assert_eq!(preview["create"]["meeting_first"], true);
+    let original = approve(&mut s, &query, plan.clone(), "queue");
+    let mut unlinked = original.clone();
+    for k in ["draft_id", "revision"] {
+        unlinked.as_object_mut().unwrap().remove(k);
+    }
+    assert!(staff(&mut s, unlinked).is_err());
+    db.execute_batch("CREATE TRIGGER staff_fault BEFORE INSERT ON staffing_steps BEGIN SELECT RAISE(ABORT,'receipt'); END;").unwrap();
+    assert!(staff(&mut s, original.clone()).is_err());
+    db.execute_batch("DROP TRIGGER staff_fault").unwrap();
+    let read = || {
+        serde_json::from_str::<Value>(
+            &db.query_row("SELECT body FROM intake_drafts WHERE id='local'", [], |r| {
+                r.get::<_, String>(0)
+            })
+            .unwrap(),
+        )
+        .unwrap()
+    };
+    assert_eq!(read(), d);
+    assert_eq!(board, user(&mut s, "fresh", json!({"action":"list"})));
+    let done = staff(&mut s, original.clone()).unwrap();
+    assert_eq!(done["draft_revision"], 5);
+    assert_eq!(done["id"], read()["order"]);
+    assert_eq!(read()["members"].as_array().unwrap().len(), 2);
+    assert_eq!(done, staff(&mut f.open(), original).unwrap());
+    let mut another = query;
+    another["revision"] = json!(5);
+    another["step"] = json!("preview");
+    another["plan"] = plan;
+    assert!(staff(&mut s, another).is_err());
+    assert_eq!(
+        user(&mut s, "fresh", json!({"action":"list"}))["orders"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+}

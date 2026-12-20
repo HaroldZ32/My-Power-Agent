@@ -105,6 +105,21 @@ fn describe(d: &Value) -> String {
             tr("Snapshot", "快照"),
             text(&d["steps"][0]["snapshot_id"])
         ));
+        if d["next"] == "goal" {
+            lines.push(tr("Ready to review the goal", "人员齐备，待核对目标").into());
+        }
+        if d["order"].is_string() {
+            lines.push(format!("{}  {}", tr("Order", "工单"), text(&d["order"])));
+        }
+        for s in items(&d["steps"]).iter().skip(1) {
+            lines.push(format!(
+                "✓ {} {} {} {}",
+                text(&s["action"]),
+                text(&s["name"]),
+                text(&s["agent"]),
+                text(&s["request_id"])
+            ));
+        }
         if d["next"] == "team" {
             lines.push(
                 tr(
@@ -191,6 +206,7 @@ impl Panel {
         let state = match text(&d["status"]) {
             "stale" => tr("Instance deleted", "原实例已删除"),
             "imported" => tr("Imported", "已接入"),
+            "ordered" => tr("Order saved", "已建单"),
             "importing" => tr("Interrupted", "待续办"),
             "review" => tr("Review", "待核对"),
             "cancelled" => tr("Cancelled", "已取消"),
@@ -253,6 +269,8 @@ impl Panel {
             let hint=match text(&d["status"]) {
                 "stale"|"cancelled"=>tr("Esc Back","Esc 返回"),
                 "importing"=>tr("Y Resume · F5 Check · Esc Later","Y 续办 · F5 核对 · Esc 稍后"),
+                "ordered"=>tr("Enter Open · Esc Back","Enter 打开 · Esc 返回"),
+                "imported" if self.staffing_enabled=>tr("t Team · Enter Open · x Cancel next steps · Esc Later","t 组队 · Enter 打开 · x 取消后续步骤 · Esc 稍后"),
                 "imported"=>tr("Enter Open · x Cancel next steps · Esc Later","Enter 打开 · x 取消后续步骤 · Esc 稍后"),
                 "review"=>tr("Y Import · w Scope · g Goal · a Check · n Name · p Path · r Review · x Cancel · Esc Later","Y 接入 · w 范围 · g 目标 · a 验收 · n 名称 · p 路径 · r 重审 · x 取消 · Esc 稍后"),
                 _=>tr("n Name · p Path · r Review · x Cancel · Esc Later","n 名称 · p 路径 · r 重审 · x 取消 · Esc 稍后"),
