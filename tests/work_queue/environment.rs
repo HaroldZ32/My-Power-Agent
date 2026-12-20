@@ -540,7 +540,7 @@ fn service_model_changes_check_policy_keep_preferences_and_cannot_restore_a_mana
     internal(
         &mut s,
         delegation(
-            json!({"action":"profile","role":"manager","version":old["version"],"profile":{"harness":"dsh","model":"old"}}),
+            json!({"action":"profile","role":"manager","version":old["version"],"profile":{"harness":" DsH ","model":"old"}}),
         ),
     );
     assert!(s
@@ -564,6 +564,11 @@ fn service_model_changes_check_policy_keep_preferences_and_cannot_restore_a_mana
     assert_eq!(entry["policy"]["roots"], old["policy"]["roots"]);
     assert_eq!(entry["policy"]["secretary"]["model"], "test/review");
     assert_eq!(entry["policy"]["manager"]["model"], "old");
+    assert_eq!(
+        internal(&mut s, role_models(json!({"action":"service.list"})))["seats"]["manager"]
+            ["harness"],
+        "dsh"
+    );
     let launch = || W::RoleLaunch {
         project: None,
         owner: "secretary".into(),
