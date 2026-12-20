@@ -72,6 +72,41 @@ pub(crate) fn parse(input: &Value, known: &BTreeSet<String>) -> Intent {
     };
     let rest = |s: &str| normalize(s.strip_prefix(p).unwrap_or(s));
     let body = rest(text);
+    let reviewed = input["action"] == "preview" || input.get("review_id").is_some();
+    let question = input["text"]
+        .as_str()
+        .is_some_and(|raw| raw.trim_end().ends_with(['?', '？']));
+    if reviewed && follow_up.is_none() {
+        let query = body
+            .strip_suffix("做到哪了")
+            .or_else(|| body.strip_prefix("谁在做"))
+            .or_else(|| body.strip_suffix("的进度"))
+            .or_else(|| body.strip_prefix("status "))
+            .or_else(|| {
+                matches!(
+                    body.as_str(),
+                    "进度" | "进度如何" | "怎么还没开始" | "status" | "/status"
+                )
+                .then_some("")
+            });
+        if let Some(needle) = query {
+            result.operation = json!({"action":"query","target":needle.trim()});
+            return result;
+        }
+        if !question
+            && matches!(
+                body.as_str(),
+                "暂停领取新任务" | "暂停自动执行" | "暂停" | "stop"
+            )
+        {
+            result.operation = json!({"action":"automatic","on":false});
+            return result;
+        }
+        if !question && matches!(body.as_str(), "开工" | "开启项目自动执行" | "start") {
+            result.operation = json!({"action":"automatic","on":true});
+            return result;
+        }
+    }
     if matches!(
         body.as_str(),
         "进度"
@@ -143,6 +178,18 @@ pub(crate) fn parse(input: &Value, known: &BTreeSet<String>) -> Intent {
             )
             .map(normalize)
             .or_else(|| task.is_empty().then(String::new))
+        } else if reviewed
+            && (body.starts_with("补上")
+                || body.starts_with("实现")
+                || body.starts_with("修复")
+                || (body.starts_with('给') && body.ends_with("补测试"))
+                || body.starts_with("先把") && body.contains("做好"))
+            && !body.contains(['?', '？'])
+            && !["要不要", "是否", "建议", "认为", "觉得", "引用"]
+                .iter()
+                .any(|s| body.contains(s))
+        {
+            Some(body.clone())
         } else if let Some(t) = starts(text, &["给", "为"]) {
             starts(&rest(t), &["下单", "创建目标", "安排团队"]).map(normalize)
         } else {

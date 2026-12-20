@@ -235,7 +235,22 @@ impl Panel {
 }
 
 impl App {
+    pub(super) fn intake_supported(&self) -> bool {
+        items(&self.room.status["capabilities"])
+            .iter()
+            .any(|cap| cap == "secretary.intake.v1")
+    }
     pub(super) fn start_intake(&mut self, raw: &str) -> Option<(Op, String)> {
+        if !self.intake_supported() {
+            self.dialog = Some(Dialog::Notice(
+                tr(
+                    "Update the daemon for local intake. Your path was not sent.",
+                    "请更新守护进程后接入项目。路径尚未发送。",
+                )
+                .into(),
+            ));
+            return None;
+        }
         let panel = self.intake.insert(Panel {
             original: raw.into(),
             ..Panel::default()
@@ -302,6 +317,23 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn local_paths_do_not_fall_through_to_an_action_card_or_an_old_daemon() {
+        let mut app = App {
+            tab: Tab::Conversation,
+            project: "existing".into(),
+            data: json!({"cards_supported":true}),
+            ..Default::default()
+        };
+        app.paste("/tmp/local-draft");
+        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        assert!(app.key(enter).is_none());
+        assert!(matches!(app.dialog, Some(Dialog::Notice(_))));
+        assert_eq!(app.composer.draft.editor.text, "/tmp/local-draft");
+        app.dialog = None;
+        app.room.status = json!({"capabilities":["secretary.intake.v1"]});
+        assert!(matches!(app.key(enter), Some((Op::Intake, _))));
+    }
     #[test]
     fn parse_local_intent_before_the_current_project_and_only_from_the_author() {
         let r = initial("接管新项目 app /tmp/space here，目标：补登录");

@@ -37,6 +37,7 @@ enum Op {
     Talk(Action),
     Intake,
     Drafts,
+    Preview,
     Add,
     Open(usize),
     Practice,
@@ -69,6 +70,7 @@ impl Op {
             Self::Talk(action) => action.label(),
             Self::Intake => tr("Review a local project", "接入本机项目"),
             Self::Drafts => tr("Resume intake", "续办项目"),
+            Self::Preview => tr("Review action", "核对操作"),
             Self::Refresh => tr("Refresh", "刷新"),
             Self::Add => tr("Add project", "添加项目"),
             Self::Open(_) => tr("Open project", "打开项目"),
@@ -327,6 +329,7 @@ impl App {
             Op::Intake => return self.start_intake(""),
             Op::Drafts => return self.resume_intake(),
             Op::Talk(Action::Projects) => self.choose_project(),
+            Op::Preview => return Some((op, "status".into())),
             Op::Talk(Action::Inspect) => {
                 if let Some(source) = self.selected_source() {
                     self.dialog = Some(Dialog::Notice(format!("{source:#}")));
@@ -412,6 +415,14 @@ impl App {
                 (Dialog::Pick(ops, i), Enter) => return self.begin(ops[*i]),
                 (Dialog::Write(op, editor), Enter) if !editor.text.trim().is_empty() => {
                     let value = editor.text.trim().to_owned();
+                    if *op == Op::Talk(Action::Write) && intake::explicit(&value) {
+                        self.composer.draft.editor = std::mem::take(editor);
+                        return self.start_intake(&value);
+                    }
+                    if *op == Op::Talk(Action::Write) && self.data["cards_supported"] == true {
+                        self.composer.draft.editor = std::mem::take(editor);
+                        return Some((Op::Preview, value));
+                    }
                     let confirm = match *op {
                         Op::Talk(action) => action.confirm_input(),
                         _ => {
@@ -536,6 +547,7 @@ impl App {
         match op {
             Op::Intake | Op::Drafts => return self.intake_action(&client, &value).await,
             Op::Models => return self.model_action(&client, &value).await,
+            Op::Preview => return self.preview_message(&client, value).await,
             Op::Talk(action) => return self.talk_action(&client, action, value, terminal).await,
             Op::Open(i) => {
                 return self
