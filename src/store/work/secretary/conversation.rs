@@ -376,14 +376,17 @@ impl Store {
         let device = token
             .map(|d| Device::load(&tx, d, project.as_deref()))
             .transpose()?;
-        if matches!(req["action"].as_str(), Some("preview" | "progress"))
-            || req.get("review_id").is_some() && req["action"] == "send"
+        if matches!(
+            req["action"].as_str(),
+            Some("preview" | "progress" | "private")
+        ) || req.get("review_id").is_some() && req["action"] == "send"
         {
             if device.is_some() {
                 return deny();
             }
             if !req["expected_instance"].is_string()
-                || (req["action"] != "progress" && !req["expected_policy_version"].is_u64())
+                || (matches!(req["action"].as_str(), Some("preview" | "send"))
+                    && !req["expected_policy_version"].is_u64())
             {
                 return invalid("missing_action_scope");
             }
@@ -536,6 +539,12 @@ impl Store {
                     json!({"capabilities":names,"project":project,"instance":uid,
                     "permissions":permissions,"expires_ms":expires,"device":device.is_some(),"delivery_confirmation":confirm}),
                 )
+            }
+            "private" => {
+                // Store this local-only note through the existing private chat path.
+                req["action"] = json!("chat");
+                req["use_host"] = json!(false);
+                Self::secretary_tx(&tx, &req)?
             }
             "progress" => ControlOutcome::plain(cards::progress(&tx, field(&req, "project")?, "")?),
             "preview" => {

@@ -11,6 +11,11 @@ enum DeviceRequest {
     Progress {
         project: String,
     },
+    Private {
+        project: String,
+        request_id: String,
+        text: String,
+    },
     Preview {
         project: String,
         request_id: String,
@@ -110,6 +115,7 @@ fn normalize(mut input: Value) -> Result<Value, ControlError> {
             | "devices"
             | "preview"
             | "progress"
+            | "private"
             | "delivery_preview"
             | "delivery_decide"
     ) {

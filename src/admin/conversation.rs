@@ -11,8 +11,10 @@ pub(super) async fn request(
     let token = device.map(|axum::Extension(Device(d))| d);
     let local = state.mode == "live-unix" && state.bearer_token.is_none() && token.is_none();
     if !local
-        && (matches!(input["action"].as_str(), Some("preview" | "progress"))
-            || input["action"] == "send" && input.get("review_id").is_some())
+        && (matches!(
+            input["action"].as_str(),
+            Some("preview" | "progress" | "private")
+        ) || input["action"] == "send" && input.get("review_id").is_some())
     {
         return Err(ControlError::Invalid("action_cards_local_only".into()).into());
     }

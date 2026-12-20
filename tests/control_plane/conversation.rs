@@ -791,6 +791,30 @@ async fn reviewed_actions_bind_original_message_and_are_not_available_to_paired_
         .as_array()
         .unwrap()
         .contains(&json!("automatic_off")));
+    let note = json!({"action":"private","text":"private-only","request_id":"private-once","project":"app","expected_instance":caps["instance"]});
+    assert!(mobile.conversation(note.clone()).await.is_err());
+    assert!(remote.conversation(note.clone()).await.is_err());
+    let logged = local.conversation(note.clone()).await.unwrap();
+    assert_eq!(local.conversation(note).await.unwrap(), logged);
+    let history = json!({"action":"messages","project":"app"});
+    assert!(local
+        .secretary(history.clone())
+        .await
+        .unwrap()
+        .to_string()
+        .contains("private-only"));
+    assert!(!mobile
+        .conversation(history.clone())
+        .await
+        .unwrap()
+        .to_string()
+        .contains("private-only"));
+    assert!(!local
+        .conversation(history)
+        .await
+        .unwrap()
+        .to_string()
+        .contains("private-only"));
     req["use_host"] = json!(true);
     assert!(local.conversation(req).await.is_err());
 }
