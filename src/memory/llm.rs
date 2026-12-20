@@ -1,10 +1,13 @@
 use crate::memory::config::{EmbeddingConfig, LlmConfig, RerankConfig};
-use crate::memory::store::{MemoryError, MemoryItem, MemoryResult};
+use crate::memory::store::{
+    sanitize_tags, validate_memory_fields, MemoryError, MemoryItem, MemoryResult, MAX_TITLE_BYTES,
+};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::time::Duration;
 
+pub(super) mod batch;
 mod probes;
 mod protocol;
 use probes::{read_json, ProviderFailure, ProviderResult};
@@ -291,24 +294,7 @@ impl LlmClient {
         cfg: &LlmConfig,
         traces: &[MemoryItem],
     ) -> MemoryResult<Vec<DistilledMemory>> {
-        let system = "You are MemOS L1->L2 Policy Distiller. Analyze raw episodic L1 traces for a single agent and extract reusable L2 policies, behavioral rules, user/task preferences, and sub-task strategies. Return ONLY valid JSON matching: {\"memories\":[{\"title\":\"...\",\"content\":\"...\",\"tags\":[\"...\"],\"importance\":0.8,\"source_ids\":[1,2]}]}. Cite all supplied IDs across the results. Use only the supplied IDs.";
-        let payload = traces
-            .iter()
-            .map(|m| {
-                json!({
-                    "id": m.id,
-                    "title": m.title,
-                    "content": m.content,
-                    "tags": m.tags,
-                    "importance": m.importance,
-                    "value_score": m.value_score,
-                })
-            })
-            .collect::<Vec<_>>();
-        let user = format!(
-            "Distill these L1 traces into concise L2 policies:\n{}",
-            serde_json::to_string_pretty(&payload).unwrap_or_default()
-        );
+        let (system, user) = batch::Kind::L1.prompt(traces);
         let raw = self.chat_completion(cfg, system, &user, None).await?;
         parse_distilled_memories(&raw, traces)
     }
@@ -318,24 +304,7 @@ impl LlmClient {
         cfg: &LlmConfig,
         policies: &[MemoryItem],
     ) -> MemoryResult<Vec<DistilledMemory>> {
-        let system = "You are MemOS L2->L3 World Model & Skill Crystallizer. Synthesize L2 policies into compressed L3 world models, environmental invariants, and crystallized reusable skills for this agent. Return ONLY valid JSON matching: {\"memories\":[{\"title\":\"...\",\"content\":\"...\",\"tags\":[\"...\"],\"importance\":0.9,\"source_ids\":[3,4]}]}. Cite all supplied IDs across the results. Use only the supplied IDs.";
-        let payload = policies
-            .iter()
-            .map(|m| {
-                json!({
-                    "id": m.id,
-                    "title": m.title,
-                    "content": m.content,
-                    "tags": m.tags,
-                    "importance": m.importance,
-                    "value_score": m.value_score,
-                })
-            })
-            .collect::<Vec<_>>();
-        let user = format!(
-            "Synthesize these L2 policies into L3 world models / crystallized skills:\n{}",
-            serde_json::to_string_pretty(&payload).unwrap_or_default()
-        );
+        let (system, user) = batch::Kind::L2.prompt(policies);
         let raw = self.chat_completion(cfg, system, &user, None).await?;
         parse_distilled_memories(&raw, policies)
     }
@@ -429,24 +398,7 @@ impl LlmClient {
         cfg: &LlmConfig,
         memories: &[MemoryItem],
     ) -> MemoryResult<Vec<CrystallizedSkillDraft>> {
-        let system = "You are MemOS Skill Crystallizer. Convert validated L2 policies and L3 world models into reusable callable procedural Skills. Return ONLY valid JSON: {\"skills\":[{\"slug\":\"kebab-case-id\",\"name\":\"...\",\"description\":\"...\",\"invocation_guide\":\"When and how to invoke\",\"procedure\":[\"Step 1\",\"Step 2\"],\"tags\":[\"...\"],\"quality_score\":0.9,\"source_memory_ids\":[1,2]}]}.";
-        let payload: Vec<Value> = memories
-            .iter()
-            .map(|m| {
-                json!({
-                    "id": m.id,
-                    "tier": m.tier.as_str(),
-                    "title": m.title,
-                    "content": m.content,
-                    "tags": m.tags,
-                    "value_score": m.value_score,
-                })
-            })
-            .collect();
-        let user = format!(
-            "Crystallize reusable skills from these L2/L3 memories:\n{}",
-            serde_json::to_string_pretty(&payload).unwrap_or_default()
-        );
+        let (system, user) = batch::Kind::Skills.prompt(memories);
         let raw = self.chat_completion(cfg, system, &user, None).await?;
         parse_crystallized_skills(&raw, memories)
     }
@@ -457,22 +409,7 @@ impl LlmClient {
         task_id: &str,
         traces: &[MemoryItem],
     ) -> MemoryResult<TaskSummaryDraft> {
-        let system = "You are MemOS Task Summarizer. Compile a structured task summary from chronological L1 conversation/action traces. Return ONLY valid JSON: {\"title\":\"...\",\"goal\":\"...\",\"summary\":\"...\",\"key_steps\":[\"...\"],\"outcome\":\"...\",\"artifacts\":[\"file/or/url\"],\"tags\":[\"...\"]}.";
-        let payload: Vec<Value> = traces
-            .iter()
-            .map(|m| {
-                json!({
-                    "id": m.id,
-                    "title": m.title,
-                    "content": m.content,
-                    "tags": m.tags,
-                })
-            })
-            .collect();
-        let user = format!(
-            "Summarize task '{task_id}' from these traces:\n{}",
-            serde_json::to_string_pretty(&payload).unwrap_or_default()
-        );
+        let (system, user) = batch::Kind::Summary(task_id).prompt(traces);
         let raw = self.chat_completion(cfg, system, &user, None).await?;
         parse_summary(&raw)
     }
@@ -487,7 +424,11 @@ fn business_error(kind: &str) -> MemoryError {
 fn parse_summary(raw: &str) -> MemoryResult<TaskSummaryDraft> {
     let draft: TaskSummaryDraft =
         serde_json::from_str(strip_code_fences(raw)).map_err(|_| business_error("task summary"))?;
-    if draft.title.trim().is_empty() || draft.summary.trim().is_empty() {
+    if draft.title.trim().is_empty()
+        || draft.title.len() > MAX_TITLE_BYTES
+        || sanitize_tags(&draft.tags).is_err()
+        || draft.summary.trim().is_empty()
+    {
         return Err(business_error("task summary"));
     }
     Ok(draft)
@@ -524,8 +465,8 @@ fn parse_distilled_memories(
     if list.is_empty()
         || list.iter().any(|item| {
             item.title.trim().is_empty()
-                || item.content.trim().is_empty()
-                || !(0.0..=1.0).contains(&item.importance)
+                || validate_memory_fields(&item.title, &item.content, item.importance, &item.tags)
+                    .is_err()
                 || item.source_ids.is_empty()
                 || item.source_ids.iter().any(|id| !valid_ids.contains(id))
         })
@@ -557,6 +498,7 @@ fn parse_crystallized_skills(
     for skill in &mut list {
         if skill.name.trim().is_empty()
             || skill.description.trim().is_empty()
+            || sanitize_tags(&skill.tags).is_err()
             || !(0.0..=1.0).contains(&skill.quality_score)
             || skill.source_memory_ids.is_empty()
             || skill
@@ -569,6 +511,12 @@ fn parse_crystallized_skills(
         if skill.slug.trim().is_empty() {
             skill.slug = skill.name.clone();
         }
+    }
+    if !valid_ids
+        .iter()
+        .all(|id| list.iter().any(|s| s.source_memory_ids.contains(id)))
+    {
+        return Err(business_error("incomplete skill source coverage"));
     }
     Ok(list)
 }

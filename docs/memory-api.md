@@ -197,6 +197,57 @@ to `POST /api/v1/config/test`.
   selection. Rerank is never added to that request. Probe traffic does
   not read memories, update work counters, persist drafts or start repairs.
 
+### Token budgets and recoverable batches
+
+With `llm_budget_v1`, **Q** on an LLM field asks for confirmation before
+sending a 64-token sample (`target: "quick_llm"`). **T** uses the configured
+settings. Quick and configured results are separate and expire on edits.
+Both can incur charges. Saving and listing do not submit a sample.
+
+Positive integer `max_input_tokens`, `context_window` and `max_output_tokens`
+in a catalog row appear under `limits` with `source: "model_list"`. A name
+alone gives no limit. Selecting a model shows the old and recommended output
+values. **B** accepts the conservative automatic budget. Editing the output
+value restores a fixed request. For manual limits and batch settings include
+the following fields inside `llm` along with the selected protocol.
+
+    "limits": {"context_window":32768,"max_output_tokens":8192,"source":"manual"},
+    "budget": {"automatic":false,"max_batches":16,"max_total_tokens":1048576}
+
+Preserve both fields in subsequent updates. When switching endpoint, account,
+protocol or model, pass the new limits or an empty object for unknown limits.
+Independent input caps apply to the estimated input and reserve only. A shared
+window must also cover the output, including reasoning. The local approximation
+uses UTF-8 byte length for the prompts and serialized records, model and options,
+64 tokens for framing and a 512-token reserve. It is intentionally conservative.
+An estimated 30,000 input tokens in a 32,768-token window leave 2,256 for output.
+Automatic mode uses at most 2,048. Fixed requests that cannot fit fail locally.
+
+Consolidation, skill extraction and task summaries split only at complete
+source records, preserving order. The default is at most 16 batches (configurable
+from 1 to 64) with a 1,048,576-token aggregate limit for a split job. A supplied
+total also applies to single batches. An oversized record, excessive cost or
+too many batches stops the job before the first request. Summaries inspect the
+whole task. Tasks above 4,096 events or 64 MiB of content and metadata require
+review. Originals are retained. A partially generated summary cannot close a task.
+
+With `llm_batches_v1`, inspect `GET /api/v1/agents/{id}/llm-batches`. Filter
+by `job` and page with `offset`. Each row reports the source IDs, ordinal,
+revision and state. Completed business results remain in the private agent
+database. An identical operation reuses them. Planned batches were never sent.
+Failed or unknown batches require review. A timeout or process interruption can
+mean a charge already occurred. Check provider records before releasing a retry.
+
+To allow a later attempt, send the following to the same endpoint by local UDS,
+using the observed job, ordinal and revision, and a fresh request ID.
+
+    {"action":"release_retry","job":"...","ordinal":1,"revision":3,
+     "request_id":"operator-confirmed-1","accept_possible_charge":true}
+
+This releases one batch for the next execution and returns a receipt. It sends
+no request itself. An active attempt cannot be released. Replay the same
+confirmation with the same request ID. Changed parameters conflict.
+
 ### Per-Agent L1 / L2 / L3 Memories, Conversations, Tasks & Skills
 
 | Method | Path | Description |

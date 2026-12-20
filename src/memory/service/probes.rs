@@ -15,13 +15,14 @@ impl ConfigTestRequest {
             _ => return Err(invalid()),
         };
         if !TARGETS.contains(&target.as_str())
-            && (list || !matches!(target.as_str(), "both" | "enabled"))
+            && (list || !matches!(target.as_str(), "both" | "enabled" | "quick_llm"))
         {
             return Err(invalid());
         }
         if let Some(draft) = input.get_mut("draft").filter(|d| !d.is_null()) {
             let sections = draft.as_object_mut().ok_or_else(invalid)?;
             sections.retain(|k, _| match target.as_str() {
+                "quick_llm" => k == "llm",
                 "both" => matches!(k.as_str(), "llm" | "embedding"),
                 "enabled" => TARGETS.contains(&k.as_str()),
                 _ => k == &target,
@@ -168,8 +169,20 @@ impl MemoryService {
     }
 
     pub async fn test_config(&self, req: ConfigTestRequest) -> MemoryResult<ConfigTestResponse> {
-        let cfg = self.probe_draft(req.draft).await?;
+        let mut cfg = self.probe_draft(req.draft).await?;
         let target = req.target.as_deref().unwrap_or("both").to_ascii_lowercase();
+        if target == "quick_llm" {
+            cfg.llm.max_tokens = 64;
+            cfg.llm.budget.automatic = false;
+            let result = match cfg.probe_endpoint("llm", false) {
+                Ok(_) => self.llm.llm_sample(&cfg.llm, true).await,
+                Err(msg) => ConnectivityTestResult::invalid("quick_llm", msg),
+            };
+            return Ok(ConfigTestResponse {
+                ok: result.ok,
+                results: vec![result],
+            });
+        }
         let selected = match target.as_str() {
             "enabled" => [cfg.llm.enabled, cfg.embedding.enabled, cfg.rerank.enabled],
             "both" => [

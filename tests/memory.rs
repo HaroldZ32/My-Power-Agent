@@ -1316,3 +1316,6 @@ mod embedding_space;
 mod model_probes;
 #[path = "memory/protocols.rs"]
 mod protocols;
+
+#[path = "memory/budgets.rs"]
+mod budgets;

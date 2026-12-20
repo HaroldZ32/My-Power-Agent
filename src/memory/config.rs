@@ -1,9 +1,11 @@
+pub mod tokens;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+pub use tokens::{TokenBudget, TokenLimits};
 
 pub const CONFIG_FILE_NAME: &str = "memory-config.json";
 pub const ENV_MEMORY_DIR: &str = "AGENT_MEMORY_DIR";
@@ -266,6 +268,10 @@ pub struct LlmConfig {
     pub model: String,
     pub temperature: f32,
     pub max_tokens: u32,
+    #[serde(default)]
+    pub limits: TokenLimits,
+    #[serde(default)]
+    pub budget: TokenBudget,
     #[serde(skip_serializing_if = "Map::is_empty")]
     pub extra_body: Map<String, Value>,
     pub timeout_ms: u64,
@@ -401,7 +407,9 @@ impl Default for LlmConfig {
             api_key: String::new(),
             model: "gpt-4o-mini".into(),
             temperature: 0.2,
-            max_tokens: 2048,
+            max_tokens: tokens::RECOMMENDED,
+            limits: TokenLimits::default(),
+            budget: TokenBudget::default(),
             extra_body: Map::new(),
             timeout_ms: 30_000,
         }
@@ -584,6 +592,10 @@ pub struct MaskedLlmConfig {
     pub model: String,
     pub temperature: f32,
     pub max_tokens: u32,
+    #[serde(default)]
+    pub limits: TokenLimits,
+    #[serde(default)]
+    pub budget: TokenBudget,
     pub timeout_ms: u64,
 }
 
@@ -638,6 +650,10 @@ pub struct LlmConfigUpdate {
     pub model: Option<String>,
     pub temperature: Option<f32>,
     pub max_tokens: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limits: Option<TokenLimits>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget: Option<TokenBudget>,
     pub timeout_ms: Option<u64>,
 }
 
@@ -762,6 +778,8 @@ impl MemoryConfig {
                 "single_model_probe".into(),
                 "llm_extra_body".into(),
                 "llm_protocols_v1".into(),
+                "llm_budget_v1".into(),
+                "llm_batches_v1".into(),
             ],
             storage: MaskedStorageConfig {
                 data_dir: self.storage.data_dir.clone(),
@@ -780,6 +798,8 @@ impl MemoryConfig {
                 model: self.llm.model.clone(),
                 temperature: self.llm.temperature,
                 max_tokens: self.llm.max_tokens,
+                limits: self.llm.limits.clone(),
+                budget: self.llm.budget.clone(),
                 extra_body_set: !self.llm.extra_body.is_empty(),
                 timeout_ms: self.llm.timeout_ms,
             },
@@ -811,6 +831,14 @@ impl MemoryConfig {
             && self.llm.requires_protocol_client()
         {
             return Err("Refresh the LLM settings with a protocol-aware client.".into());
+        }
+        if update
+            .llm
+            .as_ref()
+            .is_some_and(|l| l.budget.is_none() || l.limits.is_none())
+            && (!self.llm.limits.unknown() || self.llm.budget != TokenBudget::default())
+        {
+            return Err("Refresh the budget and model limits before saving LLM settings.".into());
         }
         let next = self.overlay(update);
         next.validate()?;
@@ -852,6 +880,22 @@ impl MemoryConfig {
             );
             if let Some(v) = &llm.model {
                 next.llm.model = v.trim().to_owned();
+            }
+            if let Some(budget) = &llm.budget {
+                next.llm.budget.clone_from(budget);
+            }
+            if let Some(limits) = &llm.limits {
+                next.llm.limits.clone_from(limits);
+                if !limits.unknown() && limits.source.is_none() {
+                    next.llm.limits.source = Some(tokens::LimitSource::Manual);
+                }
+            } else if next.llm.protocol != self.llm.protocol
+                || next.llm.provider != self.llm.provider
+                || next.llm.base_url != self.llm.base_url
+                || next.llm.api_key != self.llm.api_key
+                || next.llm.model != self.llm.model
+            {
+                next.llm.limits = TokenLimits::default();
             }
             if let Some(params) = &llm.extra_body {
                 next.llm.extra_body.clone_from(params);
@@ -1041,6 +1085,23 @@ impl MemoryConfig {
         }
         if self.llm.max_tokens < 64 {
             return Err("llm.max_tokens must be at least 64".into());
+        }
+        if !(1..=64).contains(&self.llm.budget.max_batches)
+            || self.llm.budget.max_total_tokens == Some(0)
+        {
+            return Err("Use 1..64 LLM batches and a positive total budget.".into());
+        }
+        if require_model || !self.llm.limits.unknown() {
+            self.llm
+                .limits
+                .output(0, self.llm.max_tokens, self.llm.budget.automatic)
+                .map_err(|reason| {
+                    format!(
+                        "{reason}: requested {}, recommended {}. Review the selected model limits.",
+                        self.llm.max_tokens,
+                        self.llm.limits.suggested()
+                    )
+                })?;
         }
         if !(1_000..=300_000).contains(&self.llm.timeout_ms) {
             return Err("llm.timeout_ms must be between 1000 and 300000".into());
