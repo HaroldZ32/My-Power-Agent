@@ -17,14 +17,14 @@ fn totals(board: &Board) -> BTreeMap<&str, (usize, usize)> {
 }
 
 #[derive(Default)]
-struct Activity {
+pub(in crate::store::work) struct Activity {
     // Run ID, closing, and whether the host has actually joined the session.
     active: BTreeMap<String, (String, bool, bool)>,
     occupied: BTreeSet<String>,
     updated: BTreeMap<String, i64>,
 }
 impl Activity {
-    fn load(db: &Connection, project: &str) -> Result<Self> {
+    pub(in crate::store::work) fn current(db: &Connection, project: &str) -> Result<Self> {
         let mut activity = Self::default();
         let mut st = db.prepare(
             "SELECT w.project,w.owner,w.id,w.result IS NOT NULL,e.session IS NOT NULL
@@ -40,6 +40,11 @@ impl Activity {
                     .insert(r.get(2)?, (r.get(1)?, r.get(3)?, r.get(4)?));
             }
         }
+        Ok(activity)
+    }
+
+    fn load(db: &Connection, project: &str) -> Result<Self> {
+        let mut activity = Self::current(db, project)?;
         let mut st=db.prepare(
             "SELECT item, max(time) FROM (
                SELECT order_id AS item, coalesce(ended_ms,started_ms) AS time FROM work_runs WHERE project=?1
@@ -56,7 +61,7 @@ impl Activity {
         Ok(activity)
     }
 
-    fn phase(
+    pub(in crate::store::work) fn phase(
         &self,
         board: &Board,
         order: &Order,

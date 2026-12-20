@@ -75,6 +75,7 @@ impl Meeting {
         let mut row = self.status_card(b, p);
         row["cells"] = json!(self.cells);
         row["targets"] = json!(self.targets);
+        row["return_receipt"] = self.return_receipt(db, b, p)?;
         row["draft"] = json!(self.draft);
         row["review"] = json!(self.review);
         row["initiator"] = json!(self.initiator);

@@ -6,6 +6,7 @@ use rusqlite::Transaction;
 mod continuity;
 pub(in crate::store::work) use continuity::message as meeting_message;
 mod cards;
+pub(in crate::store::work) use cards::Activity;
 mod conversation;
 mod events;
 pub(super) mod followups;

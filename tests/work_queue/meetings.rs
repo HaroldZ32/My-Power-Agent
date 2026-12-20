@@ -1007,3 +1007,74 @@ fn availability_describes_service_hosts_without_making_them_engineering_candidat
         assert_eq!(row["appointments"][0]["runtime"]["model"], "review");
     }
 }
+
+#[test]
+fn return_receipt_reloads_archive_and_separates_release_eligibility_and_real_progress() {
+    let (f, mut s, spec) = setup(2);
+    let m = open(&mut s, &spec);
+    let pending = get(&mut s, &m);
+    assert_eq!(
+        pending["return_receipt"]["pending"]["question_id"],
+        m["question"]["question_id"]
+    );
+    op(
+        &mut s,
+        &m,
+        json!({"action":"meeting.speak","kind":"comment","text":"transcript-only xyz"}),
+    );
+    let m = get(&mut s, &m);
+    write(&mut s, "a", json!({"action":"hold","id":spec["goal"]}));
+    write(&mut s, "a", json!({"action":"automatic","on":false}));
+    let close = json!({"action":"meeting.takeover","conclusion":"Lock for 15 min","conditions":"Allow reset","basis":"private reasoning xyz"});
+    let request = command(&m, close);
+    let result = user(&mut s, "a", request.clone());
+    assert_eq!(result["phase"], "CLOSED");
+    drop(s);
+    let mut s = f.open();
+    assert_eq!(user(&mut s, "a", request), result);
+    let receipt = get(&mut s, &m)["return_receipt"].clone();
+    assert_eq!(receipt["goal"], spec["goal"]);
+    assert_eq!(receipt["minutes"], result["minutes"]);
+    assert_eq!(receipt["decided_by"], "0");
+    assert_eq!(receipt["conditions"], "Allow reset");
+    assert!(receipt["source"].is_number());
+    assert!(!receipt.to_string().contains("xyz"));
+    assert!(receipt["pending"].is_null());
+    let target = &receipt["targets"][0];
+    assert_eq!(target["id"], spec["goal"]);
+    assert_eq!(target["released"], true);
+    assert_eq!(target["claimable"], false);
+    assert_eq!(target["phase"], "queued");
+    for blocker in ["manual", "automatic_off"] {
+        assert!(target["blockers"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(blocker)));
+    }
+    let stored:String=f.db().query_row("SELECT body FROM secretary_messages WHERE origin='meeting' AND json_extract(body,'$.event')='closed'",[],|r|r.get(0)).unwrap();
+    assert!(!stored.contains("xyz"));
+    assert_eq!(
+        serde_json::from_str::<Value>(&stored).unwrap()["data"]["return_receipt"]["source"],
+        receipt["source"]
+    );
+    write(&mut s, "a", json!({"action":"release","id":spec["goal"]}));
+    write(&mut s, "a", json!({"action":"automatic","on":true}));
+    let eligible = get(&mut s, &m)["return_receipt"]["targets"][0].clone();
+    assert_eq!(
+        eligible["claimable"],
+        !agent_channel::orchestrator::is_host_mode_off_env()
+    );
+    let job = internal(&mut s, W::Next);
+    assert_eq!(job["order_id"], spec["goal"]);
+    let started = get(&mut s, &m)["return_receipt"]["targets"][0].clone();
+    assert_eq!(started["claimable"], false);
+    assert_eq!(started["phase"], "starting");
+    assert_eq!(
+        board(&mut s)["orders"][0]["decisions"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(board(&mut s)["orders"][0]["decisions"][0]["return_receipt"].is_null());
+}
