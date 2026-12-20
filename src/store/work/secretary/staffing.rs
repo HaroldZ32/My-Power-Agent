@@ -120,14 +120,23 @@ impl Review<'_> {
         Ok(
             json!({"project":self.p.name,"instance":self.uid,"version":b.version,"enabled":b.enabled,
             "history":history,"snapshot":self.p.snapshot_id.is_some(),
+            "needs":shortages::list(self.tx,self.uid)?,"closing":self.closing()?,
             "automatic":b.automatic,"leader":b.leader,"ready":ready(&team),"team":team,"people":choices,
             "candidates":self.availability["candidates"],"template":template(self.service),
             "manager":self.manager_info()?,"policy_version":self.service.version,"installed":self.installed}),
         )
     }
 
+    fn closing(&self) -> Result<bool> {
+        Ok(self.tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM work_runs WHERE project=? AND ended_ms IS NULL)",
+            [&self.p.name],
+            |r| r.get(0),
+        )?)
+    }
+
     fn team(&self, b: &mut Board, plan: &Value) -> Result<Value> {
-        fields(plan, &["kind", "leader", "add", "template"])?;
+        fields(plan, &["kind", "leader", "add", "template", "need_id"])?;
         let mut team = self.roster(b)?;
         let original = b.leader.clone();
         let mut leader = plan
@@ -171,11 +180,7 @@ impl Review<'_> {
         if migration_pending(self.tx, &self.p.name)? {
             return conflict("migration_paused");
         }
-        if self.tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM work_runs WHERE project=? AND ended_ms IS NULL)",
-            [&self.p.name],
-            |r| r.get::<_, bool>(0),
-        )? {
+        if self.closing()? {
             return conflict("staffing_wait_for_run");
         }
         let initialize = !b.enabled;
@@ -395,7 +400,29 @@ pub(super) fn handle(tx: &Transaction<'_>, service: &Service, r: &Value) -> Resu
     let before = b.resident_targets(&p);
     let plan = &input["plan"];
     let kind = field(plan, "kind")?;
+    let need = if plan.get("need_id").is_some() {
+        if !matches!(kind, "team" | "decline") || linked.is_some() || plan.get("leader").is_some() {
+            return invalid("invalid_staffing_need_plan");
+        }
+        let current = shortages::review(tx, &b, &uid, field(plan, "need_id")?)?;
+        if kind == "team" && review.closing()? {
+            if step == "apply" {
+                return conflict("staffing_wait_for_run");
+            }
+            return Ok(ControlOutcome::plain(
+                json!({"status":"closing","kind":"team",
+                "need":current,"instance":uid,"version":b.version}),
+            ));
+        }
+        Some(current)
+    } else {
+        None
+    };
     let mut effect = match kind {
+        "decline" if need.is_some() => {
+            fields(plan, &["kind", "need_id"])?;
+            json!({"kind":"decline","leader":b.leader,"may_start":b.automatic})
+        }
         "person" => {
             fields(plan, &["kind", "agent", "name"])?;
             let id = field(plan, "agent")?;
@@ -413,6 +440,15 @@ pub(super) fn handle(tx: &Transaction<'_>, service: &Service, r: &Value) -> Resu
         "goal" => review.goal(&b, plan)?,
         _ => return invalid("unknown_staffing_plan"),
     };
+    if let Some(need) = need {
+        let remaining = need["remaining"].as_u64().unwrap_or_default() as usize;
+        let added = rows(&effect["added"]).len();
+        if added > remaining {
+            return invalid("too_many_staffing_additions");
+        }
+        effect["remaining_after"] = json!(remaining - added);
+        effect["need"] = need;
+    }
     effect["project"] = json!(project);
     effect["instance"] = json!(uid);
     effect["version"] = json!(b.version);
@@ -454,6 +490,9 @@ pub(super) fn handle(tx: &Transaction<'_>, service: &Service, r: &Value) -> Resu
     }
     if matches!(kind, "manager_scope" | "advice") {
         return review.consult(input, effect);
+    }
+    if effect["need"].is_object() {
+        shortages::settle(tx, project, &mut b, &mut effect)?;
     }
     if kind == "goal" {
         let create = &effect["create"];

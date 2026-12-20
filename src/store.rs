@@ -957,6 +957,7 @@ impl Store {
         people::initialize(&mut db)?;
         work::initialize_drafts(&mut db)?;
         work::initialize_staffing(&mut db)?;
+        work::shortages::initialize(&mut db)?;
         Ok(Self {
             db,
             capacity,

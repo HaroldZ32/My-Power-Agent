@@ -36,14 +36,16 @@ impl MemoryService {
         job: &Value,
         result: Option<&Value>,
     ) -> MemoryResult<Vec<String>> {
-        // A leader may open a meeting in a normal engineering turn. The
-        // private request belongs only in the meeting and work ledgers.
+        // A Leader can ask for a meeting or more staff in an engineering
+        // turn. Keep those private requests out of automatic memory capture.
         if job.get("meeting").is_some()
             || result.is_some_and(|v| {
-                v["action"] == "meeting.open"
-                    || v["actions"]
-                        .as_array()
-                        .is_some_and(|items| items.iter().any(|a| a["action"] == "meeting.open"))
+                matches!(
+                    v["action"].as_str(),
+                    Some("meeting.open" | "staffing.request")
+                ) || v["actions"]
+                    .as_array()
+                    .is_some_and(|items| items.iter().any(|a| a["action"] == "meeting.open"))
             })
         {
             return Ok(vec![]);

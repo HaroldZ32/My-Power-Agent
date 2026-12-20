@@ -316,6 +316,7 @@ pub(in crate::storage) fn collect(report: &Report, roots: &Roots) -> Result<Fact
                     "person_profiles",
                     "person_signatures",
                     "person_receipts",
+                    "staffing_needs",
                     "staffing_steps",
                     "meeting_policy",
                     "requirement_meetings",
