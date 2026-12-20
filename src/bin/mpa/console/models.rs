@@ -18,10 +18,49 @@ fn display(s: &Value) -> String {
         .as_str()
         .unwrap_or(tr("host default", "宿主默认"));
     if let Some(id) = s["profile_id"].as_str() {
-        format!("{h} · {model}  {id}@{}", s["revision"])
+        let suffix = if s["source_ref"].is_object() {
+            format!(" · {}", source_id(&s["source_ref"]))
+        } else {
+            String::new()
+        };
+        format!("{h} · {model}  {id}@{}{suffix}", s["revision"])
     } else {
         format!("{h} · {model}")
     }
+}
+
+fn source_id(binding: &Value) -> String {
+    format!(
+        "{}·{}@{}",
+        text(&binding["kind"]),
+        text(&binding["source_id"])
+            .chars()
+            .take(8)
+            .collect::<String>(),
+        binding["revision"]
+    )
+}
+
+fn source_info<'a>(catalog: &'a Value, binding: &Value) -> Option<&'a Value> {
+    items(&catalog["sources"])
+        .iter()
+        .find(|s| s["source_ref"] == *binding)
+}
+
+fn unavailable(catalog: &Value, profile: &Value) -> bool {
+    let binding = &profile["source_ref"];
+    binding.is_object() && source_info(catalog, binding).is_none_or(|s| s["available"] != true)
+}
+
+fn describe_source(catalog: &Value, binding: &Value) -> String {
+    if binding.is_null() {
+        return tr("Host login", "原宿主登录").into();
+    }
+    let label = source_info(catalog, binding)
+        .filter(|s| s["available"] == true)
+        .map(|s| text(&s["alias"]))
+        .unwrap_or(tr("Source missing or unavailable", "来源缺失或不可用"));
+    format!("{label} · {}", source_id(binding))
 }
 
 pub(super) fn team_preview(board: &Value, h: &str) -> String {
@@ -140,6 +179,7 @@ fn preview_text(p: &Value) -> String {
 #[derive(Default)]
 struct Form {
     original: Value,
+    binding: Value,
     fields: [Editor; 4],
     index: usize,
 }
@@ -156,10 +196,28 @@ impl Form {
         if !original.is_null() {
             form.index = 1
         }
+        form.binding = original["source_ref"].clone();
         form.original = original;
         form
     }
-    fn body(&self) -> String {
+    fn cycle(&mut self, catalog: &Value, back: bool) {
+        let h = self.fields[2].text.trim();
+        let mut sources = vec![Value::Null];
+        sources.extend(
+            items(&catalog["sources"])
+                .iter()
+                .filter(|s| s["harness"] == h && s["available"] == true)
+                .map(|s| s["source_ref"].clone()),
+        );
+        let i = sources.iter().position(|s| *s == self.binding).unwrap_or(0);
+        let next = if back {
+            (i + sources.len() - 1) % sources.len()
+        } else {
+            (i + 1) % sources.len()
+        };
+        self.binding = sources[next].clone();
+    }
+    fn body(&self, catalog: &Value) -> String {
         let mut lines = vec![tr(
             "Blank model uses the host default.",
             "模型留空表示宿主默认。",
@@ -183,11 +241,25 @@ impl Form {
                 if idx == self.index { "›" } else { " " }
             ));
         }
+        if items(&catalog["capabilities"]).contains(&json!("model.sources.v1")) {
+            lines.push(format!(
+                "{} {}  {}",
+                if self.index == 4 { "›" } else { " " },
+                tr("Login", "登录来源"),
+                describe_source(catalog, &self.binding)
+            ));
+            if self.index == 4 {
+                lines.push(tr("← → Select a private source or use the host login. Import with mpa models source.","← → 选私有来源或沿用宿主登录。用 mpa models source 导入。").into());
+            }
+        }
         lines.join("\n")
     }
     fn request(&self) -> Value {
         let values = self.fields.each_ref().map(|v| v.text.trim());
         let mut r = json!({"action":"create","profile_id":values[0],"name":values[1],"harness":values[2],"model":(!values[3].is_empty()).then_some(values[3])});
+        if self.binding.is_object() || self.original["source_ref"].is_object() {
+            r["source_ref"] = self.binding.clone();
+        }
         if !self.original.is_null() {
             r["action"] = json!("edit");
             r["revision"] = self.original["revision"].clone()
@@ -288,7 +360,9 @@ impl Panel {
         if let Some(entry) = &mut self.manual {
             entry.insert(value)
         } else if let Some(f) = &mut self.form {
-            f.fields[f.index].insert(value)
+            if let Some(entry) = f.fields.get_mut(f.index) {
+                entry.insert(value)
+            }
         }
     }
 
@@ -336,26 +410,44 @@ impl Panel {
             return None;
         }
         if let Some(f) = &mut self.form {
+            let source = items(&self.catalog["capabilities"]).contains(&json!("model.sources.v1"));
             match key {
                 Esc => self.form = None,
                 Up | BackTab => {
-                    f.index = f.index.saturating_sub(1);
-                    if !f.original.is_null() {
-                        f.index = 1
-                    }
+                    f.index = if f.index == 4 {
+                        3
+                    } else if !f.original.is_null() {
+                        1
+                    } else {
+                        f.index.saturating_sub(1)
+                    };
                 }
                 Enter | Tab if f.index < 3 => {
-                    f.index += 1;
-                    if !f.original.is_null() {
-                        f.index = 3
-                    }
+                    f.index = if f.original.is_null() { f.index + 1 } else { 3 };
                 }
+                Enter | Tab if f.index == 3 && source => {
+                    f.index = 4;
+                }
+                Left | Right | Char(' ') if f.index == 4 => f.cycle(&self.catalog, key == Left),
                 Enter | Tab => {
                     let r = f.request();
+                    if unavailable(&self.catalog, &r) {
+                        self.message =
+                            tr("Choose an available login.", "请改选可用的登录来源。").into();
+                        return None;
+                    }
                     self.form = None;
                     self.catalog_review(r)
                 }
-                k => f.fields[f.index].edit(k),
+                k => {
+                    if let Some(entry) = f.fields.get_mut(f.index) {
+                        let prior = entry.text.clone();
+                        entry.edit(k);
+                        if f.index == 2 && entry.text != prior {
+                            f.binding = Value::Null;
+                        }
+                    }
+                }
             }
             return None;
         }
@@ -469,7 +561,9 @@ impl Panel {
                 self.inspect(format!("{}  #{agent}\n{}",tr("Forget saved choice","清除已保存的偏好"),display(old)),json!({"action":"runtime.forget","harness":h,"agent":agent,"version":self.board["version"],"expected_instance":self.board["instance"]}));
             }
             Char('g' | '1' | '2') if self.profiles => {
-                if has_profile && target["disabled"] == true {
+                if has_profile
+                    && (target["disabled"] == true || unavailable(&self.catalog, &target))
+                {
                     self.message = tr("This profile is disabled.", "此实例已停用。").into();
                     return None;
                 }
@@ -490,10 +584,13 @@ impl Panel {
             }
             Enter | Char('0' | 'i' | 'm') if self.profiles => {
                 let installed = self.installed.iter().any(|kind| kind.as_str() == h);
-                if !installed || target["disabled"] == true && key == Enter {
+                if !installed
+                    || (target["disabled"] == true || unavailable(&self.catalog, &target))
+                        && key == Enter
+                {
                     self.message = tr(
-                        "Host missing or profile disabled. Refresh after repair.",
-                        "未安装宿主或实例已停用。修复后请刷新。",
+                        "Host or login unavailable, or profile disabled. Refresh after repair.",
+                        "未安装宿主、来源不可用或实例已停用。修复后请刷新。",
                     )
                     .into();
                     return None;
@@ -520,7 +617,10 @@ impl Panel {
         if self.profiles {
             let p = self.current();
             let h = text(&p["harness"]);
-            let mut lines = vec![display(&p)];
+            let mut lines = vec![
+                display(&p),
+                describe_source(&self.catalog, &p["source_ref"]),
+            ];
             if !self.installed.iter().any(|v| v.as_str() == h) {
                 lines.push(tr("Host not detected", "未检测到宿主").into())
             }
@@ -626,7 +726,7 @@ impl Panel {
             );
             hint = tr("Enter Preview · Esc Cancel", "Enter 预览 · Esc 取消");
         } else if let Some(form) = &self.form {
-            message(body, &form.body(), f);
+            message(body, &form.body(&self.catalog), f);
             hint = tr(
                 "Enter Next · ↑ Back · Esc Cancel",
                 "Enter 下一项 · ↑ 上一项 · Esc 取消",
@@ -645,7 +745,11 @@ impl Panel {
                             if let Some(label) = p["name"].as_str() {
                                 format!(
                                     "{}{} · {}",
-                                    if p["disabled"] == true { "× " } else { "" },
+                                    if p["disabled"] == true || unavailable(&self.catalog, p) {
+                                        "× "
+                                    } else {
+                                        ""
+                                    },
                                     label,
                                     display(p)
                                 )
@@ -874,6 +978,29 @@ mod tests {
         assert_eq!(edit["action"], "runtime.batch");
         assert_eq!(p.key(Char('y')).unwrap(), edit);
     }
+    #[test]
+    fn login_picker_preserves_exact_revisions_and_does_not_substitute_aliases() {
+        let mut p = panel();
+        p.profiles = true;
+        p.catalog["capabilities"] = json!(["model.sources.v1"]);
+        let source = json!({"kind":"pi","source_id":"1234","revision":1});
+        let alternative = json!({"kind":"pi","source_id":"abcd","revision":1});
+        p.catalog["sources"] = json!([{"harness":"pi","available":true,"alias":"same","source_ref":source},{"harness":"pi","available":true,"alias":"same","source_ref":alternative}]);
+        p.key(Char('e'));
+        p.key(Enter);
+        p.key(Enter);
+        p.key(KeyCode::Right);
+        p.paste("ignored-at-source-step");
+        p.key(Enter);
+        assert_eq!(p.key(Char('Y')).unwrap()["source_ref"], source);
+        p.key(Esc);
+        p.catalog["profiles"][0]["source_ref"] = source;
+        p.catalog["sources"][0]["available"] = json!(false);
+        p.selected.insert("1".into());
+        assert!(p.key(Enter).is_none());
+        assert!(!p.message.is_empty());
+    }
+
     #[test]
     fn manual_model_default_and_forget_have_distinct_previews() {
         let mut p = panel();

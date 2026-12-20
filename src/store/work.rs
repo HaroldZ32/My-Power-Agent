@@ -119,6 +119,8 @@ struct Seat {
     model: Option<String>,
     #[serde(flatten)]
     profile: Option<models::Binding>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    source_ref: Option<crate::orchestrator::sources::SourceRef>,
 }
 #[derive(Clone, Serialize, Deserialize)]
 struct Order {
@@ -445,8 +447,14 @@ impl Board {
                 value
             })
             .collect();
+        let mut seats = json!(self.seats);
+        if actor != "0" {
+            for seat in seats.as_object_mut().unwrap().values_mut() {
+                seat.as_object_mut().unwrap().remove("source_ref");
+            }
+        }
         json!({"project":p.name,"status":p.status,"priority":self.priority,"version":self.version,"enabled":self.enabled,"automatic":self.automatic,
-               "leader":self.leader,"seats":self.seats,"orders":orders})
+               "leader":self.leader,"seats":seats,"orders":orders})
     }
 
     fn create(&mut self, actor: &str, r: &Value) -> Result<String> {

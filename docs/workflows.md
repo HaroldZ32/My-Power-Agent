@@ -243,7 +243,7 @@ mpa_project work --name app '{"action":"run.history","run":"替换为本次执�
 |---|---|
 | `claim` | 领取事务保存项目实例、工单修订和验收条件、依赖版本、快照基线、输入和正式版本修订，以及 MPA 包版本、写入版本、配置的宿主及模型 |
 | `host` | 每次重新启动宿主并读取握手结果，记录传输方式、版本、适配器能力和进程管理情况。ACP 的 `agent_version` 可与安装包版本不同。旧 Hub 工作区还记录交给宿主前的 `workspace_commit`。它只表示当时的 Git HEAD，未提交改动需另查工作区 |
-| `session` | 会话成功建立时记录宿主报告或设置成功的模型。模型提供方的构建版本仅在宿主明确提供时记录 |
+| `session` | 记录宿主实际报告的模型。若明确报告与请求不符，会在发送工单前拒绝，并保留符合格式的报告。缺少实际报告时显示未知。模型提供方的构建版本仅在宿主明确提供时记录 |
 | `mcp_protocol` | 本次 Run 的工具服务器首次列出工具时报告协商的 MCP 版本。这项诊断不授予任何权限 |
 | `ended_ms` | 未完成收尾时为空。旧 Run、未走到相应阶段或宿主未报告的信息显示为 `null`，不会用今天的配置补写 |
 
@@ -282,6 +282,8 @@ mpa_project work --name app '{"action":"runtime.batch","expected_instance":"替�
 ```
 
 `effects` 列出各席位的旧值、原待生效配置、目标、来源和 `after_run`。每批提交 1 至 256 个明确 ID，不接收角色通配符。名单、版本、预览内容或目标修订过期时整批拒绝。成功只推进一次看板版本。空闲席位立即生效，忙碌席位在指定 Run 收尾后切换。查看 `pending_after`、`runtime_errors` 和 `runtime_observations` 可核对延迟生效、无法启动的原因和最近一次报告。`run.history` 的 `claim.profile_id` 和 `claim.profile_revision` 固定领取时的选择，`claim.revision` 仍表示快照项目的正式版本。宿主没有报告时实际模型未知。
+
+要使用不同登录，请先在本机[导入来源](harnesses.md#为模型实例导入私有来源)。在实例 `create` 或 `edit` 请求中原样传入导入回执中的 `source_ref` 对象，其中只有 `source_id`、`revision` 和 `kind`。编辑时省略沿用原来源，显式传 `null` 恢复宿主登录。不要给席位或工单直接传来源。运行历史的 `claim.source_ref` 只记录引用，同名的新来源不会替代缺失的旧来源。
 
 只传 `agent` 和 `harness` 可恢复本次任职在这个项目对该宿主的选择，未选过则解析默认。加 `inherit:true` 可跳过历史偏好、重新解析默认。已绑定实例失效时需明确替换。改为 `{"agent":"72","cancel_pending":true}` 预览并撤回当前待生效项。已生效的设置用新批次恢复。清除未使用的宿主偏好可用 `runtime.forget`，传 `agent`、`harness`、`expected_instance`、看板 `version` 和新 `request_id`。离任会清除个人的项目偏好。
 

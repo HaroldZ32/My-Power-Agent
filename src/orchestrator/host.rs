@@ -107,6 +107,8 @@ pub struct HostConfig {
     pub state_dir: PathBuf,
     pub data_dir: PathBuf,
     pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_ref: Option<super::sources::SourceRef>,
     pub sub_model: Option<String>,
     pub session_nonce: Option<String>,
     pub daemon_api_base: Option<String>,
@@ -171,6 +173,9 @@ impl HostConfig {
 
     pub fn validate(&self) -> Result<(), HostError> {
         validate_ai_agent_id(&self.agent_id).map_err(HostError::InvalidConfig)?;
+        if let Some(source) = &self.source_ref {
+            source.validate(self.harness)?;
+        }
         if self.service_role().is_some() {
             if self.role != HostRole::Captain
                 || !self.project.is_empty()
@@ -2802,6 +2807,7 @@ impl LiveOrchestratorHooks {
             state_dir: state_dir.to_path_buf(),
             data_dir: self.paths.data_root.clone(),
             model: ctx.model.clone(),
+            source_ref: None,
             sub_model: ctx.sub_model.clone(),
             session_nonce: Some(ctx.session_nonce.clone()),
             daemon_api_base: daemon_api_base.clone(),
@@ -2821,6 +2827,7 @@ impl LiveOrchestratorHooks {
             state_dir: state_dir.to_path_buf(),
             data_dir: self.paths.data_root.clone(),
             model: ctx.sub_model.clone(),
+            source_ref: None,
             sub_model: ctx.sub_model.clone(),
             session_nonce: None,
             daemon_api_base: None,
@@ -4726,6 +4733,7 @@ mod tests {
             state_dir: base.clone(),
             data_dir: base,
             model: None,
+            source_ref: None,
             sub_model: None,
             session_nonce: Some("nonce".into()),
             daemon_api_base: None,

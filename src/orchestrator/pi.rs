@@ -319,7 +319,7 @@ impl PiHost {
 
     fn prepare_isolated_agent_dir(config: &HostConfig) -> Result<(PathBuf, PathBuf), HostError> {
         let base = config
-            .data_dir
+            .runtime_root()
             .join("runtime")
             .join("pi")
             .join(&config.project)
@@ -340,7 +340,28 @@ impl PiHost {
             let _ = fs::remove_file(&stale_mcp);
         }
 
-        if let Some(src_dir) = Self::source_agent_dir().filter(|p| p.is_dir()) {
+        if let Some(source) = config.material()? {
+            for name in ["auth.json", "models.json"] {
+                source.install(name, &agent_dir)?;
+            }
+            // Only inherit model selection. The SDK must not discover operator
+            // extensions, packages or prior daily session paths here.
+            let mut defaults = json!({});
+            if let Some(bytes) = source.get("settings.json") {
+                let original: Value = serde_json::from_slice(bytes)
+                    .map_err(|_| HostError::InvalidConfig("invalid_pi_settings".into()))?;
+                for key in ["defaultProvider", "defaultModel", "defaultThinkingLevel"] {
+                    if let Some(s) = original[key].as_str() {
+                        defaults[key] = json!(s);
+                    }
+                }
+            }
+            super::sources::write_private(
+                &agent_dir,
+                "settings.json",
+                defaults.to_string().as_bytes(),
+            )?;
+        } else if let Some(src_dir) = Self::source_agent_dir().filter(|p| p.is_dir()) {
             for fname in ["auth.json", "models.json", "models-store.json"] {
                 let src = src_dir.join(fname);
                 if src.is_file() {
@@ -440,6 +461,30 @@ impl PiHost {
         fs::canonicalize(&candidate).unwrap_or(candidate)
     }
 
+    fn verify_selection(&self, expected: Option<&str>, response: &Value) -> Result<(), HostError> {
+        let id = response["model"].as_str().filter(|s| !s.is_empty());
+        let provider = response["provider"].as_str().filter(|s| !s.is_empty());
+        let actual = match (provider, id) {
+            (Some(p), Some(m)) => Some(format!("{p}/{m}")),
+            (_, Some(m)) => Some(m.to_owned()),
+            _ => None,
+        };
+        self.probe
+            .session(actual.as_deref(), response["model_version"].as_str());
+        let Some(request) = expected.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Ok(());
+        };
+        let matches = if let Some((p, m)) = request.split_once('/') {
+            provider.is_none_or(|v| v == p) && id.is_none_or(|v| v == m || v == request)
+        } else {
+            id.is_none_or(|v| v == request)
+        };
+        if !matches {
+            return Err(HostError::Protocol("pi_model_mismatch".into()));
+        }
+        Ok(())
+    }
+
     fn resolve_model<'a>(
         &self,
         spec_model: Option<&'a str>,
@@ -464,6 +509,7 @@ impl PiHost {
 
         let mcp_bin = Self::resolved_mcp_bin(config);
         let mut cmd = Command::new(&node_bin);
+        config.isolate_login(&mut cmd, agent_dir);
         cmd.arg(&host_script)
             .current_dir(&config.working_dir)
             .stdin(Stdio::piped())
@@ -476,17 +522,19 @@ impl PiHost {
         cmd.env("MPA_ROLE", config.role.as_str());
         cmd.env("AGENT_CHANNEL_BIN", &mcp_bin);
         cmd.env("MPA_STATE_DIR", &config.state_dir);
-        if std::env::var_os("MPA_PI_SOURCE_AGENT_DIR")
-            .filter(|v| !v.is_empty())
-            .is_none()
+        if config.source_ref.is_none()
+            && std::env::var_os("MPA_PI_SOURCE_AGENT_DIR")
+                .filter(|v| !v.is_empty())
+                .is_none()
         {
             if let Some(src_dir) = Self::source_agent_dir() {
                 cmd.env("MPA_PI_SOURCE_AGENT_DIR", src_dir);
             }
         }
-        if std::env::var_os("MPA_PI_BIN")
-            .filter(|v| !v.is_empty())
-            .is_none()
+        if config.source_ref.is_some()
+            || std::env::var_os("MPA_PI_BIN")
+                .filter(|v| !v.is_empty())
+                .is_none()
         {
             if let Some(pi_bin) = Self::resolve_pi_binary() {
                 cmd.env("MPA_PI_BIN", pi_bin);
@@ -1554,6 +1602,7 @@ impl HarnessHost for PiHost {
                 }
             }
 
+            config.check_fallback()?;
             if Self::resolve_pi_binary().is_none() {
                 return Err(HostError::Unavailable(
                     "pi CLI binary not found for HeadlessFallback".into(),
@@ -1599,6 +1648,9 @@ impl HarnessHost for PiHost {
                 .and_then(|g| g.clone())
                 .ok_or_else(|| HostError::HostStopped("pi session_dir missing".into()))?;
 
+            if cfg.source_ref.is_some() && spec.resume_from.is_some() {
+                return Err(HostError::InvalidConfig("use_bound_resume_session".into()));
+            }
             let resolved_model = self
                 .resolve_model(spec.model.as_deref(), &cfg)
                 .map(str::to_owned);
@@ -1620,15 +1672,18 @@ impl HarnessHost for PiHost {
                     "subagent_role": spec.subagent_role.map(|r| r.as_str()),
                     "model": resolved_model,
                     "system_prompt": spec.system_prompt,
-                    "initial_prompt": spec.initial_prompt,
+                    "initial_prompt": "",
                     "working_dir": spec.working_dir,
                     "resume_from": spec.resume_from,
                 });
                 let resp = self
                     .send_mx_command(&stdin_tx, &pending, payload, Duration::from_secs(30))
                     .await?;
-                self.probe
-                    .session(resp["model"].as_str(), resp["model_version"].as_str());
+                self.verify_selection(resolved_model.as_deref(), &resp)?;
+                if !spec.initial_prompt.trim().is_empty() {
+                    self.send_prompt(&spec.session_id, &spec.initial_prompt)
+                        .await?;
+                }
                 let ext_id = resp["external_session_id"]
                     .as_str()
                     .map(str::to_owned)
@@ -1749,6 +1804,15 @@ impl HarnessHost for PiHost {
             }
             .or_else(|| Self::load_session_meta(&agent_dir, session_id));
 
+            if cfg.source_ref.is_some()
+                && external_id.is_some()
+                && cached_meta
+                    .as_ref()
+                    .and_then(|m| m.external_session_id.as_deref())
+                    != external_id
+            {
+                return Err(HostError::InvalidConfig("foreign_source_session".into()));
+            }
             let effective_ext = external_id.map(str::to_owned).or_else(|| {
                 cached_meta
                     .as_ref()
@@ -1764,6 +1828,10 @@ impl HarnessHost for PiHost {
                         .ok_or_else(|| HostError::HostStopped("pi multiplexed host gone".into()))?;
                     (mx.stdin_tx.clone(), mx.pending.clone())
                 };
+                let expected = cached_meta
+                    .as_ref()
+                    .and_then(|m| m.model.as_deref())
+                    .or_else(|| self.resolve_model(None, &cfg));
                 let payload = json!({
                     "id": self.next_req_id(),
                     "type": "resume_session",
@@ -1771,14 +1839,18 @@ impl HarnessHost for PiHost {
                     "external_id": effective_ext,
                     "role": cached_meta.as_ref().map(|m| m.role.as_str()).unwrap_or(self.role.as_str()),
                     "subagent_role": cached_meta.as_ref().and_then(|m| m.subagent_role).map(|r| r.as_str()),
-                    "model": cached_meta.as_ref().and_then(|m| m.model.clone()),
+                    "model": expected,
                     "system_prompt": cached_meta.as_ref().map(|m| m.system_prompt.clone()).unwrap_or_default(),
                     "working_dir": cached_meta.as_ref().map(|m| m.working_dir.clone()).unwrap_or_else(|| cfg.working_dir.clone()),
-                    "prompt": prompt,
+                    "prompt": "",
                 });
                 let resp = self
                     .send_mx_command(&stdin_tx, &pending, payload, Duration::from_secs(30))
                     .await?;
+                self.verify_selection(expected, &resp)?;
+                if !prompt.trim().is_empty() {
+                    self.send_prompt(session_id, prompt).await?;
+                }
                 let next_ext = resp["external_session_id"]
                     .as_str()
                     .map(str::to_owned)

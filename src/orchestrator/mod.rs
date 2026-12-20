@@ -6,6 +6,7 @@ pub mod exec;
 pub mod git;
 pub mod host;
 pub mod pi;
+pub mod sources;
 pub mod subagent;
 mod turn_memory;
 pub mod watchdog;

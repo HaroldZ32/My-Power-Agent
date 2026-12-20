@@ -320,6 +320,14 @@ impl ControlPlaneHandle {
         let token = mint_random_hex(32).map_err(|e| e.to_string())?;
         let mut context = job.clone();
         context.as_object_mut().unwrap().remove("hub");
+        if let Some(seat) = context["seat"].as_object_mut() {
+            seat.remove("source_ref");
+        }
+        if let Some(seats) = context["seats"].as_object_mut() {
+            for seat in seats.values_mut().filter_map(Value::as_object_mut) {
+                seat.remove("source_ref");
+            }
+        }
         if !self.memory().get_config().await.consolidation.auto_recall {
             context["knowledge"]["items"] = json!([]);
         }
@@ -350,6 +358,8 @@ impl ControlPlaneHandle {
                 .join(project)
                 .join(job["memory_key"].as_str().unwrap()),
             model: model.clone(),
+            source_ref: serde_json::from_value(job["seat"]["source_ref"].clone())
+                .map_err(|_| "invalid_source_ref")?,
             sub_model: None,
             session_nonce: nonce["nonce"].as_str().map(String::from),
             daemon_api_base: None,
@@ -379,7 +389,10 @@ impl ControlPlaneHandle {
         let host = DefaultHostFactory::new().create(harness, HostRole::Captain);
         *handle = Some(host.clone());
         let mut rx = host.subscribe_events();
-        let started = host.start_host(&cfg).await.map_err(|e| e.to_string())?;
+        let started = host
+            .start_host(&cfg)
+            .await
+            .map_err(|e| cfg.launch_error(&e))?;
         let probe = host.runtime_probe().ok_or("missing_work_host_probe")?;
         let report = probe.host(harness, &started, host.capabilities(), workspace_commit);
         let compatible = report.compatible;
@@ -427,13 +440,16 @@ impl ControlPlaneHandle {
             working_dir: workspace,
             resume_from: None,
         };
-        host.start_session(&spec).await.map_err(|e| e.to_string())?;
-        self.work(W::ObserveRun {
-            run: run.into(),
-            update: probe.opened(),
-        })
-        .await
-        .map_err(|e| e.to_string())?;
+        let opened = host.start_session(&spec).await;
+        if opened.is_ok() || probe.observed() {
+            self.work(W::ObserveRun {
+                run: run.into(),
+                update: probe.opened(),
+            })
+            .await
+            .map_err(|e| e.to_string())?;
+        }
+        opened.map_err(|e| cfg.launch_error(&e))?;
         loop {
             match rx.recv().await.map_err(|e| e.to_string())? {
                 HostEvent::Completed { output, .. } => {
@@ -499,7 +515,7 @@ impl ControlPlaneHandle {
                     return Ok(reply);
                 }
                 HostEvent::HostExited { .. } => return Err("host exited before delivery".into()),
-                HostEvent::Failed { error, .. } => return Err(error),
+                HostEvent::Failed { error, .. } => return Err(cfg.launch_error(&error)),
                 _ => {}
             }
         }

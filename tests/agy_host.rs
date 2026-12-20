@@ -879,6 +879,7 @@ async fn agy_host_capabilities_and_isolated_non_tmp_home_mcp_and_hooks_config() 
         state_dir: cp.ws.state_dir(),
         data_dir: cp.ws.data_dir(),
         model: Some("gemini-4-neon-high".into()),
+        source_ref: None,
         sub_model: Some("gemini-3.8-flash-high".into()),
         session_nonce: Some(nonce),
         daemon_api_base: None,
@@ -1036,6 +1037,7 @@ async fn agy_host_capabilities_and_isolated_non_tmp_home_mcp_and_hooks_config() 
         state_dir: cp.ws.state_dir(),
         data_dir: cp.ws.data_dir(),
         model: Some("gemini-3.8-flash-high".into()),
+        source_ref: None,
         sub_model: Some("gemini-3.8-flash-high".into()),
         session_nonce: None,
         daemon_api_base: None,
@@ -1382,6 +1384,7 @@ async fn agy_host_subagent_os_credential_strip_and_missing_hook_script_fails_clo
         state_dir: ws.state_dir(),
         data_dir: ws.data_dir(),
         model: Some("gemini-3.8-flash-high".into()),
+        source_ref: None,
         sub_model: Some("gemini-3.8-flash-high".into()),
         session_nonce: None,
         daemon_api_base: None,
@@ -1458,6 +1461,7 @@ async fn agy_host_forged_and_missing_nonce_fail_closed() {
         state_dir: cp.ws.state_dir(),
         data_dir: cp.ws.data_dir(),
         model: None,
+        source_ref: None,
         sub_model: None,
         session_nonce: None,
         daemon_api_base: None,
@@ -1504,6 +1508,7 @@ async fn agy_gemini_login_is_explicit_private_and_never_falls_back() {
         state_dir: ws.state_dir(),
         data_dir: ws.data_dir(),
         model: None,
+        source_ref: None,
         sub_model: None,
         session_nonce: None,
         daemon_api_base: None,
@@ -1580,6 +1585,43 @@ async fn agy_gemini_login_is_explicit_private_and_never_falls_back() {
         fs::write(&key, invalid).unwrap();
         assert!(host.start_host(&cfg).await.is_err());
     }
+    // An OAuth source cannot be switched to the daemon-wide API login.
+    use agent_channel::orchestrator::sources::{import_source, SourceKind};
+    let incoming = ws.root.join("source");
+    fs::create_dir(&incoming).unwrap();
+    fs::create_dir_all(ws.state_dir()).unwrap();
+    fs::set_permissions(ws.state_dir(), fs::Permissions::from_mode(0o700)).unwrap();
+    let file = incoming.join("antigravity-oauth-token");
+    fs::write(&file, "oauth-fixture").unwrap();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+    let login = import_source(
+        &ws.state_dir(),
+        SourceKind::AgyOauth,
+        "private",
+        &incoming,
+        None,
+    )
+    .unwrap();
+    let isolated = HostConfig {
+        source_ref: Some(login.source_ref.clone()),
+        ..cfg.clone()
+    };
+    let info = host.start_host(&isolated).await.unwrap();
+    assert_eq!(requests(info.pid.unwrap()).len(), 1);
+    let chosen = host.isolated_agy_home().unwrap();
+    assert_ne!(chosen, standard_home);
+    assert_eq!(
+        fs::read_to_string(chosen.join(".gemini/antigravity-cli/antigravity-oauth-token")).unwrap(),
+        "oauth-fixture"
+    );
+    host.stop_host().await.unwrap();
+    fs::remove_dir_all(
+        ws.state_dir()
+            .join("model-sources")
+            .join(login.source_ref.source_id),
+    )
+    .unwrap();
+    assert!(host.start_host(&isolated).await.is_err());
     assert!(!host.is_alive());
 }
 
@@ -1611,6 +1653,7 @@ async fn agy_host_unexpected_exit_emits_host_exited_and_pre_init_exit_suppresses
         state_dir: ws.state_dir(),
         data_dir: ws.data_dir(),
         model: None,
+        source_ref: None,
         sub_model: None,
         session_nonce: None,
         daemon_api_base: None,
@@ -1680,6 +1723,7 @@ async fn agy_host_headless_fallback_print_and_resume_with_dash_prompt() {
         state_dir: cp.ws.state_dir(),
         data_dir: cp.ws.data_dir(),
         model: Some("gemini-3.8-flash-high".into()),
+        source_ref: None,
         sub_model: Some("gemini-3.8-flash-high".into()),
         session_nonce: None,
         daemon_api_base: None,
@@ -1813,6 +1857,7 @@ async fn agy_host_headless_fallback_print_and_resume_with_dash_prompt() {
             state_dir: cp.ws.state_dir(),
             data_dir: cp.ws.data_dir(),
             model: None,
+            source_ref: None,
             sub_model: None,
             session_nonce: Some(nonce),
             daemon_api_base: None,
@@ -2552,6 +2597,7 @@ async fn agy_host_oauth_and_settings_symlink_safety_and_broken_symlink_cleanup()
         state_dir: ws.state_dir(),
         data_dir: ws.data_dir(),
         model: None,
+        source_ref: None,
         sub_model: None,
         session_nonce: None,
         daemon_api_base: None,
@@ -2618,6 +2664,7 @@ async fn agy_host_headless_concurrent_start_session_persists_all_session_roles()
         state_dir: ws.state_dir(),
         data_dir: ws.data_dir(),
         model: None,
+        source_ref: None,
         sub_model: None,
         session_nonce: None,
         daemon_api_base: None,
@@ -2743,6 +2790,7 @@ if (sub === "acp") {{
             state_dir: ws.state_dir(),
             data_dir: ws.data_dir(),
             model: None,
+            source_ref: None,
             sub_model: None,
             session_nonce: None,
             daemon_api_base: None,
@@ -2803,6 +2851,7 @@ if (sub === "acp") {{
             state_dir: ws.state_dir(),
             data_dir: ws.data_dir(),
             model: None,
+            source_ref: None,
             sub_model: None,
             session_nonce: None,
             daemon_api_base: None,
@@ -2909,6 +2958,7 @@ process.exit(0);
         state_dir: ws.state_dir(),
         data_dir: ws.data_dir(),
         model: None,
+        source_ref: None,
         sub_model: None,
         session_nonce: None,
         daemon_api_base: None,
@@ -3024,6 +3074,7 @@ setInterval(() => {{}}, 1000);
         state_dir: ws.state_dir(),
         data_dir: ws.data_dir(),
         model: None,
+        source_ref: None,
         sub_model: None,
         session_nonce: None,
         daemon_api_base: None,
@@ -3157,6 +3208,7 @@ if (pArg.includes("first-slow")) {{
         state_dir: ws.state_dir(),
         data_dir: ws.data_dir(),
         model: None,
+        source_ref: None,
         sub_model: None,
         session_nonce: None,
         daemon_api_base: None,
@@ -3323,6 +3375,7 @@ if (args.includes("--resume")) {{
         state_dir: ws.state_dir(),
         data_dir: ws.data_dir(),
         model: None,
+        source_ref: None,
         sub_model: None,
         session_nonce: None,
         daemon_api_base: None,
@@ -3446,6 +3499,7 @@ async fn agy_host_acp_permission_fail_closed_without_name_across_all_roles() {
             state_dir: cp.ws.state_dir(),
             data_dir: cp.ws.data_dir(),
             model: None,
+            source_ref: None,
             sub_model: None,
             session_nonce: Some(nonce),
             daemon_api_base: None,
@@ -3495,6 +3549,7 @@ async fn agy_host_acp_permission_fail_closed_without_name_across_all_roles() {
             state_dir: cp.ws.state_dir(),
             data_dir: cp.ws.data_dir(),
             model: None,
+            source_ref: None,
             sub_model: None,
             session_nonce: None,
             daemon_api_base: None,
@@ -3717,6 +3772,7 @@ async fn agy_host_multiplexed_strips_inherited_mpa_subagent_role_and_hook_gates_
             state_dir: cp.ws.state_dir(),
             data_dir: cp.ws.data_dir(),
             model: None,
+            source_ref: None,
             sub_model: None,
             session_nonce: None,
             daemon_api_base: None,
@@ -3755,6 +3811,7 @@ async fn agy_host_multiplexed_strips_inherited_mpa_subagent_role_and_hook_gates_
             state_dir: cp.ws.state_dir(),
             data_dir: cp.ws.data_dir(),
             model: None,
+            source_ref: None,
             sub_model: None,
             session_nonce: Some(nonce),
             daemon_api_base: None,
@@ -3793,6 +3850,7 @@ async fn agy_host_multiplexed_strips_inherited_mpa_subagent_role_and_hook_gates_
             state_dir: cp.ws.state_dir(),
             data_dir: cp.ws.data_dir(),
             model: None,
+            source_ref: None,
             sub_model: None,
             session_nonce: None,
             daemon_api_base: None,
@@ -4079,6 +4137,7 @@ console.log("PREFIX_IMAGE_PARITY_OK");
             state_dir: cp.ws.state_dir(),
             data_dir: cp.ws.data_dir(),
             model: None,
+            source_ref: None,
             sub_model: None,
             session_nonce: Some(minted_nonce),
             daemon_api_base: None,
@@ -4534,6 +4593,7 @@ async fn agy_host_prefix_family_and_channel_allowlist_parity() {
             state_dir: cp.ws.state_dir(),
             data_dir: cp.ws.data_dir(),
             model: None,
+            source_ref: None,
             sub_model: None,
             session_nonce: Some(nonce),
             daemon_api_base: None,
@@ -4584,6 +4644,7 @@ async fn agy_host_prefix_family_and_channel_allowlist_parity() {
             state_dir: cp.ws.state_dir(),
             data_dir: cp.ws.data_dir(),
             model: None,
+            source_ref: None,
             sub_model: None,
             session_nonce: None,
             daemon_api_base: None,
@@ -5040,6 +5101,7 @@ rl.on("line", (line) => {{
         state_dir: ws.state_dir(),
         data_dir: ws.data_dir(),
         model: None,
+        source_ref: None,
         sub_model: None,
         session_nonce: None,
         daemon_api_base: None,
@@ -5209,6 +5271,7 @@ rl.on("line", (line) => {{
         state_dir: cp.ws.state_dir(),
         data_dir: cp.ws.data_dir(),
         model: None,
+        source_ref: None,
         sub_model: None,
         session_nonce: Some(nonce),
         daemon_api_base: None,
@@ -5364,6 +5427,7 @@ rl.on("line", (line) => {{
         state_dir: cp.ws.state_dir(),
         data_dir: cp.ws.data_dir(),
         model: None,
+        source_ref: None,
         sub_model: None,
         session_nonce: Some(nonce),
         daemon_api_base: None,
