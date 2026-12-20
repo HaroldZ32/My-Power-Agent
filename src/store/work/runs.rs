@@ -262,7 +262,7 @@ pub(super) fn execute(db: &Connection, uid: &str, run: &str, action: RunOp) -> R
             let reply: Value = decode(result.unwrap())?;
             if !matches!(
                 reply["action"].as_str(),
-                Some("submit" | "wait" | "meeting.open")
+                Some("submit" | "wait" | "meeting.open" | "staffing.request")
             ) || reply.get("error").is_some()
                 || seal["identity"] != row["identity"]
                 || !seal["paths"].is_array()
@@ -280,7 +280,10 @@ pub(super) fn execute(db: &Connection, uid: &str, run: &str, action: RunOp) -> R
                 decode(result.ok_or_else(|| Error::Conflict("missing_staged_result".into()))?)?;
             let claim = &row["claim"];
             let seal = &row["seal"];
-            let purpose = if matches!(reply["action"].as_str(), Some("wait" | "meeting.open")) {
+            let purpose = if matches!(
+                reply["action"].as_str(),
+                Some("wait" | "meeting.open" | "staffing.request")
+            ) {
                 "working"
             } else {
                 "candidate"

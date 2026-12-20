@@ -167,9 +167,12 @@ impl App {
             .rev()
         {
             let body = &message["body"];
+            let staffing = (message["kind"] == "staffing")
+                .then(|| format!("{} · /staff", staffing::summary(&body["need"])));
             let value = ["text", "summary", "goal", "title", "reason"]
                 .into_iter()
-                .find_map(|k| body[k].as_str());
+                .find_map(|k| body[k].as_str())
+                .or(staffing.as_deref());
             let speaker = match text(&message["kind"]) {
                 "user" => tr("You", "你"),
                 "reply" => tr("Secretary", "秘书"),
@@ -177,6 +180,7 @@ impl App {
                 "receipt" => tr("Receipt", "回执"),
                 "decision" => tr("Decision", "决定"),
                 "report" => tr("Report", "汇报"),
+                "staffing" => tr("Staffing", "补员"),
                 "meeting" => tr("Meeting", "会议"),
                 "delivery" => tr("Delivery", "交付"),
                 _ => tr("Activity", "动态"),

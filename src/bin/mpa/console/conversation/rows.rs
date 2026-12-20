@@ -180,6 +180,30 @@ impl App {
             .collect::<BTreeMap<_, _>>();
         for m in self.room.messages.iter().rev() {
             let kind = text(&m["kind"]);
+            if kind == "staffing" {
+                let n = &m["body"]["need"];
+                let mut ops = vec![Op::Talk(Action::Inspect)];
+                if self.staffing_supported()
+                    && n["instance"].is_string()
+                    && n["instance"] == self.data["board"]["instance"]
+                    && n["state"] == "open"
+                {
+                    ops.insert(0, Op::StaffingNeed);
+                }
+                history.push(Row {
+                    title: format!(
+                        "{} · {} · {}",
+                        tr("Staffing", "补员"),
+                        text(&m["project"]),
+                        text(&n["goal"])
+                    ),
+                    subtitle: text(&n["reason"]).into(),
+                    detail: staffing::summary(n),
+                    ops,
+                    id: format!("message:{}", m["message_id"]),
+                });
+                continue;
+            }
             if kind == "meeting" {
                 history.push(meetings::render::message(m));
                 continue;

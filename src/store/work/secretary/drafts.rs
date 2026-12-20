@@ -22,7 +22,7 @@ pub(in crate::store) fn initialize_drafts(db: &mut Connection) -> rusqlite::Resu
     tx.commit()
 }
 
-fn load(tx: &Connection, id: &str) -> Result<Value> {
+pub(super) fn load(tx: &Connection, id: &str) -> Result<Value> {
     decode(
         tx.query_row(
             "SELECT body FROM intake_drafts WHERE owner='0' AND id=?",
@@ -34,7 +34,7 @@ fn load(tx: &Connection, id: &str) -> Result<Value> {
     )
 }
 
-fn save(tx: &Transaction<'_>, d: &Value) -> Result<()> {
+pub(super) fn save(tx: &Transaction<'_>, d: &Value) -> Result<()> {
     tx.execute("INSERT INTO intake_drafts VALUES(?1,'0',?2,?3)
         ON CONFLICT(id) DO UPDATE SET body=excluded.body, updated_ms=excluded.updated_ms WHERE owner='0'",
         params![field(d,"draft_id")?,d.to_string(),now_ms()])?;
@@ -153,7 +153,7 @@ fn complete(tx: &Transaction<'_>, d: &mut Value) -> Result<Option<ControlOutcome
     record(tx, &r, d).map(Some)
 }
 
-fn bump(d: &mut Value, r: &Value) -> Result<()> {
+pub(super) fn bump(d: &mut Value, r: &Value) -> Result<()> {
     if d["revision"] != r["revision"] {
         return conflict("stale_draft_revision");
     }
@@ -280,6 +280,9 @@ pub(super) fn handle(
         return reply(d);
     }
     if step == "cancel" {
+        if d["status"] == "ordered" {
+            return conflict("intake_already_completed");
+        }
         bump(&mut d, r)?;
         d["status"] = json!("cancelled");
         d["next"] = json!("done");

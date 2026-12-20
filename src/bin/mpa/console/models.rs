@@ -11,7 +11,7 @@ use std::collections::BTreeSet;
 mod picker;
 mod selection;
 
-fn display(s: &Value) -> String {
+pub(super) fn display(s: &Value) -> String {
     if s.is_null() {
         return "—".into();
     }
