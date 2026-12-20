@@ -36,6 +36,18 @@ impl MemoryService {
         job: &Value,
         result: Option<&Value>,
     ) -> MemoryResult<Vec<String>> {
+        // A leader may open a meeting in a normal engineering turn. The
+        // private request belongs only in the meeting and work ledgers.
+        if job.get("meeting").is_some()
+            || result.is_some_and(|v| {
+                v["action"] == "meeting.open"
+                    || v["actions"]
+                        .as_array()
+                        .is_some_and(|items| items.iter().any(|a| a["action"] == "meeting.open"))
+            })
+        {
+            return Ok(vec![]);
+        }
         let cfg = self.get_config().await;
         let settings = &cfg.consolidation;
         if (result.is_some() && !settings.auto_capture)

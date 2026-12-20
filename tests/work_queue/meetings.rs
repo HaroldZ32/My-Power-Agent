@@ -1,0 +1,938 @@
+//! Exercise the same mailbox actor used by the scheduler and the signed
+//! conversation. The fixture holds no credentials or native workspace.
+use super::*;
+
+fn board(s: &mut Store) -> Value {
+    user(s, "a", json!({"action":"list"}))
+}
+fn setup(count: u32) -> (Fixture, Store, Value) {
+    let f = Fixture::new();
+    f.db().execute("DELETE FROM project_members", []).unwrap();
+    let mut s = f.open();
+    automatic(&mut s, "a");
+    for id in 3..=count {
+        let agent = id.to_string();
+        if id > 3 {
+            spawn(&mut s, &agent);
+        }
+        write(
+            &mut s,
+            "a",
+            json!({"action":"join","agent":agent,"harness":"codex"}),
+        );
+    }
+    let goal = write(
+        &mut s,
+        "a",
+        json!({"action":"create","scope":"login","outcome":"Lock after five failures",
+        "acceptance":"Test crossed devices and release time","input_baseline":"contract-v1"}),
+    );
+    let b = board(&mut s);
+    let preview = json!({"action":"meeting.preview","expected_instance":b["instance"],"goal":goal["id"],
+        "question":"Lock for how long?","topic":"Five failed attempts","impact":"Changes two acceptance cases",
+        "options":["10 minutes","30 minutes"]});
+    (f, s, preview)
+}
+fn spawn(s: &mut Store, agent: &str) {
+    s.execute_control(ControlCommand::SpawnAgent {
+        id: agent.into(),
+        name: agent.into(),
+        token_hash: sha256_hex(agent),
+        credentials_path: "/unused".into(),
+    })
+    .unwrap();
+}
+fn rejected(s: &mut Store, request: Value) {
+    assert!(
+        s.execute_control(ControlCommand::Work(W::User {
+            project: "a".into(),
+            request: request.clone()
+        }))
+        .is_err(),
+        "{request}"
+    );
+}
+fn prepare(s: &mut Store, spec: &Value) -> Value {
+    let p = user(s, "a", spec.clone());
+    let mut open = spec.clone();
+    open["action"] = json!("meeting.open");
+    open["version"] = p["version"].clone();
+    open["preview"] = p["preview"].clone();
+    open["request_id"] = json!(mint_random_hex(10).unwrap());
+    open
+}
+fn open(s: &mut Store, spec: &Value) -> Value {
+    let r = prepare(s, spec);
+    user(s, "a", r)
+}
+fn command(m: &Value, mut r: Value) -> Value {
+    r["expected_instance"] = m["instance"].clone();
+    r["meeting_id"] = m["meeting_id"].clone();
+    r["meeting_revision"] = m["revision"].clone();
+    r["request_id"] = json!(mint_random_hex(10).unwrap());
+    if matches!(
+        r["action"].as_str(),
+        Some("meeting.speak" | "meeting.decide" | "meeting.amend")
+    ) {
+        r["question_id"] = m["question"]["question_id"].clone();
+        r["revision"] = m["question"]["revision"].clone();
+    }
+    r
+}
+fn op(s: &mut Store, m: &Value, r: Value) -> Value {
+    user(s, "a", command(m, r))
+}
+fn get(s: &mut Store, m: &Value) -> Value {
+    op(s, m, json!({"action":"meeting.get"}))
+}
+fn step(s: &mut Store, stage: &str) -> Value {
+    let job = internal(s, W::Next);
+    assert_eq!(job["meeting"]["stage"], stage, "{job}");
+    assert!(
+        job.get("snapshot").is_none()
+            && job.get("hub").is_none()
+            && job.get("memory_key").is_none()
+            && job.get("knowledge").is_none()
+    );
+    job
+}
+fn opinion(agent: &Value) -> Value {
+    json!({"action":"opinion","position":if *agent=="1"{"A"}else{"B"},"fact":"Five since the last success",
+        "basis":"Counter is global","assumption":"Same account across devices","question":"Do we count simultaneous requests?",
+        "impact":"Changes the concurrency test"})
+}
+fn collect_round(s: &mut Store, n: usize) {
+    for stage in ["ready", "opinion"] {
+        let mut done = std::collections::BTreeSet::new();
+        for _ in 0..n {
+            let job = step(s, stage);
+            assert!(done.insert(job["owner"].as_str().unwrap().to_owned()));
+            let result = if stage == "ready" {
+                json!({"action":"ready"})
+            } else {
+                opinion(&job["owner"])
+            };
+            let receipt = complete(s, &job, result);
+            assert_eq!(receipt["state"], "recorded", "{receipt}");
+        }
+    }
+}
+fn conclusion(job: &Value) -> Value {
+    let m = &job["meeting"];
+    let source = &m["question"]["decision"]["source"];
+    let mut refs = vec![m["opinions"][0]["seq"].clone()];
+    if source.is_number() {
+        refs.push(source.clone());
+    }
+    json!({"action":"conclude","kind":"technical","conclusion":"Use atomic per-account counts",
+        "conditions":"Use a monotonic deadline","basis":"Concurrent failures must be counted exactly once",
+        "sources":refs,"decision_source":source,"dissent":"A is cheaper to operate"})
+}
+
+#[test]
+fn leader_meets_first_one_slot_three_people_gated_exchange_and_versioned_minutes() {
+    let (f, mut s, spec) = setup(3);
+    let mut r = goal();
+    r["action"] = json!("revise");
+    r["id"] = spec["goal"].clone();
+    r["outcome"] = json!("先开会，再处理跨设备登录");
+    write(&mut s, "a", r);
+    let job = internal(&mut s, W::Next);
+    assert_eq!(job["order"]["meeting_first"], true);
+    let bad = complete(
+        &mut s,
+        &job,
+        json!({"action":"wait","note":"skipping meeting","actions":[
+        {"action":"create","owner":"2","outcome":"implement","scope":"login","acceptance":"works"}]}),
+    );
+    assert_eq!(bad["error"], "meeting_required");
+    assert_eq!(board(&mut s)["orders"].as_array().unwrap().len(), 1);
+    write(&mut s, "a", json!({"action":"retry","id":spec["goal"]}));
+    let job = internal(&mut s, W::Next);
+    let mut spec = spec;
+    spec.as_object_mut().unwrap().remove("expected_instance");
+    spec["action"] = json!("meeting.open");
+    let receipt = complete(
+        &mut s,
+        &job,
+        json!({"action":"wait","note":"confer","actions":[spec]}),
+    );
+    assert_eq!(receipt["state"], "READY");
+    let b = board(&mut s);
+    assert_eq!(b["orders"][0]["state"], "LOCKED");
+    let list = user(
+        &mut s,
+        "a",
+        json!({"action":"meeting.list","expected_instance":b["instance"]}),
+    );
+    let m = &list["items"][0];
+    assert_eq!(m["participants"], 3);
+    assert!(m["question"]["invitation"].is_number());
+    assert!(s
+        .execute(
+            "1",
+            &json!({"op":"meeting_create","meeting_id":m["meeting_id"],"participants":["1","2"]})
+        )
+        .is_err());
+    assert!(s
+        .execute(
+            "1",
+            &json!({"op":"meeting_get","meeting_id":m["meeting_id"]})
+        )
+        .is_err());
+    collect_round(&mut s, 3);
+    let review = step(&mut s, "review");
+    let draft = &review["meeting"]["draft"];
+    assert_eq!(draft["needs_verification"], true);
+    assert_eq!(draft["alternatives"].as_array().unwrap().len(), 2);
+    assert_eq!(draft["sources"].as_array().unwrap().len(), 3);
+    let receipt = complete(&mut s, &review, conclusion(&review));
+    assert_eq!(receipt["phase"], "WAITING_USER");
+    assert!(internal(&mut s, W::Next).is_null());
+    let decision = op(&mut s, m, json!({"action":"meeting.decide","choice":"B"}));
+    let next = step(&mut s, "review");
+    assert_ne!(review["order_id"], next["order_id"]);
+    assert_eq!(next["meeting"]["question"]["decision"], decision);
+    let receipt = complete(&mut s, &next, conclusion(&next));
+    assert_eq!(receipt["phase"], "CLOSED");
+    let draft = op(&mut s, m, json!({"action":"meeting.minutes","revision":1}));
+    let final_copy = op(&mut s, m, json!({"action":"meeting.minutes"}));
+    assert_eq!(draft["kind"], "draft");
+    assert_eq!(final_copy["revision"], 2);
+    assert_eq!(final_copy["question"]["decision"], decision);
+    assert_eq!(final_copy["review"]["sources"][1], decision["source"]);
+    let job = internal(&mut s, W::Next);
+    assert_eq!(job["order_id"], spec["goal"]);
+    assert!(job["order"]["meeting_first"].is_null());
+    assert_eq!(job["order"]["decisions"][0]["selection"], "30 minutes");
+    assert!(!job.to_string().contains("Counter is global"));
+    let count = |sql| f.db().query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
+    assert_eq!(
+        count("SELECT count(*) FROM meeting_events WHERE kind='invitation'"),
+        1
+    );
+    assert_eq!(
+        count("SELECT count(*) FROM meeting_runs WHERE receipt IS NULL"),
+        0
+    );
+    assert_eq!(count("SELECT count(*) FROM meeting_runs"), 8);
+    assert_eq!(
+        count("SELECT count(*) FROM meeting_events WHERE kind='archived'"),
+        1
+    );
+}
+
+#[test]
+fn frozen_preview_retries_stale_and_impersonated_replies_are_not_votes() {
+    let (_f, mut s, spec) = setup(3);
+    let mut req = prepare(&mut s, &spec);
+    req["participants"] = json!(["1", "2"]);
+    rejected(&mut s, req);
+    let req = prepare(&mut s, &spec);
+    let m = user(&mut s, "a", req.clone());
+    assert_eq!(user(&mut s, "a", req.clone()), m);
+    let mut forged = req;
+    forged["topic"] = json!("new");
+    rejected(&mut s, forged);
+    rejected(
+        &mut s,
+        command(&m, json!({"action":"meeting.ready","agent":"1"})),
+    );
+    let mut jobs = vec![];
+    for _ in 0..3 {
+        jobs.push(step(&mut s, "ready"));
+    }
+    assert!(internal(&mut s, W::Next).is_null());
+    for job in &jobs[..2] {
+        let reply = if job == &jobs[0] {
+            opinion(&job["owner"])
+        } else {
+            json!({"action":"ready","agent":"3"})
+        };
+        let r = complete(&mut s, job, reply);
+        assert_eq!(r["state"], "failed");
+    }
+    let ok = complete(&mut s, &jobs[2], json!({"action":"ready"}));
+    let run = jobs[2]["run"].as_str().unwrap().to_owned();
+    internal(
+        &mut s,
+        W::Stage {
+            run: run.clone(),
+            result: json!({"action":"ready"}),
+        },
+    );
+    assert_eq!(internal(&mut s, W::Finish { run: run.clone() }), ok);
+    assert!(s
+        .execute_control(ControlCommand::Work(W::Stage {
+            run,
+            result: opinion(&json!("1"))
+        }))
+        .is_err());
+    assert!(internal(&mut s, W::Next).is_null());
+    for job in &jobs[..2] {
+        let current = get(&mut s, &m);
+        assert_eq!(current["opinions"], 0);
+        op(
+            &mut s,
+            &current,
+            json!({"action":"meeting.retry","run":job["run"]}),
+        );
+        let retry = step(&mut s, "ready");
+        assert_eq!(retry["owner"], job["owner"]);
+        assert_eq!(retry["order_id"], job["order_id"]);
+        assert_ne!(retry["run"], job["run"]);
+        complete(&mut s, &retry, json!({"action":"ready"}));
+    }
+    let job = step(&mut s, "opinion");
+    assert!(s
+        .execute_control(ControlCommand::Work(W::Knowledge {
+            run: job["run"].as_str().unwrap().into(),
+            actor: job["owner"].as_str().unwrap().into(),
+            request: json!({"op":"project_kb_search","query":"login"})
+        }))
+        .is_err());
+    let r = complete(&mut s, &job, opinion(&job["owner"]));
+    assert_eq!(r["state"], "recorded");
+    assert_eq!(get(&mut s, &m)["opinions"], 1);
+    assert!(s
+        .execute_control(ControlCommand::Work(W::WorkMemory {
+            project: "a".into(),
+            instance: m["instance"].as_str().unwrap().into(),
+            agent: job["owner"].as_str().unwrap().into(),
+            runs: vec![(
+                job["run"].as_str().unwrap().into(),
+                job["order_id"].as_str().unwrap().into()
+            )]
+        }))
+        .is_err());
+}
+
+#[test]
+fn staged_recovery_is_idempotent_releases_the_seat_and_promotes_exactly_one_runtime() {
+    let (f, mut s, spec) = setup(3);
+    let m = open(&mut s, &spec);
+    let staged = step(&mut s, "ready");
+    let interrupted = step(&mut s, "ready");
+    let pending = write(
+        &mut s,
+        "a",
+        json!({"action":"runtime.set","agent":staged["owner"],"harness":"pi",
+        "model":"fixture/bench","expected_instance":m["instance"]}),
+    );
+    assert_eq!(pending["after_run"], staged["run"]);
+    let run = staged["run"].as_str().unwrap().to_owned();
+    internal(
+        &mut s,
+        W::Stage {
+            run: run.clone(),
+            result: json!({"action":"ready"}),
+        },
+    );
+    drop(s);
+    let mut s = f.open();
+    for _ in 0..2 {
+        assert_eq!(internal(&mut s, W::Recover), json!([]));
+        let b = board(&mut s);
+        assert_eq!(b["active_runs"], json!([]));
+        assert_eq!(
+            b["seats"][staged["owner"].as_str().unwrap()]["harness"],
+            "pi"
+        );
+        assert!(b["pending_after"].is_null());
+        assert_eq!(
+            internal(&mut s, W::Finish { run: run.clone() })["state"],
+            "recorded"
+        );
+        let current = get(&mut s, &m);
+        assert_eq!(current["ready"], 1);
+        assert_eq!(current["calls"], 2);
+        assert!(current["cells"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["failed"] == interrupted["run"]));
+    }
+    let last = step(&mut s, "ready");
+    complete(&mut s, &last, json!({"action":"ready"}));
+    assert!(internal(&mut s, W::Next).is_null());
+    let c = get(&mut s, &m);
+    op(
+        &mut s,
+        &c,
+        json!({"action":"meeting.retry","run":interrupted["run"]}),
+    );
+    let retry = step(&mut s, "ready");
+    assert_eq!(retry["owner"], interrupted["owner"]);
+    complete(&mut s, &retry, json!({"action":"ready"}));
+    let mut switched = 0;
+    for _ in 0..3 {
+        let job = step(&mut s, "opinion");
+        if job["owner"] == staged["owner"] {
+            switched += 1;
+            assert_eq!(job["seat"]["model"], "fixture/bench");
+        }
+        let r = complete(&mut s, &job, opinion(&job["owner"]));
+        assert_eq!(r["state"], "recorded");
+    }
+    assert_eq!(switched, 1);
+    let events = op(&mut s, &m, json!({"action":"meeting.events"}));
+    for (kind, n) in [
+        ("ready", 3),
+        ("failed", 1),
+        ("summary", 1),
+        ("invitation", 1),
+    ] {
+        assert_eq!(
+            events["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|e| e["kind"] == kind)
+                .count(),
+            n
+        );
+    }
+}
+
+#[test]
+fn roster_larger_than_pool_does_not_reserve_slots_and_rotates_across_projects() {
+    let (_f, mut s, spec) = setup(19);
+    let m = open(&mut s, &spec);
+    automatic(&mut s, "b");
+    let other = write(&mut s, "b", goal());
+    let mut wave = vec![];
+    for _ in 0..16 {
+        let job = step(&mut s, "ready");
+        wave.push(job);
+    }
+    assert_eq!(get(&mut s, &m)["active"].as_array().unwrap().len(), 16);
+    for job in &wave {
+        complete(&mut s, job, json!({"action":"ready"}));
+    }
+    let mut delivered = false;
+    for _ in 0..4 {
+        let job = internal(&mut s, W::Next);
+        if job["project"] == "b" {
+            assert!(!delivered);
+            assert_eq!(job["order_id"], other["id"]);
+            complete(
+                &mut s,
+                &job,
+                json!({"action":"submit","evidence":"independent"}),
+            );
+            delivered = true;
+        } else {
+            assert_eq!(job["meeting"]["stage"], "ready");
+            complete(&mut s, &job, json!({"action":"ready"}));
+        }
+    }
+    assert!(delivered);
+    assert_eq!(get(&mut s, &m)["ready"], 19);
+    for _ in 0..19 {
+        let job = step(&mut s, "opinion");
+        complete(&mut s, &job, opinion(&job["owner"]));
+    }
+    let current = get(&mut s, &m);
+    assert_eq!(current["opinions"], 19);
+    assert_eq!(current["active"], json!([]));
+    assert_eq!(current["phase"], "REVIEW");
+}
+
+#[test]
+fn independent_holds_survive_an_inflight_goal_a_manual_queue_and_multiple_meetings() {
+    let (_f, mut s, spec) = setup(2);
+    let running = internal(&mut s, W::Next);
+    let m = open(&mut s, &spec);
+    assert!(internal(&mut s, W::Next).is_null());
+    let old = complete(
+        &mut s,
+        &running,
+        json!({"action":"submit","evidence":"prior report"}),
+    );
+    assert_eq!(old["state"], "READY");
+    assert_eq!(board(&mut s)["orders"][0]["result"], "prior report");
+    write(&mut s, "a", json!({"action":"hold","id":spec["goal"]}));
+    let other = open(&mut s, &spec);
+    write(&mut s, "a", json!({"action":"automatic","on":false}));
+    assert!(internal(&mut s, W::Next).is_null());
+    let takeover = json!({"action":"meeting.takeover","conclusion":"Keep a shared counter",
+        "conditions":"No credential logging","basis":"Account scope"});
+    let done = op(&mut s, &m, takeover.clone());
+    assert_eq!(done["phase"], "CLOSED");
+    assert_eq!(
+        board(&mut s)["orders"][0]["meeting_waits"],
+        json!([other["meeting_id"]])
+    );
+    let cancelled = op(&mut s, &other, json!({"action":"meeting.cancel"}));
+    assert_eq!(cancelled["phase"], "CANCELLED");
+    assert_eq!(
+        board(&mut s)["orders"][0]["meeting_waits"],
+        json!([other["meeting_id"]])
+    );
+    rejected(
+        &mut s,
+        command(&other, json!({"action":"meeting.decide","choice":"A"})),
+    );
+    let new = op(&mut s, &cancelled, json!({"action":"meeting.reopen"}));
+    assert_eq!(new["previous"], other["meeting_id"]);
+    assert_eq!(get(&mut s, &other)["redirect"], new["meeting_id"]);
+    op(&mut s, &new, takeover);
+    let b = board(&mut s);
+    assert_eq!(b["orders"][0]["blockers"], json!(["manual"]));
+    assert_eq!(b["orders"][0]["decisions"].as_array().unwrap().len(), 2);
+    write(&mut s, "a", json!({"action":"release","id":spec["goal"]}));
+    assert!(internal(&mut s, W::Next).is_null());
+    write(&mut s, "a", json!({"action":"automatic","on":true}));
+    assert_eq!(internal(&mut s, W::Next)["order_id"], spec["goal"]);
+}
+
+fn service(s: &mut Store, role: &str) {
+    let status = internal(s, delegation(json!({"action":"status"})));
+    internal(
+        s,
+        delegation(
+            json!({"action":"profile","version":status["version"],"role":role,
+        "profile":{"harness":"dsh","model":"review"}}),
+        ),
+    );
+}
+fn appoint(s: &mut Store, technical: bool) {
+    spawn(s, "5");
+    service(s, "manager");
+    internal(
+        s,
+        direct(
+            json!({"action":"appoint","agent":"5","projects":["a"],"level":1,"epoch":0,
+        "expires_ms":4102444800000i64,"meeting_technical":technical}),
+        ),
+    );
+}
+
+#[test]
+fn authorized_manager_votes_are_scoped_and_can_never_change_acceptance() {
+    for (appointed, technical, reserved) in [
+        (false, false, true),
+        (true, false, true),
+        (true, true, false),
+    ] {
+        let (f, mut s, mut spec) = setup(2);
+        if appointed {
+            appoint(&mut s, technical);
+        } else {
+            service(&mut s, "manager");
+        }
+        service(&mut s, "secretary");
+        spec["kind"] = json!("technical");
+        let m = open(&mut s, &spec);
+        assert_eq!(m["manager"].is_object(), appointed);
+        assert_eq!(m["question"]["required"], reserved);
+        assert_eq!(m["question"]["invitation"].is_number(), !appointed);
+        collect_round(&mut s, if appointed { 3 } else { 2 });
+        let job = step(&mut s, "summary");
+        assert_eq!(job["meeting"]["role"], "secretary");
+        // A service cannot turn its role into a decision or a new order.
+        let forged = complete(
+            &mut s,
+            &job,
+            json!({"action":"conclude","decision":"approve","sources":[99999]}),
+        );
+        assert_eq!(forged["state"], "recorded");
+        let review = step(&mut s, "review");
+        assert_eq!(review["meeting"]["draft"]["needs_verification"], true);
+        assert_eq!(review["meeting"]["technical_delegation"], !reserved);
+        complete(&mut s, &review, conclusion(&review));
+        let c = get(&mut s, &m);
+        assert_eq!(c["phase"], if reserved { "WAITING_USER" } else { "CLOSED" });
+        let invitations = f
+            .db()
+            .query_row(
+                "SELECT count(*) FROM meeting_events WHERE kind='invitation'",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap();
+        assert_eq!(invitations, i64::from(reserved));
+        assert_eq!(
+            board(&mut s)["orders"][0]["acceptance"],
+            "Test crossed devices and release time"
+        );
+        assert_eq!(
+            f.db()
+                .query_row("SELECT count(*) FROM director_entries", [], |r| r
+                    .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+    }
+}
+
+#[test]
+fn dismissing_or_expiring_a_manager_disqualifies_their_live_reply_and_replaces_the_roster() {
+    for expiry in [true, false] {
+        let (f, mut s, mut spec) = setup(2);
+        appoint(&mut s, true);
+        spec["kind"] = json!("technical");
+        let m = open(&mut s, &spec);
+        let manager = loop {
+            let job = step(&mut s, "ready");
+            if job["owner"] == "5" {
+                break job;
+            }
+            complete(&mut s, &job, json!({"action":"ready"}));
+        };
+        let run = manager["run"].as_str().unwrap().to_string();
+        assert_eq!(manager["meeting"]["role"], "manager");
+        assert_eq!(manager["seat"]["model"], "review");
+        internal(
+            &mut s,
+            W::Stage {
+                run: run.clone(),
+                result: json!({"action":"ready"}),
+            },
+        );
+        if expiry {
+            f.db().execute_batch("UPDATE director_manager SET policy=json_set(policy,'$.expires_ms',1);
+                UPDATE requirement_meetings SET due_ms=1,body=json_set(body,'$.manager.expires_ms',1)").unwrap();
+            assert_eq!(internal(&mut s, W::MeetingDeadline), 0);
+            internal(&mut s, W::MeetingExpire);
+        } else {
+            internal(&mut s, direct(json!({"action":"dismiss","epoch":1})));
+        }
+        assert_eq!(internal(&mut s, W::Active { run: run.clone() }), false);
+        assert_eq!(internal(&mut s, W::Finish { run })["state"], "stale");
+        let old = get(&mut s, &m);
+        assert_eq!(old["phase"], "CANCELLED");
+        assert_eq!(old["ready"], 2);
+        let next = user(
+            &mut s,
+            "a",
+            json!({"action":"meeting.get","meeting_id":old["redirect"],"expected_instance":m["instance"]}),
+        );
+        assert_eq!(next["previous"], m["meeting_id"]);
+        assert!(next["manager"].is_null());
+        assert_eq!(next["participants"], 2);
+        assert_eq!(next["ready"], 0);
+        assert!(next["question"]["invitation"].is_number());
+        assert_eq!(
+            board(&mut s)["orders"][0]["meeting_waits"],
+            json!([next["meeting_id"]])
+        );
+        rejected(
+            &mut s,
+            command(&m, json!({"action":"meeting.decide","choice":"A"})),
+        );
+    }
+}
+
+#[test]
+fn late_material_supersedes_reviews_and_limits_stop_further_calls() {
+    let (_f, mut s, spec) = setup(2);
+    write(
+        &mut s,
+        "a",
+        json!({"action":"meeting.policy","expected_instance":spec["expected_instance"],
+        "policy":{"max_rounds":2,"max_calls":10}}),
+    );
+    let m = open(&mut s, &spec);
+    collect_round(&mut s, 2);
+    let first = step(&mut s, "review");
+    let reply = op(
+        &mut s,
+        &m,
+        json!({"action":"meeting.speak","kind":"comment","text":"Use server time."}),
+    );
+    assert_eq!(
+        complete(&mut s, &first, conclusion(&first))["state"],
+        "superseded"
+    );
+    let follow = step(&mut s, "review");
+    let question = json!({"action":"round","question":"What if the clock shifts?","impact":"deadline",
+        "agent":"2","sources":[reply["source"],follow["meeting"]["opinions"][1]["seq"]]});
+    assert_eq!(complete(&mut s, &follow, question)["phase"], "PREPARING");
+    let now = get(&mut s, &m);
+    assert_eq!(now["round"], 2);
+    assert_eq!(now["ready"], 0);
+    let run = first["run"].as_str().unwrap().into();
+    assert_eq!(internal(&mut s, W::Finish { run })["state"], "superseded");
+    collect_round(&mut s, 2);
+    let c = get(&mut s, &m);
+    assert_eq!(c["calls"], 10);
+    assert_eq!(c["stopped"], "call_limit");
+    assert_eq!(c["draft"]["fallback"], "call_limit");
+    assert_eq!(c["draft"]["round"], 2);
+    assert!(internal(&mut s, W::Next).is_null());
+    rejected(&mut s, command(&c, json!({"action":"meeting.retry"})));
+    assert_eq!(
+        op(&mut s, &m, json!({"action":"meeting.minutes","revision":2}))["kind"],
+        "draft"
+    );
+    assert_eq!(
+        op(
+            &mut s,
+            &m,
+            json!({"action":"meeting.events","message_id":reply["message_id"]})
+        )["items"][0]["body"]["message"]["text"],
+        "Use server time."
+    );
+}
+
+#[test]
+fn meeting_holds_cover_wakeups_without_repeated_blocked_subscriptions_and_recheck_requirements() {
+    let (f, mut s, spec) = setup(3);
+    internal(
+        &mut s,
+        delegation(
+            json!({"action":"subscribe","project":"a","request_id":"blocked","kind":"blocked","enabled":true}),
+        ),
+    );
+    let job = internal(&mut s, W::Next);
+    let children = json!([{"action":"create","scope":"login","outcome":"login","owner":"2","acceptance":"tested"},
+        {"action":"create","scope":"help","outcome":"help","owner":"3","acceptance":"reviewed"}]);
+    complete(
+        &mut s,
+        &job,
+        json!({"action":"wait","note":"review","actions":children}),
+    );
+    let b = board(&mut s);
+    let login = &b["orders"][1]["id"];
+    let help = &b["orders"][2]["id"];
+    let mut spec = spec;
+    spec["affected"] = json!([login]);
+    spec["participants"] = json!(["1", "2"]);
+    let counts = || {
+        f.db()
+            .query_row(
+                "SELECT count(*) FROM secretary_events WHERE kind='blocked'",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap()
+    };
+    let before = counts();
+    let m = open(&mut s, &spec);
+    let b = board(&mut s);
+    rejected(
+        &mut s,
+        json!({"action":"answer","id":spec["goal"],"version":b["version"],"request_id":"bypass","note":"approved"}),
+    );
+    let mut claims = vec![];
+    for _ in 0..3 {
+        claims.push(internal(&mut s, W::Next));
+    }
+    let independent = claims.iter().find(|job| job["order_id"] == *help).unwrap();
+    assert_eq!(
+        complete(
+            &mut s,
+            independent,
+            json!({"action":"submit","evidence":"help ready"})
+        )["state"],
+        "SUBMITTED"
+    );
+    let fresh = board(&mut s);
+    assert_eq!(fresh["orders"][0]["state"], "LOCKED");
+    assert_eq!(fresh["orders"][1]["state"], "LOCKED");
+    assert_eq!(get(&mut s, &m)["phase"], "PREPARING");
+    assert_eq!(before, counts());
+    write(
+        &mut s,
+        "a",
+        json!({"action":"reassign","id":login,"owner":"3"}),
+    );
+    assert_eq!(get(&mut s, &m)["phase"], "PREPARING");
+    write(
+        &mut s,
+        "a",
+        json!({"action":"revise","id":spec["goal"],"input_baseline":"contract-v2",
+        "outcome":"Lock after five failures","acceptance":"Test crossed devices and release time"}),
+    );
+    let prior = get(&mut s, &m);
+    assert_eq!(prior["phase"], "CANCELLED");
+    let new = user(
+        &mut s,
+        "a",
+        json!({"action":"meeting.get","meeting_id":prior["redirect"],"expected_instance":m["instance"]}),
+    );
+    assert_eq!(
+        new["targets"][spec["goal"].as_str().unwrap()]["requirement"]["baseline"],
+        "contract-v2"
+    );
+    assert!(new["question"]["decision"].is_null());
+    assert_eq!(
+        board(&mut s)["orders"][0]["meeting_waits"],
+        json!([new["meeting_id"]])
+    );
+    for job in claims.iter().filter(|job| job["meeting"].is_object()) {
+        assert_eq!(
+            complete(&mut s, job, json!({"action":"ready"}))["state"],
+            "stale"
+        );
+    }
+    assert_eq!(get(&mut s, &new)["ready"], 0);
+    assert_eq!(before, counts());
+}
+
+#[test]
+fn paused_project_and_expired_deadline_do_not_replace_a_missing_participant() {
+    let (f, mut s, spec) = setup(3);
+    let m = open(&mut s, &spec);
+    let j = step(&mut s, "ready");
+    let status = |status: &str| ControlCommand::SetProjectStatus {
+        project_name: "a".into(),
+        status: status.into(),
+    };
+    s.execute_control(status("paused")).unwrap();
+    assert_eq!(
+        complete(&mut s, &j, json!({"action":"ready"}))["state"],
+        "recorded"
+    );
+    assert!(internal(&mut s, W::Next).is_null());
+    f.db()
+        .execute_batch(
+            "UPDATE requirement_meetings SET due_ms=1,body=json_set(body,'$.deadline_ms',1)",
+        )
+        .unwrap();
+    internal(&mut s, W::MeetingExpire);
+    assert_eq!(internal(&mut s, W::MeetingDeadline), Value::Null);
+    let c = get(&mut s, &m);
+    assert_eq!(c["stopped"], "round_timeout");
+    assert_eq!(c["ready"], 1);
+    assert_eq!(c["waiting_for"].as_array().unwrap().len(), 2);
+    s.execute_control(status("active")).unwrap();
+    assert!(internal(&mut s, W::Next).is_null());
+    op(&mut s, &c, json!({"action":"meeting.retry"}));
+    let j2 = step(&mut s, "ready");
+    assert_ne!(j2["owner"], j["owner"]);
+    s.execute_control(status("aborted")).unwrap();
+    assert_eq!(
+        internal(
+            &mut s,
+            W::Active {
+                run: j2["run"].as_str().unwrap().into()
+            }
+        ),
+        false
+    );
+    assert_eq!(
+        complete(&mut s, &j2, json!({"action":"ready"}))["state"],
+        "stale"
+    );
+    assert_eq!(get(&mut s, &m)["phase"], "CANCELLED");
+}
+
+#[test]
+fn superseded_chairs_and_same_named_projects_never_receive_old_authority() {
+    let (f, mut s, spec) = setup(3);
+    let m = open(&mut s, &spec);
+    write(&mut s, "a", json!({"action":"leader","agent":"2"}));
+    let old = get(&mut s, &m);
+    assert_eq!(old["phase"], "CANCELLED");
+    let other = user(
+        &mut s,
+        "a",
+        json!({"action":"meeting.get","meeting_id":old["redirect"],"expected_instance":m["instance"]}),
+    );
+    assert_eq!(other["leader"], "2");
+    write(&mut s, "a", json!({"action":"leave","agent":"3"}));
+    let replaced = get(&mut s, &other);
+    assert_eq!(replaced["phase"], "CANCELLED");
+    write(
+        &mut s,
+        "a",
+        json!({"action":"join","agent":"3","harness":"pi"}),
+    );
+    let last = user(
+        &mut s,
+        "a",
+        json!({"action":"meeting.get","meeting_id":replaced["redirect"],"expected_instance":m["instance"]}),
+    );
+    assert_eq!(last["participants"], 2);
+    s.execute_control(ControlCommand::DeleteProject {
+        project_name: "a".into(),
+        force: true,
+    })
+    .unwrap();
+    automatic(&mut s, "a");
+    let other_uid = board(&mut s)["instance"].clone();
+    assert_ne!(m["instance"], other_uid);
+    rejected(
+        &mut s,
+        command(&last, json!({"action":"meeting.decide","choice":"A"})),
+    );
+    rejected(
+        &mut s,
+        json!({"action":"meeting.get","meeting_id":last["meeting_id"],"expected_instance":other_uid}),
+    );
+    assert_eq!(
+        user(
+            &mut s,
+            "a",
+            json!({"action":"meeting.list","expected_instance":other_uid})
+        )["items"],
+        json!([])
+    );
+    assert_eq!(
+        f.db()
+            .query_row(
+                "SELECT count(*) FROM requirement_meetings WHERE phase='CANCELLED'",
+                [],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+        3
+    );
+}
+
+#[test]
+fn last_paid_review_waits_for_the_user_without_silently_increasing_the_call_budget() {
+    let (_f, mut s, spec) = setup(2);
+    write(
+        &mut s,
+        "a",
+        json!({"action":"meeting.policy","expected_instance":spec["expected_instance"],"policy":{"max_calls":5}}),
+    );
+    let m = open(&mut s, &spec);
+    collect_round(&mut s, 2);
+    let review = step(&mut s, "review");
+    assert_eq!(
+        complete(&mut s, &review, conclusion(&review))["phase"],
+        "WAITING_USER"
+    );
+    op(
+        &mut s,
+        &m,
+        json!({"action":"meeting.speak","kind":"defer","text":"check tomorrow"}),
+    );
+    rejected(
+        &mut s,
+        command(&m, json!({"action":"meeting.decide","choice":"A"})),
+    );
+    let now = get(&mut s, &m);
+    assert_eq!(now["phase"], "WAITING_USER");
+    assert!(now["question"]["decision"].is_null());
+    op(
+        &mut s,
+        &now,
+        json!({"action":"meeting.decide","choice":"custom","text":"15 minutes"}),
+    );
+    let capped = get(&mut s, &m);
+    assert_eq!(capped["stopped"], "call_limit");
+    assert_eq!(capped["question"]["decision"]["selection"], "15 minutes");
+    assert!(internal(&mut s, W::Next).is_null());
+    op(&mut s, &capped, json!({"action":"meeting.cancel"}));
+    write(&mut s, "a", json!({"action":"cancel","id":spec["goal"]}));
+    let latest = internal(
+        &mut s,
+        delegation(json!({"action":"matters","project":"a","matter_id":m["meeting_id"]})),
+    );
+    assert_eq!(latest["matters"][0]["state"], "cancelled");
+    assert!(board(&mut s)["orders"][0]["meeting_waits"].is_null());
+}
+
+#[test]
+fn decision_letters_select_by_position_even_if_a_different_option_is_named_a() {
+    let (_f, mut s, mut spec) = setup(2);
+    spec["options"] = json!(["Only this device", "A"]);
+    let m = open(&mut s, &spec);
+    let decision = op(&mut s, &m, json!({"action":"meeting.decide","choice":"A"}));
+    assert_eq!(decision["selection"], "Only this device");
+}

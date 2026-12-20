@@ -27,7 +27,7 @@ pub(super) fn claim(db: &Connection, p: &ProjectRecord, job: &Value) -> Result<(
         json!({"id":d["id"],"version":d["version"],"commit":d["commit"],"snapshot_id":d["snapshot_id"]})
     ).collect();
     let seat = &job["seat"];
-    let claim = json!({
+    let mut claim = json!({
         "instance":knowledge::uid(db,&p.name)?,"order_version":job["order"]["version"],
         "acceptance":job["order"]["acceptance"],"dependencies":deps,
         "baseline":snapshot["baseline"],"input":snapshot["input"],"revision":snapshot["revision"],
@@ -36,6 +36,11 @@ pub(super) fn claim(db: &Connection, p: &ProjectRecord, job: &Value) -> Result<(
         "profile_id":seat["profile_id"],"profile_revision":seat["revision"],
         "harness":seat["harness"],"requested_model":seat["model"].as_str().and_then(crate::orchestrator::environment::model)
     });
+    if let Some(m) = job.get("meeting") {
+        claim["meeting"] = json!({"meeting_id":m["meeting_id"],"round":m["round"],
+            "cell":m["cell"],"stage":m["stage"],"role":m["role"],"material":m["material"],
+            "service_version":job["service_version"]});
+    }
     db.execute(
         "INSERT INTO run_environments(run,claim) VALUES(?,?)",
         params![field(job, "run")?, claim.to_string()],
@@ -130,7 +135,7 @@ pub(super) fn observations(db: &Connection, p: &ProjectRecord, board: &Board) ->
 impl Seat {
     pub(super) fn native(harness: &str, model: Option<String>) -> Self {
         Self {
-            harness: harness.to_ascii_lowercase(),
+            harness: harness.trim().to_ascii_lowercase(),
             model,
             profile: None,
             source_ref: None,
@@ -142,7 +147,7 @@ impl Seat {
             || crate::orchestrator::agy::snapshot_enabled(self.source_ref.as_ref())
     }
 
-    fn available(&self, db: &Connection) -> Result<()> {
+    pub(super) fn available(&self, db: &Connection) -> Result<()> {
         if self.source_ref.is_some() && self.profile.is_none() {
             return conflict("profile_binding_mismatch");
         }
@@ -163,6 +168,34 @@ fn active(db: &Connection, project: &str, agent: &str) -> Result<Option<String>>
             |r| r.get(0),
         )
         .optional()?)
+}
+
+pub(super) fn selection(
+    db: &Connection,
+    uid: &str,
+    role: &str,
+    preferences: &BTreeMap<String, Seat>,
+    item: &Value,
+) -> Result<(Seat, &'static str)> {
+    if item.get("profile_id").is_some() {
+        models::check_fields(item, &["agent", "profile_id", "revision"])?;
+        return Ok((models::Binding::from_request(item)?.resolve(db)?, "profile"));
+    }
+    models::check_fields(item, &["agent", "harness", "model", "inherit"])?;
+    let h = models::harness(item)?;
+    if item.get("model").is_some() {
+        if item.get("inherit").is_some() {
+            return invalid("ambiguous_model_setting");
+        }
+        return Ok((Seat::native(&h, models::model(item)?), "explicit"));
+    }
+    if !flag(item, "inherit")? {
+        if let Some(prior) = preferences.get(&h) {
+            prior.available(db)?;
+            return Ok((prior.clone(), "preference"));
+        }
+    }
+    models::default_seat(db, uid, role, &h)
 }
 
 impl Board {
@@ -341,43 +374,6 @@ impl Board {
         Ok(json!({"agent":agent,"forgotten":removed}))
     }
 
-    fn selection(
-        &self,
-        db: &Connection,
-        uid: &str,
-        agent: &str,
-        item: &Value,
-    ) -> Result<(Seat, &'static str)> {
-        if item.get("profile_id").is_some() {
-            models::check_fields(item, &["agent", "profile_id", "revision"])?;
-            return Ok((models::Binding::from_request(item)?.resolve(db)?, "profile"));
-        }
-        models::check_fields(item, &["agent", "harness", "model", "inherit"])?;
-        let h = models::harness(item)?;
-        if item.get("model").is_some() {
-            if item.get("inherit").is_some() {
-                return invalid("ambiguous_model_setting");
-            }
-            return Ok((Seat::native(&h, models::model(item)?), "explicit"));
-        }
-        if !flag(item, "inherit")? {
-            if let Some(prior) = self.preferences.get(agent).and_then(|prefs| prefs.get(&h)) {
-                prior.available(db)?;
-                return Ok((prior.clone(), "preference"));
-            }
-        }
-        models::default_seat(
-            db,
-            uid,
-            if self.leader(agent) {
-                "leader"
-            } else {
-                "member"
-            },
-            &h,
-        )
-    }
-
     pub(super) fn runtime_batch(
         &mut self,
         db: &Connection,
@@ -436,7 +432,17 @@ impl Board {
                 }
                 (old.clone(), "cancel_pending")
             } else {
-                self.selection(db, &uid, agent, item)?
+                selection(
+                    db,
+                    &uid,
+                    if self.leader(agent) {
+                        "leader"
+                    } else {
+                        "member"
+                    },
+                    self.preferences.get(agent).unwrap_or(&BTreeMap::new()),
+                    item,
+                )?
             };
             if !cancel && installed.is_some_and(|hosts| !hosts.contains(&new.harness.as_str())) {
                 return invalid("harness_not_installed");

@@ -366,6 +366,7 @@ impl HostHandle {
         &self,
         spec: &SessionSpec,
     ) -> Result<SessionStartInfo, HostError> {
+        self.check_resident().await?;
         let mut wire = spec.clone();
         if self.config.role == HostRole::Captain {
             const HIRE: &str =
@@ -404,6 +405,7 @@ impl HostHandle {
         external: Option<&str>,
         prompt: &str,
     ) -> Result<SessionStartInfo, HostError> {
+        self.check_resident().await?;
         let wire = self.prepare(sid, prompt, None).await;
         self.host
             .resume_session(sid, external, &wire)

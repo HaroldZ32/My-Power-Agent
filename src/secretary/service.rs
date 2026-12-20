@@ -19,6 +19,7 @@ struct Scope {
     role: ServiceRole,
     harness: HarnessKind,
     nonce: Option<TokenDigest>,
+    identified: bool,
     expires: Instant,
     version: Value,
     context: Arc<Value>,
@@ -32,9 +33,16 @@ pub(crate) struct Services(
     Arc<std::sync::atomic::AtomicBool>,
 );
 
-struct Lease {
+pub(crate) struct Lease {
     services: Services,
     key: TokenDigest,
+}
+impl Lease {
+    pub(crate) fn identified(&self) -> bool {
+        self.services
+            .lookup(&self.key)
+            .is_some_and(|s| s.identified && s.nonce.is_none() && s.expires > Instant::now())
+    }
 }
 impl Drop for Lease {
     fn drop(&mut self) {
@@ -45,6 +53,49 @@ impl Drop for Lease {
 }
 
 impl Services {
+    // A meeting token lives for one claimed attempt. It carries neither an
+    // appointment nor any of the secretary's plan or conversation grants.
+    pub(crate) fn meeting(
+        &self,
+        agent: &str,
+        harness: HarnessKind,
+        run: &str,
+        lifetime: Duration,
+    ) -> Result<(String, String, Lease), ControlError> {
+        let nonce = mint_random_hex(32)?;
+        let token = mint_random_hex(32)?;
+        let key = sha256_bytes(&token);
+        let mut sessions = self
+            .0
+            .lock()
+            .map_err(|_| invalid("service_session_unavailable"))?;
+        if self.1.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(invalid("service_interrupted"));
+        }
+        sessions.insert(
+            key,
+            Scope {
+                agent: agent.into(),
+                role: ServiceRole::Meeting,
+                harness,
+                nonce: Some(sha256_bytes(&nonce)),
+                identified: false,
+                expires: Instant::now() + lifetime,
+                version: Value::Null,
+                context: Arc::new(json!({"run":run})),
+                delegation: None,
+                stop: tokio::sync::watch::channel(false).0,
+            },
+        );
+        Ok((
+            nonce,
+            token,
+            Lease {
+                services: self.clone(),
+                key,
+            },
+        ))
+    }
     pub(super) fn shutdown(&self) {
         self.1.store(true, std::sync::atomic::Ordering::Release);
         if let Ok(mut sessions) = self.0.lock() {
@@ -112,13 +163,46 @@ impl ControlPlaneHandle {
     ) -> Option<Value> {
         let scope = self.services.lookup(token)?;
         let denied = || json!({"ok":false,"error":"service_operation_denied"});
-        if scope.agent != agent
-            || scope.nonce.is_some()
-            || Instant::now() >= scope.expires
-            || !req
-                .as_object()?
-                .keys()
-                .all(|k| matches!(k.as_str(), "op" | "agent_id" | "token" | "step_id"))
+        if scope.agent != agent || scope.nonce.is_some() || Instant::now() >= scope.expires {
+            return Some(denied());
+        }
+        if scope.role == ServiceRole::Meeting {
+            let run = scope.context["run"].as_str()?.to_owned();
+            let op = req["op"].as_str()?;
+            if !req.as_object()?.keys().all(|k| {
+                matches!(k.as_str(), "op" | "agent_id" | "token")
+                    || (op == "run_protocol" && k == "protocol")
+            }) || self
+                .work(WorkCommand::Active { run: run.clone() })
+                .await
+                .ok()
+                != Some(json!(true))
+            {
+                return Some(denied());
+            }
+            if op == "whoami" {
+                let mut live = self.services.0.lock().ok()?;
+                let session = live.get_mut(token)?;
+                session.identified = true;
+                return Some(json!({"agent_id":agent,"role":"meeting"}));
+            }
+            if op == "run_protocol" {
+                let protocol = req["protocol"].as_str()?;
+                return Some(
+                    self.work(WorkCommand::ObserveRun {
+                        run,
+                        update: crate::orchestrator::environment::RunUpdate::Mcp(protocol.into()),
+                    })
+                    .await
+                    .unwrap_or_else(|_| denied()),
+                );
+            }
+            return Some(denied());
+        }
+        if !req
+            .as_object()?
+            .keys()
+            .all(|k| matches!(k.as_str(), "op" | "agent_id" | "token" | "step_id"))
         {
             return Some(denied());
         }
@@ -255,10 +339,21 @@ impl ControlPlaneHandle {
         if is_host_mode_off_env() {
             return Err(invalid("host_mode_off"));
         }
+        let selected = self
+            .work(crate::store::WorkCommand::RoleLaunch {
+                project: None,
+                owner: name.into(),
+                version: status["version"].as_i64(),
+            })
+            .await?;
         let harness = HarnessKind::parse(&profile.harness).map_err(ControlError::Invalid)?;
+        if selected["harness"] != harness.as_str() || selected["model"] != json!(profile.model) {
+            return Err(invalid("secretary_policy_changed"));
+        }
         let agent = match role {
             ServiceRole::Secretary => field(status, "agent_id")?,
             ServiceRole::Manager => field(&context["context"], "author")?,
+            ServiceRole::Meeting => return Err(invalid("requires_meeting_run")),
         }
         .to_owned();
         let nonce = mint_random_hex(32)?;
@@ -277,7 +372,8 @@ impl ControlPlaneHandle {
             state_dir: self.state_dir().into(),
             data_dir: base.clone(),
             model: profile.model.clone(),
-            source_ref: None,
+            source_ref: serde_json::from_value(selected["source_ref"].clone())
+                .map_err(|_| invalid("invalid_source_ref"))?,
             sub_model: None,
             session_nonce: Some(nonce.clone()),
             daemon_api_base: None,
@@ -319,6 +415,7 @@ impl ControlPlaneHandle {
                     role,
                     harness,
                     nonce: Some(sha256_bytes(&nonce)),
+                    identified: false,
                     expires: Instant::now() + Duration::from_secs(120),
                     version: status["version"].clone(),
                     context: Arc::new(context),
@@ -357,6 +454,15 @@ impl ControlPlaneHandle {
                 }
             }
             host.start_session(&spec).await.map_err(|_| unavailable())?;
+            let _ = self
+                .work(crate::store::WorkCommand::RoleObserved {
+                    project: None,
+                    owner: name.into(),
+                    version: status["version"].as_i64(),
+                    session: sid.clone(),
+                    actual: host.runtime_probe().and_then(|p| p.reported_model()),
+                })
+                .await;
             loop {
                 match rx.recv().await.map_err(|_| unavailable())? {
                     HostEvent::Delta { session_id, text }

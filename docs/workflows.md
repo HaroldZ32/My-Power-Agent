@@ -287,6 +287,23 @@ mpa_project work --name app '{"action":"runtime.batch","expected_instance":"替�
 
 只传 `agent` 和 `harness` 可恢复本次任职在这个项目对该宿主的选择，未选过则解析默认。加 `inherit:true` 可跳过历史偏好、重新解析默认。已绑定实例失效时需明确替换。改为 `{"agent":"72","cancel_pending":true}` 预览并撤回当前待生效项。已生效的设置用新批次恢复。清除未使用的宿主偏好可用 `runtime.forget`，传 `agent`、`harness`、`expected_instance`、看板 `version` 和新 `request_id`。离任会清除个人的项目偏好。
 
+### 常驻和服务角色
+
+按需席位、常驻进程、秘书和 Manager 分开确认。先从[设置页](conversation.zh-CN.md#实例与批量配置)切到对应角色，或用本机 `mpa models`。先按下面的示例读到当前版本，再用真实值替换示例。使用相同请求号和参数重试会返回已保存的结果。
+
+```sh
+mpa models '{"action":"resident.list","project":"app"}'
+mpa models '{"action":"resident.preview","project":"app","expected_instance":"project-a","version":7,"changes":[{"agent":"11","profile_id":"daily","revision":1},{"agent":"12","harness":"pi","model":null,"sub_model":null}]}'
+mpa models '{"action":"service.list"}'
+mpa models '{"action":"service.preview","version":3,"changes":[{"agent":"secretary","profile_id":"daily","revision":1}]}'
+```
+
+核对 `effects`，再把 `.preview` 改为 `.apply`，保留预览时的参数并附上返回的 `preview` 和自选的 `request_id`。席位同时列出 `runtime_observations`，显示最近一次已记录会话的请求和实际报告，可能与新选择不同。没有报告时为未知。
+
+- 常驻预览按本次任职和项目实例核对名单、模型、子会话与作业。省略 `sub_model` 会保留子模型，显式 `null` 清除，也可填新的模型 ID。重启前先保存工作，正在运行的子会话和执行作业将中断。批次先原子提交选择、撤销旧身份校验值，再按成员重启。成功者保持新会话，失败者单独显示 `degraded` 和原因。离线设置显示 `configured`。若守护进程在确认重启前退出，重放会显示 `interrupted`。用 `mpa_agent status --id 12` 核对后，可执行 `mpa_agent restart --id 12`。重复原批次不会再次重启。
+- 服务预览使用秘书策略版本，每次仅一位 `secretary` 或 `manager`。给当前会话保留原登录，下一次启动重新核对选择和来源。用 `{"agent":"manager","clear":true}` 解除服务模型。配置模型不会任命 Manager、延长任期、授权直办或更改团队。任命和撤销仍走原来的项目管理入口。
+- 两类目标均可指定实例、恢复某宿主的上次选择、填显式模型或用 `inherit:true` 重新继承。服务角色只继承全局默认。清除非当前偏好用 `resident.forget` 或 `service.forget`，沿用列表中的版本和作用域，并传 `agent`、`harness`、原偏好对象 `expected` 和 `request_id`。常驻成员离任时会清除本次任职的偏好和最近报告。原有 `mpa_agent switch` 和服务 `profile` 仍按传入值更新对应宿主的偏好。
+
 ### 重建一名成员的工作记忆
 
 换向量服务或模型时，旧记录仍可用关键词检索。同一地址下的同名模型换版，先调高 `embedding.space_revision`。默认关闭工作向量服务。只有目标服务可以接收过滤后的工单结果和查询时，才同时打开 `embedding.enabled` 和 `consolidation.work_embedding`。这两个开关允许处理新的查询与结果。重建历史记录还要逐批确认。

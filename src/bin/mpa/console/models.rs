@@ -97,6 +97,7 @@ fn source(v: &Value) -> &str {
         "profile" => tr("profile", "指定实例"),
         "preference" => tr("last choice", "上次选择"),
         "explicit" => tr("explicit", "显式设置"),
+        "clear" => tr("service off", "关闭服务模型"),
         "cancel_pending" => tr("withdraw pending change", "撤回待生效项"),
         other => other,
     }
@@ -106,7 +107,11 @@ pub(super) fn seat_detail(board: &Value, id: &str) -> String {
     let mut lines = vec![
         format!(
             "#{id}  {}",
-            if board["leader"] == id {
+            if id == "secretary" {
+                tr("Secretary", "秘书")
+            } else if id == "manager" {
+                tr("Manager", "主管")
+            } else if board["leader"] == id {
                 tr("Leader", "负责人")
             } else {
                 tr("Member", "成员")
@@ -118,6 +123,13 @@ pub(super) fn seat_detail(board: &Value, id: &str) -> String {
             display(&board["seats"][id])
         ),
     ];
+    if let Some(sub) = board["sub_models"].get(id) {
+        lines.push(format!(
+            "{}  {}",
+            tr("Sub-model", "子模型"),
+            sub.as_str().unwrap_or("—")
+        ));
+    }
     let last = &board["runtime_observations"][id];
     if let Some(run) = last["run"].as_str() {
         lines.push(format!(
@@ -155,6 +167,10 @@ fn preview_text(p: &Value) -> String {
     )];
     for effect in items(&p["effects"]) {
         let when = match effect["after_run"].as_str() {
+            _ if effect["impact"].is_object() => tr("Restart resident host", "重启常驻宿主").into(),
+            _ if effect["after_session"] == true => {
+                tr("Next service session only", "下次服务会话生效").into()
+            }
             Some(id) => format!("{} {id}", tr("after Run", "收尾后")),
             None => tr("immediately", "立即生效").into(),
         };
@@ -165,6 +181,40 @@ fn preview_text(p: &Value) -> String {
             display(&effect["new"]),
             source(&effect["source"])
         ));
+        if effect["impact"].is_object() {
+            lines.push(format!(
+                "{}  {} → {}\n{}  {} {} · {} {}",
+                tr("Sub-model", "子模型"),
+                effect["old_sub_model"].as_str().unwrap_or("—"),
+                effect["sub_model"].as_str().unwrap_or("—"),
+                tr("Will stop", "将终止"),
+                effect["impact"]["active_subagents"],
+                tr("subagents", "个子会话"),
+                effect["impact"]["active_exec_jobs"],
+                tr("jobs", "项执行作业")
+            ));
+        }
+        if effect["after_session"] == true {
+            lines.push(
+                tr(
+                    "Current login, appointments and permissions are unchanged.",
+                    "当前登录、任期和授权不变。",
+                )
+                .into(),
+            );
+        }
+        if let Some(status) = effect["result"].as_str() {
+            let label = match status {
+                "degraded" => tr("Degraded", "启动失败，已降级"),
+                "configured" => tr("Saved, offline", "已配置，宿主离线"),
+                "started" => tr("Started", "已启动"),
+                "paused" => tr("Paused", "已暂停"),
+                "interrupted" => tr("Interrupted, verify restart", "中断，需核对启动状态"),
+                "next_session" => tr("Saved for next session", "已保存，下次生效"),
+                _ => status,
+            };
+            lines.push(format!("{label}  {}", text(&effect["reason"])));
+        }
         if !effect["pending"].is_null() {
             lines.push(format!(
                 "{}  {}",
@@ -268,8 +318,38 @@ impl Form {
     }
 }
 
+#[derive(Default, Copy, Clone, PartialEq, Eq)]
+enum Audience {
+    #[default]
+    Work,
+    Resident,
+    Service,
+}
+impl Audience {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Work => tr("On demand", "按需席位"),
+            Self::Resident => tr("Resident", "常驻成员"),
+            Self::Service => tr("Services", "服务角色"),
+        }
+    }
+    fn action(self, op: &str) -> String {
+        let prefix = match self {
+            Self::Work => "runtime",
+            Self::Resident => "resident",
+            Self::Service => "service",
+        };
+        if self == Self::Work && op == "apply" {
+            "runtime.batch".into()
+        } else {
+            format!("{prefix}.{op}")
+        }
+    }
+}
 #[derive(Default)]
 pub(super) struct Panel {
+    audience: Audience,
+    clear_sub: bool,
     project: String,
     board: Value,
     catalog: Value,
@@ -329,6 +409,17 @@ impl Panel {
         self.inspect(body, request);
     }
 
+    fn scoped(&self, op: &str, mut request: Value) -> Value {
+        request["action"] = json!(self.audience.action(op));
+        request["version"] = self.board["version"].clone();
+        if self.audience != Audience::Service {
+            request["expected_instance"] = self.board["instance"].clone();
+        }
+        if self.audience == Audience::Resident {
+            request["project"] = json!(self.project);
+        }
+        request
+    }
     fn preview(&mut self, choice: Value) -> Option<Value> {
         if self.selected.is_empty() {
             self.message = tr(
@@ -344,15 +435,23 @@ impl Panel {
             .map(|id| {
                 let mut row = choice.clone();
                 row["agent"] = json!(id);
+                if self.audience == Audience::Resident && self.clear_sub {
+                    row["sub_model"] = Value::Null;
+                }
                 row
             })
             .collect::<Vec<_>>();
-        Some(
-            json!({"action":"runtime.preview","expected_instance":self.board["instance"],"version":self.board["version"],"changes":changes}),
-        )
+        Some(self.scoped("preview", json!({"changes":changes})))
     }
     fn show_preview(&mut self, preview: Value) {
-        let r = json!({"action":"runtime.batch","preview":preview["preview"],"changes":preview["changes"],"version":preview["version"],"expected_instance":preview["instance"]});
+        let mut r = self.scoped(
+            "apply",
+            json!({"preview":preview["preview"],"changes":preview["changes"]}),
+        );
+        r["version"] = preview["version"].clone();
+        if self.audience != Audience::Service {
+            r["expected_instance"] = preview["instance"].clone();
+        }
         self.inspect(preview_text(&preview), r);
     }
 
@@ -464,6 +563,23 @@ impl Panel {
         match key {
             Esc | Char('q') => return Some(json!({"action":"close"})),
             Char('r') => return Some(json!({"action":"reload"})),
+            Char('w' | 'R' | 'S') => {
+                return Some(
+                    json!({"action":"audience","value":match key{Char('S')=>"service",Char('R')=>"resident",_=>"work"}}),
+                )
+            }
+            Char('s') if self.audience == Audience::Resident => {
+                self.clear_sub = !self.clear_sub;
+                self.message = if self.clear_sub {
+                    tr("Clear sub-model on restart.", "重启时清空子模型。")
+                } else {
+                    tr("Keep sub-model.", "保留子模型。")
+                }
+                .into();
+            }
+            Char('U') if self.audience == Audience::Service => {
+                return self.preview(json!({"clear":true}))
+            }
             Char('l') => language::toggle(),
             Tab | BackTab => {
                 self.profiles = !self.profiles;
@@ -480,7 +596,7 @@ impl Panel {
             }
             PageUp => self.scroll = self.scroll.saturating_sub(3),
             PageDown => self.scroll = self.scroll.saturating_add(3),
-            Char('f') if !self.profiles => {
+            Char('f') if !self.profiles && self.audience != Audience::Service => {
                 self.role = (self.role + 1) % 3;
                 self.index = 0;
             }
@@ -491,10 +607,13 @@ impl Panel {
             Char(' ') if !self.profiles => {
                 let id = self.members().get(self.index)?.to_string();
                 if !self.selected.remove(&id) {
+                    if self.audience == Audience::Service {
+                        self.selected.clear();
+                    }
                     self.selected.insert(id);
                 }
             }
-            Char('a') if !self.profiles => {
+            Char('a') if !self.profiles && self.audience != Audience::Service => {
                 let visible = self
                     .members()
                     .into_iter()
@@ -518,7 +637,9 @@ impl Panel {
                 self.profiles = true;
                 self.index = 0;
             }
-            Char('u') => return self.preview(json!({"cancel_pending":true})),
+            Char('u') if self.audience == Audience::Work => {
+                return self.preview(json!({"cancel_pending":true}))
+            }
             Char('n') => self.form = Some(Form::new(Value::Null)),
             Char('e') if self.profiles && has_profile => self.form = Some(Form::new(target)),
             Char('v') if self.profiles && has_profile => {
@@ -558,7 +679,18 @@ impl Panel {
                     .into();
                     return None;
                 }
-                self.inspect(format!("{}  #{agent}\n{}",tr("Forget saved choice","清除已保存的偏好"),display(old)),json!({"action":"runtime.forget","harness":h,"agent":agent,"version":self.board["version"],"expected_instance":self.board["instance"]}));
+                let mut r = self.scoped("forget", json!({"harness":h,"agent":agent}));
+                if self.audience != Audience::Work {
+                    r["expected"] = old.clone();
+                }
+                self.inspect(
+                    format!(
+                        "{}  #{agent}\n{}",
+                        tr("Forget saved choice", "清除已保存的偏好"),
+                        display(old)
+                    ),
+                    r,
+                );
             }
             Char('g' | '1' | '2') if self.profiles => {
                 if has_profile
@@ -572,7 +704,7 @@ impl Panel {
                     r["revision"] = revision.clone()
                 }
                 if key != Char('g') {
-                    if self.project.is_empty() {
+                    if self.project.is_empty() || self.audience == Audience::Service {
                         self.message = tr("Choose a project first.", "请先选择项目。").into();
                         return None;
                     }
@@ -674,8 +806,12 @@ impl Panel {
         f.render_widget(
             Paragraph::new(format!(
                 "{}  {}  ·  {} {}",
-                tr("Models", "模型与团队"),
-                self.project,
+                self.audience.name(),
+                if self.audience == Audience::Service {
+                    ""
+                } else {
+                    &self.project
+                },
                 self.selected.len(),
                 tr("selected", "已选")
             ))
@@ -684,8 +820,8 @@ impl Panel {
             title,
         );
         let mut hint = tr(
-            "↑↓ · Space Pick · a Visible · f Role · h Host · Tab Profiles · ? Help · Esc",
-            "↑↓ 空格选择 a 可见全部 f 角色 h 宿主 Tab 实例 ? 帮助 Esc 返回",
+            "w On demand · R Resident · S Services · Space Pick · Tab Profiles · ? Help",
+            "w 按需 R 常驻 S 服务 空格选择 Tab 实例 ? 帮助",
         );
         let message = |area: ratatui::layout::Rect, body: &str, f: &mut Frame| {
             let panel = Paragraph::new(body)
@@ -734,11 +870,20 @@ impl Panel {
         } else {
             let (name, rows): (String, Vec<String>) = if self.profiles {
                 hint = tr(
-                    "Enter Preview · n New · e Edit · v References · Tab Team · ? Help · Esc",
-                    "Enter 预览 n 新建 e 编辑 v 引用 Tab 团队 ? 帮助 Esc 返回",
+                    "Enter Preview · Tab Team · w On demand · R Resident · S Services · ? Help",
+                    "Enter 预览 Tab 团队 w 按需 R 常驻 S 服务 ? 帮助",
                 );
                 (
-                    tr("Profiles", "模型实例").into(),
+                    if self.audience == Audience::Resident {
+                        if self.clear_sub {
+                            tr("s Clear sub-model", "s 清空子模型")
+                        } else {
+                            tr("s Keep sub-model", "s 保留子模型")
+                        }
+                    } else {
+                        tr("Profiles", "模型实例")
+                    }
+                    .into(),
                     self.targets()
                         .iter()
                         .map(|p| {
@@ -830,20 +975,49 @@ impl Panel {
 }
 
 fn help() -> &'static str {
-    tr("Select a project in Settings. Space toggles one seat. f/h filter role and host. a toggles visible seats, c clears all, Tab opens profiles. Enter previews the selected profile or last choice. m enters a model ID, F forgets an inactive host for one seat, 0 uses host default, i inherits project/global defaults, u withdraws pending choices. Only Y applies a reviewed change.\n\nn New, e Edit, v References, x Disable/enable, D Delete. g Global default, 1 Leader default, 2 Member default. On a host row these keys clear that default. PgUp/PgDn read details. r Reload, l Language. Esc returns.",
-       "在配置页先选项目。空格切换单人，f/h 筛选角色和宿主，a 切换可见成员，c 清空，Tab 查看实例。Enter 预览所选实例或该宿主上次选择。m 输入模型 ID，F 清除单人未在用的宿主偏好，0 使用宿主原生默认，i 重新继承项目或全局默认，u 撤回待生效项。核对后按 Y 才写入。\n\nn 新建，e 编辑，v 查引用，x 停用或启用，D 删除。g 设全局默认，1 设负责人默认，2 设成员默认。在宿主行操作可清除对应默认值。PgUp/PgDn 阅读详情，r 刷新，l 切换语言，Esc 返回。")
+    tr("Select a project in Settings. w On demand, R Resident, S Services. In resident mode s toggles keeping or clearing the sub-model. Review the affected jobs and sessions before restarting. In Services select one role at a time. U removes its model.\n\nSpace toggles one seat. f/h filter role and host. a toggles visible seats, c clears all, Tab opens profiles. Enter previews the selected profile or last choice. m enters a model ID, F forgets an inactive host for one seat, 0 uses host default, i inherits project/global defaults, u withdraws pending choices. Only Y applies a reviewed change.\n\nn New, e Edit, v References, x Disable/enable, D Delete. g Global default, 1 Leader default, 2 Member default. On a host row these keys clear that default. PgUp/PgDn read details. r Reload, l Language. Esc returns.",
+       "在配置页先选项目。w 按需席位，R 常驻成员，S 服务角色。常驻模式用 s 切换保留或清空子模型，重启前核对将终止的会话和作业。服务模式一次选择一个角色，U 解除该角色的模型。\n\n空格切换单人，f/h 筛选角色和宿主，a 切换可见成员，c 清空，Tab 查看实例。Enter 预览所选实例或该宿主上次选择。m 输入模型 ID，F 清除单人未在用的宿主偏好，0 使用宿主原生默认，i 重新继承项目或全局默认，u 撤回待生效项。核对后按 Y 才写入。\n\nn 新建，e 编辑，v 查引用，x 停用或启用，D 删除。g 设全局默认，1 设负责人默认，2 设成员默认。在宿主行操作可清除对应默认值。PgUp/PgDn 阅读详情，r 刷新，l 切换语言，Esc 返回。")
 }
 
 impl App {
     pub(super) async fn model_action(&mut self, client: &AdminClient, raw: &str) -> Result<()> {
         let mut focus_profile = false;
+        let mut audience = Audience::Work;
+        let mut receipt = None;
         let mut note = String::new();
         if let Some(panel) = &mut self.models {
             let req: Value = serde_json::from_str(raw).map_err(|e| e.to_string())?;
             focus_profile = panel.profiles;
+            audience = panel.audience;
             match text(&req["action"]) {
-                "runtime.preview" => {
-                    let p = client.work(&panel.project, req).await?;
+                "audience" => {
+                    audience = match text(&req["value"]) {
+                        "resident" => Audience::Resident,
+                        "service" => Audience::Service,
+                        _ => Audience::Work,
+                    };
+                    focus_profile = false;
+                }
+                "resident.apply" | "service.apply" => {
+                    let result = client.models(req).await?;
+                    receipt = Some(format!(
+                        "{} {}\n{}",
+                        tr("Receipt", "回执"),
+                        text(&result["request_id"]),
+                        preview_text(&result)
+                    ));
+                    focus_profile = false;
+                }
+                "resident.forget" | "service.forget" => {
+                    client.models(req).await?;
+                    note = tr("Saved choice cleared.", "已清除偏好。").into();
+                }
+                "runtime.preview" | "resident.preview" | "service.preview" => {
+                    let p = if audience == Audience::Work {
+                        client.work(&panel.project, req).await?
+                    } else {
+                        client.models(req).await?
+                    };
                     if !p["preview"].is_string() || !p["effects"].is_array() {
                         return Err("invalid_runtime_preview".into());
                     }
@@ -908,10 +1082,27 @@ impl App {
             )
             .into());
         }
-        let board = if self.project.is_empty() {
-            Value::Null
-        } else {
-            client.work(&self.project, json!({"action":"list"})).await?
+        let board = match audience {
+            Audience::Work if self.project.is_empty() => Value::Null,
+            Audience::Work => client.work(&self.project, json!({"action":"list"})).await?,
+            role => {
+                let cap = role.action("models.v1");
+                if !items(&catalog["capabilities"]).contains(&json!(cap)) {
+                    return Err(tr(
+                        "Upgrade the daemon to manage this role.",
+                        "请升级守护进程后再配置此角色。",
+                    )
+                    .into());
+                }
+                let mut req = json!({"action":role.action("list")});
+                if role == Audience::Resident {
+                    if self.project.is_empty() {
+                        return Err(tr("Choose a project first.", "请先选择项目。").into());
+                    }
+                    req["project"] = json!(self.project);
+                }
+                client.models(req).await?
+            }
         };
         if board["enabled"] == true
             && !items(&board["capabilities"]).contains(&json!("runtime.batch.v1"))
@@ -924,7 +1115,9 @@ impl App {
         }
         self.models = Some(Panel {
             project: self.project.clone(),
-            profiles: focus_profile || board["enabled"] != true,
+            audience,
+            review: receipt.map(|s| (s, Value::Null)),
+            profiles: focus_profile || (audience == Audience::Work && board["enabled"] != true),
             catalog,
             board,
             installed: detected(),
@@ -977,6 +1170,50 @@ mod tests {
         assert_eq!(edit["preview"], "bound");
         assert_eq!(edit["action"], "runtime.batch");
         assert_eq!(p.key(Char('y')).unwrap(), edit);
+    }
+    #[test]
+    fn resident_and_service_confirmations_cannot_be_sent_as_team_batches() {
+        let mut p = panel();
+        p.audience = Audience::Resident;
+        p.key(Char(' '));
+        p.key(Switch);
+        let keep = p.key(Enter).unwrap();
+        assert_eq!(keep["action"], "resident.preview");
+        assert_eq!(keep["project"], "demo");
+        assert!(keep["changes"][0].get("sub_model").is_none());
+        p.key(Char('s'));
+        let mut clear = p.key(Enter).unwrap();
+        assert_eq!(clear["changes"][0].get("sub_model"), Some(&Value::Null));
+        clear["instance"] = json!("u");
+        clear["preview"] = json!("bound");
+        clear["effects"] = json!([{"agent":"1","old_sub_model":"legacy-small","sub_model":null,
+            "impact":{"active_subagents":4,"active_exec_jobs":2}}]);
+        p.show_preview(clear);
+        assert!(p.review.as_ref().unwrap().0.contains("legacy-small"));
+        let apply = p.key(Char('Y')).unwrap();
+        assert_eq!(apply["action"], "resident.apply");
+        assert_eq!(apply["expected_instance"], "u");
+        let mut p = panel();
+        p.audience = Audience::Service;
+        p.board = json!({"version":51,"seats":{"secretary":null,"manager":null}});
+        p.key(Char('a'));
+        assert!(p.selected.is_empty());
+        p.key(Char(' '));
+        p.key(KeyCode::Down);
+        p.key(Char(' '));
+        assert_eq!(p.selected.len(), 1);
+        p.key(Switch);
+        let mut service = p.key(Enter).unwrap();
+        assert_eq!(service["action"], "service.preview");
+        assert!(service.get("expected_instance").is_none());
+        assert!(service.get("project").is_none());
+        service["preview"] = json!("bound");
+        p.show_preview(service);
+        let apply = p.key(Char('Y')).unwrap();
+        assert_eq!(apply["version"], 51);
+        assert_eq!(apply["action"], "service.apply");
+        assert!(apply.get("project").is_none());
+        assert!(apply.get("expected_instance").is_none());
     }
     #[test]
     fn login_picker_preserves_exact_revisions_and_does_not_substitute_aliases() {

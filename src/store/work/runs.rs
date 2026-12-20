@@ -260,8 +260,10 @@ pub(super) fn execute(db: &Connection, uid: &str, run: &str, action: RunOp) -> R
         }
         RunOp::Seal(seal) if phase == "prepared" && result.is_some() => {
             let reply: Value = decode(result.unwrap())?;
-            if !matches!(reply["action"].as_str(), Some("submit" | "wait"))
-                || reply.get("error").is_some()
+            if !matches!(
+                reply["action"].as_str(),
+                Some("submit" | "wait" | "meeting.open")
+            ) || reply.get("error").is_some()
                 || seal["identity"] != row["identity"]
                 || !seal["paths"].is_array()
                 || !seal["root"].is_string()
@@ -278,7 +280,7 @@ pub(super) fn execute(db: &Connection, uid: &str, run: &str, action: RunOp) -> R
                 decode(result.ok_or_else(|| Error::Conflict("missing_staged_result".into()))?)?;
             let claim = &row["claim"];
             let seal = &row["seal"];
-            let purpose = if reply["action"] == "wait" {
+            let purpose = if matches!(reply["action"].as_str(), Some("wait" | "meeting.open")) {
                 "working"
             } else {
                 "candidate"

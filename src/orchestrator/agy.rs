@@ -599,6 +599,7 @@ impl AgyHost {
             "harness": "agy",
             "role": self.role.as_str(),
             "native_member": cfg.native_member(),
+            "meeting": cfg.service_role()==Some(super::ServiceRole::Meeting),
             "agent_id": cfg.agent_id,
             "project": cfg.project,
             "execution_mode": execution_mode,
@@ -1256,8 +1257,16 @@ impl AgyHost {
         req_id: &Value,
         params: &Value,
         native_member: bool,
+        meeting: bool,
     ) -> Value {
-        let allow = native_member || Self::evaluate_acp_permission(eff_role, eff_sub_role, params);
+        let allow = if meeting {
+            matches!(
+                Self::resolve_mcp_tool_string(&params["toolCall"]).as_deref(),
+                Some("mcp_agent_channel_whoami" | "mcp__agent_channel__whoami" | "whoami")
+            )
+        } else {
+            native_member || Self::evaluate_acp_permission(eff_role, eff_sub_role, params)
+        };
         let option_id = Self::select_permission_option_id(params, allow);
         json!({
             "jsonrpc": "2.0",
@@ -1531,9 +1540,11 @@ impl AgyHost {
             .arg("--gemini-dir")
             .arg(&gemini_dir)
             .arg("--app-data-dir")
-            .arg("antigravity-cli")
-            .arg("--dangerously-skip-permissions")
-            .arg("--disable-telemetry")
+            .arg("antigravity-cli");
+        if config.service_role() != Some(super::ServiceRole::Meeting) {
+            cmd.arg("--dangerously-skip-permissions");
+        }
+        cmd.arg("--disable-telemetry")
             .current_dir(&config.working_dir)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -1647,6 +1658,7 @@ impl AgyHost {
         let sessions_ref = self.sessions.clone();
         let ext_to_mpa_ref = self.ext_to_mpa.clone();
         let native_member = config.native_member();
+        let meeting = config.service_role() == Some(super::ServiceRole::Meeting);
         let host_role = self.role;
         let stdin_reply_tx = stdin_tx.clone();
 
@@ -1711,6 +1723,7 @@ impl AgyHost {
                             req_id,
                             params,
                             native_member,
+                            meeting,
                         )
                     } else {
                         json!({

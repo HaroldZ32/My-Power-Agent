@@ -1363,6 +1363,13 @@ async fn work_request(
     {
         return Err(ControlError::Invalid("model_settings_local_only".into()).into());
     }
+    if request["action"]
+        .as_str()
+        .is_some_and(|s| s.starts_with("meeting."))
+        && (state.mode != "live-unix" || state.bearer_token.is_some())
+    {
+        return Err(ControlError::Invalid("meeting_settings_local_only".into()).into());
+    }
     if request["action"] == "delivery.plan"
         && (state.mode != "live-unix" || state.bearer_token.is_some())
     {
