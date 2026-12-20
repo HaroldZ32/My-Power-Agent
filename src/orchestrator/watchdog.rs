@@ -1988,7 +1988,11 @@ impl Watchdog {
             }
 
             let new_host = self.registry.create_host(slot.harness, role);
-            match new_host.start_host(&new_cfg).await {
+            let start = match old_handle.check_resident().await {
+                Ok(()) => new_host.start_host(&new_cfg).await,
+                Err(e) => Err(e),
+            };
+            match start {
                 Ok(info) => {
                     if !self.is_host_recovery_current(agent_id, role, gen, &expected_handle)
                         || self.is_project_paused_or_aborted(&slot.project_name)
@@ -2003,6 +2007,7 @@ impl Watchdog {
                     }
                     let new_handle = Arc::new(
                         HostHandle::new(new_host.clone(), new_cfg, info, self.logs.clone())
+                            .with_guard(old_handle.guard.clone())
                             .with_memory(self.cp().map(|cp| cp.memory().clone())),
                     );
                     if !self.replace_host_if_current(
@@ -3006,8 +3011,8 @@ impl Watchdog {
                     self.logs.append_line(
                         agent_id,
                         &format!(
-                            "watchdog host respawn attempt {attempt} failed for {agent_id} role={}: {err}",
-                            role.as_str()
+                            "watchdog host respawn attempt {attempt} failed for {agent_id} role={}: {}",
+                            role.as_str(),new_cfg.launch_error(&err)
                         ),
                     );
                     attempt += 1;

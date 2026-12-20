@@ -255,7 +255,17 @@ impl ControlPlaneHandle {
         if is_host_mode_off_env() {
             return Err(invalid("host_mode_off"));
         }
+        let selected = self
+            .work(crate::store::WorkCommand::RoleLaunch {
+                project: None,
+                owner: name.into(),
+                version: status["version"].as_i64(),
+            })
+            .await?;
         let harness = HarnessKind::parse(&profile.harness).map_err(ControlError::Invalid)?;
+        if selected["harness"] != harness.as_str() || selected["model"] != json!(profile.model) {
+            return Err(invalid("secretary_policy_changed"));
+        }
         let agent = match role {
             ServiceRole::Secretary => field(status, "agent_id")?,
             ServiceRole::Manager => field(&context["context"], "author")?,
@@ -277,7 +287,8 @@ impl ControlPlaneHandle {
             state_dir: self.state_dir().into(),
             data_dir: base.clone(),
             model: profile.model.clone(),
-            source_ref: None,
+            source_ref: serde_json::from_value(selected["source_ref"].clone())
+                .map_err(|_| invalid("invalid_source_ref"))?,
             sub_model: None,
             session_nonce: Some(nonce.clone()),
             daemon_api_base: None,
@@ -357,6 +368,15 @@ impl ControlPlaneHandle {
                 }
             }
             host.start_session(&spec).await.map_err(|_| unavailable())?;
+            let _ = self
+                .work(crate::store::WorkCommand::RoleObserved {
+                    project: None,
+                    owner: name.into(),
+                    version: status["version"].as_i64(),
+                    session: sid.clone(),
+                    actual: host.runtime_probe().and_then(|p| p.reported_model()),
+                })
+                .await;
             loop {
                 match rx.recv().await.map_err(|_| unavailable())? {
                     HostEvent::Delta { session_id, text }

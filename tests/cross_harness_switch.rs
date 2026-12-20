@@ -4710,3 +4710,154 @@ async fn secretary_rebuilds_the_selected_project_after_host_and_model_switch() {
     }
     h.shutdown().await;
 }
+
+#[tokio::test]
+async fn resident_preview_tracks_live_jobs_and_partial_restart_replays_without_new_hosts() {
+    use agent_channel::orchestrator::sources::{import_source, SourceKind};
+    use agent_channel::store::WorkCommand;
+    use std::os::unix::fs::PermissionsExt;
+    let h = RuntimeTestHarness::start("resident-preview", WatchdogConfig::default(), true).await;
+    let ctrl = MockHostController::new();
+    ctrl.register_all(&h.hooks);
+    init_git_repo(&h.ws.repo_dir());
+    h.cp.create_project("team", &h.ws.repo_dir(), false)
+        .await
+        .unwrap();
+    let mut hired = vec![];
+    for id in ["1", "2"] {
+        h.cp.spawn_agent(id, &format!("captain{id}")).await.unwrap();
+        hired.push(
+            h.cp.hire_agent(HireAgentRequest {
+                agent_id: id.into(),
+                project_name: "team".into(),
+                harness: HarnessKind::Codex,
+                is_leader: false,
+                role: "member".into(),
+                model: Some(format!("old{id}")),
+                sub_model: Some("small".into()),
+            })
+            .await
+            .unwrap(),
+        );
+    }
+    let apply = |request| h.cp.work(WorkCommand::Models { request });
+    let auth = h.ws.root.join("auth.json");
+    fs::write(&auth, r#"{"login":"fixture"}"#).unwrap();
+    fs::set_permissions(&auth, fs::Permissions::from_mode(0o600)).unwrap();
+    let source = import_source(
+        &h.ws.state_dir(),
+        SourceKind::Pi,
+        "Pi Test",
+        &h.ws.root,
+        None,
+    )
+    .unwrap()
+    .source_ref;
+    apply(
+        json!({"action":"create","version":0,"profile_id":"daily","name":"Daily",
+        "harness":"pi","model":"local/steady","source_ref":source,"request_id":"new"}),
+    )
+    .await
+    .unwrap();
+    let list = || apply(json!({"action":"resident.list","project":"team"}));
+    let roster = list().await.unwrap();
+    let preview = json!({"action":"resident.preview","project":"team","expected_instance":roster["instance"],
+        "version":roster["version"],"changes":[{"agent":"1","profile_id":"daily","revision":1},
+        {"agent":"2","harness":"agy","model":"device","sub_model":null}]});
+    let draft = apply(preview.clone()).await.unwrap();
+    let sub =
+        h.cp.subagent_spawn("1", "worker", "one", None)
+            .await
+            .unwrap();
+    let id = sub["subagent_id"].as_str().unwrap();
+    let job = h
+        .exec
+        .bash_start(BashStartRequest {
+            command: "sleep 60".into(),
+            cwd: Some(hired[0].workspace_path.clone()),
+            timeout_sec: Some(120),
+            owner_agent_id: Some("1".into()),
+            subagent_id: Some(id.into()),
+            project_name: Some("team".into()),
+            session_id: Some(id.into()),
+        })
+        .await
+        .unwrap();
+    let mut request = preview.clone();
+    request["action"] = json!("resident.apply");
+    request["request_id"] = json!("switch");
+    request["preview"] = draft["preview"].clone();
+    assert_eq!(
+        apply(request.clone()).await.unwrap_err().code(),
+        "role_preview_changed"
+    );
+    assert!(has_live_pgid_member(job.pgid));
+    let fresh = apply(preview).await.unwrap();
+    assert_eq!(fresh["effects"][0]["impact"]["active_subagents"], 1);
+    assert_eq!(fresh["effects"][0]["impact"]["active_exec_jobs"], 1);
+    assert_eq!(fresh["effects"][0]["sub_model"], "small");
+    assert!(fresh["effects"][1]["sub_model"].is_null());
+    request["preview"] = fresh["preview"].clone();
+    ctrl.behavior.lock().unwrap().fail_start_host_for = Some(HarnessKind::Agy);
+    let receipt = apply(request.clone()).await.unwrap();
+    assert!(!receipt.to_string().contains("credentials_path"));
+    assert_eq!(receipt["effects"][0]["result"], "started", "{receipt}");
+    assert_eq!(receipt["effects"][1]["result"], "degraded");
+    assert!(receipt["effects"][1]["reason"]
+        .as_str()
+        .unwrap()
+        .contains("start_host failure"));
+    assert!(!has_live_pgid_member(job.pgid));
+    assert_eq!(
+        h.cp.list_subagents(Some("1"), None, None).await.unwrap()[0].status,
+        "cancelled"
+    );
+    for rec in &hired {
+        assert!(h
+            .cp
+            .verify_and_consume_nonce(
+                &rec.session_nonce,
+                &rec.agent.id,
+                Some("team"),
+                Some("captain")
+            )
+            .await
+            .is_err());
+    }
+    for role in [HostRole::Captain, HostRole::Subagent] {
+        let configs = ctrl.started_configs.lock().unwrap();
+        let cfg = configs
+            .iter()
+            .rev()
+            .find(|c| c.agent_id == "1" && c.role == role)
+            .unwrap();
+        assert_eq!(cfg.source_ref.as_ref(), Some(&source));
+    }
+    let count = ctrl.start_host_attempts.lock().unwrap().len();
+    assert_eq!(apply(request.clone()).await.unwrap(), receipt);
+    assert_eq!(ctrl.start_host_attempts.lock().unwrap().len(), count);
+    request["changes"][1]["model"] = json!("changed");
+    assert_eq!(
+        apply(request).await.unwrap_err().code(),
+        "request_id_conflict"
+    );
+    let state = list().await.unwrap();
+    assert_eq!(state["preferences"]["1"]["codex"]["model"], "old1");
+    assert_eq!(state["seats"]["1"]["profile_id"], "daily");
+    assert!(state["sub_models"]["2"].is_null());
+    h.cp.switch_agent("1", Some(HarnessKind::Dsh), Some(None), None)
+        .await
+        .unwrap();
+    let state = list().await.unwrap();
+    assert_eq!(state["preferences"]["1"]["pi"]["source_ref"], json!(source));
+    assert!(state["seats"]["1"]["model"].is_null());
+    assert!(state["seats"]["1"]["source_ref"].is_null());
+    assert!(h
+        .http_client
+        .as_ref()
+        .unwrap()
+        .models(json!({"action":"resident.list","project":"team"}))
+        .await
+        .is_err());
+    h.shutdown().await;
+}

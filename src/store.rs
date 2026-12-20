@@ -940,6 +940,7 @@ impl Store {
         work::initialize_followups(&mut db)?;
         work::initialize_delivery_plans(&mut db)?;
         work::initialize_models(&mut db)?;
+        work::roles::initialize_roles(&mut db)?;
         Ok(Self {
             db,
             capacity,
@@ -2918,151 +2919,10 @@ impl Store {
                 model,
                 sub_model,
             } => {
-                validate_ai_agent_id(&agent_id)?;
-                if let Some(ref h) = harness {
-                    if crate::orchestrator::HarnessKind::parse(h).is_err() {
-                        return invalid("invalid_harness");
-                    }
-                }
-                let now = now_ms();
                 let tx = self.db.transaction()?;
-                let existing = Self::query_agent(&tx, &agent_id)?
-                    .ok_or_else(|| Error::NotFound("agent_not_found".into()))?;
-                let Some(ref proj_name) = existing.project_name else {
-                    return conflict("agent_not_hired");
-                };
-                let proj = Self::query_project(&tx, proj_name)?
-                    .ok_or_else(|| Error::NotFound("project_not_found".into()))?;
-                if proj.status == "deleted" {
-                    return conflict("project_deleted");
-                }
-                if proj.status == "aborted" {
-                    return conflict("project_aborted");
-                }
-                let next_harness = harness.or(existing.harness.clone());
-                let next_model = model.unwrap_or(existing.model.clone());
-                let next_sub_model = sub_model.unwrap_or(existing.sub_model.clone());
-                let was_degraded_or_failed =
-                    matches!(existing.lifecycle_status.as_str(), "degraded" | "failed");
-                let was_stopped = existing.lifecycle_status == "stopped";
-                let next_status = if proj.status == "paused" {
-                    if matches!(
-                        existing.lifecycle_status.as_str(),
-                        "degraded" | "failed" | "stopped" | "paused"
-                    ) {
-                        "paused".to_owned()
-                    } else {
-                        existing.lifecycle_status.clone()
-                    }
-                } else if was_degraded_or_failed || was_stopped {
-                    "idle".to_owned()
-                } else {
-                    existing.lifecycle_status.clone()
-                };
-                let next_err = if was_degraded_or_failed {
-                    None
-                } else {
-                    existing.last_error.clone()
-                };
-                let next_attempts = if was_degraded_or_failed {
-                    0
-                } else {
-                    existing.recovery_attempts
-                };
-                tx.execute(
-                    "UPDATE session_nonces SET revoked = 1 WHERE agent_id = ?1 AND revoked = 0",
-                    [&agent_id],
-                )?;
-                if was_degraded_or_failed {
-                    tx.execute(
-                        "UPDATE agents
-                         SET harness = ?1, model = ?2, sub_model = ?3, lifecycle_status = ?4,
-                             last_error = ?5, recovery_attempts = ?6,
-                             recovery_snapshot_json = NULL,
-                             pid = NULL, subagent_pid = NULL, host_session_id = NULL,
-                             updated_ms = ?7
-                         WHERE id = ?8",
-                        params![
-                            next_harness,
-                            next_model,
-                            next_sub_model,
-                            next_status,
-                            next_err,
-                            next_attempts,
-                            now,
-                            agent_id
-                        ],
-                    )?;
-                } else if was_stopped {
-                    tx.execute(
-                        "UPDATE agents
-                         SET harness = ?1, model = ?2, sub_model = ?3, lifecycle_status = ?4,
-                             last_error = ?5, recovery_attempts = ?6,
-                             pid = NULL, subagent_pid = NULL, host_session_id = NULL,
-                             updated_ms = ?7
-                         WHERE id = ?8",
-                        params![
-                            next_harness,
-                            next_model,
-                            next_sub_model,
-                            next_status,
-                            next_err,
-                            next_attempts,
-                            now,
-                            agent_id
-                        ],
-                    )?;
-                } else {
-                    tx.execute(
-                        "UPDATE agents
-                         SET harness = ?1, model = ?2, sub_model = ?3, lifecycle_status = ?4,
-                             last_error = ?5, recovery_attempts = ?6, updated_ms = ?7
-                         WHERE id = ?8",
-                        params![
-                            next_harness,
-                            next_model,
-                            next_sub_model,
-                            next_status,
-                            next_err,
-                            next_attempts,
-                            now,
-                            agent_id
-                        ],
-                    )?;
-                }
-                if existing.project_name.is_some() {
-                    if let Some(ref h) = next_harness {
-                        tx.execute(
-                            "UPDATE project_members SET harness = ?1, model = ?2, sub_model = ?3 WHERE agent_id = ?4",
-                            params![h, next_model, next_sub_model, agent_id],
-                        )?;
-                    }
-                }
-                let updated = Self::query_agent(&tx, &agent_id)?
-                    .ok_or_else(|| Error::NotFound("agent_not_found".into()))?;
+                let switched = Self::switch_tx(&tx, agent_id, harness, model, sub_model)?;
                 tx.commit()?;
-                let mut events = Vec::new();
-                if let Some(proj) = updated.project_name.clone() {
-                    events.push(StoreEvent {
-                        project_name: proj,
-                        kind: "agent_switched".into(),
-                        agent_id: Some(agent_id),
-                        payload: json!({
-                            "harness": updated.harness,
-                            "model": updated.model,
-                            "sub_model": updated.sub_model,
-                            "was_degraded_or_failed": was_degraded_or_failed,
-                        }),
-                    });
-                }
-                Ok(ControlOutcome {
-                    value: json!({
-                        "agent": updated,
-                        "was_degraded_or_failed": was_degraded_or_failed,
-                    }),
-                    wake: None,
-                    events,
-                })
+                Ok(switched)
             }
             ControlCommand::SendHumanMessage {
                 project_name,
@@ -4540,6 +4400,167 @@ fn meeting_phase(db: &Connection, id: &str) -> Result<&'static str> {
         (false, true) => "exchange",
         (false, false) => "complete",
     })
+}
+
+impl Store {
+    fn switch_tx(
+        tx: &Connection,
+        agent_id: String,
+        harness: Option<String>,
+        model: Option<Option<String>>,
+        sub_model: Option<Option<String>>,
+    ) -> Result<ControlOutcome> {
+        validate_ai_agent_id(&agent_id)?;
+        if let Some(ref h) = harness {
+            if crate::orchestrator::HarnessKind::parse(h).is_err() {
+                return invalid("invalid_harness");
+            }
+        }
+        let now = now_ms();
+        let existing = Self::query_agent(tx, &agent_id)?
+            .ok_or_else(|| Error::NotFound("agent_not_found".into()))?;
+        let Some(ref proj_name) = existing.project_name else {
+            return conflict("agent_not_hired");
+        };
+        let proj = Self::query_project(tx, proj_name)?
+            .ok_or_else(|| Error::NotFound("project_not_found".into()))?;
+        if proj.status == "deleted" {
+            return conflict("project_deleted");
+        }
+        if proj.status == "aborted" {
+            return conflict("project_aborted");
+        }
+        let explicit = model.is_some()
+            || harness
+                .as_ref()
+                .is_some_and(|h| Some(h) != existing.harness.as_ref());
+        let next_harness = harness.or(existing.harness.clone());
+        let next_model = model.unwrap_or(existing.model.clone());
+        let next_sub_model = sub_model.unwrap_or(existing.sub_model.clone());
+        if let Some(h) = &next_harness {
+            work::roles::sync_switch(tx, &existing, h, next_model.clone(), explicit)?;
+        }
+        let was_degraded_or_failed =
+            matches!(existing.lifecycle_status.as_str(), "degraded" | "failed");
+        let was_stopped = existing.lifecycle_status == "stopped";
+        let next_status = if proj.status == "paused" {
+            if matches!(
+                existing.lifecycle_status.as_str(),
+                "degraded" | "failed" | "stopped" | "paused"
+            ) {
+                "paused".to_owned()
+            } else {
+                existing.lifecycle_status.clone()
+            }
+        } else if was_degraded_or_failed || was_stopped {
+            "idle".to_owned()
+        } else {
+            existing.lifecycle_status.clone()
+        };
+        let next_err = if was_degraded_or_failed {
+            None
+        } else {
+            existing.last_error.clone()
+        };
+        let next_attempts = if was_degraded_or_failed {
+            0
+        } else {
+            existing.recovery_attempts
+        };
+        tx.execute(
+            "UPDATE session_nonces SET revoked = 1 WHERE agent_id = ?1 AND revoked = 0",
+            [&agent_id],
+        )?;
+        if was_degraded_or_failed {
+            tx.execute(
+                "UPDATE agents
+                         SET harness = ?1, model = ?2, sub_model = ?3, lifecycle_status = ?4,
+                             last_error = ?5, recovery_attempts = ?6,
+                             recovery_snapshot_json = NULL,
+                             pid = NULL, subagent_pid = NULL, host_session_id = NULL,
+                             updated_ms = ?7
+                         WHERE id = ?8",
+                params![
+                    next_harness,
+                    next_model,
+                    next_sub_model,
+                    next_status,
+                    next_err,
+                    next_attempts,
+                    now,
+                    agent_id
+                ],
+            )?;
+        } else if was_stopped {
+            tx.execute(
+                "UPDATE agents
+                         SET harness = ?1, model = ?2, sub_model = ?3, lifecycle_status = ?4,
+                             last_error = ?5, recovery_attempts = ?6,
+                             pid = NULL, subagent_pid = NULL, host_session_id = NULL,
+                             updated_ms = ?7
+                         WHERE id = ?8",
+                params![
+                    next_harness,
+                    next_model,
+                    next_sub_model,
+                    next_status,
+                    next_err,
+                    next_attempts,
+                    now,
+                    agent_id
+                ],
+            )?;
+        } else {
+            tx.execute(
+                "UPDATE agents
+                         SET harness = ?1, model = ?2, sub_model = ?3, lifecycle_status = ?4,
+                             last_error = ?5, recovery_attempts = ?6, updated_ms = ?7
+                         WHERE id = ?8",
+                params![
+                    next_harness,
+                    next_model,
+                    next_sub_model,
+                    next_status,
+                    next_err,
+                    next_attempts,
+                    now,
+                    agent_id
+                ],
+            )?;
+        }
+        if existing.project_name.is_some() {
+            if let Some(ref h) = next_harness {
+                tx.execute(
+                            "UPDATE project_members SET harness = ?1, model = ?2, sub_model = ?3 WHERE agent_id = ?4",
+                            params![h, next_model, next_sub_model, agent_id],
+                        )?;
+            }
+        }
+        let updated = Self::query_agent(tx, &agent_id)?
+            .ok_or_else(|| Error::NotFound("agent_not_found".into()))?;
+        let mut events = Vec::new();
+        if let Some(proj) = updated.project_name.clone() {
+            events.push(StoreEvent {
+                project_name: proj,
+                kind: "agent_switched".into(),
+                agent_id: Some(agent_id),
+                payload: json!({
+                    "harness": updated.harness,
+                    "model": updated.model,
+                    "sub_model": updated.sub_model,
+                    "was_degraded_or_failed": was_degraded_or_failed,
+                }),
+            });
+        }
+        Ok(ControlOutcome {
+            value: json!({
+                "agent": updated,
+                "was_degraded_or_failed": was_degraded_or_failed,
+            }),
+            wake: None,
+            events,
+        })
+    }
 }
 
 #[cfg(test)]
