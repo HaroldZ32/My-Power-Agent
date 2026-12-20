@@ -1094,5 +1094,8 @@ fn directory_resolves_on_demand_leaders_and_members_once_across_projects() {
     assert_eq!(roles(&mut s), appointments);
 }
 
+#[path = "work_queue/cards.rs"]
+mod cards;
+
 #[path = "work_queue/availability.rs"]
 mod availability;

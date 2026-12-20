@@ -233,7 +233,7 @@ mpa init --snapshot-store my-app ~/projects/my-app --confirm <预览摘要>
 | PgUp / PgDn | 滚动长详情和回执 |
 | Ctrl+R / Ctrl+C | 刷新或重连 / 退出。浏览时也可按 R 刷新、L 切换语言、Q 退出 |
 
-打开即可输入，普通字母直接写进草稿。选 /chat 记录共享消息，选 /ask 请模型回答。先核对范围，再按 Y 确认。草稿与输入历史只保留在本次终端会话中。
+打开即可输入，普通字母直接写进草稿。选 /private 在本机记录，/chat 共享原话，/ask 请模型回答。输入「登录做到哪了？」查看[进度和行动预览](docs/secretary.zh-CN.md)。先核对范围，再按 Y 确认。草稿与输入历史只保留在本次终端会话中。
 
 完成[存储升级](docs/storage-preflight.zh-CN.md)后，可使用 0.2.1 新增的以下入口。
 

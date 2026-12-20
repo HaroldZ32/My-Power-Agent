@@ -5,6 +5,7 @@ use crate::secretary::{intent, Policy};
 use rusqlite::Transaction;
 mod continuity;
 pub(in crate::store::work) use continuity::message as meeting_message;
+mod cards;
 mod conversation;
 mod events;
 pub(super) mod followups;
@@ -257,6 +258,9 @@ impl Service {
         validate_request_id(request_id)?;
         field(input, "text")?;
         if let Some((saved, mut plan)) = lookup(tx, request_id)? {
+            if input["action"] == "preview" {
+                return conflict("request_id_conflict");
+            }
             check_request_match(&saved, input)?;
             if plan["status"] == "waiting" {
                 self.authorize(&plan)?;
@@ -313,6 +317,13 @@ impl Service {
             let b = Board::load(tx, &p)?;
             expected = b.version;
             if action == "query" {
+                if input["action"] == "preview" {
+                    return cards::progress(
+                        tx,
+                        &project,
+                        operation["target"].as_str().unwrap_or(""),
+                    );
+                }
                 let active = b
                     .orders
                     .iter()
@@ -664,6 +675,8 @@ impl Service {
                     "{project} 已办理工单 {id}。{}",
                     followups::summary(&plan["follow_up"])
                 ),
+                None if action == "automatic" && step["on"] == false =>
+                    format!("{project} 已暂停领取新任务。正在运行的任务继续收尾。"),
                 None if action == "automatic" => format!("{project} 已开启自动执行。"),
                 None => format!("{project} 已安排团队。"),
             });
@@ -713,6 +726,12 @@ impl Store {
                 // Read-only and ambiguous utterances consume their key too.
                 // A replay must never turn a clarification into a write.
                 if plan.get("operation_id").is_none() {
+                    if req.get("review_id").is_some()
+                        && (!plan["pending"].is_array()
+                            || cards::review(tx, req, &mut plan)?["status"] != "review")
+                    {
+                        return conflict("action_review_changed");
+                    }
                     if plan["status"] == "clarify" && plan["instance"].is_null() {
                         if let Some(p) = plan["project"].as_str() {
                             if Store::query_project(tx, p)?.is_some() {

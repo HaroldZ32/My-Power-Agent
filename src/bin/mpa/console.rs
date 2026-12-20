@@ -34,6 +34,7 @@ enum Tab {
 #[derive(Clone, Copy, PartialEq)]
 enum Op {
     Talk(Action),
+    Preview,
     Add,
     Open(usize),
     Practice,
@@ -64,6 +65,7 @@ impl Op {
     fn label(self) -> &'static str {
         match self {
             Self::Talk(action) => action.label(),
+            Self::Preview => tr("Review action", "核对操作"),
             Self::Refresh => tr("Refresh", "刷新"),
             Self::Add => tr("Add project", "添加项目"),
             Self::Open(_) => tr("Open project", "打开项目"),
@@ -319,6 +321,7 @@ impl App {
                 return Some((op, String::new()))
             }
             Op::Talk(Action::Projects) => self.choose_project(),
+            Op::Preview => return Some((op, "status".into())),
             Op::Talk(Action::Inspect) => {
                 if let Some(source) = self.selected_source() {
                     self.dialog = Some(Dialog::Notice(format!("{source:#}")));
@@ -401,6 +404,10 @@ impl App {
                 (Dialog::Pick(ops, i), Enter) => return self.begin(ops[*i]),
                 (Dialog::Write(op, editor), Enter) if !editor.text.trim().is_empty() => {
                     let value = editor.text.trim().to_owned();
+                    if *op == Op::Talk(Action::Write) && self.data["cards_supported"] == true {
+                        self.composer.draft.editor = std::mem::take(editor);
+                        return Some((Op::Preview, value));
+                    }
                     let confirm = match *op {
                         Op::Talk(action) => action.confirm_input(),
                         _ => {
@@ -524,6 +531,7 @@ impl App {
         let board = &mut self.data["board"].clone();
         match op {
             Op::Models => return self.model_action(&client, &value).await,
+            Op::Preview => return self.preview_message(&client, value).await,
             Op::Talk(action) => return self.talk_action(&client, action, value, terminal).await,
             Op::Open(i) => {
                 return self

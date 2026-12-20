@@ -8,6 +8,19 @@ enum DeviceRequest {
     Capabilities {
         project: Option<String>,
     },
+    Progress {
+        project: String,
+    },
+    Private {
+        project: String,
+        request_id: String,
+        text: String,
+    },
+    Preview {
+        project: String,
+        request_id: String,
+        text: String,
+    },
     Pair {
         project: String,
         label: String,
@@ -96,7 +109,15 @@ fn normalize(mut input: Value) -> Result<Value, ControlError> {
     }
     if matches!(
         action.as_str(),
-        "capabilities" | "pair" | "unpair" | "devices" | "delivery_preview" | "delivery_decide"
+        "capabilities"
+            | "pair"
+            | "unpair"
+            | "devices"
+            | "preview"
+            | "progress"
+            | "private"
+            | "delivery_preview"
+            | "delivery_decide"
     ) {
         let typed: DeviceRequest = serde_json::from_value(input).map_err(|_| error())?;
         return Ok(json!(typed));
@@ -160,9 +181,22 @@ impl ControlPlaneHandle {
         let expected = input
             .as_object_mut()
             .and_then(|v| v.remove("expected_instance"));
+        let review = if input["action"] == "send" {
+            input.as_object_mut().and_then(|m| m.remove("review_id"))
+        } else {
+            None
+        };
         let mut req = normalize(input)?;
+        if let Some(review) = review {
+            if !review.is_string() || req["use_host"] == true || req["reply_to"].is_number() {
+                return Err(invalid("invalid_action_review"));
+            }
+            req["review_id"] = review;
+        }
         if let Some(version) = policy {
-            if !version.is_u64() || !matches!(req["action"].as_str(), Some("send" | "chat")) {
+            if !version.is_u64()
+                || !matches!(req["action"].as_str(), Some("send" | "chat" | "preview"))
+            {
                 return Err(invalid("invalid_policy_version"));
             }
             req["expected_policy_version"] = version;

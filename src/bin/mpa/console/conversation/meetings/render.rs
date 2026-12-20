@@ -343,6 +343,16 @@ impl App {
 
     pub(in crate::console::conversation) fn meeting_order_rows(&self) -> Vec<Row> {
         let mut rows = self.legacy_rows(Tab::Tasks);
+        for row in &mut rows {
+            if let Some(v) = items(&self.data["progress"]["cards"])
+                .iter()
+                .find(|v| v["id"] == row.id)
+            {
+                let status = crate::console::conversation::cards::progress(v);
+                row.detail = format!("{status}\n\n{}", row.detail);
+                row.subtitle = status.lines().next().unwrap_or_default().into();
+            }
+        }
         if self.room.meetings.read {
             for row in &mut rows {
                 let Some(o) = items(&self.data["board"]["orders"])
