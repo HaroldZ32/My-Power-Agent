@@ -394,3 +394,39 @@ fn manual_fulfillment_invalidates_a_late_response_without_refunding_its_call() {
     assert_eq!(audit["history"][0]["state"], "exhausted");
     assert!(take(&mut s).is_null());
 }
+
+#[test]
+fn a_leader_transfer_closes_the_approved_term_even_if_the_original_leader_returns() {
+    for stage in ["new", "pending", "claimed"] {
+        let (_f, mut s, q, plan) = configure();
+        enable(&mut s, &q, plan);
+        if stage != "new" {
+            request(&mut s, &q, "tester", 1);
+        }
+        let charged = (stage == "claimed").then(|| take(&mut s));
+        // No ledger read, dispatch or other request between transfers.
+        write(&mut s, "demo", json!({"action":"leader","agent":"2"}));
+        write(&mut s, "demo", json!({"action":"leader","agent":"1"}));
+        let audit = ledger(&mut s, &q);
+        assert!(audit["active"].is_null());
+        assert_eq!(audit["history"][0]["state"], "leader_changed");
+        assert_eq!(
+            audit["history"][0]["calls_used"],
+            usize::from(charged.is_some())
+        );
+        if let Some(ticket) = charged {
+            assert_eq!(finish(&mut s, &ticket, answer())["state"], "manual");
+        }
+        if stage != "new" {
+            assert_eq!(audit["decisions"][0]["state"], "manual");
+            assert_eq!(audit["decisions"][0]["reason"], "leader_changed");
+        } else {
+            request(&mut s, &q, "tester", 1);
+        }
+        assert!(take(&mut s).is_null());
+        assert_eq!(
+            staff(&mut s, q).unwrap()["team"].as_array().unwrap().len(),
+            2
+        );
+    }
+}

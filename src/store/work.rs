@@ -1447,10 +1447,12 @@ impl Store {
             return conflict("circular_wait");
         }
         if matches!(action, "leave" | "leader") {
+            let uid = knowledge::uid(&tx, project)?;
+            secretary::reconcile_delegation(&tx, &uid, &b)?;
             delivery::invalidate(&tx, &p, Some(&b))?;
             tx.execute(
                 "DELETE FROM kb_seen WHERE uid=? AND owner=?",
-                params![knowledge::uid(&tx, project)?, field(req, "agent")?],
+                params![uid, field(req, "agent")?],
             )?;
         }
         b.version += 1;
