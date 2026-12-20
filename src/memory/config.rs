@@ -361,6 +361,8 @@ pub struct MaskedEmbeddingConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct MaskedMemoryConfig {
+    #[serde(default)]
+    pub capabilities: Vec<String>,
     pub storage: MaskedStorageConfig,
     pub llm: MaskedLlmConfig,
     pub embedding: MaskedEmbeddingConfig,
@@ -399,8 +401,20 @@ pub struct EmbeddingConfigUpdate {
     pub clear_api_key: bool,
     pub model: Option<String>,
     pub space_revision: Option<u32>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "optional_dimensions"
+    )]
     pub dimensions: Option<Option<usize>>,
     pub timeout_ms: Option<u64>,
+}
+
+// Absence leaves the current dimension alone. An explicit null requests automatic detection.
+fn optional_dimensions<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<Option<usize>>, D::Error> {
+    Option::<usize>::deserialize(d).map(Some)
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -493,6 +507,7 @@ impl MemoryConfig {
     pub fn masked(&self, cli_override: Option<&Path>) -> MaskedMemoryConfig {
         let (resolved, overridden) = self.resolve_data_dir(cli_override);
         MaskedMemoryConfig {
+            capabilities: vec!["model_discovery".into(), "single_model_probe".into()],
             storage: MaskedStorageConfig {
                 data_dir: self.storage.data_dir.clone(),
                 resolved_data_dir: resolved.display().to_string(),
@@ -533,6 +548,13 @@ impl MemoryConfig {
     }
 
     pub fn apply_update(&self, update: &ConfigUpdateRequest) -> Result<Self, String> {
+        let next = self.overlay(update);
+        next.validate()?;
+        Ok(next)
+    }
+
+    // Each probe validates its selected target after overlaying the unsaved draft.
+    pub(super) fn overlay(&self, update: &ConfigUpdateRequest) -> Self {
         let mut next = self.clone();
         if let Some(storage) = &update.storage {
             if let Some(dir) = &storage.data_dir {
@@ -661,8 +683,7 @@ impl MemoryConfig {
                 next.consolidation.scheduler_interval_secs = v;
             }
         }
-        next.validate()?;
-        Ok(next)
+        next
     }
 
     pub fn validate(&self) -> Result<(), String> {
@@ -674,49 +695,9 @@ impl MemoryConfig {
                 );
             }
         }
-        validate_url("llm.base_url", &self.llm.base_url, self.llm.enabled)?;
-        if self.llm.enabled && self.llm.model.trim().is_empty() {
-            return Err("llm.model must not be empty when llm is enabled".into());
-        }
-        if !(0.0..=2.0).contains(&self.llm.temperature) || !self.llm.temperature.is_finite() {
-            return Err("llm.temperature must be between 0.0 and 2.0".into());
-        }
-        if !(64..=65_536).contains(&self.llm.max_tokens) {
-            return Err("llm.max_tokens must be between 64 and 65536".into());
-        }
-        if !(1_000..=300_000).contains(&self.llm.timeout_ms) {
-            return Err("llm.timeout_ms must be between 1000 and 300000".into());
-        }
-
-        validate_url(
-            "embedding.base_url",
-            &self.embedding.base_url,
-            self.embedding.enabled,
-        )?;
-        if self.embedding.enabled && self.embedding.model.trim().is_empty() {
-            return Err("embedding.model must not be empty when embedding is enabled".into());
-        }
-        if let Some(dim) = self.embedding.dimensions {
-            if !(1..=16_384).contains(&dim) {
-                return Err("embedding.dimensions must be between 1 and 16384".into());
-            }
-        }
-        if !(1_000..=300_000).contains(&self.embedding.timeout_ms) {
-            return Err("embedding.timeout_ms must be between 1000 and 300000".into());
-        }
-
-        validate_url(
-            "rerank.base_url",
-            &self.rerank.base_url,
-            self.rerank.enabled,
-        )?;
-        if self.rerank.enabled && self.rerank.model.trim().is_empty() {
-            return Err("rerank.model must not be empty when enabled".into());
-        }
-        if !(100..=30_000).contains(&self.rerank.timeout_ms) {
-            return Err("rerank.timeout_ms must be between 100 and 30000".into());
-        }
-
+        self.validate_llm(self.llm.enabled)?;
+        self.validate_embedding(self.embedding.enabled)?;
+        self.validate_rerank(self.rerank.enabled)?;
         if !(25..=3000).contains(&self.consolidation.recall_timeout_ms) {
             return Err("recall_timeout_ms must be in 25..=3000".into());
         }
@@ -761,6 +742,54 @@ impl MemoryConfig {
         }
         if !(5..=86_400).contains(&self.consolidation.scheduler_interval_secs) {
             return Err("consolidation.scheduler_interval_secs must be between 5 and 86400".into());
+        }
+        Ok(())
+    }
+
+    pub(super) fn validate_llm(&self, require_model: bool) -> Result<(), String> {
+        validate_url("llm.base_url", &self.llm.base_url, require_model)?;
+        if require_model && self.llm.model.trim().is_empty() {
+            return Err("llm.model must not be empty when llm is enabled".into());
+        }
+        if !(0.0..=2.0).contains(&self.llm.temperature) || !self.llm.temperature.is_finite() {
+            return Err("llm.temperature must be between 0.0 and 2.0".into());
+        }
+        if !(64..=65_536).contains(&self.llm.max_tokens) {
+            return Err("llm.max_tokens must be between 64 and 65536".into());
+        }
+        if !(1_000..=300_000).contains(&self.llm.timeout_ms) {
+            return Err("llm.timeout_ms must be between 1000 and 300000".into());
+        }
+        Ok(())
+    }
+
+    pub(super) fn validate_embedding(&self, require_model: bool) -> Result<(), String> {
+        validate_url(
+            "embedding.base_url",
+            &self.embedding.base_url,
+            require_model,
+        )?;
+        if require_model && self.embedding.model.trim().is_empty() {
+            return Err("embedding.model must not be empty when embedding is enabled".into());
+        }
+        if let Some(dim) = self.embedding.dimensions {
+            if !(1..=16_384).contains(&dim) {
+                return Err("embedding.dimensions must be between 1 and 16384".into());
+            }
+        }
+        if !(1_000..=300_000).contains(&self.embedding.timeout_ms) {
+            return Err("embedding.timeout_ms must be between 1000 and 300000".into());
+        }
+        Ok(())
+    }
+
+    pub(super) fn validate_rerank(&self, require_model: bool) -> Result<(), String> {
+        validate_url("rerank.base_url", &self.rerank.base_url, require_model)?;
+        if require_model && self.rerank.model.trim().is_empty() {
+            return Err("rerank.model must not be empty when enabled".into());
+        }
+        if !(100..=30_000).contains(&self.rerank.timeout_ms) {
+            return Err("rerank.timeout_ms must be between 100 and 30000".into());
         }
         Ok(())
     }
