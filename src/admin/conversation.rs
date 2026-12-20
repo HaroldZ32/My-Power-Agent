@@ -20,6 +20,7 @@ pub(super) async fn request(
 pub(super) struct StreamParams {
     project: Option<String>,
     after: Option<u64>,
+    meeting_updates: Option<bool>,
 }
 
 struct ConversationStream {
@@ -33,6 +34,7 @@ struct ConversationStream {
     cursor: u64,
     pending: VecDeque<Value>,
     reload: bool,
+    meeting_updates: bool,
 }
 
 impl ConversationStream {
@@ -62,6 +64,26 @@ impl ConversationStream {
             .is_ok_and(|c| c["instance"].as_str() == self.uid.as_deref())
     }
 
+    // This is an invalidation only. It carries no meeting material or
+    // message id, and the receiver re-reads the authorized projection.
+    async fn invalidate(&mut self) -> Option<Event> {
+        if !self.valid().await {
+            return None;
+        }
+        let e = ProjectEvent {
+            seq: self.cursor,
+            timestamp_ms: crate::orchestrator::now_ms(),
+            project_name: self.project.clone()?,
+            agent_id: None,
+            kind: "meeting_update".into(),
+            payload: json!({}),
+        };
+        Some(
+            Event::default()
+                .event("meeting_update")
+                .data(serde_json::to_string(&e).ok()?),
+        )
+    }
     async fn next(&mut self) -> Option<Event> {
         loop {
             if self.shutdown.as_ref().is_some_and(|rx| *rx.borrow()) {
@@ -121,9 +143,13 @@ impl ConversationStream {
                         if !self.valid().await{return None;}
                     }
                     Ok(e) if matches!(e.kind.as_str(),"secretary_changed"|"secretary_notifications")=>self.reload=true,
-                    Ok(e) if e.kind=="work_changed" && self.project.as_ref().is_none_or(|p|p==&e.project_name)=>self.reload=true,
+                    Ok(e) if e.kind=="work_changed" && self.project.as_ref().is_none_or(|p|p==&e.project_name)=>{
+                        self.reload=true;
+                        if self.meeting_updates{return self.invalidate().await}
+                    }
                     Ok(_)=>{},
                     Err(broadcast::error::RecvError::Lagged(_))=>{
+                        if self.meeting_updates{self.reload=true;return self.invalidate().await}
                         if !self.valid().await{return None;}
                         self.reload=true;
                     }
@@ -159,7 +185,16 @@ pub(super) async fn events(
             token.as_deref(),
         )
         .await?;
+    let meeting_updates = params.meeting_updates.unwrap_or_default();
+    if meeting_updates
+        && !caps["capabilities"]
+            .as_array()
+            .is_some_and(|v| v.iter().any(|name| name == "meetings.events.v1"))
+    {
+        return Err(ControlError::Invalid("conversation_action_denied".into()).into());
+    }
     let mut state = ConversationStream {
+        meeting_updates,
         cp,
         rx,
         device: token,

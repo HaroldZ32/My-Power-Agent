@@ -160,6 +160,7 @@ enum Dialog {
     Pick(Vec<Op>, usize),
     Write(Op, Editor),
     Targets(conversation::TargetForm),
+    Meeting(conversation::MeetingForm),
     Confirm(Op, String),
     Notice(String),
 }
@@ -302,6 +303,10 @@ impl App {
 
     fn begin(&mut self, op: Op) -> Option<(Op, String)> {
         match op {
+            Op::Talk(Action::Meeting(m)) if m.form() => self.begin_meeting_form(m),
+            Op::Talk(Action::Meeting(m)) if m.read_only() && m.prompt().is_none() => {
+                return Some((op, String::new()))
+            }
             Op::Talk(Action::Projects) => self.choose_project(),
             Op::Talk(Action::Inspect) => {
                 if let Some(source) = self.selected_source() {
@@ -397,6 +402,11 @@ impl App {
                     }
                 }
                 (Dialog::Write(_, editor), code) => editor.edit(code),
+                (Dialog::Meeting(form), code) => {
+                    if let Some((action, proposal)) = form.key(code) {
+                        return self.review_meeting_form(action, proposal);
+                    }
+                }
                 (Dialog::Targets(form), code) => {
                     if let Some(request) = form.key(code) {
                         self.room.targets = Some(request);
@@ -682,6 +692,7 @@ async fn session(app: &mut App) -> io::Result<()> {
                 match &mut app.dialog {
                     Some(Dialog::Write(_, editor)) => editor.insert(&s),
                     Some(Dialog::Targets(form)) => form.paste(&s),
+                    Some(Dialog::Meeting(form)) => form.paste(&s),
                     _ => {}
                 }
                 None

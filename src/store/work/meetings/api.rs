@@ -37,7 +37,7 @@ fn number(r: &Value, key: &str) -> Result<Option<i64>> {
         .transpose()
 }
 
-fn list(db: &Connection, uid: &str, r: &Value) -> Result<Value> {
+fn list(db: &Connection, uid: &str, r: &Value, b: &Board, p: &ProjectRecord) -> Result<Value> {
     let filter = |key| r.get(key).map(|_| field(r, key)).transpose();
     let mut st=db.prepare("SELECT m.rowid,m.body FROM requirement_meetings m WHERE uid=?1 AND rowid>?2
         AND (?3 IS NULL OR goal=?3) AND (?4 IS NULL OR created_ms>=?4)
@@ -59,14 +59,20 @@ fn list(db: &Connection, uid: &str, r: &Value) -> Result<Value> {
     ])?;
     while let Some(row) = rows.next()? {
         after = row.get(0)?;
-        items.push(decode::<Meeting>(row.get(1)?)?.card());
+        items.push(decode::<Meeting>(row.get(1)?)?.status_card(b, p));
     }
     Ok(json!({"items":items,"after":after,"instance":uid}))
 }
 
 impl Meeting {
-    fn detail(&self, db: &Connection, b: &Board) -> Result<Value> {
+    fn status_card(&self, b: &Board, p: &ProjectRecord) -> Value {
         let mut row = self.card();
+        row["automatic"] = json!(b.automatic);
+        row["project_status"] = json!(p.status);
+        row
+    }
+    fn detail(&self, db: &Connection, b: &Board, p: &ProjectRecord) -> Result<Value> {
+        let mut row = self.status_card(b, p);
         row["cells"] = json!(self.cells);
         row["targets"] = json!(self.targets);
         row["draft"] = json!(self.draft);
@@ -261,8 +267,8 @@ pub(in crate::store::work) fn request(
     let op = field(r, "action")?;
     let meeting = || Meeting::load(tx, &uid, field(r, "meeting_id")?);
     let data = match op {
-        "meeting.list" => Some(list(tx, &uid, r)?),
-        "meeting.get" => Some(meeting()?.detail(tx, b)?),
+        "meeting.list" => Some(list(tx, &uid, r, b, p)?),
+        "meeting.get" => Some(meeting()?.detail(tx, b, p)?),
         "meeting.events" => Some(meeting()?.events(tx, r)?),
         "meeting.minutes" => Some(meeting()?.minutes(tx, r)?),
         "meeting.policy.get" => Some(json!({"policy":Policy::get(tx,&uid)?,"version":b.version})),

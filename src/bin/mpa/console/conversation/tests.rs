@@ -770,3 +770,189 @@ fn integrated_goal_shows_the_approved_version_after_the_project_moves_on() {
     }
     assert!(!row.detail.contains("v6"));
 }
+
+fn discussion() -> App {
+    let mut app = room();
+    app.data["board"]["orders"] = json!([
+        {"id":"WO-login","owner":"41","outcome":"Login","state":"QUEUED"},
+        {"id":"WO-note","parent":"WO-login","outcome":"Instructions","state":"QUEUED"}]);
+    app.room.meetings = meetings::Meetings {
+        read: true,
+        speak: true,
+        decide: true,
+        manage: true,
+        cards: vec![json!({
+        "meeting_id":"RM-sample","instance":"u-1","project":"demo","revision":14,"topic":"跨设备登录",
+        "goal":"WO-login","phase":"WAITING_USER","next":"decision","participants":3,"ready":3,"opinions":3,"round":1,"draft_ready":true,
+        "question":{"text":"锁定多久？","impact":"重试测试","options":["十分钟","三十分钟"],"question_id":"Q-period","revision":2,
+        "required":true,"invitation":50}})],
+        ..Default::default()
+    };
+    app.room.messages.push(json!({"message_id":50,"kind":"meeting","matter_id":"RM-sample",
+        "project":"demo","instance":"u-1","body":{"event":"invitation","meeting_id":"RM-sample","data":{"question":{"revision":1,"text":"旧题"}}}}));
+    app.room.matters.push(json!({"matter_id":"RM-sample","instance":"u-1","project":"demo","goal":"锁定多久？","revision":2}));
+    app.reset();
+    app.jump(Section::Meetings);
+    app
+}
+
+#[test]
+fn meeting_actions_answer_only_the_current_question_and_do_not_edit_ordinary_matters() {
+    let mut app = discussion();
+    let choose = Op::Talk(Action::Meeting(Meet::Choose(1)));
+    assert!(app.rows[app.selected].ops.contains(&choose));
+    assert!(app.pick_label(choose).contains("三十分钟"));
+    assert!(app.rows[app.selected].detail.contains("3/3"));
+    app.begin(choose);
+    assert!(key(&mut app, Enter).is_none());
+    assert!(matches!(key(&mut app,Char('y')),Some((op,_)) if op==choose));
+    assert_eq!(
+        app.meeting_request(Meet::Choose(1), "ignored").unwrap(),
+        json!({"action":"meeting.decide",
+        "meeting_id":"RM-sample","project":"demo","expected_instance":"u-1","question_id":"Q-period","revision":2,"choice":"B"})
+    );
+    let clarify = app
+        .meeting_request(Meet::Speak("clarify"), "Whose account?")
+        .unwrap();
+    assert_eq!(clarify["action"], "meeting.speak");
+    assert_eq!(clarify["kind"], "clarify");
+    assert_eq!(
+        app.meeting_request(Meet::Version, "1").unwrap()["revision"],
+        1
+    );
+    assert!(app.meeting_request(Meet::Version, "0").is_err());
+    for id in ["message:50", "matter:RM-sample"] {
+        let row = app.rows.iter().find(|r| r.id == id).unwrap();
+        assert!(row.ops.iter().all(|op| matches!(
+            op,
+            Op::Talk(Action::Meeting(Meet::Locate) | Action::Inspect)
+        )));
+    }
+    app.room.meetings.cards[0]["question"]["decision"] =
+        json!({"selection":"十分钟","message_id":56});
+    app.reset();
+    app.jump(Section::Meetings);
+    assert!(app.meeting_request(Meet::Choose(1), "").is_err());
+    assert!(!app.rows[app.selected].ops.contains(&choose));
+    assert!(app.rows[app.selected].detail.contains("#56"));
+    app.data["board"]["instance"] = json!("replacement");
+    assert!(app.meeting_request(Meet::Speak("comment"), "hi").is_err());
+}
+
+#[test]
+fn pairing_separates_meeting_speech_and_decision_and_fails_closed_without_capabilities() {
+    let mut app = room();
+    assert!(app
+        .make_request(Action::Pair(Access::MeetingFull), "demo")
+        .is_err());
+    let mut app = discussion();
+    for (access, speak, decide) in [
+        (Access::MeetingRead, false, false),
+        (Access::MeetingSpeak, true, false),
+        (Access::MeetingDecide, false, true),
+        (Access::MeetingFull, true, true),
+    ] {
+        let req = app.make_request(Action::Pair(access), "demo").unwrap();
+        let allowed = items(&req["permissions"]);
+        assert!(allowed.contains(&json!("meeting_read")));
+        assert_eq!(allowed.contains(&json!("meeting_speak")), speak);
+        assert_eq!(allowed.contains(&json!("meeting_decide")), decide);
+        assert!(!allowed.contains(&json!("confirm")));
+        app.room.meetings.manage = false;
+        app.room.meetings.speak = speak;
+        app.room.meetings.decide = decide;
+        app.reset();
+        app.jump(Section::Meetings);
+        assert_eq!(app.meeting_request(Meet::Choose(0), "").is_ok(), decide);
+        assert_eq!(
+            app.meeting_request(Meet::Speak("comment"), "hello").is_ok(),
+            speak
+        );
+        assert!(app.meeting_request(Meet::Cancel, "").is_err());
+        app.room.meetings.speak = true;
+        app.room.meetings.decide = true;
+    }
+}
+
+#[test]
+fn meeting_form_reviews_one_goal_with_the_explicit_subset_and_cancels_without_writing() {
+    let mut app = discussion();
+    let start = Op::Talk(Action::Meeting(Meet::Start));
+    assert!(!app
+        .rows
+        .iter()
+        .find(|row| row.id == "WO-note")
+        .unwrap()
+        .ops
+        .contains(&start));
+    app.selected = app
+        .rows
+        .iter()
+        .position(|row| row.id == "WO-login")
+        .unwrap();
+    assert!(app.rows[app.selected].ops.contains(&start));
+    app.begin(start);
+    assert!(key(&mut app, Enter).is_none());
+    for input in [
+        "跨设备登录",
+        "锁定多久？",
+        "验收时间",
+        "十分钟 | 三十分钟",
+        "WO-note",
+        "41，42",
+        "技术",
+    ] {
+        let Some(Dialog::Meeting(f)) = &mut app.dialog else {
+            panic!("missing meeting form")
+        };
+        f.paste(input);
+        for (w, h) in [(28, 10), (40, 14), (84, 26)] {
+            Terminal::new(TestBackend::new(w, h))
+                .unwrap()
+                .draw(|frame| app.draw(frame))
+                .unwrap();
+        }
+        let op = key(&mut app, Enter);
+        if input == "技术" {
+            assert!(matches!(
+                op,
+                Some((Op::Talk(Action::Meeting(Meet::Preview)), _))
+            ))
+        } else {
+            assert!(op.is_none());
+        }
+    }
+    let q = app.meeting_request(Meet::Preview, "").unwrap();
+    assert_eq!(
+        q,
+        json!({"action":"meeting.preview","expected_instance":"u-1","goal":"WO-login",
+        "topic":"跨设备登录","question":"锁定多久？","impact":"验收时间","options":["十分钟","三十分钟"],
+        "affected":["WO-note"],"participants":["41","42"],"kind":"technical"})
+    );
+    assert!(app.meeting_request(Meet::Open, "").is_err());
+    app.begin(start);
+    key(&mut app, Esc);
+    assert!(app.room.meetings.proposal.is_none());
+    assert!(app.meeting_request(Meet::Preview, "").is_err());
+}
+
+#[test]
+fn meeting_retries_only_the_selected_participant_and_displays_project_pauses() {
+    let mut app = discussion();
+    let m = &mut app.room.meetings.cards[0];
+    m["phase"] = json!("EXCHANGE");
+    m["next"] = json!("retry_takeover_or_cancel");
+    m["project_status"] = json!("paused");
+    m["failures"] = json!([{"agent":"42","run":"r1"},{"agent":"43","run":"r2"}]);
+    app.reset();
+    app.jump(Section::Meetings);
+    let action = Meet::Retry(Some(1));
+    let row = &app.rows[app.selected];
+    assert!(row.ops.contains(&Op::Talk(Action::Meeting(action))));
+    assert!(row.detail.contains(tr("Project paused", "项目已暂停")));
+    assert!(app.meeting_label(action).contains("#43"));
+    let r = app.meeting_request(action, "").unwrap();
+    assert_eq!(r["run"], "r2");
+    assert_eq!(r["meeting_revision"], 14);
+    assert!(app.meeting_request(Meet::Retry(Some(2)), "").is_err());
+}

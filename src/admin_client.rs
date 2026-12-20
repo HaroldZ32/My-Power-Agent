@@ -917,6 +917,18 @@ impl AdminClient {
             .await
     }
 
+    pub async fn subscribe_meeting_updates(
+        &self,
+        project: &str,
+        after: u64,
+    ) -> Result<ProjectEventStream, String> {
+        self.event_stream(format!(
+            "/api/v1/conversation/events?after={after}&project={}&meeting_updates=true",
+            url_encode(project)
+        ))
+        .await
+    }
+
     pub async fn subscribe_conversation(
         &self,
         project: Option<&str>,
