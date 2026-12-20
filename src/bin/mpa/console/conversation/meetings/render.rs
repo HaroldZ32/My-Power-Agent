@@ -201,13 +201,22 @@ pub(super) fn card(m: &Value) -> String {
         );
         if m["project_status"] == "paused" {
             let _ = writeln!(out, "{}", tr("Project paused", "项目已暂停"));
+        } else if m["goal_execution"] == true {
+            let _ = writeln!(
+                out,
+                "{}",
+                tr(
+                    "Meeting covered by the current goal grant",
+                    "当前单目标授权包含本会"
+                )
+            );
         } else if m["automatic"] == false {
             let _ = writeln!(
                 out,
                 "{}",
                 tr(
-                    "Manual queue · enable auto-run to proceed",
-                    "手动队列 · 开启自动执行后继续"
+                    "Manual queue · review execution permissions",
+                    "手动队列 · 请核对执行授权"
                 )
             );
         }

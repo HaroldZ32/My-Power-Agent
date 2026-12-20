@@ -64,6 +64,13 @@ fn rotate(db: &Connection, new: &Agents) -> Result<usize> {
         UPDATE human_questions SET status='cancelled' WHERE kind IN ('git_merge','git_push') AND status='pending';
         UPDATE director_manager SET epoch=epoch+1,agent=NULL,policy='{}';
         UPDATE secretary_service SET version=version+1,policy='{}',bindings='{}';")?;
+    // Retain the grant ledger for audit. A transferred backup must not
+    // replay the former machine's authority or remaining model budget.
+    db.execute(
+        "UPDATE goal_grants SET state='transferred',
+        body=json_set(body,'$.state','transferred','$.closed_ms',?) WHERE state='active'",
+        [now_ms()],
+    )?;
     db.execute("UPDATE git_operations SET state='revoked',revoked_ms=? WHERE state IN ('pending','approved')",[now_ms()])?;
     Ok(Store::fence_deliveries(db)?)
 }

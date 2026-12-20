@@ -84,14 +84,15 @@ fn list(db: &Connection, uid: &str, r: &Value, b: &Board, p: &ProjectRecord) -> 
         search
     ])?;
     let mut status = None;
+    let gate = grants::Gate::load(db, &p.name, b)?;
     while let Some(row) = rows.next()? {
         after = row.get(0)?;
         let meeting = decode::<Meeting>(row.get(1)?)?;
-        let mut card = meeting.status_card(b, p);
+        let mut card = meeting.status_card(b, p, &gate);
         if meeting.terminal() {
             let activity = match &status {
                 Some(v) => v,
-                None => status.insert(receipt::Status::load(db, &p.name)?),
+                None => status.insert(receipt::Status::load(db, &p.name, b)?),
             };
             card["return_receipt"] = meeting.receipt(db, b, p, activity, true)?;
         }
@@ -104,7 +105,7 @@ fn list(db: &Connection, uid: &str, r: &Value, b: &Board, p: &ProjectRecord) -> 
 }
 
 impl Meeting {
-    fn status_card(&self, b: &Board, p: &ProjectRecord) -> Value {
+    fn status_card(&self, b: &Board, p: &ProjectRecord, gate: &grants::Gate) -> Value {
         let mut row = self.card();
         row["affected"] = json!(self.targets.keys().collect::<Vec<_>>());
         row["goal_outcome"] = self
@@ -118,11 +119,13 @@ impl Meeting {
             .map(|c| json!({"agent":c.agent,"role":c.role}))
             .collect();
         row["automatic"] = json!(b.automatic);
+        row["goal_execution"] =
+            json!(!b.automatic && gate.meeting(b, &self.goal, self.targets.keys()));
         row["project_status"] = json!(p.status);
         row
     }
     fn detail(&self, db: &Connection, b: &Board, p: &ProjectRecord) -> Result<Value> {
-        let mut row = self.status_card(b, p);
+        let mut row = self.status_card(b, p, &grants::Gate::load(db, &p.name, b)?);
         row["cells"] = json!(self.cells);
         row["targets"] = json!(self.targets);
         row["return_receipt"] = self.return_receipt(db, b, p)?;

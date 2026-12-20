@@ -1120,3 +1120,34 @@ fn return_receipt_reloads_archive_and_separates_release_eligibility_and_real_pro
     );
     assert!(board(&mut s)["orders"][0]["decisions"][0]["return_receipt"].is_null());
 }
+
+#[test]
+fn goal_grants_apply_to_only_opted_in_meetings_and_share_the_call_limit() {
+    use super::grants::{allow, latest};
+    let (_f, mut s, mut spec) = setup(2);
+    write(&mut s, "a", json!({"action":"automatic","on":false}));
+    let target = spec["goal"].clone();
+    let other = write(&mut s, "a", goal())["id"].clone();
+    spec["goal"] = other;
+    let unrelated = open(&mut s, &spec);
+    spec["goal"] = target.clone();
+    let related = open(&mut s, &spec);
+    let g = allow(&mut s, &target, 5, "scope", false);
+    assert!(internal(&mut s, W::Next).is_null());
+    assert_eq!(latest(&mut s)["remaining"], 5);
+    user(
+        &mut s,
+        "a",
+        json!({"action":"grant.stop","grant_id":g["grant_id"],"request_id":"more","expected_instance":g["instance"]}),
+    );
+    let g = allow(&mut s, &target, 1, "scope", true);
+    let job = step(&mut s, "ready");
+    assert_eq!(job["grant_id"], g["grant_id"]);
+    assert!(internal(&mut s, W::Next).is_null());
+    complete(&mut s, &job, json!({"action":"ready"}));
+    assert_eq!(latest(&mut s)["state"], "exhausted");
+    assert!(internal(&mut s, W::Next).is_null());
+    assert_eq!(get(&mut s, &unrelated)["calls"], 0);
+    assert_eq!(get(&mut s, &related)["calls"], 1);
+    assert_eq!(board(&mut s)["automatic"], false);
+}
