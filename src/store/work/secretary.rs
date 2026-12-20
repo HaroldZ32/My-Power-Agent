@@ -4,6 +4,7 @@ use super::*;
 use crate::secretary::{intent, Policy};
 use rusqlite::Transaction;
 mod continuity;
+pub(in crate::store::work) use continuity::message as meeting_message;
 mod conversation;
 mod events;
 pub(super) mod followups;
@@ -316,8 +317,10 @@ impl Service {
                     .iter()
                     .filter(|o| !matches!(o.state.as_str(), "CANCELLED" | "ACCEPTED"))
                     .count();
+                let mut board = b.user_view(tx, &p)?;
+                meetings::hide(board.as_object_mut().unwrap());
                 return Ok(
-                    json!({"status":"done","project":project,"instance":uid,"board":b.user_view(tx,&p)?,
+                    json!({"status":"done","project":project,"instance":uid,"board":board,
                     "summary":format!("{project} 共 {} 张工单，{active} 张尚未结束。",b.orders.len())}),
                 );
             }

@@ -744,6 +744,9 @@ export async function resolveHookContext(input = {}, options = {}) {
     };
   }
 
+  if (stateCheck.state?.meeting === true || env?.MPA_PROJECT_ROLE === "meeting") {
+    return { mode: "meeting", subagentRole: null, agyHome, error: null };
+  }
   const nonce = String(env?.MPA_SESSION_NONCE ?? "").trim();
   if (nonce) {
     const agentId = env?.AGENT_CHANNEL_ID ? String(env.AGENT_CHANNEL_ID) : "";
@@ -879,6 +882,13 @@ export function evaluateAgyToolPolicy(
 
   if (mode === "daily" || mode === "member") {
     return { allow: true };
+  }
+
+  if (mode === "meeting") {
+    if (["mcp_agent_channel_whoami", "mcp__agent_channel__whoami", "whoami"].includes(rawLower)) {
+      return { allow: true };
+    }
+    return { allow: false, reason: "MPA meeting permits only agent_channel whoami" };
   }
 
   const isExecPrefixed = hasPrefix(rawLower, EXEC_PREFIXES);
@@ -1042,6 +1052,11 @@ export async function handleHookInput(input = {}, options = {}) {
     if (ctx.mode === "invalid_state") {
       return buildSessionStartOutput(
         `MPA runtime state validation failed (${ctx.error}); all tool executions will be denied fail-closed.`,
+      );
+    }
+    if (ctx.mode === "meeting") {
+      return buildSessionStartOutput(
+        "Read-only discussion. Authenticate via agent_channel whoami. No other tools are permitted.",
       );
     }
     if (ctx.mode === "captain") {

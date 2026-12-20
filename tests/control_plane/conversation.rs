@@ -498,3 +498,193 @@ async fn secretary_followup_device_needs_both_create_and_track() {
     assert_eq!(b["orders"].as_array().unwrap().len(), 1);
     assert_eq!(b["automatic"], false);
 }
+
+#[tokio::test]
+async fn meeting_devices_revalidate_read_speech_and_decision_at_commit_and_on_reconnect() {
+    let ws = TempWorkspace::new("meeting-scope");
+    let start =
+        || HttpDaemonProcess::spawn_serve(&ws.state_dir(), &ws.memory_dir(), &ws.data_dir());
+    let daemon = start();
+    let local = AdminClient::connect_unix(ws.state_dir().join(ADMIN_SOCK_FILE));
+    local
+        .create_project("app", &ws.repo_dir("app"), false)
+        .await
+        .unwrap();
+    let mut goal = Value::Null;
+    let mut version = 0;
+    for mut item in [
+        json!({"action":"enable"}),
+        json!({"action":"join","agent":"51","harness":"pi"}),
+        json!({"action":"join","agent":"52","harness":"dsh"}),
+        json!({"action":"leader","agent":"51"}),
+        json!({"action":"create","outcome":"Lock out after five failures","scope":"login","acceptance":"across devices"}),
+    ] {
+        if let Some(a) = item["agent"].as_str().filter(|_| item["action"] == "join") {
+            local
+                .spawn_orchestrator_agent(a, &format!("seat-{a}"))
+                .await
+                .unwrap();
+        }
+        item["version"] = json!(version);
+        item["request_id"] = json!(format!("bootstrap-{version}"));
+        goal = local.work("app", item).await.unwrap();
+        version = goal["version"].as_u64().unwrap();
+    }
+    let pair = |label: &str, r: Value| {
+        local.conversation(json!({"action":"pair","label":label,"project":"app","permissions":r}))
+    };
+    let old = device(
+        &daemon,
+        &pair(
+            "old",
+            json!(["read", "chat", "confirm", "finish", "revise"]),
+        )
+        .await
+        .unwrap(),
+    );
+    let speaker = device(
+        &daemon,
+        &pair("speaker", json!(["read", "meeting_read", "meeting_speak"]))
+            .await
+            .unwrap(),
+    );
+    let first = pair("phone", json!(["read", "meeting_read", "meeting_decide"]))
+        .await
+        .unwrap();
+    let second = pair("tablet", json!(["read", "meeting_read", "meeting_decide"]))
+        .await
+        .unwrap();
+    let phone = device(&daemon, &first);
+    let tablet = device(&daemon, &second);
+    assert!(pair("partial", json!(["read", "meeting_decide"]))
+        .await
+        .is_err());
+    let caps = phone
+        .conversation(json!({"action":"capabilities","project":"app"}))
+        .await
+        .unwrap();
+    let mut sub = phone.subscribe_conversation(Some("app"), 0).await.unwrap();
+    let instance = &caps["instance"];
+    let mut req = json!({"action":"meeting.preview","goal":goal["id"],"expected_instance":instance,
+        "topic":"private-session","question":"duration-v1","impact":"recovery","options":["10 min","30 min"]});
+    let p = local.work("app", req.clone()).await.unwrap();
+    req["preview"] = p["preview"].clone();
+    req["version"] = p["version"].clone();
+    req["action"] = json!("meeting.open");
+    req["request_id"] = json!("open");
+    let card = local.work("app", req).await.unwrap();
+    let m = &card["meeting_id"];
+    let invitation = record(&mut sub).await.unwrap();
+    assert_eq!(
+        invitation.seq,
+        card["question"]["invitation"].as_u64().unwrap()
+    );
+    let call = |mut r: Value| {
+        r["project"] = json!("app");
+        r["expected_instance"] = instance.clone();
+        r["meeting_id"] = m.clone();
+        r
+    };
+    let detail = call(json!({"action":"meeting.get"}));
+    for action in ["messages", "matters", "context"] {
+        let req = json!({"action":action,"project":"app"});
+        let history = old.conversation(req.clone()).await.unwrap().to_string();
+        assert!(
+            !history.contains("duration-v1")
+                && !history.contains("private-session")
+                && !history.contains(m.as_str().unwrap())
+        );
+        if action != "context" {
+            assert!(phone
+                .conversation(req)
+                .await
+                .unwrap()
+                .to_string()
+                .contains("duration-v1"))
+        }
+    }
+    for request in [
+        detail.clone(),
+        call(json!({"action":"meeting.events"})),
+        json!({"action":"finish","project":"app","request_id":"finish","matter_id":m,"revision":1}),
+        json!({"action":"messages","project":"app","after":invitation.seq}),
+        json!({"action":"follow_up","project":"app","reply_to":invitation.seq,"text":"A","request_id":"quote"}),
+    ] {
+        assert!(old.conversation(request).await.is_err());
+    }
+    old.conversation(
+        json!({"action":"chat","project":"app","text":"I confirm A","request_id":"chat"}),
+    )
+    .await
+    .unwrap();
+    let question = &card["question"]["question_id"];
+    let speak = call(
+        json!({"action":"meeting.speak","request_id":"ask","revision":1,"question_id":question,
+        "text":"What changes the unlock time?","kind":"clarify"}),
+    );
+    assert!(phone.conversation(speak.clone()).await.is_err());
+    let clarification = speaker.conversation(speak.clone()).await.unwrap();
+    assert_eq!(speaker.conversation(speak).await.unwrap(), clarification);
+    let ask = phone.conversation(detail.clone()).await.unwrap();
+    assert!(ask["question"]["decision"].is_null());
+    let decide = |revision: u64, choice: &str, request_id: &str| {
+        call(json!({"action":"meeting.decide",
+        "revision":revision,"question_id":question,"request_id":request_id,"choice":choice}))
+    };
+    assert!(speaker
+        .conversation(decide(1, "A", "denied"))
+        .await
+        .is_err());
+    let mut wrong = decide(1, "B", "bad");
+    wrong["actor"] = json!("0");
+    assert!(phone.conversation(wrong).await.is_err());
+    local.work("app",json!({"action":"meeting.amend","expected_instance":instance,"meeting_id":m,"question_id":question,
+        "revision":1,"request_id":"amend","question":"duration-v2","impact":"lock duration","options":["15 min","20 min"]})).await.unwrap();
+    assert!(phone.conversation(decide(1, "A", "stale")).await.is_err());
+    let (a, b) = tokio::join!(
+        phone.conversation(decide(2, "A", "choose")),
+        tablet.conversation(decide(2, "B", "choose"))
+    );
+    assert_ne!(a.is_ok(), b.is_ok());
+    let winner = a.or(b).unwrap();
+    let choice = winner["choice"].as_str().unwrap();
+    let cursor = winner["message_id"].as_u64().unwrap();
+    for client in [&phone, &tablet] {
+        let again = client
+            .conversation(decide(2, choice, "again"))
+            .await
+            .unwrap();
+        assert_eq!(again, winner);
+    }
+    drop(sub);
+    drop(daemon);
+    let daemon = start();
+    let phone = device(&daemon, &first);
+    let tablet = device(&daemon, &second);
+    let mut resumed = phone
+        .subscribe_conversation(Some("app"), invitation.seq)
+        .await
+        .unwrap();
+    let mut seen = vec![];
+    while seen.last().copied().unwrap_or_default() < cursor {
+        let event = record(&mut resumed).await.unwrap();
+        seen.push(event.seq);
+    }
+    assert_eq!(seen.iter().filter(|&&n| n == cursor).count(), 1);
+    let c = tablet.conversation(detail).await.unwrap();
+    assert_eq!(c["question"]["decision"]["message_id"], cursor);
+    let original = tablet
+        .conversation(call(json!({"action":"meeting.events","message_id":cursor})))
+        .await
+        .unwrap();
+    assert_eq!(original["items"].as_array().unwrap().len(), 1);
+    local
+        .conversation(json!({"action":"unpair","project":"app","device_id":first["device_id"]}))
+        .await
+        .unwrap();
+    assert!(phone
+        .conversation(decide(2, choice, "again"))
+        .await
+        .is_err());
+    assert!(record(&mut resumed).await.is_none());
+}

@@ -411,3 +411,87 @@ exit 128
     assert_eq!(c.snapshots(request).await.unwrap(), receipt);
     assert!(!p.source.join(".git").exists());
 }
+
+#[test]
+fn snapshot_meeting_uses_short_scoped_turns_without_candidate_trees_or_project_tools() {
+    let p = TestProject::new();
+    let custom = r#"
+    if os.environ.get("MPA_PROJECT_ROLE")=="meeting":
+        assert "MPA_SNAPSHOT_RUN" not in os.environ and "MPA_WORK_RUN" not in os.environ
+        assert not list(Path(".").iterdir()) and Path(".").stat().st_mode & 0o222 == 0
+        who=call("whoami")
+        assert who["role"]=="meeting"
+        task=json.loads(r["params"]["input"][0]["text"])
+        assert task["agent"]==who["agent_id"] and not any(k in task for k in ("snapshot","board","token","hub","seat"))
+        for op in ("project_info","project_plan","secretary_context","project_snapshot","mpa_git_sync","memory_search","send"):
+            assert call(op)["error"]=="service_operation_denied"
+        if task["stage"]=="ready":return dict(action="ready")
+        if task["stage"]=="opinion":return dict(action="opinion",position="A",basis="private-meeting-evidence")
+        assert task["stage"]=="review"
+        decision=task["question"].get("decision")
+        refs=[task["opinions"][0]["seq"]]
+        if decision:refs.append(decision["source"])
+        return dict(action="conclude",kind="technical",conclusion="Use a counter",basis="account-scoped",
+                    conditions="Test five attempts",sources=refs,decision_source=decision and decision["source"])
+    job=call("project_info")["order"]
+    if job.get("meeting_first"):
+        return dict(action="meeting.open",topic="Login",question="Secret duration",impact="Recovery",options=["10 minutes","30 minutes"])
+    assert job["decisions"][0]["selection"]=="30 minutes"
+    assert "private-meeting-evidence" not in str(job)
+    return dict(action="submit",evidence="Reviewed the decision")
+"#;
+    let (before, _) = HOST.split_once("def assignment():").unwrap();
+    let tail = HOST.rfind("for line in sys.stdin:").unwrap();
+    fs::write(
+        p.ws.root.join("stub-bin/codex"),
+        format!("{before}def assignment():\n{custom}\n{}", &HOST[tail..]),
+    )
+    .unwrap();
+    let _daemon = p.start();
+    p.init("先开会，确认锁定时长");
+    let b = p.until(|b| {
+        b["orders"][0]["meeting_waits"].is_array() || b["orders"][0]["state"] == "FAILED"
+    });
+    assert_eq!(b["orders"][0]["state"], "LOCKED", "{b}");
+    let mid = &b["orders"][0]["meeting_waits"][0];
+    let detail = || {
+        p.work(json!({"action":"meeting.get","meeting_id":mid,"expected_instance":b["instance"]}))
+    };
+    let t = Instant::now();
+    let m = loop {
+        let m = detail();
+        if m["phase"] == "WAITING_USER" {
+            break m;
+        }
+        assert!(
+            m["stopped"].is_null()
+                && m["cells"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|c| c["failed"].is_null())
+                && t.elapsed() < Duration::from_secs(45),
+            "{m}"
+        );
+        std::thread::sleep(Duration::from_millis(80));
+    };
+    let q = &m["question"];
+    p.work(json!({"action":"meeting.decide","expected_instance":b["instance"],"meeting_id":mid,
+        "question_id":q["question_id"],"revision":q["revision"],"request_id":"decide","choice":"B"}));
+    let b = p.until(|b| {
+        matches!(
+            b["orders"][0]["state"].as_str(),
+            Some("FAILED" | "SUBMITTED")
+        )
+    });
+    assert_eq!(b["orders"][0]["result"], "Reviewed the decision");
+    assert_eq!(detail()["phase"], "CLOSED");
+    let count = |sql| p.db().query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
+    assert_eq!(count("SELECT count(*) FROM meeting_runs"), 6);
+    assert_eq!(count("SELECT count(*) FROM snapshot_runs"), 2);
+    assert_eq!(
+        count("SELECT count(*) FROM snapshot_runs s JOIN meeting_runs m ON m.run=s.run"),
+        0
+    );
+    assert_eq!(count("SELECT count(*) FROM project_knowledge"), 0);
+}

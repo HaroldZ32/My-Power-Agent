@@ -125,6 +125,7 @@ pub struct HostConfig {
 pub enum ServiceRole {
     Secretary,
     Manager,
+    Meeting,
 }
 
 impl ServiceRole {
@@ -132,6 +133,7 @@ impl ServiceRole {
         match self {
             Self::Secretary => "secretary",
             Self::Manager => "manager",
+            Self::Meeting => "meeting",
         }
     }
 }
@@ -141,6 +143,7 @@ impl HostConfig {
         match self.channel_env.get("MPA_PROJECT_ROLE").map(String::as_str) {
             Some("secretary") => Some(ServiceRole::Secretary),
             Some("manager") => Some(ServiceRole::Manager),
+            Some("meeting") => Some(ServiceRole::Meeting),
             _ => None,
         }
     }

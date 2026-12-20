@@ -21,6 +21,56 @@ enum DeviceRequest {
     Devices {
         project: String,
     },
+    #[serde(rename = "meeting.list")]
+    MeetingList {
+        project: String,
+        after: Option<i64>,
+        goal: Option<String>,
+        meeting_id: Option<String>,
+        question_id: Option<String>,
+        message_id: Option<i64>,
+        from_ms: Option<i64>,
+        to_ms: Option<i64>,
+    },
+    #[serde(rename = "meeting.get")]
+    MeetingGet {
+        project: String,
+        meeting_id: String,
+    },
+    #[serde(rename = "meeting.events")]
+    MeetingEvents {
+        project: String,
+        meeting_id: String,
+        after: Option<i64>,
+        source: Option<i64>,
+        message_id: Option<i64>,
+    },
+    #[serde(rename = "meeting.minutes")]
+    MeetingMinutes {
+        project: String,
+        meeting_id: String,
+        revision: Option<i64>,
+    },
+    #[serde(rename = "meeting.speak")]
+    MeetingSpeak {
+        project: String,
+        meeting_id: String,
+        question_id: String,
+        revision: u64,
+        request_id: String,
+        kind: Option<String>,
+        text: String,
+    },
+    #[serde(rename = "meeting.decide")]
+    MeetingDecide {
+        project: String,
+        meeting_id: String,
+        question_id: String,
+        revision: u64,
+        request_id: String,
+        choice: String,
+        text: Option<String>,
+    },
     DeliveryPreview {
         project: String,
         operation_id: String,
@@ -38,6 +88,12 @@ enum DeviceRequest {
 fn normalize(mut input: Value) -> Result<Value, ControlError> {
     let error = || invalid("invalid_conversation_request");
     let action = input["action"].as_str().ok_or_else(error)?.to_owned();
+    if action.starts_with("meeting.") {
+        let typed: DeviceRequest = serde_json::from_value(input).map_err(|_| error())?;
+        let mut out = json!(typed);
+        out.as_object_mut().unwrap().retain(|_, v| !v.is_null());
+        return Ok(out);
+    }
     if matches!(
         action.as_str(),
         "capabilities" | "pair" | "unpair" | "devices" | "delivery_preview" | "delivery_decide"
@@ -221,7 +277,7 @@ impl ControlPlaneHandle {
         if result["message_id"].is_number() {
             result["cursor"] = result["message_id"].clone();
         }
-        if let Some(key) = caller_key {
+        if let Some(key) = caller_key.filter(|_| !op.starts_with("meeting.")) {
             result["request_id"] = key;
         }
         Ok(result)

@@ -31,6 +31,9 @@ const PERMISSIONS: &[&str] = &[
     "rework",
     "automatic",
     "confirm",
+    "meeting_read",
+    "meeting_speak",
+    "meeting_decide",
     "delivery_read",
     "delivery_confirm",
     "track",
@@ -84,6 +87,8 @@ fn manage(tx: &Transaction<'_>, req: &Value) -> Result<ControlOutcome> {
             if label.len() > 96
                 || label.chars().any(char::is_control)
                 || !allowed.contains("read")
+                || ((allowed.contains("meeting_speak") || allowed.contains("meeting_decide"))
+                    && !allowed.contains("meeting_read"))
                 || (allowed.contains("delivery_confirm") && !allowed.contains("delivery_read"))
                 || allowed.iter().any(|s| !PERMISSIONS.contains(&s.as_str()))
             {
@@ -204,6 +209,17 @@ impl Device {
         match field(req, "action")? {
             "capabilities" | "messages" | "matters" | "receipt" | "subscriptions" | "context"
             | "stream_delta" => {}
+            "meeting.list" | "meeting.get" | "meeting.events" | "meeting.minutes" => {
+                self.require("meeting_read")?
+            }
+            "meeting.speak" | "meeting.decide" => {
+                self.require("meeting_read")?;
+                self.require(if req["action"] == "meeting.speak" {
+                    "meeting_speak"
+                } else {
+                    "meeting_decide"
+                })?;
+            }
             "delivery_preview" | "delivery_decide" => {
                 self.require("delivery_read")?;
                 self.require("delivery_confirm")?;
@@ -308,9 +324,9 @@ fn check_cursor(tx: &Transaction<'_>, req: &Value, uid: Option<&str>) -> Result<
     }
     let valid: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM secretary_messages m
-        WHERE seq=?1 AND (?2 IS NULL OR uid=?2) AND (?3 OR kind!='delivery') AND NOT EXISTS(
+        WHERE seq=?1 AND (?2 IS NULL OR uid=?2) AND (?3 OR kind!='delivery') AND (?4 OR kind!='meeting') AND NOT EXISTS(
         SELECT 1 FROM conversation_private p WHERE p.op=m.op))",
-        params![req["after"].as_i64(), uid, req["_delivery_read"] == true],
+        params![req["after"].as_i64(), uid, req["_delivery_read"] == true,req["_meeting_read"]==true],
         |r| r.get(0),
     )?;
     if !valid {
@@ -325,7 +341,7 @@ fn check_reference(tx: &Transaction<'_>, req: &Value, uid: Option<&str>) -> Resu
     }
     let visible: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM secretary_messages m
-        WHERE seq=?1 AND uid IS ?2 AND project IS ?3 AND kind!='delivery'
+        WHERE seq=?1 AND uid IS ?2 AND project IS ?3 AND kind NOT IN ('delivery','meeting')
         AND NOT EXISTS(SELECT 1 FROM conversation_private x WHERE x.op=m.op))",
         params![req["reply_to"].as_i64(), uid, req["project"].as_str()],
         |r| r.get(0),
@@ -345,6 +361,7 @@ fn project_result(value: &mut Value) {
         board.remove("issues");
         board.remove("relations");
         delivery::hide_from_board(board);
+        meetings::hide(board);
     }
 }
 
@@ -359,6 +376,24 @@ impl Store {
         let device = token
             .map(|d| Device::load(&tx, d, project.as_deref()))
             .transpose()?;
+        if req["action"]
+            .as_str()
+            .is_some_and(|a| a.starts_with("meeting."))
+        {
+            if let Some(d) = &device {
+                d.authorize(&tx, &mut req)?;
+            }
+            let actor = device
+                .as_ref()
+                .map(|d| format!("device:{}", d.id))
+                .unwrap_or_else(|| "0".into());
+            let p = Self::query_project(&tx, field(&req, "project")?)?
+                .ok_or_else(|| Error::NotFound("project_not_found".into()))?;
+            let mut board = Board::load(&tx, &p)?;
+            let out = meetings::request(&tx, &p, &mut board, &actor, &req, None)?;
+            tx.commit()?;
+            return Ok(out);
+        }
         if let Some(expected) = req
             .as_object_mut()
             .and_then(|v| v.remove("expected_instance"))
@@ -400,7 +435,18 @@ impl Store {
             tx.commit()?;
             return Ok(out);
         }
+        let meeting_read = device
+            .as_ref()
+            .is_none_or(|d| d.permissions.contains("meeting_read"));
+        if matches!(action.as_str(), "messages" | "matters") {
+            req["_meeting_read"] = json!(meeting_read);
+        }
         if let Some(matter) = req["matter_id"].as_str() {
+            if matter.starts_with("RM-")
+                && (!meeting_read || !matches!(action.as_str(), "messages" | "matters"))
+            {
+                return deny();
+            }
             if let Some(uid) = &uid {
                 let valid: bool = tx.query_row(
                     "SELECT EXISTS(SELECT 1 FROM secretary_matters WHERE uid=? AND id=?)",
@@ -442,6 +488,9 @@ impl Store {
                     "secretary.continuity.v1",
                     "secretary.followups.v1",
                 ];
+                if meeting_read {
+                    names.push("meetings.v1");
+                }
                 if device.is_none() {
                     names.push("director.proposals");
                 }

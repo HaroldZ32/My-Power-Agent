@@ -4,7 +4,9 @@ use super::*;
 mod composition;
 mod delivery;
 mod environment;
+mod meetings;
 mod models;
+pub(super) use meetings::{initialize as initialize_meetings, prepare_meeting_deletion};
 pub(super) mod roles;
 pub(super) use environment::initialize_environments;
 pub(super) use models::initialize_models;
@@ -100,6 +102,8 @@ pub enum WorkCommand {
         actor: String,
         request: Value,
     },
+    MeetingDeadline,
+    MeetingExpire,
     Next,
     ObserveRun {
         run: String,
@@ -127,6 +131,8 @@ pub(super) struct Board {
     enabled: bool,
     leader: Option<String>,
     seats: BTreeMap<String, Seat>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    appointments: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pending_runtimes: BTreeMap<String, Seat>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -156,6 +162,16 @@ struct Order {
     scope: String,
     acceptance: String,
     depends_on: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    meeting_waits: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    decisions: Vec<Value>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    meeting_first: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    technical_meeting: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    input_baseline: Option<String>,
     hold: bool,
     approval: bool,
     state: String,
@@ -306,7 +322,12 @@ impl Board {
         board.save(db, &p.name)
     }
 
-    fn save(&self, db: &Connection, project: &str) -> Result<()> {
+    fn save(&mut self, db: &Connection, project: &str) -> Result<()> {
+        if self.orders.iter().any(|o| !o.meeting_waits.is_empty()) {
+            let p = Store::query_project(db, project)?
+                .ok_or_else(|| Error::NotFound("project_not_found".into()))?;
+            meetings::reconcile(db, &p, self)?;
+        }
         secretary::board_changes(db, project, self)?;
         db.execute("INSERT INTO work_boards VALUES(?,?) ON CONFLICT(project) DO UPDATE SET body=excluded.body",
             params![project,json!(self).to_string()])?;
@@ -324,6 +345,7 @@ impl Board {
     }
     fn blockers(&self, o: &Order, project: &ProjectRecord) -> Vec<String> {
         let mut b: Vec<_> = o.issues.iter().map(|id| format!("issue:{id}")).collect();
+        b.extend(o.meeting_waits.iter().map(|id| format!("meeting:{id}")));
         if o.verification_blocked {
             b.push("verification_requires_coordination".into());
         }
@@ -440,7 +462,7 @@ impl Board {
         view["runtime_defaults"] = models::defaults_preview(db, &scope)?;
         view["runtime_observations"] = environment::observations(db, p, self)?;
         if self.enabled {
-            view["capabilities"] = json!(["runtime.batch.v1", "models.v1"]);
+            view["capabilities"] = json!(["runtime.batch.v1", "models.v1", "meetings.v1"]);
             view["preferences"] = json!(self.preferences);
             view["runtime_errors"] = json!(self.runtime_errors);
         } else if !p.members.is_empty() {
@@ -469,6 +491,9 @@ impl Board {
             .filter(|o| all || o.owner == actor)
             .map(|o| {
                 let mut value = json!(o);
+                if actor != "0" && o.owner != actor {
+                    value.as_object_mut().unwrap().remove("decisions");
+                }
                 let blockers = if matches!(o.state.as_str(), "ACCEPTED" | "CANCELLED" | "SUBMITTED")
                 {
                     vec![]
@@ -506,6 +531,9 @@ impl Board {
             }
             let pid = field(r, "parent")?;
             let root = &self.orders[self.index(pid)?];
+            if root.meeting_first || !root.meeting_waits.is_empty() {
+                return conflict("meeting_required");
+            }
             if root.parent.is_some()
                 || !matches!(root.state.as_str(), "RUNNING" | "WAITING" | "READY")
             {
@@ -567,7 +595,16 @@ impl Board {
                 .as_deref()
                 .and_then(|id| self.orders.iter().find(|o| o.id == id)),
         )?;
+        let meeting_first = actor == "0" && (flag(r, "meeting_first")? || meetings::requested(r));
         self.orders.push(Order {
+            meeting_waits: BTreeSet::new(),
+            decisions: Vec::new(),
+            input_baseline: r
+                .get("input_baseline")
+                .map(|_| field(r, "input_baseline").map(str::to_owned))
+                .transpose()?,
+            technical_meeting: actor == "0" && flag(r, "technical_meeting")?,
+            meeting_first,
             id: id.clone(),
             owner,
             parent,
@@ -632,8 +669,18 @@ impl Board {
             return conflict("active_work_run");
         }
         let target = &mut self.orders[index];
+        let prior = meetings::requirement(target);
         target.outcome = field(r, "outcome")?.into();
         target.acceptance = field(r, "acceptance")?.into();
+        if r.get("input_baseline").is_some() {
+            target.input_baseline = Some(field(r, "input_baseline")?.into());
+        }
+        if prior != meetings::requirement(target) {
+            target.decisions.clear();
+            target.technical_meeting = target.parent.is_none() && flag(r, "technical_meeting")?;
+            target.meeting_first |=
+                target.parent.is_none() && (flag(r, "meeting_first")? || meetings::requested(r));
+        }
         for o in &mut self.orders {
             if affected.contains(&o.id) {
                 if o.state != "DRAFT" {
@@ -716,6 +763,9 @@ impl Board {
                     if op == "join" {
                         let harness = field(r, "harness")?;
                         crate::orchestrator::HarnessKind::parse(harness).map_err(Error::Request)?;
+                        if !self.seats.contains_key(id) {
+                            self.appointments.insert(id.into(), mint_random_hex(12)?);
+                        }
                         self.activate(
                             id,
                             Seat::native(harness, r["model"].as_str().map(String::from)),
@@ -730,6 +780,12 @@ impl Board {
                             self.leader = None;
                         }
                         self.seats.remove(id);
+                        self.appointments.remove(id);
+                        for o in &mut self.orders {
+                            if o.owner == id {
+                                o.decisions.clear();
+                            }
+                        }
                         self.preferences.remove(id);
                         self.pending_runtimes.remove(id);
                         self.pending_after.remove(id);
@@ -750,6 +806,9 @@ impl Board {
                             if o.parent.is_none()
                                 && !matches!(o.state.as_str(), "ACCEPTED" | "CANCELLED")
                             {
+                                if o.owner != id {
+                                    o.decisions.clear();
+                                }
                                 o.owner = id.into();
                                 o.version += 1;
                             }
@@ -786,6 +845,14 @@ impl Board {
         let owner = actor == o.owner;
         if o.run.is_some() {
             return conflict("active_work_run");
+        }
+        if !o.meeting_waits.is_empty()
+            && matches!(op, "start" | "accept" | "submit" | "answer" | "wait")
+        {
+            return conflict("meeting_required");
+        }
+        if o.meeting_first && matches!(op, "accept" | "submit") {
+            return conflict("meeting_required");
         }
         if !o.issues.is_empty() && matches!(op, "accept" | "answer") {
             return conflict("issue_locked");
@@ -926,6 +993,9 @@ impl Board {
                         json!({"author":o.owner,"progress":o.result,"commit":o.commit,"snapshot_id":o.snapshot_id,"blocker":o.note,
                         "remaining":"Unknown. Inspect the prior workspace and verify any unsynced changes before resuming."}),
                     );
+                }
+                if o.owner != field(r, "owner")? {
+                    o.decisions.clear();
                 }
                 o.owner = field(r, "owner")?.into();
                 o.state = "READY".into();
@@ -1090,6 +1160,14 @@ impl Store {
             return invalid("agent_not_in_project");
         }
         let action = field(req, "action")?;
+        if action.starts_with("meeting.") {
+            if actor != "0" {
+                return invalid("requires_user");
+            }
+            let out = meetings::request(&tx, &p, &mut b, actor, req, installed)?;
+            tx.commit()?;
+            return Ok(out);
+        }
         if action.starts_with("delivery.") {
             if p.snapshot_id.is_none() || !b.enabled {
                 return invalid("requires_snapshot_project");
@@ -1237,8 +1315,9 @@ impl Store {
         }
         if matches!(action, "join" | "leave" | "leader")
             && tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM work_runs WHERE project=? AND ended_ms IS NULL)",
-                [project],
+                "SELECT EXISTS(SELECT 1 FROM work_runs w WHERE project=? AND ended_ms IS NULL
+                    AND (? OR NOT EXISTS(SELECT 1 FROM meeting_runs m WHERE m.run=w.id)))",
+                params![project, action == "join"],
                 |row| row.get::<_, bool>(0),
             )?
         {
@@ -1338,6 +1417,7 @@ impl Store {
             return Ok(ControlOutcome::plain(job));
         }
         let mut selected = None;
+        let mut meeting = None;
         let mut best = (i64::MAX, i64::MAX);
         {
             let mut stmt = tx.prepare(
@@ -1354,6 +1434,12 @@ impl Store {
                 let p = Self::query_project(&tx, &project)?
                     .ok_or_else(|| Error::NotFound("project_not_found".into()))?;
                 let board = Board::load(&tx, &p)?;
+                if let Some((task, last)) = meetings::candidate(&tx, &p, &board)?
+                    .filter(|(_, last)| (-board.priority, *last) < best)
+                {
+                    best = (-board.priority, last);
+                    meeting = Some((p.clone(), board.clone(), task));
+                }
                 for (idx, o) in board.orders.iter().enumerate() {
                     if o.state != "READY" {
                         continue;
@@ -1376,11 +1462,17 @@ impl Store {
                     )?;
                     if (-board.priority, last) < best {
                         best = (-board.priority, last);
+                        meeting = None;
                         selected = Some((p, board, idx));
                     }
                     break;
                 }
             }
+        }
+        if let Some((p, mut b, task)) = meeting {
+            let job = meetings::claim(&tx, &p, &mut b, task)?;
+            tx.commit()?;
+            return Ok(job);
         }
         let Some((p, mut b, idx)) = selected else {
             return Ok(ControlOutcome::plain(Value::Null));
@@ -1424,6 +1516,11 @@ impl Store {
             .orders
             .iter()
             .filter(|d| o.depends_on.contains(&d.id))
+            .map(|d| {
+                let mut v = json!(d);
+                v.as_object_mut().unwrap().remove("decisions");
+                v
+            })
             .collect();
         let skills = {
             let mut st = tx.prepare(
@@ -1472,6 +1569,10 @@ impl Store {
 
     fn finish_work(&mut self, run: &str) -> Result<ControlOutcome> {
         let tx = self.db.transaction()?;
+        if let Some(out) = meetings::finish(&tx, run)? {
+            tx.commit()?;
+            return Ok(out);
+        }
         let (project,actor,id,raw):(String,String,String,String)=tx.query_row(
             "SELECT project,owner,order_id,result FROM work_runs WHERE id=? AND ended_ms IS NULL AND result IS NOT NULL",
             [run],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional()?.ok_or_else(||Error::Conflict("stale_run".into()))?;
@@ -1507,7 +1608,13 @@ impl Store {
         } else if current {
             candidate
                 .complete(&tx, &completion_project, &actor, &id, run, &reply)
-                .and_then(|()| knowledge::capture(&tx, &p, &mut candidate.orders[i], run, &reply))
+                .and_then(|()| {
+                    if candidate.orders[i].meeting_waits.is_empty() {
+                        knowledge::capture(&tx, &p, &mut candidate.orders[i], run, &reply)
+                    } else {
+                        Ok(())
+                    }
+                })
         } else {
             conflict("snapshot_order_changed")
         };
@@ -1656,7 +1763,8 @@ impl Store {
                 }
                 let mut stmt = db.prepare(
                     "SELECT EXISTS(SELECT 1 FROM work_runs WHERE id=? AND order_id=?
-                       AND project=? AND owner=? AND ended_ms IS NOT NULL)",
+                       AND project=? AND owner=? AND ended_ms IS NOT NULL
+                       AND NOT EXISTS(SELECT 1 FROM meeting_runs m WHERE m.run=work_runs.id))",
                 )?;
                 for (run, order) in runs {
                     if !stmt.query_row(params![run, order, project, agent], |row| {
@@ -1680,7 +1788,8 @@ impl Store {
                 actor,
                 request,
             } => {
-                let project:String=self.db.query_row("SELECT project FROM work_runs WHERE id=? AND owner=? AND result IS NULL AND ended_ms IS NULL",
+                let project:String=self.db.query_row("SELECT project FROM work_runs WHERE id=? AND owner=? AND result IS NULL AND ended_ms IS NULL
+                        AND NOT EXISTS(SELECT 1 FROM meeting_runs m WHERE m.run=work_runs.id)",
                     params![run,actor],|row|row.get(0)).optional()?.ok_or_else(||Error::Conflict("stale_run".into()))?;
                 let p = Self::query_project(&self.db, &project)?
                     .ok_or_else(|| Error::NotFound("project_not_found".into()))?;
@@ -1706,9 +1815,14 @@ impl Store {
                 crate::storage::maintenance::begin(&mut self.db, *pause)?;
                 Ok(ControlOutcome::plain(Value::Null))
             }
+            WorkCommand::MeetingDeadline => meetings::deadline(&self.db),
+            WorkCommand::MeetingExpire => meetings::expire(&mut self.db),
             WorkCommand::Next => self.next_work(),
             WorkCommand::ObserveRun { run, update } => environment::observe(&self.db, &run, update),
             WorkCommand::Active { run } => {
+                if let Some(active) = meetings::active(&self.db, &run)? {
+                    return Ok(ControlOutcome::plain(json!(active)));
+                }
                 let active: bool = self.db.query_row(
                     "SELECT EXISTS(SELECT 1 FROM work_runs r JOIN projects p ON p.name=r.project
                      WHERE r.id=? AND ended_ms IS NULL AND status IN ('paused','active'))",
@@ -1718,6 +1832,9 @@ impl Store {
                 Ok(ControlOutcome::plain(json!(active)))
             }
             WorkCommand::Stage { run, mut result } => {
+                if let Some(out) = meetings::stage(&self.db, &run, &result)? {
+                    return Ok(out);
+                }
                 runs::sanitize(&self.db, &run, &mut result)?;
                 let staged=self.db.execute(
                     "UPDATE work_runs SET result=? WHERE id=? AND result IS NULL AND ended_ms IS NULL",
@@ -1730,6 +1847,7 @@ impl Store {
             WorkCommand::Finish { run } => self.finish_work(&run),
             WorkCommand::Recover => {
                 roles::recover(&mut self.db)?;
+                meetings::recover(&mut self.db)?;
                 delivery::recover(&mut self.db)?;
                 runs::interrupt(&mut self.db)?;
                 self.db.execute(
@@ -1769,6 +1887,9 @@ impl Board {
         run: &str,
         reply: &Value,
     ) -> Result<()> {
+        if meetings::leader_open(db, p, self, actor, id, run, reply)? {
+            return Ok(());
+        }
         if p.snapshot_id.is_some() && self.leader(actor) {
             composition::validate_reviews(db, p, self, id, run, reply)?;
         }

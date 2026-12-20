@@ -736,7 +736,7 @@ impl ControlPlaneHandle {
             WorkCommand::User { project, request }
                 if matches!(
                     request["action"].as_str(),
-                    Some("runtime.preview" | "runtime.batch")
+                    Some("runtime.preview" | "runtime.batch" | "meeting.preview" | "meeting.open")
                 ) =>
             {
                 use crate::orchestrator::{ensure_harness_binary_available, HarnessKind::*};
