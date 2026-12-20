@@ -283,3 +283,37 @@ async fn published_id_needs_a_real_probe_and_offline_keyword_search_stays_local(
         .iter()
         .all(|(_, _, body)| !body.to_string().contains("cobalt")));
 }
+
+#[tokio::test]
+async fn discovery_and_probes_reject_misplaced_keys_and_url_parameters_before_contact() {
+    let f = MemoryFixture::new(true, true);
+    let server = ProbeServer::start().await;
+    for target in ["llm", "embedding", "rerank"] {
+        for url in [
+            format!("{}/v1?token=private-query", server.url),
+            format!("{}/v1#private-fragment", server.url),
+            server.url.replacen("://", "://user:password@", 1),
+            format!("{}/v1/echo-private", server.url),
+        ] {
+            let mut req = server.draft(target, "v1");
+            req["draft"][target]["base_url"] = json!(url);
+            let list = send(&f, "models", req.clone()).await;
+            assert_eq!(list["code"], "configuration");
+            assert_eq!(list["models"], json!([]));
+            let probe = send(&f, "test", req).await;
+            let row = &probe["results"][0];
+            assert_eq!(row["code"], "configuration");
+            assert_eq!(row["endpoint"], "");
+            for marker in ["private-query", "private-fragment", "user:password"] {
+                assert!(!list.to_string().contains(marker));
+                assert!(!probe.to_string().contains(marker));
+            }
+        }
+        let mut req = server.draft(target, "v1");
+        req["draft"][target]["model"] = json!("mistyped-echo-private");
+        let probe = send(&f, "test", req).await;
+        assert_eq!(probe["results"][0]["code"], "configuration");
+        assert_eq!(probe["results"][0]["model"], "");
+    }
+    assert!(server.calls.lock().unwrap().is_empty());
+}
