@@ -136,6 +136,18 @@ impl Service {
             bindings["agents"][&m.agent] = json!(team_member(tx, &m.agent)?);
         }
         self.version += 1;
+        roles::sync_service(
+            tx,
+            "secretary",
+            self.policy.secretary.as_ref(),
+            policy.secretary.as_ref(),
+        )?;
+        roles::sync_service(
+            tx,
+            "manager",
+            self.policy.manager.as_ref(),
+            policy.manager.as_ref(),
+        )?;
         self.policy = policy;
         self.bindings = bindings;
         self.save_settings(tx)
@@ -148,12 +160,15 @@ impl Service {
             return conflict("secretary_policy_changed");
         }
         if r["action"] == "profile" {
-            let profile = decode(r["profile"].to_string())?;
-            match field(r, "role")? {
-                "secretary" => self.policy.secretary = profile,
-                "manager" => self.policy.manager = profile,
+            let profile: Option<crate::secretary::Profile> = decode(r["profile"].to_string())?;
+            let role = field(r, "role")?;
+            let slot = match role {
+                "secretary" => &mut self.policy.secretary,
+                "manager" => &mut self.policy.manager,
                 _ => return invalid("invalid_service_role"),
-            }
+            };
+            roles::sync_service(tx, role, slot.as_ref(), profile.as_ref())?;
+            *slot = profile;
         } else {
             let project = field(r, "project")?;
             let p = Store::query_project(tx, project)?
@@ -663,7 +678,7 @@ impl Store {
         Ok(outcome)
     }
 
-    fn secretary_tx(tx: &Transaction<'_>, req: &Value) -> Result<ControlOutcome> {
+    pub(super) fn secretary_tx(tx: &Transaction<'_>, req: &Value) -> Result<ControlOutcome> {
         let mut service = Service::load(tx)?;
         let action = field(req, "action")?;
         let watermark = || {

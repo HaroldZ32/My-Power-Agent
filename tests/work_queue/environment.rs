@@ -498,3 +498,142 @@ fn a_private_source_binds_an_immutable_revision_and_same_alias_is_not_a_fallback
         json!(replacement)
     );
 }
+
+fn role_models(request: Value) -> W {
+    W::RoleModels {
+        request,
+        installed: vec!["pi", "dsh", "agy", "codex"],
+    }
+}
+
+#[test]
+fn service_model_changes_check_policy_keep_preferences_and_cannot_restore_a_manager_epoch() {
+    let f = Fixture::new();
+    let mut s = f.open();
+    s.execute_control(ControlCommand::SpawnAgent {
+        id: "4".into(),
+        token_hash: sha256_hex("4"),
+        name: "advisor".into(),
+        credentials_path: "/unused".into(),
+    })
+    .unwrap();
+    internal(
+        &mut s,
+        direct(
+            json!({"action":"appoint","agent":"4","projects":["demo"],"epoch":0,"level":1,"expires_ms":4102444800000i64}),
+        ),
+    );
+    catalog_write(
+        &mut s,
+        json!({"action":"create","profile_id":"role","harness":"pi","name":"role","model":"test/review"}),
+    );
+    let old = internal(&mut s, delegation(json!({"action":"status"})));
+    let preview = role_models(
+        json!({"action":"service.preview","version":old["version"],"changes":[{"agent":"secretary","profile_id":"role","revision":1}]}),
+    );
+    let draft = internal(&mut s, preview.clone());
+    let apply = |d: &Value, key: &str| {
+        role_models(
+            json!({"action":"service.apply","version":d["version"],"changes":d["changes"],"preview":d["preview"],"request_id":key}),
+        )
+    };
+    internal(
+        &mut s,
+        delegation(
+            json!({"action":"profile","role":"manager","version":old["version"],"profile":{"harness":"dsh","model":"old"}}),
+        ),
+    );
+    assert!(s
+        .execute_control(ControlCommand::Work(apply(&draft, "stale")))
+        .is_err());
+    let select = |s: &mut Store, c: Value| {
+        let v = internal(s, role_models(json!({"action":"service.list"})));
+        internal(
+            s,
+            role_models(json!({"action":"service.preview","version":v["version"],"changes":[c]})),
+        )
+    };
+    let draft = select(
+        &mut s,
+        json!({"agent":"secretary","profile_id":"role","revision":1}),
+    );
+    let updated = internal(&mut s, apply(&draft, "secretary"));
+    assert_eq!(updated["effects"][0]["result"], "next_session");
+    let entry = internal(&mut s, delegation(json!({"action":"status"})));
+    assert_eq!(entry["policy"]["allow"], old["policy"]["allow"]);
+    assert_eq!(entry["policy"]["roots"], old["policy"]["roots"]);
+    assert_eq!(entry["policy"]["secretary"]["model"], "test/review");
+    assert_eq!(entry["policy"]["manager"]["model"], "old");
+    let launch = || W::RoleLaunch {
+        project: None,
+        owner: "secretary".into(),
+        version: entry["version"].as_i64(),
+    };
+    assert_eq!(internal(&mut s, launch())["profile_id"], "role");
+    let manager = select(
+        &mut s,
+        json!({"agent":"manager","profile_id":"role","revision":1}),
+    );
+    internal(&mut s, direct(json!({"action":"dismiss","epoch":1})));
+    internal(&mut s, apply(&manager, "manager"));
+    let unauthorized =
+        direct(json!({"action":"advise","project":"demo","text":"help","request_id":"gone"}));
+    assert!(s
+        .execute_control(ControlCommand::Work(unauthorized))
+        .is_err());
+    assert!(s.execute_control(ControlCommand::Work(launch())).is_err());
+    assert_eq!(internal(&mut s, apply(&draft, "secretary")), updated);
+    let prior = select(&mut s, json!({"agent":"manager","harness":"dsh"}));
+    assert_eq!(prior["effects"][0]["new"]["model"], "old");
+    internal(&mut s, apply(&prior, "restore"));
+    let refs = models(&mut s, json!({"action":"references","profile_id":"role"}));
+    assert_eq!(refs["references"].as_array().unwrap().len(), 2);
+    let version =
+        internal(&mut s, role_models(json!({"action":"service.list"})))["version"].as_i64();
+    catalog_write(
+        &mut s,
+        json!({"action":"disable","profile_id":"role","revision":1}),
+    );
+    assert!(s
+        .execute_control(ControlCommand::Work(W::RoleLaunch {
+            project: None,
+            owner: "secretary".into(),
+            version
+        }))
+        .is_err());
+}
+
+#[test]
+fn interrupted_resident_switch_never_restarts_from_a_replay_or_leaves_a_preference_after_fire() {
+    let f = Fixture::new();
+    let mut s = f.open();
+    let list = || role_models(json!({"action":"resident.list","project":"demo"}));
+    let state = internal(&mut s, list());
+    let mut r = json!({"action":"resident.preview","project":"demo","expected_instance":state["instance"],
+        "version":state["version"],"changes":[{"agent":"2","harness":"pi","model":"test/blue"}]});
+    let preview = internal(&mut s, role_models(r.clone()));
+    r["action"] = json!("resident.apply");
+    r["preview"] = preview["preview"].clone();
+    r["request_id"] = json!("power-loss");
+    let committed = internal(&mut s, role_models(r.clone()));
+    assert_eq!(committed["_launch"].as_array().unwrap().len(), 1);
+    drop(s);
+    let mut s = f.open();
+    internal(&mut s, W::Recover);
+    let replay = internal(&mut s, role_models(r));
+    assert!(replay.get("_launch").is_none());
+    assert_eq!(replay["effects"][0]["result"], "interrupted");
+    assert_eq!(internal(&mut s, list())["seats"]["2"]["model"], "test/blue");
+    let db = f.db();
+    db.execute("DELETE FROM project_members WHERE agent_id='2'", [])
+        .unwrap();
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM role_preferences WHERE owner='2'",
+            [],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        0
+    );
+}

@@ -142,7 +142,7 @@ impl Seat {
             || crate::orchestrator::agy::snapshot_enabled(self.source_ref.as_ref())
     }
 
-    fn available(&self, db: &Connection) -> Result<()> {
+    pub(super) fn available(&self, db: &Connection) -> Result<()> {
         if self.source_ref.is_some() && self.profile.is_none() {
             return conflict("profile_binding_mismatch");
         }
@@ -163,6 +163,34 @@ fn active(db: &Connection, project: &str, agent: &str) -> Result<Option<String>>
             |r| r.get(0),
         )
         .optional()?)
+}
+
+pub(super) fn selection(
+    db: &Connection,
+    uid: &str,
+    role: &str,
+    preferences: &BTreeMap<String, Seat>,
+    item: &Value,
+) -> Result<(Seat, &'static str)> {
+    if item.get("profile_id").is_some() {
+        models::check_fields(item, &["agent", "profile_id", "revision"])?;
+        return Ok((models::Binding::from_request(item)?.resolve(db)?, "profile"));
+    }
+    models::check_fields(item, &["agent", "harness", "model", "inherit"])?;
+    let h = models::harness(item)?;
+    if item.get("model").is_some() {
+        if item.get("inherit").is_some() {
+            return invalid("ambiguous_model_setting");
+        }
+        return Ok((Seat::native(&h, models::model(item)?), "explicit"));
+    }
+    if !flag(item, "inherit")? {
+        if let Some(prior) = preferences.get(&h) {
+            prior.available(db)?;
+            return Ok((prior.clone(), "preference"));
+        }
+    }
+    models::default_seat(db, uid, role, &h)
 }
 
 impl Board {
@@ -341,43 +369,6 @@ impl Board {
         Ok(json!({"agent":agent,"forgotten":removed}))
     }
 
-    fn selection(
-        &self,
-        db: &Connection,
-        uid: &str,
-        agent: &str,
-        item: &Value,
-    ) -> Result<(Seat, &'static str)> {
-        if item.get("profile_id").is_some() {
-            models::check_fields(item, &["agent", "profile_id", "revision"])?;
-            return Ok((models::Binding::from_request(item)?.resolve(db)?, "profile"));
-        }
-        models::check_fields(item, &["agent", "harness", "model", "inherit"])?;
-        let h = models::harness(item)?;
-        if item.get("model").is_some() {
-            if item.get("inherit").is_some() {
-                return invalid("ambiguous_model_setting");
-            }
-            return Ok((Seat::native(&h, models::model(item)?), "explicit"));
-        }
-        if !flag(item, "inherit")? {
-            if let Some(prior) = self.preferences.get(agent).and_then(|prefs| prefs.get(&h)) {
-                prior.available(db)?;
-                return Ok((prior.clone(), "preference"));
-            }
-        }
-        models::default_seat(
-            db,
-            uid,
-            if self.leader(agent) {
-                "leader"
-            } else {
-                "member"
-            },
-            &h,
-        )
-    }
-
     pub(super) fn runtime_batch(
         &mut self,
         db: &Connection,
@@ -436,7 +427,17 @@ impl Board {
                 }
                 (old.clone(), "cancel_pending")
             } else {
-                self.selection(db, &uid, agent, item)?
+                selection(
+                    db,
+                    &uid,
+                    if self.leader(agent) {
+                        "leader"
+                    } else {
+                        "member"
+                    },
+                    self.preferences.get(agent).unwrap_or(&BTreeMap::new()),
+                    item,
+                )?
             };
             if !cancel && installed.is_some_and(|hosts| !hosts.contains(&new.harness.as_str())) {
                 return invalid("harness_not_installed");

@@ -1324,6 +1324,7 @@ impl AgentLogStore {
 }
 
 pub struct HostHandle {
+    pub(super) guard: Option<crate::control_plane::ResidentGuard>,
     pub(super) turns: super::turn_memory::TurnMemory,
     pub host: Arc<dyn HarnessHost>,
     pub config: HostConfig,
@@ -1347,6 +1348,7 @@ impl HostHandle {
             pid: StdRwLock::new(info.pid),
             external_sessions: StdRwLock::new(HashMap::new()),
             turns: Default::default(),
+            guard: None,
             logs,
         }
     }
@@ -1355,6 +1357,20 @@ impl HostHandle {
         self.host
             .pid()
             .or_else(|| self.pid.read().ok().and_then(|g| *g))
+    }
+
+    pub(super) fn with_guard(mut self, guard: Option<crate::control_plane::ResidentGuard>) -> Self {
+        self.guard = guard;
+        self
+    }
+    pub(super) async fn check_resident(&self) -> Result<(), HostError> {
+        if let Some(guard) = &self.guard {
+            guard
+                .check(&self.config)
+                .await
+                .map_err(HostError::Unavailable)?;
+        }
+        Ok(())
     }
 
     pub fn record_external_session(&self, session_id: &str, external_id: Option<String>) {
@@ -3011,24 +3027,36 @@ impl LiveOrchestratorHooks {
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty());
 
-        let (captain_cfg, subagent_cfg) = self.build_host_configs(ctx, &state_dir, admin_token);
+        let (mut captain_cfg, mut subagent_cfg) =
+            self.build_host_configs(ctx, &state_dir, admin_token);
+        let guard = self.cp().map(|cp| cp.resident_guard());
+        if let Some(g) = &guard {
+            captain_cfg.source_ref = g.resolve(&captain_cfg).await?;
+            subagent_cfg.source_ref = captain_cfg.source_ref.clone();
+        }
         captain_cfg.validate().map_err(|e| e.to_string())?;
         subagent_cfg.validate().map_err(|e| e.to_string())?;
 
-        let captain_info = captain_host
-            .start_host(&captain_cfg)
-            .await
-            .map_err(|e| format!("failed to start captain host: {e}"))?;
+        let captain_info = captain_host.start_host(&captain_cfg).await.map_err(|e| {
+            format!(
+                "failed to start captain host: {}",
+                captain_cfg.launch_error(&e)
+            )
+        })?;
         let subagent_handle = if ctx.sub_model.is_some() {
             let host = self.registry.create_host(ctx.harness, HostRole::Subagent);
             match host.start_host(&subagent_cfg).await {
                 Ok(info) => Some(Arc::new(
                     HostHandle::new(host, subagent_cfg, info, self.logs.clone())
+                        .with_guard(guard.clone())
                         .with_memory(self.cp().map(|cp| cp.memory().clone())),
                 )),
                 Err(err) => {
                     let _ = captain_host.stop_host().await;
-                    return Err(format!("failed to start optional subagent host: {err}"));
+                    return Err(format!(
+                        "failed to start optional subagent host: {}",
+                        subagent_cfg.launch_error(&err)
+                    ));
                 }
             }
         } else {
@@ -3042,6 +3070,7 @@ impl LiveOrchestratorHooks {
                 captain_info.clone(),
                 self.logs.clone(),
             )
+            .with_guard(guard.clone())
             .with_memory(self.cp().map(|cp| cp.memory().clone())),
         );
         let project_paused = if let Some(cp) = self.cp() {
@@ -3119,7 +3148,10 @@ impl LiveOrchestratorHooks {
                 if let Some(handle) = subagent_handle {
                     let _ = handle.stop_host().await;
                 }
-                return Err(format!("failed to start captain session: {err}"));
+                return Err(format!(
+                    "failed to start captain session: {}",
+                    captain_handle.config.launch_error(&err)
+                ));
             }
         };
 
@@ -3171,6 +3203,17 @@ impl LiveOrchestratorHooks {
                     Some(None),
                     Some(now_ms()),
                 )
+                .await;
+            let _ = cp
+                .work(crate::store::WorkCommand::RoleObserved {
+                    project: Some(ctx.project_name.clone()),
+                    owner: ctx.agent_id.clone(),
+                    version: None,
+                    session: started_session.session_id.clone(),
+                    actual: captain_host
+                        .runtime_probe()
+                        .and_then(|p| p.reported_model()),
+                })
                 .await;
             let post_turn_active = self
                 .registry

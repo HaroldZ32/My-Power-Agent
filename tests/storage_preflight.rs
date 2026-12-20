@@ -1466,3 +1466,27 @@ fn source_aware_writer_is_required_even_if_no_sources_are_on_this_machine() {
         .unwrap();
     assert!(!f.run("storage-migrate").status.success());
 }
+
+#[test]
+fn role_preferences_and_restart_receipts_migrate_as_one_unit() {
+    let f = Fixture::new();
+    f.report("storage-migrate");
+    let db = Connection::open(&f.mailbox).unwrap();
+    previous_writer(&db, 27);
+    db.execute_batch("CREATE TRIGGER crash BEFORE UPDATE OF min_writer ON mpa_format WHEN new.min_writer=28 BEGIN SELECT RAISE(ABORT,'interrupted'); END;").unwrap();
+    drop(db);
+    assert!(!f.run("storage-migrate").status.success());
+    let db = Connection::open(&f.mailbox).unwrap();
+    assert!(db.prepare("SELECT * FROM role_preferences").is_err());
+    assert!(db.prepare("SELECT * FROM role_receipts").is_err());
+    db.execute("DROP TRIGGER crash", []).unwrap();
+    drop(db);
+    let report = f.report("storage-migrate");
+    assert_eq!(report["databases"][0]["min_writer"], CURRENT_WRITER);
+    assert_eq!(report, f.report("storage-migrate"));
+    Connection::open(&f.mailbox)
+        .unwrap()
+        .execute("DROP TRIGGER resident_preference_cleanup", [])
+        .unwrap();
+    assert!(!f.run("storage-migrate").status.success());
+}

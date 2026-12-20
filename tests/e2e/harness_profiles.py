@@ -142,7 +142,7 @@ class Model(BaseHTTPRequestHandler):
             name = None
             if requested and result is None:
                 name = "whoami" if server.kind == "agy" else next(n for n in names if n.endswith("whoami"))
-            text = DONE if requested or result is not None else "Fixture"
+            text = getattr(server, "reply", DONE) if requested or result is not None else "Fixture"
             if server.kind == "codex":
                 body = codex_events(name, text)
             elif server.kind == "pi":
@@ -211,7 +211,7 @@ stream_max_retries = 0
         put("gemini-base-url", api.base)
 
 
-def exercise(kind, root, endpoints, legacy=False):
+def exercise(kind, root, endpoints, legacy=False, roles=False):
     source = root / "source"
     source.mkdir()
     (source / "README.md").write_text("No changes required.\n")
@@ -317,6 +317,23 @@ def exercise(kind, root, endpoints, legacy=False):
         print(kind, "project", i, "run", n, "reported", row["session"]["model"],
               "protocol", row["mcp_protocol"], "whoami", api.owner, flush=True)
 
+    if roles:
+        if legacy:
+            raise ValueError("role selections require profile support")
+        # Hire using the first local login. The actual resident switch must
+        # use the second login even though the inherited environment differs.
+        first = root / "private-0"
+        env.update(MPA_CODEX_SOURCE_HOME=str(first), MPA_PI_SOURCE_AGENT_DIR=str(first),
+                   MPA_DSH_SOURCE_HOME=str(first), DEEPSEEK_BASE_URL=endpoints[0].base,
+                   MPA_AGY_GEMINI_KEY_FILE=str(first / "gemini.key"),
+                   GOOGLE_GEMINI_BASE_URL=endpoints[0].base, GEMINI_API_BASE_URL=endpoints[0].base,
+                   GOOGLE_API_BASE_URL=endpoints[0].base)
+        for key in ["OPENAI_API_KEY", "GOOGLE_API_KEY", "DEEPSEEK_API_KEY", "GEMINI_API_KEY"]:
+            env.pop(key, None)
+        with daemon():
+            exercise_roles(kind, endpoints, refs, call, project, source, env)
+        return
+
     with daemon():
         for i, api in enumerate(endpoints):
             spec = dict(project=f"test{i}", location=str(source))
@@ -372,12 +389,92 @@ def exercise(kind, root, endpoints, legacy=False):
     assert (source / "README.md").read_text() == "No changes required.\n"
 
 
+def exercise_roles(kind, endpoints, refs, call, project, source, env):
+    def model(**req):
+        return json.loads(call("mpa", "models", json.dumps(req)))
+
+    def verify(api, count, label):
+        deadline = time.monotonic() + 60
+        while api.checked < count and not api.error and time.monotonic() < deadline:
+            time.sleep(0.1)
+        assert not api.error and api.checked == count, (kind, label, api.error, api.calls, api.checked)
+        # The stream reaches the client before its completion callback.
+        if label in ("hired", "switched", "restarted"):
+            while time.monotonic() < deadline:
+                status = json.loads(call("mpa_agent", "--json", "status", "--id", api.owner))
+                if status["agent"]["lifecycle_status"] == "idle":
+                    break
+                time.sleep(0.1)
+            else:
+                raise AssertionError(f"{label} did not return to idle")
+        print(kind, label, "whoami", api.owner, flush=True)
+
+    def change(mode, owner, index, key):
+        request = {} if mode == "service" else dict(project="residents")
+        before = model(action=f"{mode}.list", **request)
+        if mode == "resident":
+            request["expected_instance"] = before["instance"]
+        request.update(version=before["version"], changes=[dict(agent=owner, profile_id=f"src-{index}", revision=1)])
+        plan = model(action=f"{mode}.preview", **request)
+        request.update(action=f"{mode}.apply", request_id=key, preview=plan["preview"])
+        receipt = model(**request)
+        assert receipt == model(**request)
+        return receipt["effects"][0]
+
+    for args in [["init", "--quiet", "-b", "main"], ["add", "README.md"],
+                 ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.test",
+                  "-c", "commit.gpgsign=false", "commit", "-q", "-m", "fixture"]]:
+        subprocess.run(["git", *args], check=True, cwd=source, env=env)
+    call("mpa_project", "new", "--name", "residents", "--location", str(source))
+    owner, adviser = "8412", "8413"
+    call("mpa_agent", "spawn", "--name", "resident", "--id", owner)
+    call("mpa_agent", "spawn", "--name", "advisor", "--id", adviser)
+    for i, api in enumerate(endpoints):
+        api.barrier = threading.Barrier(1)
+        api.owner = owner
+        model(action="create", version=i, request_id=f"profile-{i}", harness=kind, model=MODELS[kind],
+              name="same", profile_id=f"src-{i}", source_ref=refs[i])
+    call("mpa_agent", "hire", "--harness", kind, "--id", owner, "--project", "residents",
+         "--leader", "--model", MODELS[kind])
+    verify(endpoints[0], 1, "hired")
+    effect = change("resident", owner, 1, "resident")
+    assert effect["result"] == "started", effect.get("reason")
+    verify(endpoints[1], 1, "switched")
+    call("mpa_agent", "restart", "--id", owner)
+    verify(endpoints[1], 2, "restarted")
+    info = model(action="resident.list", project="residents")["runtime_observations"][owner]
+    assert info["requested"] == MODELS[kind] and info["actual"] == MODELS[kind], info
+    call("mpa_agent", "fire", "--id", owner)
+    assert owner not in model(action="resident.list", project="residents")["seats"]
+    secretary = project("secretary", action="status")["agent_id"]
+    for i, (role, agent, operation) in enumerate([("secretary", secretary, "ask"), ("manager", adviser, "advise")]):
+        api = endpoints[i]
+        api.owner = agent
+        api.reply = json.dumps(dict(summary="Verified role", operation=None))
+        effect = change("service", role, i, role)
+        assert effect["result"] == "next_session"
+        if role == "manager":
+            assert not project("director", action="manager").get("agent")
+            project("director", action="appoint", agent=adviser, projects=["residents"],
+                    level=1, epoch=0, expires_ms=4102444800000)
+        result = project("director", action=operation, project="residents", text="report",
+                         request_id=f"verify-{role}")
+        assert result["status"] == "report"
+        verify(api, i + 2, role)
+        info = model(action="service.list")["runtime_observations"][role]
+        assert info["requested"] == MODELS[kind] and info["actual"] == MODELS[kind], info
+    project("director", action="dismiss", epoch=1)
+    assert not project("director", action="manager").get("agent")
+    assert (source / "README.md").read_text() == "No changes required.\n"
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("kind", choices=list(MODELS))
     parser.add_argument("--legacy", action="store_true", help="one source via legacy environment")
+    parser.add_argument("--roles", action="store_true", help="resident restart, secretary and Manager")
     args = parser.parse_args()
     with contextlib.ExitStack() as stack:
         directory = stack.enter_context(tempfile.TemporaryDirectory(dir=BINS.parent))
         servers = [stack.enter_context(endpoint(args.kind, i)) for i in range(1 if args.legacy else 2)]
-        exercise(args.kind, Path(directory).resolve(), servers, args.legacy)
+        exercise(args.kind, Path(directory).resolve(), servers, args.legacy, args.roles)

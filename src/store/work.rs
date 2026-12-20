@@ -5,6 +5,7 @@ mod composition;
 mod delivery;
 mod environment;
 mod models;
+pub(super) mod roles;
 pub(super) use environment::initialize_environments;
 pub(super) use models::initialize_models;
 mod promotion;
@@ -33,6 +34,29 @@ pub(super) use snapshots::{
 
 #[derive(Debug, Clone)]
 pub enum WorkCommand {
+    RoleModels {
+        request: Value,
+        installed: Vec<&'static str>,
+    },
+    RoleObserved {
+        project: Option<String>,
+        owner: String,
+        version: Option<i64>,
+        session: String,
+        actual: Option<String>,
+    },
+    RoleLaunch {
+        project: Option<String>,
+        owner: String,
+        version: Option<i64>,
+    },
+    RoleResult {
+        instance: String,
+        key: String,
+        agent: String,
+        status: String,
+        reason: Option<String>,
+    },
     CheckedRuntime {
         project: String,
         request: Value,
@@ -419,6 +443,17 @@ impl Board {
             view["capabilities"] = json!(["runtime.batch.v1", "models.v1"]);
             view["preferences"] = json!(self.preferences);
             view["runtime_errors"] = json!(self.runtime_errors);
+        } else if !p.members.is_empty() {
+            let roles = roles::residents(db, p, &scope)?;
+            for field in [
+                "seats",
+                "preferences",
+                "runtime_errors",
+                "runtime_observations",
+                "sub_models",
+            ] {
+                view[field] = roles[field].clone();
+            }
         }
         if !self.pending_runtimes.is_empty() {
             view["pending_runtimes"] = json!(self.pending_runtimes);
@@ -1548,6 +1583,42 @@ impl Store {
     pub(super) fn work_control(&mut self, command: WorkCommand) -> Result<ControlOutcome> {
         match command {
             WorkCommand::Models { request } => self.models(&request),
+            WorkCommand::RoleModels { request, installed } => {
+                roles::request(&mut self.db, &request, &installed)
+            }
+            WorkCommand::RoleObserved {
+                project,
+                owner,
+                version,
+                session,
+                actual,
+            } => roles::observe(
+                &self.db,
+                project.as_deref(),
+                &owner,
+                version,
+                &session,
+                actual.as_deref(),
+            ),
+            WorkCommand::RoleLaunch {
+                project,
+                owner,
+                version,
+            } => roles::launch(&self.db, project.as_deref(), &owner, version),
+            WorkCommand::RoleResult {
+                instance,
+                key,
+                agent,
+                status,
+                reason,
+            } => roles::finish(
+                &mut self.db,
+                &instance,
+                &key,
+                &agent,
+                &status,
+                reason.as_deref(),
+            ),
             WorkCommand::CheckedRuntime {
                 project,
                 request,
@@ -1658,6 +1729,7 @@ impl Store {
             }
             WorkCommand::Finish { run } => self.finish_work(&run),
             WorkCommand::Recover => {
+                roles::recover(&mut self.db)?;
                 delivery::recover(&mut self.db)?;
                 runs::interrupt(&mut self.db)?;
                 self.db.execute(
