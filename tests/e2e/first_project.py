@@ -1,4 +1,5 @@
-"""H1. A new local installation, three utterances and an accepted project snapshot."""
+"""H1. Three utterances through acceptance, on a new or upgraded installation."""
+import argparse
 from contextlib import ExitStack
 from http.server import ThreadingHTTPServer
 import json
@@ -7,9 +8,10 @@ import tempfile
 import threading
 
 from model_fields import Catalog
-from model_meeting import CHECK, CHECKS, MODULE
-from roadmap_lab import Lab, Local
+from model_meeting import CHECK, CHECKS, DEV, LEAD, MODULE, QA, change
+from roadmap_lab import BINS, Local
 from terminal_lab import Terminal
+from workbench_upgrade import UpgradeLab
 
 IMPORT = "帮我把 ~/projects/my-app 加进来。"
 TEAM = "看看谁有空，给我安排一个负责人和两名工程成员。"
@@ -40,7 +42,7 @@ def internal(lab, server):
     print("Configured Responses from the list without inference", flush=True)
 
 
-def onboard(lab, tty):
+def onboard(lab, tty, create_people):
     tty.paste(IMPORT)
     tty.keys("Enter")
     assert "my-app" in tty.wait("Y Import")
@@ -55,8 +57,9 @@ def onboard(lab, tty):
     tty.wait("Conversation")
     tty.paste(TEAM)
     tty.keys("Enter")
-    tty.wait("Waiting for people or a model")
-    for name in ["Ethan", "Sophia", "Lucas"]:
+    if create_people:
+        tty.wait("Waiting for people or a model")
+    for name in create_people:
         tty.keys("n")
         tty.wait("blank for auto")
         tty.keys("Enter")
@@ -86,7 +89,9 @@ def onboard(lab, tty):
     leader = team["leader"]
     engineer, verifier = sorted(a for a in team["seats"] if a != leader)
     assert not team["automatic"] and not team["orders"]
-    print("Imported, created three people by name and reviewed the team", flush=True)
+    if not create_people:
+        assert set(team["seats"]) == {LEAD, DEV, QA}
+    print("Imported and reviewed the team", flush=True)
     tty.paste(GOAL)
     tty.keys("Enter")
     tty.wait("How to verify")
@@ -189,37 +194,67 @@ def deliver(lab, tty, api, goal, leader, engineer, verifier):
     print("Accepted revision 2 in the conversation", flush=True)
 
 
-def exercise(lab, server):
+def previous_project(lab, old):
+    assert lab.invoke("mpa", "--version").strip() == b"mpa 0.2.2"
+    with lab.serve(old):
+        lab.new_project("a")
+        lab.profile("localpi")
+        for agent in [LEAD, DEV, QA]:
+            lab.spawn(agent, bins=old)
+            lab.write(action="join", harness="pi", **change(agent, "localpi"))
+        lab.write(action="leader", agent=LEAD)
+        lab.write(action="create", scope="Legacy", outcome="Keep queued", acceptance="Review")
+        before = lab.board()
+        pending, = before["orders"]
+        assert pending["state"] == "READY" and not before["automatic"]
+        return before
+
+
+def exercise(lab, server, old):
     lab.env.update(TERM="xterm-256color")
     source = lab.home / "projects/my-app"
     source.mkdir(parents=True)
     (source / "verify_login.py").write_text(CHECK)
     (source / "login.py").write_text("# stub")
     with ExitStack() as stack:
+        lab.select(old or BINS)
         api = lab.account(stack, "localpi", "pending", "pi")
+        before = previous_project(lab, old) if old else None
+        create_people = [] if old else ["Ethan", "Sophia", "Lucas"]
+        lab.select(BINS)
         with lab.serve():
             internal(lab, server)
-            lab.profile("localpi")
+            if not old:
+                lab.profile("localpi")
             with Terminal(lab).open("en", 110, 30) as tty:
-                goal, leader, engineer, verifier = onboard(lab, tty)
+                goal, leader, engineer, verifier = onboard(lab, tty, create_people)
                 index, = lab.api("secretary", action="intake", step="list")["drafts"]
                 draft = lab.api("secretary", action="intake", step="get", draft_id=index["draft_id"])
                 assert draft["status"] == "ordered" and draft["order"] == goal
-                assert [v["action"] for v in draft["steps"][1:]] == ["person"] * 3 + ["team", "goal"]
+                actions = [v["action"] for v in draft["steps"][1:]]
+                assert actions == ["person"] * len(create_people) + ["team", "goal"]
                 assert api.calls == 0
                 print("Queued · no automatic execution or host calls", flush=True)
                 deliver(lab, tty, api, goal, leader, engineer, verifier)
                 assert (source / "login.py").read_text() == "# stub"
+            if old:
+                after = lab.board()
+                for key in ["instance", "seats", "leader", "automatic", "orders"]:
+                    assert after[key] == before[key], key
+                print("Reused the 0.2.2 team and source without disturbing its original project", flush=True)
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--legacy-bin-dir", type=Path)
+    legacy = parser.parse_args().legacy_bin_dir
     with ThreadingHTTPServer(("127.0.0.1", 0), Catalog) as server:
         server.requests = []
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
             with tempfile.TemporaryDirectory(prefix="first-") as root:
-                exercise(Lab(Path(root)), server)
+                exercise(UpgradeLab(Path(root)), server, legacy.resolve() if legacy else None)
         finally:
             server.shutdown()
             thread.join(5)

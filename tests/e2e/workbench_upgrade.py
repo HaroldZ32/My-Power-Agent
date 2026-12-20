@@ -24,7 +24,9 @@ def readonly(path):
 class UpgradeLab(Lab):
     def select(self, bins):
         self.bins = bins
-        script = (REPO if bins == BINS else bins) / "plugins/pi/host.mjs"
+        script = bins / "plugins/pi/host.mjs"
+        if bins == BINS and not script.is_file():
+            script = REPO / "plugins/pi/host.mjs"
         assert script.is_file(), script
         self.env.update(AGENT_CHANNEL_BIN=str(bins / "agent-channel"), MPA_PI_HOST_SCRIPT=str(script),
                         MPA_PI_EXTENSION_SCRIPT=str(script.parent / "extensions/agent-channel.js"))
