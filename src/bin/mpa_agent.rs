@@ -32,6 +32,7 @@ fn print_help() {
            kill --id XXX [--confirm-id XXX]\n\
            list\n\
            people [NAME|#ID]\n\
+           availability [PROJECT [leader|member [HARNESS]]]\n\
            rename ID NAME\n\
            status --id XXX\n\
            restart --id XXX\n\
@@ -65,7 +66,7 @@ async fn run(raw_args: &[String]) -> Result<(), String> {
         "switch" => cmd_switch(&global, sub_args).await,
         "fire" => cmd_fire(&global, sub_args).await,
         "kill" => cmd_kill(&global, sub_args).await,
-        "people" | "rename" => cmd_people(&global, subcmd, sub_args).await,
+        "people" | "rename" | "availability" => cmd_people(&global, subcmd, sub_args).await,
         "list" => cmd_list(&global, sub_args).await,
         "status" => cmd_status(&global, sub_args).await,
         "restart" => cmd_restart(&global, sub_args).await,
@@ -461,7 +462,16 @@ async fn cmd_people(global: &GlobalCliOptions, cmd: &str, args: &[String]) -> Re
         println!("{} #{}", reply["person"]["display_name"], id);
         return Ok(());
     }
-    let req = if args.is_empty() {
+    let req = if cmd == "availability" {
+        if args.len() > 3 {
+            return Err("Usage: mpa_agent availability [PROJECT [leader|member [HARNESS]]]".into());
+        }
+        let mut req = json!({"action":"availability"});
+        for (key, value) in ["project", "role", "harness"].into_iter().zip(args) {
+            req[key] = json!(value);
+        }
+        req
+    } else if args.is_empty() {
         json!({"action":"list"})
     } else {
         json!({"action":"resolve","query":args.join(" ")})
@@ -470,7 +480,21 @@ async fn cmd_people(global: &GlobalCliOptions, cmd: &str, args: &[String]) -> Re
     if global.json {
         return print_json(&result);
     }
+    if cmd == "availability" {
+        println!(
+            "Observed {} ms · {}",
+            result["observed_ms"],
+            result["observation"].as_str().unwrap_or_default()
+        );
+    }
     for p in result["people"].as_array().ok_or("Invalid response")? {
+        if cmd == "availability" {
+            let field = |k: &str| p[k].as_str().unwrap_or("unknown");
+            println!("{} #{} · {} · {} ({}) · active {} · queued {} · waiting {} · blocked {} · reviews {} · meetings {} · matters {} · model {}",
+                field("display_name"),field("id"),field("role"),field("availability"),field("reason"),
+                p["active"],p["queued"],p["waiting"],p["blocked"],p["reviews"],p["meetings"],p["matters"],field("model_state"));
+            continue;
+        }
         println!(
             "{} #{} · {}",
             p["display_name"].as_str().unwrap_or_default(),
