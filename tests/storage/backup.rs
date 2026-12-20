@@ -55,7 +55,7 @@ fn backup_includes_live_wal_dirty_files_and_private_configuration_without_keys()
     fs::write(
         &config,
         serde_json::json!({
-            "llm":{"api_key":private,"model":"visible-model"},
+            "llm":{"api_key":private,"model":"visible-model","extra_body":{"variant":"private-params"}},
             "embedding":{"api_key":private,"base_url":format!("https://{private}@localhost/v1")},
             "rerank":{"api_key":private}
         })
@@ -130,6 +130,10 @@ fn backup_includes_live_wal_dirty_files_and_private_configuration_without_keys()
             .windows(private.len())
             .any(|c| c == private.as_bytes()));
     }
+    assert!(!fs::read(dest.join("payload"))
+        .unwrap()
+        .windows(b"private-params".len())
+        .any(|w| w == b"private-params"));
     assert!(fs::read(dest.join("payload"))
         .unwrap()
         .windows(13)

@@ -1,3 +1,5 @@
+#[cfg(target_os = "linux")]
+mod upgrade;
 use crate::admin::{build_router, ADMIN_SOCK_FILE};
 use crate::control_plane::{
     FireAgentResult, HireAgentRequest, HireAgentResult, ProjectEvent, SpawnAgentResult,
@@ -51,6 +53,8 @@ pub struct HealthInfo {
     pub control_plane: bool,
     #[serde(default)]
     pub head_only_import: bool,
+    #[serde(default)]
+    pub upgrade_pause: bool,
     pub state_dir: String,
     pub memory_data_dir: String,
     pub llm_enabled: bool,
@@ -203,7 +207,15 @@ impl AdminClient {
             return Ok(client);
         }
 
-        let bin = resolve_agent_channel_binary();
+        Self::launch_locked(opts, &resolve_agent_channel_binary(), None).await
+    }
+
+    async fn launch_locked(
+        opts: &DaemonLaunchOptions,
+        bin: &Path,
+        paused_host_off: Option<bool>,
+    ) -> Result<Self, String> {
+        let sock = opts.state_dir.join(ADMIN_SOCK_FILE);
         let log_path = opts.state_dir.join("daemon.log");
         let log_file = OpenOptions::new()
             .create(true)
@@ -215,7 +227,11 @@ impl AdminClient {
             .try_clone()
             .map_err(|e| format!("failed to clone daemon log handle: {e}"))?;
 
-        let mut cmd = Command::new(&bin);
+        let mut cmd = Command::new(bin);
+        // Only a fresh launch inherits the caller's host policy.
+        if let Some(off) = paused_host_off {
+            cmd.env("MPA_HOST_MODE", if off { "off" } else { "on" });
+        }
         // A pre-M17 executable rejects this option before opening any database.
         cmd.arg("--state-dir")
             .arg(&opts.state_dir)
@@ -376,55 +392,7 @@ impl AdminClient {
                 let stream = UnixStream::connect(socket_path)
                     .await
                     .map_err(|e| format!("failed to connect to {}: {e}", socket_path.display()))?;
-                let io = TokioIo::new(stream);
-                let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
-                    .await
-                    .map_err(|e| format!("UDS HTTP handshake failed: {e}"))?;
-                tokio::spawn(async move {
-                    let _ = conn.await;
-                });
-
-                let bytes = match body {
-                    Some(v) => Bytes::from(v.to_string()),
-                    None => Bytes::new(),
-                };
-                let mut builder = Request::builder()
-                    .method(method)
-                    .uri(path)
-                    .header("host", "localhost")
-                    .header("accept", "application/json");
-                if !bytes.is_empty() {
-                    builder = builder.header("content-type", "application/json");
-                }
-                let req = builder
-                    .body(Full::new(bytes))
-                    .map_err(|e| format!("failed to build request: {e}"))?;
-                let resp = sender
-                    .send_request(req)
-                    .await
-                    .map_err(|e| format!("UDS request failed: {e}"))?;
-                let status = resp.status();
-                let raw = resp
-                    .into_body()
-                    .collect()
-                    .await
-                    .map_err(|e| format!("failed to read UDS response: {e}"))?
-                    .to_bytes();
-                let parsed: Value = serde_json::from_slice(&raw).unwrap_or_else(|_| {
-                    json!({
-                        "ok": false,
-                        "error": "invalid_json",
-                        "message": String::from_utf8_lossy(&raw).to_string()
-                    })
-                });
-                if !status.is_success() {
-                    let msg = parsed["message"]
-                        .as_str()
-                        .or_else(|| parsed["error"].as_str())
-                        .unwrap_or("request failed");
-                    return Err(format!("HTTP {}: {msg}", status.as_u16()));
-                }
-                Ok(parsed)
+                Self::request_unix(stream, method, path, body).await
             }
             Transport::Standalone { router, .. } => {
                 let mut builder = Request::builder()
@@ -472,6 +440,64 @@ impl AdminClient {
         }
     }
 
+    // An installer can send a pause through the exact socket whose peer it verified.
+    async fn request_unix(
+        stream: UnixStream,
+        method: Method,
+        path: &str,
+        body: Option<Value>,
+    ) -> Result<Value, String> {
+        let io = TokioIo::new(stream);
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
+            .await
+            .map_err(|e| format!("UDS HTTP handshake failed: {e}"))?;
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+
+        let bytes = match body {
+            Some(v) => Bytes::from(v.to_string()),
+            None => Bytes::new(),
+        };
+        let mut builder = Request::builder()
+            .method(method)
+            .uri(path)
+            .header("host", "localhost")
+            .header("accept", "application/json");
+        if !bytes.is_empty() {
+            builder = builder.header("content-type", "application/json");
+        }
+        let req = builder
+            .body(Full::new(bytes))
+            .map_err(|e| format!("failed to build request: {e}"))?;
+        let resp = sender
+            .send_request(req)
+            .await
+            .map_err(|e| format!("UDS request failed: {e}"))?;
+        let status = resp.status();
+        let raw = resp
+            .into_body()
+            .collect()
+            .await
+            .map_err(|e| format!("failed to read UDS response: {e}"))?
+            .to_bytes();
+        let parsed: Value = serde_json::from_slice(&raw).unwrap_or_else(|_| {
+            json!({
+                "ok": false,
+                "error": "invalid_json",
+                "message": String::from_utf8_lossy(&raw).to_string()
+            })
+        });
+        if !status.is_success() {
+            let msg = parsed["message"]
+                .as_str()
+                .or_else(|| parsed["error"].as_str())
+                .unwrap_or("request failed");
+            return Err(format!("HTTP {}: {msg}", status.as_u16()));
+        }
+        Ok(parsed)
+    }
+
     pub async fn health(&self) -> Result<HealthInfo, String> {
         let val = self
             .request_json(Method::GET, "/api/v1/health", None)
@@ -490,8 +516,13 @@ impl AdminClient {
                 Some(serde_json::to_value(roots).map_err(|e| e.to_string())?),
             )
             .await?;
+        Self::pause_id(&result)
+    }
+
+    fn pause_id(result: &Value) -> Result<String, String> {
         result["id"]
             .as_str()
+            .filter(|id| id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()))
             .map(str::to_owned)
             .ok_or_else(|| "maintenance_missing_id".into())
     }

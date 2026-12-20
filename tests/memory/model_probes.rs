@@ -59,6 +59,11 @@ async fn respond(State(calls): State<Calls>, req: Request) -> Response {
         ("models", _) => {
             json!({"data":[{"id":"  alpha  "},{"id":"alpha"},{"id":"bad\nid"},{"id":"beta","capabilities":["embedding","bogus"]},{"id":"  "},{"id":"echo-private"},{"id":"x".repeat(257)}]})
         }
+        ("chat/completions", "length" | "reasoning" | "content_filter") => json!({
+            "choices":[{"finish_reason":if scenario=="reasoning" {"echo-private"} else {scenario},
+                "message":{"content":if scenario=="length" {"partial"} else {""},"reasoning_content":"echo-private"}}],
+            "usage":{"completion_tokens":32,"prompt_tokens":"echo-private","completion_tokens_details":{"reasoning_tokens":31}}
+        }),
         ("chat/completions", "blank") => json!({"choices":[{"message":{"content":"  "}}]}),
         ("chat/completions", _) => json!({"choices":[{"message":{"content":"echo-private"}}]}),
         ("embeddings", "empty") => json!({"data":[{"embedding":[]}]}),
@@ -316,4 +321,142 @@ async fn discovery_and_probes_reject_misplaced_keys_and_url_parameters_before_co
         assert_eq!(probe["results"][0]["model"], "");
     }
     assert!(server.calls.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn llm_limits_survive_save_and_draft_and_failures_keep_safe_evidence() {
+    let f = MemoryFixture::new(true, true);
+    let client = AdminClient::connect_unix(f.state_dir().join(ADMIN_SOCK_FILE));
+    let server = ProbeServer::start().await;
+    let mut saved = server.draft("llm", "v1")["draft"].take();
+    saved["llm"]["max_tokens"] = json!(393216);
+    client
+        .update_config(&serde_json::from_value(saved).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(client.get_config().await.unwrap().llm.max_tokens, 393216);
+    let result = send(&f, "test", json!({"target":"llm"})).await;
+    assert_eq!(result["ok"], true);
+    for (scenario, code) in [
+        ("length", "length"),
+        ("reasoning", "reasoning_only"),
+        ("content_filter", "content_filter"),
+    ] {
+        let mut req = server.draft("llm", scenario);
+        req["draft"]["llm"]["max_tokens"] = json!(131072);
+        let result = send(&f, "test", req).await;
+        let row = &result["results"][0];
+        assert_eq!(row["ok"], false);
+        assert_eq!(row["code"], code);
+        assert_eq!(
+            row["evidence"]["usage"],
+            json!({"completion_tokens":32,"reasoning_tokens":31})
+        );
+        if scenario != "reasoning" {
+            assert_eq!(row["evidence"]["finish_reason"], scenario);
+        }
+    }
+    let calls = server.calls.lock().unwrap();
+    assert_eq!(calls.len(), 4);
+    assert_eq!(calls[0].2["max_tokens"], 393216);
+    assert!(calls[1..]
+        .iter()
+        .all(|(_, _, b)| b["max_tokens"] == 131072 && b.get("thinking").is_none()));
+}
+
+#[tokio::test]
+async fn full_operation_urls_and_base_urls_share_discovery_and_test_paths() {
+    let f = MemoryFixture::new(true, true);
+    let server = ProbeServer::start().await;
+    for (target, suffix) in [
+        ("llm", "chat/completions"),
+        ("embedding", "embeddings"),
+        ("rerank", "rerank"),
+    ] {
+        for tail in [String::new(), format!("/{suffix}/")] {
+            let mut req = server.draft(target, "v1");
+            req["draft"][target]["base_url"] = json!(format!("{}/v1{tail}", server.url));
+            assert_eq!(send(&f, "models", req.clone()).await["ok"], true);
+            let out = send(&f, "test", req).await;
+            assert_eq!(out["ok"], true);
+            assert_eq!(
+                out["results"][0]["endpoint"],
+                format!("{}/v1/{suffix}", server.url)
+            );
+            let mut calls = server.calls.lock().unwrap();
+            assert_eq!(calls.len(), 2);
+            assert_eq!(calls[0].0, "/v1/models");
+            assert_eq!(calls[1].0, format!("/v1/{suffix}"));
+            calls.clear();
+        }
+    }
+}
+
+#[tokio::test]
+async fn probes_and_chat_share_parameters_and_switches_do_not_leak_them() {
+    use agent_channel::memory::{config::MemoryConfig, llm::LlmClient};
+    let f = MemoryFixture::new(true, true);
+    let client = AdminClient::connect_unix(f.state_dir().join(ADMIN_SOCK_FILE));
+    let server = ProbeServer::start().await;
+    let mut saved = server.draft("llm", "v1")["draft"].take();
+    saved["llm"]["enabled"] = true.into();
+    saved["llm"]["extra_body"] =
+        json!({"thinking":{"type":"disabled"},"vendor_flag":"hidden-value"});
+    let config = client
+        .update_config(&serde_json::from_value(saved).unwrap())
+        .await
+        .unwrap();
+    assert!(config.llm.extra_body_set);
+    assert!(!serde_json::to_string(&config)
+        .unwrap()
+        .contains("hidden-value"));
+    let cfg = MemoryConfig::load_or_default(&f.state_dir()).unwrap().llm;
+    LlmClient::new()
+        .chat_completion(&cfg, "system", "sample", None)
+        .await
+        .unwrap();
+    assert_eq!(send(&f, "test", json!({"target":"llm"})).await["ok"], true);
+    {
+        let mut calls = server.calls.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        for (_, _, body) in calls.iter_mut() {
+            assert_eq!(body["thinking"]["type"], "disabled");
+            assert_eq!(body["vendor_flag"], "hidden-value");
+            body.as_object_mut().unwrap().remove("messages");
+        }
+        assert_eq!(calls[0], calls[1]);
+        calls.clear();
+    }
+    let other = ProbeServer::start().await;
+    for draft in [
+        json!({"model":"changed"}),
+        json!({"extra_body":{}}),
+        json!({"provider":"another-provider"}),
+        json!({"base_url":format!("{}/v1",other.url)}),
+    ] {
+        let req = json!({"target":"llm","draft":{"llm":draft}});
+        assert_eq!(send(&f, "test", req).await["ok"], true);
+    }
+    assert!(client.get_config().await.unwrap().llm.extra_body_set);
+    for server in [&server, &other] {
+        let calls = server.calls.lock().unwrap();
+        assert!(!calls.is_empty());
+        assert!(calls.iter().all(
+            |(_, _, body)| body.get("thinking").is_none() && body.get("vendor_flag").is_none()
+        ));
+    }
+    assert!(other.calls.lock().unwrap()[0].1.is_empty());
+    for params in [
+        json!({"messages":[]}),
+        json!({"max_tokens":32}),
+        json!({"stream":true}),
+        json!({"x":"x".repeat(8193)}),
+    ] {
+        let req = json!({"target":"llm","draft":{"llm":{"extra_body":params}}});
+        assert_eq!(
+            send(&f, "test", req).await["results"][0]["code"],
+            "configuration"
+        );
+    }
+    assert_eq!(server.calls.lock().unwrap().len(), 3);
 }
