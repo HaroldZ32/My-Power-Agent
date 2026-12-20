@@ -48,6 +48,9 @@ async fn respond(State(calls): State<Calls>, req: Request) -> Response {
     if scenario == "slow" {
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
+    if (route, scenario) == ("chat/completions", "listed") && body["model"] == "alpha" {
+        return (http::StatusCode::FORBIDDEN, "echo-private").into_response();
+    }
     let result = match (route, scenario) {
         ("models", "empty") => json!({"data":[]}),
         ("models", "many") => {
@@ -58,6 +61,7 @@ async fn respond(State(calls): State<Calls>, req: Request) -> Response {
         }
         ("chat/completions", "blank") => json!({"choices":[{"message":{"content":"  "}}]}),
         ("chat/completions", _) => json!({"choices":[{"message":{"content":"echo-private"}}]}),
+        ("embeddings", "empty") => json!({"data":[{"embedding":[]}]}),
         ("embeddings", "zero") => json!({"data":[{"embedding":[0,0]}]}),
         ("embeddings", "overflow") => json!({"data":[{"embedding":[1e50,1]}]}),
         ("embeddings", "missing") => json!({"data":[]}),
@@ -242,4 +246,40 @@ async fn all_probe_results_are_independent_bounded_and_redacted() {
         assert_eq!(r["ok"], true);
     }
     assert_eq!(server.calls.lock().unwrap().len(), 18);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn published_id_needs_a_real_probe_and_offline_keyword_search_stays_local() {
+    let f = MemoryFixture::new(true, true);
+    let server = ProbeServer::start().await;
+    let mut llm = server.draft("llm", "listed");
+    llm["draft"]["llm"]["model"] = json!("");
+    let list = send(&f, "models", llm.clone()).await;
+    assert_eq!(list["models"][0]["id"], "alpha");
+    llm["draft"]["llm"]["model"] = list["models"][0]["id"].clone();
+    let denied = send(&f, "test", llm.clone()).await;
+    assert_eq!(denied["results"][0]["code"], "permission");
+    llm["draft"]["llm"]["model"] = json!("manual");
+    assert_eq!(send(&f, "test", llm).await["ok"], true);
+    for scenario in ["empty", "v1"] {
+        let mut draft = server.draft("embedding", scenario);
+        draft["draft"]["embedding"]["dimensions"] = json!(3);
+        let result = send(&f, "test", draft).await;
+        assert_eq!(result["results"][0]["code"], "invalid_response");
+    }
+    let client = AdminClient::connect_unix(f.state_dir().join(ADMIN_SOCK_FILE));
+    set_embedding(&client, &format!("{}/v1", server.url), "beta", false, 2).await;
+    let added = f.call(
+        "1",
+        json!({"op":"memory_add", "tier":"l1","content":"cobalt"}),
+    );
+    assert_eq!(added["memory"]["has_embedding"], false);
+    let found = f.call("1", json!({"op":"memory_search","query":"cobalt"}));
+    assert_eq!(found["hits"][0]["content"], "cobalt");
+    assert!(found["hits"][0]["vector_score"].is_null());
+    let calls = server.calls.lock().unwrap();
+    assert_eq!(calls.len(), 5);
+    assert!(calls
+        .iter()
+        .all(|(_, _, body)| !body.to_string().contains("cobalt")));
 }

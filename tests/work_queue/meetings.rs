@@ -967,3 +967,6 @@ fn single_slot_leader_alternates_between_attendance_and_independent_work() {
     }
     assert_eq!(step(&mut s, "review")["owner"], "1");
 }
+
+#[path = "meeting_crash.rs"]
+mod crash;

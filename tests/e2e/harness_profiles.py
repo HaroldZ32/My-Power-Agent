@@ -14,6 +14,7 @@ import subprocess
 import tempfile
 import threading
 import time
+import traceback
 from urllib.parse import urlsplit, parse_qs
 
 
@@ -49,8 +50,9 @@ def codex_events(name, text):
 def pi_events(name, text):
     delta = dict(role="assistant")
     if name:
-        delta["tool_calls"] = [dict(index=0, id="call_1", type="function",
-                                    function=dict(name=name, arguments="{}"))]
+        call = name if isinstance(name, dict) else dict(name=name, args={})
+        delta["tool_calls"] = [dict(index=0, id="call_2" if call["args"] else "call_1", type="function",
+                                    function=dict(name=call["name"], arguments=json.dumps(call["args"])))]
     else:
         delta["content"] = text
 
@@ -145,7 +147,7 @@ class Model(BaseHTTPRequestHandler):
             elif server.kind == "pi":
                 turns = [m for m in request["messages"] if m.get("role") == "tool"]
                 if turns:
-                    result = turns[-1]["content"]
+                    result = (turns[0] if hasattr(server, "workflow") else turns[-1])["content"]
             elif server.kind == "dsh":
                 turns = [c for m in request["messages"] if isinstance(m["content"], list)
                          for c in m["content"] if c.get("type") == "tool_result"]
@@ -169,7 +171,7 @@ class Model(BaseHTTPRequestHandler):
                 server.calls += 1
                 if server.calls == 1:
                     server.barrier.wait(timeout=35)
-                assert server.calls < 14, "unexpected loop"
+                assert server.calls < getattr(server, "max_calls", 14), "unexpected loop"
             name = None
             if requested and result is None:
                 name = "whoami" if server.kind == "agy" else next(n for n in names if n.endswith("whoami"))
@@ -177,6 +179,13 @@ class Model(BaseHTTPRequestHandler):
             if hasattr(server, "meeting") and result is not None:
                 assert "meeting" in str(result), "missing scoped meeting identity"
                 text = server.meeting(server.owner)
+            if hasattr(server, "workflow") and result is not None:
+                reply = server.workflow(server, request, result)
+                if isinstance(reply, dict) and "tool" in reply:
+                    assert server.kind == "pi" and reply["tool"] in names
+                    name = dict(name=reply["tool"], args=reply["args"])
+                else:
+                    text = json.dumps(reply)
             if server.kind == "agy" and hasattr(server, "meeting") and requested and not result:
                 if "write_file" not in server.denied:
                     name = dict(name="write_file", args=dict(Path=str(server.marker),
@@ -193,7 +202,8 @@ class Model(BaseHTTPRequestHandler):
             else:
                 body = agy_events(name, text)
         except (AssertionError, KeyError, TypeError, StopIteration, threading.BrokenBarrierError) as problem:
-            server.error = str(problem) or "unexpected tool layout"
+            frame = traceback.extract_tb(problem.__traceback__)[-1]
+            server.error = f"{Path(frame.filename).name}:{frame.lineno} " + (str(problem) or "unexpected tool layout")
             self.send_error(400)
             return
         self.send_response(200)
