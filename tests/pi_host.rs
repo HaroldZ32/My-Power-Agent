@@ -339,6 +339,7 @@ async fn pi_host_capabilities_and_isolated_agent_dir() {
         state_dir: ws.state_dir(),
         data_dir: ws.data_dir(),
         model: Some("zai-coding-cn/glm-5.3".into()),
+        source_ref: None,
         sub_model: Some("zai-coding-cn/glm-5.3-flash".into()),
         session_nonce: Some("n1".into()),
         daemon_api_base: None,
@@ -448,18 +449,25 @@ rl.on("line", async (line) => {{
     const extId = `/tmp/fake-${{msg.session_id}}.jsonl`;
     sessions.set(msg.session_id, {{ extId, model: msg.model, subRole: msg.subagent_role }});
     log({{ op: "start_session", role: initRole, session_id: msg.session_id, model: msg.model, prompt: msg.initial_prompt }});
-    emit({{ type: "response", id: msg.id, command: "start_session", ok: true, session_id: msg.session_id, external_session_id: extId }});
+    const mismatch = msg.session_id === "mismatch" ? {{ model: "glm-5.3", provider: "foreign" }} : {{}};
+    emit({{ type: "response", id: msg.id, command: "start_session", ok: true, session_id: msg.session_id, external_session_id: extId, ...mismatch }});
+    return;
+  }}
+  if (cmd === "send_prompt") {{
+    log({{ op: "send_prompt", session_id: msg.session_id, prompt: msg.prompt }});
+    emit({{ type: "response", id: msg.id, command: "send_prompt", ok: true, session_id: msg.session_id }});
+    const session = sessions.get(msg.session_id);
+    if (!session.started) {{
+      session.started = true;
+      const extId = session.extId;
     setTimeout(() => {{
       emit({{ type: "event", event: "heartbeat", session_id: msg.session_id, timestamp_ms: Date.now() }});
       emit({{ type: "event", event: "tool_call", session_id: msg.session_id, tool_name: "mcp__agent_channel__project_info" }});
       emit({{ type: "event", event: "delta", session_id: msg.session_id, text: "hello-" }});
       emit({{ type: "event", event: "completed", session_id: msg.session_id, output: "hello-world", external_session_id: extId }});
     }}, 40);
-    return;
-  }}
-  if (cmd === "send_prompt") {{
-    log({{ op: "send_prompt", session_id: msg.session_id, prompt: msg.prompt }});
-    emit({{ type: "response", id: msg.id, command: "send_prompt", ok: true, session_id: msg.session_id }});
+      return;
+    }}
     setTimeout(() => {{
       emit({{ type: "event", event: "tool_call", session_id: msg.session_id, toolCallId:"p1", tool_name:"inspect" }});
       emit({{ type: "event", event: "tool_result", session_id: msg.session_id, toolCallId:"p1", tool_name:"inspect", isError:false, result:"visible result" }});
@@ -472,9 +480,6 @@ rl.on("line", async (line) => {{
     log({{ op: "resume_session", session_id: msg.session_id, external_id: msg.external_id, prompt: msg.prompt }});
     const extId = msg.external_id || `/tmp/fake-${{msg.session_id}}.jsonl`;
     emit({{ type: "response", id: msg.id, command: "resume_session", ok: true, session_id: msg.session_id, external_session_id: extId }});
-    setTimeout(() => {{
-      emit({{ type: "event", event: "completed", session_id: msg.session_id, output: "resumed-ok", external_session_id: extId }});
-    }}, 25);
     return;
   }}
   if (cmd === "cancel_session") {{
@@ -590,6 +595,26 @@ emit({{ type: "ready", pid: process.pid }});
     assert_eq!(resumed.session_id, sid);
     cap_handle.host.cancel_session(&sid).await.unwrap();
 
+    // Same model ID from another provider is a mismatch. Neither handshake
+    // nor send_prompt may receive the private task before approval.
+    let denied = cap_handle
+        .host
+        .start_session(&SessionSpec {
+            session_id: "mismatch".into(),
+            role: HostRole::Captain,
+            subagent_role: None,
+            model: Some("zai-coding-cn/glm-5.3".into()),
+            system_prompt: String::new(),
+            initial_prompt: "private-prompt-never".into(),
+            working_dir: cap_handle.config.working_dir.clone(),
+            resume_from: None,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(denied.to_string(), "pi_model_mismatch");
+    assert!(!fs::read_to_string(&log_file)
+        .unwrap()
+        .contains("private-prompt-never"));
     // Intentional stop_host MUST NOT emit HostExited
     let mut stop_rx = cap_handle.host.subscribe_events();
     cap_handle.host.stop_host().await.unwrap();
@@ -691,6 +716,7 @@ process.stdout.write(JSON.stringify({{ type: "ready", pid: process.pid }}) + "\n
         state_dir: ws.state_dir(),
         data_dir: ws.data_dir(),
         model: Some("zai-coding-cn/glm-5.3-flash".into()),
+        source_ref: None,
         sub_model: Some("zai-coding-cn/glm-5.3-flash".into()),
         session_nonce: None,
         daemon_api_base: None,
@@ -819,6 +845,7 @@ if (args.includes("rpc")) {{
         state_dir: ws.state_dir(),
         data_dir: ws.data_dir(),
         model: Some("zai-coding-cn/glm-5.3".into()),
+        source_ref: None,
         sub_model: None,
         session_nonce: Some("fb-nonce-1".into()),
         daemon_api_base: None,
@@ -889,6 +916,7 @@ if (args.includes("rpc")) {{
         state_dir: ws.state_dir(),
         data_dir: ws.data_dir(),
         model: Some("zai-coding-cn/glm-5.3-flash".into()),
+        source_ref: None,
         sub_model: Some("zai-coding-cn/glm-5.3-flash".into()),
         session_nonce: None,
         daemon_api_base: None,
@@ -1017,6 +1045,7 @@ process.stdout.write(JSON.stringify({{ type: "ready", pid: process.pid }}) + "\n
         state_dir: h.ws.state_dir(),
         data_dir: h.ws.data_dir(),
         model: None,
+        source_ref: None,
         sub_model: None,
         session_nonce: Some("forged-bad-nonce-999".into()),
         daemon_api_base: None,
@@ -1307,6 +1336,7 @@ process.stdout.write(JSON.stringify({ type: "ready", pid: process.pid }) + "\n")
         state_dir: ws.state_dir(),
         data_dir: ws.data_dir(),
         model: None,
+        source_ref: None,
         sub_model: None,
         session_nonce: None,
         daemon_api_base: None,
@@ -1490,6 +1520,7 @@ export async function createAgentSession() { return { session: { subscribe() { r
         state_dir: ws.state_dir(),
         data_dir: ws.data_dir(),
         model: None,
+        source_ref: None,
         sub_model: None,
         session_nonce: None,
         daemon_api_base: None,

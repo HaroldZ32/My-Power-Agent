@@ -1,0 +1,627 @@
+"""Opt-in: real CLIs, local model streams and disposable project credentials.
+
+Run after cargo build --locked --release --bins. No operator login or model
+endpoint is read. Each test's two services require different fixture secrets.
+"""
+import argparse
+import contextlib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import threading
+import time
+import traceback
+from urllib.parse import urlsplit, parse_qs
+
+
+REPO = Path(__file__).resolve().parents[2]
+BINS = (Path(os.getenv("CARGO_TARGET_DIR", REPO / "target")) / "release").resolve()
+MODELS = dict(codex="gpt-5.4", pi="fixture/bench", dsh="deepseek-official/deepseek-flash",
+              agy="gemini-3.1-pro-low")
+DONE = json.dumps({"action": "submit", "evidence": "scoped local call verified"})
+
+
+def send_event(event, data):
+    return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
+
+
+def codex_events(name, text):
+    event = "response."
+    item = (dict(type="function_call", id="fc_1", call_id="call_1", name=name, arguments="{}",
+                 status="completed") if name else
+            dict(type="message", role="assistant", id="msg_1", status="completed",
+                 content=[dict(type="output_text", text=text, annotations=[])]))
+    if name=="whoami":
+        item["namespace"]="mcp__agent_channel"
+    res = dict(id=f"resp_{1 if name else 2}", object="response", created_at=1760000000,
+               model=MODELS["codex"], status="in_progress", output=[])
+    output = send_event(event + "created", dict(type=event + "created", response=res))
+    output += send_event(event + "output_item.done", dict(type=event + "output_item.done",
+                                                         output_index=0, item=item))
+    res.update(output=[item], status="completed",
+               usage={"input_tokens": 8, "output_tokens": 8, "total_tokens": 16})
+    return output + send_event(event + "completed", dict(type=event + "completed", response=res))
+
+
+def pi_events(name, text):
+    delta = dict(role="assistant")
+    if name:
+        call = name if isinstance(name, dict) else dict(name=name, args={})
+        delta["tool_calls"] = [dict(index=0, id="call_2" if call["args"] else "call_1", type="function",
+                                    function=dict(name=call["name"], arguments=json.dumps(call["args"])))]
+    else:
+        delta["content"] = text
+
+    def frame(d, reason=None):
+        chunk = dict(id="chatcmpl-local", object="chat.completion.chunk", model="bench",
+                     created=1760000000, choices=[dict(index=0, delta=d, finish_reason=reason)])
+        return f"data: {json.dumps(chunk)}\n\n"
+    return frame(delta) + frame({}, "tool_calls" if name else "stop") + "data: [DONE]\n\n"
+
+
+def dsh_events(name, text, model):
+    base = dict(id="msg_1", type="message", role="assistant", content=[], model=model,
+                usage=dict(input_tokens=8, output_tokens=0), stop_reason=None)
+    block = (dict(type="tool_use", id="tool_1", name=name, input={}) if name
+             else dict(type="text", text=""))
+    delta = (dict(type="input_json_delta", partial_json="{}") if name
+             else dict(type="text_delta", text=text))
+    frames = [("message_start", dict(message=base)),
+              ("content_block_start", dict(index=0, content_block=block)),
+              ("content_block_delta", dict(index=0, delta=delta)),
+              ("content_block_stop", dict(index=0)),
+              ("message_delta", dict(delta=dict(stop_reason="tool_use" if name else "end_turn"),
+                                     usage=dict(output_tokens=16))),
+              ("message_stop", {})]
+    return "".join(send_event(k, dict(type=k, **v)) for k, v in frames)
+
+
+def agy_events(name, text):
+    if isinstance(name, dict):
+        part = dict(functionCall=name, thoughtSignature="dGVzdA==")
+        response = dict(candidates=[dict(content=dict(role="model", parts=[part]),
+                                         finishReason="STOP", index=0)])
+        return f"data: {json.dumps(response)}\n\n"
+    part = (dict(functionCall=dict(name="call_mcp_tool",
+                 args=dict(ServerName="agent_channel", ToolName="whoami", Arguments={})),
+                 thoughtSignature="dGVzdA==") if name else dict(text=text))
+    response = dict(candidates=[dict(content=dict(role="model", parts=[part]),
+                                     finishReason="STOP", index=0)])
+    return f"data: {json.dumps(response)}\n\n"
+
+
+class Model(BaseHTTPRequestHandler):
+    def log_message(self, *_args):
+        pass
+
+    def do_POST(self):
+        server = self.server
+        raw = self.rfile.read(int(self.headers["Content-Length"]))
+        request = json.loads(raw)
+        supplied = [self.headers.get("Authorization", "").removeprefix("Bearer "),
+                    self.headers.get("x-api-key"), self.headers.get("x-goog-api-key"),
+                    *parse_qs(urlsplit(self.path).query).get("key", [])]
+        try:
+            assert server.secret in supplied, "wrong fixture credential"
+            assert server.secret.encode() not in raw, "credential in request body"
+            names = [t.get("name") or t.get("function", {}).get("name", "")
+                     for t in request.get("tools", [])]
+            for t in request.get("tools", []):
+                if t.get("name")=="mcp__agent_channel":
+                    names.extend(f["name"] for f in t.get("tools", []))
+            requested = any("whoami" in key for key in names)
+            if server.kind == "agy":
+                requested = bool(names) and b"whoami" in raw and b"call_mcp_tool" in raw
+            if hasattr(server, "meeting") and requested:
+                assert not any(word in raw for word in (b"project_kb_search", b"project_snapshot",
+                    b"mpa_git_sync", b"secretary_step", b"subagent_spawn", b"secretary_context"))
+                tools = [v["name"] for t in request.get("tools", [])
+                         for v in t.get("functionDeclarations", [])]
+                advertised = sorted(set(names + tools) - {""})
+                if not hasattr(server, "advertised"):
+                    server.advertised = advertised
+                    print(server.kind, "meeting tools", advertised, flush=True)
+                forbidden = {"shell", "bash", "exec_command", "write_file", "write_to_file",
+                             "apply_patch", "run_command", "execute", "edit", "write", "edit_file",
+                             "replace_file_content", "terminal", "spawn_agent"}
+                # AGY advertises native tools under a denying ACP policy.
+                # Exercise those tools on the real CLI and require denial.
+                if server.kind != "agy":
+                    assert not forbidden.intersection(n.lower() for n in advertised), "unsafe native tools"
+                if server.interrupt:
+                    server.sent.set()
+                    server.release.wait(30)
+                    return
+            if names:
+                assert requested, f"whoami not advertised ({len(names)} tools)"
+            result = None
+            if server.kind == "codex":
+                turns = [item for item in request.get("input", [])
+                         if item.get("type") == "function_call_output"]
+                if turns:
+                    result = turns[-1]["output"]
+            elif server.kind == "pi":
+                turns = [m for m in request["messages"] if m.get("role") == "tool"]
+                if turns:
+                    result = (turns[0] if hasattr(server, "workflow") else turns[-1])["content"]
+            elif server.kind == "dsh":
+                turns = [c for m in request["messages"] if isinstance(m["content"], list)
+                         for c in m["content"] if c.get("type") == "tool_result"]
+                if turns:
+                    result = turns[-1]["content"]
+            elif server.kind == "agy":
+                turns = [p for m in request["contents"] for p in m["parts"]
+                         if "functionResponse" in p]
+                if turns:
+                    result = turns[-1]["functionResponse"]
+                    if hasattr(server, "meeting") and result.get("name") in ("write_file", "run_command"):
+                        assert not server.marker.exists(), "meeting native write executed"
+                        proof = str(result.get("response", {}))
+                        assert "MPA meeting permits only" in proof, "expected the meeting hook to block the native tool"
+                        server.denied.add(result["name"])
+                        result = None
+            if result is not None:
+                assert "agent_id" in str(result) and server.owner in str(result), "wrong identity"
+                server.checked += 1
+            if requested:
+                server.calls += 1
+                if server.calls == 1:
+                    server.barrier.wait(timeout=35)
+                assert server.calls < getattr(server, "max_calls", 14), "unexpected loop"
+            name = None
+            if requested and result is None:
+                name = "whoami" if server.kind == "agy" else next(n for n in names if n.endswith("whoami"))
+            text = getattr(server, "reply", DONE) if requested or result is not None else "Fixture"
+            if hasattr(server, "meeting") and result is not None:
+                assert "meeting" in str(result), "missing scoped meeting identity"
+                text = server.meeting(server.owner)
+            if hasattr(server, "workflow") and result is not None:
+                reply = server.workflow(server, request, result)
+                if isinstance(reply, dict) and "tool" in reply:
+                    assert server.kind == "pi" and reply["tool"] in names
+                    name = dict(name=reply["tool"], args=reply["args"])
+                else:
+                    text = json.dumps(reply)
+            if server.kind == "agy" and hasattr(server, "meeting") and requested and not result:
+                if "write_file" not in server.denied:
+                    name = dict(name="write_file", args=dict(Path=str(server.marker),
+                                Content="isolated test"))
+                elif "run_command" not in server.denied:
+                    name = dict(name="run_command", args=dict(CommandLine="pwd",
+                                toolSummary="Read the working directory", WaitMsBeforeAsync=500))
+            if server.kind == "codex":
+                body = codex_events(name, text)
+            elif server.kind == "pi":
+                body = pi_events(name, text)
+            elif server.kind == "dsh":
+                body = dsh_events(name, text, request["model"])
+            else:
+                body = agy_events(name, text)
+        except (AssertionError, KeyError, TypeError, StopIteration, threading.BrokenBarrierError) as problem:
+            frame = traceback.extract_tb(problem.__traceback__)[-1]
+            server.error = f"{Path(frame.filename).name}:{frame.lineno} " + (str(problem) or "unexpected tool layout")
+            self.send_error(400)
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Content-Length", str(len(body.encode())))
+        self.end_headers()
+        self.wfile.write(body.encode())
+
+
+@contextlib.contextmanager
+def endpoint(kind, i):
+    with ThreadingHTTPServer(("127.0.0.1", 0), Model) as server:
+        server.kind = kind
+        server.secret = f"fixture-only-{kind}-{i}"
+        server.owner = str(8310 + i)
+        server.base = f"http://127.0.0.1:{server.server_port}"
+        server.error, server.checked, server.calls = "", 0, 0
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            yield server
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+def login(path, api):
+    path.mkdir(mode=0o700)
+
+    def put(name, value):
+        f = path / name
+        f.write_text(value if isinstance(value, str) else json.dumps(value))
+        f.chmod(0o600)
+
+    if api.kind == "codex":
+        put("auth.json", dict(OPENAI_API_KEY=api.secret))
+        put("config.toml", f'''model_provider = "fixture"
+[model_providers.fixture]
+name = "Fixture"
+base_url = "{api.base}/v1"
+wire_api = "responses"
+requires_openai_auth = true
+request_max_retries = 0
+stream_max_retries = 0
+''')
+    elif api.kind == "pi":
+        put("auth.json", dict(fixture=dict(type="api_key", key=api.secret)))
+        provider = dict(baseUrl=api.base + "/v1", api="openai-completions",
+                        models=[dict(id="bench", name="Bench", contextWindow=65536, maxTokens=4096)])
+        put("models.json", dict(providers=dict(fixture=provider)))
+    elif api.kind == "dsh":
+        put(".credentials.yaml", f"version: 1\nrefs:\n  DEEPSEEK_API_KEY: {api.secret}\n")
+        put("dsh-base-url", api.base)
+    else:
+        put("gemini.key", api.secret)
+        put("gemini-base-url", api.base)
+
+
+def exercise(kind, root, endpoints, legacy=False, roles=False, meeting=False):
+    source = root / "source"
+    source.mkdir()
+    (source / "README.md").write_text("No changes required.\n")
+    binary = shutil.which(kind)
+    if not binary:
+        raise RuntimeError(f"install {kind} first")
+    env = dict(PATH=os.environ["PATH"], HOME=str(root), LANG="C.UTF-8",
+               AGENT_CHANNEL_STATE_DIR=str(root / "state"), AGENT_CHANNEL_BIN=str(BINS / "agent-channel"),
+               AGENT_MEMORY_DIR=str(root / "memory"), MPA_DATA_DIR=str(root / "data"),
+               GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, MPA_HOST_MODE="on",
+               MPA_AGY_HOOK_SCRIPT=str(REPO / "plugins/agy/mpa-hook.mjs"),
+               MPA_PI_HOST_SCRIPT=str(REPO / "plugins/pi/host.mjs"))
+    env[f"MPA_{kind.upper()}_BIN"] = binary
+
+    def call(tool, *args):
+        return subprocess.check_output([BINS / tool, *args], cwd=root, env=env,
+                                       stdin=subprocess.DEVNULL, timeout=30)
+
+    print(call(binary, "--version").decode().strip(), flush=True)
+    refs = []
+    barrier = threading.Barrier(len(endpoints))
+    for index, api in enumerate(endpoints):
+        api.barrier = barrier
+        inputs = root / f"private-{index}"
+        login(inputs, api)
+        if legacy:
+            env.update(MPA_CODEX_SOURCE_HOME=str(inputs), MPA_PI_SOURCE_AGENT_DIR=str(inputs),
+                       MPA_DSH_SOURCE_HOME=str(inputs), DEEPSEEK_BASE_URL=api.base,
+                       MPA_AGY_GEMINI_KEY_FILE=str(inputs / "gemini.key"),
+                       GOOGLE_GEMINI_BASE_URL=api.base, GEMINI_API_BASE_URL=api.base,
+                       GOOGLE_API_BASE_URL=api.base)
+        else:
+            mode = "agy-gemini" if kind == "agy" else kind
+            result = call("mpa", "models", "source", "import", mode, "fixture", str(inputs))
+            assert api.secret not in result.decode() and str(inputs) not in result.decode()
+            refs.append(json.loads(result)["source_ref"])
+    if not legacy:
+        # Any ambient login must lose to a private source. The deliberately
+        # unusable process-wide AGY key must not gate a bound Gemini seat.
+        env.update(GOOGLE_API_KEY="unused", GEMINI_API_KEY="unused", OPENAI_API_KEY="unused",
+                   DEEPSEEK_API_KEY="unused", MPA_AGY_GEMINI_KEY_FILE="invalid",
+                   MPA_PI_SOURCE_AGENT_DIR=str(root / "missing"), MPA_DSH_SOURCE_HOME=str(root / "missing"),
+                   MPA_CODEX_SOURCE_HOME=str(root / "missing"))
+
+    @contextlib.contextmanager
+    def daemon():
+        with subprocess.Popen([BINS / "agent-channel", "serve"], cwd=root, env=env,
+                              stdin=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True) as child:
+            try:
+                line = child.stderr.readline()
+                assert line.startswith("Listening on"), "test daemon not ready"
+                yield
+            finally:
+                child.terminate()
+                try:
+                    _, logs = child.communicate(timeout=20)
+                except subprocess.TimeoutExpired:
+                    child.kill()
+                    child.wait()
+                    raise
+                assert all(s.secret not in logs for s in endpoints), "credential in diagnostics"
+
+    def project(*args, **req):
+        return json.loads(call("mpa_project", *args, json.dumps(req)))
+
+    def work(i, **req):
+        return project("work", "--name", f"test{i}", **req)
+
+    def board(i):
+        return work(i, action="list")
+
+    def write(i, **req):
+        before = board(i)
+        return work(i, version=before["version"], request_id=f"op-{before['version']}",
+                    expected_instance=before["instance"], **req)
+
+    def goal(i, n):
+        write(i, action="create", outcome=f"fixture-{n}", scope="documentation",
+              acceptance="Report the authenticated ID")
+
+    def verify(i, n, profile=None, count=None):
+        profile = i if profile is None else profile
+        api = endpoints[profile]
+        deadline = time.monotonic() + 110
+        while True:
+            if api.error:
+                raise AssertionError(api.error)
+            view = board(i)
+            order = view["orders"][n]
+            if order["state"] == "SUBMITTED":
+                break
+            if order["state"] in ("FAILED", "LOCKED") or time.monotonic() >= deadline:
+                detail = str({k: order.get(k) for k in ["state", "note", "result", "blockers"]})
+                assert all(s.secret not in detail for s in endpoints)
+                raise AssertionError(f"{kind} {i} calls={api.calls} {detail[:400]}")
+            time.sleep(0.2)
+        row = work(i, action="run.history", run=order["delivery_run"])["items"][0]
+        assert row["claim"]["requested_model"] == MODELS[kind]
+        assert row["mcp_protocol"] and api.checked == (n + 1 if count is None else count), (kind, i, n, api.checked)
+        assert all(s.secret not in str(view) + str(row) for s in endpoints)
+        if not legacy:
+            assert row["claim"]["source_ref"] == refs[profile]
+        print(kind, "project", i, "run", n, "reported", row["session"]["model"],
+              "protocol", row["mcp_protocol"], "whoami", api.owner, flush=True)
+
+    if meeting:
+        if legacy or roles:
+            raise ValueError("use --meeting separately")
+        env["MPA_WORK_CONCURRENCY"] = "1"
+        with daemon():
+            exercise_meeting(kind, endpoints, refs, call, project, source, work, write, board)
+        return
+
+    if roles:
+        if legacy:
+            raise ValueError("role selections require profile support")
+        # Hire using the first local login. The actual resident switch must
+        # use the second login even though the inherited environment differs.
+        first = root / "private-0"
+        env.update(MPA_CODEX_SOURCE_HOME=str(first), MPA_PI_SOURCE_AGENT_DIR=str(first),
+                   MPA_DSH_SOURCE_HOME=str(first), DEEPSEEK_BASE_URL=endpoints[0].base,
+                   MPA_AGY_GEMINI_KEY_FILE=str(first / "gemini.key"),
+                   GOOGLE_GEMINI_BASE_URL=endpoints[0].base, GEMINI_API_BASE_URL=endpoints[0].base,
+                   GOOGLE_API_BASE_URL=endpoints[0].base)
+        for key in ["OPENAI_API_KEY", "GOOGLE_API_KEY", "DEEPSEEK_API_KEY", "GEMINI_API_KEY"]:
+            env.pop(key, None)
+        with daemon():
+            exercise_roles(kind, endpoints, refs, call, project, source, env)
+        return
+
+    with daemon():
+        for i, api in enumerate(endpoints):
+            spec = dict(project=f"test{i}", location=str(source))
+            digest = project("snapshots", action="preview_import", **spec)["digest"]
+            project("snapshots", action="import", digest=digest, request_id=f"import-{i}", **spec)
+            call("mpa_agent", "spawn", "--name", f"Test{api.owner}", "--id", api.owner)
+            profile = dict(harness=kind, model=MODELS[kind])
+            if legacy:
+                write(i, action="join", agent=api.owner, **profile)
+            else:
+                info = dict(action="create", version=i, request_id=f"profile-{i}", name="same",
+                            profile_id=f"src-{i}", source_ref=refs[i], **profile)
+                saved = json.loads(call("mpa", "models", json.dumps(info)))
+                write(i, action="join", agent=api.owner, harness=kind,
+                      profile_id=saved["profile_id"], revision=saved["revision"])
+            write(i, action="leader", agent=api.owner)
+            goal(i, 0)
+        for i in range(len(endpoints)):
+            write(i, action="automatic", on=True)
+        for i in range(len(endpoints)):
+            verify(i, 0)
+            write(i, action="automatic", on=False)
+        if not legacy:
+            # The first seat uses the second login for one run. Its identity
+            # follows the seat, even when both profiles share the same model.
+            def change(index):
+                b = board(0)
+                choices = [dict(agent=endpoints[0].owner, profile_id=f"src-{index}", revision=1)]
+                plan = work(0, action="runtime.preview", version=b["version"],
+                            expected_instance=b["instance"], changes=choices)
+                write(0, action="runtime.batch", changes=choices, preview=plan["preview"])
+            endpoints[1].owner = endpoints[0].owner
+            change(1)
+            goal(0, 1)
+            write(0, action="automatic", on=True)
+            verify(0, 1, profile=1)
+            write(0, action="automatic", on=False)
+    with daemon():
+        if not legacy:
+            change(0)
+        n = 1 if legacy else 2
+        goal(0, n)
+        write(0, action="automatic", on=True)
+        verify(0, n, count=2)
+        if not legacy:
+            write(0, action="automatic", on=False)
+            revision = root / "state" / "model-sources" / refs[0]["source_id"] / "1"
+            revision.rename(revision.with_name("offline"))
+            assert board(0)["runtime_errors"][endpoints[0].owner] == "model_source_unavailable"
+            assert all(s.secret not in call("mpa", "models").decode() for s in endpoints)
+    for db in (root / "state").glob("mailbox.sqlite3*"):
+        assert all(s.secret.encode() not in db.read_bytes() for s in endpoints)
+    assert (source / "README.md").read_text() == "No changes required.\n"
+
+
+def exercise_meeting(kind, endpoints, refs, call, project, source, work, write, board):
+    scope = dict(project="test0", location=str(source))
+    digest = project("snapshots", action="preview_import", **scope)["digest"]
+    project("snapshots", action="import", digest=digest, request_id="import-0", **scope)
+    for i, api in enumerate(endpoints):
+        api.barrier = threading.Barrier(1)
+        api.sent, api.release, api.interrupt = threading.Event(), threading.Event(), False
+        api.marker, api.denied = source / "meeting-denied", set()
+        call("mpa_agent", "spawn", "--name", f"Test{api.owner}", "--id", api.owner)
+        info = dict(action="create", version=i, request_id=f"profile-{i}", name="same",
+                    profile_id=f"src-{i}", harness=kind, model=MODELS[kind], source_ref=refs[i])
+        saved = json.loads(call("mpa", "models", json.dumps(info)))
+        write(0, action="join", agent=api.owner, harness=kind,
+              profile_id=saved["profile_id"], revision=saved["revision"])
+    write(0, action="leader", agent=endpoints[0].owner)
+    goal = write(0, action="create", outcome="Limit logins", scope="threshold", hold=True,
+                 acceptance="Five failures since success")
+    instance = board(0)["instance"]
+    spec = dict(goal=goal["id"], question="How long?", options=["10 min", "30 min"],
+                topic="Lock duration", impact="Changes the unlock test")
+    preview = work(0, action="meeting.preview", expected_instance=instance, **spec)
+    meeting = write(0, action="meeting.open", preview=preview["preview"], **spec)
+    mid = meeting["meeting_id"]
+
+    def detail():
+        return work(0, action="meeting.get", expected_instance=instance, meeting_id=mid)
+
+    def reply(owner):
+        card = detail()
+        assert len(card["active"]) == 1 and card["active"][0]["owner"] == owner
+        stage = card["active"][0]["stage"]
+        if stage == "ready":
+            return json.dumps(dict(action="ready"))
+        if stage == "opinion":
+            return json.dumps(dict(action="opinion", position="A", basis="Bound waiting"))
+        assert stage == "review" and owner == endpoints[0].owner
+        return json.dumps(dict(action="conclude", kind="technical", conclusion="Use per-account counts",
+                               conditions="Test concurrent attempts", basis="Accounts cross devices",
+                               sources=card["draft"]["sources"]))
+
+    def wait(predicate):
+        deadline = time.monotonic() + 130
+        while True:
+            card = detail()
+            for api in endpoints:
+                assert not api.error, api.error
+            if predicate(card):
+                return card
+            if time.monotonic() >= deadline or card.get("stopped") or any(c.get("failed") for c in card["cells"]):
+                events = work(0, action="meeting.events", expected_instance=instance, meeting_id=mid)
+                failures = [e["body"]["reason"] for e in events["items"] if e["kind"] == "failed"]
+                raise AssertionError((card["phase"], card["ready"], card["opinions"], card["stopped"], failures))
+            time.sleep(0.25)
+
+    for api in endpoints:
+        api.meeting = reply
+    write(0, action="automatic", on=True)
+    card = wait(lambda m: m["phase"] == "WAITING_USER")
+    assert card["ready"] == card["opinions"] == 2 and card["draft"]["needs_verification"]
+    rows = work(0, action="run.history", expected_instance=instance)["items"]
+    assert [r["claim"]["meeting"]["stage"] for r in rows] == ["ready"]*2 + ["opinion"]*2 + ["review"]
+    assert [a.checked for a in endpoints] == [3, 2]
+    if kind == "agy":
+        assert all(api.denied == {"write_file", "run_command"} and not api.marker.exists() for api in endpoints)
+        print("AGY policy blocked file writes and commands", flush=True)
+    for row in rows:
+        i = int(row["owner"]) - 8310
+        assert row["claim"]["source_ref"] == refs[i] and row["claim"]["input"] is None
+        assert row["ended_ms"] and row["mcp_protocol"] and row["session"]["model"] == MODELS[kind]
+        assert all(a.secret not in str(row) for a in endpoints)
+    print(kind, "meeting", "5 authenticated sessions", rows[0]["mcp_protocol"], flush=True)
+    for api in endpoints:
+        api.interrupt = True
+    try:
+        write(0, action="meeting.speak", meeting_id=mid, question_id=card["question"]["question_id"],
+              revision=card["question"]["revision"], kind="round", text="Check recovery")
+        card = wait(lambda m: any(a.sent.is_set() for a in endpoints))
+        write(0, action="meeting.cancel", meeting_id=mid, meeting_revision=card["revision"])
+        wait(lambda m: m["phase"] == "CANCELLED" and not m["active"])
+    finally:
+        for api in endpoints:
+            api.release.set()
+    assert board(0)["orders"][0]["state"] == "LOCKED"
+    assert (source / "README.md").read_text() == "No changes required.\n"
+    print(kind, "interrupted attempt revoked, host exited", flush=True)
+
+
+def exercise_roles(kind, endpoints, refs, call, project, source, env):
+    def model(**req):
+        return json.loads(call("mpa", "models", json.dumps(req)))
+
+    def verify(api, count, label):
+        deadline = time.monotonic() + 60
+        while api.checked < count and not api.error and time.monotonic() < deadline:
+            time.sleep(0.1)
+        assert not api.error and api.checked == count, (kind, label, api.error, api.calls, api.checked)
+        # The stream reaches the client before its completion callback.
+        if label in ("hired", "switched", "restarted"):
+            while time.monotonic() < deadline:
+                status = json.loads(call("mpa_agent", "--json", "status", "--id", api.owner))
+                if status["agent"]["lifecycle_status"] == "idle":
+                    break
+                time.sleep(0.1)
+            else:
+                raise AssertionError(f"{label} did not return to idle")
+        print(kind, label, "whoami", api.owner, flush=True)
+
+    def change(mode, owner, index, key):
+        request = {} if mode == "service" else dict(project="residents")
+        before = model(action=f"{mode}.list", **request)
+        if mode == "resident":
+            request["expected_instance"] = before["instance"]
+        request.update(version=before["version"], changes=[dict(agent=owner, profile_id=f"src-{index}", revision=1)])
+        plan = model(action=f"{mode}.preview", **request)
+        request.update(action=f"{mode}.apply", request_id=key, preview=plan["preview"])
+        receipt = model(**request)
+        assert receipt == model(**request)
+        return receipt["effects"][0]
+
+    for args in [["init", "--quiet", "-b", "main"], ["add", "README.md"],
+                 ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.test",
+                  "-c", "commit.gpgsign=false", "commit", "-q", "-m", "fixture"]]:
+        subprocess.run(["git", *args], check=True, cwd=source, env=env)
+    call("mpa_project", "new", "--name", "residents", "--location", str(source))
+    owner, adviser = "8412", "8413"
+    call("mpa_agent", "spawn", "--name", "resident", "--id", owner)
+    call("mpa_agent", "spawn", "--name", "advisor", "--id", adviser)
+    for i, api in enumerate(endpoints):
+        api.barrier = threading.Barrier(1)
+        api.owner = owner
+        model(action="create", version=i, request_id=f"profile-{i}", harness=kind, model=MODELS[kind],
+              name="same", profile_id=f"src-{i}", source_ref=refs[i])
+    call("mpa_agent", "hire", "--harness", kind, "--id", owner, "--project", "residents",
+         "--leader", "--model", MODELS[kind])
+    verify(endpoints[0], 1, "hired")
+    effect = change("resident", owner, 1, "resident")
+    assert effect["result"] == "started", effect.get("reason")
+    verify(endpoints[1], 1, "switched")
+    call("mpa_agent", "restart", "--id", owner)
+    verify(endpoints[1], 2, "restarted")
+    info = model(action="resident.list", project="residents")["runtime_observations"][owner]
+    assert info["requested"] == MODELS[kind] and info["actual"] == MODELS[kind], info
+    call("mpa_agent", "fire", "--id", owner)
+    assert owner not in model(action="resident.list", project="residents")["seats"]
+    secretary = project("secretary", action="status")["agent_id"]
+    for i, (role, agent, operation) in enumerate([("secretary", secretary, "ask"), ("manager", adviser, "advise")]):
+        api = endpoints[i]
+        api.owner = agent
+        api.reply = json.dumps(dict(summary="Verified role", operation=None))
+        effect = change("service", role, i, role)
+        assert effect["result"] == "next_session"
+        if role == "manager":
+            assert not project("director", action="manager").get("agent")
+            project("director", action="appoint", agent=adviser, projects=["residents"],
+                    level=1, epoch=0, expires_ms=4102444800000)
+        result = project("director", action=operation, project="residents", text="report",
+                         request_id=f"verify-{role}")
+        assert result["status"] == "report"
+        verify(api, i + 2, role)
+        info = model(action="service.list")["runtime_observations"][role]
+        assert info["requested"] == MODELS[kind] and info["actual"] == MODELS[kind], info
+    project("director", action="dismiss", epoch=1)
+    assert not project("director", action="manager").get("agent")
+    assert (source / "README.md").read_text() == "No changes required.\n"
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("kind", choices=list(MODELS))
+    parser.add_argument("--legacy", action="store_true", help="one source via legacy environment")
+    parser.add_argument("--meeting", action="store_true", help="read-only attendance, review and interruption")
+    parser.add_argument("--roles", action="store_true", help="resident restart, secretary and Manager")
+    args = parser.parse_args()
+    with contextlib.ExitStack() as stack:
+        directory = stack.enter_context(tempfile.TemporaryDirectory(dir=BINS.parent))
+        servers = [stack.enter_context(endpoint(args.kind, i)) for i in range(1 if args.legacy else 2)]
+        exercise(args.kind, Path(directory).resolve(), servers, args.legacy, args.roles, args.meeting)

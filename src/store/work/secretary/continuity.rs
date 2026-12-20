@@ -2,7 +2,7 @@
 //! revision, never at a model session or a text-search result.
 use super::*;
 
-pub(super) fn message(
+pub(in crate::store::work) fn message(
     db: &Connection,
     scope: &Value,
     origin: &str,
@@ -44,6 +44,9 @@ fn project_scope(db: &Connection, req: &Value) -> Result<Value> {
 }
 
 pub(super) fn recorded(tx: &Transaction<'_>, op: &str) -> Result<Value> {
+    if op.starts_with("RM-") {
+        return invalid("requires_meeting_request");
+    }
     tx.query_row("SELECT id,project,uid,revision,goal,state,waiting_for,next_action,due_ms,
                  timezone,reminded,order_id,op,source_seq,receipt,updated_ms FROM secretary_matters WHERE id=?",
                 [op],matter_row).optional()?.ok_or_else(||Error::NotFound("unknown_matter".into()))
@@ -68,7 +71,7 @@ pub(super) fn matters(db: &Connection, req: &Value) -> Result<Value> {
         "SELECT id,project,uid,revision,goal,state,waiting_for,next_action,due_ms,
                   timezone,reminded,order_id,op,source_seq,receipt,updated_ms FROM secretary_matters
                   WHERE (?1 IS NULL OR uid=?1) AND (?2 IS NULL OR state=?2)
-                  AND (?3 IS NULL OR id=?3)
+                  AND (?3 IS NULL OR id=?3) AND (?5 OR id NOT GLOB 'RM-*')
                   ORDER BY state IN ('done','cancelled'),due_ms IS NULL,due_ms,updated_ms DESC,id
                   LIMIT 50 OFFSET ?4",
     )?;
@@ -78,7 +81,8 @@ pub(super) fn matters(db: &Connection, req: &Value) -> Result<Value> {
                 scope["instance"].as_str(),
                 req["state"].as_str(),
                 req["matter_id"].as_str(),
-                req["offset"].as_i64().unwrap_or_default()
+                req["offset"].as_i64().unwrap_or_default(),
+                req["_meeting_read"] == true || req["_device"].is_null()
             ],
             matter_row,
         )?
@@ -93,7 +97,7 @@ pub(super) fn messages(db: &Connection, req: &Value) -> Result<Value> {
         "SELECT seq,project,uid,origin,kind,op,matter,revision,body,created_ms
         FROM secretary_messages m WHERE seq>?1 AND (?2 IS NULL OR uid=?2)
         AND (NOT ?5 OR NOT EXISTS(SELECT 1 FROM conversation_private x WHERE x.op=m.op))
-        AND (?6 OR m.kind!='delivery')
+        AND (?6 OR m.kind!='delivery') AND (?7 OR m.kind!='meeting')
         AND (?3 IS NULL OR matter=?3) AND (?4 IS NULL OR seq=?4) ORDER BY seq LIMIT 51",
     )?;
     let rows = stmt.query_map(
@@ -103,7 +107,8 @@ pub(super) fn messages(db: &Connection, req: &Value) -> Result<Value> {
             req["matter_id"].as_str(),
             req["message_id"].as_i64(),
             req["_shared"] == true,
-            req["_delivery_read"] == true
+            req["_delivery_read"] == true,
+            req["_meeting_read"] == true || req["_device"].is_null()
         ],
         |r| {
             Ok(
@@ -522,7 +527,7 @@ pub(super) fn context(db: &Connection, req: &Value) -> Result<Value> {
         let mut quote = db
             .query_row(
                 "SELECT seq,origin,kind,body FROM secretary_messages m WHERE uid IS ?1
-             AND project IS ?2 AND seq=?3 AND kind!='delivery' AND (NOT ?4 OR NOT EXISTS(
+             AND project IS ?2 AND seq=?3 AND kind NOT IN ('delivery','meeting') AND (NOT ?4 OR NOT EXISTS(
                SELECT 1 FROM conversation_private x WHERE x.op=m.op))",
                 params![
                     uid,
@@ -547,7 +552,7 @@ pub(super) fn context(db: &Connection, req: &Value) -> Result<Value> {
     }
     let mut stmt = db.prepare(
         "SELECT id,revision,goal,state,next_action,due_ms,source_seq,order_id
-            FROM secretary_matters WHERE uid IS ?1 AND project IS ?3 AND state NOT IN ('done','cancelled')
+            FROM secretary_matters WHERE uid IS ?1 AND project IS ?3 AND id NOT GLOB 'RM-*' AND state NOT IN ('done','cancelled')
             ORDER BY (id IS ?2) DESC,updated_ms DESC,id LIMIT 16",
     )?;
     let tasks = stmt
@@ -568,7 +573,7 @@ pub(super) fn context(db: &Connection, req: &Value) -> Result<Value> {
     }
     let mut stmt=db.prepare("SELECT seq,origin,kind,body FROM secretary_messages m WHERE uid IS ? AND project IS ? AND
         (NOT ? OR NOT EXISTS(SELECT 1 FROM conversation_private x WHERE x.op=m.op)) AND
-        (origin='user' OR kind IN ('reply','report','blocked','accepted','failed')) ORDER BY seq DESC LIMIT 12")?;
+        kind!='meeting' AND (origin='user' OR kind IN ('reply','report','blocked','accepted','failed')) ORDER BY seq DESC LIMIT 12")?;
     let recent = stmt
         .query_map(
             params![uid, req["project"].as_str(), req["_shared"] == true],

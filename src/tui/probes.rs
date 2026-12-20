@@ -1,0 +1,772 @@
+//! A slot owns the outstanding requests for exactly one draft. Dropping its
+//! JoinSets aborts requests and discards already completed but unread replies.
+use super::*;
+use crate::memory::llm::{ModelCandidate, ModelDiscovery};
+use crate::memory::service::ConfigTestResponse;
+use std::time::{SystemTime, UNIX_EPOCH};
+use tokio::task::JoinSet;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Target {
+    Llm,
+    Embedding,
+    Rerank,
+}
+use Target::*;
+
+impl Target {
+    const ALL: [Target; 3] = [Llm, Embedding, Rerank];
+    fn key(self) -> &'static str {
+        match self {
+            Llm => "llm",
+            Embedding => "embedding",
+            Rerank => "rerank",
+        }
+    }
+    fn model(self) -> ConfigField {
+        match self {
+            Llm => ConfigField::LlmModel,
+            Embedding => ConfigField::EmbModel,
+            Rerank => ConfigField::RankModel,
+        }
+    }
+    fn enabled(self, f: &ConfigForm) -> bool {
+        match self {
+            Llm => f.llm_enabled,
+            Embedding => f.emb_enabled,
+            Rerank => f.rank_enabled,
+        }
+    }
+}
+
+impl ConfigField {
+    pub(super) fn target(self) -> Option<Target> {
+        use ConfigField::*;
+        Some(match self {
+            LlmProvider | LlmEnabled | LlmApiKey | LlmBaseUrl | LlmTemperature | LlmMaxTokens
+            | LlmTimeoutMs | LlmModel => Llm,
+            EmbProvider | EmbEnabled | EmbApiKey | EmbBaseUrl | EmbDimensions | EmbTimeoutMs
+            | EmbRevision | EmbModel | WorkEmbedding => Embedding,
+            RankEnabled | RankBaseUrl | RankApiKey | RankModel | RankTimeoutMs => Rerank,
+            _ => return None,
+        })
+    }
+    fn endpoint(self) -> bool {
+        use ConfigField::*;
+        matches!(
+            self,
+            LlmBaseUrl
+                | LlmProvider
+                | LlmApiKey
+                | EmbBaseUrl
+                | EmbProvider
+                | EmbApiKey
+                | RankBaseUrl
+                | RankApiKey
+        )
+    }
+}
+
+impl ConfigForm {
+    pub(super) fn draft(&self, target: Target, list: bool) -> Result<ConfigUpdateRequest, String> {
+        let mut draft = ConfigUpdateRequest::default();
+        let key = |s: &String| (!s.trim().is_empty()).then(|| s.clone());
+        let timeout = |s: &str| {
+            s.trim()
+                .parse::<u64>()
+                .map_err(|_| "Enter a timeout in milliseconds.")
+        };
+        match target {
+            Llm => {
+                let mut update = LlmConfigUpdate {
+                    base_url: Some(self.llm_base_url.clone()),
+                    api_key: key(&self.llm_api_key_input),
+                    clear_api_key: self.llm_clear_key,
+                    timeout_ms: Some(timeout(&self.llm_timeout_ms)?),
+                    ..Default::default()
+                };
+                if !list {
+                    let temp = self
+                        .llm_temperature
+                        .trim()
+                        .parse::<f32>()
+                        .ok()
+                        .filter(|v| v.is_finite())
+                        .ok_or("Invalid LLM temperature.")?;
+                    update.temperature = Some(temp);
+                    update.max_tokens = Some(
+                        self.llm_max_tokens
+                            .trim()
+                            .parse()
+                            .map_err(|_| "Invalid LLM max tokens.")?,
+                    );
+                    update.enabled = Some(self.llm_enabled);
+                    update.provider = Some(self.llm_provider.clone());
+                    update.model = Some(self.llm_model.clone());
+                }
+                draft.llm = Some(update);
+            }
+            Embedding => {
+                let mut update = EmbeddingConfigUpdate {
+                    base_url: Some(self.emb_base_url.clone()),
+                    api_key: key(&self.emb_api_key_input),
+                    clear_api_key: self.emb_clear_key,
+                    timeout_ms: Some(timeout(&self.emb_timeout_ms)?),
+                    ..Default::default()
+                };
+                if !list {
+                    update.enabled = Some(self.emb_enabled);
+                    update.provider = Some(self.emb_provider.clone());
+                    update.model = Some(self.emb_model.clone());
+                    update.dimensions = Some(if self.emb_dimensions.trim().is_empty() {
+                        None
+                    } else {
+                        Some(
+                            self.emb_dimensions
+                                .trim()
+                                .parse()
+                                .map_err(|_| "Invalid vector dimensions.")?,
+                        )
+                    });
+                    update.space_revision = self
+                        .emb_revision
+                        .as_ref()
+                        .map(|v| v.trim().parse().map_err(|_| "Invalid embedding revision."))
+                        .transpose()?;
+                }
+                draft.embedding = Some(update);
+            }
+            Rerank => {
+                draft.rerank = Some(RerankConfigUpdate {
+                    enabled: (!list).then_some(self.rank_enabled),
+                    model: (!list).then(|| self.rank_model.clone()),
+                    base_url: Some(self.rank_url.clone()),
+                    api_key: key(&self.rank_key_input),
+                    clear_api_key: self.rank_clear,
+                    timeout_ms: Some(timeout(&self.rank_timeout)?),
+                })
+            }
+        }
+        Ok(draft)
+    }
+
+    fn ready_to_list(&self, target: Target) -> bool {
+        let (base, input, stored, clear) = match target {
+            Llm => (
+                &self.llm_base_url,
+                &self.llm_api_key_input,
+                self.llm_api_key_set,
+                self.llm_clear_key,
+            ),
+            Embedding => (
+                &self.emb_base_url,
+                &self.emb_api_key_input,
+                self.emb_api_key_set,
+                self.emb_clear_key,
+            ),
+            Rerank => (
+                &self.rank_url,
+                &self.rank_key_input,
+                self.rank_key_set,
+                self.rank_clear,
+            ),
+        };
+        if base.is_empty() {
+            return false;
+        }
+        let needs_key = self
+            .presets
+            .iter()
+            .any(|p| p.requires_api_key && p.base_url == base.trim_end_matches('/'));
+        !needs_key || !input.trim().is_empty() || (stored && !clear)
+    }
+}
+
+#[derive(Default)]
+struct Slot {
+    test: JoinSet<Result<ConfigTestResponse, String>>,
+    list: JoinSet<Result<ModelDiscovery, String>>,
+    candidates: Vec<ModelCandidate>,
+    note: String,
+    feedback: String,
+    passed: Option<bool>,
+    tested: String,
+}
+
+impl Slot {
+    fn changed(&mut self, endpoint: bool) {
+        self.test = JoinSet::new();
+        self.passed = None;
+        self.tested.clear();
+        self.feedback = "Changed. Retest.".into();
+        if endpoint {
+            self.list = JoinSet::new();
+            self.candidates.clear();
+            self.note.clear();
+        }
+    }
+    fn record(&mut self, row: ConnectivityTestResult, legacy: bool) {
+        self.passed = Some(row.ok);
+        let t = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        self.tested = format!(
+            "{} ms {:02}:{:02}:{:02} UTC",
+            row.latency_ms,
+            t / 3600 % 24,
+            t / 60 % 60,
+            t % 60
+        );
+        // Older daemons include generated text or provider response bodies.
+        self.feedback = if legacy {
+            "Legacy service. Upgrade for safe diagnostics.".into()
+        } else {
+            row.error.unwrap_or(row.detail)
+        };
+    }
+    fn poll(&mut self, target: Target) {
+        if let Some(done) = self.list.try_join_next() {
+            self.note = match done {
+                Ok(Ok(out)) if out.target == target.key() => {
+                    self.candidates = out.models;
+                    out.error.unwrap_or_else(|| {
+                        format!(
+                            "{} candidates{}. / Search",
+                            self.candidates.len(),
+                            if out.truncated { " (truncated)" } else { "" }
+                        )
+                    })
+                }
+                _ => "List unavailable. Enter the model manually.".into(),
+            };
+        }
+        if let Some(done) = self.test.try_join_next() {
+            if let Some(row) = done
+                .ok()
+                .and_then(Result::ok)
+                .and_then(|r| r.results.into_iter().find(|v| v.target == target.key()))
+            {
+                self.record(row, false);
+            } else {
+                self.feedback = "Request interrupted. Check the connection.".into();
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Probes {
+    slots: [Slot; 3],
+    legacy: JoinSet<Result<ConfigTestResponse, String>>,
+    pub(super) auto_off: bool,
+}
+
+impl Probes {
+    pub(super) fn reset(&mut self) {
+        *self = Self {
+            auto_off: self.auto_off,
+            ..Default::default()
+        };
+    }
+    pub(super) fn poll(&mut self) {
+        for target in Target::ALL {
+            self.slots[target as usize].poll(target)
+        }
+        if let Some(Ok(Ok(report))) = self.legacy.try_join_next() {
+            for row in report.results {
+                if let Some(t) = Target::ALL.into_iter().find(|t| t.key() == row.target) {
+                    self.slots[t as usize].record(row, true);
+                }
+            }
+        }
+    }
+    fn cancel(&mut self) {
+        self.legacy = JoinSet::new();
+        for slot in &mut self.slots {
+            if !slot.list.is_empty() {
+                slot.list = JoinSet::new();
+                slot.note = "List cancelled.".into();
+            }
+            if !slot.test.is_empty() {
+                slot.test = JoinSet::new();
+                slot.feedback = "Test cancelled.".into();
+            }
+        }
+    }
+}
+
+pub(super) struct Picker {
+    target: Target,
+    query: String,
+    selected: usize,
+}
+
+impl Picker {
+    fn rows<'a>(&self, probes: &'a Probes) -> Vec<&'a ModelCandidate> {
+        let query = self.query.to_lowercase();
+        probes.slots[self.target as usize]
+            .candidates
+            .iter()
+            .filter(|m| m.id.to_lowercase().contains(&query))
+            .collect()
+    }
+    pub(super) fn draw(&self, probes: &Probes, frame: &mut Frame<'_>) {
+        let area = centered_rect(90, 75, frame.area());
+        frame.render_widget(Clear, area);
+        let rows = self.rows(probes);
+        let items = rows.iter().map(|r| {
+            ListItem::new(format!(
+                "{}  {}",
+                r.id,
+                if r.capabilities.is_empty() {
+                    "unknown".into()
+                } else {
+                    r.capabilities.join(", ")
+                }
+            ))
+        });
+        let mut selection = ListState::default().with_selected(Some(self.selected));
+        let view = List::new(items)
+            .block(
+                Block::bordered()
+                    .title(format!(
+                        " {} candidates · search {}_ ",
+                        self.target.key(),
+                        self.query
+                    ))
+                    .title_bottom(" ↑↓ Select | Enter Apply to draft | Esc Close "),
+            )
+            .highlight_style(Style::default().bg(Color::DarkGray))
+            .highlight_symbol("› ");
+        frame.render_stateful_widget(view, area, &mut selection);
+    }
+}
+
+impl App {
+    fn supports(&self, cap: &str) -> bool {
+        self.config_form.capabilities.iter().any(|c| c == cap)
+    }
+
+    pub(super) fn draft_changed(&mut self, field: ConfigField) {
+        let Some(target) = field.target() else { return };
+        let endpoint = field.endpoint();
+        self.probes.legacy = JoinSet::new();
+        self.probes.slots[target as usize].changed(endpoint);
+        if endpoint
+            && !self.probes.auto_off
+            && self.supports("model_discovery")
+            && self.config_form.ready_to_list(target)
+        {
+            self.refresh_models(target, true);
+        }
+    }
+
+    fn refresh_models(&mut self, target: Target, auto: bool) {
+        if !self.supports("model_discovery") {
+            self.set_status(
+                "Upgrade the service for discovery. You can still type a model ID.",
+                true,
+            );
+            return;
+        }
+        let slot = &mut self.probes.slots[target as usize];
+        if !slot.list.is_empty() {
+            return;
+        }
+        let draft = match self.config_form.draft(target, true) {
+            Ok(v) => v,
+            Err(e) => {
+                slot.note = e;
+                return;
+            }
+        };
+        let client = self.client.clone();
+        slot.note = "Loading model list…".into();
+        slot.list.spawn(async move {
+            if auto {
+                tokio::time::sleep(Duration::from_millis(450)).await;
+            }
+            client
+                .discover_models(&ConfigTestRequest {
+                    target: Some(target.key().into()),
+                    draft: Some(draft),
+                })
+                .await
+        });
+    }
+
+    fn probe_models(&mut self, only: Option<Target>) {
+        if !self.supports("single_model_probe") {
+            if only.is_some() {
+                self.set_status("Upgrade for single tests. Use t for enabled models.", true);
+                return;
+            }
+            if !self.probes.legacy.is_empty() {
+                return;
+            }
+            let draft = match self.config_form.to_update_request() {
+                Ok(v) => v,
+                Err(msg) => {
+                    self.set_status(msg, true);
+                    return;
+                }
+            };
+            self.probes.reset();
+            let client = self.client.clone();
+            self.probes.legacy.spawn(async move {
+                client
+                    .test_config(&ConfigTestRequest {
+                        target: Some("enabled".into()),
+                        draft: Some(draft),
+                    })
+                    .await
+            });
+            self.set_status(
+                "Testing enabled models on an older service. Charges may apply.",
+                false,
+            );
+            return;
+        }
+        let mut selected = false;
+        for target in Target::ALL {
+            if !only.map_or_else(|| target.enabled(&self.config_form), |t| t == target) {
+                continue;
+            }
+            selected = true;
+            let slot = &mut self.probes.slots[target as usize];
+            if !slot.test.is_empty() {
+                continue;
+            }
+            slot.changed(false);
+            let draft = match self.config_form.draft(target, false) {
+                Ok(v) => v,
+                Err(msg) => {
+                    slot.feedback = msg;
+                    continue;
+                }
+            };
+            let client = self.client.clone();
+            slot.feedback = "Testing…".into();
+            slot.test.spawn(async move {
+                client
+                    .test_config(&ConfigTestRequest {
+                        target: Some(target.key().into()),
+                        draft: Some(draft),
+                    })
+                    .await
+            });
+        }
+        if selected {
+            self.set_status(
+                "Synthetic test only. Charges may apply. Esc cancels pending requests.",
+                false,
+            )
+        } else {
+            self.set_status(
+                "No models enabled. Use T on one model to test its draft.",
+                true,
+            )
+        }
+    }
+
+    pub(super) fn probe_key(&mut self, key: KeyCode, field: ConfigField) {
+        match key {
+            KeyCode::Esc => {
+                self.probes.cancel();
+                self.set_status(
+                    "Cancelled pending requests. Sent tests may still incur charges.",
+                    false,
+                )
+            }
+            KeyCode::Char('a') => {
+                self.probes.auto_off = !self.probes.auto_off;
+                if self.probes.auto_off {
+                    for slot in &mut self.probes.slots {
+                        if !slot.list.is_empty() {
+                            slot.list = JoinSet::new();
+                            slot.note.clear()
+                        }
+                    }
+                }
+            }
+            KeyCode::Char('t') => self.probe_models(None),
+            _ => {
+                let Some(target) = field.target() else {
+                    self.set_status("Select an LLM, Embedding or Rerank field.", true);
+                    return;
+                };
+                match key {
+                    KeyCode::Char('T') => self.probe_models(Some(target)),
+                    KeyCode::Char('d') => self.refresh_models(target, false),
+                    KeyCode::Char('/') => {
+                        if self.probes.slots[target as usize].candidates.is_empty() {
+                            self.set_status(
+                                "No candidates. Use d to refresh or Enter on Model to type an ID.",
+                                false,
+                            );
+                        } else {
+                            self.picker = Some(Picker {
+                                target,
+                                query: String::new(),
+                                selected: 0,
+                            });
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    pub(super) fn picker_key(&mut self, key: KeyCode) {
+        let Some(mut picker) = self.picker.take() else {
+            return;
+        };
+        match key {
+            KeyCode::Esc => return,
+            KeyCode::Up => picker.selected = picker.selected.saturating_sub(1),
+            KeyCode::Down => {
+                picker.selected =
+                    (picker.selected + 1).min(picker.rows(&self.probes).len().saturating_sub(1))
+            }
+            KeyCode::Char(c) => {
+                picker.query.push(c);
+                picker.selected = 0;
+            }
+            KeyCode::Backspace => {
+                picker.query.pop();
+                picker.selected = 0;
+            }
+            KeyCode::Enter => {
+                if let Some(row) = picker.rows(&self.probes).get(picker.selected) {
+                    let field = picker.target.model();
+                    self.config_form.set_value(field, row.id.clone());
+                    self.draft_changed(field);
+                    self.set_status("Draft changed. T tests this model. Press s to save.", false);
+                    return;
+                }
+            }
+            _ => {}
+        }
+        self.picker = Some(picker);
+    }
+
+    pub(super) fn draw_probes(&self, frame: &mut Frame<'_>, area: Rect) {
+        let active = ConfigField::ALL[self.config_idx].target();
+        let mut lines = vec![];
+        for target in Target::ALL {
+            let slot = &self.probes.slots[target as usize];
+            let (badge, color) = match slot.passed {
+                Some(true) => ("PASS", Color::Green),
+                Some(false) => ("FAIL", Color::LightRed),
+                None if !slot.test.is_empty() || !self.probes.legacy.is_empty() => {
+                    ("Testing…", Color::Yellow)
+                }
+                None => ("Untested", Color::DarkGray),
+            };
+            lines.push(Line::from(vec![
+                Span::styled(
+                    format!(
+                        "{}{:10} ",
+                        if active == Some(target) { "›" } else { " " },
+                        target.key()
+                    ),
+                    Style::default().fg(Color::Cyan),
+                ),
+                Span::styled(badge, Style::default().fg(color)),
+                Span::raw(format!("  {}", slot.tested)),
+            ]));
+        }
+        lines.push(Line::from("T Test current · t Enabled · may incur charges"));
+        lines.push(Line::from(format!(
+            "d Refresh · / Search · a Auto {} · Esc Cancel",
+            if self.probes.auto_off || !self.supports("model_discovery") {
+                "off"
+            } else {
+                "on"
+            }
+        )));
+        if let Some(t) = active {
+            let slot = &self.probes.slots[t as usize];
+            if !slot.feedback.is_empty() {
+                lines.push(Line::from(slot.feedback.clone()))
+            }
+            if !slot.note.is_empty() {
+                lines.push(Line::from(slot.note.clone()))
+            }
+            lines.push(Line::from(format!(
+                "{} · {}",
+                self.config_form.display_value(t.model()),
+                if t.enabled(&self.config_form) {
+                    "Enabled"
+                } else {
+                    "Disabled"
+                }
+            )));
+        }
+        if !self.supports("model_discovery") {
+            lines.push(Line::from("Older service. Enter model IDs manually."))
+        }
+        lines.extend([Line::from(""),Line::from("Enter edits a field. p cycles presets. x clears a key. s saves all settings."),
+            Line::from("Discovery lists candidates. Tests send samples only. Work models can receive order text and private results.")]);
+        frame.render_widget(
+            Paragraph::new(lines)
+                .block(Block::bordered().title(" Draft checks "))
+                .wrap(Wrap { trim: true }),
+            area,
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::memory::config::MemoryConfig;
+    use axum::{
+        routing::{get, post},
+        Json, Router,
+    };
+    use ratatui::backend::TestBackend;
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+
+    #[test]
+    fn only_the_selected_draft_is_parsed_and_sent() {
+        let mut f = ConfigForm::from_masked(&MemoryConfig::default().masked(None));
+        f.llm_max_tokens.clear();
+        f.emb_dimensions = "not finished".into();
+        f.recall_timeout.clear();
+        f.llm_api_key_input = "unrelated".into();
+        f.rank_key_input = "temporary".into();
+        assert!(f.to_update_request().is_err());
+        let rank = f.draft(Rerank, false).unwrap();
+        assert!(rank.llm.is_none() && rank.embedding.is_none() && rank.consolidation.is_none());
+        assert_eq!(rank.rerank.unwrap().api_key.as_deref(), Some("temporary"));
+        assert!(f
+            .draft(Embedding, true)
+            .unwrap()
+            .embedding
+            .unwrap()
+            .dimensions
+            .is_none());
+        assert!(f.draft(Embedding, false).is_err());
+        assert!(f.draft(Llm, false).is_err());
+        f.emb_dimensions.clear();
+        assert_eq!(
+            f.draft(Embedding, false)
+                .unwrap()
+                .embedding
+                .unwrap()
+                .dimensions,
+            Some(None)
+        );
+        f.rank_key_input.clear();
+        f.rank_clear = true;
+        let rank = f.draft(Rerank, false).unwrap().rerank.unwrap();
+        assert!(rank.clear_api_key && rank.api_key.is_none());
+    }
+
+    async fn wait(app: &mut App, until: impl Fn(&Probes) -> bool) {
+        tokio::time::timeout(Duration::from_secs(4), async {
+            loop {
+                app.probes.poll();
+                if until(&app.probes) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn standalone_picker_cancels_stale_requests_and_retains_other_results() {
+        let temp = tempfile::tempdir().unwrap();
+        let client =
+            AdminClient::connect_auto(&temp.path().join("state"), Some(temp.path().join("memory")))
+                .await
+                .unwrap();
+        let mut app = App::init(client).await.unwrap();
+        let count = Arc::new(AtomicUsize::new(0));
+        let n = count.clone();
+        let api=Router::new()
+            .route("/models",get(move||async move{
+                n.fetch_add(1,Ordering::SeqCst);
+                Json(json!({"data":[{"id":"one"},{"id":"two"}]}))
+            }))
+            .route("/chat/completions",post(||async{Json(json!({"choices":[{"message":{"content":"private-text"}}]}))}))
+            .route("/rerank",post(||async{
+                tokio::time::sleep(Duration::from_millis(450)).await;
+                Json(json!({"results":[{"index":0,"relevance_score":1},{"index":1,"relevance_score":0}]}))
+            }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let task = tokio::spawn(async move { axum::serve(listener, api).await.unwrap() });
+        app.config_form
+            .set_value(ConfigField::RankBaseUrl, url.clone());
+        app.draft_changed(ConfigField::RankBaseUrl);
+        app.config_form
+            .set_value(ConfigField::RankApiKey, "draft-key".into());
+        app.draft_changed(ConfigField::RankApiKey);
+        app.refresh_models(Rerank, false);
+        wait(&mut app, |s| !s.slots[2].candidates.is_empty()).await;
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+        app.probe_key(KeyCode::Char('/'), ConfigField::RankModel);
+        app.picker_key(KeyCode::Char('W'));
+        app.picker_key(KeyCode::Enter);
+        assert_eq!(app.config_form.rank_model, "two");
+        assert_eq!(app.probes.slots[2].passed, None);
+        app.probe_key(KeyCode::Char('a'), ConfigField::RankModel);
+        app.config_form
+            .set_value(ConfigField::LlmBaseUrl, url.clone());
+        app.draft_changed(ConfigField::LlmBaseUrl);
+        app.config_form.llm_enabled = true;
+        app.config_form.rank_enabled = true;
+        app.probe_models(None);
+        wait(&mut app, |s| s.slots[0].passed == Some(true)).await;
+        assert_eq!(app.probes.slots[2].passed, None);
+        app.config_form
+            .set_value(ConfigField::RankApiKey, "new-key".into());
+        app.draft_changed(ConfigField::RankApiKey);
+        assert!(app.probes.slots[2].candidates.is_empty());
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        app.probes.poll();
+        assert_eq!(app.probes.slots[2].passed, None);
+        assert_eq!(app.probes.slots[0].passed, Some(true));
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+        app.probe_models(Some(Rerank));
+        app.probes.cancel();
+        assert!(app.probes.slots[2].test.is_empty());
+        assert!(app.probes.slots[2].feedback.contains("cancelled"));
+        for width in [60, 120] {
+            let mut terminal = Terminal::new(TestBackend::new(width, 24)).unwrap();
+            terminal.draw(|frame| app.draw(frame)).unwrap();
+            let output = terminal
+                .backend()
+                .buffer()
+                .content
+                .iter()
+                .map(|c| c.symbol())
+                .collect::<String>();
+            assert!(
+                output.contains("PASS")
+                    && output.contains("rerank")
+                    && output.contains("embedding")
+            );
+            assert!(!output.contains("new-key") && !output.contains("private-text"));
+        }
+        app.refresh_all().await;
+        assert!(app.probes.slots.iter().all(|s| s.passed.is_none()));
+        assert!(app.probes.auto_off);
+        app.config_form.capabilities.clear();
+        app.probe_models(Some(Llm));
+        assert!(app.probes.slots[0].test.is_empty() && app.status_is_error);
+        app.refresh_models(Rerank, false);
+        assert!(app.probes.slots[2].list.is_empty());
+        task.abort();
+    }
+}

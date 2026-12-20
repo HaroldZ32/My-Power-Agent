@@ -56,7 +56,12 @@ pub(crate) const SECRETARY_GOAL_WRITER: i64 = 23;
 pub(crate) const FOLLOWUP_WRITER: i64 = 24;
 /// A Leader's read-only proposal run may refer to private user targets.
 pub(crate) const DELIVERY_PLAN_WRITER: i64 = 25;
-pub(crate) const MAILBOX_WRITER: i64 = DELIVERY_PLAN_WRITER;
+pub(crate) const MODEL_WRITER: i64 = 26;
+/// Older writers would ignore the private source and start the wrong account.
+pub(crate) const SOURCE_WRITER: i64 = 27;
+pub(crate) const ROLE_WRITER: i64 = 28;
+pub(crate) const MEETING_WRITER: i64 = 29;
+pub(crate) const MAILBOX_WRITER: i64 = MEETING_WRITER;
 // Applies to per-agent stores (including work orders) and the shared KB.
 // An older writer could replace a vector but leave its origin untouched.
 const MEMORY_WRITER: i64 = 2;
@@ -243,6 +248,18 @@ impl Database {
                 (ENVIRONMENT_WRITER,"run_environments","run,claim,host,session,mcp_protocol"),
                 (SECRETARY_GOAL_WRITER,"secretary_snapshot_goals","op,uid,order_id,revision,snapshot_id,write_paths"),
                 (FOLLOWUP_WRITER,"secretary_followups","op,uid,order_id,deliveries"),
+                (MEETING_WRITER,"meeting_policy","uid,body"),
+                (MEETING_WRITER,"requirement_meetings","uid,id,goal,phase,due_ms,body,created_ms,updated_ms"),
+                (MEETING_WRITER,"meeting_runs","run,uid,meeting,cell,round,stage,owner,material,receipt"),
+                (MEETING_WRITER,"meeting_events","seq,uid,meeting,round,actor,kind,body,created_ms"),
+                (MEETING_WRITER,"meeting_receipts","uid,actor,request_id,digest,reply"),
+                (MEETING_WRITER,"meeting_minutes","uid,meeting,revision,goal,body,excerpt,created_ms"),
+                (ROLE_WRITER,"role_preferences","scope,owner,harness,runtime"),
+                (ROLE_WRITER,"role_observations","scope,owner,body"),
+                (ROLE_WRITER,"role_receipts","scope,request_id,digest,response,pending,created_ms"),
+                (MODEL_WRITER,"model_profiles","id,revision,body"),
+                (MODEL_WRITER,"model_defaults","scope,role,harness,profile_id,revision"),
+                (MODEL_WRITER,"model_receipts","seq,scope,request_id,digest,response,created_ms"),
                 (DELIVERY_PLAN_WRITER,"delivery_plans","uid,goal,order_id,revision,snapshot_id,requests,targets,delivery_ids"),
                 (DELIVERY_REVIEW_WRITER,"delivery_reviews","uid,id,operation_id,serial,review_id,board_version,digest,expires_ms,device_id,response"),
                 (DRIFT_WRITER,"delivery_integrations","uid,goal,delivery_id,external_id,proof"),
@@ -257,6 +274,27 @@ impl Database {
                 {
                     return Err(incompatible(&format!("invalid {table} ledger")));
                 }
+            }
+            if min_writer >= MEETING_WRITER && !db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_index_list('meeting_runs') WHERE name='meeting_live' AND [unique]=1 AND partial=1)
+                  AND EXISTS(SELECT 1 FROM pragma_index_list('requirement_meetings') WHERE name='meeting_due' AND partial=1)",
+                [],|r|r.get::<_,bool>(0))? {
+                return Err(incompatible("missing meeting execution or deadline index"));
+            }
+            if min_writer >= ROLE_WRITER && !db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='trigger' AND name='resident_preference_cleanup' AND tbl_name='project_members')",
+                [],|r|r.get::<_,bool>(0))? {
+                return Err(incompatible("missing resident preference cleanup trigger"));
+            }
+            if min_writer >= SOURCE_WRITER && !db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='index' AND name='model_profile_sources' AND tbl_name='model_profiles')",
+                [],|r|r.get::<_,bool>(0))? {
+                return Err(incompatible("missing model source binding index"));
+            }
+            if min_writer >= MODEL_WRITER && !db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='trigger' AND name='model_default_cleanup' AND tbl_name='project_instances')",
+                [],|r|r.get::<_,bool>(0))? {
+                return Err(incompatible("missing model default cleanup trigger"));
             }
             if min_writer >= CONTINUITY_WRITER && !db.query_row(
                 "SELECT EXISTS(SELECT 1 FROM secretary_cursor WHERE slot=1 AND seq>=0)

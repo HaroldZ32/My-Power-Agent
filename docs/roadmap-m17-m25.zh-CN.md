@@ -4,6 +4,8 @@
 
 M17–M25 已完成[实施计划](plan-m17-m25.zh-CN.md)中的 38 项任务。开篇场景与故障矩阵见[联合验收记录](acceptance-m17-m25.zh-CN.md)。本文接续 [M4–M9](roadmap.zh-CN.md) 和 [M10–M16](roadmap-m10-m16.zh-CN.md)，编号表示能力和依赖关系，未绑定发布日期。
 
+**下一轮规划**　[M26–M28 路线图](roadmap-m26-m28.zh-CN.md)和[实施计划](plan-m26-m28.zh-CN.md)覆盖模型实例、团队批量配置、内部模型发现与试调、项目需求会议。
+
 从[本机秘书](secretary.zh-CN.md)和[多端对话](conversation.zh-CN.md)开始，按[工程快照](snapshots.zh-CN.md)接管或迁移项目，再按[交付指南](delivery.zh-CN.md)选择目录、源码包、Git 新分支或 GitHub PR。旧库与设备切换见[升级恢复](recovery.zh-CN.md)。原生手机应用、SVN 和 Mercurial 写入仍属后续选项。
 
 ## 用户最终能做什么

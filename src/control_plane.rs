@@ -1,5 +1,6 @@
 mod git_operations;
 mod project_imports;
+mod roles;
 use crate::memory::config::ensure_private_dir;
 use crate::memory::service::{FireSummary, HireContextSummary, MemoryService};
 use crate::memory::store::MemoryError;
@@ -16,6 +17,7 @@ use crate::store::{
     HumanQuestionRecord, ProjectRecord, StoreEvent, SubagentRecord,
 };
 pub use git_operations::GitAction;
+pub(crate) use roles::ResidentGuard;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -234,6 +236,9 @@ pub struct ControlPlaneHandle {
     orchestrator: Arc<OrchestratorState>,
     pub(crate) secretary_lock: Arc<Mutex<()>>,
     pub(crate) services: crate::secretary::Services,
+    // Claimed meeting Runs drain with work. Their leases must outlive
+    // the background management services stopped by a maintenance pause.
+    pub(crate) meeting_services: crate::secretary::Services,
     pub(crate) manager_lock: Arc<Mutex<()>>,
     pub(crate) run_tokens: Arc<tokio::sync::RwLock<BTreeMap<TokenDigest, Value>>>,
     pub(crate) lifecycle_lock: Arc<Mutex<()>>,
@@ -261,6 +266,7 @@ impl ControlPlaneHandle {
             orchestrator,
             secretary_lock: Default::default(),
             services: Default::default(),
+            meeting_services: Default::default(),
             manager_lock: Default::default(),
             run_tokens: Default::default(),
             lifecycle_lock: Arc::new(Mutex::new(())),
@@ -697,12 +703,29 @@ impl ControlPlaneHandle {
                 return self.update_version(project, request).await;
             }
         }
+        if let WorkCommand::Models { request } = &command {
+            if request["action"]
+                .as_str()
+                .is_some_and(|a| a.starts_with("resident.") || a.starts_with("service."))
+            {
+                return self.role_models(request.clone()).await;
+            }
+        }
         // Serialize changes to seats with workspace creation during resident hire.
         let edits_seats = match &command {
             WorkCommand::User { request, .. } => matches!(
                 request["action"].as_str(),
-                Some("enable" | "join" | "leave" | "leader" | "runtime.set")
+                Some(
+                    "enable"
+                        | "join"
+                        | "leave"
+                        | "leader"
+                        | "runtime.set"
+                        | "runtime.batch"
+                        | "runtime.forget"
+                )
             ),
+            WorkCommand::Models { .. } => true,
             WorkCommand::Director { request, .. } => {
                 matches!(request["action"].as_str(), Some("appoint" | "dismiss"))
             }
@@ -712,6 +735,29 @@ impl ControlPlaneHandle {
             Some(self.lifecycle_lock.lock().await)
         } else {
             None
+        };
+        let command = match command {
+            WorkCommand::User { project, request }
+                if matches!(
+                    request["action"].as_str(),
+                    Some("runtime.preview" | "runtime.batch" | "meeting.preview" | "meeting.open")
+                ) =>
+            {
+                use crate::orchestrator::{ensure_harness_binary_available, HarnessKind::*};
+                // Resolve executables outside the SQLite transaction. The store
+                // still checks replay before inspecting current availability.
+                let installed = [Codex, Dsh, Agy, Pi]
+                    .into_iter()
+                    .filter(|h| ensure_harness_binary_available(*h).is_ok())
+                    .map(|h| h.as_str())
+                    .collect();
+                WorkCommand::CheckedRuntime {
+                    project,
+                    request,
+                    installed,
+                }
+            }
+            other => other,
         };
         self.send_control(ControlCommand::Work(command)).await
     }
@@ -1115,6 +1161,10 @@ impl ControlPlaneHandle {
                 sub_model,
             })
             .await?;
+        self.finish_switch(agent_id, val).await
+    }
+
+    async fn finish_switch(&self, agent_id: &str, val: Value) -> Result<AgentRecord, ControlError> {
         let was_degraded_or_failed = val["was_degraded_or_failed"].as_bool().unwrap_or(false);
         let agent_val = if val.get("agent").is_some() {
             val["agent"].clone()
@@ -1425,11 +1475,10 @@ impl ControlPlaneHandle {
         role: Option<&str>,
         harness: Option<&str>,
     ) -> Result<Value, ControlError> {
-        if let Some(result) = self
-            .services
-            .verify(nonce, agent_id, project_name, role, harness)
-        {
-            return result;
+        for sessions in [&self.services, &self.meeting_services] {
+            if let Some(result) = sessions.verify(nonce, agent_id, project_name, role, harness) {
+                return result;
+            }
         }
         self.send_control(ControlCommand::VerifyAndConsumeNonce {
             nonce: nonce.to_owned(),

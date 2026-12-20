@@ -4,6 +4,7 @@ use super::*;
 use crate::secretary::{intent, Policy};
 use rusqlite::Transaction;
 mod continuity;
+pub(in crate::store::work) use continuity::message as meeting_message;
 mod conversation;
 mod events;
 pub(super) mod followups;
@@ -124,9 +125,31 @@ impl Service {
             }
         }
         for m in &policy.team {
+            if m.profile_id.is_some() || m.revision.is_some() {
+                let selected = models::Binding::from_request(&json!(m))?.resolve(tx)?;
+                if m.model.is_some() || m.inherit || models::harness(&json!(m))? != selected.harness
+                {
+                    return invalid("ambiguous_model_setting");
+                }
+            }
+            if m.inherit && m.model.is_some() {
+                return invalid("ambiguous_model_setting");
+            }
             bindings["agents"][&m.agent] = json!(team_member(tx, &m.agent)?);
         }
         self.version += 1;
+        roles::sync_service(
+            tx,
+            "secretary",
+            self.policy.secretary.as_ref(),
+            policy.secretary.as_ref(),
+        )?;
+        roles::sync_service(
+            tx,
+            "manager",
+            self.policy.manager.as_ref(),
+            policy.manager.as_ref(),
+        )?;
         self.policy = policy;
         self.bindings = bindings;
         self.save_settings(tx)
@@ -139,12 +162,15 @@ impl Service {
             return conflict("secretary_policy_changed");
         }
         if r["action"] == "profile" {
-            let profile = decode(r["profile"].to_string())?;
-            match field(r, "role")? {
-                "secretary" => self.policy.secretary = profile,
-                "manager" => self.policy.manager = profile,
+            let profile: Option<crate::secretary::Profile> = decode(r["profile"].to_string())?;
+            let role = field(r, "role")?;
+            let slot = match role {
+                "secretary" => &mut self.policy.secretary,
+                "manager" => &mut self.policy.manager,
                 _ => return invalid("invalid_service_role"),
-            }
+            };
+            roles::sync_service(tx, role, slot.as_ref(), profile.as_ref())?;
+            *slot = profile;
         } else {
             let project = field(r, "project")?;
             let p = Store::query_project(tx, project)?
@@ -292,8 +318,10 @@ impl Service {
                     .iter()
                     .filter(|o| !matches!(o.state.as_str(), "CANCELLED" | "ACCEPTED"))
                     .count();
+                let mut board = b.user_view(tx, &p)?;
+                meetings::hide(board.as_object_mut().unwrap());
                 return Ok(
-                    json!({"status":"done","project":project,"instance":uid,"board":b.user_view(tx,&p)?,
+                    json!({"status":"done","project":project,"instance":uid,"board":board,
                     "summary":format!("{project} 共 {} 张工单，{active} 张尚未结束。",b.orders.len())}),
                 );
             }
@@ -517,7 +545,16 @@ impl Service {
             if self.bindings["agents"][&member.agent] != team_member(tx, &member.agent)? {
                 return conflict("secretary_team_member_changed");
             }
-            b.apply(p,"0",&json!({"action":"join","agent":member.agent,"harness":member.harness,"model":member.model}))?;
+            let mut selection = json!(member);
+            selection["role"] = json!(if member.agent == leader.agent {
+                "leader"
+            } else {
+                "member"
+            });
+            if member.profile_id.is_some() || member.inherit {
+                selection.as_object_mut().unwrap().remove("model");
+            }
+            b.join_runtime(tx, p, &selection)?;
         }
         b.apply(p, "0", &json!({"action":"leader","agent":leader.agent}))?;
         Ok(json!({"leader":leader.agent,"members":b.seats.keys().collect::<Vec<_>>() }))
@@ -645,7 +682,7 @@ impl Store {
         Ok(outcome)
     }
 
-    fn secretary_tx(tx: &Transaction<'_>, req: &Value) -> Result<ControlOutcome> {
+    pub(super) fn secretary_tx(tx: &Transaction<'_>, req: &Value) -> Result<ControlOutcome> {
         let mut service = Service::load(tx)?;
         let action = field(req, "action")?;
         let watermark = || {

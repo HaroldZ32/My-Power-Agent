@@ -35,9 +35,12 @@ const GEMINI_KEY_FILE: &str = "MPA_AGY_GEMINI_KEY_FILE";
 
 // The mailbox worker only checks the selected mode. The host opens and
 // validates the key file at launch, before sending any part of the Run.
-pub(crate) fn snapshot_enabled() -> bool {
+pub(crate) fn snapshot_enabled(source: Option<&super::sources::SourceRef>) -> bool {
     !AgyHost::is_force_headless()
-        && std::env::var_os(GEMINI_KEY_FILE).is_some_and(|p| Path::new(&p).is_absolute())
+        && match source {
+            Some(reference) => reference.kind == super::sources::SourceKind::AgyGemini,
+            None => std::env::var_os(GEMINI_KEY_FILE).is_some_and(|p| Path::new(&p).is_absolute()),
+        }
 }
 
 // This operator setting is deliberately independent of whatever credentials
@@ -596,6 +599,7 @@ impl AgyHost {
             "harness": "agy",
             "role": self.role.as_str(),
             "native_member": cfg.native_member(),
+            "meeting": cfg.service_role()==Some(super::ServiceRole::Meeting),
             "agent_id": cfg.agent_id,
             "project": cfg.project,
             "execution_mode": execution_mode,
@@ -609,6 +613,7 @@ impl AgyHost {
         &self,
         config: &HostConfig,
         gemini: bool,
+        source: Option<&super::sources::Material>,
     ) -> Result<(PathBuf, PathBuf, PathBuf, PathBuf, PathBuf), HostError> {
         // Fail closed immediately if plugins/agy/mpa-hook.mjs is missing, since AGY
         // enforces tool isolation via PreToolUse hooks in both ACP and headless modes.
@@ -618,7 +623,7 @@ impl AgyHost {
             )
         })?;
 
-        let abs_data_dir = Self::abs_path(&config.data_dir);
+        let abs_data_dir = Self::abs_path(&config.runtime_root());
         let agy_home = abs_data_dir
             .join("runtime")
             .join(if gemini { "agy-gemini" } else { "agy" })
@@ -651,7 +656,7 @@ impl AgyHost {
         // Copy antigravity-oauth-token and settings.json (0600) safely without mutating ~/.gemini.
         // Keep the two login methods in different profiles, including the
         // ACP cache. Never copy OAuth credentials into an API-key session.
-        let src_app_dir = if gemini {
+        let src_app_dir = if gemini || source.is_some() {
             None
         } else {
             Self::source_agy_app_dir(&app_data_dir)
@@ -659,6 +664,10 @@ impl AgyHost {
         for fname in ["antigravity-oauth-token", "settings.json"] {
             let target_file = app_data_dir.join(fname);
             Self::prune_broken_symlink(&target_file);
+            if let Some(source) = source {
+                source.install(fname, &app_data_dir)?;
+                continue;
+            }
             let mut copied = false;
             if let Some(ref src_dir) = src_app_dir {
                 let src_file = src_dir.join(fname);
@@ -1248,8 +1257,16 @@ impl AgyHost {
         req_id: &Value,
         params: &Value,
         native_member: bool,
+        meeting: bool,
     ) -> Value {
-        let allow = native_member || Self::evaluate_acp_permission(eff_role, eff_sub_role, params);
+        let allow = if meeting {
+            matches!(
+                Self::resolve_mcp_tool_string(&params["toolCall"]).as_deref(),
+                Some("mcp_agent_channel_whoami" | "mcp__agent_channel__whoami" | "whoami")
+            )
+        } else {
+            native_member || Self::evaluate_acp_permission(eff_role, eff_sub_role, params)
+        };
         let option_id = Self::select_permission_option_id(params, allow);
         json!({
             "jsonrpc": "2.0",
@@ -1336,13 +1353,20 @@ impl AgyHost {
         .flatten()
         {
             if reported.as_str() != Some(model) {
+                self.probe
+                    .session(reported.as_str(), reply["modelVersion"].as_str());
                 return Err(HostError::Protocol(
                     "AGY did not select the requested model".into(),
                 ));
             }
         }
-        self.probe
-            .session(Some(model), reply["modelVersion"].as_str());
+        self.probe.session(
+            reply["models"]["currentModelId"]
+                .as_str()
+                .or_else(|| reply["currentModelId"].as_str())
+                .or_else(|| reply["modelId"].as_str()),
+            reply["modelVersion"].as_str(),
+        );
         Ok(())
     }
 
@@ -1501,11 +1525,13 @@ impl AgyHost {
         config: &HostConfig,
         agy_home: &Path,
         key: Option<&str>,
+        endpoint: Option<&str>,
     ) -> Result<HostStartInfo, HostError> {
         let agy_bin = Self::resolve_agy_binary()
             .ok_or_else(|| HostError::Unavailable("agy binary not found".into()))?;
 
         let mut cmd = Command::new(&agy_bin);
+        config.isolate_login(&mut cmd, agy_home);
         // CRITICAL: pass absolute --gemini-dir <agy_home>/.gemini (agy 1.5.30+ requires an
         // absolute path) and relative --app-data-dir antigravity-cli with HOME=<agy_home>.
         // Passing an absolute --app-data-dir fails session/new!
@@ -1514,9 +1540,11 @@ impl AgyHost {
             .arg("--gemini-dir")
             .arg(&gemini_dir)
             .arg("--app-data-dir")
-            .arg("antigravity-cli")
-            .arg("--dangerously-skip-permissions")
-            .arg("--disable-telemetry")
+            .arg("antigravity-cli");
+        if config.service_role() != Some(super::ServiceRole::Meeting) {
+            cmd.arg("--dangerously-skip-permissions");
+        }
+        cmd.arg("--disable-telemetry")
             .current_dir(&config.working_dir)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -1551,6 +1579,15 @@ impl AgyHost {
         }
 
         config.restrict_service_env(&mut cmd);
+        if let Some(url) = endpoint {
+            for name in [
+                "GOOGLE_GEMINI_BASE_URL",
+                "GEMINI_API_BASE_URL",
+                "GOOGLE_API_BASE_URL",
+            ] {
+                cmd.env(name, url);
+            }
+        }
         let gemini = key.is_some();
         if let Some(key) = key {
             cmd.env_remove(GEMINI_KEY_FILE)
@@ -1621,6 +1658,7 @@ impl AgyHost {
         let sessions_ref = self.sessions.clone();
         let ext_to_mpa_ref = self.ext_to_mpa.clone();
         let native_member = config.native_member();
+        let meeting = config.service_role() == Some(super::ServiceRole::Meeting);
         let host_role = self.role;
         let stdin_reply_tx = stdin_tx.clone();
 
@@ -1685,6 +1723,7 @@ impl AgyHost {
                             req_id,
                             params,
                             native_member,
+                            meeting,
                         )
                     } else {
                         json!({
@@ -2273,7 +2312,17 @@ impl HarnessHost for AgyHost {
             self.intentional_stop.store(false, Ordering::SeqCst);
             self.init_supports_system_prompt_append
                 .store(false, Ordering::SeqCst);
-            let key = gemini_key()?;
+            let source = config.material()?;
+            let key = if let Some(m) = &source {
+                if m.get("gemini.key").is_some() {
+                    Some(m.key()?.to_owned())
+                } else {
+                    None
+                }
+            } else {
+                gemini_key()?
+            };
+            let endpoint = source.as_ref().map(|m| m.endpoint()).transpose()?.flatten();
             if key.is_some() && Self::is_force_headless() {
                 return Err(HostError::InvalidConfig(
                     "AGY Gemini authentication requires ACP".into(),
@@ -2287,7 +2336,7 @@ impl HarnessHost for AgyHost {
 
             let (agy_home, meta_dir, mcp_config_path, hooks_json_path, runtime_state_path) = {
                 let _state_guard = self.runtime_state_lock.lock().await;
-                self.prepare_isolated_agy_home(config, key.is_some())?
+                self.prepare_isolated_agy_home(config, key.is_some(), source.as_ref())?
             };
 
             if let Ok(mut g) = self.agy_home.write() {
@@ -2314,7 +2363,12 @@ impl HarnessHost for AgyHost {
 
             if !Self::is_force_headless() {
                 match self
-                    .start_multiplexed(&sanitized_cfg, &agy_home, key.as_deref())
+                    .start_multiplexed(
+                        &sanitized_cfg,
+                        &agy_home,
+                        key.as_deref(),
+                        endpoint.as_deref(),
+                    )
                     .await
                 {
                     Ok(info) => return Ok(info),
@@ -2329,6 +2383,7 @@ impl HarnessHost for AgyHost {
                 }
             }
 
+            config.check_fallback()?;
             if Self::resolve_agy_binary().is_none() {
                 return Err(HostError::Unavailable(
                     "agy CLI binary not found for HeadlessFallback".into(),
@@ -2396,6 +2451,9 @@ impl HarnessHost for AgyHost {
                 .runtime_state_path()
                 .ok_or_else(|| HostError::HostStopped("agy runtime_state_path missing".into()))?;
 
+            if cfg.source_ref.is_some() && spec.resume_from.is_some() {
+                return Err(HostError::InvalidConfig("use_bound_resume_session".into()));
+            }
             let resolved_model = self
                 .resolve_model(spec.model.as_deref(), &cfg)
                 .map(str::to_owned);
@@ -2641,6 +2699,15 @@ impl HarnessHost for AgyHost {
             })
             .or(disk_meta);
 
+            if cfg.source_ref.is_some()
+                && external_id.is_some()
+                && cached_meta
+                    .as_ref()
+                    .and_then(|m| m.external_session_id.as_deref())
+                    != external_id
+            {
+                return Err(HostError::InvalidConfig("foreign_source_session".into()));
+            }
             let effective_ext = external_id
                 .map(str::trim)
                 .filter(|s| !s.is_empty())

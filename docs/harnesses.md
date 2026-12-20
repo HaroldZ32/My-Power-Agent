@@ -228,3 +228,30 @@ pi mcp list
 | B | `memory_search` | `{"query":"sharedcheck812","scopes":["kb"]}` | 命中的 `scope` 为 `kb` |
 
 保持目录和编号不变，重启服务并重新连接两个会话，重复三类搜索。身份来自会话凭据，在私有工具的参数中加入 `agent_id` 会被拒绝。若共享文档也查不到，先核对双方的 `AGENT_CHANNEL_STATE_DIR` 和[服务实际使用的记忆目录](memory-api.md#storage-layout-outside-project-workspace)。
+
+## 为模型实例导入私有来源
+
+同一台机器上可为同名模型准备多份登录材料。为每份登录准备一个独立的私有目录，只放你信任的文件。每个文件必须由当前用户独占，权限为 `0600`，大小不超过 2 MiB。不接受符号链接、硬链接和空凭据。用与守护进程相同的状态目录执行以下命令。命令行上只填类型、显示别名和目录，不填密钥。
+
+```sh
+mpa models source import pi team-a "$HOME/private-logins/team-a"
+mpa models source list
+```
+
+| 类型 | 必需文件 | 可选文件与用法 |
+|---|---|---|
+| `codex` | `auth.json` | 从 `config.toml` 读取允许的提供方配置。不会沿用日常会话的 MCP 和 hooks |
+| `dsh` | `.credentials.yaml` | `dsh-base-url` 保存服务地址。尽量用 `provider/model` 区分同名候选 |
+| `pi` | `auth.json` | `models.json` 配置提供方，`settings.json` 只继承默认提供方和模型。推荐写完整的 `provider/model` |
+| `agy-oauth` | `antigravity-oauth-token` | 可带 `settings.json`。此登录方式不能用于快照运行 |
+| `agy-gemini` | `gemini.key` | 单行 Gemini 密钥。可用 `gemini-base-url` 指定服务。快照资格按各席位的来源判断 |
+
+DSH 和 Gemini 的单独地址文件只支持 HTTPS 或本机回环 HTTP，无嵌入凭据、查询参数或片段。其他宿主的提供方设置由各客户端解析。导入前核对地址、模型目录和登录内容，特别是自定义提供方。别名会显示在本机界面，勿填私密内容。
+
+导入会复制白名单文件到状态目录的 `model-sources`。原目录的后续修改不会影响已保存修订。轮换时在导入命令末尾加上原 `source_id` 和原修订号，编辑实例选择新修订，再预览并确认要切换的席位。旧来源仍供旧修订使用。请妥善保管来源目录和运行数据目录中的登录副本。项目库、工单、项目备份均不保存登录材料。换机恢复需要单独安全迁移该私有目录，或重新导入并明确改绑。
+
+在[实例与批量配置](conversation.zh-CN.md#实例与批量配置)里选择来源。启动时复查文件权限和内容摘要，分开使用登录目录、缓存与会话。私有登录仅支持托管会话，不接受强制无头模式或跨来源续接。缺失、损坏或被停用时请修复来源或明确切换。旧的宿主登录方式（包括进程级 `MPA_AGY_GEMINI_KEY_FILE`）仍供未指定来源的配置使用。
+
+本机回环验证使用 Codex CLI 0.179.0、DSH 0.2.2-rc.5、Pi 1.10.0 和 AGY 1.6.1（Gemini）。运行 `python3 -B tests/e2e/harness_profiles.py codex`，或将最后一项换为 `dsh`、`pi`、`agy`，可复测双来源并发、认证的 `whoami`、切换、重启和来源丢失。加 `--legacy` 验证原有登录路径。AGY OAuth 使用脚本宿主测试，未登录真实账号。
+
+同一脚本加 `--roles` 可验证常驻 Leader 从原登录切到私有实例、重启后维持登录、离任、秘书与 Manager 分别使用两个来源。测试向本机服务发送工具调用并核对身份、请求模型和会话报告。常驻子模型使用同一来源，切换主模型前也要确认新来源提供该子模型。测试不会修改个人客户端配置。

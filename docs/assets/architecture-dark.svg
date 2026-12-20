@@ -1,0 +1,117 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 520" width="960" height="520" role="img" aria-label="My-Power-Agent System Architecture">
+  <defs>
+    <marker id="arrowTeal" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#2dd4bf"/>
+    </marker>
+    <marker id="arrowGold" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#fbbf24"/>
+    </marker>
+  </defs>
+  <rect x="0.5" y="0.5" width="959" height="519" rx="16" fill="#0d1117" stroke="#243533" stroke-width="1"/>
+
+  <!-- ROW 1: AGENT 0 CONTROL PLANE -->
+  <rect x="24" y="20" width="912" height="94" rx="12" fill="#1d180e" stroke="#f59e0b" stroke-width="1.5"/>
+  <circle cx="44" cy="40" r="5" fill="#f59e0b"/>
+  <text x="58" y="44" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif" font-size="12" font-weight="700" letter-spacing="0.4" fill="#fbbf24">AGENT 0 · HUMAN CONTROL PLANE</text>
+  <text x="918" y="44" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif" font-size="11.5" fill="#7d9b96">You set goals, inspect evidence, and explicitly approve every delivery</text>
+  <rect x="42" y="56" width="280" height="46" rx="8" fill="#14120c" stroke="#5c4314" stroke-width="1.2"/>
+  <text x="56" y="76" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif" font-size="13" font-weight="700" fill="#e6f4f1">Terminal Dashboard (mpa)</text>
+  <text x="56" y="93" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif" font-size="11.5" fill="#95b2ad">Conversation · Tasks · Settings</text>
+  <rect x="340" y="56" width="280" height="46" rx="8" fill="#14120c" stroke="#5c4314" stroke-width="1.2"/>
+  <text x="354" y="76" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif" font-size="13" font-weight="700" fill="#e6f4f1">Shell CLI (mpa / mpa_project)</text>
+  <text x="354" y="93" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif" font-size="11.5" fill="#95b2ad">Queue · Snapshots · Offline Doctor</text>
+  <rect x="638" y="56" width="280" height="46" rx="8" fill="#14120c" stroke="#5c4314" stroke-width="1.2"/>
+  <text x="652" y="76" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif" font-size="13" font-weight="700" fill="#e6f4f1">Web &amp; Mobile Desk (/desk)</text>
+  <text x="652" y="93" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif" font-size="11.5" fill="#95b2ad">Scoped Device Tokens · Approvals</text>
+
+  <!-- ARROWS: ROW 1 <-> ROW 2 -->
+  <line x1="310" y1="115" x2="310" y2="143" stroke="#fbbf24" stroke-width="2" marker-end="url(#arrowGold)"/>
+  <text x="322" y="134" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif" font-size="11.5" font-weight="600" fill="#fbbf24">Goals &amp; Approvals</text>
+  <line x1="650" y1="145" x2="650" y2="117" stroke="#2dd4bf" stroke-width="2" marker-end="url(#arrowTeal)"/>
+  <text x="662" y="134" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif" font-size="11.5" font-weight="600" fill="#5eead4">Evidence, Receipts &amp; Alerts</text>
+
+  <!-- ROW 2: LOCAL RUST DAEMON -->
+  <rect x="24" y="146" width="912" height="122" rx="12" fill="#0c1d1b" stroke="#14b8a6" stroke-width="1.6"/>
+  <rect x="38" y="160" width="10" height="10" rx="2.5" fill="#14b8a6"/>
+  <text x="56" y="170" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif" font-size="12.5" font-weight="700" letter-spacing="0.4" fill="#5eead4">LOCAL RUST DAEMON · agent-channel</text>
+  <text x="918" y="170" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif" font-size="11.5" fill="#7d9b96">SQLite WAL · Event-driven · Survives terminal close &amp; restarts</text>
+  <rect x="42" y="184" width="210" height="70" rx="8" fill="#0f2724" stroke="#1e4b45" stroke-width="1.2"/>
+  <text x="54" y="206" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif" font-size="12.5" font-weight="700" fill="#e6f4f1">Secretary &amp; Desk</text>
+  <text x="54" y="225" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif" font-size="11" fill="#95b2ad">Plain-language intake</text>
+  <text x="54" y="242" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif" font-size="11" fill="#7d9b96">Reminders · Cross-device SSE</text>
+  <rect x="264" y="184" width="210" height="70" rx="8" fill="#0f2724" stroke="#1e4b45" stroke-width="1.2"/>
+  <text x="276" y="206" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif" font-size="12.5" font-weight="700" fill="#e6f4f1">Work Orders &amp; Snapshots</text>
+  <text x="276" y="225" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif" font-size="11" fill="#95b2ad">Atomic queue · Ephemeral runs</text>
+  <text x="276" y="242" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif" font-size="11" fill="#7d9b96">write_paths boundary guard</text>
+  <rect x="486" y="184" width="210" height="70" rx="8" fill="#0f2724" stroke="#1e4b45" stroke-width="1.2"/>
+  <text x="498" y="206" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif" font-size="12.5" font-weight="700" fill="#e6f4f1">Mailbox &amp; Meetings</text>
+  <text x="498" y="225" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif" font-size="11" fill="#95b2ad">Fixed Agent IDs · Broadcast</text>
+  <text x="498" y="242" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif" font-size="11" fill="#7d9b96">Ready-barrier sync</text>
+  <rect x="708" y="184" width="210" height="70" rx="8" fill="#0f2724" stroke="#1e4b45" stroke-width="1.2"/>
+  <text x="720" y="206" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif" font-size="12.5" font-weight="700" fill="#e6f4f1">Admin API (/api/v1)</text>
+  <text x="720" y="225" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif" font-size="11" fill="#95b2ad">Unix socket + Loopback HTTP</text>
+  <text x="720" y="242" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif" font-size="11" fill="#7d9b96">0600 keys &amp; bearer tokens</text>
+
+  <!-- ARROWS: ROW 2 <-> ROW 3 -->
+  <line x1="235" y1="270" x2="235" y2="298" stroke="#2dd4bf" stroke-width="2" marker-start="url(#arrowTeal)" marker-end="url(#arrowTeal)"/>
+  <text x="247" y="288" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif" font-size="11" font-weight="600" fill="#5eead4">stdio MCP · Ephemeral Workspaces</text>
+  <line x1="525" y1="270" x2="525" y2="298" stroke="#2dd4bf" stroke-width="2" marker-start="url(#arrowTeal)" marker-end="url(#arrowTeal)"/>
+  <text x="537" y="288" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif" font-size="11" font-weight="600" fill="#5eead4">Recall &amp; Capture</text>
+  <line x1="870" y1="269" x2="870" y2="297" stroke="#fbbf24" stroke-width="2" marker-end="url(#arrowGold)"/>
+  <text x="858" y="288" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif" font-size="11" font-weight="600" fill="#fbbf24">Human-Approved Only</text>
+
+  <!-- ROW 3A: MULTI-HARNESS AGENT TEAM -->
+  <rect x="24" y="302" width="422" height="196" rx="12" fill="#11191d" stroke="#223638" stroke-width="1.3"/>
+  <text x="42" y="325" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif" font-size="11.5" font-weight="700" letter-spacing="0.4" fill="#5eead4">MULTI-HARNESS AGENT TEAM</text>
+  <rect x="40" y="338" width="390" height="54" rx="8" fill="#152126" stroke="#5c4314" stroke-width="1.2"/>
+  <circle cx="56" cy="358" r="4.5" fill="#f59e0b"/>
+  <text x="68" y="362" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif" font-size="12.5" font-weight="700" fill="#e6f4f1">Leader Seat (Read-Only)</text>
+  <text x="52" y="381" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif" font-size="11.2" fill="#95b2ad">Plans atomic tasks · Delegates subtasks · Reviews evidence</text>
+  <line x1="235" y1="392" x2="235" y2="402" stroke="#2dd4bf" stroke-width="1.5"/>
+  <line x1="85" y1="402" x2="385" y2="402" stroke="#2dd4bf" stroke-width="1.5"/>
+  <line x1="85" y1="402" x2="85" y2="416" stroke="#2dd4bf" stroke-width="1.5"/>
+  <line x1="185" y1="402" x2="185" y2="416" stroke="#2dd4bf" stroke-width="1.5"/>
+  <line x1="285" y1="402" x2="285" y2="416" stroke="#2dd4bf" stroke-width="1.5"/>
+  <line x1="385" y1="402" x2="385" y2="416" stroke="#2dd4bf" stroke-width="1.5"/>
+  <rect x="41" y="416" width="88" height="64" rx="8" fill="#0e2623" stroke="#1f5b53" stroke-width="1.2"/>
+  <text x="85" y="443" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif" font-size="13.5" font-weight="700" fill="#e6f4f1">Codex</text>
+  <text x="85" y="464" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif" font-size="10.5" fill="#5eead4">app-server</text>
+  <rect x="141" y="416" width="88" height="64" rx="8" fill="#0e2623" stroke="#1f5b53" stroke-width="1.2"/>
+  <text x="185" y="443" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif" font-size="13.5" font-weight="700" fill="#e6f4f1">DSH</text>
+  <text x="185" y="464" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif" font-size="10.5" fill="#5eead4">ACP host</text>
+  <rect x="241" y="416" width="88" height="64" rx="8" fill="#0e2623" stroke="#1f5b53" stroke-width="1.2"/>
+  <text x="285" y="443" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif" font-size="13.5" font-weight="700" fill="#e6f4f1">AGY</text>
+  <text x="285" y="464" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif" font-size="10.5" fill="#5eead4">ACP / Gemini</text>
+  <rect x="341" y="416" width="88" height="64" rx="8" fill="#0e2623" stroke="#1f5b53" stroke-width="1.2"/>
+  <text x="385" y="443" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif" font-size="13.5" font-weight="700" fill="#e6f4f1">Pi</text>
+  <text x="385" y="464" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif" font-size="10.5" fill="#5eead4">Extension</text>
+
+  <!-- ROW 3B: MEMOS PERSISTENT MEMORY -->
+  <rect x="464" y="302" width="242" height="196" rx="12" fill="#11191d" stroke="#223638" stroke-width="1.3"/>
+  <text x="480" y="325" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif" font-size="11.5" font-weight="700" letter-spacing="0.4" fill="#5eead4">MEMOS ENGINE</text>
+  <rect x="478" y="338" width="214" height="42" rx="7" fill="#152126" stroke="#273f42" stroke-width="1.1"/>
+  <text x="490" y="356" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif" font-size="12" font-weight="700" fill="#e6f4f1">Per-Agent Private Store</text>
+  <text x="490" y="372" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif" font-size="10.5" fill="#95b2ad">L1 Trace · L2 Policy · L3 World</text>
+  <rect x="478" y="388" width="214" height="42" rx="7" fill="#152126" stroke="#273f42" stroke-width="1.1"/>
+  <text x="490" y="406" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif" font-size="12" font-weight="700" fill="#e6f4f1">Skills &amp; Shared KB</text>
+  <text x="490" y="422" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif" font-size="10.5" fill="#95b2ad">skills/*.md · shared/kb.sqlite3</text>
+  <rect x="478" y="438" width="214" height="42" rx="7" fill="#152126" stroke="#273f42" stroke-width="1.1"/>
+  <text x="490" y="456" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif" font-size="12" font-weight="700" fill="#e6f4f1">Hybrid Retrieval &amp; TUI</text>
+  <text x="490" y="472" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif" font-size="10.5" fill="#95b2ad">FTS5 + Vector RRF · mpa memory</text>
+
+  <!-- ROW 3C: VERIFIED DELIVERY -->
+  <rect x="724" y="302" width="212" height="196" rx="12" fill="#11191d" stroke="#223638" stroke-width="1.3"/>
+  <text x="740" y="325" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif" font-size="11.5" font-weight="700" letter-spacing="0.4" fill="#fbbf24">VERIFIED DELIVERY</text>
+  <rect x="738" y="338" width="184" height="30" rx="7" fill="#152126" stroke="#274142" stroke-width="1.1"/>
+  <path d="M 750 353 l 3.5 3.5 l 6.5 -7" fill="none" stroke="#2dd4bf" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="768" y="357.5" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif" font-size="11.5" font-weight="600" fill="#e6f4f1">Local Directory Export</text>
+  <rect x="738" y="375" width="184" height="30" rx="7" fill="#152126" stroke="#274142" stroke-width="1.1"/>
+  <path d="M 750 390 l 3.5 3.5 l 6.5 -7" fill="none" stroke="#2dd4bf" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="768" y="394.5" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif" font-size="11.5" font-weight="600" fill="#e6f4f1">Source Archive (.tar)</text>
+  <rect x="738" y="412" width="184" height="30" rx="7" fill="#152126" stroke="#274142" stroke-width="1.1"/>
+  <path d="M 750 427 l 3.5 3.5 l 6.5 -7" fill="none" stroke="#2dd4bf" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="768" y="431.5" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif" font-size="11.5" font-weight="600" fill="#e6f4f1">Local Git Branch</text>
+  <rect x="738" y="449" width="184" height="30" rx="7" fill="#152126" stroke="#274142" stroke-width="1.1"/>
+  <path d="M 750 464 l 3.5 3.5 l 6.5 -7" fill="none" stroke="#2dd4bf" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="768" y="468.5" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif" font-size="11.5" font-weight="600" fill="#e6f4f1">GitHub PR (No Merge)</text>
+</svg>

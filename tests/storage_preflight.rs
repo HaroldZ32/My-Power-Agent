@@ -1413,3 +1413,104 @@ fn delivery_plan_upgrade_is_atomic_and_preserves_existing_requests() {
     assert!(!f.run("storage-migrate").status.success());
     assert!(before == f.snapshot());
 }
+
+#[test]
+fn model_catalog_upgrade_is_atomic_and_rejects_missing_history() {
+    let f = Fixture::new();
+    let first = f.report("storage-migrate");
+    assert_eq!(first["counts"]["model_profiles"], 0);
+    let db = Connection::open(&f.mailbox).unwrap();
+    previous_writer(&db, 25);
+    db.execute_batch(
+        "CREATE TRIGGER crash BEFORE UPDATE OF min_writer ON mpa_format WHEN new.min_writer=26
+    BEGIN SELECT RAISE(ABORT,'interrupted'); END;",
+    )
+    .unwrap();
+    drop(db);
+    assert!(!f.run("storage-migrate").status.success());
+    let db = Connection::open(&f.mailbox).unwrap();
+    assert!(db.prepare("SELECT * FROM model_profiles").is_err());
+    db.execute("DROP TRIGGER crash", []).unwrap();
+    drop(db);
+    let now = f.report("storage-migrate");
+    assert_eq!(now["databases"][0]["min_writer"], CURRENT_WRITER);
+    assert_eq!(f.report("storage-migrate"), now);
+    Connection::open(&f.mailbox)
+        .unwrap()
+        .execute("DROP TABLE model_receipts", [])
+        .unwrap();
+    let before = f.snapshot();
+    assert!(!f.run("storage-migrate").status.success());
+    assert!(before == f.snapshot());
+}
+
+#[test]
+fn source_aware_writer_is_required_even_if_no_sources_are_on_this_machine() {
+    let f = Fixture::new();
+    f.report("storage-migrate");
+    let db = Connection::open(&f.mailbox).unwrap();
+    previous_writer(&db, 26);
+    db.execute_batch("CREATE TRIGGER crash BEFORE UPDATE OF min_writer ON mpa_format WHEN new.min_writer=27 BEGIN SELECT RAISE(ABORT,'interrupted'); END;").unwrap();
+    drop(db);
+    assert!(!f.run("storage-migrate").status.success());
+    let db = Connection::open(&f.mailbox).unwrap();
+    assert!(db.prepare("SELECT * FROM model_profiles INDEXED BY model_profile_sources WHERE json_type(body,'$.source_ref')='object'").is_err());
+    db.execute("DROP TRIGGER crash", []).unwrap();
+    drop(db);
+    let report = f.report("storage-migrate");
+    assert_eq!(report["databases"][0]["min_writer"], CURRENT_WRITER);
+    assert_eq!(f.report("storage-migrate"), report);
+    Connection::open(&f.mailbox)
+        .unwrap()
+        .execute("DROP INDEX model_profile_sources", [])
+        .unwrap();
+    assert!(!f.run("storage-migrate").status.success());
+}
+
+#[test]
+fn role_preferences_and_restart_receipts_migrate_as_one_unit() {
+    let f = Fixture::new();
+    f.report("storage-migrate");
+    let db = Connection::open(&f.mailbox).unwrap();
+    previous_writer(&db, 27);
+    db.execute_batch("CREATE TRIGGER crash BEFORE UPDATE OF min_writer ON mpa_format WHEN new.min_writer=28 BEGIN SELECT RAISE(ABORT,'interrupted'); END;").unwrap();
+    drop(db);
+    assert!(!f.run("storage-migrate").status.success());
+    let db = Connection::open(&f.mailbox).unwrap();
+    assert!(db.prepare("SELECT * FROM role_preferences").is_err());
+    assert!(db.prepare("SELECT * FROM role_receipts").is_err());
+    db.execute("DROP TRIGGER crash", []).unwrap();
+    drop(db);
+    let report = f.report("storage-migrate");
+    assert_eq!(report["databases"][0]["min_writer"], CURRENT_WRITER);
+    assert_eq!(report, f.report("storage-migrate"));
+    Connection::open(&f.mailbox)
+        .unwrap()
+        .execute("DROP TRIGGER resident_preference_cleanup", [])
+        .unwrap();
+    assert!(!f.run("storage-migrate").status.success());
+}
+
+#[test]
+fn meeting_ledger_upgrade_is_atomic_and_requires_exclusive_attempts() {
+    let f = Fixture::new();
+    f.report("storage-migrate");
+    let db = Connection::open(&f.mailbox).unwrap();
+    previous_writer(&db, 28);
+    db.execute_batch("CREATE TRIGGER crash BEFORE UPDATE OF min_writer ON mpa_format WHEN new.min_writer=29 BEGIN SELECT RAISE(ABORT,'interrupted'); END;").unwrap();
+    drop(db);
+    assert!(!f.run("storage-migrate").status.success());
+    let db = Connection::open(&f.mailbox).unwrap();
+    assert!(db.prepare("SELECT * FROM requirement_meetings").is_err());
+    assert!(db.prepare("SELECT * FROM meeting_minutes").is_err());
+    db.execute("DROP TRIGGER crash", []).unwrap();
+    drop(db);
+    let report = f.report("storage-migrate");
+    assert_eq!(report["databases"][0]["min_writer"], CURRENT_WRITER);
+    assert_eq!(report, f.report("storage-migrate"));
+    Connection::open(&f.mailbox)
+        .unwrap()
+        .execute("DROP INDEX meeting_live", [])
+        .unwrap();
+    assert!(!f.run("storage-migrate").status.success());
+}

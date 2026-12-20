@@ -26,6 +26,9 @@ use std::io;
 use std::path::PathBuf;
 use std::time::Duration;
 
+mod probes;
+use probes::{Picker, Probes, Target};
+
 #[derive(Debug, Clone)]
 pub struct TuiOptions {
     pub state_dir: PathBuf,
@@ -323,6 +326,7 @@ struct ConfigForm {
     recency_decay_days: String,
     rrf_k: String,
 
+    capabilities: Vec<String>,
     presets: Vec<ProviderPreset>,
     dirty: bool,
 }
@@ -396,6 +400,7 @@ impl ConfigForm {
             recency_decay_days: format!("{:.1}", cfg.consolidation.recency_decay_days),
             rrf_k: format!("{:.1}", cfg.consolidation.rrf_k),
 
+            capabilities: cfg.capabilities.clone(),
             presets: if cfg.presets.is_empty() {
                 provider_presets()
             } else {
@@ -696,45 +701,6 @@ impl ConfigForm {
     }
 
     fn to_update_request(&self) -> Result<ConfigUpdateRequest, String> {
-        let temperature = self
-            .llm_temperature
-            .trim()
-            .parse::<f32>()
-            .map_err(|_| "invalid LLM temperature (expected number)".to_owned())?;
-        let max_tokens = self
-            .llm_max_tokens
-            .trim()
-            .parse::<u32>()
-            .map_err(|_| "invalid LLM max_tokens (expected integer)".to_owned())?;
-        let llm_timeout_ms = self
-            .llm_timeout_ms
-            .trim()
-            .parse::<u64>()
-            .map_err(|_| "invalid LLM timeout_ms (expected integer)".to_owned())?;
-        let emb_timeout_ms = self
-            .emb_timeout_ms
-            .trim()
-            .parse::<u64>()
-            .map_err(|_| "invalid Embedding timeout_ms (expected integer)".to_owned())?;
-        let space_revision = self
-            .emb_revision
-            .as_ref()
-            .map(|revision| {
-                revision.trim().parse::<u32>().map_err(|_| {
-                    "invalid Embedding space_revision (expected a nonnegative integer)".to_owned()
-                })
-            })
-            .transpose()?;
-        let emb_dimensions = if self.emb_dimensions.trim().is_empty() {
-            Some(None)
-        } else {
-            let dim = self
-                .emb_dimensions
-                .trim()
-                .parse::<usize>()
-                .map_err(|_| "invalid Embedding dimensions (expected integer)".to_owned())?;
-            Some(Some(dim))
-        };
         let auto_l1 = self
             .auto_l1_to_l2
             .trim()
@@ -785,49 +751,9 @@ impl ConfigForm {
             storage: Some(StorageConfigUpdate {
                 data_dir: Some(self.storage_data_dir.clone()),
             }),
-            llm: Some(LlmConfigUpdate {
-                enabled: Some(self.llm_enabled),
-                provider: Some(self.llm_provider.clone()),
-                base_url: Some(self.llm_base_url.clone()),
-                api_key: if self.llm_api_key_input.is_empty() {
-                    None
-                } else {
-                    Some(self.llm_api_key_input.clone())
-                },
-                clear_api_key: self.llm_clear_key,
-                model: Some(self.llm_model.clone()),
-                temperature: Some(temperature),
-                max_tokens: Some(max_tokens),
-                timeout_ms: Some(llm_timeout_ms),
-            }),
-            embedding: Some(EmbeddingConfigUpdate {
-                enabled: Some(self.emb_enabled),
-                provider: Some(self.emb_provider.clone()),
-                base_url: Some(self.emb_base_url.clone()),
-                api_key: if self.emb_api_key_input.is_empty() {
-                    None
-                } else {
-                    Some(self.emb_api_key_input.clone())
-                },
-                clear_api_key: self.emb_clear_key,
-                model: Some(self.emb_model.clone()),
-                space_revision,
-                dimensions: emb_dimensions,
-                timeout_ms: Some(emb_timeout_ms),
-            }),
-            rerank: Some(RerankConfigUpdate {
-                enabled: Some(self.rank_enabled),
-                base_url: Some(self.rank_url.clone()),
-                model: Some(self.rank_model.clone()),
-                api_key: (!self.rank_key_input.is_empty()).then(|| self.rank_key_input.clone()),
-                clear_api_key: self.rank_clear,
-                timeout_ms: Some(
-                    self.rank_timeout
-                        .trim()
-                        .parse()
-                        .map_err(|_| "invalid rerank timeout")?,
-                ),
-            }),
+            llm: self.draft(Target::Llm, false)?.llm,
+            embedding: self.draft(Target::Embedding, false)?.embedding,
+            rerank: self.draft(Target::Rerank, false)?.rerank,
             consolidation: Some(ConsolidationConfigUpdate {
                 work_embedding: Some(self.work_embedding),
                 recall_timeout_ms: Some(
@@ -894,7 +820,8 @@ struct App {
     scheduler: Option<SchedulerStatus>,
     config_form: ConfigForm,
     config_idx: usize,
-    test_results: Vec<ConnectivityTestResult>,
+    probes: Probes,
+    picker: Option<Picker>,
 
     agents: Vec<AgentStats>,
     agent_idx: usize,
@@ -935,7 +862,8 @@ impl App {
             scheduler,
             config_form: ConfigForm::from_masked(&masked),
             config_idx: 0,
-            test_results: Vec::new(),
+            probes:Default::default(),
+            picker:None,
             agents,
             agent_idx: 0,
             mem_focus_right: false,
@@ -971,6 +899,7 @@ impl App {
     }
 
     async fn refresh_all(&mut self) {
+        self.probes.reset();
         match self.client.health().await {
             Ok(h) => self.health = Some(h),
             Err(e) => {
@@ -1072,6 +1001,7 @@ impl App {
         match self.config_form.to_update_request() {
             Ok(update) => match self.client.update_config(&update).await {
                 Ok(saved) => {
+                    self.probes.reset();
                     self.config_form = ConfigForm::from_masked(&saved);
                     if let Ok(h) = self.client.health().await {
                         self.health = Some(h);
@@ -1084,36 +1014,6 @@ impl App {
                 Err(e) => self.set_status(format!("Save failed: {e}"), true),
             },
             Err(e) => self.set_status(format!("Validation error: {e}"), true),
-        }
-    }
-
-    async fn test_config(&mut self) {
-        self.set_status("Testing enabled models...", false);
-        match self.config_form.to_update_request() {
-            Ok(draft) => {
-                let req = ConfigTestRequest {
-                    target: Some("enabled".into()),
-                    draft: Some(draft),
-                };
-                match self.client.test_config(&req).await {
-                    Ok(resp) => {
-                        let ok = resp.ok;
-                        self.test_results = resp.results;
-                        if self.test_results.is_empty() {
-                            self.set_status("Enable a model to test its connection.", true);
-                        } else if ok {
-                            self.set_status("Connectivity test PASSED!", false);
-                        } else {
-                            self.set_status(
-                                "Connectivity test reported errors (see right panel).",
-                                true,
-                            );
-                        }
-                    }
-                    Err(e) => self.set_status(format!("Connectivity test failed: {e}"), true),
-                }
-            }
-            Err(e) => self.set_status(format!("Fix config before testing: {e}"), true),
         }
     }
 
@@ -1181,6 +1081,10 @@ impl App {
         }
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
             self.should_quit = true;
+            return;
+        }
+        if self.picker.is_some() {
+            self.picker_key(key.code);
             return;
         }
         if self.modal.is_some() {
@@ -1363,7 +1267,32 @@ impl App {
                 }
             },
             KeyCode::Char('s') => self.save_config().await,
-            KeyCode::Char('t') => self.test_config().await,
+            KeyCode::Char('t' | 'T' | 'a' | '/' | 'd') | KeyCode::Esc => {
+                self.probe_key(key.code, field)
+            }
+            _ => {}
+        }
+        match key.code {
+            KeyCode::Char('x') if field.is_secret() => self.draft_changed(field),
+            KeyCode::Char('p') => {
+                self.draft_changed(if field.target() == Some(Target::Embedding) {
+                    ConfigField::EmbProvider
+                } else {
+                    ConfigField::LlmProvider
+                })
+            }
+            KeyCode::Enter | KeyCode::Char('e' | ' ')
+                if matches!(
+                    field,
+                    ConfigField::LlmEnabled
+                        | ConfigField::EmbEnabled
+                        | ConfigField::RankEnabled
+                        | ConfigField::LlmProvider
+                        | ConfigField::EmbProvider
+                ) =>
+            {
+                self.draft_changed(field)
+            }
             _ => {}
         }
     }
@@ -1645,7 +1574,10 @@ impl App {
                 KeyCode::Enter => {
                     let f = *field;
                     let val = buffer.clone();
-                    self.config_form.set_value(f, val);
+                    if self.config_form.editable_value(f) != val {
+                        self.config_form.set_value(f, val);
+                        self.draft_changed(f);
+                    }
                     self.set_status(format!("Updated {} (press 's' to save).", f.label()), false);
                     return;
                 }
@@ -1851,14 +1783,17 @@ impl App {
 
         if let Some(modal) = &self.modal {
             self.draw_modal(frame, modal);
+        } else if let Some(picker) = &self.picker {
+            picker.draw(&self.probes, frame);
         }
     }
 
     fn draw_config_tab(&self, frame: &mut Frame<'_>, area: Rect) {
-        let chunks = Layout::default()
-            .direction(Direction::Horizontal)
-            .constraints([Constraint::Percentage(60), Constraint::Percentage(40)])
-            .split(area);
+        let chunks = if area.width < 98 {
+            Layout::vertical([Constraint::Min(4), Constraint::Length(11)]).split(area)
+        } else {
+            Layout::horizontal([Constraint::Percentage(52), Constraint::Percentage(48)]).split(area)
+        };
 
         let items: Vec<ListItem<'_>> = ConfigField::ALL
             .iter()
@@ -1883,7 +1818,7 @@ impl App {
         };
         let list = List::new(items)
             .block(Block::default().borders(Borders::ALL).title(format!(
-                " Model Config{dirty_tag} (Enter Edit | p Preset | s Save | t Test | x Clear Key) "
+                " Model Config{dirty_tag} · Enter Edit | p Preset | s Save | x Clear key "
             )))
             .highlight_style(
                 Style::default()
@@ -1893,78 +1828,7 @@ impl App {
             .highlight_symbol("▶ ");
         frame.render_stateful_widget(list, chunks[0], &mut state);
 
-        let right = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
-            .split(chunks[1]);
-
-        let mut test_lines = Vec::new();
-        if self.test_results.is_empty() {
-            test_lines.push(Line::from("Press [t] to test enabled models."));
-            test_lines.push(Line::from(""));
-            test_lines.push(Line::from(
-                "Work embedding needs Embedding Enabled. Work models receive order text and private results. Tests use sample text.",
-            ));
-        } else {
-            for r in &self.test_results {
-                let badge = if r.ok {
-                    Span::styled(
-                        "PASS",
-                        Style::default()
-                            .fg(Color::Green)
-                            .add_modifier(Modifier::BOLD),
-                    )
-                } else {
-                    Span::styled(
-                        "FAIL",
-                        Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
-                    )
-                };
-                test_lines.push(Line::from(vec![
-                    Span::raw(format!("[{}] ", r.target.to_uppercase())),
-                    badge,
-                    Span::raw(format!(" ({} ms) model={}", r.latency_ms, r.model)),
-                ]));
-                test_lines.push(Line::from(format!("  Endpoint: {}", r.endpoint)));
-                if !r.detail.is_empty() {
-                    test_lines.push(Line::from(format!("  {}", r.detail)));
-                }
-                if let Some(err) = &r.error {
-                    test_lines.push(Line::from(Span::styled(
-                        format!("  Error: {err}"),
-                        Style::default().fg(Color::LightRed),
-                    )));
-                }
-                test_lines.push(Line::from(""));
-            }
-        }
-        let test_panel = Paragraph::new(test_lines)
-            .block(
-                Block::default()
-                    .borders(Borders::ALL)
-                    .title(" Connectivity Test Results "),
-            )
-            .wrap(Wrap { trim: true });
-        frame.render_widget(test_panel, right[0]);
-
-        let guide = Paragraph::new(vec![
-            Line::from("MemOS Memory Layers:"),
-            Line::from("  • L1 Trace: per-Agent raw episodic records"),
-            Line::from("  • L2 Policy: distilled per-Agent rules & strategies"),
-            Line::from("  • L3 World Model: per-Agent skills & invariants"),
-            Line::from("  • Shared KB: shared documents across all Agents"),
-            Line::from(""),
-            Line::from("Security:"),
-            Line::from("  • API keys saved locally with chmod 0600"),
-            Line::from("  • Never exposed in plaintext via GET /api/v1/config"),
-        ])
-        .block(
-            Block::default()
-                .borders(Borders::ALL)
-                .title(" MemOS Architecture Notes "),
-        )
-        .wrap(Wrap { trim: true });
-        frame.render_widget(guide, right[1]);
+        self.draw_probes(frame, chunks[1]);
     }
 
     fn draw_memories_tab(&self, frame: &mut Frame<'_>, area: Rect) {
@@ -2482,6 +2346,7 @@ impl App {
             "  GET    /api/v1/config           | PUT  /api/v1/config",
         ));
         lines.push(Line::from("  POST   /api/v1/config/test"));
+        lines.push(Line::from("  POST   /api/v1/config/models"));
         lines.push(Line::from(
             "  GET    /api/v1/stats            | GET  /api/v1/agents",
         ));
@@ -2689,14 +2554,21 @@ pub async fn run_connected_tui(client: AdminClient) -> Result<(), Box<dyn std::e
 
     let run_result: Result<(), io::Error> = async {
         loop {
+            app.probes.poll();
             terminal.draw(|frame| app.draw(frame))?;
             if app.should_quit {
                 break;
             }
-            if event::poll(Duration::from_millis(100))? {
-                if let Event::Key(key) = event::read()? {
-                    app.handle_key(key).await;
-                }
+            // mpa uses a current-thread runtime. Never block its provider tasks.
+            let input = tokio::task::spawn_blocking(|| {
+                event::poll(Duration::from_millis(80))?
+                    .then(event::read)
+                    .transpose()
+            })
+            .await
+            .map_err(io::Error::other)??;
+            if let Some(Event::Key(key)) = input {
+                app.handle_key(key).await;
             }
         }
         Ok(())

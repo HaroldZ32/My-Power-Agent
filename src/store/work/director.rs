@@ -20,7 +20,7 @@ pub(super) fn initialize(db: &Connection) -> rusqlite::Result<()> {
           label TEXT NOT NULL, UNIQUE(project,label));")
 }
 
-fn appointment(db: &Connection) -> Result<Value> {
+pub(super) fn appointment(db: &Connection) -> Result<Value> {
     Ok(db.query_row("SELECT epoch,agent,policy FROM director_manager WHERE slot=1",[],|r|
         Ok(json!({"epoch":r.get::<_,i64>(0)?,"agent":r.get::<_,Option<String>>(1)?,"policy":stored_json(r.get(2)?)?})))?)
 }
@@ -56,6 +56,7 @@ fn proposal_board(db: &Connection, p: &ProjectRecord, b: &Board) -> Result<Value
     let mut board = b.user_view(db, p)?;
     if let Some(map) = board.as_object_mut() {
         delivery::hide_from_board(map);
+        meetings::hide(map);
     }
     Ok(board)
 }
@@ -282,6 +283,12 @@ impl Store {
                     "invalid_expiry",
                 )?;
                 policy = json!({"level":level,"projects":projects,"expires_ms":until,"watch":flag(req,"watch")?});
+                if flag(req, "meeting_technical")? {
+                    if level < 1 {
+                        return invalid("meeting_authority_requires_adviser");
+                    }
+                    policy["meeting_technical"] = json!(true);
+                }
                 id = Some(agent);
                 if level == 3 {
                     let grant = &req["delegation"];
@@ -305,8 +312,10 @@ impl Store {
             )?;
             tx.execute("UPDATE director_entries SET status='revoked' WHERE author!='secretary' AND status='pending'",[])?;
             let result = appointment(&tx)?;
+            let changes = meetings::manager_changed(&tx)?;
             tx.commit()?;
             let mut out = ControlOutcome::plain(result);
+            out.events.extend(changes);
             out.events.push(StoreEvent {
                 project_name: String::new(),
                 kind: "manager_changed".into(),

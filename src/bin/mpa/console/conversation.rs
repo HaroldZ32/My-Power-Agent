@@ -3,6 +3,8 @@
 use super::*;
 use agent_channel::admin_client::ProjectEventStream;
 mod delivery;
+mod meetings;
+pub(super) use meetings::{Meet, MeetingForm};
 mod rows;
 mod targets;
 pub(super) use targets::{Choice, TargetForm};
@@ -20,6 +22,7 @@ pub(super) struct Room {
     sections: Vec<(Section, usize)>,
     retry: Option<(Value, String)>,
     delivery: delivery::Permissions,
+    meetings: meetings::Meetings,
     review: Option<delivery::Review>,
     pub(super) targets: Option<Value>,
 }
@@ -27,6 +30,7 @@ pub(super) struct Room {
 impl Room {
     pub(super) fn forget_review(&mut self) {
         self.review = None;
+        self.meetings.proposal = None;
         self.targets = None;
     }
 }
@@ -34,6 +38,7 @@ impl Room {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) enum Section {
     Messages,
+    Meetings,
     Deliveries,
     Matters,
     Orders,
@@ -50,11 +55,19 @@ pub(super) enum Access {
     Work,
     DeliveryView,
     DeliveryConfirm,
+    MeetingRead,
+    MeetingSpeak,
+    MeetingDecide,
+    MeetingFull,
 }
 
 impl Access {
     fn permissions(self) -> Value {
         match self {
+            Self::MeetingRead => json!(["read", "meeting_read"]),
+            Self::MeetingSpeak => json!(["read", "meeting_read", "meeting_speak"]),
+            Self::MeetingDecide => json!(["read", "meeting_read", "meeting_decide"]),
+            Self::MeetingFull => json!(["read", "meeting_read", "meeting_speak", "meeting_decide"]),
             Self::Read => json!(["read"]),
             Self::Notes => json!(["read", "chat", "track", "revise", "cancel", "finish"]),
             Self::Approvals => json!(["read", "confirm"]),
@@ -68,6 +81,7 @@ impl Access {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) enum Action {
     Projects,
+    Meeting(Meet),
     All,
     Jump(Section),
     Write,
@@ -98,6 +112,14 @@ impl Action {
     pub(super) fn label(self) -> &'static str {
         use Action::*;
         match self {
+            Meeting(m) => m.label(),
+            Jump(Section::Meetings) => tr("Requirement meetings", "需求会议"),
+            Pair(Access::MeetingRead) => tr("View meetings", "查看会议"),
+            Pair(Access::MeetingSpeak) => tr("View and speak in meetings", "查看会议和发言"),
+            Pair(Access::MeetingDecide) => tr("View and decide in meetings", "查看会议并决定"),
+            Pair(Access::MeetingFull) => {
+                tr("View, speak and decide in meetings", "查看会议、发言和决定")
+            }
             Projects => tr("Switch project", "切换项目"),
             All => tr("All projects", "全部项目"),
             Jump(Section::Messages) => tr("Messages", "近期消息"),
@@ -145,6 +167,7 @@ impl Action {
     pub(super) fn prompt(self) -> Option<&'static str> {
         use Action::*;
         Some(match self {
+            Meeting(m) => return m.prompt(),
             Write => tr(
                 "e.g. status app, or assign a goal in Chinese",
                 "例如「进度怎么样？」或「交办 补齐登录测试」",
@@ -172,12 +195,18 @@ impl Action {
     }
 
     pub(super) fn confirm_input(self) -> bool {
-        !matches!(self, Self::Chat | Self::Follow | Self::Track)
+        !matches!(
+            self,
+            Self::Chat | Self::Follow | Self::Track | Self::Meeting(Meet::Version)
+        )
     }
 
     pub(super) fn warning(self) -> &'static str {
         use Action::*;
         match self{
+            Meeting(m)=>m.warning(),
+            Pair(Access::MeetingFull|Access::MeetingDecide)=>tr("Use only on your own device. This token can make project decisions as user 0 for 24 hours.","仅限本人设备。持令牌者可在 24 小时内代表用户 0 决定本项目的会议问题。"),
+            Pair(Access::MeetingRead|Access::MeetingSpeak)=>tr("Share original meeting discussions and minutes for 24 hours?","允许设备在 24 小时内查看本项目的完整讨论和纪要？"),
             Write=>tr("Only the current request can change tasks. Auto-run may incur costs.","只按本次原话办理。项目已开启自动执行时可能产生费用。"),
             ModelChat|AskFollow=>tr("Send shared context and your question to the model? Charges may apply.","把共享上下文和问题发送给模型？可能产生费用。"),
             Decide(true)=>tr("Approve the reviewed operation? Charges may apply.","同意这项操作？可能产生费用。"),
@@ -243,6 +272,9 @@ impl App {
     }
 
     pub(super) fn pick_label(&self, op: Op) -> String {
+        if let Op::Talk(Action::Meeting(m)) = op {
+            return self.meeting_label(m);
+        }
         if let Op::Open(i) = op {
             if let Some(p) = self.projects.get(i) {
                 return format!("{}  ·  {}", p.name, p.status);
@@ -360,11 +392,14 @@ impl App {
             }
             offset += rows.len();
         }
-        let stream = if has("conversation.sse.v1") {
+        let stream = if has("meetings.events.v1") && project.is_some() {
+            client.subscribe_meeting_updates(&name, cursor).await.ok()
+        } else if has("conversation.sse.v1") {
             client.subscribe_conversation(project, cursor).await.ok()
         } else {
             None
         };
+        let meetings = meetings::Meetings::load(client, &caps).await?;
         let preserve = self
             .rows
             .get(self.selected)
@@ -379,6 +414,7 @@ impl App {
         self.room = Room {
             status,
             delivery: delivery::Permissions::from_caps(&caps),
+            meetings,
             review: None,
             targets: None,
             devices,
@@ -401,6 +437,7 @@ impl App {
                     r.id == id
                         && (r.ops == ops
                             || id.starts_with("delivery:")
+                            || id.starts_with("meeting:")
                             || (self.tab == Tab::Settings && !id.is_empty()))
                 }) {
                     self.selected = i;
@@ -431,6 +468,7 @@ impl App {
         let row = self.rows.get(self.selected);
         let body = row.map_or("", |r| &r.detail);
         let mut out = match action {
+            Action::Meeting(m) => self.meeting_review(m, value),
             Action::Revoke
                 if self.room.devices.iter().any(|d| {
                     row.is_some_and(|r| d["device_id"] == r.id)
@@ -521,7 +559,10 @@ impl App {
                 r
             }
             Pair(access) => {
-                if !self.room.delivery.allows(access) || self.project.is_empty() {
+                if !self.room.delivery.allows(access)
+                    || !self.room.meetings.allows(access)
+                    || self.project.is_empty()
+                {
                     return Err("unsupported device permissions".into());
                 }
                 json!({"action":"pair","label":value,"permissions":access.permissions()})
@@ -600,6 +641,7 @@ impl App {
         let mut notice = format!("✓  {}", action.label());
         let mut secret = None;
         match action {
+            Meeting(m) => return self.handle_meeting(client, m, &value).await,
             All => return self.load_room(client, String::new(), false).await,
             CheckTargets => return self.review_targets(client).await,
             SaveTargets => return self.save_targets(client).await,

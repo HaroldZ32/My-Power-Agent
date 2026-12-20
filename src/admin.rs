@@ -313,6 +313,7 @@ fn build_router_inner(
         .route("/api/v1/maintenance/pause",post(pause))
         .route("/api/v1/config", get(get_config).put(put_config))
         .route("/api/v1/config/test", post(test_config))
+        .route("/api/v1/config/models", post(discover_models))
         .route("/api/v1/embeddings/preview", post(preview_embeddings))
         .route("/api/v1/embeddings/rebuild", post(rebuild_embeddings))
         .route("/api/v1/stats", get(get_stats))
@@ -374,6 +375,7 @@ fn build_router_inner(
         )
         .route("/api/v1/search", post(search_all))
         // Control plane: Projects
+        .route("/api/v1/models",post(models_request))
         .route("/api/v1/director", post(director_request))
         .route("/api/v1/secretary",post(secretary_request))
         .route("/api/v1/snapshots",post(snapshot_request))
@@ -650,10 +652,19 @@ async fn put_config(
     })))
 }
 
+async fn discover_models(
+    State(state): State<AdminState>,
+    Json(input): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    let req = ConfigTestRequest::from_wire(input, true)?;
+    Ok(Json(json!(state.memory.discover_models(req).await?)))
+}
+
 async fn test_config(
     State(state): State<AdminState>,
-    Json(req): Json<ConfigTestRequest>,
+    Json(input): Json<Value>,
 ) -> Result<Json<Value>, ApiError> {
+    let req = ConfigTestRequest::from_wire(input, false)?;
     let resp = state.memory.test_config(req).await?;
     Ok(Json(json!({
         "ok": resp.ok,
@@ -1312,11 +1323,53 @@ async fn director_request(
     Ok(Json(with_ok(result)))
 }
 
+async fn models_request(
+    State(state): State<AdminState>,
+    Json(request): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    if state.mode != "live-unix" || state.bearer_token.is_some() {
+        return Err(ControlError::Invalid("model_settings_local_only".into()).into());
+    }
+    let control = require_control(&state)?;
+    let enumerate = request["action"] == "list";
+    let mut result = control
+        .work(crate::store::WorkCommand::Models { request })
+        .await?;
+    if enumerate {
+        let root = control.state_dir().to_owned();
+        let sources =
+            tokio::task::spawn_blocking(move || crate::orchestrator::sources::sources(&root))
+                .await
+                .map_err(|_| ControlError::Conflict("model_source_catalog_unavailable".into()))?
+                .map_err(|_| ControlError::Conflict("model_source_catalog_unavailable".into()))?;
+        result["sources"] = json!(sources);
+    }
+    Ok(Json(with_ok(result)))
+}
+
 async fn work_request(
     State(state): State<AdminState>,
     AxumPath(project): AxumPath<String>,
     Json(request): Json<Value>,
 ) -> Result<Json<Value>, ApiError> {
+    if (matches!(
+        request["action"].as_str(),
+        Some("runtime.preview" | "runtime.batch" | "runtime.forget")
+    ) || (request["action"] == "join"
+        && ["profile_id", "revision", "inherit", "expected_default"]
+            .iter()
+            .any(|k| request.get(*k).is_some())))
+        && (state.mode != "live-unix" || state.bearer_token.is_some())
+    {
+        return Err(ControlError::Invalid("model_settings_local_only".into()).into());
+    }
+    if request["action"]
+        .as_str()
+        .is_some_and(|s| s.starts_with("meeting."))
+        && (state.mode != "live-unix" || state.bearer_token.is_some())
+    {
+        return Err(ControlError::Invalid("meeting_settings_local_only".into()).into());
+    }
     if request["action"] == "delivery.plan"
         && (state.mode != "live-unix" || state.bearer_token.is_some())
     {

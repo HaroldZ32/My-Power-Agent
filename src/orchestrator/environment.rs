@@ -148,6 +148,31 @@ impl RunProbe {
         };
     }
 
+    pub(super) fn checked_model(
+        &self,
+        requested: Option<&str>,
+        actual: Option<&str>,
+        revision: Option<&str>,
+    ) -> Result<(), super::host::HostError> {
+        self.session(actual, revision);
+        if let (Some(expected), Some(observed)) = (requested, actual) {
+            if !expected.trim().is_empty() && expected.trim() != observed {
+                return Err(super::host::HostError::Protocol(
+                    "host_model_mismatch".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn reported_model(&self) -> Option<String> {
+        self.0.lock().unwrap().session.model.clone()
+    }
+
+    pub(super) fn observed(&self) -> bool {
+        self.0.lock().unwrap().session.model.is_some()
+    }
+
     pub(super) fn package(&self, installed: &str) {
         self.0.lock().unwrap().package = version(installed);
     }

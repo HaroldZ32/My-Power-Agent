@@ -160,6 +160,12 @@ mpa_project apply --name demo --operation-id "$op" --status
 mpa_project work --name demo '{"action":"accept","id":"WO-替换","note":"复核测试通过","version":16,"request_id":"review-1"}'
 ```
 
+## 为具体目标开会
+
+在项目对话页从「工单和证据」选中根目标，回车选择「为此目标开会」。首次交办可写「先开会」或在创建工单时设 `meeting_first=true`。Leader 需先完成讨论再拆分实施。旧常驻会议仍走原通道。
+
+[会议指南](meetings.zh-CN.md)说明参会名单、预览、按轮报到、只读发言及跨设备决定。每个参会人只在实际执行时占用一个 Run。如有待切换的模型实例，在对应 Run 收尾后生效。项目手动队列和暂停仍然有效。工单的 `meeting_waits` 逐项列出等待中的会议，`decisions` 提供获准的摘录。不能用普通答复、验收或重试解除会议等待。未决问题需在[共享对话](conversation.zh-CN.md#设备参与会议)决定，或者本机明确接手。
+
 ## 修改原工单
 
 如果只需要回答负责人的问题，在对话页按 `/` 跳到「工单和证据」，选择「答复任务」。如果要补充已交付结果，选择「退回修改」。**目标本身或验收标准变了**，可以用以下高级操作修改原单。「添加任务」 会另建任务。
@@ -243,7 +249,7 @@ mpa_project work --name app '{"action":"run.history","run":"替换为本次执�
 |---|---|
 | `claim` | 领取事务保存项目实例、工单修订和验收条件、依赖版本、快照基线、输入和正式版本修订，以及 MPA 包版本、写入版本、配置的宿主及模型 |
 | `host` | 每次重新启动宿主并读取握手结果，记录传输方式、版本、适配器能力和进程管理情况。ACP 的 `agent_version` 可与安装包版本不同。旧 Hub 工作区还记录交给宿主前的 `workspace_commit`。它只表示当时的 Git HEAD，未提交改动需另查工作区 |
-| `session` | 会话成功建立时记录宿主报告或设置成功的模型。模型提供方的构建版本仅在宿主明确提供时记录 |
+| `session` | 记录宿主实际报告的模型。若明确报告与请求不符，会在发送工单前拒绝，并保留符合格式的报告。缺少实际报告时显示未知。模型提供方的构建版本仅在宿主明确提供时记录 |
 | `mcp_protocol` | 本次 Run 的工具服务器首次列出工具时报告协商的 MCP 版本。这项诊断不授予任何权限 |
 | `ended_ms` | 未完成收尾时为空。旧 Run、未走到相应阶段或宿主未报告的信息显示为 `null`，不会用今天的配置补写 |
 
@@ -258,6 +264,51 @@ mpa_project work --name app '{"action":"runtime.set","agent":"72","harness":"pi"
 - 空闲时直接更新席位。已有执行时，回执 `after_run` 标明生效前要完成的 Run，看板的 `pending_runtimes` 显示待生效设置。当前执行仍使用原宿主、模型和验收条件。新设置和当前 Run 的收尾一起提交，包括重启后中断收尾的情况。重复提交原请求会返回原回执。要替换待生效设置，请重新读取看板版本并使用新请求 ID。
 - 同一 Agent 在其他项目的设置保持原样。更换模型不会重派已验收成果，也不会打开已关闭的自动执行。显式报告不兼容的 ACP 版本或拒绝选择目标模型时，先查看工单诊断和 Run 记录，修正配置后再按原单重试。快照项目仍需满足[一次性工作区](snapshots.zh-CN.md#一次性工作区)的宿主要求。
 - 宿主的上下文和授权不会随 Run 重用。交接依据是已保存的工单、版本、依赖和可见的项目知识。查看[秘书持续服务与工程升级恢复](continuity.zh-CN.md#工程如何跨版本接续)了解宿主丢失时的处理方法。
+
+### 模型实例和团队批次
+
+在本机打开 `mpa`，从配置页选择项目和「实例与批量配置」。[键盘操作](conversation.zh-CN.md#实例与批量配置)与以下命令共用本机 Unix 套接字。配对设备、HTTP 管理和 Agent 工具不能提交模型批次。配置团队使用的宿主模型与记忆设置相互独立。
+
+先用 `mpa models` 查询本机目录的 `version`、`profiles`、`defaults` 和 `capabilities`。以下命令对应 `POST /api/v1/models`，示例中的版本需按上一步的结果替换。只填写显示名、稳定 ID、宿主和模型标识。不要在名称或模型中填写登录材料、私有路径或服务地址。
+
+```sh
+mpa models '{"action":"create","profile_id":"daily","name":"日常","harness":"pi","model":"provider/model","version":0,"request_id":"daily-1"}'
+mpa models '{"action":"references","profile_id":"daily"}'
+mpa models '{"action":"default.set","harness":"pi","profile_id":"daily","revision":1,"version":1,"request_id":"default-1"}'
+```
+
+- `get` 和 `references` 可指定历史 `revision`。编辑用 `edit`，保留 ID 和宿主，带上当前修订、名称、模型、目录版本及新请求 ID。编辑产生新修订，已选的修订保持不变。核对引用后选择受影响的席位重新预览。重发同号同参请求可查原回执，同号改参会报冲突。
+- `disable`、`enable`、`delete` 都带上实例 ID、当前修订、目录版本及新请求 ID。停用会阻止选择和后续领取，已领取的 Run 保留原输入。删除前先解除当前、待生效、其他宿主偏好、默认值和建队模板引用。删除保留历史，ID 不复用。
+- 全局默认按宿主保存。项目默认在 `default.set` 加上 `project`、`expected_instance` 与 `role`（`leader` 或 `member`）。清除默认值时传 `"profile_id":null` 并去掉修订。查看项目 `list` 的 `runtime_defaults` 可核对建队来源。新席位省略模型时，先用项目角色默认，再用全局默认，最后用宿主默认。显式 `model:null` 直接使用宿主默认。已有席位的旧式 `join` 覆盖仍可清空模型。秘书模板可指定 `profile_id` 和 `revision`，或用 `inherit:true` 继承默认值。旧模板保留原选择。
+- 按需项目支持 `runtime.batch.v1`。从项目 `list` 取 `instance` 和看板 `version`，与目录版本分开使用。每个项目的批次单独预览、提交。下例需要相应宿主已安装且席位已存在。
+
+```sh
+mpa_project work --name app '{"action":"runtime.preview","expected_instance":"替换为项目实例","version":24,"changes":[{"agent":"71","profile_id":"daily","revision":1},{"agent":"72","harness":"dsh","model":null}]}'
+mpa_project work --name app '{"action":"runtime.batch","expected_instance":"替换为项目实例","version":24,"changes":[{"agent":"71","profile_id":"daily","revision":1},{"agent":"72","harness":"dsh","model":null}],"preview":"替换为预览返回的摘要","request_id":"apply-1"}'
+```
+
+`effects` 列出各席位的旧值、原待生效配置、目标、来源和 `after_run`。每批提交 1 至 256 个明确 ID，不接收角色通配符。名单、版本、预览内容或目标修订过期时整批拒绝。成功只推进一次看板版本。空闲席位立即生效，忙碌席位在指定 Run 收尾后切换。查看 `pending_after`、`runtime_errors` 和 `runtime_observations` 可核对延迟生效、无法启动的原因和最近一次报告。`run.history` 的 `claim.profile_id` 和 `claim.profile_revision` 固定领取时的选择，`claim.revision` 仍表示快照项目的正式版本。宿主没有报告时实际模型未知。
+
+要使用不同登录，请先在本机[导入来源](harnesses.md#为模型实例导入私有来源)。在实例 `create` 或 `edit` 请求中原样传入导入回执中的 `source_ref` 对象，其中只有 `source_id`、`revision` 和 `kind`。编辑时省略沿用原来源，显式传 `null` 恢复宿主登录。不要给席位或工单直接传来源。运行历史的 `claim.source_ref` 只记录引用，同名的新来源不会替代缺失的旧来源。
+
+只传 `agent` 和 `harness` 可恢复本次任职在这个项目对该宿主的选择，未选过则解析默认。加 `inherit:true` 可跳过历史偏好、重新解析默认。已绑定实例失效时需明确替换。改为 `{"agent":"72","cancel_pending":true}` 预览并撤回当前待生效项。已生效的设置用新批次恢复。清除未使用的宿主偏好可用 `runtime.forget`，传 `agent`、`harness`、`expected_instance`、看板 `version` 和新 `request_id`。离任会清除个人的项目偏好。
+
+### 常驻和服务角色
+
+按需席位、常驻进程、秘书和 Manager 分开确认。先从[设置页](conversation.zh-CN.md#实例与批量配置)切到对应角色，或用本机 `mpa models`。先按下面的示例读到当前版本，再用真实值替换示例。使用相同请求号和参数重试会返回已保存的结果。
+
+```sh
+mpa models '{"action":"resident.list","project":"app"}'
+mpa models '{"action":"resident.preview","project":"app","expected_instance":"project-a","version":7,"changes":[{"agent":"11","profile_id":"daily","revision":1},{"agent":"12","harness":"pi","model":null,"sub_model":null}]}'
+mpa models '{"action":"service.list"}'
+mpa models '{"action":"service.preview","version":3,"changes":[{"agent":"secretary","profile_id":"daily","revision":1}]}'
+```
+
+核对 `effects`，再把 `.preview` 改为 `.apply`，保留预览时的参数并附上返回的 `preview` 和自选的 `request_id`。席位同时列出 `runtime_observations`，显示最近一次已记录会话的请求和实际报告，可能与新选择不同。没有报告时为未知。
+
+- 常驻预览按本次任职和项目实例核对名单、模型、子会话与作业。省略 `sub_model` 会保留子模型，显式 `null` 清除，也可填新的模型 ID。重启前先保存工作，正在运行的子会话和执行作业将中断。批次先原子提交选择、撤销旧身份校验值，再按成员重启。成功者保持新会话，失败者单独显示 `degraded` 和原因。离线设置显示 `configured`。若守护进程在确认重启前退出，重放会显示 `interrupted`。用 `mpa_agent status --id 12` 核对后，可执行 `mpa_agent restart --id 12`。重复原批次不会再次重启。
+- 服务预览使用秘书策略版本，每次仅一位 `secretary` 或 `manager`。给当前会话保留原登录，下一次启动重新核对选择和来源。用 `{"agent":"manager","clear":true}` 解除服务模型。配置模型不会任命 Manager、延长任期、授权直办或更改团队。任命和撤销仍走原来的项目管理入口。
+- 两类目标均可指定实例、恢复某宿主的上次选择、填显式模型或用 `inherit:true` 重新继承。服务角色只继承全局默认。清除非当前偏好用 `resident.forget` 或 `service.forget`，沿用列表中的版本和作用域，并传 `agent`、`harness`、原偏好对象 `expected` 和 `request_id`。常驻成员离任时会清除本次任职的偏好和最近报告。原有 `mpa_agent switch` 和服务 `profile` 仍按传入值更新对应宿主的偏好。
 
 ### 重建一名成员的工作记忆
 
