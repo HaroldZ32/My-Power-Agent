@@ -93,8 +93,13 @@ impl Query {
     }
 }
 
-// Bind the continuation to both the filter and the last stable key. Inserting
-// newer work cannot shift an offset into a duplicate. A missing anchor is stale.
+fn closed_order(state: &str) -> bool {
+    matches!(state, "ACCEPTED" | "CANCELLED")
+}
+
+// The order list sorts open work before closed work. A previously read order
+// can move past the cursor, or the anchor itself can move past unread orders.
+// Bind the closed partition to the cursor while allowing new open work at the top.
 fn page(
     req: &Value,
     q: &Query,
@@ -103,7 +108,18 @@ fn page(
 ) -> Result<(Vec<Value>, Option<String>)> {
     let mut filters = req.clone();
     filters.as_object_mut().unwrap().remove("cursor");
-    let digest = sha256_hex(&filters.to_string());
+    let mut scope = Sha256::new();
+    scope.update(filters.to_string());
+    if key == "order_id" {
+        for row in rows
+            .iter()
+            .rev()
+            .take_while(|row| row["state"].as_str().is_some_and(closed_order))
+        {
+            scope.update(json!([row["instance"], row[key]]).to_string());
+        }
+    }
+    let digest = hex::encode(scope.finalize());
     let token =
         |item: &Value| sha256_hex(&json!([digest, item["instance"], item[key]]).to_string());
     if let Some(cursor) = &q.cursor {
@@ -230,7 +246,7 @@ fn collect(
         }
         let activity = secretary::Activity::current(db, &p.project, board)?;
         for o in &board.orders {
-            let closed = matches!(o.state.as_str(), "CANCELLED" | "ACCEPTED");
+            let closed = closed_order(&o.state);
             let claimed = claims.get(&(p.instance.clone(), o.id.clone()));
             let target = q.agent_id.as_ref().unwrap_or(&o.owner);
             let Some(person) = people.get_mut(target) else {
