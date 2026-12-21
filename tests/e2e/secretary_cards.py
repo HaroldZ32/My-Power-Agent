@@ -48,7 +48,13 @@ def exercise(lab):
             tty.keys("Enter")
             tty.wait("1 张就绪")
             tty.keys("Y")
-            tty.wait("已排队")
+            # The summary leaves the new receipt visible. Open all goals
+            # to verify both the original queue and the second client's edit.
+            tty.wait("目标 2 · Ctrl+G")
+            tty.keys("C-g")
+            details = tty.wait("已排队")
+            assert "给登录补测试" in details and "并发任务" in details
+            tty.keys("Escape")
             board = lab.until(lab.board, lambda current: len(current["orders"]) == 2, timeout=5)
             tty.wait("试试")
             assert not board["automatic"]
