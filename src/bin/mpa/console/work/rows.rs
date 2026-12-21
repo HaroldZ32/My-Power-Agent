@@ -164,6 +164,24 @@ fn reason(raw: &str) -> String {
     }
 }
 
+fn owner(item: &Value) -> String {
+    let id = text(&item["owner"]).trim();
+    if id.is_empty() {
+        return tr("Unassigned", "未指派").into();
+    }
+    if item["owner_verified"] != true {
+        return format!(
+            "{} #{id} · {}",
+            tr("Historical ID", "历史编号"),
+            tr("Identity unverified", "身份未核实")
+        );
+    }
+    match text(&item["display_name"]) {
+        "" => format!("#{id}"),
+        name => format!("{name} #{id}"),
+    }
+}
+
 fn card(item: &Value) -> String {
     let mut lines = vec![
         format!("{}  {}", text(&item["id"]), text(&item["outcome"])),
@@ -174,12 +192,8 @@ fn card(item: &Value) -> String {
             actor(item)
         ),
     ];
-    if let Some(owner) = item["owner"].as_str() {
-        lines.push(format!(
-            "{}  {} #{owner}",
-            tr("Owner", "责任人"),
-            text(&item["display_name"])
-        ));
+    if item["owner"].is_string() {
+        lines.push(format!("{}  {}", tr("Owner", "责任人"), owner(item)));
     }
     if item["children"].as_u64().is_some_and(|n| n > 0)
         || item["cancelled"].as_u64().is_some_and(|n| n > 0)
@@ -437,8 +451,8 @@ impl Panel {
                                 item[key].as_str().unwrap_or(tr("Unverified", "未核实"))
                             };
                             let info = format!(
-                                "{key} · #{}\n{} — {}\n{} · {}\n{}  {} / {}\n{}  {}\n{}  {} / {}",
-                                text(&item["owner"]),
+                                "{key} · {}\n{} — {}\n{} · {}\n{}  {} / {}\n{}  {}\n{}  {} / {}",
+                                owner(item),
                                 time(&item["started_ms"]),
                                 time(&item["ended_ms"]),
                                 state,
@@ -655,7 +669,12 @@ fn detail(list: &mut Vec<Entry>, s: &Value, app: &App) {
             activity(s, "staffing", need),
         );
     }
-    if o["person"].is_object() && app.capability("people.workspace.v1") {
+    if o["owner_verified"] == true
+        && !text(&o["owner"]).trim().is_empty()
+        && o["person"]["agent_id"] == o["owner"]
+        && !text(&o["person"]["identity"]).trim().is_empty()
+        && app.capability("people.workspace.v1")
+    {
         add(
             "owner",
             display(&o["person"]),
