@@ -1,45 +1,394 @@
+//! The workspace owns only local, read-only Admin API snapshots. Crossing
+//! into a model editor passes an exact assignment, never a project name alone.
 use super::*;
+mod filters;
+mod rows;
+use filters::Chooser;
 
-#[derive(Clone, Default)]
-pub(super) struct Panel;
+const SECTIONS: [&str; 5] = ["summary", "orders", "runs", "appointments", "configuration"];
+fn section_label(section: &str) -> &'static str {
+    match section {
+        "summary" => tr("Overview", "工作概况"),
+        "orders" => tr("Orders", "工单列表"),
+        "runs" => tr("Runs", "执行记录"),
+        "appointments" => tr("Appointments", "任职"),
+        "configuration" => tr("Configuration", "配置"),
+        _ => tr("Directory", "人员目录"),
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct Panel {
+    query: Value,
+    data: Value,
+    editor: Option<Editor>,
+    chooser: Option<Chooser>,
+}
+impl Default for Panel {
+    fn default() -> Self {
+        Self {
+            query: json!({"action":"people.list"}),
+            data: Value::Null,
+            editor: None,
+            chooser: None,
+        }
+    }
+}
+
+fn request(query: Value, push: bool) -> Option<(Op, String)> {
+    Some((Op::People, json!({"query":query,"push":push}).to_string()))
+}
+
+fn clear(query: &mut Value, keys: &[&str]) {
+    if let Some(o) = query.as_object_mut() {
+        for k in keys {
+            o.remove(*k);
+        }
+    }
+}
+
+fn project(query: &mut Value, source: &Value) {
+    clear(query, &["cursor", "project", "instance"]);
+    if !text(&source["project"]).is_empty() {
+        query["project"] = source["project"].clone();
+        query["instance"] = source["instance"].clone();
+    }
+}
+
+fn order_link(o: &Value) -> Option<(Op, String)> {
+    if !o["order_id"].is_string() {
+        return None;
+    }
+    Some((Op::Work,json!({"view":"order","project":o["project"],"instance":o["instance"],"order_id":o["order_id"]}).to_string()))
+}
+
+impl Panel {
+    fn section(&self) -> &str {
+        if self.query["action"] == "people.list" {
+            "directory"
+        } else {
+            self.query["section"].as_str().unwrap_or("summary")
+        }
+    }
+
+    fn switch(&self, section: &str) -> Option<(Op, String)> {
+        let mut q = self.query.clone();
+        clear(&mut q, &["cursor", "state", "q", "from_ms"]);
+        q["section"] = json!(section);
+        request(q, self.section() == "summary" && section != "summary")
+    }
+
+    fn open(&self, row: &Row, index: usize) -> Option<(Op, String)> {
+        let mut q = self.query.clone();
+        if row.id == "next" {
+            q["cursor"] = self.data["next_cursor"].clone();
+            return request(q, true);
+        }
+        if row.id == "empty" {
+            return None;
+        }
+        match self.section() {
+            "directory" => {
+                let p = items(&self.data["items"]).get(index)?;
+                let mut query = json!({"action":"people.workspace","agent_id":p["id"],"identity":p["identity"]});
+                project(&mut query, &q);
+                request(query, true)
+            }
+            "summary" if row.id == "summary" => {
+                order_link(&self.data["current"]).or_else(|| self.switch("orders"))
+            }
+            "summary" => self.switch(&row.id),
+            "orders" | "runs" => order_link(items(&self.data["items"]).get(index)?),
+            "appointments" => {
+                let a = items(&self.data["appointments"]).get(index)?;
+                project(&mut q, a);
+                q["section"] = json!(if a["mode"] == "service" {
+                    "configuration"
+                } else {
+                    "summary"
+                });
+                request(q, true)
+            }
+            "configuration" => {
+                let a = items(&self.data["appointments"]).get(index)?;
+                if !matches!(text(&a["status"]), "active" | "paused") {
+                    return None;
+                }
+                let mut target = json!({"view":"appointment"});
+                for key in [
+                    "project",
+                    "instance",
+                    "agent_id",
+                    "person_id",
+                    "identity",
+                    "appointment",
+                    "mode",
+                    "role",
+                    "version",
+                ] {
+                    target[key] = a[key].clone();
+                }
+                Some((Op::Models, target.to_string()))
+            }
+            _ => None,
+        }
+    }
+}
 
 impl App {
     pub(super) fn people_rows(&self) -> Vec<Row> {
-        vec![Row::action(
-            Op::Refresh,
-            tr("People", "人员"),
-            tr(
-                "People requires a newer local daemon. Open the project team in Conversation.",
-                "人员目录需要更新本机服务。可从秘书对话打开项目团队。",
-            ),
-        )]
+        self.people.rows()
     }
+
+    pub(super) fn people_editing(&self) -> bool {
+        self.people.editor.is_some() || self.people.chooser.is_some()
+    }
+
+    pub(super) fn people_paste(&mut self, value: &str) {
+        if let Some(editor) = &mut self.people.editor {
+            editor.insert(value);
+            self.reset();
+        }
+    }
+
     pub(super) fn people_key(&mut self, key: KeyEvent) -> Option<(Op, String)> {
-        if key.code == KeyCode::Enter {
-            return Some((Op::Refresh, String::new()));
+        use KeyCode::*;
+        if let Some(mut editor) = self.people.editor.take() {
+            match key.code {
+                Esc => self.back_page(),
+                Enter => {
+                    let mut query = self.people.query.clone();
+                    clear(&mut query, &["q", "cursor"]);
+                    if !editor.text.trim().is_empty() {
+                        query["q"] = json!(editor.text.trim());
+                    }
+                    self.back_page();
+                    return request(query, false);
+                }
+                code => {
+                    editor.edit(code);
+                    self.people.editor = Some(editor);
+                    self.reset();
+                }
+            }
+            return None;
+        }
+        if let Some(chooser) = &self.people.chooser {
+            match key.code {
+                Esc => self.back_page(),
+                Down => {
+                    self.selected = (self.selected + 1).min(chooser.options.len().saturating_sub(1))
+                }
+                Up => self.selected = self.selected.saturating_sub(1),
+                Home => self.selected = 0,
+                End => self.selected = chooser.options.len().saturating_sub(1),
+                Enter => {
+                    let query = chooser.options.get(self.selected)?.1.clone();
+                    self.back_page();
+                    return request(query, false);
+                }
+                _ => (),
+            }
+            return None;
+        }
+        let section = self.people.section();
+        let directory = section == "directory";
+        let history = matches!(section, "runs" | "orders");
+        let filter = match key.code {
+            Char('p' | 'P') => Some("project"),
+            Char('f' | 'F') if directory => Some("role"),
+            Char('b' | 'B') if directory => Some("load"),
+            Char('f' | 'F') if history => Some("state"),
+            Char('t' | 'T') if history => Some("from_ms"),
+            _ => None,
+        };
+        if let Some(key) = filter {
+            self.push_page();
+            self.people.chooser = Some(self.people.filter(key));
+            self.selected = 0;
+            self.reset();
+            return None;
+        }
+        match key.code {
+            Char('/') if directory || history => {
+                self.push_page();
+                let mut editor = Editor::default();
+                editor.insert(text(&self.people.query["q"]));
+                self.people.editor = Some(editor);
+                self.selected = 0;
+                self.reset();
+            }
+            Char('?') => {
+                let help = if directory {
+                    tr(
+                        "Enter Open person · / Name or #ID\nP Project · F Role · B Workload",
+                        "Enter 打开个人页 · / 姓名或编号\nP 工程 · F 职位 · B 负载",
+                    )
+                } else {
+                    tr("← → Sections · 1 Overview · 2 Orders · 3 Runs · 4 Appointments · 5 Configuration\nP Project · A Ask in a project · D Directory\nOrders and Runs · / Search · F State · T Time\nEnter opens an order or the selected appointment. Model edits require a preview.",
+                        "← → 切换分区 · 1 工作概况 · 2 工单 · 3 执行记录 · 4 任职 · 5 配置\nP 工程 · A 在项目中询问秘书 · D 人员目录\n工单与执行记录 · / 搜索 · F 状态 · T 时间\nEnter 打开工单或选中任职。模型变更需另行核对。")
+                };
+                self.dialog=Some(Dialog::Notice(format!("{help}\n{}",tr("X Clear filters · R Refresh · L 中文\nPgUp/PgDn Details · Esc Back · Tab Pages","X 清除筛选 · R 刷新 · L English\nPgUp/PgDn 详情 · Esc 返回 · Tab 切页"))));
+            }
+            Char('x' | 'X') => {
+                let mut q = self.people.query.clone();
+                clear(&mut q, &["cursor", "q", "from_ms", "state", "load", "role"]);
+                return request(q, false);
+            }
+            Char('d' | 'D') if !directory => return request(Panel::default().query, true),
+            Char('a' | 'A') if !directory => {
+                let q = &self.people.query;
+                if q["instance"].is_string() {
+                    return Some((
+                        Op::Work,
+                        json!({"view":"ask","project":q["project"],"instance":q["instance"],
+                    "agent_id":q["agent_id"],"identity":q["identity"]})
+                        .to_string(),
+                    ));
+                }
+                self.notice = tr("P Select a project first.", "请先按 P 选择工程。").into();
+            }
+            Left | Right if !directory => {
+                let index = SECTIONS.iter().position(|s| *s == section)?;
+                let delta = if key.code == Left {
+                    SECTIONS.len() - 1
+                } else {
+                    1
+                };
+                return self
+                    .people
+                    .switch(SECTIONS[(index + delta) % SECTIONS.len()]);
+            }
+            Char(c @ '1'..='5') if !directory => {
+                return self.people.switch(SECTIONS[c as usize - '1' as usize])
+            }
+            Enter => {
+                return self
+                    .people
+                    .open(self.rows.get(self.selected)?, self.selected)
+            }
+            _ => (),
         }
         None
     }
-    pub(super) async fn people_action(
-        &mut self,
-        _client: &AdminClient,
-        _value: &str,
-    ) -> Result<()> {
+
+    pub(super) async fn people_action(&mut self, client: &AdminClient, value: &str) -> Result<()> {
+        let mut push = false;
+        let query = if value.is_empty() {
+            self.people.query.clone()
+        } else {
+            let route: Value = serde_json::from_str(value).map_err(|_| "invalid_people_link")?;
+            match route["view"].as_str() {
+                Some("person") => {
+                    json!({"action":"people.workspace","project":route["project"],"instance":route["instance"],"agent_id":route["agent_id"],"identity":route["identity"]})
+                }
+                None if matches!(
+                    text(&route["query"]["action"]),
+                    "people.list" | "people.workspace"
+                ) =>
+                {
+                    push = route["push"] == true;
+                    route["query"].clone()
+                }
+                _ => {
+                    return Err(tr(
+                        "Invalid person link. Refresh and reopen.",
+                        "人员链接已失效，请刷新后重新打开。",
+                    )
+                    .into())
+                }
+            }
+        };
+        let mut query = query;
+        let mut result = client.secretary(query.clone()).await;
+        if result
+            .as_ref()
+            .is_err_and(|e| e.contains("stale_people_cursor"))
+            && query["cursor"].is_string()
+        {
+            clear(&mut query, &["cursor"]);
+            result = client.secretary(query.clone()).await;
+            self.notice = tr(
+                "The list changed. Back at the first page.",
+                "列表已变化，已回到首页。",
+            )
+            .into();
+        }
+        let data = result.map_err(|e| {
+            if e.contains("invalid_secretary_request") {
+                tr(
+                    "Update the local daemon to use People.",
+                    "请更新本机服务后再打开人员目录。",
+                )
+                .to_string()
+            } else {
+                e
+            }
+        })?;
+        if !data["items"].is_array()
+            || !items(&data["capabilities"])
+                .iter()
+                .any(|v| v == "people.workspace.v1")
+        {
+            return Err("people_workspace_unavailable".into());
+        }
+        if push {
+            self.push_page();
+        }
+        self.people = Panel {
+            query,
+            data,
+            ..Panel::default()
+        };
+        self.selected = 0;
         self.reset();
         Ok(())
     }
-    pub(super) fn people_editing(&self) -> bool {
-        false
-    }
-    pub(super) fn people_paste(&mut self, _value: &str) {}
+
     pub(super) fn people_heading(&self) -> String {
-        tr("People", "人员").into()
+        let panel = &self.people;
+        if panel.editor.is_some() {
+            return tr("Search", "搜索").into();
+        }
+        if let Some(chooser) = &panel.chooser {
+            return chooser.title.clone();
+        }
+        let mut parts = vec![section_label(panel.section()).to_owned()];
+        if panel.section() != "directory" {
+            parts.push(rows::name(&panel.data["person"]));
+        }
+        parts.push(
+            panel.query["project"]
+                .as_str()
+                .unwrap_or(tr("All", "全部"))
+                .into(),
+        );
+        for key in ["q", "role", "load", "state"] {
+            if let Some(s) = panel.query[key].as_str() {
+                parts.push(rows::role(s).to_owned());
+            }
+        }
+        parts.join(" · ")
     }
+
     pub(super) fn people_hints(&self) -> String {
-        tr(
-            "R Refresh   Esc Back   Q Quit",
-            "R 刷新   Esc 返回   Q 退出",
-        )
+        if self.people_editing() {
+            return tr("Enter Select  Esc Cancel", "Enter 选择  Esc 取消").into();
+        }
+        if self.people.section() == "directory" {
+            tr(
+                "Enter Open  / Search  P Scope  ? Help",
+                "Enter 打开  / 搜索  P 工程  ? 帮助",
+            )
+        } else {
+            tr(
+                "Enter Open  ←→ Views  Esc Back  ? Help",
+                "Enter 打开  ←→ 分区  Esc 返回  ? 帮助",
+            )
+        }
         .into()
     }
 }
+
+#[cfg(test)]
+mod tests;
