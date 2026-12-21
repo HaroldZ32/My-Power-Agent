@@ -165,18 +165,18 @@ function resolvePiCodingAgentEntry() {
   throw new Error("Could not locate @earendil-works/pi-coding-agent SDK entry");
 }
 
-function resolvePiMcpEntry(sdkEntryPath) {
+function resolvePiDependency(sdkEntryPath, name) {
   try {
     const sdkReq = createRequire(sdkEntryPath);
-    return sdkReq.resolve("@earendil-works/pi-mcp");
+    return sdkReq.resolve(`@earendil-works/${name}`);
   } catch {
-    const sibling = walkUpForPackage(
+    // Pi 1.10 publishes ESM-only entry points without a "require" export.
+    // Resolve from the selected SDK installation, never the project cwd.
+    return walkUpForPackage(
       path.dirname(sdkEntryPath),
-      path.join("@earendil-works", "pi-mcp", "dist", "index.js"),
+      path.join("@earendil-works", name, "dist", "index.js"),
     );
-    if (sibling) return sibling;
   }
-  return null;
 }
 
 let sdk;
@@ -185,7 +185,7 @@ let piMcp = null;
 try {
   sdkEntry = resolvePiCodingAgentEntry();
   sdk = await import(pathToFileURL(sdkEntry).href);
-  const mcpEntry = resolvePiMcpEntry(sdkEntry);
+  const mcpEntry = resolvePiDependency(sdkEntry, "pi-mcp");
   if (mcpEntry) {
     piMcp = await import(pathToFileURL(mcpEntry).href);
   }
@@ -214,7 +214,8 @@ let levelsForModel;
 async function supportedLevels(model) {
   try {
     if (!levelsForModel) {
-      const entry = createRequire(sdkEntry).resolve("@earendil-works/pi-ai");
+      const entry = resolvePiDependency(sdkEntry, "pi-ai");
+      if (!entry) return undefined;
       const ai = await import(pathToFileURL(entry).href);
       levelsForModel = ai.getSupportedThinkingLevels;
     }
