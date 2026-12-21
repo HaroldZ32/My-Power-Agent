@@ -589,3 +589,42 @@ mod tests {
         assert!(app.dialog.is_none());
     }
 }
+
+#[cfg(test)]
+mod navigation_tests {
+    use super::*;
+    use ratatui::{backend::TestBackend, Terminal};
+
+    #[test]
+    fn overview_navigation_preserves_multiline_input_and_question_marks() {
+        let mut app = App {
+            tab: Tab::Conversation,
+            ..Default::default()
+        };
+        app.reset();
+        for (w, h) in [(32, 12), (80, 24), (144, 40)] {
+            let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+            let frame = term.draw(|f| app.draw(f)).unwrap();
+            let screen = frame
+                .buffer
+                .content
+                .iter()
+                .map(|c| c.symbol())
+                .collect::<String>();
+            assert!(
+                screen.contains("Work") && screen.contains("People"),
+                "{screen}"
+            );
+        }
+        app.key(KeyEvent::from(KeyCode::Char('?')));
+        assert!(app.dialog.is_some());
+        app.key(KeyEvent::from(KeyCode::Esc));
+        app.paste("进度\nteam");
+        app.key(KeyEvent::from(KeyCode::Char('?')));
+        for _ in 0..4 {
+            app.key(KeyEvent::from(KeyCode::Tab));
+        }
+        assert!(app.editing());
+        assert_eq!(app.composer.draft.editor.text, "进度\nteam?");
+    }
+}
