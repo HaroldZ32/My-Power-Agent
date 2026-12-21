@@ -20,7 +20,9 @@ A Run needs a recorded identity at claim time and a matching project instance. O
 
 Missing host reports remain unverified. A missing end event leaves the result unknown. The page shows recorded evidence references and report times without exposing personal messages, private memories, credentials, raw tool arguments or raw model replies. Reading the page does not start a Run or call a model.
 
-When **Check assignment** appears, inspect the original project, any submitted report and the last Run. A child task without reliable ownership evidence remains in its project. Wait for any active Run to finish. The operator or project leader can use [`reassign`](workflows.md#工单操作) to assign an open child task to a verified current member, even if that person has the same number. Reassignment makes the task ready and existing authorization may allow it to run immediately.
+When **Check assignment** appears, inspect the original project, any submitted report and the last Run. A child task without reliable ownership evidence remains in its project. Wait for any active Run to finish. The operator or project leader can use [`reassign`](workflows.md#工单操作) to assign an open child task to a verified current member other than the project leader, even if that member has the same number. Reassignment returns the task to `READY` and existing permissions may allow billable work to start immediately.
+
+A resident cannot replay the previous holder’s work receipts. If you see `request_id_conflict`, check the task and its history before taking further action. The same person can reuse verified [work memories](memory-api.md#work-order-retrieval) after a rename or reappointment. A new holder of the same number cannot recall them.
 
 ## Local read API
 
