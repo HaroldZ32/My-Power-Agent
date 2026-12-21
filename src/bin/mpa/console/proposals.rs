@@ -1,0 +1,385 @@
+//! The proposal stays in the composer. Ctrl+Y focuses one immutable review.
+//! Neither pasting a confirmation nor pressing Enter commits a proposal.
+use super::*;
+type Dispatch = Option<(Op, String)>;
+
+fn person_label(v: &Value) -> String {
+    format!("{} #{}", text(&v["name"]), text(&v["id"]))
+}
+
+fn runtime_label(v: &Value) -> String {
+    let source = v["source_ref"]["source_id"]
+        .as_str()
+        .unwrap_or(tr("native login", "宿主登录"));
+    let model = v["model"]
+        .as_str()
+        .unwrap_or(tr("host default", "宿主默认"));
+    let mut s = format!("{} / {source} / {model}", text(&v["harness"]));
+    if let Some(id) = v["profile_id"].as_str() {
+        s.push_str(&format!(" · {id} r{}", v["revision"]));
+    }
+    if let Some(effort) = v["effort"].as_str() {
+        s.push_str(&format!(" · {effort}"));
+    }
+    s
+}
+
+fn reason(v: &Value) -> &str {
+    match text(&v["reason"]) {
+        "missing_leader" => tr(
+            "No leader. Include a leader or use /staff.",
+            "还没有负责人。可补充“安排一位负责人”或用 /staff。",
+        ),
+        "choose_source" => tr(
+            "Choose the login by number.",
+            "请选择登录来源，可回复“第二个”。",
+        ),
+        "name_required" => tr("Name the new person.", "请说明新成员叫什么。"),
+        "insufficient_people" => tr(
+            "Not enough available people. Wait or create a new person.",
+            "空闲人选不足，可稍后刷新或指定新建一人。",
+        ),
+        "candidate_changed" => tr(
+            "Availability changed. Refresh or choose again.",
+            "人选或负载变化，请刷新或重新选人。",
+        ),
+        "choose_member" => tr("Choose a person by number.", "请按序号选择人选。"),
+        "runtime_changed" | "model_unavailable" | "no_compatible_runtime" => tr(
+            "No matching configuration. Select another or open /model.",
+            "没有匹配的配置，可另选或按 /model 管理。",
+        ),
+        "unknown_member" => tr(
+            "No match. Check the name or use @.",
+            "没有匹配人员，请核对姓名或使用 @。",
+        ),
+        "staffing_wait_for_run" => tr(
+            "Wait for the current run to finish and refresh.",
+            "当前执行还未收尾，请结束后刷新。",
+        ),
+        "effort_unverified" => tr(
+            "Cannot verify this effort. Choose another configuration.",
+            "无法核实指定档位，请重新选择配置。",
+        ),
+        "read_only" => tr("Available people · read only", "可用人选 · 仅查询"),
+        "progress" => tr(
+            "Latest work · no activity means unknown",
+            "工作进展 · 暂无记录时状态未知",
+        ),
+        "not_understood" => tr(
+            "Try /staff or /model. Your text is intact.",
+            "未理解，请用 /staff 或 /model，原话仍保留。",
+        ),
+        other => other,
+    }
+}
+
+impl App {
+    fn proposal_active(&self) -> bool {
+        matches!(
+            text(&self.data["proposal"]["status"]),
+            "choose" | "review" | "created"
+        )
+    }
+
+    pub(super) fn proposal_route(&self, raw: &str) -> bool {
+        // Keep the explicit intake-linked wizard and its scoped receipts.
+        if self.linked_intake().is_some() && staffing::recommend_hint(raw) {
+            return false;
+        }
+        if !self.proposal_active()
+            && (staffing::leader_hint(raw).is_some()
+                || matches!(
+                    raw.trim().trim_end_matches(['?', '？', '。']),
+                    "换模型" | "模型" | "谁有空" | "who is free"
+                )
+                || raw.ends_with("换模型"))
+        {
+            return false;
+        }
+        agent_channel::secretary::proposal::handles(raw, self.proposal_active())
+    }
+
+    pub(super) fn start_proposal(&mut self, raw: String) -> Dispatch {
+        if !items(&self.room.status["capabilities"])
+            .iter()
+            .any(|v| v == "secretary.drafts.v1")
+        {
+            if self.staffing_supported() {
+                return self.start_staffing(Value::Null);
+            }
+            self.dialog = Some(Dialog::Notice(
+                tr(
+                    "Upgrade the daemon for local staffing. Draft retained.",
+                    "请升级服务以便本机组队。原话仍保留。",
+                )
+                .into(),
+            ));
+            return None;
+        }
+        if self.proposal_active()
+            && matches!(
+                raw.trim_end_matches(['。', '.']),
+                "就按这个办" | "确认" | "好" | "核对" | "review" | "ok"
+            )
+        {
+            self.composer.draft.sent(Action::Write, &raw);
+            return self.review_proposal();
+        }
+        Some((Op::Proposal, raw))
+    }
+
+    pub(super) fn review_proposal(&mut self) -> Dispatch {
+        let d = &self.data["proposal"];
+        if d["status"] == "review" && d["review_id"].is_string() {
+            self.dialog = Some(Dialog::Confirm(Op::ApplyProposal, self.proposal_text(d)));
+        } else if d["status"] == "created" {
+            return Some((Op::Proposal, "resume".into()));
+        } else if d.is_object() {
+            self.dialog = Some(Dialog::Notice(self.proposal_text(d)));
+        }
+        None
+    }
+
+    fn proposal_text(&self, d: &Value) -> String {
+        let view = &d["preview"];
+        let mut lines = vec![format!(
+            "{} · {} · r{}",
+            self.project,
+            text(&d["original"]),
+            d["revision"]
+        )];
+        if d["created"].is_object() {
+            lines.push(format!(
+                "{} {}",
+                tr("Identity created", "已建人"),
+                person_label(&d["created"])
+            ));
+        }
+        if d["status"] == "created" {
+            lines.push(
+                tr(
+                    "Not on team · Ctrl+Y review joining",
+                    "未入组 · Ctrl+Y 核对入组",
+                )
+                .into(),
+            );
+        }
+        if d["status"] == "cancelled" {
+            lines.push(
+                tr(
+                    "Cancelled · completed steps retained",
+                    "已取消 · 已办步骤保留",
+                )
+                .into(),
+            );
+        }
+        if d["status"] == "done" {
+            lines.push(format!(
+                "{} · {}",
+                tr("Completed · receipt", "已完成 · 回执"),
+                text(
+                    &d["steps"]
+                        .as_array()
+                        .and_then(|s| s.last())
+                        .unwrap_or(&Value::Null)["request_id"]
+                )
+            ));
+        }
+        if d["status"] == "choose" {
+            lines.push(format!(
+                "{} · {}",
+                reason(d),
+                tr("Type a change or cancel", "可直接修改或说“取消”")
+            ));
+            for (i, choice) in items(&d["choices"]).iter().enumerate() {
+                lines.push(format!(
+                    "{}. {}",
+                    i + 1,
+                    if choice["id"].is_string() {
+                        person_label(choice)
+                    } else {
+                        format!(
+                            "{} · {}",
+                            text(&choice["name"]),
+                            runtime_label(&choice["runtime"])
+                        )
+                    }
+                ));
+            }
+        }
+        let view = if d["status"] == "done" {
+            &d["receipt"]
+        } else {
+            view
+        };
+        if view["kind"] == "person" {
+            lines.push(format!(
+                "1. {} {} #{}\n2. {} · {}",
+                tr("Create identity", "创建身份"),
+                text(&view["name"]),
+                text(&view["agent"]),
+                tr("Join separately", "另行核对入组"),
+                runtime_label(&d["runtime"])
+            ));
+        }
+        if view["kind"] == "team" {
+            lines.push(format!(
+                "{} #{} · {}",
+                tr("Leader", "负责人"),
+                text(&view["leader"]),
+                tr("Other seats unchanged", "其余任职保持不变")
+            ));
+            for row in items(&view["team"])
+                .iter()
+                .filter(|p| p["on_team"] == false)
+            {
+                lines.push(format!(
+                    "+ {} · {} · {}",
+                    person_label(row),
+                    text(&row["availability"]),
+                    runtime_label(&row["runtime"])
+                ));
+            }
+        }
+        for effect in items(&view["effects"]) {
+            lines.push(format!(
+                "#{}  {} → {} · {}",
+                text(&effect["agent"]),
+                runtime_label(&effect["old"]),
+                runtime_label(&effect["new"]),
+                if effect["after_run"].is_string() {
+                    tr("after this run", "在途结束后")
+                } else {
+                    tr("next run", "下次启动")
+                }
+            ));
+        }
+        if d["status"] == "review" {
+            lines.push(
+                if d["may_start"] == true {
+                    tr(
+                        "Existing authorization may start paid work immediately.",
+                        "现有授权可能立即启动工作并计费。",
+                    )
+                } else {
+                    tr(
+                        "Auto-run off · no new goal or grant",
+                        "自动执行关闭 · 不新增工单或授权",
+                    )
+                }
+                .into(),
+            );
+        }
+        lines.join("\n")
+    }
+
+    pub(super) fn proposal_summary(&self) -> Option<String> {
+        let answer = &self.data["local_answer"];
+        if answer.is_object() {
+            let mut out = vec![reason(answer).to_owned()];
+            for row in items(&answer["people"]).iter().take(6) {
+                out.push(format!(
+                    "{} · {}",
+                    person_label(row),
+                    text(&row["availability"])
+                ));
+            }
+            for card in items(&answer["cards"]).iter().take(3) {
+                out.push(conversation::cards::progress(card));
+            }
+            return Some(out.join("\n"));
+        }
+        let d = &self.data["proposal"];
+        if !d.is_object() {
+            return None;
+        }
+        let mut summary = self.proposal_text(d);
+        if d["status"] == "review" {
+            summary.push_str(tr(
+                "\nCtrl+Y Review · type to revise or cancel",
+                "\nCtrl+Y 核对 · 输入修改或取消",
+            ));
+        }
+        if d["status"] == "choose" {
+            summary.push_str(tr(
+                "\nCtrl+Y Details · /staff Manual",
+                "\nCtrl+Y 详情 · /staff 手选",
+            ));
+        }
+        Some(summary)
+    }
+
+    pub(super) async fn proposal_action(
+        &mut self,
+        client: &AdminClient,
+        op: Op,
+        raw: String,
+    ) -> Result<()> {
+        let current = &self.data["proposal"];
+        let mut request = json!({"action":"draft","project":self.project,"expected_instance":self.data["board"]["instance"]});
+        let recovering = self.composer.pending_proposal.is_some();
+        if let Some(prior) = &self.composer.pending_proposal {
+            request["step"] = json!("receipt");
+            request["request_id"] = prior["request_id"].clone();
+        } else {
+            request["request_id"] = json!(mint_random_hex(16).map_err(|e| e.to_string())?);
+            if self.proposal_active() {
+                request["draft_id"] = current["draft_id"].clone();
+                request["revision"] = current["revision"].clone();
+            }
+            if op == Op::ApplyProposal {
+                if current["status"] != "review" || self.proposal_text(current) != raw {
+                    return Err("stale_draft_revision".into());
+                }
+                request["step"] = json!("apply");
+                request["review_id"] = current["review_id"].clone();
+            } else {
+                request["step"] = json!("edit");
+                request["text"] = json!(raw);
+            }
+            self.composer.pending_proposal = Some(request.clone());
+        }
+        let response = client.secretary(request.clone()).await;
+        let d = match response {
+            Ok(d) => d,
+            Err(e) => {
+                if recovering
+                    || e.contains("stale_")
+                    || e.contains("invalid_")
+                    || e.contains("changed")
+                {
+                    self.composer.pending_proposal = None;
+                }
+                if e.contains("stale_") || e.contains("changed") {
+                    self.load_room(client, self.project.clone(), false).await?;
+                    return Err(format!(
+                        "{e} · {}",
+                        tr(
+                            "Recheck with refresh. Draft kept.",
+                            "输入“刷新”重新核对，原稿已保留。"
+                        )
+                    ));
+                }
+                return Err(e);
+            }
+        };
+        self.composer.pending_proposal = None;
+        if d["instance"] != request["expected_instance"] {
+            return Err("stale_project_instance".into());
+        }
+        if !recovering && op == Op::Proposal && d["reason"] != "not_understood" {
+            self.composer.draft.sent(Action::Write, &raw);
+        }
+        if d["status"] == "answer" {
+            self.data["local_answer"] = d;
+        } else {
+            self.data["local_answer"] = Value::Null;
+            let committed = matches!(text(&d["status"]), "done" | "created");
+            self.data["proposal"] = d;
+            if committed {
+                self.load_room(client, self.project.clone(), false).await?;
+            }
+        }
+        Ok(())
+    }
+}
