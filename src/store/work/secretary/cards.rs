@@ -135,12 +135,7 @@ pub(super) fn progress(db: &Connection, project: &str, query: &str) -> Result<Va
     let query = if query == project { "" } else { query };
     let exact = board.orders.iter().any(|o| o.id == query);
     let needle = query.to_lowercase();
-    let mut names = BTreeMap::<String, String>::new();
-    let mut st = db.prepare("SELECT agent,display_name FROM person_profiles")?;
-    let mut rows = st.query([])?;
-    while let Some(r) = rows.next()? {
-        names.insert(r.get(0)?, r.get(1)?);
-    }
+    let profiles = overview::people(db)?;
     let mut cards = vec![];
     for o in &board.orders {
         if !query.is_empty()
@@ -157,8 +152,12 @@ pub(super) fn progress(db: &Connection, project: &str, query: &str) -> Result<Va
         let (phase, next) = activity.phase(&board, o, &mut blockers);
         let (accepted, total) = counts.get(o.id.as_str()).copied().unwrap_or_default();
         let updated = activity.updated.get(&o.id).copied().unwrap_or(p.updated_ms);
+        let name = profiles
+            .get(&o.owner)
+            .filter(|(_, identity)| overview::owns(&board, o, identity))
+            .map(|(name, _)| name);
         cards.push(json!({"id":o.id,"parent":o.parent,"version":o.version,"outcome":o.outcome,"owner":o.owner,
-            "display_name":names.get(&o.owner),"phase":phase,"accepted":accepted,"children":total,
+            "display_name":name,"phase":phase,"accepted":accepted,"children":total,
             "blockers":blockers,"next":next,"updated_ms":updated}));
     }
     if !query.is_empty() && cards.len() != 1 {
