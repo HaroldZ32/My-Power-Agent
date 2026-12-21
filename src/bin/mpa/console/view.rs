@@ -354,6 +354,10 @@ impl App {
             Constraint::Length(1),
         ])
         .areas(area);
+        // The tabs occupy the second row of nav. Use the first for context
+        // when a full timestamp or scoped list title won't fit on one line.
+        let context = Rect { height: 1, ..nav };
+        let mut detail_context = None;
         let mut title = vec![" MPA ".bg(ACCENT).fg(INK).bold()];
         if overview {
             title.push(if self.nav.stream.is_some() {
@@ -369,11 +373,22 @@ impl App {
                 tr("People", "人员")
             };
             title.push(project.bold());
+            let title_width = title.iter().map(Span::width).sum::<usize>();
+            if title_width > usize::from(header.width) {
+                detail_context = Some(project);
+            }
             if let Some(ms) = self.work.snapshot["observed_ms"]
                 .as_i64()
                 .filter(|_| self.tab == Tab::Work)
             {
-                title.push(format!("  ·  {}", conversation::time_label(ms)).fg(MUTED));
+                let time = conversation::time_label(ms);
+                let inline = format!("  ·  {time}").fg(MUTED);
+                if title_width + inline.width() <= usize::from(header.width) {
+                    title.push(inline);
+                } else {
+                    let label = tr("Observed", "观察时间");
+                    f.render_widget(Line::from(format!(" {label}  {time}")).fg(MUTED), context);
+                }
             }
         } else if modern {
             title.push(
@@ -512,7 +527,21 @@ impl App {
                 self.rows.len()
             )
         });
-        let heading = format!("{label}  {count}");
+        let mut heading = format!("{label}  {count}");
+        if self.tab == Tab::People
+            && Line::from(heading.as_str()).width() + 4 > usize::from(list.width)
+        {
+            if let Some((section, identity)) = self.people_context() {
+                heading = format!("{section}  {count}");
+                let subject = if Line::from(label).width() <= usize::from(context.width) {
+                    label
+                } else {
+                    detail_context = Some(label);
+                    &identity
+                };
+                f.render_widget(Line::from(subject).fg(MUTED), context);
+            }
+        }
         let entries = self.rows.iter().map(|row| {
             let mut lines = vec![Line::from(row.title.replace(['\r', '\n'], " ")).bold()];
             if compact && modern && row.id.starts_with("message:") {
@@ -544,6 +573,9 @@ impl App {
                 lines.push(Line::default());
             }
             lines.extend(Text::from(row.detail.as_str()).lines);
+            if let Some(subject) = detail_context {
+                lines.push(Line::from(subject).fg(MUTED));
+            }
         } else {
             let empty = if self.tab == Tab::Team {
                 no_tool()
@@ -584,6 +616,11 @@ impl App {
                 Line::from(tr("Offline · R reconnect", "未连接 · R 重连")).fg(GOLD),
                 hint,
             );
+        } else if self.tab == Tab::Work && self.work.snapshot["historical"] == true {
+            f.render_widget(
+                Line::from(tr("Aborted · Read only", "工程已中止 · 只读")).fg(GOLD),
+                hint,
+            );
         } else if self.tab == Tab::Work && self.work.snapshot["view"] == "projects" {
             f.render_widget(
                 Line::from(tr(
@@ -600,6 +637,10 @@ impl App {
                 tr("T Team  O Tasks  R Refresh", "T 团队  O 工单  R 刷新")
             };
             f.render_widget(Line::from(msg).fg(GOLD), hint);
+        } else if self.tab == Tab::People {
+            if let Some(keys) = self.people_navigation() {
+                f.render_widget(Line::from(keys).fg(GOLD), hint);
+            }
         } else if !action.is_empty() {
             f.render_widget(Line::from(Vec::from(key_hint("Enter", action))), hint);
         }

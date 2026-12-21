@@ -89,6 +89,13 @@ fn team_staffing_feedback_actions_are_scoped_and_never_count_as_people() {
     }
     assert!(app.work_hints(true).contains('+'));
     assert!(app.work_hints(false).contains('+'));
+    app.work.snapshot["cursor"] = json!({"after":"member-key"});
+    let compact = app.work_hints(true);
+    for hint in ["+ Add", "M Pick", "Enter", "→", "Esc", "? Help"] {
+        assert!(compact.contains(hint), "{compact}");
+    }
+    assert!(ratatui::text::Line::from(compact).width() <= 32);
+    app.work.snapshot.as_object_mut().unwrap().remove("cursor");
     assert_eq!(app.composer.draft.editor.text, "保留我的原稿?");
     for (field, value) in [("goal", "WO-1"), ("query", "alex")] {
         app.work.request[field] = json!(value);
@@ -276,6 +283,12 @@ fn aborted_project_shows_history_without_live_actions() {
     assert!(entries
         .iter()
         .all(|e| e.target.is_null() || matches!(text(&e.target["view"]), "order" | "runs")));
+    for compact in [true, false] {
+        let hints = state.work_hints(compact);
+        assert!(!hints.contains("Next"), "{hints}");
+        assert!(hints.contains("? Help"), "{hints}");
+        assert!(!hints.contains('/'), "{hints}");
+    }
     for c in "xbtodg/".chars() {
         assert!(key(&mut state, Char(c)).is_none());
         assert!(!state.work_editing());
@@ -339,6 +352,43 @@ fn every_detail_line_can_be_read_in_a_two_row_viewport() {
             key(&mut app, direction);
         }
         assert_eq!(seen.len(), lines.len(), "{direction:?} {seen:?}");
+    }
+}
+
+#[test]
+fn work_header_keeps_the_complete_observation_time_and_navigation_when_resized() {
+    let mut app = app();
+    let observed = 1_798_099_260_000;
+    let timestamp = conversation::time_label(observed);
+    let mut term = Terminal::new(TestBackend::new(32, 12)).unwrap();
+    for view in ["projects", "order", "runs"] {
+        app.work = panel(view);
+        app.work.snapshot["observed_ms"] = json!(observed);
+        if view != "projects" {
+            app.work.snapshot["project"] = json!("research-team");
+        }
+        app.reset();
+        for (width, height) in [(32, 12), (80, 24), (120, 36), (33, 12)] {
+            term.backend_mut().resize(width, height);
+            term.draw(|f| app.draw(f)).unwrap();
+            let screen = term
+                .backend()
+                .buffer()
+                .content()
+                .chunks(width.into())
+                .map(|row| row.iter().map(|c| c.symbol()).collect::<String>())
+                .collect::<Vec<_>>();
+            let header = screen[..2].join("\n");
+            assert!(header.contains(&timestamp), "{header}");
+            if view != "projects" {
+                assert!(header.contains("research-team"), "{header}");
+            }
+            let footer = screen.last().unwrap();
+            for hint in ["Enter", "Esc", "? Help"] {
+                assert!(footer.contains(hint), "{view}: {footer}");
+            }
+            assert_eq!(footer.contains('/'), view != "runs", "{footer}");
+        }
     }
 }
 
