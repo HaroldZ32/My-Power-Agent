@@ -2,7 +2,7 @@
 //! editor can open a preview. Neither timeline text nor reports are commands.
 use super::*;
 
-fn label(code: &str) -> &str {
+pub(in crate::console) fn label(code: &str) -> &str {
     match code {
         "starting" => tr("Starting host", "正在启动宿主"),
         "running" => tr("Running", "执行中"),
@@ -48,12 +48,25 @@ fn label(code: &str) -> &str {
 }
 
 pub(in crate::console) fn progress(v: &Value) -> String {
-    let name = v["display_name"].as_str().unwrap_or("");
+    let owner = format!("{} #{}", text(&v["display_name"]), text(&v["owner"]));
+    progress_with_owner(v, &owner)
+}
+
+pub(in crate::console) fn board_progress(board: &Value, v: &Value) -> String {
+    // Older services could fill in the card's name by seat number alone.
+    let owner = items(&board["orders"])
+        .iter()
+        .find(|o| o["id"] == v["id"] && o["owner"] == v["owner"])
+        .map(|o| order_owner(board, o))
+        .unwrap_or_else(|| format!("#{}", text(&v["owner"])));
+    progress_with_owner(v, &owner)
+}
+
+fn progress_with_owner(v: &Value, owner: &str) -> String {
     let mut out = format!(
-        "{}  {}  {name} #{}  {}/{} {}",
+        "{}  {}  {owner}  {}/{} {}",
         text(&v["id"]),
         label(text(&v["phase"])),
-        text(&v["owner"]),
         v["accepted"],
         v["children"],
         tr("subtasks accepted", "子单已验收")
@@ -245,6 +258,13 @@ impl App {
             }
             _ => {}
         }
+        if self.data["cards_supported"] != true {
+            self.dialog = Some(Dialog::Notice(tr(
+                "No review support on this server. Your draft is kept. Upgrade the server or use /staff or /model.",
+                "当前服务不支持核对，原稿已保留。请升级服务或用 /staff、/model 打开表单。",
+            ).into()));
+            return Ok(());
+        }
         let mut req = self.make_request(Action::Write, &value)?;
         req["action"] = json!("preview");
         req.as_object_mut().unwrap().remove("review_id");
@@ -276,7 +296,19 @@ impl App {
             "done" => {
                 self.room.retry = None;
                 self.composer.draft.sent(Action::Write, &value);
-                self.dialog = Some(Dialog::Notice(summary(&view)));
+                let mut note = summary(&view);
+                if view["cards"].is_array() && self.capability("work.links.v1") {
+                    self.data["local_answer"] = json!({"reason":"progress","status":"answer","instance":view["instance"],"project":view["project"],"cards":view["cards"]});
+                    note.push_str(tr(
+                        "\nEsc then Ctrl+O Open related work",
+                        "\n按 Esc 再按 Ctrl+O 打开关联工作",
+                    ));
+                }
+                self.dialog = Some(Dialog::Notice(note));
+            }
+            "clarify" if view["reason"] == "not_understood" => {
+                self.room.retry = None;
+                return self.offer_interpretation(client, &value).await;
             }
             "needs_access" => {
                 self.room.retry = None;

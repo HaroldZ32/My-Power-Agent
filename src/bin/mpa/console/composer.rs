@@ -10,9 +10,10 @@ pub(super) struct Composer {
     pub browsing: bool,
     pub live: String,
     pub menu: Option<Search>,
-    pub position: (usize, u16),
     pub locating: bool,
     pub disconnected: bool,
+    pub pending_proposal: Option<Value>,
+    pub consent: understanding::Consent,
 }
 
 #[derive(Default)]
@@ -28,7 +29,7 @@ impl Draft {
         self.mode.unwrap_or(Action::Write)
     }
 
-    fn recall(&mut self, older: bool) {
+    pub(super) fn recall(&mut self, older: bool) {
         if self.history.is_empty() {
             return;
         }
@@ -116,7 +117,8 @@ impl App {
         if next == previous {
             return;
         }
-        self.composer.position = (0, 0);
+        self.nav.reset_conversation();
+        self.composer.pending_proposal = None;
         let mut current = self.composer.saved.remove(&next).unwrap_or_default();
         let mut leaving = std::mem::take(&mut self.composer.draft);
         if std::mem::take(&mut self.composer.locating)
@@ -177,7 +179,19 @@ impl App {
                 };
                 add(alias, Op::Talk(Action::Jump(*section)));
             }
-            if self.meeting_center_available() {
+            if self.capability("work.overview.v1") {
+                add("work", Op::Work);
+                add("people", Op::People);
+                for (name, section) in [
+                    ("tasks", Section::Orders),
+                    ("team", Section::Team),
+                    ("meeting", Section::Meetings),
+                ] {
+                    if !self.room.sections.iter().any(|(s, _)| *s == section) {
+                        add(name, Op::Talk(Action::Jump(section)));
+                    }
+                }
+            } else if self.meeting_center_available() {
                 add("meeting", Op::Talk(Action::Jump(Section::Meetings)));
             }
             add("project", Op::Talk(Action::Projects));
@@ -196,6 +210,7 @@ impl App {
             add("write", Op::Talk(Action::Write));
             add("chat", Op::Talk(Action::Chat));
             add("ask", Op::Talk(Action::ModelChat));
+            add("local", Op::Local);
             add("track", Op::Talk(Action::Track));
             if !self.project.is_empty() {
                 for (alias, op) in [("start", Op::Start), ("stop", Op::Stop), ("task", Op::New)] {
@@ -214,6 +229,7 @@ impl App {
                 }
             }
             add("model", Op::Models);
+            add("theme", Op::Theme);
             options.push((
                 format!("/settings  {}", tr("Settings", "配置")),
                 Choice::Settings,
@@ -295,6 +311,27 @@ impl App {
             {
                 draft.editor.multiline("\n")
             }
+            Char('?') if !ctrl && draft.editor.text.is_empty() => self.page_help(),
+            Char('o') if ctrl => self.show_links(),
+            Char('g') if ctrl => {
+                let goals = items(&self.data["progress"]["cards"])
+                    .iter()
+                    .filter(|v| v["parent"].is_null())
+                    .map(|v| {
+                        format!(
+                            "{}\n{}",
+                            text(&v["outcome"]),
+                            conversation::cards::board_progress(&self.data["board"], v)
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                self.dialog = Some(Dialog::Notice(if goals.is_empty() {
+                    tr("No goals. /task to start.", "暂无目标，使用 /task 开始。").into()
+                } else {
+                    goals.join("\n\n")
+                }));
+            }
+            Char('y') if ctrl => return self.review_proposal(),
             Char('k') if ctrl => self.search(false),
             Char('p') if ctrl => self.choose_project(),
             Char('r') if ctrl => return Some((Op::Refresh, String::new())),
@@ -307,6 +344,7 @@ impl App {
             {
                 self.search(true)
             }
+            Char('?') if draft.editor.text.is_empty() => self.page_help(),
             Char('/') if draft.editor.text.is_empty() => self.search(false),
             Up | Down => draft.recall(key.code == Up),
             PageUp | PageDown => {
@@ -319,6 +357,11 @@ impl App {
                     return None;
                 }
                 let action = draft.action();
+                if action == Action::Write {
+                    if let Some(question) = self.work_question(&value) {
+                        return Some(question);
+                    }
+                }
                 if action == Action::Write
                     && matches!(
                         value.as_str(),
@@ -341,6 +384,8 @@ impl App {
                     let mut projects = (0..self.projects.len()).map(Op::Open).collect::<Vec<_>>();
                     projects.push(Op::Add);
                     self.dialog = Some(Dialog::Pick(projects, 0));
+                } else if action == Action::Write && self.proposal_route(&value) {
+                    return self.start_proposal(value);
                 } else if action == Action::Write
                     && (staffing::leader_hint(&value).is_some() || staffing::recommend_hint(&value))
                 {
@@ -351,7 +396,7 @@ impl App {
                     && self.staffing_supported()
                 {
                     return self.open_import_goal(&value);
-                } else if action == Action::Write && self.data["cards_supported"] == true {
+                } else if action == Action::Write {
                     return Some((Op::Preview, value));
                 } else if action.hosted() && !self.room.status["policy"]["secretary"].is_object() {
                     return self.begin(Op::Talk(action));
@@ -365,6 +410,9 @@ impl App {
     }
 
     pub(super) fn paste(&mut self, value: &str) {
+        if self.appearance.showing() {
+            return;
+        }
         if let Some(panel) = &mut self.grant {
             panel.paste(value);
             return;
@@ -384,10 +432,16 @@ impl App {
         } else {
             let editing = self.editing();
             match &mut self.dialog {
+                Some(Dialog::Pick(_, index)) => {
+                    self.nav.picker.insert(value);
+                    *index = 0;
+                }
                 Some(Dialog::Write(_, editor)) => editor.insert(value),
                 Some(Dialog::Targets(form)) => form.paste(value),
                 Some(Dialog::Meeting(form)) => form.paste(value),
                 None if self.conference.is_some() => self.conference_paste(value),
+                None if self.tab == Tab::Work => self.work_paste(value),
+                None if self.tab == Tab::People => self.people_paste(value),
                 None if editing => self.composer.draft.editor.multiline(value),
                 _ => {}
             }
@@ -396,7 +450,7 @@ impl App {
 }
 
 impl Editor {
-    fn multiline(&mut self, value: &str) {
+    pub(super) fn multiline(&mut self, value: &str) {
         let value = value
             .replace("\r\n", "\n")
             .replace('\r', "\n")
@@ -429,6 +483,89 @@ mod tests {
 
     fn press(app: &mut App, code: KeyCode) {
         assert!(app.key(KeyEvent::new(code, KeyModifiers::NONE)).is_none());
+    }
+
+    #[test]
+    fn staffing_utterances_never_fall_through_to_a_work_order_or_model_chat() {
+        for raw in [
+            "看看谁有空，给我安排一个负责人和两名工程成员。",
+            "看看谁有空，给我安排一个负责人和一名工程成员。",
+            "先把用 Codex 的 3 个 Agent 加上，模型用 X",
+            "先看看谁能接，不要加人。",
+        ] {
+            let mut app = app();
+            app.data["cards_supported"] = json!(true);
+            app.room.status["capabilities"] = json!([
+                "secretary.staffing.v1",
+                "staffing.recommend.v1",
+                "secretary.drafts.v1"
+            ]);
+            app.paste(raw);
+            let (op, _) = app.key(KeyEvent::from(Enter)).expect(raw);
+            assert!(!matches!(op, Op::Preview | Op::Talk(_)), "{raw}");
+            assert_eq!(app.composer.draft.editor.text, raw);
+        }
+    }
+
+    #[test]
+    fn legacy_default_input_cannot_dispatch_an_unreviewed_send() {
+        for raw in ["还差位搭档，想来一位搭把手", "换模型"] {
+            let mut app = app();
+            app.paste(raw);
+            let (op, value) = app.key(KeyEvent::from(Enter)).expect(raw);
+            assert!(op == Op::Preview);
+            assert_eq!(value, raw);
+            assert_eq!(app.composer.draft.editor.text, raw);
+            assert!(app.dialog.is_none());
+            app.dialog = Some(Dialog::Write(
+                Op::Talk(Action::Write),
+                std::mem::take(&mut app.composer.draft.editor),
+            ));
+            assert!(matches!(
+                app.key(KeyEvent::from(Enter)),
+                Some((Op::Preview, _))
+            ));
+        }
+    }
+
+    #[test]
+    fn menus_paint_both_colors_after_clear_including_empty_results() {
+        use agent_channel::theme::Theme;
+        use ratatui::{
+            backend::TestBackend,
+            style::{Color, Modifier},
+        };
+        for theme in [Theme::Dark, Theme::Light, Theme::High] {
+            for sign in ['/', '@'] {
+                let mut app = app();
+                app.appearance.saved = theme;
+                press(&mut app, Char(sign));
+                for empty in [false, true] {
+                    if empty {
+                        app.paste("nonexistent");
+                    }
+                    let mut term = Terminal::new(TestBackend::new(32, 12)).unwrap();
+                    let frame = term.draw(|f| app.draw(f)).unwrap();
+                    let mut focus = false;
+                    let mut plain = false;
+                    for y in 4..10 {
+                        for x in 1..31 {
+                            let cell = &frame.buffer[(x, y)];
+                            if cell.symbol().trim().is_empty() {
+                                continue;
+                            }
+                            assert_ne!(cell.fg, Color::Reset, "missing fg for {sign} at {x},{y}");
+                            assert_ne!(cell.bg, Color::Reset, "missing bg for {sign} at {x},{y}");
+                            assert_ne!(cell.fg, cell.bg);
+                            focus |= cell.symbol() == "›" && cell.modifier.contains(Modifier::BOLD);
+                            plain |= !cell.modifier.contains(Modifier::BOLD);
+                        }
+                    }
+                    assert!(plain);
+                    assert_eq!(focus, !empty);
+                }
+            }
+        }
     }
 
     #[test]
@@ -490,8 +627,8 @@ mod tests {
         press(&mut app, Esc);
         app.selected = 1;
         app.scroll = 12;
-        press(&mut app, Next);
-        press(&mut app, Next);
+        app.key(KeyEvent::from(Next));
+        app.key(KeyEvent::from(KeyCode::BackTab));
         assert_eq!((app.selected, app.scroll), (1, 12));
         press(&mut app, Esc);
         app.scope_changed("demo", "replacement");
@@ -551,5 +688,44 @@ mod tests {
         app.scope_changed("y", "selected");
         assert_eq!(app.composer.draft.editor.text, "design the new flow");
         assert!(app.dialog.is_none());
+    }
+}
+
+#[cfg(test)]
+mod navigation_tests {
+    use super::*;
+    use ratatui::{backend::TestBackend, Terminal};
+
+    #[test]
+    fn overview_navigation_preserves_multiline_input_and_question_marks() {
+        let mut app = App {
+            tab: Tab::Conversation,
+            ..Default::default()
+        };
+        app.reset();
+        for (w, h) in [(32, 12), (80, 24), (144, 40)] {
+            let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+            let frame = term.draw(|f| app.draw(f)).unwrap();
+            let screen = frame
+                .buffer
+                .content
+                .iter()
+                .map(|c| c.symbol())
+                .collect::<String>();
+            assert!(
+                screen.contains("Work") && screen.contains("People"),
+                "{screen}"
+            );
+        }
+        app.key(KeyEvent::from(KeyCode::Char('?')));
+        assert!(app.dialog.is_some());
+        app.key(KeyEvent::from(KeyCode::Esc));
+        app.paste("进度\nteam");
+        app.key(KeyEvent::from(KeyCode::Char('?')));
+        for _ in 0..4 {
+            app.key(KeyEvent::from(KeyCode::Tab));
+        }
+        assert!(app.editing());
+        assert_eq!(app.composer.draft.editor.text, "进度\nteam?");
     }
 }

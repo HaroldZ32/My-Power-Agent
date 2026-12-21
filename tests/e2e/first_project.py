@@ -177,7 +177,14 @@ def deliver(lab, tty, api, goal, leader, engineer, verifier):
     print("Five Pi runs · plan, code, review, verify, submit", flush=True)
     tty.type("/tasks")
     tty.keys("Enter")
-    tty.keys("Down", "Down")
+    tty.wait("Tasks  ")
+    tty.keys("/")
+    tty.paste(GOAL)
+    tty.keys("Enter")
+    tty.wait("Awaiting your review")
+    tty.keys("Enter")
+    tty.wait("Task details")
+    tty.keys("End", "Enter")
     tty.wait("You can accept")
     tty.keys("Enter")
     tty.wait("Approve project version")
@@ -239,8 +246,12 @@ def exercise(lab, server, old):
                 assert (source / "login.py").read_text() == "# stub"
             if old:
                 after = lab.board()
-                for key in ["instance", "seats", "leader", "automatic", "orders"]:
+                for key in ["instance", "seats", "leader", "automatic"]:
                     assert after[key] == before[key], key
+                # This open root still belongs to the incumbent leader. The
+                # admin view adds the live check without changing the order.
+                original, = before["orders"]
+                assert after["orders"] == [dict(original, owner_verified=True)]
                 print("Reused the 0.2.2 team and source without disturbing its original project", flush=True)
 
 

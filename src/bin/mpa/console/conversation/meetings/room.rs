@@ -3,7 +3,7 @@
 use super::*;
 use ratatui::{
     layout::{Constraint, Layout},
-    style::{Color, Stylize},
+    style::Stylize,
     text::Line,
     widgets::{List, ListItem, ListState, Paragraph, Wrap},
     Frame,
@@ -16,10 +16,14 @@ pub(in crate::console) struct Conference {
 }
 
 impl App {
-    pub(in crate::console::conversation) fn current_meeting(
-        &self,
-        requested: &str,
-    ) -> Result<usize> {
+    pub(in crate::console) fn earlier(&self) -> Option<&App> {
+        self.nav
+            .origin
+            .as_deref()
+            .or_else(|| self.conference.as_ref().map(|room| room.origin.as_ref()))
+    }
+
+    pub(in crate::console) fn current_meeting(&self, requested: &str) -> Result<usize> {
         let mut id = requested;
         let rows = &self.room.meetings.cards;
         // Even a corrupt redirect cycle cannot keep the UI waiting.
@@ -87,6 +91,7 @@ impl App {
             tab: Tab::Conversation,
             ..Default::default()
         };
+        next.appearance.saved = self.appearance.saved;
         next.load_room(client, project, false).await?;
         if next.data["board"]["instance"] != instance || !next.room.meetings.read {
             return Err(tr(
@@ -115,11 +120,7 @@ impl App {
         Ok(())
     }
 
-    pub(in crate::console::conversation) fn set_conference(
-        &mut self,
-        prior: &mut App,
-        index: usize,
-    ) {
+    pub(in crate::console) fn set_conference(&mut self, prior: &mut App, index: usize) {
         let origin = match prior.conference.take() {
             Some(active) => active.origin,
             None => Box::new(std::mem::take(prior)),
@@ -141,6 +142,7 @@ impl App {
 
     pub(in crate::console) fn conference_key(&mut self, code: KeyCode) -> Option<(Op, String)> {
         use KeyCode::*;
+        let ask = self.capability("work.links.v1");
         let c = self.conference.as_mut()?;
         if let Some(editor) = &mut c.search {
             match code {
@@ -200,6 +202,10 @@ impl App {
             PageDown => self.scroll = self.scroll.saturating_add(4),
             PageUp => self.scroll = self.scroll.saturating_sub(4),
             Enter => self.dialog = Some(Dialog::Pick(self.rows.get(self.selected)?.ops.clone(), 0)),
+            Char('a' | 'A') if ask => {
+                let m = self.room.meetings.cards.get(self.selected)?;
+                return Some((Op::Work,json!({"view":"ask","project":self.project,"instance":self.data["board"]["instance"],"meeting_id":m["meeting_id"]}).to_string()));
+            }
             Char('t' | 'T') => return self.begin(Op::Talk(Action::Meeting(Meet::Events))),
             Char('m' | 'M') => {
                 if let Some(rev) = self
@@ -223,8 +229,8 @@ impl App {
     pub(in crate::console) fn draw_conference(&mut self, f: &mut Frame) {
         let c = self.conference.as_ref().unwrap();
         let area = f.area();
-        let accent = Color::Rgb(85, 218, 201);
-        let gold = Color::Rgb(255, 201, 110);
+        let accent = agent_channel::theme::ACCENT;
+        let gold = agent_channel::theme::GOLD;
         let compact = area.width < 72;
         let [title, progress, question, body, search, footer] = Layout::vertical([
             Constraint::Length(1),
@@ -335,6 +341,12 @@ impl App {
             )
         } else if !c.filter.is_empty() {
             format!("/ {}  ·  X {}", c.filter, tr("Clear", "清空"))
+        } else if self.room.meetings.search && self.capability("work.links.v1") {
+            tr(
+                "A Ask · / Find · T Log · M Notes",
+                "A 追问 · / 搜索 · T 原文 · M 纪要",
+            )
+            .into()
         } else if self.room.meetings.search {
             tr(
                 "/ Search · T Timeline · M Minutes",

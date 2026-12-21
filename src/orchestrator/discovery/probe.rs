@@ -269,7 +269,9 @@ async fn enumerate(
             let data: Value = serde_json::from_str(&line).map_err(|_| UNSUPPORTED)?;
             for m in data["models"].as_array().ok_or(UNSUPPORTED)? {
                 if let (Some(p), Some(id)) = (m["provider"].as_str(), m["id"].as_str()) {
-                    models.push(Some(p), id, &format!("{p}/{id}"), false);
+                    let selection = format!("{p}/{id}");
+                    models.push(Some(p), id, &selection, false);
+                    models.record(&selection, effort::pi(m));
                 }
             }
             if models.rows.is_empty() {
@@ -301,6 +303,7 @@ async fn enumerate(
             for row in reply["data"].as_array().ok_or(UNSUPPORTED)? {
                 if let Some(id) = row["model"].as_str().or_else(|| row["id"].as_str()) {
                     models.push(Some(provider), id, id, current.as_deref() == Some(id));
+                    models.record(id, effort::codex(row));
                 }
             }
             if models.rows.is_empty() {
@@ -349,6 +352,23 @@ async fn enumerate(
                 Some("agy-oauth")
             };
             let offered = models.acp(&session, provider);
+            if r.harness == HarnessKind::Dsh {
+                effort::dsh(models, &session, None);
+                if let Some(target) = r
+                    .selection
+                    .as_deref()
+                    .filter(|id| models.rows.iter().any(|m| m["selection"] == *id))
+                {
+                    if let Some(params) = effort::switch(&session, target) {
+                        // This disposable session has no prompt, plugins or
+                        // persistent settings. Never reuse the previous list.
+                        match proc.rpc(4, "session/set_config_option", params).await {
+                            Ok(reply) => effort::dsh(models, &reply, Some(target)),
+                            Err(_) => models.incomplete = true,
+                        }
+                    }
+                }
+            }
             if models.rows.is_empty() {
                 return Err(UNSUPPORTED);
             }
@@ -402,5 +422,5 @@ pub(super) async fn run(r: &Request, bin: PathBuf, material: Option<Material>) -
         Err(UNSUPPORTED) => ("unsupported", Some(UNSUPPORTED)),
         Err(e) => ("unavailable", Some(e)),
     };
-    response(r, version.as_deref(), scope, reason, models.rows)
+    response(r, version.as_deref(), scope, reason, models)
 }

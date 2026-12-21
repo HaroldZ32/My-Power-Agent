@@ -1105,3 +1105,14 @@ mod grants;
 
 #[path = "work_queue/staffing.rs"]
 mod staffing;
+
+#[path = "work_queue/workspace.rs"]
+mod workspace;
+
+#[path = "work_queue/groups.rs"]
+mod groups;
+
+#[path = "work_queue/overview.rs"]
+mod overview;
+#[path = "work_queue/work_links.rs"]
+mod work_links;

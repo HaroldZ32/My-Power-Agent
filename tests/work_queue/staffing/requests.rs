@@ -347,3 +347,56 @@ fn attaching_or_declining_a_staffing_wait_preserves_an_inflight_snapshot_deliver
         assert_eq!(needs(&mut s, &q).is_empty(), decline);
     }
 }
+
+#[test]
+fn overview_counts_a_staffing_need_once_and_opening_it_does_not_assign_anyone() {
+    let (_f, mut s, q, root) = team();
+    let job = internal(&mut s, W::Next);
+    complete(&mut s, &job, need(2));
+    let id = needs(&mut s, &q)[0]["id"].clone();
+    let item = overview::overview(
+        &mut s,
+        json!({"view":"order","project":"team","instance":q["expected_instance"],"order_id":root["id"]}),
+    );
+    assert_eq!(item["order"]["staffing"], json!([id]));
+    assert_eq!(item["order"]["next"], "staffing");
+    let pending = overview::overview(
+        &mut s,
+        json!({"view":"decisions","project":"team","instance":q["expected_instance"]}),
+    );
+    assert_eq!(pending["items"].as_array().unwrap().len(), 1);
+    assert_eq!(pending["items"][0]["id"], id);
+    assert_eq!(needs(&mut s, &q)[0]["remaining"], 2);
+}
+
+#[test]
+fn a_staffing_draft_links_only_an_explicit_need_and_previews_the_remaining_wait() {
+    let (f, mut s, q, root) = team();
+    let run = internal(&mut s, W::Next);
+    complete(&mut s, &run, need(1));
+    let open = needs(&mut s, &q).remove(0);
+    let draft = |text: &str, key: &str| {
+        json!({"action":"draft","project":"team","expected_instance":q["expected_instance"],
+        "step":"edit","request_id":key,"text":text})
+    };
+    let normal = staff(&mut s, draft("加一个工程成员", "normal")).unwrap();
+    assert_eq!(normal["status"], "review");
+    assert!(normal["preview"]["need"].is_null());
+    let mut cancel = draft("取消", "cancel");
+    cancel["draft_id"] = normal["draft_id"].clone();
+    cancel["revision"] = normal["revision"].clone();
+    staff(&mut s, cancel).unwrap();
+    let d = staff(&mut s, draft("给缺员申请补一名工程成员", "fill")).unwrap();
+    assert_eq!(d["preview"]["need"]["id"], open["id"]);
+    assert_eq!(d["preview"]["remaining_after"], 0);
+    assert_eq!(d["may_start"], true);
+    assert_eq!(needs(&mut s, &q), [open]);
+    let confirm = json!({"action":"draft","project":"team","expected_instance":q["expected_instance"],
+        "step":"apply","request_id":"fill-one","draft_id":d["draft_id"],"revision":d["revision"],"review_id":d["review_id"]});
+    let result = staff(&mut s, confirm.clone()).unwrap();
+    assert_eq!(result["receipt"]["need"]["state"], "filled");
+    assert_eq!(result, staff(&mut s, confirm).unwrap());
+    assert_eq!(messages(&f, "filled"), 1);
+    assert!(needs(&mut s, &q).is_empty());
+    assert_eq!(internal(&mut s, W::Next)["order_id"], root["id"]);
+}

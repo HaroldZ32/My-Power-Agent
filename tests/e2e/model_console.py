@@ -28,7 +28,7 @@ def exercise(lab, language, dimensions):
 
         try:
             expect("Conversation", "对话")
-            child.send("\t")
+            child.send("\x1b[Z")
             child.send("\x1b[B" * 3 + "\r")
             expect("On demand", "按需席位")
             child.send("n")
@@ -40,7 +40,7 @@ def exercise(lab, language, dimensions):
             expect("Saved", "已保存")
             assert lab.api("models", action="list")["profiles"][0]["model"] == "fixture/test"
             # Select all three, excluding the Leader.
-            child.send("a \r\r")
+            child.send("a \t\r")
             expect("Review changes", "核对改动")
             child.send("n")
             expect("Profiles", "模型实例")

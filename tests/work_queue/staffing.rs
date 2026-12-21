@@ -349,3 +349,5 @@ mod recommendations;
 
 #[path = "staffing/delegated.rs"]
 mod delegated;
+#[path = "staffing/drafts.rs"]
+mod drafts;

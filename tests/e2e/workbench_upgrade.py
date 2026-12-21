@@ -143,7 +143,7 @@ def migrate(lab, old):
         error = lab.invoke("agent-channel", "storage-migrate", fail=True, timeout=20)
         assert b"memory storage error: database is locked" in error, error[:160]
         locked.rollback()
-    assert writer(box) == 35 and writer(memory) == 2
+    assert writer(box) == 38 and writer(memory) == 2
     assert not lab.cli("agent-channel", "storage-check", bins=old)["writable"]
     lab.invoke("agent-channel", "storage-migrate", bins=old, fail=True)
     lab.invoke("agent-channel", "serve", bins=old, fail=True, timeout=10)
@@ -151,8 +151,8 @@ def migrate(lab, old):
     first = lab.cli("agent-channel", "storage-migrate")
     second = lab.cli("agent-channel", "storage-migrate")
     assert first["writable"] and first["counts"] == second["counts"]
-    assert writer(box) == 35 and writer(memory) == 3
-    print("Stopped migration after mailbox 29→35, old writer refused, resumed memory 2→3 twice", flush=True)
+    assert writer(box) == 38 and writer(memory) == 3
+    print(f"Stopped migration after mailbox 29→{writer(box)}, old writer refused, resumed memory 2→3 twice", flush=True)
 
 
 def compatible(lab, context, old):
@@ -280,14 +280,15 @@ def restore_legacy(lab, context, old):
     print("v0.2.2 verified the compatible backup and restored it in isolation with writes blocked", flush=True)
 
 
-def managed_upgrade(home, old):
-    """Exercise Linux's managed daemon replacement with real installed v0.2.2 files."""
+def managed_upgrade(home, old, version="0.2.2"):
+    """Upgrade a real Linux installation and restore its automatic backup with both releases."""
+    old_writer, old_memory = {"0.2.2": (29, 2), "0.3.0": (35, 3)}[version]
     lab = Lab(home)
     installed = home / ".local/bin"
     state = home / "state"
     lab.env.update(AGENT_CHANNEL_BIN=str(installed / "agent-channel"), MPA_HOST_MODE="off", MPA_LANG="en")
     lab.invoke("mpa", "install", "--no-plugins", bins=old)
-    assert lab.invoke("mpa", "--version", bins=installed).strip() == b"mpa 0.2.2"
+    assert lab.invoke("mpa", "--version", bins=installed).strip() == f"mpa {version}".encode()
     lab.invoke("mpa", "memory", "status", bins=installed)
     try:
         lab.spawn(LEAD, bins=installed)
@@ -299,7 +300,7 @@ def managed_upgrade(home, old):
         memory = home / "memory/agents" / LEAD / "memory.sqlite3"
         pid = state / "daemon.pid"
         initial = pid.read_text()
-        assert writer(box) == 29 and writer(memory) == 2
+        assert writer(box) == old_writer and writer(memory) == old_memory
         report = lab.invoke("mpa", "install", "--no-plugins", timeout=90)
         assert b"Verified backup" in report and pid.read_text() != initial, report[:240]
         assert lab.invoke("mpa", "--version", bins=installed) == lab.invoke("mpa", "--version")
@@ -314,10 +315,30 @@ def managed_upgrade(home, old):
         current = pid.read_text()
         assert b"Verified backup" not in lab.invoke("mpa", "install", "--no-plugins")
         assert pid.read_text() == current
-        assert writer(box) == 35
-        print("Linux · upgraded installed v0.2.2, verified backup and identity, repeat install kept PID", flush=True)
+        assert writer(box) == 38
     finally:
         lab.invoke("mpa", "doctor", "--pause", bins=installed, timeout=90)
+
+    for name, bins, mailbox_version, memory_version in [
+        ("original", old, old_writer, old_memory), ("upgraded", installed, 38, 3)
+    ]:
+        lab.roots(home / ("check-" + name))
+        lab.env["AGENT_CHANNEL_BIN"] = str(bins / "agent-channel")
+        restored = home / ("copy-" + name)
+        verified = lab.cli("mpa", "doctor", "--verify-backup", backup, "--digest", digest, bins=bins)
+        assert verified["verified"] and verified["sha256"] == digest
+        args = ("mpa", "doctor", "--restore", backup, "--into", restored, "--digest", digest)
+        result = lab.cli(*args, bins=bins, timeout=90)
+        assert result["phase"] == "isolated"
+        copy = restored / "copy"
+        assert writer(copy / "state/mailbox.sqlite3") == mailbox_version
+        restored_memory = copy / "memory/agents" / LEAD / "memory.sqlite3"
+        assert writer(restored_memory) == memory_version
+        with readonly(restored_memory) as db:
+            rows = db.execute("SELECT agent_id,content FROM memories WHERE title='Carry'").fetchall()
+            assert rows == [(LEAD, req["content"])]
+    print(f"Linux · v{version} upgraded, identity retained, repeat kept PID, both releases restored the backup",
+          flush=True)
 
 
 def exercise(lab, stack, old):

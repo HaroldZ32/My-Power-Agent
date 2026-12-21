@@ -5,8 +5,10 @@ use super::*;
 mod advice;
 pub(in crate::store::work::secretary) mod delegate;
 mod intake_link;
+mod proposals;
 mod recommend;
 pub(super) use advice::check_dispatch;
+pub(in crate::store) use proposals::initialize_proposals;
 
 pub(in crate::store) fn initialize_staffing(db: &mut Connection) -> rusqlite::Result<()> {
     if database::has_table(db, "staffing_steps")? {
@@ -25,6 +27,10 @@ pub(in crate::store) fn initialize_staffing(db: &mut Connection) -> rusqlite::Re
         [database::STAFFING_WRITER],
     )?;
     tx.commit()
+}
+
+pub(super) fn available(p: &ProjectRecord) -> bool {
+    p.status == "active" && p.members.is_empty()
 }
 
 fn fields(v: &Value, allowed: &[&str]) -> Result<()> {
@@ -223,6 +229,7 @@ impl<'a> Review<'a> {
                     "agent",
                     "harness",
                     "model",
+                    "effort",
                     "profile_id",
                     "revision",
                     "inherit",
@@ -234,7 +241,7 @@ impl<'a> Review<'a> {
             }
             let role = if id == leader { "leader" } else { "member" };
             let mut req = json!({"project":self.p.name,"expected_instance":self.uid,"role":role});
-            for key in ["harness", "model", "profile_id", "revision"] {
+            for key in ["harness", "model", "effort", "profile_id", "revision"] {
                 if let Some(v) = item.get(key) {
                     req[key] = v.clone();
                 }
@@ -360,6 +367,9 @@ fn record(tx: &Transaction<'_>, uid: &str, input: &Value, body: &Value) -> Resul
 
 pub(super) fn handle(tx: &Transaction<'_>, service: &Service, r: &Value) -> Result<ControlOutcome> {
     let input = &r["input"];
+    if input["action"] == "draft" {
+        return proposals::handle(tx, service, r);
+    }
     fields(
         input,
         &[
@@ -411,7 +421,7 @@ pub(super) fn handle(tx: &Transaction<'_>, service: &Service, r: &Value) -> Resu
         return invalid("invalid_staffing_step");
     }
     let stopping = matches!(step, "preview" | "apply") && input["plan"]["kind"] == "delegate.stop";
-    if !stopping && (p.status != "active" || !p.members.is_empty()) {
+    if !stopping && !available(&p) {
         return conflict("staffing_requires_active_on_demand_project");
     }
     let mut b = Board::load(tx, &p)?;

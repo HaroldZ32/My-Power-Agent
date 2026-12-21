@@ -96,7 +96,7 @@ Installing My-Power-Agent places **5 Rust binaries** in `~/.local/bin`:
 ### Install
 
 > [!IMPORTANT]
-> **Pause writes and verify a backup before upgrading to 0.3.0.** From 0.2.2 the minimum mailbox writer rises from 29 to 35 and private and work memory writers from 2 to 3. The shared knowledge base stays at 2. Keep a compatible copy and follow the [upgrade guide](docs/releases/v0.3.0.md#english).
+> **Pause writes and verify a backup before upgrading to 0.4.0.** From 0.3.0 the minimum mailbox writer rises from 35 to 38. Private and work memory stay at 3 and shared knowledge at 2. Keep a compatible copy and follow the [upgrade guide](docs/releases/v0.4.0.md#english).
 
 - **Linux x86_64** prebuilt archives bundle local **Git** and **Node** and run on clean Debian 12 slim or Ubuntu 24.04 containers with no compiler, Python, or preinstalled AI client.
 - **macOS** archives require local Git and the appropriate runtime.
@@ -112,14 +112,21 @@ export PATH="$HOME/.local/bin:$PATH"
 
 #### Offline Archive
 
-Download the binary archive for your platform from [GitHub Releases](https://github.com/HaroldZ32/My-Power-Agent/releases), then run:
+Download the archive for your platform and its matching `.sha256` file from [GitHub Releases](https://github.com/HaroldZ32/My-Power-Agent/releases). Run these commands in the download directory to verify and install it.
 
 ```sh
-mkdir -p mpa-release
-tar -xzf agent-channel-Linux-x86_64.tar.gz -C mpa-release
-cd mpa-release
-./mpa install
-export PATH="$HOME/.local/bin:$PATH"
+(
+  asset="agent-channel-$(uname -s)-$(uname -m).tar.gz"
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum -c "$asset.sha256"
+  else
+    shasum -a 256 -c "$asset.sha256"
+  fi &&
+    mkdir mpa-release &&
+    tar -xzf "$asset" -C mpa-release &&
+    cd mpa-release &&
+    ./mpa install
+) && export PATH="$HOME/.local/bin:$PATH"
 ```
 
 <details>
@@ -138,7 +145,7 @@ The installer leaves your shell profile and daily AI client configuration untouc
 ./mpa install --interactive
 ```
 
-Running `./install.sh` without `--from-source` downloads the latest published release.
+In a source checkout, `./install.sh` downloads the latest published release. In an unpacked release, the same script installs the local files.
 
 On Linux the installer drains a changed, locally managed daemon, verifies a private backup next to the state directory, then restarts and checks the installed program. Busy resident sessions and execution jobs defer the upgrade. Retry the installation after they finish. Pass `--no-restart` to keep the current process. Restart manually managed services separately.
 
@@ -203,9 +210,9 @@ Or import any plain folder (without initializing `.git`) or a specific commit vi
 
 ```sh
 mpa init --snapshot-store my-app ~/projects/my-app
-# Review the preview paths, exclusions, and digest, then confirm:
-mpa init --snapshot-store my-app ~/projects/my-app --confirm <DIGEST>
 ```
+
+Review the paths and exclusions. To confirm, repeat the command and append `--confirm` followed by the digest from the preview.
 
 > [!TIP]
 > - Default state lives under `~/.local/state/my-power-agent` (check `daemon.log` for startup issues); managed data and memory default to `~/.local/share/my-power-agent`.
@@ -216,7 +223,7 @@ mpa init --snapshot-store my-app ~/projects/my-app --confirm <DIGEST>
 
 ## Terminal Dashboard
 
-Run **`mpa`** (or **`mpa 0`**) in an interactive terminal to open **Conversation** and **Settings**. Use an 80 × 24 or larger terminal for side-by-side panes (narrow windows stack vertically).
+Run **`mpa`** (or **`mpa 0`**) in an interactive terminal to open **Conversation**, [**Work**](docs/work-overview.md), [**People**](docs/people.md) and **Settings**. Press **G** from a project or team to open [project groups](docs/groups.md). Use an 80 × 24 or larger terminal for side-by-side panes (narrow windows stack vertically).
 
 | Keys | Action |
 | --- | --- |
@@ -224,13 +231,21 @@ Run **`mpa`** (or **`mpa 0`**) in an interactive terminal to open **Conversation
 | ↑ ↓ / @ | Recall sent drafts for this project instance / pick a member by ID |
 | / or Ctrl+K | Search commands, including /chat, /ask, /tasks and /settings |
 | Ctrl+P / Tab | Pick or add a project / switch pages without losing your draft |
+| Ctrl+Y / Y | Inspect a staffing or settings proposal / confirm the reviewed step |
+| Ctrl+G / `/theme` | Expand goal progress / preview terminal colors |
+| Ctrl+O / A | Open a link from a secretary answer / ask about the current work item, open group or project-scoped person |
+| ? / Shift+Tab | Show help with an empty draft / switch to the previous page |
 | Esc | Browse activity, dismiss a preview or interrupt the current model reply |
 | I or Esc while browsing | Resume typing |
 | ↑ ↓ / Enter while browsing | Select an item and inspect its actions |
 | PgUp / PgDn | Scroll details and receipts |
 | Ctrl+R / Ctrl+C | Refresh or reconnect / quit. In browse mode R, L and Q refresh, change language and quit |
 
-Start typing directly. Plain letters are part of your message. Choose /private for a local note, /chat to share a message or /ask for a model reply. Type status or open /tasks for progress and evidence. The project queue review shows how many other orders could start. Review the scope before confirming with Y. Unsent input and typing history stay in this terminal session.
+Start typing directly. Plain letters are part of your message. Choose `/private` to save a note locally, `/chat` to share a message or `/ask` to request a model reply. A later authorized private model conversation can include local notes and recalled memories. Type `status` or open `/tasks` for progress and evidence. The project queue review shows how many other orders could start. Review the scope before confirming with Y. Unsent input and typing history stay in this terminal session.
+
+To add someone to an on-demand project, try **“Add one Codex agent, model gpt-5.5, effort high”** with a model available on your login. Check the proposed person, login, effort and scheduling impact. Press **Ctrl+Y** to inspect the current step and **Y** to confirm it. Saving a profile, creating a new identity and assigning a seat each have their own review. Type `cancel` to stop the remaining steps. Reopen the same project to resume an unfinished proposal.
+
+The secretary first tries local rules. For text it cannot interpret, you can authorize a model to read that turn once or for the same project and settings for up to 15 minutes. Use `/local` to revoke permission. Model access can incur charges. It grants no authority to assign work. See [what is shared and how to resume](docs/secretary.zh-CN.md#在默认输入框增员).
 
 For your [first project](docs/secretary.zh-CN.md#从三句话开始), type `/new` to review a directory, `/drafts` to resume a saved intake or `/staff` to choose a team. Use `/run` to approve a single goal with a call limit, deadline and scope. Use `/delegate` to let the manager fill staffing requests under a separate approval. Both grants are off by default.
 
@@ -238,11 +253,17 @@ When upgrading, run the [storage checks](docs/storage-preflight.zh-CN.md) first.
 
 - **Settings → Profiles and batch changes** lets you [select seats and preview a model change](docs/workflows.md#模型实例和团队批次). A busy seat switches after its current Run finishes. Resident hosts and service roles have separate confirmations.
 - **Settings → Memory and search** lets you [discover and test a draft](docs/memory-api.md#discover-and-test-before-saving). Press Enter on a model field to pick an ID, `d` to refresh or `e` to enter it manually. Use `Q` for a quick LLM test, `T` to test the selected service with its current settings and `s` to save. Tests can incur charges.
-- **Conversation → Tasks and evidence** lets you [start a requirement meeting](docs/meetings.zh-CN.md) from a goal. Follow progress and decide in **Requirement meetings** or on a paired device with the corresponding permissions.
+- **Meetings** start from a goal. Choose `/tasks`, open the goal and select **Review in project** to see its actions. Use `/meeting` or an authorized paired device to [follow the discussion and decide](docs/meetings.zh-CN.md).
 
-- **Enable auto-run for the full project queue** by pressing `Ctrl+P` → **Add project** → press `/` → **Team** to assign your AI client → press `/` → **Tasks and evidence** → **New task** → review the queue → **Enable auto-run** (`Y`).
-- **Review deliveries**: For snapshot projects, press `/` → **Deliveries and receipts**, inspect the version, destination, and actions, then press `Y`. Browser approvals require [explicit delivery permissions](docs/conversation.zh-CN.md#核对交付).
-- **Settings & Language**: Pick Secretary/Manager hosts and models, open memory settings, or pair devices. Defaults to Simplified Chinese for Chinese locales and English otherwise; override with `mpa --lang en|zh` or `MPA_LANG=en|zh`. Use `mpa --legacy` to open the classic console.
+### Run a project queue
+
+1. Choose a project with `Ctrl+P`. Open `/staff`. On an empty team, select a leader with `l` and a member with `m`. Choose their hosts and models, press Enter to review and confirm with `Y`.
+2. To queue a goal with acceptance criteria or snapshot write access, use `g`, `a` and `w` in `/staff`, then `q` to review and `Y` to queue. For a simple goal, choose **`/task`** in the Conversation menu. It opens a separate input. Enter queues the order immediately when auto-run is off. If auto-run is on, confirm with `Y`. A snapshot goal added this way has read-only access.
+3. Use **`/tasks`** to inspect the queue. Return to Conversation and press `I` if browsing. Choose `/start` and review the entire project queue and potential costs before pressing `Y`. Auto-run remains active after you close the terminal. Use `/stop` and `Y` to stop new claims. Work in progress can finish. Resume a paused project before adding orders or changing auto-run. Manage a separate single-goal grant through `/run`.
+
+### Deliveries and settings
+- For **snapshot deliveries**, choose `/delivery`, inspect the version, destination and actions, then press `Y`. Browser approvals require [explicit delivery permissions](docs/conversation.zh-CN.md#核对交付).
+- Open **Settings** to pick hosts and models for the secretary and manager, edit memory settings or pair devices. Chinese locales default to Simplified Chinese. Other locales default to English. Override with `mpa --lang en|zh` or `MPA_LANG=en|zh`. Use `mpa --legacy` to open the classic console.
 
 ---
 
@@ -252,7 +273,7 @@ When upgrading, run the [storage checks](docs/storage-preflight.zh-CN.md) first.
 
 ### Example — Prioritize mobile while the team builds a home page
 
-Open your project, press `/` → **Tasks and evidence**, stop auto-run, press `R` to refresh, and select the leader's task. Inspect the goal, criteria, and evidence in the detail pane, then press `Enter` to act:
+Open your project. In Conversation, use `/stop` and confirm if auto-run is on. Choose `/tasks`, press `R` to refresh and open the leader's task. Inspect the goal, criteria and evidence. At the bottom of the details, choose **Review in project** and press `Enter`. Back in the project, press `Enter` again to see the available actions.
 
 | State | What You Can Do |
 | --- | --- |
@@ -267,9 +288,10 @@ Answers, change requests, and retries requeue the task automatically. If auto-ru
 
 ### Inbox, Secretary & Team
 
-- **Questions, reports & proposals** (`/`): Reply to a resident leader's pending question directly. Text replies never grant Git permissions; check **Tasks and evidence** for deliveries.
-- **Ask assistant**: Calls the configured host (defaults to Codex; may incur charges). Inspect the proposed operation before approving or rejecting. If `stale_work_version` appears, press `R` and request a fresh proposal.
-- **Team**: Lists on-demand members. Resident-leader projects also offer **Message leader** (delivery confirms queuing, not read status).
+- Open **`/inbox`** to reply to a resident leader's pending question. A reply grants no Git permissions. Review work through `/tasks`.
+- **`/ask`** calls the configured host and can incur charges. For pending proposals, choose approve or reject with Enter, then check the operation before pressing `Y`. If `stale_work_version` appears, refresh and request a new proposal.
+- In an on-demand project with a leader, try “Please add two engineers, Nora and Ellis.” Check the names with `Ctrl+Y` before confirming with `Y`. Use `@` to select an exact member ID. For unresolved requests, you can allow the secretary model to read one message or grant up to 15 minutes for this project and configuration. Use `/local` to revoke the session permission. Calls can incur charges. Keep sensitive data out of the input box.
+- **`/team`** shows the project team. Use `/staff` to change an on-demand team. Open a group before pressing `A` to ask about it. From a person's page, first select the project with `P`.
 
 <details>
 <summary><strong>Revising an original goal &amp; optional shell batch commands</strong></summary>
@@ -372,9 +394,10 @@ See the [full static channel & Meeting protocol specification](README.zh-CN.md#�
 | **Harnesses & Plugins** | [DSH, Codex, AGY & Pi plugins and resident teams](docs/harnesses.md) |
 | **MemOS Memory Engine** | [MemOS Universal Management API (`/api/v1`)](docs/memory-api.md) |
 | **Upgrades, Backups & Handover** | [Offline storage preflight & upgrade](docs/storage-preflight.zh-CN.md) · [Offline backup, restore & handover](docs/recovery.zh-CN.md) |
+| **M36–M42** | [Secretary, model settings and team dashboards roadmap](docs/roadmap-m36-m42.zh-CN.md) · [Implementation plan](docs/plan-m36-m42.zh-CN.md) · [Acceptance report](docs/acceptance-m36-m42.zh-CN.md) |
 | **M29–M35** | [Model selection, secretary workspace and staffing roadmap](docs/roadmap-m29-m35.zh-CN.md) · [Implementation plan and acceptance criteria](docs/plan-m29-m35.zh-CN.md) · [Acceptance report](docs/acceptance-m29-m35.zh-CN.md) |
 | **M26–M28** | [Roadmap](docs/roadmap-m26-m28.zh-CN.md) · [Plan](docs/plan-m26-m28.zh-CN.md) · [Acceptance report](docs/acceptance-m26-m28.zh-CN.md) |
-| **Releases & Verification** | [v0.3.0 release notes](docs/releases/v0.3.0.md) · [v0.2.2 release notes](docs/releases/v0.2.2.md) · [v0.2.1 release notes](docs/releases/v0.2.1.md) · [M26–M28 acceptance report](docs/acceptance-m26-m28.zh-CN.md) · [v0.2.0 release notes](docs/releases/v0.2.0.md) · [M17–M25 acceptance report](docs/acceptance-m17-m25.zh-CN.md) · [M17–M25 roadmap](docs/roadmap-m17-m25.zh-CN.md) |
+| **Releases & Verification** | [v0.4.0 release notes](docs/releases/v0.4.0.md#english) · [v0.3.0 release notes](docs/releases/v0.3.0.md) · [v0.2.2 release notes](docs/releases/v0.2.2.md) · [v0.2.1 release notes](docs/releases/v0.2.1.md) · [M26–M28 acceptance report](docs/acceptance-m26-m28.zh-CN.md) · [v0.2.0 release notes](docs/releases/v0.2.0.md) · [M17–M25 acceptance report](docs/acceptance-m17-m25.zh-CN.md) · [M17–M25 roadmap](docs/roadmap-m17-m25.zh-CN.md) |
 | **Engineering & Contributing** | [Repository manual (`AGENT.md`)](AGENT.md) · [GitHub branch & release workflow](docs/github.md) |
 
 ---

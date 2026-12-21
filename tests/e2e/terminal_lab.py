@@ -16,11 +16,14 @@ class Terminal:
                               capture_output=True, text=True, timeout=6, check=check, input=data).stdout
 
     @contextlib.contextmanager
-    def open(self, lang="en", width=86, height=24, legacy=False, args=(), ready=None, bins=BINS):
+    def open(self, lang="en", width=86, height=24, legacy=False, args=(), ready=None, bins=BINS,
+             pane_env=()):
         self.run("new-session", "-d", "-x", str(width), "-y", str(height),
-                 str(bins / "mpa"), "--lang", lang, *(["--legacy"] if legacy else []), *args)
+                 *(["env", *pane_env] if pane_env else []), str(bins / "mpa"), "--lang", lang,
+                 *(["--legacy"] if legacy else []), *args)
         try:
-            self.wait(ready or ("Workspace" if legacy else ("对话" if lang == "zh" else "Conversation")))
+            title = "对话" if lang == "zh" else "Chat" if width < 43 else "Conversation"
+            self.wait(ready or ("Workspace" if legacy else title))
             yield self
         finally:
             self.run("kill-server", check=False)
@@ -35,11 +38,15 @@ class Terminal:
         self.run("load-buffer", "-", data=text)
         self.run("paste-buffer", "-p", "-d")
 
-    def wait(self, label, timeout=12):
+    def wait(self, label, timeout=12, *, also=()):
+        # tmux can capture a partial redraw. Require the title and all review
+        # fields in one frame before sending any confirmation keys.
+        expected = (label, *also)
+        view = ""
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             view = self.run("capture-pane", "-p")
-            if label in view:
+            if all(text in view for text in expected):
                 return view
             time.sleep(.05)
-        raise AssertionError((label, view[-1400:]))
+        raise AssertionError(([text for text in expected if text not in view], view[-1400:]))

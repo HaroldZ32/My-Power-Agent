@@ -20,6 +20,8 @@ struct Load {
     #[serde(skip)]
     resident: bool,
     #[serde(skip)]
+    identity: Option<String>,
+    #[serde(skip)]
     changes: Vec<String>,
 }
 
@@ -104,12 +106,14 @@ impl<'a> Evidence<'a> {
             "WITH last AS (SELECT max(rowid) AS n FROM work_runs GROUP BY owner,project)
              SELECT i.uid,w.owner,json_object('harness',e.claim->>'harness',
                'requested',e.claim->>'requested_model','actual',e.session->>'model',
+               'requested_effort',e.claim->>'requested_effort','effort',e.session->>'effort',
+               'sent_effort',e.session->>'sent_effort','effort_status',e.session->>'effort_status',
                'profile_id',e.claim->>'profile_id','profile_revision',e.claim->>'profile_revision')
              FROM last JOIN work_runs w ON w.rowid=last.n
              JOIN project_instances i ON w.project=i.project JOIN run_environments e ON e.run=w.id
              JOIN person_profiles p ON p.agent=w.owner AND p.identity=e.claim->>'owner_identity'
              WHERE e.claim->>'instance'=i.uid
-             UNION ALL SELECT scope,owner,body FROM role_observations",
+             UNION ALL SELECT scope,owner,body FROM role_observations WHERE scope!=''",
         )?;
         let mut rows = st.query([])?;
         while let Some(r) = rows.next()? {
@@ -173,6 +177,7 @@ impl<'a> Evidence<'a> {
                 || p.deleted
                 || p.harness != seat.harness
                 || p.model != seat.model
+                || p.effort != seat.effort
                 || p.source_ref != seat.source_ref
             {
                 return Some("profile_binding_mismatch");
@@ -194,22 +199,29 @@ impl<'a> Evidence<'a> {
         let issue = self.error(seat, snapshot);
         let prior = self.observations.get(&(uid.to_owned(), owner.to_owned()));
         let profile = seat.profile.as_ref();
-        let actual = prior
-            .filter(|p| {
-                p["harness"] == seat.harness
-                    && p["requested"] == json!(seat.model)
-                    && p["profile_id"] == json!(profile.map(|b| &b.profile_id))
-                    && p["profile_revision"] == json!(profile.map(|b| b.revision))
-            })
-            .and_then(|p| p["actual"].as_str());
+        let observation = prior.filter(|p| {
+            p["harness"] == seat.harness
+                && p["requested"] == json!(seat.model)
+                && p["requested_effort"] == json!(seat.effort)
+                && p["profile_id"] == json!(profile.map(|b| &b.profile_id))
+                && p["profile_revision"] == json!(profile.map(|b| b.revision))
+        });
+        let actual = observation.and_then(|p| p["actual"].as_str());
         let state = if issue.is_some() {
             "unavailable"
         } else if let Some(actual) = actual {
-            if seat
-                .model
-                .as_deref()
-                .is_some_and(|expected| expected != actual)
-            {
+            if seat.model.as_deref().is_some_and(|expected| {
+                expected != actual
+                    && !observation.is_some_and(|p| {
+                        seat.harness == "pi"
+                            && expected.rsplit_once(':').is_some_and(|(base, level)| {
+                                base == actual
+                                    && p["sent_effort"] == level
+                                    && p["effort"] == level
+                                    && p["effort_status"] == "verified"
+                            })
+                    })
+            }) {
                 "mismatch"
             } else {
                 "observed"
@@ -220,7 +232,13 @@ impl<'a> Evidence<'a> {
             "unverified"
         };
         json!({"harness":seat.harness,"model":seat.model,"model_state":state,"model_issue":issue,
-            "actual":actual,"profile_revision":profile.map(|b|b.revision)})
+            "actual":actual,"effort":seat.effort,
+            "sent_effort":observation.map(|p|&p["sent_effort"]),
+            "reported_effort":observation.map(|p|&p["effort"]),
+            "effort_status":observation.map(|p|&p["effort_status"]).filter(|s| s.is_string()).cloned()
+                .unwrap_or_else(|| if seat.effort.is_some(){json!("unverified")}else{Value::Null}),
+            "profile_revision":profile.map(|b|b.revision),
+            "catalog_revision":profile.and_then(|b|self.latest.get(&b.profile_id))})
     }
 }
 
@@ -231,7 +249,8 @@ fn residents(
 ) -> Result<ResidentSeats> {
     let mut seats = ResidentSeats::new();
     let mut st=db.prepare("SELECT a.id,a.lifecycle_status,pm.project_name,pm.is_leader,pm.role,
-        pm.harness,pm.model,i.uid,r.runtime,p.status,pm.hired_ms FROM agents a
+        pm.harness,pm.model,i.uid,r.runtime,p.status,pm.hired_ms,person.identity FROM agents a
+        LEFT JOIN person_profiles person ON person.agent=a.id
         LEFT JOIN project_members pm ON pm.agent_id=a.id LEFT JOIN project_instances i ON i.project=pm.project_name
         LEFT JOIN projects p ON p.name=pm.project_name
         LEFT JOIN role_preferences r ON r.scope=i.uid AND r.owner=a.id AND r.harness=pm.harness")?;
@@ -240,17 +259,12 @@ fn residents(
         let id: String = r.get(0)?;
         let load = loads.entry(id.clone()).or_default();
         load.lifecycle = Some(r.get(1)?);
+        load.identity = r.get(11)?;
         if let Some(project) = r.get::<_, Option<String>>(2)? {
             load.resident = true;
             let uid: String = r.get(7)?;
             let role: String = r.get(4)?;
-            let role = if r.get(3)? {
-                "leader"
-            } else if role.is_empty() {
-                "member"
-            } else {
-                &role
-            };
+            let role = people::resident_role(r.get(3)?, &role);
             let seat = match r.get::<_, Option<String>>(8)? {
                 Some(raw) => decode(raw)?,
                 None => Seat::native(&r.get::<_, String>(5)?, r.get(6)?),
@@ -275,7 +289,7 @@ fn service_roles(
     loads: &mut Loads,
     evidence: &mut Evidence<'_>,
 ) -> Result<()> {
-    let config = roles::services(db)?;
+    let mut config = roles::services(db)?;
     for (role, owner) in [
         ("secretary", Some(secretary)),
         ("manager", manager["agent"].as_str()),
@@ -285,6 +299,12 @@ fn service_roles(
         };
         let runtime = if config["seats"][role].is_object() {
             let seat: Seat = decode(config["seats"][role].to_string())?;
+            // Only roles::services has checked the current holder and epoch.
+            if let Some(report) = config["runtime_observations"].get_mut(role) {
+                evidence
+                    .observations
+                    .insert((String::new(), role.into()), report.take());
+            }
             evidence.describe(role, "", &seat, false)
         } else {
             json!({"model_state":"unconfigured"})
@@ -354,6 +374,7 @@ fn projects(
         }
         if !board.orders.is_empty() {
             board.hydrate_orders(db, &project, head.as_deref())?;
+            board.verify_owners(|id| loads.get(id)?.identity.as_deref());
         }
         for order in &board.orders {
             if matches!(order.state.as_str(), "ACCEPTED" | "CANCELLED" | "RUNNING") {
@@ -364,6 +385,16 @@ fn projects(
             } else {
                 &order.owner
             };
+            if order.parent.is_some()
+                && matches!(order.state.as_str(), "SUBMITTED" | "FAILED" | "WAITING")
+            {
+                if let Some(leader) = board.leader.as_ref().filter(|v| *v != owner) {
+                    loads.entry(leader.clone()).or_default().reviews += 1;
+                }
+            }
+            if !order.owner_verified {
+                continue;
+            }
             let load = loads.entry(owner.clone()).or_default();
             load.changes
                 .push(format!("order:{}:{}:{}", uid, order.id, order.version));
@@ -372,13 +403,6 @@ fn projects(
                 "READY" | "DRAFT" => load.blocked += 1,
                 "SUBMITTED" => load.reviews += 1,
                 _ => load.waiting += 1,
-            }
-            if order.parent.is_some()
-                && matches!(order.state.as_str(), "SUBMITTED" | "FAILED" | "WAITING")
-            {
-                if let Some(leader) = board.leader.as_ref().filter(|v| *v != owner) {
-                    loads.entry(leader.clone()).or_default().reviews += 1;
-                }
             }
         }
     }
@@ -442,6 +466,7 @@ pub(in crate::store) fn snapshot(
     }
     if (req.get("profile_id").is_some() != req.get("revision").is_some())
         || (req.get("model").is_some() && req.get("profile_id").is_some())
+        || (req.get("effort").is_some() && req.get("model").is_none())
         || (req.get("harness").is_none()
             && (req.get("model").is_some() || req.get("profile_id").is_some()))
     {
@@ -471,7 +496,7 @@ pub(in crate::store) fn snapshot(
             }
             seat
         } else if req.get("model").is_some() {
-            Seat::native(&h, models::model(req)?)
+            Seat::explicit(&h, req, None)?
         } else {
             models::default_seat(db, target["instance"].as_str().unwrap_or(""), role, &h)?.0
         };
@@ -582,7 +607,14 @@ pub(super) fn recheck(
 ) -> Result<()> {
     let id = field(req, "agent")?;
     let mut query = json!({"project":project, "expected_instance":review["instance"]});
-    for key in ["role", "harness", "model", "profile_id", "revision"] {
+    for key in [
+        "role",
+        "harness",
+        "model",
+        "effort",
+        "profile_id",
+        "revision",
+    ] {
         if let Some(value) = req.get(key) {
             query[key] = value.clone();
         }

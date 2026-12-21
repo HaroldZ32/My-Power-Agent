@@ -31,6 +31,54 @@ pub(in crate::store) fn initialize_roles(db: &mut Connection) -> rusqlite::Resul
     tx.commit()
 }
 
+pub(in crate::store) fn initialize_effort(db: &mut Connection) -> rusqlite::Result<()> {
+    if database::has_table(db, "resident_sub_preferences")? {
+        return Ok(());
+    }
+    let tx = db.transaction()?;
+    tx.execute_batch(
+        "CREATE TABLE resident_sub_preferences(
+           scope TEXT NOT NULL, owner TEXT NOT NULL, harness TEXT NOT NULL,
+           model TEXT, effort TEXT, PRIMARY KEY(scope,owner,harness),
+           FOREIGN KEY(scope,owner,harness) REFERENCES role_preferences(scope,owner,harness)
+             ON DELETE CASCADE);",
+    )?;
+    tx.execute(
+        "UPDATE mpa_format SET min_writer=? WHERE slot=1 AND min_writer<?",
+        [database::EFFORT_WRITER; 2],
+    )?;
+    tx.commit()
+}
+
+fn sub_preferences(db: &Connection, scope: &str, id: &str) -> Result<Value> {
+    let mut stmt = db.prepare(
+        "SELECT harness,model,effort FROM resident_sub_preferences WHERE scope=? AND owner=?",
+    )?;
+    let mut rows = stmt.query([scope, id])?;
+    let mut out = json!({});
+    while let Some(r) = rows.next()? {
+        out[r.get::<_, String>(0)?] = json!({"model":r.get::<_,Option<String>>(1)?,
+            "effort":r.get::<_,Option<String>>(2)?});
+    }
+    Ok(out)
+}
+
+fn remember_sub(
+    db: &Connection,
+    scope: &str,
+    id: &str,
+    h: &str,
+    model: Option<&str>,
+    level: Option<&str>,
+) -> Result<()> {
+    db.execute(
+        "INSERT INTO resident_sub_preferences VALUES(?,?,?,?,?)
+        ON CONFLICT(scope,owner,harness) DO UPDATE SET model=excluded.model,effort=excluded.effort",
+        params![scope, id, h, model, level],
+    )?;
+    Ok(())
+}
+
 fn preferences(db: &Connection, scope: &str, owner: &str) -> Result<BTreeMap<String, Seat>> {
     let mut st = db.prepare(
         "SELECT harness,runtime FROM role_preferences WHERE scope=? AND owner=? ORDER BY harness",
@@ -77,30 +125,78 @@ pub(in crate::store) fn sync_switch(
     harness: &str,
     model: Option<String>,
     explicit: bool,
+    sub_model: Option<&str>,
 ) -> Result<()> {
     let project = agent
         .project_name
         .as_deref()
         .ok_or_else(|| Error::Conflict("agent_not_hired".into()))?;
     let uid = knowledge::uid(db, project)?;
+    let subs = sub_preferences(db, &uid, &agent.id)?;
+    let slots = preferences(db, &uid, &agent.id)?;
     if let Some(old) = &agent.harness {
         let seat = Seat::native(old, agent.model.clone());
-        if !preferences(db, &uid, &agent.id)?.contains_key(&seat.harness) {
+        if !slots.contains_key(&seat.harness) {
             remember(db, &uid, &agent.id, &seat)?;
         }
+        if subs.get(&seat.harness).is_none() {
+            remember_sub(
+                db,
+                &uid,
+                &agent.id,
+                &seat.harness,
+                agent.sub_model.as_deref(),
+                None,
+            )?;
+        }
     }
+    let mut target = Seat::native(harness, model);
+    let h = &target.harness;
     if explicit {
-        remember(db, &uid, &agent.id, &Seat::native(harness, model))?;
+        // A legacy switch names a native selection even if the model ID
+        // matches a saved profile. Carry only the omitted effort for that
+        // exact harness/model. A sub-model-only edit leaves the seat alone.
+        if let Some(prior) = slots.get(h).filter(|slot| slot.model == target.model) {
+            target.effort.clone_from(&prior.effort);
+        }
+        remember(db, &uid, &agent.id, &target)?;
+    }
+    if slots.contains_key(h) || explicit || agent.harness.is_some() {
+        let saved = &subs[h];
+        if saved["model"] != json!(sub_model) || saved.is_null() {
+            remember_sub(db, &uid, &agent.id, h, sub_model, None)?;
+        }
     }
     Ok(())
 }
 
 fn service_profile(profile: &ServiceProfile) -> Result<Seat> {
     let mut seat = Seat::native(&profile.harness, profile.model.clone());
+    seat.effort = models::effort(&seat.harness, seat.model.as_deref(), &json!(profile.effort))?;
     if profile.profile_id.is_some() || profile.revision.is_some() {
         seat.profile = Some(models::Binding::from_request(&json!(profile))?);
     }
     Ok(seat)
+}
+
+pub(super) fn preserve_service(
+    raw: &Value,
+    old: Option<&ServiceProfile>,
+    next: Option<&mut ServiceProfile>,
+) -> Result<()> {
+    if let (Some(old), Some(next)) = (old, next) {
+        if old.effort.is_some() && raw.get("effort").is_none() {
+            if old.harness != next.harness
+                || old.model != next.model
+                || old.profile_id != next.profile_id
+                || old.revision != next.revision
+            {
+                return conflict("reselect_effort");
+            }
+            next.effort.clone_from(&old.effort);
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn sync_service(
@@ -120,7 +216,10 @@ pub(super) fn sync_service(
         let seat = service_profile(profile)?;
         if let Some(binding) = &seat.profile {
             let resolved = binding.resolve(db)?;
-            if resolved.harness != seat.harness || resolved.model != seat.model {
+            if resolved.harness != seat.harness
+                || resolved.model != seat.model
+                || resolved.effort != seat.effort
+            {
                 return conflict("profile_binding_mismatch");
             }
             remember(db, "", role, &resolved)?;
@@ -131,54 +230,167 @@ pub(super) fn sync_service(
     Ok(())
 }
 
+// Service settings belong to a role. A host report belongs to the person
+// who held it at launch, including the manager's particular term of office.
+fn service_appointment(db: &Connection, role: &str) -> Result<Option<Value>> {
+    let (id, epoch) = match role {
+        "secretary" => (secretary_id(db)?, None),
+        "manager" => {
+            let m = director::appointment(db)?;
+            let Some(agent) = m["agent"].as_str() else {
+                return Ok(None);
+            };
+            if m["policy"]["expires_ms"].as_i64().unwrap_or_default() <= now_ms() {
+                return Ok(None);
+            }
+            (agent.to_owned(), m["epoch"].as_i64())
+        }
+        _ => return Ok(None),
+    };
+    let identity: Option<String> = db
+        .query_row(
+            "SELECT identity FROM person_profiles WHERE agent=?",
+            [&id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(identity.map(|identity| json!({"person_id":id,"identity":identity,"epoch":epoch})))
+}
+
 fn observations(db: &Connection, scope: &str) -> Result<Value> {
     let mut st = db.prepare("SELECT owner,body FROM role_observations WHERE scope=?")?;
     let mut rows = st.query([scope])?;
     let mut out = json!({});
     while let Some(row) = rows.next()? {
-        out[row.get::<_, String>(0)?] = stored_json(row.get(1)?)?;
+        let owner: String = row.get(0)?;
+        let mut report = stored_json(row.get(1)?)?;
+        if scope.is_empty() {
+            // Legacy role-only rows have no reliable personal attribution.
+            // Keep the internal identity out of service.list.
+            let Some(appointment) = service_appointment(db, &owner)? else {
+                continue;
+            };
+            if report.as_object_mut().and_then(|r| r.remove("appointment")) != Some(appointment) {
+                continue;
+            }
+        }
+        out[owner] = report;
     }
     Ok(out)
 }
 
 pub(super) fn observe(
-    db: &Connection,
+    db: &mut Connection,
     project: Option<&str>,
     owner: &str,
     version: Option<i64>,
+    appointment: Option<&Value>,
     session: &str,
-    actual: Option<&str>,
+    report: &crate::orchestrator::environment::SessionReport,
 ) -> Result<ControlOutcome> {
-    let seat = launch(db, project, owner, version)?.value;
+    let tx = db.transaction()?;
+    let seat = launch(&tx, project, owner, version)?.value;
+    if appointment != seat.get("appointment") {
+        return conflict("stale_role_session");
+    }
     let scope = if let Some(name) = project {
-        let current = Store::query_agent(db, owner)?
+        let current = Store::query_agent(&tx, owner)?
             .ok_or_else(|| Error::NotFound("agent_not_found".into()))?;
         if current.host_session_id.as_deref() != Some(session) {
             return conflict("stale_role_session");
         }
-        knowledge::uid(db, name)?
+        knowledge::uid(&tx, name)?
     } else {
         String::new()
     };
-    let info = json!({"run":session,"harness":seat["harness"],"requested":seat["model"],
-        "actual":actual.and_then(crate::orchestrator::environment::model),
+    let outcome = save_observation(&tx, &scope, owner, session, &seat, report)?;
+    tx.commit()?;
+    Ok(outcome)
+}
+
+pub(super) fn observe_failed_launch(
+    db: &Connection,
+    project: &str,
+    owner: &str,
+    nonce_hash: &str,
+    session: &str,
+    report: &crate::orchestrator::environment::SessionReport,
+) -> Result<ControlOutcome> {
+    // A failed launch never owns host_session_id. Its captain nonce binds
+    // the observation to one attempt, even across same-model restarts.
+    // The host may have completed its handshake before rejecting effort.
+    let seat = launch(db, Some(project), owner, None)?.value;
+    let current: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM session_nonces WHERE rowid=(
+            SELECT max(rowid) FROM session_nonces WHERE agent_id=?1 AND role='captain'
+         ) AND project_name=?2 AND harness=?3 AND nonce_hash=?4 AND revoked=0 AND expires_ms>?5)",
+        params![
+            owner,
+            project,
+            seat["harness"].as_str(),
+            nonce_hash,
+            now_ms()
+        ],
+        |row| row.get(0),
+    )?;
+    if !current {
+        return conflict("stale_role_session");
+    }
+    save_observation(
+        db,
+        &knowledge::uid(db, project)?,
+        owner,
+        session,
+        &seat,
+        report,
+    )
+}
+
+fn save_observation(
+    db: &Connection,
+    scope: &str,
+    owner: &str,
+    session: &str,
+    seat: &Value,
+    report: &crate::orchestrator::environment::SessionReport,
+) -> Result<ControlOutcome> {
+    let report = json!(report);
+    let mut info = json!({"run":session,"harness":seat["harness"],"requested":seat["model"],
+        "actual":report["model"],"model_version":report["model_version"],
+        "sent_effort":report["sent_effort"], "effort":report["effort"],
+        "effort_status":report["effort_status"],
+        "requested_effort":seat["effort"],"requested_sub_effort":seat["sub_effort"],
         "profile_id":seat["profile_id"],"profile_revision":seat["revision"],"observed_ms":now_ms()});
+    if let Some(appointment) = seat.get("appointment") {
+        info["appointment"] = appointment.clone();
+    }
     db.execute(
         "INSERT INTO role_observations VALUES(?,?,?) ON CONFLICT(scope,owner)
         DO UPDATE SET body=excluded.body",
         params![scope, owner, info.to_string()],
     )?;
-    Ok(ControlOutcome::plain(json!({})))
+    // Return the sanitized snapshot accepted by the session/nonce check.
+    // Looking up the last observation later could pick up another attempt.
+    Ok(ControlOutcome::plain(if scope.is_empty() {
+        json!({})
+    } else {
+        info
+    }))
 }
 
 pub(super) fn services(db: &Connection) -> Result<Value> {
+    let mut out = service_settings(db)?;
+    out["runtime_observations"] = observations(db, "")?;
+    Ok(out)
+}
+
+fn service_settings(db: &Connection) -> Result<Value> {
     let (version, policy): (i64, Value) = db.query_row(
         "SELECT version,policy FROM secretary_service WHERE slot=1",
         [],
         |r| Ok((r.get(0)?, stored_json(r.get(1)?)?)),
     )?;
     let mut out = json!({"version":version,"seats":{},"preferences":{},"runtime_errors":{}});
-    out["runtime_observations"] = observations(db, "")?;
     for role in ["secretary", "manager"] {
         let mut slots = preferences(db, "", role)?;
         if let Some(profile) = decode::<Option<ServiceProfile>>(policy[role].to_string())? {
@@ -188,6 +400,7 @@ pub(super) fn services(db: &Connection) -> Result<Value> {
                 .or_insert_with(|| old.clone());
             if saved.harness != old.harness
                 || saved.model != old.model
+                || saved.effort != old.effort
                 || saved.profile != old.profile
             {
                 return conflict("profile_binding_mismatch");
@@ -223,7 +436,7 @@ fn resident(
 
 pub(super) fn residents(db: &Connection, p: &ProjectRecord, uid: &str) -> Result<Value> {
     let mut out = json!({"project":p.name,"instance":uid,"status":p.status,"leader":p.leader_id,
-           "seats":{},"sub_models":{},"preferences":{},"runtime_errors":{},"version":models::version(db)?});
+           "seats":{},"sub_models":{},"sub_efforts":{},"sub_preferences":{},"preferences":{},"runtime_errors":{},"version":models::version(db)?});
     out["runtime_observations"] = observations(db, uid)?;
     for m in &p.members {
         let (old, slots) = resident(db, uid, m)?;
@@ -233,6 +446,13 @@ pub(super) fn residents(db: &Connection, p: &ProjectRecord, uid: &str) -> Result
         out["seats"][&m.agent_id] = json!(old);
         out["preferences"][&m.agent_id] = json!(slots);
         out["sub_models"][&m.agent_id] = json!(m.sub_model);
+        let subs = sub_preferences(db, uid, &m.agent_id)?;
+        let sub = &subs[&old.harness];
+        if sub.is_object() && sub["model"] != json!(m.sub_model) {
+            return conflict("sub_model_binding_mismatch");
+        }
+        out["sub_efforts"][&m.agent_id] = sub["effort"].clone();
+        out["sub_preferences"][&m.agent_id] = subs;
     }
     Ok(out)
 }
@@ -243,6 +463,7 @@ pub(super) fn launch(
     owner: &str,
     version: Option<i64>,
 ) -> Result<ControlOutcome> {
+    let mut sub = None;
     let seat = if let Some(name) = project {
         let p = Store::query_project(db, name)?
             .ok_or_else(|| Error::NotFound("project_not_found".into()))?;
@@ -251,16 +472,32 @@ pub(super) fn launch(
             .iter()
             .find(|m| m.agent_id == owner)
             .ok_or_else(|| Error::Conflict("agent_not_hired".into()))?;
-        resident(db, &knowledge::uid(db, name)?, member)?.0
+        let uid = knowledge::uid(db, name)?;
+        let runtime = resident(db, &uid, member)?.0;
+        let prefs = sub_preferences(db, &uid, owner)?;
+        let saved = &prefs[&runtime.harness];
+        if saved.is_object() && saved["model"] != json!(member.sub_model) {
+            return conflict("sub_model_binding_mismatch");
+        }
+        sub = Some((member.sub_model.clone(), saved["effort"].clone()));
+        runtime
     } else {
-        let state = services(db)?;
+        let state = service_settings(db)?;
         if state["version"].as_i64() != version {
             return conflict("secretary_policy_changed");
         }
         decode(state["seats"][owner].to_string())?
     };
     seat.available(db)?;
-    Ok(ControlOutcome::plain(json!(seat)))
+    let mut result = json!(seat);
+    if let Some((model, effort)) = sub {
+        result["sub_model"] = json!(model);
+        result["sub_effort"] = effort;
+    } else {
+        result["appointment"] = service_appointment(db, owner)?
+            .ok_or_else(|| Error::Conflict("stale_role_session".into()))?;
+    }
+    Ok(ControlOutcome::plain(result))
 }
 
 fn impact(db: &Connection, p: &ProjectRecord, id: &str) -> Result<(Value, String)> {
@@ -315,6 +552,7 @@ fn preview(
             "request_id",
             "preview",
             "changes",
+            "expected_appointment",
         ],
     )?;
     if r["version"] != state["version"] {
@@ -345,13 +583,11 @@ fn preview(
         if let Some(p) = p {
             let (restart, guard) = impact(db, p, id)?;
             guards.push(guard);
-            let sub = item.as_object_mut().unwrap().remove("sub_model");
+            item.as_object_mut().unwrap().remove("sub_model");
+            item.as_object_mut().unwrap().remove("sub_effort");
             effect["impact"] = restart;
             effect["old_sub_model"] = state["sub_models"][id].clone();
-            effect["sub_model"] = match sub {
-                Some(value) => json!(models::model(&json!({"model":value}))?),
-                None => state["sub_models"][id].clone(),
-            };
+            effect["old_sub_effort"] = state["sub_efforts"][id].clone();
         } else {
             effect["after_session"] = json!(true);
         }
@@ -376,6 +612,34 @@ fn preview(
             }
             effect["latest_revision"] =
                 json!(new.profile.as_ref().map(|b| b.latest(db)).transpose()?);
+            if p.is_some() {
+                let prior = &state["sub_preferences"][id][&new.harness];
+                let switching = state["seats"][id]["harness"] != new.harness
+                    || state["seats"][id]["source_ref"] != json!(new.source_ref);
+                effect["sub_login_changed"] = json!(switching);
+                let restoring = switching && source == "preference" && prior.is_object();
+                let model = match change.get("sub_model") {
+                    Some(v) => json!(models::model(&json!({"model":v}))?),
+                    None if restoring => prior["model"].clone(),
+                    // Legacy clients omit the child override to retain its
+                    // native ID. The review binds it to the new login, and
+                    // an explicit level still needs a fresh decision below.
+                    None => effect["old_sub_model"].clone(),
+                };
+                let level = match change.get("sub_effort") {
+                    Some(v) => v,
+                    None if restoring && model == prior["model"] => &prior["effort"],
+                    None if !switching && model == effect["old_sub_model"] => {
+                        &effect["old_sub_effort"]
+                    }
+                    None if effect["old_sub_effort"].is_string() => {
+                        return conflict("reselect_sub_effort")
+                    }
+                    None => &Value::Null,
+                };
+                effect["sub_effort"] = json!(models::effort(&new.harness, model.as_str(), level)?);
+                effect["sub_model"] = model;
+            }
             effect["new"] = json!(new);
             effect["source"] = json!(source);
         }
@@ -388,6 +652,9 @@ fn preview(
             .collect::<Vec<_>>()
     });
     let mut result = json!({"instance":state["instance"],"project":state["project"],"version":state["version"],"changes":changes,"effects":effects});
+    if let Some(expected) = r.get("expected_appointment") {
+        result["expected_appointment"] = expected.clone();
+    }
     result["preview"] = json!(sha256_hex(
         &json!([result, guards, roster, models::version(db)?]).to_string()
     ));
@@ -457,13 +724,17 @@ pub(super) fn request(
             return Ok(ControlOutcome::plain(reply));
         }
     }
-    let state = match &project {
+    let mut state = match &project {
         Some(p) => residents(&tx, p, &uid)?,
         None => services(&tx)?,
     };
     if action == "list" {
+        if project.is_some() {
+            state["runtime_defaults"] = models::defaults_preview(&tx, &uid)?;
+        }
         return Ok(ControlOutcome::plain(state));
     }
+    workspace::check_appointment(&tx, r, Some((kind, &uid)))?;
     let mut outcome = ControlOutcome::plain(Value::Null);
     let mut launches = Vec::new();
     let mut reply = if action == "forget" {
@@ -478,6 +749,7 @@ pub(super) fn request(
                 "agent",
                 "harness",
                 "expected",
+                "expected_appointment",
             ],
         )?;
         let id = field(r, "agent")?;
@@ -512,9 +784,14 @@ pub(super) fn request(
                 let profile = new.map(|s| ServiceProfile {
                     harness: s.harness,
                     model: s.model,
+                    effort: s.effort,
                     profile_id: s.profile.as_ref().map(|b| b.profile_id.clone()),
                     revision: s.profile.map(|b| b.revision),
                 });
+                let mut profile = json!(profile);
+                if profile.is_object() {
+                    profile["effort"] = effect["new"]["effort"].clone();
+                }
                 let response = Store::secretary_tx(
                     &tx,
                     &json!({"action":"profile","role":id,"version":r["version"],"profile":profile}),
@@ -532,6 +809,14 @@ pub(super) fn request(
                     Some(decode(effect["sub_model"].to_string())?),
                 )?;
                 remember(&tx, &uid, &id, &new)?;
+                remember_sub(
+                    &tx,
+                    &uid,
+                    &id,
+                    &new.harness,
+                    effect["sub_model"].as_str(),
+                    effect["sub_effort"].as_str(),
+                )?;
                 outcome.events.extend(switched.events);
                 launches.push(switched.value);
                 effect["result"] = json!("pending");
@@ -566,6 +851,7 @@ pub(super) fn finish(
     id: &str,
     status: &str,
     reason: Option<&str>,
+    observation: crate::orchestrator::ResidentObservation,
 ) -> Result<ControlOutcome> {
     let tx = db.transaction()?;
     let mut response: Value = tx.query_row(
@@ -583,6 +869,9 @@ pub(super) fn finish(
         .ok_or_else(|| Error::Conflict("role_result_already_recorded".into()))?;
     effect["result"] = json!(status);
     effect["reason"] = json!(reason);
+    if let Some(info) = observation.0 {
+        effect["observation"] = info;
+    }
     tx.execute("UPDATE role_receipts SET response=?,pending=pending-1 WHERE scope=? AND request_id=? AND pending>0",params![response.to_string(),uid,key])?;
     tx.commit()?;
     Ok(ControlOutcome::plain(response))
@@ -620,7 +909,7 @@ pub(super) fn recover(db: &mut Connection) -> Result<()> {
 }
 
 pub(super) fn service_seat(db: &Connection, role: &str) -> Result<(i64, Seat)> {
-    let state = services(db)?;
+    let state = service_settings(db)?;
     if !state["seats"][role].is_object() {
         return conflict("service_host_not_configured");
     }

@@ -268,10 +268,51 @@ DSH 和 Gemini 的单独地址文件只支持 HTTPS 或本机回环 HTTP，无�
 | `unsupported` | 无只读枚举入口，或额外插件和命令配置不适合只读探测 |
 | `unavailable` | 检查 `reason` 提示的来源、安装、超时或登录问题后重试 |
 
-明确选中后把 `selection` 与原 `harness`、`source_ref` 一起用于模型实例。显示名只供阅读。`observed_ms` 是取列表的时间，`verified_ms` 为空表示未验证推理。查看列表不会切换实例，也不会发送提示词、绑定身份或领取 Run。每次使用临时目录，子进程探测限时 15 秒，最多 4 个并发、256 个候选。同源并发共享结果，私有登录按二进制版本、来源修订、角色及场景隔离缓存 60 秒。默认登录不复用已完成的结果。`refresh: true` 强制刷新。切换来源后应重新选择。
+明确选中后把 `selection` 与原 `harness`、`source_ref` 一起用于模型实例。显示名只供阅读。`observed_ms` 是取列表的时间，`verified_ms` 为空表示未验证推理。查看列表不会切换实例，也不会发送提示词、绑定身份或领取 Run。每次使用临时目录，子进程探测限时 15 秒，最多 4 个并发、256 个候选。列表截断为 `partial` 时，DSH 和 AGY 会保留已识别的当前型号。AGY 只报告当前值却未在 `availableModels` 中列出的原生 ID 可继续显示，不作为显式选档的依据。同源并发共享结果，私有登录按二进制版本、来源修订、角色及场景隔离缓存 60 秒。默认登录不复用已完成的结果。`refresh: true` 强制刷新。切换来源后应重新选择。
+
+若本机声明 `models.effort.v1`，每条候选另含 `effort`。其中 `levels` 只列出当前来源和版本可识别的档位，`default` 为空表示默认值未知。当前选中值、目录能力和真实请求是否成功分别记录。换账号、宿主、场景或模型时请重新发现。也可在发现请求中附上候选的完整 `selection`，让 DSH 在临时会话中先选模型，再读取该模型的 ACP 档位。
+
+| `effort.kind` | 使用方法 |
+| --- | --- |
+| `parameter` | Codex 参考 `model/list`，私有网关仍需单独核实。DSH 使用当前模型的 `configOptions`。Pi 使用已安装 SDK 的 `getSupportedThinkingLevels` |
+| `variant` | AGY Gemini 1.6.1 按受测系列和实际候选取交集。选择 `variants` 中的完整原生 ID。只有列出了 `default_selection` 才能选未附档位的原生 ID |
+| `unsupported` | 宿主明确报告无独立档位，如 Pi 的非推理模型 |
+| `unknown` | 没有可靠依据。保留原生模型值，不按名称拆分或猜测档位 |
 
 本机回环验证使用 Codex CLI 0.179.0、DSH 0.2.2-rc.5、Pi 1.10.0 和 AGY 1.6.1（Gemini）。运行 `python3 -B tests/e2e/harness_profiles.py codex`，或将最后一项换为 `dsh`、`pi`、`agy`，可复测双来源并发、认证的 `whoami`、切换、重启和来源丢失。加 `--legacy` 验证原有登录路径。AGY OAuth 使用脚本宿主测试，未登录真实账号。
 
 同一脚本加 `--roles` 可验证常驻 Leader 从原登录切到私有实例、重启后维持登录、离任、秘书与 Manager 分别使用两个来源。测试向本机服务发送工具调用并核对身份、请求模型和会话报告。常驻子模型使用同一来源，切换主模型前也要确认新来源提供该子模型。测试不会修改个人客户端配置。
 
 `python3 -B tests/e2e/model_selection.py` 用真实 Pi 和两个仅连接回环端点的临时来源，演练取消、刷新、实例保存、席位选择、服务角色预览以及一次带身份核对的工单。验证时比对 `claim.requested_model`、`claim.source_ref`、`session.model` 和实际收到请求的端点。宿主未报告时显示未知。明确冲突会中止正文派发。
+
+### 会话中的推理强度
+
+每次启动先读取已冻结的模型和档位。常驻主会话使用 `effort`，子代理独立使用 `sub_effort`。恢复已有会话时优先使用会话保存的显式值。清除覆盖后，新会话继续使用原来的客户端配置或 SDK 默认值。更改个人档位不会改写宿主的日常配置文件，也不会修改守护进程的环境变量。
+
+| 宿主 | 显式选择的下发和核对 |
+| --- | --- |
+| Codex | 写入该角色的隔离 `config.toml`。app-server 按当前 `model/list` 检查档位，在新建和恢复线程时传入 `model_reasoning_effort`，逐轮传入 `effort`。核对线程回报的 `reasoningEffort`。手动选择无头模式时用单次 `-c` 参数，无法取得线程回报 |
+| DSH | 先通过 ACP 选定模型，按新模型返回的 `configOptions` 核对可选值及选项 ID。当前值相同时无需再次设置。未显式选择时保留原有 `MPA_DSH_REASONING_EFFORT` 行为 |
+| Pi | SDK 解析原生模型规格和旧的 `:level` 简写。独立档位与简写须一致。桥接只向 SDK 传一份 `thinkingLevel`，再核对会话实际值 |
+| AGY | 仅对 Gemini 1.6.1 当前登录列出的、已验证的完整原生 ID 接受显式档位。通过 ACP 的 `session/set_model` 传递完整 ID。未知型号和旧绑定仍可按原生 ID 使用 |
+
+DSH、Pi 和 AGY 的无头模式无法完成相同的会话核对，显式设置档位时要求使用托管会话。宿主明确拒绝档位或回报冲突时不会发送工作正文。请重新发现并选择当前模型可用的档位，或清除显式覆盖后新建会话。
+
+Run 的 `session.sent_effort` 表示下发的档位，`session.effort` 和 `session.model` 记录宿主报告。ACP 已处于请求档位且未发送设置时，`sent_effort` 可以为空。空回执只代表请求得到响应，`effort_status` 为 `unverified`（未核实）。明确报告、明确拒绝和回报冲突分别记为 `verified`、`rejected` 和 `mismatch`。旧历史缺失的字段保持未知。宿主报告也不能代替对实际网关支持情况的核验。
+
+#### 复测档位与会话恢复
+
+先构建发布模式的命令行程序。以下示例使用 Codex，将 `codex` 换成 `dsh`、`pi` 或 `agy` 即可验证其他已安装的客户端。测试使用临时身份、独立登录和本机回环服务，无需真实模型凭据。
+
+```bash
+cargo build --locked --release --bins
+python3 -B tests/e2e/harness_profiles.py codex --effort
+python3 -B tests/e2e/harness_profiles.py codex --effort --legacy
+python3 -B tests/e2e/harness_profiles.py codex --effort --roles
+python3 -B tests/e2e/harness_profiles.py codex --effort --meeting
+MPA_TEST_HOST=codex cargo test --locked --release --test host_effort real_subagent_effort -- --ignored --nocapture
+```
+
+工单测试对照 `claim.requested_effort`、会话回报、回环请求和 `whoami` 身份，默认并发使用两个来源。首个工单等待模型回复时，把席位从低档切到高档，检查首个工单保留原登录和低档，下一单再改用新登录和高档。`--legacy` 验证单一旧登录。角色测试还会给常驻主会话和子代理分别指定 `high` 和 `low`。会议测试会实际验证可见的 Codex `apply_patch` 与 AGY 写入和命令工具受阻，再中断一次会议并检查宿主退出。
+
+最后一条命令单独验证真实子代理。两个子进程分别在独立登录中启动，宿主重启前交换默认档位，再恢复原会话并核对两轮请求。Pi 额外覆盖旧的 `model:level` 规格。AGY 的回环预算断言仅适用于测试指定的两个 Gemini 原生 ID。

@@ -41,6 +41,10 @@ impl Panel {
         }
     }
 
+    pub(super) fn supports_effort(&self) -> bool {
+        items(&self.catalog["capabilities"]).contains(&json!("runtime.effort.v1"))
+    }
+
     pub(super) fn supports_discovery(&self) -> bool {
         items(&self.catalog["capabilities"])
             .iter()
@@ -98,7 +102,11 @@ impl Panel {
                 Audience::Resident => ("captain", "resident"),
                 Audience::Work if self.selected.is_empty() => ("member", "default"),
                 Audience::Work => (
-                    if self.selected.iter().all(|id| self.board["leader"] == *id) {
+                    if self
+                        .editing_ids()
+                        .iter()
+                        .all(|id| self.board["leader"] == *id)
+                    {
                         "leader"
                     } else {
                         "member"
@@ -130,6 +138,14 @@ impl Panel {
     }
 
     pub(super) fn choose_model(&mut self, model: Option<String>) -> Option<Value> {
+        self.choose_setting(model, None)
+    }
+
+    pub(super) fn choose_setting(
+        &mut self,
+        model: Option<String>,
+        level: Option<Value>,
+    ) -> Option<Value> {
         let target = self.current();
         let h = &target["harness"];
         let source = &target["source_ref"];
@@ -140,13 +156,47 @@ impl Panel {
             self.message = tr("Login or profile unavailable.", "来源或实例不可用。").into();
             return None;
         }
-        if source.is_null() && !self.selected.is_empty() {
-            return self.preview(json!({"harness":h,"model":model}));
+        let effort = level.unwrap_or_else(|| {
+            if target["model"] == json!(model) {
+                target["effort"].clone()
+            } else {
+                Value::Null
+            }
+        });
+        // Reselecting a pinned model at its existing level must keep its
+        // exact revision even if its login is the native host account.
+        if !self.selected.is_empty()
+            && target["profile_id"].is_string()
+            && target["revision"].is_number()
+            && target["model"] == json!(model)
+            && target["effort"] == effort
+        {
+            return self
+                .preview(json!({"profile_id":target["profile_id"],"revision":target["revision"]}));
+        }
+        if source.is_null()
+            && !self.selected.is_empty()
+            && self.joining.as_ref().is_none_or(|t| t["pinned"] != true)
+        {
+            let mut choice = json!({"harness":h,"model":model});
+            if self.supports_effort() {
+                choice["effort"] = effort;
+                // An unbound target is chosen only through an explicit
+                // switch of login. Pin that intent in the review digest.
+                if self.editing_ids().iter().any(|id| {
+                    self.board["preferences"][id][text(h)]["source_ref"].is_object()
+                        || self.board["seats"][id]["source_ref"].is_object()
+                }) {
+                    choice["host_login"] = json!(true);
+                }
+            }
+            return self.preview(choice);
         }
         let matches = |profile: &&Value| {
             profile["harness"] == *h
                 && profile["source_ref"] == *source
                 && profile["model"] == json!(model)
+                && profile["effort"] == effort
                 && profile["disabled"] != true
         };
         let profiles = items(&self.catalog["profiles"]);
@@ -156,7 +206,9 @@ impl Panel {
             .filter(|(_, p)| matches(p))
             .min_by_key(|(_, p)| p["profile_id"] != target["profile_id"])
         {
-            self.index = index;
+            if !self.layered() {
+                self.index = index;
+            }
             if self.selected.is_empty() {
                 self.message = tr(
                     "Matching profile selected. Choose the default scope.",
@@ -176,9 +228,21 @@ impl Panel {
                 return None;
             }
         };
-        let name = model.as_deref().unwrap_or("host-default");
+        let name = model
+            .as_deref()
+            .filter(|s| s.len() <= 160)
+            .unwrap_or_else(|| {
+                if model.is_some() {
+                    id.as_str()
+                } else {
+                    "host-default"
+                }
+            });
         let mut request =
             json!({"action":"create","profile_id":id,"name":name,"harness":h,"model":model});
+        if !effort.is_null() {
+            request["effort"] = effort;
+        }
         if !source.is_null() {
             request["source_ref"] = source.clone();
         }

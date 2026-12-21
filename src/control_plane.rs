@@ -1259,10 +1259,16 @@ impl ControlPlaneHandle {
                 sub_model,
             })
             .await?;
-        self.finish_switch(agent_id, val).await
+        self.finish_switch(agent_id, val, &mut Default::default())
+            .await
     }
 
-    async fn finish_switch(&self, agent_id: &str, val: Value) -> Result<AgentRecord, ControlError> {
+    async fn finish_switch(
+        &self,
+        agent_id: &str,
+        val: Value,
+        observation: &mut crate::orchestrator::ResidentObservation,
+    ) -> Result<AgentRecord, ControlError> {
         let was_degraded_or_failed = val["was_degraded_or_failed"].as_bool().unwrap_or(false);
         let agent_val = if val.get("agent").is_some() {
             val["agent"].clone()
@@ -1276,12 +1282,13 @@ impl ControlPlaneHandle {
                 if let Err(err) = self
                     .orchestrator
                     .hooks()
-                    .on_agent_switched_with_recovery(
+                    .on_agent_switched_with_observation(
                         agent_id,
                         kind,
                         agent.model.as_deref(),
                         agent.sub_model.as_deref(),
                         was_degraded_or_failed,
+                        observation,
                     )
                     .await
                 {
@@ -1526,8 +1533,29 @@ impl ControlPlaneHandle {
         grant_git_once: Option<(String, Option<String>)>,
         grant_git_branch: Option<(String, String)>,
     ) -> Result<Value, ControlError> {
+        self.answer_question_at(
+            project_name,
+            question_id,
+            answer_text,
+            grant_git_once,
+            grant_git_branch,
+            None,
+        )
+        .await
+    }
+
+    pub(crate) async fn answer_question_at(
+        &self,
+        project_name: &str,
+        question_id: &str,
+        answer_text: &str,
+        grant_git_once: Option<(String, Option<String>)>,
+        grant_git_branch: Option<(String, String)>,
+        expected_instance: Option<&str>,
+    ) -> Result<Value, ControlError> {
         self.send_control(ControlCommand::AnswerQuestion {
             project_name: project_name.to_owned(),
+            expected_instance: expected_instance.map(str::to_owned),
             question_id: question_id.to_owned(),
             answer_text: answer_text.to_owned(),
             grant_git_once,

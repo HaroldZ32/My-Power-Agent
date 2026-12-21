@@ -3,6 +3,8 @@
 use super::*;
 use agent_channel::tui::model_picker::{MenuEvent, ModelMenu, OptionRow};
 use tokio::task::JoinSet;
+mod levels;
+use levels::Levels;
 
 pub(super) struct Picker {
     menu: ModelMenu,
@@ -10,6 +12,12 @@ pub(super) struct Picker {
     tasks: JoinSet<Result<Value>>,
     rows: Vec<OptionRow>,
     choices: Vec<String>,
+    records: Vec<Value>,
+    explicit: bool,
+    assigned_level: Value,
+    levels: Option<Levels>,
+    assigned: Option<String>,
+    target: String,
     status: String,
 }
 
@@ -31,6 +39,12 @@ impl Picker {
             tasks: JoinSet::new(),
             rows: vec![],
             choices: vec![],
+            records: vec![],
+            explicit: false,
+            assigned_level: Value::Null,
+            levels: None,
+            assigned: None,
+            target: String::new(),
             status: tr("Loading… Esc Back", "加载中… Esc 返回").into(),
         }
     }
@@ -43,9 +57,16 @@ impl Picker {
             }
         };
         let r = &self.request;
-        if ["source_ref", "instance", "role", "scene", "harness"]
-            .iter()
-            .any(|k| v[*k] != r[*k])
+        if [
+            "source_ref",
+            "instance",
+            "role",
+            "scene",
+            "harness",
+            "selection",
+        ]
+        .iter()
+        .any(|k| v[*k] != r[*k])
             || items(&v["models"]).iter().any(|row| {
                 row["source_ref"] != r["source_ref"]
                     || row["harness"] != r["harness"]
@@ -66,30 +87,97 @@ impl Picker {
             text(&v["reason"])
         );
         if matches!(text(&v["scope"]), "complete" | "partial" | "current_only") {
+            let mut variants = BTreeSet::new();
+            let focus = r["selection"].as_str();
+            let exact_focus = focus
+                .is_some_and(|id| items(&v["models"]).iter().any(|row| row["selection"] == id));
             for m in items(&v["models"]) {
+                let cap = &m["effort"];
+                let is_family = self.explicit && cap["kind"] == "variant";
+                if self.explicit
+                    && focus.is_some_and(|id| {
+                        m["selection"] == id
+                            || !exact_focus
+                                && r["harness"] == "pi"
+                                && id.rsplit_once(':').is_some_and(|(base, level)| {
+                                    m["selection"] == base
+                                        && items(&cap["levels"]).contains(&json!(level))
+                                })
+                    })
+                {
+                    self.levels = Some(Levels::from_row(
+                        m,
+                        self.assigned.as_deref(),
+                        &self.assigned_level,
+                    ));
+                }
+                if is_family && !variants.insert(json!([m["provider"], cap["base"]]).to_string()) {
+                    continue;
+                }
                 let selection = text(&m["selection"]);
                 self.rows.push(OptionRow {
                     key: json!([r["harness"], r["source_ref"], m["provider"], selection])
                         .to_string(),
-                    label: m["display_name"].as_str().unwrap_or(selection).to_owned(),
+                    label: if is_family {
+                        text(&cap["base"])
+                    } else {
+                        m["display_name"].as_str().unwrap_or(selection)
+                    }
+                    .to_owned(),
                     detail: selection.to_owned(),
                     provider: text(&m["provider"]).to_owned(),
-                    current: m["current"] == true,
+                    current: self
+                        .assigned
+                        .as_deref()
+                        .map_or(m["current"] == true, |assigned| {
+                            assigned == selection
+                                || is_family
+                                    && (cap["default_selection"] == assigned
+                                        || cap["variants"].as_object().is_some_and(|vars| {
+                                            vars.values().any(|id| id == assigned)
+                                        }))
+                        }),
                     recent: m["verified_ms"].as_i64().map(|v| v.to_string()),
                     compatible: Some(true),
                 });
                 self.choices.push(selection.to_owned());
+                self.records.push(m.clone());
+            }
+            if focus.is_some() && self.levels.is_none() {
+                self.rows.clear();
+                self.choices.clear();
+                self.records.clear();
+                self.status = tr(
+                    "Current model missing. F5 to refresh, Esc to reselect.",
+                    "找不到当前型号，F5 刷新或 Esc 返回重选。",
+                )
+                .into();
             }
         }
     }
     pub(super) fn draw(&self, f: &mut Frame, catalog: &Value) {
         let req = &self.request;
         let source = format!(
-            "{} {} · {}",
+            "{}{} {} · {}",
+            self.target,
             text(&req["harness"]),
             text(&req["role"]),
             describe_source(catalog, &req["source_ref"])
         );
+        if let Some(levels) = &self.levels {
+            levels.menu.draw(
+                f,
+                &levels.rows,
+                &format!(
+                    "{} · {} · {source}",
+                    tr("Effort", "推理强度"),
+                    levels.selected
+                ),
+                &levels.status,
+                language::CHINESE.load(std::sync::atomic::Ordering::Relaxed),
+            );
+            return;
+        }
         self.menu.draw(
             f,
             &self.rows,
@@ -99,7 +187,11 @@ impl Picker {
         );
     }
     pub(super) fn paste(&mut self, value: &str) {
-        self.menu.paste(value);
+        if let Some(l) = &mut self.levels {
+            l.menu.paste(value);
+        } else {
+            self.menu.paste(value);
+        }
     }
 }
 
@@ -111,6 +203,42 @@ impl Panel {
     pub(super) fn start(&mut self, client: &AdminClient, request: Value) {
         let menu = self.picker.take().map(|p| p.menu).unwrap_or_default();
         let mut picker = Picker::new(request.clone(), menu);
+        picker.explicit = self.supports_effort();
+        let ids = self.editing_ids();
+        if self.layered() || self.audience == Audience::Service {
+            let target = self.current();
+            if let Some(first) = ids.first() {
+                let seat = &self.board["seats"][first];
+                let sub = request["role"] == "subagent";
+                let chosen = |id: &str| {
+                    if sub {
+                        self.board["sub_models"][id].as_str()
+                    } else {
+                        self.board["seats"][id]["model"].as_str()
+                    }
+                };
+                if binding(seat) == binding(&target)
+                    && ids.iter().all(|k| chosen(k) == chosen(first))
+                {
+                    picker.assigned = chosen(first).map(str::to_owned);
+                    let level = |id: &str| {
+                        if sub {
+                            &self.board["sub_efforts"][id]
+                        } else {
+                            &self.board["seats"][id]["effort"]
+                        }
+                    };
+                    if ids.iter().all(|k| level(k) == level(first)) {
+                        picker.assigned_level = level(first).clone();
+                    }
+                }
+                picker.target = if ids.len() == 1 {
+                    format!("#{first} · ")
+                } else {
+                    format!("{} {} · ", ids.len(), tr("selected", "已选"))
+                };
+            }
+        }
         let client = client.clone();
         picker.tasks.spawn(async move {
             tokio::time::timeout(Duration::from_secs(25), client.models(request))
@@ -134,6 +262,7 @@ impl Panel {
         true
     }
     pub(super) fn sub_choice(&mut self, value: Option<String>) {
+        self.sub_effort = None;
         self.clear_sub = value.is_none();
         self.sub_model = value.map(|id| (binding(&self.current()), id));
         self.message = tr(
@@ -162,32 +291,57 @@ impl Panel {
         let Some(p) = self.picker.as_mut() else {
             return self.key(key.code);
         };
-        let event = p.menu.key(key, &p.rows);
-        if event == MenuEvent::Stay {
+        let sub = p.request["role"] == "subagent";
+        if let Some(levels) = &mut p.levels {
+            match levels.menu.key(key, &levels.rows) {
+                MenuEvent::Pick(i) => {
+                    let (model, effort) = levels.choices.get(i)?.clone();
+                    self.picker = None;
+                    return self.apply_selection(model, sub, Some(effort));
+                }
+                MenuEvent::Refresh => {
+                    let mut r = p.request.clone();
+                    r["selection"] = json!(levels.selected);
+                    r["refresh"] = json!(true);
+                    return Some(r);
+                }
+                MenuEvent::Cancel if p.request["selection"].is_string() => self.picker = None,
+                MenuEvent::Cancel => p.levels = None,
+                _ => {}
+            }
             return None;
         }
-        if event == MenuEvent::Refresh {
-            let mut r = p.request.clone();
-            r["refresh"] = json!(true);
-            return Some(r);
-        }
-        let p = self.picker.take()?;
-        let sub = p.request["role"] == "subagent";
-        match event {
+        match p.menu.key(key, &p.rows) {
+            MenuEvent::Stay => {}
+            MenuEvent::Refresh => {
+                let mut r = p.request.clone();
+                r["refresh"] = json!(true);
+                return Some(r);
+            }
             MenuEvent::Pick(i) => {
                 let selected = p.choices.get(i)?.clone();
-                if let Some(f) = &mut self.form {
-                    f.fields[3] = Editor::default();
-                    f.fields[3].insert(&selected);
-                    f.index = 3;
-                    f.picked = true;
-                } else if sub {
-                    self.sub_choice(Some(selected));
-                } else {
-                    return self.choose_model(Some(selected));
+                let row = p.records.get(i)?;
+                if p.explicit {
+                    if matches!(text(&row["effort"]["kind"]), "parameter" | "variant") {
+                        p.levels = Some(Levels::from_row(
+                            row,
+                            p.assigned.as_deref(),
+                            &p.assigned_level,
+                        ));
+                        return None;
+                    }
+                    if p.request["harness"] == "dsh" && row["effort"]["kind"] != "unsupported" {
+                        let mut r = p.request.clone();
+                        r["selection"] = json!(selected);
+                        r["refresh"] = json!(true);
+                        return Some(r);
+                    }
                 }
+                self.picker = None;
+                return self.apply_selection(selected, sub, None);
             }
-            MenuEvent::Manual => {
+            MenuEvent::Manual if p.request["selection"].is_null() => {
+                self.picker = None;
                 if let Some(f) = &mut self.form {
                     f.index = 3;
                 } else {
@@ -195,9 +349,36 @@ impl Panel {
                     self.manual = Some(Editor::default());
                 }
             }
-            _ => {}
+            MenuEvent::Manual => {}
+            MenuEvent::Cancel => self.picker = None,
         }
         None
+    }
+
+    fn apply_selection(
+        &mut self,
+        selected: String,
+        sub: bool,
+        effort: Option<Value>,
+    ) -> Option<Value> {
+        if let Some(f) = &mut self.form {
+            f.fields[3] = Editor::default();
+            f.fields[3].insert(&selected);
+            f.index = 3;
+            f.picked = true;
+            if let Some(level) = effort {
+                f.level = Some((selected, level));
+            } else if f.level.as_ref().is_some_and(|(old, _)| old != &selected) {
+                f.level = None;
+            }
+            None
+        } else if sub {
+            self.sub_choice(Some(selected));
+            self.sub_effort = effort;
+            self.review_sub()
+        } else {
+            self.choose_setting(Some(selected), effort)
+        }
     }
 }
 

@@ -442,6 +442,15 @@ pub(super) fn proposal(p: &Value) -> String {
             text(&row["unavailable"])
         );
     }
+    if let Some(summary) = v.get("summarizer") {
+        let _ = writeln!(
+            out,
+            "{} · #{} · {}",
+            tr("Possible secretary summary", "可能调用秘书归纳"),
+            text(&summary["agent"]),
+            crate::console::models::display(&summary["runtime"])
+        );
+    }
     let _ = writeln!(
         out,
         "\n{}\n{v:#}",
@@ -524,7 +533,8 @@ impl App {
                 .iter()
                 .find(|v| v["id"] == row.id)
             {
-                let status = crate::console::conversation::cards::progress(v);
+                let status =
+                    crate::console::conversation::cards::board_progress(&self.data["board"], v);
                 row.detail = format!("{status}\n\n{}", row.detail);
                 row.subtitle = status.lines().next().unwrap_or_default().into();
             }

@@ -1,13 +1,20 @@
 //! Full-screen human console. Selection and edits refer to one immutable inbox
 //! snapshot until the user refreshes or completes an action.
+mod answers;
+mod appearance;
 mod composer;
 mod conversation;
 mod grants;
 mod intake;
 mod models;
+mod navigation;
+mod people;
 mod promotion;
+mod proposals;
 mod staffing;
+mod understanding;
 mod view;
+mod work;
 use conversation::{Action, Room};
 
 use super::*;
@@ -31,11 +38,17 @@ enum Tab {
     Inbox,
     Team,
     Conversation,
+    Work,
+    People,
     Settings,
 }
 
 #[derive(Clone, Copy, PartialEq)]
 enum Op {
+    WorkQuestion,
+    OpenLink(usize),
+    Work,
+    People,
     Talk(Action),
     GoalGrant,
     Staffing,
@@ -44,6 +57,10 @@ enum Op {
     Intake,
     Drafts,
     Preview,
+    Proposal,
+    ApplyProposal,
+    Interpret(bool),
+    Local,
     Add,
     Open(usize),
     Practice,
@@ -51,6 +68,7 @@ enum Op {
     SampleReturn,
     Help,
     Memory,
+    Theme,
     Models,
     Refresh,
     Join(HarnessKind),
@@ -58,6 +76,8 @@ enum Op {
     Start,
     Stop,
     Answer,
+    ApproveOrder,
+    ReleaseOrder,
     Accept,
     Promote,
     Rework,
@@ -73,6 +93,9 @@ enum Op {
 impl Op {
     fn label(self) -> &'static str {
         match self {
+            Self::Work => tr("Work", "工作看板"),
+            Self::WorkQuestion | Self::OpenLink(_) => tr("Related work", "关联工作"),
+            Self::People => tr("People", "人员"),
             Self::Talk(action) => action.label(),
             Self::GoalGrant => tr("Run one goal", "单目标执行"),
             Self::Delegations => tr("Staffing delegation", "补员委托"),
@@ -80,6 +103,17 @@ impl Op {
             Self::Staffing => tr("Project team", "项目组队"),
             Self::Intake => tr("Review a local project", "接入本机项目"),
             Self::Drafts => tr("Resume intake", "续办项目"),
+            Self::Proposal => tr("Local proposal", "本机拟办"),
+            Self::Local => tr(
+                "Keep local · revoke permission",
+                "仅本机处理 · 撤销会话授权",
+            ),
+            Self::Interpret(false) => tr("Secretary model · once", "秘书模型 · 仅本次"),
+            Self::Interpret(true) => tr(
+                "Allow here this session · 15 min",
+                "本工程本次会话允许 · 15 分钟",
+            ),
+            Self::ApplyProposal => tr("Review this step", "核对本步"),
             Self::Preview => tr("Review action", "核对操作"),
             Self::Refresh => tr("Refresh", "刷新"),
             Self::Add => tr("Add project", "添加项目"),
@@ -90,12 +124,15 @@ impl Op {
             Self::SampleReturn | Self::Rework => tr("Request changes", "退回修改"),
             Self::Help => tr("Your role · Agent 0", "我的角色 · 0 号"),
             Self::Models => tr("Team models", "模型与团队"),
+            Self::Theme => tr("Theme", "主题"),
             Self::Memory => tr("Memory settings", "记忆设置"),
             Self::Join(tool) => tool.as_str(),
             Self::New => tr("New task", "添加任务"),
             Self::Start => tr("Enable auto-run", "开启自动执行"),
             Self::Stop => tr("Stop auto-run", "停止自动执行"),
             Self::Answer => tr("Answer task", "答复任务"),
+            Self::ApproveOrder => tr("Approve task", "批准工单"),
+            Self::ReleaseOrder => tr("Release hold", "解除暂停"),
             Self::Retry => tr("Retry task", "重试任务"),
             Self::Reply => tr("Reply to leader", "回复负责人"),
             Self::Approve => tr("Approve proposal", "批准提案"),
@@ -130,7 +167,7 @@ impl Op {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Editor {
     text: String,
     // Byte offset, always on a UTF-8 character boundary.
@@ -206,6 +243,10 @@ impl Row {
 
 #[derive(Default)]
 struct App {
+    appearance: appearance::Appearance,
+    nav: navigation::Navigation,
+    people: people::Panel,
+    work: work::Panel,
     room: Room,
     conference: Option<conversation::Conference>,
     composer: composer::Composer,
@@ -221,6 +262,7 @@ struct App {
     tab: Tab,
     selected: usize,
     scroll: u16,
+    detail_step: u16,
     popup_scroll: u16,
     rows: Vec<Row>,
     dialog: Option<Dialog>,
@@ -239,25 +281,13 @@ impl App {
         self.rows = match self.tab {
             Tab::Conversation if self.conference.is_some() => self.meeting_rows(),
             Tab::Conversation => self.conversation_rows(),
+            Tab::Work => self.work_rows(),
+            Tab::People => self.people_rows(),
             Tab::Settings => self.settings_rows(),
             other => self.legacy_rows(other),
         };
         self.selected = self.selected.min(self.rows.len().saturating_sub(1));
         self.scroll = 0;
-    }
-
-    fn switch(&mut self, tab: Tab) {
-        if self.tab == Tab::Conversation {
-            self.composer.position = (self.selected, self.scroll);
-        }
-        self.tab = tab;
-        self.selected = 0;
-        self.reset();
-        if self.tab == Tab::Conversation {
-            let (i, y) = self.composer.position;
-            self.selected = i.min(self.rows.len().saturating_sub(1));
-            self.scroll = y;
-        }
     }
 
     fn home(&mut self) {
@@ -269,6 +299,11 @@ impl App {
     async fn get_inbox(&self, client: &AdminClient, name: &str, more: bool) -> Result<Value> {
         let mut request = json!({"action":"inbox","project":name});
         if more {
+            let uid = text(&self.data["board"]["instance"]);
+            if name != self.project || uid.is_empty() {
+                return Err(tr("Project changed. Reload.", "项目已变化，请重新加载。").into());
+            }
+            request["expected_instance"] = json!(uid);
             for (key, id, cursor) in [
                 ("entries", "seq", "after_entry"),
                 ("reports", "id", "after_report"),
@@ -290,6 +325,10 @@ impl App {
         data["has_more"] =
             json!(items(&data["entries"]).len() == 50 || items(&data["reports"]).len() == 50);
         if more {
+            // An older daemon may ignore expected_instance.
+            if data["board"]["instance"] != self.data["board"]["instance"] {
+                return Err(tr("Project changed. Reload.", "项目已变化，请重新加载。").into());
+            }
             for key in ["entries", "reports"] {
                 let mut records = items(&self.data[key]).to_vec();
                 records.extend_from_slice(items(&data[key]));
@@ -300,7 +339,7 @@ impl App {
     }
 
     async fn load_project(&mut self, client: &AdminClient, name: String, more: bool) -> Result<()> {
-        if self.two_pages() {
+        if self.modern() {
             return self.load_room(client, name, more).await;
         }
         let initial = self.project != name;
@@ -325,7 +364,20 @@ impl App {
 
     async fn refresh(&mut self) -> Result<()> {
         let client = options()?.connect_client().await?;
-        if self.tab == Tab::Home {
+        if self.tab == Tab::Conversation && self.nav.focus.is_object() {
+            let topic = self.data["local_answer"]["topic"]
+                .as_str()
+                .unwrap_or("progress");
+            let mut q = self.nav.focus.clone();
+            q["action"] = json!("work.answer");
+            q["topic"] = json!(topic);
+            return self.query_work(&client, &q.to_string()).await;
+        }
+        if self.tab == Tab::Work {
+            self.visit(&client, Op::Work, "").await
+        } else if self.tab == Tab::People {
+            self.visit(&client, Op::People, "").await
+        } else if self.tab == Tab::Home {
             self.projects = client.list_projects().await?;
             self.reset();
             Ok(())
@@ -341,6 +393,12 @@ impl App {
             Op::Talk(Action::Meeting(m)) if m.read_only() && m.prompt().is_none() => {
                 return Some((op, String::new()))
             }
+            Op::OpenLink(i) => return self.follow_link(i),
+            Op::Local => self.local_only(),
+            Op::Interpret(session) => {
+                self.dialog = Some(Dialog::Confirm(op, self.consent_text(session)))
+            }
+            Op::Theme => self.appearance.open(),
             Op::Intake => return self.start_intake(""),
             Op::Drafts => return self.resume_intake(),
             Op::Talk(Action::DefaultModel(role))
@@ -369,6 +427,11 @@ impl App {
                     self.dialog = Some(Dialog::Notice(format!("{source:#}")));
                 }
             }
+            Op::Talk(Action::Jump(
+                section @ (conversation::Section::Team
+                | conversation::Section::Orders
+                | conversation::Section::Meetings),
+            )) if self.capability("work.overview.v1") => return self.work_shortcut(section),
             Op::Talk(Action::Jump(conversation::Section::Meetings)) => {
                 return Some((
                     Op::Talk(Action::Meeting(conversation::Meet::Center)),
@@ -404,9 +467,13 @@ impl App {
                 self.reset();
             }
             Op::Help => self.scroll = 0,
-            Op::Open(_) | Op::More | Op::Memory | Op::Models | Op::Refresh => {
-                return Some((op, String::new()))
-            }
+            Op::Work
+            | Op::People
+            | Op::Open(_)
+            | Op::More
+            | Op::Memory
+            | Op::Models
+            | Op::Refresh => return Some((op, String::new())),
             _ if op.prompt().is_some() => self.dialog = Some(Dialog::Write(op, Editor::default())),
             _ => self.dialog = Some(Dialog::Confirm(op, String::new())),
         }
@@ -420,6 +487,13 @@ impl App {
             return None;
         }
         self.notice.clear();
+        if self.appearance.showing() {
+            self.appearance.key(key.code);
+            if !self.appearance.showing() && self.tab == self::Tab::Settings {
+                self.reset();
+            }
+            return None;
+        }
         if self.grant.is_some() {
             return self.grant_key(key.code);
         }
@@ -428,6 +502,9 @@ impl App {
             if action["action"] == "close" {
                 self.models = None;
                 if let Some(panel) = self.staffing.as_mut() {
+                    if panel.selecting_member() {
+                        return None;
+                    }
                     return panel.suggest();
                 }
                 return Some((Op::Refresh, String::new()));
@@ -444,6 +521,7 @@ impl App {
             return self.menu_key(key.code);
         }
         if self.dialog.is_none() {
+            self.nav.picker = Editor::default();
             self.popup_scroll = 0;
         }
         if let Some(mut dialog) = self.dialog.take() {
@@ -460,13 +538,31 @@ impl App {
                     self.popup_scroll = self.popup_scroll.saturating_sub(3)
                 }
                 (Dialog::Pick(_, i), Up | Left) => *i = i.saturating_sub(1),
-                (Dialog::Pick(ops, i), Down | Right | Tab) => *i = (*i + 1) % ops.len(),
-                (Dialog::Pick(ops, i), Enter) => return self.begin(ops[*i]),
+                (Dialog::Pick(ops, i), Down | Right | Tab) => {
+                    *i = (*i + 1) % self.choices(ops).len().max(1)
+                }
+                (Dialog::Pick(_, i), code @ (Char(_) | Backspace | Delete)) => {
+                    self.nav.picker.edit(code);
+                    *i = 0;
+                }
+                (Dialog::Pick(ops, i), Enter) => {
+                    if let Some(&op) = self.choices(ops).get(*i) {
+                        self.nav.picker = Editor::default();
+                        return self.begin(op);
+                    }
+                }
                 (Dialog::Write(op, editor), Enter) if !editor.text.trim().is_empty() => {
                     let value = editor.text.trim().to_owned();
                     if *op == Op::Talk(Action::Write) && intake::explicit(&value) {
                         self.composer.draft.editor = std::mem::take(editor);
                         return self.start_intake(&value);
+                    }
+                    if *op == Op::Talk(Action::Write)
+                        && !self.project.is_empty()
+                        && self.proposal_route(&value)
+                    {
+                        self.composer.draft.editor = std::mem::take(editor);
+                        return self.start_proposal(value);
                     }
                     if *op == Op::Talk(Action::Write)
                         && (staffing::leader_hint(&value).is_some()
@@ -483,7 +579,7 @@ impl App {
                         self.composer.draft.editor = std::mem::take(editor);
                         return self.open_import_goal(&value);
                     }
-                    if *op == Op::Talk(Action::Write) && self.data["cards_supported"] == true {
+                    if *op == Op::Talk(Action::Write) {
                         self.composer.draft.editor = std::mem::take(editor);
                         return Some((Op::Preview, value));
                     }
@@ -492,7 +588,14 @@ impl App {
                         _ => {
                             matches!(
                                 op,
-                                Op::Ask | Op::Send | Op::Reply | Op::Accept | Op::Promote | Op::Add
+                                Op::Ask
+                                    | Op::Send
+                                    | Op::Reply
+                                    | Op::Accept
+                                    | Op::Promote
+                                    | Op::Add
+                                    | Op::Answer
+                                    | Op::Rework
                             ) || self.data["board"]["automatic"] == true
                         }
                     };
@@ -525,28 +628,57 @@ impl App {
         if self.conference.is_some() {
             return self.conference_key(key.code);
         }
+        if self.tab == self::Tab::Conversation && key.code == Esc {
+            if let Some(origin) = self.nav.origin.take() {
+                let theme = self.appearance.saved;
+                *self = *origin;
+                self.appearance.saved = theme;
+                return Some((Op::Refresh, String::new()));
+            }
+        }
+        if self.tab == self::Tab::Conversation && self.nav.focus.is_object() {
+            return self.focused_key(key);
+        }
+        if self.tab == self::Tab::People && self.people_editing() {
+            return self.people_key(key);
+        }
+        if self.tab == self::Tab::Work && self.work_editing() {
+            return self.work_key(key);
+        }
         if self.editing() && !matches!(key.code, Tab | BackTab) {
             return self.compose_key(key);
         }
+        if self.modern() && matches!(key.code, Tab | BackTab) {
+            return self.next_page(key.code == BackTab);
+        }
+        if matches!(self.tab, self::Tab::Work | self::Tab::People) {
+            match key.code {
+                Esc => {
+                    self.back_page();
+                    return Some((Op::Refresh, String::new()));
+                }
+                Char('q' | 'Q' | 'l' | 'L' | 'r' | 'R')
+                | Home
+                | End
+                | Up
+                | Down
+                | PageUp
+                | PageDown => (),
+                _ if self.tab == self::Tab::Work => return self.work_key(key),
+                _ => return self.people_key(key),
+            }
+        }
         match key.code {
             Char('q' | 'Q') => self.quit = true,
-            Char('p' | 'P') if self.two_pages() => self.choose_project(),
+            Char('?') if self.modern() => self.page_help(),
+            Char('p' | 'P') if self.modern() => self.choose_project(),
             Char('/') if self.tab == self::Tab::Conversation => self.browse(),
             Char('i' | 'I') if self.tab == self::Tab::Conversation => {
                 self.composer.browsing = false
             }
             Esc if self.tab == self::Tab::Settings => self.switch(self::Tab::Conversation),
             Esc if self.tab == self::Tab::Conversation => self.composer.browsing = false,
-            Tab | BackTab | Right | Left if self.two_pages() => {
-                self.switch(if self.tab == self::Tab::Settings {
-                    self::Tab::Conversation
-                } else {
-                    self::Tab::Settings
-                });
-                if self.tab == self::Tab::Settings && self.room.status.is_null() {
-                    return Some((Op::Refresh, String::new()));
-                }
-            }
+            Right | Left if self.modern() => return self.next_page(key.code == Left),
             Esc if self.tab != self::Tab::Home => self.home(),
             Char('l' | 'L') => {
                 language::toggle();
@@ -576,8 +708,8 @@ impl App {
                 };
                 self.scroll = 0;
             }
-            PageDown => self.scroll = self.scroll.saturating_add(5),
-            PageUp => self.scroll = self.scroll.saturating_sub(5),
+            PageDown => self.scroll = self.scroll.saturating_add(self.detail_step.max(1)),
+            PageUp => self.scroll = self.scroll.saturating_sub(self.detail_step.max(1)),
             Enter => {
                 let row = self.rows.get(self.selected)?;
                 match row.ops.as_slice() {
@@ -599,7 +731,7 @@ impl App {
     ) -> Result<()> {
         if op == Op::Refresh {
             self.refresh().await?;
-            if self.conference.is_none() {
+            if self.conference.is_none() && self.notice.is_empty() {
                 self.notice = tr("Refreshed", "已刷新").into();
             }
             return Ok(());
@@ -611,13 +743,35 @@ impl App {
             .get(self.selected)
             .map(|r| r.id.clone())
             .unwrap_or_default();
+        if matches!(op, Op::Work | Op::People) {
+            return self
+                .visit(&client, op, &value)
+                .await
+                .map_err(answers::link_error);
+        }
         // A failed reload must never pair a newer version with stale UI data.
         let board = &mut self.data["board"].clone();
         match op {
+            Op::WorkQuestion => {
+                let raw = self.composer.draft.editor.text.trim().to_owned();
+                self.query_work(&client, &value).await?;
+                self.composer.draft.sent(Action::Write, &raw);
+                return Ok(());
+            }
             Op::GoalGrant => return self.grant_action(&client, &value).await,
             Op::Staffing => return self.staffing_action(&client, &value).await,
             Op::Intake | Op::Drafts => return self.intake_action(&client, &value).await,
             Op::Models => return self.model_action(&client, &value).await,
+            Op::Proposal | Op::ApplyProposal => {
+                return self.proposal_action(&client, op, value).await
+            }
+            Op::Interpret(session) => {
+                return self.interpret_action(&client, session, Some(&value)).await
+            }
+            Op::Local => {
+                self.local_only();
+                return Ok(());
+            }
             Op::Preview => return self.preview_message(&client, value).await,
             Op::Talk(action) => return self.talk_action(&client, action, value, terminal).await,
             Op::Open(i) => {
@@ -634,7 +788,7 @@ impl App {
             }
             Op::Join(tool) => {
                 init(&client, &name, board, tool).await?;
-                if !self.two_pages() {
+                if !self.modern() {
                     self.tab = Tab::Tasks;
                 }
                 self.selected = 0;
@@ -652,6 +806,14 @@ impl App {
                 .await?;
             }
             Op::Retry => change(&client, &name, board, &["retry", &id]).await?,
+            Op::ApproveOrder | Op::ReleaseOrder => {
+                let action = if op == Op::ApproveOrder {
+                    "approve"
+                } else {
+                    "release"
+                };
+                edit(&client, &name, board, json!({"action":action,"id":id})).await?;
+            }
             Op::Promote => {
                 let request = self.promotion_request(&value)?;
                 // edit pins the instance and work version from this same inbox.
@@ -690,12 +852,24 @@ impl App {
             }
             Op::Reply => {
                 client
-                    .answer_project_question(&name, &id, &value, None, None)
+                    .answer_project_question_at(
+                        &name,
+                        &id,
+                        &value,
+                        None,
+                        None,
+                        board["instance"].as_str(),
+                    )
                     .await?;
             }
             Op::Approve | Op::Reject => {
                 let seq = id.parse::<u64>().map_err(|e| e.to_string())?;
-                client.director(json!({"action":"decide","project":name,"seq":seq,"approve":op==Op::Approve})).await?;
+                let mut request =
+                    json!({"action":"decide","project":name,"seq":seq,"approve":op==Op::Approve});
+                if let Some(uid) = board["instance"].as_str() {
+                    request["expected_instance"] = json!(uid);
+                }
+                client.director(request).await?;
             }
             Op::Ask => {
                 let key = mint_random_hex(16).map_err(|e| e.to_string())?;
@@ -712,7 +886,7 @@ impl App {
             _ => unreachable!(),
         }
         self.load_project(&client, name, false).await?;
-        if op == Op::New && self.two_pages() {
+        if op == Op::New && self.modern() {
             self.jump(conversation::Section::Orders);
         } else if op == Op::New {
             self.selected = self.rows.len().saturating_sub(1);
@@ -764,14 +938,25 @@ async fn read_input(app: &mut App) -> io::Result<Input> {
             tokio::time::sleep(Duration::from_millis(60)).await;
         }
     }
-    let Some(stream) = app.room.stream.as_mut().filter(|_| {
-        app.dialog.is_none()
-            && app.grant.is_none()
-            && app.staffing.as_ref().is_none_or(staffing::Panel::waiting)
-            && app.intake.is_none()
-            && app.models.is_none()
-            && app.composer.menu.is_none()
-    }) else {
+    let overview = matches!(app.tab, Tab::Work | Tab::People);
+    if app.dialog.is_some()
+        || app.appearance.showing()
+        || app.grant.is_some()
+        || app.staffing.as_ref().is_some_and(|s| !s.waiting())
+        || app.intake.is_some()
+        || app.models.is_some()
+        || app.composer.menu.is_some()
+        || (app.tab == Tab::People && app.people_editing())
+        || (app.tab == Tab::Work && app.work_editing())
+    {
+        return event::read().map(Input::Terminal);
+    }
+    let source = if overview {
+        &mut app.nav.stream
+    } else {
+        &mut app.room.stream
+    };
+    let Some(stream) = source.as_mut() else {
         return event::read().map(Input::Terminal);
     };
     loop {
@@ -781,6 +966,10 @@ async fn read_input(app: &mut App) -> io::Result<Input> {
         tokio::select! {
             _=tokio::time::sleep(Duration::from_millis(70))=>{},
             next=stream.next_event()=>match next{
+                Ok(Some(e)) if overview=>{
+                    if !navigation::accept_event(&mut app.nav.seq, e.seq) {continue;}
+                    return Ok(Input::Update);
+                }
                 Ok(Some(e)) if e.kind=="delta"=>continue,
                 Ok(Some(_))=>return Ok(Input::Update),
                 _=>return Ok(Input::Disconnected),
@@ -804,7 +993,7 @@ async fn session(app: &mut App) -> io::Result<()> {
             None => read_input(app).await?,
         };
         let size = terminal.size()?;
-        let (width, height) = if app.two_pages() { (32, 12) } else { (44, 14) };
+        let (width, height) = if app.modern() { (32, 12) } else { (44, 14) };
         if (size.width < width || size.height < height)
             && matches!(next, Input::Terminal(_))
             && !matches!(next, Input::Terminal(Event::Key(k)) if k.modifiers.contains(KeyModifiers::CONTROL) && k.code == KeyCode::Char('c'))
@@ -818,12 +1007,18 @@ async fn session(app: &mut App) -> io::Result<()> {
             }
             Input::Update => Some((Op::Refresh, String::new())),
             Input::Disconnected => {
+                app.nav.stream = None;
                 app.room.stream = None;
                 if let Some(panel) = &mut app.staffing {
                     panel.failed(tr("Disconnected", "连接中断").into());
                 }
                 app.composer.disconnected = true;
-                app.notice = tr("Disconnected · R reconnect", "连接中断 · R 重连").into();
+                app.notice = if app.editing() {
+                    tr("Disconnected · Ctrl+R reconnect", "连接中断 · Ctrl+R 重连")
+                } else {
+                    tr("Disconnected · R reconnect", "连接中断 · R 重连")
+                }
+                .into();
                 None
             }
             Input::Terminal(Event::Key(k)) if k.kind != KeyEventKind::Release => app.key(k),
@@ -837,7 +1032,9 @@ async fn session(app: &mut App) -> io::Result<()> {
             if op == Op::Memory {
                 return Ok(());
             }
-            let model = matches!(op, Op::Talk(a) if a.hosted());
+            let model = matches!(op, Op::Talk(a) if a.hosted())
+                || matches!(op, Op::Interpret(_))
+                || op == Op::Preview && app.session_permission();
             app.notice = if model {
                 tr("Generating…  Esc interrupt", "正在生成…  Esc 中断")
             } else {
@@ -846,7 +1043,12 @@ async fn session(app: &mut App) -> io::Result<()> {
             .into();
             terminal.draw(|f| app.draw(f))?;
             app.notice.clear();
-            let typing = op == Op::Refresh && (app.editing() || app.conference.is_some());
+            let typing = matches!(op, Op::Work | Op::WorkQuestion)
+                || (op == Op::People && value.is_empty())
+                || (matches!(op, Op::Refresh | Op::Proposal)
+                    && (app.editing()
+                        || app.conference.is_some()
+                        || matches!(app.tab, Tab::Work | Tab::People)));
             let result = {
                 let long = model
                     || matches!(
@@ -887,6 +1089,7 @@ async fn session(app: &mut App) -> io::Result<()> {
             }) {
                 app.composer.locating = false;
                 if op == Op::Refresh {
+                    app.nav.stream = None;
                     app.room.stream = None;
                     app.composer.disconnected = true;
                 }
@@ -910,6 +1113,7 @@ async fn session(app: &mut App) -> io::Result<()> {
 
 pub(super) async fn run(legacy: bool) -> Result<()> {
     let mut app = App {
+        appearance: appearance::Appearance::load(),
         tab: if legacy { Tab::Home } else { Tab::Conversation },
         ..App::default()
     };
@@ -965,6 +1169,75 @@ mod tests {
     }
 
     #[test]
+    fn order_owner_captions_do_not_relabel_old_work_with_the_current_seat_name() {
+        let mut app = project();
+        app.data["board"]["display_names"] = json!({"42":"Leader","2":"Successor"});
+        app.data["board"]["orders"] = json!([
+            {"id":"goal","owner":"42","owner_verified":true,"state":"WAITING"},
+            {"id":"old","parent":"goal","owner":"2","owner_verified":false,"state":"LOCKED"},
+            {"id":"closed","parent":"goal","owner":"2","owner_verified":false,"state":"CANCELLED"},
+            {"id":"legacy","parent":"goal","owner":"2","state":"ACCEPTED"},
+            {"id":"reassigned","parent":"goal","owner":"2","owner_verified":true,"state":"READY"}
+        ]);
+        // Older services could also look up a progress card's name by number alone.
+        app.data["progress"] = json!({"cards":[
+            {"id":"legacy","owner":"2","display_name":"Successor","phase":"accepted"}
+        ]});
+        for tab in [Tab::Tasks, Tab::Conversation] {
+            app.switch(tab);
+            let detail = |id: &str| &app.rows.iter().find(|r| r.id == id).unwrap().detail;
+            for id in ["old", "closed", "legacy"] {
+                let row = detail(id);
+                assert!(
+                    row.contains("#2") && row.contains(tr("Identity unverified", "身份未核实")),
+                    "{row}"
+                );
+                assert!(!row.contains("Successor"), "{row}");
+            }
+            assert!(detail("goal").contains("Leader #42"));
+            assert!(detail("reassigned").contains("Successor #2"));
+        }
+    }
+
+    #[tokio::test]
+    async fn more_requires_the_original_instance_even_if_the_server_ignores_it() {
+        use axum::{routing::post, Json, Router};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("inbox.sock");
+        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        let router = Router::new().route(
+            "/api/v1/director",
+            post(|Json(query): Json<Value>| async move {
+                Json(json!({
+                    "board":{"version":5,"orders":[],"instance":"second"},
+                    "entries":[{"seq":12}], "reports":[{"id":20}],"query":query
+                }))
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let client = AdminClient::connect_unix(path);
+        let mut app = project();
+        app.data["board"]["instance"] = json!("first");
+        app.data["reports"] = json!([{"id":14}]);
+        assert!(app.get_inbox(&client, "demo", true).await.is_err());
+        let fresh = app.get_inbox(&client, "demo", false).await.unwrap();
+        assert_eq!(fresh["entries"], json!([{"seq":12}]));
+        assert_eq!(fresh["reports"], json!([{"id":20}]));
+        assert_eq!(fresh["query"], json!({"action":"inbox","project":"demo"}));
+        app.data["board"]["instance"] = json!("second");
+        let page = app.get_inbox(&client, "demo", true).await.unwrap();
+        assert_eq!(
+            page["query"],
+            json!({"action":"inbox","project":"demo",
+            "expected_instance":"second","after_entry":8,"after_report":14})
+        );
+        assert_eq!(page["entries"][0]["seq"], 8);
+        assert_eq!(page["entries"][1]["seq"], 12);
+        assert_eq!(page["reports"], json!([{"id":14},{"id":20}]));
+        server.abort();
+    }
+
+    #[test]
     fn review_and_inbox_use_distinct_ids_and_explicit_confirmation() {
         let mut app = project();
         press(&mut app, KeyCode::End);
@@ -1014,6 +1287,75 @@ mod tests {
     }
 
     #[test]
+    fn detail_frame_has_contrast_and_latest_reply_survives_three_goals() {
+        let mut app = project();
+        app.appearance.saved = agent_channel::theme::Theme::Dark;
+        let mut term = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        let frame = term.draw(|f| app.draw(f)).unwrap();
+        let edge = &frame.buffer[(29, 3)];
+        assert!(
+            agent_channel::theme::contrast(edge.fg, edge.bg).is_some_and(|v| v >= 3.),
+            "{edge:?}"
+        );
+        app.data["progress"] = json!({"cards":(0..3).map(|i|json!({"id":format!("WO-{i}"),"outcome":"长目标".repeat(100),"phase":"running"})).collect::<Vec<_>>()});
+        let history = "前一行内容足够长，需要自动折行。\n".repeat(120);
+        app.room.messages =
+            vec![json!({"kind":"reply","body":{"text":format!("{history}最新答复")}})];
+        app.switch(Tab::Conversation);
+        for (width, height) in [(32, 12), (80, 24), (116, 32)] {
+            let mut term = Terminal::new(TestBackend::new(width, height)).unwrap();
+            for (stream, tail) in [
+                (String::new(), "最新答复"),
+                (format!("{history}流式末行"), "流式末行"),
+                (String::new(), "最新答复"),
+            ] {
+                app.composer.live = stream;
+                let frame = term.draw(|f| app.draw(f)).unwrap();
+                let text = frame
+                    .buffer
+                    .content
+                    .iter()
+                    .map(|c| c.symbol())
+                    .collect::<String>()
+                    .replace(' ', "");
+                assert!(text.contains(tail), "{width}x{height} {text}");
+                if app.composer.live.is_empty() {
+                    assert!(!text.contains("流式末行"), "{text}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn settings_help_remains_visible_at_compact_and_full_widths() {
+        let mut app = project();
+        app.switch(Tab::Settings);
+        for width in [32, 51, 52, 75, 76, 100] {
+            let mut term = Terminal::new(TestBackend::new(width, 12)).unwrap();
+            term.draw(|f| app.draw(f)).unwrap();
+            let footer = term
+                .backend()
+                .buffer()
+                .content()
+                .rchunks(width.into())
+                .next()
+                .unwrap()
+                .iter()
+                .map(|c| c.symbol())
+                .collect::<String>();
+            assert!(footer.contains("? Help"), "{width} {footer}");
+            assert!(
+                footer.contains('L') && footer.contains('Q'),
+                "{width} {footer}"
+            );
+            press(&mut app, Char('?'));
+            assert!(matches!(app.dialog, Some(Dialog::Notice(..))));
+            press(&mut app, Esc);
+            assert!(app.dialog.is_none() && app.tab == Tab::Settings);
+        }
+    }
+
+    #[test]
     fn renders_narrow_wide_and_resized_views() {
         let mut app = project();
         for (width, height) in [(36, 10), (44, 14), (57, 18), (96, 24)] {
@@ -1055,6 +1397,10 @@ mod tests {
             && r.ops.contains(&Op::Accept)));
         press(&mut app, Esc);
         press(&mut app, Right);
+        assert!(app.tab == Tab::Work);
+        press(&mut app, KeyCode::Tab);
+        assert!(app.tab == Tab::People);
+        press(&mut app, KeyCode::Tab);
         assert!(app.tab == Tab::Settings);
         assert!(app.rows.iter().any(|r| r.ops.contains(&Op::Memory)));
         press(&mut app, Right);

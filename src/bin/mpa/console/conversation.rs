@@ -265,8 +265,11 @@ fn short(value: &str) -> String {
 }
 
 impl App {
-    pub(super) fn two_pages(&self) -> bool {
-        matches!(self.tab, Tab::Conversation | Tab::Settings)
+    pub(super) fn modern(&self) -> bool {
+        matches!(
+            self.tab,
+            Tab::Conversation | Tab::Work | Tab::People | Tab::Settings
+        )
     }
 
     pub(super) fn choose_project(&mut self) {
@@ -282,6 +285,13 @@ impl App {
     }
 
     pub(super) fn pick_label(&self, op: Op) -> String {
+        if let Op::OpenLink(i) = op {
+            return self
+                .answer_links()
+                .get(i)
+                .map(|v| v.title.clone())
+                .unwrap_or_default();
+        }
         if let Op::Talk(Action::Meeting(m)) = op {
             return self.meeting_label(m);
         }
@@ -348,10 +358,22 @@ impl App {
         }
         let mut devices = Vec::new();
         let mut data = Value::Null;
+        let reuse = same && self.data["board"]["instance"] == caps["instance"];
         if let Some(p) = project {
-            data = self.get_inbox(client, p, more && same).await?;
+            data = self.get_inbox(client, p, more && reuse).await?;
             if data["board"]["instance"] != caps["instance"] {
                 return Err(tr("Project changed. Reload.", "项目已变化，请重新加载。").into());
+            }
+            // Work can open a decision beyond the first page. Resolve it
+            // before swapping snapshots, including on an event-driven refresh.
+            if reuse && !more && self.tab == Tab::Conversation && self.composer.browsing {
+                if let Some(row) = self.rows.get(self.selected) {
+                    if row.ops.contains(&Op::Reply) {
+                        Self::focus_decision(client, p, &mut data, "question", &row.id).await?;
+                    } else if row.ops.contains(&Op::Approve) {
+                        Self::focus_decision(client, p, &mut data, "proposal", &row.id).await?;
+                    }
+                }
             }
             let d = client
                 .conversation(json!({"action":"devices","project":p,
@@ -359,7 +381,25 @@ impl App {
                 .await?;
             devices = items(&d["devices"]).to_vec();
         }
-        let reuse = same && self.data["board"]["instance"] == caps["instance"];
+        if reuse && project.is_none() && self.data["local_answer"]["reason"] == "work" {
+            data["local_answer"] = self.data["local_answer"].clone();
+        }
+        if project.is_some()
+            && items(&status["capabilities"])
+                .iter()
+                .any(|v| v == "secretary.drafts.read.v1")
+        {
+            let current = client
+                .secretary(json!({"action":"draft","step":"current","project":project,
+                "expected_instance":caps["instance"]}))
+                .await?;
+            if current.is_object() && current["instance"] == caps["instance"] {
+                data["proposal"] = current;
+            }
+            if reuse {
+                data["local_answer"] = self.data["local_answer"].clone();
+            }
+        }
         let mut cursor = if reuse { self.room.cursor } else { 0 };
         let mut continuation = Vec::new();
         let request = |action: &str| {
@@ -707,13 +747,17 @@ impl App {
             }
             _ => {
                 let mut request = self.make_request(action, &value)?;
-                if action == Write && self.data["cards_supported"] == true {
+                if action == Write {
+                    if self.data["cards_supported"] != true {
+                        return Err("missing_action_review".into());
+                    }
                     let card = self
                         .room
                         .action_card
                         .as_ref()
                         .ok_or("missing_action_review")?;
-                    if card["text"] != value
+                    if !card["review_id"].is_string()
+                        || card["text"] != value
                         || card["request_id"] != request["request_id"]
                         || card["instance"] != request["expected_instance"]
                         || card["policy_version"] != request["expected_policy_version"]

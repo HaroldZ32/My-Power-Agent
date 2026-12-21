@@ -657,3 +657,8 @@ fn interrupted_resident_switch_never_restarts_from_a_replay_or_leaves_a_preferen
         0
     );
 }
+
+#[path = "appointment_models.rs"]
+mod appointments;
+#[path = "environment_effort.rs"]
+mod effort;

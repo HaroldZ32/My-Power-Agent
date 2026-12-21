@@ -1015,6 +1015,11 @@ impl AdminClient {
             .await
     }
 
+    pub async fn subscribe_work_updates(&self) -> Result<ProjectEventStream, String> {
+        self.event_stream("/api/v1/secretary/work/events".into())
+            .await
+    }
+
     pub async fn subscribe_meeting_updates(
         &self,
         project: &str,
@@ -1153,6 +1158,26 @@ impl AdminClient {
         grant_git_once: Option<(String, Option<String>)>,
         grant_git_branch: Option<(String, String)>,
     ) -> Result<Value, String> {
+        self.answer_project_question_at(
+            name,
+            qid,
+            answer_text,
+            grant_git_once,
+            grant_git_branch,
+            None,
+        )
+        .await
+    }
+
+    pub async fn answer_project_question_at(
+        &self,
+        name: &str,
+        qid: &str,
+        answer_text: &str,
+        grant_git_once: Option<(String, Option<String>)>,
+        grant_git_branch: Option<(String, String)>,
+        expected_instance: Option<&str>,
+    ) -> Result<Value, String> {
         let path = format!(
             "/api/v1/projects/{}/questions/{}/answer",
             url_encode(name),
@@ -1160,6 +1185,9 @@ impl AdminClient {
         );
         let mut map = Map::new();
         map.insert("answer".into(), json!(answer_text));
+        if let Some(uid) = expected_instance {
+            map.insert("expected_instance".into(), json!(uid));
+        }
         if let Some((op, branch)) = grant_git_once {
             map.insert(
                 "grant_git_once".into(),

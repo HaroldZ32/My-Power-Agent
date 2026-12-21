@@ -61,9 +61,9 @@ def live(lab):
                 tty.wait("Minutes")
                 tty.type("30")
                 tty.keys("Enter", "m", "Enter")
-                review = tty.wait("Review goal grant")
-                assert "Selected goal" in review and "Max calls 5" in review and "Meetings Yes" in review
-                assert "Publish draft" in review and "Leave queued" in review
+                tty.wait("Review goal grant", also=(
+                    "Selected goal", "Max calls 5", "Meetings Yes", "Publish draft", "Leave queued",
+                ))
                 assert lab.board()["orders"][1]["state"] == "DRAFT"
                 assert not api.calls and not history(lab, uid)
                 try:

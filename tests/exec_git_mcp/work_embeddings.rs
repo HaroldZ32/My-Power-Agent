@@ -120,10 +120,152 @@ impl Fixture {
             .unwrap();
         assert_eq!(response.status().as_u16(), 403);
     }
+
+    fn step_down(&self) {
+        self.project.write(json!({"action":"leader","agent":"62"}));
+        self.project.write(json!({"action":"leave","agent":"61"}));
+    }
+
+    async fn replace_leader(&self) {
+        self.step_down();
+        self.client
+            .kill_orchestrator_agent("61", "61")
+            .await
+            .unwrap();
+        self.project.join("61");
+        self.project.write(json!({"action":"leader","agent":"61"}));
+    }
+
+    fn check_recall(&self, outcome: &str, expected: &[&str]) {
+        let p = &self.project;
+        // A leader can also see old evidence on the board. Inspect only the
+        // automatic recall in the actual first turn, including recent fillers.
+        p.assignment(&format!(
+            r#"
+    prompt=json.loads(r["params"]["input"][0]["text"])
+    assert prompt["owner"]=="61" and prompt["leader"]
+    memory=prompt["memory"]
+    assert isinstance(memory,list)
+    expected={}
+    assert len(memory)==len(expected),memory
+    assert all(any(marker in row for row in memory) for marker in expected),memory
+    return dict(action="submit",evidence="checked "+job["outcome"])
+"#,
+            json!(expected)
+        ));
+        let index = p.board()["orders"].as_array().unwrap().len();
+        p.write(
+            json!({"action":"create","scope":"checks","outcome":outcome,"acceptance":"report"}),
+        );
+        p.write(json!({"action":"automatic","on":true}));
+        let board = p.until(|b| {
+            matches!(
+                b["orders"][index]["state"].as_str(),
+                Some("SUBMITTED" | "FAILED")
+            )
+        });
+        p.write(json!({"action":"automatic","on":false}));
+        let order = &board["orders"][index];
+        assert_eq!(order["state"], "SUBMITTED", "{order}");
+        assert_eq!(order["result"], format!("checked {outcome}"));
+    }
+
+    async fn check_no_export(&mut self, old: &Value) {
+        assert_eq!(old["request"]["runs"], json!([self.run]));
+        let replay = self.client.work("snap", rebuild(old)).await;
+        assert!(replay.is_err(), "{replay:?}");
+        let fresh = self.preview().await;
+        check_skipped_capture(&fresh);
+        assert_eq!(fresh["done"], true);
+        assert!(self.requests.try_recv().is_err());
+    }
+}
+
+fn check_skipped_capture(page: &Value) {
+    assert_eq!(page["ids"], json!([]));
+    assert_eq!(page["request"]["runs"], json!([]));
+    assert_eq!(page["bytes"], 0);
+    assert_eq!(page["next_after_id"], 1);
 }
 
 fn rebuild(p: &Value) -> Value {
     json!({"action":"embedding.rebuild","preview":p})
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn work_recall_follows_a_returning_leader_but_not_a_reused_number() {
+    let f = Fixture::new(false).await;
+    f.step_down();
+    f.project
+        .write(json!({"action":"join","agent":"61","harness":"codex"}));
+    f.project.write(json!({"action":"leader","agent":"61"}));
+    f.check_recall("measure latency", &["verified privately"]);
+
+    f.replace_leader().await;
+    f.check_recall("audit navigation", &[]);
+    f.check_recall("compare colors", &["checked audit navigation"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn work_embeddings_exclude_a_previous_holder_of_the_same_number() {
+    let mut f = Fixture::new(false).await;
+    f.enable(true).await;
+    let old = f.preview().await;
+    f.replace_leader().await;
+    f.check_no_export(&old).await;
+
+    f.enable(false).await;
+    f.check_recall("audit navigation", &[]);
+    let run = f.project.board()["orders"][1]["delivery_run"].clone();
+    assert_ne!(run, f.run);
+    f.enable(true).await;
+
+    // A skipped row consumes the first page. The next page must still
+    // reach the new leader's capture in the same database.
+    assert_eq!(f.selection["limit"], 1);
+    let first = f.preview().await;
+    check_skipped_capture(&first);
+    assert_eq!(first["done"], false);
+    f.selection["after_id"] = first["next_after_id"].clone();
+    let next = f.preview().await;
+    assert_eq!(next["ids"], json!([2]));
+    assert_eq!(next["request"]["runs"], json!([run]));
+    assert_eq!(next["next_after_id"], 2);
+    assert_eq!(next["done"], true);
+    assert!(f.requests.try_recv().is_err());
+
+    let reply = f.client.work("snap", rebuild(&next)).await.unwrap();
+    assert_eq!(reply["report"]["updated"], 1);
+    assert_eq!(f.count(), 1);
+    let request = f.requests.try_recv().unwrap();
+    assert_eq!(request["input"].as_array().unwrap().len(), 1);
+    assert!(request["input"][0]
+        .as_str()
+        .unwrap()
+        .contains("checked audit navigation"));
+    assert!(!request.to_string().contains("verified privately"));
+    assert!(f.requests.try_recv().is_err());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn work_memory_requires_a_verified_run_owner_for_recall_and_export() {
+    let mut f = Fixture::new(false).await;
+    f.enable(true).await;
+    let old = f.preview().await;
+    let changed = f
+        .project
+        .db()
+        .execute(
+            "UPDATE run_environments SET claim=json_remove(claim,'$.owner_identity')
+             WHERE run=? AND json_extract(claim,'$.owner_identity') IS NOT NULL",
+            [f.run.as_str().unwrap()],
+        )
+        .unwrap();
+    assert_eq!(changed, 1);
+    f.check_no_export(&old).await;
+    f.enable(false).await;
+    f.check_recall("inspect icons", &[]);
+    f.check_recall("measure spacing", &["checked inspect icons"]);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -197,8 +339,15 @@ async fn work_embeddings_reject_changed_text_foreign_runs_and_rejoined_seats() {
     db.execute("UPDATE memories SET content=?1,session_id='fake',request_id='fake',metadata=json_set(metadata,'$.run','fake')",[text]).unwrap();
     assert!(f.client.work("snap", f.preview_request()).await.is_err());
     db.execute(
-        "UPDATE memories SET session_id=?1,request_id=?1,metadata=json_set(metadata,'$.run',?1)",
+        "UPDATE memories SET session_id=?1,request_id=?1,task_id='wrong-order',
+         metadata=json_set(metadata,'$.run',?1,'$.order','wrong-order')",
         [f.run.as_str().unwrap()],
+    )
+    .unwrap();
+    assert!(f.client.work("snap", f.preview_request()).await.is_err());
+    db.execute(
+        "UPDATE memories SET task_id=?1,metadata=json_set(metadata,'$.order',?1)",
+        [f.project.board()["orders"][0]["id"].as_str().unwrap()],
     )
     .unwrap();
     let p = f.preview().await;

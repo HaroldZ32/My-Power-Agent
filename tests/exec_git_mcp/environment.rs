@@ -1,4 +1,265 @@
 use super::*;
+use agent_channel::admin_client::AdminClient;
+
+async fn role_project() -> (TestProject, DaemonGuard, AdminClient) {
+    let p = TestProject::new();
+    let script = HOST.replace(
+        r#"if method=="thread/start":emit(id=r["id"],result={"thread":{"id":"thread"}})"#,
+        r#"if method=="model/list":
+        levels=[] if Path(__file__).with_name("reject").exists() else ["high"]
+        emit(id=r["id"],result=dict(data=[dict(model="bench",supportedReasoningEfforts=[dict(reasoningEffort=v) for v in levels])]))
+    elif method=="thread/start":
+        level="low" if Path(__file__).with_name("mismatch").exists() else "high"
+        emit(id=r["id"],result=dict(thread=dict(id="thread"),model="bench",reasoningEffort=level))"#,
+    ).replace("try: result=assignment()",r#"with Path(__file__).with_name("prompts").open("a") as f: print("prompt",file=f)
+        try: result=dict(summary="verified",operation=None)"#);
+    fs::write(p.ws.root.join("stub-bin/codex"), script).unwrap();
+    let daemon = p.start();
+    let client = AdminClient::connect_unix(p.ws.state_dir().join("admin.sock"));
+    client
+        .create_project("team", &p.source, false)
+        .await
+        .unwrap();
+    (p, daemon, client)
+}
+
+#[tokio::test]
+async fn manager_rechecks_appointment_after_handshake_before_sending_project_data() {
+    use tokio::io::AsyncWriteExt;
+
+    let (p, _daemon, c) = role_project().await;
+    let bin = p.ws.root.join("stub-bin");
+    let gate = tokio::net::UnixListener::bind(bin.join("gate")).unwrap();
+    // Hold the initialize reply until the administration request has committed.
+    let script = fs::read_to_string(bin.join("codex")).unwrap().replace(
+        r#"    method=r.get("method")"#,
+        r#"    method=r.get("method")
+    if method=="initialize":
+        import socket
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as gate:
+            gate.settimeout(10)
+            gate.connect(str(Path(__file__).with_name("gate")))
+            assert gate.recv(1)==b"1"
+    elif method=="thread/start":
+        Path(__file__).with_name("opened").touch()"#,
+    );
+    fs::write(bin.join("codex"), script).unwrap();
+    c.spawn_orchestrator_agent("91", "advisor").await.unwrap();
+    let configure = || async {
+        let status = c.secretary(json!({"action":"status"})).await.unwrap();
+        c.secretary(
+            json!({"action":"profile","role":"manager","version":status["version"],
+            "profile":{"harness":"codex","model":"bench","effort":"high"}}),
+        )
+        .await
+        .unwrap();
+    };
+    configure().await;
+    for case in [
+        "reappoint",
+        "dismiss",
+        "expire",
+        "identity",
+        "policy",
+        "current",
+    ] {
+        let manager = c.director(json!({"action":"manager"})).await.unwrap();
+        let mut appoint = json!({"action":"appoint","agent":"91","projects":["team"],
+            "epoch":manager["epoch"],"level":1,"expires_ms":4102444800000i64});
+        let term = c.director(appoint.clone()).await.unwrap();
+        let advice = c.director(json!({"action":"advise","project":"team",
+            "text":"summarize project reports","request_id":case}));
+        let during_handshake = async {
+            let (mut host, _) = tokio::time::timeout(Duration::from_secs(10), gate.accept())
+                .await
+                .expect("manager did not initialize")
+                .unwrap();
+            match case {
+                "reappoint" => {
+                    appoint["epoch"] = term["epoch"].clone();
+                    c.director(appoint).await.unwrap();
+                }
+                "dismiss" => {
+                    c.director(json!({"action":"dismiss","epoch":term["epoch"]})).await.unwrap();
+                }
+                "expire" => assert_eq!(p.db().execute(
+                    "UPDATE director_manager SET policy=json_set(policy,'$.expires_ms',1)", []
+                ).unwrap(), 1),
+                "identity" => assert_eq!(p.db().execute(
+                    "UPDATE person_profiles SET identity=lower(hex(randomblob(16))) WHERE agent='91'", []
+                ).unwrap(), 1),
+                "policy" => configure().await,
+                "current" => {}
+                _ => unreachable!(),
+            }
+            host.write_all(b"1").await.unwrap();
+        };
+        let (reply, ()) = tokio::join!(advice, during_handshake);
+        if case == "current" {
+            assert_eq!(reply.unwrap()["status"], "report");
+            assert!(bin.join("opened").exists());
+            assert_eq!(fs::read_to_string(bin.join("prompts")).unwrap(), "prompt\n");
+        } else {
+            assert!(!bin.join("prompts").exists(), "{case}: stale prompt sent");
+            assert!(!bin.join("opened").exists(), "{case}: stale session opened");
+            assert!(reply.is_err(), "{case}: {reply:?}");
+        }
+        let sessions = p.ws.state_dir().join("service-hosts/manager");
+        assert_eq!(fs::read_dir(sessions).unwrap().count(), 0, "{case}");
+    }
+}
+
+#[tokio::test]
+async fn service_effort_failure_supersedes_previous_verification_without_a_prompt() {
+    let (p, _daemon, c) = role_project().await;
+    let status = c.secretary(json!({"action":"status"})).await.unwrap();
+    c.secretary(
+        json!({"action":"profile","role":"secretary","version":status["version"],
+        "profile":{"harness":"codex","model":"bench","effort":"high"}}),
+    )
+    .await
+    .unwrap();
+    for expected in ["verified", "mismatch", "rejected"] {
+        if expected != "verified" {
+            fs::write(
+                p.ws.root.join("stub-bin").join(if expected == "rejected" {
+                    "reject"
+                } else {
+                    "mismatch"
+                }),
+                "",
+            )
+            .unwrap();
+        }
+        let reply = c
+            .director(
+                json!({"action":"ask","project":"team","text":"report","request_id":expected}),
+            )
+            .await;
+        if expected == "verified" {
+            assert_eq!(reply.unwrap()["status"], "report");
+        } else {
+            let error = reply.unwrap_err();
+            assert!(
+                error.contains("secretary_codex_host_unavailable"),
+                "{error}"
+            );
+        }
+        let state = c.models(json!({"action":"service.list"})).await.unwrap();
+        let obs = &state["runtime_observations"]["secretary"];
+        assert_eq!(obs["requested_effort"], "high");
+        assert_eq!(obs["effort_status"], expected, "{obs}");
+        if expected == "rejected" {
+            assert!(obs["sent_effort"].is_null() && obs["effort"].is_null());
+        } else {
+            assert_eq!(obs["sent_effort"], "high");
+            assert_eq!(
+                obs["effort"],
+                if expected == "verified" {
+                    "high"
+                } else {
+                    "low"
+                }
+            );
+        }
+        assert_eq!(
+            fs::read_to_string(p.ws.root.join("stub-bin/prompts")).unwrap(),
+            "prompt\n"
+        );
+    }
+}
+
+#[tokio::test]
+async fn resident_effort_failure_records_the_current_launch_without_a_prompt() {
+    let (p, _daemon, c) = role_project().await;
+    c.spawn_orchestrator_agent("91", "lead").await.unwrap();
+    p.cli(
+        MPA_AGENT_BIN,
+        &[
+            "--json",
+            "hire",
+            "--harness",
+            "codex",
+            "--id",
+            "91",
+            "--project",
+            "team",
+            "--leader",
+            "--model",
+            "bench",
+        ],
+    );
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while p.cli(MPA_AGENT_BIN, &["--json", "status", "--id", "91"])["agent"]["lifecycle_status"]
+        != "idle"
+    {
+        assert!(Instant::now() < deadline, "resident did not return to idle");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let list = json!({"action":"resident.list","project":"team"});
+    let before = c.models(list.clone()).await.unwrap();
+    let original = &before["runtime_observations"]["91"];
+    assert_eq!(original["effort_status"], "verified", "{original}");
+    fs::write(p.ws.root.join("stub-bin/mismatch"), "").unwrap();
+    let mut request = json!({"action":"resident.preview","project":"team","expected_instance":before["instance"],
+        "version":before["version"],"changes":[{"agent":"91","harness":"codex","model":"bench","effort":"high"}]});
+    let preview = c.models(request.clone()).await.unwrap();
+    assert!(preview["effects"][0].get("observation").is_none());
+    let review = request.clone();
+    request["action"] = json!("resident.apply");
+    request["preview"] = preview["preview"].clone();
+    request["request_id"] = json!("resident-mismatch");
+    let receipt = c.models(request.clone()).await.unwrap();
+    assert_eq!(receipt["effects"][0]["result"], "degraded", "{receipt}");
+    let state = c.models(list.clone()).await.unwrap();
+    let obs = &state["runtime_observations"]["91"];
+    assert_eq!(obs["effort_status"], "mismatch", "{obs}");
+    assert_ne!(obs["run"], original["run"]);
+    assert_eq!(obs["requested_effort"], "high");
+    assert_eq!(obs["sent_effort"], "high");
+    assert_eq!(obs["effort"], "low");
+    assert_eq!(receipt["effects"][0]["observation"], *obs);
+    let bin = p.ws.root.join("stub-bin");
+    fs::write(bin.join("reject"), "").unwrap();
+    assert!(c.restart_orchestrator_agent("91").await.is_err());
+    let rejected = c.models(list.clone()).await.unwrap();
+    let last = &rejected["runtime_observations"]["91"];
+    assert_eq!(last["effort_status"], "rejected", "{last}");
+    assert_eq!(last["requested_effort"], "high");
+    assert!(last["sent_effort"].is_null() && last["effort"].is_null());
+    assert_ne!(last["run"], obs["run"]);
+    assert_eq!(fs::read_to_string(bin.join("prompts")).unwrap(), "prompt\n");
+    fs::remove_file(bin.join("mismatch")).unwrap();
+    fs::remove_file(bin.join("reject")).unwrap();
+    let mut retry = review;
+    retry["version"] = rejected["version"].clone();
+    let preview = c.models(retry.clone()).await.unwrap();
+    assert!(preview["effects"][0].get("observation").is_none());
+    retry["action"] = json!("resident.apply");
+    retry["preview"] = preview["preview"].clone();
+    retry["request_id"] = json!("resident-recover");
+    let success = c.models(retry.clone()).await.unwrap();
+    assert_eq!(success["effects"][0]["result"], "started", "{success}");
+    let recovered = c.models(list.clone()).await.unwrap();
+    let current = &recovered["runtime_observations"]["91"];
+    assert_eq!(current["effort_status"], "verified");
+    assert_eq!(current["sent_effort"], "high");
+    assert_eq!(current["effort"], "high");
+    assert_eq!(success["effects"][0]["observation"], *current);
+    c.restart_orchestrator_agent("91").await.unwrap();
+    let restarted = c.models(list).await.unwrap();
+    let latest = &restarted["runtime_observations"]["91"];
+    assert_eq!(latest["effort_status"], "verified");
+    assert_eq!(latest["sent_effort"], "high");
+    assert_eq!(latest["effort"], "high");
+    assert_ne!(latest["run"], current["run"]);
+    assert_eq!(c.models(request).await.unwrap(), receipt);
+    assert_eq!(c.models(retry).await.unwrap(), success);
+    assert_eq!(
+        fs::read_to_string(bin.join("prompts")).unwrap(),
+        "prompt\nprompt\nprompt\n"
+    );
+}
 
 fn install(p: &TestProject, version: &str, model: &str) {
     p.assignment(r#"

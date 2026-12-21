@@ -37,12 +37,16 @@ impl StorageGuard {
             return Err("handover_repause_required".into());
         }
         let manifest = &package.manifest;
-        if serde_json::to_value(&guard.report)? != manifest.source {
+        let mut facts = inventory::collect(&guard.report, roots)?;
+        // A package made before migration counts were split can contain
+        // the complete preflight report. Accept only an exact match either way.
+        if serde_json::to_value(&guard.report)? != manifest.source
+            && facts.backup_source(&guard.report)? != manifest.source
+        {
             return Err("handover_source_changed".into());
         }
         // Include late edits to dirty worktrees and new WAL frames, even if
         // row counts, project identities and the visible refs did not change.
-        let mut facts = inventory::collect(&guard.report, roots)?;
         if files::capture(roots, &mut io::sink(), &mut facts)? != manifest.entries
             || facts != manifest.facts
         {

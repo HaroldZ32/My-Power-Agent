@@ -93,6 +93,12 @@ fn retries_and_follow_ups_keep_the_reviewed_scope() {
     assert_eq!(chat["use_host"], false);
 }
 
+fn preview_draft(app: &mut App, expected: &str) {
+    assert!(matches!(key(app, Enter), Some((Op::Preview, value)) if value == expected));
+    assert!(app.dialog.is_none());
+    assert_eq!(app.composer.draft.editor.text, expected);
+}
+
 #[test]
 fn paste_and_narrow_dialogs_never_convert_input_to_actions() {
     let mut app = room();
@@ -104,13 +110,14 @@ fn paste_and_narrow_dialogs_never_convert_input_to_actions() {
         app.paste("检查\n登录\tQyL\u{1b}");
         assert!(app.dialog.is_none());
         term.draw(|f| app.draw(f)).unwrap();
-        key(&mut app, Enter);
+        let message = "检查\n登录 QyL";
+        preview_draft(&mut app, message);
+        // Render the confirmation that follows a successful review response.
+        app.dialog = Some(Dialog::Confirm(Op::Talk(Action::Write), message.into()));
         term.draw(|f| app.draw(f)).unwrap();
-        assert!(
-            matches!(app.dialog,Some(Dialog::Confirm(Op::Talk(Action::Write),ref s)) if s=="检查\n登录 QyL")
-        );
-        key(&mut app, Esc);
-        key(&mut app, Switch);
+        assert!(key(&mut app, Esc).is_none());
+        assert_eq!(app.composer.draft.editor.text, message);
+        key(&mut app, KeyCode::BackTab);
         term.draw(|f| app.draw(f)).unwrap();
         if width >= 32 {
             let screen = term
@@ -970,17 +977,10 @@ fn start_in_composer_keeps_hotkeys_and_pasted_commands_literal() {
     }
     assert!(!app.quit);
     assert!(app.dialog.is_none());
-    key(&mut app, Enter);
-    assert!(
-        matches!(app.dialog, Some(Dialog::Confirm(Op::Talk(Action::Write), ref s)) if s=="qPriL9中文")
-    );
-    key(&mut app, Esc);
+    preview_draft(&mut app, "qPriL9中文");
     key(&mut app, Switch);
-    key(&mut app, Switch);
-    key(&mut app, Enter);
-    assert!(
-        matches!(app.dialog, Some(Dialog::Confirm(Op::Talk(Action::Write), ref s)) if s=="qPriL9中文")
-    );
+    key(&mut app, KeyCode::BackTab);
+    preview_draft(&mut app, "qPriL9中文");
 }
 
 #[tokio::test(start_paused = true)]

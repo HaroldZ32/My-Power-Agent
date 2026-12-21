@@ -14,7 +14,7 @@ fn fold(s: &str) -> String {
         .to_lowercase()
 }
 
-fn unsafe_char(c: char) -> bool {
+pub(super) fn unsafe_char(c: char) -> bool {
     c.is_control() || matches!(c,'\u{2028}'..='\u{202e}'|'\u{2066}'..='\u{2069}')
 }
 
@@ -111,11 +111,43 @@ pub(super) fn initialize(db: &mut Connection) -> rusqlite::Result<()> {
     tx.commit()
 }
 
+// The original report signature is shared with readers of that project.
+// Keep the private identity and instance binding under a separate key so it
+// survives both the secretary cursor and subsequent reuse of an Agent ID.
+pub(super) fn sign_work_report(db: &Connection, id: i64) -> rusqlite::Result<()> {
+    db.execute(
+        "INSERT INTO person_signatures(kind,seq,agent,display_name)
+        SELECT 'work-report:' || n.identity || ':' || i.uid,s.id,n.agent,n.display_name
+        FROM submissions s JOIN project_instances i ON i.project=s.project_name
+        JOIN person_profiles n ON n.agent=s.sender
+        WHERE s.id=? AND s.destination='0'",
+        [id],
+    )?;
+    Ok(())
+}
+
+// The default hire labels stay on the appointment after a leadership
+// change. Only the current assignment determines who leads the project.
+pub(super) fn resident_role(leader: bool, hired: &str) -> &str {
+    if leader {
+        "leader"
+    } else {
+        match hired {
+            "" | "peer" | "leader" => "member",
+            custom => custom,
+        }
+    }
+}
+
 fn profile(row: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
+    let role = match row.get::<_, Option<String>>(5)? {
+        Some(role) => role,
+        None => resident_role(false, &row.get::<_, String>(6)?).to_owned(),
+    };
     Ok(
         json!({"id":row.get::<_,String>(0)?,"display_name":row.get::<_,String>(1)?,
         "identity":row.get::<_,String>(2)?,"origin":row.get::<_,String>(3)?,"revision":row.get::<_,i64>(4)?,
-        "role":row.get::<_,String>(5)?}),
+        "role":role}),
     )
 }
 
@@ -131,8 +163,8 @@ const SELECT:&str="WITH appointments AS (
     CASE WHEN p.agent=(SELECT agent FROM secretary_service WHERE slot=1) THEN 'secretary'
     WHEN p.agent=(SELECT agent FROM director_manager WHERE slot=1 AND json_extract(policy,'$.expires_ms')>CAST(unixepoch('subsec')*1000 AS INTEGER)) THEN 'manager'
     WHEN pm.is_leader=1 OR a.leads=1 THEN 'leader'
-    WHEN pm.agent_id IS NOT NULL THEN coalesce(nullif(pm.role,''),'member')
-    WHEN a.agent IS NOT NULL THEN 'member' ELSE 'agent' END
+    WHEN pm.agent_id IS NOT NULL THEN NULL
+    WHEN a.agent IS NOT NULL THEN 'member' ELSE 'agent' END,pm.role
     FROM person_profiles p LEFT JOIN project_members pm ON pm.agent_id=p.agent
     LEFT JOIN appointments a ON a.agent=p.agent";
 

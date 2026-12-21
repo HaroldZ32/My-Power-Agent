@@ -34,7 +34,7 @@ pub(super) fn claim(db: &Connection, p: &ProjectRecord, job: &Value) -> Result<(
         "mpa_version":env!("CARGO_PKG_VERSION"),"writer":database::MAILBOX_WRITER,
         "source_ref":seat["source_ref"],
         "profile_id":seat["profile_id"],"profile_revision":seat["revision"],
-        "harness":seat["harness"],"requested_model":seat["model"].as_str().and_then(crate::orchestrator::environment::model)
+        "harness":seat["harness"],"requested_effort":seat["effort"],"requested_model":seat["model"].as_str().and_then(crate::orchestrator::environment::model)
     });
     // Numeric IDs may be reassigned after a person is removed. Preserve
     // the identity observed at admission for attribution across renames.
@@ -61,6 +61,67 @@ pub(super) fn claim(db: &Connection, p: &ProjectRecord, job: &Value) -> Result<(
         params![field(job, "run")?, claim.to_string()],
     )?;
     Ok(())
+}
+
+// Old work stores are keyed by project incarnation and agent number.
+// A number alone cannot connect a previous capture to the current person.
+// None means the Run/order pair is invalid. Some(false) means a real Run
+// without proof that it belongs to this person in this project instance.
+pub(super) fn verified_captures(
+    db: &Connection,
+    project: &str,
+    agent: &str,
+    candidates: &[(String, String)],
+) -> Result<Vec<Option<bool>>> {
+    if candidates.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut stmt = db.prepare_cached(
+        "SELECT (
+             SELECT i.uid IS NOT NULL AND p.identity IS NOT NULL FROM work_runs w
+             LEFT JOIN run_environments e ON e.run=w.id
+             LEFT JOIN project_instances i ON i.project=w.project AND i.uid=e.claim->>'instance'
+             LEFT JOIN person_profiles p ON p.agent=w.owner AND p.identity=e.claim->>'owner_identity'
+             WHERE w.id=c.value->>0 AND w.order_id=c.value->>1
+               AND w.project=?1 AND w.owner=?2 AND w.ended_ms IS NOT NULL
+               AND NOT EXISTS(SELECT 1 FROM meeting_runs m WHERE m.run=w.id)
+         ) FROM json_each(?3) c ORDER BY c.key",
+    )?;
+    let verified = stmt
+        .query_map(
+            params![project, agent, json!(candidates).to_string()],
+            |r| r.get(0),
+        )?
+        .collect::<rusqlite::Result<Vec<Option<bool>>>>()?;
+    Ok(verified)
+}
+
+pub(super) fn recall(
+    db: &Connection,
+    run: &str,
+    candidates: &[(String, String)],
+) -> Result<ControlOutcome> {
+    // Derive the reader from the active Run, not from the memory database.
+    let reader: Option<(String, String)> = db
+        .query_row(
+            "SELECT w.project,w.owner FROM work_runs w
+         JOIN run_environments e ON e.run=w.id
+         JOIN project_instances i ON i.project=w.project AND i.uid=e.claim->>'instance'
+         JOIN person_profiles p ON p.agent=w.owner AND p.identity=e.claim->>'owner_identity'
+         WHERE w.id=? AND w.ended_ms IS NULL AND w.result IS NULL
+           AND NOT EXISTS(SELECT 1 FROM meeting_runs m WHERE m.run=w.id)",
+            [run],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((project, agent)) = reader else {
+        return conflict("work_memory_run_mismatch");
+    };
+    let allowed: Vec<_> = verified_captures(db, &project, &agent, candidates)?
+        .into_iter()
+        .map(Option::unwrap_or_default)
+        .collect();
+    Ok(ControlOutcome::plain(json!(allowed)))
 }
 
 pub(super) fn observe(db: &Connection, run: &str, update: RunUpdate) -> Result<ControlOutcome> {
@@ -134,7 +195,9 @@ pub(super) fn history(db: &Connection, p: &ProjectRecord, req: &Value) -> Result
 pub(super) fn observations(db: &Connection, p: &ProjectRecord, board: &Board) -> Result<Value> {
     let mut out = json!({});
     let mut st=db.prepare(
-        "SELECT w.id,json_extract(e.claim,'$.requested_model'),json_extract(e.session,'$.model'),json_extract(e.claim,'$.harness')
+        "SELECT w.id,json_extract(e.claim,'$.requested_model'),json_extract(e.session,'$.model'),json_extract(e.claim,'$.harness'),
+                e.claim->>'requested_effort',e.session->>'sent_effort',e.session->>'effort',e.session->>'effort_status',
+                e.claim->>'profile_id',e.claim->>'profile_revision'
          FROM work_runs w JOIN run_environments e ON e.run=w.id
          JOIN person_profiles p ON p.agent=w.owner AND p.identity=e.claim->>'owner_identity'
          JOIN project_instances i ON i.project=w.project AND i.uid=e.claim->>'instance'
@@ -144,7 +207,10 @@ pub(super) fn observations(db: &Connection, p: &ProjectRecord, board: &Board) ->
             .query_row(params![agent, p.name], |r| {
                 Ok(json!({"run":r.get::<_,String>(0)?,
             "requested":r.get::<_,Option<String>>(1)?,"actual":r.get::<_,Option<String>>(2)?,
-            "harness":r.get::<_,Option<String>>(3)?}))
+            "harness":r.get::<_,Option<String>>(3)?,
+            "requested_effort":r.get::<_,Option<String>>(4)?,"sent_effort":r.get::<_,Option<String>>(5)?,
+            "effort":r.get::<_,Option<String>>(6)?,"effort_status":r.get::<_,Option<String>>(7)?,
+            "profile_id":r.get::<_,Option<String>>(8)?,"profile_revision":r.get::<_,Option<i64>>(9)?}))
             })
             .optional()?
         {
@@ -159,9 +225,27 @@ impl Seat {
         Self {
             harness: harness.trim().to_ascii_lowercase(),
             model,
+            effort: None,
             profile: None,
             source_ref: None,
         }
+    }
+
+    pub(super) fn explicit(h: &str, item: &Value, prior: Option<&Seat>) -> Result<Self> {
+        let mut seat = Self::native(h, models::model(item)?);
+        let old = prior.filter(|p| p.harness == seat.harness);
+        if let Some(value) = item.get("effort") {
+            if old.is_some_and(|p| p.source_ref.is_some()) && !flag(item, "host_login")? {
+                return conflict("source_requires_profile");
+            }
+            seat.effort = models::effort(h, seat.model.as_deref(), value)?;
+        } else if let Some(old) = old.filter(|p| p.effort.is_some()) {
+            if old.model != seat.model || old.source_ref.is_some() {
+                return conflict("reselect_effort");
+            }
+            seat.effort.clone_from(&old.effort);
+        }
+        Ok(seat)
     }
 
     pub(super) fn snapshot_allowed(&self) -> bool {
@@ -203,13 +287,31 @@ pub(super) fn selection(
         models::check_fields(item, &["agent", "profile_id", "revision"])?;
         return Ok((models::Binding::from_request(item)?.resolve(db)?, "profile"));
     }
-    models::check_fields(item, &["agent", "harness", "model", "inherit"])?;
+    models::check_fields(
+        item,
+        &[
+            "agent",
+            "harness",
+            "model",
+            "effort",
+            "host_login",
+            "inherit",
+        ],
+    )?;
+    if item.get("host_login").is_some()
+        && (!flag(item, "host_login")? || item.get("effort").is_none())
+    {
+        return invalid("ambiguous_model_setting");
+    }
     let h = models::harness(item)?;
     if item.get("model").is_some() {
         if item.get("inherit").is_some() {
             return invalid("ambiguous_model_setting");
         }
-        return Ok((Seat::native(&h, models::model(item)?), "explicit"));
+        return Ok((Seat::explicit(&h, item, preferences.get(&h))?, "explicit"));
+    }
+    if item.get("effort").is_some() {
+        return invalid("ambiguous_model_setting");
     }
     if !flag(item, "inherit")? {
         if let Some(prior) = preferences.get(&h) {
@@ -295,6 +397,7 @@ impl Board {
                 "agent",
                 "harness",
                 "model",
+                "effort",
                 "expected_instance",
                 "version",
                 "request_id",
@@ -304,7 +407,7 @@ impl Board {
         if !self.seats.contains_key(agent) {
             return invalid("agent_not_in_project");
         }
-        let seat = Seat::native(&models::harness(req)?, models::model(req)?);
+        let seat = Seat::explicit(&models::harness(req)?, req, self.seats.get(agent))?;
         let run = active(db, &p.name, agent)?;
         self.schedule(agent, seat.clone(), run.as_deref());
         Ok(json!({"agent":agent,"after_run":run,"runtime":seat}))
@@ -322,7 +425,7 @@ impl Board {
         let agent = field(r, "agent")?;
         let h = models::harness(r)?;
         let (seat, source) = if r.get("profile_id").is_some() || r.get("revision").is_some() {
-            if r.get("model").is_some() || r.get("inherit").is_some() {
+            if r.get("model").is_some() || r.get("effort").is_some() || r.get("inherit").is_some() {
                 return invalid("ambiguous_model_setting");
             }
             let seat = models::Binding::from_request(r)?.resolve(db)?;
@@ -333,7 +436,7 @@ impl Board {
         } else if flag(r, "inherit")?
             || (!self.seats.contains_key(agent) && r.get("model").is_none())
         {
-            if r.get("model").is_some() {
+            if r.get("model").is_some() || r.get("effort").is_some() {
                 return invalid("ambiguous_model_setting");
             }
             let role = if self.leader(agent) || r["role"] == "leader" {
@@ -351,7 +454,11 @@ impl Board {
         } else {
             // Preserve the original join override, including a missing model.
             (
-                Seat::native(&h, r["model"].as_str().map(String::from)),
+                if r.get("model").is_some() || r.get("effort").is_some() {
+                    Seat::explicit(&h, r, self.seats.get(agent))?
+                } else {
+                    Seat::native(&h, None)
+                },
                 "explicit",
             )
         };
@@ -372,6 +479,7 @@ impl Board {
                 "agent",
                 "harness",
                 "expected_instance",
+                "expected_appointment",
                 "version",
                 "request_id",
             ],
@@ -416,6 +524,7 @@ impl Board {
                 "action",
                 "changes",
                 "expected_instance",
+                "expected_appointment",
                 "version",
                 "request_id",
                 "preview",
@@ -425,6 +534,7 @@ impl Board {
             return conflict("stale_work_version");
         }
         let uid = knowledge::uid(db, &p.name)?;
+        workspace::check_appointment(db, req, Some(("on_demand", &uid)))?;
         let changes = req["changes"]
             .as_array()
             .filter(|v| !v.is_empty() && v.len() <= 256)
@@ -481,6 +591,9 @@ impl Board {
         }
         let mut result =
             json!({"instance":uid,"version":self.version,"changes":changes,"effects":effects});
+        if let Some(expected) = req.get("expected_appointment") {
+            result["expected_appointment"] = expected.clone();
+        }
         let digest = sha256_hex(&result.to_string());
         result["preview"] = json!(digest);
         if apply {

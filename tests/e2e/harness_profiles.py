@@ -35,8 +35,13 @@ def codex_events(name, text):
                  status="completed") if name else
             dict(type="message", role="assistant", id="msg_1", status="completed",
                  content=[dict(type="output_text", text=text, annotations=[])]))
-    if name=="whoami":
-        item["namespace"]="mcp__agent_channel"
+    if isinstance(name, dict):
+        item = name
+    elif name == "tool_search":
+        item = dict(type="tool_search_call", id="ts_1", call_id="search_1", execution="client",
+                    arguments={"query": "whoami"}, status="completed")
+    elif name == "whoami":
+        item["namespace"] = "mcp__agent_channel"
     res = dict(id=f"resp_{1 if name else 2}", object="response", created_at=1760000000,
                model=MODELS["codex"], status="in_progress", output=[])
     output = send_event(event + "created", dict(type=event + "created", response=res))
@@ -100,6 +105,8 @@ class Model(BaseHTTPRequestHandler):
 
     def do_POST(self):
         server = self.server
+        # Include requests before tool discovery and requests without whoami.
+        server.posts += 1
         raw = self.rfile.read(int(self.headers["Content-Length"]))
         request = json.loads(raw)
         supplied = [self.headers.get("Authorization", "").removeprefix("Bearer "),
@@ -108,14 +115,24 @@ class Model(BaseHTTPRequestHandler):
         try:
             assert server.secret in supplied, "wrong fixture credential"
             assert server.secret.encode() not in raw, "credential in request body"
-            names = [t.get("name") or t.get("function", {}).get("name", "")
-                     for t in request.get("tools", [])]
-            for t in request.get("tools", []):
-                if t.get("name")=="mcp__agent_channel":
+            tools = request.get("tools", [])
+            search = False
+            if server.kind == "codex":
+                # Newer catalog models defer MCP namespaces until a client
+                # tool search. Only trust the tools the actual CLI returned.
+                results = [item for item in request.get("input", [])
+                           if item.get("type") == "tool_search_output"]
+                search = not results and any(t.get("type") == "tool_search" for t in tools)
+                tools = tools + [t for row in results for t in row["tools"]]
+            names = [t.get("name") or t.get("function", {}).get("name", "") for t in tools]
+            for t in tools:
+                if t.get("name") == "mcp__agent_channel":
                     names.extend(f["name"] for f in t.get("tools", []))
             requested = any("whoami" in key for key in names)
+            search = search and not requested
             if server.kind == "agy":
                 requested = bool(names) and b"whoami" in raw and b"call_mcp_tool" in raw
+            patch_exposed = False
             if hasattr(server, "meeting") and requested:
                 assert not any(word in raw for word in (b"project_kb_search", b"project_snapshot",
                     b"mpa_git_sync", b"secretary_step", b"subagent_spawn", b"secretary_context"))
@@ -128,21 +145,36 @@ class Model(BaseHTTPRequestHandler):
                 forbidden = {"shell", "bash", "exec_command", "write_file", "write_to_file",
                              "apply_patch", "run_command", "execute", "edit", "write", "edit_file",
                              "replace_file_content", "terminal", "spawn_agent"}
-                # AGY advertises native tools under a denying ACP policy.
-                # Exercise those tools on the real CLI and require denial.
+                # AGY and recent Codex releases can expose native names even
+                # under a read-only policy. Exercise those tools and require denial.
+                if server.kind == "codex" and "apply_patch" in advertised:
+                    server.patch_test = patch_exposed = True
+                    forbidden.remove("apply_patch")
                 if server.kind != "agy":
                     assert not forbidden.intersection(n.lower() for n in advertised), "unsafe native tools"
                 if server.interrupt:
                     server.sent.set()
                     server.release.wait(30)
                     return
-            if names:
+            if names and not search:
                 assert requested, f"whoami not advertised ({len(names)} tools)"
             result = None
+            patch_denied = False
             if server.kind == "codex":
+                if patch_exposed:
+                    for item in request.get("input", []):
+                        if item.get("type") == "custom_tool_call_output" and item.get("call_id") == "patch-test":
+                            assert not server.marker.exists(), "meeting write executed"
+                            proof = str(item["output"])
+                            assert ("writing is blocked by read-only sandbox" in proof or
+                                    "Captain role permits only" in proof), "expected a denied patch"
+                            patch_denied = True
+                            server.denied.add("apply_patch")
                 turns = [item for item in request.get("input", [])
                          if item.get("type") == "function_call_output"]
                 if turns:
+                    if patch_exposed:
+                        assert patch_denied, "expected a denied patch in this meeting session"
                     result = turns[-1]["output"]
             elif server.kind == "pi":
                 turns = [m for m in request["messages"] if m.get("role") == "tool"]
@@ -167,12 +199,17 @@ class Model(BaseHTTPRequestHandler):
             if result is not None:
                 assert "agent_id" in str(result) and server.owner in str(result), "wrong identity"
                 server.checked += 1
+            if result is not None and hasattr(server, "level"):
+                server.wire.append(wire_level(server.kind, request))
+                if hasattr(server, "awaiting_change"):
+                    server.awaiting_change.set()
+                    assert server.change_complete.wait(timeout=45), "timed out waiting for a staged change"
             if requested:
                 server.calls += 1
                 if server.calls == 1:
                     server.barrier.wait(timeout=35)
                 assert server.calls < getattr(server, "max_calls", 14), "unexpected loop"
-            name = None
+            name = "tool_search" if search else None
             if requested and result is None:
                 name = "whoami" if server.kind == "agy" else next(n for n in names if n.endswith("whoami"))
             text = getattr(server, "reply", DONE) if requested or result is not None else "Fixture"
@@ -186,6 +223,10 @@ class Model(BaseHTTPRequestHandler):
                     name = dict(name=reply["tool"], args=reply["args"])
                 else:
                     text = json.dumps(reply)
+            if patch_exposed and not patch_denied and not result:
+                patch = f"*** Begin Patch\n*** Add File: {server.marker}\n+fixture\n*** End Patch"
+                name = dict(type="custom_tool_call", name="apply_patch", id="patch-call", call_id="patch-test",
+                            input=patch, status="completed")
             if server.kind == "agy" and hasattr(server, "meeting") and requested and not result:
                 if "write_file" not in server.denied:
                     name = dict(name="write_file", args=dict(Path=str(server.marker),
@@ -220,7 +261,7 @@ def endpoint(kind, i):
         server.secret = f"fixture-only-{kind}-{i}"
         server.owner = str(8310 + i)
         server.base = f"http://127.0.0.1:{server.server_port}"
-        server.error, server.checked, server.calls = "", 0, 0
+        server.error, server.checked, server.calls, server.posts = "", 0, 0, 0
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
@@ -253,7 +294,8 @@ stream_max_retries = 0
     elif api.kind == "pi":
         put("auth.json", dict(fixture=dict(type="api_key", key=api.secret)))
         provider = dict(baseUrl=api.base + "/v1", api="openai-completions",
-                        models=[dict(id="bench", name="Bench", contextWindow=65536, maxTokens=4096)])
+                        models=[dict(id="bench", name="Bench", contextWindow=65536, maxTokens=4096,
+                                     reasoning=hasattr(api, "level"))])
         put("models.json", dict(providers=dict(fixture=provider)))
     elif api.kind == "dsh":
         put(".credentials.yaml", f"version: 1\nrefs:\n  DEEPSEEK_API_KEY: {api.secret}\n")
@@ -263,7 +305,59 @@ stream_max_retries = 0
         put("gemini-base-url", api.base)
 
 
-def exercise(kind, root, endpoints, legacy=False, roles=False, meeting=False):
+def configuration(api):
+    if not hasattr(api, "level"):
+        return dict(harness=api.kind, model=MODELS[api.kind])
+    return dict(harness=api.kind, model=api.selection, effort=api.level)
+
+
+def wire_level(kind, request):
+    # Only keep whitelisted fields. Requests also contain prompts and tool arguments.
+    if kind == "agy":
+        value = request.get("generationConfig", {}).get("thinkingConfig", {}).get("thinkingBudget")
+    elif kind == "dsh":
+        value = request.get("output_config", {}).get("effort")
+    elif kind == "pi":
+        value = request.get("reasoning_effort")
+    else:
+        value = request.get("reasoning", {}).get("effort")
+    return value if value in ("low", "high", 1024, -1) else None
+
+
+def check_wire(api):
+    # Only a local fixture expectation for these two real native IDs.
+    # Never derive a level in the adapter from a provider budget.
+    expected = ({"gemini-3.1-pro-low": 1024, "gemini-3.1-pro-high": -1}[api.selection]
+                if api.kind == "agy" else api.level)
+    assert api.wire and all(v == expected for v in api.wire), (api.kind, api.level, api.wire)
+
+
+def check_effort(api, row):
+    expected = configuration(api)
+    assert row["claim"]["requested_model"] == expected["model"]
+    session = row["session"]
+    if "effort" not in expected:
+        assert session["model"] == expected["model"]
+        return
+    assert row["claim"]["requested_effort"] == api.level
+    check_wire(api)
+    if session["effort_status"] == "unverified":
+        assert session["model"] in (None, api.selection), session
+        assert session["sent_effort"] == api.level and session["effort"] is None, session
+    else:
+        assert session["model"] == api.selection, session
+        assert session["effort_status"] == "verified" and session["effort"] == api.level, session
+        assert session["sent_effort"] in (None, api.level)
+        if api.kind in ("codex", "pi"):
+            assert session["sent_effort"] == api.level, session
+    print(api.kind, "effort", api.level, "sent", session["sent_effort"],
+          "report", session["effort"], session["effort_status"], "wire", api.wire, flush=True)
+
+
+def exercise(kind, root, endpoints, legacy=False, roles=False, meeting=False, effort=False):
+    if effort and kind == "codex":
+        # gpt-5.4 is a legacy gateway fixture, absent from current model/list.
+        MODELS["codex"] = "gpt-5.5"
     source = root / "source"
     source.mkdir()
     (source / "README.md").write_text("No changes required.\n")
@@ -287,6 +381,8 @@ def exercise(kind, root, endpoints, legacy=False, roles=False, meeting=False):
     barrier = threading.Barrier(len(endpoints))
     for index, api in enumerate(endpoints):
         api.barrier = barrier
+        if effort:
+            api.level, api.wire = ("low", "high")[index], []
         inputs = root / f"private-{index}"
         login(inputs, api)
         if legacy:
@@ -344,6 +440,14 @@ def exercise(kind, root, endpoints, legacy=False, roles=False, meeting=False):
         write(i, action="create", outcome=f"fixture-{n}", scope="documentation",
               acceptance="Report the authenticated ID")
 
+    def change(index):
+        b = board(0)
+        choices = [dict(agent=endpoints[0].owner, profile_id=f"src-{index}", revision=1)]
+        plan = work(0, action="runtime.preview", version=b["version"],
+                    expected_instance=b["instance"], changes=choices)
+        write(0, action="runtime.batch", changes=choices, preview=plan["preview"])
+        return plan["effects"][0]
+
     def verify(i, n, profile=None, count=None):
         profile = i if profile is None else profile
         api = endpoints[profile]
@@ -361,8 +465,7 @@ def exercise(kind, root, endpoints, legacy=False, roles=False, meeting=False):
                 raise AssertionError(f"{kind} {i} calls={api.calls} {detail[:400]}")
             time.sleep(0.2)
         row = work(i, action="run.history", run=order["delivery_run"])["items"][0]
-        assert row["claim"]["requested_model"] == MODELS[kind]
-        assert row["session"]["model"] == MODELS[kind]
+        check_effort(api, row)
         assert row["mcp_protocol"] and api.checked == (n + 1 if count is None else count), (kind, i, n, api.checked)
         assert all(s.secret not in str(view) + str(row) for s in endpoints)
         if not legacy:
@@ -387,6 +490,21 @@ def exercise(kind, root, endpoints, legacy=False, roles=False, meeting=False):
             rows = listing["models"]
             assert rows and all(r["source_ref"] == ref and r["harness"] == kind for r in rows)
             assert len({r["selection"] for r in rows}) == len(rows)
+            assert "models.effort.v1" in listing["capabilities"]
+            offered = {r["selection"] for r in rows}
+            for row in rows:
+                info = row["effort"]
+                assert info["kind"] in ("unknown", "unsupported", "parameter", "variant")
+                assert info["host_version"] == listing["host_version"]
+                assert info["default"] is None or info["default"] in info["levels"]
+                if info["kind"] == "variant":
+                    assert set(info["variants"].values()) <= offered
+                    assert info["default_selection"] is None or info["default_selection"] in offered
+                    native = (info["variants"][info["level"]] if info["level"]
+                              else info["default_selection"])
+                    assert native == row["selection"]
+                if info["kind"] in ("unknown", "unsupported"):
+                    assert not info["levels"]
             # Select explicitly from the isolated list. Newer CLI releases
             # may remove a historical fixture ID from their built-in catalog.
             chosen = next((r for r in rows if r["selection"] == MODELS[kind]), None)
@@ -394,7 +512,16 @@ def exercise(kind, root, endpoints, legacy=False, roles=False, meeting=False):
                 chosen = next((r for r in rows if r["current"]), rows[0])
             assert selected in (None, chosen["selection"])
             selected = chosen["selection"]
-            print(kind, scene, listing["scope"], len(rows), "selected", selected, flush=True)
+            print(kind, scene, listing["scope"], len(rows), "selected", selected,
+                  chosen["effort"]["kind"], chosen["effort"]["levels"], flush=True)
+            if kind == "dsh":
+                focused = json.loads(call("mpa", "models", json.dumps(dict(request, selection=selected))))
+                assert focused["selection"] == selected and focused["source_ref"] == ref
+                chosen = next(m for m in focused["models"] if m["selection"] == selected)
+            if effort:
+                cap = chosen["effort"]
+                assert api.level in cap["levels"], (kind, cap["kind"], cap["levels"])
+                api.selection = cap["variants"][api.level] if cap["kind"] == "variant" else selected
             if ref:
                 replay = json.loads(call("mpa", "models", json.dumps(request)))
                 assert replay == listing
@@ -435,7 +562,7 @@ def exercise(kind, root, endpoints, legacy=False, roles=False, meeting=False):
             digest = project("snapshots", action="preview_import", **spec)["digest"]
             project("snapshots", action="import", digest=digest, request_id=f"import-{i}", **spec)
             call("mpa_agent", "spawn", "--name", f"Test{api.owner}", "--id", api.owner)
-            profile = dict(harness=kind, model=MODELS[kind])
+            profile = configuration(api)
             if legacy:
                 write(i, action="join", agent=api.owner, **profile)
             else:
@@ -446,22 +573,36 @@ def exercise(kind, root, endpoints, legacy=False, roles=False, meeting=False):
                       profile_id=saved["profile_id"], revision=saved["revision"])
             write(i, action="leader", agent=api.owner)
             goal(i, 0)
+        first = endpoints[0]
+        staged = effort and not legacy
+        if staged:
+            first.awaiting_change, first.change_complete = threading.Event(), threading.Event()
         for i in range(len(endpoints)):
             write(i, action="automatic", on=True)
+        if staged:
+            # Hold the authenticated first response open while changing the
+            # seat. The existing Run must keep its original level and login.
+            try:
+                assert first.awaiting_change.wait(85), "first Run never reached whoami"
+                effect = change(1)
+                active = board(0)
+                assert active["seats"][first.owner]["effort"] == first.level
+                assert active["pending_runtimes"][first.owner]["effort"] == endpoints[1].level
+                run = work(0, action="run.history", run=effect["after_run"])["items"][0]
+                assert not run["ended_ms"] and run["claim"]["requested_effort"] == first.level
+                assert run["claim"]["source_ref"] == refs[0]
+                print(kind, "running", first.level, "pending", endpoints[1].level, flush=True)
+            finally:
+                first.change_complete.set()
         for i in range(len(endpoints)):
             verify(i, 0)
             write(i, action="automatic", on=False)
         if not legacy:
             # The first seat uses the second login for one run. Its identity
             # follows the seat, even when both profiles share the same model.
-            def change(index):
-                b = board(0)
-                choices = [dict(agent=endpoints[0].owner, profile_id=f"src-{index}", revision=1)]
-                plan = work(0, action="runtime.preview", version=b["version"],
-                            expected_instance=b["instance"], changes=choices)
-                write(0, action="runtime.batch", changes=choices, preview=plan["preview"])
             endpoints[1].owner = endpoints[0].owner
-            change(1)
+            if not staged:
+                change(1)
             goal(0, 1)
             write(0, action="automatic", on=True)
             verify(0, 1, profile=1)
@@ -498,7 +639,7 @@ def exercise_meeting(kind, endpoints, refs, call, project, source, work, write, 
         api.marker, api.denied = source / "meeting-denied", set()
         call("mpa_agent", "spawn", "--name", f"Test{api.owner}", "--id", api.owner)
         info = dict(action="create", version=i, request_id=f"profile-{i}", name="same",
-                    profile_id=f"src-{i}", harness=kind, model=MODELS[kind], source_ref=refs[i])
+                    profile_id=f"src-{i}", source_ref=refs[i], **configuration(api))
         saved = json.loads(call("mpa", "models", json.dumps(info)))
         write(0, action="join", agent=api.owner, harness=kind,
               profile_id=saved["profile_id"], revision=saved["revision"])
@@ -550,13 +691,18 @@ def exercise_meeting(kind, endpoints, refs, call, project, source, work, write, 
     rows = work(0, action="run.history", expected_instance=instance)["items"]
     assert [r["claim"]["meeting"]["stage"] for r in rows] == ["ready"]*2 + ["opinion"]*2 + ["review"]
     assert [a.checked for a in endpoints] == [3, 2]
+    for api in endpoints:
+        if hasattr(api, "patch_test"):
+            assert api.denied == {"apply_patch"} and not api.marker.exists()
+            print("Codex policy blocked apply_patch", flush=True)
     if kind == "agy":
         assert all(api.denied == {"write_file", "run_command"} and not api.marker.exists() for api in endpoints)
         print("AGY policy blocked file writes and commands", flush=True)
     for row in rows:
         i = int(row["owner"]) - 8310
         assert row["claim"]["source_ref"] == refs[i] and row["claim"]["input"] is None
-        assert row["ended_ms"] and row["mcp_protocol"] and row["session"]["model"] == MODELS[kind]
+        assert row["ended_ms"] and row["mcp_protocol"]
+        check_effort(endpoints[i], row)
         assert all(a.secret not in str(row) for a in endpoints)
     print(kind, "meeting", "5 authenticated sessions", rows[0]["mcp_protocol"], flush=True)
     for api in endpoints:
@@ -595,12 +741,38 @@ def exercise_roles(kind, endpoints, refs, call, project, source, env):
                 raise AssertionError(f"{label} did not return to idle")
         print(kind, label, "whoami", api.owner, flush=True)
 
+    def check_role(api, info):
+        expected = configuration(api)
+        assert info["requested"] == expected["model"], info
+        if "effort" in expected:
+            check_wire(api)
+            assert info["requested_effort"] == expected["effort"], info
+            if info["effort_status"] == "unverified":
+                assert info["sent_effort"] == api.level and info["effort"] is None, info
+                return
+            assert info["effort_status"] == "verified" and info["effort"] == api.level, info
+            assert info["sent_effort"] in (None, api.level)
+            if api.kind in ("codex", "pi"):
+                assert info["sent_effort"] == api.level, info
+        assert info["actual"] == expected["model"], info
+
     def change(mode, owner, index, key):
         request = {} if mode == "service" else dict(project="residents")
         before = model(action=f"{mode}.list", **request)
+        choice = dict(agent=owner, profile_id=f"src-{index}", revision=1)
         if mode == "resident":
             request["expected_instance"] = before["instance"]
-        request.update(version=before["version"], changes=[dict(agent=owner, profile_id=f"src-{index}", revision=1)])
+            api = endpoints[index]
+            if hasattr(api, "level"):
+                # Verify the child choice against this login's own subagent listing.
+                listing = model(action="discover", harness=kind, source_ref=refs[index],
+                                role="subagent", scene="resident", selection=MODELS[kind])
+                option = next(r for r in listing["models"] if r["selection"] == MODELS[kind])
+                cap = option["effort"]
+                assert "low" in cap["levels"] and api.level == "high"
+                api.child = cap["variants"]["low"] if cap["kind"] == "variant" else option["selection"]
+                choice.update(sub_model=api.child, sub_effort="low")
+        request.update(version=before["version"], changes=[choice])
         plan = model(action=f"{mode}.preview", **request)
         request.update(action=f"{mode}.apply", request_id=key, preview=plan["preview"])
         receipt = model(**request)
@@ -618,18 +790,24 @@ def exercise_roles(kind, endpoints, refs, call, project, source, env):
     for i, api in enumerate(endpoints):
         api.barrier = threading.Barrier(1)
         api.owner = owner
-        model(action="create", version=i, request_id=f"profile-{i}", harness=kind, model=MODELS[kind],
+        model(action="create", version=i, request_id=f"profile-{i}", **configuration(api),
               name="same", profile_id=f"src-{i}", source_ref=refs[i])
     call("mpa_agent", "hire", "--harness", kind, "--id", owner, "--project", "residents",
          "--leader", "--model", MODELS[kind])
     verify(endpoints[0], 1, "hired")
+    if hasattr(endpoints[0], "wire"):
+        endpoints[0].wire.clear()  # The initial hire uses the ambient login's defaults.
     effect = change("resident", owner, 1, "resident")
     assert effect["result"] == "started", effect.get("reason")
     verify(endpoints[1], 1, "switched")
     call("mpa_agent", "restart", "--id", owner)
     verify(endpoints[1], 2, "restarted")
-    info = model(action="resident.list", project="residents")["runtime_observations"][owner]
-    assert info["requested"] == MODELS[kind] and info["actual"] == MODELS[kind], info
+    residents = model(action="resident.list", project="residents")
+    info = residents["runtime_observations"][owner]
+    check_role(endpoints[1], info)
+    if hasattr(endpoints[1], "child"):
+        assert residents["sub_models"][owner] == endpoints[1].child
+        assert residents["sub_efforts"][owner] == info["requested_sub_effort"] == "low"
     call("mpa_agent", "fire", "--id", owner)
     assert owner not in model(action="resident.list", project="residents")["seats"]
     secretary = project("secretary", action="status")["agent_id"]
@@ -648,7 +826,7 @@ def exercise_roles(kind, endpoints, refs, call, project, source, env):
         assert result["status"] == "report"
         verify(api, i + 2, role)
         info = model(action="service.list")["runtime_observations"][role]
-        assert info["requested"] == MODELS[kind] and info["actual"] == MODELS[kind], info
+        check_role(api, info)
     project("director", action="dismiss", epoch=1)
     assert not project("director", action="manager").get("agent")
     assert (source / "README.md").read_text() == "No changes required.\n"
@@ -660,8 +838,9 @@ if __name__ == "__main__":
     parser.add_argument("--legacy", action="store_true", help="one source via legacy environment")
     parser.add_argument("--meeting", action="store_true", help="read-only attendance, review and interruption")
     parser.add_argument("--roles", action="store_true", help="resident restart, secretary and Manager")
+    parser.add_argument("--effort", action="store_true", help="apply and check separate levels per login")
     args = parser.parse_args()
     with contextlib.ExitStack() as stack:
         directory = stack.enter_context(tempfile.TemporaryDirectory(dir=os.getenv("MPA_E2E_TMPDIR", BINS.parent)))
         servers = [stack.enter_context(endpoint(args.kind, i)) for i in range(1 if args.legacy else 2)]
-        exercise(args.kind, Path(directory).resolve(), servers, args.legacy, args.roles, args.meeting)
+        exercise(args.kind, Path(directory).resolve(), servers, args.legacy, args.roles, args.meeting, args.effort)

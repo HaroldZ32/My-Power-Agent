@@ -1,7 +1,7 @@
 use super::*;
 use unicode_segmentation::UnicodeSegmentation;
 
-fn visible(value: &str) -> String {
+pub(in crate::console) fn visible(value: &str) -> String {
     value
         .chars()
         .filter(|c| {
@@ -57,13 +57,28 @@ impl App {
             Action::Track => tr("Track a shared matter", "共享待办"),
             _ => tr("Secretary · review before sending", "秘书 · 发送前核对"),
         };
-        let border = panel(mode, ACCENT);
+        let focused = if self.nav.focus.is_object() {
+            let focus = &self.nav.focus;
+            let key = ["order_id", "agent_id", "group_id", "meeting_id", "project"]
+                .into_iter()
+                .find_map(|k| focus[k].as_str())
+                .unwrap_or_default();
+            Some(format!("{} · {key}", tr("Local question", "本机追问")))
+        } else {
+            None
+        };
+        let border = panel(focused.as_deref().unwrap_or(mode), ACCENT);
         let inside = border.inner(input);
         f.render_widget(border, input);
         let top = (y + 1).saturating_sub(inside.height as usize);
         if draft.editor.text.is_empty() {
             f.render_widget(
-                Line::from(tr("Try “status” or /help", "试试「进度怎么样？」或 /help")).fg(MUTED),
+                Line::from(if self.nav.focus.is_object() {
+                    tr("Try progress or blockers", "试试「进度」或「为什么卡住了」")
+                } else {
+                    tr("Try “status” or /help", "试试「进度怎么样？」或 /help")
+                })
+                .fg(MUTED),
                 inside,
             );
         } else {
@@ -75,7 +90,11 @@ impl App {
                 .collect::<Vec<_>>();
             f.render_widget(Paragraph::new(rendered), inside);
         }
-        if self.dialog.is_none() && self.composer.menu.is_none() && self.composer.live.is_empty() {
+        if self.dialog.is_none()
+            && !self.appearance.showing()
+            && self.composer.menu.is_none()
+            && self.composer.live.is_empty()
+        {
             f.set_cursor_position((inside.x + x as u16, inside.y + (y - top) as u16));
         }
         let narrow = body.width < 60;
@@ -83,24 +102,24 @@ impl App {
             self.notice.as_str()
         } else if self.composer.disconnected {
             tr("Offline · Ctrl+R reconnect", "已断线 · Ctrl+R 重连")
-        } else if narrow {
-            tr("Enter Send  Ctrl+N Newline", "Enter 发送  Ctrl+N 换行")
         } else {
-            tr(
-                " Enter Send   Ctrl+N Newline   ↑↓ History   Ctrl+R Refresh",
-                " Enter 发送   Ctrl+N 换行   ↑↓ 历史   Ctrl+R 刷新",
-            )
+            ""
         };
         f.render_widget(Line::from(status).fg(GOLD), hint);
-        let keys = if narrow {
+        let keys = if self.nav.focus.is_object() {
             tr(
-                "/ Menu  @ Who  Esc Read  ^C Quit",
-                "/ 命令 @ 选人 Esc 浏览 ^C 退出",
+                "Enter Ask  ^O Open  Esc Return",
+                "Enter 追问 ^O 打开 Esc 返回",
+            )
+        } else if narrow {
+            tr(
+                "Enter Send  / Menu  ? Help  ^C",
+                "回车发送  / 命令  ? 帮助  ^C",
             )
         } else {
             tr(
-                " Esc Browse   Ctrl+P Project   Tab Settings   Ctrl+C Quit",
-                " Esc 浏览记录   Ctrl+P 项目   Tab 配置   Ctrl+C 退出",
+                " Enter Send   / Menu   Ctrl+P Projects   ? Help",
+                " Enter 发送   / 命令   Ctrl+P 项目   ? 帮助",
             )
         };
         f.render_widget(Line::from(keys).fg(ACCENT), footer);
@@ -114,7 +133,9 @@ impl App {
                 menu.query,
                 tr("↑↓ Enter  Esc Cancel", "↑↓ 回车 Esc 取消")
             );
-            let border = panel(&title, ACCENT).bg(INK);
+            // Clear resets both colors, including the foreground inherited
+            // from the page. Paint ordinary rows and the empty state too.
+            let border = panel(&title, ACCENT).bg(INK).fg(Color::Rgb(235, 241, 248));
             let hits = menu.matches();
             if hits.is_empty() {
                 f.render_widget(
@@ -138,7 +159,7 @@ impl App {
 
     fn timeline(&self, f: &mut Frame, rect: Rect) {
         let mut lines = Vec::new();
-        if self.room.messages.is_empty() {
+        if self.room.messages.is_empty() && !self.nav.focus.is_object() {
             let welcome = if self.projects.is_empty() {
                 tr("/new Open a local project", "/new 打开本机项目")
             } else if self.project.is_empty() {
@@ -210,16 +231,29 @@ impl App {
                 .lines,
             );
         }
-        // Only one live projection per goal. Historical messages remain immutable.
-        let mut goals = items(&self.data["progress"]["cards"])
+        // Keep a single-line summary, independent of the number and length
+        // of goals. The full cards stay available without covering the reply.
+        let roots = items(&self.data["progress"]["cards"])
             .iter()
             .filter(|v| v["parent"].is_null())
-            .collect::<Vec<_>>();
-        goals.sort_by_key(|v| v["updated_ms"].as_i64());
-        for goal in goals.iter().rev().take(3).rev() {
-            let detail = conversation::cards::progress(goal);
-            lines.push(Line::from(visible(text(&goal["outcome"]))).fg(ACCENT));
-            lines.extend(Text::from(visible(&detail)).lines);
+            .count();
+        if roots > 0 {
+            lines.push(
+                Line::from(format!(
+                    "{} {roots} · Ctrl+G {}",
+                    tr("Goals", "目标"),
+                    tr("Details", "详情")
+                ))
+                .fg(GOLD),
+            );
+        }
+        if let Some(card) = self.proposal_summary() {
+            lines.extend(
+                Text::from(visible(&card))
+                    .lines
+                    .into_iter()
+                    .map(|line| line.fg(ACCENT)),
+            );
         }
         if !self.composer.live.is_empty() {
             lines.push(Line::from(tr("Secretary · generating", "秘书 · 生成中")).fg(ACCENT));

@@ -166,10 +166,14 @@ fn compare(manifest: &Manifest, current: &Facts, report: &Report) -> Result<()> 
             }
         }
     }
-    let before: BTreeMap<String, i64> = serde_json::from_value(manifest.source["counts"].clone())?;
-    for (key, n) in before {
-        if report.counts.get(key.as_str()) != Some(&n) {
-            return Err(format!("restore_count_changed: {key}").into());
+    for values in
+        std::iter::once(&manifest.source["counts"]).chain(manifest.source.get("migration_counts"))
+    {
+        let before: BTreeMap<String, i64> = serde_json::from_value(values.clone())?;
+        for (key, n) in before {
+            if report.counts.get(key.as_str()) != Some(&n) {
+                return Err(format!("restore_count_changed: {key}").into());
+            }
         }
     }
     Ok(())

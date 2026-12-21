@@ -1,4 +1,4 @@
-"""B6. Simulated old, uninstalled, stalled and oversized catalogs. No inference."""
+"""B3. Simulated old, uninstalled, stalled and oversized catalogs. No inference."""
 import json
 import os
 from pathlib import Path
@@ -6,7 +6,7 @@ import sys
 import tempfile
 import time
 
-from roadmap_lab import Lab, Local
+from roadmap_lab import Lab, Local, nonce
 
 
 STUB = r"""
@@ -46,6 +46,55 @@ for raw in sys.stdin:
 """
 
 
+AGY_STUB = r"""
+import json, os, sys
+from pathlib import Path
+
+if sys.argv[1:] == ["--version"]:
+    print("1.6.1")
+    sys.exit(0)
+folder = Path(__file__).parent
+assert sys.argv[1] == "acp" and os.environ["GEMINI_API_KEY"] == (folder / "key").read_text()
+for method, result in [
+    ("initialize", dict(protocolVersion=1, authMethods=[dict(id="gemini-api-key")])),
+    ("authenticate", {}),
+    ("session/new", json.loads((folder / "session.json").read_text())),
+]:
+    msg = json.loads(input())
+    assert msg["method"] == method
+    if method == "authenticate":
+        assert msg["params"]["methodId"] == "gemini-api-key"
+    print(json.dumps(dict(jsonrpc="2.0", id=msg["id"], result=result)), flush=True)
+"""
+
+
+def agy_current(lab):
+    low, high = "gemini-3.1-pro-low", "gemini-3.1-pro-high"
+
+    def discover(**models):
+        session = dict(sessionId="fixture", currentModelId=high, models=models)
+        (lab.home / "session.json").write_text(json.dumps(session))
+        result = lab.api("models", action="discover", harness="agy", refresh=True)
+        assert result["host_version"] == "1.6.1"
+        assert (lab.home / "key").read_text() not in json.dumps(result)
+        return result
+
+    # An unlisted current value is visible, but cannot supply an effort option.
+    result = discover(availableModels=[dict(modelId=low)])
+    rows = {r["selection"]: r for r in result["models"]}
+    assert [r["selection"] for r in result["models"] if r["current"]] == [high], list(rows)
+    assert rows[high]["effort"]["kind"] == "unknown" and not rows[high]["effort"]["levels"]
+    assert rows[low]["effort"]["variants"] == {"low": low}
+
+    # The nested value takes precedence even if it occurs after the first 256 choices.
+    available = [dict(modelId=f"choice-{n}") for n in range(257)] + [dict(modelId=low)]
+    result = discover(availableModels=available, currentModelId=low)
+    assert result["truncated"] and result["scope"] == "partial" and len(result["models"]) == 256
+    assert [r["selection"] for r in result["models"] if r["current"]] == [low]
+    assert all(r["selection"] != high for r in result["models"])
+    print("AGY stub · top-level current, unlisted effort, nested precedence and truncation OK")
+
+
 def query(lab):
     connection = Local(str(lab.root / "state/admin.sock"))
     try:
@@ -66,12 +115,20 @@ def exercise(lab):
     source.mkdir()
     stub.write_text("#!" + sys.executable + "\n" + STUB)
     stub.chmod(0o700)
+    agy = lab.home / "agy"
+    agy.write_text("#!" + sys.executable + "\n" + AGY_STUB)
+    agy.chmod(0o700)
+    key = lab.home / "key"
+    key.touch(mode=0o600)
+    key.write_text(nonce())
     mode = lab.home / "mode"
     mode.write_text("old")
     lab.env.update(MPA_CODEX_BIN=str(stub), MPA_PI_BIN=str(lab.home / "not-installed"),
+                   MPA_AGY_BIN=str(agy), MPA_AGY_GEMINI_KEY_FILE=str(key),
                    MPA_CODEX_SOURCE_HOME=str(source), MPA_HOST_MODE="off")
     with lab.serve():
         before = lab.api("models", action="list")
+        agy_current(lab)
         assert lab.api("models", action="discover", harness="pi")["reason"] == "host_not_installed"
         old = query(lab)
         assert old["scope"] == "unsupported" and old["host_version"] == "0.1.0"

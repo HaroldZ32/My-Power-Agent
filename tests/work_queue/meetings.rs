@@ -533,6 +533,117 @@ fn service(s: &mut Store, role: &str) {
         ),
     );
 }
+
+fn stale_meeting_review(s: &mut Store, request: Value) {
+    match s.execute_control(ControlCommand::Work(W::User {
+        project: "a".into(),
+        request,
+    })) {
+        Err(e) => assert_eq!(e.code(), "stale_meeting_preview"),
+        Ok(o) => panic!("accepted stale meeting review: {}", o.value),
+    }
+}
+
+#[test]
+fn meeting_review_tracks_only_a_possible_summary_and_its_exact_runtime() {
+    let (_f, mut s, spec) = setup(2);
+    let without_dsh = |s: &mut Store| {
+        internal(
+            s,
+            W::CheckedRuntime {
+                project: "a".into(),
+                request: spec.clone(),
+                installed: vec!["codex"],
+            },
+        )
+    };
+    let offline = without_dsh(&mut s);
+    let no_service = prepare(&mut s, &spec);
+    service(&mut s, "secretary");
+    assert_eq!(without_dsh(&mut s)["preview"], offline["preview"]);
+    stale_meeting_review(&mut s, no_service);
+    let before = prepare(&mut s, &spec);
+    let select = |s: &mut Store, level: &str| {
+        let status = internal(s, delegation(json!({"action":"status"})));
+        internal(
+            s,
+            delegation(json!({"action":"profile","version":status["version"],
+            "role":"secretary","profile":{"harness":"dsh","model":"review","effort":level}})),
+        );
+    };
+    select(&mut s, "high");
+    stale_meeting_review(&mut s, before);
+    let fresh = user(&mut s, "a", spec.clone());
+    assert_eq!(fresh["summarizer"]["runtime"]["effort"], "high");
+    assert_eq!(fresh["participants"].as_array().unwrap().len(), 2);
+    // A manager without an appointment does not attend this meeting.
+    service(&mut s, "manager");
+    assert_eq!(user(&mut s, "a", spec.clone())["preview"], fresh["preview"]);
+    let version = board(&mut s)["version"].clone();
+    user(
+        &mut s,
+        "a",
+        json!({"action":"meeting.policy","request_id":"four-calls",
+        "expected_instance":spec["expected_instance"],"version":version,"policy":{"max_calls":4}}),
+    );
+    // Both participants need a ready and an opinion turn. At this limit the
+    // local summary is the only possibility, regardless of secretary changes.
+    let limited = prepare(&mut s, &spec);
+    select(&mut s, "low");
+    let accepted = user(&mut s, "a", limited);
+    assert_eq!(accepted["phase"], "PREPARING");
+}
+
+#[test]
+fn meeting_review_tracks_the_summary_profile_without_rebinding_it() {
+    let (_f, mut s, spec) = setup(2);
+    let catalog = |s: &mut Store, mut request: Value| {
+        request["version"] = internal(
+            s,
+            W::Models {
+                request: json!({"action":"list"}),
+            },
+        )["version"]
+            .clone();
+        request["request_id"] = json!(mint_random_hex(8).unwrap());
+        internal(s, W::Models { request })
+    };
+    catalog(
+        &mut s,
+        json!({"action":"create","name":"review","profile_id":"minutes",
+        "harness":"dsh","model":"review","effort":"high"}),
+    );
+    let status = internal(&mut s, delegation(json!({"action":"status"})));
+    internal(
+        &mut s,
+        delegation(json!({"action":"profile","version":status["version"],
+        "role":"secretary","profile":{"harness":"dsh","model":"review","effort":"high",
+        "profile_id":"minutes","revision":1}})),
+    );
+    let before = prepare(&mut s, &spec);
+    catalog(
+        &mut s,
+        json!({"action":"edit","name":"review","profile_id":"minutes","revision":1,
+        "harness":"dsh","model":"review","effort":"low"}),
+    );
+    stale_meeting_review(&mut s, before);
+    let fresh = user(&mut s, "a", spec.clone());
+    assert_eq!(fresh["summarizer"]["catalog_revision"], 2);
+    assert_eq!(fresh["summarizer"]["runtime"]["revision"], 1);
+    let approved = prepare(&mut s, &spec);
+    catalog(
+        &mut s,
+        json!({"action":"create","name":"unrelated","profile_id":"other",
+        "harness":"dsh","model":"review","effort":"max"}),
+    );
+    user(&mut s, "a", approved);
+    collect_round(&mut s, 2);
+    assert_eq!(
+        step(&mut s, "summary")["seat"],
+        fresh["summarizer"]["runtime"]
+    );
+}
+
 fn appoint(s: &mut Store, technical: bool) {
     spawn(s, "5");
     service(s, "manager");
@@ -1150,4 +1261,31 @@ fn goal_grants_apply_to_only_opted_in_meetings_and_share_the_call_limit() {
     assert_eq!(get(&mut s, &unrelated)["calls"], 0);
     assert_eq!(get(&mut s, &related)["calls"], 1);
     assert_eq!(board(&mut s)["automatic"], false);
+}
+
+#[test]
+fn overview_links_meeting_holds_to_a_single_user_decision() {
+    let (_f, mut s, spec) = setup(2);
+    let m = open(&mut s, &spec);
+    let order = overview::overview(
+        &mut s,
+        json!({"view":"order","project":"a","instance":spec["expected_instance"],"order_id":spec["goal"]}),
+    );
+    assert_eq!(order["order"]["next"], "meeting");
+    let meetings = overview::overview(
+        &mut s,
+        json!({"view":"meetings","project":"a","instance":spec["expected_instance"],"order_id":spec["goal"]}),
+    );
+    assert_eq!(meetings["items"][0]["id"], m["meeting_id"]);
+    collect_round(&mut s, 2);
+    let job = step(&mut s, "review");
+    let result = complete(&mut s, &job, conclusion(&job));
+    assert_eq!(result["phase"], "WAITING_USER");
+    let decisions = overview::overview(
+        &mut s,
+        json!({"view":"decisions","project":"a","instance":spec["expected_instance"]}),
+    );
+    assert_eq!(decisions["items"].as_array().unwrap().len(), 1);
+    assert_eq!(decisions["items"][0]["id"], m["meeting_id"]);
+    assert_eq!(get(&mut s, &m)["phase"], "WAITING_USER");
 }

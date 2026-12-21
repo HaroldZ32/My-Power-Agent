@@ -51,6 +51,17 @@ fn candidates(
             Err(_) => continue,
             Ok(()) => {}
         }
+        // A saved seat can keep an older revision, but changing the
+        // approved catalog entry requires a new delegation before adding
+        // anyone. Check again after a paid turn as well as at admission.
+        if let Some(binding) = &seat.profile {
+            let approved_rev = approved["catalog_revision"]
+                .as_i64()
+                .unwrap_or(binding.revision);
+            if binding.latest(db)? != approved_rev {
+                continue;
+            }
+        }
         out.push(json!({"id":id,"name":p["display_name"]}));
     }
     Ok(out)
@@ -299,6 +310,9 @@ fn choose(
             item["revision"] = runtime["revision"].clone();
         } else {
             item["model"] = runtime["model"].clone();
+            if let Some(level) = runtime.get("effort") {
+                item["effort"] = level.clone();
+            }
         }
         add.push(item);
     }

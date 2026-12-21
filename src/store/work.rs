@@ -6,8 +6,10 @@ mod composition;
 mod delivery;
 mod environment;
 pub(in crate::store) mod grants;
+pub(super) mod groups;
 mod meetings;
 mod models;
+mod workspace;
 pub(super) use meetings::{initialize as initialize_meetings, prepare_meeting_deletion};
 pub(super) mod roles;
 pub(super) use environment::initialize_environments;
@@ -30,8 +32,8 @@ mod secretary;
 pub(in crate::store) mod shortages;
 mod snapshots;
 pub(super) use secretary::{
-    initialize_delegation, initialize_drafts, initialize_followups, initialize_secretary,
-    initialize_secretary_goals, initialize_staffing, secretary_id,
+    initialize_delegation, initialize_drafts, initialize_followups, initialize_proposals,
+    initialize_secretary, initialize_secretary_goals, initialize_staffing, secretary_id,
 };
 pub(crate) use snapshots::record as snapshot_record;
 pub(super) use snapshots::{
@@ -48,8 +50,16 @@ pub enum WorkCommand {
         project: Option<String>,
         owner: String,
         version: Option<i64>,
+        appointment: Option<Value>,
         session: String,
-        actual: Option<String>,
+        report: crate::orchestrator::environment::SessionReport,
+    },
+    ResidentLaunchFailed {
+        project: String,
+        owner: String,
+        nonce_hash: String,
+        session: String,
+        report: crate::orchestrator::environment::SessionReport,
     },
     RoleLaunch {
         project: Option<String>,
@@ -62,6 +72,7 @@ pub enum WorkCommand {
         agent: String,
         status: String,
         reason: Option<String>,
+        observation: crate::orchestrator::ResidentObservation,
     },
     CheckedRuntime {
         project: String,
@@ -83,6 +94,11 @@ pub enum WorkCommand {
     CheckResident {
         agent: String,
         project: String,
+    },
+    // Only Run and order IDs cross back to the mailbox during automatic recall.
+    RecallWork {
+        run: String,
+        candidates: Vec<(String, String)>,
     },
     // Internal lookup only. The memory directory key never comes from a client.
     WorkMemory {
@@ -138,6 +154,8 @@ pub(super) struct Board {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     appointments: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    assignments: BTreeMap<String, workspace::Assignment>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pending_runtimes: BTreeMap<String, Seat>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pending_after: BTreeMap<String, String>,
@@ -145,12 +163,16 @@ pub(super) struct Board {
     preferences: BTreeMap<String, BTreeMap<String, Seat>>,
     #[serde(skip)]
     runtime_errors: BTreeMap<String, String>,
+    #[serde(skip)]
+    legacy_owners: BTreeMap<String, (String, i64)>,
     orders: Vec<Order>,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct Seat {
     harness: String,
     model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    effort: Option<String>,
     #[serde(flatten)]
     profile: Option<models::Binding>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -161,6 +183,8 @@ struct Order {
     id: String,
     issuer: String,
     owner: String,
+    #[serde(skip)]
+    owner_verified: bool,
     parent: Option<String>,
     outcome: String,
     scope: String,
@@ -222,6 +246,12 @@ struct Order {
     verification_blocked: bool,
 }
 
+impl Order {
+    fn owned_by(&self, actor: &str) -> bool {
+        self.owner_verified && self.owner == actor
+    }
+}
+
 pub(super) fn initialize(db: &Connection) -> rusqlite::Result<()> {
     director::initialize(db)?;
     knowledge::initialize(db)?;
@@ -244,6 +274,7 @@ pub(super) fn initialize(db: &Connection) -> rusqlite::Result<()> {
          CREATE UNIQUE INDEX IF NOT EXISTS work_active ON work_runs(owner) WHERE ended_ms IS NULL;
          CREATE INDEX IF NOT EXISTS work_history ON work_log(project,seq);
          CREATE INDEX IF NOT EXISTS work_rotation ON work_runs(owner,project,started_ms);
+         CREATE INDEX IF NOT EXISTS work_order_attempts ON work_runs(project,order_id);
          CREATE TRIGGER IF NOT EXISTS preserve_issue_locks BEFORE UPDATE ON work_boards
          WHEN EXISTS(SELECT 1 FROM json_each(old.body,'$.orders') o, json_each(o.value,'$.issues') i
              JOIN project_issues v ON v.id=i.value
@@ -297,6 +328,7 @@ impl Board {
         }
         board.hydrate_runtimes(db, &project.name)?;
         board.hydrate_orders(db, &project.name, project.snapshot_id.as_deref())?;
+        Self::verify_stored_owners(db, std::iter::once(&mut board))?;
         Ok(board)
     }
 
@@ -314,7 +346,7 @@ impl Board {
         if let Some(head) = head {
             runs::hydrate(db, project, head, self)?;
         }
-        Ok(())
+        self.hydrate_legacy_owners(db, project)
     }
 
     pub(super) fn on_status(db: &Connection, p: &ProjectRecord) -> Result<()> {
@@ -347,6 +379,7 @@ impl Board {
             shortages::reconcile(db, project, self)?;
         }
         grants::reconcile(db, project, self)?;
+        self.record_assignments(db)?;
         secretary::board_changes(db, project, self)?;
         db.execute("INSERT INTO work_boards VALUES(?,?) ON CONFLICT(project) DO UPDATE SET body=excluded.body",
             params![project,json!(self).to_string()])?;
@@ -381,7 +414,10 @@ impl Board {
         if self.leader.is_none() {
             b.push("missing_leader".into());
         }
-        if !self.seats.contains_key(&o.owner) || (o.parent.is_some() && self.leader(&o.owner)) {
+        if !o.owner_verified
+            || !self.seats.contains_key(&o.owner)
+            || (o.parent.is_some() && self.leader(&o.owner))
+        {
             b.push("invalid_owner".into());
         }
         if o.parent.as_deref().is_some_and(|pid| {
@@ -507,6 +543,8 @@ impl Board {
                 "runtime_errors",
                 "runtime_observations",
                 "sub_models",
+                "sub_efforts",
+                "sub_preferences",
             ] {
                 view[field] = roles[field].clone();
             }
@@ -528,15 +566,29 @@ impl Board {
         }
         Ok(view)
     }
+
+    // Proposals can leave the admin console and secretary replies are saved
+    // for replay. Neither should carry a live owner check or private meetings.
+    fn shared_view(&self, db: &Connection, p: &ProjectRecord) -> Result<Value> {
+        let mut view = self.user_view(db, p)?;
+        for order in view["orders"].as_array_mut().unwrap() {
+            order.as_object_mut().unwrap().remove("owner_verified");
+        }
+        meetings::hide(view.as_object_mut().unwrap());
+        Ok(view)
+    }
+
     pub(super) fn view(&self, p: &ProjectRecord, actor: &str) -> Value {
         let all = actor == "0" || self.leader(actor);
         let orders: Vec<_> = self
             .orders
             .iter()
-            .filter(|o| all || o.owner == actor)
+            .filter(|o| all || o.owned_by(actor))
             .map(|o| {
                 let mut value = json!(o);
-                if actor != "0" && o.owner != actor {
+                if actor == "0" {
+                    value["owner_verified"] = json!(o.owner_verified);
+                } else if !o.owned_by(actor) {
                     value.as_object_mut().unwrap().remove("decisions");
                 }
                 let blockers = if matches!(o.state.as_str(), "ACCEPTED" | "CANCELLED" | "SUBMITTED")
@@ -654,6 +706,7 @@ impl Board {
             meeting_first,
             id: id.clone(),
             owner,
+            owner_verified: true,
             parent,
             issuer: actor.into(),
             scope: scope.into(),
@@ -685,6 +738,7 @@ impl Board {
             observed: Value::Null,
             verification_blocked: false,
         });
+        self.assignments.entry(id.clone()).or_default();
         Ok(id)
     }
     // Reopen only the changed delivery and its downstream dependents.
@@ -853,10 +907,12 @@ impl Board {
                             if o.parent.is_none()
                                 && !matches!(o.state.as_str(), "ACCEPTED" | "CANCELLED")
                             {
-                                if o.owner != id {
+                                if !o.owned_by(id) {
                                     o.decisions.clear();
                                 }
+                                self.assignments.entry(o.id.clone()).or_default().rebind();
                                 o.owner = id.into();
+                                o.owner_verified = true;
                                 o.version += 1;
                             }
                         }
@@ -889,7 +945,7 @@ impl Board {
         let i = self.index(id)?;
         let o = &self.orders[i];
         let manager = user || (o.parent.is_some() && self.leader(actor));
-        let owner = actor == o.owner;
+        let owner = o.owned_by(actor);
         if o.run.is_some() {
             return conflict("active_work_run");
         }
@@ -934,7 +990,7 @@ impl Board {
             && self
                 .orders
                 .iter()
-                .any(|active| active.owner == actor && active.state == "RUNNING")
+                .any(|active| active.owned_by(actor) && active.state == "RUNNING")
         {
             return conflict("agent_already_running");
         }
@@ -1037,17 +1093,21 @@ impl Board {
                     wake = o.parent.clone();
                 }
             }
-            "reassign" if manager && o.parent.is_some() && o.state != "RUNNING" => {
+            "reassign"
+                if manager && o.parent.is_some() && (o.state != "RUNNING" || !o.owner_verified) =>
+            {
                 if o.handover.is_none() {
                     o.handover = Some(
                         json!({"author":o.owner,"progress":o.result,"commit":o.commit,"snapshot_id":o.snapshot_id,"blocker":o.note,
                         "remaining":"Unknown. Inspect the prior workspace and verify any unsynced changes before resuming."}),
                     );
                 }
-                if o.owner != field(r, "owner")? {
+                if !o.owned_by(field(r, "owner")?) {
                     o.decisions.clear();
                 }
+                self.assignments.entry(o.id.clone()).or_default().rebind();
                 o.owner = field(r, "owner")?.into();
+                o.owner_verified = true;
                 o.state = "READY".into();
                 o.result = None;
                 o.commit = None;
@@ -1081,16 +1141,28 @@ fn replay(
     key: &str,
     req: &Value,
 ) -> Result<Option<Value>> {
-    let prior: Option<(String, String)> = db
+    // A reassignment can make the same number a valid owner again.
+    // Verify the author of the original request, independent of today's order.
+    let prior: Option<(String, String, bool)> = db
         .query_row(
-            "SELECT request,response FROM work_log WHERE project=? AND actor=? AND request_id=?",
+            "SELECT l.request,l.response,l.actor='0' OR EXISTS(
+                SELECT 1 FROM person_profiles p
+                JOIN project_instances i ON i.project=l.project
+                JOIN person_signatures s ON s.kind='work-receipt:'||p.identity||':'||i.uid
+                    AND s.seq=l.seq AND s.agent=l.actor
+                WHERE p.agent=l.actor)
+             FROM work_log l WHERE l.project=? AND l.actor=? AND l.request_id=?",
             params![project, actor, key],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()?;
-    let Some((before, response)) = prior else {
+    let Some((before, response, verified)) = prior else {
         return Ok(None);
     };
+    if !verified {
+        // An unsigned legacy entry still reserves the key. Never run it again.
+        return conflict("request_id_conflict");
+    }
     check_request_match(&decode::<Value>(before)?, req)?;
     decode(response).map(Some)
 }
@@ -1407,6 +1479,11 @@ impl Store {
         } else if action == "runtime.batch" {
             b.runtime_batch(&tx, &p, req, true, installed)?
         } else if action == "runtime.forget" {
+            workspace::check_appointment(
+                &tx,
+                req,
+                Some(("on_demand", field(req, "expected_instance")?)),
+            )?;
             b.forget_runtime(req)?
         } else if action == "join" && actor == "0" {
             b.join_runtime(&tx, &p, req)?
@@ -1459,6 +1536,20 @@ impl Store {
         result["version"] = json!(b.version);
         b.save(&tx, project)?;
         log(&tx, project, actor, key, req, &result)?;
+        if actor != "0" {
+            // Keep the binding private and atomic with the original audit entry.
+            let signed = tx.execute(
+                "INSERT INTO person_signatures(kind,seq,agent,display_name)
+                 SELECT 'work-receipt:'||p.identity||':'||i.uid,l.seq,p.agent,p.display_name
+                 FROM work_log l JOIN project_instances i ON i.project=l.project
+                 JOIN person_profiles p ON p.agent=l.actor
+                 WHERE l.project=? AND l.actor=? AND l.request_id=?",
+                params![project, actor, key],
+            )?;
+            if signed != 1 {
+                return conflict("unverified_work_actor");
+            }
+        }
         tx.commit()?;
         if matches!(action, "knowledge.seed" | "knowledge.reindex") {
             flush_index(&self.db);
@@ -1778,15 +1869,31 @@ impl Store {
                 project,
                 owner,
                 version,
+                appointment,
                 session,
-                actual,
+                report,
             } => roles::observe(
-                &self.db,
+                &mut self.db,
                 project.as_deref(),
                 &owner,
                 version,
+                appointment.as_ref(),
                 &session,
-                actual.as_deref(),
+                &report,
+            ),
+            WorkCommand::ResidentLaunchFailed {
+                project,
+                owner,
+                nonce_hash,
+                session,
+                report,
+            } => roles::observe_failed_launch(
+                &self.db,
+                &project,
+                &owner,
+                &nonce_hash,
+                &session,
+                &report,
             ),
             WorkCommand::RoleLaunch {
                 project,
@@ -1799,6 +1906,7 @@ impl Store {
                 agent,
                 status,
                 reason,
+                observation,
             } => roles::finish(
                 &mut self.db,
                 &instance,
@@ -1806,6 +1914,7 @@ impl Store {
                 &agent,
                 &status,
                 reason.as_deref(),
+                observation,
             ),
             WorkCommand::CheckedRuntime {
                 project,
@@ -1820,6 +1929,9 @@ impl Store {
             WorkCommand::CheckResident { agent, project } => {
                 check_resident(&self.db, &agent, &project)?;
                 Ok(ControlOutcome::plain(json!({})))
+            }
+            WorkCommand::RecallWork { run, candidates } => {
+                environment::recall(&self.db, &run, &candidates)
             }
             WorkCommand::WorkMemory {
                 project,
@@ -1842,20 +1954,14 @@ impl Store {
                 {
                     return invalid("requires_current_work_seat");
                 }
-                let mut stmt = db.prepare(
-                    "SELECT EXISTS(SELECT 1 FROM work_runs WHERE id=? AND order_id=?
-                       AND project=? AND owner=? AND ended_ms IS NOT NULL
-                       AND NOT EXISTS(SELECT 1 FROM meeting_runs m WHERE m.run=work_runs.id))",
-                )?;
-                for (run, order) in runs {
-                    if !stmt.query_row(params![run, order, project, agent], |row| {
-                        row.get::<_, bool>(0)
-                    })? {
-                        return conflict("work_memory_run_mismatch");
-                    }
-                }
+                let Some(verified) = environment::verified_captures(db, &project, &agent, &runs)?
+                    .into_iter()
+                    .collect::<Option<Vec<_>>>()
+                else {
+                    return conflict("work_memory_run_mismatch");
+                };
                 Ok(ControlOutcome::plain(
-                    json!({"version":b.version, "memory_key":knowledge::memory_key(db,&project)?}),
+                    json!({"version":b.version, "memory_key":knowledge::memory_key(db,&project)?, "verified":verified}),
                 ))
             }
             WorkCommand::Director {
@@ -1940,13 +2046,21 @@ impl Store {
                     [json!({"error":"interrupted; inspect workspace before retry"}).to_string()],
                 )?;
                 let mut stmt = self.db.prepare(
-                    "SELECT id,owner,project,result,(SELECT created_ms FROM projects WHERE name=project),order_id,(SELECT memory_key FROM project_instances i WHERE i.project=work_runs.project) FROM work_runs WHERE ended_ms IS NULL",
+                    "SELECT w.id,w.owner,w.project,w.result,p.created_ms,w.order_id,i.memory_key,
+                            COALESCE(i.uid=e.claim->>'instance' AND a.identity=e.claim->>'owner_identity',0)
+                     FROM work_runs w
+                     JOIN projects p ON p.name=w.project
+                     JOIN project_instances i ON i.project=w.project
+                     LEFT JOIN run_environments e ON e.run=w.id
+                     LEFT JOIN person_profiles a ON a.agent=w.owner
+                     WHERE w.ended_ms IS NULL",
                 )?;
                 let rows = stmt
                     .query_map([], |r| {
                         Ok(
                             json!({"run":r.get::<_,String>(0)?,"owner":r.get::<_,String>(1)?,
-                    "project":r.get::<_,String>(2)?,"reply":stored_json(r.get(3)?)?,"created_ms":r.get::<_,i64>(4)?,"order_id":r.get::<_,String>(5)?,"memory_key":r.get::<_,String>(6)?}),
+                    "project":r.get::<_,String>(2)?,"reply":stored_json(r.get(3)?)?,"created_ms":r.get::<_,i64>(4)?,"order_id":r.get::<_,String>(5)?,"memory_key":r.get::<_,String>(6)?,
+                    "memory_owner_verified":r.get::<_,bool>(7)?}),
                         )
                     })?
                     .collect::<rusqlite::Result<Vec<_>>>()?;

@@ -19,10 +19,11 @@ fn totals(board: &Board) -> BTreeMap<&str, (usize, usize)> {
 #[derive(Default)]
 pub(in crate::store::work) struct Activity {
     // Run ID, closing, and whether the host has actually joined the session.
-    active: BTreeMap<String, (String, bool, bool)>,
-    execution: grants::Gate,
+    active: BTreeMap<String, (String, String, bool, bool)>,
+    pub(super) scope: String,
+    pub(super) execution: grants::Gate,
     occupied: BTreeSet<String>,
-    updated: BTreeMap<String, i64>,
+    pub(super) updated: BTreeMap<String, i64>,
 }
 impl Activity {
     pub(in crate::store::work) fn current(
@@ -30,10 +31,14 @@ impl Activity {
         project: &str,
         b: &Board,
     ) -> Result<Self> {
-        let mut activity = Self {
-            execution: grants::Gate::load(db, project, b)?,
-            ..Self::default()
-        };
+        let mut activity = Self::all_runs(db)?;
+        activity.execution = grants::Gate::load(db, project, b)?;
+        activity.scope = project.to_owned();
+        Ok(activity)
+    }
+
+    pub(super) fn all_runs(db: &Connection) -> Result<Self> {
+        let mut activity = Self::default();
         let mut st = db.prepare(
             "SELECT w.project,w.owner,w.id,w.result IS NOT NULL,e.session IS NOT NULL
              FROM work_runs w LEFT JOIN run_environments e ON e.run=w.id WHERE w.ended_ms IS NULL",
@@ -42,16 +47,14 @@ impl Activity {
         while let Some(r) = rows.next()? {
             let owner: String = r.get(1)?;
             activity.occupied.insert(owner);
-            if r.get::<_, String>(0)? == project {
-                activity
-                    .active
-                    .insert(r.get(2)?, (r.get(1)?, r.get(3)?, r.get(4)?));
-            }
+            activity
+                .active
+                .insert(r.get(2)?, (r.get(0)?, r.get(1)?, r.get(3)?, r.get(4)?));
         }
         Ok(activity)
     }
 
-    fn load(db: &Connection, project: &str, b: &Board) -> Result<Self> {
+    pub(super) fn load(db: &Connection, project: &str, b: &Board) -> Result<Self> {
         let mut activity = Self::current(db, project, b)?;
         let mut st=db.prepare(
             "SELECT item, max(time) FROM (
@@ -97,9 +100,14 @@ impl Activity {
                     },
                 )
             }
-            "RUNNING" => match order.run.as_ref().and_then(|id| self.active.get(id)) {
-                Some((_, true, _)) => ("finishing", "wait"),
-                Some((owner, _, true)) if owner == &order.owner => ("running", "wait"),
+            "RUNNING" => match order
+                .run
+                .as_ref()
+                .and_then(|id| self.active.get(id))
+                .filter(|(project, _, _, _)| project == &self.scope)
+            {
+                Some((_, _, true, _)) => ("finishing", "wait"),
+                Some((_, owner, _, true)) if owner == &order.owner => ("running", "wait"),
                 Some(_) => ("starting", "wait"),
                 None if !board.enabled => ("running", "wait"),
                 None => ("unverified", "refresh"),
@@ -127,12 +135,7 @@ pub(super) fn progress(db: &Connection, project: &str, query: &str) -> Result<Va
     let query = if query == project { "" } else { query };
     let exact = board.orders.iter().any(|o| o.id == query);
     let needle = query.to_lowercase();
-    let mut names = BTreeMap::<String, String>::new();
-    let mut st = db.prepare("SELECT agent,display_name FROM person_profiles")?;
-    let mut rows = st.query([])?;
-    while let Some(r) = rows.next()? {
-        names.insert(r.get(0)?, r.get(1)?);
-    }
+    let profiles = overview::people(db)?;
     let mut cards = vec![];
     for o in &board.orders {
         if !query.is_empty()
@@ -149,8 +152,12 @@ pub(super) fn progress(db: &Connection, project: &str, query: &str) -> Result<Va
         let (phase, next) = activity.phase(&board, o, &mut blockers);
         let (accepted, total) = counts.get(o.id.as_str()).copied().unwrap_or_default();
         let updated = activity.updated.get(&o.id).copied().unwrap_or(p.updated_ms);
+        let name = profiles
+            .get(&o.owner)
+            .filter(|(_, identity)| board.owner_verified(o, identity))
+            .map(|(name, _)| name);
         cards.push(json!({"id":o.id,"parent":o.parent,"version":o.version,"outcome":o.outcome,"owner":o.owner,
-            "display_name":names.get(&o.owner),"phase":phase,"accepted":accepted,"children":total,
+            "display_name":name,"phase":phase,"accepted":accepted,"children":total,
             "blockers":blockers,"next":next,"updated_ms":updated}));
     }
     if !query.is_empty() && cards.len() != 1 {

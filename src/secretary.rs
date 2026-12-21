@@ -4,8 +4,10 @@ mod continuity;
 mod conversation;
 mod drafts;
 pub(crate) mod intent;
+pub mod proposal;
 mod service;
 mod staffing;
+mod understanding;
 use crate::control_plane::{ControlError, ControlPlaneHandle};
 use crate::orchestrator::{git::import::Source, HarnessKind};
 use crate::store::{validate_ai_agent_id, validate_project_name, ImportRequest, WorkCommand};
@@ -26,6 +28,8 @@ pub(crate) struct Profile {
     pub revision: Option<i64>,
     pub harness: String,
     pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -40,6 +44,8 @@ pub(crate) struct Member {
     pub inherit: bool,
     pub harness: String,
     pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -285,8 +291,26 @@ impl ControlPlaneHandle {
         if request.to_string().len() > 65536 {
             return Err(invalid("request_too_large"));
         }
-        if request["action"] == "staffing" {
-            if request["step"] == "apply" && request["plan"]["kind"] == "person" {
+        if matches!(
+            request["action"].as_str(),
+            Some("work.overview" | "work.answer")
+        ) {
+            // The local secretary route excludes remote bearers and devices.
+            // The store checks the closed view schema before reading any rows.
+            return self.secretary_store(request).await;
+        }
+        if request["action"] == "draft"
+            && matches!(request["step"].as_str(), Some("interpret" | "interrupt"))
+        {
+            let cp = self.clone();
+            return tokio::spawn(async move { cp.understand_request(request).await })
+                .await
+                .map_err(|_| invalid("secretary_turn_interrupted"))?;
+        }
+        if request["action"] == "staffing" || request["action"] == "draft" {
+            if request["step"] == "apply"
+                && (request["plan"]["kind"] == "person" || request["action"] == "draft")
+            {
                 // Finish installing the credential even if the response channel is gone.
                 let handle = self.clone();
                 return tokio::spawn(async move { handle.staffing_request(request).await })
@@ -295,13 +319,49 @@ impl ControlPlaneHandle {
             }
             return self.staffing_request(request).await;
         }
+        if matches!(
+            request["action"].as_str(),
+            Some(
+                "people.list"
+                    | "people.workspace"
+                    | "groups.list"
+                    | "groups.detail"
+                    | "groups.preview"
+                    | "groups.apply"
+                    | "groups.receipt"
+            )
+        ) {
+            return self.secretary_store(request).await;
+        }
         if request["action"] == "intake" {
             return self.intake_request(request).await;
         }
+        // A typed Option cannot distinguish an old client omitting a field
+        // from an explicit reset. Preserve nulls only on these local writes.
+        let reset = request["profile"].get("effort").is_some_and(Value::is_null);
+        let reset_roles: Vec<_> = ["secretary", "manager"]
+            .into_iter()
+            .filter(|role| {
+                request["policy"][role]
+                    .get("effort")
+                    .is_some_and(Value::is_null)
+            })
+            .collect();
+        let reset_members: Vec<_> = request["policy"]["team"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .enumerate()
+            .filter(|(_, m)| m.get("effort").is_some_and(Value::is_null))
+            .map(|(i, _)| i)
+            .collect();
         let input: Request =
             serde_json::from_value(request).map_err(|_| invalid("invalid_secretary_request"))?;
         let hosted = matches!(input, Request::Send { use_host: true, .. });
-        let original = json!(input);
+        let mut original = json!(input);
+        if reset {
+            original["profile"]["effort"] = Value::Null;
+        }
         let mut response = match input {
             Request::Interrupt { request_id } => {
                 let _guard = self.lifecycle_lock.lock().await;
@@ -314,6 +374,13 @@ impl ControlPlaneHandle {
             } => {
                 let _guard = self.lifecycle_lock.lock().await;
                 let sources = policy.validate()?;
+                let mut policy = json!(policy);
+                for role in reset_roles {
+                    policy[role]["effort"] = Value::Null;
+                }
+                for i in reset_members {
+                    policy["team"][i]["effort"] = Value::Null;
+                }
                 return self.secretary_store(json!({"action":"configure","version":version,"policy":policy,"sources":sources})).await;
             }
             Request::Profile { role, profile, .. } => {

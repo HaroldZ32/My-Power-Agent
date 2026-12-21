@@ -33,6 +33,13 @@ const AGY_CAPTURE_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
 static PRIVATE_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
 const GEMINI_KEY_FILE: &str = "MPA_AGY_GEMINI_KEY_FILE";
 
+/// Use the same ACP selection in the picker and when starting a session.
+pub(super) fn current_model_id(session: &Value) -> Option<&str> {
+    session["models"]["currentModelId"]
+        .as_str()
+        .or_else(|| session["currentModelId"].as_str())
+}
+
 // The mailbox worker only checks the selected mode. The host opens and
 // validates the key file at launch, before sending any part of the Run.
 pub(crate) fn snapshot_enabled(source: Option<&super::sources::SourceRef>) -> bool {
@@ -91,6 +98,8 @@ struct AgySessionMeta {
     role: HostRole,
     subagent_role: Option<SubagentRole>,
     model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    effort: Option<String>,
     system_prompt: String,
     working_dir: PathBuf,
     external_session_id: Option<String>,
@@ -146,6 +155,7 @@ pub struct AgyHost {
     hooks_json_path: StdRwLock<Option<PathBuf>>,
     runtime_state_path: StdRwLock<Option<PathBuf>>,
     acp: AsyncMutex<Option<AcpHostHandle>>,
+    gemini_authenticated: AtomicBool,
     init_supports_system_prompt_append: Arc<AtomicBool>,
     sessions: Arc<AsyncMutex<HashMap<String, AgySessionState>>>,
     ext_to_mpa: Arc<AsyncMutex<HashMap<String, String>>>,
@@ -217,6 +227,7 @@ impl AgyHost {
             hooks_json_path: StdRwLock::new(None),
             runtime_state_path: StdRwLock::new(None),
             acp: AsyncMutex::new(None),
+            gemini_authenticated: AtomicBool::new(false),
             init_supports_system_prompt_append: Arc::new(AtomicBool::new(false)),
             sessions: Arc::new(AsyncMutex::new(HashMap::new())),
             ext_to_mpa: Arc::new(AsyncMutex::new(HashMap::new())),
@@ -1320,16 +1331,38 @@ impl AgyHost {
         ext_id: &str,
         session_resp: &Value,
         target_model: Option<&str>,
+        effort: Option<&str>,
     ) -> Result<(), HostError> {
-        let current = session_resp["models"]["currentModelId"]
-            .as_str()
-            .or_else(|| session_resp["currentModelId"].as_str());
+        // Never derive an ID from a suffix. Only the tested Gemini login
+        // and an exact, currently offered native value can select a level.
+        let known = self.gemini_authenticated.load(Ordering::SeqCst)
+            && self.probe.agent_version().as_deref() == Some("1.6.1");
+        let level_of = |id: &str| {
+            let listed = session_resp["models"]["availableModels"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|v| v["modelId"] == id);
+            if known && listed {
+                super::discovery::effort::family(id).and_then(|(_, level)| level)
+            } else {
+                None
+            }
+        };
+        if effort.is_some() && target_model.and_then(level_of) != effort {
+            self.probe.reject_effort();
+            return Err(HostError::InvalidConfig("host_effort_not_offered".into()));
+        }
+        let current = current_model_id(session_resp);
         let target = target_model.map(str::trim).filter(|s| !s.is_empty());
         let Some(model) = target.filter(|m| current != Some(*m)) else {
             self.probe
                 .session(current, session_resp["modelVersion"].as_str());
-            return Ok(());
+            return self
+                .probe
+                .checked_effort(HarnessKind::Agy, effort, current.and_then(level_of));
         };
+        self.probe.sent_effort(HarnessKind::Agy, level_of(model));
         let reply = self
             .send_acp_request(
                 stdin_tx,
@@ -1341,7 +1374,15 @@ impl AgyHost {
                 }),
                 AGY_CONTROL_TIMEOUT,
             )
-            .await?;
+            .await
+            .map_err(|err| {
+                if effort.is_some() && matches!(err, HostError::ExecutionFailed(_)) {
+                    self.probe.reject_effort();
+                    HostError::ExecutionFailed("host_effort_rejected".into())
+                } else {
+                    err
+                }
+            })?;
         // A normal ACP acknowledgement is empty. If the host includes a
         // selection, do not send the prompt after a contradictory reply.
         for reported in [
@@ -1355,19 +1396,20 @@ impl AgyHost {
             if reported.as_str() != Some(model) {
                 self.probe
                     .session(reported.as_str(), reply["modelVersion"].as_str());
+                self.probe.checked_effort(
+                    HarnessKind::Agy,
+                    effort,
+                    reported.as_str().and_then(level_of),
+                )?;
                 return Err(HostError::Protocol(
                     "AGY did not select the requested model".into(),
                 ));
             }
         }
-        self.probe.session(
-            reply["models"]["currentModelId"]
-                .as_str()
-                .or_else(|| reply["currentModelId"].as_str())
-                .or_else(|| reply["modelId"].as_str()),
-            reply["modelVersion"].as_str(),
-        );
-        Ok(())
+        let reported = current_model_id(&reply).or_else(|| reply["modelId"].as_str());
+        self.probe.session(reported, reply["modelVersion"].as_str());
+        self.probe
+            .checked_effort(HarnessKind::Agy, effort, reported.and_then(level_of))
     }
 
     async fn spawn_acp_prompt(
@@ -1963,6 +2005,7 @@ impl AgyHost {
         match init_res {
             Ok(val) => {
                 self.probe.initialize(HarnessKind::Agy, &val);
+                self.gemini_authenticated.store(gemini, Ordering::SeqCst);
                 let supports_append = val["agentCapabilities"]["_meta"]["antigravity"]
                     ["systemPrompt"]["append"]
                     .as_bool()
@@ -2309,6 +2352,7 @@ impl HarnessHost for AgyHost {
 
             self.stop_host().await?;
             self.probe.reset();
+            self.gemini_authenticated.store(false, Ordering::SeqCst);
             self.intentional_stop.store(false, Ordering::SeqCst);
             self.init_supports_system_prompt_append
                 .store(false, Ordering::SeqCst);
@@ -2454,6 +2498,8 @@ impl HarnessHost for AgyHost {
             if cfg.source_ref.is_some() && spec.resume_from.is_some() {
                 return Err(HostError::InvalidConfig("use_bound_resume_session".into()));
             }
+            self.probe.begin_session();
+            let effort = cfg.session_effort(spec.effort.as_deref())?;
             let resolved_model = self
                 .resolve_model(spec.model.as_deref(), &cfg)
                 .map(str::to_owned);
@@ -2489,6 +2535,7 @@ impl HarnessHost for AgyHost {
                     .to_owned();
 
                 let meta = AgySessionMeta {
+                    effort: effort.clone(),
                     session_id: spec.session_id.clone(),
                     role: spec.role,
                     subagent_role: spec.subagent_role,
@@ -2502,7 +2549,6 @@ impl HarnessHost for AgyHost {
                     .lock()
                     .await
                     .insert(ext_id.clone(), spec.session_id.clone());
-                self.active_ext_sessions.lock().await.insert(ext_id.clone());
                 self.sessions.lock().await.insert(
                     spec.session_id.clone(),
                     AgySessionState {
@@ -2515,7 +2561,6 @@ impl HarnessHost for AgyHost {
                         headless_capture_task: None,
                     },
                 );
-                Self::persist_session_meta(&meta_dir, &meta);
 
                 if self.role == HostRole::Subagent {
                     Self::record_runtime_session_role(
@@ -2535,6 +2580,7 @@ impl HarnessHost for AgyHost {
                         &ext_id,
                         &new_res,
                         resolved_model.as_deref(),
+                        effort.as_deref(),
                     )
                     .await
                 {
@@ -2553,6 +2599,8 @@ impl HarnessHost for AgyHost {
                     return Err(err);
                 }
 
+                self.active_ext_sessions.lock().await.insert(ext_id.clone());
+                Self::persist_session_meta(&meta_dir, &meta);
                 if !spec.initial_prompt.trim().is_empty() {
                     let prompt_text = if self
                         .init_supports_system_prompt_append
@@ -2579,6 +2627,13 @@ impl HarnessHost for AgyHost {
                 });
             }
 
+            if effort.is_some() {
+                self.probe.reject_effort();
+                return Err(HostError::Unavailable(
+                    "host_effort_requires_managed_session".into(),
+                ));
+            }
+
             // HeadlessFallback
             if !self.is_alive() || !self.headless.is_alive() {
                 return Err(HostError::HostStopped("agy host is not running".into()));
@@ -2586,6 +2641,7 @@ impl HarnessHost for AgyHost {
             let full_prompt =
                 Self::combine_system_and_prompt(&spec.system_prompt, &spec.initial_prompt);
             let meta = AgySessionMeta {
+                effort: effort.clone(),
                 session_id: spec.session_id.clone(),
                 role: spec.role,
                 subagent_role: spec.subagent_role,
@@ -2708,6 +2764,9 @@ impl HarnessHost for AgyHost {
             {
                 return Err(HostError::InvalidConfig("foreign_source_session".into()));
             }
+            self.probe.begin_session();
+            let effort =
+                cfg.session_effort(cached_meta.as_ref().and_then(|m| m.effort.as_deref()))?;
             let effective_ext = external_id
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
@@ -2794,6 +2853,7 @@ impl HarnessHost for AgyHost {
                 };
 
                 let mut meta = cached_meta.unwrap_or(AgySessionMeta {
+                    effort: effort.clone(),
                     session_id: session_id.to_owned(),
                     role: self.role,
                     subagent_role: sub_role,
@@ -2809,7 +2869,6 @@ impl HarnessHost for AgyHost {
                     .lock()
                     .await
                     .insert(ext_id.clone(), session_id.to_owned());
-                self.active_ext_sessions.lock().await.insert(ext_id.clone());
                 {
                     let mut guard = self.sessions.lock().await;
                     let entry =
@@ -2845,6 +2904,7 @@ impl HarnessHost for AgyHost {
                         &ext_id,
                         &session_resp,
                         model_owned.as_deref(),
+                        effort.as_deref(),
                     )
                     .await
                 {
@@ -2870,6 +2930,7 @@ impl HarnessHost for AgyHost {
                     return Err(err);
                 }
 
+                self.active_ext_sessions.lock().await.insert(ext_id.clone());
                 Self::persist_session_meta(&meta_dir, &meta);
 
                 if !prompt.trim().is_empty() {
@@ -2889,8 +2950,16 @@ impl HarnessHost for AgyHost {
                 });
             }
 
+            if effort.is_some() {
+                self.probe.reject_effort();
+                return Err(HostError::Unavailable(
+                    "host_effort_requires_managed_session".into(),
+                ));
+            }
+
             // HeadlessFallback resume
             let mut meta = cached_meta.unwrap_or(AgySessionMeta {
+                effort: effort.clone(),
                 session_id: session_id.to_owned(),
                 role: self.role,
                 subagent_role: sub_role,
@@ -2963,6 +3032,10 @@ impl HarnessHost for AgyHost {
                     HostError::SessionNotFound(format!("agy session '{session_id}' not found"))
                 })?;
 
+                // Failed resume keeps metadata for retry but closes the ACP session.
+                if !self.active_ext_sessions.lock().await.contains(&ext_id) {
+                    return Err(HostError::SessionNotFound(session_id.into()));
+                }
                 self.spawn_acp_prompt(
                     stdin_tx,
                     pending,
