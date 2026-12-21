@@ -4,6 +4,7 @@ mod continuity;
 mod conversation;
 mod drafts;
 pub(crate) mod intent;
+pub mod proposal;
 mod service;
 mod staffing;
 use crate::control_plane::{ControlError, ControlPlaneHandle};
@@ -285,8 +286,10 @@ impl ControlPlaneHandle {
         if request.to_string().len() > 65536 {
             return Err(invalid("request_too_large"));
         }
-        if request["action"] == "staffing" {
-            if request["step"] == "apply" && request["plan"]["kind"] == "person" {
+        if request["action"] == "staffing" || request["action"] == "draft" {
+            if request["step"] == "apply"
+                && (request["plan"]["kind"] == "person" || request["action"] == "draft")
+            {
                 // Finish installing the credential even if the response channel is gone.
                 let handle = self.clone();
                 return tokio::spawn(async move { handle.staffing_request(request).await })

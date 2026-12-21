@@ -6,6 +6,7 @@ mod grants;
 mod intake;
 mod models;
 mod promotion;
+mod proposals;
 mod staffing;
 mod view;
 use conversation::{Action, Room};
@@ -44,6 +45,8 @@ enum Op {
     Intake,
     Drafts,
     Preview,
+    Proposal,
+    ApplyProposal,
     Add,
     Open(usize),
     Practice,
@@ -80,6 +83,8 @@ impl Op {
             Self::Staffing => tr("Project team", "项目组队"),
             Self::Intake => tr("Review a local project", "接入本机项目"),
             Self::Drafts => tr("Resume intake", "续办项目"),
+            Self::Proposal => tr("Local proposal", "本机拟办"),
+            Self::ApplyProposal => tr("Review this step", "核对本步"),
             Self::Preview => tr("Review action", "核对操作"),
             Self::Refresh => tr("Refresh", "刷新"),
             Self::Add => tr("Add project", "添加项目"),
@@ -469,6 +474,13 @@ impl App {
                         return self.start_intake(&value);
                     }
                     if *op == Op::Talk(Action::Write)
+                        && !self.project.is_empty()
+                        && self.proposal_route(&value)
+                    {
+                        self.composer.draft.editor = std::mem::take(editor);
+                        return self.start_proposal(value);
+                    }
+                    if *op == Op::Talk(Action::Write)
                         && (staffing::leader_hint(&value).is_some()
                             || staffing::recommend_hint(&value))
                     {
@@ -618,6 +630,9 @@ impl App {
             Op::Staffing => return self.staffing_action(&client, &value).await,
             Op::Intake | Op::Drafts => return self.intake_action(&client, &value).await,
             Op::Models => return self.model_action(&client, &value).await,
+            Op::Proposal | Op::ApplyProposal => {
+                return self.proposal_action(&client, op, value).await
+            }
             Op::Preview => return self.preview_message(&client, value).await,
             Op::Talk(action) => return self.talk_action(&client, action, value, terminal).await,
             Op::Open(i) => {
@@ -846,7 +861,8 @@ async fn session(app: &mut App) -> io::Result<()> {
             .into();
             terminal.draw(|f| app.draw(f))?;
             app.notice.clear();
-            let typing = op == Op::Refresh && (app.editing() || app.conference.is_some());
+            let typing = matches!(op, Op::Refresh | Op::Proposal)
+                && (app.editing() || app.conference.is_some());
             let result = {
                 let long = model
                     || matches!(
