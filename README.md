@@ -283,6 +283,7 @@ Answers, change requests, and retries requeue the task automatically. If auto-ru
 
 - Open **`/inbox`** to reply to a resident leader's pending question. A reply grants no Git permissions. Review work through `/tasks`.
 - **`/ask`** calls the configured host and can incur charges. For pending proposals, choose approve or reject with Enter, then check the operation before pressing `Y`. If `stale_work_version` appears, refresh and request a new proposal.
+- In an on-demand project with a leader, try “Please add two engineers, Nora and Ellis.” Check the names with `Ctrl+Y` before confirming with `Y`. Use `@` to select an exact member ID. For unresolved requests, you can allow the secretary model to read one message or grant up to 15 minutes for this project and configuration. Use `/local` to revoke the session permission. Calls can incur charges. Keep sensitive data out of the input box.
 - **`/team`** shows the project team. Use `/staff` to change an on-demand team. Open a group before pressing `A` to ask about it. From a person's page, first select the project with `P`.
 
 <details>
