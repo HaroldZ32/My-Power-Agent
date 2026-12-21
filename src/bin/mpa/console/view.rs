@@ -8,11 +8,7 @@ use ratatui::{
     Frame,
 };
 
-const ACCENT: Color = Color::Rgb(85, 218, 201);
-const MUTED: Color = Color::Rgb(148, 164, 185);
-const INK: Color = Color::Rgb(14, 21, 32);
-const EDGE: Color = Color::Rgb(69, 88, 113);
-const GOLD: Color = Color::Rgb(255, 201, 110);
+use agent_channel::theme::{ACCENT, EDGE, GOLD, INK, MUTED};
 
 fn panel(title: &str, color: Color) -> Block<'_> {
     Block::bordered()
@@ -292,6 +288,12 @@ fn key_hint<'a>(key: &'a str, label: &'a str) -> [Span<'a>; 2] {
 
 impl App {
     pub(super) fn draw(&mut self, f: &mut Frame) {
+        self.draw_page(f);
+        self.appearance.draw(f);
+        self.appearance.paint(f);
+    }
+
+    fn draw_page(&mut self, f: &mut Frame) {
         let area = f.area();
         f.render_widget(Block::new().bg(INK).fg(Color::White), area);
         let modern = self.two_pages();
@@ -472,7 +474,7 @@ impl App {
             List::new(entries)
                 .block(panel(&heading, ACCENT))
                 .highlight_symbol(" ▸ ")
-                .highlight_style(Style::new().bg(Color::Rgb(30, 65, 79)).fg(ACCENT)),
+                .highlight_style(Style::new().bg(ACCENT).fg(INK).bold()),
             list,
             &mut state,
         );
@@ -701,7 +703,7 @@ impl App {
                 } else {
                     value
                 };
-                let preview = if *op == Op::ApplyProposal {
+                let preview = if matches!(op, Op::ApplyProposal | Op::Interpret(_)) {
                     value.clone()
                 } else if let Op::Talk(a) = op {
                     format!("{warning}\n\n{}", self.review_text(*a, value))

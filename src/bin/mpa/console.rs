@@ -1,5 +1,6 @@
 //! Full-screen human console. Selection and edits refer to one immutable inbox
 //! snapshot until the user refreshes or completes an action.
+mod appearance;
 mod composer;
 mod conversation;
 mod grants;
@@ -8,6 +9,7 @@ mod models;
 mod promotion;
 mod proposals;
 mod staffing;
+mod understanding;
 mod view;
 use conversation::{Action, Room};
 
@@ -47,6 +49,8 @@ enum Op {
     Preview,
     Proposal,
     ApplyProposal,
+    Interpret(bool),
+    Local,
     Add,
     Open(usize),
     Practice,
@@ -54,6 +58,7 @@ enum Op {
     SampleReturn,
     Help,
     Memory,
+    Theme,
     Models,
     Refresh,
     Join(HarnessKind),
@@ -84,6 +89,15 @@ impl Op {
             Self::Intake => tr("Review a local project", "接入本机项目"),
             Self::Drafts => tr("Resume intake", "续办项目"),
             Self::Proposal => tr("Local proposal", "本机拟办"),
+            Self::Local => tr(
+                "Keep local · revoke permission",
+                "仅本机处理 · 撤销会话授权",
+            ),
+            Self::Interpret(false) => tr("Secretary model · once", "秘书模型 · 仅本次"),
+            Self::Interpret(true) => tr(
+                "Allow here this session · 15 min",
+                "本工程本次会话允许 · 15 分钟",
+            ),
             Self::ApplyProposal => tr("Review this step", "核对本步"),
             Self::Preview => tr("Review action", "核对操作"),
             Self::Refresh => tr("Refresh", "刷新"),
@@ -95,6 +109,7 @@ impl Op {
             Self::SampleReturn | Self::Rework => tr("Request changes", "退回修改"),
             Self::Help => tr("Your role · Agent 0", "我的角色 · 0 号"),
             Self::Models => tr("Team models", "模型与团队"),
+            Self::Theme => tr("Theme", "主题"),
             Self::Memory => tr("Memory settings", "记忆设置"),
             Self::Join(tool) => tool.as_str(),
             Self::New => tr("New task", "添加任务"),
@@ -211,6 +226,7 @@ impl Row {
 
 #[derive(Default)]
 struct App {
+    appearance: appearance::Appearance,
     room: Room,
     conference: Option<conversation::Conference>,
     composer: composer::Composer,
@@ -340,12 +356,30 @@ impl App {
         }
     }
 
+    fn page_help(&mut self) {
+        let help=match self.tab {
+            Tab::Conversation if self.editing()=>tr(
+                "Enter sends this turn. Ctrl+N inserts a newline. ↑↓ browse input history. Paste never sends.\n\n/ commands · @ members · Ctrl+P projects · Ctrl+G goals · /theme colors\n\nEsc opens history. Tab switches pages. Ctrl+R refreshes. Ctrl+C quits.",
+                "Enter 发送本轮，Ctrl+N 换行，↑↓ 查输入历史。粘贴不会发送。\n\n/ 命令 · @ 成员 · Ctrl+P 切项目 · Ctrl+G 目标 · /theme 主题\n\nEsc 浏览历史，Tab 切页面，Ctrl+R 刷新，Ctrl+C 退出。"),
+            Tab::Settings=>tr("↑↓ Select · Enter Options · PgUp/PgDn Details\nP Projects · L Language · R Refresh · Esc Back · Q Quit",
+                "↑↓ 选择 · 回车查看选项 · PgUp/PgDn 详情\nP 项目 · L 语言 · R 刷新 · Esc 返回 · Q 退出"),
+            _=>tr("↑↓ Select · Enter Actions · PgUp/PgDn Read\nI Write · P Projects · / Jump · R Refresh · L Language · Q Quit",
+                "↑↓ 选择 · 回车查看操作 · PgUp/PgDn 阅读\nI 输入 · P 项目 · / 跳转 · R 刷新 · L 语言 · Q 退出")
+        };
+        self.dialog = Some(Dialog::Notice(help.into()));
+    }
+
     fn begin(&mut self, op: Op) -> Option<(Op, String)> {
         match op {
             Op::Talk(Action::Meeting(m)) if m.form() => self.begin_meeting_form(m),
             Op::Talk(Action::Meeting(m)) if m.read_only() && m.prompt().is_none() => {
                 return Some((op, String::new()))
             }
+            Op::Local => self.local_only(),
+            Op::Interpret(session) => {
+                self.dialog = Some(Dialog::Confirm(op, self.consent_text(session)))
+            }
+            Op::Theme => self.appearance.open(),
             Op::Intake => return self.start_intake(""),
             Op::Drafts => return self.resume_intake(),
             Op::Talk(Action::DefaultModel(role))
@@ -425,6 +459,13 @@ impl App {
             return None;
         }
         self.notice.clear();
+        if self.appearance.showing() {
+            self.appearance.key(key.code);
+            if !self.appearance.showing() && self.tab == self::Tab::Settings {
+                self.reset();
+            }
+            return None;
+        }
         if self.grant.is_some() {
             return self.grant_key(key.code);
         }
@@ -541,6 +582,7 @@ impl App {
             return self.compose_key(key);
         }
         match key.code {
+            Char('?') if self.two_pages() => self.page_help(),
             Char('q' | 'Q') => self.quit = true,
             Char('p' | 'P') if self.two_pages() => self.choose_project(),
             Char('/') if self.tab == self::Tab::Conversation => self.browse(),
@@ -632,6 +674,13 @@ impl App {
             Op::Models => return self.model_action(&client, &value).await,
             Op::Proposal | Op::ApplyProposal => {
                 return self.proposal_action(&client, op, value).await
+            }
+            Op::Interpret(session) => {
+                return self.interpret_action(&client, session, Some(&value)).await
+            }
+            Op::Local => {
+                self.local_only();
+                return Ok(());
             }
             Op::Preview => return self.preview_message(&client, value).await,
             Op::Talk(action) => return self.talk_action(&client, action, value, terminal).await,
@@ -781,6 +830,7 @@ async fn read_input(app: &mut App) -> io::Result<Input> {
     }
     let Some(stream) = app.room.stream.as_mut().filter(|_| {
         app.dialog.is_none()
+            && !app.appearance.showing()
             && app.grant.is_none()
             && app.staffing.as_ref().is_none_or(staffing::Panel::waiting)
             && app.intake.is_none()
@@ -852,7 +902,9 @@ async fn session(app: &mut App) -> io::Result<()> {
             if op == Op::Memory {
                 return Ok(());
             }
-            let model = matches!(op, Op::Talk(a) if a.hosted());
+            let model = matches!(op, Op::Talk(a) if a.hosted())
+                || matches!(op, Op::Interpret(_))
+                || op == Op::Preview && app.session_permission();
             app.notice = if model {
                 tr("Generating…  Esc interrupt", "正在生成…  Esc 中断")
             } else {
@@ -926,6 +978,7 @@ async fn session(app: &mut App) -> io::Result<()> {
 
 pub(super) async fn run(legacy: bool) -> Result<()> {
     let mut app = App {
+        appearance: appearance::Appearance::load(),
         tab: if legacy { Tab::Home } else { Tab::Conversation },
         ..App::default()
     };
@@ -1027,6 +1080,31 @@ mod tests {
         assert!(matches!(app.dialog,Some(Dialog::Confirm(Op::New,ref s)) if s=="ql原文"));
         assert!(press(&mut app, Char('n')).is_none());
         assert!(!app.quit && app.dialog.is_none());
+    }
+
+    #[test]
+    fn detail_frame_has_contrast_and_latest_reply_survives_three_goals() {
+        let mut app = project();
+        app.appearance.saved = agent_channel::theme::Theme::Dark;
+        let mut term = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        let frame = term.draw(|f| app.draw(f)).unwrap();
+        let edge = &frame.buffer[(29, 3)];
+        assert!(
+            agent_channel::theme::contrast(edge.fg, edge.bg).is_some_and(|v| v >= 3.),
+            "{edge:?}"
+        );
+        app.data["progress"] = json!({"cards":(0..3).map(|i|json!({"id":format!("WO-{i}"),"outcome":"长目标".repeat(100),"phase":"running"})).collect::<Vec<_>>()});
+        app.room.messages = vec![json!({"kind":"reply","body":{"text":"最新答复"}})];
+        app.switch(Tab::Conversation);
+        let mut term = Terminal::new(TestBackend::new(32, 12)).unwrap();
+        let frame = term.draw(|f| app.draw(f)).unwrap();
+        let text = frame
+            .buffer
+            .content
+            .iter()
+            .map(|c| c.symbol())
+            .collect::<String>();
+        assert!(text.replace(' ', "").contains("最新答复"), "{text}");
     }
 
     #[test]
