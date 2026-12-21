@@ -1609,6 +1609,67 @@ mod tests {
     }
 
     #[test]
+    fn inherited_resident_sub_model_uses_the_resolved_login_even_for_matching_aliases() {
+        let new = json!({"kind":"pi","source_id":"new","revision":2});
+        let old = json!({"kind":"pi","source_id":"old","revision":1});
+        for original in [Value::Null, old.clone()] {
+            let mut p = panel();
+            p.audience = Audience::Resident;
+            p.catalog["capabilities"] = json!(["runtime.effort.v1", "models.discover.v1"]);
+            p.catalog["sources"] = json!([
+                {"alias":"same","harness":"pi","source_ref":old,"available":true},
+                {"alias":"same","harness":"pi","source_ref":new,"available":true}
+            ]);
+            p.board["seats"]["2"]["source_ref"] = original;
+            p.board["sub_models"]["2"] = json!("original");
+            p.board["runtime_defaults"]["member"]["pi"] = json!({"source":"project_default",
+                "runtime":{"harness":"pi","profile_id":"daily","revision":3,"model":"fixture/main","source_ref":new}});
+            p.selected.insert("2".into());
+            p.edit_people(BTreeSet::new());
+            let before = p.board.clone();
+            assert!(p.preview(json!({"harness":"pi","inherit":true})).is_none());
+            let request = p.key(Enter).unwrap();
+            assert_eq!(request["role"], "subagent");
+            assert_eq!(request["source_ref"], new);
+            p.key(Esc);
+            assert_eq!(p.board, before);
+            assert_eq!(p.current(), before["seats"]["2"]);
+        }
+    }
+
+    #[test]
+    fn an_unavailable_resident_default_cannot_open_native_sub_model_discovery() {
+        let mut p = panel();
+        p.audience = Audience::Resident;
+        p.catalog["capabilities"] = json!(["runtime.effort.v1", "models.discover.v1"]);
+        p.board["seats"]["2"]["source_ref"] = json!({"kind":"pi","source_id":"old","revision":1});
+        p.board["sub_models"]["2"] = json!("original");
+        p.board["runtime_defaults"]["member"]["pi"] = json!({"error":"source_unavailable"});
+        p.selected.insert("2".into());
+        p.edit_people(BTreeSet::new());
+        let login = p.focus();
+        assert!(p.preview(json!({"harness":"pi","inherit":true})).is_none());
+        assert_eq!(p.focus(), login);
+        assert!(p.message.contains("source_unavailable"));
+    }
+
+    #[test]
+    fn inherited_resident_sub_model_review_allows_different_defaults_without_children() {
+        let mut p = panel();
+        p.audience = Audience::Resident;
+        p.catalog["capabilities"] = json!(["runtime.effort.v1", "models.discover.v1"]);
+        p.board["runtime_defaults"]["member"]["pi"] = json!({"runtime":{"harness":"pi",
+           "source_ref":{"kind":"pi","source_id":"general","revision":1}}});
+        p.board["runtime_defaults"]["leader"]["pi"] = json!({"runtime":{"harness":"pi",
+           "source_ref":{"kind":"pi","source_id":"lead","revision":2}}});
+        p.selected.extend(["1".into(), "2".into()]);
+        p.edit_people(BTreeSet::new());
+        let preview = p.preview(json!({"harness":"pi","inherit":true})).unwrap();
+        assert_eq!(preview["action"], "resident.preview");
+        assert_eq!(preview["changes"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
     fn resident_login_switch_requires_an_explicit_sub_model_decision() {
         let mut p = panel();
         p.audience = Audience::Resident;
