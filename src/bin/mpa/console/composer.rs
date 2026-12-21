@@ -13,6 +13,7 @@ pub(super) struct Composer {
     pub locating: bool,
     pub disconnected: bool,
     pub pending_proposal: Option<Value>,
+    pub consent: understanding::Consent,
 }
 
 #[derive(Default)]
@@ -209,6 +210,7 @@ impl App {
             add("write", Op::Talk(Action::Write));
             add("chat", Op::Talk(Action::Chat));
             add("ask", Op::Talk(Action::ModelChat));
+            add("local", Op::Local);
             add("track", Op::Talk(Action::Track));
             if !self.project.is_empty() {
                 for (alias, op) in [("start", Op::Start), ("stop", Op::Stop), ("task", Op::New)] {
