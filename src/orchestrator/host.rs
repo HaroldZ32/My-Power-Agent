@@ -3182,10 +3182,25 @@ impl LiveOrchestratorHooks {
         let started_session = match captain_handle.start_session(&cap_spec).await {
             Ok(info) => info,
             Err(err) => {
+                let report = captain_host
+                    .runtime_probe()
+                    .filter(|p| p.observed())
+                    .map(|p| p.report());
                 self.registry.remove_slot(&ctx.agent_id);
                 let _ = captain_host.stop_host().await;
                 if let Some(handle) = subagent_handle {
                     let _ = handle.stop_host().await;
+                }
+                if let (Some(cp), Some(report)) = (self.cp(), report) {
+                    let _ = cp
+                        .work(crate::store::WorkCommand::ResidentLaunchFailed {
+                            project: ctx.project_name.clone(),
+                            owner: ctx.agent_id.clone(),
+                            nonce_hash: crate::store::sha256_hex(&ctx.session_nonce),
+                            session: captain_session_id,
+                            report,
+                        })
+                        .await;
                 }
                 return Err(format!(
                     "failed to start captain session: {}",

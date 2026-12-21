@@ -1106,5 +1106,8 @@ mod grants;
 #[path = "work_queue/staffing.rs"]
 mod staffing;
 
+#[path = "work_queue/workspace.rs"]
+mod workspace;
+
 #[path = "work_queue/overview.rs"]
 mod overview;

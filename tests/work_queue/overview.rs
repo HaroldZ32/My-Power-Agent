@@ -23,6 +23,11 @@ fn overview_separates_modes_counts_and_private_detail() {
     assert!(!page.to_string().contains("/unused"));
     assert!(!page.to_string().contains("verified"));
     let instance = project["instance"].clone();
+    let resident = overview(
+        &mut s,
+        json!({"view":"team","project":"demo","instance":instance}),
+    );
+    assert_eq!(resident["staffing_available"], false);
     let order = overview(
         &mut s,
         json!({"view":"order","project":"demo","instance":instance,"order_id":id}),
@@ -246,6 +251,7 @@ fn overview_failures_pauses_and_approvals_use_the_same_read_only_projection() {
     );
     let query =
         |s: &mut Store, view: &str| overview(s, json!({"view":view,"project":"a","instance":uid}));
+    assert_eq!(query(&mut s, "team")["staffing_available"], true);
     assert_eq!(query(&mut s, "project")["counts"]["failed"], 1);
     assert_eq!(query(&mut s, "decisions")["items"][0]["id"], held);
     let runs = overview(
@@ -279,6 +285,144 @@ fn overview_failures_pauses_and_approvals_use_the_same_read_only_projection() {
         .contains(&json!("project_paused")));
     assert_eq!(waiting["order"]["next"], "approval");
     assert_eq!(query(&mut s, "project")["status"], "paused");
+    assert_eq!(query(&mut s, "team")["staffing_available"], false);
+}
+
+#[test]
+fn run_decisions_survive_retry_rework_and_missing_finish() {
+    let f = Fixture::new();
+    f.db().execute("DELETE FROM project_members", []).unwrap();
+    let mut s = f.open();
+    automatic(&mut s, "a");
+    let uid = user(&mut s, "a", json!({"action":"list"}))["instance"].clone();
+    let id = write(&mut s, "a", goal())["id"].clone();
+    let run = internal(&mut s, W::Next);
+    let rejected = complete(
+        &mut s,
+        &run,
+        json!({"action":"submit","commit":"b".repeat(40),"evidence":"private claim"}),
+    );
+    assert_eq!(rejected["error"], "commit_not_from_accepted_child");
+    write(&mut s, "a", json!({"action":"retry","id":id}));
+    let waiting = internal(&mut s, W::Next);
+    complete(&mut s, &waiting, json!({"action":"wait","note":"question"}));
+    write(&mut s, "a", json!({"action":"answer","id":id,"note":"go"}));
+    let first = internal(&mut s, W::Next);
+    complete(
+        &mut s,
+        &first,
+        json!({"action":"submit","evidence":"initial"}),
+    );
+    write(
+        &mut s,
+        "a",
+        json!({"action":"rework","id":id,"note":"check again"}),
+    );
+    let last = internal(&mut s, W::Next);
+    complete(
+        &mut s,
+        &last,
+        json!({"action":"submit","evidence":"updated"}),
+    );
+    write(&mut s, "a", json!({"action":"accept","id":id,"note":"ok"}));
+    f.db()
+        .execute(
+            "DELETE FROM work_log WHERE request_id='internal:finish-'||?",
+            [last["run"].as_str().unwrap()],
+        )
+        .unwrap();
+    let runs = overview(
+        &mut s,
+        json!({"view":"runs","project":"a","instance":uid,"order_id":id}),
+    );
+    let items = &runs["items"];
+    assert_eq!(items.as_array().unwrap().len(), 4);
+    for (i, (job, result)) in [
+        (&run, "failed"),
+        (&waiting, "wait"),
+        (&first, "submit"),
+        (&last, "unknown"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert_eq!(items[3 - i]["id"], job["run"]);
+        assert_eq!(items[3 - i]["state"], result);
+    }
+    assert!(!runs.to_string().contains("private claim"));
+}
+
+#[test]
+fn run_wait_reports_queued_when_a_child_has_already_woken_the_leader() {
+    let f = Fixture::new();
+    f.db().execute("DELETE FROM project_members", []).unwrap();
+    let mut s = f.open();
+    automatic(&mut s, "a");
+    let uid = user(&mut s, "a", json!({"action":"list"}))["instance"].clone();
+    let id = write(&mut s, "a", goal())["id"].clone();
+    let first = internal(&mut s, W::Next);
+    complete(
+        &mut s,
+        &first,
+        json!({"action":"wait","note":"review",
+        "actions":[{"action":"create","owner":"2","outcome":"check","scope":"t","acceptance":"verified"}]}),
+    );
+    let child = internal(&mut s, W::Next);
+    write(
+        &mut s,
+        "a",
+        json!({"action":"answer","id":id,"note":"continue"}),
+    );
+    let parent = internal(&mut s, W::Next);
+    assert_eq!(parent["order_id"], id);
+    complete(
+        &mut s,
+        &child,
+        json!({"action":"submit","evidence":"checked"}),
+    );
+    let result = complete(
+        &mut s,
+        &parent,
+        json!({"action":"wait","note":"await child"}),
+    );
+    assert_eq!(result["state"], "READY");
+    let runs = overview(
+        &mut s,
+        json!({"view":"runs","project":"a","instance":uid,"order_id":id}),
+    );
+    assert_eq!(runs["items"][0]["state"], "queued");
+    assert_eq!(runs["items"][1]["state"], "wait");
+}
+
+#[test]
+fn retry_does_not_publish_the_previous_host_diagnostic_as_a_task_note() {
+    let f = Fixture::new();
+    f.db().execute("DELETE FROM project_members", []).unwrap();
+    let mut s = f.open();
+    automatic(&mut s, "a");
+    let uid = user(&mut s, "a", json!({"action":"list"}))["instance"].clone();
+    let id = write(&mut s, "a", goal())["id"].clone();
+    let detail = |s: &mut Store| {
+        overview(
+            s,
+            json!({"view":"order","project":"a","instance":uid,"order_id":id}),
+        )
+    };
+    let first = internal(&mut s, W::Next);
+    complete(
+        &mut s,
+        &first,
+        json!({"error":"private diagnostic".repeat(100)}),
+    );
+    write(&mut s, "a", json!({"action":"retry","id":id}));
+    assert!(!detail(&mut s).to_string().contains("private diagnostic"));
+    let second = internal(&mut s, W::Next);
+    complete(
+        &mut s,
+        &second,
+        json!({"action":"wait","note":"project question"}),
+    );
+    assert_eq!(detail(&mut s)["order"]["note"], "project question");
 }
 
 #[test]

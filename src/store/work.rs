@@ -8,6 +8,7 @@ mod environment;
 pub(in crate::store) mod grants;
 mod meetings;
 mod models;
+mod workspace;
 pub(super) use meetings::{initialize as initialize_meetings, prepare_meeting_deletion};
 pub(super) mod roles;
 pub(super) use environment::initialize_environments;
@@ -48,6 +49,13 @@ pub enum WorkCommand {
         project: Option<String>,
         owner: String,
         version: Option<i64>,
+        session: String,
+        report: crate::orchestrator::environment::SessionReport,
+    },
+    ResidentLaunchFailed {
+        project: String,
+        owner: String,
+        nonce_hash: String,
         session: String,
         report: crate::orchestrator::environment::SessionReport,
     },
@@ -137,6 +145,8 @@ pub(super) struct Board {
     seats: BTreeMap<String, Seat>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     appointments: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    assignments: BTreeMap<String, workspace::Assignment>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pending_runtimes: BTreeMap<String, Seat>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -349,6 +359,7 @@ impl Board {
             shortages::reconcile(db, project, self)?;
         }
         grants::reconcile(db, project, self)?;
+        self.record_assignments(db)?;
         secretary::board_changes(db, project, self)?;
         db.execute("INSERT INTO work_boards VALUES(?,?) ON CONFLICT(project) DO UPDATE SET body=excluded.body",
             params![project,json!(self).to_string()])?;
@@ -689,6 +700,7 @@ impl Board {
             observed: Value::Null,
             verification_blocked: false,
         });
+        self.assignments.entry(id.clone()).or_default();
         Ok(id)
     }
     // Reopen only the changed delivery and its downstream dependents.
@@ -860,6 +872,7 @@ impl Board {
                                 if o.owner != id {
                                     o.decisions.clear();
                                 }
+                                self.assignments.entry(o.id.clone()).or_default().rebind();
                                 o.owner = id.into();
                                 o.version += 1;
                             }
@@ -1051,6 +1064,7 @@ impl Board {
                 if o.owner != field(r, "owner")? {
                     o.decisions.clear();
                 }
+                self.assignments.entry(o.id.clone()).or_default().rebind();
                 o.owner = field(r, "owner")?.into();
                 o.state = "READY".into();
                 o.result = None;
@@ -1789,6 +1803,20 @@ impl Store {
                 project.as_deref(),
                 &owner,
                 version,
+                &session,
+                &report,
+            ),
+            WorkCommand::ResidentLaunchFailed {
+                project,
+                owner,
+                nonce_hash,
+                session,
+                report,
+            } => roles::observe_failed_launch(
+                &self.db,
+                &project,
+                &owner,
+                &nonce_hash,
                 &session,
                 &report,
             ),

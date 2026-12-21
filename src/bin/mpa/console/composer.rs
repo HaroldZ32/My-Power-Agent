@@ -343,6 +343,7 @@ impl App {
             {
                 self.search(true)
             }
+            Char('?') if draft.editor.text.is_empty() => self.page_help(),
             Char('/') if draft.editor.text.is_empty() => self.search(false),
             Up | Down => draft.recall(key.code == Up),
             PageUp | PageDown => {

@@ -369,14 +369,15 @@ impl Panel {
                         target,
                     ));
                 }
-                if list.is_empty()
-                    && self.request.get("query").is_none()
-                    && self.request.get("goal").is_none()
-                {
+                if self.can_staff() {
                     list.push(Entry::new(
                         "arrange",
-                        tr("Ask the secretary to arrange", "请秘书安排"),
-                        tr("No team yet", "未组队"),
+                        tr("+ Add via secretary", "+ 增员 · 请秘书安排"),
+                        if list.is_empty() {
+                            tr("No team yet", "未组队")
+                        } else {
+                            tr("Unsent draft", "仅起草")
+                        },
                         tr(
                             "Open a draft without sending or hiring.",
                             "打开草稿，不发送、不增员。",
@@ -386,7 +387,7 @@ impl Panel {
                     if app.staffing_supported() {
                         list.push(Entry::new(
                             "staff",
-                            tr("Select people manually", "手选成员"),
+                            tr("M Pick people manually", "M 手选成员"),
                             label("team"),
                             tr(
                                 "Choose people and review before applying.",
@@ -428,6 +429,11 @@ impl Panel {
                             order(s, &item["id"]),
                         ),
                         "run" => {
+                            let state = match text(&item["state"]) {
+                                "wait" => label("waiting"),
+                                "unknown" => tr("Unknown", "未知"),
+                                value => label(value),
+                            };
                             let model = |key: &str| {
                                 item[key].as_str().unwrap_or(tr("Unverified", "未核实"))
                             };
@@ -436,7 +442,7 @@ impl Panel {
                                 text(&item["owner"]),
                                 time(&item["started_ms"]),
                                 time(&item["ended_ms"]),
-                                label(text(&item["state"])),
+                                state,
                                 text(&item["harness"]),
                                 tr("Requested", "请求"),
                                 model("requested"),
@@ -447,12 +453,7 @@ impl Panel {
                                 model("reported"),
                                 model("reported_effort")
                             );
-                            (
-                                time(&item["started_ms"]),
-                                label(text(&item["state"])).into(),
-                                info,
-                                Value::Null,
-                            )
+                            (time(&item["started_ms"]), state.into(), info, Value::Null)
                         }
                         _ => {
                             let target = if kind == "event" {
@@ -624,6 +625,20 @@ fn detail(list: &mut Vec<Entry>, s: &Value, app: &App) {
             label("dependency"),
             order(s, dep),
         );
+    }
+    if s["historical"] == true {
+        if o["parent"].is_string() {
+            add(
+                "parent",
+                text(&o["parent"]).into(),
+                tr("Parent goal", "上级目标"),
+                order(s, &o["parent"]),
+            );
+        }
+        let mut q = request("runs", s);
+        q["order_id"] = id.clone();
+        add("runs", label("runs").into(), text(id), q);
+        return;
     }
     for meeting in items(&o["meetings"]) {
         add(

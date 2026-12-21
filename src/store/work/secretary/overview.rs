@@ -141,12 +141,20 @@ pub(super) fn read(db: &Connection, req: &Value) -> Result<Value> {
     let uid = field(req, "instance")?;
     let p = Store::query_project(db, name)?
         .ok_or_else(|| Error::NotFound("project_not_found".into()))?;
-    if !matches!(p.status.as_str(), "active" | "paused") || knowledge::uid(db, name)? != uid {
+    // Aborting keeps the project instance and its historical evidence. Both
+    // of these views require an exact order ID, checked against this board.
+    let historical = p.status == "aborted" && matches!(view, "order" | "runs");
+    if !(historical || matches!(p.status.as_str(), "active" | "paused"))
+        || knowledge::uid(db, name)? != uid
+    {
         return conflict("stale_project_instance");
     }
     let board = Board::load(db, &p)?;
     let mut response =
         json!({"scope":"project","project":name,"instance":uid,"version":board.version});
+    if historical {
+        response["historical"] = json!(true);
+    }
     if let Some(id) = req["order_id"].as_str() {
         board.index(id)?;
     }
@@ -189,7 +197,7 @@ pub(super) fn read(db: &Connection, req: &Value) -> Result<Value> {
                         "incompatible_host",
                     _ => "run_failed",
                 });
-            } else {
+            } else if !records::host_diagnostic(db, name, order)? {
                 card["note"] = json!(order.note);
             }
             card["evidence"] = json!(order.result);
@@ -203,7 +211,10 @@ pub(super) fn read(db: &Connection, req: &Value) -> Result<Value> {
             }
             response["order"] = card;
         }
-        "team" => project.team(&mut page)?,
+        "team" => {
+            response["staffing_available"] = json!(staffing::available(&p));
+            project.team(&mut page)?;
+        }
         "orders" | "decisions" => {
             if view == "decisions" {
                 records::decisions(db, &mut page, uid)?;

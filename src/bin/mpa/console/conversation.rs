@@ -351,10 +351,22 @@ impl App {
         }
         let mut devices = Vec::new();
         let mut data = Value::Null;
+        let reuse = same && self.data["board"]["instance"] == caps["instance"];
         if let Some(p) = project {
-            data = self.get_inbox(client, p, more && same).await?;
+            data = self.get_inbox(client, p, more && reuse).await?;
             if data["board"]["instance"] != caps["instance"] {
                 return Err(tr("Project changed. Reload.", "项目已变化，请重新加载。").into());
+            }
+            // Work can open a decision beyond the first page. Resolve it
+            // before swapping snapshots, including on an event-driven refresh.
+            if reuse && !more && self.tab == Tab::Conversation && self.composer.browsing {
+                if let Some(row) = self.rows.get(self.selected) {
+                    if row.ops.contains(&Op::Reply) {
+                        Self::focus_decision(client, p, &mut data, "question", &row.id).await?;
+                    } else if row.ops.contains(&Op::Approve) {
+                        Self::focus_decision(client, p, &mut data, "proposal", &row.id).await?;
+                    }
+                }
             }
             let d = client
                 .conversation(json!({"action":"devices","project":p,
@@ -362,7 +374,6 @@ impl App {
                 .await?;
             devices = items(&d["devices"]).to_vec();
         }
-        let reuse = same && self.data["board"]["instance"] == caps["instance"];
         if project.is_some()
             && items(&status["capabilities"])
                 .iter()
