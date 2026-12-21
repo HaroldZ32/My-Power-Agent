@@ -144,12 +144,18 @@ pub(crate) fn family(id: &str) -> Option<(&'static str, Option<&'static str>)> {
     None
 }
 
-pub(super) fn agy(rows: &mut [Value], version: Option<&str>) {
+pub(super) fn agy(rows: &mut [Value], version: Option<&str>, offered: &HashSet<String>) {
     if version != Some("1.6.1") {
         return;
     }
+    let eligible = |row: &Value| {
+        row["provider"] == "gemini"
+            && row["selection"]
+                .as_str()
+                .is_some_and(|id| offered.contains(id))
+    };
     let mut groups = HashMap::<_, Vec<(Option<&str>, String)>>::new();
-    for row in rows.iter().filter(|r| r["provider"] == "gemini") {
+    for row in rows.iter().filter(|r| eligible(r)) {
         let Some(id) = row["selection"].as_str() else {
             continue;
         };
@@ -160,7 +166,7 @@ pub(super) fn agy(rows: &mut [Value], version: Option<&str>) {
                 .push((level, id.to_owned()));
         }
     }
-    for row in rows.iter_mut().filter(|r| r["provider"] == "gemini") {
+    for row in rows.iter_mut().filter(|r| eligible(r)) {
         let Some((base, level)) = row["selection"].as_str().and_then(family) else {
             continue;
         };
@@ -234,14 +240,19 @@ mod tests {
         ] {
             models.push(Some("gemini"), id, id, false);
         }
+        let offered = models
+            .rows
+            .iter()
+            .map(|row| row["selection"].as_str().unwrap().to_owned())
+            .collect();
         let mut unknown = models.rows.clone();
-        agy(&mut unknown, Some("1.6.2"));
+        agy(&mut unknown, Some("1.6.2"), &offered);
         assert_eq!(unknown, models.rows);
         let mut other = vec![models.rows[0].clone()];
-        agy(&mut other, Some("1.6.1"));
+        agy(&mut other, Some("1.6.1"), &offered);
         assert_eq!(other[0]["effort"]["levels"], json!(["high"]));
         assert!(other[0]["effort"]["default_selection"].is_null());
-        agy(&mut models.rows, Some("1.6.1"));
+        agy(&mut models.rows, Some("1.6.1"), &offered);
         for row in &models.rows[..3] {
             let cap = &row["effort"];
             assert_eq!(cap["levels"], json!(["low", "high"]));

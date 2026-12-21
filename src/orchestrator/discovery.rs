@@ -10,7 +10,7 @@ use crate::control_plane::{ControlError, ControlPlaneHandle};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     sync::{Arc, LazyLock, Mutex},
@@ -81,7 +81,7 @@ impl Request {
                 "unavailable"
             },
             Some(reason),
-            vec![],
+            Models::default(),
         )
     }
 }
@@ -91,13 +91,17 @@ fn response(
     version: Option<&str>,
     scope: &str,
     reason: Option<&str>,
-    mut models: Vec<Value>,
+    results: Models,
 ) -> Value {
     let observed = now_ms();
-    let truncated = models.len() > LIMIT;
-    models.truncate(LIMIT);
+    let Models {
+        rows: mut models,
+        truncated,
+        agy_offered,
+        ..
+    } = results;
     if r.harness == HarnessKind::Agy {
-        effort::agy(&mut models, version);
+        effort::agy(&mut models, version, &agy_offered);
     }
     for item in &mut models {
         if item["effort"].is_null() {
@@ -239,10 +243,14 @@ pub(crate) async fn discover(
 struct Models {
     rows: Vec<Value>,
     incomplete: bool,
+    truncated: bool,
+    // Only native IDs in this login's availableModels authorize an AGY
+    // variant. currentModelId can also name an unavailable legacy entry.
+    agy_offered: HashSet<String>,
 }
 impl Models {
     fn push(&mut self, provider: Option<&str>, id: &str, selection: &str, current: bool) {
-        if self.rows.len() > LIMIT {
+        if self.truncated && !current {
             return;
         }
         if environment::model(id).is_none()
@@ -260,10 +268,20 @@ impl Models {
         }
         // Free-form labels, descriptions, private URLs and diagnostic fields
         // from the host never cross the local API boundary.
-        self.rows.push(
-            json!({"provider":provider,"id":id,"display_name":id,"selection":selection,
-            "current":current,"status":"candidate","verified_ms":null}),
-        );
+        let row = json!({"provider":provider,"id":id,"display_name":id,"selection":selection,
+            "current":current,"status":"candidate","verified_ms":null});
+        if self.rows.len() < LIMIT {
+            self.rows.push(row);
+        } else {
+            self.truncated = true;
+            // Retain the host's ordering for the first page, reserving the
+            // last ordinary slot for a current value discovered late.
+            if current {
+                if let Some(slot) = self.rows.iter_mut().rev().find(|r| r["current"] != true) {
+                    *slot = row;
+                }
+            }
+        }
     }
     fn record(&mut self, selection: &str, capability: Value) {
         if capability.is_null() {
@@ -311,9 +329,15 @@ impl Models {
             }
         }
         let options = &value["models"];
-        let current = options["currentModelId"].as_str();
+        let current = match provider {
+            Some("gemini" | "agy-oauth") => agy::current_model_id(value),
+            _ => options["currentModelId"].as_str(),
+        };
         for m in options["availableModels"].as_array().into_iter().flatten() {
             if let Some(id) = m["modelId"].as_str() {
+                if provider == Some("gemini") && effort::family(id).is_some() {
+                    self.agy_offered.insert(id.to_owned());
+                }
                 self.push(provider, id, id, current == Some(id));
                 offered = true;
             }
@@ -352,7 +376,7 @@ mod tests {
     fn truncated_current(models: Models, harness: &str, version: &str) -> Value {
         let request =
             serde_json::from_value(json!({"action":"discover","harness":harness})).unwrap();
-        let result = response(&request, Some(version), "complete", None, models.rows);
+        let result = response(&request, Some(version), "complete", None, models);
         assert_eq!(result["scope"], "partial");
         assert_eq!(result["truncated"], true);
         assert_eq!(result["reason"], "discovery_truncated");
@@ -397,7 +421,7 @@ mod tests {
         let session =
             json!({"models":{"currentModelId":high, "availableModels":[{"modelId":low}]}});
         assert!(models.acp(&session, Some("gemini")));
-        let result = response(&request, Some("1.6.1"), "complete", None, models.rows);
+        let result = response(&request, Some("1.6.1"), "complete", None, models);
         let rows = result["models"].as_array().unwrap();
         assert_eq!(rows.len(), 2);
         let listed = rows.iter().find(|r| r["selection"] == low).unwrap();
