@@ -383,14 +383,15 @@ impl Panel {
                         target,
                     ));
                 }
-                if list.is_empty()
-                    && self.request.get("query").is_none()
-                    && self.request.get("goal").is_none()
-                {
+                if self.can_staff() {
                     list.push(Entry::new(
                         "arrange",
-                        tr("Ask the secretary to arrange", "请秘书安排"),
-                        tr("No team yet", "未组队"),
+                        tr("+ Add via secretary", "+ 增员 · 请秘书安排"),
+                        if list.is_empty() {
+                            tr("No team yet", "未组队")
+                        } else {
+                            tr("Unsent draft", "仅起草")
+                        },
                         tr(
                             "Open a draft without sending or hiring.",
                             "打开草稿，不发送、不增员。",
@@ -400,7 +401,7 @@ impl Panel {
                     if app.staffing_supported() {
                         list.push(Entry::new(
                             "staff",
-                            tr("Select people manually", "手选成员"),
+                            tr("M Pick people manually", "M 手选成员"),
                             label("team"),
                             tr(
                                 "Choose people and review before applying.",

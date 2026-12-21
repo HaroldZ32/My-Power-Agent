@@ -235,7 +235,7 @@ impl RunProbe {
         Ok(())
     }
 
-    pub(super) fn observed(&self) -> bool {
+    pub(crate) fn observed(&self) -> bool {
         let sample = self.0.lock().unwrap();
         let session = &sample.session;
         session.model.is_some()

@@ -223,14 +223,7 @@ impl Meeting {
         b: &Board,
         installed: Option<&[&str]>,
     ) -> Result<Value> {
-        let mut roster = Vec::new();
-        for c in &self.cells {
-            let result = if c.role == "manager" {
-                roles::service_seat(db, "manager").map(|(_, s)| s)
-            } else {
-                let seat = b.seats[&c.agent].clone();
-                seat.available(db).map(|_| seat)
-            };
+        let describe = |agent: &str, role: &str, result: Result<Seat>| -> Result<Value> {
             let (seat, error) = match result {
                 Ok(s) => {
                     let unavailable = installed
@@ -246,12 +239,39 @@ impl Meeting {
                 .and_then(|s| s.profile.as_ref())
                 .map(|binding| binding.latest(db))
                 .transpose()?;
-            roster.push(json!({"agent":c.agent,"role":c.role,"appointment":c.appointment,"runtime":seat,"catalog_revision":catalog_revision,"unavailable":error,"restricted":true,"requires":"multiplexed_whoami"}));
+            Ok(
+                json!({"agent":agent,"role":role,"runtime":seat,"catalog_revision":catalog_revision,
+                "unavailable":error,"restricted":true,"requires":"multiplexed_whoami"}),
+            )
+        };
+        let mut roster = Vec::new();
+        for c in &self.cells {
+            let result = if c.role == "manager" {
+                roles::service_seat(db, "manager").map(|(_, s)| s)
+            } else {
+                let seat = b.seats[&c.agent].clone();
+                seat.available(db).map(|_| seat)
+            };
+            let mut entry = describe(&c.agent, &c.role, result)?;
+            entry["appointment"] = json!(c.appointment);
+            roster.push(entry);
         }
         let mut result = json!({"expected_instance":self.instance,"version":b.version,"goal":self.goal,"targets":self.targets,
             "leader":self.leader,"manager":self.manager,"topic":self.topic,"question":self.question.text,
             "impact":self.question.impact,"options":self.question.options,"reserved":self.reserved,
             "participants":roster,"policy":self.policy,"minimum_calls":self.cells.len()*2+1});
+        // Summary can start automatically after every ready and opinion
+        // turn. It consumes a call but never adds a voting participant.
+        if self.policy.max_calls as usize > self.cells.len() * 2 {
+            let summary = describe(
+                &secretary_id(db)?,
+                "secretary",
+                roles::service_seat(db, "secretary").map(|(_, s)| s),
+            )?;
+            if summary["unavailable"].is_null() {
+                result["summarizer"] = summary;
+            }
+        }
         result["preview"] = json!(sha256_hex(&result.to_string()));
         Ok(result)
     }

@@ -78,7 +78,10 @@ pub(super) struct Panel {
     instance: String,
     draft: Value,
     list: Value,
+    // Kept separate from the previous roster until a fresh list arrives.
+    committed_version: Option<u64>,
     catalog: Vec<Value>,
+    layered: bool,
     recommendations: bool,
     delegating: bool,
     limits: delegations::Limits,
@@ -227,6 +230,10 @@ impl Panel {
             .iter()
             .map(|h| json!({"harness":h}))
             .collect();
+        if self.layered {
+            self.catalog.push(json!({"customize":true}));
+            return;
+        }
         self.catalog.extend(
             items(profiles)
                 .iter()
@@ -250,11 +257,15 @@ impl Panel {
                 self.need = Value::Null;
             }
             "list" => {
-                if self.list.is_object() && self.list["version"] != value["version"] {
+                let previous = self
+                    .committed_version
+                    .take()
+                    .or_else(|| self.list["version"].as_u64());
+                if let Some(version) = previous.filter(|old| value["version"] != *old) {
                     self.message = format!(
                         "{} v{} → v{} · {}",
                         self.project,
-                        self.list["version"],
+                        version,
                         value["version"],
                         tr("Review the updated roster", "请重新核对人选")
                     );
@@ -316,6 +327,14 @@ impl Panel {
                 self.view = value;
             }
             _ => {
+                if step == "apply"
+                    && value["status"] == "done"
+                    && value["project"] == self.project
+                    && value["instance"] == self.instance
+                    && matches!(value["kind"].as_str(), Some("team" | "goal" | "decline"))
+                {
+                    self.committed_version = value["version"].as_u64();
+                }
                 if step == "apply" && value["draft_revision"].is_number() {
                     self.draft["revision"] = value["draft_revision"].take();
                 }
@@ -437,6 +456,9 @@ impl Panel {
 
     fn choose_model(&mut self) -> Dispatch {
         let model = self.catalog.get(self.selection)?;
+        if model["customize"] == true {
+            return Some((Op::Models, "staffing".into()));
+        }
         self.page = Page::Team;
         self.selection = self.assigning["index"].as_u64().unwrap_or_default() as usize;
         if self.assigning["kind"] == "advice" {
@@ -450,6 +472,14 @@ impl Panel {
                 add[k] = model[k].clone();
             }
         }
+        self.stage_member(add);
+        None
+    }
+
+    fn stage_member(&mut self, add: Value) {
+        self.page = Page::Team;
+        self.selection = self.assigning["index"].as_u64().unwrap_or_default() as usize;
+        let agent = &self.assigning["agent"];
         if self.assigning["leader"] == true {
             self.leader = text(agent).to_owned();
         } else if self.leader == agent.as_str().unwrap_or_default() {
@@ -457,7 +487,47 @@ impl Panel {
         }
         self.add.retain(|row| row["agent"] != *agent);
         self.add.push(add);
-        None
+    }
+
+    pub(super) fn selecting_member(&self) -> bool {
+        self.page == Page::Models && self.layered && self.assigning["agent"].is_string()
+    }
+
+    pub(super) fn member_target(&self) -> Result<Value> {
+        if !self.selecting_member() {
+            return Err("stale_team_selection".into());
+        }
+        Ok(
+            json!({"project":self.project,"instance":self.instance,"agent":self.assigning["agent"],
+            "leader":self.assigning["leader"],"version":self.list["version"],"pinned":self.delegating}),
+        )
+    }
+
+    pub(super) fn accept_member(
+        &mut self,
+        target: &Value,
+        selection: &Value,
+        profiles: &Value,
+    ) -> Result<()> {
+        if self.member_target()? != *target || selection["agent"] != target["agent"] {
+            return Err("stale_team_selection".into());
+        }
+        let mut add = json!({"agent":selection["agent"],"harness":selection["harness"]});
+        let fields = if selection["profile_id"].is_string() {
+            &["profile_id", "revision"][..]
+        } else {
+            &["model", "effort"][..]
+        };
+        for &key in fields {
+            if let Some(value) = selection.get(key) {
+                add[key] = value.clone();
+            }
+        }
+        // The picker may just have saved a new private revision. Keep the
+        // catalog for display only. The plan contains only its stable key.
+        self.list["profiles"] = profiles.clone();
+        self.stage_member(add);
+        Ok(())
     }
 
     fn team_key(&mut self, key: KeyCode) -> Dispatch {
@@ -615,6 +685,9 @@ impl Panel {
                 r["request_id"] =
                     items(&self.list["history"]).get(self.selection)?["request_id"].clone();
                 return self.send(r);
+            }
+            (Char('d'), Page::Models) if self.selecting_member() => {
+                return Some((Op::Models, "staffing".into()))
             }
             (Enter, Page::Models) => return self.choose_model(),
             (_, Page::Delegations) => return self.ledger_key(key),
@@ -775,7 +848,12 @@ impl App {
         let step = text(&request["step"]).to_owned();
         let mut value = c.secretary(request).await?;
         if matches!(step.as_str(), "list" | "recommend") {
-            value["profiles"] = c.models(json!({"action":"list"})).await?["profiles"].take();
+            let mut catalog = c.models(json!({"action":"list"})).await?;
+            if let Some(panel) = self.staffing.as_mut() {
+                panel.layered =
+                    items(&catalog["capabilities"]).contains(&json!("runtime.effort.v1"));
+            }
+            value["profiles"] = catalog["profiles"].take();
         }
         if let Some(panel) = self.staffing.as_mut() {
             if step == "apply"
@@ -816,6 +894,22 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_staged_native_default_is_distinct_from_inheriting_the_role() {
+        let p = Panel::default();
+        let inherited = json!({"agent":"2","harness":"pi"});
+        assert!(p
+            .planned_runtime(&inherited)
+            .contains(tr("Inherit role settings", "沿用职位设置")));
+        let mut native = inherited;
+        native["model"] = Value::Null;
+        assert_eq!(p.planned_runtime(&native), models::display(&native));
+        native["effort"] = Value::Null;
+        assert_eq!(p.planned_runtime(&native), models::display(&native));
+        native["model"] = json!("fixture/chosen");
+        assert!(p.planned_runtime(&native).contains("fixture/chosen"));
+    }
+
     #[test]
     fn only_direct_local_utterances_filter_and_duplicate_names_require_an_explicit_choice() {
         assert_eq!(leader_hint("让 Ethan 带队。"), Some("Ethan"));
@@ -1020,5 +1114,45 @@ mod tests {
             stop["plan"],
             json!({"kind":"delegate.stop","delegation_id":"SD-1"})
         );
+    }
+
+    #[test]
+    fn team_staffing_feedback_only_acknowledges_our_own_committed_version() {
+        let mut panel = Panel {
+            project: "studio".into(),
+            instance: "one".into(),
+            ..Panel::default()
+        };
+        let receipt =
+            json!({"project":"studio","instance":"one","status":"done","kind":"team","version":4});
+        for key in [KeyCode::Enter, KeyCode::Esc, KeyCode::F(5)] {
+            panel.show("list", json!({"version":3}));
+            panel.show("apply", receipt.clone());
+            let request = panel.key(key).unwrap().1;
+            assert_eq!(
+                serde_json::from_str::<Value>(&request).unwrap()["step"],
+                "list"
+            );
+            panel.show("list", json!({"version":4}));
+            assert!(panel.message.is_empty(), "{}", panel.message);
+        }
+        panel.show("list", json!({"version":3}));
+        panel.show("apply", receipt.clone());
+        panel.key(KeyCode::Enter);
+        panel.show("list", json!({"version":5}));
+        assert!(
+            panel.message.contains("studio v4 → v5"),
+            "{}",
+            panel.message
+        );
+        panel.show("list", json!({"version":6}));
+        assert!(panel.message.contains("studio v5 → v6"));
+        panel.show("receipt", receipt);
+        panel.key(KeyCode::Enter);
+        panel.show("list", json!({"version":6}));
+        assert!(panel.message.is_empty());
+        panel.show("apply", json!({"project":"studio","instance":"one","status":"failed","kind":"team","version":7}));
+        panel.show("list", json!({"version":7}));
+        assert!(panel.message.contains("studio v6 → v7"));
     }
 }
