@@ -190,6 +190,16 @@ fn work_links_do_not_move_current_or_closed_assignment_links_to_a_reused_number(
             "person",
         )
     };
+    let progress = |s: &mut Store| {
+        internal(
+            s,
+            W::Conversation {
+                request: json!({"action":"progress","project":"a","expected_instance":uid}),
+                device: None,
+            },
+        )
+    };
+    assert!(progress(&mut s)["cards"][0]["display_name"].is_string());
     let original = named(&mut s);
     assert_eq!(original["reason"], "progress");
     assert_eq!(original["cards"].as_array().unwrap().len(), 2);
@@ -204,6 +214,10 @@ fn work_links_do_not_move_current_or_closed_assignment_links_to_a_reused_number(
     let replacement = named(&mut s);
     assert_eq!(replacement["people"][0]["identity"], "replacement");
     assert_eq!(replacement["cards"], json!([]));
+    let after = progress(&mut s);
+    let cards = after["cards"].as_array().unwrap();
+    assert_eq!(cards.len(), 2);
+    assert!(cards.iter().all(|card| card["display_name"].is_null()));
     assert!(!has_person(&mut s, &open));
     assert!(!has_person(&mut s, &closed));
 }
@@ -268,5 +282,92 @@ fn work_links_filter_attention_consistently_and_show_all_group_blockers() {
             .collect::<Vec<_>>();
         assert_eq!(items.len(), 1);
         assert_eq!(items[0]["order_id"], second);
+    }
+}
+
+#[test]
+fn work_links_named_blocker_questions_find_the_task_beyond_generic_progress_cards() {
+    let f = Fixture::new();
+    f.db().execute("DELETE FROM project_members", []).unwrap();
+    let mut s = f.open();
+    automatic(&mut s, "a");
+    write(&mut s, "a", json!({"action":"automatic","on":false}));
+    let uid = user(&mut s, "a", json!({"action":"list"}))["instance"].clone();
+    for _ in 0..34 {
+        write(&mut s, "a", goal());
+    }
+    let mut pending = goal();
+    pending["approval"] = json!(true);
+    let id = write(&mut s, "a", pending)["id"].clone();
+    let named = internal(
+        &mut s,
+        W::Secretary {
+            request: json!({
+                "action":"staffing","installed":["codex","pi"],
+                "input":{"action":"draft","project":"a","expected_instance":uid,
+                    "step":"edit","request_id":"blockers","text":"@1 卡在哪？"}
+            }),
+        },
+    );
+    assert_eq!(named["reason"], "progress");
+    assert_eq!(named["topic"], "attention");
+    assert_eq!(named["cards"].as_array().unwrap().len(), 1);
+    assert_eq!(named["cards"][0]["id"], id);
+}
+
+#[test]
+fn work_links_resolve_only_exact_member_numbers_when_an_id_is_present() {
+    let f = Fixture::new();
+    f.db().execute("DELETE FROM project_members", []).unwrap();
+    let mut s = f.open();
+    automatic(&mut s, "a");
+    f.db()
+        .execute(
+            "UPDATE person_profiles SET display_name='Alex' WHERE agent IN ('1','2')",
+            [],
+        )
+        .unwrap();
+    let uid = user(&mut s, "a", json!({"action":"list"}))["instance"].clone();
+    let order = write(&mut s, "a", goal())["id"].clone();
+    let ask = |s: &mut Store, text: &str| {
+        internal(
+            s,
+            W::Secretary {
+                request: json!({"action":"staffing","installed":["codex","pi"],
+        "input":{"action":"draft","project":"a","expected_instance":uid,
+            "step":"edit","request_id":mint_random_hex(6).unwrap(),"text":text}}),
+            },
+        )
+    };
+    assert_eq!(ask(&mut s, "Alex 在做什么？")["reason"], "choose_member");
+    for text in [
+        "Alex @1 在做什么？",
+        "Alex #1 在做什么？",
+        "@1在做什么？",
+        "What is #1 working on?",
+    ] {
+        let result = ask(&mut s, text);
+        assert_eq!(result["reason"], "progress", "{text}");
+        assert_eq!(result["people"][0]["id"], "1", "{text}");
+        assert_eq!(result["cards"][0]["id"], order, "{text}");
+    }
+    for text in ["Alex #2 卡在哪？", "Alex @2 在做什么？", "@2卡在哪？"] {
+        let result = ask(&mut s, text);
+        assert_eq!(result["reason"], "progress", "{text}");
+        assert_eq!(result["people"][0]["id"], "2", "{text}");
+        assert_eq!(result["cards"], json!([]), "{text}");
+    }
+    for text in [
+        "@10 卡在哪？",
+        "@1x 卡在哪？",
+        "#1_2 卡在哪？",
+        "Alex @9 卡在哪？",
+        "Alex #9 卡在哪？",
+        "@1 @9 在做什么？",
+    ] {
+        let result = ask(&mut s, text);
+        assert_eq!(result["reason"], "unknown_member", "{text}");
+        assert_eq!(result["people"], json!([]), "{text}");
+        assert_eq!(result["cards"], json!([]), "{text}");
     }
 }

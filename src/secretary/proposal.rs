@@ -121,6 +121,22 @@ fn harness(s: &str) -> Option<String> {
         })
 }
 
+// Both the mention picker and the displayed #number identify a member.
+// Keep malformed ASCII suffixes so @12x can never resolve as @12. Chinese
+// text can start immediately after the number without a separating space.
+pub(crate) fn progress_ids(raw: &str) -> impl Iterator<Item = &str> {
+    raw.split(['@', '#'])
+        .skip(1)
+        .filter(|s| s.starts_with(|c: char| c.is_ascii_digit()))
+        .map(|s| {
+            let len = s
+                .bytes()
+                .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
+                .count();
+            &s[..len]
+        })
+}
+
 pub(crate) fn parse(raw: &str, active: bool) -> Turn {
     let raw = raw
         .trim()
@@ -183,6 +199,7 @@ pub(crate) fn parse(raw: &str, active: bool) -> Turn {
             && any(s, &[" working on", " blocked on"]);
     let addressed = people
         || s.contains('@')
+        || progress_ids(s).next().is_some()
         || named_status
         || ["卡在", "被什么", "卡哪", "怎么还没做完"]
             .iter()

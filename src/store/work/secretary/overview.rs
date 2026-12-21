@@ -137,7 +137,7 @@ pub(super) fn owns(board: &Board, order: &Order, identity: &str) -> bool {
     }
 }
 
-fn people(db: &Connection) -> Result<People> {
+pub(super) fn people(db: &Connection) -> Result<People> {
     let mut stmt = db.prepare("SELECT agent,display_name,identity FROM person_profiles")?;
     let people = stmt
         .query_map([], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?))))?

@@ -92,6 +92,12 @@ def exercise(lab):
             back("Local question", "Task details", "Local question", header, draft)
             print("Secretary → group → local question → task → upstream → original draft")
         with Terminal(lab).open("en", 110, 32) as tty:
+            ask("Seat7411 卡在哪？", "Tasks needing attention")
+            choose("Run dependent tests")
+            tty.wait("Task details")
+            back("Tasks needing attention")
+            print("Named blocker questions jump directly to a matching task")
+        with Terminal(lab).open("en", 110, 32) as tty:
             ask("Seat7411 在做什么？", "Latest work")
             tty.paste(draft)
             choose("View person")
