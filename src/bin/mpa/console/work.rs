@@ -381,6 +381,10 @@ impl Panel {
                 "PgUp/PgDn 查看详情 · Home/End 首尾",
             ),
             tr(
+                "Add someone in Conversation with /staff.",
+                "增员请到秘书对话输入 /staff。",
+            ),
+            tr(
                 "B Blockers and failures · D Your decisions",
                 "B 阻塞与失败 · D 待你处理",
             ),

@@ -232,14 +232,14 @@ impl App {
 
     pub(super) fn page_help(&mut self) {
         let help = if self.tab == Tab::Settings {
-            tr("↑↓ Select · Enter Open · PgUp/PgDn Details\nP Projects · R Refresh · L 中文\nTab / Shift+Tab Pages · Esc Back · Q Quit\nOnly the local administrator can change settings.",
-               "↑↓ 选择 · Enter 打开 · PgUp/PgDn 详情\nP 项目 · R 刷新 · L English\nTab / Shift+Tab 切页 · Esc 返回 · Q 退出\n仅本机管理员可修改配置。")
+            tr("↑↓ Select · Enter Open · PgUp/PgDn Details\nP Projects · R Refresh · L 中文\nAdd someone in Conversation with /staff.\nTab / Shift+Tab Pages · Esc Back · Q Quit\nOnly the local administrator can change settings.",
+               "↑↓ 选择 · Enter 打开 · PgUp/PgDn 详情\nP 项目 · R 刷新 · L English\n增员请到秘书对话输入 /staff。\nTab / Shift+Tab 切页 · Esc 返回 · Q 退出\n仅本机管理员可修改配置。")
         } else if !self.editing() {
             tr("↑↓ Select · Enter Actions · PgUp/PgDn Read\nI Write · P Projects · / Jump · R Refresh · L Language · Q Quit",
                 "↑↓ 选择 · 回车查看操作 · PgUp/PgDn 阅读\nI 输入 · P 项目 · / 跳转 · R 刷新 · L 语言 · Q 退出")
         } else {
-            tr("Enter Send · Ctrl+N New line · ↑↓ History\n/ Commands · @ Mention · Ctrl+P Projects\nCtrl+G Goals · /theme Colors · /work Overview\nEsc Browse · I Write · Ctrl+R Refresh\nTab / Shift+Tab Pages · Ctrl+C Quit\nIn browse mode use ↑↓ and Enter, PgUp/PgDn to read, L for 中文.\nOpen a project for tasks and team. /ask requests separate permission for a model call.",
-               "Enter 发送 · Ctrl+N 换行 · ↑↓ 历史\n/ 命令 · @ 选人 · Ctrl+P 项目\nCtrl+G 目标 · /theme 主题 · /work 工作看板\nEsc 浏览 · I 输入 · Ctrl+R 刷新\nTab / Shift+Tab 切页 · Ctrl+C 退出\n浏览时 ↑↓ 选择，Enter 打开，PgUp/PgDn 读详情，L English。\n工单和团队需要先选项目。/ask 调用模型前单独确认。")
+            tr("Enter Send · Ctrl+N New line · ↑↓ History\n/staff Add people · / Commands · @ Mention · Ctrl+P Projects\nCtrl+G Goals · /theme Colors · /work Overview\nEsc Browse · I Write · Ctrl+R Refresh\nTab / Shift+Tab Pages · Ctrl+C Quit\nIn browse mode use ↑↓ and Enter, PgUp/PgDn to read, L for 中文.\nOpen a project for tasks and team. /ask requests separate permission for a model call.",
+               "Enter 发送 · Ctrl+N 换行 · ↑↓ 历史\n/staff 增员 · / 命令 · @ 选人 · Ctrl+P 项目\nCtrl+G 目标 · /theme 主题 · /work 工作看板\nEsc 浏览 · I 输入 · Ctrl+R 刷新\nTab / Shift+Tab 切页 · Ctrl+C 退出\n浏览时 ↑↓ 选择，Enter 打开，PgUp/PgDn 读详情，L English。\n工单和团队需要先选项目。/ask 调用模型前单独确认。")
         };
         self.dialog = Some(Dialog::Notice(help.into()));
     }

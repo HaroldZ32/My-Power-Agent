@@ -228,7 +228,7 @@ impl App {
                     tr("← → Sections · 1 Overview · 2 Orders · 3 Runs · 4 Appointments · 5 Configuration\nP Project · A Ask in a project · D Directory\nOrders and Runs · / Search · F State · T Time\nEnter opens an order or the selected appointment. Model edits require a preview.",
                         "← → 切换分区 · 1 工作概况 · 2 工单 · 3 执行记录 · 4 任职 · 5 配置\nP 工程 · A 在项目中询问秘书 · D 人员目录\n工单与执行记录 · / 搜索 · F 状态 · T 时间\nEnter 打开工单或选中任职。模型变更需另行核对。")
                 };
-                self.dialog=Some(Dialog::Notice(format!("{help}\n{}",tr("X Clear filters · R Refresh · L 中文\nPgUp/PgDn Details · Esc Back · Tab Pages","X 清除筛选 · R 刷新 · L English\nPgUp/PgDn 详情 · Esc 返回 · Tab 切页"))));
+                self.dialog=Some(Dialog::Notice(format!("{help}\n{}",tr("X Clear filters · R Refresh · L 中文\nPgUp/PgDn Details · Esc Back · Tab Pages\nAdd someone in Conversation with /staff.","X 清除筛选 · R 刷新 · L English\nPgUp/PgDn 详情 · Esc 返回 · Tab 切页\n增员请到秘书对话输入 /staff。"))));
             }
             Char('x' | 'X') => {
                 let mut q = self.people.query.clone();
