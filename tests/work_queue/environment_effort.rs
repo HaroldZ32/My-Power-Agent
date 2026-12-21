@@ -189,3 +189,67 @@ fn effort_binds_service_policy_to_an_immutable_revision_and_harness_preference()
         assert!(next["seats"]["secretary"].is_null());
     }
 }
+
+#[test]
+fn explicit_legacy_switch_detaches_the_profile_even_when_the_model_matches() {
+    use agent_channel::orchestrator::sources::{import_source, SourceKind};
+    use std::{fs, os::unix::fs::PermissionsExt};
+    for return_to_pi in [false, true] {
+        let f = Fixture::new();
+        let mut s = f.open();
+        let root = f.0.parent().unwrap();
+        fs::set_permissions(root, fs::Permissions::from_mode(0o700)).unwrap();
+        let key = root.join("auth.json");
+        fs::write(&key, r#"{"unused":"fixture"}"#).unwrap();
+        fs::set_permissions(&key, fs::Permissions::from_mode(0o600)).unwrap();
+        let source = import_source(root, SourceKind::Pi, "one", root, None)
+            .unwrap()
+            .source_ref;
+        catalog_write(
+            &mut s,
+            json!({"action":"create","profile_id":"private","name":"one",
+            "harness":"pi","model":"fixture/bench","source_ref":source,"effort":"high"}),
+        );
+        let list = || role_models(json!({"action":"resident.list","project":"demo"}));
+        let state = internal(&mut s, list());
+        let mut req = json!({"action":"resident.preview","project":"demo","expected_instance":state["instance"],
+            "version":state["version"],"changes":[{"agent":"2","profile_id":"private","revision":1}]});
+        let preview = internal(&mut s, role_models(req.clone()));
+        req["action"] = json!("resident.apply");
+        req["preview"] = preview["preview"].clone();
+        req["request_id"] = json!("bind");
+        internal(&mut s, role_models(req));
+        let switch =
+            |s: &mut Store, harness: Option<&str>, model: Option<&str>, sub: Option<&str>| {
+                s.execute_control(ControlCommand::SwitchAgent {
+                    agent_id: "2".into(),
+                    harness: harness.map(String::from),
+                    model: model.map(|m| Some(m.to_string())),
+                    sub_model: sub.map(|m| Some(m.to_string())),
+                })
+                .unwrap();
+            };
+        switch(&mut s, None, None, Some("fixture/child"));
+        let after_sub = internal(&mut s, list());
+        assert_eq!(after_sub["seats"]["2"]["source_ref"], json!(source));
+        assert_eq!(after_sub["seats"]["2"]["effort"], "high");
+        if return_to_pi {
+            switch(&mut s, Some("codex"), None, None);
+            assert!(internal(&mut s, list())["seats"]["2"]["effort"].is_null());
+            switch(&mut s, Some("pi"), None, None);
+        } else {
+            switch(&mut s, None, Some("fixture/bench"), None);
+        }
+        let current = internal(&mut s, list());
+        let seat = &current["seats"]["2"];
+        assert!(
+            seat["profile_id"].is_null() && seat["source_ref"].is_null(),
+            "{seat}"
+        );
+        assert_eq!(seat["effort"], "high");
+        assert_eq!(seat["model"], "fixture/bench");
+        assert_eq!(current["sub_models"]["2"], "fixture/child");
+        switch(&mut s, None, Some("fixture/different"), None);
+        assert!(internal(&mut s, list())["seats"]["2"]["effort"].is_null());
+    }
+}
