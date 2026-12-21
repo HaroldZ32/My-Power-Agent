@@ -636,6 +636,16 @@ impl Panel {
     pub(in crate::console) fn draw(&self, f: &mut Frame) {
         let area = f.area();
         let compact = area.width < 57;
+        if let Some(scroll) = self.help {
+            let help=Paragraph::new(format!("{}\n\n{}\n\n{}",self.keys(),
+                tr("↑↓ Select or read · PgUp/PgDn Details · Enter Continue · Y confirms a reviewed change.", "↑↓ 选择或阅读 · PgUp/PgDn 查看详情 · 回车继续 · 核对后按 Y 提交。"),
+                tr("Esc Back","Esc 返回"))).wrap(Wrap{trim:false}).block(Block::bordered().title(tr(" Team help "," 组队帮助 ")));
+            let last = help
+                .line_count(area.width)
+                .saturating_sub(area.height as usize) as u16;
+            f.render_widget(help.scroll((scroll.min(last), 0)), area);
+            return;
+        }
         let title = match self.page {
             Page::Delegations => tr("Staffing delegation", "补员委托"),
             Page::Team if self.delegating => tr("Select idle workers", "选择空闲人员"),
@@ -714,11 +724,18 @@ impl Panel {
             )
         } else if !self.message.is_empty() {
             self.message.clone()
-        } else if compact && self.page == Page::Recommend {
-            tr("↑↓ More ←→ Model Enter Pick\nc Count b Cap p Quote Del Clear\nM Models n New F5 Refresh\nEsc Back","↑↓ 详情 ←→ 模型 回车选用\nc 人数 b 上限 p 报价 Del 清除\nM 配置 n 新建 F5 刷新\nEsc 返回").into()
-        } else if compact && self.page == Page::Team && !self.need.is_object() && !self.delegating {
-            tr("l Lead m Join / Find n New\ng Goal a Verify w Scope b Meet\nd Draft q Queue i Log Enter OK\nv Suggest · PgDn More · Esc",
-               "l 领队 m 成员 / 搜索 n 新建\ng 目标 a 验收 w 范围 b 先开会\nd 草稿 q 排队 i 回执 回车核对\nv 推荐 · PgDn 详情 · Esc 稍后").into()
+        } else if self.page == Page::Team {
+            tr(
+                "l Leader  m Member  Enter Review  ? Help",
+                "l 负责人  m 成员  Enter 核对  ? 帮助",
+            )
+            .into()
+        } else if self.page == Page::Recommend {
+            tr(
+                "←→ Model  Enter Pick  Esc Back  ? Help",
+                "←→ 模型  Enter 选用  Esc 返回  ? 帮助",
+            )
+            .into()
         } else {
             self.keys().into()
         };

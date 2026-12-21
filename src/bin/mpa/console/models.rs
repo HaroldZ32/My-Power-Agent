@@ -1154,7 +1154,7 @@ impl Panel {
             f.render_stateful_widget(
                 List::new(rows)
                     .block(Block::bordered().title(name))
-                    .highlight_style(Style::default().fg(Color::Cyan).bold())
+                    .highlight_style(Style::default().black().on_cyan().bold())
                     .highlight_symbol("› "),
                 list,
                 &mut state,
