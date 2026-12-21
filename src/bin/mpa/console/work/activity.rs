@@ -37,6 +37,7 @@ impl App {
             tab: Tab::Conversation,
             ..App::default()
         };
+        next.appearance.saved = self.appearance.saved;
         next.load_room(client, name.to_owned(), false).await?;
         if next.project != name
             || next.data["board"]["instance"] != uid

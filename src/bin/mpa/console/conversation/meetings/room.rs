@@ -3,7 +3,7 @@
 use super::*;
 use ratatui::{
     layout::{Constraint, Layout},
-    style::{Color, Stylize},
+    style::Stylize,
     text::Line,
     widgets::{List, ListItem, ListState, Paragraph, Wrap},
     Frame,
@@ -84,6 +84,7 @@ impl App {
             tab: Tab::Conversation,
             ..Default::default()
         };
+        next.appearance.saved = self.appearance.saved;
         next.load_room(client, project, false).await?;
         if next.data["board"]["instance"] != instance || !next.room.meetings.read {
             return Err(tr(
@@ -216,8 +217,8 @@ impl App {
     pub(in crate::console) fn draw_conference(&mut self, f: &mut Frame) {
         let c = self.conference.as_ref().unwrap();
         let area = f.area();
-        let accent = Color::Rgb(85, 218, 201);
-        let gold = Color::Rgb(255, 201, 110);
+        let accent = agent_channel::theme::ACCENT;
+        let gold = agent_channel::theme::GOLD;
         let compact = area.width < 72;
         let [title, progress, question, body, search, footer] = Layout::vertical([
             Constraint::Length(1),

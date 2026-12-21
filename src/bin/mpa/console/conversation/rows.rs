@@ -437,6 +437,14 @@ impl App {
                 vec![Revoke],
             ));
         }
+        rows.push(Row::action(
+            Op::Theme,
+            self.appearance.name(),
+            tr(
+                "Preview with ↑↓. Save with Y or cancel with Esc. /theme also opens this menu.",
+                "↑↓ 预览，Y 保存，Esc 取消。也可以在输入框用 /theme 打开。",
+            ),
+        ));
         rows
     }
 }

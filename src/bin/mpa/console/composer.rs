@@ -227,6 +227,7 @@ impl App {
                 }
             }
             add("model", Op::Models);
+            add("theme", Op::Theme);
             options.push((
                 format!("/settings  {}", tr("Settings", "配置")),
                 Choice::Settings,
@@ -308,6 +309,25 @@ impl App {
             {
                 draft.editor.multiline("\n")
             }
+            Char('?') if !ctrl && draft.editor.text.is_empty() => self.page_help(),
+            Char('g') if ctrl => {
+                let goals = items(&self.data["progress"]["cards"])
+                    .iter()
+                    .filter(|v| v["parent"].is_null())
+                    .map(|v| {
+                        format!(
+                            "{}\n{}",
+                            text(&v["outcome"]),
+                            conversation::cards::progress(v)
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                self.dialog = Some(Dialog::Notice(if goals.is_empty() {
+                    tr("No goals. /task to start.", "暂无目标，使用 /task 开始。").into()
+                } else {
+                    goals.join("\n\n")
+                }));
+            }
             Char('y') if ctrl => return self.review_proposal(),
             Char('k') if ctrl => self.search(false),
             Char('p') if ctrl => self.choose_project(),
@@ -321,7 +341,6 @@ impl App {
             {
                 self.search(true)
             }
-            Char('?') if draft.editor.text.is_empty() => self.page_help(),
             Char('/') if draft.editor.text.is_empty() => self.search(false),
             Up | Down => draft.recall(key.code == Up),
             PageUp | PageDown => {
@@ -382,6 +401,9 @@ impl App {
     }
 
     pub(super) fn paste(&mut self, value: &str) {
+        if self.appearance.showing() {
+            return;
+        }
         if let Some(panel) = &mut self.grant {
             panel.paste(value);
             return;
@@ -478,36 +500,40 @@ mod tests {
 
     #[test]
     fn menus_paint_both_colors_after_clear_including_empty_results() {
+        use agent_channel::theme::Theme;
         use ratatui::{
             backend::TestBackend,
             style::{Color, Modifier},
         };
-        for sign in ['/', '@'] {
-            let mut app = app();
-            press(&mut app, Char(sign));
-            for empty in [false, true] {
-                if empty {
-                    app.paste("nonexistent");
-                }
-                let mut term = Terminal::new(TestBackend::new(32, 12)).unwrap();
-                let frame = term.draw(|f| app.draw(f)).unwrap();
-                let mut focus = false;
-                let mut plain = false;
-                for y in 4..10 {
-                    for x in 1..31 {
-                        let cell = &frame.buffer[(x, y)];
-                        if cell.symbol().trim().is_empty() {
-                            continue;
-                        }
-                        assert_ne!(cell.fg, Color::Reset, "missing fg for {sign} at {x},{y}");
-                        assert_ne!(cell.bg, Color::Reset, "missing bg for {sign} at {x},{y}");
-                        assert_ne!(cell.fg, cell.bg);
-                        focus |= cell.symbol() == "›" && cell.modifier.contains(Modifier::BOLD);
-                        plain |= !cell.modifier.contains(Modifier::BOLD);
+        for theme in [Theme::Dark, Theme::Light, Theme::High] {
+            for sign in ['/', '@'] {
+                let mut app = app();
+                app.appearance.saved = theme;
+                press(&mut app, Char(sign));
+                for empty in [false, true] {
+                    if empty {
+                        app.paste("nonexistent");
                     }
+                    let mut term = Terminal::new(TestBackend::new(32, 12)).unwrap();
+                    let frame = term.draw(|f| app.draw(f)).unwrap();
+                    let mut focus = false;
+                    let mut plain = false;
+                    for y in 4..10 {
+                        for x in 1..31 {
+                            let cell = &frame.buffer[(x, y)];
+                            if cell.symbol().trim().is_empty() {
+                                continue;
+                            }
+                            assert_ne!(cell.fg, Color::Reset, "missing fg for {sign} at {x},{y}");
+                            assert_ne!(cell.bg, Color::Reset, "missing bg for {sign} at {x},{y}");
+                            assert_ne!(cell.fg, cell.bg);
+                            focus |= cell.symbol() == "›" && cell.modifier.contains(Modifier::BOLD);
+                            plain |= !cell.modifier.contains(Modifier::BOLD);
+                        }
+                    }
+                    assert!(plain);
+                    assert_eq!(focus, !empty);
                 }
-                assert!(plain);
-                assert_eq!(focus, !empty);
             }
         }
     }

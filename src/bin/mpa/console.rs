@@ -1,5 +1,6 @@
 //! Full-screen human console. Selection and edits refer to one immutable inbox
 //! snapshot until the user refreshes or completes an action.
+mod appearance;
 mod composer;
 mod conversation;
 mod grants;
@@ -61,6 +62,7 @@ enum Op {
     SampleReturn,
     Help,
     Memory,
+    Theme,
     Models,
     Refresh,
     Join(HarnessKind),
@@ -106,6 +108,7 @@ impl Op {
             Self::SampleReturn | Self::Rework => tr("Request changes", "退回修改"),
             Self::Help => tr("Your role · Agent 0", "我的角色 · 0 号"),
             Self::Models => tr("Team models", "模型与团队"),
+            Self::Theme => tr("Theme", "主题"),
             Self::Memory => tr("Memory settings", "记忆设置"),
             Self::Join(tool) => tool.as_str(),
             Self::New => tr("New task", "添加任务"),
@@ -224,6 +227,7 @@ impl Row {
 
 #[derive(Default)]
 struct App {
+    appearance: appearance::Appearance,
     nav: navigation::Navigation,
     people: people::Panel,
     work: work::Panel,
@@ -354,6 +358,7 @@ impl App {
             Op::Talk(Action::Meeting(m)) if m.read_only() && m.prompt().is_none() => {
                 return Some((op, String::new()))
             }
+            Op::Theme => self.appearance.open(),
             Op::Intake => return self.start_intake(""),
             Op::Drafts => return self.resume_intake(),
             Op::Talk(Action::DefaultModel(role))
@@ -442,6 +447,13 @@ impl App {
             return None;
         }
         self.notice.clear();
+        if self.appearance.showing() {
+            self.appearance.key(key.code);
+            if !self.appearance.showing() && self.tab == self::Tab::Settings {
+                self.reset();
+            }
+            return None;
+        }
         if self.grant.is_some() {
             return self.grant_key(key.code);
         }
@@ -575,7 +587,9 @@ impl App {
         }
         if self.tab == self::Tab::Conversation && key.code == Esc {
             if let Some(origin) = self.nav.origin.take() {
+                let theme = self.appearance.saved;
                 *self = *origin;
+                self.appearance.saved = theme;
                 return Some((Op::Refresh, String::new()));
             }
         }
@@ -852,6 +866,7 @@ async fn read_input(app: &mut App) -> io::Result<Input> {
     }
     let overview = matches!(app.tab, Tab::Work | Tab::People);
     if app.dialog.is_some()
+        || app.appearance.showing()
         || app.grant.is_some()
         || app.staffing.as_ref().is_some_and(|s| !s.waiting())
         || app.intake.is_some()
@@ -1017,6 +1032,7 @@ async fn session(app: &mut App) -> io::Result<()> {
 
 pub(super) async fn run(legacy: bool) -> Result<()> {
     let mut app = App {
+        appearance: appearance::Appearance::load(),
         tab: if legacy { Tab::Home } else { Tab::Conversation },
         ..App::default()
     };
@@ -1118,6 +1134,31 @@ mod tests {
         assert!(matches!(app.dialog,Some(Dialog::Confirm(Op::New,ref s)) if s=="ql原文"));
         assert!(press(&mut app, Char('n')).is_none());
         assert!(!app.quit && app.dialog.is_none());
+    }
+
+    #[test]
+    fn detail_frame_has_contrast_and_latest_reply_survives_three_goals() {
+        let mut app = project();
+        app.appearance.saved = agent_channel::theme::Theme::Dark;
+        let mut term = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        let frame = term.draw(|f| app.draw(f)).unwrap();
+        let edge = &frame.buffer[(29, 3)];
+        assert!(
+            agent_channel::theme::contrast(edge.fg, edge.bg).is_some_and(|v| v >= 3.),
+            "{edge:?}"
+        );
+        app.data["progress"] = json!({"cards":(0..3).map(|i|json!({"id":format!("WO-{i}"),"outcome":"长目标".repeat(100),"phase":"running"})).collect::<Vec<_>>()});
+        app.room.messages = vec![json!({"kind":"reply","body":{"text":"最新答复"}})];
+        app.switch(Tab::Conversation);
+        let mut term = Terminal::new(TestBackend::new(32, 12)).unwrap();
+        let frame = term.draw(|f| app.draw(f)).unwrap();
+        let text = frame
+            .buffer
+            .content
+            .iter()
+            .map(|c| c.symbol())
+            .collect::<String>();
+        assert!(text.replace(' ', "").contains("最新答复"), "{text}");
     }
 
     #[test]

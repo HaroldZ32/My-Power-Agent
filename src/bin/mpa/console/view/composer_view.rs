@@ -75,7 +75,11 @@ impl App {
                 .collect::<Vec<_>>();
             f.render_widget(Paragraph::new(rendered), inside);
         }
-        if self.dialog.is_none() && self.composer.menu.is_none() && self.composer.live.is_empty() {
+        if self.dialog.is_none()
+            && !self.appearance.showing()
+            && self.composer.menu.is_none()
+            && self.composer.live.is_empty()
+        {
             f.set_cursor_position((inside.x + x as u16, inside.y + (y - top) as u16));
         }
         let narrow = body.width < 60;
@@ -83,24 +87,19 @@ impl App {
             self.notice.as_str()
         } else if self.composer.disconnected {
             tr("Offline · Ctrl+R reconnect", "已断线 · Ctrl+R 重连")
-        } else if narrow {
-            tr("Enter Send  Ctrl+N Newline", "Enter 发送  Ctrl+N 换行")
         } else {
-            tr(
-                " Enter Send   Ctrl+N Newline   ↑↓ History   Ctrl+R Refresh",
-                " Enter 发送   Ctrl+N 换行   ↑↓ 历史   Ctrl+R 刷新",
-            )
+            ""
         };
         f.render_widget(Line::from(status).fg(GOLD), hint);
         let keys = if narrow {
             tr(
-                "/ Menu  ? Help Esc Read  ^C Quit",
-                "/ 命令 ? 帮助 Esc 浏览 ^C 退出",
+                "Enter Send  / Menu  ? Help  ^C",
+                "回车发送  / 命令  ? 帮助  ^C",
             )
         } else {
             tr(
-                " Esc Browse   Ctrl+P Project   ? Help   Ctrl+C Quit",
-                " Esc 浏览记录   Ctrl+P 项目   ? 帮助   Ctrl+C 退出",
+                " Enter Send   / Menu   Ctrl+P Projects   ? Help",
+                " Enter 发送   / 命令   Ctrl+P 项目   ? 帮助",
             )
         };
         f.render_widget(Line::from(keys).fg(ACCENT), footer);
@@ -212,16 +211,21 @@ impl App {
                 .lines,
             );
         }
-        // Only one live projection per goal. Historical messages remain immutable.
-        let mut goals = items(&self.data["progress"]["cards"])
+        // Keep a single-line summary, independent of the number and length
+        // of goals. The full cards stay available without covering the reply.
+        let roots = items(&self.data["progress"]["cards"])
             .iter()
             .filter(|v| v["parent"].is_null())
-            .collect::<Vec<_>>();
-        goals.sort_by_key(|v| v["updated_ms"].as_i64());
-        for goal in goals.iter().rev().take(3).rev() {
-            let detail = conversation::cards::progress(goal);
-            lines.push(Line::from(visible(text(&goal["outcome"]))).fg(ACCENT));
-            lines.extend(Text::from(visible(&detail)).lines);
+            .count();
+        if roots > 0 {
+            lines.push(
+                Line::from(format!(
+                    "{} {roots} · Ctrl+G {}",
+                    tr("Goals", "目标"),
+                    tr("Details", "详情")
+                ))
+                .fg(GOLD),
+            );
         }
         if let Some(card) = self.proposal_summary() {
             lines.extend(
