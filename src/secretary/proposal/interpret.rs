@@ -92,8 +92,12 @@ pub(crate) fn extract(raw: &str, reply: &str, active: bool) -> Option<Turn> {
         return None;
     }
     let e: Extraction = serde_json::from_str(reply).ok()?;
+    let lower = raw.to_ascii_lowercase();
     if e.negative
         || e.count.is_some_and(|n| !(1..=16).contains(&n))
+        || e.count
+            .zip(super::count(&lower))
+            .is_some_and(|(reported, stated)| reported != stated)
         || e.harness
             .as_deref()
             .is_some_and(|h| !matches!(h, "pi" | "codex" | "dsh" | "agy"))
@@ -105,7 +109,6 @@ pub(crate) fn extract(raw: &str, reply: &str, active: bool) -> Option<Turn> {
     {
         return None;
     }
-    let lower = raw.to_ascii_lowercase();
     for v in [&e.name, &e.model, &e.harness, &e.effort, &e.source]
         .into_iter()
         .flatten()
@@ -144,5 +147,7 @@ pub(crate) fn extract(raw: &str, reply: &str, active: bool) -> Option<Turn> {
         source: e.source,
         change: e.action == "configure",
         all_members: false,
+        // Only a local, explicit choice can link an open staffing request.
+        shortage: false,
     }))
 }
