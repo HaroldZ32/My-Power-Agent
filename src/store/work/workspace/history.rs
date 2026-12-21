@@ -91,7 +91,9 @@ impl Board {
                 // assignment or a signed claim supplies proof going forward.
                 continue;
             };
-            if trace.version == 0 {
+            // Reassigning an old board entry supplies a new owner but
+            // provides no evidence of when the original order was created.
+            if trace.version == 0 && order.version == 1 {
                 trace.created_ms = now;
                 trace.sequence = self.version;
             }
@@ -116,6 +118,13 @@ impl Board {
             }
         }
         Ok(())
+    }
+
+    pub(in crate::store::work) fn order_created_ms(&self, id: &str) -> Option<i64> {
+        self.assignments
+            .get(id)
+            .map(|t| t.created_ms)
+            .filter(|t| *t > 0)
     }
 
     pub(in crate::store::work) fn owner_identity(&self, order: &Order) -> Option<&str> {
