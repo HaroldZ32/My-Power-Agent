@@ -20,6 +20,10 @@ pub(super) fn display(s: &Value) -> String {
     let model = s["model"]
         .as_str()
         .unwrap_or(tr("host default", "宿主默认"));
+    let model = match s["effort"].as_str() {
+        Some(level) => format!("{model} · {} {level}", tr("effort", "强度")),
+        None => model.to_string(),
+    };
     if let Some(id) = s["profile_id"].as_str() {
         let suffix = if s["source_ref"].is_object() {
             format!(" · {}", source_id(&s["source_ref"]))
@@ -105,6 +109,25 @@ fn source(v: &Value) -> &str {
     }
 }
 
+pub(super) fn effort_report(last: &Value) -> String {
+    format!(
+        "{} {} → {} → {} · {}",
+        tr(
+            "Effort · requested → sent → reported",
+            "强度 · 选择 → 下发 → 报告"
+        ),
+        last["requested_effort"].as_str().unwrap_or("—"),
+        last["sent_effort"].as_str().unwrap_or("—"),
+        last["effort"].as_str().unwrap_or("—"),
+        match text(&last["effort_status"]) {
+            "verified" => tr("verified", "已核实"),
+            "rejected" => tr("rejected", "已拒绝"),
+            "mismatch" => tr("mismatch", "不符"),
+            _ => tr("unverified", "未核实"),
+        }
+    )
+}
+
 pub(super) fn seat_detail(board: &Value, id: &str) -> String {
     let mut lines = vec![
         format!(
@@ -130,7 +153,11 @@ pub(super) fn seat_detail(board: &Value, id: &str) -> String {
         lines.push(format!(
             "{}  {}",
             tr("Sub-model", "子模型"),
-            sub.as_str().unwrap_or("—")
+            format_args!(
+                "{} · {}",
+                sub.as_str().unwrap_or("—"),
+                board["sub_efforts"][id].as_str().unwrap_or("—")
+            )
         ));
     }
     let last = &board["runtime_observations"][id];
@@ -143,7 +170,8 @@ pub(super) fn seat_detail(board: &Value, id: &str) -> String {
             last["requested"].as_str().unwrap_or("—"),
             tr("Reported", "实际报告"),
             last["actual"].as_str().unwrap_or(tr("unknown", "未知"))
-        ))
+        ));
+        lines.push(effort_report(last));
     }
     if let Some(error) = board["runtime_errors"][id].as_str() {
         lines.push(format!("⚠ {error}"))
@@ -197,6 +225,14 @@ fn preview_text(board: &Value, p: &Value) -> String {
                 tr("jobs", "项执行作业")
             ));
         }
+        if effect["old_sub_effort"].is_string() || effect["sub_effort"].is_string() {
+            lines.push(format!(
+                "{}  {} → {}",
+                tr("Sub-model effort", "子模型强度"),
+                effect["old_sub_effort"].as_str().unwrap_or("—"),
+                effect["sub_effort"].as_str().unwrap_or("—")
+            ));
+        }
         if effect["after_session"] == true {
             lines.push(
                 tr(
@@ -232,6 +268,7 @@ fn preview_text(board: &Value, p: &Value) -> String {
 #[derive(Default)]
 struct Form {
     picked: bool,
+    level: Option<(String, Value)>,
     original: Value,
     binding: Value,
     fields: [Editor; 4],
@@ -249,6 +286,12 @@ impl Form {
         }
         if !original.is_null() {
             form.index = 1
+        }
+        if original["effort"].is_string() {
+            form.level = Some((
+                text(&original["model"]).to_owned(),
+                original["effort"].clone(),
+            ));
         }
         form.binding = original["source_ref"].clone();
         form.original = original;
@@ -273,6 +316,9 @@ impl Form {
             self.fields[3] = Editor::default();
             self.picked = false;
             self.index = 3;
+        }
+        if self.binding != sources[next] {
+            self.level = None;
         }
         self.binding = sources[next].clone();
     }
@@ -300,6 +346,15 @@ impl Form {
                 if idx == self.index { "›" } else { " " }
             ));
         }
+        if let Some((model, level)) = &self.level {
+            if *model == self.fields[3].text.trim() {
+                lines.push(format!(
+                    "{}  {}",
+                    tr("Effort", "推理强度"),
+                    level.as_str().unwrap_or(tr("Host default", "宿主默认"))
+                ));
+            }
+        }
         if items(&catalog["capabilities"]).contains(&json!("model.sources.v1")) {
             lines.push(format!(
                 "{} {}  {}",
@@ -316,6 +371,11 @@ impl Form {
     fn request(&self) -> Value {
         let values = self.fields.each_ref().map(|v| v.text.trim());
         let mut r = json!({"action":"create","profile_id":values[0],"name":values[1],"harness":values[2],"model":(!values[3].is_empty()).then_some(values[3])});
+        if let Some((_, level)) = self.level.as_ref().filter(|(model, _)| model == values[3]) {
+            r["effort"] = level.clone();
+        } else if self.original["effort"].is_string() {
+            r["effort"] = Value::Null;
+        }
         if self.binding.is_object() || self.original["source_ref"].is_object() {
             r["source_ref"] = self.binding.clone();
         }
@@ -359,9 +419,11 @@ impl Audience {
 pub(super) struct Panel {
     audience: Audience,
     flow: layers::Flow,
+    joining: Option<Value>,
     clear_sub: bool,
     bind_after_create: bool,
     sub_model: Option<(Value, String)>,
+    sub_effort: Option<Value>,
     picker: Option<picker::Picker>,
     manual_sub: bool,
     project: String,
@@ -440,6 +502,23 @@ impl Panel {
         }
         request
     }
+    fn stage_sub_model(&self, row: &mut Value) {
+        if self.clear_sub {
+            row["sub_model"] = Value::Null;
+            if self.supports_effort() {
+                row["sub_effort"] = Value::Null;
+            }
+        } else if let Some((_, model)) = &self.sub_model {
+            row["sub_model"] = json!(model);
+            // A manual ID has no level choice. Omit the field so the service
+            // can retain a compatible setting or require a fresh selection.
+            if self.supports_effort() {
+                if let Some(level) = &self.sub_effort {
+                    row["sub_effort"] = level.clone();
+                }
+            }
+        }
+    }
     fn preview(&mut self, choice: Value) -> Option<Value> {
         if self.selected.is_empty() {
             self.message = tr(
@@ -449,6 +528,9 @@ impl Panel {
             .into();
             return None;
         }
+        if self.confirm_sub_login(&choice) {
+            return None;
+        }
         let changes = self
             .editing_ids()
             .iter()
@@ -456,11 +538,7 @@ impl Panel {
                 let mut row = choice.clone();
                 row["agent"] = json!(id);
                 if self.audience == Audience::Resident {
-                    if self.clear_sub {
-                        row["sub_model"] = Value::Null;
-                    } else if let Some((_, model)) = &self.sub_model {
-                        row["sub_model"] = json!(model);
-                    }
+                    self.stage_sub_model(&mut row);
                 }
                 row
             })
@@ -506,6 +584,7 @@ impl Panel {
                     self.bind_after_create = false;
                     if self.layered() {
                         self.sub_model = None;
+                        self.sub_effort = None;
                         self.clear_sub = false;
                     }
                     self.review = None;
@@ -597,6 +676,9 @@ impl Panel {
                             tr("Choose an available login.", "请改选可用的登录来源。").into();
                         return None;
                     }
+                    if r["action"] == "edit" && self.supports_effort() {
+                        return Some(json!({"action":"review_edit","profile":r}));
+                    }
                     self.form = None;
                     self.catalog_review(r)
                 }
@@ -606,6 +688,7 @@ impl Panel {
                         entry.edit(k);
                         if f.index == 2 && entry.text != prior {
                             f.binding = Value::Null;
+                            f.level = None;
                             if f.picked {
                                 f.fields[3] = Editor::default();
                                 f.picked = false;
@@ -636,6 +719,7 @@ impl Panel {
             }
             Char('s') if self.audience == Audience::Resident => {
                 self.sub_model = None;
+                self.sub_effort = None;
                 self.clear_sub = !self.clear_sub;
                 self.message = if self.clear_sub {
                     tr("Clear sub-model on restart.", "重启时清空子模型。")
@@ -1107,6 +1191,16 @@ fn help() -> &'static str {
 
 impl App {
     pub(super) async fn model_action(&mut self, client: &AdminClient, raw: &str) -> Result<()> {
+        let joining = if self.models.is_none() && raw == "staffing" {
+            Some(
+                self.staffing
+                    .as_ref()
+                    .ok_or("stale_team_selection")?
+                    .member_target()?,
+            )
+        } else {
+            None
+        };
         let appointment = if self.models.is_none() && raw.starts_with('{') {
             Some(redirect::validate_appointment(client, raw).await?)
         } else {
@@ -1116,6 +1210,13 @@ impl App {
             .models
             .as_ref()
             .map(|p| p.project.clone())
+            .or_else(|| {
+                joining
+                    .as_ref()?
+                    .get("project")?
+                    .as_str()
+                    .map(str::to_owned)
+            })
             .or_else(|| {
                 appointment
                     .as_ref()?
@@ -1147,6 +1248,15 @@ impl App {
             focus_profile = panel.profiles;
             audience = panel.audience;
             match text(&req["action"]) {
+                "staffing.selection" => {
+                    let target = panel.joining.as_ref().ok_or("stale_team_selection")?;
+                    self.staffing
+                        .as_mut()
+                        .ok_or("stale_team_selection")?
+                        .accept_member(target, &req["choice"], &panel.catalog["profiles"])?;
+                    self.models = None;
+                    return Ok(());
+                }
                 "discover" => {
                     panel.start(client, req);
                     return Ok(());
@@ -1239,6 +1349,37 @@ impl App {
                         tr("Applied batch", "已应用批次"),
                         text(&result["batch_id"])
                     );
+                }
+                "review_edit" => {
+                    let profile = &req["profile"];
+                    let refs = client
+                        .models(json!({"action":"references","profile_id":profile["profile_id"]}))
+                        .await?;
+                    let old = items(&panel.catalog["profiles"])
+                        .iter()
+                        .find(|p| {
+                            p["profile_id"] == profile["profile_id"]
+                                && p["revision"] == profile["revision"]
+                        })
+                        .ok_or("profile_revision_changed")?;
+                    let body = format!(
+                        "{}\n{} → {}\n{}\n{:#}",
+                        tr(
+                            "Save a shared revision. Existing seats keep their pinned choices.",
+                            "保存共享实例新修订，已分配的席位保留原绑定。"
+                        ),
+                        display(old),
+                        display(profile),
+                        tr("Current references", "当前引用"),
+                        refs["references"]
+                    );
+                    panel.catalog_review(profile.clone());
+                    if let Some((text, _)) = &mut panel.review {
+                        text.push_str("\n\n");
+                        text.push_str(&body);
+                    }
+                    panel.form = None;
+                    return Ok(());
                 }
                 "references" => {
                     let mut lookup = json!({"action":"references","profile_id":req["profile_id"]});
@@ -1334,6 +1475,14 @@ impl App {
                 return Err("appointment_changed_refresh_people".into());
             }
         }
+        if let Some(target) = &joining {
+            if board["instance"] != target["instance"]
+                || board["version"] != target["version"]
+                || board["seats"][text(&target["agent"])].is_object()
+            {
+                return Err("stale_team_selection".into());
+            }
+        }
         self.models = Some(Panel {
             project,
             audience,
@@ -1345,7 +1494,17 @@ impl App {
             message: note,
             ..Default::default()
         });
-        if let Some(a) = appointment {
+        if let Some(target) = joining {
+            let panel = self.models.as_mut().unwrap();
+            let id = text(&target["agent"]).to_owned();
+            if target["leader"] == true {
+                panel.board["leader"] = json!(id);
+            }
+            panel.selected.insert(id);
+            panel.profiles = false;
+            panel.joining = Some(target);
+            panel.edit_people(BTreeSet::new());
+        } else if let Some(a) = appointment {
             let panel = self.models.as_mut().unwrap();
             let id = text(&a["agent_id"]);
             panel.index = panel
@@ -1395,6 +1554,142 @@ mod tests {
             ..Default::default()
         }
     }
+    #[test]
+    fn explicit_level_never_reuses_a_different_private_revision() {
+        let mut p = panel();
+        let login = json!({"kind":"pi","source_id":"same","revision":7});
+        p.catalog["sources"] = json!([{"available":true,"source_ref":login}]);
+        p.catalog["capabilities"] = json!(["runtime.effort.v1", "models.discover.v1"]);
+        p.catalog["profiles"][0]["source_ref"] = login.clone();
+        p.catalog["profiles"][0]["effort"] = json!("low");
+        p.board["seats"]["2"] = p.catalog["profiles"][0].clone();
+        p.selected.insert("2".into());
+        p.edit_people(BTreeSet::new());
+        assert!(p
+            .choose_setting(Some("mock/daily".into()), Some(json!("high")))
+            .is_none());
+        let req = p.key(Char('Y')).unwrap();
+        assert_eq!(req["action"], "create");
+        assert_eq!(req["effort"], "high");
+        assert_eq!(req["source_ref"], login);
+        assert_ne!(req["profile_id"], "daily");
+        p.key(Esc);
+        let selected = p
+            .choose_setting(Some("mock/daily".into()), Some(json!("low")))
+            .unwrap();
+        assert_eq!(
+            selected["changes"],
+            json!([{"agent":"2","profile_id":"daily","revision":1}])
+        );
+    }
+
+    #[test]
+    fn exact_native_profile_is_not_detached_when_reselecting_its_level() {
+        let mut p = panel();
+        p.catalog["capabilities"] = json!(["runtime.effort.v1"]);
+        p.board["seats"]["2"] = json!({"harness":"pi","model":"fixture/bench","effort":"high","profile_id":"pinned","revision":2});
+        p.selected.insert("2".into());
+        p.edit_people(BTreeSet::new());
+        let result = p
+            .choose_setting(Some("fixture/bench".into()), Some(json!("high")))
+            .unwrap();
+        assert_eq!(
+            result["changes"],
+            json!([{"agent":"2","profile_id":"pinned","revision":2}])
+        );
+    }
+
+    #[test]
+    fn switching_to_a_new_host_without_a_preference_reviews_the_child() {
+        let mut p = panel();
+        p.audience = Audience::Resident;
+        p.catalog["capabilities"] = json!(["runtime.effort.v1"]);
+        p.board["sub_models"] = json!({"2":"old"});
+        p.selected.insert("2".into());
+        p.edit_people(BTreeSet::new());
+        assert!(p.preview(json!({"harness":"dsh"})).is_none());
+        assert_eq!(p.current()["harness"], "dsh");
+        p.key(Esc);
+        p.board["preferences"]["2"]["dsh"] = json!({"harness":"dsh","model":"last"});
+        p.board["sub_preferences"]["2"]["dsh"] = json!({"model":"known","effort":"high"});
+        assert_eq!(
+            p.preview(json!({"harness":"dsh"})).unwrap()["changes"],
+            json!([{"agent":"2","harness":"dsh"}])
+        );
+    }
+
+    #[test]
+    fn resident_manual_sub_model_does_not_reset_the_existing_effort() {
+        let mut p = panel();
+        p.audience = Audience::Resident;
+        p.catalog["capabilities"] = json!(["runtime.effort.v1"]);
+        p.board["sub_models"] = json!({"2":"small"});
+        p.board["sub_efforts"] = json!({"2":"high"});
+        p.selected.insert("2".into());
+        p.edit_people(BTreeSet::new());
+        p.manual_sub = true;
+        p.manual = Some(Editor::default());
+        p.paste("small");
+        let r = p.key(Enter).unwrap();
+        assert_eq!(r["changes"][0]["sub_model"], "small");
+        assert!(r["changes"][0].get("sub_effort").is_none());
+        let primary = json!({"profile_id":"daily","revision":1});
+        let r = p.preview(primary.clone()).unwrap();
+        assert!(r["changes"][0].get("sub_effort").is_none());
+        for level in [Value::Null, json!("low")] {
+            p.sub_effort = Some(level.clone());
+            for r in [p.review_sub().unwrap(), p.preview(primary.clone()).unwrap()] {
+                assert_eq!(r["changes"][0].get("sub_effort"), Some(&level));
+            }
+        }
+        p.sub_choice(None);
+        let r = p.review_sub().unwrap();
+        assert_eq!(r["changes"][0].get("sub_model"), Some(&Value::Null));
+        assert_eq!(r["changes"][0].get("sub_effort"), Some(&Value::Null));
+    }
+
+    #[test]
+    fn resident_login_switch_requires_an_explicit_sub_model_decision() {
+        let mut p = panel();
+        p.audience = Audience::Resident;
+        let source = json!({"kind":"pi","source_id":"private","revision":4});
+        p.catalog["profiles"][0]["source_ref"] = source.clone();
+        p.catalog["capabilities"] = json!(["runtime.effort.v1"]);
+        p.board["sub_models"] = json!({"2":"small"});
+        p.board["sub_efforts"] = json!({"2":"high"});
+        p.selected.insert("2".into());
+        p.edit_people(BTreeSet::new());
+        assert!(p
+            .preview(json!({"profile_id":"daily","revision":1}))
+            .is_none());
+        assert_eq!(p.current()["source_ref"], source);
+        p.key(KeyCode::Down);
+        let req = p.key(Enter).unwrap();
+        assert_eq!(req["action"], "resident.preview");
+        assert_eq!(
+            req["changes"],
+            json!([{"agent":"2","profile_id":"daily","revision":1,"sub_model":null,"sub_effort":null}])
+        );
+    }
+
+    #[test]
+    fn prospective_member_returns_a_choice_without_writing_a_seat() {
+        let mut p = panel();
+        p.joining = Some(json!({"agent":"9","version":7,"instance":"u"}));
+        p.selected.insert("9".into());
+        p.edit_people(BTreeSet::new());
+        let req = p
+            .preview(json!({"profile_id":"daily","revision":1}))
+            .unwrap();
+        assert_eq!(req["action"], "staffing.selection");
+        assert_eq!(
+            req["choice"],
+            json!({"agent":"9","harness":"pi","profile_id":"daily","revision":1})
+        );
+        assert!(p.board["seats"]["9"].is_null());
+        assert_eq!(p.key(Esc).unwrap()["action"], "close");
+    }
+
     #[test]
     fn entering_a_member_locks_discovery_to_the_exact_login_and_keeps_the_row() {
         let mut p = panel();
