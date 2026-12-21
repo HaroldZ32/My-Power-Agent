@@ -120,10 +120,115 @@ impl Fixture {
             .unwrap();
         assert_eq!(response.status().as_u16(), 403);
     }
+
+    fn step_down(&self) {
+        self.project.write(json!({"action":"leader","agent":"62"}));
+        self.project.write(json!({"action":"leave","agent":"61"}));
+    }
+
+    async fn replace_leader(&self) {
+        self.step_down();
+        self.client
+            .kill_orchestrator_agent("61", "61")
+            .await
+            .unwrap();
+        self.project.join("61");
+        self.project.write(json!({"action":"leader","agent":"61"}));
+    }
+
+    fn check_recall(&self, outcome: &str, expected: &[&str]) {
+        let p = &self.project;
+        // A leader can also see old evidence on the board. Inspect only the
+        // automatic recall in the actual first turn, including recent fillers.
+        p.assignment(&format!(
+            r#"
+    prompt=json.loads(r["params"]["input"][0]["text"])
+    assert prompt["owner"]=="61" and prompt["leader"]
+    memory=prompt["memory"]
+    assert isinstance(memory,list)
+    expected={}
+    assert len(memory)==len(expected),memory
+    assert all(any(marker in row for row in memory) for marker in expected),memory
+    return dict(action="submit",evidence="checked "+job["outcome"])
+"#,
+            json!(expected)
+        ));
+        let index = p.board()["orders"].as_array().unwrap().len();
+        p.write(
+            json!({"action":"create","scope":"checks","outcome":outcome,"acceptance":"report"}),
+        );
+        p.write(json!({"action":"automatic","on":true}));
+        let board = p.until(|b| {
+            matches!(
+                b["orders"][index]["state"].as_str(),
+                Some("SUBMITTED" | "FAILED")
+            )
+        });
+        p.write(json!({"action":"automatic","on":false}));
+        let order = &board["orders"][index];
+        assert_eq!(order["state"], "SUBMITTED", "{order}");
+        assert_eq!(order["result"], format!("checked {outcome}"));
+    }
+
+    async fn check_no_export(&mut self, old: &Value) {
+        assert_eq!(old["request"]["runs"], json!([self.run]));
+        let replay = self.client.work("snap", rebuild(old)).await;
+        let fresh = self.client.work("snap", self.preview_request()).await;
+        assert!(self.requests.try_recv().is_err());
+        assert!(replay.is_err(), "{replay:?}");
+        if let Ok(reply) = fresh {
+            let runs = reply["preview"]["request"]["runs"].as_array().unwrap();
+            assert!(!runs.contains(&self.run), "{reply}");
+        }
+    }
 }
 
 fn rebuild(p: &Value) -> Value {
     json!({"action":"embedding.rebuild","preview":p})
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn work_recall_follows_a_returning_leader_but_not_a_reused_number() {
+    let f = Fixture::new(false).await;
+    f.step_down();
+    f.project
+        .write(json!({"action":"join","agent":"61","harness":"codex"}));
+    f.project.write(json!({"action":"leader","agent":"61"}));
+    f.check_recall("measure latency", &["verified privately"]);
+
+    f.replace_leader().await;
+    f.check_recall("audit navigation", &[]);
+    f.check_recall("compare colors", &["checked audit navigation"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn work_embeddings_exclude_a_previous_holder_of_the_same_number() {
+    let mut f = Fixture::new(false).await;
+    f.enable(true).await;
+    let old = f.preview().await;
+    f.replace_leader().await;
+    f.check_no_export(&old).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn work_memory_requires_a_verified_run_owner_for_recall_and_export() {
+    let mut f = Fixture::new(false).await;
+    f.enable(true).await;
+    let old = f.preview().await;
+    let changed = f
+        .project
+        .db()
+        .execute(
+            "UPDATE run_environments SET claim=json_remove(claim,'$.owner_identity')
+             WHERE run=? AND json_extract(claim,'$.owner_identity') IS NOT NULL",
+            [f.run.as_str().unwrap()],
+        )
+        .unwrap();
+    assert_eq!(changed, 1);
+    f.check_no_export(&old).await;
+    f.enable(false).await;
+    f.check_recall("inspect icons", &[]);
+    f.check_recall("measure spacing", &["checked inspect icons"]);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
