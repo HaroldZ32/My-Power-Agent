@@ -65,4 +65,6 @@ The `work.links.v1` capability adds a local read operation on the secretary endp
 {"action":"work.answer","topic":"progress","project":"app","instance":"<instance>","order_id":"<order>"}
 ```
 
+The `attention` filter uses the same rule for a project, person or group. A group’s `blocked` total includes every task with a blocker. Waiting for an available owner, enabling automatic runs or enabling an executor can explain a queued task without requiring operator attention.
+
 Topics include `progress`, `attention` and `decisions`. Use `groups` for the project group list. Choose one target within an instance using `order_id`, `meeting_id`, `group_id` or both `agent_id` and `identity`. Use `lines` for a short summary and `links` to request the relevant read views. Each destination checks access again.

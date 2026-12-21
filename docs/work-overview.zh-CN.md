@@ -65,4 +65,6 @@
 {"action":"work.answer","topic":"progress","project":"app","instance":"<instance>","order_id":"<order>"}
 ```
 
+`attention` 在工程、人员与小组中按同一规则列出需关注的工单。小组的 `blocked` 汇总所有有阻塞原因的工单，包含仅关闭自动执行或执行器、仅等待成员空闲的排队单。这些前置条件本身不会进入需关注列表。
+
 可查 `progress`、`attention`、`decisions`，也可用 `groups` 查询工程内的小组。工程内指定对象时，选择 `order_id`、`meeting_id`、`group_id` 或成对的 `agent_id` 和 `identity`。读取 `lines` 查看摘要，按 `links` 查询相应只读页面。每个目标都会重新核对权限。

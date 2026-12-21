@@ -275,7 +275,7 @@ fn collect(
             }
             let item = json!({"project":p.project,"instance":p.instance,"order_id":o.id,
                 "parent":o.parent,"outcome":o.outcome,"state":o.state,"phase":phase,"owner":o.owner,
-                "relation":if owner{"owner"}else{"participant"},"blockers":stage.blockers,"next":stage.next,"actor":stage.actor,"decision":stage.decision,
+                "relation":if owner{"owner"}else{"participant"},"blockers":stage.blockers,"next":stage.next,"actor":stage.actor,"decision":stage.decision,"attention":stage.attention,
                 "updated_ms":(updated>0).then_some(updated),"version":o.version,
                 "milestones":history::milestones(board,o)});
             if current {

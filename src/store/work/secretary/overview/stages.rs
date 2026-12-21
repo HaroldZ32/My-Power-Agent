@@ -354,6 +354,7 @@ pub(in crate::store::work) struct OrderActivity {
     pub actor: String,
     pub blockers: Vec<String>,
     pub decision: bool,
+    pub attention: bool,
 }
 
 // Keep workload and group projections on the same per-order classification
@@ -382,6 +383,7 @@ pub(in crate::store::work) fn order_activity<'a>(
                 actor: stage.actor.into(),
                 blockers: stage.blockers,
                 decision: stage.decision,
+                attention: stage.attention,
             },
         )
     })

@@ -304,21 +304,8 @@ impl Query {
 
     fn matches(&self, item: &Value) -> bool {
         match self.topic.as_str() {
-            "attention" => {
-                item["blocked"] == true
-                    || rows(&item["blockers"]).iter().any(|reason| {
-                        !matches!(
-                            reason.as_str(),
-                            Some("automatic_off" | "executor_off" | "owner_busy")
-                        )
-                    })
-                    || matches!(
-                        item["phase"].as_str(),
-                        Some("waiting" | "failed" | "unverified")
-                    )
-                    || matches!(item["state"].as_str(), Some("WAITING" | "FAILED"))
-            }
-            "decisions" => item["decision"] == true || item["phase"] == "user_review",
+            "attention" => item["attention"] == true,
+            "decisions" => item["decision"] == true,
             _ => true,
         }
     }
