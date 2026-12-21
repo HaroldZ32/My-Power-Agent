@@ -25,6 +25,23 @@ fn finish(s: &mut Store, request: &Value, answer: Value) -> Value {
 }
 
 #[test]
+fn permission_to_interpret_does_not_reserve_paths_or_forwarded_text() {
+    let (_fixture, mut s, _, input) = setup_call();
+    for raw in [
+        "转发：请查看/home/demo/private.txt",
+        "请查看：/home/demo/private.txt",
+        "请查看../private.txt",
+        "转发：咱们缺位搭档",
+    ] {
+        let mut blocked = input.clone();
+        blocked["text"] = json!(raw);
+        assert!(staff(&mut s, blocked).is_err(), "{raw}");
+    }
+    // A refused turn must leave the request ID free for the approved utterance.
+    assert_eq!(staff(&mut s, input).unwrap()["dispatch"], true);
+}
+
+#[test]
 fn consent_and_exact_revision_precede_dispatch_and_replay_never_calls_again() {
     let (fixture, mut s, q, input) = setup_call();
     for field in [

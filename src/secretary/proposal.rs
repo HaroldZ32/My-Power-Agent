@@ -40,14 +40,31 @@ fn any(s: &str, needles: &[&str]) -> bool {
 // Apply the same source check before local edits and model extraction.
 // A direct request inside meeting notes must not supersede a live review.
 fn reported_text(s: &str) -> bool {
-    any(s, &["会议", "纪要", "报告", "邮件", "引用", "转述"])
-        || s.split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '_' | '-' | '/'))
-            .any(|word| {
-                matches!(
-                    word,
-                    "quoted" | "meeting" | "report" | "forwarded" | "transcript"
-                )
-            })
+    any(
+        s,
+        &[
+            "会议",
+            "纪要",
+            "报告",
+            "邮件",
+            "引用",
+            "转述",
+            "转发",
+            "转自",
+            "有人说",
+            "别人说",
+            "说：",
+            "说:",
+            "记录里",
+            "聊天里",
+            "原文",
+        ],
+    ) || s.split(harness_separator).any(|word| {
+        matches!(
+            word,
+            "quoted" | "meeting" | "report" | "forwarded" | "fwd" | "fw" | "transcript"
+        )
+    })
 }
 
 fn number(s: &str) -> Option<usize> {
@@ -475,13 +492,6 @@ pub(crate) fn parse(raw: &str, active: bool) -> Turn {
                     "不能",
                     "不允许",
                     "不希望",
-                    "有人说",
-                    "别人说",
-                    "说：",
-                    "说:",
-                    "转发",
-                    "记录里",
-                    "聊天里",
                     "如果",
                     "怎么办",
                     "假如",
@@ -494,7 +504,6 @@ pub(crate) fn parse(raw: &str, active: bool) -> Turn {
                     "难道",
                     "何必",
                     "怎么能",
-                    "原文",
                     "示例",
                     "命令",
                     "do not",
