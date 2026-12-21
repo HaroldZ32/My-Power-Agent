@@ -141,6 +141,12 @@ fn links(source: &Value) -> Vec<Value> {
     if source["reason"] == "work" && source["status"] == "answer" {
         return items(&source["links"]).to_vec();
     }
+    if source["reason"] == "choose_member" && source["status"] == "answer" {
+        return items(&source["people"])
+            .iter()
+            .map(|p| person(scope, p))
+            .collect();
+    }
     let named = source["reason"] == "progress" && source["status"] == "answer";
     if named {
         out.extend(items(&source["people"]).iter().map(|p| person(scope, p)));
