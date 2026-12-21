@@ -150,9 +150,15 @@ pub(in crate::store) fn sync_switch(
             )?;
         }
     }
-    let target = Seat::native(harness, model);
+    let mut target = Seat::native(harness, model);
     let h = &target.harness;
-    if explicit && slots.get(h).is_none_or(|prior| prior.model != target.model) {
+    if explicit {
+        // A legacy switch names a native selection even if the model ID
+        // matches a saved profile. Carry only the omitted effort for that
+        // exact harness/model. A sub-model-only edit leaves the seat alone.
+        if let Some(prior) = slots.get(h).filter(|slot| slot.model == target.model) {
+            target.effort.clone_from(&prior.effort);
+        }
         remember(db, &uid, &agent.id, &target)?;
     }
     if slots.contains_key(h) || explicit || agent.harness.is_some() {
@@ -240,7 +246,7 @@ pub(super) fn observe(
     owner: &str,
     version: Option<i64>,
     session: &str,
-    actual: Option<&str>,
+    report: &crate::orchestrator::environment::SessionReport,
 ) -> Result<ControlOutcome> {
     let seat = launch(db, project, owner, version)?.value;
     let scope = if let Some(name) = project {
@@ -253,8 +259,11 @@ pub(super) fn observe(
     } else {
         String::new()
     };
+    let report = json!(report);
     let info = json!({"run":session,"harness":seat["harness"],"requested":seat["model"],
-        "actual":actual.and_then(crate::orchestrator::environment::model),
+        "actual":report["model"],"model_version":report["model_version"],
+        "sent_effort":report["sent_effort"], "effort":report["effort"],
+        "effort_status":report["effort_status"],
         "requested_effort":seat["effort"],"requested_sub_effort":seat["sub_effort"],
         "profile_id":seat["profile_id"],"profile_revision":seat["revision"],"observed_ms":now_ms()});
     db.execute(
@@ -494,13 +503,14 @@ fn preview(
                 let prior = &state["sub_preferences"][id][&new.harness];
                 let switching = state["seats"][id]["harness"] != new.harness
                     || state["seats"][id]["source_ref"] != json!(new.source_ref);
+                effect["sub_login_changed"] = json!(switching);
                 let restoring = switching && source == "preference" && prior.is_object();
                 let model = match change.get("sub_model") {
                     Some(v) => json!(models::model(&json!({"model":v}))?),
                     None if restoring => prior["model"].clone(),
-                    None if switching && effect["old_sub_model"].is_string() => {
-                        return conflict("reselect_sub_model")
-                    }
+                    // Legacy clients omit the child override to retain its
+                    // native ID. The review binds it to the new login, and
+                    // an explicit level still needs a fresh decision below.
                     None => effect["old_sub_model"].clone(),
                 };
                 let level = match change.get("sub_effort") {
