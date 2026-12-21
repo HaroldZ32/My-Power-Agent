@@ -257,6 +257,12 @@ fn aborted_project_shows_history_without_live_actions() {
     assert!(entries
         .iter()
         .all(|e| e.target.is_null() || matches!(text(&e.target["view"]), "order" | "runs")));
+    for compact in [true, false] {
+        let hints = state.work_hints(compact);
+        assert!(!hints.contains("Next"), "{hints}");
+        assert!(hints.contains("? Help"), "{hints}");
+        assert!(!hints.contains('/'), "{hints}");
+    }
     for c in "xbtodg/".chars() {
         assert!(key(&mut state, Char(c)).is_none());
         assert!(!state.work_editing());
