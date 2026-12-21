@@ -701,7 +701,9 @@ impl App {
                 } else {
                     value
                 };
-                let preview = if let Op::Talk(a) = op {
+                let preview = if *op == Op::ApplyProposal {
+                    value.clone()
+                } else if let Op::Talk(a) = op {
                     format!("{warning}\n\n{}", self.review_text(*a, value))
                 } else if *op == Op::Start {
                     let queued = items(&self.data["board"]["orders"])

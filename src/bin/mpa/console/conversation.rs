@@ -360,6 +360,22 @@ impl App {
             devices = items(&d["devices"]).to_vec();
         }
         let reuse = same && self.data["board"]["instance"] == caps["instance"];
+        if project.is_some()
+            && items(&status["capabilities"])
+                .iter()
+                .any(|v| v == "secretary.drafts.read.v1")
+        {
+            let current = client
+                .secretary(json!({"action":"draft","step":"current","project":project,
+                "expected_instance":caps["instance"]}))
+                .await?;
+            if current.is_object() && current["instance"] == caps["instance"] {
+                data["proposal"] = current;
+            }
+            if reuse {
+                data["local_answer"] = self.data["local_answer"].clone();
+            }
+        }
         let mut cursor = if reuse { self.room.cursor } else { 0 };
         let mut continuation = Vec::new();
         let request = |action: &str| {
