@@ -171,8 +171,8 @@ def appointment(lab, stack):
         expected = model_plan["effects"][0]
         assert expected["old"] == target and expected["new"]["source_ref"] == lab.refs["studio"]
         assert expected["new"]["effort"] == "high"
-        # Select the same appointment from the global directory.
-        with Terminal(lab).open("en", 112, 32) as tty:
+
+        def select_appointment(tty):
             tty.keys("Tab", "Tab")
             tty.wait("Directory")
             tty.keys("/")
@@ -186,6 +186,9 @@ def appointment(lab, stack):
             tty.wait("Configuration")
             tty.keys("Home", "Enter")
             tty.wait("Change model")
+
+        with Terminal(lab).open("en", 112, 32) as tty:
+            select_appointment(tty)
             tty.keys("Enter")
             tty.wait("Ctrl+E Manual", timeout=35)
             tty.paste("alternative")
@@ -234,9 +237,41 @@ def appointment(lab, stack):
             assert lab.board()["seats"][actor] == (expected["new"] if confirm else target)
             assert lab.board("b") == other
         assert review("@8592 的模型改为 fixture/bench，账号照旧", True)["new"] == target
+        # Compare the saved choice through both interfaces, including the
+        # old account and exact revision when switching back to Pi.
+        def switch(remembered, confirm):
+            before = lab.board()
+            with Terminal(lab).open("en", 112, 32) as tty:
+                select_appointment(tty)
+                tty.paste("Switch harness")
+                tty.keys("Enter")
+                tty.wait("Choose harness")
+                tty.paste(remembered["harness"])
+                tty.keys("Enter")
+                tty.wait("Last choice")
+                tty.keys("Enter")
+                preview = tty.wait("Review changes")
+                assert "last choice" in preview and actor in preview
+                assert remembered["model"] in preview and "effort " + remembered["effort"] in preview
+                if remembered.get("source_ref"):
+                    assert remembered["source_ref"]["source_id"] in preview
+                    assert remembered["profile_id"] + "@" + str(remembered["revision"]) in preview
+                tty.keys("Y" if confirm else "n")
+                tty.wait("Applied batch" if confirm else "Last choice")
+            if confirm:
+                assert lab.board()["seats"][actor] == remembered
+            else:
+                assert lab.board()["version"] == before["version"]
+                assert lab.board()["seats"] == before["seats"]
+            assert lab.board("b") == other
+
         lab.batch([dict(agent=actor, harness="codex", model="gpt-5.5", effort="low")])
+        alternate = lab.board()["seats"][actor]
+        switch(target, False)
         effect = review("@8592 切换 Harness 到 Pi", True)
         assert effect["new"] == target and effect["source"] == "preference"
+        switch(alternate, True)
+        switch(target, True)
         assert review("@8592 的强度改为 low", False)["old"] == target
         assert lab.board("b") == other and lab.board()["seats"][actor] == target
         assert len(lab.api("models", action="list")["profiles"]) == 4
