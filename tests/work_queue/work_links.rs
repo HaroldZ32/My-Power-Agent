@@ -207,3 +207,61 @@ fn work_links_do_not_move_current_or_closed_assignment_links_to_a_reused_number(
     assert!(!has_person(&mut s, &open));
     assert!(!has_person(&mut s, &closed));
 }
+
+#[test]
+fn work_links_filter_attention_consistently_and_show_all_group_blockers() {
+    let f = Fixture::new();
+    f.db().execute("DELETE FROM project_members", []).unwrap();
+    let mut s = f.open();
+    automatic(&mut s, "a");
+    write(&mut s, "a", json!({"action":"automatic","on":false}));
+    let uid = user(&mut s, "a", json!({"action":"list"}))["instance"].clone();
+    let first = write(&mut s, "a", goal())["id"].clone();
+    let mut dependent = goal();
+    dependent["depends_on"] = json!([first]);
+    let second = write(&mut s, "a", dependent)["id"].clone();
+    let page = internal(
+        &mut s,
+        delegation(
+            json!({"action":"groups.detail","group_id":"ungrouped","project":"a","instance":uid}),
+        ),
+    );
+    assert_eq!(page["group"]["blocked"], 2);
+    let rows = page["orders"].as_array().unwrap();
+    assert!(rows
+        .iter()
+        .any(|v| v["order_id"] == first && v["blocked"] == true && v["attention"] == false));
+    assert!(rows
+        .iter()
+        .any(|v| v["order_id"] == second && v["attention"] == true));
+    let group = answer(
+        &mut s,
+        json!({"topic":"attention","project":"a","instance":uid,"group_id":"ungrouped"}),
+    );
+    assert_eq!(group["lines"][0]["blocked"], 2);
+    let person = group["links"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["view"] == "person" && v["agent_id"] == "1")
+        .unwrap();
+    let personal = answer(
+        &mut s,
+        json!({"topic":"attention","project":"a","instance":uid,
+        "agent_id":"1","identity":person["identity"]}),
+    );
+    let project = answer(
+        &mut s,
+        json!({"topic":"attention","project":"a","instance":uid}),
+    );
+    for scope in [group, personal, project] {
+        let items = scope["lines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|row| row["kind"] == "order")
+            .collect::<Vec<_>>();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["order_id"], second);
+    }
+}
