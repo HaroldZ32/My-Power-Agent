@@ -300,3 +300,60 @@ fn work_links_named_blocker_questions_find_the_task_beyond_generic_progress_card
     assert_eq!(named["cards"].as_array().unwrap().len(), 1);
     assert_eq!(named["cards"][0]["id"], id);
 }
+
+#[test]
+fn work_links_resolve_only_exact_member_numbers_when_an_id_is_present() {
+    let f = Fixture::new();
+    f.db().execute("DELETE FROM project_members", []).unwrap();
+    let mut s = f.open();
+    automatic(&mut s, "a");
+    f.db()
+        .execute(
+            "UPDATE person_profiles SET display_name='Alex' WHERE agent IN ('1','2')",
+            [],
+        )
+        .unwrap();
+    let uid = user(&mut s, "a", json!({"action":"list"}))["instance"].clone();
+    let order = write(&mut s, "a", goal())["id"].clone();
+    let ask = |s: &mut Store, text: &str| {
+        internal(
+            s,
+            W::Secretary {
+                request: json!({"action":"staffing","installed":["codex","pi"],
+        "input":{"action":"draft","project":"a","expected_instance":uid,
+            "step":"edit","request_id":mint_random_hex(6).unwrap(),"text":text}}),
+            },
+        )
+    };
+    assert_eq!(ask(&mut s, "Alex 在做什么？")["reason"], "choose_member");
+    for text in [
+        "Alex @1 在做什么？",
+        "Alex #1 在做什么？",
+        "@1在做什么？",
+        "What is #1 working on?",
+    ] {
+        let result = ask(&mut s, text);
+        assert_eq!(result["reason"], "progress", "{text}");
+        assert_eq!(result["people"][0]["id"], "1", "{text}");
+        assert_eq!(result["cards"][0]["id"], order, "{text}");
+    }
+    for text in ["Alex #2 卡在哪？", "Alex @2 在做什么？", "@2卡在哪？"] {
+        let result = ask(&mut s, text);
+        assert_eq!(result["reason"], "progress", "{text}");
+        assert_eq!(result["people"][0]["id"], "2", "{text}");
+        assert_eq!(result["cards"], json!([]), "{text}");
+    }
+    for text in [
+        "@10 卡在哪？",
+        "@1x 卡在哪？",
+        "#1_2 卡在哪？",
+        "Alex @9 卡在哪？",
+        "Alex #9 卡在哪？",
+        "@1 @9 在做什么？",
+    ] {
+        let result = ask(&mut s, text);
+        assert_eq!(result["reason"], "unknown_member", "{text}");
+        assert_eq!(result["people"], json!([]), "{text}");
+        assert_eq!(result["cards"], json!([]), "{text}");
+    }
+}
