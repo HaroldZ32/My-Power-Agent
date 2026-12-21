@@ -16,10 +16,7 @@ pub(in crate::console) struct Conference {
 }
 
 impl App {
-    pub(in crate::console::conversation) fn current_meeting(
-        &self,
-        requested: &str,
-    ) -> Result<usize> {
+    pub(in crate::console) fn current_meeting(&self, requested: &str) -> Result<usize> {
         let mut id = requested;
         let rows = &self.room.meetings.cards;
         // Even a corrupt redirect cycle cannot keep the UI waiting.
@@ -116,11 +113,7 @@ impl App {
         Ok(())
     }
 
-    pub(in crate::console::conversation) fn set_conference(
-        &mut self,
-        prior: &mut App,
-        index: usize,
-    ) {
+    pub(in crate::console) fn set_conference(&mut self, prior: &mut App, index: usize) {
         let origin = match prior.conference.take() {
             Some(active) => active.origin,
             None => Box::new(std::mem::take(prior)),

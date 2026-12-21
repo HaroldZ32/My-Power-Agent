@@ -1,0 +1,244 @@
+use super::*;
+use ratatui::backend::TestBackend;
+use KeyCode::{Char, Enter, Esc, PageDown};
+
+fn key(app: &mut App, code: KeyCode) -> Option<(Op, String)> {
+    app.key(KeyEvent::new(code, KeyModifiers::NONE))
+}
+
+fn panel(view: &str) -> Panel {
+    let mut snapshot = json!({"view":view,"items":[]});
+    if view != "projects" {
+        snapshot["project"] = json!("other");
+        snapshot["instance"] = json!("instance-2");
+    }
+    Panel {
+        request: request(view, &snapshot),
+        snapshot,
+        ..Panel::default()
+    }
+}
+
+fn app() -> App {
+    let mut state = App {
+        project: "original".into(),
+        tab: Tab::Conversation,
+        data: json!({"board":{"instance":"instance-1"}}),
+        ..App::default()
+    };
+    state.room.status = json!({"capabilities":["work.overview.v1"]});
+    state.composer.draft.editor.insert("保留我的原稿?");
+    state.work = panel("orders");
+    state.work.request["query"] = json!("任务");
+    state.work.snapshot["items"] = json!([
+        {"kind":"order","id":"WO-1","outcome":"任务一","owner":"44","phase":"waiting"},
+        {"kind":"order","id":"WO-2","outcome":"任务二","owner":"43","phase":"queued","next":"dependency"}
+    ]);
+    state.switch(Tab::Work);
+    state
+}
+
+#[test]
+fn overview_returns_to_filter_scroll_and_stable_key_even_after_reordering() {
+    let mut app = app();
+    key(&mut app, KeyCode::Down);
+    key(&mut app, PageDown);
+    let scroll = app.scroll;
+    let (op, value) = key(&mut app, Enter).unwrap();
+    assert!(op == Op::Work);
+    assert_eq!(
+        serde_json::from_str::<Value>(&value).unwrap(),
+        json!({"view":"order","project":"other","instance":"instance-2","order_id":"WO-2"})
+    );
+    app.push_page();
+    app.work = panel("order");
+    app.work.snapshot["order"] = json!({"id":"WO-2","outcome":"任务二","dependencies":["WO-1"]});
+    app.reset();
+    app.selected = 1;
+    let (_, dep) = key(&mut app, Enter).unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&dep).unwrap()["order_id"],
+        "WO-1"
+    );
+    key(&mut app, Esc);
+    assert_eq!(app.work.request["query"], "任务");
+    assert_eq!(app.selected, 1);
+    assert_eq!(app.scroll, scroll);
+    app.switch(Tab::Settings);
+    app.work.snapshot["items"].as_array_mut().unwrap().reverse();
+    app.switch(Tab::Work);
+    assert_eq!(app.selected, 0);
+    assert_eq!(app.rows[app.selected].id, "order:WO-2");
+    assert_eq!(app.scroll, scroll);
+    key(&mut app, Esc);
+    assert!(app.tab == Tab::Conversation);
+    assert_eq!(app.project, "original");
+    assert_eq!(app.composer.draft.editor.text, "保留我的原稿?");
+}
+
+#[test]
+fn overview_search_is_editable_at_all_widths_and_never_becomes_a_command() {
+    let mut app = app();
+    app.work.request["cursor"] = json!({"context":"stale","after":"key"});
+    key(&mut app, Char('/'));
+    app.paste("中文\n");
+    key(&mut app, Char('?'));
+    assert!(app.dialog.is_none());
+    for (w, h) in [(32, 12), (80, 24), (140, 40)] {
+        let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+        term.draw(|f| app.draw(f)).unwrap();
+        let output = term
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>();
+        // TestBackend leaves a continuation cell after each wide glyph.
+        assert!(output.replace(' ', "").contains("任务中文?"), "{output}");
+        let cursor = term.get_cursor_position().unwrap();
+        assert_eq!((cursor.x, cursor.y), (12, h - 2));
+    }
+    let (op, v) = key(&mut app, Enter).unwrap();
+    assert!(op == Op::Work);
+    let query: Value = serde_json::from_str(&v).unwrap();
+    assert_eq!(query["query"], "任务中文 ?");
+    assert!(query.get("cursor").is_none());
+    key(&mut app, Char('?'));
+    assert!(matches!(app.dialog, Some(Dialog::Notice(_))));
+    key(&mut app, Esc);
+    assert_eq!(app.composer.draft.editor.text, "保留我的原稿?");
+}
+
+#[test]
+fn overview_discarded_project_cannot_reopen_from_history() {
+    let mut app = app();
+    let orders = std::mem::replace(&mut app.work, panel("projects"));
+    app.reset();
+    app.push_page();
+    app.work = orders;
+    app.reset();
+    app.push_page();
+    app.work = panel("order");
+    app.nav.drop_project(&app.work.snapshot["instance"]);
+    app.back_page();
+    assert_eq!(app.work.view(), "projects");
+    assert!(app.work.snapshot["instance"].is_null());
+}
+
+#[test]
+fn overview_rejects_duplicate_invalidations_and_restarts_after_a_gap() {
+    let mut last = 0;
+    for (seq, should_read) in [
+        (7, true),
+        (6, false),
+        (7, false),
+        (8, true),
+        (0, true),
+        (2, true),
+    ] {
+        assert_eq!(navigation::accept_event(&mut last, seq), should_read);
+    }
+}
+
+#[test]
+fn overview_strips_terminal_controls_from_untrusted_titles_and_evidence() {
+    let mut app = app();
+    app.work = panel("order");
+    app.work.snapshot["order"] = json!({"id":"WO-1","outcome":"one\n\u{001b}[2J\u{202e}two",
+        "evidence":"first\nsecond\u{2067}"});
+    app.reset();
+    let row = &app.rows[0];
+    assert!(!row.title.contains(['\n', '\u{001b}', '\u{202e}']));
+    assert!(row.detail.contains("first\nsecond"));
+    assert!(!row.detail.contains(['\u{001b}', '\u{202e}', '\u{2067}']));
+}
+
+#[test]
+fn overview_empty_picker_search_never_selects_an_unrelated_command() {
+    let mut app = app();
+    app.dialog = Some(Dialog::Pick(vec![Op::Refresh], 0));
+    app.paste("没有匹配结果");
+    assert!(app.choices(&[Op::Refresh]).is_empty());
+    key(&mut app, KeyCode::Down);
+    assert!(key(&mut app, Enter).is_none());
+    assert!(matches!(app.dialog, Some(Dialog::Pick(..))));
+    key(&mut app, Esc);
+    assert!(app.dialog.is_none());
+}
+
+#[test]
+fn overview_linked_actions_require_a_focused_review_and_explicit_confirmation() {
+    let mut app = app();
+    app.switch(Tab::Conversation);
+    app.composer.browsing = true;
+    for op in [Op::ApproveOrder, Op::ReleaseOrder] {
+        assert!(app.begin(op).is_none());
+        assert!(matches!(app.dialog, Some(Dialog::Confirm(..))));
+        assert!(key(&mut app, Enter).is_none());
+        assert!(key(&mut app, Esc).is_none());
+        assert!(app.dialog.is_none());
+        app.begin(op);
+        assert!(matches!(key(&mut app, Char('Y')), Some((chosen,_)) if chosen == op));
+    }
+}
+
+#[test]
+fn overview_long_evidence_is_rendered_once_even_with_many_dependencies() {
+    let mut app = app();
+    app.work = panel("order");
+    let evidence = "recorded proof ".repeat(2048);
+    let upstream = (0..256).map(|n| format!("WO-{n}")).collect::<Vec<_>>();
+    app.work.snapshot["order"] = json!({"id":"WO-300","phase":"queued","outcome":"one task","dependencies":upstream,"evidence":evidence});
+    app.reset();
+    assert_eq!(
+        app.rows.iter().filter(|r| r.id.starts_with("dep:")).count(),
+        256
+    );
+    assert_eq!(
+        app.rows
+            .iter()
+            .filter(|r| r.detail.contains(&evidence))
+            .count(),
+        1
+    );
+    assert!(app.rows[0].detail.contains(&evidence));
+}
+
+#[test]
+fn overview_next_page_action_never_counts_as_an_extra_task() {
+    let mut app = app();
+    app.work.snapshot["cursor"] = json!({"after":"work:WO-2","context":"fixture"});
+    app.reset();
+    assert_eq!(app.rows.len(), 3);
+    assert_eq!(app.work_count().as_deref(), Some("1/2+"));
+    key(&mut app, KeyCode::End);
+    assert_eq!(app.work_count().as_deref(), Some("2+"));
+    app.work = panel("orders");
+    app.reset();
+    assert_eq!(app.work_count().as_deref(), Some("0"));
+}
+
+#[test]
+fn every_detail_line_can_be_read_in_a_two_row_viewport() {
+    let mut app = app();
+    let lines: Vec<_> = (0..17).map(|n| format!("detail-{n:02}")).collect();
+    app.rows[app.selected].detail = lines.join("\n");
+    let mut term = Terminal::new(TestBackend::new(32, 12)).unwrap();
+    for direction in [PageDown, KeyCode::PageUp] {
+        let mut seen = std::collections::BTreeSet::new();
+        for _ in 0..=lines.len() + 2 {
+            term.draw(|f| app.draw(f)).unwrap();
+            let screen = term
+                .backend()
+                .buffer()
+                .content()
+                .iter()
+                .map(|c| c.symbol())
+                .collect::<String>();
+            seen.extend(lines.iter().filter(|s| screen.contains(s.as_str())));
+            key(&mut app, direction);
+        }
+        assert_eq!(seen.len(), lines.len(), "{direction:?} {seen:?}");
+    }
+}

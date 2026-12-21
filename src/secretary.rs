@@ -287,6 +287,11 @@ impl ControlPlaneHandle {
         if request.to_string().len() > 65536 {
             return Err(invalid("request_too_large"));
         }
+        if request["action"] == "work.overview" {
+            // The local secretary route excludes remote bearers and devices.
+            // The store checks the closed view schema before reading any rows.
+            return self.secretary_store(request).await;
+        }
         if request["action"] == "draft"
             && matches!(request["step"].as_str(), Some("interpret" | "interrupt"))
         {
@@ -306,6 +311,12 @@ impl ControlPlaneHandle {
                     .map_err(|_| ControlError::Internal("staffing_request_interrupted".into()))?;
             }
             return self.staffing_request(request).await;
+        }
+        if matches!(
+            request["action"].as_str(),
+            Some("people.list" | "people.workspace")
+        ) {
+            return self.secretary_store(request).await;
         }
         if request["action"] == "intake" {
             return self.intake_request(request).await;
