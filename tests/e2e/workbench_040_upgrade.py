@@ -120,6 +120,12 @@ def capture(lab, stack, old):
             assert release.wait(40)
             return dict(action="ready")
         assert api.owner == LEAD
+        active = next(o for o in lab.board()["orders"] if o.get("run"))
+        if active["scope"] == "Delegation":
+            # Keep the subtask unclaimed even when the old scheduler runs the meeting.
+            task = dict(action="create", owner=DEV, scope="Pending", hold=True,
+                        outcome="Check the report", acceptance="Reviewed")
+            return dict(action="wait", note="Await review", actions=[task])
         return dict(action="submit", evidence="v0.3.0 report")
 
     for api in lab.apis.values():
@@ -137,9 +143,15 @@ def capture(lab, stack, old):
         assert lab.models(BINS) == old_catalog
         print("v0.3.0 service rejected an unsupported new-client edit without changing any profile", flush=True)
         report = lab.write(action="create", scope="Report", outcome="Document evidence", acceptance="Review")
+        parent = lab.write(action="create", scope="Delegation", outcome="Assign review", acceptance="Checked")
         lab.write(action="automatic", on=True)
-        board = lab.until(lab.board, lambda b: order(b, report["id"])["state"] == "SUBMITTED", timeout=45)
+        lab.until(lab.board, lambda b: order(b, report["id"])["state"] == "SUBMITTED", timeout=45)
+        board = lab.until(lab.board, lambda b: order(b, parent["id"])["state"] == "WAITING", timeout=45)
         lab.write(action="automatic", on=False)
+        child, = [o for o in board["orders"] if o.get("parent") == parent["id"]]
+        assert child["owner"] == DEV and child["blockers"] == ["manual"]
+        assert not lab.work(action="run.history", order_id=child["id"])["items"]
+        identity = next(p["identity"] for p in lab.api("people", action="list")["people"] if p["id"] == DEV)
         run = order(board, report["id"])["delivery_run"]
         original = lab.work(action="run.history", run=run)["items"][0]
         assert original["claim"]["source_ref"] == lab.refs["left"]
@@ -175,6 +187,7 @@ def capture(lab, stack, old):
     print("v0.3.0 writer 35 · saved pending switch, open meeting, submitted report and three intake steps", flush=True)
     return dict(draft=saved, receipts=receipts, meeting=meeting, before=before, run=run, original=original,
                 actor=actor, replacement=replacement, batch=batch, receipt=receipt, secret=secret,
+                child=child["id"], identity=identity,
                 backup=backup, report=report["id"], phase=current["phase"], defaults=old_catalog["defaults"],
                 participants=[cell["agent"] for cell in current["cells"]])
 
@@ -252,6 +265,23 @@ def verify_project(lab, ctx):
     assert lab.board()["version"] == board["version"]
 
 
+def verify_child(lab, ctx, assigned):
+    board = lab.board()
+    assert not board["automatic"] and not board.get("goal_execution") and not board["active_runs"]
+    child = order(board, ctx["child"])
+    assert child["owner"] == DEV and not child["hold"]
+    assert child["state"] == ("READY" if assigned else "LOCKED")
+    assert child["blockers"] == ([] if assigned else ["invalid_owner"])
+    assert not lab.work(action="run.history", order_id=ctx["child"])["items"]
+    card = lab.api("secretary", action="work.overview", view="order", project="a",
+                   instance=ctx["before"]["instance"], order_id=ctx["child"])["order"]
+    assert card["owner_verified"] is assigned
+    if assigned:
+        assert card["person"]["agent_id"] == DEV and card["person"]["identity"] == ctx["identity"]
+    else:
+        assert card["person"] is None
+
+
 def finish_draft(lab, ctx):
     draft = ctx["draft"]
     plan = dict(kind="goal", draft=True, outcome="Login coverage", acceptance="Unit and workflow",
@@ -293,6 +323,13 @@ def restore(lab, ctx, backup, bins, expected, changed):
         assert db.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
         board = json.loads(db.execute("SELECT body FROM work_boards WHERE project='a'").fetchone()[0])
         assert not board["automatic"] and order(board, ctx["report"])["state"] == "SUBMITTED"
+        child = order(board, ctx["child"])
+        assert child["owner"] == DEV and child["state"] == "READY"
+        assignment = board.get("assignments", {}).get(ctx["child"])
+        if changed:
+            assert not child["hold"] and assignment["identity"] == ctx["identity"]
+        else:
+            assert child["hold"] and assignment is None
         assert board["seats"][ctx["actor"]]["source_ref"] == lab.refs[ctx["replacement"]]
         uid = ctx["draft"]["instance"]
         meeting, = db.execute("SELECT body FROM requirement_meetings WHERE uid=?", (uid,)).fetchall()
@@ -344,10 +381,17 @@ def exercise(lab, stack, old):
     with lab.serve():
         verify_profiles(lab, ctx, changed=False)
         verify_project(lab, ctx)
+        # Releasing a manual hold cannot prove who owns an old, never-claimed order.
+        lab.write(action="release", id=ctx["child"])
+        verify_child(lab, ctx, assigned=False)
+        lab.write(action="reassign", id=ctx["child"], owner=DEV)
+        verify_child(lab, ctx, assigned=True)
         mixed_clients(lab, old)
     with lab.serve() as daemon:
         verify_profiles(lab, ctx, changed=True)
         verify_project(lab, ctx)
+        verify_child(lab, ctx, assigned=True)
+        print("Unclaimed v0.3.0 subtask required explicit reassignment, retained across restart", flush=True)
         print("Restart · frozen AGY ID, distinct Pi sources, old receipts and run history preserved", flush=True)
         finish_draft(lab, ctx)
         backup = snapshot(lab, daemon, "upgraded")
