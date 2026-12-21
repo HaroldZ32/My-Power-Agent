@@ -243,6 +243,50 @@ fn order_pages_are_filter_bound_and_do_not_shift_on_insert() {
 }
 
 #[test]
+fn order_cursor_expires_when_its_anchor_moves_behind_unread_orders() {
+    check_closed_order_cursor(1);
+}
+
+#[test]
+fn order_cursor_expires_when_an_earlier_order_moves_past_its_anchor() {
+    check_closed_order_cursor(0);
+}
+
+fn check_closed_order_cursor(index: usize) {
+    let f = Fixture::new();
+    let mut s = f.open();
+    let mut req = target(&mut s, "1");
+    req["section"] = json!("orders");
+    req["limit"] = json!(2);
+    for _ in 0..5 {
+        write(&mut s, "demo", goal());
+    }
+    let first = read(&mut s, req.clone());
+    let moved = &first["items"][index]["order_id"];
+    write(&mut s, "demo", json!({"action":"cancel","id":moved}));
+    req["cursor"] = first["next_cursor"].clone();
+    let error = s
+        .execute_control(ControlCommand::Work(delegation(req.clone())))
+        .expect_err("reordered results must invalidate the cursor");
+    assert_eq!(error.code(), "stale_people_cursor");
+
+    req.as_object_mut().unwrap().remove("cursor");
+    let mut ids = std::collections::BTreeSet::new();
+    loop {
+        let page = read(&mut s, req.clone());
+        for row in page["items"].as_array().unwrap() {
+            assert!(ids.insert(row["order_id"].as_str().unwrap().to_owned()));
+        }
+        if page["next_cursor"].is_null() {
+            assert_eq!(page["items"][0]["order_id"], *moved);
+            break;
+        }
+        req["cursor"] = page["next_cursor"].clone();
+    }
+    assert_eq!(ids.len(), 5);
+}
+
+#[test]
 fn reports_are_scoped_after_the_cursor_advances_but_messages_stay_private() {
     let f = Fixture::new();
     let mut s = f.open();
