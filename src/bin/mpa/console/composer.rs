@@ -484,6 +484,27 @@ mod tests {
     }
 
     #[test]
+    fn legacy_default_input_cannot_dispatch_an_unreviewed_send() {
+        for raw in ["还差位搭档，想来一位搭把手", "换模型"] {
+            let mut app = app();
+            app.paste(raw);
+            let (op, value) = app.key(KeyEvent::from(Enter)).expect(raw);
+            assert!(op == Op::Preview);
+            assert_eq!(value, raw);
+            assert_eq!(app.composer.draft.editor.text, raw);
+            assert!(app.dialog.is_none());
+            app.dialog = Some(Dialog::Write(
+                Op::Talk(Action::Write),
+                std::mem::take(&mut app.composer.draft.editor),
+            ));
+            assert!(matches!(
+                app.key(KeyEvent::from(Enter)),
+                Some((Op::Preview, _))
+            ));
+        }
+    }
+
+    #[test]
     fn menus_paint_both_colors_after_clear_including_empty_results() {
         use agent_channel::theme::Theme;
         use ratatui::{

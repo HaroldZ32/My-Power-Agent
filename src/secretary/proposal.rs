@@ -495,6 +495,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn counts_survive_harness_qualifiers_and_order_changes() {
+        for raw in [
+            "add two Codex agents",
+            "Bring two teammates aboard",
+            "add 2 Pi engineers",
+        ] {
+            let Turn::Edit(value) = parse(raw, false) else {
+                panic!("{raw}")
+            };
+            assert_eq!(value.count, Some(2), "{raw}");
+        }
+    }
+
+    #[test]
     fn effort_changes_preserve_the_login_without_naming_a_new_source() {
         for (raw, level) in [
             ("@8532 的强度改为 medium，账号照旧", "medium"),

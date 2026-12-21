@@ -179,3 +179,80 @@ fn draft_existing_member_change_keeps_other_seats_and_rechecks_the_board() {
 }
 
 mod understanding;
+
+#[test]
+fn a_role_change_cannot_include_a_new_leader_in_a_revised_member_batch() {
+    let (_f, mut s, q) = setup();
+    let first = approve(
+        &mut s,
+        &q,
+        json!({"kind":"team","leader":"1","add":[
+        {"agent":"1","harness":"codex"},{"agent":"2","harness":"codex"},{"agent":"3","harness":"codex"}]}),
+        "start",
+    );
+    staff(&mut s, first).unwrap();
+    let d = staff(
+        &mut s,
+        turn(
+            &q,
+            &Value::Null,
+            "change",
+            "给工程成员都换成 Pi，负责人别动",
+        ),
+    )
+    .unwrap();
+    assert_eq!(d["preview"]["effects"].as_array().unwrap().len(), 2);
+    write(&mut s, "demo", json!({"action":"leader","agent":"2"}));
+    let refresh = staff(&mut s, turn(&q, &d, "refresh", "刷新")).unwrap();
+    assert_eq!(refresh["reason"], "candidate_changed");
+    assert!(refresh["review_id"].is_null());
+    let revised = staff(
+        &mut s,
+        turn(&q, &refresh, "again", "给工程成员都换成 Pi，负责人别动"),
+    )
+    .unwrap();
+    let effects = revised["preview"]["effects"].as_array().unwrap();
+    assert_eq!(effects.len(), 2);
+    assert!(effects.iter().all(|e| e["agent"] != "2"));
+}
+
+#[test]
+fn a_numeric_revision_preserves_the_native_model_not_a_similarly_named_profile() {
+    let (_f, mut s, q) = setup();
+    let first = approve(
+        &mut s,
+        &q,
+        json!({"kind":"team","leader":"1","add":[
+        {"agent":"1","harness":"codex"}]}),
+        "start",
+    );
+    staff(&mut s, first).unwrap();
+    for (version, (id, name, model)) in [("first", "X", "B"), ("second", "real", "X")]
+        .into_iter()
+        .enumerate()
+    {
+        internal(
+            &mut s,
+            W::Models {
+                request: json!({"action":"create","profile_id":id,"harness":"pi","model":model,"name":name,"version":version,"request_id":id}),
+            },
+        );
+    }
+    let initial = staff(
+        &mut s,
+        turn(
+            &q,
+            &Value::Null,
+            "add",
+            "给工程加一名用 Pi 的工程成员，模型选 X",
+        ),
+    )
+    .unwrap();
+    assert_eq!(initial["runtime"]["model"], "X");
+    let revised = staff(&mut s, turn(&q, &initial, "more", "改成两名")).unwrap();
+    assert_eq!(revised["intent"]["model"], "X");
+    assert_eq!(revised["preview"]["added"].as_array().unwrap().len(), 2);
+    let again = staff(&mut s, turn(&q, &revised, "fewer", "改为 1 个")).unwrap();
+    assert_eq!(again["intent"]["model"], "X");
+    assert_eq!(again["preview"]["added"].as_array().unwrap().len(), 1);
+}

@@ -122,6 +122,20 @@ def exercise(lab):
             assert invalid["status"] == "choose" and invalid["reason"] == "effort_unavailable"
             cancelled = edit("取消", invalid)
             assert cancelled["status"] == "cancelled"
+            # Selecting a replacement model for a member batch must not
+            # spread the first member's private login to the others.
+            lab.batch([dict(agent="8533", profile_id="work", revision=1)])
+            mixed = lab.board()["seats"]
+            assert mixed["8533"]["source_ref"] == lab.refs["second"]
+            batch = edit("所有成员的模型改为 fixture/absent，账号照旧")
+            assert batch["reason"] == "model_unavailable"
+            choice = edit("第一个，强度照旧", batch)
+            assert choice["status"] == "review" and choice["preview"]["kind"] == "runtime", choice.get("reason")
+            effects = choice["preview"]["effects"]
+            assert {r["agent"] for r in effects} == {"8532", "8533", "8534"}
+            assert all(r["new"]["source_ref"] == mixed[r["agent"]]["source_ref"] for r in effects)
+            edit("取消", choice)
+            assert mixed == lab.board()["seats"]
             assert other.calls == 0 and lab.board()["seats"]["8532"] == mid["seats"]["8532"]
             assert api.calls == 0 and api.secret not in json.dumps(call("current"))
         print("Scoped SDK levels, separate binding, restart, relative change, cancellation and reuse OK")
