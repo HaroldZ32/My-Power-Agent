@@ -374,6 +374,8 @@ fn work_links_resolve_only_exact_member_numbers_when_an_id_is_present() {
         "Alex #1 在做什么？",
         "@1在做什么？",
         "What is #1 working on?",
+        "Alex @1，卡在哪？",
+        "Alex (#1) 在做什么？",
     ] {
         let result = ask(&mut s, text);
         assert_eq!(result["reason"], "progress", "{text}");
@@ -393,6 +395,30 @@ fn work_links_resolve_only_exact_member_numbers_when_an_id_is_present() {
         "Alex @9 卡在哪？",
         "Alex #9 卡在哪？",
         "@1 @9 在做什么？",
+        "@1-2 卡在哪？",
+        "@1.2 卡在哪？",
+        "@1 #x2 在做什么？",
+        "@1 #４２ 在做什么？",
+        "Alex @1２ 在做什么？",
+    ] {
+        let result = ask(&mut s, text);
+        assert_eq!(result["reason"], "unknown_member", "{text}");
+        assert_eq!(result["people"], json!([]), "{text}");
+        assert_eq!(result["cards"], json!([]), "{text}");
+    }
+
+    f.db()
+        .execute(
+            "UPDATE person_profiles SET display_name='Sam' WHERE agent='2'",
+            [],
+        )
+        .unwrap();
+    assert_eq!(ask(&mut s, "Alex 在做什么？")["people"][0]["id"], "1");
+    for text in [
+        "Alex #４２ 在做什么？",
+        "Alex @x2 在做什么？",
+        "Alex # 在做什么？",
+        "Alex @-1 在做什么？",
     ] {
         let result = ask(&mut s, text);
         assert_eq!(result["reason"], "unknown_member", "{text}");

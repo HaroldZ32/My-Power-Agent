@@ -104,6 +104,84 @@ fn work_links_hold_local_followups_inside_their_object_scope() {
 }
 
 #[test]
+fn work_links_local_followup_omits_unknown_queue_state_and_inactive_shortcuts() {
+    use ratatui::backend::TestBackend;
+
+    // A follow-up receives the project instance without a queue snapshot.
+    let mut app = scoped();
+    app.nav.focus = json!({"project":"demo","instance":"current","order_id":"WO-4"});
+    let mut term = Terminal::new(TestBackend::new(120, 24)).unwrap();
+    let frame = term.draw(|f| app.draw(f)).unwrap();
+    let screen = frame
+        .buffer
+        .content()
+        .iter()
+        .map(|cell| cell.symbol())
+        .collect::<String>()
+        .replace(' ', "");
+    assert!(
+        screen.contains("demo") && screen.contains("WO-4"),
+        "{screen}"
+    );
+    assert!(screen.contains("Esc"), "{screen}");
+    for hint in [
+        tr("Auto-run off", "自动执行已关闭"),
+        "Tab",
+        "Ctrl+P",
+        tr("/ Commands", "/ 命令"),
+        tr("@ Member", "@ 选人"),
+    ] {
+        assert!(
+            !screen.contains(&hint.replace(' ', "")),
+            "{hint} in {screen}"
+        );
+    }
+}
+
+#[test]
+fn work_links_show_complete_identifiers_when_narrow_rows_have_identical_titles() {
+    use ratatui::backend::TestBackend;
+
+    let mut app = scoped();
+    let label = "Release test with the same very long title";
+    app.data["local_answer"] = json!({"status":"answer","reason":"work","project":"demo","instance":"current","links":[
+        {"view":"order","project":"demo","instance":"current","order_id":"WO-12345678901234567890","relation":"attention","name":label},
+        {"view":"order","project":"demo","instance":"current","order_id":"WO-12345678901234567891","relation":"attention","name":label},
+        {"view":"person","project":"demo","instance":"current","agent_id":"123456789012345678","name":label,"identity":"original"},
+        {"view":"person","project":"demo","instance":"current","agent_id":"123456789012345679","name":label,"identity":"other"}
+    ]});
+    app.show_links();
+    for (i, id) in [
+        "WO-12345678901234567890",
+        "WO-12345678901234567891",
+        "#123456789012345678",
+        "#123456789012345679",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if i != 0 {
+            press(&mut app, KeyCode::Down, KeyModifiers::NONE);
+        }
+        for width in [32, 38] {
+            let mut term = Terminal::new(TestBackend::new(width, 12)).unwrap();
+            let frame = term.draw(|f| app.draw(f)).unwrap();
+            let rows: Vec<String> = frame
+                .buffer
+                .content()
+                .chunks(width as usize)
+                .map(|row| row.iter().map(|c| c.symbol()).collect())
+                .collect();
+            assert!(rows.iter().any(|s| s.contains(id)), "{id} {rows:?}");
+        }
+    }
+    let (op, target) = press(&mut app, KeyCode::Enter, KeyModifiers::NONE).unwrap();
+    assert!(op == Op::People);
+    let selected: Value = serde_json::from_str(&target).unwrap();
+    assert_eq!(selected["identity"], "other");
+}
+
+#[test]
 fn work_links_limit_team_previews_to_current_appointments_and_keep_verified_receipts() {
     let mut app = scoped();
     let rows = json!([
