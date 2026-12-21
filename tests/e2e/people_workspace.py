@@ -1,4 +1,5 @@
 """F1–F5. Local-only directory, one identity in two teams and a Chinese narrow TUI."""
+import re
 from pathlib import Path
 import json
 import tempfile
@@ -74,15 +75,60 @@ def exercise(lab):
                 tty.keys("Escape")
                 tty.wait(label)
         with Terminal(lab).open("zh", 32, 12) as tty:
+            tty.paste("keep my draft")
+            tty.keys("Tab")
+            view = tty.wait("全部工程  1/2")
+            assert re.search(r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}", view), view
+            tty.keys("Tab")
+            view = tty.wait("人员目录")
+            assert "? 帮助" in view.splitlines()[-1], view
+            tty.keys("/")
+            tty.wait("╭ 搜索")
+            tty.paste("#8412")
+            tty.keys("Enter")
+            tty.wait("Alex #8412")
+            tty.keys("Enter")
+            view = tty.wait("╭ 工作概况")
+            assert "? 帮助" in view and "←→" in view, view
+            tty.keys("Down", "Enter")
+            view = tty.wait("╭ 工单列表")
+            assert "Work for b" in view and "Alex #8412" in view, view
+            tty.keys("Enter")
+            view = tty.wait("╭ 工单详情")
+            assert re.search(r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}", view), view
+            assert "PgUp/PgDn" in view and "? 帮助" in view, view
+            tty.keys("l")
+            view = tty.wait("╭ Task details")
+            assert "? Help" in view.splitlines()[-1], view
+            tty.type("?")
+            tty.wait("PgUp/PgDn Details")
+            tty.keys("Escape")
+            tty.wait("╭ Task details")
+            tty.run("resize-window", "-x", "80", "-y", "24")
+            tty.wait("PgUp/PgDn Read")
+            tty.run("resize-window", "-x", "32", "-y", "12")
+            tty.wait(" Chat ")
+            for label in ("╭ Orders", "╭ Overview", "╭ Directory", "keep my draft"):
+                tty.keys("Escape")
+                view = tty.wait(label)
+                if label.startswith("╭"):
+                    assert "? Help" in view.splitlines()[-1], view
+        with Terminal(lab).open("zh", 32, 12) as tty:
             tty.keys("Tab", "Tab")
             tty.wait("人员目录")
             tty.keys("/")
-            tty.wait("搜索")
+            tty.wait("╭ 搜索")
             tty.paste("空闲成员")
             tty.keys("Enter")
-            tty.wait("空闲成员")
+            tty.wait("空闲成员 #8413")
+            view = tty.wait("/staff")
+            assert "本机" in view, view
             tty.keys("Enter")
-            tty.wait("工作概况")
+            view = tty.wait("工作概况")
+            assert "本机" in view and "/staff" in view, view
+            tty.keys("4")
+            view = tty.wait("暂无任职")
+            assert "本机" in view and "/staff" in view, view
             tty.keys("3")
             tty.wait("执行记录")
         assert before == [lab.board(p) for p in ("a", "b")]
