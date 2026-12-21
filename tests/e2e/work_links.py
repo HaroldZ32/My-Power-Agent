@@ -1,8 +1,9 @@
 """G3. Local links across secretary, task, group, person and meeting pages."""
 from pathlib import Path
 import tempfile
+import json
 
-from roadmap_lab import Lab, nonce
+from roadmap_lab import Lab, Local, nonce
 from terminal_lab import Terminal
 from work_groups import member
 
@@ -122,6 +123,41 @@ def exercise(lab):
         assert messages == lab.api("conversation", action="messages", project="a")["messages"]
 
 
+def stale_link(lab):
+    # Keep the picker open while a second local client replaces its target.
+    lab.env.update(TERM="xterm-256color", MPA_HOST_MODE="off")
+    with lab.serve():
+        for project in ("a", "b"):
+            lab.new_project(project)
+        old = lab.board()["instance"]
+        with Terminal(lab).open("en", 105, 30) as tty:
+            tty.paste("all projects")
+            tty.keys("Enter")
+            tty.wait("Ctrl+O Open related work")
+            tty.paste("unsubmitted global draft?")
+            tty.keys("C-o")
+            tty.wait("View project")
+            conn = Local(str(lab.home / "state/admin.sock"))
+            try:
+                conn.request("DELETE", "/api/v1/projects/a?force=true")
+                response = conn.getresponse()
+                response.read()
+                assert response.status == 200
+            finally:
+                conn.close()
+            cfg = dict(project="a", location=str(lab.home / "input-a"))
+            digest = lab.api("snapshots", action="preview_import", **cfg)["digest"]
+            lab.api("snapshots", action="import", digest=digest, request_id=nonce(), **cfg)
+            assert lab.board()["instance"] != old
+            tty.keys("Enter")
+            tty.wait("Project changed")
+            tty.keys("Escape")
+            tty.wait("unsubmitted global draft?")
+        print("Stale project link rejected and global draft restored")
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="mpa-links-") as tmp:
         exercise(Lab(Path(tmp)))
+    with tempfile.TemporaryDirectory(prefix="mpa-link-") as tmp:
+        stale_link(Lab(Path(tmp)))

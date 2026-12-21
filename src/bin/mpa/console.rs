@@ -715,7 +715,10 @@ impl App {
             .map(|r| r.id.clone())
             .unwrap_or_default();
         if matches!(op, Op::Work | Op::People) {
-            return self.visit(&client, op, &value).await;
+            return self
+                .visit(&client, op, &value)
+                .await
+                .map_err(answers::link_error);
         }
         // A failed reload must never pair a newer version with stale UI data.
         let board = &mut self.data["board"].clone();
