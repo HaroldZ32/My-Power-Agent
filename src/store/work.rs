@@ -178,6 +178,8 @@ struct Order {
     id: String,
     issuer: String,
     owner: String,
+    #[serde(skip)]
+    owner_verified: bool,
     parent: Option<String>,
     outcome: String,
     scope: String,
@@ -237,6 +239,12 @@ struct Order {
     observed: Value,
     #[serde(skip)]
     verification_blocked: bool,
+}
+
+impl Order {
+    fn owned_by(&self, actor: &str) -> bool {
+        self.owner_verified && self.owner == actor
+    }
 }
 
 pub(super) fn initialize(db: &Connection) -> rusqlite::Result<()> {
@@ -315,6 +323,7 @@ impl Board {
         }
         board.hydrate_runtimes(db, &project.name)?;
         board.hydrate_orders(db, &project.name, project.snapshot_id.as_deref())?;
+        Self::verify_stored_owners(db, std::iter::once(&mut board))?;
         Ok(board)
     }
 
@@ -400,7 +409,10 @@ impl Board {
         if self.leader.is_none() {
             b.push("missing_leader".into());
         }
-        if !self.seats.contains_key(&o.owner) || (o.parent.is_some() && self.leader(&o.owner)) {
+        if !o.owner_verified
+            || !self.seats.contains_key(&o.owner)
+            || (o.parent.is_some() && self.leader(&o.owner))
+        {
             b.push("invalid_owner".into());
         }
         if o.parent.as_deref().is_some_and(|pid| {
@@ -554,10 +566,10 @@ impl Board {
         let orders: Vec<_> = self
             .orders
             .iter()
-            .filter(|o| all || o.owner == actor)
+            .filter(|o| all || o.owned_by(actor))
             .map(|o| {
                 let mut value = json!(o);
-                if actor != "0" && o.owner != actor {
+                if actor != "0" && !o.owned_by(actor) {
                     value.as_object_mut().unwrap().remove("decisions");
                 }
                 let blockers = if matches!(o.state.as_str(), "ACCEPTED" | "CANCELLED" | "SUBMITTED")
@@ -675,6 +687,7 @@ impl Board {
             meeting_first,
             id: id.clone(),
             owner,
+            owner_verified: true,
             parent,
             issuer: actor.into(),
             scope: scope.into(),
@@ -875,11 +888,12 @@ impl Board {
                             if o.parent.is_none()
                                 && !matches!(o.state.as_str(), "ACCEPTED" | "CANCELLED")
                             {
-                                if o.owner != id {
+                                if !o.owned_by(id) {
                                     o.decisions.clear();
                                 }
                                 self.assignments.entry(o.id.clone()).or_default().rebind();
                                 o.owner = id.into();
+                                o.owner_verified = true;
                                 o.version += 1;
                             }
                         }
@@ -912,7 +926,7 @@ impl Board {
         let i = self.index(id)?;
         let o = &self.orders[i];
         let manager = user || (o.parent.is_some() && self.leader(actor));
-        let owner = actor == o.owner;
+        let owner = o.owned_by(actor);
         if o.run.is_some() {
             return conflict("active_work_run");
         }
@@ -957,7 +971,7 @@ impl Board {
             && self
                 .orders
                 .iter()
-                .any(|active| active.owner == actor && active.state == "RUNNING")
+                .any(|active| active.owned_by(actor) && active.state == "RUNNING")
         {
             return conflict("agent_already_running");
         }
@@ -1060,18 +1074,21 @@ impl Board {
                     wake = o.parent.clone();
                 }
             }
-            "reassign" if manager && o.parent.is_some() && o.state != "RUNNING" => {
+            "reassign"
+                if manager && o.parent.is_some() && (o.state != "RUNNING" || !o.owner_verified) =>
+            {
                 if o.handover.is_none() {
                     o.handover = Some(
                         json!({"author":o.owner,"progress":o.result,"commit":o.commit,"snapshot_id":o.snapshot_id,"blocker":o.note,
                         "remaining":"Unknown. Inspect the prior workspace and verify any unsynced changes before resuming."}),
                     );
                 }
-                if o.owner != field(r, "owner")? {
+                if !o.owned_by(field(r, "owner")?) {
                     o.decisions.clear();
                 }
                 self.assignments.entry(o.id.clone()).or_default().rebind();
                 o.owner = field(r, "owner")?.into();
+                o.owner_verified = true;
                 o.state = "READY".into();
                 o.result = None;
                 o.commit = None;
@@ -1387,6 +1404,14 @@ impl Store {
             return invalid("reserved_request_id");
         }
         if let Some(response) = replay(&tx, project, actor, key, req)? {
+            // A resident's replay key contains the reusable number. An old
+            // receipt cannot confirm a new occupant's start, wait or submission.
+            if actor != "0" && matches!(action, "start" | "wait" | "submit") {
+                let order = &b.orders[b.index(field(req, "id")?)?];
+                if order.owner == actor && !order.owner_verified {
+                    return invalid("forbidden_or_invalid_transition");
+                }
+            }
             return Ok(ControlOutcome::plain(response));
         }
         if matches!(action, "automatic" | "start" | "enable") && migration_pending(&tx, project)? {

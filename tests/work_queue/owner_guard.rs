@@ -1,0 +1,180 @@
+use super::*;
+
+fn replace_member(s: &mut Store) {
+    s.execute_control(ControlCommand::KillAgent {
+        id: "2".into(),
+        confirm_id: "2".into(),
+    })
+    .unwrap();
+    s.execute_control(ControlCommand::SpawnAgent {
+        id: "2".into(),
+        name: "Agent 2".into(),
+        token_hash: sha256_hex("replacement"),
+        credentials_path: "/unused".into(),
+    })
+    .unwrap();
+}
+
+fn ready_child() -> (Fixture, Store, Value) {
+    let f = Fixture::new();
+    f.db().execute("DELETE FROM project_members", []).unwrap();
+    let mut s = f.open();
+    automatic(&mut s, "a");
+    write(&mut s, "a", goal());
+    let leader = internal(&mut s, W::Next);
+    complete(
+        &mut s,
+        &leader,
+        json!({"action":"wait","note":"review","actions":[
+            {"action":"create","owner":"2","scope":"unit","outcome":"check","acceptance":"verified"},
+            {"action":"create","owner":"2","scope":"old","outcome":"previous assignment","acceptance":"verified"}
+        ]}),
+    );
+    let board = user(&mut s, "a", json!({"action":"list"}));
+    let child = board["orders"][1]["id"].clone();
+    write(
+        &mut s,
+        "a",
+        json!({"action":"cancel","id":board["orders"][2]["id"]}),
+    );
+    write(
+        &mut s,
+        "a",
+        json!({"action":"move","id":child,"position":1}),
+    );
+    (f, s, child)
+}
+
+#[test]
+fn recycled_member_needs_reassignment_before_receiving_work_or_its_history() {
+    let (_f, mut s, child) = ready_child();
+    let original = target(&mut s, "2");
+    write(&mut s, "a", json!({"action":"leave","agent":"2"}));
+    replace_member(&mut s);
+    write(
+        &mut s,
+        "a",
+        json!({"action":"join","agent":"2","harness":"codex"}),
+    );
+    let new = target(&mut s, "2");
+    assert_ne!(original["identity"], new["identity"]);
+    assert_eq!(read(&mut s, new.clone())["counts"]["queued"], 0);
+    let loads = availability::people(&mut s);
+    assert_eq!(availability::person(&loads, "2")["queued"], 0);
+    assert_eq!(availability::person(&loads, "2")["blocked"], 0);
+    let board = user(&mut s, "a", json!({"action":"list"}));
+    assert_eq!(board["orders"][0]["blockers"], json!(["invalid_owner"]));
+    let parent = internal(&mut s, W::Next);
+    assert_eq!(parent["owner"], "1");
+    complete(&mut s, &parent, json!({"action":"wait","note":"review"}));
+    assert!(internal(&mut s, W::Next).is_null());
+    write(
+        &mut s,
+        "a",
+        json!({"action":"reassign","id":child,"owner":"2"}),
+    );
+    assert_eq!(read(&mut s, new)["counts"]["queued"], 1);
+    let job = internal(&mut s, W::Next);
+    assert_eq!(job["order_id"], child);
+    assert_eq!(job["board"]["orders"].as_array().unwrap().len(), 1);
+    assert!(!job["board"].to_string().contains("previous assignment"));
+}
+
+#[test]
+fn original_member_can_rejoin_and_claim_the_same_assignment() {
+    let (_f, mut s, child) = ready_child();
+    write(&mut s, "a", json!({"action":"leave","agent":"2"}));
+    write(
+        &mut s,
+        "a",
+        json!({"action":"join","agent":"2","harness":"codex"}),
+    );
+    let loads = availability::people(&mut s);
+    assert_eq!(availability::person(&loads, "2")["queued"], 1);
+    assert_eq!(internal(&mut s, W::Next)["order_id"], child);
+}
+
+#[test]
+fn unproven_legacy_work_requires_reassignment() {
+    let (f, mut s, child) = ready_child();
+    f.db()
+        .execute(
+            "UPDATE work_boards SET body=json_remove(body,'$.assignments') WHERE project='a'",
+            [],
+        )
+        .unwrap();
+    let parent = internal(&mut s, W::Next);
+    assert_eq!(parent["owner"], "1");
+    complete(&mut s, &parent, json!({"action":"wait","note":"review"}));
+    assert!(internal(&mut s, W::Next).is_null());
+    write(
+        &mut s,
+        "a",
+        json!({"action":"reassign","id":child,"owner":"2"}),
+    );
+    assert_eq!(internal(&mut s, W::Next)["order_id"], child);
+}
+
+#[test]
+fn replacement_resident_cannot_read_or_finish_predecessors_running_order() {
+    let f = Fixture::new();
+    let mut s = f.open();
+    let id = write(&mut s, "demo", goal())["id"].clone();
+    let work = |request: Value| json!({"op":"project_plan","action":"work","request":request});
+    let child = s
+        .execute(
+            "1",
+            &work(json!({"action":"create","version":1,"request_id":"child",
+        "parent":id,"owner":"2","scope":"unit","outcome":"private work","acceptance":"passes"})),
+        )
+        .unwrap()
+        .0["id"]
+        .clone();
+    let start = work(json!({"action":"start","version":2,"request_id":"start","id":child}));
+    let receipt = s.execute("2", &start).unwrap().0;
+    assert_eq!(s.execute("2", &start).unwrap().0, receipt);
+    s.execute_control(ControlCommand::UpdateAgentRuntime {
+        id: "2".into(),
+        lifecycle_status: Some("idle".into()),
+        pid: None,
+        host_session_id: None,
+        last_error: None,
+    })
+    .unwrap();
+    s.execute_control(ControlCommand::FireAgent { id: "2".into() })
+        .unwrap();
+    replace_member(&mut s);
+    s.execute_control(ControlCommand::HireAgent {
+        agent_id: "2".into(),
+        project_name: "demo".into(),
+        harness: "codex".into(),
+        is_leader: false,
+        role: String::new(),
+        model: None,
+        sub_model: None,
+        workspace_path: "/unused".into(),
+        branch_name: "agent-2".into(),
+    })
+    .unwrap();
+    let board = s.execute("2", &work(json!({"action":"list"}))).unwrap().0;
+    assert_eq!(board["orders"], json!([]));
+    assert!(s.execute("2", &start).is_err());
+    let submit = work(
+        json!({"action":"submit","version":board["version"],"request_id":"submit",
+        "id":child,"evidence":"not my work"}),
+    );
+    assert!(s.execute("2", &submit).is_err());
+    assert_eq!(
+        user(&mut s, "demo", json!({"action":"list"}))["orders"][1]["state"],
+        "RUNNING"
+    );
+    let reassigned = write(
+        &mut s,
+        "demo",
+        json!({"action":"reassign","id":child,"owner":"2"}),
+    );
+    let resume = work(
+        json!({"action":"start","version":reassigned["version"],"request_id":"new-start","id":child}),
+    );
+    s.execute("2", &resume).unwrap();
+}
