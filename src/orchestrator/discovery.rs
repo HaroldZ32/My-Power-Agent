@@ -1,5 +1,6 @@
 //! Local, read-only model discovery. This path deliberately has no HostConfig,
 //! agent token, project workspace, run claim, MCP server or prompt.
+mod effort;
 mod probe;
 use super::{
     agy, environment, host::now_ms, sources::SourceRef, AgyHost, CodexHost, DshHost, HarnessKind,
@@ -36,6 +37,8 @@ struct Request {
     project: Option<String>,
     #[serde(default)]
     instance: Option<String>,
+    #[serde(default)]
+    selection: Option<String>,
     #[serde(default, skip_serializing)]
     refresh: bool,
 }
@@ -45,6 +48,10 @@ impl Request {
         let role = self.role.as_deref().unwrap_or("member");
         let scene = self.scene.as_deref().unwrap_or("work");
         if self.action != "discover"
+            || self
+                .selection
+                .as_deref()
+                .is_some_and(|s| environment::model(s).is_none())
             || self.project.is_some() != self.instance.is_some()
             || !matches!(
                 role,
@@ -89,12 +96,19 @@ fn response(
     let observed = now_ms();
     let truncated = models.len() > LIMIT;
     models.truncate(LIMIT);
+    if r.harness == HarnessKind::Agy {
+        effort::agy(&mut models, version);
+    }
     for item in &mut models {
+        if item["effort"].is_null() {
+            item["effort"] = effort::unknown();
+        }
+        item["effort"]["host_version"] = json!(version);
         item["source_ref"] = json!(r.source_ref);
         item["harness"] = json!(r.harness);
     }
-    json!({"capabilities":["models.discover.v1"],"harness":r.harness,"host_version":version,
-        "source_ref":r.source_ref,"role":r.role,"scene":r.scene,"instance":r.instance,
+    json!({"capabilities":["models.discover.v1","models.effort.v1"],"harness":r.harness,"host_version":version,
+        "source_ref":r.source_ref,"role":r.role,"selection":r.selection,"scene":r.scene,"instance":r.instance,
         "scope":if truncated {"partial"} else {scope},"truncated":truncated,
         "reason":if truncated {Some("discovery_truncated")} else {reason},
         "observed_ms":observed,"verified_ms":null,"models":models})
@@ -251,6 +265,20 @@ impl Models {
             "current":current,"status":"candidate","verified_ms":null}),
         );
     }
+    fn record(&mut self, selection: &str, capability: Value) {
+        if capability.is_null() {
+            return;
+        }
+        if let Some(row) = self.rows.iter_mut().find(|m| m["selection"] == selection) {
+            if row["effort"].is_null() || row["effort"] == capability {
+                row["effort"] = capability;
+            } else {
+                // Inconsistent duplicate entries do not establish support.
+                row["effort"] = effort::unknown();
+            }
+        }
+    }
+
     fn acp(&mut self, value: &Value, provider: Option<&str>) -> bool {
         let mut offered = false;
         for opt in value["configOptions"]
