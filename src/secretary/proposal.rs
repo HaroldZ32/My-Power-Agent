@@ -668,6 +668,28 @@ mod tests {
     }
 
     #[test]
+    fn a_colleague_taking_the_lead_does_not_fill_an_extra_seat() {
+        for (raw, leader, members) in [
+            ("找个同事当负责人", true, 0),
+            ("安排一名工程师担任项目负责人", true, 0),
+            ("找一位队员当负责人，再加两名成员", true, 2),
+            ("安排一位负责人和两名成员", true, 2),
+            ("安排两名成员和一位负责人", true, 2),
+            ("负责人照旧，再加个同事", false, 1),
+        ] {
+            assert_eq!(
+                parse(raw, false),
+                Turn::Edit(Intent {
+                    count: Some(members),
+                    leader,
+                    ..Intent::default()
+                }),
+                "{raw}"
+            );
+        }
+    }
+
+    #[test]
     fn changing_an_existing_members_model_preserves_the_login() {
         for (raw, name, model) in [
             (
