@@ -64,6 +64,7 @@ fn consent_and_exact_revision_precede_dispatch_and_replay_never_calls_again() {
 fn stale_late_cancelled_or_untrusted_output_creates_no_proposal() {
     for bad in [
         json!({"action":"add","count":17}),
+        json!({"action":"add","count":16}),
         json!({"action":"add","request_id":"special","review_id":"permission"}),
         json!({"action":"add","name":"invented"}),
         json!({"action":"team","leader":"2","add":[{"agent":"3"}]}),
@@ -114,4 +115,15 @@ fn stale_late_cancelled_or_untrusted_output_creates_no_proposal() {
             assert!(draft.is_null());
         }
     }
+}
+
+#[test]
+fn cancellation_before_reservation_fences_a_delayed_request() {
+    let (_f, mut s, q, request) = setup_call();
+    let cancel = json!({"action":"draft","step":"interrupt","project":"demo",
+        "expected_instance":q["expected_instance"],"request_id":request["request_id"]});
+    let reply = staff(&mut s, cancel.clone()).unwrap();
+    assert_eq!(reply["status"], "interrupted");
+    assert_eq!(staff(&mut s, cancel).unwrap(), reply);
+    assert!(staff(&mut s, request).is_err());
 }
