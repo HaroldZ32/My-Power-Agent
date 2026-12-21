@@ -307,6 +307,7 @@ impl App {
             {
                 self.search(true)
             }
+            Char('?') if draft.editor.text.is_empty() => self.page_help(),
             Char('/') if draft.editor.text.is_empty() => self.search(false),
             Up | Down => draft.recall(key.code == Up),
             PageUp | PageDown => {
@@ -388,6 +389,8 @@ impl App {
                 Some(Dialog::Targets(form)) => form.paste(value),
                 Some(Dialog::Meeting(form)) => form.paste(value),
                 None if self.conference.is_some() => self.conference_paste(value),
+                None if self.tab == Tab::Work => self.work_paste(value),
+                None if self.tab == Tab::People => self.people_paste(value),
                 None if editing => self.composer.draft.editor.multiline(value),
                 _ => {}
             }
@@ -526,8 +529,8 @@ mod tests {
         press(&mut app, Esc);
         app.selected = 1;
         app.scroll = 12;
-        press(&mut app, Next);
-        press(&mut app, Next);
+        app.key(KeyEvent::from(Next));
+        app.key(KeyEvent::from(KeyCode::BackTab));
         assert_eq!((app.selected, app.scroll), (1, 12));
         press(&mut app, Esc);
         app.scope_changed("demo", "replacement");

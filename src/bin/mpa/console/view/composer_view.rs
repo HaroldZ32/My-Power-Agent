@@ -94,13 +94,13 @@ impl App {
         f.render_widget(Line::from(status).fg(GOLD), hint);
         let keys = if narrow {
             tr(
-                "/ Menu  @ Who  Esc Read  ^C Quit",
-                "/ 命令 @ 选人 Esc 浏览 ^C 退出",
+                "/ Menu  ? Help Esc Read  ^C Quit",
+                "/ 命令 ? 帮助 Esc 浏览 ^C 退出",
             )
         } else {
             tr(
-                " Esc Browse   Ctrl+P Project   Tab Settings   Ctrl+C Quit",
-                " Esc 浏览记录   Ctrl+P 项目   Tab 配置   Ctrl+C 退出",
+                " Esc Browse   Ctrl+P Project   ? Help   Ctrl+C Quit",
+                " Esc 浏览记录   Ctrl+P 项目   ? 帮助   Ctrl+C 退出",
             )
         };
         f.render_widget(Line::from(keys).fg(ACCENT), footer);

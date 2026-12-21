@@ -110,7 +110,7 @@ impl App {
         let board = &self.data["board"];
         let mut rows = Vec::new();
         match tab {
-            Tab::Conversation | Tab::Settings => unreachable!(),
+            Tab::Conversation | Tab::Work | Tab::People | Tab::Settings => unreachable!(),
             Tab::Home => {
                 for (i, p) in self.projects.iter().enumerate() {
                     rows.push(Row {
@@ -294,7 +294,7 @@ impl App {
     pub(super) fn draw(&mut self, f: &mut Frame) {
         let area = f.area();
         f.render_widget(Block::new().bg(INK).fg(Color::White), area);
-        let modern = self.two_pages();
+        let modern = self.modern();
         let (width, height) = if modern { (32, 12) } else { (44, 14) };
         if area.width < width || area.height < height {
             f.render_widget(
@@ -370,7 +370,16 @@ impl App {
         let mut bar = vec![];
         if modern {
             for (t, label) in [
-                (Tab::Conversation, tr("Conversation", "对话")),
+                (
+                    Tab::Conversation,
+                    if area.width < 43 {
+                        tr("Chat", "对话")
+                    } else {
+                        tr("Conversation", "秘书对话")
+                    },
+                ),
+                (Tab::Work, tr("Work", "工作看板")),
+                (Tab::People, tr("People", "人员")),
                 (Tab::Settings, tr("Settings", "配置")),
             ] {
                 let tag = format!(" {label} ");
@@ -380,7 +389,9 @@ impl App {
                     tag.fg(MUTED)
                 });
             }
-            bar.push("  Tab".fg(MUTED));
+            if area.width >= 43 {
+                bar.push("  Tab".fg(MUTED));
+            }
             if !compact {
                 let help = if self.editing() {
                     tr(
@@ -445,6 +456,8 @@ impl App {
             Tab::Tasks => tr("Task queue", "任务队列"),
             Tab::Inbox => tr("Inbox", "收件箱"),
             Tab::Team => tr("Team", "团队"),
+            Tab::Work => &self.work_heading(),
+            Tab::People => &self.people_heading(),
             Tab::Conversation => tr("Activity", "对话记录"),
             Tab::Settings => tr("Preferences", "配置项"),
         };
@@ -534,7 +547,14 @@ impl App {
             hints.extend(key_hint("Esc", tr("Projects", "项目")));
         }
         hints.extend(key_hint("Q", tr("Quit", "退出")));
-        if modern && area.width < 52 {
+        if matches!(self.tab, Tab::Work | Tab::People) {
+            let keys = if self.tab == Tab::Work {
+                self.work_hints()
+            } else {
+                self.people_hints()
+            };
+            f.render_widget(Line::from(keys).fg(ACCENT), footer);
+        } else if modern && area.width < 52 {
             let hint = if self.tab == Tab::Conversation {
                 tr(
                     "I Write P Pick / Go R ↻ L 中 Q",
@@ -756,7 +776,7 @@ impl App {
                 }
             }
         };
-        let hint = if self.two_pages() && footer.width < 40 {
+        let hint = if self.modern() && footer.width < 40 {
             match dialog {
                 Dialog::Confirm(..) => tr("↑↓ Read  Y Yes  Esc No", "↑↓ 阅读 Y 确认 Esc 取消"),
                 Dialog::Pick(..) => tr("↑↓ Pick  Enter  Esc Back", "↑↓ 选择 Enter Esc 取消"),
