@@ -259,6 +259,55 @@ pub(super) fn observe(
     } else {
         String::new()
     };
+    save_observation(db, &scope, owner, session, &seat, report)
+}
+
+pub(super) fn observe_failed_launch(
+    db: &Connection,
+    project: &str,
+    owner: &str,
+    nonce_hash: &str,
+    session: &str,
+    report: &crate::orchestrator::environment::SessionReport,
+) -> Result<ControlOutcome> {
+    // A failed launch never owns host_session_id. Its captain nonce binds
+    // the observation to one attempt, even across same-model restarts.
+    // The host may have completed its handshake before rejecting effort.
+    let seat = launch(db, Some(project), owner, None)?.value;
+    let current: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM session_nonces WHERE rowid=(
+            SELECT max(rowid) FROM session_nonces WHERE agent_id=?1 AND role='captain'
+         ) AND project_name=?2 AND harness=?3 AND nonce_hash=?4 AND revoked=0 AND expires_ms>?5)",
+        params![
+            owner,
+            project,
+            seat["harness"].as_str(),
+            nonce_hash,
+            now_ms()
+        ],
+        |row| row.get(0),
+    )?;
+    if !current {
+        return conflict("stale_role_session");
+    }
+    save_observation(
+        db,
+        &knowledge::uid(db, project)?,
+        owner,
+        session,
+        &seat,
+        report,
+    )
+}
+
+fn save_observation(
+    db: &Connection,
+    scope: &str,
+    owner: &str,
+    session: &str,
+    seat: &Value,
+    report: &crate::orchestrator::environment::SessionReport,
+) -> Result<ControlOutcome> {
     let report = json!(report);
     let info = json!({"run":session,"harness":seat["harness"],"requested":seat["model"],
         "actual":report["model"],"model_version":report["model_version"],
@@ -608,11 +657,14 @@ pub(super) fn request(
             return Ok(ControlOutcome::plain(reply));
         }
     }
-    let state = match &project {
+    let mut state = match &project {
         Some(p) => residents(&tx, p, &uid)?,
         None => services(&tx)?,
     };
     if action == "list" {
+        if project.is_some() {
+            state["runtime_defaults"] = models::defaults_preview(&tx, &uid)?;
+        }
         return Ok(ControlOutcome::plain(state));
     }
     let mut outcome = ControlOutcome::plain(Value::Null);

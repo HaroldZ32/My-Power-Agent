@@ -515,16 +515,20 @@ impl ControlPlaneHandle {
                     return Err(invalid("stale_or_cancelled_interpretation"));
                 }
             }
-            host.start_session(&spec).await.map_err(|_| unavailable())?;
-            let _ = self
-                .work(crate::store::WorkCommand::RoleObserved {
-                    project: None,
-                    owner: name.into(),
-                    version: status["version"].as_i64(),
-                    session: sid.clone(),
-                    report: host.runtime_probe().map(|p| p.report()).unwrap_or_default(),
-                })
-                .await;
+            let opened = host.start_session(&spec).await;
+            let probe = host.runtime_probe();
+            if opened.is_ok() || probe.is_some_and(|p| p.observed()) {
+                let _ = self
+                    .work(crate::store::WorkCommand::RoleObserved {
+                        project: None,
+                        owner: name.into(),
+                        version: status["version"].as_i64(),
+                        session: sid.clone(),
+                        report: probe.map(|p| p.report()).unwrap_or_default(),
+                    })
+                    .await;
+            }
+            opened.map_err(|_| unavailable())?;
             loop {
                 match rx.recv().await.map_err(|_| unavailable())? {
                     HostEvent::Delta { session_id, text }

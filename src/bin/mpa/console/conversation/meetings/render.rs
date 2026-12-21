@@ -442,6 +442,15 @@ pub(super) fn proposal(p: &Value) -> String {
             text(&row["unavailable"])
         );
     }
+    if let Some(summary) = v.get("summarizer") {
+        let _ = writeln!(
+            out,
+            "{} · #{} · {}",
+            tr("Possible secretary summary", "可能调用秘书归纳"),
+            text(&summary["agent"]),
+            crate::console::models::display(&summary["runtime"])
+        );
+    }
     let _ = writeln!(
         out,
         "\n{}\n{v:#}",
