@@ -52,27 +52,33 @@ pub(super) fn member_list(raw: &str, n: usize) -> (String, bool) {
         .trim_end_matches(['.', '。', '!', '！', '?', '？'])
         .to_ascii_lowercase();
     let lower = proposal::member_list_text(&request);
-    // A partial list remains a constraint even with no conjunction or
-    // trailing setting, e.g. "请加两名成员，林晓".
-    let partial_list = lower
-        .rsplit_once([',', ':', '，', '：'])
-        .is_some_and(|(prefix, tail)| {
-            proposal::count(prefix) == Some(n)
-                && !tail.trim().is_empty()
-                && !proposal::staffing_setting(tail)
-        });
-    let joined = partial_list
+    // Count possible names, not delimiters. A single name following the
+    // count is a partial list even if the last clause is just a setting.
+    // An ASCII colon inside a model ID (e.g. fixture/bench:high) stays put.
+    let possible_name = |part: &str| !part.trim().is_empty() && !proposal::staffing_setting(part);
+    let mut after_count = false;
+    let mut preceding = 0;
+    let separated = lower.split([',', '，', '：']).any(|part| {
+        if proposal::count(part) == Some(n) {
+            after_count = true;
+            return part.split_once(':').is_some_and(|(head, tail)| {
+                proposal::count(head) == Some(n)
+                    && !proposal::staffing_setting(head)
+                    && possible_name(tail)
+            });
+        }
+        if !possible_name(part) {
+            return false;
+        }
+        preceding += 1;
+        after_count || preceding >= 2
+    });
+    let joined = separated
         || lower.contains(['&', '、', '和', '或'])
         || lower.contains("以及")
         || lower
             .match_indices('与')
             .any(|(i, _)| !lower[..i].ends_with('参'))
-        || lower.matches([',', ':']).count() > 1
-        || lower
-            .split(['，', '：', ',', ':'])
-            .skip_while(|part| proposal::count(part) != Some(n))
-            .nth(2)
-            .is_some()
         || lower
             .split_whitespace()
             .any(|word| matches!(word, "and" | "or" | "plus"));
