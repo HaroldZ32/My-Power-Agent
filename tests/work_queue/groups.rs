@@ -99,6 +99,22 @@ fn independent_named_groups_check_reviews_and_hold_no_project_authority() {
     let member_groups = profile["appointments"][0]["groups"].as_array().unwrap();
     assert_eq!(member_groups.len(), 2);
     assert!(member_groups.iter().all(|group| group["contact"] == true));
+    // Loading service roles for the global view must not move group
+    // hydration out of the project-scoped path.
+    let global = call(
+        &mut s,
+        json!({"action":"people.workspace","agent_id":"2","identity":worker["identity"]}),
+    );
+    let same_assignment = global["appointments"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|seat| seat["instance"] == project["instance"])
+        .unwrap();
+    assert_eq!(
+        same_assignment["groups"],
+        profile["appointments"][0]["groups"]
+    );
     let mut mismatch = preview(&mut s, &project, create);
     mismatch["request_id"] = one["request_id"].clone();
     denied(&mut s, mismatch);
