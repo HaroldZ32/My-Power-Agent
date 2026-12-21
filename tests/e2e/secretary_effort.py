@@ -39,6 +39,19 @@ def exercise(lab):
                 assert result == call("apply", **fields) == call("receipt", request_id=fields["request_id"])
                 return result
 
+            # A Pi shorthand must survive normalization to the SDK model ID.
+            legacy = edit("@8532 的模型换成 fixture/bench:high，账号照旧")
+            assert legacy["status"] == "review" and legacy["preview"]["kind"] == "profile", (
+                legacy["status"], legacy.get("reason"), legacy.get("preview", {}).get("kind"))
+            rt = legacy["preview"]["runtime"]
+            assert rt["model"] == "fixture/bench" and rt["effort"] == "high"
+            assert rt["source_ref"] == ref
+            assert edit("取消", legacy)["status"] == "cancelled"
+            conflict = edit("@8532 的模型换成 fixture/bench:high，强度 low")
+            assert conflict["status"] == "choose" and conflict["reason"] == "pi_effort_conflict"
+            assert "review_id" not in conflict
+            assert edit("取消", conflict)["status"] == "cancelled"
+            assert lab.board() == before
             d = edit("@8532 的强度改为 medium，账号照旧")
             assert d["status"] == "review" and d["preview"]["kind"] == "profile", (d.get("status"), d.get("reason"))
             assert d["preview"]["runtime"]["source_ref"] == ref
@@ -56,6 +69,9 @@ def exercise(lab):
             assert mid["seats"]["8532"]["effort"] == "medium"
             for agent in ("8531", "8533"):
                 assert mid["seats"][agent] == before["seats"][agent]
+            legacy = edit("@8532 的模型换成 fixture/bench:high，账号照旧")
+            assert legacy["preview"]["runtime"]["effort"] == "high"
+            assert edit("取消", legacy)["status"] == "cancelled"
             higher = edit("@8532 的强度调高一档")
             assert higher["preview"]["runtime"]["effort"] == "high"
             assert edit("取消", higher)["status"] == "cancelled"
@@ -137,6 +153,18 @@ def exercise(lab):
             edit("取消", choice)
             assert mixed == lab.board()["seats"]
             assert other.calls == 0 and lab.board()["seats"]["8532"] == mid["seats"]["8532"]
+            # Saving the normalized profile must not lose the shorthand
+            # level on the next, independent appointment confirmation.
+            legacy = edit("@8532 的模型换成 fixture/bench:high，账号照旧")
+            saved = approve(legacy)
+            assert saved["status"] == "created" and lab.board()["seats"] == mixed
+            final = edit("刷新", saved)
+            assert final["preview"]["kind"] == "runtime", final.get("reason")
+            seat = final["preview"]["effects"][0]["new"]
+            assert seat["source_ref"] == ref and seat["effort"] == "high"
+            assert seat["model"] == "fixture/bench"
+            assert approve(final)["status"] == "done"
+            assert lab.board()["seats"] == {**mixed, "8532": seat}
             assert api.calls == 0 and api.secret not in json.dumps(call("current"))
         print("Scoped SDK levels, separate binding, restart, relative change, cancellation and reuse OK")
 

@@ -264,7 +264,7 @@ impl Review<'_> {
                     );
                 } else if let Some(identity) = person["identity"].as_str() {
                     for order in &b.orders {
-                        if person["id"] == order.owner && overview::owns(b, order, identity) {
+                        if person["id"] == order.owner && b.owner_verified(order, identity) {
                             owned.insert(order.id.as_str());
                         }
                     }

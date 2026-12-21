@@ -502,6 +502,23 @@ impl Panel {
         }
         request
     }
+    fn stage_sub_model(&self, row: &mut Value) {
+        if self.clear_sub {
+            row["sub_model"] = Value::Null;
+            if self.supports_effort() {
+                row["sub_effort"] = Value::Null;
+            }
+        } else if let Some((_, model)) = &self.sub_model {
+            row["sub_model"] = json!(model);
+            // A manual ID has no level choice. Omit the field so the service
+            // can retain a compatible setting or require a fresh selection.
+            if self.supports_effort() {
+                if let Some(level) = &self.sub_effort {
+                    row["sub_effort"] = level.clone();
+                }
+            }
+        }
+    }
     fn preview(&mut self, choice: Value) -> Option<Value> {
         if self.selected.is_empty() {
             self.message = tr(
@@ -521,14 +538,7 @@ impl Panel {
                 let mut row = choice.clone();
                 row["agent"] = json!(id);
                 if self.audience == Audience::Resident {
-                    if self.supports_effort() && (self.clear_sub || self.sub_model.is_some()) {
-                        row["sub_effort"] = self.sub_effort.clone().unwrap_or(Value::Null);
-                    }
-                    if self.clear_sub {
-                        row["sub_model"] = Value::Null;
-                    } else if let Some((_, model)) = &self.sub_model {
-                        row["sub_model"] = json!(model);
-                    }
+                    self.stage_sub_model(&mut row);
                 }
                 row
             })
@@ -1055,8 +1065,8 @@ impl Panel {
         } else if self.layered() {
             self.draw_layer(f, body);
             hint = tr(
-                "↑↓ Enter · Search · PgDn More · Esc Back",
-                "↑↓ 回车 · 输入筛选 · PgDn 详情 · Esc 返回",
+                "↑↓ Enter · Search · PgDn More · Esc Back · ? Help",
+                "↑↓ 回车 · 输入筛选 · PgDn 详情 · Esc 返回 · ? 帮助",
             );
         } else if let Some(form) = &self.form {
             message(body, &form.body(&self.catalog), f);
@@ -1067,7 +1077,7 @@ impl Panel {
         } else {
             let (name, rows): (String, Vec<String>) = if self.profiles {
                 hint = tr(
-                    "d Models · m ID · Enter Preview · Tab Team · R Resident · S Services · ?",
+                    "d Models · m ID · Enter Preview · Tab Team · R Resident · S Services · ? Help",
                     "d 模型 m 手填 Enter 预览 Tab 团队 R 常驻 S 服务 ? 帮助",
                 );
                 (
@@ -1606,6 +1616,110 @@ mod tests {
             p.preview(json!({"harness":"dsh"})).unwrap()["changes"],
             json!([{"agent":"2","harness":"dsh"}])
         );
+    }
+
+    #[test]
+    fn inherited_resident_sub_model_uses_the_resolved_login_even_for_matching_aliases() {
+        let new = json!({"kind":"pi","source_id":"new","revision":2});
+        let old = json!({"kind":"pi","source_id":"old","revision":1});
+        for original in [Value::Null, old.clone()] {
+            let mut p = panel();
+            p.audience = Audience::Resident;
+            p.catalog["capabilities"] = json!(["runtime.effort.v1", "models.discover.v1"]);
+            p.catalog["sources"] = json!([
+                {"alias":"same","harness":"pi","source_ref":old,"available":true},
+                {"alias":"same","harness":"pi","source_ref":new,"available":true}
+            ]);
+            p.board["seats"]["2"]["source_ref"] = original;
+            p.board["sub_models"]["2"] = json!("original");
+            p.board["runtime_defaults"]["member"]["pi"] = json!({"source":"project_default",
+                "runtime":{"harness":"pi","profile_id":"daily","revision":3,"model":"fixture/main","source_ref":new}});
+            p.selected.insert("2".into());
+            p.edit_people(BTreeSet::new());
+            let before = p.board.clone();
+            assert!(p.preview(json!({"harness":"pi","inherit":true})).is_none());
+            let request = p.key(Enter).unwrap();
+            assert_eq!(request["role"], "subagent");
+            assert_eq!(request["source_ref"], new);
+            p.key(Esc);
+            assert_eq!(p.board, before);
+            assert_eq!(p.current(), before["seats"]["2"]);
+        }
+    }
+
+    #[test]
+    fn an_unavailable_resident_default_cannot_open_native_sub_model_discovery() {
+        let mut p = panel();
+        p.audience = Audience::Resident;
+        p.catalog["capabilities"] = json!(["runtime.effort.v1", "models.discover.v1"]);
+        p.board["seats"]["2"]["source_ref"] = json!({"kind":"pi","source_id":"old","revision":1});
+        p.board["sub_models"]["2"] = json!("original");
+        p.board["runtime_defaults"]["member"]["pi"] = json!({"error":"source_unavailable"});
+        p.selected.insert("2".into());
+        p.edit_people(BTreeSet::new());
+        let login = p.focus();
+        assert!(p.preview(json!({"harness":"pi","inherit":true})).is_none());
+        assert_eq!(p.focus(), login);
+        assert!(p.message.contains("source_unavailable"));
+    }
+
+    #[test]
+    fn inherited_resident_sub_model_review_allows_different_defaults_without_children() {
+        let mut p = panel();
+        p.audience = Audience::Resident;
+        p.catalog["capabilities"] = json!(["runtime.effort.v1", "models.discover.v1"]);
+        p.board["runtime_defaults"]["member"]["pi"] = json!({"runtime":{"harness":"pi",
+           "source_ref":{"kind":"pi","source_id":"general","revision":1}}});
+        p.board["runtime_defaults"]["leader"]["pi"] = json!({"runtime":{"harness":"pi",
+           "source_ref":{"kind":"pi","source_id":"lead","revision":2}}});
+        p.board["seats"]["2"]["harness"] = json!("dsh");
+        p.selected.extend(["1".into(), "2".into()]);
+        p.edit_people(BTreeSet::new());
+        let preview = p.preview(json!({"harness":"pi","inherit":true})).unwrap();
+        assert_eq!(preview["action"], "resident.preview");
+        assert_eq!(preview["changes"].as_array().unwrap().len(), 2);
+        // Switch harness and choose the saved/default option. Each role
+        // resolves its own login when neither member has used Pi yet.
+        for key in [KeyCode::Down, Enter, KeyCode::End, Enter] {
+            assert!(p.key(key).is_none());
+        }
+        let preview = p.key(Enter).unwrap();
+        assert_eq!(
+            preview["changes"],
+            json!([
+                {"agent":"1","harness":"pi"},{"agent":"2","harness":"pi"}
+            ])
+        );
+    }
+
+    #[test]
+    fn resident_manual_sub_model_does_not_reset_the_existing_effort() {
+        let mut p = panel();
+        p.audience = Audience::Resident;
+        p.catalog["capabilities"] = json!(["runtime.effort.v1"]);
+        p.board["sub_models"] = json!({"2":"small"});
+        p.board["sub_efforts"] = json!({"2":"high"});
+        p.selected.insert("2".into());
+        p.edit_people(BTreeSet::new());
+        p.manual_sub = true;
+        p.manual = Some(Editor::default());
+        p.paste("small");
+        let r = p.key(Enter).unwrap();
+        assert_eq!(r["changes"][0]["sub_model"], "small");
+        assert!(r["changes"][0].get("sub_effort").is_none());
+        let primary = json!({"profile_id":"daily","revision":1});
+        let r = p.preview(primary.clone()).unwrap();
+        assert!(r["changes"][0].get("sub_effort").is_none());
+        for level in [Value::Null, json!("low")] {
+            p.sub_effort = Some(level.clone());
+            for r in [p.review_sub().unwrap(), p.preview(primary.clone()).unwrap()] {
+                assert_eq!(r["changes"][0].get("sub_effort"), Some(&level));
+            }
+        }
+        p.sub_choice(None);
+        let r = p.review_sub().unwrap();
+        assert_eq!(r["changes"][0].get("sub_model"), Some(&Value::Null));
+        assert_eq!(r["changes"][0].get("sub_effort"), Some(&Value::Null));
     }
 
     #[test]

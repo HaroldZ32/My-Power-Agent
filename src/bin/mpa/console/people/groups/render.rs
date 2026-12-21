@@ -60,32 +60,63 @@ impl Groups {
         heading
     }
 
-    pub(in crate::console::people) fn hints(&self, ask: bool) -> String {
+    pub(in crate::console::people) fn hints(&self, ask: bool, width: u16) -> String {
+        let fit = |full: &'static str, short: &'static str| {
+            if ratatui::text::Span::raw(full).width() <= usize::from(width) {
+                full
+            } else {
+                short
+            }
+        };
         match self.mode {
-            Mode::Browse if self.id().is_empty() => tr(
-                "N New  Enter Open  / Find  ? Help",
-                "N 新建  Enter 打开  / 查找  ? 帮助",
+            Mode::Browse if self.id().is_empty() => fit(
+                tr(
+                    "N New  Enter Open  / Find  ? Help",
+                    "N 新建  Enter 打开  / 查找  ? 帮助",
+                ),
+                tr(
+                    "N New Enter Open / Find ? Help",
+                    "N 新建 Enter 打开 / 查找 ? 帮助",
+                ),
             ),
             Mode::Filter(_) => tr("Enter Search  Esc Cancel", "Enter 搜索  Esc 取消"),
             Mode::Browse if ask => tr(
-                "M Members  G Assign  A Ask  ? Help",
+                fit(
+                    "M Members  G Assign  A Ask  ? Help",
+                    "M Members G Assign A Ask ? Help",
+                ),
                 "M 成员  G 分配  A 询问  ? 帮助",
             ),
             Mode::Browse => tr(
-                "M Members  G Assign  D Groups  ? Help",
+                fit(
+                    "M Members  G Assign  D Groups  ? Help",
+                    "M Members G Assign D List ? Help",
+                ),
                 "M 成员  G 分配  D 小组  ? 帮助",
             ),
-            Mode::Members { .. } => tr(
-                "Space Member  C Contact  Enter Review  Esc Cancel",
-                "空格 成员  C 联络人  Enter 核对  Esc 取消",
+            Mode::Members { .. } => fit(
+                tr(
+                    "Space Member  C Contact  Enter Review  Esc Cancel",
+                    "空格 成员  C 联络人  Enter 核对  Esc 取消",
+                ),
+                tr(
+                    "Space✓ C Contact Enter Check Esc",
+                    "空格选 C联络人 Enter核对 Esc取消",
+                ),
             ),
             Mode::Review { .. } => tr(
                 "Y Save  ↑↓ Inspect  Esc Cancel",
                 "Y 保存  ↑↓ 逐条核对  Esc 取消",
             ),
-            Mode::Assign { .. } => tr(
-                "Space Collaborator  Enter Primary  Esc Cancel",
-                "空格 协作组  Enter 主责组  Esc 取消",
+            Mode::Assign { .. } => fit(
+                tr(
+                    "Space Collaborator  Enter Primary  Esc Cancel",
+                    "空格 协作组  Enter 主责组  Esc 取消",
+                ),
+                tr(
+                    "Space Collab Enter Primary Esc",
+                    "空格 协作 Enter 主责 Esc 取消",
+                ),
             ),
             Mode::Name { create: true, .. } => {
                 tr("Enter Members  Esc Cancel", "Enter 选成员  Esc 取消")

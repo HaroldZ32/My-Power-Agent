@@ -78,6 +78,8 @@ pub(super) struct Panel {
     instance: String,
     draft: Value,
     list: Value,
+    // Kept separate from the previous roster until a fresh list arrives.
+    committed_version: Option<u64>,
     catalog: Vec<Value>,
     layered: bool,
     recommendations: bool,
@@ -255,11 +257,15 @@ impl Panel {
                 self.need = Value::Null;
             }
             "list" => {
-                if self.list.is_object() && self.list["version"] != value["version"] {
+                let previous = self
+                    .committed_version
+                    .take()
+                    .or_else(|| self.list["version"].as_u64());
+                if let Some(version) = previous.filter(|old| value["version"] != *old) {
                     self.message = format!(
                         "{} v{} → v{} · {}",
                         self.project,
-                        self.list["version"],
+                        version,
                         value["version"],
                         tr("Review the updated roster", "请重新核对人选")
                     );
@@ -321,6 +327,14 @@ impl Panel {
                 self.view = value;
             }
             _ => {
+                if step == "apply"
+                    && value["status"] == "done"
+                    && value["project"] == self.project
+                    && value["instance"] == self.instance
+                    && matches!(value["kind"].as_str(), Some("team" | "goal" | "decline"))
+                {
+                    self.committed_version = value["version"].as_u64();
+                }
                 if step == "apply" && value["draft_revision"].is_number() {
                     self.draft["revision"] = value["draft_revision"].take();
                 }
@@ -881,6 +895,22 @@ impl App {
 mod tests {
     use super::*;
     #[test]
+    fn a_staged_native_default_is_distinct_from_inheriting_the_role() {
+        let p = Panel::default();
+        let inherited = json!({"agent":"2","harness":"pi"});
+        assert!(p
+            .planned_runtime(&inherited)
+            .contains(tr("Inherit role settings", "沿用职位设置")));
+        let mut native = inherited;
+        native["model"] = Value::Null;
+        assert_eq!(p.planned_runtime(&native), models::display(&native));
+        native["effort"] = Value::Null;
+        assert_eq!(p.planned_runtime(&native), models::display(&native));
+        native["model"] = json!("fixture/chosen");
+        assert!(p.planned_runtime(&native).contains("fixture/chosen"));
+    }
+
+    #[test]
     fn only_direct_local_utterances_filter_and_duplicate_names_require_an_explicit_choice() {
         assert_eq!(leader_hint("让 Ethan 带队。"), Some("Ethan"));
         assert_eq!(leader_hint("Let @12 lead"), Some("@12"));
@@ -1084,5 +1114,45 @@ mod tests {
             stop["plan"],
             json!({"kind":"delegate.stop","delegation_id":"SD-1"})
         );
+    }
+
+    #[test]
+    fn team_staffing_feedback_only_acknowledges_our_own_committed_version() {
+        let mut panel = Panel {
+            project: "studio".into(),
+            instance: "one".into(),
+            ..Panel::default()
+        };
+        let receipt =
+            json!({"project":"studio","instance":"one","status":"done","kind":"team","version":4});
+        for key in [KeyCode::Enter, KeyCode::Esc, KeyCode::F(5)] {
+            panel.show("list", json!({"version":3}));
+            panel.show("apply", receipt.clone());
+            let request = panel.key(key).unwrap().1;
+            assert_eq!(
+                serde_json::from_str::<Value>(&request).unwrap()["step"],
+                "list"
+            );
+            panel.show("list", json!({"version":4}));
+            assert!(panel.message.is_empty(), "{}", panel.message);
+        }
+        panel.show("list", json!({"version":3}));
+        panel.show("apply", receipt.clone());
+        panel.key(KeyCode::Enter);
+        panel.show("list", json!({"version":5}));
+        assert!(
+            panel.message.contains("studio v4 → v5"),
+            "{}",
+            panel.message
+        );
+        panel.show("list", json!({"version":6}));
+        assert!(panel.message.contains("studio v5 → v6"));
+        panel.show("receipt", receipt);
+        panel.key(KeyCode::Enter);
+        panel.show("list", json!({"version":6}));
+        assert!(panel.message.is_empty());
+        panel.show("apply", json!({"project":"studio","instance":"one","status":"failed","kind":"team","version":7}));
+        panel.show("list", json!({"version":7}));
+        assert!(panel.message.contains("studio v6 → v7"));
     }
 }

@@ -53,6 +53,13 @@ pub enum WorkCommand {
         session: String,
         report: crate::orchestrator::environment::SessionReport,
     },
+    ResidentLaunchFailed {
+        project: String,
+        owner: String,
+        nonce_hash: String,
+        session: String,
+        report: crate::orchestrator::environment::SessionReport,
+    },
     RoleLaunch {
         project: Option<String>,
         owner: String,
@@ -149,6 +156,8 @@ pub(super) struct Board {
     preferences: BTreeMap<String, BTreeMap<String, Seat>>,
     #[serde(skip)]
     runtime_errors: BTreeMap<String, String>,
+    #[serde(skip)]
+    legacy_owners: BTreeMap<String, (String, i64)>,
     orders: Vec<Order>,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -250,6 +259,7 @@ pub(super) fn initialize(db: &Connection) -> rusqlite::Result<()> {
          CREATE UNIQUE INDEX IF NOT EXISTS work_active ON work_runs(owner) WHERE ended_ms IS NULL;
          CREATE INDEX IF NOT EXISTS work_history ON work_log(project,seq);
          CREATE INDEX IF NOT EXISTS work_rotation ON work_runs(owner,project,started_ms);
+         CREATE INDEX IF NOT EXISTS work_order_attempts ON work_runs(project,order_id);
          CREATE TRIGGER IF NOT EXISTS preserve_issue_locks BEFORE UPDATE ON work_boards
          WHEN EXISTS(SELECT 1 FROM json_each(old.body,'$.orders') o, json_each(o.value,'$.issues') i
              JOIN project_issues v ON v.id=i.value
@@ -320,7 +330,7 @@ impl Board {
         if let Some(head) = head {
             runs::hydrate(db, project, head, self)?;
         }
-        Ok(())
+        self.hydrate_legacy_owners(db, project)
     }
 
     pub(super) fn on_status(db: &Connection, p: &ProjectRecord) -> Result<()> {
@@ -1797,6 +1807,20 @@ impl Store {
                 project.as_deref(),
                 &owner,
                 version,
+                &session,
+                &report,
+            ),
+            WorkCommand::ResidentLaunchFailed {
+                project,
+                owner,
+                nonce_hash,
+                session,
+                report,
+            } => roles::observe_failed_launch(
+                &self.db,
+                &project,
+                &owner,
+                &nonce_hash,
                 &session,
                 &report,
             ),

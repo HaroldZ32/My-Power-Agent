@@ -136,6 +136,55 @@ fn reassigned_and_cancelled_orders_survive_rename_without_following_recycled_num
 }
 
 #[test]
+fn aborted_project_preserves_read_only_evidence_from_both_people_links() {
+    let f = Fixture::new();
+    f.db().execute("DELETE FROM project_members", []).unwrap();
+    let mut s = f.open();
+    automatic(&mut s, "a");
+    let id = write(&mut s, "a", goal())["id"].clone();
+    let run = internal(&mut s, W::Next);
+    complete(
+        &mut s,
+        &run,
+        json!({"action":"submit","evidence":"Reviewed patch"}),
+    );
+    write(&mut s, "a", json!({"action":"accept","id":id,"note":"ok"}));
+    s.execute_control(ControlCommand::SetProjectStatus {
+        project_name: "a".into(),
+        status: "aborted".into(),
+    })
+    .unwrap();
+
+    let mut person = target(&mut s, "1");
+    for section in ["orders", "runs"] {
+        person["section"] = json!(section);
+        let link = read(&mut s, person.clone())["items"][0].clone();
+        assert_eq!(link["order_id"], id);
+        let mut q = json!({"action":"work.overview","view":"order","project":link["project"],
+            "instance":link["instance"],"order_id":link["order_id"]});
+        let detail = read(&mut s, q.clone());
+        assert_eq!(detail["historical"], true);
+        assert_eq!(detail["order"]["evidence"], "Reviewed patch");
+        q["view"] = json!("runs");
+        let attempts = read(&mut s, q.clone());
+        assert_eq!(attempts["historical"], true);
+        assert_eq!(attempts["items"][0]["id"], run["run"]);
+        for view in ["runs", "order"] {
+            q["view"] = json!(view);
+            q["instance"] = json!("replacement");
+            denied(&mut s, q.clone());
+        }
+        for view in ["team", "decisions", "project", "orders"] {
+            denied(
+                &mut s,
+                json!({"action":"work.overview","view":view,
+                "project":link["project"],"instance":link["instance"]}),
+            );
+        }
+    }
+}
+
+#[test]
 fn runs_are_attributed_by_claim_and_instance_and_never_expose_raw_results() {
     let f = Fixture::new();
     f.db().execute("DELETE FROM project_members", []).unwrap();
@@ -197,6 +246,290 @@ fn runs_are_attributed_by_claim_and_instance_and_never_expose_raw_results() {
     assert_eq!(read(&mut s, req.clone())["items"], json!([]));
     req["identity"] = json!("other");
     denied(&mut s, req);
+}
+
+fn legacy_child() -> (Fixture, Store, Value) {
+    let f = Fixture::new();
+    f.db().execute("DELETE FROM project_members", []).unwrap();
+    let mut s = f.open();
+    automatic(&mut s, "a");
+    write(&mut s, "a", goal());
+    let leader = internal(&mut s, W::Next);
+    complete(
+        &mut s,
+        &leader,
+        json!({"action":"wait","note":"review",
+        "actions":[{"action":"create","owner":"2","outcome":"check","scope":"unit","acceptance":"verified"}]}),
+    );
+    let child = internal(&mut s, W::Next);
+    assert_eq!(child["owner"], "2");
+    // v0.3.0 stored Run claims but no per-order assignment records.
+    drop(s);
+    f.db()
+        .execute(
+            "UPDATE work_boards SET body=json_remove(body,'$.assignments') WHERE project='a'",
+            [],
+        )
+        .unwrap();
+    let reopened = f.open();
+    (f, reopened, child)
+}
+
+#[test]
+fn legacy_owner_overview_excludes_a_reused_number_from_person_links_and_team_work() {
+    let (f, mut s, child) = legacy_child();
+    let uid = user(&mut s, "a", json!({"action":"list"}))["instance"].clone();
+    let view = |s: &mut Store, mut req: Value| {
+        req["project"] = json!("a");
+        req["instance"] = uid.clone();
+        crate::overview::overview(s, req)
+    };
+    let detail = json!({"view":"order","order_id":child["order_id"]});
+    let runs = json!({"view":"runs","order_id":child["order_id"]});
+    let original = view(&mut s, detail.clone());
+    assert_eq!(original["order"]["person"]["agent_id"], "2");
+    let identity = &original["order"]["person"]["identity"];
+    let assigned = view(
+        &mut s,
+        json!({"view":"orders","owner":"2","identity":identity}),
+    );
+    assert_eq!(assigned["items"][0]["id"], child["order_id"]);
+    f.db()
+        .execute(
+            "UPDATE person_profiles SET identity='replacement',display_name='Successor'
+             WHERE agent='2'",
+            [],
+        )
+        .unwrap();
+    let card = &view(&mut s, detail)["order"];
+    assert_eq!(card["owner"], "2");
+    assert_ne!(card["actor"], "2");
+    assert!(card["person"].is_null() && card["display_name"].is_null());
+    assert_eq!(card["owner_verified"], false);
+    assert_eq!(original["order"]["owner_verified"], true);
+    let attempt = &view(&mut s, runs)["items"][0];
+    assert_eq!(attempt["id"], child["run"]);
+    assert_eq!(attempt["owner"], "2");
+    assert_eq!(attempt["owner_verified"], false);
+    let team = view(&mut s, json!({"view":"team"}));
+    let replacement = team["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["agent_id"] == "2")
+        .unwrap();
+    assert_eq!(replacement["work"], 0);
+    assert!(replacement["current"].is_null());
+    for query in [
+        json!({"view":"orders","owner":"2","identity":"replacement"}),
+        json!({"view":"orders","query":"Successor"}),
+        json!({"view":"team","goal":card["parent"],"query":"Successor"}),
+    ] {
+        assert_eq!(view(&mut s, query)["items"], json!([]));
+    }
+}
+
+#[test]
+fn legacy_owner_overview_requires_a_claim_for_children_and_runs_but_not_live_leadership() {
+    let (f, mut s, child) = legacy_child();
+    let uid = user(&mut s, "a", json!({"action":"list"}))["instance"].clone();
+    let order = |s: &mut Store, id: &Value| {
+        crate::overview::overview(
+            s,
+            json!({"view":"order","order_id":id,"project":"a","instance":uid}),
+        )["order"]
+            .clone()
+    };
+    let runs = json!({"view":"runs","order_id":child["order_id"],"project":"a","instance":uid});
+    let first = crate::overview::overview(&mut s, runs.clone());
+    f.db()
+        .execute(
+            "UPDATE run_environments SET claim=json_remove(claim,'$.owner_identity')",
+            [],
+        )
+        .unwrap();
+    let card = order(&mut s, &child["order_id"]);
+    assert!(card["person"].is_null());
+    assert_eq!(card["owner_verified"], false);
+    let root = order(&mut s, &card["parent"]);
+    assert_eq!(root["owner_verified"], true);
+    assert_eq!(root["person"]["agent_id"], "1");
+    assert_eq!(first["items"][0]["owner_verified"], true);
+    let unverified = crate::overview::overview(&mut s, runs.clone());
+    assert_eq!(unverified["items"][0]["owner_verified"], false);
+    f.db()
+        .execute(
+            "UPDATE run_environments SET claim=json_set(claim,'$.instance','old')",
+            [],
+        )
+        .unwrap();
+    assert_eq!(crate::overview::overview(&mut s, runs)["items"], json!([]));
+}
+
+#[test]
+fn legacy_owner_overview_distinguishes_verified_closed_work_from_a_live_person_link() {
+    let (_f, mut s, child) = legacy_child();
+    complete(&mut s, &child, json!({"action":"submit","evidence":"done"}));
+    write(
+        &mut s,
+        "a",
+        json!({"action":"accept","id":child["order_id"],"note":"ok"}),
+    );
+    let uid = user(&mut s, "a", json!({"action":"list"}))["instance"].clone();
+    let order = crate::overview::overview(
+        &mut s,
+        json!({"view":"order","order_id":child["order_id"],"project":"a","instance":uid}),
+    );
+    assert!(order["order"]["person"].is_null());
+    assert_eq!(order["order"]["owner_verified"], true);
+}
+
+#[test]
+fn legacy_claim_counts_once_in_the_directory_and_workspace_without_backfilling_the_board() {
+    let (f, mut s, child) = legacy_child();
+    let mut request = target(&mut s, "2");
+    request["section"] = json!("orders");
+    let dir = json!({"action":"people.list","q":"#2"});
+    let page = read(&mut s, request.clone());
+    let person = read(&mut s, dir.clone())["items"][0].clone();
+    assert_eq!(page["counts"]["active"], 1);
+    assert_eq!(person["counts"], page["counts"]);
+    assert_eq!(person["current"]["order_id"], child["order_id"]);
+    assert_eq!(person["current"], page["current"]);
+    assert_eq!(page["items"][0]["relation"], "owner");
+    complete(&mut s, &child, json!({"action":"submit","evidence":"done"}));
+    assert_eq!(read(&mut s, dir.clone())["items"][0]["counts"]["review"], 1);
+    write(
+        &mut s,
+        "a",
+        json!({"action":"accept","id":child["order_id"],"note":"ok"}),
+    );
+    let accepted = read(&mut s, request.clone());
+    assert_eq!(accepted["counts"]["accepted"], 1);
+    assert_eq!(accepted["items"][0]["relation"], "owner");
+    assert_eq!(read(&mut s, dir)["items"][0]["counts"], accepted["counts"]);
+    let body: String = f
+        .db()
+        .query_row("SELECT body FROM work_boards WHERE project='a'", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert!(!body.contains("assignments"));
+    assert!(!body.contains(request["identity"].as_str().unwrap()));
+    f.db()
+        .execute(
+            "UPDATE person_profiles SET identity=lower(hex(randomblob(16))) WHERE agent='2'",
+            [],
+        )
+        .unwrap();
+    denied(&mut s, request);
+    let mut successor = target(&mut s, "2");
+    successor["section"] = json!("orders");
+    let fresh = read(&mut s, successor);
+    assert_eq!(fresh["counts"]["accepted"], 0);
+    assert_eq!(fresh["items"], json!([]));
+}
+
+#[test]
+fn legacy_retry_needs_its_own_claim_and_the_live_instance() {
+    let (f, mut s, child) = legacy_child();
+    let mut request = target(&mut s, "2");
+    request["section"] = json!("orders");
+    complete(&mut s, &child, json!({"error":"failed"}));
+    let leader = internal(&mut s, W::Next);
+    assert_eq!(leader["owner"], "1");
+    complete(
+        &mut s,
+        &leader,
+        json!({"action":"wait","note":"retry",
+        "actions":[{"action":"retry","id":child["order_id"]}]}),
+    );
+    let retry = internal(&mut s, W::Next);
+    assert_eq!(retry["order_id"], child["order_id"]);
+    assert_ne!(retry["run"], child["run"]);
+    f.db()
+        .execute(
+            "UPDATE run_environments SET claim=json_set(claim,'$.instance','old') WHERE run=?",
+            [retry["run"].as_str().unwrap()],
+        )
+        .unwrap();
+    let page = read(&mut s, request.clone());
+    assert_eq!(page["items"][0]["relation"], "participant");
+    assert_eq!(page["counts"]["active"], 0);
+    assert!(page["current"].is_null());
+    complete(&mut s, &retry, json!({"error":"failed"}));
+    write(
+        &mut s,
+        "a",
+        json!({"action":"join","agent":"3","harness":"codex"}),
+    );
+    write(
+        &mut s,
+        "a",
+        json!({"action":"reassign","owner":"3","id":child["order_id"]}),
+    );
+    assert_eq!(
+        read(&mut s, request.clone())["items"][0]["relation"],
+        "participant"
+    );
+    let assigned = target(&mut s, "3");
+    assert_eq!(read(&mut s, assigned)["counts"]["queued"], 1);
+    f.db()
+        .execute(
+            "UPDATE run_environments SET claim=json_remove(claim,'$.owner_identity') WHERE run=?",
+            [child["run"].as_str().unwrap()],
+        )
+        .unwrap();
+    assert_eq!(read(&mut s, request)["items"], json!([]));
+}
+
+#[test]
+fn people_run_stages_follow_the_session_and_final_receipt() {
+    use agent_channel::orchestrator::environment::RunUpdate;
+
+    let f = Fixture::new();
+    f.db().execute("DELETE FROM project_members", []).unwrap();
+    let mut s = f.open();
+    automatic(&mut s, "a");
+    write(&mut s, "a", goal());
+    let job = internal(&mut s, W::Next);
+    let run = job["run"].as_str().unwrap().to_owned();
+    let mut req = target(&mut s, "1");
+    req["section"] = json!("runs");
+    let check = |s: &mut Store, state: &str, excluded: &str| {
+        let row = read(s, req.clone())["items"][0].clone();
+        assert_eq!(row["run"], job["run"]);
+        assert_eq!(row["state"], state);
+        let mut filtered = req.clone();
+        filtered["state"] = json!(state);
+        assert_eq!(read(s, filtered.clone())["items"], json!([row]));
+        filtered["state"] = json!(excluded);
+        assert_eq!(read(s, filtered)["items"], json!([]));
+        row
+    };
+    assert_eq!(check(&mut s, "STARTING", "RUNNING")["host_observed"], false);
+    f.db()
+        .execute("UPDATE run_environments SET host='{}' WHERE run=?", [&run])
+        .unwrap();
+    assert_eq!(check(&mut s, "STARTING", "RUNNING")["host_observed"], true);
+    internal(
+        &mut s,
+        W::ObserveRun {
+            run: run.clone(),
+            update: RunUpdate::Session(Default::default()),
+        },
+    );
+    assert!(check(&mut s, "RUNNING", "STARTING")["actual"].is_null());
+    internal(
+        &mut s,
+        W::Stage {
+            run: run.clone(),
+            result: json!({"action":"submit","evidence":"tested"}),
+        },
+    );
+    assert!(check(&mut s, "FINISHING", "RUNNING")["ended_ms"].is_null());
+    internal(&mut s, W::Finish { run });
+    assert!(check(&mut s, "SUBMITTED", "FINISHING")["ended_ms"].is_i64());
 }
 
 #[test]
@@ -449,10 +782,19 @@ fn a_reused_owner_number_never_inherits_active_or_closed_history() {
     assert!(data["current"].is_null());
     assert_eq!(data["counts"]["cancelled"], 0);
     assert_eq!(data["items"], json!([]));
-    assert_eq!(
-        user(&mut s, "demo", json!({"action":"list"}))["orders"][0]["id"],
-        a["id"]
+    let board = user(&mut s, "demo", json!({"action":"list"}));
+    assert_eq!(board["orders"][0]["id"], a["id"]);
+    // A recorded identity mismatch overrides even a live root's leader fallback.
+    let history = crate::overview::overview(
+        &mut s,
+        json!({"view":"orders","project":"demo","instance":board["instance"]}),
     );
+    let cards = history["items"].as_array().unwrap();
+    assert_eq!(cards.len(), 2);
+    for card in cards {
+        assert_eq!(card["owner_verified"], false);
+        assert!(card["person"].is_null());
+    }
 }
 
 #[test]

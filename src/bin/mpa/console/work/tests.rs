@@ -39,6 +39,56 @@ fn app() -> App {
 }
 
 #[test]
+fn team_staffing_feedback_actions_are_scoped_and_never_count_as_people() {
+    let mut app = app();
+    app.room.status["capabilities"] = json!(["work.overview.v1", "secretary.staffing.v1"]);
+    app.work = panel("team");
+    app.work.snapshot["staffing_available"] = json!(true);
+    app.work.snapshot["items"] =
+        json!([{"agent_id":"42","identity":"member-key","role":"leader","work":0}]);
+    app.reset();
+    assert_eq!(app.rows[0].id, "member-key");
+    assert_eq!(app.work_count().as_deref(), Some("1/1"));
+    for (shortcut, view) in [('+', "arrange"), ('m', "staff")] {
+        let idx = app.rows.iter().position(|r| r.id == view).unwrap();
+        let (op, raw) = key(&mut app, Char(shortcut)).unwrap();
+        assert!(op == Op::Work);
+        assert_eq!(
+            serde_json::from_str::<Value>(&raw).unwrap(),
+            json!({"view":view,"project":"other","instance":"instance-2"})
+        );
+        app.selected = idx;
+        assert_eq!(app.work_count().as_deref(), Some("1"));
+        assert_eq!(key(&mut app, Enter).unwrap().1, raw);
+    }
+    assert!(app.work_hints(true).contains('+'));
+    assert!(app.work_hints(false).contains('+'));
+    assert_eq!(app.composer.draft.editor.text, "保留我的原稿?");
+    for (field, value) in [("goal", "WO-1"), ("query", "alex")] {
+        app.work.request[field] = json!(value);
+        app.reset();
+        assert!(app
+            .rows
+            .iter()
+            .all(|r| !matches!(r.id.as_str(), "arrange" | "staff")));
+        assert!(key(&mut app, Char('+')).is_none());
+        assert!(key(&mut app, Char('m')).is_none());
+        app.work.request.as_object_mut().unwrap().remove(field);
+    }
+    app.work.snapshot["staffing_available"] = json!(false);
+    app.reset();
+    assert!(key(&mut app, Char('+')).is_none());
+    assert!(key(&mut app, Char('m')).is_none());
+    app.work.snapshot["staffing_available"] = json!(true);
+    app.work.request["query"] = json!("");
+    app.room.status["capabilities"] = json!(["work.overview.v1"]);
+    app.reset();
+    assert!(key(&mut app, Char('+')).is_some());
+    assert!(key(&mut app, Char('m')).is_none());
+    assert!(!app.rows.iter().any(|r| r.id == "staff"));
+}
+
+#[test]
 fn overview_returns_to_filter_scroll_and_stable_key_even_after_reordering() {
     let mut app = app();
     key(&mut app, KeyCode::Down);
@@ -184,6 +234,29 @@ fn overview_linked_actions_require_a_focused_review_and_explicit_confirmation() 
 }
 
 #[test]
+fn aborted_project_shows_history_without_live_actions() {
+    let mut state = app();
+    state.work = panel("order");
+    state.work.snapshot["historical"] = json!(true);
+    state.work.snapshot["order"] = json!({"id":"closed","outcome":"Closed work","evidence":"Evidence",
+        "parent":"goal","dependencies":["older"],"staffing":["need"],"meetings":["meeting"]});
+    state.reset();
+    let entries = state.work.entries(&state);
+    assert!(entries[0].row.detail.contains("Evidence"));
+    assert!(entries
+        .iter()
+        .any(|e| e.target["view"] == "runs" && e.target["order_id"] == "closed"));
+    assert!(entries.iter().any(|e| e.target["order_id"] == "older"));
+    assert!(entries
+        .iter()
+        .all(|e| e.target.is_null() || matches!(text(&e.target["view"]), "order" | "runs")));
+    for c in "xbtodg/".chars() {
+        assert!(key(&mut state, Char(c)).is_none());
+        assert!(!state.work_editing());
+    }
+}
+
+#[test]
 fn overview_long_evidence_is_rendered_once_even_with_many_dependencies() {
     let mut app = app();
     app.work = panel("order");
@@ -289,4 +362,62 @@ fn every_detail_line_can_be_read_in_a_two_row_viewport() {
         }
         assert_eq!(seen.len(), lines.len(), "{direction:?} {seen:?}");
     }
+}
+
+#[test]
+fn legacy_owner_overview_marks_historical_ids_and_avoids_unverified_links() {
+    let mut state = app();
+    state.room.status["capabilities"] = json!(["work.overview.v1", "people.workspace.v1"]);
+    state.work = panel("order");
+    let marker = tr("Identity unverified", "身份未核实");
+    let historical = tr("Historical ID", "历史编号");
+    state.work.snapshot["order"] = json!({
+        "id":"WO-1","owner":"2","owner_verified":false,"display_name":"Successor",
+        "person":{"agent_id":"2","identity":"new","display_name":"Successor"}
+    });
+    let entries = state.work.entries(&state);
+    let detail = &entries[0].row.detail;
+    assert!(
+        detail.contains(marker) && detail.contains(historical) && detail.contains("#2"),
+        "{detail}"
+    );
+    assert!(!detail.contains("Successor"));
+    assert!(!entries.iter().any(|e| e.target["view"] == "person"));
+    // A snapshot from an older daemon may contain an unproven person link.
+    state.work.snapshot["order"]
+        .as_object_mut()
+        .unwrap()
+        .remove("owner_verified");
+    assert!(!state
+        .work
+        .entries(&state)
+        .iter()
+        .any(|e| e.target["view"] == "person"));
+    state.work.snapshot["order"]["owner_verified"] = json!(true);
+    let verified = state.work.entries(&state);
+    assert!(verified
+        .iter()
+        .any(|e| e.target["view"] == "person" && e.target["identity"] == "new"));
+    state.work.snapshot["order"]["person"] = Value::Null;
+    state.work.snapshot["order"]["display_name"] = Value::Null;
+    let closed = state.work.entries(&state);
+    assert!(closed[0].row.detail.contains("#2"));
+    assert!(!closed[0].row.detail.contains(marker));
+    state.work.snapshot["order"]["owner"] = json!("");
+    assert!(!state.work.entries(&state)[0].row.detail.contains('#'));
+
+    state.work = panel("runs");
+    state.work.snapshot["items"] = json!([
+        {"kind":"run","id":"old","owner":"2","owner_verified":false},
+        {"kind":"run","id":"current","owner":"2","owner_verified":true},
+        {"kind":"run","id":"unknown","owner":""}
+    ]);
+    let runs = state.work.entries(&state);
+    let old = &runs[0].row.detail;
+    assert!(
+        old.contains(marker) && old.contains(historical) && old.contains("#2"),
+        "{old}"
+    );
+    assert!(runs[1].row.detail.contains("#2") && !runs[1].row.detail.contains(marker));
+    assert!(!runs[2].row.detail.contains('#'));
 }

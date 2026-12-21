@@ -21,19 +21,22 @@ impl View {
             groups: BTreeMap::new(),
             orders: vec![],
         };
-        view.load_roster(db, &p, &board)?;
+        let profiles = secretary::overview_people(db)?;
+        view.load_roster(&profiles, &p, &board);
         view.load_groups(db)?;
-        view.load_orders(db, &board)?;
+        view.load_orders(db, &board, &profiles)?;
         Ok(view)
     }
 
-    fn load_roster(&mut self, db: &Connection, p: &ProjectRecord, board: &Board) -> Result<()> {
+    fn load_roster(
+        &mut self,
+        profiles: &secretary::OverviewPeople,
+        p: &ProjectRecord,
+        board: &Board,
+    ) {
         let assignments: BTreeMap<_, _> = p.members.iter().map(|m| (&m.agent_id, m)).collect();
-        let mut st = db.prepare("SELECT agent,identity,display_name FROM person_profiles")?;
-        let mut rows = st.query([])?;
-        while let Some(r) = rows.next()? {
-            let id: String = r.get(0)?;
-            if !board.seats.contains_key(&id) {
+        for (id, (display_name, identity)) in profiles {
+            if !board.seats.contains_key(id) {
                 continue;
             }
             let (mode, appointment, role) = if board.enabled {
@@ -41,12 +44,12 @@ impl View {
                     "on_demand",
                     board
                         .appointments
-                        .get(&id)
+                        .get(id)
                         .cloned()
                         .unwrap_or_else(|| sha256_hex(&format!("legacy:{}:{id}", self.uid))),
                     "member",
                 )
-            } else if let Some(m) = assignments.get(&id) {
+            } else if let Some(m) = assignments.get(id) {
                 (
                     "resident",
                     m.hired_ms.to_string(),
@@ -59,23 +62,22 @@ impl View {
             } else {
                 continue;
             };
-            let role = if board.leader(&id) { "leader" } else { role };
+            let role = if board.leader(id) { "leader" } else { role };
             self.roster.insert(
                 id.clone(),
                 Member {
                     assignment: Assignment {
-                        agent_id: id,
-                        identity: r.get(1)?,
+                        agent_id: id.clone(),
+                        identity: identity.clone(),
                         appointment,
                     },
                     mode,
                     role: role.into(),
-                    display_name: r.get(2)?,
+                    display_name: display_name.clone(),
                     groups: BTreeSet::new(),
                 },
             );
         }
-        Ok(())
     }
 
     fn load_groups(&mut self, db: &Connection) -> Result<()> {
@@ -148,7 +150,12 @@ impl View {
         Ok(())
     }
 
-    fn load_orders(&mut self, db: &Connection, board: &Board) -> Result<()> {
+    fn load_orders(
+        &mut self,
+        db: &Connection,
+        board: &Board,
+        profiles: &secretary::OverviewPeople,
+    ) -> Result<()> {
         let mut st=db.prepare("SELECT order_id,group_id,collaborators FROM work_group_orders WHERE uid=? AND ended_ms IS NULL")?;
         let mut rows = st.query([&self.uid])?;
         let mut assigned: BTreeMap<String, (Option<String>, Value)> = BTreeMap::new();
@@ -156,7 +163,7 @@ impl View {
             assigned.insert(r.get(0)?, (r.get(1)?, stored_json(r.get(2)?)?));
         }
         let activity = secretary::Activity::current(db, &self.project, board)?;
-        for (order, stage) in secretary::order_activity(board, &activity, &self.status) {
+        for (order, stage) in secretary::order_activity(board, &activity, &self.status, profiles) {
             let (id, collaborators) = assigned
                 .remove(&order.id)
                 .unwrap_or_else(|| (None, json!([])));

@@ -164,6 +164,24 @@ pub(in crate::console) fn reason(raw: &str) -> String {
     }
 }
 
+fn owner(item: &Value) -> String {
+    let id = text(&item["owner"]).trim();
+    if id.is_empty() {
+        return tr("Unassigned", "未指派").into();
+    }
+    if item["owner_verified"] != true {
+        return format!(
+            "{} #{id} · {}",
+            tr("Historical ID", "历史编号"),
+            tr("Identity unverified", "身份未核实")
+        );
+    }
+    match text(&item["display_name"]) {
+        "" => format!("#{id}"),
+        name => format!("{name} #{id}"),
+    }
+}
+
 fn card(item: &Value) -> String {
     let mut lines = vec![
         format!("{}  {}", text(&item["id"]), text(&item["outcome"])),
@@ -174,12 +192,8 @@ fn card(item: &Value) -> String {
             actor(item)
         ),
     ];
-    if let Some(owner) = item["owner"].as_str() {
-        lines.push(format!(
-            "{}  {} #{owner}",
-            tr("Owner", "责任人"),
-            text(&item["display_name"])
-        ));
+    if item["owner"].is_string() {
+        lines.push(format!("{}  {}", tr("Owner", "责任人"), owner(item)));
     }
     if item["children"].as_u64().is_some_and(|n| n > 0)
         || item["cancelled"].as_u64().is_some_and(|n| n > 0)
@@ -369,14 +383,15 @@ impl Panel {
                         target,
                     ));
                 }
-                if list.is_empty()
-                    && self.request.get("query").is_none()
-                    && self.request.get("goal").is_none()
-                {
+                if self.can_staff() {
                     list.push(Entry::new(
                         "arrange",
-                        tr("Ask the secretary to arrange", "请秘书安排"),
-                        tr("No team yet", "未组队"),
+                        tr("+ Add via secretary", "+ 增员 · 请秘书安排"),
+                        if list.is_empty() {
+                            tr("No team yet", "未组队")
+                        } else {
+                            tr("Unsent draft", "仅起草")
+                        },
                         tr(
                             "Open a draft without sending or hiring.",
                             "打开草稿，不发送、不增员。",
@@ -386,7 +401,7 @@ impl Panel {
                     if app.staffing_supported() {
                         list.push(Entry::new(
                             "staff",
-                            tr("Select people manually", "手选成员"),
+                            tr("M Pick people manually", "M 手选成员"),
                             label("team"),
                             tr(
                                 "Choose people and review before applying.",
@@ -437,8 +452,8 @@ impl Panel {
                                 item[key].as_str().unwrap_or(tr("Unverified", "未核实"))
                             };
                             let info = format!(
-                                "{key} · #{}\n{} — {}\n{} · {}\n{}  {} / {}\n{}  {}\n{}  {} / {}",
-                                text(&item["owner"]),
+                                "{key} · {}\n{} — {}\n{} · {}\n{}  {} / {}\n{}  {}\n{}  {} / {}",
+                                owner(item),
                                 time(&item["started_ms"]),
                                 time(&item["ended_ms"]),
                                 state,
@@ -625,6 +640,20 @@ fn detail(list: &mut Vec<Entry>, s: &Value, app: &App) {
             order(s, dep),
         );
     }
+    if s["historical"] == true {
+        if o["parent"].is_string() {
+            add(
+                "parent",
+                text(&o["parent"]).into(),
+                tr("Parent goal", "上级目标"),
+                order(s, &o["parent"]),
+            );
+        }
+        let mut q = request("runs", s);
+        q["order_id"] = id.clone();
+        add("runs", label("runs").into(), text(id), q);
+        return;
+    }
     for meeting in items(&o["meetings"]) {
         add(
             &format!("meeting:{meeting}"),
@@ -641,7 +670,12 @@ fn detail(list: &mut Vec<Entry>, s: &Value, app: &App) {
             activity(s, "staffing", need),
         );
     }
-    if o["person"].is_object() && app.capability("people.workspace.v1") {
+    if o["owner_verified"] == true
+        && !text(&o["owner"]).trim().is_empty()
+        && o["person"]["agent_id"] == o["owner"]
+        && !text(&o["person"]["identity"]).trim().is_empty()
+        && app.capability("people.workspace.v1")
+    {
         add(
             "owner",
             display(&o["person"]),

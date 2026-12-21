@@ -3,8 +3,8 @@
 use super::*;
 mod records;
 mod stages;
-pub(in crate::store::work) use stages::order_activity;
-use stages::{People, Progress};
+use stages::Progress;
+pub(in crate::store::work) use stages::{order_activity, People};
 
 const LIMIT: usize = 32;
 const MAX_LIMIT: usize = 64;
@@ -123,21 +123,7 @@ impl<'a> Page<'a> {
     }
 }
 
-// A recycled number never links an old assignment to its successor. An
-// open root follows the current leader even on boards predating assignments.
-pub(super) fn owns(board: &Board, order: &Order, identity: &str) -> bool {
-    match board.owner_identity(order) {
-        Some(owner) => owner == identity,
-        None => {
-            order.parent.is_none()
-                && board.leader(&order.owner)
-                && board.seats.contains_key(&order.owner)
-                && !matches!(order.state.as_str(), "ACCEPTED" | "CANCELLED")
-        }
-    }
-}
-
-pub(super) fn people(db: &Connection) -> Result<People> {
+pub(in crate::store::work) fn people(db: &Connection) -> Result<People> {
     let mut stmt = db.prepare("SELECT agent,display_name,identity FROM person_profiles")?;
     let people = stmt
         .query_map([], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?))))?
@@ -156,12 +142,20 @@ pub(super) fn read(db: &Connection, req: &Value) -> Result<Value> {
     let uid = field(req, "instance")?;
     let p = Store::query_project(db, name)?
         .ok_or_else(|| Error::NotFound("project_not_found".into()))?;
-    if !matches!(p.status.as_str(), "active" | "paused") || knowledge::uid(db, name)? != uid {
+    // Aborting keeps the project instance and its historical evidence. Both
+    // of these views require an exact order ID, checked against this board.
+    let historical = p.status == "aborted" && matches!(view, "order" | "runs");
+    if !(historical || matches!(p.status.as_str(), "active" | "paused"))
+        || knowledge::uid(db, name)? != uid
+    {
         return conflict("stale_project_instance");
     }
     let board = Board::load(db, &p)?;
     let mut response =
         json!({"scope":"project","project":name,"instance":uid,"version":board.version});
+    if historical {
+        response["historical"] = json!(true);
+    }
     if let Some(id) = req["order_id"].as_str() {
         board.index(id)?;
     }
@@ -218,7 +212,10 @@ pub(super) fn read(db: &Connection, req: &Value) -> Result<Value> {
             }
             response["order"] = card;
         }
-        "team" => project.team(&mut page)?,
+        "team" => {
+            response["staffing_available"] = json!(staffing::available(&p));
+            project.team(&mut page)?;
+        }
         "orders" | "decisions" => {
             if view == "decisions" {
                 records::decisions(db, &mut page, uid)?;

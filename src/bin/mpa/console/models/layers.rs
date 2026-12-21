@@ -591,65 +591,68 @@ impl Panel {
         {
             return false;
         }
-        let next = if choice["profile_id"].is_string() {
+        let explicit = if choice["profile_id"].is_string() {
             let Some(profile) = items(&self.catalog["profiles"]).iter().find(|p| {
                 p["profile_id"] == choice["profile_id"] && p["revision"] == choice["revision"]
             }) else {
                 self.message = tr("Profile changed. Refresh first.", "实例已变，请刷新。").into();
                 return true;
             };
-            profile.clone()
+            Some(profile)
         } else if choice.get("model").is_some() {
-            choice.clone()
+            Some(choice)
         } else if choice["inherit"] == true || choice["harness"].is_string() {
-            let mut preferences = self.editing_ids().into_iter().map(|id| {
-                let role = if self.board["leader"] == id {
-                    "leader"
-                } else {
-                    "member"
-                };
-                let h = text(&choice["harness"]);
-                let pref = &self.board["preferences"][&id][h];
-                let configured = if choice["inherit"] != true && pref.is_object() {
-                    pref
-                } else {
-                    &self.board["runtime_defaults"][role][h]["runtime"]
-                };
-                if configured.is_object() {
-                    configured.clone()
-                } else {
-                    choice.clone()
-                }
-            });
-            let Some(first) = preferences.next() else {
-                return false;
-            };
-            if preferences.any(|p| group_key(&p) != group_key(&first)) {
-                self.message = tr(
-                    "Select one login group at a time.",
-                    "请分别核对不同登录的成员。",
-                )
-                .into();
-                return true;
-            }
-            first
+            None
         } else {
             return false;
         };
         let ids = self.editing_ids();
-        if !ids.iter().any(|id| {
-            let h = text(&choice["harness"]);
-            let restoring = choice["inherit"] != true
-                && choice.get("model").is_none()
-                && choice["profile_id"].is_null()
-                && self.board["preferences"][id][h].is_object()
-                && self.board["sub_preferences"][id][h].is_object();
-            !restoring
+        let h = text(&choice["harness"]);
+        let mut next: Option<&Value> = None;
+        let mut mixed = false;
+        let mut review = false;
+        for id in &ids {
+            let pref = &self.board["preferences"][id][h];
+            let saved = explicit.is_none() && choice["inherit"] != true && pref.is_object();
+            let login = if let Some(primary) = explicit {
+                primary
+            } else if saved {
+                pref
+            } else {
+                let role = if self.board["leader"] == *id {
+                    "leader"
+                } else {
+                    "member"
+                };
+                let default = &self.board["runtime_defaults"][role][h];
+                if let Some(error) = default["error"].as_str() {
+                    self.message = error.into();
+                    return true;
+                }
+                default
+                    .get("runtime")
+                    .filter(|v| v.is_object())
+                    .unwrap_or(choice)
+            };
+            mixed |= next.is_some_and(|p| group_key(p) != group_key(login));
+            let restoring = saved && self.board["sub_preferences"][id][h].is_object();
+            review |= !restoring
                 && self.board["sub_models"][id].is_string()
-                && group_key(&self.board["seats"][id]) != group_key(&next)
-        }) {
+                && group_key(&self.board["seats"][id]) != group_key(login);
+            next = Some(login);
+        }
+        if !review {
             return false;
         }
+        if mixed {
+            self.message = tr(
+                "Select one login group at a time.",
+                "请分别核对不同登录的成员。",
+            )
+            .into();
+            return true;
+        }
+        let next = next.unwrap_or(choice).clone();
         self.flow.primary = Some(choice.clone());
         self.open_layer(Page::Sub, next, ids);
         true
@@ -670,10 +673,7 @@ impl Panel {
                 } else {
                     json!({"agent":id,"harness":s["harness"],"model":s["model"]})
                 };
-                row["sub_model"] = json!(self.sub_model.as_ref().map(|(_, v)| v));
-                if self.supports_effort() {
-                    row["sub_effort"] = self.sub_effort.clone().unwrap_or(Value::Null);
-                }
+                self.stage_sub_model(&mut row);
                 row
             })
             .collect::<Vec<_>>();

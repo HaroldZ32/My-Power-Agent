@@ -9,7 +9,9 @@ pub(in crate::store::work) use continuity::message as staffing_message;
 mod answers;
 mod cards;
 mod overview;
-pub(in crate::store::work) use overview::order_activity;
+pub(in crate::store::work) use overview::{
+    order_activity, people as overview_people, People as OverviewPeople,
+};
 mod staffing;
 pub(in crate::store::work) use staffing::delegate::{
     admit as admit_delegation, reconcile_delegation, retire_delegations,
