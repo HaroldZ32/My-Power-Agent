@@ -24,6 +24,92 @@ async fn role_project() -> (TestProject, DaemonGuard, AdminClient) {
 }
 
 #[tokio::test]
+async fn manager_rechecks_appointment_after_handshake_before_sending_project_data() {
+    use tokio::io::AsyncWriteExt;
+
+    let (p, _daemon, c) = role_project().await;
+    let bin = p.ws.root.join("stub-bin");
+    let gate = tokio::net::UnixListener::bind(bin.join("gate")).unwrap();
+    // Hold the initialize reply until the administration request has committed.
+    let script = fs::read_to_string(bin.join("codex")).unwrap().replace(
+        r#"    method=r.get("method")"#,
+        r#"    method=r.get("method")
+    if method=="initialize":
+        import socket
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as gate:
+            gate.settimeout(10)
+            gate.connect(str(Path(__file__).with_name("gate")))
+            assert gate.recv(1)==b"1"
+    elif method=="thread/start":
+        Path(__file__).with_name("opened").touch()"#,
+    );
+    fs::write(bin.join("codex"), script).unwrap();
+    c.spawn_orchestrator_agent("91", "advisor").await.unwrap();
+    let configure = || async {
+        let status = c.secretary(json!({"action":"status"})).await.unwrap();
+        c.secretary(
+            json!({"action":"profile","role":"manager","version":status["version"],
+            "profile":{"harness":"codex","model":"bench","effort":"high"}}),
+        )
+        .await
+        .unwrap();
+    };
+    configure().await;
+    for case in [
+        "reappoint",
+        "dismiss",
+        "expire",
+        "identity",
+        "policy",
+        "current",
+    ] {
+        let manager = c.director(json!({"action":"manager"})).await.unwrap();
+        let mut appoint = json!({"action":"appoint","agent":"91","projects":["team"],
+            "epoch":manager["epoch"],"level":1,"expires_ms":4102444800000i64});
+        let term = c.director(appoint.clone()).await.unwrap();
+        let advice = c.director(json!({"action":"advise","project":"team",
+            "text":"summarize project reports","request_id":case}));
+        let during_handshake = async {
+            let (mut host, _) = tokio::time::timeout(Duration::from_secs(10), gate.accept())
+                .await
+                .expect("manager did not initialize")
+                .unwrap();
+            match case {
+                "reappoint" => {
+                    appoint["epoch"] = term["epoch"].clone();
+                    c.director(appoint).await.unwrap();
+                }
+                "dismiss" => {
+                    c.director(json!({"action":"dismiss","epoch":term["epoch"]})).await.unwrap();
+                }
+                "expire" => assert_eq!(p.db().execute(
+                    "UPDATE director_manager SET policy=json_set(policy,'$.expires_ms',1)", []
+                ).unwrap(), 1),
+                "identity" => assert_eq!(p.db().execute(
+                    "UPDATE person_profiles SET identity=lower(hex(randomblob(16))) WHERE agent='91'", []
+                ).unwrap(), 1),
+                "policy" => configure().await,
+                "current" => {}
+                _ => unreachable!(),
+            }
+            host.write_all(b"1").await.unwrap();
+        };
+        let (reply, ()) = tokio::join!(advice, during_handshake);
+        if case == "current" {
+            assert_eq!(reply.unwrap()["status"], "report");
+            assert!(bin.join("opened").exists());
+            assert_eq!(fs::read_to_string(bin.join("prompts")).unwrap(), "prompt\n");
+        } else {
+            assert!(!bin.join("prompts").exists(), "{case}: stale prompt sent");
+            assert!(!bin.join("opened").exists(), "{case}: stale session opened");
+            assert!(reply.is_err(), "{case}: {reply:?}");
+        }
+        let sessions = p.ws.state_dir().join("service-hosts/manager");
+        assert_eq!(fs::read_dir(sessions).unwrap().count(), 0, "{case}");
+    }
+}
+
+#[tokio::test]
 async fn service_effort_failure_supersedes_previous_verification_without_a_prompt() {
     let (p, _daemon, c) = role_project().await;
     let status = c.secretary(json!({"action":"status"})).await.unwrap();
