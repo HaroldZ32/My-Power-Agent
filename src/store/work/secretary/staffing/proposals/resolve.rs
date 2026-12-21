@@ -337,7 +337,9 @@ impl Review<'_> {
                     .iter()
                     .filter(|p| {
                         if !explicit.is_empty() {
-                            return p["id"].as_str().is_some_and(|id| explicit.contains(id));
+                            return p["id"]
+                                .as_str()
+                                .is_some_and(|id| explicit.contains(&Some(id)));
                         }
                         p["name"].as_str().is_some_and(|name| {
                             !name.is_empty() && question.contains(&name.to_lowercase())
