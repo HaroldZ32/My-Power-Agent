@@ -61,6 +61,22 @@ impl ControlPlaneHandle {
                 request["discovery_exhausted"] = json!(true);
                 continue;
             }
+            if query["action"] == "sources" {
+                let root = self.state_dir().to_owned();
+                let list = timeout_at(
+                    deadline,
+                    tokio::task::spawn_blocking(move || {
+                        crate::orchestrator::sources::sources(&root)
+                    }),
+                )
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .and_then(Result::ok)
+                .unwrap_or_default();
+                request["sources"] = json!(list);
+                continue;
+            }
             let mut lookup = query.clone();
             lookup["refresh"] = json!(request["input"]["step"] == "apply");
             let response = timeout_at(
@@ -71,17 +87,7 @@ impl ControlPlaneHandle {
             .ok()
             .and_then(Result::ok)
             .unwrap_or_default();
-            let row = response["models"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .find(|row| {
-                    row["selection"] == query["selection"]
-                        && row["harness"] == query["harness"]
-                        && row["source_ref"] == query["source_ref"]
-                })
-                .cloned()
-                .unwrap_or_default();
+            let row = discovery_row(&response, query);
             request["probes"]
                 .as_array_mut()
                 .unwrap()
@@ -144,4 +150,40 @@ impl ControlPlaneHandle {
         request["phase"] = json!("finish");
         self.secretary_store(request).await
     }
+}
+
+/// Pi can store the thinking level as part of a legacy model choice.
+/// A native selection that literally includes a colon always wins.
+fn discovery_row(response: &Value, query: &Value) -> Value {
+    let in_scope = |row: &&Value| {
+        row["harness"] == query["harness"] && row["source_ref"] == query["source_ref"]
+    };
+    let mut scoped = response["models"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(in_scope);
+    if let Some(row) = scoped
+        .clone()
+        .find(|row| row["selection"] == query["selection"])
+    {
+        return row.clone();
+    }
+    if query["harness"] == "pi" {
+        if let Some((id, level)) = query["selection"].as_str().and_then(|s| s.rsplit_once(':')) {
+            if let Some(row) = scoped.find(|v| {
+                v["selection"] == id
+                    && v["effort"]["kind"] == "parameter"
+                    && v["effort"]["levels"]
+                        .as_array()
+                        .is_some_and(|values| values.contains(&json!(level)))
+            }) {
+                let mut row = row.clone();
+                row["legacy_selection"] = query["selection"].clone();
+                row["legacy_level"] = json!(level);
+                return row;
+            }
+        }
+    }
+    Value::Null
 }

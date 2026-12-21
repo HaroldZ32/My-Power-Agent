@@ -34,6 +34,7 @@ fn reason(v: &Value) -> &str {
             "Choose the login by number.",
             "请选择登录来源，可回复“第二个”。",
         ),
+        "model_source_unavailable" => tr("Check this login and refresh.", "请核对登录来源后刷新。"),
         "name_required" => tr("Name the new person.", "请说明新成员叫什么。"),
         "insufficient_people" => tr(
             "Not enough available people. Wait or create a new person.",
@@ -275,10 +276,18 @@ impl App {
         }
         for effect in items(&view["effects"]) {
             lines.push(format!(
-                "#{}  {} → {} · {}",
+                "#{}  {} → {} · {} · {}",
                 text(&effect["agent"]),
                 runtime_label(&effect["old"]),
                 runtime_label(&effect["new"]),
+                match text(&effect["source"]) {
+                    "preference" => tr("Personal preference", "个人偏好"),
+                    "project_default" => tr("Project role default", "职位默认"),
+                    "global_default" => tr("Global default", "全局默认"),
+                    "host_default" => tr("Host default", "宿主默认"),
+                    "profile" => tr("Profile", "模型实例"),
+                    _ => tr("Explicit", "本次选择"),
+                },
                 if effect["after_run"].is_string() {
                     tr("after this run", "在途结束后")
                 } else {

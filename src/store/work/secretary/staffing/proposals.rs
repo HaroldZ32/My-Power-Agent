@@ -45,7 +45,7 @@ fn load(tx: &Connection, uid: &str) -> Result<Value> {
 fn public(d: &Value) -> Value {
     let mut reply = d.clone();
     if let Some(o) = reply.as_object_mut() {
-        for key in ["undo", "operation", "binding", "frozen"] {
+        for key in ["undo", "operation", "binding", "frozen", "pinned_source"] {
             o.remove(key);
         }
     }
@@ -83,7 +83,7 @@ fn record_reply(tx: &Transaction<'_>, uid: &str, input: &Value, reply: &Value) -
 }
 
 fn snapshot(d: &Value) -> Value {
-    json!({"intent":d["intent"],"binding":d["binding"],"frozen":d["frozen"],"original":d["original"]})
+    json!({"intent":d["intent"],"binding":d["binding"],"frozen":d["frozen"],"pinned_source":d["pinned_source"],"original":d["original"]})
 }
 
 fn active(d: &Value) -> bool {
@@ -120,7 +120,11 @@ fn merge(d: &mut Value, mut next: Intent) -> Result<()> {
     }
     if next.harness.is_some() && next.harness != current.harness {
         current.source = None;
+        d["pinned_source"] = Value::Null;
         d["frozen"] = Value::Null;
+    }
+    if next.source.is_some() {
+        d["pinned_source"] = Value::Null;
     }
     if next.source.is_some() || next.model.is_some() {
         d["frozen"] = Value::Null;
@@ -144,7 +148,7 @@ fn advance_edit(d: &mut Value, turn: Turn) -> Result<()> {
         let old = history
             .pop()
             .ok_or_else(|| Error::Conflict("no_previous_edit".into()))?;
-        for k in ["intent", "binding", "frozen", "original"] {
+        for k in ["intent", "binding", "frozen", "pinned_source", "original"] {
             d[k] = old[k].clone();
         }
     } else {
@@ -156,7 +160,10 @@ fn advance_edit(d: &mut Value, turn: Turn) -> Result<()> {
         }
         match turn {
             Turn::Edit(next) => merge(d, next)?,
-            Turn::Pick(index) => {
+            Turn::Pick(index, effort) => {
+                if let Some(level) = effort {
+                    d["intent"]["effort"] = json!(level);
+                }
                 let choice = index
                     .checked_sub(1)
                     .and_then(|i| rows(&d["choices"]).get(i))
@@ -166,7 +173,12 @@ fn advance_edit(d: &mut Value, turn: Turn) -> Result<()> {
                     d["binding"] = json!([choice]);
                     d["intent"]["name"] = Value::Null;
                     d["intent"]["all_members"] = json!(false);
+                } else if choice["login"] == true {
+                    d["pinned_source"] = choice["runtime"]["source_ref"].clone();
+                    d["frozen"] = Value::Null;
+                    d["intent"]["harness"] = choice["runtime"]["harness"].clone();
                 } else if choice["runtime"].is_object() {
+                    d["pinned_source"] = Value::Null;
                     d["frozen"] = choice["runtime"].clone();
                     d["intent"]["harness"] = choice["runtime"]["harness"].clone();
                     d["intent"]["model"] = choice["runtime"]["model"].clone();

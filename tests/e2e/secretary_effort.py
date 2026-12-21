@@ -84,6 +84,18 @@ def exercise(lab):
             different = edit("@8532 改模型为 fixture/bench，来源 second")
             assert different["preview"]["effects"][0]["new"]["source_ref"] == lab.refs["second"], different.get("reason")
             edit("取消", different)
+            wrong = edit("@8532 改模型为 fixture/bench，来源 different")
+            assert wrong["status"] == "choose" and wrong["reason"] == "model_source_unavailable"
+            edit("取消", wrong)
+            # There are two separately imported logins named local.
+            ambiguous = edit("@8532 的强度改为 high，来源 local")
+            assert ambiguous["reason"] == "choose_source" and len(ambiguous["choices"]) == 2
+            pick = next(i for i, item in enumerate(ambiguous["choices"], 1)
+                        if item["runtime"]["source_ref"] == ref)
+            invalid = edit(f"第{pick}个，强度 impossible", ambiguous)
+            assert invalid["status"] == "choose" and invalid["reason"] == "effort_unavailable"
+            cancelled = edit("取消", invalid)
+            assert cancelled["status"] == "cancelled"
             assert other.calls == 0 and lab.board()["seats"]["8532"] == mid["seats"]["8532"]
             assert api.calls == 0 and api.secret not in json.dumps(call("current"))
         print("Scoped SDK levels, separate binding, restart, relative change, cancellation and reuse OK")

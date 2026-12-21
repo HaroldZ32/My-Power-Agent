@@ -43,18 +43,28 @@ fn choose_runtime(
         .harness
         .as_deref()
         .or_else(|| current.and_then(|v| v["harness"].as_str()));
-    let same = current.filter(|v| v["harness"] == json!(harness) && intent.source.is_none());
+    let specified = if intent.source.is_some() || d["pinned_source"].is_object() {
+        settings::login(d, r, intent, harness, current)?
+    } else {
+        None
+    };
+    let same = current.filter(|v| {
+        v["harness"] == json!(harness)
+            && specified
+                .as_ref()
+                .is_none_or(|source| source["source_ref"] == v["source_ref"])
+            && !d["frozen"].is_object()
+    });
     let compatible: Vec<_> = options
         .iter()
         .filter(|v| {
             let rt = &v["runtime"];
             v["issue"].is_null()
                 && harness.is_none_or(|h| rt["harness"] == h)
-                && same.is_none_or(|old| old["source_ref"] == rt["source_ref"])
-                && intent
-                    .source
+                && specified
                     .as_ref()
-                    .is_none_or(|s| v["name"] == *s || rt["source_ref"]["source_id"] == *s)
+                    .or(same)
+                    .is_none_or(|old| old["source_ref"] == rt["source_ref"])
         })
         .collect();
     let mut hits: Vec<_> = compatible
@@ -70,6 +80,16 @@ fn choose_runtime(
         .collect();
     if d["frozen"].is_object() {
         hits.retain(|v| v["runtime"] == d["frozen"]);
+        if hits.is_empty()
+            && d["frozen"]["profile_id"].is_null()
+            && d["frozen"]["source_ref"].is_null()
+            && d["frozen"]["model"].is_string()
+        {
+            let frozen = d["frozen"].clone();
+            let runtime = settings::resolve(d, r, role, &frozen, intent, options, current)?;
+            d["runtime"] = runtime.clone();
+            return Ok(runtime);
+        }
         if hits.is_empty() {
             d["choices"] = json!(compatible);
             return conflict("runtime_changed");
@@ -89,7 +109,8 @@ fn choose_runtime(
     {
         // A model need not already have a saved profile. Verify its exact
         // native ID at the current (or only unambiguous) login.
-        let base = if let Some(old) = same {
+        let discovered;
+        let base = if let Some(old) = same.or(specified.as_ref()) {
             Some(old)
         } else {
             let first = compatible.first().map(|v| &v["runtime"]);
@@ -102,7 +123,12 @@ fn choose_runtime(
                 d["choices"] = json!(compatible);
                 return conflict("choose_source");
             }
-            first
+            if harness.is_some() && first.is_none_or(|v| v["source_ref"].is_null()) {
+                discovered = settings::login(d, r, intent, harness, current)?;
+                discovered.as_ref().or(first)
+            } else {
+                first
+            }
         };
         if let Some(base) = base {
             let target =
@@ -120,7 +146,7 @@ fn choose_runtime(
             "no_compatible_runtime"
         });
     }
-    if intent.model.is_some()
+    if (intent.model.is_some() || intent.source.is_some())
         && hits.iter().any(|v| {
             v["runtime"]["source_ref"] != hits[0]["runtime"]["source_ref"]
                 || v["runtime"]["harness"] != hits[0]["runtime"]["harness"]
@@ -138,7 +164,19 @@ fn choose_runtime(
         .unwrap_or(hits[0]);
     d["basis"] = json!({"default":selected[role],"verified_submissions":selected["verified_submissions"],"profile":selected["name"]});
     let mut runtime = selected["runtime"].clone();
-    if intent.effort.is_some() {
+    if intent.effort.is_some()
+        || current.is_some_and(|old| {
+            old["effort"].is_string()
+                && old["harness"] == runtime["harness"]
+                && old["source_ref"] == runtime["source_ref"]
+                && old["effort"] != runtime["effort"]
+                && intent
+                    .model
+                    .as_ref()
+                    .is_some_and(|m| runtime["model"] == *m)
+                && !d["frozen"].is_object()
+        })
+    {
         runtime = settings::resolve(d, r, role, &runtime, intent, options, current)?;
     }
     d["runtime"] = runtime.clone();
@@ -289,6 +327,19 @@ impl Review<'_> {
             let mut changes = vec![];
             for row in selected {
                 let old = &row["runtime"];
+                if intent.harness.is_some()
+                    && intent.source.is_none()
+                    && !d["pinned_source"].is_object()
+                    && intent.model.is_none()
+                    && intent.effort.is_none()
+                    && !d["frozen"].is_object()
+                {
+                    // Keep the form and the secretary on the same preference
+                    // path. The batch resolver verifies saved bindings before
+                    // consulting role defaults and then the host login.
+                    changes.push(json!({"agent":row["id"],"harness":intent.harness}));
+                    continue;
+                }
                 let rt =
                     choose_runtime(d, &intent, options, field(row, "role")?, Some(old), None, r)?;
                 changes.push(config(&rt, &row["id"], true));

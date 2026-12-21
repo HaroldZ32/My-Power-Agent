@@ -60,7 +60,20 @@ pub(super) fn resolve(
     current: Option<&Value>,
 ) -> Result<Value> {
     let old = current.unwrap_or(target);
-    let desired = intent.effort.as_deref().or_else(|| old["effort"].as_str());
+    let same_login =
+        old["harness"] == target["harness"] && old["source_ref"] == target["source_ref"];
+    let desired = intent.effort.as_deref().or_else(|| {
+        if same_login {
+            old["effort"].as_str()
+        } else {
+            None
+        }
+    });
+    if matches!(desired, Some("raise" | "lower"))
+        && (!same_login || old["model"] != target["model"])
+    {
+        return conflict("effort_current_unknown");
+    }
     let h = field(target, "harness")?;
     let Some(selection) = target["model"].as_str() else {
         return conflict("effort_unverified");
@@ -74,15 +87,20 @@ pub(super) fn resolve(
         return conflict("effort_unverified");
     };
     let row = &probe["row"];
-    if row["selection"] != selection
+    if (row["selection"] != selection && row["legacy_selection"] != selection)
         || row["source_ref"] != target["source_ref"]
         || row["harness"] != h
     {
         return conflict("model_unavailable");
     }
+    let selection = field(row, "selection")?;
     let cap = &row["effort"];
+    let mut prior = old.clone();
+    if prior["effort"].is_null() && old["model"] == row["legacy_selection"] {
+        prior["effort"] = row["legacy_level"].clone();
+    }
     let level = match desired {
-        Some(want) => next_level(cap, old, want)?,
+        Some(want) => next_level(cap, &prior, want)?,
         None => Value::Null,
     };
     let model = if cap["kind"] == "variant" && desired.is_some() {
@@ -121,9 +139,14 @@ pub(super) fn resolve(
     let mut selected = json!({"harness":h,"model":model,"effort":level});
     if target["source_ref"].is_object() {
         selected["source_ref"] = target["source_ref"].clone();
-        let digest = sha256_hex(&json!([d["instance"], d["draft_id"], selected]).to_string());
+        let digest =
+            sha256_hex(&json!([d["instance"], d["draft_id"], d["revision"], selected]).to_string());
         selected["profile_id"] = json!(format!("model-{}", &digest[..24]));
-        selected["name"] = json!(model);
+        selected["name"] = if model.len() <= 160 {
+            json!(model)
+        } else {
+            selected["profile_id"].clone()
+        };
         selected["action"] = json!("create");
         d["_profile"] = selected;
         return conflict("profile_review_required");
@@ -157,4 +180,55 @@ pub(super) fn profile_review(db: &Connection, d: &mut Value) -> Result<()> {
         .to_string()
     ));
     Ok(())
+}
+
+/// Resolve the login independently of profile names. The caller supplies
+/// a source alias or source ID. A numeric choice also pins its revision.
+pub(super) fn login(
+    d: &mut Value,
+    r: &Value,
+    intent: &Intent,
+    harness: Option<&str>,
+    current: Option<&Value>,
+) -> Result<Option<Value>> {
+    if !r["sources"].is_array() {
+        if r["probes"].is_array() && r["discovery_exhausted"] != true {
+            d["_discover"] = json!({"action":"sources"});
+        }
+        return conflict("model_source_unavailable");
+    }
+    let mut logins = vec![];
+    let mut unavailable = false;
+    let explicit = intent.source.is_some() || d["pinned_source"].is_object();
+    for entry in rows(&r["sources"]) {
+        let binding = &entry["source_ref"];
+        if harness.is_some_and(|h| entry["harness"] != h)
+            || intent
+                .source
+                .as_ref()
+                .is_some_and(|s| entry["alias"] != *s && binding["source_id"] != *s)
+            || (d["pinned_source"].is_object() && d["pinned_source"] != *binding)
+        {
+            continue;
+        }
+        if entry["available"] != true {
+            unavailable = true;
+            continue;
+        }
+        let model = intent
+            .model
+            .as_deref()
+            .or_else(|| current.and_then(|v| v["model"].as_str()));
+        logins.push(json!({"login":true,"name":entry["alias"],
+            "runtime":{"harness":entry["harness"],"model":model,"source_ref":binding}}));
+    }
+    match logins.len() {
+        0 if unavailable || explicit => conflict("model_source_unavailable"),
+        0 => Ok(None),
+        1 => Ok(Some(logins[0]["runtime"].clone())),
+        _ => {
+            d["choices"] = json!(logins);
+            conflict("choose_source")
+        }
+    }
 }
