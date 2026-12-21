@@ -474,6 +474,9 @@ impl App {
             if action["action"] == "close" {
                 self.models = None;
                 if let Some(panel) = self.staffing.as_mut() {
+                    if panel.selecting_member() {
+                        return None;
+                    }
                     return panel.suggest();
                 }
                 return Some((Op::Refresh, String::new()));
