@@ -77,7 +77,29 @@ def exercise(lab):
             assert lab.board()["seats"]["8532"] == mid["seats"]["8532"]
             assert edit("@8532 的强度调低一档")["preview"]["runtime"]["effort"] == "low"
             edit("取消", call("current"))
+            # A missing model must offer real alternatives on this login.
+            missing = edit("@8532 的模型改为 fixture/absent，账号照旧")
+            assert missing["status"] == "choose" and missing["reason"] == "model_unavailable"
+            options = missing.get("choices", [])
+            assert options and all(item["runtime"]["source_ref"] == ref for item in options), options
+            assert [v["runtime"]["model"] for v in options] == ["fixture/bench"]
+            chosen = edit("第一个，强度照旧", missing)
+            assert chosen["preview"]["effects"][0]["new"] == mid["seats"]["8532"], chosen.get("reason")
+            edit("取消", chosen)
             other = lab.account(stack, "second", "8532", "pi")
+            # Login changes cannot silently choose a different model just
+            # because this login has no profile for the existing model.
+            second = edit("@8532 的强度改为 high，来源 second")
+            assert second["status"] == "choose" and second["reason"] == "effort_unverified", second.get("reason")
+            edit("取消", second)
+            lab.spawn("8535")
+            query = edit("给这个工程加一名用 Pi 的工程成员，模型选 fixture/bench，强度 medium")
+            assert query["reason"] == "choose_source" and len(query["choices"]) == 3
+            pick = next(i for i, item in enumerate(query["choices"], 1)
+                        if item["runtime"]["source_ref"] == ref)
+            resolved = edit(f"第{pick}个，强度照旧", query)
+            assert resolved["preview"]["team"][-1]["runtime"] == mid["seats"]["8532"]
+            edit("取消", resolved)
             lab.api("models", action="create", profile_id="work", name="different",
                     harness="pi", model="fixture/bench", source_ref=lab.refs["second"],
                     version=lab.api("models", action="list")["version"], request_id=nonce())
