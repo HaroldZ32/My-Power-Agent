@@ -50,6 +50,7 @@ pub enum WorkCommand {
         project: Option<String>,
         owner: String,
         version: Option<i64>,
+        appointment: Option<Value>,
         session: String,
         report: crate::orchestrator::environment::SessionReport,
     },
@@ -1429,6 +1430,11 @@ impl Store {
         } else if action == "runtime.batch" {
             b.runtime_batch(&tx, &p, req, true, installed)?
         } else if action == "runtime.forget" {
+            workspace::check_appointment(
+                &tx,
+                req,
+                Some(("on_demand", field(req, "expected_instance")?)),
+            )?;
             b.forget_runtime(req)?
         } else if action == "join" && actor == "0" {
             b.join_runtime(&tx, &p, req)?
@@ -1800,13 +1806,15 @@ impl Store {
                 project,
                 owner,
                 version,
+                appointment,
                 session,
                 report,
             } => roles::observe(
-                &self.db,
+                &mut self.db,
                 project.as_deref(),
                 &owner,
                 version,
+                appointment.as_ref(),
                 &session,
                 &report,
             ),

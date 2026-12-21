@@ -420,6 +420,7 @@ pub(super) struct Panel {
     audience: Audience,
     flow: layers::Flow,
     joining: Option<Value>,
+    appointment: Option<Value>,
     clear_sub: bool,
     bind_after_create: bool,
     sub_model: Option<(Value, String)>,
@@ -488,6 +489,7 @@ impl Panel {
                 "保存后需另行选用。已领取的 Run 保持原配置。"
             )
         );
+        self.bind_appointment(&mut request);
         self.inspect(body, request);
     }
 
@@ -500,6 +502,7 @@ impl Panel {
         if self.audience == Audience::Resident {
             request["project"] = json!(self.project);
         }
+        self.bind_appointment(&mut request);
         request
     }
     fn stage_sub_model(&self, row: &mut Value) {
@@ -580,6 +583,9 @@ impl Panel {
         self.message.clear();
         if let Some((_, r)) = &mut self.review {
             match key {
+                Esc | Enter | Char('n') if r.is_null() && self.appointment.is_some() => {
+                    return Some(json!({"action":"close"}))
+                }
                 Esc | Char('n') => {
                     self.bind_after_create = false;
                     if self.layered() {
@@ -711,6 +717,17 @@ impl Panel {
         let revision = &target["revision"];
         match key {
             Esc | Char('q') => return Some(json!({"action":"close"})),
+            Tab
+            | BackTab
+            | Char(
+                'r' | 'w' | 'R' | 'S' | 'c' | 'g' | '1' | '2' | 'n' | 'e' | 'v' | 'x' | 'D' | '?',
+            ) if self.appointment.is_some() => {
+                self.message = tr(
+                    "Choose a profile for this appointment. Manage shared settings in Settings.",
+                    "请选择此任职的模型实例。共享设置请到配置页管理。",
+                )
+                .into();
+            }
             Char('r') => return Some(json!({"action":"reload"})),
             Char('w' | 'R' | 'S') => {
                 return Some(
@@ -1000,8 +1017,19 @@ impl Panel {
             Constraint::Length(if narrow { 3 } else { 2 }),
         ])
         .areas(area);
-        f.render_widget(
-            Paragraph::new(format!(
+        let heading = if let Some(a) = &self.appointment {
+            format!(
+                "#{}  ·  {}  {}",
+                text(&a["person_id"]),
+                self.audience.name(),
+                if self.audience == Audience::Service {
+                    text(&a["role"])
+                } else {
+                    &self.project
+                }
+            )
+        } else {
+            format!(
                 "{}  {}  ·  {} {}",
                 self.audience.name(),
                 if self.audience == Audience::Service {
@@ -1011,11 +1039,9 @@ impl Panel {
                 },
                 self.selected.len(),
                 tr("selected", "已选")
-            ))
-            .bold()
-            .fg(Color::Cyan),
-            title,
-        );
+            )
+        };
+        f.render_widget(Paragraph::new(heading).bold().fg(Color::Cyan), title);
         let mut hint = tr(
             "Enter Edit · Space Pick · Tab Profiles · ? Help",
             "回车修改 · 空格勾选 · Tab 实例 · ? 帮助",
@@ -1076,10 +1102,17 @@ impl Panel {
             );
         } else {
             let (name, rows): (String, Vec<String>) = if self.profiles {
-                hint = tr(
-                    "d Models · m ID · Enter Preview · Tab Team · R Resident · S Services · ? Help",
-                    "d 模型 m 手填 Enter 预览 Tab 团队 R 常驻 S 服务 ? 帮助",
-                );
+                hint = if self.appointment.is_some() {
+                    tr(
+                        "d Models · m ID · Enter Preview · Esc People",
+                        "d 模型 m 手填 Enter 预览 Esc 人员",
+                    )
+                } else {
+                    tr(
+                        "d Models · m ID · Enter Preview · Tab Team · R Resident · S Services · ? Help",
+                        "d 模型 m 手填 Enter 预览 Tab 团队 R 常驻 S 服务 ? 帮助",
+                    )
+                };
                 (
                     if self.audience == Audience::Resident {
                         if self.clear_sub {
@@ -1245,6 +1278,13 @@ impl App {
         let mut note = String::new();
         if let Some(panel) = &mut self.models {
             let req: Value = serde_json::from_str(raw).map_err(|e| e.to_string())?;
+            if let Some(target) = &panel.appointment {
+                if req["action"] == "discover" {
+                    redirect::recheck(client, target).await?;
+                } else if req["expected_appointment"] != *target {
+                    return Err("appointment_changed_refresh_people".into());
+                }
+            }
             focus_profile = panel.profiles;
             audience = panel.audience;
             match text(&req["action"]) {
@@ -1289,14 +1329,7 @@ impl App {
                         panel.profiles = true;
                         panel.index = profile_index;
                     }
-                    if audience == Audience::Resident {
-                        if panel.board["version"].as_i64().map(|v| v + 1)
-                            != created["version"].as_i64()
-                        {
-                            return Err("profile_saved_reload_resident_seats".into());
-                        }
-                        panel.board["version"] = created["version"].clone();
-                    }
+                    panel.profile_saved(&created)?;
                     panel.message = if panel.selected.is_empty() {
                         tr(
                             "Saved · g Global · 1 Leader · 2 Member",
@@ -1331,7 +1364,10 @@ impl App {
                     } else {
                         client.models(req).await?
                     };
-                    if !p["preview"].is_string() || !p["effects"].is_array() {
+                    if !p["preview"].is_string()
+                        || !p["effects"].is_array()
+                        || panel.appointment.as_ref() != p.get("expected_appointment")
+                    {
                         return Err("invalid_runtime_preview".into());
                     }
                     panel.check_sub(&p)?;
@@ -1410,6 +1446,10 @@ impl App {
                     note = format!("{} v{}", tr("Saved", "已保存"), result["version"]);
                 }
             }
+            if panel.appointment.is_some() {
+                panel.inspect(receipt.unwrap_or(note), Value::Null);
+                return Ok(());
+            }
         }
         let catalog = client.models(json!({"action":"list"})).await.map_err(|e| {
             format!(
@@ -1424,6 +1464,15 @@ impl App {
             return Err(tr(
                 "Upgrade the daemon before editing models.",
                 "修改模型前请升级守护进程。",
+            )
+            .into());
+        }
+        if appointment.is_some()
+            && !items(&catalog["capabilities"]).contains(&json!("models.appointment.v1"))
+        {
+            return Err(tr(
+                "Update the local daemon to edit an appointment from People.",
+                "请升级本机服务后再通过人员页编辑任职。",
             )
             .into());
         }
@@ -1506,15 +1555,7 @@ impl App {
             panel.edit_people(BTreeSet::new());
         } else if let Some(a) = appointment {
             let panel = self.models.as_mut().unwrap();
-            let id = text(&a["agent_id"]);
-            panel.index = panel
-                .members()
-                .iter()
-                .position(|v| *v == id)
-                .unwrap_or_default();
-            panel.profiles = false;
-            panel.selected.insert(id.to_owned());
-            panel.edit_people(BTreeSet::new());
+            panel.edit_appointment(a);
         } else if let Some(role) = role {
             let panel = self.models.as_mut().unwrap();
             panel.select_service(role);
@@ -1554,6 +1595,68 @@ mod tests {
             ..Default::default()
         }
     }
+    #[test]
+    fn personal_edit_keeps_one_appointment_through_profile_save_preview_and_confirmation() {
+        let mut p = panel();
+        p.audience = Audience::Resident;
+        p.catalog["version"] = json!(7);
+        let mut target = json!({"mode":"resident","agent_id":"2","person_id":"2",
+            "identity":"original","appointment":"42","project":"demo","instance":"u",
+            "role":"member","version":7});
+        p.edit_appointment(target.clone());
+        p.catalog_review(json!({"action":"create","profile_id":"new"}));
+        let save = p.key(Char('Y')).unwrap();
+        assert_eq!(save["expected_appointment"], target);
+        assert_eq!(p.key(Char('Y')).unwrap(), save);
+        assert!(p.profile_saved(&json!({"version":9})).is_err());
+        assert_eq!(p.appointment.as_ref(), Some(&target));
+        p.profile_saved(&json!({"version":8})).unwrap();
+        p.review = None;
+        target["version"] = json!(8);
+        let mut preview = p.preview(json!({"profile_id":"new","revision":1})).unwrap();
+        assert_eq!(preview["version"], 8);
+        assert_eq!(preview["changes"][0]["agent"], "2");
+        assert_eq!(preview["expected_appointment"], target);
+        preview["preview"] = json!("reviewed");
+        preview["effects"] = json!([]);
+        p.show_preview(preview);
+        let apply = p.key(Char('Y')).unwrap();
+        assert_eq!(apply["action"], "resident.apply");
+        assert_eq!(apply["expected_appointment"], target);
+        assert_eq!(apply["preview"], "reviewed");
+        p.inspect("done".into(), Value::Null);
+        assert_eq!(p.key(Esc).unwrap()["action"], "close");
+    }
+
+    #[test]
+    fn personal_edit_leaves_for_people_without_widening_the_selection() {
+        let mut p = panel();
+        let target = json!({"agent_id":"2","person_id":"2","identity":"current","appointment":"a"});
+        p.edit_appointment(target.clone());
+        assert_eq!(p.key(Esc).unwrap()["action"], "close");
+        p.edit_appointment(target.clone());
+        // Opening the saved profile list must not offer global writes or a
+        // change of audience while the selection still comes from People.
+        assert!(p.key(KeyCode::End).is_none());
+        assert!(p.key(Enter).is_none());
+        assert_eq!(p.current()["profile_id"], "daily");
+        for key in [
+            Switch,
+            Char('R'),
+            Char('n'),
+            Char('c'),
+            Char('g'),
+            Char('D'),
+        ] {
+            assert!(p.key(key).is_none());
+            assert!(p.profiles && p.form.is_none() && p.review.is_none());
+        }
+        let r = p.key(Enter).unwrap();
+        assert_eq!(r["expected_appointment"], target);
+        assert_eq!(r["changes"].as_array().unwrap().len(), 1);
+        assert_eq!(r["changes"][0]["agent"], "2");
+    }
+
     #[test]
     fn explicit_level_never_reuses_a_different_private_revision() {
         let mut p = panel();

@@ -383,13 +383,15 @@ impl ControlPlaneHandle {
         if is_host_mode_off_env() {
             return Err(invalid("host_mode_off"));
         }
-        let selected = self
-            .work(crate::store::WorkCommand::RoleLaunch {
+        let version = status["version"].as_i64();
+        let resolve_role = || {
+            self.work(WorkCommand::RoleLaunch {
                 project: None,
                 owner: name.into(),
-                version: status["version"].as_i64(),
+                version,
             })
-            .await?;
+        };
+        let selected = resolve_role().await?;
         let harness = HarnessKind::parse(&profile.harness).map_err(ControlError::Invalid)?;
         if selected["harness"] != harness.as_str() || selected["model"] != json!(profile.model) {
             return Err(invalid("secretary_policy_changed"));
@@ -400,6 +402,14 @@ impl ControlPlaneHandle {
             ServiceRole::Meeting => return Err(invalid("requires_meeting_run")),
         }
         .to_owned();
+        // The manager request can predate this launch even if the service
+        // configuration is unchanged. Never relabel it with a newer epoch.
+        let appointment = &selected["appointment"];
+        if appointment["person_id"] != agent
+            || (role == ServiceRole::Manager && appointment["epoch"] != context["context"]["epoch"])
+        {
+            return Err(ControlError::Conflict("appointment_changed".into()));
+        }
         let nonce = mint_random_hex(32)?;
         let token = mint_random_hex(32)?;
         let key = sha256_bytes(&token);
@@ -515,6 +525,13 @@ impl ControlPlaneHandle {
                     return Err(invalid("stale_or_cancelled_interpretation"));
                 }
             }
+            // Initialization can outlive a grant. Recheck the original policy
+            // version and expiry, then match the holder's identity and term
+            // before giving the host any project data.
+            let current = resolve_role().await?;
+            if current["appointment"] != *appointment {
+                return Err(ControlError::Conflict("appointment_changed".into()));
+            }
             let opened = host.start_session(&spec).await;
             let probe = host.runtime_probe();
             if opened.is_ok() || probe.is_some_and(|p| p.observed()) {
@@ -522,7 +539,8 @@ impl ControlPlaneHandle {
                     .work(crate::store::WorkCommand::RoleObserved {
                         project: None,
                         owner: name.into(),
-                        version: status["version"].as_i64(),
+                        version,
+                        appointment: Some(appointment.clone()),
                         session: sid.clone(),
                         report: probe.map(|p| p.report()).unwrap_or_default(),
                     })
