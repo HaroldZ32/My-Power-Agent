@@ -111,6 +111,21 @@ pub(super) fn initialize(db: &mut Connection) -> rusqlite::Result<()> {
     tx.commit()
 }
 
+// The original report signature is shared with readers of that project.
+// Keep the private identity and instance binding under a separate key so it
+// survives both the secretary cursor and subsequent reuse of an Agent ID.
+pub(super) fn sign_work_report(db: &Connection, id: i64) -> rusqlite::Result<()> {
+    db.execute(
+        "INSERT INTO person_signatures(kind,seq,agent,display_name)
+        SELECT 'work-report:' || n.identity || ':' || i.uid,s.id,n.agent,n.display_name
+        FROM submissions s JOIN project_instances i ON i.project=s.project_name
+        JOIN person_profiles n ON n.agent=s.sender
+        WHERE s.id=? AND s.destination='0'",
+        [id],
+    )?;
+    Ok(())
+}
+
 fn profile(row: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
     Ok(
         json!({"id":row.get::<_,String>(0)?,"display_name":row.get::<_,String>(1)?,

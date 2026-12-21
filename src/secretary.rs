@@ -295,6 +295,12 @@ impl ControlPlaneHandle {
             }
             return self.staffing_request(request).await;
         }
+        if matches!(
+            request["action"].as_str(),
+            Some("people.list" | "people.workspace")
+        ) {
+            return self.secretary_store(request).await;
+        }
         if request["action"] == "intake" {
             return self.intake_request(request).await;
         }

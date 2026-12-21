@@ -233,3 +233,35 @@ fn order_pages_are_filter_bound_and_do_not_shift_on_insert() {
     req["from_ms"] = json!(4102444800000i64);
     assert_eq!(read(&mut s, req)["items"], json!([]));
 }
+
+#[test]
+fn reports_are_scoped_after_the_cursor_advances_but_messages_stay_private() {
+    let f = Fixture::new();
+    let mut s = f.open();
+    let who = target(&mut s, "1");
+    s.execute(
+        "1",
+        &json!({"op":"send","to":"0","request_id":"local-report","payload":"private-report-text"}),
+    )
+    .unwrap();
+    s.execute(
+        "1",
+        &json!({"op":"send","to":"2","request_id":"private-mail","payload":"mail-body"}),
+    )
+    .unwrap();
+    let before = read(&mut s, who.clone());
+    assert_eq!(before["reports"].as_array().unwrap().len(), 1);
+    assert!(!before.to_string().contains("private-report-text"));
+    assert!(!before.to_string().contains("mail-body"));
+    internal(&mut s, delegation(json!({"action":"tick"})));
+    let after = read(&mut f.open(), who);
+    assert_eq!(after["reports"], before["reports"]);
+    f.db()
+        .execute(
+            "UPDATE person_profiles SET identity='replacement' WHERE agent='1'",
+            [],
+        )
+        .unwrap();
+    let new = target(&mut s, "1");
+    assert_eq!(read(&mut s, new)["reports"], json!([]));
+}

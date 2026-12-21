@@ -1226,6 +1226,9 @@ impl Store {
             params![agent, key, destination, content, reply, thread, ts, project_name],
         )?;
         let id = tx.last_insert_rowid();
+        if destination == "0" && project_name.is_some() {
+            people::sign_work_report(&tx, id)?;
+        }
         let mut messages = Vec::with_capacity(targets.len());
         {
             let mut insert =
@@ -1784,6 +1787,7 @@ impl Store {
             params![agent, req_id, msg_payload, now, project_name],
         )?;
         let submission_id = tx.last_insert_rowid();
+        people::sign_work_report(&tx, submission_id)?;
         tx.execute(
             "INSERT INTO messages(submission, recipient) VALUES (?1, '0')",
             [submission_id],

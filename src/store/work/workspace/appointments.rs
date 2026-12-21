@@ -1,0 +1,182 @@
+use super::*;
+
+pub(super) struct Project {
+    pub project: String,
+    pub instance: String,
+    pub status: String,
+    pub board: Board,
+}
+
+pub(super) fn projects(db: &Connection, q: &Query) -> Result<Vec<Project>> {
+    let mut data = Vec::new();
+    let mut st = db.prepare(
+        "SELECT p.name,i.uid,p.status,p.leader_id,b.body,s.head
+         FROM projects p JOIN project_instances i ON i.project=p.name
+         LEFT JOIN work_boards b ON b.project=p.name LEFT JOIN snapshot_projects s ON s.uid=i.uid
+         WHERE p.status!='deleted' AND (?1 IS NULL OR (p.name=?1 AND i.uid=?2)) ORDER BY p.name",
+    )?;
+    let mut rows = st.query(params![q.project, q.instance])?;
+    while let Some(r) = rows.next()? {
+        let project: String = r.get(0)?;
+        let mut board: Board = r
+            .get::<_, Option<String>>(4)?
+            .map(decode)
+            .transpose()?
+            .unwrap_or_default();
+        if !board.enabled {
+            board.leader = r.get(3)?;
+            board.seats.clear();
+        }
+        if !board.orders.is_empty() {
+            board.hydrate_runtimes(db, &project)?;
+            board.hydrate_orders(db, &project, r.get::<_, Option<String>>(5)?.as_deref())?;
+        }
+        data.push(Project {
+            project,
+            instance: r.get(1)?,
+            status: r.get(2)?,
+            board,
+        });
+    }
+    if q.project.is_some() && data.is_empty() {
+        return conflict("stale_project_instance");
+    }
+    Ok(data)
+}
+
+fn runtime(seat: &Value, observation: &Value) -> Value {
+    let actual = if seat["harness"].is_string()
+        && observation["harness"] == seat["harness"]
+        && observation["requested"] == seat["model"]
+        && observation["profile_id"] == seat["profile_id"]
+        && observation["profile_revision"] == seat["revision"]
+        && observation["requested_effort"] == seat["effort"]
+    {
+        observation
+    } else {
+        &Value::Null
+    };
+    json!({"harness":seat["harness"],"model":seat["model"],"effort":seat["effort"],
+        "profile_id":seat["profile_id"],"revision":seat["revision"],
+        "actual":actual["actual"],"reported_effort":actual["effort"],"sent_effort":actual["sent_effort"],
+        "effort_status":actual["effort_status"],"observed_ms":actual["observed_ms"]})
+}
+
+pub(super) fn load(
+    db: &Connection,
+    q: &Query,
+    projects: &mut [Project],
+    people: &mut BTreeMap<String, Person>,
+) -> Result<()> {
+    let version = models::version(db)?;
+    let mut resident = db.prepare(
+        "SELECT m.project_name,m.agent_id,m.harness,m.model,m.sub_model,m.role,m.hired_ms,
+                r.runtime,o.body,a.lifecycle_status
+         FROM project_members m JOIN agents a ON a.id=m.agent_id
+         JOIN project_instances i ON m.project_name=i.project
+         LEFT JOIN role_preferences r ON r.scope=i.uid AND r.owner=m.agent_id AND r.harness=m.harness
+         LEFT JOIN role_observations o ON o.scope=i.uid AND o.owner=m.agent_id
+         WHERE ?1 IS NULL OR i.uid=?1 ORDER BY m.agent_id")?;
+    let mut rows = resident.query([&q.instance])?;
+    let mut by_name: BTreeMap<_, _> = projects
+        .iter_mut()
+        .map(|p| (p.project.clone(), p))
+        .collect();
+    while let Some(row) = rows.next()? {
+        let name: String = row.get(0)?;
+        let Some(p) = by_name.get_mut(&name) else {
+            continue;
+        };
+        if p.board.enabled {
+            continue;
+        }
+        let id: String = row.get(1)?;
+        let seat = match row.get::<_, Option<String>>(7)? {
+            Some(raw) => decode(raw)?,
+            None => Seat::native(&row.get::<_, String>(2)?, row.get(3)?),
+        };
+        p.board.seats.insert(id.clone(), seat.clone());
+        let Some(person) = people.get_mut(&id) else {
+            continue;
+        };
+        let observation = row
+            .get::<_, Option<String>>(8)?
+            .map(stored_json)
+            .transpose()?
+            .unwrap_or_default();
+        let role: String = row.get(5)?;
+        let role = if p.board.leader(&id) {
+            "leader"
+        } else if role.is_empty() {
+            "member"
+        } else {
+            &role
+        };
+        person.appointments.push(json!({"project":name,"instance":p.instance,
+            "agent_id":id,"person_id":id,"identity":person.identity,"status":p.status,
+            "mode":"resident","role":role,"version":version,"appointment":row.get::<_,i64>(6)?.to_string(),
+            "runtime":runtime(&json!(seat),&observation),"sub_model":row.get::<_,Option<String>>(4)?,
+            "lifecycle":row.get::<_,String>(9)?}));
+    }
+    let mut latest = BTreeMap::new();
+    let mut st=db.prepare(
+        "WITH latest AS (SELECT w.project,w.owner,max(w.rowid) seq
+           FROM work_runs w JOIN project_instances i ON i.project=w.project
+           JOIN run_environments e ON e.run=w.id AND e.claim->>'instance'=i.uid
+           JOIN person_profiles p ON p.agent=w.owner AND p.identity=e.claim->>'owner_identity'
+           WHERE (?1 IS NULL OR i.uid=?1) AND (?2 IS NULL OR p.agent=?2)
+           GROUP BY w.project,w.owner)
+        SELECT l.project,l.owner,json_object('harness',e.claim->>'harness','requested',e.claim->>'requested_model',
+          'profile_id',e.claim->>'profile_id','profile_revision',e.claim->>'profile_revision',
+          'requested_effort',e.claim->>'requested_effort','effort',e.session->>'effort','actual',e.session->>'model',
+          'sent_effort',e.session->>'sent_effort','effort_status',e.session->>'effort_status',
+          'observed_ms',w.started_ms)
+        FROM latest l JOIN work_runs w ON l.seq=w.rowid JOIN run_environments e ON e.run=w.id")?;
+    let mut rows = st.query(params![q.instance, q.agent_id])?;
+    while let Some(r) = rows.next()? {
+        latest.insert(
+            (r.get::<_, String>(0)?, r.get::<_, String>(1)?),
+            stored_json(r.get(2)?)?,
+        );
+    }
+    for p in projects.iter().filter(|p| p.board.enabled) {
+        for (id, seat) in &p.board.seats {
+            let Some(person) = people.get_mut(id) else {
+                continue;
+            };
+            let observation = latest
+                .remove(&(p.project.clone(), id.clone()))
+                .unwrap_or_default();
+            let pending = p
+                .board
+                .pending_runtimes
+                .get(id)
+                .map(|seat| runtime(&json!(seat), &Value::Null));
+            person.appointments.push(json!({"project":p.project,"instance":p.instance,
+                "agent_id":id,"person_id":id,"identity":person.identity,"status":p.status,
+                "mode":"on_demand","role":if p.board.leader(id){"leader"}else{"member"},
+                "version":p.board.version,"appointment":p.board.appointments.get(id).cloned().unwrap_or_else(||sha256_hex(&format!("legacy:{}:{id}",p.instance))),
+                "runtime":runtime(&json!(seat),&observation),"pending":pending,"after_run":p.board.pending_after.get(id)}));
+        }
+    }
+    if q.instance.is_none() {
+        let config = roles::services(db)?;
+        let secretary = secretary_id(db)?;
+        let manager = director::appointment(db)?;
+        for (role, agent) in [
+            ("secretary", Some(secretary.as_str())),
+            ("manager", manager["agent"].as_str()),
+        ] {
+            let Some(person) = agent.and_then(|id| people.get_mut(id)) else {
+                continue;
+            };
+            let expired = role == "manager"
+                && manager["policy"]["expires_ms"].as_i64().unwrap_or_default() <= now_ms();
+            person.appointments.push(json!({"agent_id":role,"person_id":person.id,"identity":person.identity,
+                "project":"","instance":"","mode":"service","role":role,"status":if expired{"expired"}else{"active"},
+                "appointment":if role=="manager"{manager["epoch"].to_string()}else{person.identity.clone()},
+                "version":config["version"],"runtime":runtime(&config["seats"][role],&config["runtime_observations"][role])}));
+        }
+    }
+    Ok(())
+}
