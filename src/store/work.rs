@@ -72,6 +72,7 @@ pub enum WorkCommand {
         agent: String,
         status: String,
         reason: Option<String>,
+        observation: crate::orchestrator::ResidentObservation,
     },
     CheckedRuntime {
         project: String,
@@ -1843,6 +1844,7 @@ impl Store {
                 agent,
                 status,
                 reason,
+                observation,
             } => roles::finish(
                 &mut self.db,
                 &instance,
@@ -1850,6 +1852,7 @@ impl Store {
                 &agent,
                 &status,
                 reason.as_deref(),
+                observation,
             ),
             WorkCommand::CheckedRuntime {
                 project,

@@ -96,6 +96,32 @@ fn team_staffing_feedback_actions_are_scoped_and_never_count_as_people() {
 }
 
 #[test]
+fn overview_run_details_distinguish_effort_status_from_reported_values() {
+    let mut app = app();
+    app.work = panel("runs");
+    for (status, reported, expected) in [
+        ("verified", Some("high"), tr("verified", "已核实")),
+        ("mismatch", Some("low"), tr("mismatch", "不符")),
+        ("rejected", None, tr("rejected", "已拒绝")),
+        ("unverified", None, tr("unverified", "未核实")),
+        ("verified", None, tr("unverified", "未核实")),
+        ("", Some("high"), tr("unverified", "未核实")),
+    ] {
+        let mut run = json!({"kind":"run","id":"test-run","owner":"44","harness":"codex",
+            "requested":"bench","effort":"high","sent_effort":"high",
+            "reported":"bench","reported_effort":reported});
+        if !status.is_empty() {
+            run["effort_status"] = json!(status);
+        }
+        app.work.snapshot["items"] = json!([run]);
+        app.reset();
+        let detail = &app.rows[0].detail;
+        assert!(detail.contains("bench / high") && detail.contains(tr("Sent effort", "传递强度")));
+        assert!(detail.ends_with(&format!(" · {expected}")), "{detail}");
+    }
+}
+
+#[test]
 fn overview_returns_to_filter_scroll_and_stable_key_even_after_reordering() {
     let mut app = app();
     key(&mut app, KeyCode::Down);

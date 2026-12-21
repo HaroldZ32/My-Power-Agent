@@ -118,10 +118,12 @@ async fn resident_effort_failure_records_the_current_launch_without_a_prompt() {
     let mut request = json!({"action":"resident.preview","project":"team","expected_instance":before["instance"],
         "version":before["version"],"changes":[{"agent":"91","harness":"codex","model":"bench","effort":"high"}]});
     let preview = c.models(request.clone()).await.unwrap();
+    assert!(preview["effects"][0].get("observation").is_none());
+    let review = request.clone();
     request["action"] = json!("resident.apply");
     request["preview"] = preview["preview"].clone();
     request["request_id"] = json!("resident-mismatch");
-    let receipt = c.models(request).await.unwrap();
+    let receipt = c.models(request.clone()).await.unwrap();
     assert_eq!(receipt["effects"][0]["result"], "degraded", "{receipt}");
     let state = c.models(list.clone()).await.unwrap();
     let obs = &state["runtime_observations"]["91"];
@@ -130,6 +132,7 @@ async fn resident_effort_failure_records_the_current_launch_without_a_prompt() {
     assert_eq!(obs["requested_effort"], "high");
     assert_eq!(obs["sent_effort"], "high");
     assert_eq!(obs["effort"], "low");
+    assert_eq!(receipt["effects"][0]["observation"], *obs);
     let bin = p.ws.root.join("stub-bin");
     fs::write(bin.join("reject"), "").unwrap();
     assert!(c.restart_orchestrator_agent("91").await.is_err());
@@ -142,15 +145,33 @@ async fn resident_effort_failure_records_the_current_launch_without_a_prompt() {
     assert_eq!(fs::read_to_string(bin.join("prompts")).unwrap(), "prompt\n");
     fs::remove_file(bin.join("mismatch")).unwrap();
     fs::remove_file(bin.join("reject")).unwrap();
-    c.restart_orchestrator_agent("91").await.unwrap();
-    let recovered = c.models(list).await.unwrap();
+    let mut retry = review;
+    retry["version"] = rejected["version"].clone();
+    let preview = c.models(retry.clone()).await.unwrap();
+    assert!(preview["effects"][0].get("observation").is_none());
+    retry["action"] = json!("resident.apply");
+    retry["preview"] = preview["preview"].clone();
+    retry["request_id"] = json!("resident-recover");
+    let success = c.models(retry.clone()).await.unwrap();
+    assert_eq!(success["effects"][0]["result"], "started", "{success}");
+    let recovered = c.models(list.clone()).await.unwrap();
     let current = &recovered["runtime_observations"]["91"];
     assert_eq!(current["effort_status"], "verified");
     assert_eq!(current["sent_effort"], "high");
     assert_eq!(current["effort"], "high");
+    assert_eq!(success["effects"][0]["observation"], *current);
+    c.restart_orchestrator_agent("91").await.unwrap();
+    let restarted = c.models(list).await.unwrap();
+    let latest = &restarted["runtime_observations"]["91"];
+    assert_eq!(latest["effort_status"], "verified");
+    assert_eq!(latest["sent_effort"], "high");
+    assert_eq!(latest["effort"], "high");
+    assert_ne!(latest["run"], current["run"]);
+    assert_eq!(c.models(request).await.unwrap(), receipt);
+    assert_eq!(c.models(retry).await.unwrap(), success);
     assert_eq!(
         fs::read_to_string(bin.join("prompts")).unwrap(),
-        "prompt\nprompt\n"
+        "prompt\nprompt\nprompt\n"
     );
 }
 
