@@ -124,6 +124,24 @@ fn runtime(a: &Value) -> String {
     if let Some(sub) = a["sub_model"].as_str() {
         lines.push(format!("{}  {sub}", tr("Sub-model", "子模型")));
     }
+    if let Some(level) = a["sub_effort"].as_str() {
+        lines.push(format!(
+            "{}  {level}",
+            tr("Sub-model effort", "子模型推理强度")
+        ));
+    }
+    for group in items(&a["groups"]) {
+        let label = if group["contact"] == true {
+            tr("Group contact", "小组联络人")
+        } else {
+            tr("Group", "小组")
+        };
+        lines.push(format!(
+            "{label}  {} · {}",
+            text(&group["name"]),
+            text(&group["group_id"])
+        ));
+    }
     if a["pending"].is_object() {
         lines.push(format!(
             "{}  {} · {}\n{}  {}",
@@ -304,6 +322,9 @@ fn run_row(r: &Value) -> Row {
 
 impl Panel {
     pub(super) fn rows(&self) -> Vec<Row> {
+        if let Some(groups) = &self.groups {
+            return groups.rows();
+        }
         let data = &self.data;
         if let Some(editor) = &self.editor {
             let value = format!(

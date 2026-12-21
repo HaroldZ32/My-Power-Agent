@@ -1,4 +1,5 @@
 """G1–G4. Two projects, duplicate group names, reviewed local edits and restart."""
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import tempfile
 
@@ -46,11 +47,29 @@ def exercise(lab):
         assert "work.groups.v1" in lab.api("secretary", action="status")["capabilities"]
         roster = {r["agent_id"]: member(r) for r in base["roster"]}
         create = dict(kind="create", name="Review", members=[roster["6412"]], contact="6412")
-        stale = review(create)
-        one = apply(create)
-        lab.request("secretary", stale, code=409)
-        two = apply(create)
-        assert one != two
+        # Distinct confirmations at one group version must produce one winner.
+        candidates = [review(create), review(create)]
+
+        def submit(payload):
+            try:
+                return lab.api("secretary", **payload)
+            except AssertionError as error:
+                fields, = error.args
+                assert fields[2:4] == (409, "stale_group_version"), fields
+                return None
+
+        with ThreadPoolExecutor(max_workers=2) as workers:
+            outcomes = list(workers.map(submit, candidates))
+            assert outcomes.count(None) == 1
+            stale = candidates[outcomes.index(None)]
+            one = next(r["group_id"] for r in outcomes if r)
+            lab.request("secretary", stale, code=409)
+            # Duplicate delivery of a single approved request is idempotent.
+            same = review(create)
+            replay = list(workers.map(submit, [same, same]))
+            assert replay[0] == replay[1] and replay[0]
+            two = replay[0]["group_id"]
+        assert one != two and len(groups()["groups"]) == 2
         apply(dict(kind="assign", group_id=one, order_id=root["id"], collaborators=[two]))
         apply(dict(kind="members", group_id=one, members=[roster["6411"]], contact="6411"))
         detail = dict(action="groups.detail", group_id=one, **scope)
@@ -64,6 +83,35 @@ def exercise(lab):
         lab.request("secretary", stale, token=(lab.root / "state" / "admin.token").read_text().strip(), code=400)
         assert lab.api("secretary", action="groups.list", project="b", instance=before[1]["instance"])["groups"] == []
 
+        # Follow the server-owned IDs from project → group → member, return
+        # to the original row, then follow an order back to its primary group.
+        projects = lab.api("secretary", action="work.overview", view="projects")["items"]
+        p_index = next(i for i, p in enumerate(projects) if p["instance"] == scope["instance"])
+        g_index = next(i for i, g in enumerate(groups()["groups"]) if g["group_id"] == one)
+        heading = "Review · " + one[:8] + " · a"
+        with Terminal(lab).open("en", 112, 32) as tty:
+            tty.paste("preserved draft")
+            tty.wait("preserved draft")
+            tty.keys("Tab")
+            tty.wait("Projects  1/2")
+            tty.keys("Home", *(["Down"] * p_index), "Enter")
+            tty.wait("Overview  ")
+            tty.keys("g")
+            tty.wait("Project groups · a")
+            tty.keys("Home", *(["Down"] * g_index), "Enter")
+            tty.wait(heading)
+            tty.keys("Down", "Enter")
+            tty.wait("#6411 · a")
+            tty.keys("Escape")
+            tty.wait(heading)
+            tty.keys("Down", "Enter")
+            tty.wait("Task details")
+            tty.keys("g")
+            tty.wait(heading)
+            for label in ("Task details", heading, "Project groups · a", "Overview  ",
+                          "Projects  ", "preserved draft"):
+                tty.keys("Escape")
+                tty.wait(label)
         with Terminal(lab).open("en", 112, 32) as tty:
             tty.paste("preserved draft")
             tty.keys("Tab", "Tab")
@@ -95,7 +143,29 @@ def exercise(lab):
             tty.wait("Review changes")
             tty.keys("y")
             tty.wait("Saved")
-            assert any(g["name"] == "Build team" for g in groups()["groups"])
+            built = next(g for g in groups()["groups"] if g["name"] == "Build team")
+            assert built["contact"] == "6411"
+            tty.keys("m")
+            tty.wait("Select members")
+            tty.keys("Down", "c", "Enter")
+            tty.wait("Review changes")
+            assert built["members"] == 1
+            tty.keys("y")
+            tty.wait("Saved")
+            built = next(g for g in groups()["groups"] if g["name"] == "Build team")
+            assert built["members"] == 2 and built["contact"] == "6412"
+            tty.keys("Down", "t")
+            tty.wait("Move member")
+            tty.keys("Enter")
+            tty.wait("Review changes")
+            tty.keys("Escape")
+            tty.wait("Build team")
+            tty.keys("x")
+            tty.wait("Review changes")
+            tty.keys("Escape")
+            tty.wait("Build team")
+            still = next(g for g in groups()["groups"] if g["name"] == "Build team")
+            assert still == built
         with Terminal(lab).open("zh", 38, 13) as tty:
             tty.keys("Tab", "Tab")
             tty.wait("人员目录")
