@@ -103,6 +103,10 @@ fn reason(v: &Value) -> &str {
             "I could not verify every name. Use /staff to select the exact team.",
             "未能核实全部人选。请用 /staff 逐人选择。",
         ),
+        "pi_effort_conflict" => tr(
+            "The Pi model suffix and effort differ. Choose the base model and one level.",
+            "Pi 模型后缀与强度不一致。请改选不带后缀的型号，再选一个强度。",
+        ),
         "choose_member" => tr("Choose a person by number.", "请按序号选择人选。"),
         "runtime_changed" | "model_unavailable" | "no_compatible_runtime" => tr(
             "No matching configuration. Select another or open /model.",
