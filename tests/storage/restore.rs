@@ -22,6 +22,27 @@ fn target(dir: &Path) -> Fixture {
 }
 
 #[test]
+fn restore_checks_projected_counts_after_upgrading_an_older_mailbox() {
+    use sha2::{Digest, Sha256};
+    let f = Fixture::new();
+    let bundle = f.root.join("bundle");
+    save(&f, &bundle);
+    let mut source = manifest(&bundle);
+    assert_eq!(source["source"]["migration_counts"]["work_groups"], 0);
+    // A valid package digest alone does not establish a successful migration.
+    source["source"]["migration_counts"]["work_groups"] = Value::from(1);
+    let bytes = serde_json::to_vec(&source).unwrap();
+    let digest = hex::encode(Sha256::digest(&bytes));
+    fs::write(bundle.join("manifest.json"), bytes).unwrap();
+    fs::write(bundle.join("SHA256"), &digest).unwrap();
+    assert_eq!(verify(&f, &bundle)["sha256"], digest);
+    refused(
+        &mut restore(&f, &f.root.join("other"), &digest),
+        "restore_count_changed: work_groups",
+    );
+}
+
+#[test]
 fn old_wal_restores_once_under_new_roots_without_running_recovery_or_services() {
     let f = Fixture::new();
     let ws = f.data.join("workspaces/app/agents/801");

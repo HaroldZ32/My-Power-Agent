@@ -166,7 +166,7 @@ impl StorageGuard {
         let manifest = Manifest {
             version: VERSION,
             created_ms: now_ms(),
-            source: serde_json::to_value(&guard.report)?,
+            source: facts.backup_source(&guard.report)?,
             facts,
             entries,
             bytes,

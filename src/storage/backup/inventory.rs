@@ -31,7 +31,53 @@ pub(in crate::storage) fn git_path(path: &str) -> Option<(&str, &str)> {
     None
 }
 
+// These tables also have same-named preflight counts. Before migration the
+// counts describe what the upgrade would create, even when the table is absent.
+const MIGRATION_TABLES: &[&str] = &[
+    "intake_drafts",
+    "intake_receipts",
+    "person_profiles",
+    "person_signatures",
+    "person_receipts",
+    "staffing_delegations",
+    "staffing_decisions",
+    "goal_grants",
+    "staffing_needs",
+    "staffing_steps",
+    "secretary_drafts",
+    "secretary_draft_receipts",
+    "resident_sub_preferences",
+    "work_groups",
+    "work_group_members",
+    "work_group_orders",
+    "work_group_receipts",
+];
+
 impl Facts {
+    pub(in crate::storage) fn backup_source(&self, report: &Report) -> Result<Value> {
+        let mut source = serde_json::to_value(report)?;
+        let Some(tables) = self.records.get("mailbox.sqlite3") else {
+            return Ok(source);
+        };
+        // Older restore tools require every source count to exist by name.
+        // Keep projections separately so the new restore still checks them.
+        let counts = source["counts"]
+            .as_object_mut()
+            .ok_or("backup_missing_counts")?;
+        let mut projected = serde_json::Map::new();
+        for &name in MIGRATION_TABLES {
+            if !tables.contains_key(name) {
+                if let Some(value) = counts.remove(name) {
+                    projected.insert(name.to_owned(), value);
+                }
+            }
+        }
+        if !projected.is_empty() {
+            source["migration_counts"] = Value::Object(projected);
+        }
+        Ok(source)
+    }
+
     pub(in crate::storage) fn check_refs(&self, entries: &[Entry]) -> Result<()> {
         let files: BTreeSet<_> = entries
             .iter()
@@ -311,23 +357,6 @@ pub(in crate::storage) fn collect(report: &Report, roots: &Roots) -> Result<Fact
                     "role_preferences",
                     "role_receipts",
                     "role_observations",
-                    "intake_drafts",
-                    "intake_receipts",
-                    "person_profiles",
-                    "person_signatures",
-                    "person_receipts",
-                    "staffing_delegations",
-                    "staffing_decisions",
-                    "goal_grants",
-                    "staffing_needs",
-                    "staffing_steps",
-                    "secretary_drafts",
-                    "secretary_draft_receipts",
-                    "resident_sub_preferences",
-                    "work_groups",
-                    "work_group_members",
-                    "work_group_orders",
-                    "work_group_receipts",
                     "meeting_policy",
                     "requirement_meetings",
                     "meeting_runs",
@@ -366,7 +395,8 @@ pub(in crate::storage) fn collect(report: &Report, roots: &Roots) -> Result<Fact
                 return Err(format!("backup_database_integrity: {key}").into());
             }
             let mut counts = BTreeMap::new();
-            for &table in tables {
+            let extra = if database.kind == Kind::Mailbox { MIGRATION_TABLES } else { &[] };
+            for &table in tables.iter().chain(extra) {
                 if has_table(db, table)? {
                     counts.insert(
                         table.to_owned(),
