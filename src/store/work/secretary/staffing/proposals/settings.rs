@@ -75,9 +75,7 @@ pub(super) fn resolve(
         return conflict("effort_current_unknown");
     }
     let h = field(target, "harness")?;
-    let Some(selection) = target["model"].as_str() else {
-        return conflict("effort_unverified");
-    };
+    let selection = target["model"].as_str();
     let query = json!({"action":"discover","harness":h,"source_ref":target["source_ref"],
         "role":role,"scene":"work","selection":selection,"project":d["project"],"instance":d["instance"]});
     let Some(probe) = rows(&r["probes"]).iter().find(|v| v["query"] == query) else {
@@ -87,6 +85,16 @@ pub(super) fn resolve(
         return conflict("effort_unverified");
     };
     let row = &probe["row"];
+    if row.is_null() || selection.is_none() {
+        d["choices"] = json!(rows(&probe["alternatives"])
+            .iter()
+            .filter(|v| v.is_string())
+            .map(|id| json!({"discovered":true,"name":id,
+                "runtime":{"harness":h,"source_ref":target["source_ref"],"model":id}}))
+            .collect::<Vec<_>>());
+        return conflict("model_unavailable");
+    }
+    let selection = selection.unwrap();
     if (row["selection"] != selection && row["legacy_selection"] != selection)
         || row["source_ref"] != target["source_ref"]
         || row["harness"] != h
@@ -99,6 +107,7 @@ pub(super) fn resolve(
     if prior["effort"].is_null() && old["model"] == row["legacy_selection"] {
         prior["effort"] = row["legacy_level"].clone();
     }
+    d["available_levels"] = cap["levels"].clone();
     let level = match desired {
         Some(want) => next_level(cap, &prior, want)?,
         None => Value::Null,
@@ -175,6 +184,7 @@ pub(super) fn profile_review(db: &Connection, d: &mut Value) -> Result<()> {
             d["binding"],
             d["evidence"],
             d["policy_version"],
+            d["need"],
             d["version"]
         ])
         .to_string()
@@ -215,10 +225,11 @@ pub(super) fn login(
             unavailable = true;
             continue;
         }
-        let model = intent
-            .model
-            .as_deref()
-            .or_else(|| current.and_then(|v| v["model"].as_str()));
+        let model = intent.model.as_deref().or_else(|| {
+            current
+                .filter(|v| v["harness"] == entry["harness"])
+                .and_then(|v| v["model"].as_str())
+        });
         logins.push(json!({"login":true,"name":entry["alias"],
             "runtime":{"harness":entry["harness"],"model":model,"source_ref":binding}}));
     }

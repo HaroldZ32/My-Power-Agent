@@ -17,6 +17,7 @@ pub(crate) struct Intent {
     pub source: Option<String>,
     pub change: bool,
     pub all_members: bool,
+    pub shortage: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -80,9 +81,16 @@ fn count(s: &str) -> Option<usize> {
         "member",
         "engineers",
         "engineer",
+        "teammates",
+        "teammate",
     ] {
         if let Some((prefix, _)) = s.split_once(marker) {
-            if let Some(n) = prefix.split_whitespace().next_back().and_then(number) {
+            if let Some(n) = prefix
+                .split_whitespace()
+                .rev()
+                .find(|word| !matches!(*word, "codex" | "pi" | "dsh" | "agy"))
+                .and_then(number)
+            {
                 return Some(n);
             }
         }
@@ -161,37 +169,39 @@ pub(crate) fn parse(raw: &str, active: bool) -> Turn {
         .trim_end();
     let lower = raw.to_ascii_lowercase();
     let s = lower.as_str();
-    let people = any(
-        s,
-        &[
-            "成员",
-            "加入团队",
-            "工程师",
-            "人选",
-            "增员",
-            "加人",
-            "组队",
-            "负责人",
-            "补人",
-            "队员",
-            "空闲",
-            "谁有空",
-            "谁能接",
-            "人手",
-            "同事",
-            "agent",
-            "member",
-            "engineer",
-            "hire",
-            "teammate",
-            "staff",
-        ],
-    );
+    let shortage = any(s, &["缺员申请", "补员申请", "缺员请求", "staffing request"]);
+    let people = shortage
+        || any(
+            s,
+            &[
+                "成员",
+                "加入团队",
+                "工程师",
+                "人选",
+                "增员",
+                "加人",
+                "组队",
+                "负责人",
+                "补人",
+                "队员",
+                "空闲",
+                "谁有空",
+                "谁能接",
+                "人手",
+                "同事",
+                "agent",
+                "member",
+                "engineer",
+                "hire",
+                "teammate",
+                "staff",
+            ],
+        );
     let add = any(
         s,
         &[
             "加", "再来", "再招", "增", "来个", "来一", "安排", "补", "招", "新建", "创建", "组建",
-            "找", "拉", "配个", "create ", "add ", "hire ", "recruit ", "bring ", "new ",
+            "找", "拉", "配个", "fill ", "create ", "add ", "hire ", "recruit ", "bring ", "new ",
         ],
     );
     let host = harness(s);
@@ -413,7 +423,13 @@ pub(crate) fn parse(raw: &str, active: bool) -> Turn {
         ],
     );
     let mut model = after(raw, s, &["模型", "model "]);
-    if model.is_none() && active && host.is_none() && !s.contains("强度") && !s.contains("人选")
+    let mut n = count(s);
+    if model.is_none()
+        && active
+        && host.is_none()
+        && n.is_none()
+        && !s.contains("强度")
+        && !s.contains("人选")
     {
         model = after(raw, s, &["换成", "改成", "改为"]);
     }
@@ -467,7 +483,6 @@ pub(crate) fn parse(raw: &str, active: bool) -> Turn {
             "keep ",
         ],
     );
-    let mut n = count(s);
     if n.is_none() && add && !active {
         n = Some(
             if leader && !any(s, &["成员", "工程师", "agent", "member", "engineer"]) {
@@ -493,6 +508,7 @@ pub(crate) fn parse(raw: &str, active: bool) -> Turn {
         }),
         change: configure,
         all_members,
+        shortage,
     })
 }
 
@@ -504,6 +520,20 @@ pub fn handles(raw: &str, active: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn counts_survive_harness_qualifiers_and_order_changes() {
+        for raw in [
+            "add two Codex agents",
+            "Bring two teammates aboard",
+            "add 2 Pi engineers",
+        ] {
+            let Turn::Edit(value) = parse(raw, false) else {
+                panic!("{raw}")
+            };
+            assert_eq!(value.count, Some(2), "{raw}");
+        }
+    }
 
     #[test]
     fn effort_changes_preserve_the_login_without_naming_a_new_source() {

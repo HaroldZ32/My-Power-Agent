@@ -43,7 +43,14 @@ fn choose_runtime(
         .harness
         .as_deref()
         .or_else(|| current.and_then(|v| v["harness"].as_str()));
-    let specified = if intent.source.is_some() || d["pinned_source"].is_object() {
+    // A directory of saved profiles need not cover every imported login.
+    // A native model ID alone must not pick a private account by accident.
+    let lookup_login = r["probes"].is_array()
+        && intent.model.is_some()
+        && harness.is_some()
+        && !d["frozen"].is_object()
+        && current.is_none_or(|old| old["harness"].as_str() != harness);
+    let specified = if intent.source.is_some() || d["pinned_source"].is_object() || lookup_login {
         settings::login(d, r, intent, harness, current)?
     } else {
         None
@@ -72,10 +79,7 @@ fn choose_runtime(
         .copied()
         .filter(|v| {
             let runtime = &v["runtime"];
-            intent
-                .model
-                .as_ref()
-                .is_none_or(|m| runtime["model"] == *m || v["name"] == *m)
+            intent.model.as_ref().is_none_or(|m| runtime["model"] == *m)
         })
         .collect();
     if d["frozen"].is_object() {
@@ -101,6 +105,16 @@ fn choose_runtime(
         let rt = settings::resolve(d, r, role, old, intent, options, current)?;
         d["runtime"] = rt.clone();
         return Ok(rt);
+    }
+    if intent.model.is_none() {
+        if let Some(base) = specified
+            .as_ref()
+            .filter(|v| v["model"].is_string() || hits.is_empty())
+        {
+            let rt = settings::resolve(d, r, role, base, intent, options, current)?;
+            d["runtime"] = rt.clone();
+            return Ok(rt);
+        }
     }
     if let Some(model) = intent
         .model
@@ -162,7 +176,6 @@ fn choose_runtime(
         .or_else(|| hits.iter().find(|v| v[role] == "project_default").copied())
         .or_else(|| hits.iter().find(|v| v[role] == "global_default").copied())
         .unwrap_or(hits[0]);
-    d["basis"] = json!({"default":selected[role],"verified_submissions":selected["verified_submissions"],"profile":selected["name"]});
     let mut runtime = selected["runtime"].clone();
     if intent.effort.is_some()
         || current.is_some_and(|old| {
@@ -178,6 +191,12 @@ fn choose_runtime(
         })
     {
         runtime = settings::resolve(d, r, role, &runtime, intent, options, current)?;
+    }
+    if let Some(actual) = options
+        .iter()
+        .find(|v| v["runtime"] == runtime && v["issue"].is_null())
+    {
+        d["basis"] = json!({"default":actual[role],"verified_submissions":actual["verified_submissions"],"profile":actual["name"]});
     }
     d["runtime"] = runtime.clone();
     Ok(runtime)
@@ -278,6 +297,7 @@ impl Review<'_> {
         intent: &Intent,
         pool: &'a [Value],
         n: usize,
+        refresh: bool,
     ) -> Result<Vec<&'a Value>> {
         let mut selected = vec![];
         for old in rows(&d["binding"]) {
@@ -285,11 +305,7 @@ impl Review<'_> {
                 .iter()
                 .find(|v| v["identity"] == old["identity"] && v["id"] == old["id"])
                 .ok_or_else(|| Error::Conflict("candidate_changed".into()))?;
-            if old["review"].is_object()
-                && row["review"] != old["review"]
-                && d["last"] != "刷新"
-                && d["last"] != "refresh"
-            {
+            if old["review"].is_object() && row["review"] != old["review"] && !refresh {
                 return conflict("candidate_changed");
             }
             selected.push(row);
@@ -324,6 +340,19 @@ impl Review<'_> {
             }
             selected.extend(candidates.into_iter().take(n));
         }
+        if intent.all_members
+            && (selected.iter().any(|row| row["role"] != "member")
+                || selected.len() != pool.iter().filter(|row| row["role"] == "member").count())
+        {
+            return conflict("candidate_changed");
+        }
+        if d["created"].is_object()
+            && (selected.len() != 1
+                || selected[0]["id"] != d["created"]["id"]
+                || selected[0]["identity"] != d["created"]["identity"])
+        {
+            return conflict("identity_already_created");
+        }
         if selected.is_empty() || (!intent.all_members && selected.len() != n) {
             d["choices"] = json!(pool.iter().take(32).map(candidate_key).collect::<Vec<_>>());
             return conflict("insufficient_people");
@@ -334,21 +363,63 @@ impl Review<'_> {
             .collect::<Vec<_>>());
         d["selected"] = json!(selected
             .iter()
-            .map(|row| candidate(row))
+            .map(|row| {
+                // Both the roster and the ranked list already use candidate().
+                let mut item = candidate(row);
+                item["name"] = row["name"].clone();
+                item
+            })
             .collect::<Vec<_>>());
         Ok(selected)
     }
 
-    pub(super) fn prepare(&self, b: &Board, r: &Value, d: &mut Value) -> Result<()> {
-        match self.prepare_step(b, r, d) {
+    pub(super) fn prepare(&self, b: &Board, r: &Value, d: &mut Value, refresh: bool) -> Result<()> {
+        match self.prepare_step(b, r, d, refresh) {
             Err(_) if d["_profile"].is_object() => settings::profile_review(self.tx, d),
             other => other,
         }
     }
 
-    fn prepare_step(&self, b: &Board, r: &Value, d: &mut Value) -> Result<()> {
+    fn prepare_step(&self, b: &Board, r: &Value, d: &mut Value, refresh: bool) -> Result<()> {
         let intent: Intent = decode(d["intent"].to_string())?;
         let mut request = json!({"kind":"recommend","members":1});
+        // Ordinary team additions never settle a request. An explicit link
+        // is pinned to one version in this project, including across steps.
+        if intent.shortage {
+            if intent.change {
+                return invalid("conflicting_request");
+            }
+            let needs = shortages::list(self.tx, self.uid)?;
+            let need = if d["pinned_need"].is_object() {
+                let pin = &d["pinned_need"];
+                let current = shortages::review(self.tx, b, self.uid, field(pin, "id")?)?;
+                if current["version"] != pin["version"] && !refresh {
+                    return conflict("stale_staffing_need");
+                }
+                current
+            } else if needs.len() == 1 {
+                needs[0].clone()
+            } else {
+                d["choices"] = json!(needs
+                    .iter()
+                    .take(32)
+                    .map(|n| json!({"need":n}))
+                    .collect::<Vec<_>>());
+                return conflict(if needs.is_empty() {
+                    "no_staffing_need"
+                } else {
+                    "choose_staffing_need"
+                });
+            };
+            if intent.count.unwrap_or(1) > need["remaining"].as_u64().unwrap_or(0) as usize {
+                return invalid("too_many_staffing_additions");
+            }
+            request = json!({"kind":"recommend","need_id":need["id"]});
+            d["pinned_need"] = json!({"id":need["id"],"version":need["version"]});
+            d["need"] = need;
+        } else if !intent.change {
+            d["other_needs"] = json!(shortages::list(self.tx, self.uid)?.len());
+        }
         if let Some(h) = &intent.harness {
             request["harness"] = json!(h);
         }
@@ -368,10 +439,15 @@ impl Review<'_> {
                 &intent,
                 &team,
                 if intent.all_members { team.len() } else { 1 },
+                refresh,
             )?;
             let mut changes = vec![];
             for row in selected {
-                let old = &row["runtime"];
+                let pending = row["id"]
+                    .as_str()
+                    .and_then(|id| b.pending_runtimes.get(id))
+                    .map(|setting| json!(setting));
+                let old = pending.as_ref().unwrap_or(&row["runtime"]);
                 if intent.harness.is_some()
                     && intent.source.is_none()
                     && !d["pinned_source"].is_object()
@@ -439,7 +515,7 @@ impl Review<'_> {
                 json!({"kind":"person","agent":id,"name":name})
             } else {
                 let pool = rows(&report["people"]);
-                let selected = self.people(d, &intent, pool, count)?;
+                let selected = self.people(d, &intent, pool, count, refresh)?;
                 let mut add = vec![];
                 let mut team = json!({"kind":"team"});
                 for (i, row) in selected.into_iter().enumerate() {
@@ -459,6 +535,9 @@ impl Review<'_> {
                         r,
                     )?;
                     add.push(config(&rt, &row["id"], false));
+                }
+                if intent.shortage {
+                    team["need_id"] = d["need"]["id"].clone();
                 }
                 team["add"] = json!(add);
                 team
@@ -481,7 +560,8 @@ impl Review<'_> {
                 d["runtime"],
                 d["evidence"],
                 d["policy_version"],
-                d["goal_execution"]
+                d["goal_execution"],
+                d["need"]
             ])
             .to_string()
         ));

@@ -4,6 +4,7 @@
 //! and their draft receipts share the original staffing transaction.
 use super::*;
 use crate::secretary::proposal::{self, Intent, Turn};
+mod differences;
 mod interpret;
 mod resolve;
 mod settings;
@@ -45,7 +46,14 @@ fn load(tx: &Connection, uid: &str) -> Result<Value> {
 fn public(d: &Value) -> Value {
     let mut reply = d.clone();
     if let Some(o) = reply.as_object_mut() {
-        for key in ["undo", "operation", "binding", "frozen", "pinned_source"] {
+        for key in [
+            "undo",
+            "operation",
+            "binding",
+            "frozen",
+            "pinned_source",
+            "pinned_need",
+        ] {
             o.remove(key);
         }
     }
@@ -103,7 +111,7 @@ fn record_reply(tx: &Transaction<'_>, uid: &str, input: &Value, reply: &Value) -
 }
 
 fn snapshot(d: &Value) -> Value {
-    json!({"intent":d["intent"],"binding":d["binding"],"frozen":d["frozen"],"pinned_source":d["pinned_source"],"original":d["original"]})
+    json!({"intent":d["intent"],"binding":d["binding"],"frozen":d["frozen"],"pinned_source":d["pinned_source"],"pinned_need":d["pinned_need"],"original":d["original"]})
 }
 
 fn active(d: &Value) -> bool {
@@ -136,6 +144,9 @@ fn merge(d: &mut Value, mut next: Intent) -> Result<()> {
         current.all_members = false;
     }
     if next.count.is_some() && next.count != current.count {
+        if d["created"].is_object() {
+            return conflict("identity_already_created");
+        }
         d["binding"] = Value::Null;
     }
     if next.harness.is_some() && next.harness != current.harness {
@@ -151,6 +162,7 @@ fn merge(d: &mut Value, mut next: Intent) -> Result<()> {
     }
     current.count = next.count.or(current.count);
     current.create |= next.create;
+    current.shortage |= next.shortage;
     current.leader |= next.leader;
     current.change |= next.change;
     current.name = next.name.take().or(current.name);
@@ -168,7 +180,14 @@ fn advance_edit(d: &mut Value, turn: Turn) -> Result<()> {
         let old = history
             .pop()
             .ok_or_else(|| Error::Conflict("no_previous_edit".into()))?;
-        for k in ["intent", "binding", "frozen", "pinned_source", "original"] {
+        for k in [
+            "intent",
+            "binding",
+            "frozen",
+            "pinned_source",
+            "pinned_need",
+            "original",
+        ] {
             d[k] = old[k].clone();
         }
     } else {
@@ -189,10 +208,36 @@ fn advance_edit(d: &mut Value, turn: Turn) -> Result<()> {
                     .and_then(|i| rows(&d["choices"]).get(i))
                     .ok_or_else(|| Error::Conflict("choose_current_candidate".into()))?
                     .clone();
-                if choice["identity"].is_string() {
+                if choice["need"].is_object() && d["intent"]["shortage"] == true {
+                    d["pinned_need"] = choice["need"].clone();
+                } else if choice["identity"].is_string() {
+                    if d["created"].is_object() {
+                        return conflict("identity_already_created");
+                    }
                     d["binding"] = json!([choice]);
                     d["intent"]["name"] = Value::Null;
                     d["intent"]["all_members"] = json!(false);
+                } else if d["intent"]["all_members"] == true
+                    && d["intent"]["source"].is_null()
+                    && d["pinned_source"].is_null()
+                    && choice["login"] != true
+                    && choice["runtime"]["model"].is_string()
+                {
+                    // Alternatives are scoped to the member whose lookup
+                    // failed. Recheck this model on every original login.
+                    d["intent"]["model"] = choice["runtime"]["model"].clone();
+                    d["frozen"] = Value::Null;
+                } else if choice["discovered"] == true {
+                    let runtime = &choice["runtime"];
+                    d["intent"]["harness"] = runtime["harness"].clone();
+                    d["intent"]["model"] = runtime["model"].clone();
+                    d["intent"]["source"] = Value::Null;
+                    d["pinned_source"] = runtime["source_ref"].clone();
+                    d["frozen"] = if runtime["source_ref"].is_object() {
+                        Value::Null
+                    } else {
+                        runtime.clone()
+                    };
                 } else if choice["login"] == true {
                     d["pinned_source"] = choice["runtime"]["source_ref"].clone();
                     d["frozen"] = Value::Null;
@@ -226,8 +271,11 @@ fn invalidate(d: &mut Value) {
         "selected",
         "runtime",
         "may_start",
+        "need",
+        "other_needs",
         "changes",
         "evidence",
+        "available_levels",
         "basis",
         "_discover",
         "_profile",
@@ -348,14 +396,18 @@ pub(super) fn handle(tx: &Transaction<'_>, service: &Service, r: &Value) -> Resu
     let cached:Option<(String,String)>=tx.query_row(
         "SELECT digest,body FROM secretary_draft_receipts WHERE uid=? AND owner='0' AND request_id=?",
         params![uid,key],|row|Ok((row.get(0)?,row.get(1)?))).optional()?;
-    if step == "recover_interpretation" {
+    if step == "recover_interpretation" || step == "interrupt" && cached.is_none() {
         if let Some((_, body)) = cached {
             return Ok(ControlOutcome::plain(decode(body)?));
         }
         // Atomically retire a missing key. A delayed original request
         // cannot reserve it after the client has obtained fresh consent.
-        let retired =
-            json!({"kind":"interpret","status":"unreserved","instance":uid,"request_id":key});
+        let status = if step == "interrupt" {
+            "interrupted"
+        } else {
+            "unreserved"
+        };
+        let retired = json!({"kind":"interpret","status":status,"instance":uid,"request_id":key});
         record_reply(tx, &uid, input, &retired)?;
         return Ok(ControlOutcome::plain(retired));
     }
@@ -410,7 +462,7 @@ pub(super) fn handle(tx: &Transaction<'_>, service: &Service, r: &Value) -> Resu
         let mut fresh = d.clone();
         invalidate(&mut fresh);
         fresh["version"] = json!(board.version);
-        if let Err(e) = review.prepare(&board, r, &mut fresh) {
+        if let Err(e) = review.prepare(&board, r, &mut fresh, false) {
             if fresh["_discover"].is_object() {
                 return Ok(ControlOutcome::plain(
                     json!({"_discover":fresh["_discover"]}),
@@ -457,6 +509,7 @@ pub(super) fn handle(tx: &Transaction<'_>, service: &Service, r: &Value) -> Resu
         invalidate(&mut d);
         d["status"] = json!("cancelled");
     } else {
+        let previous = (continuing && turn == Turn::Refresh).then(|| d.clone());
         advance_edit(&mut d, turn)?;
         invalidate(&mut d);
         d["status"] = json!("choose");
@@ -464,7 +517,7 @@ pub(super) fn handle(tx: &Transaction<'_>, service: &Service, r: &Value) -> Resu
         d["policy_version"] = json!(service.version);
         if p.status != "active" || !p.members.is_empty() {
             d["reason"] = json!("staffing_requires_active_on_demand_project");
-        } else if let Err(e) = review.prepare(&b, r, &mut d) {
+        } else if let Err(e) = review.prepare(&b, r, &mut d, previous.is_some()) {
             if d["_discover"].is_object() {
                 return Ok(ControlOutcome::plain(json!({"_discover":d["_discover"]})));
             }
@@ -472,6 +525,9 @@ pub(super) fn handle(tx: &Transaction<'_>, service: &Service, r: &Value) -> Resu
                 return Err(e);
             }
             d["reason"] = json!(e.code());
+        }
+        if let Some(old) = previous {
+            review.explain_changes(&old, &mut d);
         }
     }
     Ok(ControlOutcome::plain(save(tx, &uid, &d, input)?))

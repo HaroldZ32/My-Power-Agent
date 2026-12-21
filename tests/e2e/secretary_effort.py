@@ -61,6 +61,10 @@ def exercise(lab):
             assert edit("取消", higher)["status"] == "cancelled"
             assert lab.board()["seats"] == mid["seats"]
             add = edit("再加一名工程成员，用 Pi，模型选 fixture/bench，强度 medium")
+            assert add["reason"] == "choose_source" and len(add["choices"]) == 2
+            pick = next(i for i, item in enumerate(add["choices"], 1)
+                        if item["runtime"]["source_ref"] == ref)
+            add = edit(f"第{pick}个，强度照旧", add)
             assert add["preview"]["kind"] == "team"
             approve(add)
             after = lab.board()
@@ -77,7 +81,29 @@ def exercise(lab):
             assert lab.board()["seats"]["8532"] == mid["seats"]["8532"]
             assert edit("@8532 的强度调低一档")["preview"]["runtime"]["effort"] == "low"
             edit("取消", call("current"))
+            # A missing model must offer real alternatives on this login.
+            missing = edit("@8532 的模型改为 fixture/absent，账号照旧")
+            assert missing["status"] == "choose" and missing["reason"] == "model_unavailable"
+            options = missing.get("choices", [])
+            assert options and all(item["runtime"]["source_ref"] == ref for item in options), options
+            assert [v["runtime"]["model"] for v in options] == ["fixture/bench"]
+            chosen = edit("第一个，强度照旧", missing)
+            assert chosen["preview"]["effects"][0]["new"] == mid["seats"]["8532"], chosen.get("reason")
+            edit("取消", chosen)
             other = lab.account(stack, "second", "8532", "pi")
+            # Login changes cannot silently choose a different model just
+            # because this login has no profile for the existing model.
+            second = edit("@8532 的强度改为 high，来源 second")
+            assert second["status"] == "choose" and second["reason"] == "effort_unverified", second.get("reason")
+            edit("取消", second)
+            lab.spawn("8535")
+            query = edit("给这个工程加一名用 Pi 的工程成员，模型选 fixture/bench，强度 medium")
+            assert query["reason"] == "choose_source" and len(query["choices"]) == 3
+            pick = next(i for i, item in enumerate(query["choices"], 1)
+                        if item["runtime"]["source_ref"] == ref)
+            resolved = edit(f"第{pick}个，强度照旧", query)
+            assert resolved["preview"]["team"][-1]["runtime"] == mid["seats"]["8532"]
+            edit("取消", resolved)
             lab.api("models", action="create", profile_id="work", name="different",
                     harness="pi", model="fixture/bench", source_ref=lab.refs["second"],
                     version=lab.api("models", action="list")["version"], request_id=nonce())
@@ -96,6 +122,20 @@ def exercise(lab):
             assert invalid["status"] == "choose" and invalid["reason"] == "effort_unavailable"
             cancelled = edit("取消", invalid)
             assert cancelled["status"] == "cancelled"
+            # Selecting a replacement model for a member batch must not
+            # spread the first member's private login to the others.
+            lab.batch([dict(agent="8533", profile_id="work", revision=1)])
+            mixed = lab.board()["seats"]
+            assert mixed["8533"]["source_ref"] == lab.refs["second"]
+            batch = edit("所有成员的模型改为 fixture/absent，账号照旧")
+            assert batch["reason"] == "model_unavailable"
+            choice = edit("第一个，强度照旧", batch)
+            assert choice["status"] == "review" and choice["preview"]["kind"] == "runtime", choice.get("reason")
+            effects = choice["preview"]["effects"]
+            assert {r["agent"] for r in effects} == {"8532", "8533", "8534"}
+            assert all(r["new"]["source_ref"] == mixed[r["agent"]]["source_ref"] for r in effects)
+            edit("取消", choice)
+            assert mixed == lab.board()["seats"]
             assert other.calls == 0 and lab.board()["seats"]["8532"] == mid["seats"]["8532"]
             assert api.calls == 0 and api.secret not in json.dumps(call("current"))
         print("Scoped SDK levels, separate binding, restart, relative change, cancellation and reuse OK")
