@@ -500,11 +500,19 @@ impl App {
             Tab::Conversation => tr("Activity", "对话记录"),
             Tab::Settings => tr("Preferences", "配置项"),
         };
-        let heading = format!(
-            "{label}  {}/{}",
-            (self.selected + 1).min(self.rows.len()),
-            self.rows.len()
-        );
+        let count = if self.tab == Tab::Work {
+            self.work_count()
+        } else {
+            None
+        }
+        .unwrap_or_else(|| {
+            format!(
+                "{}/{}",
+                (self.selected + 1).min(self.rows.len()),
+                self.rows.len()
+            )
+        });
+        let heading = format!("{label}  {count}");
         let entries = self.rows.iter().map(|row| {
             let mut lines = vec![Line::from(row.title.replace(['\r', '\n'], " ")).bold()];
             if compact && modern && row.id.starts_with("message:") {

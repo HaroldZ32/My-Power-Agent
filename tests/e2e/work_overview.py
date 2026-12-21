@@ -154,7 +154,7 @@ def exercise(lab):
             tty.keys("Enter")
             tty.wait("Overview")
             tty.keys("o")
-            tty.wait("Tasks  1/33")
+            tty.wait("Tasks  1/32+")
             tty.keys("/")
             tty.type("Event probe")
             tty.keys("Enter")

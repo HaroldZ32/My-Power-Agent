@@ -204,3 +204,17 @@ fn overview_long_evidence_is_rendered_once_even_with_many_dependencies() {
     );
     assert!(app.rows[0].detail.contains(&evidence));
 }
+
+#[test]
+fn overview_next_page_action_never_counts_as_an_extra_task() {
+    let mut app = app();
+    app.work.snapshot["cursor"] = json!({"after":"work:WO-2","context":"fixture"});
+    app.reset();
+    assert_eq!(app.rows.len(), 3);
+    assert_eq!(app.work_count().as_deref(), Some("1/2+"));
+    key(&mut app, KeyCode::End);
+    assert_eq!(app.work_count().as_deref(), Some("2+"));
+    app.work = panel("orders");
+    app.reset();
+    assert_eq!(app.work_count().as_deref(), Some("0"));
+}

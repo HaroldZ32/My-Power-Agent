@@ -586,16 +586,37 @@ fn project(list: &mut Vec<Entry>, s: &Value, app: &App) {
 fn detail(list: &mut Vec<Entry>, s: &Value, app: &App) {
     let o = &s["order"];
     let id = &o["id"];
-    let body = card(o);
-    let mut add = |key: &str, title: String, sub: &str, target: Value| {
-        list.push(Entry::new(key, title, sub, &body, target))
-    };
-    add(
+    let title = text(&o["outcome"]).chars().take(120).collect::<String>();
+    list.push(Entry::new(
         "detail",
-        text(&o["outcome"]).into(),
+        &title,
         label(text(&o["phase"])),
+        card(o),
         Value::Null,
-    );
+    ));
+    // A task may depend on hundreds of other tasks. The evidence belongs
+    // to its own detail row, not every link in the list.
+    let context = format!("{}  {title}", text(id));
+    let mut add = |key: &str, title: String, sub: &str, target: Value| {
+        let hint = if key == "review" {
+            tr(
+                "Enter opens the original review. Check the action before confirming.",
+                "按 Enter 进入原工程。核对操作后再确认。",
+            )
+        } else {
+            tr(
+                "Enter opens this item. Esc returns here.",
+                "按 Enter 查看所选项，Esc 返回。",
+            )
+        };
+        list.push(Entry::new(
+            key,
+            title,
+            sub,
+            format!("{context}\n{hint}"),
+            target,
+        ));
+    };
     for dep in items(&o["dependencies"]) {
         add(
             &format!("dep:{dep}"),

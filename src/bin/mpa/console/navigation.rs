@@ -180,8 +180,18 @@ impl App {
             self.push_for(tab);
             self.switch(tab);
         }
-        if self.nav.stream.is_none() && (self.composer.disconnected || self.room.status.is_null()) {
-            self.room.status = client.secretary(json!({"action":"status"})).await?;
+        if self.nav.stream.is_none()
+            && (self.composer.disconnected || !self.capability("work.overview.v1"))
+        {
+            match client.secretary(json!({"action":"status"})).await {
+                Ok(status) => self.room.status = status,
+                Err(error) => {
+                    if crossing {
+                        self.back_page();
+                    }
+                    return Err(error);
+                }
+            }
         }
         if self.nav.stream.is_none() && self.capability("work.overview.events.v1") {
             self.nav.stream = client.subscribe_work_updates().await.ok();
@@ -229,7 +239,7 @@ impl App {
                 "↑↓ 选择 · 回车查看操作 · PgUp/PgDn 阅读\nI 输入 · P 项目 · / 跳转 · R 刷新 · L 语言 · Q 退出")
         } else {
             tr("Enter Send · Ctrl+N New line · ↑↓ History\n/ Commands · @ Mention · Ctrl+P Projects\nCtrl+G Goals · /theme Colors · /work Overview\nEsc Browse · I Write · Ctrl+R Refresh\nTab / Shift+Tab Pages · Ctrl+C Quit\nIn browse mode use ↑↓ and Enter, PgUp/PgDn to read, L for 中文.\nOpen a project for tasks and team. /ask requests separate permission for a model call.",
-               "Enter 发送 · Ctrl+N 换行 · ↑↓ 历史\n/ 命令 · @ 选人 · Ctrl+P 项目\nEsc 浏览 · I 输入 · Ctrl+R 刷新\nTab / Shift+Tab 切页 · Ctrl+C 退出\n浏览时 ↑↓ 选择，Enter 打开，PgUp/PgDn 读详情，L English。\n工单和团队需要先选项目。/ask 调用模型前单独确认。")
+               "Enter 发送 · Ctrl+N 换行 · ↑↓ 历史\n/ 命令 · @ 选人 · Ctrl+P 项目\nCtrl+G 目标 · /theme 主题 · /work 工作看板\nEsc 浏览 · I 输入 · Ctrl+R 刷新\nTab / Shift+Tab 切页 · Ctrl+C 退出\n浏览时 ↑↓ 选择，Enter 打开，PgUp/PgDn 读详情，L English。\n工单和团队需要先选项目。/ask 调用模型前单独确认。")
         };
         self.dialog = Some(Dialog::Notice(help.into()));
     }
