@@ -245,6 +245,11 @@ fn work_links_filter_attention_consistently_and_show_all_group_blockers() {
         .iter()
         .find(|v| v["view"] == "person" && v["agent_id"] == "1")
         .unwrap();
+    // An older dependency must not disappear behind a page of unrelated
+    // recently queued work. Filter by relationship and topic first.
+    for _ in 0..16 {
+        write(&mut s, "a", goal());
+    }
     let personal = answer(
         &mut s,
         json!({"topic":"attention","project":"a","instance":uid,
