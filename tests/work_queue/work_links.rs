@@ -371,3 +371,33 @@ fn work_links_resolve_only_exact_member_numbers_when_an_id_is_present() {
         assert_eq!(result["cards"], json!([]), "{text}");
     }
 }
+
+#[test]
+fn work_links_do_not_label_a_pending_review_as_an_issue() {
+    let f = Fixture::new();
+    f.db().execute("DELETE FROM project_members", []).unwrap();
+    let mut s = f.open();
+    automatic(&mut s, "a");
+    let uid = user(&mut s, "a", json!({"action":"list"}))["instance"].clone();
+    let task = write(&mut s, "a", goal())["id"].clone();
+    let claim = internal(&mut s, W::Next);
+    complete(
+        &mut s,
+        &claim,
+        json!({"action":"submit","evidence":"Reviewed"}),
+    );
+    let progress = answer(
+        &mut s,
+        json!({"topic":"progress","project":"a","instance":uid}),
+    );
+    assert_eq!(progress["lines"][0]["attention"], 0);
+    assert_eq!(progress["lines"][0]["decisions"], 1);
+    let links: Vec<_> = progress["links"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|v| v["order_id"] == task)
+        .collect();
+    assert_eq!(links.len(), 1);
+    assert_eq!(links[0]["relation"], "decision");
+}

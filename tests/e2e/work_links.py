@@ -1,7 +1,6 @@
 """G3. Local links across secretary, task, group, person and meeting pages."""
 from pathlib import Path
 import tempfile
-import json
 
 from roadmap_lab import Lab, Local, nonce
 from terminal_lab import Terminal
@@ -162,8 +161,55 @@ def stale_link(lab):
         print("Stale project link rejected and global draft restored")
 
 
+
+
+def runtime_receipts(lab):
+    lab.env.update(TERM="xterm-256color", MPA_HOST_MODE="off")
+    with lab.serve():
+        lab.new_project("a")
+        for agent in ("6611", "6612"):
+            lab.spawn(agent)
+            lab.write(action="join", agent=agent, harness="pi", model="old")
+        lab.write(action="leader", agent="6611")
+        lab.api("models", action="create", profile_id="office", name="office", harness="pi", model="Y",
+                version=lab.api("models", action="list")["version"], request_id=nonce())
+        before = lab.board()
+        scope = dict(action="draft", project="a", expected_instance=before["instance"])
+        draft = lab.api("secretary", step="edit", request_id=nonce(), text="@6612 的模型换 Y，账号照旧", **scope)
+        assert draft["status"] == "review"
+        assert "binding" not in draft
+        target = draft["preview"]["effects"][0]
+        assert target["identity"] and target["agent"] == "6612"
+
+        def visit_member(heading):
+            tty.wait(heading)
+            tty.keys("C-o")
+            tty.wait("Seat6612 #6612")
+            tty.paste("#6612")
+            tty.wait("/ #6612")
+            tty.keys("Enter")
+            tty.wait("#6612 · a")
+            tty.keys("Escape")
+            tty.wait(heading)
+
+        with Terminal(lab).open("en", 110, 32) as tty:
+            visit_member("Ctrl+Y Review")
+            assert lab.board() == before
+            fields = dict(draft_id=draft["draft_id"], revision=draft["revision"],
+                          request_id=nonce(), review_id=draft["review_id"])
+            receipt = lab.api("secretary", step="apply", **scope, **fields)
+            assert receipt["receipt"]["effects"][0]["identity"] == target["identity"]
+            after = lab.board()
+            assert after["seats"]["6612"]["model"] == "Y"
+            tty.keys("C-r")
+            visit_member("Completed · receipt")
+            assert lab.board() == after
+        print("Runtime preview and receipt → frozen member → original context")
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="mpa-links-") as tmp:
         exercise(Lab(Path(tmp)))
     with tempfile.TemporaryDirectory(prefix="mpa-link-") as tmp:
         stale_link(Lab(Path(tmp)))
+    with tempfile.TemporaryDirectory(prefix="mpa-r-") as tmp:
+        runtime_receipts(Lab(Path(tmp)))

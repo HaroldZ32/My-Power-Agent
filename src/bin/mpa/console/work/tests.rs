@@ -218,3 +218,51 @@ fn overview_next_page_action_never_counts_as_an_extra_task() {
     app.reset();
     assert_eq!(app.work_count().as_deref(), Some("0"));
 }
+
+#[test]
+fn work_links_keep_the_selected_meeting_or_task_on_related_pages() {
+    let mut app = app();
+    app.room.status = json!({"capabilities":["work.overview.v1","work.links.v1"]});
+    for (view, item, key_name, expected) in [
+        (
+            "decisions",
+            json!({"kind":"meeting","id":"meeting-2"}),
+            "meeting_id",
+            "meeting-2",
+        ),
+        (
+            "meetings",
+            json!({"kind":"meeting","id":"meeting-3"}),
+            "meeting_id",
+            "meeting-3",
+        ),
+        (
+            "deliveries",
+            json!({"kind":"delivery","id":"delivery-1","order_id":"WO-2"}),
+            "order_id",
+            "WO-2",
+        ),
+        (
+            "history",
+            json!({"kind":"event","id":"1","order_id":"WO-3"}),
+            "order_id",
+            "WO-3",
+        ),
+        (
+            "runs",
+            json!({"kind":"run","id":"run-1","order_id":"WO-4"}),
+            "order_id",
+            "WO-4",
+        ),
+    ] {
+        app.work = panel(view);
+        app.work.snapshot["items"] = json!([item]);
+        app.reset();
+        let (op, raw) = key(&mut app, Char('a')).unwrap();
+        assert!(op == Op::Work);
+        let q: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(q["view"], "ask");
+        assert_eq!(q["instance"], "instance-2");
+        assert_eq!(q[key_name], expected, "{view}");
+    }
+}
