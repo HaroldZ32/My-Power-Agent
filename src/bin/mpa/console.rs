@@ -1255,6 +1255,35 @@ mod tests {
     }
 
     #[test]
+    fn settings_help_remains_visible_at_compact_and_full_widths() {
+        let mut app = project();
+        app.switch(Tab::Settings);
+        for width in [32, 51, 52, 75, 76, 100] {
+            let mut term = Terminal::new(TestBackend::new(width, 12)).unwrap();
+            term.draw(|f| app.draw(f)).unwrap();
+            let footer = term
+                .backend()
+                .buffer()
+                .content()
+                .rchunks(width.into())
+                .next()
+                .unwrap()
+                .iter()
+                .map(|c| c.symbol())
+                .collect::<String>();
+            assert!(footer.contains("? Help"), "{width} {footer}");
+            assert!(
+                footer.contains('L') && footer.contains('Q'),
+                "{width} {footer}"
+            );
+            press(&mut app, Char('?'));
+            assert!(matches!(app.dialog, Some(Dialog::Notice(..))));
+            press(&mut app, Esc);
+            assert!(app.dialog.is_none() && app.tab == Tab::Settings);
+        }
+    }
+
+    #[test]
     fn renders_narrow_wide_and_resized_views() {
         let mut app = project();
         for (width, height) in [(36, 10), (44, 14), (57, 18), (96, 24)] {
