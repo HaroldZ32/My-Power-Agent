@@ -1775,3 +1775,34 @@ fn resident_effort_and_writer_upgrade_together() {
         .unwrap();
     assert!(!f.run("storage-migrate").status.success());
 }
+
+#[test]
+fn named_groups_and_assignment_history_require_one_atomic_upgrade() {
+    let f = Fixture::new();
+    f.report("storage-migrate");
+    let db = Connection::open(&f.mailbox).unwrap();
+    previous_writer(&db, 37);
+    db.execute_batch("CREATE TRIGGER stop BEFORE UPDATE OF min_writer ON mpa_format WHEN new.min_writer=38 BEGIN SELECT RAISE(ABORT,'stop'); END;").unwrap();
+    drop(db);
+    assert!(!f.run("storage-migrate").status.success());
+    let db = Connection::open(&f.mailbox).unwrap();
+    for table in [
+        "work_groups",
+        "work_group_members",
+        "work_group_orders",
+        "work_group_receipts",
+    ] {
+        assert!(db.prepare(&format!("SELECT * FROM {table}")).is_err());
+    }
+    db.execute("DROP TRIGGER stop", []).unwrap();
+    drop(db);
+    let report = f.report("storage-migrate");
+    assert_eq!(report, f.report("storage-migrate"));
+    assert_eq!(report["databases"][0]["min_writer"], CURRENT_WRITER);
+    assert_eq!(report["counts"]["work_group_orders"], 0);
+    Connection::open(&f.mailbox)
+        .unwrap()
+        .execute("DROP INDEX work_group_primary", [])
+        .unwrap();
+    assert!(!f.run("storage-migrate").status.success());
+}
