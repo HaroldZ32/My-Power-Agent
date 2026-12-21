@@ -389,6 +389,8 @@ fn work_links_resolve_only_exact_member_numbers_when_an_id_is_present() {
         assert_eq!(result["cards"], json!([]), "{text}");
     }
     for text in [
+        "Alex ＃９ 在做什么？",
+        "Alex ＠x2 在做什么？",
         "@10 卡在哪？",
         "@1x 卡在哪？",
         "#1_2 卡在哪？",
@@ -416,6 +418,8 @@ fn work_links_resolve_only_exact_member_numbers_when_an_id_is_present() {
     assert_eq!(ask(&mut s, "Alex 在做什么？")["people"][0]["id"], "1");
     for text in [
         "Alex #４２ 在做什么？",
+        "Alex ＃４２ 在做什么？",
+        "Alex ＠２ 在做什么？",
         "Alex @x2 在做什么？",
         "Alex # 在做什么？",
         "Alex @-1 在做什么？",
