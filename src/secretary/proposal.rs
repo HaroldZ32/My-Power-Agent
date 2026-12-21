@@ -137,6 +137,32 @@ fn harness_name(word: &str) -> Option<&str> {
     }
 }
 
+// A conjunction can introduce another setting instead of another person.
+// Strip only complete trailing clauses, so "Nora and Ellis and use Codex"
+// still requires both named people, even when neither is available.
+pub(crate) fn member_list_text(mut text: &str) -> &str {
+    while let Some((before, clause)) = [" and ", " & "]
+        .into_iter()
+        .filter_map(|join| text.rsplit_once(join))
+        .max_by_key(|(prefix, _)| prefix.len())
+    {
+        let words = clause.split_whitespace().collect::<Vec<_>>();
+        let setting = match words.as_slice() {
+            ["use" | "using" | "on", host] | ["run", "on", host] => harness_name(host).is_some(),
+            ["keep", "the", "leader"] | ["keep", "the", "current", "leader"] => true,
+            ["set" | "use" | "with", "effort" | "model" | "source", value] => {
+                !value.contains([',', '&', '@', '、'])
+            }
+            _ => false,
+        };
+        if !setting {
+            break;
+        }
+        text = before.trim_end().trim_end_matches(',').trim_end();
+    }
+    text
+}
+
 // In “用 <harness> 跑 <model>” the order matters. In “跑 Codex 的成员”
 // the word following 跑 is itself the harness.
 fn run_model(raw: &str, lower: &str, host: &str) -> Option<String> {
@@ -663,6 +689,31 @@ mod tests {
                 }),
                 "{raw}"
             );
+        }
+    }
+
+    #[test]
+    fn only_complete_configuration_clauses_can_follow_the_member_list() {
+        for (text, list) in [
+            (
+                "two engineers and use codex and set effort high",
+                "two engineers",
+            ),
+            ("two agents & run on pi", "two agents"),
+            ("two agents, and use pi & set effort low", "two agents"),
+            ("nora and ellis and use agy", "nora and ellis"),
+            (
+                "nora and ellis and use model fixture/bench",
+                "nora and ellis",
+            ),
+            ("two members and keep the leader", "two members"),
+            ("nora and use ellis", "nora and use ellis"),
+            (
+                "two members and use codex, nora and ellis",
+                "two members and use codex, nora and ellis",
+            ),
+        ] {
+            assert_eq!(member_list_text(text), list);
         }
     }
 

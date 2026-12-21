@@ -257,6 +257,11 @@ fn local_headcounts_respect_exact_names_and_keep_unnamed_recommendations() {
             Some(["4", "5"]),
         ),
         ("Please add two engineers, Unknown and Missing.", None),
+        ("Please add two engineers, Nora and use Codex.", None),
+        (
+            "Please add two engineers, Unknown and Missing and use Codex.",
+            None,
+        ),
         ("Please add two engineers.", Some(["2", "3"])),
         ("Bring two teammates aboard.", Some(["2", "3"])),
     ] {
@@ -283,6 +288,9 @@ fn local_headcounts_respect_exact_names_and_keep_unnamed_recommendations() {
         if let Some(ids) = expected {
             assert_eq!(draft["status"], "review", "{phrase} {draft}");
             assert_eq!(draft["preview"]["added"], json!(ids), "{phrase}");
+            if phrase.contains("use Codex") {
+                assert_eq!(draft["intent"]["harness"], "codex", "{phrase}");
+            }
             assert_eq!(draft["preview"]["leader"], "1");
         } else {
             assert_eq!(draft["reason"], "unverified_member_list", "{phrase}");
