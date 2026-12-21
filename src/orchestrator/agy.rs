@@ -33,6 +33,13 @@ const AGY_CAPTURE_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
 static PRIVATE_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
 const GEMINI_KEY_FILE: &str = "MPA_AGY_GEMINI_KEY_FILE";
 
+/// Use the same ACP selection in the picker and when starting a session.
+pub(super) fn current_model_id(session: &Value) -> Option<&str> {
+    session["models"]["currentModelId"]
+        .as_str()
+        .or_else(|| session["currentModelId"].as_str())
+}
+
 // The mailbox worker only checks the selected mode. The host opens and
 // validates the key file at launch, before sending any part of the Run.
 pub(crate) fn snapshot_enabled(source: Option<&super::sources::SourceRef>) -> bool {
@@ -1346,9 +1353,7 @@ impl AgyHost {
             self.probe.reject_effort();
             return Err(HostError::InvalidConfig("host_effort_not_offered".into()));
         }
-        let current = session_resp["models"]["currentModelId"]
-            .as_str()
-            .or_else(|| session_resp["currentModelId"].as_str());
+        let current = current_model_id(session_resp);
         let target = target_model.map(str::trim).filter(|s| !s.is_empty());
         let Some(model) = target.filter(|m| current != Some(*m)) else {
             self.probe
@@ -1401,10 +1406,7 @@ impl AgyHost {
                 ));
             }
         }
-        let reported = reply["models"]["currentModelId"]
-            .as_str()
-            .or_else(|| reply["currentModelId"].as_str())
-            .or_else(|| reply["modelId"].as_str());
+        let reported = current_model_id(&reply).or_else(|| reply["modelId"].as_str());
         self.probe.session(reported, reply["modelVersion"].as_str());
         self.probe
             .checked_effort(HarnessKind::Agy, effort, reported.and_then(level_of))
