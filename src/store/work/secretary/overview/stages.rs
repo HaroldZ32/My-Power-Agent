@@ -76,6 +76,20 @@ impl Stage<'_> {
 }
 
 impl Project<'_> {
+    fn verified_owner(&self, order: &Order) -> Option<&(String, String)> {
+        self.profiles
+            .get(&order.owner)
+            .filter(|(_, identity)| self.board.owner_verified(order, identity))
+    }
+
+    fn owner_actor<'a>(&self, order: &'a Order) -> &'a str {
+        if self.verified_owner(order).is_some() {
+            &order.owner
+        } else {
+            ""
+        }
+    }
+
     // Primary phases come from the same service as conversation progress.
     // Decisions are an overlay. A parent waiting on its children, a meeting,
     // or a staffing request is not another independent user decision.
@@ -105,7 +119,7 @@ impl Project<'_> {
             "accepted" | "cancelled" | "unverified" => "",
             "failed" if o.parent.is_none() => "user",
             "failed" => "leader",
-            _ => &o.owner,
+            _ => self.owner_actor(o),
         };
         if matches!(phase, "queued" | "waiting") {
             if o.approval {
@@ -123,7 +137,7 @@ impl Project<'_> {
                     .get(id.as_str())
                     .filter(|dep| dep.state != "ACCEPTED")
             }) {
-                actor = &upstream.owner;
+                actor = self.owner_actor(upstream);
                 next = "dependency";
             } else if o.hold || self.status == "paused" || self.board.leader.is_none() {
                 actor = "user";
@@ -147,12 +161,6 @@ impl Project<'_> {
         }
     }
 
-    fn verified_owner(&self, order: &Order) -> bool {
-        self.profiles
-            .get(&order.owner)
-            .is_some_and(|(_, identity)| owns(self.board, order, identity))
-    }
-
     fn person(&self, agent: &str) -> Value {
         let Some((name, identity)) = self.profiles.get(agent) else {
             return Value::Null;
@@ -165,7 +173,11 @@ impl Project<'_> {
         let stage = self.classify(o, progress);
         let empty = Children::default();
         let child = progress.children.get(o.id.as_str()).unwrap_or(&empty);
-        let owner = if self.verified_owner(o) {
+        let owner_verified = self.verified_owner(o).is_some();
+        let owner = if owner_verified
+            && self.board.seats.contains_key(&o.owner)
+            && !matches!(stage.phase, "accepted" | "cancelled")
+        {
             self.person(&o.owner)
         } else {
             Value::Null
@@ -177,7 +189,7 @@ impl Project<'_> {
             abbreviate(&o.outcome)
         };
         json!({"id":o.id,"parent":o.parent,"kind":"order","version":o.version,"owner":o.owner,
-            "person":owner,"display_name":owner["display_name"],"outcome":outcome,
+            "owner_verified":owner_verified,"person":owner,"display_name":owner["display_name"],"outcome":outcome,
             "phase":stage.phase,"next":stage.next,"actor":stage.actor,"blockers":stage.blockers,
             "decision":stage.decision,"attention":stage.attention,"accepted":child.accepted,
             "children":child.total,"cancelled":child.cancelled,"updated_ms":updated})
@@ -231,10 +243,9 @@ impl Project<'_> {
         }
         let mut load = BTreeMap::<&str, (usize, u8, &Order)>::new();
         for order in &self.board.orders {
-            if goal.is_some_and(|g| g != order.id && Some(g) != order.parent.as_deref()) {
-                continue;
-            }
-            if !self.verified_owner(order) {
+            if goal.is_some_and(|g| g != order.id && Some(g) != order.parent.as_deref())
+                || self.verified_owner(order).is_none()
+            {
                 continue;
             }
             let rank = match order.state.as_str() {
@@ -311,9 +322,10 @@ impl Project<'_> {
             if goal.is_some_and(|g| g != *id && Some(g) != order.parent.as_deref()) {
                 continue;
             }
+            let profile = self.verified_owner(order);
             if owner.is_some_and(|a| {
                 a != order.owner
-                    || !self.verified_owner(order)
+                    || profile.is_none()
                     || matches!(order.state.as_str(), "ACCEPTED" | "CANCELLED")
             }) {
                 continue;
@@ -321,11 +333,7 @@ impl Project<'_> {
             if !page.matches(id)
                 && !page.matches(&order.outcome)
                 && !page.matches(&order.owner)
-                && !(self.verified_owner(order)
-                    && self
-                        .profiles
-                        .get(&order.owner)
-                        .is_some_and(|(v, _)| page.matches(v)))
+                && !profile.is_some_and(|(name, _)| page.matches(name))
             {
                 continue;
             }

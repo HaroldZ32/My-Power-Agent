@@ -154,7 +154,7 @@ pub(super) fn progress(db: &Connection, project: &str, query: &str) -> Result<Va
         let updated = activity.updated.get(&o.id).copied().unwrap_or(p.updated_ms);
         let name = profiles
             .get(&o.owner)
-            .filter(|(_, identity)| overview::owns(&board, o, identity))
+            .filter(|(_, identity)| board.owner_verified(o, identity))
             .map(|(name, _)| name);
         cards.push(json!({"id":o.id,"parent":o.parent,"version":o.version,"outcome":o.outcome,"owner":o.owner,
             "display_name":name,"phase":phase,"accepted":accepted,"children":total,
