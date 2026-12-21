@@ -58,3 +58,9 @@ python3 -B tests/e2e/people_workspace.py
 python3 -B tests/e2e/work_groups.py
 python3 -B tests/e2e/group_scale.py
 ```
+
+要复跑[联合验收 H3](plan-m36-m42.zh-CN.md#joint)，请在 `PATH` 中准备好 tmux、Node.js 和能加载本地 SDK 的 Pi。脚本使用临时 HOME、一次性凭据和回环模型，让 Pi 提交一张工单。随后从看板沿跨组依赖查到责任人和执行证据，在人员目录区分同名者并切换工程，向秘书追问阻塞后返回原稿。浏览期间模型调用数应保持不变。
+
+```sh
+python3 -B tests/e2e/workspace_journey.py
+```

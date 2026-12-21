@@ -4,9 +4,23 @@ from pathlib import Path
 import json
 import tempfile
 
+from harness_profiles import Model
 from roadmap_lab import Lab, nonce
 from terminal_lab import Terminal
 from work_groups import member
+
+
+class MonitoredModel(Model):
+    def do_POST(self):
+        # Count requests even if a host fails before advertising MCP tools.
+        self.server.posts += 1
+        super().do_POST()
+
+
+def back(tty, *labels):
+    for label in labels:
+        tty.keys("Escape")
+        tty.wait(label)
 
 
 def navigate(lab, one, two, waiting):
@@ -15,11 +29,6 @@ def navigate(lab, one, two, waiting):
     alex = "Overview · Alex #8911 · "
 
     with Terminal(lab).open("en", 118, 34) as tty:
-        def back(*labels):
-            for label in labels:
-                tty.keys("Escape")
-                tty.wait(label)
-
         tty.paste(draft)
         tty.wait(draft)
         tty.keys("Tab")
@@ -45,14 +54,14 @@ def navigate(lab, one, two, waiting):
         assert "Baseline review" in tty.wait("scoped local call verified")
         tty.keys("g")
         tty.wait("Ungrouped")
-        back("Task details", "Runs · Alex #8911 · a", alex + "a", team)
+        back(tty, "Task details", "Runs · Alex #8911 · a", alex + "a", team)
         tty.keys("Down", "Enter")
         tty.wait("Wait for upstream")
         tty.keys("Down", "Enter")
         tty.wait("Approve policy")
         tty.keys("g")
         tty.wait("Policy · " + two[:8] + " · a")
-        back("Task details", "Test release", team)
+        back(tty, "Task details", "Test release", team)
         print("Issues → primary group → Alex → Run → evidence → ungrouped → upstream group")
 
         tty.keys("d")
@@ -73,16 +82,126 @@ def navigate(lab, one, two, waiting):
         assert "Separate work in b" in view and "Test release" not in view
         tty.keys("Enter")
         assert "Separate work in b" in tty.wait("Task details")
-        back(alex + "b", "Appointments · Alex #8911", alex + "All", "Directory",
+        back(tty, alex + "b", "Appointments · Alex #8911", alex + "All", "Directory",
              "Project groups · a", team, "Task details", "Test release  1/1",
              "Issues  1/1", "Projects  ", draft)
         print("Directory → same Alex → second appointment → unrelated task → draft")
 
 
+def choose_link(tty, key):
+    tty.keys("C-o")
+    tty.wait("Choose action")
+    tty.paste(key)
+    tty.wait("/ " + key)
+    tty.keys("Enter")
+
+
+def named_questions(lab, scope, other, waiting, pending):
+    def ask(target, name):
+        return lab.api("secretary", action="draft", project=target["project"],
+                       expected_instance=target["instance"], request_id=nonce(),
+                       step="edit", text=name + " 卡在哪？")
+
+    ambiguous = ask(scope, "Alex")
+    assert ambiguous["reason"] == "choose_member" and not ambiguous["cards"]
+    owner = ask(scope, "Alex @8911")
+    assert [p["id"] for p in owner["people"]] == ["8911"]
+    assert {card["id"] for card in owner["cards"]} == {waiting, pending}
+    # Only Alex #8911 holds an appointment in b. An explicit reference to
+    # the other Alex, or a longer number, must never fall back to #8911.
+    for label in ("Alex @8912", "Alex #8912", "@89110"):
+        missing = ask(other, label)
+        assert missing["reason"] == "unknown_member" and not missing["people"] and not missing["cards"]
+
+    with Terminal(lab).open("en", 126, 36) as tty:
+        tty.keys("C-p")
+        tty.wait("Choose action")
+        tty.paste("a  ·")
+        tty.wait("/ a  ·")
+        tty.keys("Enter")
+        tty.wait("Try")
+        tty.paste("Alex 卡在哪？")
+        tty.keys("Enter")
+        prompt = "Repeat the question using #number."
+        view = tty.wait(prompt)
+        assert "Alex #8911" in view and "Alex #8912" in view
+        choose_link(tty, "#8911")
+        assert "Separate work in b" not in tty.wait("Overview · Alex #8911 · a")
+        back(tty, prompt)
+        tty.paste("Alex #8912 卡在哪？")
+        tty.keys("Enter")
+        tty.wait("No tasks currently need attention.")
+        choose_link(tty, "View person")
+        assert "Test release" not in tty.wait("Overview · Alex #8912 · a")
+        back(tty, "No tasks currently need attention.")
+        print("Same-name blocker question → explicit number → correct member without outstanding work")
+
+
+def follow_up(lab, waiting, pending):
+    draft, nested = "Keep the original draft?", "Pick up here?"
+    with Terminal(lab).open("en", 126, 36) as tty:
+        tty.paste("Which projects are blocked?")
+        tty.keys("Enter")
+        tty.wait("a · Issues 2")
+        tty.paste(draft)
+        tty.wait(draft)
+        choose_link(tty, "View project")
+        tty.wait("Overview  ")
+        tty.keys("a")
+        tty.wait("Local question · a")
+        tty.paste("What is blocking this?")
+        tty.wait("What is blocking this?")
+        tty.keys("Enter")
+        assert "Separate work in b" not in tty.wait("Try progress or blockers")
+        choose_link(tty, waiting)
+        tty.wait("Wait for upstream")
+        tty.keys("a")
+        tty.wait("Local question · " + waiting)
+        tty.paste(nested)
+        tty.wait(nested)
+        choose_link(tty, "View person")
+        tty.wait("Overview · Alex #8911 · a")
+        back(tty, nested)
+        choose_link(tty, "Upstream")
+        assert pending in tty.wait("Approve policy")
+        back(tty, nested, "Task details", "Local question · a", "Overview  ", draft)
+    print("Secretary → blocked project → local follow-up → worker and upstream decision → both drafts")
+
+
+def verify_access(lab, requests, other):
+    device = lab.pair("reader")
+    remote = (lab.root / "state" / "admin.token").read_text().strip()
+    for req in requests:
+        for token, code in ((device, 401), (remote, 400)):
+            denied = lab.request("secretary", req, token=token, code=code)
+            assert all(name not in json.dumps(denied) for name in ("Alex", "Testing", "Test release"))
+        lab.request("secretary", dict(req, instance=other["instance"]), code=409)
+        assert other["instance"] not in json.dumps(lab.request("secretary", req))
+
+
+def reappoint(lab, scope, group, stale):
+    # Even a matching name, number, identity and current list version do not
+    # make an old appointment a valid reference for a new group membership.
+    lab.write(action="leave", agent=stale["agent_id"])
+    lab.write(action="join", harness="pi", agent=stale["agent_id"])
+    current = lab.api("secretary", action="groups.list", **scope)
+    fresh, = [row for row in current["roster"] if row["agent_id"] == stale["agent_id"]]
+    assert fresh["identity"] == stale["identity"] and fresh["appointment"] != stale["appointment"]
+    assert not fresh["groups"]
+    plan = dict(kind="members", group_id=group, members=[stale])
+    request = dict(action="groups.preview", version=current["version"], plan=plan, **scope)
+    assert lab.request("secretary", request, code=409)["error"] == "stale_group_appointment"
+    detail = lab.api("secretary", action="groups.detail", group_id=group, **scope)
+    assert not detail["group"]["contact"] and member(detail["membership_history"][0]) == stale
+
+
 def exercise(lab, api):
     lab.env.update(TERM="xterm-256color")
+    api.posts = 0
+    api.RequestHandlerClass = MonitoredModel
     with lab.serve():
         lab.profile("local")
+        lab.service("secretary", "local")
         for agent in ("8911", "8912"):
             lab.spawn(agent)
             edit = lab.api("people", action="preview_rename", id=agent, display_name="Alex")
@@ -104,7 +223,7 @@ def exercise(lab, api):
         lab.write(action="automatic", on=False)
         lab.write(action="accept", id=proof, note="Reviewed")
         assert api.checked == 1 and not api.error
-        calls = api.calls
+        calls = api.posts
         pending = goal("Approve policy", approval=True)
         waiting = goal("Test release", depends_on=[pending])
         unrelated = goal("Separate work in b", project="b")
@@ -123,7 +242,7 @@ def exercise(lab, api):
 
         roster = {row["agent_id"]: member(row) for row in groups()["roster"]}
         one = apply(dict(kind="create", name="Testing", members=[roster["8911"]], contact="8911"))
-        two = apply(dict(kind="create", name="Policy", members=[roster["8912"]], contact="8912"))
+        two = apply(dict(kind="create", name="Policy", members=list(roster.values()), contact="8912"))
         apply(dict(kind="assign", group_id=one, order_id=waiting, collaborators=[two]))
         apply(dict(kind="assign", group_id=two, order_id=pending, collaborators=[]))
         person = dict(action="people.workspace", agent_id="8911", identity=roster["8911"]["identity"])
@@ -136,7 +255,12 @@ def exercise(lab, api):
         assert approval["next"] == "approval" and approval["actor"] == "user" and approval["decision"]
         assert [v["id"] for v in lab.api("secretary", action="work.overview",
                                          view="decisions", **scope)["items"]] == [pending]
-        assert groups()["ungrouped"]["orders"] == 1
+        grouped = groups()
+        shared, = [m for m in grouped["roster"] if m["agent_id"] == "8911"]
+        assert set(shared["groups"]) == {one, two} and len(grouped["roster"]) == 2
+        assert grouped["ungrouped"]["orders"] == 1
+        primary = sum(g["orders"] for g in grouped["groups"])
+        assert primary + grouped["ungrouped"]["orders"] == len(a["orders"])
         ungrouped, = lab.request("secretary", dict(detail, group_id="ungrouped"))["orders"]
         assert ungrouped["order_id"] == proof and ungrouped["closed"]
         owned, = lab.request("secretary", detail)["orders"]
@@ -149,20 +273,21 @@ def exercise(lab, api):
         assert [(p["id"], p["identity"]) for p in alex] == [(k, roster[k]["identity"]) for k in sorted(roster)]
         run, = lab.api("secretary", **person, section="runs", **scope)["items"]
         assert run["order_id"] == proof and run["evidence"] and run["host_observed"]
-        assert lab.request("secretary", dict(order, order_id=proof))["order"]["evidence"] == "scoped local call verified"
+        assert run["requested"] == run["actual"] == "fixture/bench"
+        trace, = lab.work(action="run.history", run=run["run"], expected_instance=a["instance"])["items"]
+        assert trace["claim"]["owner_identity"] == person["identity"] and trace["mcp_protocol"]
+        proof_card = lab.request("secretary", dict(order, order_id=proof))["order"]
+        assert proof_card["evidence"] == "scoped local call verified"
         assert not lab.api("secretary", **person, section="runs", **other)["items"]
         jobs = lab.api("secretary", **person, section="orders", **other)
         assert [j["order_id"] for j in jobs["items"]] == [unrelated] and a["instance"] not in json.dumps(jobs)
-        print("Pi → authenticated Run → evidence · distinct blocker and user decision")
+        print("Pi · MCP", trace["mcp_protocol"], "→ authenticated Run → evidence · separate blocker and decision")
 
-        device = lab.pair("reader")
-        remote = (lab.root / "state" / "admin.token").read_text().strip()
         scoped = dict(person, **scope)
-        for req in (detail, scoped, order):
-            lab.request("secretary", req, token=device, code=401)
-            lab.request("secretary", req, token=remote, code=400)
-            lab.request("secretary", dict(req, instance=b["instance"]), code=409)
-            assert b["instance"] not in json.dumps(lab.request("secretary", req))
+        ask = dict(action="work.answer", topic="attention", **scope)
+        question = dict(ask, order_id=waiting)
+        requests = (detail, scoped, order, question)
+        verify_access(lab, requests, other)
         lab.request("secretary", dict(scoped, identity=roster["8912"]["identity"]), code=409)
         namesake = dict(person, agent_id="8912", identity=roster["8912"]["identity"])
         lab.request("secretary", dict(namesake, **other), code=404)
@@ -170,32 +295,67 @@ def exercise(lab, api):
         lab.request("secretary", dict(order, **other), code=404)
         lab.request("secretary", dict(detail, **other), code=404)
 
+        def related(**target):
+            answer = lab.request("secretary", dict(ask, **target))
+            assert b["instance"] not in json.dumps(answer) and unrelated not in json.dumps(answer)
+            for link in answer["links"]:
+                assert link["project"] == "a" and link["instance"] == a["instance"] and "action" not in link
+            return answer["links"]
+
+        links = related(order_id=waiting)
+        worker, = [v for v in links if v["view"] == "person"]
+        assert worker["agent_id"] == "8911" and worker["identity"] == roster["8911"]["identity"]
+        assert any(v.get("relation") == "dependency" and v["order_id"] == pending for v in links)
+        assert any(v["view"] == "groups" and v["order_id"] == waiting for v in links)
+        assigned = related(agent_id=worker["agent_id"], identity=worker["identity"])
+        assert {v["order_id"] for v in assigned if v["view"] == "order"} == {waiting, pending}
+        for group_id, expected in ((one, waiting), (two, pending)):
+            assert [v["order_id"] for v in related(group_id=group_id) if v["view"] == "order"] == [expected]
+        lab.request("secretary", dict(ask, agent_id="8911", identity=namesake["identity"]), code=409)
+        lab.request("secretary", dict(ask, order_id=unrelated), code=404)
+        lab.request("secretary", dict(question, links=[dict(view="approve")]), code=400)
+        # Project b only has automatic scheduling turned off. That counts as
+        # a blocker in its group but does not require the operator's attention.
+        aside = lab.api("secretary", action="work.answer", topic="attention", group_id="ungrouped", **other)
+        assert aside["lines"][0]["blocked"] == 1
+        assert not any(v["view"] == "order" for v in aside["links"])
+
         def messages():
             return [lab.api("conversation", action="messages", project=p)["messages"] for p in ("a", "b")]
 
         snapshot = groups(), messages()
         navigate(lab, one, two, waiting)
+        named_questions(lab, scope, other, waiting, pending)
+        follow_up(lab, waiting, pending)
         assert (groups(), messages()) == snapshot
+        # End the concurrent assignment before moving the primary member.
+        apply(dict(kind="members", group_id=two, members=[roster["8912"]], contact="8912"))
         apply({"kind": "move", "from": one, "group_id": two, "member": roster["8911"]})
         moved = lab.request("secretary", detail)
         assert moved["members"] == [] and not moved["group"]["contact"]
         assert member(moved["membership_history"][0]) == roster["8911"]
         assert moved["orders"] == [owned]
-        assert {m["agent_id"] for m in lab.request("secretary", dict(detail, group_id=two))["members"]} == set(roster)
-        assert (a, b) == (lab.board(), lab.board("b")) and api.calls == calls
+        destination = lab.request("secretary", dict(detail, group_id=two))
+        assert {m["agent_id"] for m in destination["members"]} == set(roster)
+        assert destination["group"]["contact"] == "8912" and destination["collaborating"] == [owned]
+        assert (a, b) == (lab.board(), lab.board("b"))
+        assert api.posts == calls and not api.error
         print("Member moved · primary and collaborating orders retained · local-only access")
 
+        reappoint(lab, scope, two, roster["8912"])
+        assert not any(v.get("agent_id") == "8912" for v in related(group_id=two))
         # Reusing the fixture project name must invalidate all original links.
         lab.invoke("mpa_project", "delete", "--name", "a", "--force")
         (lab.home / "input-a").rename(lab.home / "original-a")
         lab.new_project("a")
         replacement = lab.board()["instance"]
         assert replacement != a["instance"]
-        for req in (detail, scoped, order):
+        for req in requests:
             lab.request("secretary", req, code=409)
             lab.request("secretary", dict(req, instance=replacement), code=404)
-        assert b == lab.board("b")
-        print("Recreated project · stale links denied · second workspace unchanged")
+        assert b == lab.board("b") and api.posts == calls > 0 and not api.error
+        print("Reappointed contact and recreated project · stale links denied · second workspace unchanged")
+        print("Loopback model POSTs · Pi submission", calls, "· subsequent requests", api.posts - calls)
 
 
 if __name__ == "__main__":

@@ -58,3 +58,9 @@ python3 -B tests/e2e/people_workspace.py
 python3 -B tests/e2e/work_groups.py
 python3 -B tests/e2e/group_scale.py
 ```
+
+To rerun [the H3 scenario](plan-m36-m42.zh-CN.md#joint), put tmux, Node.js and Pi with a loadable local SDK on `PATH`. The script uses a temporary home, disposable credentials and a loopback model for one real Pi submission. It follows a dependency across groups, checks the owner's run and evidence, distinguishes two people with the same name, switches projects and returns from a secretary follow-up to the original draft. Browsing should leave the model call count unchanged.
+
+```sh
+python3 -B tests/e2e/workspace_journey.py
+```
