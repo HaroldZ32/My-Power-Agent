@@ -270,6 +270,15 @@ DSH 和 Gemini 的单独地址文件只支持 HTTPS 或本机回环 HTTP，无�
 
 明确选中后把 `selection` 与原 `harness`、`source_ref` 一起用于模型实例。显示名只供阅读。`observed_ms` 是取列表的时间，`verified_ms` 为空表示未验证推理。查看列表不会切换实例，也不会发送提示词、绑定身份或领取 Run。每次使用临时目录，子进程探测限时 15 秒，最多 4 个并发、256 个候选。同源并发共享结果，私有登录按二进制版本、来源修订、角色及场景隔离缓存 60 秒。默认登录不复用已完成的结果。`refresh: true` 强制刷新。切换来源后应重新选择。
 
+若本机声明 `models.effort.v1`，每条候选另含 `effort`。其中 `levels` 只列出当前来源和版本可识别的档位，`default` 为空表示默认值未知。当前选中值、目录能力和真实请求是否成功分别记录。换账号、宿主、场景或模型时请重新发现。也可在发现请求中附上候选的完整 `selection`，让 DSH 在临时会话中先选模型，再读取该模型的 ACP 档位。
+
+| `effort.kind` | 使用方法 |
+| --- | --- |
+| `parameter` | Codex 参考 `model/list`，私有网关仍需单独核实。DSH 使用当前模型的 `configOptions`。Pi 使用已安装 SDK 的 `getSupportedThinkingLevels` |
+| `variant` | AGY Gemini 1.6.1 按受测系列和实际候选取交集。选择 `variants` 中的完整原生 ID。只有列出了 `default_selection` 才能选未附档位的原生 ID |
+| `unsupported` | 宿主明确报告无独立档位，如 Pi 的非推理模型 |
+| `unknown` | 没有可靠依据。保留原生模型值，不按名称拆分或猜测档位 |
+
 本机回环验证使用 Codex CLI 0.179.0、DSH 0.2.2-rc.5、Pi 1.10.0 和 AGY 1.6.1（Gemini）。运行 `python3 -B tests/e2e/harness_profiles.py codex`，或将最后一项换为 `dsh`、`pi`、`agy`，可复测双来源并发、认证的 `whoami`、切换、重启和来源丢失。加 `--legacy` 验证原有登录路径。AGY OAuth 使用脚本宿主测试，未登录真实账号。
 
 同一脚本加 `--roles` 可验证常驻 Leader 从原登录切到私有实例、重启后维持登录、离任、秘书与 Manager 分别使用两个来源。测试向本机服务发送工具调用并核对身份、请求模型和会话报告。常驻子模型使用同一来源，切换主模型前也要确认新来源提供该子模型。测试不会修改个人客户端配置。

@@ -387,6 +387,21 @@ def exercise(kind, root, endpoints, legacy=False, roles=False, meeting=False):
             rows = listing["models"]
             assert rows and all(r["source_ref"] == ref and r["harness"] == kind for r in rows)
             assert len({r["selection"] for r in rows}) == len(rows)
+            assert "models.effort.v1" in listing["capabilities"]
+            offered = {r["selection"] for r in rows}
+            for row in rows:
+                info = row["effort"]
+                assert info["kind"] in ("unknown", "unsupported", "parameter", "variant")
+                assert info["host_version"] == listing["host_version"]
+                assert info["default"] is None or info["default"] in info["levels"]
+                if info["kind"] == "variant":
+                    assert set(info["variants"].values()) <= offered
+                    assert info["default_selection"] is None or info["default_selection"] in offered
+                    native = (info["variants"][info["level"]] if info["level"]
+                              else info["default_selection"])
+                    assert native == row["selection"]
+                if info["kind"] in ("unknown", "unsupported"):
+                    assert not info["levels"]
             # Select explicitly from the isolated list. Newer CLI releases
             # may remove a historical fixture ID from their built-in catalog.
             chosen = next((r for r in rows if r["selection"] == MODELS[kind]), None)
@@ -394,7 +409,12 @@ def exercise(kind, root, endpoints, legacy=False, roles=False, meeting=False):
                 chosen = next((r for r in rows if r["current"]), rows[0])
             assert selected in (None, chosen["selection"])
             selected = chosen["selection"]
-            print(kind, scene, listing["scope"], len(rows), "selected", selected, flush=True)
+            print(kind, scene, listing["scope"], len(rows), "selected", selected,
+                  chosen["effort"]["kind"], chosen["effort"]["levels"], flush=True)
+            if kind == "dsh":
+                focused = json.loads(call("mpa", "models", json.dumps(dict(request, selection=selected))))
+                assert focused["selection"] == selected and focused["source_ref"] == ref
+                assert any(m["selection"] == selected for m in focused["models"])
             if ref:
                 replay = json.loads(call("mpa", "models", json.dumps(request)))
                 assert replay == listing
