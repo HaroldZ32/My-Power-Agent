@@ -613,6 +613,9 @@ impl App {
         if !compact {
             hints.extend(key_hint("↑↓", tr("Select", "选择")));
         }
+        if modern {
+            hints.extend(key_hint("?", tr("Help", "帮助")));
+        }
         hints.extend(key_hint("R", tr("Refresh", "刷新")));
         hints.extend(key_hint("L", tr("中文", "English")));
         if self.tab != Tab::Home && !modern {
@@ -629,13 +632,13 @@ impl App {
         } else if modern && area.width < 52 {
             let hint = if self.tab == Tab::Conversation {
                 tr(
-                    "I Write P Pick / Go R ↻ L 中 Q",
-                    "I 输入 P 项目 / 跳转 R ↻ L EN Q",
+                    "I Write / Go ? Help R ↻ L 中 Q",
+                    "I 输入 / 跳转 ? 帮助 R ↻ L EN Q",
                 )
             } else {
                 tr(
-                    "P Pick  R Refresh  L 中  Q Exit",
-                    "P 项目  R 刷新  L EN  Q 退出",
+                    "P Pick R ↻ L 中 Q Exit ? Help",
+                    "P 项目 R ↻ L EN Q 退出 ? 帮助",
                 )
             };
             f.render_widget(Line::from(hint).fg(ACCENT), footer);
