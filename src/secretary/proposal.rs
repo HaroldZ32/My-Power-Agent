@@ -17,6 +17,7 @@ pub(crate) struct Intent {
     pub source: Option<String>,
     pub change: bool,
     pub all_members: bool,
+    pub shortage: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -80,6 +81,8 @@ fn count(s: &str) -> Option<usize> {
         "member",
         "engineers",
         "engineer",
+        "teammates",
+        "teammate",
     ] {
         if let Some((prefix, _)) = s.split_once(marker) {
             if let Some(n) = prefix.split_whitespace().next_back().and_then(number) {
@@ -145,37 +148,39 @@ pub(crate) fn parse(raw: &str, active: bool) -> Turn {
         .trim_end();
     let lower = raw.to_ascii_lowercase();
     let s = lower.as_str();
-    let people = any(
-        s,
-        &[
-            "成员",
-            "加入团队",
-            "工程师",
-            "人选",
-            "增员",
-            "加人",
-            "组队",
-            "负责人",
-            "补人",
-            "队员",
-            "空闲",
-            "谁有空",
-            "谁能接",
-            "人手",
-            "同事",
-            "agent",
-            "member",
-            "engineer",
-            "hire",
-            "teammate",
-            "staff",
-        ],
-    );
+    let shortage = any(s, &["缺员申请", "补员申请", "缺员请求", "staffing request"]);
+    let people = shortage
+        || any(
+            s,
+            &[
+                "成员",
+                "加入团队",
+                "工程师",
+                "人选",
+                "增员",
+                "加人",
+                "组队",
+                "负责人",
+                "补人",
+                "队员",
+                "空闲",
+                "谁有空",
+                "谁能接",
+                "人手",
+                "同事",
+                "agent",
+                "member",
+                "engineer",
+                "hire",
+                "teammate",
+                "staff",
+            ],
+        );
     let add = any(
         s,
         &[
             "加", "再来", "再招", "增", "来个", "来一", "安排", "补", "招", "新建", "创建", "组建",
-            "找", "拉", "配个", "create ", "add ", "hire ", "recruit ", "bring ", "new ",
+            "找", "拉", "配个", "fill ", "create ", "add ", "hire ", "recruit ", "bring ", "new ",
         ],
     );
     let host = harness(s);
@@ -476,6 +481,7 @@ pub(crate) fn parse(raw: &str, active: bool) -> Turn {
         }),
         change: configure,
         all_members,
+        shortage,
     })
 }
 

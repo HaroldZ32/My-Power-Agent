@@ -144,5 +144,7 @@ pub(crate) fn extract(raw: &str, reply: &str, active: bool) -> Option<Turn> {
         source: e.source,
         change: e.action == "configure",
         all_members: false,
+        // Only a local, explicit choice can link an open staffing request.
+        shortage: false,
     }))
 }

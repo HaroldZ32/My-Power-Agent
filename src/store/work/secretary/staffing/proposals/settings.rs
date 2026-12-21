@@ -184,6 +184,7 @@ pub(super) fn profile_review(db: &Connection, d: &mut Value) -> Result<()> {
             d["binding"],
             d["evidence"],
             d["policy_version"],
+            d["need"],
             d["version"]
         ])
         .to_string()

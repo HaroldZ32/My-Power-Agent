@@ -45,7 +45,14 @@ fn load(tx: &Connection, uid: &str) -> Result<Value> {
 fn public(d: &Value) -> Value {
     let mut reply = d.clone();
     if let Some(o) = reply.as_object_mut() {
-        for key in ["undo", "operation", "binding", "frozen", "pinned_source"] {
+        for key in [
+            "undo",
+            "operation",
+            "binding",
+            "frozen",
+            "pinned_source",
+            "pinned_need",
+        ] {
             o.remove(key);
         }
     }
@@ -83,7 +90,7 @@ fn record_reply(tx: &Transaction<'_>, uid: &str, input: &Value, reply: &Value) -
 }
 
 fn snapshot(d: &Value) -> Value {
-    json!({"intent":d["intent"],"binding":d["binding"],"frozen":d["frozen"],"pinned_source":d["pinned_source"],"original":d["original"]})
+    json!({"intent":d["intent"],"binding":d["binding"],"frozen":d["frozen"],"pinned_source":d["pinned_source"],"pinned_need":d["pinned_need"],"original":d["original"]})
 }
 
 fn active(d: &Value) -> bool {
@@ -131,6 +138,7 @@ fn merge(d: &mut Value, mut next: Intent) -> Result<()> {
     }
     current.count = next.count.or(current.count);
     current.create |= next.create;
+    current.shortage |= next.shortage;
     current.leader |= next.leader;
     current.change |= next.change;
     current.name = next.name.take().or(current.name);
@@ -148,7 +156,14 @@ fn advance_edit(d: &mut Value, turn: Turn) -> Result<()> {
         let old = history
             .pop()
             .ok_or_else(|| Error::Conflict("no_previous_edit".into()))?;
-        for k in ["intent", "binding", "frozen", "pinned_source", "original"] {
+        for k in [
+            "intent",
+            "binding",
+            "frozen",
+            "pinned_source",
+            "pinned_need",
+            "original",
+        ] {
             d[k] = old[k].clone();
         }
     } else {
@@ -169,7 +184,12 @@ fn advance_edit(d: &mut Value, turn: Turn) -> Result<()> {
                     .and_then(|i| rows(&d["choices"]).get(i))
                     .ok_or_else(|| Error::Conflict("choose_current_candidate".into()))?
                     .clone();
-                if choice["identity"].is_string() {
+                if choice["need"].is_object() && d["intent"]["shortage"] == true {
+                    d["pinned_need"] = choice["need"].clone();
+                } else if choice["identity"].is_string() {
+                    if d["created"].is_object() {
+                        return conflict("identity_already_created");
+                    }
                     d["binding"] = json!([choice]);
                     d["intent"]["name"] = Value::Null;
                     d["intent"]["all_members"] = json!(false);
@@ -217,6 +237,8 @@ fn invalidate(d: &mut Value) {
         "selected",
         "runtime",
         "may_start",
+        "need",
+        "other_needs",
         "changes",
         "evidence",
         "available_levels",

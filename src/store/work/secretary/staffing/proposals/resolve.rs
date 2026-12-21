@@ -179,7 +179,6 @@ fn choose_runtime(
         .or_else(|| hits.iter().find(|v| v[role] == "project_default").copied())
         .or_else(|| hits.iter().find(|v| v[role] == "global_default").copied())
         .unwrap_or(hits[0]);
-    d["basis"] = json!({"default":selected[role],"verified_submissions":selected["verified_submissions"],"profile":selected["name"]});
     let mut runtime = selected["runtime"].clone();
     if intent.effort.is_some()
         || current.is_some_and(|old| {
@@ -195,6 +194,12 @@ fn choose_runtime(
         })
     {
         runtime = settings::resolve(d, r, role, &runtime, intent, options, current)?;
+    }
+    if let Some(actual) = options
+        .iter()
+        .find(|v| v["runtime"] == runtime && v["issue"].is_null())
+    {
+        d["basis"] = json!({"default":actual[role],"verified_submissions":actual["verified_submissions"],"profile":actual["name"]});
     }
     d["runtime"] = runtime.clone();
     Ok(runtime)
@@ -321,6 +326,45 @@ impl Review<'_> {
     fn prepare_step(&self, b: &Board, r: &Value, d: &mut Value) -> Result<()> {
         let intent: Intent = decode(d["intent"].to_string())?;
         let mut request = json!({"kind":"recommend","members":1});
+        // Ordinary team additions never settle a request. An explicit link
+        // is pinned to one version in this project, including across steps.
+        if intent.shortage {
+            if intent.change {
+                return invalid("conflicting_request");
+            }
+            let needs = shortages::list(self.tx, self.uid)?;
+            let need = if d["pinned_need"].is_object() {
+                let pin = &d["pinned_need"];
+                let current = shortages::review(self.tx, b, self.uid, field(pin, "id")?)?;
+                if current["version"] != pin["version"]
+                    && !matches!(d["last"].as_str(), Some("刷新" | "refresh"))
+                {
+                    return conflict("stale_staffing_need");
+                }
+                current
+            } else if needs.len() == 1 {
+                needs[0].clone()
+            } else {
+                d["choices"] = json!(needs
+                    .iter()
+                    .take(32)
+                    .map(|n| json!({"need":n}))
+                    .collect::<Vec<_>>());
+                return conflict(if needs.is_empty() {
+                    "no_staffing_need"
+                } else {
+                    "choose_staffing_need"
+                });
+            };
+            if intent.count.unwrap_or(1) > need["remaining"].as_u64().unwrap_or(0) as usize {
+                return invalid("too_many_staffing_additions");
+            }
+            request = json!({"kind":"recommend","need_id":need["id"]});
+            d["pinned_need"] = json!({"id":need["id"],"version":need["version"]});
+            d["need"] = need;
+        } else if !intent.change {
+            d["other_needs"] = json!(shortages::list(self.tx, self.uid)?.len());
+        }
         if let Some(h) = &intent.harness {
             request["harness"] = json!(h);
         }
@@ -432,6 +476,9 @@ impl Review<'_> {
                     )?;
                     add.push(config(&rt, &row["id"], false));
                 }
+                if intent.shortage {
+                    team["need_id"] = d["need"]["id"].clone();
+                }
                 team["add"] = json!(add);
                 team
             };
@@ -453,7 +500,8 @@ impl Review<'_> {
                 d["runtime"],
                 d["evidence"],
                 d["policy_version"],
-                d["goal_execution"]
+                d["goal_execution"],
+                d["need"]
             ])
             .to_string()
         ));

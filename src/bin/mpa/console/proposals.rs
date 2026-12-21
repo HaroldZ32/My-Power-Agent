@@ -30,6 +30,18 @@ fn reason(v: &Value) -> &str {
             "No leader. Include a leader or use /staff.",
             "还没有负责人。可补充“安排一位负责人”或用 /staff。",
         ),
+        "no_staffing_need" | "unknown_staffing_need" | "stale_staffing_need" => tr(
+            "No matching live staffing request. Refresh or cancel and open /staff.",
+            "缺员申请不存在或已变化。请刷新，或取消后用 /staff 查看。",
+        ),
+        "choose_staffing_need" => tr(
+            "Choose the staffing request by number.",
+            "请按序号选择要处理的缺员申请。",
+        ),
+        "too_many_staffing_additions" => tr(
+            "Choose fewer members than the remaining vacancies or fill them exactly.",
+            "增补人数超过剩余缺口，请减少人数。",
+        ),
         "choose_source" => tr(
             "Choose the login by number.",
             "请选择登录来源，可回复“第二个”。",
@@ -217,7 +229,9 @@ impl App {
                 lines.push(format!(
                     "{}. {}",
                     i + 1,
-                    if choice["id"].is_string() {
+                    if choice["need"].is_object() {
+                        staffing::summary(&choice["need"])
+                    } else if choice["id"].is_string() {
                         person_label(choice)
                     } else {
                         format!(
@@ -229,11 +243,49 @@ impl App {
                 ));
             }
         }
+        if d["status"] == "choose" && !items(&d["available_levels"]).is_empty() {
+            lines.push(format!(
+                "{}  {}",
+                tr("Available levels", "可选档位"),
+                items(&d["available_levels"])
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(" · ")
+            ));
+        }
         let view = if d["status"] == "done" {
             &d["receipt"]
         } else {
             view
         };
+        if view["need"].is_object() {
+            lines.push(staffing::summary(&view["need"]));
+            if view["remaining_after"] == 0 {
+                lines.push(
+                    tr(
+                        "Clears this staffing wait only. Other holds remain.",
+                        "本次补齐，只解除这条缺员等待，其余阻塞保留。",
+                    )
+                    .into(),
+                );
+            } else if let Some(n) = view["remaining_after"].as_u64() {
+                lines.push(format!(
+                    "{} {n}",
+                    tr("Still waiting after this change", "本次后仍需等待，尚缺")
+                ));
+            }
+        } else if d["need"].is_object() {
+            lines.push(staffing::summary(&d["need"]));
+        } else if d["other_needs"].as_u64().is_some_and(|n| n > 0) && view["kind"] == "team" {
+            lines.push(
+                tr(
+                    "Open staffing requests stay pending. Use /staff to address one.",
+                    "已有缺员申请仍将等待。要补申请可用 /staff。",
+                )
+                .into(),
+            );
+        }
         if view["kind"] == "profile" {
             lines.push(format!(
                 "{} · {}\n{}",
@@ -295,7 +347,33 @@ impl App {
                 }
             ));
         }
-        if d["status"] == "review" && view["kind"] != "profile" {
+        if d["status"] == "review" {
+            for evidence in items(&d["evidence"]) {
+                lines.push(format!(
+                    "{} · {} {} · {}",
+                    tr("Level support", "档位依据"),
+                    text(&evidence["harness"]),
+                    text(&evidence["host_version"]),
+                    text(&evidence["method"])
+                ));
+            }
+            if let Some(verified) = d["basis"]["verified_submissions"]
+                .as_u64()
+                .filter(|_| items(&view["added"]).len() == 1)
+            {
+                lines.push(format!(
+                    "{} · {} {verified}",
+                    match text(&d["basis"]["default"]) {
+                        "project_default" => tr("Project role default", "职位默认"),
+                        "global_default" => tr("Global default", "全局默认"),
+                        "host_default" => tr("Host default", "宿主默认"),
+                        _ => tr("Suggested profile", "建议实例"),
+                    },
+                    tr("verified submissions on this profile", "此配置已核实提交数")
+                ));
+            }
+        }
+        if d["status"] == "review" && matches!(text(&view["kind"]), "team" | "runtime") {
             lines.push(
                 if d["may_start"] == true {
                     tr(
