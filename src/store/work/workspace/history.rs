@@ -124,10 +124,7 @@ pub(super) fn claims(
     Ok(out)
 }
 
-fn result_state(raw: Option<String>, ended: bool, closing: bool) -> &'static str {
-    if !ended {
-        return if closing { "FINISHING" } else { "RUNNING" };
-    }
+fn receipt_state(raw: Option<String>) -> &'static str {
     match raw.as_deref() {
         Some("FAILED" | "failed" | "timed_out") => "FAILED",
         Some("recorded") => "RECORDED",
@@ -177,12 +174,12 @@ pub(super) fn runs(
     req: &Value,
 ) -> Result<(Vec<Value>, Option<String>)> {
     let mut st = db.prepare(
-        "SELECT w.id,w.project,i.uid,coalesce(mt.goal,w.order_id),w.started_ms,w.ended_ms,w.result IS NOT NULL,
+        "SELECT w.id,w.project,i.uid,coalesce(mt.goal,w.order_id),w.started_ms,w.ended_ms,w.result IS NOT NULL AS closing,
           coalesce(l.response->>'state',m.receipt->>'state'),l.response->>'error',e.claim->>'harness',e.claim->>'requested_model',
           e.session->>'model',e.claim->>'requested_effort',e.session->>'effort',e.claim->>'meeting' IS NOT NULL,
           CASE WHEN json_type(w.result,'$.commit')='text' THEN w.result->>'commit' END,
           json_type(w.result,'$.evidence')='text',e.host IS NOT NULL,
-          e.session->>'sent_effort',e.session->>'effort_status',m.meeting,m.stage
+          e.session->>'sent_effort',e.session->>'effort_status',m.meeting,m.stage,e.session IS NOT NULL AS session_open
          FROM work_runs w JOIN project_instances i ON i.project=w.project
          JOIN projects p ON p.name=i.project AND p.status!='deleted'
          JOIN run_environments e ON e.run=w.id AND e.claim->>'instance'=i.uid
@@ -209,7 +206,15 @@ pub(super) fn runs(
         let order_id: String = row.get(3)?;
         let time: i64 = row.get(4)?;
         let ended: Option<i64> = row.get(5)?;
-        let state = result_state(row.get(7)?, ended.is_some(), row.get(6)?);
+        let state = if ended.is_some() {
+            receipt_state(row.get(7)?)
+        } else if row.get("closing")? {
+            "FINISHING"
+        } else if row.get("session_open")? {
+            "RUNNING"
+        } else {
+            "STARTING"
+        };
         if !q.matches(state, time) || !q.contains(&[&order_id, &project, &run]) {
             continue;
         }
