@@ -163,7 +163,13 @@ impl Panel {
                 .iter()
                 .take(self.count())
                 .map(|m| {
-                    if m["profile_id"].is_string() {
+                    if m["customize"] == true {
+                        tr(
+                            "Choose harness, login, model and effort",
+                            "指定宿主、来源、模型和强度",
+                        )
+                        .to_string()
+                    } else if m["profile_id"].is_string() {
                         format!("{} · {}", text(&m["name"]), models::display(m))
                     } else {
                         format!(
@@ -188,6 +194,37 @@ impl Panel {
             _ => vec![],
         }
     }
+    pub(super) fn planned_runtime(&self, row: &Value) -> String {
+        if let Some(id) = row["profile_id"].as_str() {
+            let matching = items(&self.list["profiles"])
+                .iter()
+                .chain(&self.catalog)
+                .chain(
+                    items(&self.view["models"])
+                        .iter()
+                        .map(|entry| &entry["runtime"]),
+                )
+                .find(|m| m["profile_id"] == id && m["revision"] == row["revision"]);
+            return match matching {
+                Some(profile) => models::display(profile),
+                None => format!(
+                    "{} · {id}@{} · {}",
+                    text(&row["harness"]),
+                    row["revision"],
+                    tr("Check pinned revision", "请核对原实例修订")
+                ),
+            };
+        }
+        if row.get("model").is_none() && row.get("effort").is_none() {
+            return format!(
+                "{} · {}",
+                text(&row["harness"]),
+                tr("Inherit role settings", "沿用职位设置")
+            );
+        }
+        models::display(row)
+    }
+
     fn team_detail(&self) -> String {
         let mut lines = vec![];
         if self.need.is_object() {
@@ -219,7 +256,7 @@ impl Panel {
                 "+ {} @{} · {}",
                 role(row["agent"] == self.leader),
                 text(&row["agent"]),
-                models::display(row)
+                self.planned_runtime(row)
             ));
         }
         lines.extend(items(&self.list["team"]).iter().map(member));
@@ -672,6 +709,7 @@ impl Panel {
             Page::Team if self.delegating=>tr("m Add · ⌫ Undo · 1–5 Roles\np People · c Calls · t Minutes\nEnter Review · PgDn More · Esc","m 选人 · ⌫ 移除 · 1–5 职位\np 人数 · c 调用 · t 分钟\n回车核对 · PgDn 详情 · Esc"),
             Page::Receipt if self.delegating=>tr("Enter Audit · ↑↓ Details","回车查看记录 · ↑↓ 详情"),
             Page::Recommend=>tr("↑↓ Details  ←→ Models  c Count  Enter Pick  Esc Back\nb Cap  p Quote  Del Clear  M Models  n New  F5 Refresh","↑↓ 详情 ←→ 模型 c 人数 回车选用 Esc 返回\nb 上限 p 报价 Del 清除 M 配置 n 新建 F5 刷新"),
+            Page::Models if self.selecting_member()=>tr("Enter Inherit or customize · d Choose model\nEsc Return to people","回车沿用或自选 · d 指定模型\nEsc 返回人员"),
             Page::Needs=>tr("↑↓ Enter Add · x Decline\nPgDn Details · Esc Team","↑↓ 回车选人 · x 拒绝\nPgDn 详情 · Esc 组队"),
             Page::Closing=>tr("F5 Check again · Esc Back","F5 重新检查 · Esc 返回"),
             Page::Team if self.need.is_object()=>tr("m Add · / Find · ⌫ Undo\nEnter Review · h Requests\nv Suggest · n New · i Log · PgDn Details","m 增补 · / 查找 · ⌫ 移除\n回车核对 · h 申请列表\nv 推荐 · n 新建 · i 回执 · PgDn 详情"),

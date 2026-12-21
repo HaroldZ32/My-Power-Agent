@@ -12,13 +12,19 @@ impl App {
     // An overview decision may be older than the inbox's first page. Resolve
     // its stable ID once, without walking all intervening pages or reusing
     // another project's messages. The caller verifies the actionable row.
-    async fn focus_decision(&mut self, client: &AdminClient, kind: &str, id: &str) -> Result<()> {
-        let board = &self.data["board"];
-        let mut request = json!({"action":"inbox","project":self.project,
+    pub(in crate::console) async fn focus_decision(
+        client: &AdminClient,
+        project: &str,
+        data: &mut Value,
+        kind: &str,
+        id: &str,
+    ) -> Result<()> {
+        let board = &data["board"];
+        let mut request = json!({"action":"inbox","project":project,
             "expected_instance":board["instance"]});
         let key = match kind {
             "question" => {
-                if items(&self.data["questions"]).iter().any(|q| q["id"] == id) {
+                if items(&data["questions"]).iter().any(|q| q["id"] == id) {
                     return Ok(());
                 }
                 request["focus_question"] = json!(id);
@@ -30,7 +36,7 @@ impl App {
                     .ok()
                     .filter(|v| *v > 0)
                     .ok_or_else(stale)?;
-                if items(&self.data["entries"]).iter().any(|v| v["seq"] == seq) {
+                if items(&data["entries"]).iter().any(|v| v["seq"] == seq) {
                     return Ok(());
                 }
                 request["after_entry"] = json!(seq - 1);
@@ -44,8 +50,11 @@ impl App {
         {
             return Err(stale());
         }
-        self.data[key] = response[key].clone();
-        self.reset();
+        data[key] = response[key].clone();
+        if key == "entries" {
+            data["has_more"] =
+                json!(items(&data["entries"]).len() == 50 || items(&data["reports"]).len() == 50);
+        }
         Ok(())
     }
 
@@ -110,7 +119,8 @@ impl App {
                 .insert(tr("Add a project member", "给这个工程加一名成员")),
             "activity" => {
                 let id = link["id"].as_str().ok_or_else(stale)?;
-                next.focus_decision(client, text(&link["kind"]), id).await?;
+                Self::focus_decision(client, name, &mut next.data, text(&link["kind"]), id).await?;
+                next.reset();
                 let row_id = match text(&link["kind"]) {
                     "delivery" => {
                         let m = next
