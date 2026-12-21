@@ -38,13 +38,8 @@ def exercise(lab, lang, missing):
             catalog = lab.api("models", action="list")
             with Terminal(lab).open(lang, 108, 29) as tty:
                 def see(label, *expected):
-                    view = tty.wait(label)
-                    # tmux can capture the new title before the footer is redrawn.
-                    for text in expected:
-                        if text not in view:
-                            view = tty.wait(text, timeout=3)
+                    view = tty.wait(label, also=expected)
                     assert api.secret not in view
-                    assert all(text in view for text in (label, *expected)), view
                     return view
 
                 def help_on(page, view, content):

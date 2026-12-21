@@ -38,11 +38,15 @@ class Terminal:
         self.run("load-buffer", "-", data=text)
         self.run("paste-buffer", "-p", "-d")
 
-    def wait(self, label, timeout=12):
+    def wait(self, label, timeout=12, *, also=()):
+        # tmux can capture a partial redraw. Require the title and all review
+        # fields in one frame before sending any confirmation keys.
+        expected = (label, *also)
+        view = ""
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             view = self.run("capture-pane", "-p")
-            if label in view:
+            if all(text in view for text in expected):
                 return view
             time.sleep(.05)
-        raise AssertionError((label, view[-1400:]))
+        raise AssertionError(([text for text in expected if text not in view], view[-1400:]))
