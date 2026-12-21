@@ -150,6 +150,16 @@ fn harness_name(word: &str) -> Option<&str> {
     }
 }
 
+// A trailing clause such as "use Codex" or "负责人照旧" can qualify an
+// anonymous headcount. A bare name in the same position needs review.
+pub(crate) fn staffing_setting(clause: &str) -> bool {
+    any(clause, &["负责人", "模型", "强度", "档位", "账号", "来源"])
+        || clause.split(harness_separator).any(|word| {
+            harness_name(word).is_some()
+                || matches!(word, "leader" | "model" | "effort" | "source" | "harness")
+        })
+}
+
 // A conjunction can introduce another setting instead of another person.
 // Strip only complete trailing clauses, so "Nora and Ellis and use Codex"
 // still requires both named people, even when neither is available.

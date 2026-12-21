@@ -52,11 +52,15 @@ pub(super) fn member_list(raw: &str, n: usize) -> (String, bool) {
         .trim_end_matches(['.', '。', '!', '！', '?', '？'])
         .to_ascii_lowercase();
     let lower = proposal::member_list_text(&request);
-    // A single name before a setting is still not a complete pair.
-    let partial_list = lower.len() < request.len()
-        && lower
-            .rsplit_once([',', ':', '，', '：'])
-            .is_some_and(|(prefix, _)| proposal::count(prefix) == Some(n));
+    // A partial list remains a constraint even with no conjunction or
+    // trailing setting, e.g. "请加两名成员，林晓".
+    let partial_list = lower
+        .rsplit_once([',', ':', '，', '：'])
+        .is_some_and(|(prefix, tail)| {
+            proposal::count(prefix) == Some(n)
+                && !tail.trim().is_empty()
+                && !proposal::staffing_setting(tail)
+        });
     let joined = partial_list
         || lower.contains(['&', '、', '和', '或'])
         || lower.contains("以及")
