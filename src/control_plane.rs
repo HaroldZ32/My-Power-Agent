@@ -1526,8 +1526,29 @@ impl ControlPlaneHandle {
         grant_git_once: Option<(String, Option<String>)>,
         grant_git_branch: Option<(String, String)>,
     ) -> Result<Value, ControlError> {
+        self.answer_question_at(
+            project_name,
+            question_id,
+            answer_text,
+            grant_git_once,
+            grant_git_branch,
+            None,
+        )
+        .await
+    }
+
+    pub(crate) async fn answer_question_at(
+        &self,
+        project_name: &str,
+        question_id: &str,
+        answer_text: &str,
+        grant_git_once: Option<(String, Option<String>)>,
+        grant_git_branch: Option<(String, String)>,
+        expected_instance: Option<&str>,
+    ) -> Result<Value, ControlError> {
         self.send_control(ControlCommand::AnswerQuestion {
             project_name: project_name.to_owned(),
+            expected_instance: expected_instance.map(str::to_owned),
             question_id: question_id.to_owned(),
             answer_text: answer_text.to_owned(),
             grant_git_once,

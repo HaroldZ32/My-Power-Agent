@@ -7,6 +7,8 @@ mod continuity;
 pub(in crate::store::work) use continuity::message as meeting_message;
 pub(in crate::store::work) use continuity::message as staffing_message;
 mod cards;
+mod overview;
+pub(in crate::store::work) use overview::order_activity;
 mod staffing;
 pub(in crate::store::work) use staffing::delegate::{
     admit as admit_delegation, reconcile_delegation, retire_delegations,
@@ -110,14 +112,24 @@ impl Service {
     fn status(&self) -> Value {
         json!({"agent_id":self.id,"version":self.version,"policy":self.policy,
                "bound_instances":self.bindings["instances"],
-               "capabilities":["secretary.v1","director.proposals","secretary.continuity.v1","secretary.settings.v1","secretary.snapshots.v1","secretary.intake.v1","secretary.staffing.v1","secretary.drafts.v1","secretary.drafts.read.v1","secretary.drafts.preview.v1","secretary.drafts.apply.v1","staffing.recommend.v1","staffing.delegation.v1","staffing.requests.v1","secretary.followups.v1","delivery.plan.v1"]})
+               "capabilities":["secretary.v1","director.proposals","secretary.continuity.v1","secretary.settings.v1","secretary.snapshots.v1","secretary.intake.v1","secretary.staffing.v1","secretary.drafts.v1","secretary.drafts.read.v1","secretary.drafts.preview.v1","secretary.drafts.apply.v1","staffing.recommend.v1","staffing.delegation.v1","staffing.requests.v1","secretary.followups.v1","delivery.plan.v1","work.overview.v1","work.overview.events.v1","people.workspace.v1","work.groups.v1"]})
     }
 
     fn configure(&mut self, tx: &Transaction<'_>, r: &Value) -> Result<Value> {
         if r["version"] != self.version {
             return conflict("secretary_policy_changed");
         }
-        let policy: Policy = decode(r["policy"].to_string())?;
+        let mut policy: Policy = decode(r["policy"].to_string())?;
+        roles::preserve_service(
+            &r["policy"]["secretary"],
+            self.policy.secretary.as_ref(),
+            policy.secretary.as_mut(),
+        )?;
+        roles::preserve_service(
+            &r["policy"]["manager"],
+            self.policy.manager.as_ref(),
+            policy.manager.as_mut(),
+        )?;
         if let Some(zone) = &policy.timezone {
             events::offset(zone)?;
         }
@@ -136,15 +148,40 @@ impl Service {
                 bindings["instances"][project] = json!(uid);
             }
         }
-        for m in &policy.team {
+        for (i, m) in policy.team.iter_mut().enumerate() {
+            if r["policy"]["team"][i].get("effort").is_none() {
+                if let Some(prior) = self
+                    .policy
+                    .team
+                    .iter()
+                    .find(|p| p.agent == m.agent && p.effort.is_some())
+                {
+                    if prior.model != m.model
+                        || prior.harness != m.harness
+                        || m.inherit
+                        || m.profile_id.is_some()
+                    {
+                        return conflict("reselect_effort");
+                    }
+                    m.effort.clone_from(&prior.effort);
+                }
+            }
             if m.profile_id.is_some() || m.revision.is_some() {
                 let selected = models::Binding::from_request(&json!(m))?.resolve(tx)?;
-                if m.model.is_some() || m.inherit || models::harness(&json!(m))? != selected.harness
+                if m.model.is_some()
+                    || m.effort.is_some()
+                    || m.inherit
+                    || models::harness(&json!(m))? != selected.harness
                 {
                     return invalid("ambiguous_model_setting");
                 }
             }
-            if m.inherit && m.model.is_some() {
+            models::effort(
+                &models::harness(&json!(m))?,
+                m.model.as_deref(),
+                &json!(m.effort),
+            )?;
+            if m.inherit && (m.model.is_some() || m.effort.is_some()) {
                 return invalid("ambiguous_model_setting");
             }
             bindings["agents"][&m.agent] = json!(team_member(tx, &m.agent)?);
@@ -174,13 +211,14 @@ impl Service {
             return conflict("secretary_policy_changed");
         }
         if r["action"] == "profile" {
-            let profile: Option<crate::secretary::Profile> = decode(r["profile"].to_string())?;
+            let mut profile: Option<crate::secretary::Profile> = decode(r["profile"].to_string())?;
             let role = field(r, "role")?;
             let slot = match role {
                 "secretary" => &mut self.policy.secretary,
                 "manager" => &mut self.policy.manager,
                 _ => return invalid("invalid_service_role"),
             };
+            roles::preserve_service(&r["profile"], slot.as_ref(), profile.as_mut())?;
             roles::sync_service(tx, role, slot.as_ref(), profile.as_ref())?;
             *slot = profile;
         } else {
@@ -712,8 +750,20 @@ impl Store {
     }
 
     pub(super) fn secretary_tx(tx: &Transaction<'_>, req: &Value) -> Result<ControlOutcome> {
-        let mut service = Service::load(tx)?;
         let action = field(req, "action")?;
+        if matches!(
+            action,
+            "groups.list" | "groups.detail" | "groups.preview" | "groups.apply" | "groups.receipt"
+        ) {
+            return groups::handle(tx, req);
+        }
+        if matches!(action, "people.list" | "people.workspace") {
+            return workspace::query(tx, req).map(ControlOutcome::plain);
+        }
+        if action == "work.overview" {
+            return overview::read(tx, req).map(ControlOutcome::plain);
+        }
+        let mut service = Service::load(tx)?;
         let watermark = || {
             tx.query_row(
                 "SELECT coalesce(max(seq),0) FROM secretary_messages",

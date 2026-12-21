@@ -68,7 +68,10 @@ pub(crate) const NEEDS_WRITER: i64 = 33;
 pub(crate) const GRANTS_WRITER: i64 = 34;
 pub(crate) const DELEGATION_WRITER: i64 = 35;
 pub(crate) const PROPOSAL_WRITER: i64 = 36;
-pub(crate) const MAILBOX_WRITER: i64 = PROPOSAL_WRITER;
+// Older writers drop explicit reasoning levels when rewriting JSON seats.
+pub(crate) const EFFORT_WRITER: i64 = 37;
+pub(crate) const GROUPS_WRITER: i64 = 38;
+pub(crate) const MAILBOX_WRITER: i64 = GROUPS_WRITER;
 // Applies to per-agent stores (including work orders) and the shared KB.
 // An older writer could replace a vector but leave its origin untouched.
 const VECTOR_WRITER: i64 = 2;
@@ -281,6 +284,11 @@ impl Database {
                 (PEOPLE_WRITER,"person_receipts","request_id,digest,reply,created_ms"),
                 (PROPOSAL_WRITER,"secretary_drafts","uid,owner,id,revision,body,updated_ms"),
                 (PROPOSAL_WRITER,"secretary_draft_receipts","uid,owner,request_id,digest,body,created_ms"),
+                (GROUPS_WRITER,"work_groups","uid,group_id,name,version,contact,archived,created_ms,updated_ms"),
+                (GROUPS_WRITER,"work_group_members","seq,uid,group_id,agent,identity,appointment,mode,display_name,joined_ms,ended_ms"),
+                (GROUPS_WRITER,"work_group_orders","seq,uid,order_id,group_id,collaborators,assigned_ms,ended_ms"),
+                (GROUPS_WRITER,"work_group_receipts","uid,request_id,digest,reply,created_ms"),
+                (EFFORT_WRITER,"resident_sub_preferences","scope,owner,harness,model,effort"),
                 (DELEGATION_WRITER,"staffing_delegations","uid,id,state,expires_ms,body,created_ms"),
                 (DELEGATION_WRITER,"staffing_decisions","uid,need_id,delegation_id,state,body,created_ms"),
                 (GRANTS_WRITER,"goal_grants","uid,id,goal,state,expires_ms,body,created_ms"),
@@ -312,6 +320,14 @@ impl Database {
                 {
                     return Err(incompatible(&format!("invalid {table} ledger")));
                 }
+            }
+            if min_writer >= GROUPS_WRITER && !db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_index_list('work_group_orders') WHERE name='work_group_primary' AND [unique]=1 AND partial=1)
+                 AND EXISTS(SELECT 1 FROM pragma_index_list('work_group_members') WHERE name='work_group_current' AND [unique]=1 AND partial=1)
+                 AND (SELECT count(*) FROM sqlite_schema WHERE type='trigger' AND name IN
+                     ('work_group_departure','work_group_resident_departure','work_group_seat_departure'))=3",
+                [],|r|r.get::<_,bool>(0))? {
+                return Err(incompatible("missing current group membership or assignment constraint"));
             }
             if min_writer>=PEOPLE_WRITER && db.query_row(
                 "SELECT (SELECT count(*) FROM sqlite_schema WHERE type='trigger' AND name IN ('person_report','person_secretary')) != 2

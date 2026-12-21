@@ -6,8 +6,10 @@ mod composition;
 mod delivery;
 mod environment;
 pub(in crate::store) mod grants;
+pub(super) mod groups;
 mod meetings;
 mod models;
+mod workspace;
 pub(super) use meetings::{initialize as initialize_meetings, prepare_meeting_deletion};
 pub(super) mod roles;
 pub(super) use environment::initialize_environments;
@@ -138,6 +140,8 @@ pub(super) struct Board {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     appointments: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    assignments: BTreeMap<String, workspace::Assignment>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pending_runtimes: BTreeMap<String, Seat>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pending_after: BTreeMap<String, String>,
@@ -151,6 +155,8 @@ pub(super) struct Board {
 struct Seat {
     harness: String,
     model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    effort: Option<String>,
     #[serde(flatten)]
     profile: Option<models::Binding>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -347,6 +353,7 @@ impl Board {
             shortages::reconcile(db, project, self)?;
         }
         grants::reconcile(db, project, self)?;
+        self.record_assignments(db)?;
         secretary::board_changes(db, project, self)?;
         db.execute("INSERT INTO work_boards VALUES(?,?) ON CONFLICT(project) DO UPDATE SET body=excluded.body",
             params![project,json!(self).to_string()])?;
@@ -507,6 +514,8 @@ impl Board {
                 "runtime_errors",
                 "runtime_observations",
                 "sub_models",
+                "sub_efforts",
+                "sub_preferences",
             ] {
                 view[field] = roles[field].clone();
             }
@@ -685,6 +694,7 @@ impl Board {
             observed: Value::Null,
             verification_blocked: false,
         });
+        self.assignments.entry(id.clone()).or_default();
         Ok(id)
     }
     // Reopen only the changed delivery and its downstream dependents.
@@ -856,6 +866,7 @@ impl Board {
                                 if o.owner != id {
                                     o.decisions.clear();
                                 }
+                                self.assignments.entry(o.id.clone()).or_default().rebind();
                                 o.owner = id.into();
                                 o.version += 1;
                             }
@@ -1047,6 +1058,7 @@ impl Board {
                 if o.owner != field(r, "owner")? {
                     o.decisions.clear();
                 }
+                self.assignments.entry(o.id.clone()).or_default().rebind();
                 o.owner = field(r, "owner")?.into();
                 o.state = "READY".into();
                 o.result = None;

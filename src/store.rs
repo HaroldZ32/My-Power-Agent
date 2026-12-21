@@ -452,6 +452,7 @@ pub enum ControlCommand {
     },
     AnswerQuestion {
         project_name: String,
+        expected_instance: Option<String>,
         question_id: String,
         answer_text: String,
         grant_git_once: Option<(String, Option<String>)>,
@@ -961,6 +962,8 @@ impl Store {
         work::grants::initialize(&mut db)?;
         work::initialize_delegation(&mut db)?;
         work::initialize_proposals(&mut db)?;
+        work::roles::initialize_effort(&mut db)?;
+        work::groups::initialize_groups(&mut db)?;
         Ok(Self {
             db,
             capacity,
@@ -1227,6 +1230,9 @@ impl Store {
             params![agent, key, destination, content, reply, thread, ts, project_name],
         )?;
         let id = tx.last_insert_rowid();
+        if destination == "0" && project_name.is_some() {
+            people::sign_work_report(&tx, id)?;
+        }
         let mut messages = Vec::with_capacity(targets.len());
         {
             let mut insert =
@@ -1785,6 +1791,7 @@ impl Store {
             params![agent, req_id, msg_payload, now, project_name],
         )?;
         let submission_id = tx.last_insert_rowid();
+        people::sign_work_report(&tx, submission_id)?;
         tx.execute(
             "INSERT INTO messages(submission, recipient) VALUES (?1, '0')",
             [submission_id],
@@ -3092,12 +3099,16 @@ impl Store {
             }
             ControlCommand::AnswerQuestion {
                 project_name,
+                expected_instance,
                 question_id,
                 answer_text,
                 grant_git_once,
                 grant_git_branch,
             } => {
                 let tx = self.db.transaction()?;
+                if let Some(uid) = expected_instance {
+                    Self::require_current_project(&tx, &project_name, &uid)?;
+                }
                 let result = Self::answer_question_tx(
                     &tx,
                     project_name,
@@ -4047,6 +4058,20 @@ impl Store {
         })
     }
 
+    // A question ID may be chosen by a project leader and reused after
+    // deletion. Validate the instance in the transaction that consumes it.
+    fn require_current_project(db: &Connection, project: &str, uid: &str) -> Result<()> {
+        if !db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM project_instances i JOIN projects p ON p.name=i.project
+             WHERE i.project=? AND i.uid=? AND p.status IN ('active','paused'))",
+            params![project, uid],
+            |row| row.get::<_, bool>(0),
+        )? {
+            return conflict("stale_project_instance");
+        }
+        Ok(())
+    }
+
     fn answer_question_tx(
         tx: &Connection,
         project_name: String,
@@ -4497,7 +4522,14 @@ impl Store {
         let next_model = model.unwrap_or(existing.model.clone());
         let next_sub_model = sub_model.unwrap_or(existing.sub_model.clone());
         if let Some(h) = &next_harness {
-            work::roles::sync_switch(tx, &existing, h, next_model.clone(), explicit)?;
+            work::roles::sync_switch(
+                tx,
+                &existing,
+                h,
+                next_model.clone(),
+                explicit,
+                next_sub_model.as_deref(),
+            )?;
         }
         let was_degraded_or_failed =
             matches!(existing.lifecycle_status.as_str(), "degraded" | "failed");
