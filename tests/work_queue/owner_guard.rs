@@ -173,8 +173,23 @@ fn replacement_resident_cannot_read_or_finish_predecessors_running_order() {
         "demo",
         json!({"action":"reassign","id":child,"owner":"2"}),
     );
+    // Ownership changed even though the agent number is the same.
+    let stale = s.execute("2", &start).map(|out| out.0);
+    let board = s.execute("2", &work(json!({"action":"list"}))).unwrap().0;
+    assert_eq!(board["version"], reassigned["version"]);
+    assert_eq!(board["orders"][0]["id"], child);
+    assert_eq!(board["orders"][0]["state"], "READY");
+    assert!(
+        stale.is_err(),
+        "old start returned {stale:?} while the order was READY"
+    );
     let resume = work(
         json!({"action":"start","version":reassigned["version"],"request_id":"new-start","id":child}),
     );
-    s.execute("2", &resume).unwrap();
+    let fresh = s.execute("2", &resume).unwrap().0;
+    assert_ne!(fresh, receipt);
+    assert_eq!(s.execute("2", &resume).unwrap().0, fresh);
+    let board = s.execute("2", &work(json!({"action":"list"}))).unwrap().0;
+    assert_eq!(board["version"], fresh["version"]);
+    assert_eq!(board["orders"][0]["state"], "RUNNING");
 }
