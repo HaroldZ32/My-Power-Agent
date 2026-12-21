@@ -46,6 +46,87 @@ fn ready_child() -> (Fixture, Store, Value) {
 }
 
 #[test]
+fn order_owner_captions_are_verified_per_order_for_the_admin_only() {
+    let (f, mut s, child) = ready_child();
+    let original = target(&mut s, "2");
+    write(&mut s, "a", json!({"action":"leave","agent":"2"}));
+    replace_member(&mut s);
+    write(
+        &mut s,
+        "a",
+        json!({"action":"join","agent":"2","harness":"codex"}),
+    );
+    let replacement = target(&mut s, "2");
+    let board = user(&mut s, "a", json!({"action":"list"}));
+    assert!(board["display_names"]["2"].is_string());
+    assert_eq!(board["orders"][0]["id"], child);
+    assert_eq!(board["orders"][0]["owner_verified"], false);
+    assert_eq!(board["orders"][1]["owner"], "1");
+    assert_eq!(board["orders"][1]["owner_verified"], true);
+    assert_eq!(board["orders"][2]["state"], "CANCELLED");
+    assert_eq!(board["orders"][2]["owner_verified"], false);
+    for person in [original, replacement] {
+        assert!(!board["orders"]
+            .to_string()
+            .contains(person["identity"].as_str().unwrap()));
+    }
+    let pair = internal(
+        &mut s,
+        direct(json!({"action":"pair","project":"a","label":"desktop"})),
+    );
+    let inbox = internal(
+        &mut s,
+        W::Director {
+            request: json!({"action":"inbox","project":"a"}),
+            generated: None,
+            device: Some(sha256_hex(pair["token"].as_str().unwrap())),
+        },
+    );
+    assert_eq!(inbox["board"]["orders"][0]["id"], child);
+    assert!(!inbox["board"].to_string().contains("owner_verified"));
+    let report = internal(
+        &mut s,
+        delegation(
+            json!({"action":"send","project":"a","request_id":"owner-report","text":"进度"}),
+        ),
+    );
+    assert_eq!(report["board"]["orders"][0]["id"], child);
+    let saved: String = f
+        .db()
+        .query_row(
+            "SELECT body FROM secretary_requests WHERE request_id='owner-report'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(!saved.contains("owner_verified"));
+    let leader = internal(&mut s, W::Next);
+    assert_eq!(leader["owner"], "1");
+    assert!(!leader["board"].to_string().contains("owner_verified"));
+    complete(&mut s, &leader, json!({"action":"wait","note":"review"}));
+    write(
+        &mut s,
+        "a",
+        json!({"action":"reassign","id":child,"owner":"2"}),
+    );
+    let board = user(&mut s, "a", json!({"action":"list"}));
+    assert_eq!(board["orders"][0]["owner_verified"], true);
+    assert_eq!(board["orders"][2]["owner_verified"], false);
+    let job = internal(&mut s, W::Next);
+    assert_eq!(job["order_id"], child);
+    assert!(!job["board"].to_string().contains("owner_verified"));
+    let body: String = f
+        .db()
+        .query_row(
+            "SELECT body FROM work_boards WHERE project='a'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(!body.contains("owner_verified"));
+}
+
+#[test]
 fn recycled_member_needs_reassignment_before_receiving_work_or_its_history() {
     let (_f, mut s, child) = ready_child();
     let original = target(&mut s, "2");

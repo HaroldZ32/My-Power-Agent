@@ -24,7 +24,7 @@ fn order_row(board: &Value, order: &Value) -> Row {
     let mut detail = format!(
         "{}  ·  {}\n\n{}",
         text(&order["id"]),
-        person(board, text(&order["owner"])),
+        order_owner(board, order),
         text(&order["outcome"])
     );
     for (key, label) in [
