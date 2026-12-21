@@ -960,6 +960,7 @@ impl Store {
         work::shortages::initialize(&mut db)?;
         work::grants::initialize(&mut db)?;
         work::initialize_delegation(&mut db)?;
+        work::initialize_proposals(&mut db)?;
         Ok(Self {
             db,
             capacity,
