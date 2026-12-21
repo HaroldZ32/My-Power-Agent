@@ -500,48 +500,7 @@ impl Store {
             }
             _ => {}
         }
-        let scope = if action == "default.set" && r.get("project").is_some() {
-            let project = field(r, "project")?;
-            let uid = knowledge::uid(&tx, project)?;
-            if r["expected_instance"] != uid {
-                return conflict("stale_project_instance");
-            }
-            uid
-        } else {
-            String::new()
-        };
-        let key = field(r, "request_id")?;
-        validate_request_id(key)?;
-        let digest = sha256_hex(&r.to_string());
-        if let Some((saved, reply)) = tx
-            .query_row(
-                "SELECT digest,response FROM model_receipts WHERE scope=? AND request_id=?",
-                params![scope, key],
-                |r| Ok((r.get::<_, String>(0)?, stored_json(r.get(1)?)?)),
-            )
-            .optional()?
-        {
-            check_request_match(&saved, &digest)?;
-            return Ok(ControlOutcome::plain(reply));
-        }
-        if r["version"] != current {
-            return conflict("stale_catalog_version");
-        }
-        if r.get("expected_appointment").is_some() {
-            if action != "create" {
-                return invalid("invalid_model_setting");
-            }
-            workspace::check_appointment(&tx, r, None)?;
-        }
-        let mut reply = match action {
-            "default.set" => set_default(&tx, &scope, r)?,
-            "create" | "edit" | "disable" | "enable" | "delete" => revise(&tx, r)?,
-            _ => return invalid("invalid_model_action"),
-        };
-        reply["version"] = json!(current + 1);
-        reply["request_id"] = json!(key);
-        tx.execute("INSERT INTO model_receipts(scope,request_id,digest,response,created_ms) VALUES(?,?,?,?,?)",
-            params![scope,key,digest,reply.to_string(),now_ms()])?;
+        let reply = write_model(&tx, r)?;
         tx.commit()?;
         let mut out = ControlOutcome::plain(reply);
         // An enabled profile may make a queued project runnable again.
@@ -558,4 +517,56 @@ impl Store {
         }
         Ok(out)
     }
+}
+
+/// Use the same catalog validation and durable receipt for manual edits
+/// and a separately approved create step inside a staffing transaction.
+pub(super) fn write_model(tx: &Connection, r: &Value) -> Result<Value> {
+    let action = field(r, "action")?;
+    let current = version(tx)?;
+    let scope = if action == "default.set" && r.get("project").is_some() {
+        let project = field(r, "project")?;
+        let uid = knowledge::uid(tx, project)?;
+        if r["expected_instance"] != uid {
+            return conflict("stale_project_instance");
+        }
+        uid
+    } else {
+        String::new()
+    };
+    let key = field(r, "request_id")?;
+    validate_request_id(key)?;
+    let digest = sha256_hex(&r.to_string());
+    if let Some((saved, reply)) = tx
+        .query_row(
+            "SELECT digest,response FROM model_receipts WHERE scope=? AND request_id=?",
+            params![scope, key],
+            |r| Ok((r.get::<_, String>(0)?, stored_json(r.get(1)?)?)),
+        )
+        .optional()?
+    {
+        check_request_match(&saved, &digest)?;
+        return Ok(reply);
+    }
+    if r["version"] != current {
+        return conflict("stale_catalog_version");
+    }
+    if r.get("expected_appointment").is_some() {
+        if action != "create" {
+            return invalid("invalid_model_setting");
+        }
+        workspace::check_appointment(tx, r, None)?;
+    }
+    let mut reply = match action {
+        "default.set" => set_default(tx, &scope, r)?,
+        "create" | "edit" | "disable" | "enable" | "delete" => revise(tx, r)?,
+        _ => return invalid("invalid_model_action"),
+    };
+    reply["version"] = json!(current + 1);
+    reply["request_id"] = json!(key);
+    tx.execute(
+        "INSERT INTO model_receipts(scope,request_id,digest,response,created_ms) VALUES(?,?,?,?,?)",
+        params![scope, key, digest, reply.to_string(), now_ms()],
+    )?;
+    Ok(reply)
 }

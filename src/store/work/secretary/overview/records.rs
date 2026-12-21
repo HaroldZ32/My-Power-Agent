@@ -99,6 +99,9 @@ pub(super) fn list(db: &Connection, page: &mut Page<'_>, project: &str, uid: &st
         // A later retry or review can already have changed the order.
         "runs"=>"SELECT printf('%020lld',9223372036854775807-w.rowid) AS k,
             json_object('kind','run','id',w.id,'order_id',w.order_id,'owner',w.owner,
+            'owner_verified',json(CASE WHEN EXISTS(
+                SELECT 1 FROM person_profiles p WHERE p.agent=w.owner AND p.identity=e.claim->>'owner_identity'
+            ) THEN 'true' ELSE 'false' END),
             'started_ms',w.started_ms,'ended_ms',w.ended_ms,
             'state',CASE WHEN w.ended_ms IS NULL THEN CASE WHEN w.result IS NOT NULL THEN 'finishing'
                 WHEN e.session IS NOT NULL THEN 'running' ELSE 'starting' END

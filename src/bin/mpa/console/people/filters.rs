@@ -45,8 +45,9 @@ impl Panel {
             _ => {
                 let (title, keys): (&str, &[&str]) = match key {
                     "state" if self.section() == "runs" => (
-                        tr("Run result", "执行结果"),
+                        tr("Run status", "执行状态"),
                         &[
+                            "STARTING",
                             "RUNNING",
                             "FINISHING",
                             "READY",
