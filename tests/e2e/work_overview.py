@@ -2,6 +2,8 @@
 from pathlib import Path
 import argparse
 import json
+import socket
+import subprocess
 import tempfile
 import time
 
@@ -172,6 +174,48 @@ def exercise(lab):
                 print("Live invalidation, disconnect, refresh with filter preserved")
 
 
+def question_links(lab):
+    lab.env.update(TERM="xterm-256color", MPA_HOST_MODE="off")
+    with lab.serve():
+        repo = lab.home / "fixture"
+        for args in [["init", "-q", "-b", "develop", str(repo)],
+                     ["-C", str(repo), "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                      "commit", "-qm", "sample", "--allow-empty"]]:
+            subprocess.run(["git", *args], env=lab.env, cwd=lab.home, check=True, timeout=10)
+        lab.cli("mpa_project", "--no-auto-launch", "--json", "new", "--name", "a", "--location", str(repo))
+        lab.spawn("8114")
+        lab.api("orchestrator/agents/8114/hire", project_name="a", harness="codex", is_leader=True)
+        creds = json.loads((lab.home / "state/credentials/agent-8114.json").read_text())
+        for n in reversed(range(105)):
+            req = dict(**creds, op="ask_human", kind="decision", question_id=f"q-{n:03d}",
+                       prompt=f"Decision fixture {n:03d}")
+            with socket.socket(socket.AF_UNIX) as sock:
+                sock.settimeout(5)
+                sock.connect(str(lab.home / "state/channel.sock"))
+                sock.sendall((json.dumps(req) + "\n").encode())
+                with sock.makefile() as reply:
+                    assert json.loads(reply.readline())["ok"]
+        assert all(q["id"] != "q-000" for q in lab.api("director", project="a", action="inbox")["questions"])
+        route = "projects/a/questions/q-000/answer"
+        assert "stale_project_instance" == lab.request(
+            route, dict(answer="stale", expected_instance="retired"), code=409)["error"]
+        tty = Terminal(lab)
+        with tty.open("en", 95, 26):
+            tty.keys("Tab", "d", "Enter")
+            tty.wait("Decision fixture 000")
+            tty.keys("Enter")
+            tty.wait("Text replies grant no Git permissions.")
+            tty.keys("Enter")
+            tty.type("Fixture answer")
+            tty.keys("Enter")
+            tty.wait("Fixture answer")
+            tty.keys("y")
+            questions = lab.until(lambda: lab.request("projects/a/questions?status=answered"),
+                                  lambda q: q["questions"], timeout=8)["questions"]
+            assert len(questions) == 1 and questions[0]["id"] == "q-000"
+        print("Reviewed only the selected question beyond the first 100, stale reply rejected")
+
+
 def earlier_daemon(lab, bins):
     lab.env.update(TERM="xterm-256color", MPA_HOST_MODE="off")
     with lab.serve(bins=bins):
@@ -197,3 +241,5 @@ if __name__ == "__main__":
             earlier_daemon(Lab(Path(tmp)), legacy.resolve())
     with tempfile.TemporaryDirectory(prefix="mpa-work-") as tmp:
         exercise(Lab(Path(tmp)))
+    with tempfile.TemporaryDirectory(prefix="mpa-q-") as tmp:
+        question_links(Lab(Path(tmp)))
