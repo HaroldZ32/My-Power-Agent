@@ -39,7 +39,11 @@ mpa_project secretary '{"action":"intake","step":"list"}'
 - 输入「先看看谁能接，不要加人」只查询。输入「June 在忙什么」按当前工程的工单回答。普通增员不会创建目标、开启调度、签发委托或批准交付。已有执行授权可能在补员后触发费用。
 - `/chat`、`/private`、`/ask` 保留各自的消息范围。旧服务可用 `/staff` 手动办理，不会把未识别的增员要求当作工单发送。
 
+遇到本机无法识别的普通文字，如果配置了秘书模型，可就地选择仅本次或本工程本次会话内允许理解。先核对宿主、型号、费用提示和原话，按 Y 才能发送。只发送本次文字及固定的提取说明，不附带工程目录、团队名单、消息或历史。会话授权限同一工程实例、同一策略和同一模型，最多 15 分钟。用 `/local` 撤销，或直接留在本机用 `/staff` 手选人员。模型只能提出约束。实际人选、配置与核对单由本机产生，每个办理步骤仍要单独确认。`/ask` 是独立咨询，`/private` 仍只在本机记录。
+
 本机管理端用 `POST /api/v1/secretary` 查询 `status` 的 `secretary.drafts.v1` 及 `read`、`preview`、`apply` 能力。每个本机用户在同一工程实例下只有一份当前草案。使用 `action=draft`，始终提交 `project` 和 `expected_instance`。先用 `step=current` 查当前状态。初次 `edit` 传 `text` 和新 `request_id`，续办还需原 `draft_id` 和 `revision`。返回 `choose` 时补充选项，只有 `review` 能用 `step=apply` 加相同草案编号、修订、`review_id` 和新请求号提交。客户端不能传入 `plan`、授权或身份凭据。丢失回包时先用 `receipt` 和原请求号查回执。服务拒绝同号异参、旧版本和已变更的任职。配对端没有本机草案接口。
+
+若同时提供 `secretary.interpret.v1`，只有用户核准后才可以把未识别原话作为 `step=interpret` 发送，附 `permit=utterance_only`、`expected_policy_version`，其余定位和请求号同 `edit`。服务先登记这一请求，再调用秘书。用 Esc 或 `step=interrupt` 加原请求号中断。超时或断线先用 `receipt` 核对。`unknown` 表示调用结果未知，可能已经收费，同号重试只读取结果。中断、授权变更或其他窗口更新草案后，迟到的提取结果不会覆盖原稿。
 
 ## 选择项目团队
 

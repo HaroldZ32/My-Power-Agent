@@ -98,7 +98,11 @@ impl Panel {
                 Audience::Resident => ("captain", "resident"),
                 Audience::Work if self.selected.is_empty() => ("member", "default"),
                 Audience::Work => (
-                    if self.selected.iter().all(|id| self.board["leader"] == *id) {
+                    if self
+                        .editing_ids()
+                        .iter()
+                        .all(|id| self.board["leader"] == *id)
+                    {
                         "leader"
                     } else {
                         "member"
@@ -156,7 +160,9 @@ impl Panel {
             .filter(|(_, p)| matches(p))
             .min_by_key(|(_, p)| p["profile_id"] != target["profile_id"])
         {
-            self.index = index;
+            if !self.layered() {
+                self.index = index;
+            }
             if self.selected.is_empty() {
                 self.message = tr(
                     "Matching profile selected. Choose the default scope.",
