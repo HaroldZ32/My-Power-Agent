@@ -81,6 +81,10 @@ def exercise(lab):
             tty.wait(header)
             tty.keys("a")
             tty.wait("Local question")
+            frame = tty.wait("Ctrl+R Refresh")
+            assert "Auto-run off" not in frame and "Ctrl+P" not in frame
+            tty.keys("C-r")
+            tty.wait("Local question")
             ask("why is this blocked?", "Wait for upstream")
             choose(task)
             tty.wait("Task details")
@@ -91,6 +95,9 @@ def exercise(lab):
             back("Local question", "Task details", "Local question", header, draft)
             print("Secretary → group → local question → task → upstream → original draft")
         with Terminal(lab).open("en", 110, 32) as tty:
+            ask("Seat7411 #７４１２ 在做什么？", "No match")
+            tty.keys("C-o")
+            tty.wait("No linked work")
             ask("Seat7411 卡在哪？", "Tasks needing attention")
             choose("Run dependent tests")
             tty.wait("Task details")
@@ -114,6 +121,16 @@ def exercise(lab):
             tty.wait("Login policy")
             back("Meeting room", "Local question", "Task details", "Local question", "#7411 · a", draft)
             print("Named progress → verified person → task → meeting → scoped question and back")
+        with Terminal(lab).open("en", 32, 12) as tty:
+            ask("Seat7411 卡在哪？", "Ctrl+O")
+            tty.keys("C-o")
+            tty.wait("Choose action")
+            tty.paste("Run dependent")
+            tty.wait("/ Run dependent")
+            tty.wait(task)
+            tty.keys("Enter")
+            tty.wait("Task details")
+            print("Filtering a narrow link picker retains the full task ID and destination")
         with Terminal(lab).open("zh", 38, 13) as tty:
             ask("哪些工程卡住了？", "Ctrl+O")
             tty.paste("原稿?")

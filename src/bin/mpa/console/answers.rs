@@ -235,10 +235,17 @@ impl App {
     pub(super) fn show_links(&mut self) {
         let count = self.answer_links().len();
         if count == 0 {
-            self.notice = tr(
-                "No linked work. Try /work.",
-                "暂无关联工作，请用 /work 查看。",
-            )
+            self.notice = if self.nav.focus.is_object() {
+                tr(
+                    "No linked work. Esc to return.",
+                    "暂无关联工作，按 Esc 返回。",
+                )
+            } else {
+                tr(
+                    "No linked work. Try /work.",
+                    "暂无关联工作，请用 /work 查看。",
+                )
+            }
             .into();
             return;
         }

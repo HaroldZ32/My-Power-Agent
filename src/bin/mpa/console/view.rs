@@ -288,6 +288,35 @@ impl App {
     }
 }
 
+// Filtering still uses the full label. Give clipped destinations a separate
+// identifier line, so long names cannot hide which task or person will open.
+fn related_row(link: &answers::Link, width: u16) -> ListItem<'_> {
+    let title = Line::from(link.title.as_str());
+    let width = usize::from(width).max(1);
+    if title.width() <= width {
+        return ListItem::new(title);
+    }
+    let key = if let Some(id) = link.target["agent_id"].as_str() {
+        format!("#{id}")
+    } else if let Some(id) = ["order_id", "group_id", "id"]
+        .into_iter()
+        .find_map(|key| link.target[key].as_str())
+        .filter(|id| *id != "ungrouped")
+    {
+        id.to_owned()
+    } else {
+        return ListItem::new(title);
+    };
+    let mut lines = vec![title];
+    // Native identifiers are ASCII. A full meeting ID can span two rows.
+    if key.is_ascii() {
+        for chunk in key.as_bytes().chunks(width) {
+            lines.push(Line::from(String::from_utf8_lossy(chunk).into_owned()));
+        }
+    }
+    ListItem::new(lines)
+}
+
 fn key_hint<'a>(key: &'a str, label: &'a str) -> [Span<'a>; 2] {
     [
         format!(" {key} ").fg(ACCENT).bold(),
@@ -346,6 +375,7 @@ impl App {
         }
         let compact = area.width < 76;
         let overview = matches!(self.tab, Tab::Work | Tab::People);
+        let followup = self.tab == Tab::Conversation && self.nav.focus.is_object();
         let [header, nav, body, hint, footer] = Layout::vertical([
             Constraint::Length(1),
             Constraint::Length(2),
@@ -375,6 +405,10 @@ impl App {
             {
                 title.push(format!("  ·  {}", conversation::time_label(ms)).fg(MUTED));
             }
+        } else if followup {
+            // A local follow-up has an instance and an answer, without a
+            // queue snapshot or a conversation stream.
+            title.push(format!(" {} ", self.project).bold());
         } else if modern {
             title.push(
                 if self.room.stream.is_some() && !self.composer.disconnected {
@@ -400,7 +434,20 @@ impl App {
         }
         f.render_widget(Line::from(title), header);
         let mut bar = vec![];
-        if modern {
+        if followup {
+            let keys = if compact {
+                tr(
+                    "^O Open  ^R Refresh  Esc Back",
+                    "^O 打开  ^R 刷新  Esc 返回",
+                )
+            } else {
+                tr(
+                    " Ctrl+O Open   Ctrl+R Refresh   ? Help   Esc Return",
+                    " Ctrl+O 打开   Ctrl+R 刷新   ? 帮助   Esc 返回",
+                )
+            };
+            bar.push(keys.fg(ACCENT));
+        } else if modern {
             for (t, label) in [
                 (
                     Tab::Conversation,
@@ -674,7 +721,10 @@ impl App {
                 _
             )
         );
+        let related =
+            matches!(dialog, Dialog::Pick(ops, _) if matches!(ops.first(), Some(Op::OpenLink(_))));
         let height = match dialog {
+            Dialog::Pick(ops, _) if related => (ops.len().min(5) as u16 * 2 + 4).max(7),
             Dialog::Pick(ops, _) => (ops.len().min(10) as u16 + 3).max(7),
             Dialog::Write(..) => 8,
             Dialog::Targets(_) | Dialog::Meeting(_) => 10,
@@ -730,7 +780,15 @@ impl App {
                 } else {
                     search_line(f, filter, &self.nav.picker);
                 }
-                let options = choices.iter().map(|op| ListItem::new(self.pick_label(*op)));
+                let links = if related { self.answer_links() } else { vec![] };
+                let options = choices.iter().map(|&op| {
+                    if let Op::OpenLink(i) = op {
+                        if let Some(link) = links.get(i) {
+                            return related_row(link, content.width.saturating_sub(3));
+                        }
+                    }
+                    ListItem::new(self.pick_label(op))
+                });
                 let mut state = ListState::default().with_selected(Some(*index));
                 f.render_stateful_widget(
                     List::new(options)
