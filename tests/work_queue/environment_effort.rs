@@ -79,6 +79,114 @@ fn effort_requires_a_valid_native_selection_and_a_complete_binding() {
 }
 
 #[test]
+fn resident_inherited_login_matches_the_default_used_for_sub_model_review() {
+    use agent_channel::orchestrator::sources::{import_source, SourceKind};
+    use std::{fs, os::unix::fs::PermissionsExt};
+    let f = Fixture::new();
+    let mut s = f.open();
+    let root = f.0.parent().unwrap();
+    fs::set_permissions(root, fs::Permissions::from_mode(0o700)).unwrap();
+    let key = root.join("auth.json");
+    fs::write(&key, r#"{"unused":"fixture"}"#).unwrap();
+    fs::set_permissions(&key, fs::Permissions::from_mode(0o600)).unwrap();
+    let login = import_source(root, SourceKind::Codex, "work", root, None)
+        .unwrap()
+        .source_ref;
+    let list = || role_models(json!({"action":"resident.list","project":"demo"}));
+    let uid = internal(&mut s, list())["instance"].clone();
+    catalog_write(
+        &mut s,
+        json!({"action":"create","profile_id":"private","name":"main",
+        "harness":"codex","model":"bench","source_ref":login,"effort":"high"}),
+    );
+    catalog_write(
+        &mut s,
+        json!({"action":"default.set","project":"demo","expected_instance":uid,
+        "role":"member","harness":"codex","profile_id":"private","revision":1}),
+    );
+    let state = internal(&mut s, list());
+    let defaults = &state["runtime_defaults"];
+    assert_eq!(defaults["member"]["codex"]["source"], "project_default");
+    assert_eq!(
+        defaults["member"]["codex"]["runtime"]["source_ref"],
+        json!(login)
+    );
+    assert_eq!(defaults["leader"]["codex"]["source"], "host_default");
+    let review = internal(
+        &mut s,
+        role_models(json!({"action":"resident.preview","project":"demo",
+        "expected_instance":uid,"version":state["version"],"changes":[{"agent":"2","harness":"codex",
+        "inherit":true,"sub_model":"child","sub_effort":"low"}]})),
+    );
+    let effect = &review["effects"][0];
+    assert_eq!(effect["new"], defaults["member"]["codex"]["runtime"]);
+    assert_eq!(effect["sub_login_changed"], true);
+    assert_eq!(effect["sub_effort"], "low");
+    assert_eq!(internal(&mut s, list()), state);
+}
+
+#[test]
+fn resident_effort_failure_rejects_replaced_and_revoked_launches() {
+    let f = Fixture::new();
+    let mut s = f.open();
+    let mint = |s: &mut Store| {
+        let receipt = s
+            .execute_control(ControlCommand::MintSessionNonce {
+                agent_id: "1".into(),
+                project_name: "demo".into(),
+                role: "captain".into(),
+                harness: "codex".into(),
+                ttl_ms: 60_000,
+            })
+            .unwrap()
+            .value;
+        sha256_hex(receipt["nonce"].as_str().unwrap())
+    };
+    let stale = |s: &mut Store, nonce_hash| {
+        let cmd = W::ResidentLaunchFailed {
+            project: "demo".into(),
+            owner: "1".into(),
+            session: "old".into(),
+            nonce_hash,
+            report: Default::default(),
+        };
+        match s.execute_control(ControlCommand::Work(cmd)) {
+            Err(e) => assert_eq!(e.code(), "stale_role_session"),
+            Ok(_) => panic!("outdated launch replaced the current observation"),
+        }
+    };
+    f.db()
+        .execute(
+            "UPDATE agents SET host_session_id='active' WHERE id='1'",
+            [],
+        )
+        .unwrap();
+    internal(
+        &mut s,
+        W::RoleObserved {
+            project: Some("demo".into()),
+            owner: "1".into(),
+            version: None,
+            session: "active".into(),
+            report: Default::default(),
+        },
+    );
+    let older = mint(&mut s);
+    let newer = mint(&mut s);
+    stale(&mut s, older);
+    s.execute_control(ControlCommand::RevokeSessionNonces {
+        agent_id: "1".into(),
+    })
+    .unwrap();
+    stale(&mut s, newer);
+    let state = internal(
+        &mut s,
+        role_models(json!({"action":"resident.list","project":"demo"})),
+    );
+    assert_eq!(state["runtime_observations"]["1"]["run"], "active");
+}
+
+#[test]
 fn resident_effort_survives_recovery_and_is_separate_for_subagents() {
     let f = Fixture::new();
     let mut s = f.open();
