@@ -88,6 +88,8 @@ impl Review<'_> {
              JOIN work_log l ON l.project=r.project AND l.actor=r.owner AND l.request_id='internal:finish-'||r.id
              WHERE r.project=?1 AND e.claim->>'instance'=?2 AND r.ended_ms>=?3
                AND e.claim->>'requested_model'=e.session->>'model'
+               AND (e.claim->>'requested_effort' IS NULL OR
+                    (e.session->>'effort_status'='verified' AND e.claim->>'requested_effort'=e.session->>'effort'))
                AND l.response->>'state'='SUBMITTED' AND l.response->>'error' IS NULL
              ORDER BY r.ended_ms DESC,r.id LIMIT 256"
         )?;
@@ -98,6 +100,7 @@ impl Review<'_> {
             let key = json!([
                 c["harness"],
                 c["requested_model"],
+                c["requested_effort"],
                 c["profile_id"],
                 c["profile_revision"],
                 c["source_ref"]
@@ -128,6 +131,7 @@ impl Review<'_> {
                     Seat {
                         harness: p.harness.clone(),
                         model: p.model.clone(),
+                        effort: p.effort.clone(),
                         profile: Some(p.binding.clone()),
                         source_ref: p.source_ref.clone(),
                     },
@@ -171,6 +175,7 @@ impl Review<'_> {
             let key = json!([
                 seat.harness,
                 seat.model,
+                seat.effort,
                 runtime["profile_id"],
                 runtime["revision"],
                 seat.source_ref
