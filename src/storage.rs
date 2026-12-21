@@ -290,6 +290,7 @@ impl Report {
             ("staffing_delegations","staffing_delegations","SELECT count(*) FROM staffing_delegations"),
             ("secretary_drafts","secretary_drafts","SELECT count(*) FROM secretary_drafts"),
             ("secretary_draft_receipts","secretary_draft_receipts","SELECT count(*) FROM secretary_draft_receipts"),
+            ("resident_sub_preferences","resident_sub_preferences","SELECT count(*) FROM resident_sub_preferences"),
             ("staffing_decisions","staffing_decisions","SELECT count(*) FROM staffing_decisions"),
             ("goal_grants","goal_grants","SELECT count(*) FROM goal_grants"),
             ("staffing_needs","staffing_needs","SELECT count(*) FROM staffing_needs"),
