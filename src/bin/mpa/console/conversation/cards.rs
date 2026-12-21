@@ -278,6 +278,10 @@ impl App {
                 self.composer.draft.sent(Action::Write, &value);
                 self.dialog = Some(Dialog::Notice(summary(&view)));
             }
+            "clarify" if view["reason"] == "not_understood" => {
+                self.room.retry = None;
+                return self.offer_interpretation(client, &value).await;
+            }
             "needs_access" => {
                 self.room.retry = None;
                 self.switch(Tab::Settings);

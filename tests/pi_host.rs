@@ -331,6 +331,8 @@ async fn pi_host_capabilities_and_isolated_agent_dir() {
     assert!(caps.supports_headless_fallback);
 
     let cfg = HostConfig {
+        effort: None,
+        sub_effort: None,
         harness: HarnessKind::Pi,
         role: HostRole::Captain,
         agent_id: "1".into(),
@@ -600,6 +602,7 @@ emit({{ type: "ready", pid: process.pid }});
     let denied = cap_handle
         .host
         .start_session(&SessionSpec {
+            effort: None,
             session_id: "mismatch".into(),
             role: HostRole::Captain,
             subagent_role: None,
@@ -708,6 +711,8 @@ process.stdout.write(JSON.stringify({{ type: "ready", pid: process.pid }}) + "\n
 
     let host = PiHost::new(HostRole::Subagent);
     let cfg = HostConfig {
+        effort: None,
+        sub_effort: None,
         harness: HarnessKind::Pi,
         role: HostRole::Subagent,
         agent_id: "7".into(),
@@ -837,6 +842,8 @@ if (args.includes("rpc")) {{
     let mut ch_env = BTreeMap::new();
     ch_env.insert("AGENT_CHANNEL_ID".into(), "1".into());
     let cap_cfg = HostConfig {
+        effort: None,
+        sub_effort: None,
         harness: HarnessKind::Pi,
         role: HostRole::Captain,
         agent_id: "1".into(),
@@ -861,6 +868,7 @@ if (args.includes("rpc")) {{
 
     let sinfo = cap_host
         .start_session(&SessionSpec {
+            effort: None,
             session_id: "cap-fb-1".into(),
             role: HostRole::Captain,
             subagent_role: None,
@@ -908,6 +916,8 @@ if (args.includes("rpc")) {{
     let sub_host = PiHost::new(HostRole::Subagent);
     let mut sub_ev = sub_host.subscribe_events();
     let sub_cfg = HostConfig {
+        effort: None,
+        sub_effort: None,
         harness: HarnessKind::Pi,
         role: HostRole::Subagent,
         agent_id: "1".into(),
@@ -929,6 +939,7 @@ if (args.includes("rpc")) {{
     sub_host.start_host(&sub_cfg).await.unwrap();
     let sub_info = sub_host
         .start_session(&SessionSpec {
+            effort: None,
             session_id: "sub-fb-1".into(),
             role: HostRole::Subagent,
             subagent_role: Some(SubagentRole::Reader),
@@ -1037,6 +1048,8 @@ process.stdout.write(JSON.stringify({{ type: "ready", pid: process.pid }}) + "\n
 
     let host = PiHost::new(HostRole::Captain);
     let cfg = HostConfig {
+        effort: None,
+        sub_effort: None,
         harness: HarnessKind::Pi,
         role: HostRole::Captain,
         agent_id: "1".into(),
@@ -1328,6 +1341,8 @@ process.stdout.write(JSON.stringify({ type: "ready", pid: process.pid }) + "\n")
     let host = PiHost::new(HostRole::Subagent);
     let mut rx = host.subscribe_events();
     let cfg = HostConfig {
+        effort: None,
+        sub_effort: None,
         harness: HarnessKind::Pi,
         role: HostRole::Subagent,
         agent_id: "1".into(),
@@ -1512,6 +1527,8 @@ export async function createAgentSession() { return { session: { subscribe() { r
 
     let pi_host = PiHost::new(HostRole::Subagent);
     let cfg = HostConfig {
+        effort: None,
+        sub_effort: None,
         harness: HarnessKind::Pi,
         role: HostRole::Subagent,
         agent_id: "1".into(),

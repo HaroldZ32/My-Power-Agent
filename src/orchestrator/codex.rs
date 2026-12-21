@@ -217,6 +217,8 @@ struct CodexSessionMeta {
     role: HostRole,
     subagent_role: Option<SubagentRole>,
     model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    effort: Option<String>,
     system_prompt: String,
     working_dir: PathBuf,
     external_session_id: Option<String>,
@@ -224,6 +226,7 @@ struct CodexSessionMeta {
 
 #[derive(Debug, Clone)]
 struct CodexSessionState {
+    ready_for_prompts: bool,
     meta: CodexSessionMeta,
     turn_buffer: String,
     turn_active: bool,
@@ -245,6 +248,7 @@ struct HeadlessSessionArgs<'a> {
     session_id: &'a str,
     subagent_role: Option<SubagentRole>,
     model: Option<&'a str>,
+    effort: Option<&'a str>,
     working_dir: &'a Path,
     prompt: &'a str,
     resume_target: Option<&'a str>,
@@ -671,7 +675,10 @@ impl CodexHost {
         } else {
             None
         };
-        if let Some(ref effort) = subagent_effort_override {
+        if let Some(effort) = cfg
+            .configured_effort()
+            .or(subagent_effort_override.as_deref())
+        {
             out.push_str(&format!(
                 "model_reasoning_effort = {}\n",
                 Self::toml_escape(effort)
@@ -2099,6 +2106,69 @@ impl CodexHost {
         }
     }
 
+    /// Check the actual app-server connected to this login. A discovery
+    /// result from another process cannot authorize a level on its own.
+    async fn open_thread(
+        &self,
+        stdin_tx: &mpsc::Sender<String>,
+        pending: &PendingMap,
+        method: &str,
+        mut params: Value,
+        effort: Option<&str>,
+    ) -> Result<Value, HostError> {
+        let requested = params["model"].as_str().map(str::to_owned);
+        if let Some(level) = effort {
+            let models = self
+                .send_rpc_request(
+                    stdin_tx,
+                    pending,
+                    "model/list",
+                    json!({"limit":256}),
+                    CODEX_CONTROL_TIMEOUT,
+                )
+                .await
+                .inspect_err(|_| self.probe.reject_effort())?;
+            let offered = requested.as_deref().is_some_and(|expected| {
+                models["data"].as_array().into_iter().flatten().any(|row| {
+                    row["model"].as_str().or_else(|| row["id"].as_str()) == Some(expected)
+                        && row["supportedReasoningEfforts"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .any(|v| v["reasoningEffort"] == level)
+                })
+            });
+            if !offered {
+                self.probe.reject_effort();
+                return Err(HostError::InvalidConfig("host_effort_not_offered".into()));
+            }
+            params["config"]["model_reasoning_effort"] = json!(level);
+            self.probe.sent_effort(HarnessKind::Codex, effort);
+        }
+        let result = self
+            .send_rpc_request(stdin_tx, pending, method, params, CODEX_CONTROL_TIMEOUT)
+            .await
+            .map_err(|err| {
+                if effort.is_some() && matches!(err, HostError::ExecutionFailed(_)) {
+                    self.probe.reject_effort();
+                    HostError::ExecutionFailed("host_effort_rejected".into())
+                } else {
+                    err
+                }
+            })?;
+        self.probe.checked_model(
+            requested.as_deref(),
+            result["model"].as_str(),
+            result["modelVersion"].as_str(),
+        )?;
+        self.probe.checked_effort(
+            HarnessKind::Codex,
+            effort,
+            result["reasoningEffort"].as_str(),
+        )?;
+        Ok(result)
+    }
+
     async fn send_turn_start(
         &self,
         stdin_tx: &mpsc::Sender<String>,
@@ -2107,29 +2177,36 @@ impl CodexHost {
         thread_id: &str,
         prompt: &str,
     ) -> Result<(), HostError> {
-        {
+        let effort = {
             let mut guard = self.sessions.lock().await;
             if let Some(st) = guard.get_mut(session_id) {
+                if !st.ready_for_prompts
+                    || st.meta.external_session_id.as_deref() != Some(thread_id)
+                {
+                    return Err(HostError::SessionNotFound(session_id.into()));
+                }
                 st.turn_buffer.clear();
                 st.turn_active = true;
                 st.cancelled_by_host = false;
                 st.active_turn_id = None;
+                st.meta.effort.clone()
+            } else {
+                return Err(HostError::SessionNotFound(session_id.into()));
             }
+        };
+        let mut params = json!({
+            "threadId": thread_id,
+            "input": [{ "type": "text", "text": prompt, "text_elements": [] }],
+        });
+        if let Some(level) = &effort {
+            params["effort"] = json!(level);
         }
-
         let res = self
             .send_rpc_request(
                 stdin_tx,
                 pending,
                 "turn/start",
-                json!({
-                    "threadId": thread_id,
-                    "input": [{
-                        "type": "text",
-                        "text": prompt,
-                        "text_elements": [],
-                    }],
-                }),
+                params,
                 CODEX_CONTROL_TIMEOUT,
             )
             .await;
@@ -2167,8 +2244,16 @@ impl CodexHost {
                 Ok(())
             }
             Err(err) => {
+                let rejected = effort.is_some() && matches!(err, HostError::ExecutionFailed(_));
                 if let Some(st) = self.sessions.lock().await.get_mut(session_id) {
                     st.turn_active = false;
+                    if rejected {
+                        st.ready_for_prompts = false;
+                    }
+                }
+                if rejected {
+                    self.probe.reject_effort();
+                    return Err(HostError::ExecutionFailed("host_effort_rejected".into()));
                 }
                 Err(err)
             }
@@ -2198,6 +2283,7 @@ impl CodexHost {
             session_id,
             subagent_role,
             model,
+            effort,
             working_dir,
             prompt,
             resume_target,
@@ -2262,6 +2348,13 @@ impl CodexHost {
                 "-c".to_owned(),
                 format!("sandbox_mode=\"{sandbox_mode}\""),
             ]);
+            if let Some(level) = effort {
+                args.push("-c".to_owned());
+                args.push(format!(
+                    "model_reasoning_effort={}",
+                    Self::toml_escape(level)
+                ));
+            }
             if let Some(m) = model.map(str::trim).filter(|s| !s.is_empty()) {
                 args.push("-m".to_owned());
                 args.push(m.to_owned());
@@ -2288,6 +2381,13 @@ impl CodexHost {
                 "-c".to_owned(),
                 "approval_policy=\"never\"".to_owned(),
             ]);
+            if let Some(level) = effort {
+                args.push("-c".to_owned());
+                args.push(format!(
+                    "model_reasoning_effort={}",
+                    Self::toml_escape(level)
+                ));
+            }
             if let Some(m) = model.map(str::trim).filter(|s| !s.is_empty()) {
                 args.push("-m".to_owned());
                 args.push(m.to_owned());
@@ -2298,6 +2398,7 @@ impl CodexHost {
             args.push(prompt.to_owned());
         }
 
+        self.probe.sent_effort(HarnessKind::Codex, effort);
         let mut extra_env = vec![
             ("CODEX_HOME".into(), codex_home.display().to_string()),
             ("MPA_ROLE".into(), self.role.as_str().into()),
@@ -2536,6 +2637,7 @@ impl HarnessHost for CodexHost {
             if !Self::is_force_headless() {
                 match self.start_multiplexed(&sanitized_cfg, &codex_home).await {
                     Ok(info) => return Ok(info),
+                    Err(err) if config.configured_effort().is_some() => return Err(err),
                     Err(HostError::Unavailable(reason)) => {
                         if Self::resolve_codex_binary().is_none() {
                             return Err(HostError::Unavailable(format!(
@@ -2618,6 +2720,8 @@ impl HarnessHost for CodexHost {
             if cfg.source_ref.is_some() && spec.resume_from.is_some() {
                 return Err(HostError::InvalidConfig("use_bound_resume_session".into()));
             }
+            self.probe.begin_session();
+            let effort = cfg.session_effort(spec.effort.as_deref())?;
             let resolved_model = self
                 .resolve_model(spec.model.as_deref(), &cfg)
                 .map(str::to_owned);
@@ -2626,6 +2730,9 @@ impl HarnessHost for CodexHost {
 
             let mode = self.mode.read().ok().and_then(|g| *g);
             if mode == Some(HostExecutionMode::Multiplexed) {
+                if let Some(previous) = self.sessions.lock().await.get_mut(&spec.session_id) {
+                    previous.ready_for_prompts = false;
+                }
                 let (stdin_tx, pending) = {
                     let guard = self.app_server.lock().await;
                     let srv = guard.as_ref().ok_or_else(|| {
@@ -2649,20 +2756,14 @@ impl HarnessHost for CodexHost {
                 }
 
                 let start_res = self
-                    .send_rpc_request(
+                    .open_thread(
                         &stdin_tx,
                         &pending,
                         "thread/start",
                         params,
-                        CODEX_CONTROL_TIMEOUT,
+                        effort.as_deref(),
                     )
                     .await?;
-
-                self.probe.checked_model(
-                    resolved_model.as_deref(),
-                    start_res["model"].as_str(),
-                    start_res["modelVersion"].as_str(),
-                )?;
                 let thread_id = start_res["thread"]["id"]
                     .as_str()
                     .or_else(|| start_res["threadId"].as_str())
@@ -2673,6 +2774,7 @@ impl HarnessHost for CodexHost {
                     .to_owned();
 
                 let meta = CodexSessionMeta {
+                    effort: effort.clone(),
                     session_id: spec.session_id.clone(),
                     role: spec.role,
                     subagent_role: spec.subagent_role,
@@ -2689,6 +2791,7 @@ impl HarnessHost for CodexHost {
                 self.sessions.lock().await.insert(
                     spec.session_id.clone(),
                     CodexSessionState {
+                        ready_for_prompts: true,
                         meta: meta.clone(),
                         turn_buffer: String::new(),
                         turn_active: false,
@@ -2726,6 +2829,7 @@ impl HarnessHost for CodexHost {
             let full_prompt =
                 Self::combine_system_and_prompt(&spec.system_prompt, &spec.initial_prompt);
             let meta = CodexSessionMeta {
+                effort: effort.clone(),
                 session_id: spec.session_id.clone(),
                 role: spec.role,
                 subagent_role: spec.subagent_role,
@@ -2738,6 +2842,7 @@ impl HarnessHost for CodexHost {
             if let Some(prev) = self.sessions.lock().await.insert(
                 spec.session_id.clone(),
                 CodexSessionState {
+                    ready_for_prompts: true,
                     meta,
                     turn_buffer: String::new(),
                     turn_active: true,
@@ -2757,6 +2862,7 @@ impl HarnessHost for CodexHost {
             let ext_id = self
                 .spawn_headless_codex_session(HeadlessSessionArgs {
                     cfg: &cfg,
+                    effort: effort.as_deref(),
                     codex_home: &codex_home,
                     meta_dir: &meta_dir,
                     runtime_state_path: &runtime_state_path,
@@ -2848,6 +2954,9 @@ impl HarnessHost for CodexHost {
             {
                 return Err(HostError::InvalidConfig("foreign_source_session".into()));
             }
+            self.probe.begin_session();
+            let effort =
+                cfg.session_effort(cached_meta.as_ref().and_then(|m| m.effort.as_deref()))?;
             let effective_ext = external_id
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
@@ -2875,6 +2984,9 @@ impl HarnessHost for CodexHost {
 
             let mode = self.mode.read().ok().and_then(|g| *g);
             if mode == Some(HostExecutionMode::Multiplexed) {
+                if let Some(previous) = self.sessions.lock().await.get_mut(session_id) {
+                    previous.ready_for_prompts = false;
+                }
                 let (stdin_tx, pending) = {
                     let guard = self.app_server.lock().await;
                     let srv = guard.as_ref().ok_or_else(|| {
@@ -2899,19 +3011,14 @@ impl HarnessHost for CodexHost {
                         params["model"] = Value::String(m.clone());
                     }
                     let res = self
-                        .send_rpc_request(
+                        .open_thread(
                             &stdin_tx,
                             &pending,
                             "thread/resume",
                             params,
-                            CODEX_CONTROL_TIMEOUT,
+                            effort.as_deref(),
                         )
                         .await?;
-                    self.probe.checked_model(
-                        model_owned.as_deref(),
-                        res["model"].as_str(),
-                        res["modelVersion"].as_str(),
-                    )?;
                     res["thread"]["id"]
                         .as_str()
                         .or_else(|| res["threadId"].as_str())
@@ -2933,19 +3040,14 @@ impl HarnessHost for CodexHost {
                         params["model"] = Value::String(m.clone());
                     }
                     let res = self
-                        .send_rpc_request(
+                        .open_thread(
                             &stdin_tx,
                             &pending,
                             "thread/start",
                             params,
-                            CODEX_CONTROL_TIMEOUT,
+                            effort.as_deref(),
                         )
                         .await?;
-                    self.probe.checked_model(
-                        model_owned.as_deref(),
-                        res["model"].as_str(),
-                        res["modelVersion"].as_str(),
-                    )?;
                     res["thread"]["id"]
                         .as_str()
                         .or_else(|| res["threadId"].as_str())
@@ -2957,6 +3059,7 @@ impl HarnessHost for CodexHost {
                 };
 
                 let mut meta = cached_meta.unwrap_or(CodexSessionMeta {
+                    effort: effort.clone(),
                     session_id: session_id.to_owned(),
                     role: self.role,
                     subagent_role: sub_role,
@@ -2977,6 +3080,7 @@ impl HarnessHost for CodexHost {
                         guard
                             .entry(session_id.to_owned())
                             .or_insert_with(|| CodexSessionState {
+                                ready_for_prompts: true,
                                 meta: meta.clone(),
                                 turn_buffer: String::new(),
                                 turn_active: false,
@@ -2988,6 +3092,7 @@ impl HarnessHost for CodexHost {
                                 headless_capture_task: None,
                             });
                     entry.meta = meta.clone();
+                    entry.ready_for_prompts = true;
                 }
                 Self::persist_session_meta(&meta_dir, &meta);
 
@@ -3004,6 +3109,7 @@ impl HarnessHost for CodexHost {
 
             // HeadlessFallback resume
             let mut meta = cached_meta.unwrap_or(CodexSessionMeta {
+                effort: effort.clone(),
                 session_id: session_id.to_owned(),
                 role: self.role,
                 subagent_role: sub_role,
@@ -3020,6 +3126,7 @@ impl HarnessHost for CodexHost {
                     guard
                         .entry(session_id.to_owned())
                         .or_insert_with(|| CodexSessionState {
+                            ready_for_prompts: true,
                             meta: meta.clone(),
                             turn_buffer: String::new(),
                             turn_active: true,
@@ -3037,6 +3144,7 @@ impl HarnessHost for CodexHost {
             let next_ext = self
                 .spawn_headless_codex_session(HeadlessSessionArgs {
                     cfg: &cfg,
+                    effort: effort.as_deref(),
                     codex_home: &codex_home,
                     meta_dir: &meta_dir,
                     runtime_state_path: &runtime_state_path,

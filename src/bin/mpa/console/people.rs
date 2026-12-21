@@ -264,7 +264,7 @@ impl App {
                 } else {
                     ""
                 };
-                self.dialog=Some(Dialog::Notice(format!("{help}{ask}\n{}",tr("X Clear filters · R Refresh · L 中文\nPgUp/PgDn Details · Esc Back · Tab Pages","X 清除筛选 · R 刷新 · L English\nPgUp/PgDn 详情 · Esc 返回 · Tab 切页"))));
+                self.dialog=Some(Dialog::Notice(format!("{help}{ask}\n{}",tr("X Clear filters · R Refresh · L 中文\nPgUp/PgDn Details · Esc Back · Tab Pages\nAdd someone in Conversation with /staff.","X 清除筛选 · R 刷新 · L English\nPgUp/PgDn 详情 · Esc 返回 · Tab 切页\n增员请到秘书对话输入 /staff。"))));
             }
             Char('x' | 'X') => {
                 let mut q = self.people.query.clone();
