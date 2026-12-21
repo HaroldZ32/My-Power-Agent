@@ -60,6 +60,28 @@ fn people_filters_and_editing_preserve_identity_and_the_selected_row() {
 }
 
 #[test]
+fn team_effort_people_require_a_report_before_showing_verified() {
+    for section in ["configuration", "runs"] {
+        let mut app = page(section);
+        for reported in [None, Some(""), Some("   "), Some("high")] {
+            let sample = json!({"harness":"pi","requested":"bench","actual":"bench",
+                "effort":"high","sent_effort":"high","effort_status":"verified",
+                "reported_effort":reported});
+            app.people.data["appointments"][0]["runtime"] = sample.clone();
+            app.people.data["items"] = json!([sample]);
+            app.reset();
+            let detail = &app.rows[0].detail;
+            let expected = if reported == Some("high") {
+                tr("verified", "已核实")
+            } else {
+                tr("unverified", "未核实")
+            };
+            assert!(detail.contains(&format!("({expected})")), "{detail}");
+        }
+    }
+}
+
+#[test]
 fn people_configuration_passes_only_the_selected_assignment_to_the_picker() {
     let mut app = page("configuration");
     key(&mut app, Down);

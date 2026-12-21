@@ -571,3 +571,42 @@ impl App {
         Ok(())
     }
 }
+
+#[test]
+fn team_effort_proposals_only_report_applied_assignments() {
+    let app = App::default();
+    let team = json!({"kind":"team","leader":"11","added":["22"],"team":[
+        {"id":"11","on_team":true,"runtime":{"harness":"pi","effort":"low"}},
+        {"id":"22","on_team":false,"runtime":{"harness":"pi","effort":"high"},
+         "observed":{"sent_effort":"high","effort":"high","effort_status":"verified"}}
+    ]});
+    let runtime = json!({"kind":"runtime","effects":[
+        {"agent":"22","old":{"harness":"pi","effort":"low"},
+         "pending":{"harness":"pi","effort":"medium"},"after_run":"in-flight",
+         "new":{"harness":"pi","effort":"high"}},
+        {"agent":"33","new":{"harness":"pi"}}
+    ]});
+    let label = tr("requested → sent → reported", "选择 → 下发 → 报告");
+    let unverified = tr("unverified", "未核实");
+    for (view, count) in [(team, 1), (runtime, 2)] {
+        let mut draft = json!({"status":"review","preview":view,"receipt":view});
+        for state in ["review", "created", "cancelled"] {
+            draft["status"] = json!(state);
+            assert!(!app.proposal_text(&draft).contains(label));
+        }
+        draft["status"] = json!("done");
+        let body = app.proposal_text(&draft);
+        assert_eq!(body.matches(label).count(), count, "{body}");
+        assert!(
+            body.contains(&format!("high → — → — · {unverified}")),
+            "{body}"
+        );
+        if count == 2 {
+            assert!(
+                body.contains(&format!("— → — → — · {unverified}")),
+                "{body}"
+            );
+            assert!(body.contains(tr("after this run", "在途结束后")));
+        }
+    }
+}
