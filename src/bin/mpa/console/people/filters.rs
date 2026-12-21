@@ -49,6 +49,7 @@ impl Panel {
                         &[
                             "RUNNING",
                             "FINISHING",
+                            "READY",
                             "WAITING",
                             "FAILED",
                             "SUBMITTED",

@@ -200,6 +200,78 @@ fn runs_are_attributed_by_claim_and_instance_and_never_expose_raw_results() {
 }
 
 #[test]
+fn run_rejected_commit_is_not_projected_as_evidence() {
+    let f = Fixture::new();
+    f.db().execute("DELETE FROM project_members", []).unwrap();
+    let mut s = f.open();
+    automatic(&mut s, "a");
+    write(&mut s, "a", goal());
+    let job = internal(&mut s, W::Next);
+    let finished = complete(
+        &mut s,
+        &job,
+        json!({"action":"submit","evidence":"private output","commit":"b".repeat(40)}),
+    );
+    assert_eq!(finished["error"], "commit_not_from_accepted_child");
+    let mut req = target(&mut s, "1");
+    req["section"] = json!("runs");
+    let row = &read(&mut s, req)["items"][0];
+    assert_eq!(row["state"], "FAILED");
+    assert!(row["commit"].is_null());
+    assert_eq!(row["evidence"], false);
+    assert_eq!(row["reason"], "commit_not_from_accepted_child");
+    assert!(!row.to_string().contains("private output"));
+}
+
+#[test]
+fn run_commit_requires_a_confirmed_submission_for_this_attempt() {
+    let f = Fixture::new();
+    f.db().execute("DELETE FROM project_members", []).unwrap();
+    let mut s = f.open();
+    automatic(&mut s, "a");
+    write(&mut s, "a", goal());
+    let leader = internal(&mut s, W::Next);
+    complete(
+        &mut s,
+        &leader,
+        json!({"action":"wait","note":"review",
+        "actions":[{"action":"create","owner":"2","outcome":"check","scope":"t","acceptance":"verified"}]}),
+    );
+    let job = internal(&mut s, W::Next);
+    let run = job["run"].as_str().unwrap().to_owned();
+    let mut req = target(&mut s, "2");
+    req["section"] = json!("runs");
+    let commit = "a".repeat(40);
+    internal(
+        &mut s,
+        W::Stage {
+            run: run.clone(),
+            result: json!({"action":"submit","evidence":"private output","commit":commit}),
+        },
+    );
+    let pending = &read(&mut s, req.clone())["items"][0];
+    assert_eq!(pending["state"], "FINISHING");
+    assert!(pending["commit"].is_null());
+    assert_eq!(pending["evidence"], false);
+    internal(&mut s, W::Finish { run: run.clone() });
+    let submitted = &read(&mut s, req.clone())["items"][0];
+    assert_eq!(submitted["state"], "SUBMITTED");
+    assert_eq!(submitted["commit"], commit);
+    assert_eq!(submitted["evidence"], true);
+    assert!(!submitted.to_string().contains("private output"));
+    f.db()
+        .execute(
+            "DELETE FROM work_log WHERE request_id='internal:finish-'||?",
+            [run],
+        )
+        .unwrap();
+    let unknown = &read(&mut s, req)["items"][0];
+    assert_eq!(unknown["state"], "UNKNOWN");
+    assert!(unknown["commit"].is_null());
+    assert_eq!(unknown["evidence"], false);
+}
+
+#[test]
 fn order_pages_are_filter_bound_and_do_not_shift_on_insert() {
     let f = Fixture::new();
     let mut s = f.open();
