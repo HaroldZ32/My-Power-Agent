@@ -8,6 +8,7 @@ use ratatui::{
     Frame,
 };
 use std::collections::BTreeSet;
+mod layers;
 mod picker;
 mod selection;
 
@@ -199,8 +200,8 @@ fn preview_text(board: &Value, p: &Value) -> String {
         if effect["after_session"] == true {
             lines.push(
                 tr(
-                    "Current login, appointments and permissions are unchanged.",
-                    "当前登录、任期和授权不变。",
+                    "Appointments and permissions stay unchanged. Review the new login above.",
+                    "任期和授权不变，请核对上方的新登录。",
                 )
                 .into(),
             );
@@ -357,6 +358,7 @@ impl Audience {
 #[derive(Default)]
 pub(super) struct Panel {
     audience: Audience,
+    flow: layers::Flow,
     clear_sub: bool,
     bind_after_create: bool,
     sub_model: Option<(Value, String)>,
@@ -406,7 +408,8 @@ impl Panel {
     }
 
     fn current(&self) -> Value {
-        self.targets().get(self.index).cloned().unwrap_or_default()
+        self.focus()
+            .unwrap_or_else(|| self.targets().get(self.index).cloned().unwrap_or_default())
     }
 
     fn inspect(&mut self, body: String, request: Value) {
@@ -447,7 +450,7 @@ impl Panel {
             return None;
         }
         let changes = self
-            .selected
+            .editing_ids()
             .iter()
             .map(|id| {
                 let mut row = choice.clone();
@@ -462,7 +465,7 @@ impl Panel {
                 row
             })
             .collect::<Vec<_>>();
-        Some(self.scoped("preview", json!({"changes":changes})))
+        self.stage_changes(changes)
     }
     fn show_preview(&mut self, preview: Value) {
         let mut r = self.scoped(
@@ -481,6 +484,10 @@ impl Panel {
             p.paste(value);
             return;
         }
+        if self.layered() && self.manual.is_none() && self.review.is_none() {
+            self.layer_paste(value);
+            return;
+        }
         if let Some(entry) = &mut self.manual {
             entry.insert(value)
         } else if let Some(f) = &mut self.form {
@@ -497,6 +504,10 @@ impl Panel {
             match key {
                 Esc | Char('n') => {
                     self.bind_after_create = false;
+                    if self.layered() {
+                        self.sub_model = None;
+                        self.clear_sub = false;
+                    }
                     self.review = None;
                     self.scroll = 0;
                 }
@@ -533,13 +544,23 @@ impl Panel {
                     self.manual = None;
                     if std::mem::take(&mut self.manual_sub) {
                         self.sub_choice((!value.is_empty()).then_some(value));
-                        return None;
+                        return self.review_sub();
                     }
                     return self.choose_model((!value.is_empty()).then_some(value));
                 }
                 k => entry.edit(k),
             }
             return None;
+        }
+        if self.layered() {
+            if key == Enter {
+                if let Some(choice) = self.flow.saved.take() {
+                    return self.preview(choice);
+                }
+            } else {
+                self.flow.saved = None;
+            }
+            return self.layer_key(key);
         }
         if self.supports_discovery()
             && self.form.as_ref().is_some_and(|f| {
@@ -676,12 +697,12 @@ impl Panel {
             }
             Char('c') => self.selected.clear(),
             Enter if !self.profiles => {
+                let prior = self.selected.clone();
                 if self.selected.is_empty() {
                     self.selected
                         .insert(self.members().get(self.index)?.to_string());
                 }
-                self.profiles = true;
-                self.index = 0;
+                self.edit_people(prior);
             }
             Char('u') if self.audience == Audience::Work => {
                 return self.preview(json!({"cancel_pending":true}))
@@ -912,8 +933,8 @@ impl Panel {
             title,
         );
         let mut hint = tr(
-            "w On demand · R Resident · S Services · Space Pick · Tab Profiles · ? Help",
-            "w 按需 R 常驻 S 服务 空格选择 Tab 实例 ? 帮助",
+            "Enter Edit · Space Pick · Tab Profiles · ? Help",
+            "回车修改 · 空格勾选 · Tab 实例 · ? 帮助",
         );
         let message = |area: ratatui::layout::Rect, body: &str, f: &mut Frame| {
             let panel = Paragraph::new(body)
@@ -957,6 +978,12 @@ impl Panel {
                 f,
             );
             hint = tr("Enter Preview · Esc Cancel", "Enter 预览 · Esc 取消");
+        } else if self.layered() {
+            self.draw_layer(f, body);
+            hint = tr(
+                "↑↓ Enter · Search · PgDn More · Esc Back",
+                "↑↓ 回车 · 输入筛选 · PgDn 详情 · Esc 返回",
+            );
         } else if let Some(form) = &self.form {
             message(body, &form.body(&self.catalog), f);
             hint = tr(
@@ -1080,6 +1107,23 @@ fn help() -> &'static str {
 
 impl App {
     pub(super) async fn model_action(&mut self, client: &AdminClient, raw: &str) -> Result<()> {
+        let appointment = if self.models.is_none() && raw.starts_with('{') {
+            Some(redirect::validate_appointment(client, raw).await?)
+        } else {
+            None
+        };
+        let project = self
+            .models
+            .as_ref()
+            .map(|p| p.project.clone())
+            .or_else(|| {
+                appointment
+                    .as_ref()?
+                    .get("project")?
+                    .as_str()
+                    .map(str::to_owned)
+            })
+            .unwrap_or_else(|| self.project.clone());
         let mut focus_profile = false;
         let role = if self.models.is_none() {
             match raw.trim_end_matches(".default") {
@@ -1090,10 +1134,11 @@ impl App {
         } else {
             None
         };
-        let mut audience = if role.is_some() {
-            Audience::Service
-        } else {
-            Audience::Work
+        let mut audience = match appointment.as_ref().map(|v| text(&v["mode"])) {
+            Some("resident") => Audience::Resident,
+            Some("service") => Audience::Service,
+            _ if role.is_some() => Audience::Service,
+            _ => Audience::Work,
         };
         let mut receipt = None;
         let mut note = String::new();
@@ -1119,14 +1164,21 @@ impl App {
                     panel.bind_after_create = false;
                     panel.review = None;
                     panel.catalog = client.models(json!({"action":"list"})).await?;
-                    panel.index = items(&panel.catalog["profiles"])
+                    let profile_index = items(&panel.catalog["profiles"])
                         .iter()
                         .position(|p| {
                             p["profile_id"] == created["profile_id"]
                                 && p["revision"] == created["revision"]
                         })
                         .ok_or("profile_revision_changed")?;
-                    panel.profiles = true;
+                    if panel.layered() {
+                        panel.flow.saved = Some(
+                            json!({"profile_id":created["profile_id"],"revision":created["revision"]}),
+                        );
+                    } else {
+                        panel.profiles = true;
+                        panel.index = profile_index;
+                    }
                     if audience == Audience::Resident {
                         if panel.board["version"].as_i64().map(|v| v + 1)
                             != created["version"].as_i64()
@@ -1244,8 +1296,8 @@ impl App {
             }
         }
         let board = match audience {
-            Audience::Work if self.project.is_empty() => Value::Null,
-            Audience::Work => client.work(&self.project, json!({"action":"list"})).await?,
+            Audience::Work if project.is_empty() => Value::Null,
+            Audience::Work => client.work(&project, json!({"action":"list"})).await?,
             role => {
                 let cap = role.action("models.v1");
                 if !items(&catalog["capabilities"]).contains(&json!(cap)) {
@@ -1257,10 +1309,10 @@ impl App {
                 }
                 let mut req = json!({"action":role.action("list")});
                 if role == Audience::Resident {
-                    if self.project.is_empty() {
+                    if project.is_empty() {
                         return Err(tr("Choose a project first.", "请先选择项目。").into());
                     }
-                    req["project"] = json!(self.project);
+                    req["project"] = json!(project);
                 }
                 client.models(req).await?
             }
@@ -1274,8 +1326,16 @@ impl App {
             )
             .into());
         }
+        if let Some(a) = &appointment {
+            if board["version"] != a["version"]
+                || (audience != Audience::Service && board["instance"] != a["instance"])
+                || board["seats"].get(text(&a["agent_id"])).is_none()
+            {
+                return Err("appointment_changed_refresh_people".into());
+            }
+        }
         self.models = Some(Panel {
-            project: self.project.clone(),
+            project,
             audience,
             review: receipt.map(|s| (s, Value::Null)),
             profiles: focus_profile || (audience == Audience::Work && board["enabled"] != true),
@@ -1285,7 +1345,18 @@ impl App {
             message: note,
             ..Default::default()
         });
-        if let Some(role) = role {
+        if let Some(a) = appointment {
+            let panel = self.models.as_mut().unwrap();
+            let id = text(&a["agent_id"]);
+            panel.index = panel
+                .members()
+                .iter()
+                .position(|v| *v == id)
+                .unwrap_or_default();
+            panel.profiles = false;
+            panel.selected.insert(id.to_owned());
+            panel.edit_people(BTreeSet::new());
+        } else if let Some(role) = role {
             let panel = self.models.as_mut().unwrap();
             panel.select_service(role);
             if panel.current().is_null() {
@@ -1324,6 +1395,112 @@ mod tests {
             ..Default::default()
         }
     }
+    #[test]
+    fn entering_a_member_locks_discovery_to_the_exact_login_and_keeps_the_row() {
+        let mut p = panel();
+        let source = json!({"kind":"pi","source_id":"private","revision":4});
+        p.catalog["capabilities"] = json!(["models.discover.v1"]);
+        p.catalog["sources"] = json!([
+            {"harness":"pi","alias":"same","available":true,"source_ref":{"kind":"pi","source_id":"other","revision":1}},
+            {"harness":"pi","alias":"same","available":true,"source_ref":source}
+        ]);
+        p.board["seats"]["2"]["source_ref"] = source.clone();
+        p.key(KeyCode::Down);
+        p.key(Enter);
+        let req = p.key(Enter).unwrap();
+        assert_eq!(req["action"], "discover");
+        assert_eq!(req["harness"], "pi");
+        assert_eq!(req["source_ref"], source);
+        assert_eq!(req["instance"], "u");
+        assert_eq!(req["role"], "member");
+        p.key(Esc);
+        assert!(!p.profiles);
+        assert_eq!(p.index, 1);
+        p.catalog["sources"][1]["available"] = json!(false);
+        p.key(Enter);
+        assert!(p.key(Enter).is_none());
+        assert!(p.review.is_none());
+        assert!(!p.message.is_empty());
+    }
+
+    #[test]
+    fn mixed_logins_are_chosen_individually_before_one_atomic_preview() {
+        let mut p = panel();
+        let a = json!({"kind":"pi","source_id":"first","revision":1});
+        let b = json!({"kind":"pi","source_id":"second","revision":1});
+        p.catalog["capabilities"] = json!(["models.discover.v1"]);
+        p.catalog["sources"] = json!([
+            {"harness":"pi","alias":"same","available":true,"source_ref":a},
+            {"harness":"pi","alias":"same","available":true,"source_ref":b}
+        ]);
+        p.catalog["profiles"] = json!([
+            {"harness":"pi","model":"mock/same","source_ref":b,"profile_id":"new-b","revision":7},
+            {"harness":"pi","model":"mock/same","source_ref":a,"profile_id":"new-a","revision":2}
+        ]);
+        p.board["seats"]["2"]["source_ref"] = a.clone();
+        p.board["seats"]["3"]["source_ref"] = b.clone();
+        p.selected.extend(["2".to_owned(), "3".to_owned()]);
+        for key in [Enter, Enter, KeyCode::End, Enter] {
+            assert!(p.key(key).is_none());
+        }
+        assert!(!p.message.is_empty() && p.review.is_none());
+        p.key(KeyCode::Home);
+        for reference in [a, b] {
+            assert_eq!(p.key(Enter).unwrap()["source_ref"], reference);
+            assert!(p.choose_model(Some("mock/same".into())).is_none());
+            assert!(p.review.is_none());
+        }
+        let preview = p.key(Enter).unwrap();
+        assert_eq!(preview["action"], "runtime.preview");
+        assert_eq!(
+            preview["changes"],
+            json!([
+                {"agent":"2","profile_id":"new-a","revision":2},
+                {"agent":"3","profile_id":"new-b","revision":7}
+            ])
+        );
+        p.key(Esc);
+        p.key(Esc);
+        assert_eq!(p.selected.len(), 2);
+        assert!(!p.layered());
+    }
+
+    #[test]
+    fn unconfigured_service_and_returning_host_use_explicit_login_or_preference() {
+        let mut p = panel();
+        p.audience = Audience::Service;
+        p.board = json!({"version":9,"seats":{"manager":null,"secretary":{"harness":"dsh"}}});
+        p.key(Enter);
+        assert!(p.key(Enter).is_none());
+        assert!(!p.message.is_empty());
+        p.key(KeyCode::End);
+        p.key(Enter);
+        p.key(Enter);
+        assert!(p.manual.is_some());
+        p.paste("demo");
+        let preview = p.key(Enter).unwrap();
+        assert_eq!(
+            preview["changes"],
+            json!([{"agent":"manager","harness":"pi","model":"demo"}])
+        );
+        let mut p = panel();
+        p.board["preferences"]["1"]["pi"] = json!({"harness":"pi","model":"saved"});
+        for k in [
+            Enter,
+            KeyCode::Down,
+            KeyCode::Down,
+            Enter,
+            KeyCode::End,
+            Enter,
+        ] {
+            assert!(p.key(k).is_none())
+        }
+        assert_eq!(
+            p.key(Enter).unwrap()["changes"],
+            json!([{"agent":"1","harness":"pi"}])
+        );
+    }
+
     #[test]
     fn filters_only_produce_explicit_ids_and_preview_is_not_a_write() {
         let mut p = panel();
