@@ -1325,6 +1325,34 @@ mod tests {
         }
     }
     #[test]
+    fn entering_a_member_locks_discovery_to_the_exact_login_and_keeps_the_row() {
+        let mut p = panel();
+        let source = json!({"kind":"pi","source_id":"private","revision":4});
+        p.catalog["capabilities"] = json!(["models.discover.v1"]);
+        p.catalog["sources"] = json!([
+            {"harness":"pi","alias":"same","available":true,"source_ref":{"kind":"pi","source_id":"other","revision":1}},
+            {"harness":"pi","alias":"same","available":true,"source_ref":source}
+        ]);
+        p.board["seats"]["2"]["source_ref"] = source.clone();
+        p.key(KeyCode::Down);
+        p.key(Enter);
+        let req = p.key(Enter).unwrap();
+        assert_eq!(req["action"], "discover");
+        assert_eq!(req["harness"], "pi");
+        assert_eq!(req["source_ref"], source);
+        assert_eq!(req["instance"], "u");
+        assert_eq!(req["role"], "member");
+        p.key(Esc);
+        assert!(!p.profiles);
+        assert_eq!(p.index, 1);
+        p.catalog["sources"][1]["available"] = json!(false);
+        p.key(Enter);
+        assert!(p.key(Enter).is_none());
+        assert!(p.review.is_none());
+        assert!(!p.message.is_empty());
+    }
+
+    #[test]
     fn filters_only_produce_explicit_ids_and_preview_is_not_a_write() {
         let mut p = panel();
         for k in [Char('f'), Char('f'), Char('a'), Char(' '), Switch] {
