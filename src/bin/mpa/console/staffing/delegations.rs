@@ -246,7 +246,11 @@ impl Panel {
                 "请先设置 Leader，并核对总经理的本项目任期、顾问权限及模型。").into());
         }
         for p in &self.add {
-            v.push(format!("+ @{} · {}", text(&p["agent"]), models::display(p)));
+            v.push(format!(
+                "+ @{} · {}",
+                text(&p["agent"]),
+                self.planned_runtime(p)
+            ));
         }
         v.push(
             tr(
