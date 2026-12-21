@@ -173,14 +173,19 @@ impl Fixture {
     async fn check_no_export(&mut self, old: &Value) {
         assert_eq!(old["request"]["runs"], json!([self.run]));
         let replay = self.client.work("snap", rebuild(old)).await;
-        let fresh = self.client.work("snap", self.preview_request()).await;
-        assert!(self.requests.try_recv().is_err());
         assert!(replay.is_err(), "{replay:?}");
-        if let Ok(reply) = fresh {
-            let runs = reply["preview"]["request"]["runs"].as_array().unwrap();
-            assert!(!runs.contains(&self.run), "{reply}");
-        }
+        let fresh = self.preview().await;
+        check_skipped_capture(&fresh);
+        assert_eq!(fresh["done"], true);
+        assert!(self.requests.try_recv().is_err());
     }
+}
+
+fn check_skipped_capture(page: &Value) {
+    assert_eq!(page["ids"], json!([]));
+    assert_eq!(page["request"]["runs"], json!([]));
+    assert_eq!(page["bytes"], 0);
+    assert_eq!(page["next_after_id"], 1);
 }
 
 fn rebuild(p: &Value) -> Value {
@@ -208,6 +213,38 @@ async fn work_embeddings_exclude_a_previous_holder_of_the_same_number() {
     let old = f.preview().await;
     f.replace_leader().await;
     f.check_no_export(&old).await;
+
+    f.enable(false).await;
+    f.check_recall("audit navigation", &[]);
+    let run = f.project.board()["orders"][1]["delivery_run"].clone();
+    assert_ne!(run, f.run);
+    f.enable(true).await;
+
+    // A skipped row consumes the first page. The next page must still
+    // reach the new leader's capture in the same database.
+    assert_eq!(f.selection["limit"], 1);
+    let first = f.preview().await;
+    check_skipped_capture(&first);
+    assert_eq!(first["done"], false);
+    f.selection["after_id"] = first["next_after_id"].clone();
+    let next = f.preview().await;
+    assert_eq!(next["ids"], json!([2]));
+    assert_eq!(next["request"]["runs"], json!([run]));
+    assert_eq!(next["next_after_id"], 2);
+    assert_eq!(next["done"], true);
+    assert!(f.requests.try_recv().is_err());
+
+    let reply = f.client.work("snap", rebuild(&next)).await.unwrap();
+    assert_eq!(reply["report"]["updated"], 1);
+    assert_eq!(f.count(), 1);
+    let request = f.requests.try_recv().unwrap();
+    assert_eq!(request["input"].as_array().unwrap().len(), 1);
+    assert!(request["input"][0]
+        .as_str()
+        .unwrap()
+        .contains("checked audit navigation"));
+    assert!(!request.to_string().contains("verified privately"));
+    assert!(f.requests.try_recv().is_err());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -302,8 +339,15 @@ async fn work_embeddings_reject_changed_text_foreign_runs_and_rejoined_seats() {
     db.execute("UPDATE memories SET content=?1,session_id='fake',request_id='fake',metadata=json_set(metadata,'$.run','fake')",[text]).unwrap();
     assert!(f.client.work("snap", f.preview_request()).await.is_err());
     db.execute(
-        "UPDATE memories SET session_id=?1,request_id=?1,metadata=json_set(metadata,'$.run',?1)",
+        "UPDATE memories SET session_id=?1,request_id=?1,task_id='wrong-order',
+         metadata=json_set(metadata,'$.run',?1,'$.order','wrong-order')",
         [f.run.as_str().unwrap()],
+    )
+    .unwrap();
+    assert!(f.client.work("snap", f.preview_request()).await.is_err());
+    db.execute(
+        "UPDATE memories SET task_id=?1,metadata=json_set(metadata,'$.order',?1)",
+        [f.project.board()["orders"][0]["id"].as_str().unwrap()],
     )
     .unwrap();
     let p = f.preview().await;
