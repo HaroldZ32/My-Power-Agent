@@ -1761,9 +1761,9 @@ fn resident_effort_and_writer_upgrade_together() {
     drop(db);
     assert!(!f.run("storage-migrate").status.success());
     let db = Connection::open(&f.mailbox).unwrap();
-    for table in ["resident_sub_preferences"] {
-        assert!(db.prepare(&format!("SELECT * FROM {table}")).is_err());
-    }
+    assert!(db
+        .prepare("SELECT * FROM resident_sub_preferences")
+        .is_err());
     db.execute("DROP TRIGGER stop", []).unwrap();
     drop(db);
     let report = f.report("storage-migrate");

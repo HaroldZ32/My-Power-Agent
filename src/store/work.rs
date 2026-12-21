@@ -151,6 +151,8 @@ pub(super) struct Board {
 struct Seat {
     harness: String,
     model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    effort: Option<String>,
     #[serde(flatten)]
     profile: Option<models::Binding>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -507,6 +509,8 @@ impl Board {
                 "runtime_errors",
                 "runtime_observations",
                 "sub_models",
+                "sub_efforts",
+                "sub_preferences",
             ] {
                 view[field] = roles[field].clone();
             }

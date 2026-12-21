@@ -27,6 +27,8 @@ pub(crate) struct Profile {
     pub revision: Option<i64>,
     pub harness: String,
     pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -41,6 +43,8 @@ pub(crate) struct Member {
     pub inherit: bool,
     pub harness: String,
     pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -301,10 +305,32 @@ impl ControlPlaneHandle {
         if request["action"] == "intake" {
             return self.intake_request(request).await;
         }
+        // A typed Option cannot distinguish an old client omitting a field
+        // from an explicit reset. Preserve nulls only on these local writes.
+        let reset = request["profile"].get("effort").is_some_and(Value::is_null);
+        let reset_roles: Vec<_> = ["secretary", "manager"]
+            .into_iter()
+            .filter(|role| {
+                request["policy"][role]
+                    .get("effort")
+                    .is_some_and(Value::is_null)
+            })
+            .collect();
+        let reset_members: Vec<_> = request["policy"]["team"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .enumerate()
+            .filter(|(_, m)| m.get("effort").is_some_and(Value::is_null))
+            .map(|(i, _)| i)
+            .collect();
         let input: Request =
             serde_json::from_value(request).map_err(|_| invalid("invalid_secretary_request"))?;
         let hosted = matches!(input, Request::Send { use_host: true, .. });
-        let original = json!(input);
+        let mut original = json!(input);
+        if reset {
+            original["profile"]["effort"] = Value::Null;
+        }
         let mut response = match input {
             Request::Interrupt { request_id } => {
                 let _guard = self.lifecycle_lock.lock().await;
@@ -317,6 +343,13 @@ impl ControlPlaneHandle {
             } => {
                 let _guard = self.lifecycle_lock.lock().await;
                 let sources = policy.validate()?;
+                let mut policy = json!(policy);
+                for role in reset_roles {
+                    policy[role]["effort"] = Value::Null;
+                }
+                for i in reset_members {
+                    policy["team"][i]["effort"] = Value::Null;
+                }
                 return self.secretary_store(json!({"action":"configure","version":version,"policy":policy,"sources":sources})).await;
             }
             Request::Profile { role, profile, .. } => {

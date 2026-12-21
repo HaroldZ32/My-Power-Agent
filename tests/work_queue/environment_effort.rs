@@ -109,3 +109,70 @@ fn resident_effort_survives_recovery_and_is_separate_for_subagents() {
     assert_eq!(launch["sub_model"], "fast");
     assert_eq!(launch["sub_effort"], "low");
 }
+
+#[test]
+fn service_effort_omission_keeps_an_explicit_value_and_null_restores_default() {
+    let f = Fixture::new();
+    let mut s = f.open();
+    let list = || role_models(json!({"action":"service.list"}));
+    for (value, expected) in [
+        (Some(json!("low")), json!("low")),
+        (None, json!("low")),
+        (Some(Value::Null), Value::Null),
+    ] {
+        let version = internal(&mut s, list())["version"].clone();
+        let mut profile = json!({"harness":"codex","model":"sample"});
+        if let Some(value) = value {
+            profile["effort"] = value;
+        }
+        internal(
+            &mut s,
+            delegation(
+                json!({"action":"profile","role":"secretary","version":version,"profile":profile}),
+            ),
+        );
+        let state = internal(&mut s, list());
+        let launch = internal(
+            &mut s,
+            W::RoleLaunch {
+                project: None,
+                owner: "secretary".into(),
+                version: state["version"].as_i64(),
+            },
+        );
+        assert_eq!(launch["effort"], expected);
+        assert!(state["seats"]["manager"].is_null());
+    }
+}
+
+#[test]
+fn effort_binds_service_policy_to_an_immutable_revision_and_harness_preference() {
+    let f = Fixture::new();
+    let mut s = f.open();
+    catalog_write(
+        &mut s,
+        json!({"action":"create","profile_id":"deep","name":"Deep","harness":"dsh","model":"sample","effort":"max"}),
+    );
+    let list = || role_models(json!({"action":"service.list"}));
+    for (n, change) in [
+        json!({"agent":"manager","profile_id":"deep","revision":1}),
+        json!({"agent":"manager","harness":"pi","model":"local/dev","effort":"low"}),
+        json!({"agent":"manager","harness":"dsh"}),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let version = internal(&mut s, list())["version"].clone();
+        let mut r = json!({"action":"service.preview","version":version,"changes":[change]});
+        let draft = internal(&mut s, role_models(r.clone()));
+        r["action"] = json!("service.apply");
+        r["preview"] = draft["preview"].clone();
+        r["request_id"] = json!(format!("switch-{n}"));
+        internal(&mut s, role_models(r));
+        let next = internal(&mut s, list());
+        let level = if n == 1 { "low" } else { "max" };
+        assert_eq!(next["seats"]["manager"]["effort"], level);
+        assert_eq!(next["preferences"]["manager"]["dsh"]["effort"], "max");
+        assert!(next["seats"]["secretary"].is_null());
+    }
+}
