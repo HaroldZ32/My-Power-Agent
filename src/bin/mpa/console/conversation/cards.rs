@@ -2,7 +2,7 @@
 //! editor can open a preview. Neither timeline text nor reports are commands.
 use super::*;
 
-fn label(code: &str) -> &str {
+pub(in crate::console) fn label(code: &str) -> &str {
     match code {
         "starting" => tr("Starting host", "正在启动宿主"),
         "running" => tr("Running", "执行中"),

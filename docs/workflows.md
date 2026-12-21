@@ -330,6 +330,20 @@ mpa_project work --name app '{"action":"runtime.batch","expected_instance":"替�
 
 只传 `agent` 和 `harness` 可恢复本次任职在这个项目对该宿主的选择，未选过则解析默认。加 `inherit:true` 可跳过历史偏好、重新解析默认。已绑定实例失效时需明确替换。改为 `{"agent":"72","cancel_pending":true}` 预览并撤回当前待生效项。已生效的设置用新批次恢复。清除未使用的宿主偏好可用 `runtime.forget`，传 `agent`、`harness`、`expected_instance`、看板 `version` 和新 `request_id`。离任会清除个人的项目偏好。
 
+#### 推理强度和生效时机
+
+本机目录声明 `runtime.effort.v1` 后，可给直接选择或模型实例的 `create`、`edit` 请求加 `effort`。只使用同一来源、宿主、型号和角色的发现结果。例子中的 `high` 仅在该模型列出此档时可选。
+
+```json
+{"agent":"72","harness":"codex","model":"sample","effort":"high"}
+```
+
+同一配置省略字段保留显式设置，`null` 恢复默认。换模型或来源需复核旧档位。AGY 同时传发现返回的完整原生变体，恢复默认时使用同组明确列出的默认型号。Pi 旧型号中的档位不能与新字段冲突。已用私有来源的成员仍传完整的 `profile_id` 和 `revision`，修改一人可另存新实例。仅在明确切回原宿主登录时才在批量直接设置中加 `host_login:true`。
+
+常驻主子模型共用来源，`sub_model` 和 `sub_effort` 单独选择。换来源时复核二者。服务角色从下次会话生效。已领取的工单将 `requested_effort` 冻结在 `claim`，调整在 Run 结束后生效。历史缺失的值保留未知。报价按不可变实例修订核对，显式档位只有宿主报告匹配且已核实时才累计同配置的提交记录。
+
+首次迁移会在同一事务创建常驻子模型偏好表并提高邮箱最低写入版本，旧程序无法安全改写新配置。升级前做好完整备份，回退用升级前的副本。
+
 ### 常驻和服务角色
 
 按需席位、常驻进程、秘书和 Manager 分开确认。先从[设置页](conversation.zh-CN.md#实例与批量配置)切到对应角色，或用本机 `mpa models`。先按下面的示例读到当前版本，再用真实值替换示例。使用相同请求号和参数重试会返回已保存的结果。
