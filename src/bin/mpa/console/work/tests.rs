@@ -65,6 +65,56 @@ fn overview_run_details_distinguish_effort_status_from_reported_values() {
 }
 
 #[test]
+fn team_staffing_feedback_actions_are_scoped_and_never_count_as_people() {
+    let mut app = app();
+    app.room.status["capabilities"] = json!(["work.overview.v1", "secretary.staffing.v1"]);
+    app.work = panel("team");
+    app.work.snapshot["staffing_available"] = json!(true);
+    app.work.snapshot["items"] =
+        json!([{"agent_id":"42","identity":"member-key","role":"leader","work":0}]);
+    app.reset();
+    assert_eq!(app.rows[0].id, "member-key");
+    assert_eq!(app.work_count().as_deref(), Some("1/1"));
+    for (shortcut, view) in [('+', "arrange"), ('m', "staff")] {
+        let idx = app.rows.iter().position(|r| r.id == view).unwrap();
+        let (op, raw) = key(&mut app, Char(shortcut)).unwrap();
+        assert!(op == Op::Work);
+        assert_eq!(
+            serde_json::from_str::<Value>(&raw).unwrap(),
+            json!({"view":view,"project":"other","instance":"instance-2"})
+        );
+        app.selected = idx;
+        assert_eq!(app.work_count().as_deref(), Some("1"));
+        assert_eq!(key(&mut app, Enter).unwrap().1, raw);
+    }
+    assert!(app.work_hints(true).contains('+'));
+    assert!(app.work_hints(false).contains('+'));
+    assert_eq!(app.composer.draft.editor.text, "保留我的原稿?");
+    for (field, value) in [("goal", "WO-1"), ("query", "alex")] {
+        app.work.request[field] = json!(value);
+        app.reset();
+        assert!(app
+            .rows
+            .iter()
+            .all(|r| !matches!(r.id.as_str(), "arrange" | "staff")));
+        assert!(key(&mut app, Char('+')).is_none());
+        assert!(key(&mut app, Char('m')).is_none());
+        app.work.request.as_object_mut().unwrap().remove(field);
+    }
+    app.work.snapshot["staffing_available"] = json!(false);
+    app.reset();
+    assert!(key(&mut app, Char('+')).is_none());
+    assert!(key(&mut app, Char('m')).is_none());
+    app.work.snapshot["staffing_available"] = json!(true);
+    app.work.request["query"] = json!("");
+    app.room.status["capabilities"] = json!(["work.overview.v1"]);
+    app.reset();
+    assert!(key(&mut app, Char('+')).is_some());
+    assert!(key(&mut app, Char('m')).is_none());
+    assert!(!app.rows.iter().any(|r| r.id == "staff"));
+}
+
+#[test]
 fn overview_returns_to_filter_scroll_and_stable_key_even_after_reordering() {
     let mut app = app();
     key(&mut app, KeyCode::Down);
