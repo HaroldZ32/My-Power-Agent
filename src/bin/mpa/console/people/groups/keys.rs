@@ -58,11 +58,11 @@ impl App {
                 Home => self.selected = 0,
                 End => self.selected = last,
                 PageDown => {
-                    self.scroll = self.scroll.saturating_add(6);
+                    self.scroll = self.scroll.saturating_add(self.detail_step.max(1));
                     return None;
                 }
                 PageUp => {
-                    self.scroll = self.scroll.saturating_sub(6);
+                    self.scroll = self.scroll.saturating_sub(self.detail_step.max(1));
                     return None;
                 }
                 _ => {

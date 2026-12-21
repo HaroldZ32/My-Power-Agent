@@ -471,9 +471,9 @@ impl App {
         parts.join(" · ")
     }
 
-    pub(super) fn people_hints(&self) -> String {
+    pub(super) fn people_hints(&self, width: u16) -> String {
         if let Some(groups) = &self.people.groups {
-            return groups.hints(self.capability("work.links.v1"));
+            return groups.hints(self.capability("work.links.v1"), width);
         }
         if self.people_editing() {
             return tr("Enter Select  Esc Cancel", "Enter 选择  Esc 取消").into();
