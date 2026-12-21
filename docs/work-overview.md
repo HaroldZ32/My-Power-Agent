@@ -23,7 +23,7 @@ From Conversation, use `/work`, `/team`, `/tasks` or `/meeting`. With no project
 Open an active on-demand project and press **T** for the full **Team** list. These actions work with an empty team or an existing roster. Clear a member search first.
 
 - Press **+** to open a separate, unsent request to the secretary.
-- Press **M** to pick people manually. In the selector, **m** picks a member, **Enter** opens the review and **Y** applies it. **Esc** backs out. On a small screen, use **PgUp/PgDn** to read the roster.
+- Press **M** to pick people manually. If the team has no leader, use lowercase **l** to pick one. Use lowercase **m** to add a member. For each person, choose a host or model and press **Enter**. Back on the team page, press **Enter** to review and **Y** to apply. **Esc** backs out. On a small screen, use **PgUp/PgDn** to read the roster.
 
 **On team** marks an existing seat. Check any model warning shown next to it. **Added** on the receipt confirms the change. Press **Enter** to reload the team. A later project version prompts you to review the new roster.
 

@@ -8,6 +8,8 @@ v0.4.0 的状态库最低写入版本从 35 升至 38。版本 36 加入秘书�
 
 升级前先停写并[核验三处存储的备份](recovery.zh-CN.md)，另行保护私有登录与身份凭据。升级后核对待生效的切换、模型来源和修订、已办步骤、旧工单报告及未结会议。未设置强度的旧席位继续沿用原行为，AGY 的完整原生型号保留。旧程序会拒绝写入版本 38 的状态库。需要回退时，用原版本在隔离目录恢复升级前的兼容备份。
 
+**检查待派的旧子单。** 若工单缺少分派记录，系统用原工程最近一次工作 Run 的领取身份核对。没有可靠证据的子单仍在原工程，不会派给同号新人。看板显示「核对责任人」时，先检查原报告、工作区和在途执行。确需继续的子单由用户或项目负责人[明确改派](workflows.md#工单操作)。改派会把子单转为就绪，原有执行授权可能使它立即启动。仅重试不会补回身份。
+
 ## 从 0.2.2 升级
 
 **请先停写，核验状态、托管数据和记忆的备份，再启动 0.3.0。** 同时更新守护进程、独立记忆服务和终端。升级不会自动授予单目标执行或总经理补员权限。完整步骤见[发布说明](releases/v0.3.0.md#从-022-升级)。
@@ -22,12 +24,12 @@ v0.4.0 的状态库最低写入版本从 35 升至 38。版本 36 加入秘书�
 
 ## 升级演练
 
-用已核验的同平台发行包分别准备 v0.3.0、v0.2.2 两个目录。每个目录都要包含 `mpa`、`agent-channel`、`mpa_agent` 和原包的 `plugins/`。在仓库根目录构建当前程序，确保 `PATH` 能找到 Pi，v0.2.2 用例还需 tmux。演练会自行建立临时 HOME、三处存储目录、测试身份及私有登录。Pi 只访问本机回环服务，AGY 仅核对保存的原生 ID。
+用已核验的同平台发行包分别准备 v0.3.0、v0.2.2 两个目录。分别保留完整解压目录。每个目录顶层应有 `mpa`、`mpa_agent`、`mpa_project`、`agent-channel`、`agent-memory-tui` 和 `plugins/`。Linux 包还需保留原有的 `runtime/`。在仓库根目录构建当前程序，确保 `PATH` 能找到 Pi，v0.2.2 用例还需 tmux。演练会自行建立临时 HOME、三处存储目录、测试身份及私有登录。Pi 只访问本机回环服务，AGY 仅核对保存的原生 ID。
 
 ```sh
 cargo build --locked --release --bins
-python3 -B tests/e2e/workbench_040_upgrade.py --legacy-bin-dir /path/to/v0.3.0/bin
-python3 -B tests/e2e/workbench_upgrade.py --legacy-bin-dir /path/to/v0.2.2/bin
+python3 -B tests/e2e/workbench_040_upgrade.py --legacy-bin-dir /path/to/v0.3.0
+python3 -B tests/e2e/workbench_upgrade.py --legacy-bin-dir /path/to/v0.2.2
 ```
 
 如程序不在默认构建目录，可用 `MPA_E2E_BIN_DIR` 指向当前程序目录。临时目录路径过长会导致 Unix 套接字无法启动。可把 `TMPDIR` 设为有足够空间的短路径。

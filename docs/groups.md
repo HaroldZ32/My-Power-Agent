@@ -12,14 +12,14 @@ Open `mpa` or `mpa 0`, press **Tab** for [Work](work-overview.md), open a projec
 | Inspect work | Press **Enter** for the contact, members, primary orders, blockers and pending decisions. Collaborations and historical records appear separately. |
 | Create | Press **N**, enter the name and press **Enter**. Select members with **Space** and set or clear the contact with **C**. You can start with an empty group. |
 | Edit | Inside a group, press **E** to rename or **M** to change members and the contact. Select a member and press **T** to move them. To keep both memberships, add them with **M** in the destination group. |
-| Assign a task | Select a primary order and press **G**. Mark collaborating groups with **Space**, select the primary group and press **Enter**. Choose **Ungrouped** to remove the primary assignment. |
+| Assign a task | Select an open primary order and press **G**. Mark collaborating groups with **Space**, select the primary group and press **Enter**. Choose **Ungrouped** to remove the primary assignment. |
 | Archive | Press **X** inside a group. Archiving ends current memberships and clears the contact. Existing orders stay with the group until you move them. |
 | Review and save | Press **Enter** to review. Use **↑ ↓** to inspect the people and open orders affected. Press **Y** to save or **Esc** to cancel. If anything changed, cancel, press **R** and review a fresh selection. |
 | Follow a link | Press **Enter** on a member or an order. Open dependencies from task details across groups in that project. On daemons supporting follow-up questions, press **A** to ask about the current group. **Esc** goes back one step. **D** opens the group list. |
 
 Each order counts only once, under its primary group or **Ungrouped**. An order with multiple blockers counts once as blocked. Work waiting solely for automatic execution, an enabled executor or a free owner counts as blocked but does not enter the Work page's **Issues** filter on that basis alone. A parent waiting for a child adds no extra user decision.
 
-If the owner has exactly one verified active membership, the assignment page suggests that group. The user must still confirm it. Moving, renaming or rehiring someone never moves their existing orders. A returning team member needs a new group membership. Groups retain earlier memberships, primary assignments and collaborations. A missing creation time on an old order shows as unknown.
+For an ungrouped open order, the assignment page suggests a group if the owner has exactly one verified active membership. The user must still confirm it. Moving, renaming or rehiring someone never moves their existing orders. A returning team member needs a new group membership. Groups retain earlier memberships, primary assignments and collaborations. A missing creation time on an old order shows as unknown.
 
 ## Local API
 

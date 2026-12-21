@@ -266,7 +266,7 @@ When upgrading, run the [storage checks](docs/storage-preflight.zh-CN.md) first.
 
 ### Example — Prioritize mobile while the team builds a home page
 
-Open your project. In Conversation, use `/stop` and confirm if auto-run is on. Choose `/tasks`, press `R` to refresh and open the leader's task. Inspect the goal, criteria and evidence. Select **Review in project** and press `Enter` to see the available actions.
+Open your project. In Conversation, use `/stop` and confirm if auto-run is on. Choose `/tasks`, press `R` to refresh and open the leader's task. Inspect the goal, criteria and evidence. At the bottom of the details, choose **Review in project** and press `Enter`. Back in the project, press `Enter` again to see the available actions.
 
 | State | What You Can Do |
 | --- | --- |
