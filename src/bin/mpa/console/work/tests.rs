@@ -63,6 +63,13 @@ fn team_staffing_feedback_actions_are_scoped_and_never_count_as_people() {
     }
     assert!(app.work_hints(true).contains('+'));
     assert!(app.work_hints(false).contains('+'));
+    app.work.snapshot["cursor"] = json!({"after":"member-key"});
+    let compact = app.work_hints(true);
+    for hint in ["+ Add", "M Pick", "Enter", "→", "Esc", "? Help"] {
+        assert!(compact.contains(hint), "{compact}");
+    }
+    assert!(ratatui::text::Line::from(compact).width() <= 32);
+    app.work.snapshot.as_object_mut().unwrap().remove("cursor");
     assert_eq!(app.composer.draft.editor.text, "保留我的原稿?");
     for (field, value) in [("goal", "WO-1"), ("query", "alex")] {
         app.work.request[field] = json!(value);
@@ -252,6 +259,12 @@ fn aborted_project_shows_history_without_live_actions() {
     assert!(entries
         .iter()
         .all(|e| e.target.is_null() || matches!(text(&e.target["view"]), "order" | "runs")));
+    for compact in [true, false] {
+        let hints = state.work_hints(compact);
+        assert!(!hints.contains("Next"), "{hints}");
+        assert!(hints.contains("? Help"), "{hints}");
+        assert!(!hints.contains('/'), "{hints}");
+    }
     for c in "xbtodga+m/".chars() {
         assert!(key(&mut state, Char(c)).is_none());
         assert!(!state.work_editing());

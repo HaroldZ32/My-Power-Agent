@@ -616,6 +616,11 @@ impl App {
                 Line::from(tr("Offline · R reconnect", "未连接 · R 重连")).fg(GOLD),
                 hint,
             );
+        } else if self.tab == Tab::Work && self.work.snapshot["historical"] == true {
+            f.render_widget(
+                Line::from(tr("Aborted · Read only", "工程已中止 · 只读")).fg(GOLD),
+                hint,
+            );
         } else if self.tab == Tab::Work && self.work.snapshot["view"] == "projects" {
             f.render_widget(
                 Line::from(tr(
