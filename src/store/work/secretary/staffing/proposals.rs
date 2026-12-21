@@ -6,6 +6,7 @@ use super::*;
 use crate::secretary::proposal::{self, Intent, Turn};
 mod interpret;
 mod resolve;
+mod settings;
 
 pub(in crate::store) fn initialize_proposals(db: &mut Connection) -> rusqlite::Result<()> {
     if database::has_table(db, "secretary_drafts")? {
@@ -61,6 +62,13 @@ fn save(tx: &Transaction<'_>, uid: &str, d: &Value, input: &Value) -> Result<Val
 }
 
 fn record_reply(tx: &Transaction<'_>, uid: &str, input: &Value, reply: &Value) -> Result<()> {
+    if input["step"] == "interpret" {
+        let n=tx.execute("DELETE FROM secretary_draft_receipts WHERE uid=? AND owner='0' AND request_id=? AND body->>'kind'='interpret' AND body->>'status'='unknown'",
+            params![uid,field(input,"request_id")?])?;
+        if n != 1 {
+            return conflict("missing_interpretation_reservation");
+        }
+    }
     tx.execute(
         "INSERT INTO secretary_draft_receipts VALUES(?,'0',?,?,?,?)",
         params![
@@ -187,6 +195,10 @@ fn invalidate(d: &mut Value) {
         "runtime",
         "may_start",
         "changes",
+        "evidence",
+        "basis",
+        "_discover",
+        "_profile",
     ] {
         body.remove(key);
     }
@@ -219,6 +231,15 @@ fn apply(
     req["input"] = operation.clone();
     let mut out = if operation["action"] == "runtime" {
         resolve::apply_runtime(tx, service, r, &d)?
+    } else if operation["action"] == "profile" {
+        let mut create = operation["request"].clone();
+        if create["action"] != "create" {
+            return invalid("invalid_profile_step");
+        }
+        create["request_id"] = operation["request_id"].clone();
+        let mut reply = models::write_model(tx, &create)?;
+        reply["kind"] = json!("profile");
+        ControlOutcome::plain(reply)
     } else {
         super::handle(tx, service, &req)?
     };
@@ -234,13 +255,15 @@ fn apply(
     };
     let mut steps = rows(&d["steps"]).to_vec();
     steps.push(json!({"kind":reply["kind"],"request_id":operation["request_id"],"review_id":input["review_id"],
-        "agent":reply["agent"],"identity":reply["identity"],"added":reply["added"],"version":reply["version"]}));
+        "profile_id":reply["profile_id"],"revision":reply["revision"],"agent":reply["agent"],"identity":reply["identity"],"added":reply["added"],"version":reply["version"]}));
     invalidate(&mut d);
     d["steps"] = json!(steps);
     d["receipt"] = reply.clone();
     d["undo"] = json!([]);
     d["revision"] = json!(d["revision"].as_u64().unwrap() + 1);
-    if reply["kind"] == "person" {
+    if reply["kind"] == "profile" {
+        d["status"] = json!("created");
+    } else if reply["kind"] == "person" {
         d["created"] =
             json!({"id":reply["agent"],"identity":reply["identity"],"name":reply["name"]});
         d["status"] = json!("created");
@@ -343,7 +366,15 @@ pub(super) fn handle(tx: &Transaction<'_>, service: &Service, r: &Value) -> Resu
         let board = Board::load(tx, &p)?;
         let mut fresh = d.clone();
         invalidate(&mut fresh);
-        review.prepare(&board, r, &mut fresh)?;
+        fresh["version"] = json!(board.version);
+        if let Err(e) = review.prepare(&board, r, &mut fresh) {
+            if fresh["_discover"].is_object() {
+                return Ok(ControlOutcome::plain(
+                    json!({"_discover":fresh["_discover"]}),
+                ));
+            }
+            return Err(e);
+        }
         if fresh["review_id"] != d["review_id"] || fresh["preview"] != d["preview"] {
             return conflict("stale_secretary_review");
         }
@@ -391,6 +422,9 @@ pub(super) fn handle(tx: &Transaction<'_>, service: &Service, r: &Value) -> Resu
         if p.status != "active" || !p.members.is_empty() {
             d["reason"] = json!("staffing_requires_active_on_demand_project");
         } else if let Err(e) = review.prepare(&b, r, &mut d) {
+            if d["_discover"].is_object() {
+                return Ok(ControlOutcome::plain(json!({"_discover":d["_discover"]})));
+            }
             if matches!(e, Error::Storage(_)) {
                 return Err(e);
             }

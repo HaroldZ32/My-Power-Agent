@@ -56,6 +56,18 @@ fn reason(v: &Value) -> &str {
             "Wait for the current run to finish and refresh.",
             "当前执行还未收尾，请结束后刷新。",
         ),
+        "effort_current_unknown" => tr(
+            "Current level unknown. Choose an explicit level.",
+            "当前档位未知，请明确指定档位。",
+        ),
+        "effort_limit" => tr(
+            "No next level. Select a level or cancel.",
+            "已到可用档位边界，请指定档位或取消。",
+        ),
+        "effort_unavailable" => tr(
+            "Level unavailable. Choose an offered level or reset.",
+            "此档位不可用，请改选可用档位或恢复默认。",
+        ),
         "effort_unverified" => tr(
             "Cannot verify this effort. Choose another configuration.",
             "无法核实指定档位，请重新选择配置。",
@@ -155,7 +167,16 @@ impl App {
                 person_label(&d["created"])
             ));
         }
-        if d["status"] == "created" {
+        if d["status"] == "created" && d["receipt"]["kind"] == "profile" {
+            lines.push(format!(
+                "{} · {}",
+                tr(
+                    "Saved profile only · Ctrl+Y review next step",
+                    "已单独保存实例，任职未变 · Ctrl+Y 核对下一步"
+                ),
+                runtime_label(&d["receipt"])
+            ));
+        } else if d["status"] == "created" {
             lines.push(
                 tr(
                     "Not on team · Ctrl+Y review joining",
@@ -212,6 +233,17 @@ impl App {
         } else {
             view
         };
+        if view["kind"] == "profile" {
+            lines.push(format!(
+                "{} · {}\n{}",
+                tr("Save a separate profile", "单独保存新实例"),
+                runtime_label(&view["runtime"]),
+                tr(
+                    "Assignments need separate approval. No work starts.",
+                    "分配需另行确认，此步不启动工作。"
+                )
+            ));
+        }
         if view["kind"] == "person" {
             lines.push(format!(
                 "1. {} {} #{}\n2. {} · {}",
@@ -254,7 +286,7 @@ impl App {
                 }
             ));
         }
-        if d["status"] == "review" {
+        if d["status"] == "review" && view["kind"] != "profile" {
             lines.push(
                 if d["may_start"] == true {
                     tr(

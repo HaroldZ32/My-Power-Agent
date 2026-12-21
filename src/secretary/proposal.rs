@@ -292,7 +292,12 @@ pub(crate) fn parse(raw: &str, active: bool) -> Turn {
             return Turn::Pick(index);
         }
     }
-    let change = any(s, &["改", "换", "调", "switch", "change", "set "]);
+    let change = any(
+        s,
+        &[
+            "改", "换", "调", "恢复", "switch", "change", "set ", "reset ",
+        ],
+    );
     let create = any(
         s,
         &[
@@ -365,10 +370,12 @@ pub(crate) fn parse(raw: &str, active: bool) -> Turn {
     let mut effort = after(raw, s, &["effort", "强度", "档位"]).map(|v| v.to_ascii_lowercase());
     if let Some(v) = &mut effort {
         *v = match v.as_str() {
+            "高一档" | "提高一档" | "上一档" | "higher" => "raise".into(),
+            "低一档" | "降低一档" | "下一档" | "lower" => "lower".into(),
             "高" | "高档" => "high".into(),
             "低" | "低档" => "low".into(),
             "中" | "中等" => "medium".into(),
-            "默认" | "沿用默认" => "default".into(),
+            "默认" | "恢复默认" | "沿用默认" => "default".into(),
             _ => v.clone(),
         };
     }
@@ -433,7 +440,12 @@ pub(crate) fn parse(raw: &str, active: bool) -> Turn {
         harness: host,
         model,
         effort,
-        source: after(raw, s, &["来源", "账号", "source "]),
+        source: after(raw, s, &["来源", "账号", "source "]).filter(|word| {
+            !matches!(
+                word.as_str(),
+                "照旧" | "不动" | "不变" | "不换" | "保持不变" | "不改" | "原样" | "unchanged"
+            )
+        }),
         change: configure,
         all_members,
     })
@@ -447,6 +459,24 @@ pub fn handles(raw: &str, active: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn effort_changes_preserve_the_login_without_naming_a_new_source() {
+        for (raw, level) in [
+            ("@8532 的强度改为 medium，账号照旧", "medium"),
+            ("@8532 的强度调高一档", "raise"),
+            ("@8532 的强度恢复默认", "default"),
+        ] {
+            let Turn::Edit(intent) = parse(raw, false) else {
+                panic!("{raw}")
+            };
+            assert!(intent.change);
+            assert_eq!(intent.name.as_deref(), Some("8532"));
+            assert_eq!(intent.effort.as_deref(), Some(level));
+            assert_eq!(intent.source, None);
+            assert_eq!(intent.model, None);
+        }
+    }
 
     #[test]
     fn progress_requires_a_person_or_a_question_about_someones_work() {

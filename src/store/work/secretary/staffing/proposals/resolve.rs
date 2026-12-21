@@ -23,6 +23,9 @@ fn config(runtime: &Value, id: &Value, change: bool) -> Value {
         item["revision"] = runtime["revision"].clone();
     } else {
         item["model"] = runtime["model"].clone();
+        if let Some(level) = runtime.get("effort") {
+            item["effort"] = level.clone();
+        }
     }
     item
 }
@@ -34,6 +37,7 @@ fn choose_runtime(
     role: &str,
     current: Option<&Value>,
     preferred: Option<usize>,
+    r: &Value,
 ) -> Result<Value> {
     let harness = intent
         .harness
@@ -71,6 +75,43 @@ fn choose_runtime(
             return conflict("runtime_changed");
         }
     }
+    if let Some(old) = same
+        .filter(|_| !d["frozen"].is_object() && intent.model.is_none() && intent.effort.is_some())
+    {
+        let rt = settings::resolve(d, r, role, old, intent, options, current)?;
+        d["runtime"] = rt.clone();
+        return Ok(rt);
+    }
+    if let Some(model) = intent
+        .model
+        .as_ref()
+        .filter(|_| hits.is_empty() && r["probes"].is_array())
+    {
+        // A model need not already have a saved profile. Verify its exact
+        // native ID at the current (or only unambiguous) login.
+        let base = if let Some(old) = same {
+            Some(old)
+        } else {
+            let first = compatible.first().map(|v| &v["runtime"]);
+            if first.is_some_and(|first| {
+                compatible.iter().any(|v| {
+                    v["runtime"]["source_ref"] != first["source_ref"]
+                        || v["runtime"]["harness"] != first["harness"]
+                })
+            }) {
+                d["choices"] = json!(compatible);
+                return conflict("choose_source");
+            }
+            first
+        };
+        if let Some(base) = base {
+            let target =
+                json!({"harness":base["harness"],"source_ref":base["source_ref"],"model":model});
+            let rt = settings::resolve(d, r, role, &target, intent, options, current)?;
+            d["runtime"] = rt.clone();
+            return Ok(rt);
+        }
+    }
     if hits.is_empty() {
         d["choices"] = json!(compatible);
         return conflict(if intent.model.is_some() {
@@ -96,11 +137,11 @@ fn choose_runtime(
         .or_else(|| hits.iter().find(|v| v[role] == "global_default").copied())
         .unwrap_or(hits[0]);
     d["basis"] = json!({"default":selected[role],"verified_submissions":selected["verified_submissions"],"profile":selected["name"]});
-    let runtime = selected["runtime"].clone();
-    d["runtime"] = runtime.clone();
+    let mut runtime = selected["runtime"].clone();
     if intent.effort.is_some() {
-        return conflict("effort_unverified");
+        runtime = settings::resolve(d, r, role, &runtime, intent, options, current)?;
     }
+    d["runtime"] = runtime.clone();
     Ok(runtime)
 }
 
@@ -216,6 +257,13 @@ impl Review<'_> {
     }
 
     pub(super) fn prepare(&self, b: &Board, r: &Value, d: &mut Value) -> Result<()> {
+        match self.prepare_step(b, r, d) {
+            Err(_) if d["_profile"].is_object() => settings::profile_review(self.tx, d),
+            other => other,
+        }
+    }
+
+    fn prepare_step(&self, b: &Board, r: &Value, d: &mut Value) -> Result<()> {
         let intent: Intent = decode(d["intent"].to_string())?;
         let mut request = json!({"kind":"recommend","members":1});
         if let Some(h) = &intent.harness {
@@ -241,7 +289,8 @@ impl Review<'_> {
             let mut changes = vec![];
             for row in selected {
                 let old = &row["runtime"];
-                let rt = choose_runtime(d, &intent, options, "member", Some(old), None)?;
+                let rt =
+                    choose_runtime(d, &intent, options, field(row, "role")?, Some(old), None, r)?;
                 changes.push(config(&rt, &row["id"], true));
             }
             let mut req = json!({"action":"runtime.preview","changes":changes,"expected_instance":self.uid,"version":b.version});
@@ -281,6 +330,7 @@ impl Review<'_> {
                     if needs_leader { "leader" } else { "member" },
                     None,
                     None,
+                    r,
                 )?;
                 d["frozen"] = rt;
                 let id = match d["new_id"].as_str() {
@@ -310,6 +360,7 @@ impl Review<'_> {
                         role,
                         None,
                         row[role]["model"].as_u64().map(|i| i as usize),
+                        r,
                     )?;
                     add.push(config(&rt, &row["id"], false));
                 }
@@ -332,6 +383,7 @@ impl Review<'_> {
                 d["operation"],
                 d["binding"],
                 d["runtime"],
+                d["evidence"],
                 d["policy_version"],
                 d["goal_execution"]
             ])

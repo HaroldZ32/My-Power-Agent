@@ -98,10 +98,7 @@ pub(super) fn process(
         return complete(json!({"kind":"interpret","instance":uid,"request_id":key,
             "status":"answer","reason":"not_understood"}));
     };
-    // save() or record() replaces the reservation in this same transaction.
-    tx.execute(
-        "DELETE FROM secretary_draft_receipts WHERE uid=? AND owner='0' AND request_id=?",
-        params![uid, key],
-    )?;
+    // record_reply replaces this reservation only at the final commit.
+    // Intermediate model lookups must not consume a billable receipt.
     Ok(Next::Extract(turn))
 }

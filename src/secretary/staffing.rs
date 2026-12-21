@@ -34,6 +34,61 @@ impl ControlPlaneHandle {
         Ok(true)
     }
 
+    /// The store picks an exact model to check from the authorized roster.
+    /// Discovery runs outside both the SQLite and lifecycle locks. Each pass
+    /// reconstructs the preview from fresh state, including the receipt check.
+    pub(super) async fn resolve_draft(&self, mut request: Value) -> Result<Value, ControlError> {
+        use tokio::time::{timeout_at, Duration, Instant};
+        let deadline = Instant::now() + Duration::from_secs(18);
+        request["probes"] = json!([]);
+        loop {
+            let guard = self.lifecycle_lock.lock().await;
+            let result = self.secretary_store(request.clone()).await?;
+            if let (Some(id), Some(name)) = (
+                result["issue"]["id"].as_str(),
+                result["issue"]["name"].as_str(),
+            ) {
+                self.spawn_agent_locked(id, name, Some(request.clone()))
+                    .await?;
+                return self.secretary_store(request).await;
+            }
+            let Some(query) = result.get("_discover") else {
+                return Ok(result);
+            };
+            drop(guard);
+            let count = request["probes"].as_array().unwrap().len();
+            if count >= 16 || Instant::now() >= deadline {
+                request["discovery_exhausted"] = json!(true);
+                continue;
+            }
+            let mut lookup = query.clone();
+            lookup["refresh"] = json!(request["input"]["step"] == "apply");
+            let response = timeout_at(
+                deadline,
+                crate::orchestrator::discovery::discover(self, lookup),
+            )
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or_default();
+            let row = response["models"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|row| {
+                    row["selection"] == query["selection"]
+                        && row["harness"] == query["harness"]
+                        && row["source_ref"] == query["source_ref"]
+                })
+                .cloned()
+                .unwrap_or_default();
+            request["probes"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"query":query,"row":row}));
+        }
+    }
+
     pub(super) async fn staffing_request(&self, input: Value) -> Result<Value, ControlError> {
         let advising = input["step"] == "apply" && input["plan"]["kind"] == "advice";
         let _manager = advising
@@ -45,6 +100,9 @@ impl ControlPlaneHandle {
             .transpose()?;
         let mut request = json!({"action":"staffing","input":input,
             "installed":Self::installed_harnesses()});
+        if input["action"] == "draft" {
+            return self.resolve_draft(request).await;
+        }
         let (mut result, status) = {
             let _guard = self.lifecycle_lock.lock().await;
             let result = self.secretary_store(request.clone()).await?;
