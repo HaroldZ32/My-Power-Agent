@@ -1,0 +1,127 @@
+"""G3. Local links across secretary, task, group, person and meeting pages."""
+from pathlib import Path
+import tempfile
+
+from roadmap_lab import Lab, nonce
+from terminal_lab import Terminal
+from work_groups import member
+
+
+def exercise(lab):
+    lab.env.update(TERM="xterm-256color", MPA_HOST_MODE="off")
+    with lab.serve():
+        lab.new_project("a")
+        for agent in ("7411", "7412"):
+            lab.spawn(agent)
+            lab.write(action="join", agent=agent, harness="pi")
+        lab.write(action="leader", agent="7411")
+        scope = dict(project="a", instance=lab.board()["instance"])
+
+        def goal(outcome, **fields):
+            return lab.write(action="create", outcome=outcome, scope="api", acceptance="Tests", **fields)["id"]
+
+        upstream = goal("Check upstream", approval=True)
+        task = goal("Run dependent tests", depends_on=[upstream])
+        meeting_goal = goal("Review lock policy", input_baseline="policy-v1")
+        spec = dict(goal=meeting_goal, topic="Login policy", question="How long should the lock last?",
+                    impact="Unlock tests", options=["10 minutes", "30 minutes"])
+        preview = lab.work(action="meeting.preview", expected_instance=scope["instance"], **spec)
+        meeting = lab.write(action="meeting.open", preview=preview["preview"], **spec)["meeting_id"]
+
+        def groups():
+            return lab.api("secretary", action="groups.list", **scope)
+
+        def apply(plan):
+            request = dict(version=groups()["version"], plan=plan, **scope)
+            review = lab.api("secretary", action="groups.preview", **request)
+            return lab.api("secretary", action="groups.apply", request_id=nonce(),
+                           review_id=review["review_id"], **request)["group_id"]
+
+        leader = member(next(row for row in groups()["roster"] if row["agent_id"] == "7411"))
+        group = apply(dict(kind="create", name="Release", members=[leader], contact="7411"))
+        apply(dict(kind="assign", group_id=group, order_id=task, collaborators=[]))
+        assert "work.links.v1" in lab.api("secretary", action="status")["capabilities"]
+        query = dict(action="work.answer", topic="progress", **scope)
+        lab.request("secretary", query, token=lab.pair("links"), code=401)
+        lab.request("secretary", dict(query, use_host=True), code=400)
+        lab.request("secretary", dict(query, instance="recreated"), code=409)
+        lab.request("secretary", dict(query, meeting_id="unknown"), code=404)
+        people = lab.api("secretary", **query, group_id=group)
+        assert any(v.get("identity") == leader["identity"] for v in people["links"])
+        linked = lab.api("secretary", **query, order_id=meeting_goal)
+        assert any(v.get("view") == "meeting" and v["id"] == meeting for v in linked["links"])
+        reverse = lab.api("secretary", **query, meeting_id=meeting)
+        assert any(v.get("order_id") == meeting_goal for v in reverse["links"])
+        before = lab.board()
+        messages = lab.api("conversation", action="messages", project="a")["messages"]
+
+        def choose(label):
+            tty.keys("C-o")
+            tty.wait("选择操作" if label == "查看工程" else "Choose action")
+            tty.paste(label)
+            tty.wait("/ " + label)
+            tty.keys("Enter")
+
+        def ask(question, answer):
+            tty.paste(question)
+            tty.keys("Enter")
+            tty.wait(answer)
+
+        def back(*labels):
+            for label in labels:
+                tty.keys("Escape")
+                tty.wait(label)
+
+        header = "Release · " + group[:8] + " · a"
+        draft = "preserved question?"
+        with Terminal(lab).open("en", 110, 32) as tty:
+            ask("group progress", "Release · Tasks 1")
+            tty.paste(draft)
+            choose("Groups Release")
+            tty.wait(header)
+            tty.keys("a")
+            tty.wait("Local question")
+            ask("why is this blocked?", "Wait for upstream")
+            choose(task)
+            tty.wait("Task details")
+            tty.keys("a")
+            tty.wait("Local question")
+            choose("Upstream")
+            tty.wait("Check upstream")
+            back("Local question", "Task details", "Local question", header, draft)
+            print("Secretary → group → local question → task → upstream → original draft")
+        with Terminal(lab).open("en", 110, 32) as tty:
+            ask("Seat7411 在做什么？", "Latest work")
+            tty.paste(draft)
+            choose("View person")
+            tty.wait("#7411 · a")
+            tty.keys("a")
+            tty.wait("Local question")
+            choose(meeting_goal)
+            tty.wait("Task details")
+            tty.keys("a")
+            tty.wait("Local question")
+            choose("Open meeting")
+            tty.wait("Meeting room")
+            tty.keys("a")
+            tty.wait("Local question")
+            tty.wait("Login policy")
+            back("Meeting room", "Local question", "Task details", "Local question", "#7411 · a", draft)
+            print("Named progress → verified person → task → meeting → scoped question and back")
+        with Terminal(lab).open("zh", 38, 13) as tty:
+            ask("哪些工程卡住了？", "Ctrl+O")
+            tty.paste("原稿?")
+            choose("查看工程")
+            tty.wait("工程概况")
+            tty.keys("a")
+            tty.wait("本机追问")
+            ask("/ask 不要外发", "请问进度")
+            back("工程概况", "原稿?")
+            print("Narrow Chinese screen · local follow-up cannot send a model request")
+        assert before == lab.board()
+        assert messages == lab.api("conversation", action="messages", project="a")["messages"]
+
+
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory(prefix="mpa-links-") as tmp:
+        exercise(Lab(Path(tmp)))

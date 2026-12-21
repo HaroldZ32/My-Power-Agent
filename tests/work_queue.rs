@@ -1114,3 +1114,5 @@ mod groups;
 
 #[path = "work_queue/overview.rs"]
 mod overview;
+#[path = "work_queue/work_links.rs"]
+mod work_links;
