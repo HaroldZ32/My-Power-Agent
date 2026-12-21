@@ -299,3 +299,20 @@ DSH 和 Gemini 的单独地址文件只支持 HTTPS 或本机回环 HTTP，无�
 DSH、Pi 和 AGY 的无头模式无法完成相同的会话核对，显式设置档位时要求使用托管会话。宿主明确拒绝档位或回报冲突时不会发送工作正文。请重新发现并选择当前模型可用的档位，或清除显式覆盖后新建会话。
 
 Run 的 `session.sent_effort` 表示下发的档位，`session.effort` 和 `session.model` 记录宿主报告。ACP 已处于请求档位且未发送设置时，`sent_effort` 可以为空。空回执只代表请求得到响应，`effort_status` 为 `unverified`（未核实）。明确报告、明确拒绝和回报冲突分别记为 `verified`、`rejected` 和 `mismatch`。旧历史缺失的字段保持未知。宿主报告也不能代替对实际网关支持情况的核验。
+
+#### 复测档位与会话恢复
+
+先构建发布模式的命令行程序。以下示例使用 Codex，将 `codex` 换成 `dsh`、`pi` 或 `agy` 即可验证其他已安装的客户端。测试使用临时身份、独立登录和本机回环服务，无需真实模型凭据。
+
+```bash
+cargo build --locked --release --bins
+python3 -B tests/e2e/harness_profiles.py codex --effort
+python3 -B tests/e2e/harness_profiles.py codex --effort --legacy
+python3 -B tests/e2e/harness_profiles.py codex --effort --roles
+python3 -B tests/e2e/harness_profiles.py codex --effort --meeting
+MPA_TEST_HOST=codex cargo test --locked --release --test host_effort real_subagent_effort -- --ignored --nocapture
+```
+
+工单测试对照 `claim.requested_effort`、会话回报、回环请求和 `whoami` 身份，默认并发使用两个来源。首个工单等待模型回复时，把席位从低档切到高档，检查首个工单保留原登录和低档，下一单再改用新登录和高档。`--legacy` 验证单一旧登录。角色测试还会给常驻主会话和子代理分别指定 `high` 和 `low`。会议测试会实际验证可见的 Codex `apply_patch` 与 AGY 写入和命令工具受阻，再中断一次会议并检查宿主退出。
+
+最后一条命令单独验证真实子代理。两个子进程分别在独立登录中启动，宿主重启前交换默认档位，再恢复原会话并核对两轮请求。Pi 额外覆盖旧的 `model:level` 规格。AGY 的回环预算断言仅适用于测试指定的两个 Gemini 原生 ID。
