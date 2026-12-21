@@ -5,9 +5,12 @@ mod conversation;
 mod grants;
 mod intake;
 mod models;
+mod navigation;
+mod people;
 mod promotion;
 mod staffing;
 mod view;
+mod work;
 use conversation::{Action, Room};
 
 use super::*;
@@ -31,11 +34,15 @@ enum Tab {
     Inbox,
     Team,
     Conversation,
+    Work,
+    People,
     Settings,
 }
 
 #[derive(Clone, Copy, PartialEq)]
 enum Op {
+    Work,
+    People,
     Talk(Action),
     GoalGrant,
     Staffing,
@@ -73,6 +80,8 @@ enum Op {
 impl Op {
     fn label(self) -> &'static str {
         match self {
+            Self::Work => tr("Work", "工作看板"),
+            Self::People => tr("People", "人员"),
             Self::Talk(action) => action.label(),
             Self::GoalGrant => tr("Run one goal", "单目标执行"),
             Self::Delegations => tr("Staffing delegation", "补员委托"),
@@ -130,7 +139,7 @@ impl Op {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Editor {
     text: String,
     // Byte offset, always on a UTF-8 character boundary.
@@ -206,6 +215,9 @@ impl Row {
 
 #[derive(Default)]
 struct App {
+    nav: navigation::Navigation,
+    people: people::Panel,
+    work: work::Panel,
     room: Room,
     conference: Option<conversation::Conference>,
     composer: composer::Composer,
@@ -239,25 +251,13 @@ impl App {
         self.rows = match self.tab {
             Tab::Conversation if self.conference.is_some() => self.meeting_rows(),
             Tab::Conversation => self.conversation_rows(),
+            Tab::Work => self.work_rows(),
+            Tab::People => self.people_rows(),
             Tab::Settings => self.settings_rows(),
             other => self.legacy_rows(other),
         };
         self.selected = self.selected.min(self.rows.len().saturating_sub(1));
         self.scroll = 0;
-    }
-
-    fn switch(&mut self, tab: Tab) {
-        if self.tab == Tab::Conversation {
-            self.composer.position = (self.selected, self.scroll);
-        }
-        self.tab = tab;
-        self.selected = 0;
-        self.reset();
-        if self.tab == Tab::Conversation {
-            let (i, y) = self.composer.position;
-            self.selected = i.min(self.rows.len().saturating_sub(1));
-            self.scroll = y;
-        }
     }
 
     fn home(&mut self) {
@@ -300,7 +300,7 @@ impl App {
     }
 
     async fn load_project(&mut self, client: &AdminClient, name: String, more: bool) -> Result<()> {
-        if self.two_pages() {
+        if self.modern() {
             return self.load_room(client, name, more).await;
         }
         let initial = self.project != name;
@@ -325,7 +325,11 @@ impl App {
 
     async fn refresh(&mut self) -> Result<()> {
         let client = options()?.connect_client().await?;
-        if self.tab == Tab::Home {
+        if self.tab == Tab::Work {
+            self.visit(&client, Op::Work, "").await
+        } else if self.tab == Tab::People {
+            self.visit(&client, Op::People, "").await
+        } else if self.tab == Tab::Home {
             self.projects = client.list_projects().await?;
             self.reset();
             Ok(())
@@ -404,9 +408,13 @@ impl App {
                 self.reset();
             }
             Op::Help => self.scroll = 0,
-            Op::Open(_) | Op::More | Op::Memory | Op::Models | Op::Refresh => {
-                return Some((op, String::new()))
-            }
+            Op::Work
+            | Op::People
+            | Op::Open(_)
+            | Op::More
+            | Op::Memory
+            | Op::Models
+            | Op::Refresh => return Some((op, String::new())),
             _ if op.prompt().is_some() => self.dialog = Some(Dialog::Write(op, Editor::default())),
             _ => self.dialog = Some(Dialog::Confirm(op, String::new())),
         }
@@ -525,28 +533,46 @@ impl App {
         if self.conference.is_some() {
             return self.conference_key(key.code);
         }
+        if self.tab == self::Tab::People && self.people_editing() {
+            return self.people_key(key);
+        }
+        if self.tab == self::Tab::Work && self.work_editing() {
+            return self.work_key(key);
+        }
         if self.editing() && !matches!(key.code, Tab | BackTab) {
             return self.compose_key(key);
         }
+        if self.modern() && matches!(key.code, Tab | BackTab) {
+            return self.next_page(key.code == BackTab);
+        }
+        if matches!(self.tab, self::Tab::Work | self::Tab::People) {
+            match key.code {
+                Esc => {
+                    self.back_page();
+                    return None;
+                }
+                Char('q' | 'Q' | 'l' | 'L' | 'r' | 'R')
+                | Home
+                | End
+                | Up
+                | Down
+                | PageUp
+                | PageDown => (),
+                _ if self.tab == self::Tab::Work => return self.work_key(key),
+                _ => return self.people_key(key),
+            }
+        }
         match key.code {
             Char('q' | 'Q') => self.quit = true,
-            Char('p' | 'P') if self.two_pages() => self.choose_project(),
+            Char('?') if self.modern() => self.page_help(),
+            Char('p' | 'P') if self.modern() => self.choose_project(),
             Char('/') if self.tab == self::Tab::Conversation => self.browse(),
             Char('i' | 'I') if self.tab == self::Tab::Conversation => {
                 self.composer.browsing = false
             }
             Esc if self.tab == self::Tab::Settings => self.switch(self::Tab::Conversation),
             Esc if self.tab == self::Tab::Conversation => self.composer.browsing = false,
-            Tab | BackTab | Right | Left if self.two_pages() => {
-                self.switch(if self.tab == self::Tab::Settings {
-                    self::Tab::Conversation
-                } else {
-                    self::Tab::Settings
-                });
-                if self.tab == self::Tab::Settings && self.room.status.is_null() {
-                    return Some((Op::Refresh, String::new()));
-                }
-            }
+            Right | Left if self.modern() => return self.next_page(key.code == Left),
             Esc if self.tab != self::Tab::Home => self.home(),
             Char('l' | 'L') => {
                 language::toggle();
@@ -614,6 +640,7 @@ impl App {
         // A failed reload must never pair a newer version with stale UI data.
         let board = &mut self.data["board"].clone();
         match op {
+            Op::Work | Op::People => return self.visit(&client, op, &value).await,
             Op::GoalGrant => return self.grant_action(&client, &value).await,
             Op::Staffing => return self.staffing_action(&client, &value).await,
             Op::Intake | Op::Drafts => return self.intake_action(&client, &value).await,
@@ -634,7 +661,7 @@ impl App {
             }
             Op::Join(tool) => {
                 init(&client, &name, board, tool).await?;
-                if !self.two_pages() {
+                if !self.modern() {
                     self.tab = Tab::Tasks;
                 }
                 self.selected = 0;
@@ -712,7 +739,7 @@ impl App {
             _ => unreachable!(),
         }
         self.load_project(&client, name, false).await?;
-        if op == Op::New && self.two_pages() {
+        if op == Op::New && self.modern() {
             self.jump(conversation::Section::Orders);
         } else if op == Op::New {
             self.selected = self.rows.len().saturating_sub(1);
@@ -804,7 +831,7 @@ async fn session(app: &mut App) -> io::Result<()> {
             None => read_input(app).await?,
         };
         let size = terminal.size()?;
-        let (width, height) = if app.two_pages() { (32, 12) } else { (44, 14) };
+        let (width, height) = if app.modern() { (32, 12) } else { (44, 14) };
         if (size.width < width || size.height < height)
             && matches!(next, Input::Terminal(_))
             && !matches!(next, Input::Terminal(Event::Key(k)) if k.modifiers.contains(KeyModifiers::CONTROL) && k.code == KeyCode::Char('c'))
@@ -846,7 +873,11 @@ async fn session(app: &mut App) -> io::Result<()> {
             .into();
             terminal.draw(|f| app.draw(f))?;
             app.notice.clear();
-            let typing = op == Op::Refresh && (app.editing() || app.conference.is_some());
+            let typing = matches!(op, Op::Work | Op::People)
+                || (op == Op::Refresh
+                    && (app.editing()
+                        || app.conference.is_some()
+                        || matches!(app.tab, Tab::Work | Tab::People)));
             let result = {
                 let long = model
                     || matches!(
@@ -1055,6 +1086,10 @@ mod tests {
             && r.ops.contains(&Op::Accept)));
         press(&mut app, Esc);
         press(&mut app, Right);
+        assert!(app.tab == Tab::Work);
+        press(&mut app, KeyCode::Tab);
+        assert!(app.tab == Tab::People);
+        press(&mut app, KeyCode::Tab);
         assert!(app.tab == Tab::Settings);
         assert!(app.rows.iter().any(|r| r.ops.contains(&Op::Memory)));
         press(&mut app, Right);

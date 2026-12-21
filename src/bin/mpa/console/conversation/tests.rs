@@ -110,7 +110,7 @@ fn paste_and_narrow_dialogs_never_convert_input_to_actions() {
             matches!(app.dialog,Some(Dialog::Confirm(Op::Talk(Action::Write),ref s)) if s=="检查\n登录 QyL")
         );
         key(&mut app, Esc);
-        key(&mut app, Switch);
+        key(&mut app, KeyCode::BackTab);
         term.draw(|f| app.draw(f)).unwrap();
         if width >= 32 {
             let screen = term
@@ -976,7 +976,7 @@ fn start_in_composer_keeps_hotkeys_and_pasted_commands_literal() {
     );
     key(&mut app, Esc);
     key(&mut app, Switch);
-    key(&mut app, Switch);
+    key(&mut app, KeyCode::BackTab);
     key(&mut app, Enter);
     assert!(
         matches!(app.dialog, Some(Dialog::Confirm(Op::Talk(Action::Write), ref s)) if s=="qPriL9中文")

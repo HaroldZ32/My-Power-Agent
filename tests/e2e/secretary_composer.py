@@ -25,7 +25,7 @@ class Terminal:
         self.run("new-session", "-d", "-x", str(width), "-y", str(height),
                  str(BINS / "mpa"), "--lang", lang, *(["--legacy"] if legacy else []))
         try:
-            self.wait("Workspace" if legacy else ("对话" if lang == "zh" else "Conversation"))
+            self.wait("Workspace" if legacy else ("对话" if lang == "zh" else "Chat" if width < 43 else "Conversation"))
             yield self
         finally:
             self.run("kill-server", check=False)
@@ -111,7 +111,7 @@ def run(lab):
                 tty.wait("第二行")
                 tty.keys("C-n")
                 tty.type("last")
-                tty.keys("Tab")
+                tty.keys("BTab")
                 tty.wait("Preferences")
                 tty.keys("Tab")
                 tty.wait("last")
