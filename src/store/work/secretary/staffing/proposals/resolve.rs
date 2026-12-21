@@ -23,6 +23,9 @@ fn config(runtime: &Value, id: &Value, change: bool) -> Value {
         item["revision"] = runtime["revision"].clone();
     } else {
         item["model"] = runtime["model"].clone();
+        if let Some(level) = runtime.get("effort") {
+            item["effort"] = level.clone();
+        }
     }
     item
 }
@@ -34,23 +37,34 @@ fn choose_runtime(
     role: &str,
     current: Option<&Value>,
     preferred: Option<usize>,
+    r: &Value,
 ) -> Result<Value> {
     let harness = intent
         .harness
         .as_deref()
         .or_else(|| current.and_then(|v| v["harness"].as_str()));
-    let same = current.filter(|v| v["harness"] == json!(harness) && intent.source.is_none());
+    let specified = if intent.source.is_some() || d["pinned_source"].is_object() {
+        settings::login(d, r, intent, harness, current)?
+    } else {
+        None
+    };
+    let same = current.filter(|v| {
+        v["harness"] == json!(harness)
+            && specified
+                .as_ref()
+                .is_none_or(|source| source["source_ref"] == v["source_ref"])
+            && !d["frozen"].is_object()
+    });
     let compatible: Vec<_> = options
         .iter()
         .filter(|v| {
             let rt = &v["runtime"];
             v["issue"].is_null()
                 && harness.is_none_or(|h| rt["harness"] == h)
-                && same.is_none_or(|old| old["source_ref"] == rt["source_ref"])
-                && intent
-                    .source
+                && specified
                     .as_ref()
-                    .is_none_or(|s| v["name"] == *s || rt["source_ref"]["source_id"] == *s)
+                    .or(same)
+                    .is_none_or(|old| old["source_ref"] == rt["source_ref"])
         })
         .collect();
     let mut hits: Vec<_> = compatible
@@ -66,9 +80,62 @@ fn choose_runtime(
         .collect();
     if d["frozen"].is_object() {
         hits.retain(|v| v["runtime"] == d["frozen"]);
+        if hits.is_empty()
+            && d["frozen"]["profile_id"].is_null()
+            && d["frozen"]["source_ref"].is_null()
+            && d["frozen"]["model"].is_string()
+        {
+            let frozen = d["frozen"].clone();
+            let runtime = settings::resolve(d, r, role, &frozen, intent, options, current)?;
+            d["runtime"] = runtime.clone();
+            return Ok(runtime);
+        }
         if hits.is_empty() {
             d["choices"] = json!(compatible);
             return conflict("runtime_changed");
+        }
+    }
+    if let Some(old) = same
+        .filter(|_| !d["frozen"].is_object() && intent.model.is_none() && intent.effort.is_some())
+    {
+        let rt = settings::resolve(d, r, role, old, intent, options, current)?;
+        d["runtime"] = rt.clone();
+        return Ok(rt);
+    }
+    if let Some(model) = intent
+        .model
+        .as_ref()
+        .filter(|_| hits.is_empty() && r["probes"].is_array())
+    {
+        // A model need not already have a saved profile. Verify its exact
+        // native ID at the current (or only unambiguous) login.
+        let discovered;
+        let base = if let Some(old) = same.or(specified.as_ref()) {
+            Some(old)
+        } else {
+            let first = compatible.first().map(|v| &v["runtime"]);
+            if first.is_some_and(|first| {
+                compatible.iter().any(|v| {
+                    v["runtime"]["source_ref"] != first["source_ref"]
+                        || v["runtime"]["harness"] != first["harness"]
+                })
+            }) {
+                d["choices"] = json!(compatible);
+                return conflict("choose_source");
+            }
+            if harness.is_some() && first.is_none_or(|v| v["source_ref"].is_null()) {
+                discovered = settings::login(d, r, intent, harness, current)?;
+                discovered.as_ref().or(first)
+            } else {
+                first
+            }
+        };
+        if let Some(base) = base {
+            let target =
+                json!({"harness":base["harness"],"source_ref":base["source_ref"],"model":model});
+            let rt = settings::resolve(d, r, role, &target, intent, options, current)?;
+            d["runtime"] = rt.clone();
+            return Ok(rt);
         }
     }
     if hits.is_empty() {
@@ -79,7 +146,7 @@ fn choose_runtime(
             "no_compatible_runtime"
         });
     }
-    if intent.model.is_some()
+    if (intent.model.is_some() || intent.source.is_some())
         && hits.iter().any(|v| {
             v["runtime"]["source_ref"] != hits[0]["runtime"]["source_ref"]
                 || v["runtime"]["harness"] != hits[0]["runtime"]["harness"]
@@ -96,11 +163,23 @@ fn choose_runtime(
         .or_else(|| hits.iter().find(|v| v[role] == "global_default").copied())
         .unwrap_or(hits[0]);
     d["basis"] = json!({"default":selected[role],"verified_submissions":selected["verified_submissions"],"profile":selected["name"]});
-    let runtime = selected["runtime"].clone();
-    d["runtime"] = runtime.clone();
-    if intent.effort.is_some() {
-        return conflict("effort_unverified");
+    let mut runtime = selected["runtime"].clone();
+    if intent.effort.is_some()
+        || current.is_some_and(|old| {
+            old["effort"].is_string()
+                && old["harness"] == runtime["harness"]
+                && old["source_ref"] == runtime["source_ref"]
+                && old["effort"] != runtime["effort"]
+                && intent
+                    .model
+                    .as_ref()
+                    .is_some_and(|m| runtime["model"] == *m)
+                && !d["frozen"].is_object()
+        })
+    {
+        runtime = settings::resolve(d, r, role, &runtime, intent, options, current)?;
     }
+    d["runtime"] = runtime.clone();
     Ok(runtime)
 }
 
@@ -216,6 +295,13 @@ impl Review<'_> {
     }
 
     pub(super) fn prepare(&self, b: &Board, r: &Value, d: &mut Value) -> Result<()> {
+        match self.prepare_step(b, r, d) {
+            Err(_) if d["_profile"].is_object() => settings::profile_review(self.tx, d),
+            other => other,
+        }
+    }
+
+    fn prepare_step(&self, b: &Board, r: &Value, d: &mut Value) -> Result<()> {
         let intent: Intent = decode(d["intent"].to_string())?;
         let mut request = json!({"kind":"recommend","members":1});
         if let Some(h) = &intent.harness {
@@ -241,7 +327,21 @@ impl Review<'_> {
             let mut changes = vec![];
             for row in selected {
                 let old = &row["runtime"];
-                let rt = choose_runtime(d, &intent, options, "member", Some(old), None)?;
+                if intent.harness.is_some()
+                    && intent.source.is_none()
+                    && !d["pinned_source"].is_object()
+                    && intent.model.is_none()
+                    && intent.effort.is_none()
+                    && !d["frozen"].is_object()
+                {
+                    // Keep the form and the secretary on the same preference
+                    // path. The batch resolver verifies saved bindings before
+                    // consulting role defaults and then the host login.
+                    changes.push(json!({"agent":row["id"],"harness":intent.harness}));
+                    continue;
+                }
+                let rt =
+                    choose_runtime(d, &intent, options, field(row, "role")?, Some(old), None, r)?;
                 changes.push(config(&rt, &row["id"], true));
             }
             let mut req = json!({"action":"runtime.preview","changes":changes,"expected_instance":self.uid,"version":b.version});
@@ -281,6 +381,7 @@ impl Review<'_> {
                     if needs_leader { "leader" } else { "member" },
                     None,
                     None,
+                    r,
                 )?;
                 d["frozen"] = rt;
                 let id = match d["new_id"].as_str() {
@@ -310,6 +411,7 @@ impl Review<'_> {
                         role,
                         None,
                         row[role]["model"].as_u64().map(|i| i as usize),
+                        r,
                     )?;
                     add.push(config(&rt, &row["id"], false));
                 }
@@ -332,6 +434,7 @@ impl Review<'_> {
                 d["operation"],
                 d["binding"],
                 d["runtime"],
+                d["evidence"],
                 d["policy_version"],
                 d["goal_execution"]
             ])

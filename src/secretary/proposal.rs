@@ -1,6 +1,7 @@
 //! The composer and the local admin endpoint share the same routing rules.
 //! Only the current human utterance can enter this path. An intent carries
 //! constraints, never IDs for an operation, a grant, or a command.
+pub mod interpret;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
@@ -23,7 +24,7 @@ pub(crate) enum Turn {
     Inspect,
     Progress,
     Edit(Intent),
-    Pick(usize),
+    Pick(usize, Option<String>),
     Undo,
     Cancel,
     Review,
@@ -119,6 +120,22 @@ fn harness(s: &str) -> Option<String> {
             "antigravity" => Some("agy".into()),
             _ => None,
         })
+}
+
+fn effort_value(raw: &str, s: &str) -> Option<String> {
+    let mut effort = after(raw, s, &["effort", "强度", "档位"]).map(|v| v.to_ascii_lowercase());
+    if let Some(v) = &mut effort {
+        *v = match v.as_str() {
+            "高一档" | "提高一档" | "上一档" | "higher" => "raise".into(),
+            "低一档" | "降低一档" | "下一档" | "lower" => "lower".into(),
+            "高" | "高档" => "high".into(),
+            "低" | "低档" => "low".into(),
+            "中" | "中等" => "medium".into(),
+            "默认" | "恢复默认" | "沿用默认" => "default".into(),
+            _ => v.clone(),
+        };
+    }
+    effort
 }
 
 pub(crate) fn parse(raw: &str, active: bool) -> Turn {
@@ -288,10 +305,38 @@ pub(crate) fn parse(raw: &str, active: bool) -> Turn {
                 .trim_start_matches(['第', '选'])
                 .trim_end_matches(['个', '位', '名']),
         ) {
-            return Turn::Pick(index);
+            let rest = s[first.len()..].trim_start_matches(['，', ',', ' ']);
+            if rest.is_empty() {
+                return Turn::Pick(index, None);
+            }
+            if let Some(tail) = ["强度", "档位", "effort"]
+                .iter()
+                .find_map(|label| rest.strip_prefix(label))
+            {
+                let value = term(tail);
+                if !value.is_empty()
+                    && tail.ends_with(value)
+                    && !tail.contains(['，', ',', '。'])
+                    && !any(
+                        tail,
+                        &["模型", "账号", "来源", "model", "source", "harness"],
+                    )
+                {
+                    return Turn::Pick(index, effort_value(rest, rest));
+                }
+            }
+            // Do not silently discard extra constraints after an ordinal.
+            if first.starts_with(['第', '选']) {
+                return Turn::Other;
+            }
         }
     }
-    let change = any(s, &["改", "换", "调", "switch", "change", "set "]);
+    let change = any(
+        s,
+        &[
+            "改", "换", "调", "恢复", "switch", "change", "set ", "reset ",
+        ],
+    );
     let create = any(
         s,
         &[
@@ -361,16 +406,7 @@ pub(crate) fn parse(raw: &str, active: bool) -> Turn {
     {
         model = None;
     }
-    let mut effort = after(raw, s, &["effort", "强度", "档位"]).map(|v| v.to_ascii_lowercase());
-    if let Some(v) = &mut effort {
-        *v = match v.as_str() {
-            "高" | "高档" => "high".into(),
-            "低" | "低档" => "low".into(),
-            "中" | "中等" => "medium".into(),
-            "默认" | "沿用默认" => "default".into(),
-            _ => v.clone(),
-        };
-    }
+    let effort = effort_value(raw, s);
     let all_members = any(
         s,
         &[
@@ -432,7 +468,12 @@ pub(crate) fn parse(raw: &str, active: bool) -> Turn {
         harness: host,
         model,
         effort,
-        source: after(raw, s, &["来源", "账号", "source "]),
+        source: after(raw, s, &["来源", "账号", "source "]).filter(|word| {
+            !matches!(
+                word.as_str(),
+                "照旧" | "不动" | "不变" | "不换" | "保持不变" | "不改" | "原样" | "unchanged"
+            )
+        }),
         change: configure,
         all_members,
     })
@@ -446,6 +487,38 @@ pub fn handles(raw: &str, active: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn effort_changes_preserve_the_login_without_naming_a_new_source() {
+        for (raw, level) in [
+            ("@8532 的强度改为 medium，账号照旧", "medium"),
+            ("@8532 的强度调高一档", "raise"),
+            ("@8532 的强度恢复默认", "default"),
+        ] {
+            let Turn::Edit(intent) = parse(raw, false) else {
+                panic!("{raw}")
+            };
+            assert!(intent.change);
+            assert_eq!(intent.name.as_deref(), Some("8532"));
+            assert_eq!(intent.effort.as_deref(), Some(level));
+            assert_eq!(intent.source, None);
+            assert_eq!(intent.model, None);
+        }
+    }
+
+    #[test]
+    fn numeric_selection_keeps_or_replaces_effort_without_ignoring_extra_constraints() {
+        assert_eq!(parse("第二个，强度照旧。", true), Turn::Pick(2, None));
+        assert_eq!(
+            parse("第二个，强度 impossible", true),
+            Turn::Pick(2, Some("impossible".into()))
+        );
+        assert_eq!(
+            parse("选2，effort high", true),
+            Turn::Pick(2, Some("high".into()))
+        );
+        assert_eq!(parse("第二个，模型换成另一个", true), Turn::Other);
+    }
 
     #[test]
     fn progress_requires_a_person_or_a_question_about_someones_work() {

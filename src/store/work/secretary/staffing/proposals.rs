@@ -4,7 +4,9 @@
 //! and their draft receipts share the original staffing transaction.
 use super::*;
 use crate::secretary::proposal::{self, Intent, Turn};
+mod interpret;
 mod resolve;
+mod settings;
 
 pub(in crate::store) fn initialize_proposals(db: &mut Connection) -> rusqlite::Result<()> {
     if database::has_table(db, "secretary_drafts")? {
@@ -43,7 +45,7 @@ fn load(tx: &Connection, uid: &str) -> Result<Value> {
 fn public(d: &Value) -> Value {
     let mut reply = d.clone();
     if let Some(o) = reply.as_object_mut() {
-        for key in ["undo", "operation", "binding", "frozen"] {
+        for key in ["undo", "operation", "binding", "frozen", "pinned_source"] {
             o.remove(key);
         }
     }
@@ -55,6 +57,18 @@ fn save(tx: &Transaction<'_>, uid: &str, d: &Value, input: &Value) -> Result<Val
     tx.execute("INSERT INTO secretary_drafts VALUES(?1,'0',?2,?3,?4,?5)
         ON CONFLICT(uid,owner) DO UPDATE SET id=excluded.id,revision=excluded.revision,body=excluded.body,updated_ms=excluded.updated_ms",
         params![uid,field(d,"draft_id")?,d["revision"].as_i64(),d.to_string(),now_ms()])?;
+    record_reply(tx, uid, input, &reply)?;
+    Ok(reply)
+}
+
+fn record_reply(tx: &Transaction<'_>, uid: &str, input: &Value, reply: &Value) -> Result<()> {
+    if input["step"] == "interpret" {
+        let n=tx.execute("DELETE FROM secretary_draft_receipts WHERE uid=? AND owner='0' AND request_id=? AND body->>'kind'='interpret' AND body->>'status'='unknown'",
+            params![uid,field(input,"request_id")?])?;
+        if n != 1 {
+            return conflict("missing_interpretation_reservation");
+        }
+    }
     tx.execute(
         "INSERT INTO secretary_draft_receipts VALUES(?,'0',?,?,?,?)",
         params![
@@ -65,11 +79,11 @@ fn save(tx: &Transaction<'_>, uid: &str, d: &Value, input: &Value) -> Result<Val
             now_ms()
         ],
     )?;
-    Ok(reply)
+    Ok(())
 }
 
 fn snapshot(d: &Value) -> Value {
-    json!({"intent":d["intent"],"binding":d["binding"],"frozen":d["frozen"],"original":d["original"]})
+    json!({"intent":d["intent"],"binding":d["binding"],"frozen":d["frozen"],"pinned_source":d["pinned_source"],"original":d["original"]})
 }
 
 fn active(d: &Value) -> bool {
@@ -106,7 +120,11 @@ fn merge(d: &mut Value, mut next: Intent) -> Result<()> {
     }
     if next.harness.is_some() && next.harness != current.harness {
         current.source = None;
+        d["pinned_source"] = Value::Null;
         d["frozen"] = Value::Null;
+    }
+    if next.source.is_some() {
+        d["pinned_source"] = Value::Null;
     }
     if next.source.is_some() || next.model.is_some() {
         d["frozen"] = Value::Null;
@@ -130,7 +148,7 @@ fn advance_edit(d: &mut Value, turn: Turn) -> Result<()> {
         let old = history
             .pop()
             .ok_or_else(|| Error::Conflict("no_previous_edit".into()))?;
-        for k in ["intent", "binding", "frozen", "original"] {
+        for k in ["intent", "binding", "frozen", "pinned_source", "original"] {
             d[k] = old[k].clone();
         }
     } else {
@@ -142,7 +160,10 @@ fn advance_edit(d: &mut Value, turn: Turn) -> Result<()> {
         }
         match turn {
             Turn::Edit(next) => merge(d, next)?,
-            Turn::Pick(index) => {
+            Turn::Pick(index, effort) => {
+                if let Some(level) = effort {
+                    d["intent"]["effort"] = json!(level);
+                }
                 let choice = index
                     .checked_sub(1)
                     .and_then(|i| rows(&d["choices"]).get(i))
@@ -152,7 +173,12 @@ fn advance_edit(d: &mut Value, turn: Turn) -> Result<()> {
                     d["binding"] = json!([choice]);
                     d["intent"]["name"] = Value::Null;
                     d["intent"]["all_members"] = json!(false);
+                } else if choice["login"] == true {
+                    d["pinned_source"] = choice["runtime"]["source_ref"].clone();
+                    d["frozen"] = Value::Null;
+                    d["intent"]["harness"] = choice["runtime"]["harness"].clone();
                 } else if choice["runtime"].is_object() {
+                    d["pinned_source"] = Value::Null;
                     d["frozen"] = choice["runtime"].clone();
                     d["intent"]["harness"] = choice["runtime"]["harness"].clone();
                     d["intent"]["model"] = choice["runtime"]["model"].clone();
@@ -181,6 +207,10 @@ fn invalidate(d: &mut Value) {
         "runtime",
         "may_start",
         "changes",
+        "evidence",
+        "basis",
+        "_discover",
+        "_profile",
     ] {
         body.remove(key);
     }
@@ -213,6 +243,15 @@ fn apply(
     req["input"] = operation.clone();
     let mut out = if operation["action"] == "runtime" {
         resolve::apply_runtime(tx, service, r, &d)?
+    } else if operation["action"] == "profile" {
+        let mut create = operation["request"].clone();
+        if create["action"] != "create" {
+            return invalid("invalid_profile_step");
+        }
+        create["request_id"] = operation["request_id"].clone();
+        let mut reply = models::write_model(tx, &create)?;
+        reply["kind"] = json!("profile");
+        ControlOutcome::plain(reply)
     } else {
         super::handle(tx, service, &req)?
     };
@@ -228,13 +267,15 @@ fn apply(
     };
     let mut steps = rows(&d["steps"]).to_vec();
     steps.push(json!({"kind":reply["kind"],"request_id":operation["request_id"],"review_id":input["review_id"],
-        "agent":reply["agent"],"identity":reply["identity"],"added":reply["added"],"version":reply["version"]}));
+        "profile_id":reply["profile_id"],"revision":reply["revision"],"agent":reply["agent"],"identity":reply["identity"],"added":reply["added"],"version":reply["version"]}));
     invalidate(&mut d);
     d["steps"] = json!(steps);
     d["receipt"] = reply.clone();
     d["undo"] = json!([]);
     d["revision"] = json!(d["revision"].as_u64().unwrap() + 1);
-    if reply["kind"] == "person" {
+    if reply["kind"] == "profile" {
+        d["status"] = json!("created");
+    } else if reply["kind"] == "person" {
         d["created"] =
             json!({"id":reply["agent"],"identity":reply["identity"],"name":reply["name"]});
         d["status"] = json!("created");
@@ -257,7 +298,15 @@ pub(super) fn handle(tx: &Transaction<'_>, service: &Service, r: &Value) -> Resu
     let mut allowed = vec!["action", "project", "expected_instance", "step"];
     match step {
         "current" => {}
-        "receipt" => allowed.push("request_id"),
+        "receipt" | "interrupt" | "recover_interpretation" => allowed.push("request_id"),
+        "interpret" => allowed.extend([
+            "request_id",
+            "draft_id",
+            "revision",
+            "text",
+            "expected_policy_version",
+            "permit",
+        ]),
         "edit" => allowed.extend(["request_id", "draft_id", "revision", "text"]),
         "apply" => allowed.extend(["request_id", "draft_id", "revision", "review_id"]),
         _ => return invalid("invalid_draft_step"),
@@ -279,7 +328,32 @@ pub(super) fn handle(tx: &Transaction<'_>, service: &Service, r: &Value) -> Resu
     let cached:Option<(String,String)>=tx.query_row(
         "SELECT digest,body FROM secretary_draft_receipts WHERE uid=? AND owner='0' AND request_id=?",
         params![uid,key],|row|Ok((row.get(0)?,row.get(1)?))).optional()?;
-    if let Some((digest, reply)) = cached {
+    if step == "recover_interpretation" {
+        if let Some((_, body)) = cached {
+            return Ok(ControlOutcome::plain(decode(body)?));
+        }
+        // Atomically retire a missing key. A delayed original request
+        // cannot reserve it after the client has obtained fresh consent.
+        let retired =
+            json!({"kind":"interpret","status":"unreserved","instance":uid,"request_id":key});
+        record_reply(tx, &uid, input, &retired)?;
+        return Ok(ControlOutcome::plain(retired));
+    }
+    let mut interpreted = None;
+    if matches!(step, "interpret" | "interrupt") {
+        match interpret::process(
+            tx,
+            service,
+            &uid,
+            &d,
+            r,
+            cached,
+            p.status == "active" && p.members.is_empty(),
+        )? {
+            interpret::Next::Return(value) => return Ok(ControlOutcome::plain(value)),
+            interpret::Next::Extract(turn) => interpreted = Some(turn),
+        }
+    } else if let Some((digest, reply)) = cached {
         if step != "receipt" {
             check_request_match(&digest, &sha256_hex(&input.to_string()))?;
         }
@@ -315,7 +389,15 @@ pub(super) fn handle(tx: &Transaction<'_>, service: &Service, r: &Value) -> Resu
         let board = Board::load(tx, &p)?;
         let mut fresh = d.clone();
         invalidate(&mut fresh);
-        review.prepare(&board, r, &mut fresh)?;
+        fresh["version"] = json!(board.version);
+        if let Err(e) = review.prepare(&board, r, &mut fresh) {
+            if fresh["_discover"].is_object() {
+                return Ok(ControlOutcome::plain(
+                    json!({"_discover":fresh["_discover"]}),
+                ));
+            }
+            return Err(e);
+        }
         if fresh["review_id"] != d["review_id"] || fresh["preview"] != d["preview"] {
             return conflict("stale_secretary_review");
         }
@@ -325,7 +407,7 @@ pub(super) fn handle(tx: &Transaction<'_>, service: &Service, r: &Value) -> Resu
     if raw.len() > 4096 || raw.is_empty() {
         return invalid("invalid_utterance");
     }
-    let turn = proposal::parse(raw, continuing);
+    let turn = interpreted.unwrap_or_else(|| proposal::parse(raw, continuing));
     if turn == Turn::Review {
         return Ok(ControlOutcome::plain(public(&d)));
     }
@@ -336,7 +418,11 @@ pub(super) fn handle(tx: &Transaction<'_>, service: &Service, r: &Value) -> Resu
     let review = Review::load(tx, &p, &uid, service, &installed)?;
     let b = Board::load(tx, &p)?;
     if matches!(turn, Turn::Progress | Turn::Inspect | Turn::Other) {
-        return Ok(ControlOutcome::plain(review.answer(&b, raw, turn)?));
+        let answer = review.answer(&b, raw, turn)?;
+        if step == "interpret" {
+            record_reply(tx, &uid, input, &answer)?;
+        }
+        return Ok(ControlOutcome::plain(answer));
     }
     if !continuing {
         d = json!({"draft_id":mint_random_hex(16)?,"owner":"0","instance":uid,"project":project,
@@ -344,6 +430,9 @@ pub(super) fn handle(tx: &Transaction<'_>, service: &Service, r: &Value) -> Resu
     }
     d["revision"] = json!(d["revision"].as_u64().unwrap() + 1);
     d["last"] = json!(raw);
+    if step == "interpret" {
+        d["origin"] = json!("interpreted");
+    }
     if turn == Turn::Cancel {
         invalidate(&mut d);
         d["status"] = json!("cancelled");
@@ -356,6 +445,9 @@ pub(super) fn handle(tx: &Transaction<'_>, service: &Service, r: &Value) -> Resu
         if p.status != "active" || !p.members.is_empty() {
             d["reason"] = json!("staffing_requires_active_on_demand_project");
         } else if let Err(e) = review.prepare(&b, r, &mut d) {
+            if d["_discover"].is_object() {
+                return Ok(ControlOutcome::plain(json!({"_discover":d["_discover"]})));
+            }
             if matches!(e, Error::Storage(_)) {
                 return Err(e);
             }
