@@ -246,7 +246,14 @@ fn no_transfer(clause: &str) -> bool {
 }
 
 fn negated(clause: &str, create: bool) -> bool {
-    if matches!(clause, "不要动负责人" | "别动负责人" | "负责人别动")
+    // Strip courtesy only for this exact constraint. Keep 请勿 and any
+    // additional negative instruction visible to the checks below.
+    let request = ["请你", "麻烦你", "请", "麻烦"]
+        .iter()
+        .find_map(|prefix| clause.strip_prefix(prefix))
+        .unwrap_or(clause)
+        .trim_start();
+    if matches!(request, "不要动负责人" | "别动负责人" | "负责人别动")
         || (create && no_transfer(clause))
         || ["账号", "来源", "负责人", "其他", "其余"]
             .iter()
