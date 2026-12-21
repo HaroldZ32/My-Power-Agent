@@ -244,6 +244,42 @@ fn moving_members_keeps_single_order_ownership_archive_and_history() {
 }
 
 #[test]
+fn group_review_includes_open_collaborations_without_double_counting_orders() {
+    let f = Fixture::new();
+    let mut s = f.open();
+    let p = scope(&mut s, "demo");
+    let mut create = |name: &str| {
+        apply(
+            &mut s,
+            &p,
+            json!({"kind":"create","name":name,"members":[]}),
+        )["group_id"]
+            .clone()
+    };
+    let primary = create("API");
+    let support = create("QA");
+    let open = write(&mut s, "demo", goal())["id"].clone();
+    let closed = write(&mut s, "demo", goal())["id"].clone();
+    for order in [&open, &closed] {
+        apply(
+            &mut s,
+            &p,
+            json!({"kind":"assign","group_id":primary,"order_id":order,"collaborators":[support]}),
+        );
+    }
+    write(&mut s, "demo", json!({"action":"cancel","id":closed}));
+    let mut q = p.clone();
+    q["action"] = json!("groups.preview");
+    q["version"] = groups(&mut s, &p)["version"].clone();
+    q["plan"] = json!({"kind":"archive","group_id":support});
+    let review = call(&mut s, q.clone());
+    assert_eq!(review["unfinished"].as_array().unwrap().len(), 1);
+    assert_eq!(review["unfinished"][0]["order_id"], open);
+    q["plan"] = json!({"kind":"assign","group_id":support,"order_id":open});
+    assert_eq!(call(&mut s, q)["unfinished"], review["unfinished"]);
+}
+
+#[test]
 fn roster_or_order_changes_expire_the_review_and_rollback_does_not_issue_a_receipt() {
     let f = Fixture::new();
     let mut s = f.open();
@@ -251,7 +287,7 @@ fn roster_or_order_changes_expire_the_review_and_rollback_does_not_issue_a_recei
     let original = member(&groups(&mut s, &p), "2");
     let plan = json!({"kind":"create","name":"Build","members":[original],"contact":"2"});
     let stale = preview(&mut s, &p, plan.clone());
-    write(&mut s, "demo", goal());
+    let root = write(&mut s, "demo", goal());
     denied(&mut s, stale);
     let q = preview(&mut s, &p, plan);
     f.db().execute_batch("CREATE TRIGGER deny_receipt BEFORE INSERT ON work_group_receipts BEGIN SELECT RAISE(ABORT,'simulated receipt failure'); END;").unwrap();
@@ -259,6 +295,22 @@ fn roster_or_order_changes_expire_the_review_and_rollback_does_not_issue_a_recei
     assert_eq!(groups(&mut s, &p)["groups"], json!([]));
     f.db().execute_batch("DROP TRIGGER deny_receipt;").unwrap();
     let id = call(&mut s, q)["group_id"].clone();
+    let child = s
+        .execute(
+            "1",
+            &json!({"op":"project_plan","action":"work","request":{
+                "action":"create","parent":root["id"],"owner":"2","scope":"build",
+                "outcome":"compile","acceptance":"ok","version":1,"request_id":"delegate"}}),
+        )
+        .unwrap()
+        .0["id"]
+        .clone();
+    let mut assignment = p.clone();
+    assignment["action"] = json!("groups.preview");
+    assignment["version"] = groups(&mut s, &p)["version"].clone();
+    assignment["plan"] = json!({"kind":"assign","group_id":id,"order_id":child});
+    let before = call(&mut s, assignment.clone());
+    assert_eq!(before["affected"][0]["identity"], original["identity"]);
     s.execute_control(ControlCommand::UpdateAgentRuntime {
         id: "2".into(),
         lifecycle_status: Some("idle".into()),
@@ -300,6 +352,17 @@ fn roster_or_order_changes_expire_the_review_and_rollback_does_not_issue_a_recei
     let replacement = member(&list, "2");
     assert_ne!(original["identity"], replacement["identity"]);
     assert_eq!(detail(&mut s, &p, &id)["members"], json!([]));
+    assignment["version"] = list["version"].clone();
+    let after = call(&mut s, assignment.clone());
+    assert_eq!(after["affected"], json!([]));
+    assignment["plan"] = json!({"kind":"members","group_id":id,"members":[replacement]});
+    assert_eq!(call(&mut s, assignment.clone())["unfinished"], json!([]));
+    write(
+        &mut s,
+        "demo",
+        json!({"action":"reassign","id":child,"owner":"2"}),
+    );
+    assert_eq!(call(&mut s, assignment)["unfinished"][0]["order_id"], child);
     let mut stale = p.clone();
     stale["action"] = json!("groups.preview");
     stale["version"] = list["version"].clone();

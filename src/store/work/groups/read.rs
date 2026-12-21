@@ -180,7 +180,7 @@ impl View {
                 "state":order.state,"phase":stage.phase,"next":stage.next,"closed":closed,"blockers":stage.blockers,
                 "decision":stage.decision,"attention":stage.attention,"actor":stage.actor,"blocked":blocked,"created_ms":board.order_created_ms(&order.id),
                 "parent":order.parent,"depends_on":order.depends_on,"outcome":order.outcome,"owner":order.owner,
-                "collaborators":collaborators,"suggested_group":suggestion}));
+                "owner_verified":owner.is_some(),"collaborators":collaborators,"suggested_group":suggestion}));
         }
         Ok(())
     }
