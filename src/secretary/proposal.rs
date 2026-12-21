@@ -59,7 +59,7 @@ fn number(s: &str) -> Option<usize> {
     }
 }
 
-fn count(s: &str) -> Option<usize> {
+pub(crate) fn count(s: &str) -> Option<usize> {
     for (i, unit) in s.match_indices(['个', '位', '名', '人']) {
         let digits = s[..i].trim_end();
         let after = s[i + unit.len()..].trim_start();

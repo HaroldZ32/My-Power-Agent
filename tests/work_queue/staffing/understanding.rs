@@ -141,6 +141,7 @@ fn an_interpreted_headcount_never_substitutes_other_people_for_a_named_pair() {
             ["Nora", "Ellis"],
             true,
         ),
+        ("Please invite Nora and Ellis.", ["Nora", "Ellis"], true),
         ("请小云和小柏一起过来吧", ["小云", "小柏"], true),
         (
             "Could you bring Nora and Ellis onto this project?",

@@ -99,6 +99,10 @@ fn reason(v: &Value) -> &str {
             "Availability changed. Refresh or choose again.",
             "人选或负载变化，请刷新或重新选人。",
         ),
+        "unverified_member_list" => tr(
+            "I could not verify every name. Use /staff to select the exact team.",
+            "未能核实全部人选。请用 /staff 逐人选择。",
+        ),
         "choose_member" => tr("Choose a person by number.", "请按序号选择人选。"),
         "runtime_changed" | "model_unavailable" | "no_compatible_runtime" => tr(
             "No matching configuration. Select another or open /model.",
