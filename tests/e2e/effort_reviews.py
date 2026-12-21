@@ -46,7 +46,19 @@ def exercise(lab):
         assert lab.api("secretary", **high) == posted
         assert all(s["effort"] == "high" for s in lab.board()["seats"].values())
         assert not lab.board()["orders"] and not lab.board()["automatic"]
-    print("Effort revisions invalidate only affected reviews and quotes. Replay is stable.")
+        goal = lab.write(action="create", scope="focus", outcome="Assess", acceptance="Discuss", hold=True)
+        spec = dict(goal=goal["id"], topic="Priority", question="Level?", impact="Cost",
+                    options=["low", "high"])
+        draft = lab.work(action="meeting.preview", expected_instance=query["expected_instance"], **spec)
+        choice("focused", "low", 2)
+        rejected = lab.request("projects/a/work", dict(action="meeting.open", request_id=nonce(),
+                               expected_instance=query["expected_instance"], version=lab.board()["version"],
+                               preview=draft["preview"], **spec), code=409)
+        assert rejected["error"] == "stale_meeting_preview"
+        fresh = lab.work(action="meeting.preview", expected_instance=query["expected_instance"], **spec)
+        assert all(p["runtime"]["effort"] == "high" and p["catalog_revision"] == 3 for p in fresh["participants"])
+        assert all(s["revision"] == 2 for s in lab.board()["seats"].values())
+    print("Scoped staffing, quote and meeting reviews expire. Existing bindings and replay remain stable.")
 
 
 if __name__ == "__main__":

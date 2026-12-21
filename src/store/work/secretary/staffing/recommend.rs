@@ -92,7 +92,9 @@ impl Review<'_> {
                      AND e.session->>'sent_effort'=e.session->>'effort'
                      AND e.claim->>'requested_model'=(e.session->>'model')||':'||(e.session->>'effort')))
                AND (e.claim->>'requested_effort' IS NULL OR
-                    (e.session->>'effort_status'='verified' AND e.claim->>'requested_effort'=e.session->>'effort'))
+                    (e.session->>'effort_status'='verified'
+                     AND e.session->>'sent_effort'=e.session->>'effort'
+                     AND e.claim->>'requested_effort'=e.session->>'effort'))
                AND l.response->>'state'='SUBMITTED' AND l.response->>'error' IS NULL
              ORDER BY r.ended_ms DESC,r.id LIMIT 256"
         )?;

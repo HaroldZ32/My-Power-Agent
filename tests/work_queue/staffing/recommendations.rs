@@ -174,6 +174,54 @@ fn only_a_recent_exact_session_and_a_successful_submission_improve_the_compariso
 }
 
 #[test]
+fn a_submission_counts_only_for_the_verified_requested_and_sent_level() {
+    let (f, mut s, q) = setup();
+    for (i, level) in ["high", "low"].iter().enumerate() {
+        let request = json!({"action":"create","profile_id":level,"name":level,"harness":"pi","model":"fixture/same",
+            "effort":level,"version":i,"request_id":level});
+        internal(&mut s, W::Models { request });
+    }
+    let join = approve(
+        &mut s,
+        &q,
+        json!({"kind":"team","leader":"1","add":[
+        {"agent":"1","harness":"pi","profile_id":"high","revision":1}]}),
+        "lead",
+    );
+    staff(&mut s, join).unwrap();
+    write(&mut s, "demo", goal());
+    write(&mut s, "demo", json!({"action":"automatic","on":true}));
+    let run = internal(&mut s, W::Next);
+    complete(&mut s, &run, json!({"action":"submit","evidence":"done"}));
+    let db = f.db();
+    for (sent, reported, status, count) in [
+        ("high", "high", "verified", 1),
+        ("low", "high", "verified", 0),
+        ("high", "low", "mismatch", 0),
+        ("high", "high", "unverified", 0),
+    ] {
+        let session = json!({"model":"fixture/same","sent_effort":sent,"effort":reported,"effort_status":status});
+        db.execute(
+            "UPDATE run_environments SET session=? WHERE run=?",
+            params![session.to_string(), run["run"].as_str().unwrap()],
+        )
+        .unwrap();
+        let observed = staff(&mut s, suggest(&q, 1)).unwrap();
+        for model in observed["models"].as_array().unwrap() {
+            let expected = if model["runtime"]["effort"] == "high" {
+                count
+            } else {
+                0
+            };
+            assert_eq!(
+                model["verified_submissions"], expected,
+                "{model} · {session}"
+            );
+        }
+    }
+}
+
+#[test]
 fn recommendations_preserve_manual_picks_and_reject_unavailable_targets_and_bad_quotes() {
     let (_f, mut s, q) = setup();
     let mut r = suggest(&q, 2);
