@@ -275,6 +275,9 @@ impl App {
 
     pub(super) fn proposal_summary(&self) -> Option<String> {
         let answer = &self.data["local_answer"];
+        if answer["reason"] == "work" {
+            return Some(answers::summary(answer));
+        }
         if answer.is_object() {
             let mut out = vec![reason(answer).to_owned()];
             for row in items(&answer["people"]).iter().take(6) {
@@ -286,6 +289,9 @@ impl App {
             }
             for card in items(&answer["cards"]).iter().take(3) {
                 out.push(conversation::cards::progress(card));
+            }
+            if answer["reason"] == "progress" && self.capability("work.links.v1") {
+                out.push(tr("Ctrl+O Open related work", "Ctrl+O 打开关联工作").into());
             }
             return Some(out.join("\n"));
         }
@@ -305,6 +311,9 @@ impl App {
                 "\nCtrl+Y Details · /staff Manual",
                 "\nCtrl+Y 详情 · /staff 手选",
             ));
+        }
+        if self.capability("work.links.v1") && d["instance"].is_string() {
+            summary.push_str(tr("\nCtrl+O Open related work", "\nCtrl+O 打开关联工作"));
         }
         Some(summary)
     }

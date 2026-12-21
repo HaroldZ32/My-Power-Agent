@@ -28,7 +28,7 @@ impl Draft {
         self.mode.unwrap_or(Action::Write)
     }
 
-    fn recall(&mut self, older: bool) {
+    pub(super) fn recall(&mut self, older: bool) {
         if self.history.is_empty() {
             return;
         }
@@ -310,6 +310,7 @@ impl App {
                 draft.editor.multiline("\n")
             }
             Char('?') if !ctrl && draft.editor.text.is_empty() => self.page_help(),
+            Char('o') if ctrl => self.show_links(),
             Char('g') if ctrl => {
                 let goals = items(&self.data["progress"]["cards"])
                     .iter()
@@ -354,6 +355,11 @@ impl App {
                     return None;
                 }
                 let action = draft.action();
+                if action == Action::Write {
+                    if let Some(question) = self.work_question(&value) {
+                        return Some(question);
+                    }
+                }
                 if action == Action::Write
                     && matches!(
                         value.as_str(),
@@ -442,7 +448,7 @@ impl App {
 }
 
 impl Editor {
-    fn multiline(&mut self, value: &str) {
+    pub(super) fn multiline(&mut self, value: &str) {
         let value = value
             .replace("\r\n", "\n")
             .replace('\r', "\n")

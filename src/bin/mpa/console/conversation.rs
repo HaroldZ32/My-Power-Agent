@@ -285,6 +285,13 @@ impl App {
     }
 
     pub(super) fn pick_label(&self, op: Op) -> String {
+        if let Op::OpenLink(i) = op {
+            return self
+                .answer_links()
+                .get(i)
+                .map(|v| v.title.clone())
+                .unwrap_or_default();
+        }
         if let Op::Talk(Action::Meeting(m)) = op {
             return self.meeting_label(m);
         }
@@ -363,6 +370,9 @@ impl App {
             devices = items(&d["devices"]).to_vec();
         }
         let reuse = same && self.data["board"]["instance"] == caps["instance"];
+        if reuse && project.is_none() && self.data["local_answer"]["reason"] == "work" {
+            data["local_answer"] = self.data["local_answer"].clone();
+        }
         if project.is_some()
             && items(&status["capabilities"])
                 .iter()

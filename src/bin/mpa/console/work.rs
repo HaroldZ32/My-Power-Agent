@@ -3,6 +3,7 @@
 use super::*;
 mod activity;
 mod rows;
+pub(super) use rows::{label, reason};
 #[cfg(test)]
 mod tests;
 use conversation::Section;
@@ -103,7 +104,11 @@ impl App {
         }
         let snap = &self.work.snapshot;
         match key.code {
-            Char('?') => self.dialog = Some(Dialog::Notice(self.work.help())),
+            Char('?') => {
+                self.dialog = Some(Dialog::Notice(
+                    self.work.help(self.capability("work.links.v1")),
+                ))
+            }
             Char('/')
                 if matches!(
                     self.work.view(),
@@ -145,6 +150,31 @@ impl App {
                 }
                 if attention || self.work.view() == "projects" {
                     req["filter"] = json!(if attention { "attention" } else { "decisions" });
+                }
+                return dispatch(req);
+            }
+            Char('a' | 'A') if self.capability("work.links.v1") && !self.work.view().is_empty() => {
+                let owner = if self.work.view() == "projects" {
+                    items(&snap["items"]).get(self.selected)?
+                } else {
+                    snap
+                };
+                let mut req = request("ask", owner);
+                if self.work.view() == "order" {
+                    req["order_id"] = snap["order"]["id"].clone();
+                } else if self.work.view() == "meetings"
+                    && items(&snap["items"]).get(self.selected).is_some()
+                {
+                    req["meeting_id"] = snap["items"][self.selected]["id"].clone();
+                } else if let Some(id) = self.work.request["order_id"].as_str() {
+                    req["order_id"] = json!(id);
+                } else if let Some(row) = items(&snap["items"]).get(self.selected) {
+                    if row["kind"] == "order" {
+                        req["order_id"] = row["id"].clone();
+                    } else if self.work.view() == "team" && row["identity"].is_string() {
+                        req["agent_id"] = row["agent_id"].clone();
+                        req["identity"] = row["identity"].clone();
+                    }
                 }
                 return dispatch(req);
             }
@@ -363,7 +393,7 @@ impl App {
 }
 
 impl Panel {
-    fn help(&self) -> String {
+    fn help(&self, ask: bool) -> String {
         if self.view().is_empty() {
             return tr(
                 "Work needs a newer daemon. R Refresh · Esc Conversation · mpa --legacy",
@@ -410,6 +440,9 @@ impl Panel {
         }
         if self.snapshot["instance"].is_string() {
             rows.push(tr("T Team · O Tasks", "T 团队 · O 工单"));
+        }
+        if ask {
+            rows.push(tr("A Ask the secretary locally", "A 在本机追问秘书"));
         }
         rows.push(tr(
             "Opening a page never starts a run. Review changes in the linked project.",

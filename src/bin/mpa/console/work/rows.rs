@@ -24,7 +24,7 @@ impl Entry {
     }
 }
 
-pub(super) fn label(s: &str) -> &str {
+pub(in crate::console) fn label(s: &str) -> &str {
     match s {
         "projects" => tr("Projects", "全部工程"),
         "project" => tr("Overview", "工程概况"),
@@ -157,7 +157,7 @@ fn actor(item: &Value) -> String {
     }
 }
 
-fn reason(raw: &str) -> String {
+pub(in crate::console) fn reason(raw: &str) -> String {
     match raw.split_once(':') {
         Some((kind, id)) => format!("{} {id}", label(kind)),
         None => label(raw).into(),
