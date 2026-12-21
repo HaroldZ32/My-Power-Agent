@@ -127,3 +127,195 @@ fn cancellation_before_reservation_fences_a_delayed_request() {
     assert_eq!(staff(&mut s, cancel).unwrap(), reply);
     assert!(staff(&mut s, request).is_err());
 }
+
+#[test]
+fn an_interpreted_headcount_never_substitutes_other_people_for_a_named_pair() {
+    for (phrase, names, matched) in [
+        (
+            "Could you bring Nora and Ellis onto this project?",
+            ["Nora", "Ellis"],
+            true,
+        ),
+        (
+            "Let's invite Ellis & Nora to this project",
+            ["Nora", "Ellis"],
+            true,
+        ),
+        ("Please invite Nora and Ellis.", ["Nora", "Ellis"], true),
+        (
+            "Could you bring Nora and Ellis Smith onto this project?",
+            ["Nora", "Ellis"],
+            false,
+        ),
+        (
+            "Could you bring Jane Doe and Ellis onto this project?",
+            ["Doe", "Ellis"],
+            false,
+        ),
+        (
+            "Could you bring Jane Doe and Ellis onto this project?",
+            ["Jane Doe", "Ellis"],
+            true,
+        ),
+        (
+            "Please invite two engineers, not Nora and Ellis.",
+            ["Nora", "Ellis"],
+            false,
+        ),
+        ("请小云和小柏一起过来吧", ["小云", "小柏"], true),
+        (
+            "Please invite two engineers, Nora and Ellis.",
+            ["other", "person"],
+            false,
+        ),
+        ("请让林晓和黄明辉一起过来吧", ["林晓", "黄明"], false),
+        ("请让王林晓和黄明一起过来吧", ["林晓", "黄明"], false),
+        ("请让林晓和黄明辉一起过来吧", ["林晓", "黄明辉"], true),
+        (
+            "请让林晓和黄明辉一起过来吧",
+            ["林晓和黄明辉", "黄明辉"],
+            false,
+        ),
+        (
+            "Could you bring Nora and Ellis onto this project?",
+            ["Nora", "Ellison"],
+            false,
+        ),
+        (
+            "Could you bring Nora and Ellis onto this project?",
+            ["Nora", "Nora"],
+            false,
+        ),
+        (
+            "Could you bring Nora and Ellis onto this project?",
+            ["other", "person"],
+            false,
+        ),
+        (
+            "Could you bring Nora or Ellis onto this project?",
+            ["Nora", "Ellis"],
+            false,
+        ),
+    ] {
+        let (_fixture, mut s, q, mut input) = setup_call();
+        let initial = approve(
+            &mut s,
+            &q,
+            json!({"kind":"team","leader":"1","add":[{"agent":"1","harness":"codex"}]}),
+            "seed",
+        );
+        staff(&mut s, initial).unwrap();
+        for (id, name) in ["4", "5"].into_iter().zip(names) {
+            s.execute_control(ControlCommand::SpawnAgent {
+                id: id.into(),
+                name: name.into(),
+                token_hash: sha256_hex(id),
+                credentials_path: "/unused".into(),
+            })
+            .unwrap();
+        }
+        let before = staff(&mut s, q.clone()).unwrap();
+        input["text"] = json!(phrase);
+        assert_eq!(staff(&mut s, input.clone()).unwrap()["dispatch"], true);
+        let draft = finish(&mut s, &input, json!({"action":"add","count":2}));
+        if matched {
+            assert_eq!(draft["status"], "review", "{phrase} {draft}");
+            let mut ids = draft["preview"]["added"].as_array().unwrap().clone();
+            ids.sort_by_key(|id| id.to_string());
+            assert_eq!(ids, vec![json!("4"), json!("5")], "{phrase}");
+            assert_eq!(draft["preview"]["leader"], "1");
+        } else {
+            assert_eq!(draft["reason"], "unverified_member_list", "{phrase}");
+            assert!(draft.get("review_id").is_none() && draft.get("preview").is_none());
+        }
+        assert_eq!(staff(&mut s, input).unwrap(), draft);
+        assert_eq!(staff(&mut s, q.clone()).unwrap(), before);
+    }
+}
+
+#[test]
+fn local_headcounts_respect_exact_names_and_keep_unnamed_recommendations() {
+    for (phrase, expected) in [
+        (
+            "Please add two engineers, Nora and Ellis.",
+            Some(["4", "5"]),
+        ),
+        (
+            "Please add two engineers, Nora and Jane Doe.",
+            Some(["4", "6"]),
+        ),
+        ("Please add two engineers, Nora and Ellis Smith.", None),
+        ("Please add two engineers, Nora and Alex.", None),
+        ("Please add two engineers, not Nora and Ellis.", None),
+        ("Please add two engineers and use Codex.", Some(["2", "3"])),
+        (
+            "Please add two engineers, Nora and Ellis and use Codex.",
+            Some(["4", "5"]),
+        ),
+        (
+            "Please add two engineers and use Codex, Nora and Ellis.",
+            Some(["4", "5"]),
+        ),
+        ("Please add two engineers, Unknown and Missing.", None),
+        ("Please add two engineers, Nora and use Codex.", None),
+        (
+            "Please add two engineers, Unknown and Missing and use Codex.",
+            None,
+        ),
+        ("Please add two engineers.", Some(["2", "3"])),
+        ("Bring two teammates aboard.", Some(["2", "3"])),
+    ] {
+        let (_fixture, mut s, q) = setup();
+        let initial = approve(
+            &mut s,
+            &q,
+            json!({"kind":"team","leader":"1","add":[{"agent":"1","harness":"codex"}]}),
+            "seed",
+        );
+        staff(&mut s, initial).unwrap();
+        for (id, name) in (4..).zip(["Nora", "Ellis", "Jane Doe", "Jane", "Alex", "Alex"]) {
+            s.execute_control(ControlCommand::SpawnAgent {
+                id: id.to_string(),
+                name: name.into(),
+                token_hash: sha256_hex(&id.to_string()),
+                credentials_path: "/unused".into(),
+            })
+            .unwrap();
+        }
+        let before = staff(&mut s, q.clone()).unwrap();
+        let input = turn(&q, &Value::Null, "local", phrase);
+        let draft = staff(&mut s, input.clone()).unwrap();
+        if let Some(ids) = expected {
+            assert_eq!(draft["status"], "review", "{phrase} {draft}");
+            assert_eq!(draft["preview"]["added"], json!(ids), "{phrase}");
+            if phrase.contains("use Codex") {
+                assert_eq!(draft["intent"]["harness"], "codex", "{phrase}");
+            }
+            assert_eq!(draft["preview"]["leader"], "1");
+        } else {
+            assert_eq!(draft["reason"], "unverified_member_list", "{phrase}");
+            assert!(draft.get("review_id").is_none() && draft.get("preview").is_none());
+        }
+        assert_eq!(staff(&mut s, input).unwrap(), draft);
+        assert_eq!(staff(&mut s, q).unwrap(), before);
+    }
+}
+
+#[test]
+fn an_unnamed_interpreted_headcount_can_still_review_two_recommendations() {
+    let (_fixture, mut s, q, mut input) = setup_call();
+    let initial = approve(
+        &mut s,
+        &q,
+        json!({"kind":"team","leader":"1","add":[{"agent":"1","harness":"codex"}]}),
+        "seed",
+    );
+    staff(&mut s, initial).unwrap();
+    let before = staff(&mut s, q.clone()).unwrap();
+    input["text"] = json!("Please invite two engineers.");
+    assert_eq!(staff(&mut s, input.clone()).unwrap()["dispatch"], true);
+    let d = finish(&mut s, &input, json!({"action":"add","count":2}));
+    assert_eq!(d["status"], "review", "{d}");
+    assert_eq!(d["preview"]["added"].as_array().unwrap().len(), 2);
+    assert_eq!(staff(&mut s, q).unwrap(), before);
+}
