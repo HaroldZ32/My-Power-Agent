@@ -193,3 +193,36 @@ fn replacement_resident_cannot_read_or_finish_predecessors_running_order() {
     assert_eq!(board["version"], fresh["version"]);
     assert_eq!(board["orders"][0]["state"], "RUNNING");
 }
+
+#[test]
+fn legacy_resident_receipts_stay_in_history_without_confirming_an_unverified_replay() {
+    let f = Fixture::new();
+    let mut s = f.open();
+    let mut root = goal();
+    root["version"] = json!(0);
+    root["request_id"] = json!("root");
+    let admin = user(&mut s, "demo", root.clone());
+    let child = json!({"op":"project_plan","action":"work","request":{
+        "action":"create","version":admin["version"],"request_id":"child","parent":admin["id"],
+        "owner":"2","scope":"unit","outcome":"child","acceptance":"verified"}});
+    let receipt = s.execute("1", &child).unwrap().0;
+    drop(s);
+    let mut s = f.open();
+    assert_eq!(s.execute("1", &child).unwrap().0, receipt);
+    let board = user(&mut s, "demo", json!({"action":"list"}));
+    let history = user(&mut s, "demo", json!({"action":"history"}));
+    assert_eq!(history["events"][1]["request"], child["request"]);
+    assert_eq!(history["events"][1]["response"], receipt);
+
+    // A pre-upgrade entry has only the reusable actor number.
+    f.db()
+        .execute(
+            "DELETE FROM person_signatures WHERE kind LIKE 'work-receipt:%'",
+            [],
+        )
+        .unwrap();
+    assert!(s.execute("1", &child).is_err());
+    assert_eq!(user(&mut s, "demo", root), admin);
+    assert_eq!(user(&mut s, "demo", json!({"action":"history"})), history);
+    assert_eq!(user(&mut s, "demo", json!({"action":"list"})), board);
+}
