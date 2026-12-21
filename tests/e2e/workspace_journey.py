@@ -4,17 +4,9 @@ from pathlib import Path
 import json
 import tempfile
 
-from harness_profiles import Model
 from roadmap_lab import Lab, nonce
 from terminal_lab import Terminal
 from work_groups import member
-
-
-class MonitoredModel(Model):
-    def do_POST(self):
-        # Count requests even if a host fails before advertising MCP tools.
-        self.server.posts += 1
-        super().do_POST()
 
 
 def back(tty, *labels):
@@ -300,8 +292,6 @@ def reappoint(lab, scope, group, stale):
 
 def exercise(lab, api):
     lab.env.update(TERM="xterm-256color")
-    api.posts = 0
-    api.RequestHandlerClass = MonitoredModel
     with lab.serve():
         lab.profile("local")
         lab.service("secretary", "local")

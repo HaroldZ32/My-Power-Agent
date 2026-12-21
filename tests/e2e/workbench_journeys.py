@@ -94,7 +94,7 @@ def primary(lab, stack):
         final = lab.board()
         assert final["seats"][generated] == runtime
         assert final["leader"] == "8581" and final["seats"]["8581"] == base["seats"]["8581"]
-        assert not final["automatic"] and not final["orders"] and api.calls == 0
+        assert not final["automatic"] and not final["orders"] and api.posts == 0
         assert api.secret not in json.dumps(draft())
         print("H1 · one discovered login, two independent confirmations, zero clarifications, "
               "resume identity, no order, grant or inference")
@@ -126,6 +126,9 @@ def appointment(lab, stack):
             lab.api("models", action="create", profile_id=name, name=name,
                     harness="pi", model="fixture/bench", source_ref=lab.refs[key], effort=level,
                     version=lab.api("models", action="list")["version"], request_id=nonce())
+        lab.api("models", action="create", profile_id="design", name="design",
+                harness="pi", model="fixture/alternative", source_ref=lab.refs["studio"],
+                effort="high", version=lab.api("models", action="list")["version"], request_id=nonce())
         # The staffing picker returns a staged selection to the team form.
         with Terminal(lab).open("en", 110, 32) as tty:
             tty.type("/staff")
@@ -160,6 +163,14 @@ def appointment(lab, stack):
         lab.write("b", action="join", agent=actor, harness="pi", profile_id="outside", revision=1)
         lab.write("b", action="leader", agent=actor)
         other = lab.board("b")
+        # Independently project the exact change represented by the picker.
+        before = lab.board()
+        model_plan = lab.work(action="runtime.preview", version=before["version"],
+                              expected_instance=before["instance"],
+                              changes=[dict(agent=actor, profile_id="design", revision=1)])
+        expected = model_plan["effects"][0]
+        assert expected["old"] == target and expected["new"]["source_ref"] == lab.refs["studio"]
+        assert expected["new"]["effort"] == "high"
         # Select the same appointment from the global directory.
         with Terminal(lab).open("en", 112, 32) as tty:
             tty.keys("Tab", "Tab")
@@ -174,6 +185,23 @@ def appointment(lab, stack):
             tty.keys("5")
             tty.wait("Configuration")
             tty.keys("Home", "Enter")
+            tty.wait("Change model")
+            tty.keys("Enter")
+            tty.wait("Ctrl+E Manual", timeout=35)
+            tty.paste("alternative")
+            tty.wait("fixture/alternative")
+            tty.keys("Enter")
+            tty.wait("Effort")
+            tty.paste("high")
+            tty.keys("Enter")
+            preview = tty.wait("Review changes")
+            for token in (actor, "fixture/bench", "fixture/alternative", "office@1", "design@1",
+                          "effort high", lab.refs["studio"]["source_id"], "immediately"):
+                assert token in preview, (token, preview)
+            assert lab.refs["remote"]["source_id"] not in preview
+            tty.keys("n")
+            tty.wait("Change model")
+            assert lab.board()["seats"] == before["seats"] and lab.board()["version"] == before["version"]
             tty.wait("Change effort")
             tty.paste("Change effort")
             tty.keys("Enter")
@@ -198,13 +226,21 @@ def appointment(lab, stack):
 
         effect = review("@8592 的强度改为 high，账号照旧", True)
         assert effect["new"] == target and lab.board()["seats"][actor] == target
+        for confirm in (False, True):
+            effect = review("@8592 的模型改为 fixture/alternative，账号照旧", confirm)
+            # Secretary previews also include the verified identity and name.
+            assert effect["identity"] and effect["name"] == "Seat" + actor
+            assert {k: effect[k] for k in expected} == expected
+            assert lab.board()["seats"][actor] == (expected["new"] if confirm else target)
+            assert lab.board("b") == other
+        assert review("@8592 的模型改为 fixture/bench，账号照旧", True)["new"] == target
         lab.batch([dict(agent=actor, harness="codex", model="gpt-5.5", effort="low")])
         effect = review("@8592 切换 Harness 到 Pi", True)
         assert effect["new"] == target and effect["source"] == "preference"
         assert review("@8592 的强度改为 low", False)["old"] == target
         assert lab.board("b") == other and lab.board()["seats"][actor] == target
-        assert len(lab.api("models", action="list")["profiles"]) == 3
-        assert all(a.calls == 0 for a in lab.apis.values())
+        assert len(lab.api("models", action="list")["profiles"]) == 4
+        assert all(a.posts == 0 for a in lab.apis.values())
         lab.write(action="leader", agent=actor)
         lab.write(action="create", outcome="fixture-0", scope="documentation",
                   acceptance="Report the authenticated ID")
@@ -215,7 +251,7 @@ def appointment(lab, stack):
         evidence = lab.work(action="run.history", run=order["delivery_run"])["items"][0]
         assert evidence["claim"]["source_ref"] == target["source_ref"]
         check_effort(lab.apis["studio"], evidence)
-        assert lab.apis["remote"].calls == 0 and lab.board("b") == other
+        assert lab.apis["remote"].posts == 0 and lab.board("b") == other
         print("H2 · same binding across staffing, people and secretary, role isolation, preference and whoami")
 
 

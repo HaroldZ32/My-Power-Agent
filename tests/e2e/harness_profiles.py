@@ -105,6 +105,8 @@ class Model(BaseHTTPRequestHandler):
 
     def do_POST(self):
         server = self.server
+        # Include requests before tool discovery and requests without whoami.
+        server.posts += 1
         raw = self.rfile.read(int(self.headers["Content-Length"]))
         request = json.loads(raw)
         supplied = [self.headers.get("Authorization", "").removeprefix("Bearer "),
@@ -259,7 +261,7 @@ def endpoint(kind, i):
         server.secret = f"fixture-only-{kind}-{i}"
         server.owner = str(8310 + i)
         server.base = f"http://127.0.0.1:{server.server_port}"
-        server.error, server.checked, server.calls = "", 0, 0
+        server.error, server.checked, server.calls, server.posts = "", 0, 0, 0
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:

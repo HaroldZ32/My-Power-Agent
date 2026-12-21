@@ -6,19 +6,12 @@ import shutil
 import tempfile
 import threading
 
-from harness_profiles import MODELS, Model, check_wire, endpoint, login
+from harness_profiles import MODELS, check_wire, endpoint, login
 from roadmap_lab import Lab, Local, nonce
 
 
 LEADER, FIRST, SECOND = "8671", "8672", "8673"
 PROJECT = "residents"
-
-
-class CountingModel(Model):
-    def do_POST(self):
-        # Include any inference requests without tools in the no-retry check.
-        self.server.posts += 1
-        super().do_POST()
 
 
 def logins(lab, stack):
@@ -29,7 +22,6 @@ def logins(lab, stack):
     print("Pi", lab.invoke(binary, "--version").decode().strip(), flush=True)
     for index, (key, owner) in enumerate([("initial", LEADER), ("limited", FIRST), ("full", SECOND)]):
         api = lab.apis[key] = stack.enter_context(endpoint("pi", index))
-        api.RequestHandlerClass, api.posts = CountingModel, 0
         api.owner, api.barrier = owner, threading.Barrier(1)
         # The same native model is non-reasoning on the first private login.
         # Pi rejects high during start_session, after the batch was committed.

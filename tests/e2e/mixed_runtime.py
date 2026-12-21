@@ -116,27 +116,35 @@ def group_review(lab, targets, effort):
 
 def switch_host(lab, targets):
     before = lab.board()
-    with Terminal(lab).open("en", 126, 40) as tty:
-        choose_members(tty)
-        tty.paste("Switch harness")
-        tty.keys("Enter")
-        tty.wait("Choose harness")
-        tty.paste("pi")
-        tty.keys("Enter")
-        tty.wait("Choose login")
-        tty.paste("north")
-        tty.keys("Enter")
-        tty.wait("Ctrl+E Manual", timeout=35)
-        tty.paste(targets["north"][0])
-        tty.keys("Enter")
-        tty.wait("Effort")
-        tty.paste("low")
-        tty.keys("Enter")
-        review = tty.wait("Review changes")
-        assert all(agent in review for agent, _, _ in SOURCES)
-        assert lab.board()["seats"] == before["seats"]
-        tty.keys("Y")
-        tty.wait("batch")
+    for confirm in (False, True):
+        with Terminal(lab).open("en", 126, 40) as tty:
+            choose_members(tty)
+            tty.paste("Switch harness")
+            tty.keys("Enter")
+            tty.wait("Choose harness")
+            tty.paste("pi")
+            tty.keys("Enter")
+            tty.wait("Choose login")
+            tty.paste("north")
+            tty.keys("Enter")
+            tty.wait("Ctrl+E Manual", timeout=35)
+            tty.paste(targets["north"][0])
+            tty.keys("Enter")
+            tty.wait("Effort")
+            tty.paste("low")
+            tty.keys("Enter")
+            review = tty.wait("Review changes")
+            assert all(agent in review for agent, _, _ in SOURCES)
+            assert review.count("north-base@1") == len(SOURCES)
+            assert lab.board()["seats"] == before["seats"]
+            if confirm:
+                tty.keys("Y")
+                tty.wait("batch")
+            else:
+                tty.keys("n")
+                tty.wait("Esc Back")
+                assert lab.board()["seats"] == before["seats"]
+                assert lab.board()["version"] == before["version"]
     after = lab.board()
     assert after["version"] == before["version"] + 1
     assert after["seats"][LEADER] == before["seats"][LEADER]
@@ -144,7 +152,7 @@ def switch_host(lab, targets):
         seat = after["seats"][agent]
         assert seat["harness"] == "pi" and seat["source_ref"] == lab.refs["north"]
         assert seat["profile_id"] == "north-base" and seat["effort"] == "low"
-    print("Explicit switch · all selected seats share the chosen Pi login, unselected leader unchanged")
+    print("Explicit switch · cancel, recheck Pi login, commit once, unselected leader unchanged")
 
 
 def exercise(lab, stack):
@@ -155,7 +163,7 @@ def exercise(lab, stack):
         group_review(lab, targets, True)
         group_review(lab, targets, False)
         switch_host(lab, targets)
-        assert not any(api.calls for api in lab.apis.values())
+        assert not any(api.posts for api in lab.apis.values())
 
 
 if __name__ == "__main__":
