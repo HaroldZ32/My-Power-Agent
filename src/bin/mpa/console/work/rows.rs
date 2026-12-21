@@ -626,6 +626,20 @@ fn detail(list: &mut Vec<Entry>, s: &Value, app: &App) {
             order(s, dep),
         );
     }
+    if s["historical"] == true {
+        if o["parent"].is_string() {
+            add(
+                "parent",
+                text(&o["parent"]).into(),
+                tr("Parent goal", "上级目标"),
+                order(s, &o["parent"]),
+            );
+        }
+        let mut q = request("runs", s);
+        q["order_id"] = id.clone();
+        add("runs", label("runs").into(), text(id), q);
+        return;
+    }
     for meeting in items(&o["meetings"]) {
         add(
             &format!("meeting:{meeting}"),

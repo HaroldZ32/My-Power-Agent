@@ -116,6 +116,7 @@ impl App {
                     self.work.help(self.capability("work.links.v1")),
                 ))
             }
+            Char(c) if snap["historical"] == true && !matches!(c, 'n' | 'N') => return None,
             Char('/')
                 if matches!(
                     self.work.view(),
@@ -336,6 +337,9 @@ impl App {
         } else {
             rows::label(self.work.view()).to_owned()
         };
+        if self.work.snapshot["historical"] == true {
+            title.push_str(tr(" · Aborted · Read only", " · 已中止 · 只读"));
+        }
         for key in ["filter", "query"] {
             if let Some(s) = self.work.request[key].as_str().filter(|s| !s.is_empty()) {
                 title.push_str(&format!(
@@ -369,6 +373,9 @@ impl App {
     }
 
     pub(super) fn work_hints(&self, compact: bool) -> String {
+        if self.work.snapshot["historical"] == true {
+            return tr("Enter Open  → Next  Esc Back", "Enter 打开 → 下页 Esc 返回").into();
+        }
         if self.work_editing() {
             return tr("Enter Search  Esc Cancel", "Enter 搜索  Esc 取消").into();
         }
@@ -427,6 +434,10 @@ impl App {
 
 impl Panel {
     fn help(&self, ask: bool) -> String {
+        if self.snapshot["historical"] == true {
+            return tr("Project aborted. Evidence is read-only.\n↑↓ Choose · Enter Open · → Next page · Esc Back",
+                "工程已中止，仅可查阅历史证据。\n↑↓ 选择 · Enter 打开 · → 下页 · Esc 返回").into();
+        }
         if self.view().is_empty() {
             return tr(
                 "Work needs a newer daemon. R Refresh · Esc Conversation · mpa --legacy",
