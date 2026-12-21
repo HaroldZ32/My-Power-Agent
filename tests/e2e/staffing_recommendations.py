@@ -30,6 +30,18 @@ def exercise(lab):
             with Terminal(lab).open("zh", 32, 12) as tty:
                 tty.paste("看看谁有空，给我安排一个负责人和两名工程成员。")
                 tty.keys("Enter")
+                tty.wait("Ctrl+Y 核对")
+                draft = dict(action="draft", project="a", expected_instance=instance, step="current")
+                proposal = lab.api("secretary", **draft)
+                assert len(proposal["preview"]["added"]) == 3 and proposal["preview"]["leader"]
+                assert not lab.board()["seats"]
+                tty.paste("取消")
+                tty.keys("Enter")
+                lab.until(lambda: lab.api("secretary", **draft),
+                          lambda current: current["status"] == "cancelled")
+                # Explicit recommendation still opens the editable comparison.
+                tty.paste("推荐团队")
+                tty.keys("Enter")
                 tty.wait("人选与模型建议")
                 tty.keys("Y")
                 tty.wait("可选入草稿")
