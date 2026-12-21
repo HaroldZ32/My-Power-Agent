@@ -350,6 +350,9 @@ fn apply(
         d["binding"] = json!([d["created"]]);
     } else {
         d["status"] = json!("done");
+        // A draft receipt is keyed by the caller's apply request. Each
+        // business step keeps its own independent request_id.
+        d["receipt_id"] = input["request_id"].clone();
     }
     let result = save(tx, uid, &d, input)?;
     // The credential installer needs the raw AgentRecord internally. Its
