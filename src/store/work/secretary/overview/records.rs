@@ -63,6 +63,26 @@ pub(super) fn decisions(db: &Connection, page: &mut Page<'_>, uid: &str) -> Resu
     Ok(())
 }
 
+// A retry, cancellation or reassignment can leave the preceding host error
+// in the note. finish_work copies at most 1,024 characters from that error.
+pub(super) fn host_diagnostic(db: &Connection, project: &str, order: &Order) -> Result<bool> {
+    if order.note.is_empty() {
+        return Ok(false);
+    }
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM work_runs
+         WHERE project=?1 AND order_id=?2 AND ended_ms IS NOT NULL
+           AND (result->>'error'=?3 OR (?4 AND instr(result->>'error',?3)=1)))",
+        params![
+            project,
+            order.id,
+            order.note,
+            order.note.chars().count() == 1024
+        ],
+        |row| row.get(0),
+    )?)
+}
+
 pub(super) fn list(db: &Connection, page: &mut Page<'_>, project: &str, uid: &str) -> Result<()> {
     let sql=match field(page.req,"view")? {
         "meetings"=>"SELECT id,json_object('id',id,'kind','meeting','goal',goal,
@@ -75,18 +95,24 @@ pub(super) fn list(db: &Connection, page: &mut Page<'_>, project: &str, uid: &st
             'revision',body->>'$.source.revision')
             FROM delivery_orders WHERE uid=?1 AND id>?2 AND (?3 IS NULL OR body->>'$.source.order_id'=?3)
             ORDER BY id LIMIT ?4",
+        // Only the stored decision knows whether this attempt succeeded.
+        // A later retry or review can already have changed the order.
         "runs"=>"SELECT printf('%020lld',9223372036854775807-w.rowid) AS k,
             json_object('kind','run','id',w.id,'order_id',w.order_id,'owner',w.owner,
             'started_ms',w.started_ms,'ended_ms',w.ended_ms,
             'state',CASE WHEN w.ended_ms IS NULL THEN CASE WHEN w.result IS NOT NULL THEN 'finishing'
                 WHEN e.session IS NOT NULL THEN 'running' ELSE 'starting' END
-                WHEN w.result->>'error' IS NOT NULL THEN 'failed'
-                WHEN w.result->>'action' IN ('submit','wait','answer','accept','rework','create') THEN w.result->>'action'
-                ELSE 'ended' END,
+                ELSE CASE l.response->>'state'
+                    WHEN 'SUBMITTED' THEN 'submit' WHEN 'WAITING' THEN 'wait'
+                    WHEN 'FAILED' THEN 'failed' WHEN 'CANCELLED' THEN 'cancelled'
+                    WHEN 'READY' THEN 'queued' WHEN 'ACCEPTED' THEN 'accept'
+                    ELSE 'unknown' END END,
             'harness',e.claim->>'harness','requested',e.claim->>'requested_model','reported',e.session->>'model',
             'effort',e.claim->>'requested_effort','reported_effort',e.session->>'effort',
             'sent_effort',e.session->>'sent_effort','effort_status',e.session->>'effort_status')
             FROM work_runs w LEFT JOIN run_environments e ON e.run=w.id
+            LEFT JOIN work_log l ON l.project=w.project AND l.actor=w.owner
+                AND l.request_id='internal:finish-'||w.id
             WHERE w.project=?1 AND k>?2 AND w.order_id=?3 AND (?5 IS NULL OR w.id=?5)
                 AND (e.claim IS NULL OR e.claim->>'instance'=?6)
             ORDER BY w.rowid DESC LIMIT ?4",

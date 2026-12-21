@@ -127,7 +127,7 @@ def run(lab):
                 tty.wait("keep my draft")
                 daemon.terminate()
                 daemon.wait(10)
-                tty.wait("Disconnected")
+                tty.wait("Disconnected · Ctrl+R reconnect")
                 tty.type(" offline")
                 tty.wait("keep my draft offline")
                 with lab.serve():

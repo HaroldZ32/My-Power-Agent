@@ -258,6 +258,7 @@ struct App {
     tab: Tab,
     selected: usize,
     scroll: u16,
+    detail_step: u16,
     popup_scroll: u16,
     rows: Vec<Row>,
     dialog: Option<Dialog>,
@@ -681,8 +682,8 @@ impl App {
                 };
                 self.scroll = 0;
             }
-            PageDown => self.scroll = self.scroll.saturating_add(5),
-            PageUp => self.scroll = self.scroll.saturating_sub(5),
+            PageDown => self.scroll = self.scroll.saturating_add(self.detail_step.max(1)),
+            PageUp => self.scroll = self.scroll.saturating_sub(self.detail_step.max(1)),
             Enter => {
                 let row = self.rows.get(self.selected)?;
                 match row.ops.as_slice() {
@@ -977,7 +978,12 @@ async fn session(app: &mut App) -> io::Result<()> {
                     panel.failed(tr("Disconnected", "连接中断").into());
                 }
                 app.composer.disconnected = true;
-                app.notice = tr("Disconnected · R reconnect", "连接中断 · R 重连").into();
+                app.notice = if app.editing() {
+                    tr("Disconnected · Ctrl+R reconnect", "连接中断 · Ctrl+R 重连")
+                } else {
+                    tr("Disconnected · R reconnect", "连接中断 · R 重连")
+                }
+                .into();
                 None
             }
             Input::Terminal(Event::Key(k)) if k.kind != KeyEventKind::Release => app.key(k),
