@@ -32,6 +32,31 @@ pub struct HostReport {
 pub struct SessionReport {
     model: Option<String>,
     model_version: Option<String>,
+    sent_effort: Option<String>,
+    effort: Option<String>,
+    effort_status: EffortStatus,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum EffortStatus {
+    #[default]
+    Unverified,
+    Verified,
+    Mismatch,
+    Rejected,
+}
+
+/// The host can return arbitrary data. Only these protocol tokens can be
+/// persisted, never a diagnostic, command line, or provider credential.
+pub(crate) fn valid_effort(kind: HarnessKind, level: &str) -> bool {
+    let allowed: &[&str] = match kind {
+        HarnessKind::Codex => super::discovery::effort::CODEX,
+        HarnessKind::Dsh => super::discovery::effort::DSH,
+        HarnessKind::Pi => super::discovery::effort::PI,
+        HarnessKind::Agy => &["low", "medium", "high", "xhigh"],
+    };
+    allowed.contains(&level)
 }
 
 #[derive(Default)]
@@ -142,10 +167,55 @@ impl RunProbe {
     }
 
     pub(super) fn session(&self, actual: Option<&str>, revision: Option<&str>) {
-        self.0.lock().unwrap().session = SessionReport {
-            model: actual.and_then(model),
-            model_version: revision.and_then(version),
+        let mut sample = self.0.lock().unwrap();
+        sample.session.model = actual.and_then(model);
+        sample.session.model_version = revision.and_then(version);
+    }
+
+    pub(super) fn begin_session(&self) {
+        self.0.lock().unwrap().session = SessionReport::default();
+    }
+
+    pub(super) fn sent_effort(&self, kind: HarnessKind, sent: Option<&str>) {
+        self.0.lock().unwrap().session.sent_effort =
+            sent.filter(|s| valid_effort(kind, s)).map(str::to_owned);
+    }
+
+    pub(super) fn reject_effort(&self) {
+        self.0.lock().unwrap().session.effort_status = EffortStatus::Rejected;
+    }
+
+    /// A successful RPC with no current value is not a host confirmation.
+    /// The original request is checked even if the reply is unsafe to retain.
+    pub(super) fn checked_effort(
+        &self,
+        kind: HarnessKind,
+        requested: Option<&str>,
+        actual: Option<&str>,
+    ) -> Result<(), super::host::HostError> {
+        let mut sample = self.0.lock().unwrap();
+        let report = &mut sample.session;
+        report.effort = actual.filter(|v| valid_effort(kind, v)).map(str::to_owned);
+        if requested.is_some() && actual.is_some() && requested != actual {
+            report.effort_status = EffortStatus::Mismatch;
+            return Err(super::host::HostError::Protocol(
+                "host_effort_mismatch".into(),
+            ));
+        }
+        report.effort_status = if report.effort.is_some() {
+            EffortStatus::Verified
+        } else {
+            EffortStatus::Unverified
         };
+        Ok(())
+    }
+
+    pub fn report(&self) -> SessionReport {
+        self.0.lock().unwrap().session.clone()
+    }
+
+    pub(super) fn agent_version(&self) -> Option<String> {
+        self.0.lock().unwrap().version.clone()
     }
 
     pub(super) fn checked_model(
@@ -170,7 +240,11 @@ impl RunProbe {
     }
 
     pub(super) fn observed(&self) -> bool {
-        self.0.lock().unwrap().session.model.is_some()
+        let sample = self.0.lock().unwrap();
+        let session = &sample.session;
+        session.model.is_some()
+            || session.sent_effort.is_some()
+            || session.effort_status != EffortStatus::Unverified
     }
 
     pub(super) fn package(&self, installed: &str) {
@@ -208,7 +282,7 @@ impl RunProbe {
     }
 
     pub(super) fn opened(&self) -> RunUpdate {
-        RunUpdate::Session(self.0.lock().unwrap().session.clone())
+        RunUpdate::Session(self.report())
     }
 }
 
@@ -216,6 +290,34 @@ impl RunProbe {
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn distinguish_delivery_observation_and_rejection_without_leaking_raw_responses() {
+        let probe = RunProbe::default();
+        let kind = HarnessKind::Codex;
+        probe.sent_effort(kind, Some("high"));
+        probe.checked_effort(kind, Some("high"), None).unwrap();
+        let original = json!(probe.report());
+        assert_eq!(original["sent_effort"], "high");
+        assert!(original["effort"].is_null());
+        assert_eq!(original["effort_status"], "unverified");
+        probe
+            .checked_effort(kind, Some("high"), Some("high"))
+            .unwrap();
+        assert_eq!(json!(probe.report())["effort_status"], "verified");
+        assert!(probe
+            .checked_effort(kind, Some("high"), Some("sk-secret"))
+            .is_err());
+        let conflict = json!(probe.report());
+        assert_eq!(conflict["effort_status"], "mismatch");
+        assert!(conflict["effort"].is_null());
+        assert!(!conflict.to_string().contains("secret"));
+        probe.begin_session();
+        assert!(!probe.observed());
+        probe.reject_effort();
+        assert_eq!(json!(probe.report())["effort_status"], "rejected");
+        assert!(probe.observed());
+    }
+
     #[test]
     fn version_labels_exclude_private_platform_data_and_treat_unknown_as_unknown() {
         for bad in [
