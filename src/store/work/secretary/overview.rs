@@ -270,6 +270,7 @@ fn projects(db: &Connection, page: &mut Page<'_>) -> Result<()> {
         }
         if !board.orders.is_empty() {
             board.hydrate_orders(db, &name, head.as_deref())?;
+            board.verify_owners(|id| profiles.get(id).map(|(_, identity)| identity.as_str()));
         }
         activity.scope = name.clone();
         activity.execution = if board.automatic || row.get::<_, bool>(7)? {

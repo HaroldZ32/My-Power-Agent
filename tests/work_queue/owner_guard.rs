@@ -81,8 +81,8 @@ fn recycled_member_needs_reassignment_before_receiving_work_or_its_history() {
 }
 
 #[test]
-fn original_member_can_rejoin_but_unproven_legacy_work_requires_reassignment() {
-    let (f, mut s, child) = ready_child();
+fn original_member_can_rejoin_and_claim_the_same_assignment() {
+    let (_f, mut s, child) = ready_child();
     write(&mut s, "a", json!({"action":"leave","agent":"2"}));
     write(
         &mut s,
@@ -91,6 +91,12 @@ fn original_member_can_rejoin_but_unproven_legacy_work_requires_reassignment() {
     );
     let loads = availability::people(&mut s);
     assert_eq!(availability::person(&loads, "2")["queued"], 1);
+    assert_eq!(internal(&mut s, W::Next)["order_id"], child);
+}
+
+#[test]
+fn unproven_legacy_work_requires_reassignment() {
+    let (f, mut s, child) = ready_child();
     f.db()
         .execute(
             "UPDATE work_boards SET body=json_remove(body,'$.assignments') WHERE project='a'",
@@ -124,11 +130,9 @@ fn replacement_resident_cannot_read_or_finish_predecessors_running_order() {
         .unwrap()
         .0["id"]
         .clone();
-    s.execute(
-        "2",
-        &work(json!({"action":"start","version":2,"request_id":"start","id":child})),
-    )
-    .unwrap();
+    let start = work(json!({"action":"start","version":2,"request_id":"start","id":child}));
+    let receipt = s.execute("2", &start).unwrap().0;
+    assert_eq!(s.execute("2", &start).unwrap().0, receipt);
     s.execute_control(ControlCommand::UpdateAgentRuntime {
         id: "2".into(),
         lifecycle_status: Some("idle".into()),
@@ -154,6 +158,7 @@ fn replacement_resident_cannot_read_or_finish_predecessors_running_order() {
     .unwrap();
     let board = s.execute("2", &work(json!({"action":"list"}))).unwrap().0;
     assert_eq!(board["orders"], json!([]));
+    assert!(s.execute("2", &start).is_err());
     let submit = work(
         json!({"action":"submit","version":board["version"],"request_id":"submit",
         "id":child,"evidence":"not my work"}),
@@ -163,4 +168,13 @@ fn replacement_resident_cannot_read_or_finish_predecessors_running_order() {
         user(&mut s, "demo", json!({"action":"list"}))["orders"][1]["state"],
         "RUNNING"
     );
+    let reassigned = write(
+        &mut s,
+        "demo",
+        json!({"action":"reassign","id":child,"owner":"2"}),
+    );
+    let resume = work(
+        json!({"action":"start","version":reassigned["version"],"request_id":"new-start","id":child}),
+    );
+    s.execute("2", &resume).unwrap();
 }
