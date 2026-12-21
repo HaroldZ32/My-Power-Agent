@@ -16,6 +16,13 @@ pub(in crate::console) struct Conference {
 }
 
 impl App {
+    pub(in crate::console) fn earlier(&self) -> Option<&App> {
+        self.nav
+            .origin
+            .as_deref()
+            .or_else(|| self.conference.as_ref().map(|room| room.origin.as_ref()))
+    }
+
     pub(in crate::console) fn current_meeting(&self, requested: &str) -> Result<usize> {
         let mut id = requested;
         let rows = &self.room.meetings.cards;
@@ -135,6 +142,7 @@ impl App {
 
     pub(in crate::console) fn conference_key(&mut self, code: KeyCode) -> Option<(Op, String)> {
         use KeyCode::*;
+        let ask = self.capability("work.links.v1");
         let c = self.conference.as_mut()?;
         if let Some(editor) = &mut c.search {
             match code {
@@ -194,6 +202,10 @@ impl App {
             PageDown => self.scroll = self.scroll.saturating_add(4),
             PageUp => self.scroll = self.scroll.saturating_sub(4),
             Enter => self.dialog = Some(Dialog::Pick(self.rows.get(self.selected)?.ops.clone(), 0)),
+            Char('a' | 'A') if ask => {
+                let m = self.room.meetings.cards.get(self.selected)?;
+                return Some((Op::Work,json!({"view":"ask","project":self.project,"instance":self.data["board"]["instance"],"meeting_id":m["meeting_id"]}).to_string()));
+            }
             Char('t' | 'T') => return self.begin(Op::Talk(Action::Meeting(Meet::Events))),
             Char('m' | 'M') => {
                 if let Some(rev) = self
@@ -329,6 +341,12 @@ impl App {
             )
         } else if !c.filter.is_empty() {
             format!("/ {}  ·  X {}", c.filter, tr("Clear", "清空"))
+        } else if self.room.meetings.search && self.capability("work.links.v1") {
+            tr(
+                "A Ask · / Find · T Log · M Notes",
+                "A 追问 · / 搜索 · T 原文 · M 纪要",
+            )
+            .into()
         } else if self.room.meetings.search {
             tr(
                 "/ Search · T Timeline · M Minutes",

@@ -1,5 +1,6 @@
 //! Full-screen human console. Selection and edits refer to one immutable inbox
 //! snapshot until the user refreshes or completes an action.
+mod answers;
 mod appearance;
 mod composer;
 mod conversation;
@@ -44,6 +45,8 @@ enum Tab {
 
 #[derive(Clone, Copy, PartialEq)]
 enum Op {
+    WorkQuestion,
+    OpenLink(usize),
     Work,
     People,
     Talk(Action),
@@ -91,6 +94,7 @@ impl Op {
     fn label(self) -> &'static str {
         match self {
             Self::Work => tr("Work", "工作看板"),
+            Self::WorkQuestion | Self::OpenLink(_) => tr("Related work", "关联工作"),
             Self::People => tr("People", "人员"),
             Self::Talk(action) => action.label(),
             Self::GoalGrant => tr("Run one goal", "单目标执行"),
@@ -350,6 +354,15 @@ impl App {
 
     async fn refresh(&mut self) -> Result<()> {
         let client = options()?.connect_client().await?;
+        if self.tab == Tab::Conversation && self.nav.focus.is_object() {
+            let topic = self.data["local_answer"]["topic"]
+                .as_str()
+                .unwrap_or("progress");
+            let mut q = self.nav.focus.clone();
+            q["action"] = json!("work.answer");
+            q["topic"] = json!(topic);
+            return self.query_work(&client, &q.to_string()).await;
+        }
         if self.tab == Tab::Work {
             self.visit(&client, Op::Work, "").await
         } else if self.tab == Tab::People {
@@ -374,6 +387,7 @@ impl App {
             Op::Interpret(session) => {
                 self.dialog = Some(Dialog::Confirm(op, self.consent_text(session)))
             }
+            Op::OpenLink(i) => return self.follow_link(i),
             Op::Theme => self.appearance.open(),
             Op::Intake => return self.start_intake(""),
             Op::Drafts => return self.resume_intake(),
@@ -612,6 +626,9 @@ impl App {
                 return Some((Op::Refresh, String::new()));
             }
         }
+        if self.tab == self::Tab::Conversation && self.nav.focus.is_object() {
+            return self.focused_key(key);
+        }
         if self.tab == self::Tab::People && self.people_editing() {
             return self.people_key(key);
         }
@@ -722,6 +739,12 @@ impl App {
         // A failed reload must never pair a newer version with stale UI data.
         let board = &mut self.data["board"].clone();
         match op {
+            Op::WorkQuestion => {
+                let raw = self.composer.draft.editor.text.trim().to_owned();
+                self.query_work(&client, &value).await?;
+                self.composer.draft.sent(Action::Write, &raw);
+                return Ok(());
+            }
             Op::GoalGrant => return self.grant_action(&client, &value).await,
             Op::Staffing => return self.staffing_action(&client, &value).await,
             Op::Intake | Op::Drafts => return self.intake_action(&client, &value).await,
@@ -1002,7 +1025,7 @@ async fn session(app: &mut App) -> io::Result<()> {
             .into();
             terminal.draw(|f| app.draw(f))?;
             app.notice.clear();
-            let typing = op == Op::Work
+            let typing = matches!(op, Op::Work | Op::WorkQuestion)
                 || (op == Op::People && value.is_empty())
                 || (matches!(op, Op::Refresh | Op::Proposal)
                     && (app.editing()

@@ -591,7 +591,12 @@ impl App {
                 hint,
             );
         } else if self.tab == Tab::Work && self.work.snapshot["instance"].is_string() {
-            let msg = if self.capability("work.groups.v1") {
+            let msg = if self.capability("work.links.v1") {
+                tr(
+                    "T Team  G Groups  O Tasks  A Ask",
+                    "T 团队 G 小组 O 工单 A 追问",
+                )
+            } else if self.capability("work.groups.v1") {
                 tr("T Team  G Groups  O Tasks", "T 团队  G 小组  O 工单")
             } else {
                 tr("T Team  O Tasks  R Refresh", "T 团队  O 工单  R 刷新")

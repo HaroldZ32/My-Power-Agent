@@ -201,10 +201,20 @@ impl Review<'_> {
                     .map(candidate_key)
                     .collect();
                 let progress = cards::progress(self.tx, &self.p.name, "")?;
+                let mut owned = BTreeSet::new();
+                if let [person] = ids.as_slice() {
+                    if let Some(identity) = person["identity"].as_str() {
+                        for order in &b.orders {
+                            if person["id"] == order.owner && overview::owns(b, order, identity) {
+                                owned.insert(order.id.as_str());
+                            }
+                        }
+                    }
+                }
                 result["people"] = json!(ids);
                 result["cards"] = json!(rows(&progress["cards"])
                     .iter()
-                    .filter(|c| ids.len() == 1 && c["owner"] == ids[0]["id"])
+                    .filter(|card| card["id"].as_str().is_some_and(|id| owned.contains(id)))
                     .take(32)
                     .collect::<Vec<_>>());
                 result["reason"] = json!(match ids.len() {

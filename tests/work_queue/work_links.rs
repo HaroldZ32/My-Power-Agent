@@ -1,0 +1,160 @@
+use super::*;
+
+fn answer(s: &mut Store, mut request: Value) -> Value {
+    request["action"] = json!("work.answer");
+    let result = s
+        .execute_control(ControlCommand::Work(delegation(request)))
+        .unwrap();
+    assert!(result.events.is_empty() && result.wake.is_none());
+    assert_eq!(result.value["status"], "answer");
+    result.value
+}
+
+fn links_to(value: &Value, view: &str) -> bool {
+    value["links"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|v| v["view"] == view)
+}
+
+#[test]
+fn work_links_return_project_tasks_people_and_dependencies_without_writes() {
+    let f = Fixture::new();
+    let mut s = f.open();
+    let uid = user(&mut s, "demo", json!({"action":"list"}))["instance"].clone();
+    let mut first = goal();
+    first["approval"] = json!(true);
+    first["outcome"] = json!("mpa://approve?issue=untrusted");
+    let pending = write(&mut s, "demo", first)["id"].clone();
+    let mut next = goal();
+    next["depends_on"] = json!([pending]);
+    let task = write(&mut s, "demo", next)["id"].clone();
+    let before = user(&mut s, "demo", json!({"action":"list"}));
+    let global = answer(&mut s, json!({"topic":"attention"}));
+    assert!(links_to(&global, "project"));
+    assert!(links_to(&global, "order"));
+    let project = answer(
+        &mut s,
+        json!({"topic":"decisions","project":"demo","instance":uid}),
+    );
+    assert!(links_to(&project, "decisions"));
+    assert!(project["links"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|v| v["order_id"] == pending));
+    let order = answer(
+        &mut s,
+        json!({"topic":"progress","project":"demo","instance":uid,"order_id":task}),
+    );
+    assert!(order["links"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|v| v["order_id"] == pending && v["relation"] == "dependency"));
+    assert!(links_to(&order, "person"));
+    let person = order["links"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["view"] == "person")
+        .unwrap();
+    let progress = answer(
+        &mut s,
+        json!({"topic":"progress","project":"demo","instance":uid,
+        "agent_id":person["agent_id"],"identity":person["identity"]}),
+    );
+    assert!(links_to(&progress, "order"));
+    assert!(!links_to(&progress, "approve"));
+    for response in [project, order, progress] {
+        for link in response["links"].as_array().unwrap() {
+            assert_eq!(link["project"], "demo");
+            assert_eq!(link["instance"], uid);
+            assert!(link.get("action").is_none());
+        }
+    }
+    assert_eq!(user(&mut s, "demo", json!({"action":"list"})), before);
+}
+
+#[test]
+fn work_links_reject_foreign_ids_removed_scopes_and_extra_actions() {
+    let f = Fixture::new();
+    let mut s = f.open();
+    let uid = user(&mut s, "demo", json!({"action":"list"}))["instance"].clone();
+    let order = write(&mut s, "demo", goal())["id"].clone();
+    let deny = |s: &mut Store, mut req: Value| {
+        req["action"] = json!("work.answer");
+        assert!(s
+            .execute_control(ControlCommand::Work(delegation(req)))
+            .is_err());
+    };
+    for req in [
+        json!({"topic":"progress","project":"demo"}),
+        json!({"topic":"progress","instance":uid}),
+        json!({"topic":"progress","project":"demo","instance":"other","order_id":order}),
+        json!({"topic":"progress","project":"demo","instance":uid,"agent_id":"1","identity":"former"}),
+        json!({"topic":"progress","project":"demo","instance":uid,"agent_id":"1"}),
+        json!({"topic":"progress","project":"demo","instance":uid,"group_id":"unknown"}),
+        json!({"topic":"progress","project":"demo","instance":uid,"order_id":"mpa://approve"}),
+        json!({"topic":"progress","project":"demo","instance":uid,"order_id":order,"group_id":"ungrouped"}),
+        json!({"topic":"progress","project":"demo","instance":uid,"use_host":true}),
+        json!({"topic":"approve","project":"demo","instance":uid,"order_id":order}),
+        json!({"topic":"attention","links":[{"view":"approve"}]}),
+    ] {
+        deny(&mut s, req);
+    }
+    s.execute_control(ControlCommand::SetProjectStatus {
+        project_name: "demo".into(),
+        status: "aborted".into(),
+    })
+    .unwrap();
+    deny(
+        &mut s,
+        json!({"topic":"progress","project":"demo","instance":uid,"order_id":order}),
+    );
+}
+
+#[test]
+fn work_links_follow_the_exact_meeting_and_goal_without_copying_messages() {
+    let f = Fixture::new();
+    f.db().execute("DELETE FROM project_members", []).unwrap();
+    let mut s = f.open();
+    automatic(&mut s, "a");
+    let uid = user(&mut s, "a", json!({"action":"list"}))["instance"].clone();
+    let root = write(
+        &mut s,
+        "a",
+        json!({"action":"create","scope":"api","outcome":"Set policy",
+        "acceptance":"Tests","input_baseline":"contract-v1"}),
+    )["id"]
+        .clone();
+    let mut request = json!({"action":"meeting.preview","expected_instance":uid,"goal":root,
+        "question":"Private question","topic":"Lock policy","impact":"Login tests","options":["10 minutes","30 minutes"]});
+    let preview = user(&mut s, "a", request.clone());
+    request["action"] = json!("meeting.open");
+    request["version"] = preview["version"].clone();
+    request["preview"] = preview["preview"].clone();
+    request["request_id"] = json!(mint_random_hex(10).unwrap());
+    let meeting = user(&mut s, "a", request);
+    let work = answer(
+        &mut s,
+        json!({"topic":"progress","project":"a","instance":uid,"order_id":root}),
+    );
+    assert!(work["links"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|v| v["view"] == "meeting" && v["id"] == meeting["meeting_id"]));
+    let meeting = answer(
+        &mut s,
+        json!({"topic":"progress","project":"a","instance":uid,"meeting_id":meeting["meeting_id"]}),
+    );
+    assert_eq!(meeting["lines"][0]["title"], "Lock policy");
+    assert!(!meeting.to_string().contains("Private question"));
+    assert!(meeting["links"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|v| v["order_id"] == root));
+}

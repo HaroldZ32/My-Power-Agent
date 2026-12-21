@@ -123,6 +123,20 @@ impl<'a> Page<'a> {
     }
 }
 
+// A recycled number never links an old assignment to its successor. An
+// open root follows the current leader even on boards predating assignments.
+pub(super) fn owns(board: &Board, order: &Order, identity: &str) -> bool {
+    match board.owner_identity(order) {
+        Some(owner) => owner == identity,
+        None => {
+            order.parent.is_none()
+                && board.leader(&order.owner)
+                && board.seats.contains_key(&order.owner)
+                && !matches!(order.state.as_str(), "ACCEPTED" | "CANCELLED")
+        }
+    }
+}
+
 fn people(db: &Connection) -> Result<People> {
     let mut stmt = db.prepare("SELECT agent,display_name,identity FROM person_profiles")?;
     let people = stmt

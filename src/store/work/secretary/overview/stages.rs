@@ -147,6 +147,12 @@ impl Project<'_> {
         }
     }
 
+    fn verified_owner(&self, order: &Order) -> bool {
+        self.profiles
+            .get(&order.owner)
+            .is_some_and(|(_, identity)| owns(self.board, order, identity))
+    }
+
     fn person(&self, agent: &str) -> Value {
         let Some((name, identity)) = self.profiles.get(agent) else {
             return Value::Null;
@@ -159,9 +165,7 @@ impl Project<'_> {
         let stage = self.classify(o, progress);
         let empty = Children::default();
         let child = progress.children.get(o.id.as_str()).unwrap_or(&empty);
-        let owner = if self.board.seats.contains_key(&o.owner)
-            && !matches!(stage.phase, "accepted" | "cancelled")
-        {
+        let owner = if self.verified_owner(o) {
             self.person(&o.owner)
         } else {
             Value::Null
@@ -228,6 +232,9 @@ impl Project<'_> {
         let mut load = BTreeMap::<&str, (usize, u8, &Order)>::new();
         for order in &self.board.orders {
             if goal.is_some_and(|g| g != order.id && Some(g) != order.parent.as_deref()) {
+                continue;
+            }
+            if !self.verified_owner(order) {
                 continue;
             }
             let rank = match order.state.as_str() {
@@ -305,17 +312,20 @@ impl Project<'_> {
                 continue;
             }
             if owner.is_some_and(|a| {
-                a != order.owner || matches!(order.state.as_str(), "ACCEPTED" | "CANCELLED")
+                a != order.owner
+                    || !self.verified_owner(order)
+                    || matches!(order.state.as_str(), "ACCEPTED" | "CANCELLED")
             }) {
                 continue;
             }
             if !page.matches(id)
                 && !page.matches(&order.outcome)
                 && !page.matches(&order.owner)
-                && !self
-                    .profiles
-                    .get(&order.owner)
-                    .is_some_and(|(v, _)| page.matches(v))
+                && !(self.verified_owner(order)
+                    && self
+                        .profiles
+                        .get(&order.owner)
+                        .is_some_and(|(v, _)| page.matches(v)))
             {
                 continue;
             }

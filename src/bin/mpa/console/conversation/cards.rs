@@ -276,7 +276,15 @@ impl App {
             "done" => {
                 self.room.retry = None;
                 self.composer.draft.sent(Action::Write, &value);
-                self.dialog = Some(Dialog::Notice(summary(&view)));
+                let mut note = summary(&view);
+                if view["cards"].is_array() && self.capability("work.links.v1") {
+                    self.data["local_answer"] = json!({"reason":"progress","status":"answer","instance":view["instance"],"project":view["project"],"cards":view["cards"]});
+                    note.push_str(tr(
+                        "\nEsc then Ctrl+O Open related work",
+                        "\n按 Esc 再按 Ctrl+O 打开关联工作",
+                    ));
+                }
+                self.dialog = Some(Dialog::Notice(note));
             }
             "clarify" if view["reason"] == "not_understood" => {
                 self.room.retry = None;
