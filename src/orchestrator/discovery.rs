@@ -1,6 +1,6 @@
 //! Local, read-only model discovery. This path deliberately has no HostConfig,
 //! agent token, project workspace, run claim, MCP server or prompt.
-mod effort;
+pub(crate) mod effort;
 mod probe;
 use super::{
     agy, environment, host::now_ms, sources::SourceRef, AgyHost, CodexHost, DshHost, HarnessKind,
