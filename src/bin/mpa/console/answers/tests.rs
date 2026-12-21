@@ -138,3 +138,18 @@ fn work_links_reject_unknown_answer_formats_and_localize_ungrouped_rows() {
     assert!(app.answer_links()[0].title.contains(label));
     assert!(summary(&app.data["local_answer"]).contains(label));
 }
+
+#[test]
+fn work_links_disambiguate_matching_roster_members_without_guessing_a_task() {
+    let mut app = scoped();
+    app.data["local_answer"] = json!({"status":"answer","reason":"choose_member","project":"demo","instance":"current",
+        "people":[{"id":"1","name":"Alex","identity":"a"},{"id":"2","name":"Alex","identity":"b"}],
+        "cards":[{"id":"guessed"}]});
+    let links = app.answer_links();
+    assert!(app.proposal_summary().unwrap().contains("Ctrl+O"));
+    assert_eq!(links.len(), 2);
+    assert!(links.iter().all(|v| v.target["view"] == "person"));
+    assert!(links[0].title.contains("Alex #1"));
+    assert!(links[1].title.contains("Alex #2"));
+    assert_eq!(links[1].target["identity"], "b");
+}

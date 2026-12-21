@@ -212,7 +212,7 @@ impl Project<'_> {
         let highlight = first.map(|o| {
             let stage = self.classify(o, &progress);
             json!({"id":o.id,"phase":stage.phase,"next":stage.next,"actor":stage.actor,
-                "blocker":stage.blockers.first(),"outcome":abbreviate(&o.outcome)})
+                "blocker":stage.blockers.first(),"outcome":abbreviate(&o.outcome),"attention":stage.attention})
         });
         json!({"project":name,"instance":uid,"version":self.board.version,"status":self.status,
             "mode":if self.board.enabled{"on_demand"}else{"resident"},"members":self.board.seats.len(),
@@ -354,6 +354,7 @@ pub(in crate::store::work) struct OrderActivity {
     pub actor: String,
     pub blockers: Vec<String>,
     pub decision: bool,
+    pub attention: bool,
 }
 
 // Keep workload and group projections on the same per-order classification
@@ -382,6 +383,7 @@ pub(in crate::store::work) fn order_activity<'a>(
                 actor: stage.actor.into(),
                 blockers: stage.blockers,
                 decision: stage.decision,
+                attention: stage.attention,
             },
         )
     })

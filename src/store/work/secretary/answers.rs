@@ -88,6 +88,8 @@ impl Answer {
             id,
             if order["attention"] == true {
                 "attention"
+            } else if order["decision"] == true {
+                "decision"
             } else {
                 "task"
             },
@@ -100,17 +102,27 @@ impl Answer {
         );
     }
 
-    fn project(&mut self, summary: &Value) {
+    fn project(&mut self, summary: &Value, topic: &str) {
         self.push(link(summary, "project"));
         self.lines.push(
             json!({"kind":"project","project":summary["project"],"total":summary["total"],
             "attention":summary["attention"],"decisions":summary["decisions"]}),
         );
-        if summary["highlight"].is_object() {
+        if topic == "decisions" {
+            self.push(link(summary, "decisions"));
+        } else if topic == "attention" && summary["highlight"]["attention"] != true {
+            let mut target = link(summary, "orders");
+            target["filter"] = json!("attention");
+            self.push(target);
+        } else if summary["highlight"].is_object() {
             self.order(
                 summary,
                 &summary["highlight"]["id"],
-                "attention",
+                if summary["highlight"]["attention"] == true {
+                    "attention"
+                } else {
+                    "decision"
+                },
                 &summary["highlight"]["outcome"],
             );
         }
@@ -182,7 +194,7 @@ impl Query {
                 &json!({"view":"projects","filter":filter,"limit":MAX_LINES}),
             )?;
             for row in rows(&page["items"]) {
-                answer.project(row);
+                answer.project(row, &self.topic);
             }
             answer.push(json!({"view":"projects","filter":filter}));
             return Ok(());
@@ -228,18 +240,17 @@ impl Query {
             location["order_id"] = json!(id);
             answer.push(location);
         } else if let Some(agent) = &self.agent_id {
-            let member = workspace::query(
+            let member = workspace::query_filtered(
                 db,
                 &json!({"action":"people.workspace","project":self.project,
                 "instance":self.instance,"agent_id":agent,"identity":self.identity,"section":"orders","limit":MAX_LINES}),
+                |row| row["relation"] == "owner" && self.matches(row),
             )?;
             let p = &member["person"];
             answer.person(&summary,&json!({"agent_id":p["id"],"identity":p["identity"],"display_name":p["display_name"]}));
             answer.lines.push(json!({"kind":"person","title":brief(&p["display_name"]),"agent_id":p["id"],"counts":member["counts"]}));
             for item in rows(&member["items"]) {
-                if item["relation"] == "owner" && self.matches(item) {
-                    answer.task(&summary, item);
-                }
+                answer.task(&summary, item);
             }
         } else if let Some(group) = &self.group_id {
             let detail = groups::query(
@@ -272,7 +283,7 @@ impl Query {
             }
             answer.push(link(&summary, "groups"));
         } else {
-            answer.project(&summary);
+            answer.project(&summary, &self.topic);
             answer.person(&summary, &summary["leader"]);
             let mut target = link(
                 &summary,
@@ -304,21 +315,8 @@ impl Query {
 
     fn matches(&self, item: &Value) -> bool {
         match self.topic.as_str() {
-            "attention" => {
-                item["blocked"] == true
-                    || rows(&item["blockers"]).iter().any(|reason| {
-                        !matches!(
-                            reason.as_str(),
-                            Some("automatic_off" | "executor_off" | "owner_busy")
-                        )
-                    })
-                    || matches!(
-                        item["phase"].as_str(),
-                        Some("waiting" | "failed" | "unverified")
-                    )
-                    || matches!(item["state"].as_str(), Some("WAITING" | "FAILED"))
-            }
-            "decisions" => item["decision"] == true || item["phase"] == "user_review",
+            "attention" => item["attention"] == true,
+            "decisions" => item["decision"] == true,
             _ => true,
         }
     }

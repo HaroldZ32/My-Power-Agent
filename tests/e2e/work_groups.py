@@ -1,8 +1,10 @@
 """G1–G4. Two projects, duplicate group names, reviewed local edits and restart."""
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from pathlib import Path
 import argparse
 import json
+import sqlite3
 import tempfile
 
 from roadmap_lab import Lab, nonce
@@ -98,6 +100,37 @@ def navigation(lab, scope, groups, one):
         tty.wait("Build team · " + built["group_id"][:8] + " · a")
         still = next(g for g in groups()["groups"] if g["name"] == "Build team")
         assert still == built
+
+        # The two Review groups share a name. Search by stable group ID,
+        # move primary ownership and keep both Review groups as collaborators.
+        tty.keys("d")
+        tty.wait("Project groups · a")
+        tty.keys("/")
+        tty.wait("Search groups")
+        tty.paste(one)
+        tty.keys("Enter")
+        filtered = tty.wait("Project groups · a · " + one[:8])
+        assert one in filtered and "Build team" not in filtered, filtered
+        tty.keys("Enter")
+        tty.wait(heading)
+        tty.keys("Down", "Down", "g")
+        tty.wait("Primary group")
+        ids = [g["group_id"] for g in groups()["groups"]]
+        tty.keys("Home", *(["Down"] * ids.index(one)), "Space")
+        tty.keys("Home", *(["Down"] * ids.index(built["group_id"])), "Enter")
+        review = tty.wait("Review changes")
+        assert "Build team" in review and "Previous primary" in review, review
+        assert next(g for g in groups()["groups"] if g["group_id"] == one)["orders"] == 1
+        tty.keys("y")
+        tty.wait("Saved")
+        old = lab.api("secretary", action="groups.detail", group_id=one, **scope)
+        new = lab.api("secretary", action="groups.detail", group_id=built["group_id"], **scope)
+        primary, = new["orders"]
+        assert set(primary["collaborators"]) == set(ids) - {built["group_id"]}
+        assert not old["orders"] and old["collaborating"] == [primary]
+        assert old["order_history"][0]["group_id"] == one
+        assert old["order_history"][0]["order_id"] == primary["order_id"]
+        assert sum(g["orders"] for g in groups()["groups"]) == 1
     with Terminal(lab).open("zh", 38, 13, args=("0",)) as tty:
         tty.keys("Tab", "Tab")
         tty.wait("人员目录")
@@ -116,9 +149,35 @@ def navigation(lab, scope, groups, one):
     print("Project groups · bilingual navigation and reviewed edits OK")
 
 
+def backup_and_restore(lab, pause):
+    # Compare all four persisted relations after a supported offline restore.
+    bundle = lab.home / "backup"
+    target = lab.home / "restored"
+
+    def doctor(*args):
+        return lab.cli("mpa", "doctor", *args, timeout=90)
+
+    def read(root):
+        path = (root / "state" / "mailbox.sqlite3").as_uri()
+        with closing(sqlite3.connect(path + "?mode=ro", uri=True)) as db:
+            assert not db.execute("PRAGMA foreign_key_check").fetchall()
+            return [db.execute(f"SELECT * FROM {table} ORDER BY 1,2").fetchall()
+                    for table in ("work_groups", "work_group_members", "work_group_orders", "work_group_receipts")]
+
+    backup = doctor("--backup", bundle)
+    digest = backup["sha256"]
+    assert doctor("--verify-backup", bundle, "--digest", digest) == backup
+    receipt = doctor("--restore", bundle, "--into", target, "--digest", digest)
+    assert receipt["phase"] == "isolated"
+    source = read(lab.root)
+    assert all(source) and read(target / "copy") == source
+    assert doctor("--resume", pause["id"])["writable"]
+    print("Project groups · verified backup, isolated restore and source resume OK")
+
+
 def exercise(lab, with_tui):
     lab.env.update(TERM="xterm-256color", MPA_HOST_MODE="off")
-    with lab.serve():
+    with lab.serve() as service:
         for project in ("a", "b"):
             lab.new_project(project)
         for agent in ("6411", "6412"):
@@ -196,6 +255,9 @@ def exercise(lab, with_tui):
         assert lab.api("secretary", **detail)["group"]["archived"]
         assert before == [lab.board(p) for p in ("a", "b")]
         snapshot = groups()
+        pause = lab.cli("mpa", "doctor", "--pause")["maintenance"]
+        assert pause["phase"] == "paused" and service.wait(timeout=25) == 0
+    backup_and_restore(lab, pause)
     with lab.serve():
         assert groups() == snapshot
         # Recreate only the disposable fixture project. The previous scope,

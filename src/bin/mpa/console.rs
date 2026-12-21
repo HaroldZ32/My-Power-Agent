@@ -262,6 +262,7 @@ struct App {
     tab: Tab,
     selected: usize,
     scroll: u16,
+    detail_step: u16,
     popup_scroll: u16,
     rows: Vec<Row>,
     dialog: Option<Dialog>,
@@ -383,11 +384,11 @@ impl App {
             Op::Talk(Action::Meeting(m)) if m.read_only() && m.prompt().is_none() => {
                 return Some((op, String::new()))
             }
+            Op::OpenLink(i) => return self.follow_link(i),
             Op::Local => self.local_only(),
             Op::Interpret(session) => {
                 self.dialog = Some(Dialog::Confirm(op, self.consent_text(session)))
             }
-            Op::OpenLink(i) => return self.follow_link(i),
             Op::Theme => self.appearance.open(),
             Op::Intake => return self.start_intake(""),
             Op::Drafts => return self.resume_intake(),
@@ -698,8 +699,8 @@ impl App {
                 };
                 self.scroll = 0;
             }
-            PageDown => self.scroll = self.scroll.saturating_add(5),
-            PageUp => self.scroll = self.scroll.saturating_sub(5),
+            PageDown => self.scroll = self.scroll.saturating_add(self.detail_step.max(1)),
+            PageUp => self.scroll = self.scroll.saturating_sub(self.detail_step.max(1)),
             Enter => {
                 let row = self.rows.get(self.selected)?;
                 match row.ops.as_slice() {
@@ -734,7 +735,10 @@ impl App {
             .map(|r| r.id.clone())
             .unwrap_or_default();
         if matches!(op, Op::Work | Op::People) {
-            return self.visit(&client, op, &value).await;
+            return self
+                .visit(&client, op, &value)
+                .await
+                .map_err(answers::link_error);
         }
         // A failed reload must never pair a newer version with stale UI data.
         let board = &mut self.data["board"].clone();
@@ -1000,7 +1004,12 @@ async fn session(app: &mut App) -> io::Result<()> {
                     panel.failed(tr("Disconnected", "连接中断").into());
                 }
                 app.composer.disconnected = true;
-                app.notice = tr("Disconnected · R reconnect", "连接中断 · R 重连").into();
+                app.notice = if app.editing() {
+                    tr("Disconnected · Ctrl+R reconnect", "连接中断 · Ctrl+R 重连")
+                } else {
+                    tr("Disconnected · R reconnect", "连接中断 · R 重连")
+                }
+                .into();
                 None
             }
             Input::Terminal(Event::Key(k)) if k.kind != KeyEventKind::Release => app.key(k),

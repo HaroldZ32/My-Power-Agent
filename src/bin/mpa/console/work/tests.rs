@@ -218,3 +218,75 @@ fn overview_next_page_action_never_counts_as_an_extra_task() {
     app.reset();
     assert_eq!(app.work_count().as_deref(), Some("0"));
 }
+
+#[test]
+fn work_links_keep_the_selected_meeting_or_task_on_related_pages() {
+    let mut app = app();
+    app.room.status = json!({"capabilities":["work.overview.v1","work.links.v1"]});
+    for (view, item, key_name, expected) in [
+        (
+            "decisions",
+            json!({"kind":"meeting","id":"meeting-2"}),
+            "meeting_id",
+            "meeting-2",
+        ),
+        (
+            "meetings",
+            json!({"kind":"meeting","id":"meeting-3"}),
+            "meeting_id",
+            "meeting-3",
+        ),
+        (
+            "deliveries",
+            json!({"kind":"delivery","id":"delivery-1","order_id":"WO-2"}),
+            "order_id",
+            "WO-2",
+        ),
+        (
+            "history",
+            json!({"kind":"event","id":"1","order_id":"WO-3"}),
+            "order_id",
+            "WO-3",
+        ),
+        (
+            "runs",
+            json!({"kind":"run","id":"run-1","order_id":"WO-4"}),
+            "order_id",
+            "WO-4",
+        ),
+    ] {
+        app.work = panel(view);
+        app.work.snapshot["items"] = json!([item]);
+        app.reset();
+        let (op, raw) = key(&mut app, Char('a')).unwrap();
+        assert!(op == Op::Work);
+        let q: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(q["view"], "ask");
+        assert_eq!(q["instance"], "instance-2");
+        assert_eq!(q[key_name], expected, "{view}");
+    }
+}
+
+#[test]
+fn every_detail_line_can_be_read_in_a_two_row_viewport() {
+    let mut app = app();
+    let lines: Vec<_> = (0..17).map(|n| format!("detail-{n:02}")).collect();
+    app.rows[app.selected].detail = lines.join("\n");
+    let mut term = Terminal::new(TestBackend::new(32, 12)).unwrap();
+    for direction in [PageDown, KeyCode::PageUp] {
+        let mut seen = std::collections::BTreeSet::new();
+        for _ in 0..=lines.len() + 2 {
+            term.draw(|f| app.draw(f)).unwrap();
+            let screen = term
+                .backend()
+                .buffer()
+                .content()
+                .iter()
+                .map(|c| c.symbol())
+                .collect::<String>();
+            seen.extend(lines.iter().filter(|s| screen.contains(s.as_str())));
+            key(&mut app, direction);
+        }
+        assert_eq!(seen.len(), lines.len(), "{direction:?} {seen:?}");
+    }
+}

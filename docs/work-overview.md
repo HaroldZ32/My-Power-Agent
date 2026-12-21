@@ -53,9 +53,11 @@ The terminal looks up the selected question by ID, even beyond the first 100 pen
 
 ## Ask the secretary about work
 
-Type **blocked projects** in Conversation for a cross-project answer. In an open project, try **blockers**, **my decisions**, **group progress** or **project overview**. A named progress answer can also point to a person or task. Press **Ctrl+O** to search the related items, then **Enter** to open one. A meeting opens in its own room. **Esc** returns to the prior page and draft.
+Type **blocked projects** in Conversation for a cross-project answer. In an open project, try **blockers**, **my decisions**, **group progress** or **project overview**. A named progress answer can also point to a person or task. For duplicate names, try **What is Alex #42 blocked on?** or **What is @42 doing?** An explicit number must match a member of the current project. An invalid number cannot select someone else by name. Press **Ctrl+O** to search the related items, then **Enter** to open one. A meeting opens in its own room. **Esc** returns to the prior page and draft.
 
 For the reverse path, select a task, project, member, meeting or group and press **A**. The local question editor names the selected object and immediately checks its current progress. Ask about **progress**, **blockers** or **my decisions**. This editor queries only the local daemon. It does not send chat, start a model, authorize an operation or change a task. Press **Esc** to leave it.
+
+**Ctrl+O** also opens the reviewed member from a configuration preview or receipt. On a history, delivery or run entry with a related task, **A** asks about that task. On a meeting in **Your decisions**, it asks about the selected meeting. Press **Ctrl+R** in the local editor to refresh the answer.
 
 A link uses the original project instance and service-issued IDs. A reused Agent number cannot stand in for the previous identity. If a target is unavailable, return to the list and refresh with **R**. Text resembling a command or link in a message, task title or model reply is plain text.
 
@@ -65,4 +67,8 @@ The `work.links.v1` capability adds a local read operation on the secretary endp
 {"action":"work.answer","topic":"progress","project":"app","instance":"<instance>","order_id":"<order>"}
 ```
 
+The `attention` filter uses the same rule for a project, person or group. A group’s `blocked` total includes every task with a blocker. Waiting for an available owner, enabling automatic runs or enabling an executor can explain a queued task without requiring operator attention.
+
 Topics include `progress`, `attention` and `decisions`. Use `groups` for the project group list. Choose one target within an instance using `order_id`, `meeting_id`, `group_id` or both `agent_id` and `identity`. Use `lines` for a short summary and `links` to request the relevant read views. Each destination checks access again.
+
+Answers are excerpts. The terminal shows the first five summary entries and offers up to 32 related items under **Ctrl+O**. To search the rest, open the related project, group or person.

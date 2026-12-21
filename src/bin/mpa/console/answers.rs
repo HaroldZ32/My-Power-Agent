@@ -18,6 +18,42 @@ fn required<'a>(value: &'a Value, field: &str) -> Option<&'a str> {
         .filter(|s| !s.is_empty() && s.len() <= 256 && !s.chars().any(char::is_control))
 }
 
+pub(super) fn link_error(error: String) -> String {
+    if error.contains("stale_project_instance") || error.contains("project_not_found") {
+        return tr(
+            "Project changed. Reopen it from Work.",
+            "工程已变化，请从工作看板重新打开。",
+        )
+        .into();
+    }
+    if [
+        "work_identity_changed",
+        "stale_person_identity",
+        "agent_not_found",
+        "person_not_in_project",
+    ]
+    .iter()
+    .any(|code| error.contains(code))
+    {
+        return tr(
+            "Membership changed. Reopen People in this project.",
+            "任职已变化，请从本工程重新打开人员页。",
+        )
+        .into();
+    }
+    if ["unknown_work_order", "group_not_found", "meeting_not_found"]
+        .iter()
+        .any(|code| error.contains(code))
+    {
+        return tr(
+            "Item unavailable. Return to the list and refresh.",
+            "关联对象已失效，请返回列表刷新。",
+        )
+        .into();
+    }
+    error
+}
+
 fn destination(row: &Value, scope: &Value) -> Option<Link> {
     let view = required(row, "view")?;
     let mut target = json!({"view":view});
@@ -55,6 +91,7 @@ fn destination(row: &Value, scope: &Value) -> Option<Link> {
             let relation = match text(&row["relation"]) {
                 "dependency" => tr("Upstream", "上游"),
                 "attention" => tr("Needs attention", "需关注"),
+                "decision" => tr("Needs a decision", "待我处理"),
                 "parent" => tr("Parent goal", "上级目标"),
                 _ => "",
             };
@@ -105,13 +142,27 @@ fn links(source: &Value) -> Vec<Value> {
     if source["reason"] == "work" && source["status"] == "answer" {
         return items(&source["links"]).to_vec();
     }
+    if source["reason"] == "choose_member" && source["status"] == "answer" {
+        return items(&source["people"])
+            .iter()
+            .map(|p| person(scope, p))
+            .collect();
+    }
     let named = source["reason"] == "progress" && source["status"] == "answer";
     if named {
         out.extend(items(&source["people"]).iter().map(|p| person(scope, p)));
     }
     if named || source["status"] == "done" {
+        let relation = if source["topic"] == "attention" {
+            "attention"
+        } else {
+            "task"
+        };
         for task in items(&source["cards"]).iter().take(24) {
-            out.push(json!({"view":"order","project":scope["project"],"instance":scope["instance"],"order_id":task["id"],"name":task["outcome"]}));
+            out.push(
+                json!({"view":"order","project":scope["project"],"instance":scope["instance"],
+                "order_id":task["id"],"name":task["outcome"],"relation":relation}),
+            );
         }
     }
     let reviewed = match text(&source["status"]) {
@@ -340,7 +391,7 @@ impl App {
         if req["action"] != "work.answer" {
             return Err("invalid_work_question".into());
         }
-        let answer = client.secretary(req.clone()).await?;
+        let answer = client.secretary(req.clone()).await.map_err(link_error)?;
         if answer["instance"] != req["instance"]
             || answer["project"] != req["project"]
             || answer["status"] != "answer"

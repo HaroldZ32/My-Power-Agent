@@ -2,7 +2,7 @@
 from pathlib import Path
 import tempfile
 
-from roadmap_lab import Lab, nonce
+from roadmap_lab import Lab, Local, nonce
 from terminal_lab import Terminal
 from work_groups import member
 
@@ -91,6 +91,12 @@ def exercise(lab):
             back("Local question", "Task details", "Local question", header, draft)
             print("Secretary → group → local question → task → upstream → original draft")
         with Terminal(lab).open("en", 110, 32) as tty:
+            ask("Seat7411 卡在哪？", "Tasks needing attention")
+            choose("Run dependent tests")
+            tty.wait("Task details")
+            back("Tasks needing attention")
+            print("Named blocker questions jump directly to a matching task")
+        with Terminal(lab).open("en", 110, 32) as tty:
             ask("Seat7411 在做什么？", "Latest work")
             tty.paste(draft)
             choose("View person")
@@ -122,6 +128,88 @@ def exercise(lab):
         assert messages == lab.api("conversation", action="messages", project="a")["messages"]
 
 
+def stale_link(lab):
+    # Keep the picker open while a second local client replaces its target.
+    lab.env.update(TERM="xterm-256color", MPA_HOST_MODE="off")
+    with lab.serve():
+        for project in ("a", "b"):
+            lab.new_project(project)
+        old = lab.board()["instance"]
+        with Terminal(lab).open("en", 105, 30) as tty:
+            tty.paste("all projects")
+            tty.keys("Enter")
+            tty.wait("Ctrl+O Open related work")
+            tty.paste("unsubmitted global draft?")
+            tty.keys("C-o")
+            tty.wait("View project")
+            conn = Local(str(lab.home / "state/admin.sock"))
+            try:
+                conn.request("DELETE", "/api/v1/projects/a?force=true")
+                response = conn.getresponse()
+                response.read()
+                assert response.status == 200
+            finally:
+                conn.close()
+            cfg = dict(project="a", location=str(lab.home / "input-a"))
+            digest = lab.api("snapshots", action="preview_import", **cfg)["digest"]
+            lab.api("snapshots", action="import", digest=digest, request_id=nonce(), **cfg)
+            assert lab.board()["instance"] != old
+            tty.keys("Enter")
+            tty.wait("Project changed")
+            tty.keys("Escape")
+            tty.wait("unsubmitted global draft?")
+        print("Stale project link rejected and global draft restored")
+
+
+
+
+def runtime_receipts(lab):
+    lab.env.update(TERM="xterm-256color", MPA_HOST_MODE="off")
+    with lab.serve():
+        lab.new_project("a")
+        for agent in ("6611", "6612"):
+            lab.spawn(agent)
+            lab.write(action="join", agent=agent, harness="pi", model="old")
+        lab.write(action="leader", agent="6611")
+        lab.api("models", action="create", profile_id="office", name="office", harness="pi", model="Y",
+                version=lab.api("models", action="list")["version"], request_id=nonce())
+        before = lab.board()
+        scope = dict(action="draft", project="a", expected_instance=before["instance"])
+        draft = lab.api("secretary", step="edit", request_id=nonce(), text="@6612 的模型换 Y，账号照旧", **scope)
+        assert draft["status"] == "review"
+        assert "binding" not in draft
+        target = draft["preview"]["effects"][0]
+        assert target["identity"] and target["agent"] == "6612"
+
+        def visit_member(heading):
+            tty.wait(heading)
+            tty.keys("C-o")
+            tty.wait("Seat6612 #6612")
+            tty.paste("#6612")
+            tty.wait("/ #6612")
+            tty.keys("Enter")
+            tty.wait("#6612 · a")
+            tty.keys("Escape")
+            tty.wait(heading)
+
+        with Terminal(lab).open("en", 110, 32) as tty:
+            visit_member("Ctrl+Y Review")
+            assert lab.board() == before
+            fields = dict(draft_id=draft["draft_id"], revision=draft["revision"],
+                          request_id=nonce(), review_id=draft["review_id"])
+            receipt = lab.api("secretary", step="apply", **scope, **fields)
+            assert receipt["receipt"]["effects"][0]["identity"] == target["identity"]
+            after = lab.board()
+            assert after["seats"]["6612"]["model"] == "Y"
+            tty.keys("C-r")
+            visit_member("Completed · receipt")
+            assert lab.board() == after
+        print("Runtime preview and receipt → frozen member → original context")
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="mpa-links-") as tmp:
         exercise(Lab(Path(tmp)))
+    with tempfile.TemporaryDirectory(prefix="mpa-link-") as tmp:
+        stale_link(Lab(Path(tmp)))
+    with tempfile.TemporaryDirectory(prefix="mpa-r-") as tmp:
+        runtime_receipts(Lab(Path(tmp)))

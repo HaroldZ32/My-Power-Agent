@@ -69,6 +69,19 @@ def exercise(lab):
             while "Enter / Esc 关闭" in tty.run("capture-pane", "-p"):
                 assert time.monotonic() < deadline
                 time.sleep(.05)
+            # The same progress reply opens the exact task without changing
+            # the queue or starting execution on the way back.
+            tty.wait("Ctrl+O 打开关联工作")
+            tty.keys("C-o")
+            tty.wait("打开工单")
+            target = board["orders"][1]["id"]
+            tty.paste(target)
+            tty.wait("/ " + target)
+            tty.keys("Enter")
+            assert target in tty.wait("工单详情")
+            tty.keys("Escape")
+            tty.wait("Ctrl+O 打开关联工作")
+            assert board == lab.board()
             tty.type("开工")
             tty.wait("开工")
             tty.keys("Enter")

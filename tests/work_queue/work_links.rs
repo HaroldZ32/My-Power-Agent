@@ -158,3 +158,246 @@ fn work_links_follow_the_exact_meeting_and_goal_without_copying_messages() {
         .iter()
         .any(|v| v["order_id"] == root));
 }
+
+#[test]
+fn work_links_do_not_move_current_or_closed_assignment_links_to_a_reused_number() {
+    let f = Fixture::new();
+    f.db().execute("DELETE FROM project_members", []).unwrap();
+    let mut s = f.open();
+    automatic(&mut s, "a");
+    let uid = user(&mut s, "a", json!({"action":"list"}))["instance"].clone();
+    let open = write(&mut s, "a", goal())["id"].clone();
+    let closed = write(&mut s, "a", goal())["id"].clone();
+    write(&mut s, "a", json!({"action":"cancel","id":closed}));
+    let named = |s: &mut Store| {
+        internal(
+            s,
+            W::Secretary {
+                request: json!({
+                    "action":"staffing","installed":["codex","pi"],
+                    "input":{"action":"draft","project":"a","expected_instance":uid,
+                    "step":"edit","request_id":"progress","text":"@1 在做什么？"}
+                }),
+            },
+        )
+    };
+    let has_person = |s: &mut Store, id: &Value| {
+        links_to(
+            &answer(
+                s,
+                json!({"topic":"progress","project":"a","instance":uid,"order_id":id}),
+            ),
+            "person",
+        )
+    };
+    let progress = |s: &mut Store| {
+        internal(
+            s,
+            W::Conversation {
+                request: json!({"action":"progress","project":"a","expected_instance":uid}),
+                device: None,
+            },
+        )
+    };
+    assert!(progress(&mut s)["cards"][0]["display_name"].is_string());
+    let original = named(&mut s);
+    assert_eq!(original["reason"], "progress");
+    assert_eq!(original["cards"].as_array().unwrap().len(), 2);
+    assert!(has_person(&mut s, &open));
+    assert!(has_person(&mut s, &closed));
+    f.db()
+        .execute(
+            "UPDATE person_profiles SET identity='replacement' WHERE agent='1'",
+            [],
+        )
+        .unwrap();
+    let replacement = named(&mut s);
+    assert_eq!(replacement["people"][0]["identity"], "replacement");
+    assert_eq!(replacement["cards"], json!([]));
+    let after = progress(&mut s);
+    let cards = after["cards"].as_array().unwrap();
+    assert_eq!(cards.len(), 2);
+    assert!(cards.iter().all(|card| card["display_name"].is_null()));
+    assert!(!has_person(&mut s, &open));
+    assert!(!has_person(&mut s, &closed));
+}
+
+#[test]
+fn work_links_filter_attention_consistently_and_show_all_group_blockers() {
+    let f = Fixture::new();
+    f.db().execute("DELETE FROM project_members", []).unwrap();
+    let mut s = f.open();
+    automatic(&mut s, "a");
+    write(&mut s, "a", json!({"action":"automatic","on":false}));
+    let uid = user(&mut s, "a", json!({"action":"list"}))["instance"].clone();
+    let first = write(&mut s, "a", goal())["id"].clone();
+    let mut dependent = goal();
+    dependent["depends_on"] = json!([first]);
+    let second = write(&mut s, "a", dependent)["id"].clone();
+    let page = internal(
+        &mut s,
+        delegation(
+            json!({"action":"groups.detail","group_id":"ungrouped","project":"a","instance":uid}),
+        ),
+    );
+    assert_eq!(page["group"]["blocked"], 2);
+    let rows = page["orders"].as_array().unwrap();
+    assert!(rows
+        .iter()
+        .any(|v| v["order_id"] == first && v["blocked"] == true && v["attention"] == false));
+    assert!(rows
+        .iter()
+        .any(|v| v["order_id"] == second && v["attention"] == true));
+    let group = answer(
+        &mut s,
+        json!({"topic":"attention","project":"a","instance":uid,"group_id":"ungrouped"}),
+    );
+    assert_eq!(group["lines"][0]["blocked"], 2);
+    let person = group["links"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["view"] == "person" && v["agent_id"] == "1")
+        .unwrap();
+    // An older dependency must not disappear behind a page of unrelated
+    // recently queued work. Filter by relationship and topic first.
+    for _ in 0..16 {
+        write(&mut s, "a", goal());
+    }
+    let personal = answer(
+        &mut s,
+        json!({"topic":"attention","project":"a","instance":uid,
+        "agent_id":"1","identity":person["identity"]}),
+    );
+    let project = answer(
+        &mut s,
+        json!({"topic":"attention","project":"a","instance":uid}),
+    );
+    for scope in [group, personal, project] {
+        let items = scope["lines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|row| row["kind"] == "order")
+            .collect::<Vec<_>>();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["order_id"], second);
+    }
+}
+
+#[test]
+fn work_links_named_blocker_questions_find_the_task_beyond_generic_progress_cards() {
+    let f = Fixture::new();
+    f.db().execute("DELETE FROM project_members", []).unwrap();
+    let mut s = f.open();
+    automatic(&mut s, "a");
+    write(&mut s, "a", json!({"action":"automatic","on":false}));
+    let uid = user(&mut s, "a", json!({"action":"list"}))["instance"].clone();
+    for _ in 0..34 {
+        write(&mut s, "a", goal());
+    }
+    let mut pending = goal();
+    pending["approval"] = json!(true);
+    let id = write(&mut s, "a", pending)["id"].clone();
+    let named = internal(
+        &mut s,
+        W::Secretary {
+            request: json!({
+                "action":"staffing","installed":["codex","pi"],
+                "input":{"action":"draft","project":"a","expected_instance":uid,
+                    "step":"edit","request_id":"blockers","text":"@1 卡在哪？"}
+            }),
+        },
+    );
+    assert_eq!(named["reason"], "progress");
+    assert_eq!(named["topic"], "attention");
+    assert_eq!(named["cards"].as_array().unwrap().len(), 1);
+    assert_eq!(named["cards"][0]["id"], id);
+}
+
+#[test]
+fn work_links_resolve_only_exact_member_numbers_when_an_id_is_present() {
+    let f = Fixture::new();
+    f.db().execute("DELETE FROM project_members", []).unwrap();
+    let mut s = f.open();
+    automatic(&mut s, "a");
+    f.db()
+        .execute(
+            "UPDATE person_profiles SET display_name='Alex' WHERE agent IN ('1','2')",
+            [],
+        )
+        .unwrap();
+    let uid = user(&mut s, "a", json!({"action":"list"}))["instance"].clone();
+    let order = write(&mut s, "a", goal())["id"].clone();
+    let ask = |s: &mut Store, text: &str| {
+        internal(
+            s,
+            W::Secretary {
+                request: json!({"action":"staffing","installed":["codex","pi"],
+        "input":{"action":"draft","project":"a","expected_instance":uid,
+            "step":"edit","request_id":mint_random_hex(6).unwrap(),"text":text}}),
+            },
+        )
+    };
+    assert_eq!(ask(&mut s, "Alex 在做什么？")["reason"], "choose_member");
+    for text in [
+        "Alex @1 在做什么？",
+        "Alex #1 在做什么？",
+        "@1在做什么？",
+        "What is #1 working on?",
+    ] {
+        let result = ask(&mut s, text);
+        assert_eq!(result["reason"], "progress", "{text}");
+        assert_eq!(result["people"][0]["id"], "1", "{text}");
+        assert_eq!(result["cards"][0]["id"], order, "{text}");
+    }
+    for text in ["Alex #2 卡在哪？", "Alex @2 在做什么？", "@2卡在哪？"] {
+        let result = ask(&mut s, text);
+        assert_eq!(result["reason"], "progress", "{text}");
+        assert_eq!(result["people"][0]["id"], "2", "{text}");
+        assert_eq!(result["cards"], json!([]), "{text}");
+    }
+    for text in [
+        "@10 卡在哪？",
+        "@1x 卡在哪？",
+        "#1_2 卡在哪？",
+        "Alex @9 卡在哪？",
+        "Alex #9 卡在哪？",
+        "@1 @9 在做什么？",
+    ] {
+        let result = ask(&mut s, text);
+        assert_eq!(result["reason"], "unknown_member", "{text}");
+        assert_eq!(result["people"], json!([]), "{text}");
+        assert_eq!(result["cards"], json!([]), "{text}");
+    }
+}
+
+#[test]
+fn work_links_do_not_label_a_pending_review_as_an_issue() {
+    let f = Fixture::new();
+    f.db().execute("DELETE FROM project_members", []).unwrap();
+    let mut s = f.open();
+    automatic(&mut s, "a");
+    let uid = user(&mut s, "a", json!({"action":"list"}))["instance"].clone();
+    let task = write(&mut s, "a", goal())["id"].clone();
+    let claim = internal(&mut s, W::Next);
+    complete(
+        &mut s,
+        &claim,
+        json!({"action":"submit","evidence":"Reviewed"}),
+    );
+    let progress = answer(
+        &mut s,
+        json!({"topic":"progress","project":"a","instance":uid}),
+    );
+    assert_eq!(progress["lines"][0]["attention"], 0);
+    assert_eq!(progress["lines"][0]["decisions"], 1);
+    let links: Vec<_> = progress["links"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|v| v["order_id"] == task)
+        .collect();
+    assert_eq!(links.len(), 1);
+    assert_eq!(links[0]["relation"], "decision");
+}
