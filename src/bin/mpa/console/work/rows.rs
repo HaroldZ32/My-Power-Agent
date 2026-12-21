@@ -428,6 +428,11 @@ impl Panel {
                             order(s, &item["id"]),
                         ),
                         "run" => {
+                            let state = match text(&item["state"]) {
+                                "wait" => label("waiting"),
+                                "unknown" => tr("Unknown", "未知"),
+                                value => label(value),
+                            };
                             let model = |key: &str| {
                                 item[key].as_str().unwrap_or(tr("Unverified", "未核实"))
                             };
@@ -436,7 +441,7 @@ impl Panel {
                                 text(&item["owner"]),
                                 time(&item["started_ms"]),
                                 time(&item["ended_ms"]),
-                                label(text(&item["state"])),
+                                state,
                                 text(&item["harness"]),
                                 tr("Requested", "请求"),
                                 model("requested"),
@@ -447,12 +452,7 @@ impl Panel {
                                 model("reported"),
                                 model("reported_effort")
                             );
-                            (
-                                time(&item["started_ms"]),
-                                label(text(&item["state"])).into(),
-                                info,
-                                Value::Null,
-                            )
+                            (time(&item["started_ms"]), state.into(), info, Value::Null)
                         }
                         _ => {
                             let target = if kind == "event" {
@@ -624,6 +624,20 @@ fn detail(list: &mut Vec<Entry>, s: &Value, app: &App) {
             label("dependency"),
             order(s, dep),
         );
+    }
+    if s["historical"] == true {
+        if o["parent"].is_string() {
+            add(
+                "parent",
+                text(&o["parent"]).into(),
+                tr("Parent goal", "上级目标"),
+                order(s, &o["parent"]),
+            );
+        }
+        let mut q = request("runs", s);
+        q["order_id"] = id.clone();
+        add("runs", label("runs").into(), text(id), q);
+        return;
     }
     for meeting in items(&o["meetings"]) {
         add(

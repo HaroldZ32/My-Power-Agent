@@ -184,6 +184,29 @@ fn overview_linked_actions_require_a_focused_review_and_explicit_confirmation() 
 }
 
 #[test]
+fn aborted_project_shows_history_without_live_actions() {
+    let mut state = app();
+    state.work = panel("order");
+    state.work.snapshot["historical"] = json!(true);
+    state.work.snapshot["order"] = json!({"id":"closed","outcome":"Closed work","evidence":"Evidence",
+        "parent":"goal","dependencies":["older"],"staffing":["need"],"meetings":["meeting"]});
+    state.reset();
+    let entries = state.work.entries(&state);
+    assert!(entries[0].row.detail.contains("Evidence"));
+    assert!(entries
+        .iter()
+        .any(|e| e.target["view"] == "runs" && e.target["order_id"] == "closed"));
+    assert!(entries.iter().any(|e| e.target["order_id"] == "older"));
+    assert!(entries
+        .iter()
+        .all(|e| e.target.is_null() || matches!(text(&e.target["view"]), "order" | "runs")));
+    for c in "xbtodg/".chars() {
+        assert!(key(&mut state, Char(c)).is_none());
+        assert!(!state.work_editing());
+    }
+}
+
+#[test]
 fn overview_long_evidence_is_rendered_once_even_with_many_dependencies() {
     let mut app = app();
     app.work = panel("order");
@@ -217,4 +240,28 @@ fn overview_next_page_action_never_counts_as_an_extra_task() {
     app.work = panel("orders");
     app.reset();
     assert_eq!(app.work_count().as_deref(), Some("0"));
+}
+
+#[test]
+fn every_detail_line_can_be_read_in_a_two_row_viewport() {
+    let mut app = app();
+    let lines: Vec<_> = (0..17).map(|n| format!("detail-{n:02}")).collect();
+    app.rows[app.selected].detail = lines.join("\n");
+    let mut term = Terminal::new(TestBackend::new(32, 12)).unwrap();
+    for direction in [PageDown, KeyCode::PageUp] {
+        let mut seen = std::collections::BTreeSet::new();
+        for _ in 0..=lines.len() + 2 {
+            term.draw(|f| app.draw(f)).unwrap();
+            let screen = term
+                .backend()
+                .buffer()
+                .content()
+                .iter()
+                .map(|c| c.symbol())
+                .collect::<String>();
+            seen.extend(lines.iter().filter(|s| screen.contains(s.as_str())));
+            key(&mut app, direction);
+        }
+        assert_eq!(seen.len(), lines.len(), "{direction:?} {seen:?}");
+    }
 }
