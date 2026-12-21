@@ -4,6 +4,7 @@ mod continuity;
 mod conversation;
 mod drafts;
 pub(crate) mod intent;
+pub mod proposal;
 mod service;
 mod staffing;
 use crate::control_plane::{ControlError, ControlPlaneHandle};
@@ -290,8 +291,10 @@ impl ControlPlaneHandle {
             // The store checks the closed view schema before reading any rows.
             return self.secretary_store(request).await;
         }
-        if request["action"] == "staffing" {
-            if request["step"] == "apply" && request["plan"]["kind"] == "person" {
+        if request["action"] == "staffing" || request["action"] == "draft" {
+            if request["step"] == "apply"
+                && (request["plan"]["kind"] == "person" || request["action"] == "draft")
+            {
                 // Finish installing the credential even if the response channel is gone.
                 let handle = self.clone();
                 return tokio::spawn(async move { handle.staffing_request(request).await })

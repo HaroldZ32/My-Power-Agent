@@ -1726,3 +1726,28 @@ fn staffing_authority_and_its_audit_are_one_writer_upgrade() {
         .unwrap();
     assert!(!f.run("storage-migrate").status.success());
 }
+
+#[test]
+fn local_proposals_and_replay_ledger_upgrade_together() {
+    let f = Fixture::new();
+    f.report("storage-migrate");
+    let db = Connection::open(&f.mailbox).unwrap();
+    previous_writer(&db, 35);
+    db.execute_batch("CREATE TRIGGER stop BEFORE UPDATE OF min_writer ON mpa_format WHEN new.min_writer=36 BEGIN SELECT RAISE(ABORT,'stop'); END;").unwrap();
+    drop(db);
+    assert!(!f.run("storage-migrate").status.success());
+    let db = Connection::open(&f.mailbox).unwrap();
+    for table in ["secretary_drafts", "secretary_draft_receipts"] {
+        assert!(db.prepare(&format!("SELECT * FROM {table}")).is_err());
+    }
+    db.execute("DROP TRIGGER stop", []).unwrap();
+    drop(db);
+    let report = f.report("storage-migrate");
+    assert_eq!(report, f.report("storage-migrate"));
+    assert_eq!(report["databases"][0]["min_writer"], CURRENT_WRITER);
+    Connection::open(&f.mailbox)
+        .unwrap()
+        .execute("DROP TABLE secretary_draft_receipts", [])
+        .unwrap();
+    assert!(!f.run("storage-migrate").status.success());
+}

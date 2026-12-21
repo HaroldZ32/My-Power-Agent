@@ -12,6 +12,7 @@ pub(super) struct Composer {
     pub menu: Option<Search>,
     pub locating: bool,
     pub disconnected: bool,
+    pub pending_proposal: Option<Value>,
 }
 
 #[derive(Default)]
@@ -115,6 +116,8 @@ impl App {
         if next == previous {
             return;
         }
+        self.nav.reset_conversation();
+        self.composer.pending_proposal = None;
         let mut current = self.composer.saved.remove(&next).unwrap_or_default();
         let mut leaving = std::mem::take(&mut self.composer.draft);
         if std::mem::take(&mut self.composer.locating)
@@ -305,6 +308,7 @@ impl App {
             {
                 draft.editor.multiline("\n")
             }
+            Char('y') if ctrl => return self.review_proposal(),
             Char('k') if ctrl => self.search(false),
             Char('p') if ctrl => self.choose_project(),
             Char('r') if ctrl => return Some((Op::Refresh, String::new())),
@@ -352,6 +356,8 @@ impl App {
                     let mut projects = (0..self.projects.len()).map(Op::Open).collect::<Vec<_>>();
                     projects.push(Op::Add);
                     self.dialog = Some(Dialog::Pick(projects, 0));
+                } else if action == Action::Write && self.proposal_route(&value) {
+                    return self.start_proposal(value);
                 } else if action == Action::Write
                     && (staffing::leader_hint(&value).is_some() || staffing::recommend_hint(&value))
                 {
@@ -446,6 +452,28 @@ mod tests {
 
     fn press(app: &mut App, code: KeyCode) {
         assert!(app.key(KeyEvent::new(code, KeyModifiers::NONE)).is_none());
+    }
+
+    #[test]
+    fn staffing_utterances_never_fall_through_to_a_work_order_or_model_chat() {
+        for raw in [
+            "看看谁有空，给我安排一个负责人和两名工程成员。",
+            "看看谁有空，给我安排一个负责人和一名工程成员。",
+            "先把用 Codex 的 3 个 Agent 加上，模型用 X",
+            "先看看谁能接，不要加人。",
+        ] {
+            let mut app = app();
+            app.data["cards_supported"] = json!(true);
+            app.room.status["capabilities"] = json!([
+                "secretary.staffing.v1",
+                "staffing.recommend.v1",
+                "secretary.drafts.v1"
+            ]);
+            app.paste(raw);
+            let (op, _) = app.key(KeyEvent::from(Enter)).expect(raw);
+            assert!(!matches!(op, Op::Preview | Op::Talk(_)), "{raw}");
+            assert_eq!(app.composer.draft.editor.text, raw);
+        }
     }
 
     #[test]

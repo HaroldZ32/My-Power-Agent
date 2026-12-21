@@ -31,6 +31,10 @@ struct Page {
 }
 
 impl Navigation {
+    pub(super) fn reset_conversation(&mut self) {
+        self.positions[0] = Position::default();
+    }
+
     pub(super) fn drop_project(&mut self, instance: &Value) {
         self.back.retain(|p| {
             p.work
