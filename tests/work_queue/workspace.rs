@@ -276,6 +276,105 @@ fn legacy_child() -> (Fixture, Store, Value) {
 }
 
 #[test]
+fn legacy_owner_overview_excludes_a_reused_number_from_person_links_and_team_work() {
+    let (f, mut s, child) = legacy_child();
+    let uid = user(&mut s, "a", json!({"action":"list"}))["instance"].clone();
+    let view = |s: &mut Store, mut req: Value| {
+        req["project"] = json!("a");
+        req["instance"] = uid.clone();
+        crate::overview::overview(s, req)
+    };
+    let detail = json!({"view":"order","order_id":child["order_id"]});
+    let runs = json!({"view":"runs","order_id":child["order_id"]});
+    let original = view(&mut s, detail.clone());
+    assert_eq!(original["order"]["person"]["agent_id"], "2");
+    f.db().execute(
+        "UPDATE person_profiles SET identity='replacement',display_name='Successor' WHERE agent='2'",
+        [],
+    ).unwrap();
+    let card = &view(&mut s, detail)["order"];
+    assert_eq!(card["owner"], "2");
+    assert!(card["person"].is_null() && card["display_name"].is_null());
+    assert_eq!(card["owner_verified"], false);
+    assert_eq!(original["order"]["owner_verified"], true);
+    let attempt = &view(&mut s, runs)["items"][0];
+    assert_eq!(attempt["id"], child["run"]);
+    assert_eq!(attempt["owner"], "2");
+    assert_eq!(attempt["owner_verified"], false);
+    let team = view(&mut s, json!({"view":"team"}));
+    let replacement = team["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["agent_id"] == "2")
+        .unwrap();
+    assert_eq!(replacement["work"], 0);
+    assert!(replacement["current"].is_null());
+    for query in [
+        json!({"view":"orders","owner":"2","identity":"replacement"}),
+        json!({"view":"orders","query":"Successor"}),
+        json!({"view":"team","goal":card["parent"],"query":"Successor"}),
+    ] {
+        assert_eq!(view(&mut s, query)["items"], json!([]));
+    }
+}
+
+#[test]
+fn legacy_owner_overview_requires_a_claim_for_children_and_runs_but_not_live_leadership() {
+    let (f, mut s, child) = legacy_child();
+    let uid = user(&mut s, "a", json!({"action":"list"}))["instance"].clone();
+    let order = |s: &mut Store, id: &Value| {
+        crate::overview::overview(
+            s,
+            json!({"view":"order","order_id":id,"project":"a","instance":uid}),
+        )["order"]
+            .clone()
+    };
+    let runs = json!({"view":"runs","order_id":child["order_id"],"project":"a","instance":uid});
+    let first = crate::overview::overview(&mut s, runs.clone());
+    f.db()
+        .execute(
+            "UPDATE run_environments SET claim=json_remove(claim,'$.owner_identity')",
+            [],
+        )
+        .unwrap();
+    let card = order(&mut s, &child["order_id"]);
+    assert!(card["person"].is_null());
+    assert_eq!(card["owner_verified"], false);
+    let root = order(&mut s, &card["parent"]);
+    assert_eq!(root["owner_verified"], true);
+    assert_eq!(root["person"]["agent_id"], "1");
+    assert_eq!(first["items"][0]["owner_verified"], true);
+    let unverified = crate::overview::overview(&mut s, runs.clone());
+    assert_eq!(unverified["items"][0]["owner_verified"], false);
+    f.db()
+        .execute(
+            "UPDATE run_environments SET claim=json_set(claim,'$.instance','old')",
+            [],
+        )
+        .unwrap();
+    assert_eq!(crate::overview::overview(&mut s, runs)["items"], json!([]));
+}
+
+#[test]
+fn legacy_owner_overview_distinguishes_verified_closed_work_from_a_live_person_link() {
+    let (_f, mut s, child) = legacy_child();
+    complete(&mut s, &child, json!({"action":"submit","evidence":"done"}));
+    write(
+        &mut s,
+        "a",
+        json!({"action":"accept","id":child["order_id"],"note":"ok"}),
+    );
+    let uid = user(&mut s, "a", json!({"action":"list"}))["instance"].clone();
+    let order = crate::overview::overview(
+        &mut s,
+        json!({"view":"order","order_id":child["order_id"],"project":"a","instance":uid}),
+    );
+    assert!(order["order"]["person"].is_null());
+    assert_eq!(order["order"]["owner_verified"], true);
+}
+
+#[test]
 fn legacy_claim_counts_once_in_the_directory_and_workspace_without_backfilling_the_board() {
     let (f, mut s, child) = legacy_child();
     let mut request = target(&mut s, "2");
