@@ -221,6 +221,14 @@ impl App {
             lines.push(Line::from(visible(text(&goal["outcome"]))).fg(ACCENT));
             lines.extend(Text::from(visible(&detail)).lines);
         }
+        if let Some(card) = self.proposal_summary() {
+            lines.extend(
+                Text::from(visible(&card))
+                    .lines
+                    .into_iter()
+                    .map(|line| line.fg(ACCENT)),
+            );
+        }
         if !self.composer.live.is_empty() {
             lines.push(Line::from(tr("Secretary · generating", "秘书 · 生成中")).fg(ACCENT));
             lines.extend(Text::from(visible(&self.composer.live)).lines);

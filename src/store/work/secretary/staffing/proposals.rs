@@ -1,0 +1,353 @@
+//! One active local proposal per owner and project incarnation. The admin
+//! transport authenticates the human ("0"). Devices cannot invoke this API.
+//! An edit creates no seat, grant, identity or work order. Business changes
+//! and their draft receipts share the original staffing transaction.
+use super::*;
+use crate::secretary::proposal::{self, Intent, Turn};
+mod resolve;
+
+pub(in crate::store) fn initialize_proposals(db: &mut Connection) -> rusqlite::Result<()> {
+    if database::has_table(db, "secretary_drafts")? {
+        return Ok(());
+    }
+    let tx = db.transaction()?;
+    tx.execute_batch(
+        "CREATE TABLE secretary_drafts(
+        uid TEXT NOT NULL REFERENCES project_instances(uid) ON DELETE CASCADE,
+        owner TEXT NOT NULL,id TEXT NOT NULL,revision INTEGER NOT NULL,
+        body TEXT NOT NULL,updated_ms INTEGER NOT NULL,PRIMARY KEY(uid,owner));
+        CREATE TABLE secretary_draft_receipts(
+        uid TEXT NOT NULL REFERENCES project_instances(uid) ON DELETE CASCADE,
+        owner TEXT NOT NULL,request_id TEXT NOT NULL,digest TEXT NOT NULL,
+        body TEXT NOT NULL,created_ms INTEGER NOT NULL,PRIMARY KEY(uid,owner,request_id));",
+    )?;
+    tx.execute(
+        "UPDATE mpa_format SET min_writer=? WHERE slot=1 AND min_writer<?",
+        [database::PROPOSAL_WRITER; 2],
+    )?;
+    tx.commit()
+}
+
+fn load(tx: &Connection, uid: &str) -> Result<Value> {
+    tx.query_row(
+        "SELECT body FROM secretary_drafts WHERE uid=? AND owner='0'",
+        [uid],
+        |r| r.get(0),
+    )
+    .optional()?
+    .map(decode)
+    .transpose()
+    .map(Option::unwrap_or_default)
+}
+
+fn public(d: &Value) -> Value {
+    let mut reply = d.clone();
+    if let Some(o) = reply.as_object_mut() {
+        for key in ["undo", "operation", "binding", "frozen"] {
+            o.remove(key);
+        }
+    }
+    reply
+}
+
+fn save(tx: &Transaction<'_>, uid: &str, d: &Value, input: &Value) -> Result<Value> {
+    let reply = public(d);
+    tx.execute("INSERT INTO secretary_drafts VALUES(?1,'0',?2,?3,?4,?5)
+        ON CONFLICT(uid,owner) DO UPDATE SET id=excluded.id,revision=excluded.revision,body=excluded.body,updated_ms=excluded.updated_ms",
+        params![uid,field(d,"draft_id")?,d["revision"].as_i64(),d.to_string(),now_ms()])?;
+    tx.execute(
+        "INSERT INTO secretary_draft_receipts VALUES(?,'0',?,?,?,?)",
+        params![
+            uid,
+            field(input, "request_id")?,
+            sha256_hex(&input.to_string()),
+            reply.to_string(),
+            now_ms()
+        ],
+    )?;
+    Ok(reply)
+}
+
+fn snapshot(d: &Value) -> Value {
+    json!({"intent":d["intent"],"binding":d["binding"],"frozen":d["frozen"],"original":d["original"]})
+}
+
+fn active(d: &Value) -> bool {
+    d.is_object() && d["status"] != "cancelled" && d["status"] != "done"
+}
+
+fn merge(d: &mut Value, mut next: Intent) -> Result<()> {
+    if next.count.is_some_and(|n| n > 16) {
+        return invalid("invalid_member_count");
+    }
+    let mut current: Intent = serde_json::from_value(d["intent"].clone()).unwrap_or_default();
+    if next.create && !current.create || next.name.is_some() && next.name != current.name {
+        if d["created"].is_object() {
+            return conflict("identity_already_created");
+        }
+        d["binding"] = Value::Null;
+        current.name = None;
+    }
+    if next.count.is_some() && next.count != current.count {
+        d["binding"] = Value::Null;
+    }
+    if next.harness.is_some() && next.harness != current.harness {
+        current.source = None;
+        d["frozen"] = Value::Null;
+    }
+    if next.source.is_some() || next.model.is_some() {
+        d["frozen"] = Value::Null;
+    }
+    current.count = next.count.or(current.count);
+    current.create |= next.create;
+    current.leader |= next.leader;
+    current.change |= next.change;
+    current.all_members |= next.all_members;
+    current.name = next.name.take().or(current.name);
+    current.model = next.model.or(current.model);
+    current.harness = next.harness.or(current.harness);
+    current.source = next.source.or(current.source);
+    current.effort = next.effort.or(current.effort);
+    d["intent"] = json!(current);
+    Ok(())
+}
+
+fn advance_edit(d: &mut Value, turn: Turn) -> Result<()> {
+    let mut history = rows(&d["undo"]).to_vec();
+    if turn == Turn::Undo {
+        let old = history
+            .pop()
+            .ok_or_else(|| Error::Conflict("no_previous_edit".into()))?;
+        for k in ["intent", "binding", "frozen", "original"] {
+            d[k] = old[k].clone();
+        }
+    } else {
+        if d["intent"].is_object() && turn != Turn::Refresh {
+            history.push(snapshot(d));
+            if history.len() > 16 {
+                history.remove(0);
+            }
+        }
+        match turn {
+            Turn::Edit(next) => merge(d, next)?,
+            Turn::Pick(index) => {
+                let choice = index
+                    .checked_sub(1)
+                    .and_then(|i| rows(&d["choices"]).get(i))
+                    .ok_or_else(|| Error::Conflict("choose_current_candidate".into()))?
+                    .clone();
+                if choice["identity"].is_string() {
+                    d["binding"] = json!([choice]);
+                    d["intent"]["name"] = Value::Null;
+                } else if choice["runtime"].is_object() {
+                    d["frozen"] = choice["runtime"].clone();
+                    d["intent"]["harness"] = choice["runtime"]["harness"].clone();
+                    d["intent"]["model"] = choice["runtime"]["model"].clone();
+                    d["intent"]["source"] = Value::Null;
+                } else {
+                    return invalid("invalid_draft_choice");
+                }
+            }
+            Turn::Refresh => {}
+            _ => return invalid("invalid_draft_edit"),
+        }
+    }
+    d["undo"] = json!(history);
+    Ok(())
+}
+
+fn invalidate(d: &mut Value) {
+    let body = d.as_object_mut().unwrap();
+    for key in [
+        "operation",
+        "preview",
+        "review_id",
+        "choices",
+        "reason",
+        "selected",
+        "runtime",
+        "may_start",
+        "changes",
+    ] {
+        body.remove(key);
+    }
+}
+
+fn apply(
+    tx: &Transaction<'_>,
+    service: &Service,
+    r: &Value,
+    uid: &str,
+    mut d: Value,
+) -> Result<ControlOutcome> {
+    let input = &r["input"];
+    if d["status"] != "review"
+        || !d["review_id"].is_string()
+        || d["review_id"] != input["review_id"]
+    {
+        return conflict("stale_secretary_review");
+    }
+    let mut req = r.clone();
+    let mut operation = d["operation"].clone();
+    operation["step"] = json!("apply");
+    // Internal step key is stable across both credential phases and is
+    // independent of any request ID used with the manual staffing form.
+    operation["request_id"] = json!(format!(
+        "draft-{}-{}",
+        field(&d, "draft_id")?,
+        d["revision"]
+    ));
+    req["input"] = operation.clone();
+    let mut out = if operation["action"] == "runtime" {
+        resolve::apply_runtime(tx, service, r, &d)?
+    } else {
+        super::handle(tx, service, &req)?
+    };
+    if out.value["issue"].is_object() {
+        return Ok(out);
+    }
+    let issued = r["phase"] == "issue";
+    let reply = if issued {
+        receipt(tx, uid, field(&operation, "request_id")?, Some(&operation))?
+            .ok_or_else(|| Error::Conflict("missing_person_receipt".into()))?
+    } else {
+        out.value.clone()
+    };
+    let mut steps = rows(&d["steps"]).to_vec();
+    steps.push(json!({"kind":reply["kind"],"request_id":operation["request_id"],"review_id":input["review_id"],
+        "agent":reply["agent"],"identity":reply["identity"],"added":reply["added"],"version":reply["version"]}));
+    invalidate(&mut d);
+    d["steps"] = json!(steps);
+    d["receipt"] = reply.clone();
+    d["undo"] = json!([]);
+    d["revision"] = json!(d["revision"].as_u64().unwrap() + 1);
+    if reply["kind"] == "person" {
+        d["created"] =
+            json!({"id":reply["agent"],"identity":reply["identity"],"name":reply["name"]});
+        d["status"] = json!("created");
+        d["binding"] = json!([d["created"]]);
+    } else {
+        d["status"] = json!("done");
+    }
+    let result = save(tx, uid, &d, input)?;
+    // The credential installer needs the raw AgentRecord internally. Its
+    // caller retrieves the sanitized receipt by replaying the original turn.
+    if !issued {
+        out.value = result;
+    }
+    Ok(out)
+}
+
+pub(super) fn handle(tx: &Transaction<'_>, service: &Service, r: &Value) -> Result<ControlOutcome> {
+    let input = &r["input"];
+    let step = field(input, "step")?;
+    let mut allowed = vec!["action", "project", "expected_instance", "step"];
+    match step {
+        "current" => {}
+        "receipt" => allowed.push("request_id"),
+        "edit" => allowed.extend(["request_id", "draft_id", "revision", "text"]),
+        "apply" => allowed.extend(["request_id", "draft_id", "revision", "review_id"]),
+        _ => return invalid("invalid_draft_step"),
+    }
+    fields(input, &allowed)?;
+    let project = field(input, "project")?;
+    let p = Store::query_project(tx, project)?
+        .ok_or_else(|| Error::NotFound("project_not_found".into()))?;
+    let uid = knowledge::uid(tx, project)?;
+    if input["expected_instance"] != uid {
+        return conflict("stale_project_instance");
+    }
+    let mut d = load(tx, &uid)?;
+    if step == "current" {
+        return Ok(ControlOutcome::plain(public(&d)));
+    }
+    let key = field(input, "request_id")?;
+    validate_request_id(key)?;
+    let cached:Option<(String,String)>=tx.query_row(
+        "SELECT digest,body FROM secretary_draft_receipts WHERE uid=? AND owner='0' AND request_id=?",
+        params![uid,key],|row|Ok((row.get(0)?,row.get(1)?))).optional()?;
+    if let Some((digest, reply)) = cached {
+        if step != "receipt" {
+            check_request_match(&digest, &sha256_hex(&input.to_string()))?;
+        }
+        return Ok(ControlOutcome::plain(decode(reply)?));
+    }
+    if step == "receipt" {
+        return not_found("draft_receipt_not_found");
+    }
+    let continuing = active(&d);
+    let scoped = continuing
+        || step == "apply"
+        || input.get("draft_id").is_some()
+        || input.get("revision").is_some();
+    if scoped
+        && (!continuing || input["draft_id"] != d["draft_id"] || input["revision"] != d["revision"])
+    {
+        return conflict("stale_draft_revision");
+    }
+    if step == "apply" {
+        if d["status"] != "review"
+            || input["review_id"] != d["review_id"]
+            || d["policy_version"] != service.version
+            || !p.members.is_empty()
+            || p.status != "active"
+        {
+            return conflict("stale_secretary_review");
+        }
+        let installed: Vec<_> = rows(&r["installed"])
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        let review = Review::load(tx, &p, &uid, service, &installed)?;
+        let board = Board::load(tx, &p)?;
+        let mut fresh = d.clone();
+        invalidate(&mut fresh);
+        review.prepare(&board, r, &mut fresh)?;
+        if fresh["review_id"] != d["review_id"] || fresh["preview"] != d["preview"] {
+            return conflict("stale_secretary_review");
+        }
+        return apply(tx, service, r, &uid, d);
+    }
+    let raw = field(input, "text")?.trim();
+    if raw.len() > 4096 || raw.is_empty() {
+        return invalid("invalid_utterance");
+    }
+    let turn = proposal::parse(raw, continuing);
+    if turn == Turn::Review {
+        return Ok(ControlOutcome::plain(public(&d)));
+    }
+    let installed: Vec<_> = rows(&r["installed"])
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    let review = Review::load(tx, &p, &uid, service, &installed)?;
+    let b = Board::load(tx, &p)?;
+    if matches!(turn, Turn::Progress | Turn::Inspect | Turn::Other) {
+        return Ok(ControlOutcome::plain(review.answer(&b, raw, turn)?));
+    }
+    if !continuing {
+        d = json!({"draft_id":mint_random_hex(16)?,"owner":"0","instance":uid,"project":project,
+            "revision":0,"original":raw,"steps":[]});
+    }
+    d["revision"] = json!(d["revision"].as_u64().unwrap() + 1);
+    d["last"] = json!(raw);
+    if turn == Turn::Cancel {
+        invalidate(&mut d);
+        d["status"] = json!("cancelled");
+    } else {
+        advance_edit(&mut d, turn)?;
+        invalidate(&mut d);
+        d["status"] = json!("choose");
+        d["version"] = json!(b.version);
+        d["policy_version"] = json!(service.version);
+        if p.status != "active" || !p.members.is_empty() {
+            d["reason"] = json!("staffing_requires_active_on_demand_project");
+        } else if let Err(e) = review.prepare(&b, r, &mut d) {
+            if matches!(e, Error::Storage(_)) {
+                return Err(e);
+            }
+            d["reason"] = json!(e.code());
+        }
+    }
+    Ok(ControlOutcome::plain(save(tx, &uid, &d, input)?))
+}

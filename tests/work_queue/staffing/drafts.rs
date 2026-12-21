@@ -112,3 +112,57 @@ fn draft_understands_counts_and_blocks_unmet_constraints_and_advisory_input() {
     assert!(staff(&mut s, forged).is_err());
     assert_eq!(staff(&mut s, q).unwrap()["team"], json!([]));
 }
+
+#[test]
+fn draft_existing_member_change_keeps_other_seats_and_rechecks_the_board() {
+    let (_f, mut s, q) = setup();
+    let req = approve(
+        &mut s,
+        &q,
+        json!({"kind":"team","leader":"1","add":[
+        {"agent":"1","harness":"codex"},{"agent":"2","harness":"pi","model":"old"}]}),
+        "start",
+    );
+    staff(&mut s, req).unwrap();
+    let version = internal(
+        &mut s,
+        W::Models {
+            request: json!({"action":"list"}),
+        },
+    )["version"]
+        .clone();
+    internal(
+        &mut s,
+        W::Models {
+            request: json!({"action":"create","profile_id":"new","name":"new","harness":"pi","model":"Y","version":version,"request_id":"next"}),
+        },
+    );
+    let before = user(&mut s, "demo", json!({"action":"list"}));
+    let draft = staff(
+        &mut s,
+        turn(&q, &Value::Null, "plan", "@2 的模型换 Y，账号照旧"),
+    )
+    .unwrap();
+    assert_eq!(draft["preview"]["kind"], "runtime", "{draft}");
+    assert_eq!(draft["preview"]["effects"][0]["new"]["model"], "Y");
+    assert_eq!(before, user(&mut s, "demo", json!({"action":"list"})));
+    let r = confirm(&q, &draft, "confirmed");
+    let reply = staff(&mut s, r.clone()).unwrap();
+    assert_eq!(staff(&mut s, r).unwrap(), reply);
+    let after = user(&mut s, "demo", json!({"action":"list"}));
+    assert_eq!(after["seats"]["2"]["model"], "Y");
+    assert_eq!(after["seats"]["1"], before["seats"]["1"]);
+    let d = staff(&mut s, turn(&q, &Value::Null, "add", "再加一个工程成员")).unwrap();
+    write(&mut s, "demo", json!({"action":"automatic","on":true}));
+    assert!(staff(&mut s, confirm(&q, &d, "late")).is_err());
+    let pending = staff(&mut s, turn(&q, &d, "recheck", "刷新")).unwrap();
+    assert_eq!(pending["may_start"], true);
+    assert_eq!(
+        staff(&mut s, turn(&q, &pending, "no", "取消")).unwrap()["status"],
+        "cancelled"
+    );
+    assert_eq!(
+        after["seats"],
+        user(&mut s, "demo", json!({"action":"list"}))["seats"]
+    );
+}

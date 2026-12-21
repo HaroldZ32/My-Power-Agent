@@ -13,6 +13,7 @@ pub(super) struct Composer {
     pub position: (usize, u16),
     pub locating: bool,
     pub disconnected: bool,
+    pub pending_proposal: Option<Value>,
 }
 
 #[derive(Default)]
@@ -117,6 +118,7 @@ impl App {
             return;
         }
         self.composer.position = (0, 0);
+        self.composer.pending_proposal = None;
         let mut current = self.composer.saved.remove(&next).unwrap_or_default();
         let mut leaving = std::mem::take(&mut self.composer.draft);
         if std::mem::take(&mut self.composer.locating)
@@ -295,6 +297,7 @@ impl App {
             {
                 draft.editor.multiline("\n")
             }
+            Char('y') if ctrl => return self.review_proposal(),
             Char('k') if ctrl => self.search(false),
             Char('p') if ctrl => self.choose_project(),
             Char('r') if ctrl => return Some((Op::Refresh, String::new())),
@@ -341,6 +344,8 @@ impl App {
                     let mut projects = (0..self.projects.len()).map(Op::Open).collect::<Vec<_>>();
                     projects.push(Op::Add);
                     self.dialog = Some(Dialog::Pick(projects, 0));
+                } else if action == Action::Write && self.proposal_route(&value) {
+                    return self.start_proposal(value);
                 } else if action == Action::Write
                     && (staffing::leader_hint(&value).is_some() || staffing::recommend_hint(&value))
                 {
