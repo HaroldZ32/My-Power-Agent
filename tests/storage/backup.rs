@@ -78,7 +78,8 @@ fn upgrade_backup_preserves_only_counts_known_to_the_source_mailbox() {
         ] {
             assert!(expected.contains_key(name));
             if writer < since {
-                expected.remove(name);
+                let projected = expected.remove(name).unwrap();
+                assert_eq!(saved["source"]["migration_counts"][name], projected);
                 assert!(
                     saved["source"]["counts"].get(name).is_none(),
                     "writer {writer} cannot restore {name}"
@@ -86,6 +87,9 @@ fn upgrade_backup_preserves_only_counts_known_to_the_source_mailbox() {
             }
         }
         assert_eq!(saved["source"]["counts"], Value::Object(expected));
+        if writer == CURRENT_WRITER {
+            assert!(saved["source"].get("migration_counts").is_none());
+        }
     }
 }
 
