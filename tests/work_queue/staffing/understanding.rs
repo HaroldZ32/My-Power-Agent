@@ -280,6 +280,21 @@ fn local_headcounts_respect_exact_names_and_keep_unnamed_recommendations() {
         ("请加两名成员，林晓，黄明。", Some(["10", "11"])),
         ("请加两名成员，林晓，未知。", None),
         ("请加两名成员，用 Codex。", Some(["2", "3"])),
+        ("请加两名成员，用 Codex，账号照旧。", Some(["2", "3"])),
+        ("请加两名成员，来源照旧，用 Codex。", Some(["2", "3"])),
+        (
+            "请加两名成员，用 Codex，模型 X，账号照旧。",
+            Some(["2", "3"]),
+        ),
+        ("请加两名成员，林晓，来源照旧，用 Codex。", None),
+        (
+            "请加两名成员，林晓，黄明，用 Codex，账号照旧。",
+            Some(["10", "11"]),
+        ),
+        (
+            "Please add two engineers, use Codex, keep the leader.",
+            Some(["2", "3"]),
+        ),
         (
             "负责人照旧，给工程加两名成员，用 Codex，模型 X。",
             Some(["2", "3"]),
@@ -319,7 +334,7 @@ fn local_headcounts_respect_exact_names_and_keep_unnamed_recommendations() {
         if let Some(ids) = expected {
             assert_eq!(draft["status"], "review", "{phrase} {draft}");
             assert_eq!(draft["preview"]["added"], json!(ids), "{phrase}");
-            if phrase.contains("use Codex") {
+            if phrase.contains("use Codex") || phrase.contains("用 Codex") {
                 assert_eq!(draft["intent"]["harness"], "codex", "{phrase}");
             }
             assert_eq!(draft["preview"]["leader"], "1");
