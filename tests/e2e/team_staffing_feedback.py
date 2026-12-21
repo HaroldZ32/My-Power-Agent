@@ -2,7 +2,7 @@
 from pathlib import Path
 import tempfile
 
-from roadmap_lab import Lab
+from roadmap_lab import Lab, nonce
 from terminal_lab import Terminal
 
 
@@ -72,6 +72,31 @@ def check_receipt(lab, external):
     print(f"{lang} /staff · v3 → v4 only after Y, external={external}, membership clearly shown")
 
 
+def check_paging(lab):
+    before = lab.board("studio")
+    with Terminal(lab).open("en", 32, 12) as tty:
+        tty.type("/staff")
+        tty.keys("Enter")
+        page = tty.wait("Project team")
+        assert "Lily" not in page
+        for key in ("PgUp/PgDn", "Enter Review", "Esc Back"):
+            assert key in page, page
+        tty.keys("PageDown", "PageDown")
+        tty.wait("Lily")
+        tty.keys("Home")
+        tty.wait("Ready for a goal")
+        tty.keys("m")
+        tty.wait("Choose a model")
+        tty.keys("Enter")
+        tty.wait("+ Member @8914")
+        tty.keys("Enter")
+        assert "Esc Back" in tty.wait("Y Apply")
+        tty.keys("Escape")
+        tty.wait("Project team")
+        assert lab.board("studio") == before
+    print("32×12 /staff · discover PgDn, find Lily, review and cancel without a write")
+
+
 def exercise(external):
     with tempfile.TemporaryDirectory(prefix="mpa-t-") as home:
         lab = Lab(Path(home))
@@ -80,12 +105,16 @@ def exercise(external):
             lab.new_project("studio")
             for agent in ("8911", "8912", "8913", "8914"):
                 lab.spawn(agent)
+            rename = lab.api("people", action="preview_rename", id="8913", display_name="Lily")["apply"]
+            lab.api("people", request_id=nonce(), **rename)
             for agent in ("8911", "8912"):
                 lab.write("studio", action="join", agent=agent, harness="pi")
             lab.write("studio", action="leader", agent="8911")
             if not external:
                 check_work(lab)
             check_receipt(lab, external)
+            if not external:
+                check_paging(lab)
 
 
 if __name__ == "__main__":
