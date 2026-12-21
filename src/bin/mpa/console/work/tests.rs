@@ -94,8 +94,10 @@ fn overview_search_is_editable_at_all_widths_and_never_becomes_a_command() {
             .iter()
             .map(|cell| cell.symbol())
             .collect::<String>();
-        assert!(output.contains("任务中文"), "{output}");
-        assert!(term.get_cursor_position().is_ok());
+        // TestBackend leaves a continuation cell after each wide glyph.
+        assert!(output.replace(' ', "").contains("任务中文?"), "{output}");
+        let cursor = term.get_cursor_position().unwrap();
+        assert_eq!((cursor.x, cursor.y), (12, h - 2));
     }
     let (op, v) = key(&mut app, Enter).unwrap();
     assert!(op == Op::Work);
@@ -179,4 +181,26 @@ fn overview_linked_actions_require_a_focused_review_and_explicit_confirmation() 
         app.begin(op);
         assert!(matches!(key(&mut app, Char('Y')), Some((chosen,_)) if chosen == op));
     }
+}
+
+#[test]
+fn overview_long_evidence_is_rendered_once_even_with_many_dependencies() {
+    let mut app = app();
+    app.work = panel("order");
+    let evidence = "recorded proof ".repeat(2048);
+    let upstream = (0..256).map(|n| format!("WO-{n}")).collect::<Vec<_>>();
+    app.work.snapshot["order"] = json!({"id":"WO-300","phase":"queued","outcome":"one task","dependencies":upstream,"evidence":evidence});
+    app.reset();
+    assert_eq!(
+        app.rows.iter().filter(|r| r.id.starts_with("dep:")).count(),
+        256
+    );
+    assert_eq!(
+        app.rows
+            .iter()
+            .filter(|r| r.detail.contains(&evidence))
+            .count(),
+        1
+    );
+    assert!(app.rows[0].detail.contains(&evidence));
 }

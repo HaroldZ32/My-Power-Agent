@@ -1,5 +1,6 @@
 """D3, E1–E4. Local daemon, tmux, disposable identities and no model calls."""
 from pathlib import Path
+import argparse
 import json
 import tempfile
 import time
@@ -171,6 +172,28 @@ def exercise(lab):
                 print("Live invalidation, disconnect, refresh with filter preserved")
 
 
+def earlier_daemon(lab, bins):
+    lab.env.update(TERM="xterm-256color", MPA_HOST_MODE="off")
+    with lab.serve(bins=bins):
+        assert "work.overview.v1" not in lab.api("secretary", action="status")["capabilities"]
+        tty = Terminal(lab)
+        with tty.open("en", 106, 30):
+            tty.paste("legacy local draft?")
+            tty.keys("Tab")
+            tty.wait("Work overview unavailable")
+            tty.keys("Escape")
+            tty.wait("legacy local draft?")
+        with tty.open("en", 106, 30, legacy=True):
+            tty.wait("Workspace")
+        print("Earlier daemon · Work unavailable, original draft and --legacy intact")
+
+
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--legacy-bin-dir", type=Path)
+    legacy = parser.parse_args().legacy_bin_dir
+    if legacy:
+        with tempfile.TemporaryDirectory(prefix="mpa-work-old-") as tmp:
+            earlier_daemon(Lab(Path(tmp)), legacy.resolve())
     with tempfile.TemporaryDirectory(prefix="mpa-work-") as tmp:
         exercise(Lab(Path(tmp)))
