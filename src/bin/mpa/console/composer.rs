@@ -432,6 +432,28 @@ mod tests {
     }
 
     #[test]
+    fn staffing_utterances_never_fall_through_to_a_work_order_or_model_chat() {
+        for raw in [
+            "看看谁有空，给我安排一个负责人和两名工程成员。",
+            "看看谁有空，给我安排一个负责人和一名工程成员。",
+            "先把用 Codex 的 3 个 Agent 加上，模型用 X",
+            "先看看谁能接，不要加人。",
+        ] {
+            let mut app = app();
+            app.data["cards_supported"] = json!(true);
+            app.room.status["capabilities"] = json!([
+                "secretary.staffing.v1",
+                "staffing.recommend.v1",
+                "secretary.drafts.v1"
+            ]);
+            app.paste(raw);
+            let (op, _) = app.key(KeyEvent::from(Enter)).expect(raw);
+            assert!(!matches!(op, Op::Preview | Op::Talk(_)), "{raw}");
+            assert_eq!(app.composer.draft.editor.text, raw);
+        }
+    }
+
+    #[test]
     fn reviewed_write_goes_to_the_server_and_display_names_are_from_the_board() {
         let mut app = app();
         app.data["cards_supported"] = json!(true);
