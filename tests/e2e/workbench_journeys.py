@@ -2,9 +2,12 @@
 from contextlib import ExitStack
 import json
 from pathlib import Path
+import shutil
 import tempfile
+import threading
 
-from roadmap_lab import Lab, MODELS
+from harness_profiles import check_effort, endpoint, login
+from roadmap_lab import Lab, MODELS, nonce
 from terminal_lab import Terminal
 
 
@@ -30,7 +33,7 @@ def primary(lab, stack):
                 if d.get("status") == "choose":
                     raise AssertionError((kind, d.get("reason")))
                 return d.get("status") == "review" and d["preview"]["kind"] == kind
-            return lab.until(draft, matches)
+            return lab.until(draft, matches, timeout=30)
 
         with Terminal(lab).open("zh", 104, 32) as tty:
             tty.paste("给这个工程加个用 Codex 的工程成员，模型用 gpt-5.5，effort 选 high。")
@@ -86,7 +89,129 @@ def primary(lab, stack):
               "resume identity, no order, grant or inference")
 
 
+def appointment(lab, stack):
+    actor = "8592"
+    lab.env.update(TERM="xterm-256color", MPA_PI_BIN=shutil.which("pi"))
+    for i, key in enumerate(("studio", "remote")):
+        api = lab.apis[key] = stack.enter_context(endpoint("pi", i))
+        api.owner, api.barrier = actor, threading.Barrier(1)
+        api.level, api.selection, api.wire = "high", "fixture/bench", []
+        folder = lab.home / ("private-" + key)
+        login(folder, api)
+        spec = folder / "models.json"
+        config = json.loads(spec.read_text())
+        choices = config["providers"]["fixture"]["models"]
+        choices.append(dict(choices[0], id="alternative", name="Alternative"))
+        spec.write_text(json.dumps(config))
+        lab.refs[key] = lab.import_login(key)
+    with lab.serve():
+        lab.new_project("a")
+        lab.spawn("8591")
+        lab.spawn(actor)
+        lab.write(action="join", agent="8591", harness="pi")
+        lab.write(action="leader", agent="8591")
+        for name, key, level in [("office", "studio", "high"), ("quiet", "studio", "low"),
+                                 ("outside", "remote", "low")]:
+            lab.api("models", action="create", profile_id=name, name=name,
+                    harness="pi", model="fixture/bench", source_ref=lab.refs[key], effort=level,
+                    version=lab.api("models", action="list")["version"], request_id=nonce())
+        # The staffing picker returns a staged selection to the team form.
+        with Terminal(lab).open("en", 110, 32) as tty:
+            tty.type("/staff")
+            tty.keys("Enter")
+            tty.wait("Project team")
+            tty.keys("/")
+            tty.paste(actor)
+            tty.keys("Enter", "m")
+            tty.wait("Choose a model")
+            tty.keys("d")
+            tty.wait("Choose harness")
+            tty.paste("pi")
+            tty.keys("Enter")
+            tty.wait("Choose login")
+            tty.paste("studio")
+            tty.keys("Enter")
+            tty.wait("fixture/bench")
+            tty.paste("bench")
+            tty.keys("Enter")
+            tty.wait("Effort")
+            tty.paste("high")
+            tty.keys("Enter")
+            tty.wait("Member @")
+            tty.keys("Enter")
+            assert "high" in tty.wait("Y Apply")
+            assert actor not in lab.board()["seats"]
+            tty.keys("Y")
+            tty.wait("Receipt")
+        target = lab.board()["seats"][actor]
+        assert target["profile_id"] == "office" and target["effort"] == "high"
+        lab.new_project("b")
+        lab.write("b", action="join", agent=actor, harness="pi", profile_id="outside", revision=1)
+        lab.write("b", action="leader", agent=actor)
+        other = lab.board("b")
+        # Select the same appointment from the global directory.
+        with Terminal(lab).open("en", 112, 32) as tty:
+            tty.keys("Tab", "Tab")
+            tty.wait("Directory")
+            tty.keys("/")
+            tty.wait("Search")
+            tty.paste("#" + actor)
+            tty.keys("Enter")
+            tty.wait("Seat" + actor)
+            tty.keys("Enter")
+            tty.wait("Overview")
+            tty.keys("5")
+            tty.wait("Configuration")
+            tty.keys("Home", "Enter")
+            tty.wait("Change effort")
+            tty.paste("Change effort")
+            tty.keys("Enter")
+            tty.wait("Effort")
+            tty.paste("low")
+            tty.keys("Enter")
+            review = tty.wait("Review changes")
+            assert "low" in review and "high" in review
+            tty.keys("Y")
+            tty.wait("Applied batch")
+        assert lab.board()["seats"][actor]["profile_id"] == "quiet"
+        assert lab.board("b") == other
+
+        def review(text, confirm):
+            scope = dict(action="draft", project="a", expected_instance=lab.board()["instance"])
+            d = lab.api("secretary", **scope, step="edit", request_id=nonce(), text=text)
+            assert d["status"] == "review", d.get("reason")
+            choice = d["preview"]["effects"][0]
+            step = dict(step="apply", review_id=d["review_id"]) if confirm else dict(step="edit", text="取消")
+            lab.api("secretary", **scope, **step, request_id=nonce(), draft_id=d["draft_id"], revision=d["revision"])
+            return choice
+
+        effect = review("@8592 的强度改为 high，账号照旧", True)
+        assert effect["new"] == target and lab.board()["seats"][actor] == target
+        lab.batch([dict(agent=actor, harness="codex", model="gpt-5.5", effort="low")])
+        effect = review("@8592 切换 Harness 到 Pi", True)
+        assert effect["new"] == target and effect["source"] == "preference"
+        assert review("@8592 的强度改为 low", False)["old"] == target
+        assert lab.board("b") == other and lab.board()["seats"][actor] == target
+        assert len(lab.api("models", action="list")["profiles"]) == 3
+        assert all(a.calls == 0 for a in lab.apis.values())
+        lab.write(action="leader", agent=actor)
+        lab.write(action="create", outcome="fixture-0", scope="documentation",
+                  acceptance="Report the authenticated ID")
+        lab.write(action="automatic", on=True)
+        order = lab.until(lambda: lab.board()["orders"][0], lambda o: o["state"] in ("SUBMITTED", "FAILED"))
+        lab.write(action="automatic", on=False)
+        assert order["state"] == "SUBMITTED" and lab.apis["studio"].checked == 1
+        evidence = lab.work(action="run.history", run=order["delivery_run"])["items"][0]
+        assert evidence["claim"]["source_ref"] == target["source_ref"]
+        check_effort(lab.apis["studio"], evidence)
+        assert lab.apis["remote"].calls == 0 and lab.board("b") == other
+        print("H2 · same binding across staffing, people and secretary, role isolation, preference and whoami")
+
+
 if __name__ == "__main__":
     with ExitStack() as stack:
         home = stack.enter_context(tempfile.TemporaryDirectory(prefix="mpa-journey-"))
         primary(Lab(Path(home)), stack)
+    with ExitStack() as stack:
+        home = stack.enter_context(tempfile.TemporaryDirectory(prefix="mpa-journey-"))
+        appointment(Lab(Path(home)), stack)
