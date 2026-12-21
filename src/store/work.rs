@@ -558,6 +558,18 @@ impl Board {
         }
         Ok(view)
     }
+
+    // Proposals can leave the admin console and secretary replies are saved
+    // for replay. Neither should carry a live owner check or private meetings.
+    fn shared_view(&self, db: &Connection, p: &ProjectRecord) -> Result<Value> {
+        let mut view = self.user_view(db, p)?;
+        for order in view["orders"].as_array_mut().unwrap() {
+            order.as_object_mut().unwrap().remove("owner_verified");
+        }
+        meetings::hide(view.as_object_mut().unwrap());
+        Ok(view)
+    }
+
     pub(super) fn view(&self, p: &ProjectRecord, actor: &str) -> Value {
         let all = actor == "0" || self.leader(actor);
         let orders: Vec<_> = self
@@ -566,7 +578,9 @@ impl Board {
             .filter(|o| all || o.owned_by(actor))
             .map(|o| {
                 let mut value = json!(o);
-                if actor != "0" && !o.owned_by(actor) {
+                if actor == "0" {
+                    value["owner_verified"] = json!(o.owner_verified);
+                } else if !o.owned_by(actor) {
                     value.as_object_mut().unwrap().remove("decisions");
                 }
                 let blockers = if matches!(o.state.as_str(), "ACCEPTED" | "CANCELLED" | "SUBMITTED")

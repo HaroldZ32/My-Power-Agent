@@ -165,21 +165,7 @@ fn reason(raw: &str) -> String {
 }
 
 fn owner(item: &Value) -> String {
-    let id = text(&item["owner"]).trim();
-    if id.is_empty() {
-        return tr("Unassigned", "未指派").into();
-    }
-    if item["owner_verified"] != true {
-        return format!(
-            "{} #{id} · {}",
-            tr("Historical ID", "历史编号"),
-            tr("Identity unverified", "身份未核实")
-        );
-    }
-    match text(&item["display_name"]) {
-        "" => format!("#{id}"),
-        name => format!("{name} #{id}"),
-    }
+    owner_caption(item, text(&item["display_name"]))
 }
 
 fn card(item: &Value) -> String {

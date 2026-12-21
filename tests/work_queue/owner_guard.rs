@@ -84,6 +84,22 @@ fn order_owner_captions_are_verified_per_order_for_the_admin_only() {
     );
     assert_eq!(inbox["board"]["orders"][0]["id"], child);
     assert!(!inbox["board"].to_string().contains("owner_verified"));
+    let report = internal(
+        &mut s,
+        delegation(
+            json!({"action":"send","project":"a","request_id":"owner-report","text":"进度"}),
+        ),
+    );
+    assert_eq!(report["board"]["orders"][0]["id"], child);
+    let saved: String = f
+        .db()
+        .query_row(
+            "SELECT body FROM secretary_requests WHERE request_id='owner-report'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(!saved.contains("owner_verified"));
     let leader = internal(&mut s, W::Next);
     assert_eq!(leader["owner"], "1");
     assert!(!leader["board"].to_string().contains("owner_verified"));

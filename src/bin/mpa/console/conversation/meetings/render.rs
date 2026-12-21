@@ -533,7 +533,8 @@ impl App {
                 .iter()
                 .find(|v| v["id"] == row.id)
             {
-                let status = crate::console::conversation::cards::progress(v);
+                let status =
+                    crate::console::conversation::cards::board_progress(&self.data["board"], v);
                 row.detail = format!("{status}\n\n{}", row.detail);
                 row.subtitle = status.lines().next().unwrap_or_default().into();
             }

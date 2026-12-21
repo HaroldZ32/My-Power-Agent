@@ -442,6 +442,28 @@ fn person(board: &Value, id: &str) -> String {
         .unwrap_or_else(|| format!("#{id}"))
 }
 
+fn owner_caption(order: &Value, name: &str) -> String {
+    let id = text(&order["owner"]).trim();
+    if id.is_empty() {
+        return tr("Unassigned", "未指派").into();
+    }
+    if order["owner_verified"] != true {
+        return format!(
+            "{} #{id} · {}",
+            tr("Historical ID", "历史编号"),
+            tr("Identity unverified", "身份未核实")
+        );
+    }
+    match name {
+        "" => format!("#{id}"),
+        name => format!("{name} #{id}"),
+    }
+}
+
+fn order_owner(board: &Value, order: &Value) -> String {
+    owner_caption(order, text(&board["display_names"][text(&order["owner"])]))
+}
+
 fn state_label(state: &str) -> &str {
     match state {
         "DRAFT" => tr("Draft", "草稿"),
@@ -524,7 +546,7 @@ fn show(name: &str, board: &Value, named: bool) {
         println!(
             "\n{id}  {state} · {}  {}  {}",
             state_label(state),
-            person(board, text(&order["owner"])),
+            order_owner(board, order),
             text(&order["outcome"])
         );
         details(order);

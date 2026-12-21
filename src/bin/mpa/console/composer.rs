@@ -320,7 +320,7 @@ impl App {
                         format!(
                             "{}\n{}",
                             text(&v["outcome"]),
-                            conversation::cards::progress(v)
+                            conversation::cards::board_progress(&self.data["board"], v)
                         )
                     })
                     .collect::<Vec<_>>();

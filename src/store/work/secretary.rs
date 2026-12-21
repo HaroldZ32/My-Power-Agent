@@ -377,8 +377,7 @@ impl Service {
                     .iter()
                     .filter(|o| !matches!(o.state.as_str(), "CANCELLED" | "ACCEPTED"))
                     .count();
-                let mut board = b.user_view(tx, &p)?;
-                meetings::hide(board.as_object_mut().unwrap());
+                let board = b.shared_view(tx, &p)?;
                 return Ok(
                     json!({"status":"done","project":project,"instance":uid,"board":board,
                     "summary":format!("{project} 共 {} 张工单，{active} 张尚未结束。",b.orders.len())}),

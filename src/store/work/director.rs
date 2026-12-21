@@ -53,10 +53,9 @@ fn entry(
 // Proposal replies are shared with paired devices, including when the
 // question came from the administrator.
 fn proposal_board(db: &Connection, p: &ProjectRecord, b: &Board) -> Result<Value> {
-    let mut board = b.user_view(db, p)?;
+    let mut board = b.shared_view(db, p)?;
     if let Some(map) = board.as_object_mut() {
         delivery::hide_from_board(map);
-        meetings::hide(map);
     }
     Ok(board)
 }
