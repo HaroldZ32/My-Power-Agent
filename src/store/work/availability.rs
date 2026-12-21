@@ -235,7 +235,8 @@ impl<'a> Evidence<'a> {
             "reported_effort":observation.map(|p|&p["effort"]),
             "effort_status":observation.map(|p|&p["effort_status"]).filter(|s| s.is_string()).cloned()
                 .unwrap_or_else(|| if seat.effort.is_some(){json!("unverified")}else{Value::Null}),
-            "profile_revision":profile.map(|b|b.revision)})
+            "profile_revision":profile.map(|b|b.revision),
+            "catalog_revision":profile.and_then(|b|self.latest.get(&b.profile_id))})
     }
 }
 
