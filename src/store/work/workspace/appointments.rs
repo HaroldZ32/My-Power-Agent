@@ -79,11 +79,12 @@ pub(super) fn load(
     let version = models::version(db)?;
     let mut resident = db.prepare(
         "SELECT m.project_name,m.agent_id,m.harness,m.model,m.sub_model,m.role,m.hired_ms,
-                r.runtime,o.body,a.lifecycle_status
+                r.runtime,o.body,a.lifecycle_status,sub.effort
          FROM project_members m JOIN agents a ON a.id=m.agent_id
          JOIN project_instances i ON m.project_name=i.project
          LEFT JOIN role_preferences r ON r.scope=i.uid AND r.owner=m.agent_id AND r.harness=m.harness
          LEFT JOIN role_observations o ON o.scope=i.uid AND o.owner=m.agent_id
+         LEFT JOIN resident_sub_preferences sub ON sub.scope=i.uid AND sub.owner=m.agent_id AND sub.harness=m.harness
          WHERE ?1 IS NULL OR i.uid=?1 ORDER BY m.agent_id")?;
     let mut rows = resident.query([&q.instance])?;
     let mut by_name: BTreeMap<_, _> = projects
@@ -124,7 +125,7 @@ pub(super) fn load(
             "agent_id":id,"person_id":id,"identity":person.identity,"status":p.status,
             "mode":"resident","role":role,"version":version,"appointment":row.get::<_,i64>(6)?.to_string(),
             "runtime":runtime(&json!(seat),&observation),"sub_model":row.get::<_,Option<String>>(4)?,
-            "lifecycle":row.get::<_,String>(9)?}));
+            "lifecycle":row.get::<_,String>(9)?,"sub_effort":row.get::<_,Option<String>>(10)?}));
     }
     let mut latest = BTreeMap::new();
     let mut st=db.prepare(
@@ -184,6 +185,46 @@ pub(super) fn load(
                 "project":"","instance":"","mode":"service","role":role,"status":if expired{"expired"}else{"active"},
                 "appointment":if role=="manager"{manager["epoch"].to_string()}else{person.identity.clone()},
                 "version":config["version"],"runtime":runtime(&config["seats"][role],&config["runtime_observations"][role])}));
+        }
+    }
+    add_groups(db, q, people)
+}
+
+// The group list follows the same project and person filters as the
+// appointment itself, including the original hire or on-demand seat key.
+fn add_groups(db: &Connection, q: &Query, people: &mut BTreeMap<String, Person>) -> Result<()> {
+    let mut st = db.prepare(
+        "SELECT m.uid,m.agent,m.identity,m.appointment,g.group_id,g.name,g.contact
+           FROM work_group_members m JOIN work_groups g USING(uid,group_id)
+          WHERE m.ended_ms IS NULL AND g.archived=0
+            AND (?1 IS NULL OR m.uid=?1) AND (?2 IS NULL OR m.agent=?2)
+          ORDER BY g.name,g.group_id",
+    )?;
+    let mut rows = st.query(params![q.instance, q.agent_id])?;
+    while let Some(row) = rows.next()? {
+        let id: String = row.get(1)?;
+        let Some(person) = people.get_mut(&id) else {
+            continue;
+        };
+        if person.identity != row.get::<_, String>(2)? {
+            continue;
+        }
+        let uid: String = row.get(0)?;
+        let key: String = row.get(3)?;
+        if let Some(a) = person
+            .appointments
+            .iter_mut()
+            .find(|a| a["instance"] == uid && a["appointment"] == key)
+        {
+            if !a["groups"].is_array() {
+                a["groups"] = json!([]);
+            }
+            if let Some(groups) = a["groups"].as_array_mut() {
+                groups.push(
+                    json!({"group_id":row.get::<_,String>(4)?,"name":row.get::<_,String>(5)?,
+                    "contact":row.get::<_,Option<String>>(6)?.as_deref()==Some(id.as_str())}),
+                );
+            }
         }
     }
     Ok(())

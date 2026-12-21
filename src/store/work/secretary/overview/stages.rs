@@ -1,6 +1,6 @@
 use super::*;
 
-pub(super) type People = BTreeMap<String, (String, String)>;
+pub(in crate::store::work) type People = BTreeMap<String, (String, String)>;
 type Counts = BTreeMap<&'static str, usize>;
 
 #[derive(Default)]
@@ -354,4 +354,43 @@ fn abbreviate(s: &str) -> String {
     } else {
         format!("{}…", s.chars().take(119).collect::<String>())
     }
+}
+
+pub(in crate::store::work) struct OrderActivity {
+    pub phase: &'static str,
+    pub next: &'static str,
+    pub actor: String,
+    pub blockers: Vec<String>,
+    pub decision: bool,
+}
+
+// Keep workload and group projections on the same per-order classification
+// as Work. Build the dependency and child indexes only once per project.
+pub(in crate::store::work) fn order_activity<'a>(
+    board: &'a Board,
+    activity: &'a Activity,
+    status: &'a str,
+    profiles: &'a People,
+) -> impl Iterator<Item = (&'a Order, OrderActivity)> + 'a {
+    let progress = Progress::new(board);
+    board.orders.iter().map(move |order| {
+        let project = Project {
+            board,
+            activity,
+            status,
+            profiles,
+            updated: 0,
+        };
+        let stage = project.classify(order, &progress);
+        (
+            order,
+            OrderActivity {
+                phase: stage.phase,
+                next: stage.next,
+                actor: stage.actor.into(),
+                blockers: stage.blockers,
+                decision: stage.decision,
+            },
+        )
+    })
 }

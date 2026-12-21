@@ -40,6 +40,9 @@ impl Navigation {
             p.work
                 .as_ref()
                 .is_none_or(|w| w.snapshot["instance"] != *instance)
+                && p.people
+                    .as_ref()
+                    .is_none_or(|panel| !panel.includes(instance))
         });
     }
 }
