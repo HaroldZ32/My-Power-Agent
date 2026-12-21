@@ -240,7 +240,7 @@ pub(super) fn observe(
     owner: &str,
     version: Option<i64>,
     session: &str,
-    actual: Option<&str>,
+    report: &crate::orchestrator::environment::SessionReport,
 ) -> Result<ControlOutcome> {
     let seat = launch(db, project, owner, version)?.value;
     let scope = if let Some(name) = project {
@@ -253,8 +253,11 @@ pub(super) fn observe(
     } else {
         String::new()
     };
+    let report = json!(report);
     let info = json!({"run":session,"harness":seat["harness"],"requested":seat["model"],
-        "actual":actual.and_then(crate::orchestrator::environment::model),
+        "actual":report["model"],"model_version":report["model_version"],
+        "sent_effort":report["sent_effort"], "effort":report["effort"],
+        "effort_status":report["effort_status"],
         "requested_effort":seat["effort"],"requested_sub_effort":seat["sub_effort"],
         "profile_id":seat["profile_id"],"profile_revision":seat["revision"],"observed_ms":now_ms()});
     db.execute(

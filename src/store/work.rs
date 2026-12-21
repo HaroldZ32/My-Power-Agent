@@ -49,7 +49,7 @@ pub enum WorkCommand {
         owner: String,
         version: Option<i64>,
         session: String,
-        actual: Option<String>,
+        report: crate::orchestrator::environment::SessionReport,
     },
     RoleLaunch {
         project: Option<String>,
@@ -1783,14 +1783,14 @@ impl Store {
                 owner,
                 version,
                 session,
-                actual,
+                report,
             } => roles::observe(
                 &self.db,
                 project.as_deref(),
                 &owner,
                 version,
                 &session,
-                actual.as_deref(),
+                &report,
             ),
             WorkCommand::RoleLaunch {
                 project,
