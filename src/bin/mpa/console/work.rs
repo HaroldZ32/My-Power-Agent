@@ -38,6 +38,13 @@ impl Panel {
     fn view(&self) -> &str {
         text(&self.snapshot["view"])
     }
+    fn can_staff(&self) -> bool {
+        self.view() == "team"
+            && self.snapshot["staffing_available"] != false
+            && text(&self.request["query"]).is_empty()
+            && self.request.get("goal").is_none()
+    }
+
     fn search_query(&self) -> Value {
         if matches!(self.view(), "project" | "order") {
             request("orders", &self.snapshot)
@@ -187,6 +194,10 @@ impl App {
                     req["order_id"] = snap["order"]["id"].clone();
                 }
                 return dispatch(req);
+            }
+            Char('+') if self.work.can_staff() => return dispatch(request("arrange", snap)),
+            Char('m' | 'M') if self.work.can_staff() && self.staffing_supported() => {
+                return dispatch(request("staff", snap))
             }
             Char('t' | 'T') if snap["instance"].is_string() => {
                 return dispatch(request("team", snap))
@@ -361,6 +372,27 @@ impl App {
         if self.work_editing() {
             return tr("Enter Search  Esc Cancel", "Enter 搜索  Esc 取消").into();
         }
+        if self.work.can_staff() {
+            let add = if self.staffing_supported() {
+                tr("+ Add  M Pick", "+ 增员  M 手选")
+            } else {
+                tr("+ Add", "+ 增员")
+            };
+            let rest = if compact {
+                "Enter  Esc  ?"
+            } else if self.work.next().is_some() {
+                tr(
+                    "Enter Open  → Next  Esc Back  ?",
+                    "Enter 打开  → 下页  Esc 返回  ?",
+                )
+            } else {
+                tr(
+                    "Enter Open  / Search  Esc Back  ?",
+                    "Enter 打开  / 搜索  Esc 返回  ?",
+                )
+            };
+            return format!("{add}  {rest}");
+        }
         if compact {
             return tr(
                 "Enter Open  / Find  Esc Back  ?",
@@ -435,6 +467,12 @@ impl Panel {
             rows.push(tr(
                 "/ Search · empty search clears the filter",
                 "/ 搜索 · 提交空搜索清除筛选",
+            ));
+        }
+        if self.can_staff() {
+            rows.push(tr(
+                "+ Draft a request · M Pick people if available",
+                "+ 起草增员请求 · 支持手选时可按 M",
             ));
         }
         if self.view() == "projects" {
