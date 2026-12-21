@@ -371,19 +371,48 @@ impl App {
         parts.join(" · ")
     }
 
+    // A long display name can otherwise push both the ID and the page
+    // position out of the list border. Put the ID first in the fallback.
+    pub(super) fn people_context(&self) -> Option<(&'static str, String)> {
+        let panel = &self.people;
+        if !panel.data.is_object() || self.people_editing() {
+            return None;
+        }
+        let section = section_label(panel.section());
+        let scope = panel.query["project"].as_str().unwrap_or(tr("All", "全部"));
+        let identity = if panel.section() == "directory" {
+            scope.to_owned()
+        } else {
+            format!("#{} · {scope}", text(&panel.data["person"]["id"]))
+        };
+        Some((section, identity))
+    }
+
+    pub(super) fn people_navigation(&self) -> Option<&'static str> {
+        if !self.people.data.is_object() || self.people_editing() {
+            return None;
+        }
+        Some(if self.people.section() == "directory" {
+            tr("↑↓ Select  / Search  P Scope", "↑↓ 选择  / 搜索  P 工程")
+        } else {
+            tr("↑↓ Select  ←→ Views  P Scope", "↑↓ 选择  ←→ 分区  P 工程")
+        })
+    }
+
     pub(super) fn people_hints(&self) -> String {
         if self.people_editing() {
             return tr("Enter Select  Esc Cancel", "Enter 选择  Esc 取消").into();
         }
-        if self.people.section() == "directory" {
-            tr(
-                "Enter Open  / Search  P Scope  ? Help",
-                "Enter 打开  / 搜索  P 工程  ? 帮助",
-            )
+        if self
+            .rows
+            .get(self.selected)
+            .is_some_and(|row| row.id == "empty")
+        {
+            tr("X Clear  Esc Back  ? Help", "X 清筛选  Esc 返回  ? 帮助")
         } else {
             tr(
-                "Enter Open  ←→ Views  Esc Back  ? Help",
-                "Enter 打开  ←→ 分区  Esc 返回  ? 帮助",
+                "Enter Open  Esc Back  ? Help",
+                "Enter 打开  Esc 返回  ? 帮助",
             )
         }
         .into()

@@ -330,17 +330,17 @@ impl App {
         if self.work_editing() {
             return tr("Enter Search  Esc Cancel", "Enter 搜索  Esc 取消").into();
         }
-        if compact {
-            return tr(
-                "Enter Open  / Find  Esc Back  ?",
-                "Enter 打开 / 搜索 Esc 返回 ?",
-            )
-            .into();
-        }
         if self.work.next().is_some() {
+            if compact {
+                return tr(
+                    "Enter Open →Next Esc Back ? Help",
+                    "Enter 打开 →下页 Esc 返回 ? 帮助",
+                )
+                .into();
+            }
             return tr(
-                "Enter Open  → Next  Esc Back  ?",
-                "Enter 打开 → 下页 Esc 返回 ?",
+                "Enter Open  → Next  Esc Back  ? Help",
+                "Enter 打开 → 下页 Esc 返回 ? 帮助",
             )
             .into();
         }
@@ -348,9 +348,23 @@ impl App {
             self.work.view(),
             "projects" | "project" | "team" | "order" | "orders"
         ) {
+            if compact {
+                return tr(
+                    "Enter Open  Esc Back  ? Help",
+                    "Enter 打开  Esc 返回  ? 帮助",
+                )
+                .into();
+            }
             return tr(
                 "Enter Open  R Refresh  Esc Back  ? Help",
                 "Enter 打开 R 刷新 Esc 返回 ? 帮助",
+            )
+            .into();
+        }
+        if compact {
+            return tr(
+                "Enter Open /Find Esc Back ? Help",
+                "Enter 打开 /搜索 Esc 返回 ? 帮助",
             )
             .into();
         }

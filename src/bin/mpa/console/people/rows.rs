@@ -199,8 +199,19 @@ fn order_description(o: &Value) -> String {
     lines.join("\n")
 }
 
-fn overview(data: &Value) -> String {
-    let mut lines = vec![counts(&data["counts"])];
+fn staff_hint() -> &'static str {
+    tr("Local Chat · /staff to add", "在本机对话输入 /staff 增员")
+}
+
+fn overview(data: &Value, directory: bool) -> String {
+    let mut lines = Vec::new();
+    if items(&data["appointments"]).is_empty() {
+        lines.push(staff_hint().into());
+    }
+    if directory {
+        lines.push(name(data));
+    }
+    lines.push(counts(&data["counts"]));
     if data["current"].is_object() {
         lines.push(order_description(&data["current"]));
     } else {
@@ -237,7 +248,7 @@ fn person_row(p: &Value) -> Row {
         format!("person:{}", text(&p["identity"])),
         name(p),
         subtitle,
-        format!("{}\n{}", name(p), overview(p)),
+        overview(p, true),
     )
 }
 
@@ -362,7 +373,7 @@ impl Panel {
                         .as_str()
                         .unwrap_or(section_label("summary")),
                     name(&data["person"]),
-                    overview(data),
+                    overview(data, false),
                 )];
                 for section in &SECTIONS[1..] {
                     let detail = match *section {
@@ -372,6 +383,9 @@ impl Panel {
                             "查看执行起止、结果与宿主报告。",
                         )
                         .into(),
+                        _ if items(&data["appointments"]).is_empty() => {
+                            format!("{}\n{}", tr("No appointment", "暂无任职"), staff_hint())
+                        }
                         _ => items(&data["appointments"])
                             .iter()
                             .map(runtime)
@@ -390,29 +404,25 @@ impl Panel {
         };
         if rows.is_empty() {
             let empty = match self.section() {
-                "directory" => tr(
-                    "No matches. Clear filters or open project staffing.",
-                    "未找到人员。请清除筛选或从项目组队添加。",
-                ),
-                "configuration" | "appointments" => tr(
-                    "No current appointment. Open project staffing.",
-                    "暂无任职。可从项目组队添加。",
-                ),
+                "directory" => tr("No matches", "未找到人员"),
+                "configuration" | "appointments" => tr("No appointment", "暂无任职"),
                 "runs" => tr(
                     "No verified Runs in this scope.",
                     "此范围内暂无可核实的执行记录。",
                 ),
                 _ => tr("No orders in this scope.", "此范围内暂无工单。"),
             };
-            rows.push(row(
-                "empty",
-                empty,
-                section_label(self.section()),
-                tr(
-                    "P Scope · X Clear filters · R Refresh",
-                    "P 范围 · X 清除筛选 · R 刷新",
-                ),
-            ));
+            let filters = tr(
+                "P Scope · X Clear filters · R Refresh",
+                "P 范围 · X 清除筛选 · R 刷新",
+            );
+            let detail = match self.section() {
+                "directory" | "configuration" | "appointments" => {
+                    format!("{}\n{filters}", staff_hint())
+                }
+                _ => format!("{empty}\n{filters}"),
+            };
+            rows.push(row("empty", empty, section_label(self.section()), detail));
         }
         if data["next_cursor"].is_string() {
             rows.push(row(
