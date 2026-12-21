@@ -407,6 +407,23 @@ fn cross_group_dependencies_and_user_decisions_match_the_original_order() {
             json!({"kind":"assign","group_id":group,"order_id":order}),
         );
     }
+    let primary = detail(&mut s, &p, &one);
+    let person = member(&groups(&mut s, &p), "2");
+    let current = call(
+        &mut s,
+        json!({"action":"people.workspace","agent_id":"2","identity":person["identity"],
+            "project":"demo","instance":p["instance"],"section":"orders"}),
+    );
+    let order = call(
+        &mut s,
+        json!({"action":"work.overview","view":"order","project":"demo",
+            "instance":p["instance"],"order_id":api}),
+    );
+    assert_eq!(order["order"]["actor"], "2");
+    for item in [&current["items"][0], &primary["orders"][0]] {
+        assert_eq!(item["order_id"], api);
+        assert_eq!(item["actor"], order["order"]["actor"]);
+    }
     let b = detail(&mut s, &p, &two);
     assert_eq!(b["orders"].as_array().unwrap().len(), 1);
     let selected = &b["orders"][0];
