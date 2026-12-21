@@ -290,7 +290,10 @@ impl ControlPlaneHandle {
         if request.to_string().len() > 65536 {
             return Err(invalid("request_too_large"));
         }
-        if request["action"] == "work.overview" {
+        if matches!(
+            request["action"].as_str(),
+            Some("work.overview" | "work.answer")
+        ) {
             // The local secretary route excludes remote bearers and devices.
             // The store checks the closed view schema before reading any rows.
             return self.secretary_store(request).await;
