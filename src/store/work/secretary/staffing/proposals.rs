@@ -47,6 +47,26 @@ fn public(d: &Value) -> Value {
             o.remove(key);
         }
     }
+    // Only expose the identity and display name frozen by this review.
+    // An old receipt cannot inherit a new occupant of the same seat.
+    let key = match d["status"].as_str() {
+        Some("review") => "preview",
+        Some("done") => "receipt",
+        _ => return reply,
+    };
+    if d[key]["kind"] == "runtime" {
+        if let Some(effects) = reply[key].get_mut("effects").and_then(Value::as_array_mut) {
+            for effect in effects {
+                if let Some(person) = rows(&d["binding"])
+                    .iter()
+                    .find(|p| p["id"] == effect["agent"])
+                {
+                    effect["identity"] = person["identity"].clone();
+                    effect["name"] = person["name"].clone();
+                }
+            }
+        }
+    }
     reply
 }
 

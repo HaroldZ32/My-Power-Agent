@@ -160,21 +160,22 @@ impl App {
                     snap
                 };
                 let mut req = request("ask", owner);
+                let row = &snap["items"][self.selected];
                 if self.work.view() == "order" {
                     req["order_id"] = snap["order"]["id"].clone();
-                } else if self.work.view() == "meetings"
-                    && items(&snap["items"]).get(self.selected).is_some()
-                {
-                    req["meeting_id"] = snap["items"][self.selected]["id"].clone();
-                } else if let Some(id) = self.work.request["order_id"].as_str() {
+                } else if row["kind"] == "meeting" {
+                    req["meeting_id"] = row["id"].clone();
+                } else if row["kind"] == "order" {
+                    req["order_id"] = row["id"].clone();
+                } else if self.work.view() == "team" && row["identity"].is_string() {
+                    req["agent_id"] = row["agent_id"].clone();
+                    req["identity"] = row["identity"].clone();
+                } else if let Some(id) = self.work.request["order_id"].as_str().or_else(|| {
+                    row["order_id"]
+                        .as_str()
+                        .filter(|id| row["kind"] != "event" || id.starts_with("WO-"))
+                }) {
                     req["order_id"] = json!(id);
-                } else if let Some(row) = items(&snap["items"]).get(self.selected) {
-                    if row["kind"] == "order" {
-                        req["order_id"] = row["id"].clone();
-                    } else if self.work.view() == "team" && row["identity"].is_string() {
-                        req["agent_id"] = row["agent_id"].clone();
-                        req["identity"] = row["identity"].clone();
-                    }
                 }
                 return dispatch(req);
             }

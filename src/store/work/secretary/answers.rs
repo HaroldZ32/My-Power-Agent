@@ -88,6 +88,8 @@ impl Answer {
             id,
             if order["attention"] == true {
                 "attention"
+            } else if order["decision"] == true {
+                "decision"
             } else {
                 "task"
             },
@@ -116,7 +118,11 @@ impl Answer {
             self.order(
                 summary,
                 &summary["highlight"]["id"],
-                "attention",
+                if summary["highlight"]["attention"] == true {
+                    "attention"
+                } else {
+                    "decision"
+                },
                 &summary["highlight"]["outcome"],
             );
         }

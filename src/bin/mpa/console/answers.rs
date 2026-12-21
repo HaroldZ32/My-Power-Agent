@@ -91,6 +91,7 @@ fn destination(row: &Value, scope: &Value) -> Option<Link> {
             let relation = match text(&row["relation"]) {
                 "dependency" => tr("Upstream", "上游"),
                 "attention" => tr("Needs attention", "需关注"),
+                "decision" => tr("Needs a decision", "待我处理"),
                 "parent" => tr("Parent goal", "上级目标"),
                 _ => "",
             };
