@@ -37,7 +37,7 @@ def edit_assignment(lab):
         assert before == [lab.board(name) for name in ("a", "b")]
         tty.keys("Y")
         tty.wait("Applied batch")
-        tty.keys("q")
+        tty.keys("Escape")
         tty.wait("Configuration · Alex #8412")
         tty.wait("fixture/user-picked")
     after = lab.board("a")
