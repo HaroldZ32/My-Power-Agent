@@ -1014,6 +1014,31 @@ mod tests {
     }
 
     #[test]
+    fn detail_frame_has_contrast_and_latest_reply_survives_three_goals() {
+        let mut app = project();
+        let mut term = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        let frame = term.draw(|f| app.draw(f)).unwrap();
+        let edge = &frame.buffer[(29, 3)];
+        assert!(
+            agent_channel::theme::contrast(edge.fg, edge.bg).is_some_and(|v| v >= 3.),
+            "{edge:?}"
+        );
+        app.data["progress"] = json!({"cards":(0..3).map(|i|json!({"id":format!("WO-{i}"),"outcome":"长目标".repeat(100),"phase":"running"})).collect::<Vec<_>>()});
+        app.room.messages = vec![json!({"kind":"reply","body":{"text":"最新答复"}})];
+        app.switch(Tab::Conversation);
+        term.resize(ratatui::layout::Rect::new(0, 0, 32, 12))
+            .unwrap();
+        let frame = term.draw(|f| app.draw(f)).unwrap();
+        let text = frame
+            .buffer
+            .content
+            .iter()
+            .map(|c| c.symbol())
+            .collect::<String>();
+        assert!(text.contains("最新答复"), "{text}");
+    }
+
+    #[test]
     fn renders_narrow_wide_and_resized_views() {
         let mut app = project();
         for (width, height) in [(36, 10), (44, 14), (57, 18), (96, 24)] {
