@@ -502,6 +502,23 @@ impl Panel {
         }
         request
     }
+    fn stage_sub_model(&self, row: &mut Value) {
+        if self.clear_sub {
+            row["sub_model"] = Value::Null;
+            if self.supports_effort() {
+                row["sub_effort"] = Value::Null;
+            }
+        } else if let Some((_, model)) = &self.sub_model {
+            row["sub_model"] = json!(model);
+            // A manual ID has no level choice. Omit the field so the service
+            // can retain a compatible setting or require a fresh selection.
+            if self.supports_effort() {
+                if let Some(level) = &self.sub_effort {
+                    row["sub_effort"] = level.clone();
+                }
+            }
+        }
+    }
     fn preview(&mut self, choice: Value) -> Option<Value> {
         if self.selected.is_empty() {
             self.message = tr(
@@ -521,14 +538,7 @@ impl Panel {
                 let mut row = choice.clone();
                 row["agent"] = json!(id);
                 if self.audience == Audience::Resident {
-                    if self.supports_effort() && (self.clear_sub || self.sub_model.is_some()) {
-                        row["sub_effort"] = self.sub_effort.clone().unwrap_or(Value::Null);
-                    }
-                    if self.clear_sub {
-                        row["sub_model"] = Value::Null;
-                    } else if let Some((_, model)) = &self.sub_model {
-                        row["sub_model"] = json!(model);
-                    }
+                    self.stage_sub_model(&mut row);
                 }
                 row
             })
