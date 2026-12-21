@@ -44,15 +44,26 @@ def exercise(lab):
                                      instance=scope["instance"], order_id=waiting), code=409)
         lab.request("secretary", dict(action="work.overview", view="projects", use_host=True), code=400)
         assert "work.overview.v1" in lab.api("secretary", action="status")["capabilities"]
+        def memory_kib():
+            status = Path(f"/proc/{daemon.pid}/status")
+            if status.exists():
+                return next(line.split()[1] for line in status.read_text().splitlines()
+                            if line.startswith("VmRSS:"))
+            return "unknown"
+
+        before_kib = memory_kib()
         start = time.monotonic()
         summary = overview("projects")["items"]
         elapsed = time.monotonic() - start
         assert len(summary) == 2 and summary[0]["total"] == 67 and summary[0]["decisions"] == 1
         assert "Verify fixtures" not in json.dumps(summary)
         print(f"Two projects, 67 tasks, first summary {elapsed * 1000:.1f} ms, "
-              f"{len(json.dumps(summary).encode())} bytes")
+              f"{len(json.dumps(summary).encode())} bytes, daemon RSS {before_kib} → {memory_kib()} KiB")
         first = overview("orders", **scope)
         assert len(first["items"]) == 32
+        rejected = lab.request("secretary", dict(action="work.overview", view="orders", query="other",
+                                                  cursor=first["cursor"], **scope), code=409)
+        assert "work_cursor_expired" in str(rejected)
         original = {o["id"] for o in lab.board()["orders"]}
         goal("Inserted between pages")
         seen = [v["id"] for v in first["items"]]
@@ -134,6 +145,8 @@ def exercise(lab):
             tty.wait("Review scope")
             assert lab.board() == before
             print("32×12 Chinese task and decision navigation")
+        with tty.open(legacy=True):
+            tty.wait("Workspace")
         with tty.open("en", 80, 24):
             tty.keys("Tab")
             tty.wait("Projects  1/2")
@@ -156,8 +169,6 @@ def exercise(lab):
                 tty.wait("Event probe 2")
                 assert not lab.board()["automatic"]
                 print("Live invalidation, disconnect, refresh with filter preserved")
-        with tty.open(legacy=True):
-            tty.wait("Workspace")
 
 
 if __name__ == "__main__":

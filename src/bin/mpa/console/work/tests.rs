@@ -164,3 +164,19 @@ fn overview_empty_picker_search_never_selects_an_unrelated_command() {
     key(&mut app, Esc);
     assert!(app.dialog.is_none());
 }
+
+#[test]
+fn overview_linked_actions_require_a_focused_review_and_explicit_confirmation() {
+    let mut app = app();
+    app.switch(Tab::Conversation);
+    app.composer.browsing = true;
+    for op in [Op::ApproveOrder, Op::ReleaseOrder] {
+        assert!(app.begin(op).is_none());
+        assert!(matches!(app.dialog, Some(Dialog::Confirm(..))));
+        assert!(key(&mut app, Enter).is_none());
+        assert!(key(&mut app, Esc).is_none());
+        assert!(app.dialog.is_none());
+        app.begin(op);
+        assert!(matches!(key(&mut app, Char('Y')), Some((chosen,_)) if chosen == op));
+    }
+}

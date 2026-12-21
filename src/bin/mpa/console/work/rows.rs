@@ -58,6 +58,39 @@ pub(super) fn label(s: &str) -> &str {
         "paused" => tr("Paused", "暂停"),
         "ended" => tr("Ended", "已结束"),
         "all" => tr("All", "全部"),
+        "run_timeout" => tr("Run timed out", "执行超时"),
+        "run_interrupted" => tr(
+            "Run interrupted. Inspect work before retrying.",
+            "执行中断，请先核对现有工作。",
+        ),
+        "host_exited" => tr("Host exited before submission", "宿主在提交前退出"),
+        "invalid_result" => tr("Result could not be accepted", "结果未通过校验"),
+        "invalid_commit" => tr("Invalid commit", "提交版本无效"),
+        "incompatible_host" => tr("Incompatible host", "宿主不兼容"),
+        "run_failed" => tr(
+            "Run failed. Review the original task for details.",
+            "执行失败，请到原工程核对工单。",
+        ),
+        "included" => tr("Subtasks in total", "计入统计的子单"),
+        "issue" => tr("Open issue", "未结问题"),
+        "missing_snapshot" => tr("Awaiting snapshot", "等待快照"),
+        "missing_baseline" => tr("Missing baseline", "缺少基线"),
+        "missing_snapshot_base" => tr("Missing task baseline", "缺少工单基线"),
+        "submit" => tr("Submitted", "已提交"),
+        "accept" => tr("Accepted", "已验收"),
+        "PREPARING" => tr("Preparing", "正在准备"),
+        "EXCHANGE" => tr("Discussion", "收集意见"),
+        "REVIEW" => tr("Review", "归纳复核"),
+        "FINALIZING" => tr("Archiving", "正在归档"),
+        "CLOSED" => tr("Closed", "已归档"),
+        "CANCELLED" => tr("Cancelled", "已取消"),
+        "QUEUED" => tr("Queued", "已排队"),
+        "ISSUED" => tr("Awaiting receipt", "等待回执"),
+        "SUCCEEDED" => tr("Delivered", "交付完成"),
+        "FAILED" => tr("Failed", "执行失败"),
+        "REVOKED" => tr("Revoked", "已撤权"),
+        "UNCERTAIN" => tr("Verify result", "核对结果"),
+        "DRIFTED" => tr("Base changed", "基线变化"),
         "WAITING_USER" => tr("Waiting for you", "等你答复"),
         "WAITING_APPROVAL" => tr("Awaiting approval", "等待授权"),
         "" => tr("Work", "工作看板"),
@@ -152,6 +185,9 @@ fn card(item: &Value) -> String {
         || item["cancelled"].as_u64().is_some_and(|n| n > 0)
     {
         lines.push(counter(item));
+    }
+    if let Some(reason) = item["failure"].as_str() {
+        lines.push(label(reason).into());
     }
     for blocker in items(&item["blockers"]) {
         lines.push(reason(text(blocker)));
@@ -396,7 +432,7 @@ impl Panel {
                                 item[key].as_str().unwrap_or(tr("Unverified", "未核实"))
                             };
                             let info = format!(
-                                "{key} · #{}\n{} — {}\n{} · {}\n{}  {} / {}\n{}  {} / {}",
+                                "{key} · #{}\n{} — {}\n{} · {}\n{}  {} / {}\n{}  {}\n{}  {} / {}",
                                 text(&item["owner"]),
                                 time(&item["started_ms"]),
                                 time(&item["ended_ms"]),
@@ -405,6 +441,8 @@ impl Panel {
                                 tr("Requested", "请求"),
                                 model("requested"),
                                 model("effort"),
+                                tr("Sent effort", "传递强度"),
+                                model("sent_effort"),
                                 tr("Reported", "报告"),
                                 model("reported"),
                                 model("reported_effort")

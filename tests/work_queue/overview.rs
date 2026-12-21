@@ -254,6 +254,12 @@ fn overview_failures_pauses_and_approvals_use_the_same_read_only_projection() {
     );
     assert_eq!(runs["items"][0]["state"], "failed");
     assert!(!runs.to_string().contains("not projected"));
+    let detail = overview(
+        &mut s,
+        json!({"view":"order","project":"a","instance":uid,"order_id":id}),
+    );
+    assert_eq!(detail["order"]["failure"], "run_failed");
+    assert!(!detail.to_string().contains("fixture_failure"));
     deny(
         &mut s,
         json!({"view":"runs","project":"a","instance":uid,"order_id":held,"run_id":run["run"]}),
@@ -297,4 +303,53 @@ fn overview_keeps_questions_and_alerts_separate_without_exposing_the_mailbox() {
     assert_eq!(q["items"][0]["kind"], "question");
     assert_eq!(q["items"][0]["id"], "pending");
     assert!(!q.to_string().contains("do not copy"));
+}
+
+#[test]
+fn overview_recreated_project_rejects_old_ids_and_cursors() {
+    let f = Fixture::new();
+    f.db().execute("DELETE FROM project_members", []).unwrap();
+    let mut s = f.open();
+    automatic(&mut s, "a");
+    let old = user(&mut s, "a", json!({"action":"list"}))["instance"].clone();
+    let id = write(&mut s, "a", goal())["id"].clone();
+    write(&mut s, "a", goal());
+    let orders = overview(
+        &mut s,
+        json!({"view":"orders","project":"a","instance":old,"limit":1}),
+    );
+    s.execute_control(ControlCommand::DeleteProject {
+        project_name: "a".into(),
+        force: true,
+    })
+    .unwrap();
+    automatic(&mut s, "a");
+    let new = user(&mut s, "a", json!({"action":"list"}))["instance"].clone();
+    assert_ne!(old, new);
+    assert_eq!(
+        deny(
+            &mut s,
+            json!({"view":"order","project":"a","instance":old,"order_id":id})
+        ),
+        "stale_project_instance"
+    );
+    assert_eq!(
+        deny(
+            &mut s,
+            json!({"view":"order","project":"a","instance":new,"order_id":id})
+        ),
+        "unknown_work_order"
+    );
+    assert_eq!(
+        deny(
+            &mut s,
+            json!({"view":"orders","project":"a","instance":new,"limit":1,"cursor":orders["cursor"]})
+        ),
+        "work_cursor_expired"
+    );
+    let history = overview(
+        &mut s,
+        json!({"view":"history","project":"a","instance":new}),
+    );
+    assert!(!history.to_string().contains(id.as_str().unwrap()));
 }
