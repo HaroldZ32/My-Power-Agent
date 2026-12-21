@@ -410,7 +410,7 @@ The API records the current skill version and deduplicates retries.
 
 ## Work order retrieval
 
-`mpa memory` connects to the same local service and state directory as `mpa init`. The work store lives at `<memory-dir>/work/<project>/<memory_key>/<owner>`. Automatic capture and recall honor the existing switches. Work queries use the order outcome and search active L1 results in that store only. Local ranking combines FTS5 or substring matches with compatible vector ranks using RRF and diversifies results with MMR. Recent records fill empty slots.
+`mpa memory` connects to the same local service and state directory as `mpa init`. The work store lives at `<memory-dir>/work/<project>/<memory_key>/<owner>`. Automatic capture and recall honor the existing switches. Work queries use the order outcome and search active L1 results in that store only. Local ranking combines FTS5 or substring matches with compatible vector ranks using RRF and diversifies results with MMR. Recent records fill empty slots. Before diversification, reranking or delivery to a host, the daemon checks both sets of candidates against completed non-meeting Runs for the same project instance and the identity recorded at claim time. A returning person can reuse verified history. A new holder of the same number cannot. Recovery can finalize a staged result without evidence of the original identity, but skips automatic capture and embedding for that result.
 
 Example partial update to `PUT /api/v1/config` for two hypothetical local endpoints. Replace addresses and model names with your own.
 
@@ -440,7 +440,7 @@ paused work project. Migrate older databases first. See the
 
 Check the destination, model, revision, byte count, row IDs, project, board
 version, selection and `preview.request.runs`. The daemon resolves the directory
-from the project record. It checks each completed Run against its order and seat.
+from the project record. It checks each completed Run against its order, project instance and the current seat holder's identity. A mismatched Run or order invalidates the batch. Prior holders' records and records without identity evidence are skipped. A page can be empty even if more records follow. Use `next_after_id` until `done` is true.
 Only filtered result text goes to the provider. Current filtering must still
 accept every record. Cancel by discarding the local preview.
 
