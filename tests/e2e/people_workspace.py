@@ -2,14 +2,54 @@
 import re
 from pathlib import Path
 import json
+import shutil
 import tempfile
 
 from roadmap_lab import Lab, nonce
 from terminal_lab import Terminal
 
 
+def edit_assignment(lab):
+    before = [lab.board(name) for name in ("a", "b")]
+    with Terminal(lab).open("en", 112, 32) as tty:
+        tty.keys("Tab", "Tab")
+        tty.wait("Directory")
+        tty.keys("/")
+        tty.wait("Search")
+        tty.paste("#8412")
+        tty.keys("Enter")
+        tty.wait("Alex #8412")
+        tty.keys("Enter")
+        tty.wait("Overview")
+        tty.keys("5")
+        view = tty.wait("Configuration · Alex #8412")
+        assert "a · Member" in view and "b · Leader" in view, view
+        tty.keys("Home", "Enter")
+        tty.wait("Change model")
+        tty.paste("Enter model ID")
+        tty.keys("Enter")
+        tty.wait("Model ID (blank")
+        tty.paste("fixture/user-picked")
+        tty.keys("Enter")
+        review = tty.wait("Review changes")
+        assert "#8412" in review and "#8411" not in review, review
+        assert "fixture/bench" in review and "fixture/user-picked" in review, review
+        assert before == [lab.board(name) for name in ("a", "b")]
+        tty.keys("Y")
+        tty.wait("Applied batch")
+        tty.keys("Escape")
+        tty.wait("Configuration · Alex #8412")
+        tty.wait("fixture/user-picked")
+    after = lab.board("a")
+    assert after["version"] == before[0]["version"] + 1
+    assert after["seats"]["8412"]["model"] == "fixture/user-picked"
+    assert after["seats"]["8411"] == before[0]["seats"]["8411"]
+    assert after["orders"] == before[0]["orders"]
+    assert lab.board("b") == before[1]
+
+
 def exercise(lab):
-    lab.env.update(TERM="xterm-256color", MPA_HOST_MODE="off")
+    lab.env.update(TERM="xterm-256color", MPA_HOST_MODE="off", MPA_PI_BIN=shutil.which("true"))
     with lab.serve():
         for project in ("a", "b"):
             lab.new_project(project)
@@ -139,6 +179,7 @@ def exercise(lab):
         assert preview["version"] == seat["version"] and preview["instance"] == seat["instance"]
         assert lab.board("a")["seats"]["8412"]["model"] == "fixture/bench"
         assert lab.board("b") == before[1]
+        edit_assignment(lab)
     with lab.serve():
         again = lab.api("secretary", **query)
         assert again["person"] == person["person"]
