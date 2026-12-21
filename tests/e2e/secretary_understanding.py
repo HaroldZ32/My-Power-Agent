@@ -33,6 +33,16 @@ def check(lab, stack):
                     expected_policy_version=status["version"], request_id=nonce())
         token = lab.pair("viewer")
         lab.request("secretary", paid, token=token, code=401)
+        # A failed policy check never reserves a turn. Retiring that key
+        # must also fence off a delayed request that arrives after recovery.
+        stale = dict(paid, request_id=nonce(), expected_policy_version=status["version"] + 1)
+        lab.request("secretary", stale, code=409)
+        recover = dict(scope, step="recover_interpretation", request_id=stale["request_id"])
+        missing = lab.api("secretary", **recover)
+        assert missing["status"] == "unreserved" and missing["instance"] == before["instance"]
+        assert lab.api("secretary", **recover) == missing
+        lab.request("secretary", dict(paid, request_id=stale["request_id"]), code=409)
+        assert api.calls == 0
         tty = Terminal(lab)
         with tty.open("zh", 90, 26):
             tty.type(raw)
@@ -85,6 +95,8 @@ def check(lab, stack):
             paid["request_id"] = nonce()
             response = executor.submit(lab.api, "secretary", **paid)
             assert seen.wait(16), api.error
+            pending = lab.api("secretary", **dict(recover, request_id=paid["request_id"]))
+            assert pending["status"] == "unknown"
             interrupted = lab.api("secretary", **scope, step="interrupt", request_id=paid["request_id"])
             gate.set()
             assert interrupted["status"] == "interrupted" and response.result(timeout=20) == interrupted
