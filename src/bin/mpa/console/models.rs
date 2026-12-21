@@ -1613,7 +1613,7 @@ mod tests {
         let mut p = panel();
         p.audience = Audience::Resident;
         let source = json!({"kind":"pi","source_id":"private","revision":4});
-        p.catalog["profiles"][0]["source_ref"] = source;
+        p.catalog["profiles"][0]["source_ref"] = source.clone();
         p.catalog["capabilities"] = json!(["runtime.effort.v1"]);
         p.board["sub_models"] = json!({"2":"small"});
         p.board["sub_efforts"] = json!({"2":"high"});
