@@ -143,6 +143,37 @@ impl Panel {
             _ => vec![],
         }
     }
+    pub(super) fn planned_runtime(&self, row: &Value) -> String {
+        if let Some(id) = row["profile_id"].as_str() {
+            let matching = items(&self.list["profiles"])
+                .iter()
+                .chain(&self.catalog)
+                .chain(
+                    items(&self.view["models"])
+                        .iter()
+                        .map(|entry| &entry["runtime"]),
+                )
+                .find(|m| m["profile_id"] == id && m["revision"] == row["revision"]);
+            return match matching {
+                Some(profile) => models::display(profile),
+                None => format!(
+                    "{} · {id}@{} · {}",
+                    text(&row["harness"]),
+                    row["revision"],
+                    tr("Check pinned revision", "请核对原实例修订")
+                ),
+            };
+        }
+        if !row["model"].is_string() && !row["effort"].is_string() {
+            return format!(
+                "{} · {}",
+                text(&row["harness"]),
+                tr("Inherit role settings", "沿用职位设置")
+            );
+        }
+        models::display(row)
+    }
+
     fn team_detail(&self) -> String {
         let mut lines = vec![];
         if self.need.is_object() {
@@ -174,7 +205,7 @@ impl Panel {
                 "+ {} @{} · {}",
                 role(row["agent"] == self.leader),
                 text(&row["agent"]),
-                models::display(row)
+                self.planned_runtime(row)
             ));
         }
         lines.extend(items(&self.list["team"]).iter().map(member));

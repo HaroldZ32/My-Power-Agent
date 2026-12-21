@@ -83,7 +83,9 @@ def exercise(lab):
                 tty.wait("Effort")
                 tty.paste("high")
                 tty.keys("Enter")
-                tty.wait("Member @")
+                staged = tty.wait("Member @")
+                assert "fixture/bench" in staged and "high" in staged
+                assert "host default" not in next(line for line in staged.splitlines() if "Member @" in line)
                 assert "8523" not in lab.board()["seats"]
                 tty.keys("Enter")
                 reviewed = tty.wait("Y Apply")

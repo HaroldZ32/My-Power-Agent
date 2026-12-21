@@ -150,9 +150,15 @@ pub(in crate::store) fn sync_switch(
             )?;
         }
     }
-    let target = Seat::native(harness, model);
+    let mut target = Seat::native(harness, model);
     let h = &target.harness;
-    if explicit && slots.get(h).is_none_or(|prior| prior.model != target.model) {
+    if explicit {
+        // A legacy switch names a native selection even if the model ID
+        // matches a saved profile. Carry only the omitted effort for that
+        // exact harness/model. A sub-model-only edit leaves the seat alone.
+        if let Some(prior) = slots.get(h).filter(|slot| slot.model == target.model) {
+            target.effort.clone_from(&prior.effort);
+        }
         remember(db, &uid, &agent.id, &target)?;
     }
     if slots.contains_key(h) || explicit || agent.harness.is_some() {
