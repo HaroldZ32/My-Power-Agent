@@ -249,6 +249,55 @@ fn runs_are_attributed_by_claim_and_instance_and_never_expose_raw_results() {
 }
 
 #[test]
+fn people_run_stages_follow_the_session_and_final_receipt() {
+    use agent_channel::orchestrator::environment::RunUpdate;
+
+    let f = Fixture::new();
+    f.db().execute("DELETE FROM project_members", []).unwrap();
+    let mut s = f.open();
+    automatic(&mut s, "a");
+    write(&mut s, "a", goal());
+    let job = internal(&mut s, W::Next);
+    let run = job["run"].as_str().unwrap().to_owned();
+    let mut req = target(&mut s, "1");
+    req["section"] = json!("runs");
+    let check = |s: &mut Store, state: &str, excluded: &str| {
+        let row = read(s, req.clone())["items"][0].clone();
+        assert_eq!(row["run"], job["run"]);
+        assert_eq!(row["state"], state);
+        let mut filtered = req.clone();
+        filtered["state"] = json!(state);
+        assert_eq!(read(s, filtered.clone())["items"], json!([row]));
+        filtered["state"] = json!(excluded);
+        assert_eq!(read(s, filtered)["items"], json!([]));
+        row
+    };
+    assert_eq!(check(&mut s, "STARTING", "RUNNING")["host_observed"], false);
+    f.db()
+        .execute("UPDATE run_environments SET host='{}' WHERE run=?", [&run])
+        .unwrap();
+    assert_eq!(check(&mut s, "STARTING", "RUNNING")["host_observed"], true);
+    internal(
+        &mut s,
+        W::ObserveRun {
+            run: run.clone(),
+            update: RunUpdate::Session(Default::default()),
+        },
+    );
+    assert!(check(&mut s, "RUNNING", "STARTING")["actual"].is_null());
+    internal(
+        &mut s,
+        W::Stage {
+            run: run.clone(),
+            result: json!({"action":"submit","evidence":"tested"}),
+        },
+    );
+    assert!(check(&mut s, "FINISHING", "RUNNING")["ended_ms"].is_null());
+    internal(&mut s, W::Finish { run });
+    assert!(check(&mut s, "SUBMITTED", "FINISHING")["ended_ms"].is_i64());
+}
+
+#[test]
 fn run_rejected_commit_is_not_projected_as_evidence() {
     let f = Fixture::new();
     f.db().execute("DELETE FROM project_members", []).unwrap();
