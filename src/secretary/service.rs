@@ -400,6 +400,14 @@ impl ControlPlaneHandle {
             ServiceRole::Meeting => return Err(invalid("requires_meeting_run")),
         }
         .to_owned();
+        // The manager request can predate this launch even if the service
+        // configuration is unchanged. Never relabel it with a newer epoch.
+        let appointment = &selected["appointment"];
+        if appointment["person_id"] != agent
+            || (role == ServiceRole::Manager && appointment["epoch"] != context["context"]["epoch"])
+        {
+            return Err(ControlError::Conflict("appointment_changed".into()));
+        }
         let nonce = mint_random_hex(32)?;
         let token = mint_random_hex(32)?;
         let key = sha256_bytes(&token);
@@ -523,6 +531,7 @@ impl ControlPlaneHandle {
                         project: None,
                         owner: name.into(),
                         version: status["version"].as_i64(),
+                        appointment: Some(appointment.clone()),
                         session: sid.clone(),
                         report: probe.map(|p| p.report()).unwrap_or_default(),
                     })

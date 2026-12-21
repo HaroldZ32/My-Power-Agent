@@ -141,10 +141,7 @@ fn stale_resident_panel_cannot_preview_or_save_for_a_reused_number() {
     assert!(internal(&mut s, role_models(req)).get("_launch").is_none());
 }
 
-#[test]
-fn personal_service_review_expires_with_the_manager_even_if_the_policy_did_not_change() {
-    let f = Fixture::new();
-    let mut s = f.open();
+fn advisors(s: &mut Store) {
     for id in ["4", "5"] {
         s.execute_control(ControlCommand::SpawnAgent {
             id: id.into(),
@@ -154,14 +151,22 @@ fn personal_service_review_expires_with_the_manager_even_if_the_policy_did_not_c
         })
         .unwrap();
     }
-    let appoint = |s: &mut Store, id: &str, epoch: u64| {
-        internal(
-            s,
-            direct(json!({
-                "action":"appoint","agent":id,"projects":["demo"],"epoch":epoch,"level":1,"expires_ms":4102444800000i64
-            })),
-        )
-    };
+}
+
+fn appoint(s: &mut Store, id: &str, epoch: u64) {
+    internal(
+        s,
+        direct(json!({
+            "action":"appoint","agent":id,"projects":["demo"],"epoch":epoch,"level":1,"expires_ms":4102444800000i64
+        })),
+    );
+}
+
+#[test]
+fn personal_service_review_expires_with_the_manager_even_if_the_policy_did_not_change() {
+    let f = Fixture::new();
+    let mut s = f.open();
+    advisors(&mut s);
     appoint(&mut s, "4", 0);
     let old = appointment(&mut s, "4", "");
     let mut req = preview(&old);
@@ -251,4 +256,189 @@ fn personal_runtime_review_binds_one_current_assignment_and_project() {
     );
     forget["agent"] = json!("2");
     assert_eq!(internal(&mut s, command(forget))["agent"], "2");
+}
+
+fn configure_service(s: &mut Store, role: &str) {
+    let status = internal(s, delegation(json!({"action":"status"})));
+    internal(
+        s,
+        delegation(json!({
+            "action":"profile","role":role,"version":status["version"],
+            "profile":{"harness":"codex","model":"sample"}
+        })),
+    );
+}
+
+fn service_runtime(s: &mut Store, id: &str) -> Value {
+    let list = internal(
+        s,
+        delegation(json!({"action":"people.list","q":format!("#{id}")})),
+    );
+    let who = &list["items"][0];
+    let runtime = &who["appointments"][0]["runtime"];
+    let page = internal(
+        s,
+        delegation(json!({"action":"people.workspace","agent_id":id,"identity":who["identity"]})),
+    );
+    assert_eq!(page["appointments"][0]["runtime"], *runtime);
+    assert_eq!(runtime["model"], "sample");
+    runtime.clone()
+}
+
+fn pending_report(s: &mut Store, role: &str, session: &str) -> W {
+    let version = internal(s, delegation(json!({"action":"status"})))["version"].as_i64();
+    let launch = internal(
+        s,
+        W::RoleLaunch {
+            project: None,
+            owner: role.into(),
+            version,
+        },
+    );
+    assert_eq!(launch["model"], "sample");
+    W::RoleObserved {
+        project: None,
+        owner: role.into(),
+        version,
+        appointment: launch.get("appointment").cloned(),
+        session: session.into(),
+        report: Default::default(),
+    }
+}
+
+#[test]
+fn service_observations_are_local_to_one_manager_appointment() {
+    let f = Fixture::new();
+    let mut s = f.open();
+    advisors(&mut s);
+    configure_service(&mut s, "manager");
+    appoint(&mut s, "4", 0);
+    let first = pending_report(&mut s, "manager", "first");
+    internal(&mut s, first);
+    f.db()
+        .execute(
+            "UPDATE role_observations SET body=json_set(body,'$.actual','sample')
+             WHERE scope='' AND owner='manager'",
+            [],
+        )
+        .unwrap();
+    let available = |s: &mut Store, id: &str| {
+        let people = crate::availability::people(s);
+        crate::availability::person(&people, id)["appointments"][0]["runtime"]["actual"].clone()
+    };
+    assert_eq!(service_runtime(&mut s, "4")["actual"], "sample");
+    assert_eq!(available(&mut s, "4"), "sample");
+    appoint(&mut s, "5", 1);
+    assert!(service_runtime(&mut s, "5")["observed_ms"].is_null());
+    assert!(available(&mut s, "5").is_null());
+    let second = pending_report(&mut s, "manager", "second");
+    internal(&mut s, second);
+    appoint(&mut s, "5", 2);
+    assert!(service_runtime(&mut s, "5")["observed_ms"].is_null());
+}
+
+#[test]
+fn service_observations_reject_a_late_report_even_when_the_manager_is_reappointed() {
+    let f = Fixture::new();
+    let mut s = f.open();
+    advisors(&mut s);
+    configure_service(&mut s, "manager");
+    appoint(&mut s, "4", 0);
+    let late = pending_report(&mut s, "manager", "late");
+    appoint(&mut s, "4", 1);
+    let fresh = pending_report(&mut s, "manager", "fresh");
+    internal(&mut s, fresh);
+    reject(&mut s, late, "stale_role_session");
+    let roles = internal(&mut s, role_models(json!({"action":"service.list"})));
+    assert_eq!(roles["runtime_observations"]["manager"]["run"], "fresh");
+}
+
+#[test]
+fn service_observations_without_an_appointment_do_not_identify_a_person() {
+    let f = Fixture::new();
+    let mut s = f.open();
+    advisors(&mut s);
+    appoint(&mut s, "4", 0);
+    let status = internal(&mut s, delegation(json!({"action":"status"})));
+    for (role, id) in [
+        ("manager", "4"),
+        ("secretary", status["agent_id"].as_str().unwrap()),
+    ] {
+        configure_service(&mut s, role);
+        let legacy =
+            json!({"harness":"codex","requested":"sample","actual":"legacy","observed_ms":1});
+        f.db()
+            .execute(
+                "INSERT INTO role_observations VALUES('',?,?)",
+                params![role, legacy.to_string()],
+            )
+            .unwrap();
+        let mut unbound = pending_report(&mut s, role, "unbound");
+        if let W::RoleObserved { appointment, .. } = &mut unbound {
+            *appointment = None;
+        }
+        reject(&mut s, unbound, "stale_role_session");
+        assert!(service_runtime(&mut s, id)["actual"].is_null());
+        let people = crate::availability::people(&mut s);
+        let current = crate::availability::person(&people, id);
+        assert!(current["appointments"][0]["runtime"]["actual"].is_null());
+    }
+}
+
+#[test]
+fn service_observations_reject_expired_and_dismissed_manager_sessions() {
+    let f = Fixture::new();
+    let mut s = f.open();
+    advisors(&mut s);
+    configure_service(&mut s, "manager");
+    appoint(&mut s, "4", 0);
+    let expired = pending_report(&mut s, "manager", "expired");
+    f.db()
+        .execute(
+            "UPDATE director_manager SET policy=json_set(policy,'$.expires_ms',1)",
+            [],
+        )
+        .unwrap();
+    reject(&mut s, expired, "stale_role_session");
+    appoint(&mut s, "4", 1);
+    let dismissed = pending_report(&mut s, "manager", "dismissed");
+    internal(&mut s, direct(json!({"action":"dismiss","epoch":2})));
+    reject(&mut s, dismissed, "stale_role_session");
+    let roles = internal(&mut s, role_models(json!({"action":"service.list"})));
+    assert_eq!(roles["seats"]["manager"]["model"], "sample");
+    assert_eq!(roles["preferences"]["manager"]["codex"]["model"], "sample");
+    assert!(roles["runtime_observations"]["manager"].is_null());
+}
+
+#[test]
+fn service_observations_survive_renaming_but_not_a_change_of_secretary_identity() {
+    let f = Fixture::new();
+    let mut s = f.open();
+    configure_service(&mut s, "secretary");
+    let status = internal(&mut s, delegation(json!({"action":"status"})));
+    let id = status["agent_id"].as_str().unwrap();
+    let first = pending_report(&mut s, "secretary", "first");
+    internal(&mut s, first);
+    drop(s);
+    f.db()
+        .execute(
+            "UPDATE person_profiles SET display_name='Renamed' WHERE agent=?",
+            [id],
+        )
+        .unwrap();
+    let mut s = f.open();
+    assert!(service_runtime(&mut s, id)["observed_ms"].is_i64());
+    let roles = internal(&mut s, role_models(json!({"action":"service.list"})));
+    let report = &roles["runtime_observations"]["secretary"];
+    assert_eq!(report["run"], "first");
+    assert!(report.get("appointment").is_none());
+    let late = pending_report(&mut s, "secretary", "late");
+    f.db()
+        .execute(
+            "UPDATE person_profiles SET identity='replacement' WHERE agent=?",
+            [id],
+        )
+        .unwrap();
+    reject(&mut s, late, "stale_role_session");
+    assert!(service_runtime(&mut s, id)["observed_ms"].is_null());
 }

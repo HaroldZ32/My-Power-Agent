@@ -3263,6 +3263,7 @@ impl LiveOrchestratorHooks {
                     project: Some(ctx.project_name.clone()),
                     owner: ctx.agent_id.clone(),
                     version: None,
+                    appointment: None,
                     session: started_session.session_id.clone(),
                     report: captain_host
                         .runtime_probe()

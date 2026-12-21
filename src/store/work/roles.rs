@@ -230,36 +230,82 @@ pub(super) fn sync_service(
     Ok(())
 }
 
+// Service settings belong to a role. A host report belongs to the person
+// who held it at launch, including the manager's particular term of office.
+fn service_appointment(db: &Connection, role: &str) -> Result<Option<Value>> {
+    let (id, epoch) = match role {
+        "secretary" => (secretary_id(db)?, None),
+        "manager" => {
+            let m = director::appointment(db)?;
+            let Some(agent) = m["agent"].as_str() else {
+                return Ok(None);
+            };
+            if m["policy"]["expires_ms"].as_i64().unwrap_or_default() <= now_ms() {
+                return Ok(None);
+            }
+            (agent.to_owned(), m["epoch"].as_i64())
+        }
+        _ => return Ok(None),
+    };
+    let identity: Option<String> = db
+        .query_row(
+            "SELECT identity FROM person_profiles WHERE agent=?",
+            [&id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(identity.map(|identity| json!({"person_id":id,"identity":identity,"epoch":epoch})))
+}
+
 fn observations(db: &Connection, scope: &str) -> Result<Value> {
     let mut st = db.prepare("SELECT owner,body FROM role_observations WHERE scope=?")?;
     let mut rows = st.query([scope])?;
     let mut out = json!({});
     while let Some(row) = rows.next()? {
-        out[row.get::<_, String>(0)?] = stored_json(row.get(1)?)?;
+        let owner: String = row.get(0)?;
+        let mut report = stored_json(row.get(1)?)?;
+        if scope.is_empty() {
+            // Legacy role-only rows have no reliable personal attribution.
+            // Keep the internal identity out of service.list.
+            let Some(appointment) = service_appointment(db, &owner)? else {
+                continue;
+            };
+            if report.as_object_mut().and_then(|r| r.remove("appointment")) != Some(appointment) {
+                continue;
+            }
+        }
+        out[owner] = report;
     }
     Ok(out)
 }
 
 pub(super) fn observe(
-    db: &Connection,
+    db: &mut Connection,
     project: Option<&str>,
     owner: &str,
     version: Option<i64>,
+    appointment: Option<&Value>,
     session: &str,
     report: &crate::orchestrator::environment::SessionReport,
 ) -> Result<ControlOutcome> {
-    let seat = launch(db, project, owner, version)?.value;
+    let tx = db.transaction()?;
+    let seat = launch(&tx, project, owner, version)?.value;
+    if appointment != seat.get("appointment") {
+        return conflict("stale_role_session");
+    }
     let scope = if let Some(name) = project {
-        let current = Store::query_agent(db, owner)?
+        let current = Store::query_agent(&tx, owner)?
             .ok_or_else(|| Error::NotFound("agent_not_found".into()))?;
         if current.host_session_id.as_deref() != Some(session) {
             return conflict("stale_role_session");
         }
-        knowledge::uid(db, name)?
+        knowledge::uid(&tx, name)?
     } else {
         String::new()
     };
-    save_observation(db, &scope, owner, session, &seat, report)
+    let outcome = save_observation(&tx, &scope, owner, session, &seat, report)?;
+    tx.commit()?;
+    Ok(outcome)
 }
 
 pub(super) fn observe_failed_launch(
@@ -309,12 +355,15 @@ fn save_observation(
     report: &crate::orchestrator::environment::SessionReport,
 ) -> Result<ControlOutcome> {
     let report = json!(report);
-    let info = json!({"run":session,"harness":seat["harness"],"requested":seat["model"],
+    let mut info = json!({"run":session,"harness":seat["harness"],"requested":seat["model"],
         "actual":report["model"],"model_version":report["model_version"],
         "sent_effort":report["sent_effort"], "effort":report["effort"],
         "effort_status":report["effort_status"],
         "requested_effort":seat["effort"],"requested_sub_effort":seat["sub_effort"],
         "profile_id":seat["profile_id"],"profile_revision":seat["revision"],"observed_ms":now_ms()});
+    if let Some(appointment) = seat.get("appointment") {
+        info["appointment"] = appointment.clone();
+    }
     db.execute(
         "INSERT INTO role_observations VALUES(?,?,?) ON CONFLICT(scope,owner)
         DO UPDATE SET body=excluded.body",
@@ -324,13 +373,18 @@ fn save_observation(
 }
 
 pub(super) fn services(db: &Connection) -> Result<Value> {
+    let mut out = service_settings(db)?;
+    out["runtime_observations"] = observations(db, "")?;
+    Ok(out)
+}
+
+fn service_settings(db: &Connection) -> Result<Value> {
     let (version, policy): (i64, Value) = db.query_row(
         "SELECT version,policy FROM secretary_service WHERE slot=1",
         [],
         |r| Ok((r.get(0)?, stored_json(r.get(1)?)?)),
     )?;
     let mut out = json!({"version":version,"seats":{},"preferences":{},"runtime_errors":{}});
-    out["runtime_observations"] = observations(db, "")?;
     for role in ["secretary", "manager"] {
         let mut slots = preferences(db, "", role)?;
         if let Some(profile) = decode::<Option<ServiceProfile>>(policy[role].to_string())? {
@@ -422,7 +476,7 @@ pub(super) fn launch(
         sub = Some((member.sub_model.clone(), saved["effort"].clone()));
         runtime
     } else {
-        let state = services(db)?;
+        let state = service_settings(db)?;
         if state["version"].as_i64() != version {
             return conflict("secretary_policy_changed");
         }
@@ -433,6 +487,9 @@ pub(super) fn launch(
     if let Some((model, effort)) = sub {
         result["sub_model"] = json!(model);
         result["sub_effort"] = effort;
+    } else {
+        result["appointment"] = service_appointment(db, owner)?
+            .ok_or_else(|| Error::Conflict("stale_role_session".into()))?;
     }
     Ok(ControlOutcome::plain(result))
 }
@@ -842,7 +899,7 @@ pub(super) fn recover(db: &mut Connection) -> Result<()> {
 }
 
 pub(super) fn service_seat(db: &Connection, role: &str) -> Result<(i64, Seat)> {
-    let state = services(db)?;
+    let state = service_settings(db)?;
     if !state["seats"][role].is_object() {
         return conflict("service_host_not_configured");
     }
