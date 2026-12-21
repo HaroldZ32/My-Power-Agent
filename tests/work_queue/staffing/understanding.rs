@@ -247,6 +247,16 @@ fn local_headcounts_respect_exact_names_and_keep_unnamed_recommendations() {
         ("Please add two engineers, Nora and Ellis Smith.", None),
         ("Please add two engineers, Nora and Alex.", None),
         ("Please add two engineers, not Nora and Ellis.", None),
+        ("Please add two engineers and use Codex.", Some(["2", "3"])),
+        (
+            "Please add two engineers, Nora and Ellis and use Codex.",
+            Some(["4", "5"]),
+        ),
+        (
+            "Please add two engineers and use Codex, Nora and Ellis.",
+            Some(["4", "5"]),
+        ),
+        ("Please add two engineers, Unknown and Missing.", None),
         ("Please add two engineers.", Some(["2", "3"])),
         ("Bring two teammates aboard.", Some(["2", "3"])),
     ] {
