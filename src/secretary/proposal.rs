@@ -137,6 +137,32 @@ fn harness_name(word: &str) -> Option<&str> {
     }
 }
 
+// A conjunction can introduce another setting instead of another person.
+// Strip only complete trailing clauses, so "Nora and Ellis and use Codex"
+// still requires both named people, even when neither is available.
+pub(crate) fn member_list_text(mut text: &str) -> &str {
+    while let Some((before, clause)) = [" and ", " & "]
+        .into_iter()
+        .filter_map(|join| text.rsplit_once(join))
+        .max_by_key(|(prefix, _)| prefix.len())
+    {
+        let words = clause.split_whitespace().collect::<Vec<_>>();
+        let setting = match words.as_slice() {
+            ["use" | "using" | "on", host] | ["run", "on", host] => harness_name(host).is_some(),
+            ["keep", "the", "leader"] | ["keep", "the", "current", "leader"] => true,
+            ["set" | "use" | "with", "effort" | "model" | "source", value] => {
+                !value.contains([',', '&', '@', '、'])
+            }
+            _ => false,
+        };
+        if !setting {
+            break;
+        }
+        text = before.trim_end().trim_end_matches(',').trim_end();
+    }
+    text
+}
+
 // In “用 <harness> 跑 <model>” the order matters. In “跑 Codex 的成员”
 // the word following 跑 is itself the harness.
 fn run_model(raw: &str, lower: &str, host: &str) -> Option<String> {
@@ -220,7 +246,14 @@ fn no_transfer(clause: &str) -> bool {
 }
 
 fn negated(clause: &str, create: bool) -> bool {
-    if matches!(clause, "不要动负责人" | "别动负责人" | "负责人别动")
+    // Strip courtesy only for this exact constraint. Keep 请勿 and any
+    // additional negative instruction visible to the checks below.
+    let request = ["请你", "麻烦你", "请", "麻烦"]
+        .iter()
+        .find_map(|prefix| clause.strip_prefix(prefix))
+        .unwrap_or(clause)
+        .trim_start();
+    if matches!(request, "不要动负责人" | "别动负责人" | "负责人别动")
         || (create && no_transfer(clause))
         || ["账号", "来源", "负责人", "其他", "其余"]
             .iter()
@@ -684,6 +717,31 @@ mod tests {
     }
 
     #[test]
+    fn only_complete_configuration_clauses_can_follow_the_member_list() {
+        for (text, list) in [
+            (
+                "two engineers and use codex and set effort high",
+                "two engineers",
+            ),
+            ("two agents & run on pi", "two agents"),
+            ("two agents, and use pi & set effort low", "two agents"),
+            ("nora and ellis and use agy", "nora and ellis"),
+            (
+                "nora and ellis and use model fixture/bench",
+                "nora and ellis",
+            ),
+            ("two members and keep the leader", "two members"),
+            ("nora and use ellis", "nora and use ellis"),
+            (
+                "two members and use codex, nora and ellis",
+                "two members and use codex, nora and ellis",
+            ),
+        ] {
+            assert_eq!(member_list_text(text), list);
+        }
+    }
+
+    #[test]
     fn role_and_harness_words_only_apply_to_their_own_constraints() {
         assert_eq!(
             parse("加个叫成林的同事，负责人不改。", false),
@@ -729,6 +787,25 @@ mod tests {
                 Turn::Edit(Intent {
                     count: Some(members),
                     leader,
+                    ..Intent::default()
+                }),
+                "{raw}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_polite_request_to_keep_the_leader_preserves_the_member_count() {
+        for raw in [
+            "请不要动负责人，给我加两个成员",
+            "麻烦 别动负责人，给我加两个成员",
+            "给我加两个成员，麻烦你不要动负责人。",
+            "请你别动负责人，再加两名成员。",
+        ] {
+            assert_eq!(
+                parse(raw, false),
+                Turn::Edit(Intent {
+                    count: Some(2),
                     ..Intent::default()
                 }),
                 "{raw}"
@@ -791,6 +868,11 @@ mod tests {
     #[test]
     fn quoted_negative_and_rhetorical_requests_are_read_only() {
         for raw in [
+            "请勿给我加两个成员。",
+            "麻烦不要给我加两个成员。",
+            "请不要动负责人，也别给我加两个成员。",
+            "麻烦别动负责人也别加人。",
+            "有人说“请不要动负责人，给我加两个成员”。",
             "别给项目加个叫小满的同事，用 Pi 跑 fixture/bench。",
             "不要帮我把小夏用的模型换成 fixture/draft，账号照旧。",
             "有人说“帮我把小夏用的模型换成 fixture/draft”。",

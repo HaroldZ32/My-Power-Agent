@@ -47,10 +47,17 @@ fn named_members<'a>(
     n: usize,
     interpreted: bool,
 ) -> Result<Vec<&'a Value>> {
-    let lower = raw
+    let request = raw
         .trim_end_matches(['.', '。', '!', '！', '?', '？'])
         .to_ascii_lowercase();
-    let joined = lower.contains(['&', '、'])
+    let lower = proposal::member_list_text(&request);
+    // A single name before a setting is still not a complete pair.
+    let partial_list = lower.len() < request.len()
+        && lower
+            .rsplit_once([',', ':'])
+            .is_some_and(|(prefix, _)| proposal::count(prefix) == Some(n));
+    let joined = partial_list
+        || lower.contains(['&', '、'])
         || lower.matches([',', ':']).count() > 1
         || lower
             .split_whitespace()
@@ -79,7 +86,7 @@ fn named_members<'a>(
     // The count in "two engineers, Nora and Ellis" is still a named
     // request, even if neither person is available.
     if hits.is_empty()
-        && proposal::count(&lower) == Some(n)
+        && proposal::count(lower) == Some(n)
         && !lower.contains([',', '，', '、', '&', '@', '和', '与', '及', '或', ':', '：'])
         && !joined
         && !lower.split_whitespace().any(|word| word == "named")
