@@ -229,6 +229,7 @@ impl<'a> Review<'a> {
                     "agent",
                     "harness",
                     "model",
+                    "effort",
                     "profile_id",
                     "revision",
                     "inherit",
@@ -240,7 +241,7 @@ impl<'a> Review<'a> {
             }
             let role = if id == leader { "leader" } else { "member" };
             let mut req = json!({"project":self.p.name,"expected_instance":self.uid,"role":role});
-            for key in ["harness", "model", "profile_id", "revision"] {
+            for key in ["harness", "model", "effort", "profile_id", "revision"] {
                 if let Some(v) = item.get(key) {
                     req[key] = v.clone();
                 }

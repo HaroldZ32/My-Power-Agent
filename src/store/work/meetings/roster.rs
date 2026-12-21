@@ -241,7 +241,12 @@ impl Meeting {
                 Err(e @ Error::Storage(_)) => return Err(e),
                 Err(e) => (None, Some(e.code().to_owned())),
             };
-            roster.push(json!({"agent":c.agent,"role":c.role,"appointment":c.appointment,"runtime":seat,"unavailable":error,"restricted":true,"requires":"multiplexed_whoami"}));
+            let catalog_revision = seat
+                .as_ref()
+                .and_then(|s| s.profile.as_ref())
+                .map(|binding| binding.latest(db))
+                .transpose()?;
+            roster.push(json!({"agent":c.agent,"role":c.role,"appointment":c.appointment,"runtime":seat,"catalog_revision":catalog_revision,"unavailable":error,"restricted":true,"requires":"multiplexed_whoami"}));
         }
         let mut result = json!({"expected_instance":self.instance,"version":b.version,"goal":self.goal,"targets":self.targets,
             "leader":self.leader,"manager":self.manager,"topic":self.topic,"question":self.question.text,

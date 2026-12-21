@@ -288,6 +288,35 @@ fn withdrawal_expiry_or_an_untrusted_reply_cannot_apply_out_of_scope_changes() {
 }
 
 #[test]
+fn revised_effort_in_an_approved_pool_fences_a_manager_reply() {
+    let (_f, mut s, q, mut plan) = configure();
+    let mut profile = json!({"action":"create","version":0,"request_id":"low","harness":"pi","name":"pool",
+        "model":"fixture/bench","effort":"low","profile_id":"pool"});
+    internal(
+        &mut s,
+        W::Models {
+            request: profile.clone(),
+        },
+    );
+    plan["pool"] = json!([{"agent":"4","harness":"pi","profile_id":"pool","revision":1}]);
+    let rule = enable(&mut s, &q, plan);
+    assert_eq!(rule["pool"][0]["runtime"]["effort"], "low");
+    request(&mut s, &q, "tester", 1);
+    let ticket = take(&mut s);
+    assert_eq!(ticket["context"]["candidates"][0]["id"], "4");
+    profile["revision"] = json!(1);
+    profile["action"] = json!("edit");
+    profile["version"] = json!(1);
+    profile["request_id"] = json!("high");
+    profile["effort"] = json!("high");
+    internal(&mut s, W::Models { request: profile });
+    let result = finish(&mut s, &ticket, answer());
+    assert_eq!(result["state"], "manual");
+    assert_eq!(finish(&mut s, &ticket, answer()), result);
+    assert!(user(&mut s, "demo", json!({"action":"list"}))["seats"]["4"].is_null());
+}
+
+#[test]
 fn dispatch_is_durable_before_inference_and_a_receipt_failure_rolls_back_the_seat() {
     let (f, mut s, q, plan) = configure();
     enable(&mut s, &q, plan);
