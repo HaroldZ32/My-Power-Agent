@@ -505,6 +505,23 @@ impl Panel {
         self.bind_appointment(&mut request);
         request
     }
+    fn stage_sub_model(&self, row: &mut Value) {
+        if self.clear_sub {
+            row["sub_model"] = Value::Null;
+            if self.supports_effort() {
+                row["sub_effort"] = Value::Null;
+            }
+        } else if let Some((_, model)) = &self.sub_model {
+            row["sub_model"] = json!(model);
+            // A manual ID has no level choice. Omit the field so the service
+            // can retain a compatible setting or require a fresh selection.
+            if self.supports_effort() {
+                if let Some(level) = &self.sub_effort {
+                    row["sub_effort"] = level.clone();
+                }
+            }
+        }
+    }
     fn preview(&mut self, choice: Value) -> Option<Value> {
         if self.selected.is_empty() {
             self.message = tr(
@@ -524,14 +541,7 @@ impl Panel {
                 let mut row = choice.clone();
                 row["agent"] = json!(id);
                 if self.audience == Audience::Resident {
-                    if self.supports_effort() && (self.clear_sub || self.sub_model.is_some()) {
-                        row["sub_effort"] = self.sub_effort.clone().unwrap_or(Value::Null);
-                    }
-                    if self.clear_sub {
-                        row["sub_model"] = Value::Null;
-                    } else if let Some((_, model)) = &self.sub_model {
-                        row["sub_model"] = json!(model);
-                    }
+                    self.stage_sub_model(&mut row);
                 }
                 row
             })
@@ -1783,6 +1793,36 @@ mod tests {
                 {"agent":"1","harness":"pi"},{"agent":"2","harness":"pi"}
             ])
         );
+    }
+
+    #[test]
+    fn resident_manual_sub_model_does_not_reset_the_existing_effort() {
+        let mut p = panel();
+        p.audience = Audience::Resident;
+        p.catalog["capabilities"] = json!(["runtime.effort.v1"]);
+        p.board["sub_models"] = json!({"2":"small"});
+        p.board["sub_efforts"] = json!({"2":"high"});
+        p.selected.insert("2".into());
+        p.edit_people(BTreeSet::new());
+        p.manual_sub = true;
+        p.manual = Some(Editor::default());
+        p.paste("small");
+        let r = p.key(Enter).unwrap();
+        assert_eq!(r["changes"][0]["sub_model"], "small");
+        assert!(r["changes"][0].get("sub_effort").is_none());
+        let primary = json!({"profile_id":"daily","revision":1});
+        let r = p.preview(primary.clone()).unwrap();
+        assert!(r["changes"][0].get("sub_effort").is_none());
+        for level in [Value::Null, json!("low")] {
+            p.sub_effort = Some(level.clone());
+            for r in [p.review_sub().unwrap(), p.preview(primary.clone()).unwrap()] {
+                assert_eq!(r["changes"][0].get("sub_effort"), Some(&level));
+            }
+        }
+        p.sub_choice(None);
+        let r = p.review_sub().unwrap();
+        assert_eq!(r["changes"][0].get("sub_model"), Some(&Value::Null));
+        assert_eq!(r["changes"][0].get("sub_effort"), Some(&Value::Null));
     }
 
     #[test]
