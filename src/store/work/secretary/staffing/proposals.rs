@@ -286,7 +286,7 @@ pub(super) fn handle(tx: &Transaction<'_>, service: &Service, r: &Value) -> Resu
     let mut allowed = vec!["action", "project", "expected_instance", "step"];
     match step {
         "current" => {}
-        "receipt" | "interrupt" => allowed.push("request_id"),
+        "receipt" | "interrupt" | "recover_interpretation" => allowed.push("request_id"),
         "interpret" => allowed.extend([
             "request_id",
             "draft_id",
@@ -316,6 +316,17 @@ pub(super) fn handle(tx: &Transaction<'_>, service: &Service, r: &Value) -> Resu
     let cached:Option<(String,String)>=tx.query_row(
         "SELECT digest,body FROM secretary_draft_receipts WHERE uid=? AND owner='0' AND request_id=?",
         params![uid,key],|row|Ok((row.get(0)?,row.get(1)?))).optional()?;
+    if step == "recover_interpretation" {
+        if let Some((_, body)) = cached {
+            return Ok(ControlOutcome::plain(decode(body)?));
+        }
+        // Atomically retire a missing key. A delayed original request
+        // cannot reserve it after the client has obtained fresh consent.
+        let retired =
+            json!({"kind":"interpret","status":"unreserved","instance":uid,"request_id":key});
+        record_reply(tx, &uid, input, &retired)?;
+        return Ok(ControlOutcome::plain(retired));
+    }
     let mut interpreted = None;
     if matches!(step, "interpret" | "interrupt") {
         match interpret::process(

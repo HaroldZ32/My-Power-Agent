@@ -69,11 +69,26 @@ impl App {
         {
             let receipt = client
                 .secretary(
-                    json!({"action":"draft","step":"receipt","project":self.project,
+                    json!({"action":"draft","step":"recover_interpretation","project":self.project,
                 "request_id":prior["request_id"],"expected_instance":request["expected_instance"]}),
                 )
                 .await?;
-            return self.interpreted(client, prior, receipt).await;
+            if receipt["status"] != "unreserved" {
+                return self.interpreted(client, prior, receipt).await;
+            }
+            // Only the store can attest that no reservation exists and
+            // permanently fence the old key. A transport error or an
+            // unknown receipt must never grant permission to charge again.
+            if receipt["instance"] != prior["expected_instance"]
+                || receipt["request_id"] != prior["request_id"]
+            {
+                return Err("invalid_interpretation_receipt".into());
+            }
+            self.composer
+                .consent
+                .unknown
+                .retain(|old| old["request_id"] != prior["request_id"]);
+            self.composer.consent.permitted = None;
         }
         request["request_id"] = json!(mint_random_hex(16).map_err(|e| e.to_string())?);
         self.composer.consent.request = Some(request);
