@@ -34,7 +34,7 @@ echo '{"id":1,"result":{"codexHome":"/secret/home","privateKey":"IGNORE"}}'
 read -r notification
 read -r second
 case "$second" in
-    *model/list*) echo '{"id":2,"result":{"data":[{"model":"sample","displayName":"IGNORE"},{"id":"sample"},{"id":"sk-hidden"},{"id":"/private/home"}]}}' ;;
+    *model/list*) echo '{"id":2,"result":{"data":[{"model":"sample","displayName":"IGNORE","supportedReasoningEfforts":[{"reasoningEffort":"low"},{"reasoningEffort":"high","description":"IGNORE"},{"reasoningEffort":"sk-hidden"}],"defaultReasoningEffort":"low"},{"id":"sample"},{"id":"sk-hidden"},{"id":"/private/home"}]}}' ;;
     *) exit 9 ;;
 esac
 "#).unwrap();
@@ -80,6 +80,12 @@ esac
     assert_eq!(result["host_version"], "0.180.1");
     assert_eq!(result["models"].as_array().unwrap().len(), 1);
     assert_eq!(result["models"][0]["selection"], "sample");
+    let capability = &result["models"][0]["effort"];
+    assert_eq!(capability["kind"], "parameter");
+    assert_eq!(capability["levels"], json!(["low", "high"]));
+    assert_eq!(capability["default"], "low");
+    assert_eq!(capability["evidence"], "codex.model/list");
+    assert_eq!(result["models"][0]["verified_ms"], json!(null));
     for secret in ["IGNORE", "/secret", "/private", "sk-hidden", "never-export"] {
         assert!(!result.to_string().contains(secret))
     }
@@ -94,6 +100,7 @@ esac
     let changed = local.models(req.clone()).await.unwrap();
     assert_eq!(changed["models"][0]["provider"], "fixture");
     assert_eq!(changed["models"][0]["selection"], "configured");
+    assert_eq!(changed["models"][0]["effort"]["kind"], "unknown");
     assert_eq!(fs::read_to_string(&log).unwrap(), "start\nstart\n");
     let missing = local
         .models(json!({"action":"discover","harness":"pi"}))
