@@ -92,3 +92,55 @@ fn people_navigation_renders_all_sections_and_narrow_wide_characters() {
         }
     }
 }
+
+fn compact_screen(app: &mut App) -> Vec<String> {
+    let mut term = Terminal::new(TestBackend::new(32, 12)).unwrap();
+    term.draw(|f| app.draw(f)).unwrap();
+    term.backend()
+        .buffer()
+        .content()
+        .chunks(32)
+        .map(|row| row.iter().map(|cell| cell.symbol()).collect())
+        .collect()
+}
+
+#[test]
+fn compact_people_navigation_keeps_help_and_selection_visible() {
+    for section in ["directory"].into_iter().chain(SECTIONS) {
+        let mut app = page(section);
+        if section == "directory" {
+            app.people.query = Panel::default().query;
+            app.people.data["items"] = json!([app.people.data["person"]]);
+        }
+        app.people.data["person"]["display_name"] = json!("长姓名的成员张琳长姓名");
+        app.reset();
+        let screen = compact_screen(&mut app);
+        for hint in ["Enter", "Esc", "? Help"] {
+            assert!(screen[11].contains(hint), "{section}: {screen:?}");
+        }
+        assert!(screen[3].contains("1/"), "{section}: {screen:?}");
+        assert!(screen.join("\n").contains("#17"), "{section}: {screen:?}");
+    }
+}
+
+#[test]
+fn no_appointment_shows_a_local_staffing_route_on_the_first_screen() {
+    for section in ["directory", "summary", "appointments", "configuration"] {
+        let mut app = page(section);
+        app.people.data["appointments"] = json!([]);
+        if section == "directory" {
+            app.people.query = Panel::default().query;
+            app.people.data["items"] = json!([app.people.data["person"]]);
+        }
+        app.reset();
+        let screen = compact_screen(&mut app).join("\n");
+        assert!(
+            screen.contains("Local") && screen.contains("/staff"),
+            "{screen}"
+        );
+        if matches!(section, "appointments" | "configuration") {
+            assert!(!screen.contains("Enter Open"), "{screen}");
+            assert!(key(&mut app, Enter).is_none());
+        }
+    }
+}

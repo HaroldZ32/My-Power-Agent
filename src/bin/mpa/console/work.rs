@@ -381,13 +381,19 @@ impl App {
         }
         if self.work.can_staff() {
             let add = if self.staffing_supported() {
-                tr("+ Add  M Pick", "+ 增员  M 手选")
+                tr("+ Add M Pick", "+ 增员 M 手选")
             } else {
                 tr("+ Add", "+ 增员")
             };
-            let rest = if compact {
-                "Enter  Esc  ?"
-            } else if self.work.next().is_some() {
+            if compact {
+                let next = if self.work.next().is_some() {
+                    " →"
+                } else {
+                    ""
+                };
+                return format!("{add} Enter{next} Esc ? {}", tr("Help", "帮助"));
+            }
+            let rest = if self.work.next().is_some() {
                 tr(
                     "Enter Open  → Next  Esc Back  ?",
                     "Enter 打开  → 下页  Esc 返回  ?",
@@ -400,17 +406,17 @@ impl App {
             };
             return format!("{add}  {rest}");
         }
-        if compact {
-            return tr(
-                "Enter Open  / Find  Esc Back  ?",
-                "Enter 打开 / 搜索 Esc 返回 ?",
-            )
-            .into();
-        }
         if self.work.next().is_some() {
+            if compact {
+                return tr(
+                    "Enter Open →Next Esc Back ? Help",
+                    "Enter 打开 →下页 Esc 返回 ? 帮助",
+                )
+                .into();
+            }
             return tr(
-                "Enter Open  → Next  Esc Back  ?",
-                "Enter 打开 → 下页 Esc 返回 ?",
+                "Enter Open  → Next  Esc Back  ? Help",
+                "Enter 打开 → 下页 Esc 返回 ? 帮助",
             )
             .into();
         }
@@ -418,9 +424,23 @@ impl App {
             self.work.view(),
             "projects" | "project" | "team" | "order" | "orders"
         ) {
+            if compact {
+                return tr(
+                    "Enter Open  Esc Back  ? Help",
+                    "Enter 打开  Esc 返回  ? 帮助",
+                )
+                .into();
+            }
             return tr(
                 "Enter Open  R Refresh  Esc Back  ? Help",
                 "Enter 打开 R 刷新 Esc 返回 ? 帮助",
+            )
+            .into();
+        }
+        if compact {
+            return tr(
+                "Enter Open /Find Esc Back ? Help",
+                "Enter 打开 /搜索 Esc 返回 ? 帮助",
             )
             .into();
         }
