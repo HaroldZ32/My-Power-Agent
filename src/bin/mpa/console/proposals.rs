@@ -260,16 +260,22 @@ impl App {
         }
         let done = d["status"] == "done";
         if done {
-            lines.push(format!(
-                "{} · {}",
-                tr("Completed · receipt", "已完成 · 回执"),
-                text(
-                    &d["steps"]
-                        .as_array()
-                        .and_then(|s| s.last())
-                        .unwrap_or(&Value::Null)["request_id"]
-                )
-            ));
+            if let Some(id) = d["receipt_id"].as_str() {
+                lines.push(format!(
+                    "{} · {id}",
+                    tr("Completed · receipt", "已完成 · 回执")
+                ));
+            } else if let Some(id) = items(&d["steps"])
+                .last()
+                .and_then(|s| s["request_id"].as_str())
+            {
+                lines.push(format!(
+                    "{} · {id}",
+                    tr("Completed · step", "已完成 · 步骤")
+                ));
+            } else {
+                lines.push(tr("Completed", "已完成").into());
+            }
         }
         if d["status"] == "choose" {
             lines.push(format!(
