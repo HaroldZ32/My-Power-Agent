@@ -20,7 +20,8 @@ class Terminal:
         self.run("new-session", "-d", "-x", str(width), "-y", str(height),
                  str(bins / "mpa"), "--lang", lang, *(["--legacy"] if legacy else []), *args)
         try:
-            self.wait(ready or ("Workspace" if legacy else ("对话" if lang == "zh" else "Conversation")))
+            title = "对话" if lang == "zh" else "Chat" if width < 43 else "Conversation"
+            self.wait(ready or ("Workspace" if legacy else title))
             yield self
         finally:
             self.run("kill-server", check=False)

@@ -10,7 +10,6 @@ pub(super) struct Composer {
     pub browsing: bool,
     pub live: String,
     pub menu: Option<Search>,
-    pub position: (usize, u16),
     pub locating: bool,
     pub disconnected: bool,
     pub pending_proposal: Option<Value>,
@@ -118,7 +117,7 @@ impl App {
         if next == previous {
             return;
         }
-        self.composer.position = (0, 0);
+        self.nav.reset_conversation();
         self.composer.pending_proposal = None;
         let mut current = self.composer.saved.remove(&next).unwrap_or_default();
         let mut leaving = std::mem::take(&mut self.composer.draft);
@@ -180,7 +179,19 @@ impl App {
                 };
                 add(alias, Op::Talk(Action::Jump(*section)));
             }
-            if self.meeting_center_available() {
+            if self.capability("work.overview.v1") {
+                add("work", Op::Work);
+                add("people", Op::People);
+                for (name, section) in [
+                    ("tasks", Section::Orders),
+                    ("team", Section::Team),
+                    ("meeting", Section::Meetings),
+                ] {
+                    if !self.room.sections.iter().any(|(s, _)| *s == section) {
+                        add(name, Op::Talk(Action::Jump(section)));
+                    }
+                }
+            } else if self.meeting_center_available() {
                 add("meeting", Op::Talk(Action::Jump(Section::Meetings)));
             }
             add("project", Op::Talk(Action::Projects));
@@ -414,10 +425,16 @@ impl App {
         } else {
             let editing = self.editing();
             match &mut self.dialog {
+                Some(Dialog::Pick(_, index)) => {
+                    self.nav.picker.insert(value);
+                    *index = 0;
+                }
                 Some(Dialog::Write(_, editor)) => editor.insert(value),
                 Some(Dialog::Targets(form)) => form.paste(value),
                 Some(Dialog::Meeting(form)) => form.paste(value),
                 None if self.conference.is_some() => self.conference_paste(value),
+                None if self.tab == Tab::Work => self.work_paste(value),
+                None if self.tab == Tab::People => self.people_paste(value),
                 None if editing => self.composer.draft.editor.multiline(value),
                 _ => {}
             }
@@ -582,8 +599,8 @@ mod tests {
         press(&mut app, Esc);
         app.selected = 1;
         app.scroll = 12;
-        press(&mut app, Next);
-        press(&mut app, Next);
+        app.key(KeyEvent::from(Next));
+        app.key(KeyEvent::from(KeyCode::BackTab));
         assert_eq!((app.selected, app.scroll), (1, 12));
         press(&mut app, Esc);
         app.scope_changed("demo", "replacement");
@@ -643,5 +660,44 @@ mod tests {
         app.scope_changed("y", "selected");
         assert_eq!(app.composer.draft.editor.text, "design the new flow");
         assert!(app.dialog.is_none());
+    }
+}
+
+#[cfg(test)]
+mod navigation_tests {
+    use super::*;
+    use ratatui::{backend::TestBackend, Terminal};
+
+    #[test]
+    fn overview_navigation_preserves_multiline_input_and_question_marks() {
+        let mut app = App {
+            tab: Tab::Conversation,
+            ..Default::default()
+        };
+        app.reset();
+        for (w, h) in [(32, 12), (80, 24), (144, 40)] {
+            let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+            let frame = term.draw(|f| app.draw(f)).unwrap();
+            let screen = frame
+                .buffer
+                .content
+                .iter()
+                .map(|c| c.symbol())
+                .collect::<String>();
+            assert!(
+                screen.contains("Work") && screen.contains("People"),
+                "{screen}"
+            );
+        }
+        app.key(KeyEvent::from(KeyCode::Char('?')));
+        assert!(app.dialog.is_some());
+        app.key(KeyEvent::from(KeyCode::Esc));
+        app.paste("进度\nteam");
+        app.key(KeyEvent::from(KeyCode::Char('?')));
+        for _ in 0..4 {
+            app.key(KeyEvent::from(KeyCode::Tab));
+        }
+        assert!(app.editing());
+        assert_eq!(app.composer.draft.editor.text, "进度\nteam?");
     }
 }
