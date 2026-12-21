@@ -108,7 +108,8 @@ impl ControlPlaneHandle {
         let mut failure = None;
         for value in launches {
             let agent = value["agent"]["id"].as_str().unwrap().to_owned();
-            let result = self.finish_switch(&agent, value).await;
+            let mut observation = Default::default();
+            let result = self.finish_switch(&agent, value, &mut observation).await;
             let (status, reason) = match result {
                 Ok(rec) if rec.lifecycle_status == "paused" => ("paused", None),
                 Ok(rec) if rec.lifecycle_status == "degraded" => ("degraded", rec.last_error),
@@ -124,6 +125,7 @@ impl ControlPlaneHandle {
                     agent,
                     status: status.into(),
                     reason,
+                    observation,
                 }))
                 .await
             {

@@ -320,7 +320,13 @@ fn save_observation(
         DO UPDATE SET body=excluded.body",
         params![scope, owner, info.to_string()],
     )?;
-    Ok(ControlOutcome::plain(json!({})))
+    // Return the sanitized snapshot accepted by the session/nonce check.
+    // Looking up the last observation later could pick up another attempt.
+    Ok(ControlOutcome::plain(if scope.is_empty() {
+        json!({})
+    } else {
+        info
+    }))
 }
 
 pub(super) fn services(db: &Connection) -> Result<Value> {
@@ -782,6 +788,7 @@ pub(super) fn finish(
     id: &str,
     status: &str,
     reason: Option<&str>,
+    observation: crate::orchestrator::ResidentObservation,
 ) -> Result<ControlOutcome> {
     let tx = db.transaction()?;
     let mut response: Value = tx.query_row(
@@ -799,6 +806,9 @@ pub(super) fn finish(
         .ok_or_else(|| Error::Conflict("role_result_already_recorded".into()))?;
     effect["result"] = json!(status);
     effect["reason"] = json!(reason);
+    if let Some(info) = observation.0 {
+        effect["observation"] = info;
+    }
     tx.execute("UPDATE role_receipts SET response=?,pending=pending-1 WHERE scope=? AND request_id=? AND pending>0",params![response.to_string(),uid,key])?;
     tx.commit()?;
     Ok(ControlOutcome::plain(response))

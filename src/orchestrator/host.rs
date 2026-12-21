@@ -10,7 +10,7 @@ use crate::orchestrator::watchdog::{Watchdog, WatchdogConfig};
 pub use crate::orchestrator::SubagentRole;
 use crate::orchestrator::{
     validate_project_segment, HarnessKind, HireLaunchContext, HookFuture, ManagedPaths,
-    OrchestratorHooks,
+    OrchestratorHooks, ResidentObservation,
 };
 use crate::store::SubagentRecord;
 use serde::{Deserialize, Serialize};
@@ -3046,7 +3046,11 @@ impl LiveOrchestratorHooks {
         }
     }
 
-    async fn launch_live_hosts_for_context(&self, ctx: &HireLaunchContext) -> Result<bool, String> {
+    async fn launch_live_hosts_for_context(
+        &self,
+        ctx: &HireLaunchContext,
+        observation: &mut ResidentObservation,
+    ) -> Result<bool, String> {
         if self.registry.is_host_mode_off() {
             return Ok(false);
         }
@@ -3192,7 +3196,7 @@ impl LiveOrchestratorHooks {
                     let _ = handle.stop_host().await;
                 }
                 if let (Some(cp), Some(report)) = (self.cp(), report) {
-                    let _ = cp
+                    observation.0 = cp
                         .work(crate::store::WorkCommand::ResidentLaunchFailed {
                             project: ctx.project_name.clone(),
                             owner: ctx.agent_id.clone(),
@@ -3200,7 +3204,8 @@ impl LiveOrchestratorHooks {
                             session: captain_session_id,
                             report,
                         })
-                        .await;
+                        .await
+                        .ok();
                 }
                 return Err(format!(
                     "failed to start captain session: {}",
@@ -3258,7 +3263,7 @@ impl LiveOrchestratorHooks {
                     Some(now_ms()),
                 )
                 .await;
-            let _ = cp
+            observation.0 = cp
                 .work(crate::store::WorkCommand::RoleObserved {
                     project: Some(ctx.project_name.clone()),
                     owner: ctx.agent_id.clone(),
@@ -3269,7 +3274,8 @@ impl LiveOrchestratorHooks {
                         .map(|p| p.report())
                         .unwrap_or_default(),
                 })
-                .await;
+                .await
+                .ok();
             let post_turn_active = self
                 .registry
                 .slot_state(&ctx.agent_id)
@@ -3392,6 +3398,7 @@ impl LiveOrchestratorHooks {
         model: Option<&str>,
         sub_model: Option<&str>,
         was_degraded_or_failed: bool,
+        observation: &mut ResidentObservation,
     ) -> Result<(), String> {
         self.logs.append_line(
             agent_id,
@@ -3492,7 +3499,10 @@ impl LiveOrchestratorHooks {
                             credentials_path: PathBuf::from(agent.credentials_path),
                             memory_context_summary,
                         };
-                        if let Err(err) = self.launch_live_hosts_for_context(&launch_ctx).await {
+                        if let Err(err) = self
+                            .launch_live_hosts_for_context(&launch_ctx, observation)
+                            .await
+                        {
                             self.mark_switch_or_restart_failed(
                                 &cp,
                                 agent_id,
@@ -3624,7 +3634,9 @@ impl OrchestratorHooks for LiveOrchestratorHooks {
                     ctx.sub_model
                 ),
             );
-            let launched = self.launch_live_hosts_for_context(&ctx).await?;
+            let launched = self
+                .launch_live_hosts_for_context(&ctx, &mut Default::default())
+                .await?;
             if launched {
                 self.logs.append_line(
                     &ctx.agent_id,
@@ -3655,10 +3667,7 @@ impl OrchestratorHooks for LiveOrchestratorHooks {
         model: Option<&'a str>,
         sub_model: Option<&'a str>,
     ) -> HookFuture<'a, ()> {
-        Box::pin(async move {
-            self.handle_agent_switched(agent_id, harness, model, sub_model, false)
-                .await
-        })
+        self.on_agent_switched_with_recovery(agent_id, harness, model, sub_model, false)
     }
 
     fn on_agent_switched_with_recovery<'a>(
@@ -3670,9 +3679,35 @@ impl OrchestratorHooks for LiveOrchestratorHooks {
         was_degraded_or_failed: bool,
     ) -> HookFuture<'a, ()> {
         Box::pin(async move {
-            self.handle_agent_switched(agent_id, harness, model, sub_model, was_degraded_or_failed)
-                .await
+            self.handle_agent_switched(
+                agent_id,
+                harness,
+                model,
+                sub_model,
+                was_degraded_or_failed,
+                &mut Default::default(),
+            )
+            .await
         })
+    }
+
+    fn on_agent_switched_with_observation<'a>(
+        &'a self,
+        agent_id: &'a str,
+        harness: HarnessKind,
+        model: Option<&'a str>,
+        sub_model: Option<&'a str>,
+        was_degraded_or_failed: bool,
+        observation: &'a mut ResidentObservation,
+    ) -> HookFuture<'a, ()> {
+        Box::pin(self.handle_agent_switched(
+            agent_id,
+            harness,
+            model,
+            sub_model,
+            was_degraded_or_failed,
+            observation,
+        ))
     }
 
     fn on_agent_fired<'a>(
@@ -3834,7 +3869,10 @@ impl OrchestratorHooks for LiveOrchestratorHooks {
                 credentials_path: PathBuf::from(agent.credentials_path),
                 memory_context_summary: mem_ctx,
             };
-            if let Err(err) = self.launch_live_hosts_for_context(&launch_ctx).await {
+            if let Err(err) = self
+                .launch_live_hosts_for_context(&launch_ctx, &mut Default::default())
+                .await
+            {
                 self.mark_switch_or_restart_failed(
                     &cp,
                     agent_id,
