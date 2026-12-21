@@ -216,7 +216,7 @@ mpa init --snapshot-store my-app ~/projects/my-app --confirm <DIGEST>
 
 ## Terminal Dashboard
 
-Run **`mpa`** (or **`mpa 0`**) in an interactive terminal to open **Conversation**, [**Work**](docs/work-overview.md), **People** and **Settings**. Use an 80 × 24 or larger terminal for side-by-side panes (narrow windows stack vertically).
+Run **`mpa`** (or **`mpa 0`**) in an interactive terminal to open **Conversation**, [**Work**](docs/work-overview.md), [**People**](docs/people.md) and **Settings**. Press **G** from a project or team to open [project groups](docs/groups.md). Use an 80 × 24 or larger terminal for side-by-side panes (narrow windows stack vertically).
 
 | Keys | Action |
 | --- | --- |
