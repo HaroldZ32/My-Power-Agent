@@ -299,6 +299,11 @@ impl App {
     async fn get_inbox(&self, client: &AdminClient, name: &str, more: bool) -> Result<Value> {
         let mut request = json!({"action":"inbox","project":name});
         if more {
+            let uid = text(&self.data["board"]["instance"]);
+            if name != self.project || uid.is_empty() {
+                return Err(tr("Project changed. Reload.", "项目已变化，请重新加载。").into());
+            }
+            request["expected_instance"] = json!(uid);
             for (key, id, cursor) in [
                 ("entries", "seq", "after_entry"),
                 ("reports", "id", "after_report"),
@@ -320,6 +325,10 @@ impl App {
         data["has_more"] =
             json!(items(&data["entries"]).len() == 50 || items(&data["reports"]).len() == 50);
         if more {
+            // An older daemon may ignore expected_instance.
+            if data["board"]["instance"] != self.data["board"]["instance"] {
+                return Err(tr("Project changed. Reload.", "项目已变化，请重新加载。").into());
+            }
             for key in ["entries", "reports"] {
                 let mut records = items(&self.data[key]).to_vec();
                 records.extend_from_slice(items(&data[key]));
@@ -1157,6 +1166,44 @@ mod tests {
         };
         app.switch(Tab::Tasks);
         app
+    }
+
+    #[tokio::test]
+    async fn more_requires_the_original_instance_even_if_the_server_ignores_it() {
+        use axum::{routing::post, Json, Router};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("inbox.sock");
+        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        let router = Router::new().route(
+            "/api/v1/director",
+            post(|Json(query): Json<Value>| async move {
+                Json(json!({
+                    "board":{"version":5,"orders":[],"instance":"second"},
+                    "entries":[{"seq":12}], "reports":[{"id":20}],"query":query
+                }))
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let client = AdminClient::connect_unix(path);
+        let mut app = project();
+        app.data["board"]["instance"] = json!("first");
+        app.data["reports"] = json!([{"id":14}]);
+        assert!(app.get_inbox(&client, "demo", true).await.is_err());
+        let fresh = app.get_inbox(&client, "demo", false).await.unwrap();
+        assert_eq!(fresh["entries"], json!([{"seq":12}]));
+        assert_eq!(fresh["reports"], json!([{"id":20}]));
+        assert_eq!(fresh["query"], json!({"action":"inbox","project":"demo"}));
+        app.data["board"]["instance"] = json!("second");
+        let page = app.get_inbox(&client, "demo", true).await.unwrap();
+        assert_eq!(
+            page["query"],
+            json!({"action":"inbox","project":"demo",
+            "expected_instance":"second","after_entry":8,"after_report":14})
+        );
+        assert_eq!(page["entries"][0]["seq"], 8);
+        assert_eq!(page["entries"][1]["seq"], 12);
+        assert_eq!(page["reports"], json!([{"id":14},{"id":20}]));
+        server.abort();
     }
 
     #[test]
