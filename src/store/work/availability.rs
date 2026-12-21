@@ -208,11 +208,18 @@ impl<'a> Evidence<'a> {
         let state = if issue.is_some() {
             "unavailable"
         } else if let Some(actual) = actual {
-            if seat
-                .model
-                .as_deref()
-                .is_some_and(|expected| expected != actual)
-            {
+            if seat.model.as_deref().is_some_and(|expected| {
+                expected != actual
+                    && !observation.is_some_and(|p| {
+                        seat.harness == "pi"
+                            && expected.rsplit_once(':').is_some_and(|(base, level)| {
+                                base == actual
+                                    && p["sent_effort"] == level
+                                    && p["effort"] == level
+                                    && p["effort_status"] == "verified"
+                            })
+                    })
+            }) {
                 "mismatch"
             } else {
                 "observed"
