@@ -1,0 +1,235 @@
+use super::*;
+
+fn read(s: &mut Store, request: Value) -> Value {
+    let out = s
+        .execute_control(ControlCommand::Work(delegation(request)))
+        .unwrap();
+    assert!(out.events.is_empty() && out.wake.is_none());
+    out.value
+}
+
+fn target(s: &mut Store, id: &str) -> Value {
+    let directory = read(s, json!({"action":"people.list","q":format!("#{id}")}));
+    assert_eq!(directory["items"].as_array().unwrap().len(), 1);
+    let identity = &directory["items"][0]["identity"];
+    assert!(identity.is_string());
+    json!({"action":"people.workspace","agent_id":id,"identity":identity})
+}
+
+fn denied(s: &mut Store, req: Value) {
+    assert!(s
+        .execute_control(ControlCommand::Work(delegation(req)))
+        .is_err());
+}
+
+#[test]
+fn directory_includes_all_roles_and_limits_scope_before_counting() {
+    let f = Fixture::new();
+    let mut s = f.open();
+    let current = target(&mut s, "1");
+    assert_eq!(
+        read(&mut s, current.clone())["appointments"][0]["mode"],
+        "resident"
+    );
+    f.db().execute("DELETE FROM project_members", []).unwrap();
+    for p in ["a", "b"] {
+        automatic(&mut s, p);
+    }
+    write(&mut s, "b", json!({"action":"leader","agent":"2"}));
+    write(&mut s, "a", goal());
+    let mut other = goal();
+    other["outcome"] = json!("private-to-b");
+    write(&mut s, "b", other);
+    let people = read(&mut s, json!({"action":"people.list"}));
+    assert_eq!(people["items"].as_array().unwrap().len(), 4);
+    let idle = read(&mut s, json!({"action":"people.list","load":"idle"}));
+    assert_eq!(idle["items"][0]["id"], "3");
+    let secretary = read(&mut s, json!({"action":"people.list","role":"secretary"}));
+    assert_eq!(secretary["items"][0]["appointments"][0]["mode"], "service");
+    let profile = read(&mut s, current.clone());
+    assert_eq!(profile["appointments"].as_array().unwrap().len(), 2);
+    let a = user(&mut s, "a", json!({"action":"list"}));
+    let b = user(&mut s, "b", json!({"action":"list"}));
+    let mut scoped = target(&mut s, "2");
+    scoped["project"] = json!("a");
+    scoped["instance"] = a["instance"].clone();
+    let member = read(&mut s, scoped.clone());
+    assert_eq!(member["appointments"].as_array().unwrap().len(), 1);
+    assert_eq!(member["appointments"][0]["role"], "member");
+    assert_eq!(member["counts"]["queued"], 0);
+    assert!(!member.to_string().contains("private-to-b"));
+    assert!(!member.to_string().contains(b["instance"].as_str().unwrap()));
+    let filtered = read(
+        &mut s,
+        json!({"action":"people.list","project":"a","instance":a["instance"],"role":"member"}),
+    );
+    assert_eq!(filtered["items"].as_array().unwrap().len(), 1);
+    assert_eq!(filtered["items"][0]["id"], "2");
+    scoped["instance"] = b["instance"].clone();
+    denied(&mut s, scoped);
+    denied(&mut s, json!({"action":"people.workspace","agent_id":"2"}));
+    denied(&mut s, json!({"action":"people.list","project":"a"}));
+    denied(&mut s, json!({"action":"people.list","device":"forged"}));
+    assert_eq!(user(&mut s, "a", json!({"action":"list"})), a);
+}
+
+#[test]
+fn reassigned_and_cancelled_orders_survive_rename_without_following_recycled_numbers() {
+    let f = Fixture::new();
+    let mut s = f.open();
+    let id = write(&mut s, "demo", goal())["id"].clone();
+    let child = s
+        .execute(
+            "1",
+            &json!({"op":"project_plan","action":"work","request":{
+                "action":"create","version":1,"request_id":"child","parent":id,"owner":"2",
+                "scope":"unit","outcome":"unit test","acceptance":"passes"
+            }}),
+        )
+        .unwrap()
+        .0["id"]
+        .clone();
+    let mut r = target(&mut s, "2");
+    r["section"] = json!("orders");
+    write(
+        &mut s,
+        "demo",
+        json!({"action":"reassign","id":child,"owner":"3"}),
+    );
+    write(&mut s, "demo", json!({"action":"cancel","id":child}));
+    f.db()
+        .execute(
+            "UPDATE person_profiles SET display_name='Renamed' WHERE agent='2'",
+            [],
+        )
+        .unwrap();
+    let rows = read(&mut f.open(), r.clone());
+    assert_eq!(rows["person"]["display_name"], "Renamed");
+    assert_eq!(rows["items"][0]["order_id"], child);
+    assert_eq!(rows["items"][0]["relation"], "participant");
+    assert_eq!(rows["items"][0]["state"], "CANCELLED");
+    s.execute_control(ControlCommand::FireAgent { id: "2".into() })
+        .unwrap();
+    s.execute_control(ControlCommand::KillAgent {
+        id: "2".into(),
+        confirm_id: "2".into(),
+    })
+    .unwrap();
+    s.execute_control(ControlCommand::SpawnAgent {
+        id: "2".into(),
+        name: "Renamed".into(),
+        token_hash: sha256_hex("new-2"),
+        credentials_path: "/unused".into(),
+    })
+    .unwrap();
+    denied(&mut s, r);
+    let new = target(&mut s, "2");
+    assert_eq!(read(&mut s, new)["items"], json!([]));
+}
+
+#[test]
+fn runs_are_attributed_by_claim_and_instance_and_never_expose_raw_results() {
+    let f = Fixture::new();
+    f.db().execute("DELETE FROM project_members", []).unwrap();
+    let mut s = f.open();
+    automatic(&mut s, "a");
+    let id = write(&mut s, "a", goal())["id"].clone();
+    let mut req = target(&mut s, "1");
+    req["section"] = json!("runs");
+    let first = internal(&mut s, W::Next);
+    let running = read(&mut s, req.clone());
+    assert_eq!(running["items"][0]["run"], first["run"]);
+    assert!(running["items"][0]["ended_ms"].is_null());
+    complete(&mut s, &first, json!({"error":"secret-model-output"}));
+    write(&mut s, "a", json!({"action":"retry","id":id}));
+    let second = internal(&mut s, W::Next);
+    write(
+        &mut s,
+        "a",
+        json!({"action":"runtime.set","agent":"1","harness":"pi","model":"next","expected_instance":running["appointments"][0]["instance"]}),
+    );
+    let pending = read(&mut s, req.clone());
+    assert_eq!(pending["appointments"][0]["pending"]["model"], "next");
+    complete(
+        &mut s,
+        &second,
+        json!({"action":"submit","evidence":"secret-tool-output"}),
+    );
+    write(&mut s, "a", json!({"action":"accept","id":id,"note":"ok"}));
+    write(&mut s, "a", json!({"action":"leader","agent":"2"}));
+    write(&mut s, "a", json!({"action":"leave","agent":"1"}));
+    let report = read(&mut s, req.clone());
+    assert_eq!(report["items"].as_array().unwrap().len(), 2);
+    assert_eq!(report["items"][0]["state"], "SUBMITTED");
+    assert_eq!(report["items"][1]["state"], "FAILED");
+    assert!(report["items"][0]["ended_ms"].is_i64());
+    assert_eq!(report["items"][0]["harness"], "codex");
+    assert_eq!(report["appointments"], json!([]));
+    assert_eq!(report["counts"]["accepted"], 1);
+    for sensitive in [
+        "secret-model-output",
+        "secret-tool-output",
+        "/unused",
+        "source_ref",
+    ] {
+        assert!(!report.to_string().contains(sensitive));
+    }
+    f.db()
+        .execute(
+            "UPDATE run_environments SET claim=json_remove(claim,'$.owner_identity') WHERE run=?",
+            [first["run"].as_str().unwrap()],
+        )
+        .unwrap();
+    f.db()
+        .execute(
+            "UPDATE run_environments SET claim=json_set(claim,'$.instance','old') WHERE run=?",
+            [second["run"].as_str().unwrap()],
+        )
+        .unwrap();
+    assert_eq!(read(&mut s, req.clone())["items"], json!([]));
+    req["identity"] = json!("other");
+    denied(&mut s, req);
+}
+
+#[test]
+fn order_pages_are_filter_bound_and_do_not_shift_on_insert() {
+    let f = Fixture::new();
+    let mut s = f.open();
+    let mut req = target(&mut s, "1");
+    req["section"] = json!("orders");
+    req["limit"] = json!(2);
+    let mut ids = std::collections::BTreeSet::new();
+    for _ in 0..5 {
+        ids.insert(
+            write(&mut s, "demo", goal())["id"]
+                .as_str()
+                .unwrap()
+                .to_owned(),
+        );
+    }
+    let mut page = read(&mut s, req.clone());
+    assert_eq!(page["items"].as_array().unwrap().len(), 2);
+    let cursor = page["next_cursor"].clone();
+    assert!(cursor.is_string());
+    write(&mut s, "demo", goal());
+    loop {
+        for row in page["items"].as_array().unwrap() {
+            assert!(ids.remove(row["order_id"].as_str().unwrap()));
+        }
+        if page["next_cursor"].is_null() {
+            break;
+        }
+        req["cursor"] = page["next_cursor"].clone();
+        page = read(&mut s, req.clone());
+    }
+    assert!(ids.is_empty());
+    req["q"] = json!("parse");
+    req["cursor"] = cursor;
+    denied(&mut s, req.clone());
+    req.as_object_mut().unwrap().remove("cursor");
+    req["state"] = json!("CANCELLED");
+    assert_eq!(read(&mut s, req.clone())["items"], json!([]));
+    req["state"] = json!("READY");
+    req["from_ms"] = json!(4102444800000i64);
+    assert_eq!(read(&mut s, req)["items"], json!([]));
+}
