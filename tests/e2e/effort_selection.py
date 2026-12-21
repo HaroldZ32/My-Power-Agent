@@ -60,7 +60,39 @@ def exercise(lab):
             assert api.calls == 0
         with lab.serve():
             assert lab.board()["seats"] == after["seats"]
-        print("Private Pi effort, cancel, isolated revision, two reviews and restart OK")
+            lab.spawn("8523")
+            with Terminal(lab).open("en", 104, 30) as tty:
+                tty.type("/staff")
+                tty.keys("Enter")
+                tty.wait("Project team")
+                tty.keys("/")
+                tty.paste("8523")
+                tty.keys("Enter", "m")
+                tty.wait("Choose a model")
+                tty.keys("d")
+                tty.wait("Choose harness")
+                tty.paste("pi")
+                tty.keys("Enter")
+                tty.wait("Choose login")
+                tty.paste("reasoning")
+                tty.keys("Enter")
+                tty.wait("fixture/bench")
+                tty.keys("Enter")
+                tty.wait("Effort")
+                tty.paste("high")
+                tty.keys("Enter")
+                tty.wait("Member @")
+                assert "8523" not in lab.board()["seats"]
+                tty.keys("Enter")
+                reviewed = tty.wait("Y Apply")
+                assert "8523" in reviewed and "high" in reviewed, reviewed
+                assert "8523" not in lab.board()["seats"]
+                tty.keys("Y")
+                tty.wait("Receipt")
+            assert lab.board()["seats"]["8523"] == first
+            assert len(lab.api("models", action="list")["profiles"]) == 2
+            assert api.calls == 0
+        print("Private Pi effort, cancel, isolated revision, two reviews, restart and team reuse OK")
 
 
 if __name__ == "__main__":
