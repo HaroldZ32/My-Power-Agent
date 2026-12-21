@@ -50,10 +50,11 @@ The mailbox backup includes group records, memberships, order assignments and re
 
 ## Check locally
 
-The following scripts use disposable identities, two temporary projects, disabled hosts and a local socket. The full checks use tmux. For an API-only group check, add `--api-only` to the final command.
+The following scripts use disposable identities, two temporary projects, disabled hosts and a local socket. The full checks use tmux. For an API-only group check, add `--api-only` to the `work_groups.py` command. The last script times 16 list requests after creating 128 groups with the same name and reassigning 40 of 80 shared orders.
 
 ```sh
 cargo build --locked --release --bins
 python3 -B tests/e2e/people_workspace.py
 python3 -B tests/e2e/work_groups.py
+python3 -B tests/e2e/group_scale.py
 ```
