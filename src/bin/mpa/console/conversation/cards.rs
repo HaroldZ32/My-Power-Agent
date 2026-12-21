@@ -48,12 +48,25 @@ pub(in crate::console) fn label(code: &str) -> &str {
 }
 
 pub(in crate::console) fn progress(v: &Value) -> String {
-    let name = v["display_name"].as_str().unwrap_or("");
+    let owner = format!("{} #{}", text(&v["display_name"]), text(&v["owner"]));
+    progress_with_owner(v, &owner)
+}
+
+pub(in crate::console) fn board_progress(board: &Value, v: &Value) -> String {
+    // Older services could fill in the card's name by seat number alone.
+    let owner = items(&board["orders"])
+        .iter()
+        .find(|o| o["id"] == v["id"] && o["owner"] == v["owner"])
+        .map(|o| order_owner(board, o))
+        .unwrap_or_else(|| format!("#{}", text(&v["owner"])));
+    progress_with_owner(v, &owner)
+}
+
+fn progress_with_owner(v: &Value, owner: &str) -> String {
     let mut out = format!(
-        "{}  {}  {name} #{}  {}/{} {}",
+        "{}  {}  {owner}  {}/{} {}",
         text(&v["id"]),
         label(text(&v["phase"])),
-        text(&v["owner"]),
         v["accepted"],
         v["children"],
         tr("subtasks accepted", "子单已验收")
