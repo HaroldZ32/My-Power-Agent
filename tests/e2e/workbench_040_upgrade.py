@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import shutil
 import sqlite3
+import sys
 import tempfile
 import threading
 
@@ -14,7 +15,7 @@ from harness_profiles import MODELS, endpoint, login
 from model_handover import credentials, doctor, get, open_meeting, whoami
 from model_meeting import DEV, LEAD, change, order
 from roadmap_lab import BINS, nonce
-from workbench_upgrade import UpgradeLab, readonly, writer
+from workbench_upgrade import UpgradeLab, managed_upgrade, readonly, writer
 
 
 class Workbench(UpgradeLab):
@@ -463,3 +464,6 @@ if __name__ == "__main__":
     with ExitStack() as stack:
         home = stack.enter_context(tempfile.TemporaryDirectory(prefix="h4-", dir=os.getenv("MPA_E2E_TMPDIR")))
         exercise(Workbench(Path(home)), stack, legacy_bins)
+    if sys.platform.startswith("linux"):
+        with tempfile.TemporaryDirectory(prefix="m4-", dir=os.getenv("MPA_E2E_TMPDIR")) as home:
+            managed_upgrade(Path(home), legacy_bins, "0.3.0")

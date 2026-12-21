@@ -4,6 +4,8 @@
 
 **核验范围。** 本文记录发版准备期间的观测。各节的提交号用于定位功能或回归用例。首轮整合 `dc837ab` 通过 900 项 Rust 测试。补充人选核对与路径保护后，在与 `be1b0fb` 逐文件一致的合并预演上重新验证，格式检查、发布模式全目标 Clippy 和可执行文件构建通过，906 项 Rust 测试通过。另以同一组程序复跑 35 个终端与工作流场景、32 组真实宿主回环、两版升级与隔离恢复、会议网页和 6 组 Konsole 渲染检查，均通过。默认跳过的 `real_subagent_effort` 已单独对四个宿主实测，结果见 [C](#c)。Linux 和 macOS 的检查记录见 [GitHub Actions](https://github.com/HaroldZ32/My-Power-Agent/actions/workflows/ci.yml)。
 
+联合验收 [#144](https://github.com/HaroldZ32/My-Power-Agent/pull/144)（[分支](https://github.com/HaroldZ32/My-Power-Agent/actions/runs/50843626961)、[PR](https://github.com/HaroldZ32/My-Power-Agent/actions/runs/50843650123)）和备份兼容修复 [#145](https://github.com/HaroldZ32/My-Power-Agent/pull/145)（[分支](https://github.com/HaroldZ32/My-Power-Agent/actions/runs/50852451901)、[PR](https://github.com/HaroldZ32/My-Power-Agent/actions/runs/50852474701)）的最终提交均通过 Ubuntu 和 macOS 检查。两者合入后的发布候选在 Linux 上通过了 908 项 Rust 测试，其中包含 65 项存储测试。
+
 ## 环境与证据
 
 - 本机为 Ubuntu 26.04.1 LTS，Linux 7.0.0-48-generic x86_64，Rust 和 Cargo 1.99.0、Git 2.53.0、tmux 3.6、Python 3.14.4、pexpect 4.9.0、Node.js 24.21.0。浏览器回归使用 Chromium 161.0.8219.4。
@@ -175,6 +177,7 @@ DSH、Pi 和 AGY 显式选择档位需要托管会话。Codex 无头模式无法
 
 [v0.3.0 专项](../tests/e2e/workbench_040_upgrade.py) `89fe54b`、`bed52e9`，另保留 [v0.2.2 回归](../tests/e2e/workbench_upgrade.py)。
 
+- Linux 托管升级的自动备份曾通过摘要核验，却在旧版隔离还原时报 `restore_count_changed`。`8f83640` 复现后，`dd8d31b` 将旧表实有计数与[迁移预期](recovery.zh-CN.md#核对升级前的计数)分开保存。用 0.3.0 和 0.2.2 分别安装、写入一条记忆并升级。两版自动备份各用原版和新版核验并还原，原版写入版本分别为 35 和 29，新版均为 38。四份隔离副本的记忆归属和内容相符。另用仍在停写的独立工程核对两版及两种清单布局，原机停用后每次只激活一个副本。自动升级解除停写的备份没有这项权限。
 - `e974f73` 从正常停服且没有维护记录的 v0.3.0 工程开始，用旧版离线核验备份和摘要，跳过停写和解除命令。迁移后原有计数一致，新增的 7 项计数均为 0。原版能把备份恢复到写入版本 35 的隔离副本。
 - 用 v0.3.0 建立没有独立档位的配置、两个同名 Pi 来源、AGY 变体和独立型号。留下一次待生效切换、未结束的会议、待验收报告和接入、建人、组队三步回执。新客户端向旧服务写显式档位被拒，原配置不变。
 - 写入版本 35 的副本持有写锁时，升级未能开始。解除写锁后迁移两次均得到 38。[事务回滚测试](../tests/storage_preflight.rs)另在写入版本更新至 36、37、38 时分别注入中断，核对新增结构与版本一起回滚，再次升级成功。旧程序拒绝迁移和启动。旧客户端改名保留 high 与来源，未经重新核对的换源被拒。重启保留两份来源、原生 ID、旧回执和 Run 历史。接入草稿只续办最后一步，回执可重放。
