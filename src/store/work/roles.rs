@@ -489,6 +489,7 @@ fn preview(
             "request_id",
             "preview",
             "changes",
+            "expected_appointment",
         ],
     )?;
     if r["version"] != state["version"] {
@@ -588,6 +589,9 @@ fn preview(
             .collect::<Vec<_>>()
     });
     let mut result = json!({"instance":state["instance"],"project":state["project"],"version":state["version"],"changes":changes,"effects":effects});
+    if let Some(expected) = r.get("expected_appointment") {
+        result["expected_appointment"] = expected.clone();
+    }
     result["preview"] = json!(sha256_hex(
         &json!([result, guards, roster, models::version(db)?]).to_string()
     ));
@@ -667,6 +671,7 @@ pub(super) fn request(
         }
         return Ok(ControlOutcome::plain(state));
     }
+    workspace::check_appointment(&tx, r, Some((kind, &uid)))?;
     let mut outcome = ControlOutcome::plain(Value::Null);
     let mut launches = Vec::new();
     let mut reply = if action == "forget" {
@@ -681,6 +686,7 @@ pub(super) fn request(
                 "agent",
                 "harness",
                 "expected",
+                "expected_appointment",
             ],
         )?;
         let id = field(r, "agent")?;

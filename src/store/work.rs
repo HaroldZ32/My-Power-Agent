@@ -1426,6 +1426,11 @@ impl Store {
         } else if action == "runtime.batch" {
             b.runtime_batch(&tx, &p, req, true, installed)?
         } else if action == "runtime.forget" {
+            workspace::check_appointment(
+                &tx,
+                req,
+                Some(("on_demand", field(req, "expected_instance")?)),
+            )?;
             b.forget_runtime(req)?
         } else if action == "join" && actor == "0" {
             b.join_runtime(&tx, &p, req)?

@@ -248,7 +248,11 @@ impl Panel {
                     }
                     add(
                         Action::Catalog,
-                        tr("Manage shared profiles", "管理共享实例"),
+                        if self.appointment.is_some() {
+                            tr("Choose a saved profile", "选择已有模型实例")
+                        } else {
+                            tr("Manage shared profiles", "管理共享实例")
+                        },
                     );
                 }
             }
@@ -446,7 +450,7 @@ impl Panel {
         match key {
             Esc => {
                 self.back();
-                if self.joining.is_some() && !self.layered() {
+                if (self.joining.is_some() || self.appointment.is_some()) && !self.layered() {
                     return Some(json!({"action":"close"}));
                 }
                 return None;

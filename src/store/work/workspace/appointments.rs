@@ -169,25 +169,30 @@ pub(super) fn load(
         }
     }
     if q.instance.is_none() {
-        let config = roles::services(db)?;
-        let secretary = secretary_id(db)?;
-        let manager = director::appointment(db)?;
-        for (role, agent) in [
-            ("secretary", Some(secretary.as_str())),
-            ("manager", manager["agent"].as_str()),
-        ] {
-            let Some(person) = agent.and_then(|id| people.get_mut(id)) else {
-                continue;
-            };
-            let expired = role == "manager"
-                && manager["policy"]["expires_ms"].as_i64().unwrap_or_default() <= now_ms();
-            person.appointments.push(json!({"agent_id":role,"person_id":person.id,"identity":person.identity,
+        services(db, people)?;
+    }
+    add_groups(db, q, people)
+}
+
+pub(super) fn services(db: &Connection, people: &mut BTreeMap<String, Person>) -> Result<()> {
+    let config = roles::services(db)?;
+    let secretary = secretary_id(db)?;
+    let manager = director::appointment(db)?;
+    for (role, agent) in [
+        ("secretary", Some(secretary.as_str())),
+        ("manager", manager["agent"].as_str()),
+    ] {
+        let Some(person) = agent.and_then(|id| people.get_mut(id)) else {
+            continue;
+        };
+        let expired = role == "manager"
+            && manager["policy"]["expires_ms"].as_i64().unwrap_or_default() <= now_ms();
+        person.appointments.push(json!({"agent_id":role,"person_id":person.id,"identity":person.identity,
                 "project":"","instance":"","mode":"service","role":role,"status":if expired{"expired"}else{"active"},
                 "appointment":if role=="manager"{manager["epoch"].to_string()}else{person.identity.clone()},
                 "version":config["version"],"runtime":runtime(&config["seats"][role],&config["runtime_observations"][role])}));
-        }
     }
-    add_groups(db, q, people)
+    Ok(())
 }
 
 // The group list follows the same project and person filters as the
