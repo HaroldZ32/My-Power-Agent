@@ -1554,6 +1554,81 @@ mod tests {
             ..Default::default()
         }
     }
+
+    #[test]
+    fn runtime_receipt_distinguishes_future_launches_from_previous_sessions() {
+        let mut p = panel();
+        let old = json!({"run":"previous","requested_effort":"max","sent_effort":"max",
+            "effort":"max","effort_status":"verified"});
+        p.board["runtime_observations"] = json!({"1":old,"2":old,"secretary":old});
+        let mut batch = json!({"version":7,"effects":[
+            {"agent":"1","new":{"harness":"codex","model":"bench","effort":"low"}},
+            {"agent":"2","new":{"harness":"codex","model":"bench","effort":"high"},"after_run":"in-flight"}
+        ]});
+        let unverified = tr("unverified", "未核实");
+        p.show_preview(batch.clone());
+        assert!(!p.review.as_ref().unwrap().0.contains(unverified));
+        assert!(p.key(Char('q')).is_none());
+        assert!(p.review.is_some());
+        batch["batch_id"] = json!("work-id");
+        let body = preview_text(&p.board, &batch);
+        assert!(body.contains(tr("Applied batch", "已应用批次")) && body.contains("work-id"));
+        assert!(body.contains("in-flight"));
+        assert!(!body.contains("max"));
+        assert_eq!(body.matches(unverified).count(), 2, "{body}");
+        for level in ["low", "high"] {
+            assert!(
+                body.contains(&format!("{level} → — → — · {unverified}")),
+                "{body}"
+            );
+        }
+        p.inspect(body, Value::Null);
+        assert!(p.key(Char('Y')).is_none());
+        assert_eq!(p.key(Char('q')).unwrap()["action"], "close");
+
+        let service = json!({"request_id":"service-id","version":8,"effects":[
+            {"agent":"secretary","new":{"harness":"codex","model":"bench","effort":"low"},
+             "result":"next_session","after_session":true}
+        ]});
+        let body = preview_text(&p.board, &service);
+        assert!(body.contains("service-id") && body.contains("#secretary"));
+        assert!(
+            body.contains(&format!("low → — → — · {unverified}")),
+            "{body}"
+        );
+        assert!(!body.contains("max"));
+    }
+
+    #[test]
+    fn runtime_receipt_uses_only_the_matching_captain_report_and_keeps_startup_results() {
+        let mut p = panel();
+        p.board["runtime_observations"]["3"] = json!({"run":"old","sent_effort":"max",
+            "effort":"max","effort_status":"verified"});
+        let receipt = json!({"request_id":"resident-id","version":8,"effects":[
+            {"agent":"1","impact":{},"result":"started",
+             "new":{"harness":"codex","model":"bench","effort":"high"},
+             "sub_model":"child","sub_effort":"low",
+             "observation":{"run":"new","requested_effort":"high","sent_effort":"high",
+                "effort":"high","effort_status":"verified"}},
+            {"agent":"2","impact":{},"result":"degraded","reason":"host_effort_mismatch",
+             "new":{"harness":"codex","model":"bench","effort":"medium"},
+             "observation":{"run":"failed","requested_effort":"medium","sent_effort":"medium",
+                "effort":"low","effort_status":"mismatch"}},
+            {"agent":"3","impact":{},"result":"started",
+             "new":{"harness":"codex","model":"bench","effort":"high"}}
+        ]});
+        let body = preview_text(&p.board, &receipt);
+        assert!(body.contains("host_effort_mismatch") && !body.contains("max"));
+        for (values, status) in [
+            ("high → high → high", tr("verified", "已核实")),
+            ("medium → medium → low", tr("mismatch", "不符")),
+            ("low → — → —", tr("unverified", "未核实")),
+            ("high → — → —", tr("unverified", "未核实")),
+        ] {
+            assert!(body.contains(&format!("{values} · {status}")), "{body}");
+        }
+    }
+
     #[test]
     fn explicit_level_never_reuses_a_different_private_revision() {
         let mut p = panel();
