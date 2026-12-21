@@ -100,6 +100,40 @@ fn closed_order(state: &str) -> bool {
 }
 
 impl Board {
+    // Resolve each number once per read, even when a person's workspace
+    // includes orders from multiple projects and past participants.
+    pub(super) fn verify_stored_owners<'a>(
+        db: &Connection,
+        boards: impl Iterator<Item = &'a mut Board>,
+    ) -> Result<()> {
+        let boards: Vec<_> = boards.collect();
+        let owners: BTreeSet<_> = boards
+            .iter()
+            .flat_map(|b| b.orders.iter().map(|o| &o.owner))
+            .collect();
+        if owners.is_empty() {
+            return Ok(());
+        }
+        let mut st = db.prepare_cached(
+            "SELECT agent,identity FROM person_profiles WHERE agent IN (SELECT value FROM json_each(?))",
+        )?;
+        let identities = st
+            .query_map([json!(owners).to_string()], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<BTreeMap<String, String>>>()?;
+        for board in boards {
+            board.verify_owners(|id| identities.get(id).map(String::as_str));
+        }
+        Ok(())
+    }
+
+    pub(super) fn verify_owners<'a>(&mut self, identity: impl Fn(&str) -> Option<&'a str>) {
+        for i in 0..self.orders.len() {
+            let order = &self.orders[i];
+            self.orders[i].owner_verified =
+                identity(&order.owner).is_some_and(|current| self.owner_verified(order, current));
+        }
+    }
+
     // Both work and people views compare the recorded owner with the
     // profile for that number. Only a live root follows the current leader
     // when the old board contains no record of the assignment.
@@ -274,7 +308,7 @@ fn collect(
             let Some(person) = people.get_mut(target) else {
                 continue;
             };
-            let owner = target == &o.owner && board.owner_verified(o, &person.identity);
+            let owner = o.owned_by(target);
             if !owner && claimed.is_none() && !history::participated(board, o, &person.identity) {
                 continue;
             }
@@ -358,6 +392,14 @@ pub(super) fn query(db: &Connection, req: &Value) -> Result<Value> {
     let mut people = profiles(db, &q)?;
     let mut projects = appointments::projects(db, &q)?;
     appointments::load(db, &q, &mut projects, &mut people)?;
+    if q.agent_id.is_some() {
+        Board::verify_stored_owners(db, projects.iter_mut().map(|p| &mut p.board))?;
+    } else {
+        for p in &mut projects {
+            p.board
+                .verify_owners(|id| people.get(id).map(|p| p.identity.as_str()));
+        }
+    }
     let orders = collect(db, &q, &mut people, &projects)?;
     let mut result = json!({"capabilities":["people.workspace.v1"],"observed_ms":observed});
     let (items, next) = if let Some(id) = &q.agent_id {
