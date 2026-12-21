@@ -309,7 +309,15 @@ impl ControlPlaneHandle {
         }
         if matches!(
             request["action"].as_str(),
-            Some("people.list" | "people.workspace")
+            Some(
+                "people.list"
+                    | "people.workspace"
+                    | "groups.list"
+                    | "groups.detail"
+                    | "groups.preview"
+                    | "groups.apply"
+                    | "groups.receipt"
+            )
         ) {
             return self.secretary_store(request).await;
         }

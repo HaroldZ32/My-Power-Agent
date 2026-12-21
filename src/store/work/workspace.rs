@@ -229,7 +229,7 @@ fn collect(
             continue;
         }
         let activity = secretary::Activity::current(db, &p.project, board)?;
-        for o in &board.orders {
+        for (o, stage) in secretary::order_activity(board, &activity, &p.status) {
             let closed = matches!(o.state.as_str(), "CANCELLED" | "ACCEPTED");
             let claimed = claims.get(&(p.instance.clone(), o.id.clone()));
             let target = q.agent_id.as_ref().unwrap_or(&o.owner);
@@ -257,12 +257,7 @@ fn collect(
                     .projects
                     .insert(p.project.clone(), p.instance.clone());
             }
-            let mut blockers = if closed || o.state == "SUBMITTED" {
-                vec![]
-            } else {
-                board.blockers_for_status(o, &p.status)
-            };
-            let (phase, next) = activity.phase(board, o, &mut blockers);
+            let phase = stage.phase;
             let (created, sequence, last) = history::order_key(board, o);
             let updated = last.max(claimed.copied().unwrap_or_default());
             if owner {
@@ -280,7 +275,7 @@ fn collect(
             }
             let item = json!({"project":p.project,"instance":p.instance,"order_id":o.id,
                 "parent":o.parent,"outcome":o.outcome,"state":o.state,"phase":phase,"owner":o.owner,
-                "relation":if owner{"owner"}else{"participant"},"blockers":blockers,"next":next,
+                "relation":if owner{"owner"}else{"participant"},"blockers":stage.blockers,"next":stage.next,"actor":stage.actor,"decision":stage.decision,
                 "updated_ms":(updated>0).then_some(updated),"version":o.version,
                 "milestones":history::milestones(board,o)});
             if current {

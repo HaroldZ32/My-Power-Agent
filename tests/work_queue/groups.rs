@@ -91,6 +91,14 @@ fn independent_named_groups_check_reviews_and_hold_no_project_authority() {
     denied(&mut s, stale);
     let two = apply(&mut s, &project, create.clone());
     assert_ne!(one["group_id"], two["group_id"]);
+    let profile = call(
+        &mut s,
+        json!({"action":"people.workspace","agent_id":"2","identity":worker["identity"],
+        "project":"demo","instance":project["instance"]}),
+    );
+    let member_groups = profile["appointments"][0]["groups"].as_array().unwrap();
+    assert_eq!(member_groups.len(), 2);
+    assert!(member_groups.iter().all(|group| group["contact"] == true));
     let mut mismatch = preview(&mut s, &project, create);
     mismatch["request_id"] = one["request_id"].clone();
     denied(&mut s, mismatch);
@@ -175,6 +183,9 @@ fn moving_members_keeps_single_order_ownership_archive_and_history() {
     assert_eq!(current["orders"], json!([]));
     let other = detail(&mut s, &p, &json!("ungrouped"));
     assert_eq!(other["orders"][0]["order_id"], another);
+    assert_eq!(other["order_history"][0]["order_id"], root);
+    assert!(other["order_history"][0]["assigned_ms"].is_i64());
+    assert_eq!(current["collaborating"][0]["order_id"], root);
     assert_eq!(other["orders"][0]["suggested_group"], two);
     apply(&mut s, &p, json!({"kind":"archive","group_id":one}));
     assert_eq!(detail(&mut s, &p, &one)["group"]["archived"], true);
@@ -236,4 +247,115 @@ fn roster_or_order_changes_expire_the_review_and_rollback_does_not_issue_a_recei
     let ended = detail(&mut f.open(), &p, &id);
     assert_eq!(ended["members"], json!([]));
     assert!(ended["group"]["contact"].is_null());
+}
+
+#[test]
+fn cross_group_dependencies_and_user_decisions_match_the_original_order() {
+    let f = Fixture::new();
+    let mut s = f.open();
+    let p = scope(&mut s, "demo");
+    let create = |s: &mut Store, name: &str| {
+        apply(s, &p, json!({"kind":"create","name":name,"members":[]}))["group_id"].clone()
+    };
+    let one = create(&mut s, "Core");
+    let two = create(&mut s, "Tests");
+    let root = write(&mut s, "demo", goal())["id"].clone();
+    let child = |s: &mut Store, owner: &str, scope: &str, needs: Value, version: u64| {
+        let cmd = json!({"op":"project_plan","action":"work","request":{
+            "action":"create","parent":root,"owner":owner,"scope":scope,"acceptance":"ok","outcome":scope,
+            "depends_on":needs,"version":version,"request_id":scope,"approval":owner=="3"}});
+        s.execute("1", &cmd).unwrap().0["id"].clone()
+    };
+    let api = child(&mut s, "2", "code", json!([]), 1);
+    let tests = child(&mut s, "3", "tests", json!([api]), 2);
+    for (group, order) in [(&one, &api), (&two, &tests)] {
+        apply(
+            &mut s,
+            &p,
+            json!({"kind":"assign","group_id":group,"order_id":order}),
+        );
+    }
+    let b = detail(&mut s, &p, &two);
+    assert_eq!(b["orders"].as_array().unwrap().len(), 1);
+    let selected = &b["orders"][0];
+    assert_eq!(selected["parent"], root);
+    assert_eq!(selected["depends_on"], json!([api]));
+    assert_eq!(b["group"]["blocked"], 1);
+    assert_eq!(b["group"]["decisions"], 1);
+    let original = call(
+        &mut s,
+        json!({"action":"work.overview","view":"order","project":"demo",
+        "instance":p["instance"],"order_id":tests}),
+    );
+    for key in ["phase", "decision", "actor", "blockers"] {
+        assert_eq!(selected[key], original["order"][key], "{key}");
+    }
+    let link = call(
+        &mut s,
+        json!({"action":"groups.list","project":"demo","instance":p["instance"],"order_id":api}),
+    );
+    assert_eq!(link["owner_group_id"], one);
+    let mut invalid = json!({"action":"groups.preview","project":"demo","instance":p["instance"],"version":link["version"],
+      "plan":{"kind":"assign","group_id":one,"order_id":tests,"collaborators":[one]}});
+    denied(&mut s, invalid.clone());
+    invalid["plan"]["collaborators"] = json!([two, two]);
+    denied(&mut s, invalid);
+    apply(
+        &mut s,
+        &p,
+        json!({"kind":"assign","group_id":"ungrouped","order_id":tests}),
+    );
+    let ungrouped = detail(&mut s, &p, &json!("ungrouped"));
+    assert_eq!(ungrouped["orders"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        detail(&mut s, &p, &two)["order_history"][0]["order_id"],
+        tests
+    );
+}
+
+#[test]
+fn a_deleted_or_recreated_project_cannot_replay_old_group_links_or_receipts() {
+    let f = Fixture::new();
+    let mut s = f.open();
+    let scope = scope(&mut s, "demo");
+    let create = preview(
+        &mut s,
+        &scope,
+        json!({"kind":"create","name":"Old private label","members":[]}),
+    );
+    let receipt = call(&mut s, create.clone());
+    let link = json!({"action":"groups.detail","project":"demo","instance":scope["instance"],"group_id":receipt["group_id"]});
+    let mut receipt_request = json!({"action":"groups.receipt","project":"demo","instance":scope["instance"],"request_id":receipt["request_id"]});
+    let mut forged = link.clone();
+    forged["actor"] = json!("0");
+    denied(&mut s, forged);
+    s.execute_control(ControlCommand::SetProjectStatus {
+        project_name: "demo".into(),
+        status: "deleted".into(),
+    })
+    .unwrap();
+    denied(&mut s, link.clone());
+    denied(&mut s, create.clone());
+    denied(&mut s, receipt_request.clone());
+    s.execute_control(ControlCommand::DeleteProject {
+        project_name: "demo".into(),
+        force: true,
+    })
+    .unwrap();
+    automatic(&mut s, "demo");
+    let new = user(&mut s, "demo", json!({"action":"list"}));
+    assert_ne!(new["instance"], scope["instance"]);
+    denied(&mut s, create);
+    denied(&mut s, link.clone());
+    let mut forged = link;
+    forged["instance"] = new["instance"].clone();
+    denied(&mut s, forged);
+    receipt_request["instance"] = new["instance"].clone();
+    denied(&mut s, receipt_request);
+    let list = groups(
+        &mut s,
+        &json!({"project":"demo","instance":new["instance"]}),
+    );
+    assert_eq!(list["groups"], json!([]));
+    assert!(!list.to_string().contains("Old private label"));
 }

@@ -27,7 +27,8 @@ pub(in crate::store) fn initialize_groups(db: &mut Connection) -> rusqlite::Resu
             seq INTEGER PRIMARY KEY AUTOINCREMENT,
             uid TEXT NOT NULL REFERENCES project_instances(uid) ON DELETE CASCADE,
             order_id TEXT NOT NULL, group_id TEXT, collaborators TEXT NOT NULL,
-            assigned_ms INTEGER NOT NULL, ended_ms INTEGER,
+            assigned_ms INTEGER, ended_ms INTEGER,
+            CHECK(assigned_ms IS NOT NULL OR ended_ms IS NOT NULL),
             FOREIGN KEY(uid,group_id) REFERENCES work_groups(uid,group_id) ON DELETE CASCADE);
          CREATE UNIQUE INDEX work_group_primary ON work_group_orders(uid,order_id)
             WHERE ended_ms IS NULL;

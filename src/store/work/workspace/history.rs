@@ -65,6 +65,13 @@ impl Board {
         Ok(())
     }
 
+    pub(in crate::store::work) fn order_created_ms(&self, id: &str) -> Option<i64> {
+        self.assignments
+            .get(id)
+            .map(|t| t.created_ms)
+            .filter(|t| *t > 0)
+    }
+
     pub(in crate::store::work) fn owner_identity(&self, order: &Order) -> Option<&str> {
         self.assignments
             .get(&order.id)

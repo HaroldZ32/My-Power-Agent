@@ -3,6 +3,7 @@
 use super::*;
 mod records;
 mod stages;
+pub(in crate::store::work) use stages::order_activity;
 use stages::{People, Progress};
 
 const LIMIT: usize = 32;
