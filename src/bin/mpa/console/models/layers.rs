@@ -673,10 +673,7 @@ impl Panel {
                 } else {
                     json!({"agent":id,"harness":s["harness"],"model":s["model"]})
                 };
-                row["sub_model"] = json!(self.sub_model.as_ref().map(|(_, v)| v));
-                if self.supports_effort() {
-                    row["sub_effort"] = self.sub_effort.clone().unwrap_or(Value::Null);
-                }
+                self.stage_sub_model(&mut row);
                 row
             })
             .collect::<Vec<_>>();

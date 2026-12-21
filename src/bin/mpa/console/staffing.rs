@@ -881,6 +881,22 @@ impl App {
 mod tests {
     use super::*;
     #[test]
+    fn a_staged_native_default_is_distinct_from_inheriting_the_role() {
+        let p = Panel::default();
+        let inherited = json!({"agent":"2","harness":"pi"});
+        assert!(p
+            .planned_runtime(&inherited)
+            .contains(tr("Inherit role settings", "沿用职位设置")));
+        let mut native = inherited;
+        native["model"] = Value::Null;
+        assert_eq!(p.planned_runtime(&native), models::display(&native));
+        native["effort"] = Value::Null;
+        assert_eq!(p.planned_runtime(&native), models::display(&native));
+        native["model"] = json!("fixture/chosen");
+        assert!(p.planned_runtime(&native).contains("fixture/chosen"));
+    }
+
+    #[test]
     fn only_direct_local_utterances_filter_and_duplicate_names_require_an_explicit_choice() {
         assert_eq!(leader_hint("让 Ethan 带队。"), Some("Ethan"));
         assert_eq!(leader_hint("Let @12 lead"), Some("@12"));

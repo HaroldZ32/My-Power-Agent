@@ -164,7 +164,7 @@ impl Panel {
                 ),
             };
         }
-        if !row["model"].is_string() && !row["effort"].is_string() {
+        if row.get("model").is_none() && row.get("effort").is_none() {
             return format!(
                 "{} · {}",
                 text(&row["harness"]),
