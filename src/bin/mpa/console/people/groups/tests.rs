@@ -29,6 +29,159 @@ fn app() -> App {
     app
 }
 
+fn check_footer(app: &mut App, width: u16, expected: &str) {
+    let mut ui = Terminal::new(TestBackend::new(width, 12)).unwrap();
+    ui.draw(|f| app.draw(f)).unwrap();
+    let screen = ui.backend().buffer().content();
+    let footer = screen[screen.len() - usize::from(width)..]
+        .iter()
+        .map(|cell| cell.symbol())
+        .collect::<String>();
+    // TestBackend inserts a blank continuation cell for each wide character.
+    assert_eq!(
+        footer.replace(' ', ""),
+        expected.replace(' ', ""),
+        "{footer}"
+    );
+}
+
+fn review_pending_group(app: &mut App) {
+    key(app, Enter);
+    let group = app.people.groups.as_mut().unwrap();
+    group.mode = Mode::Review {
+        preview: group.pending.take().unwrap(),
+        apply: Value::Null,
+    };
+    app.reset();
+}
+
+#[test]
+fn group_footers_keep_help_and_edit_keys_visible_in_both_languages() {
+    // The CLI language is process-wide. Isolate the Chinese rendering so
+    // other tests can keep drawing in English in parallel.
+    const ZH: &str = "MPA_TEST_GROUP_FOOTERS_ZH";
+    if std::env::var_os(ZH).is_some() {
+        crate::language::toggle();
+    } else {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", std::thread::current().name().unwrap()])
+            .env(ZH, "1")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+    }
+    let mut app = app();
+    let narrow = |app: &mut App, en: &str, zh: &str| check_footer(app, 32, tr(en, zh));
+    narrow(
+        &mut app,
+        "M Members G Assign A Ask ? Help",
+        "M 成员 G 分配 A 询问 ? 帮助",
+    );
+    key(&mut app, Char('?'));
+    assert!(matches!(app.dialog, Some(Dialog::Notice(_))));
+    key(&mut app, Esc);
+    app.room.status = json!({"capabilities":["work.groups.v1"]});
+    narrow(
+        &mut app,
+        "M Members G Assign D List ? Help",
+        "M 成员 G 分配 D 小组 ? 帮助",
+    );
+    key(&mut app, Char('e'));
+    narrow(&mut app, "Enter Review Esc Cancel", "Enter 核对 Esc 取消");
+    key(&mut app, Esc);
+    key(&mut app, Down);
+    key(&mut app, Char('t'));
+    narrow(&mut app, "Enter Review Esc Cancel", "Enter 核对 Esc 取消");
+    key(&mut app, Esc);
+    key(&mut app, Down);
+    key(&mut app, Char('g'));
+    narrow(
+        &mut app,
+        "Space Collab Enter Primary Esc",
+        "空格 协作 Enter 主责 Esc 取消",
+    );
+    check_footer(
+        &mut app,
+        88,
+        tr(
+            "Space Collaborator Enter Primary Esc Cancel",
+            "空格 协作组 Enter 主责组 Esc 取消",
+        ),
+    );
+    key(&mut app, Esc);
+    app.people.groups.as_mut().unwrap().detail = Value::Null;
+    app.reset();
+    narrow(
+        &mut app,
+        "N New Enter Open / Find ? Help",
+        "N 新建 Enter 打开 / 查找 ? 帮助",
+    );
+    key(&mut app, Char('/'));
+    narrow(&mut app, "Enter Search Esc Cancel", "Enter 搜索 Esc 取消");
+    key(&mut app, Esc);
+    key(&mut app, Char('n'));
+    narrow(
+        &mut app,
+        "Enter Members Esc Cancel",
+        "Enter 选成员 Esc 取消",
+    );
+    app.people_paste("Build");
+    key(&mut app, Enter);
+    narrow(
+        &mut app,
+        "Space✓ C Contact Enter Check Esc",
+        "空格选 C联络人 Enter核对 Esc取消",
+    );
+    check_footer(
+        &mut app,
+        88,
+        tr(
+            "Space Member C Contact Enter Review Esc Cancel",
+            "空格 成员 C 联络人 Enter 核对 Esc 取消",
+        ),
+    );
+    review_pending_group(&mut app);
+    narrow(
+        &mut app,
+        "Y Save ↑↓ Inspect Esc Cancel",
+        "Y 保存 ↑↓ 逐条核对 Esc 取消",
+    );
+}
+
+#[test]
+fn group_member_selection_and_review_scroll_without_skipping_lines() {
+    let mut app = app();
+    key(&mut app, Char('m'));
+    let mut ui = Terminal::new(TestBackend::new(32, 12)).unwrap();
+    for review in [false, true] {
+        if review {
+            review_pending_group(&mut app);
+        }
+        let lines = (0..12).map(|i| format!("line-{i:02}")).collect::<Vec<_>>();
+        app.rows[0].detail = lines.join("\n");
+        for direction in [KeyCode::PageDown, KeyCode::PageUp] {
+            let mut seen = BTreeSet::new();
+            for _ in 0..=lines.len() {
+                ui.draw(|f| app.draw(f)).unwrap();
+                let screen = ui
+                    .backend()
+                    .buffer()
+                    .content()
+                    .iter()
+                    .map(|cell| cell.symbol())
+                    .collect::<String>();
+                seen.extend(lines.iter().filter(|line| screen.contains(line.as_str())));
+                key(&mut app, direction);
+            }
+            assert_eq!(
+                seen.len(),
+                lines.len(),
+                "review={review} {direction:?} {seen:?}"
+            );
+        }
+    }
+}
+
 #[test]
 fn group_links_bind_instance_identity_and_ask_without_changing_the_draft() {
     let mut app = app();
