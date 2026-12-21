@@ -153,6 +153,18 @@ def exercise(lab):
             edit("取消", choice)
             assert mixed == lab.board()["seats"]
             assert other.calls == 0 and lab.board()["seats"]["8532"] == mid["seats"]["8532"]
+            # Saving the normalized profile must not lose the shorthand
+            # level on the next, independent appointment confirmation.
+            legacy = edit("@8532 的模型换成 fixture/bench:high，账号照旧")
+            saved = approve(legacy)
+            assert saved["status"] == "created" and lab.board()["seats"] == mixed
+            final = edit("刷新", saved)
+            assert final["preview"]["kind"] == "runtime", final.get("reason")
+            seat = final["preview"]["effects"][0]["new"]
+            assert seat["source_ref"] == ref and seat["effort"] == "high"
+            assert seat["model"] == "fixture/bench"
+            assert approve(final)["status"] == "done"
+            assert lab.board()["seats"] == {**mixed, "8532": seat}
             assert api.calls == 0 and api.secret not in json.dumps(call("current"))
         print("Scoped SDK levels, separate binding, restart, relative change, cancellation and reuse OK")
 

@@ -62,14 +62,8 @@ pub(super) fn resolve(
     let old = current.unwrap_or(target);
     let same_login =
         old["harness"] == target["harness"] && old["source_ref"] == target["source_ref"];
-    let desired = intent.effort.as_deref().or_else(|| {
-        if same_login {
-            old["effort"].as_str()
-        } else {
-            None
-        }
-    });
-    if matches!(desired, Some("raise" | "lower"))
+    let requested = intent.effort.as_deref();
+    if matches!(requested, Some("raise" | "lower"))
         && (!same_login || old["model"] != target["model"])
     {
         return conflict("effort_current_unknown");
@@ -101,6 +95,23 @@ pub(super) fn resolve(
     {
         return conflict("model_unavailable");
     }
+    // Only discovery can distinguish a Pi shorthand from a native ID
+    // containing a colon. Its level takes priority over an inherited one.
+    let legacy = row["legacy_level"].as_str();
+    if intent.model.as_deref() == Some(selection)
+        && requested
+            .zip(legacy)
+            .is_some_and(|(explicit, embedded)| explicit != embedded)
+    {
+        return conflict("pi_effort_conflict");
+    }
+    let desired = requested.or(legacy).or_else(|| {
+        if same_login {
+            old["effort"].as_str()
+        } else {
+            None
+        }
+    });
     let selection = field(row, "selection")?;
     let cap = &row["effort"];
     let mut prior = old.clone();
