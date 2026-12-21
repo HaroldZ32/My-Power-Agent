@@ -99,6 +99,10 @@ fn reason(v: &Value) -> &str {
             "Availability changed. Refresh or choose again.",
             "人选或负载变化，请刷新或重新选人。",
         ),
+        "unverified_member_list" => tr(
+            "I could not verify every name. Use /staff to select the exact team.",
+            "未能核实全部人选。请用 /staff 逐人选择。",
+        ),
         "pi_effort_conflict" => tr(
             "The Pi model suffix and effort differ. Choose the base model and one level.",
             "Pi 模型后缀与强度不一致。请改选不带后缀的型号，再选一个强度。",

@@ -9,6 +9,129 @@ fn matches_name(row: &Value, name: &str) -> bool {
             .is_some_and(|s| s.eq_ignore_ascii_case(name))
 }
 
+// Spaces can occur inside a name. Only accept a word next to a name if it
+// introduces, joins or closes the list. This keeps both Jane and Doe from
+// matching Jane Doe, and 黄明 from matching 黄明辉.
+fn whole_name(before: &str, after: &str) -> bool {
+    let identifier = |c: char| c.is_alphanumeric() || matches!(c, '-' | '_' | '.' | '\'' | '’');
+    let left = before.trim_end();
+    let right = after.trim_start();
+    let start = !left.ends_with(identifier)
+        || [
+            "请", "让", "叫", "邀请", "叫上", "带上", "安排", "和", "与", "以及",
+        ]
+        .iter()
+        .any(|word| left.ends_with(word))
+        || (left.len() < before.len()
+            && matches!(
+                left.split_whitespace().next_back(),
+                Some("invite" | "bring" | "add" | "hire" | "recruit" | "and")
+            ));
+    let end = !right.starts_with(identifier)
+        || ["和", "与", "以及", "一起", "过来", "加入", "帮忙", "参与"]
+            .iter()
+            .any(|word| right.starts_with(word))
+        || (right.len() < after.len()
+            && matches!(
+                right.split_whitespace().next(),
+                Some("and" | "to" | "onto" | "for" | "aboard")
+            ));
+    start && end
+}
+
+// Both local parsing and model extraction can preserve a count but lose
+// the names. Check the original list against eligible identities here.
+fn named_members<'a>(
+    raw: &str,
+    pool: &'a [Value],
+    n: usize,
+    interpreted: bool,
+) -> Result<Vec<&'a Value>> {
+    let request = raw
+        .trim_end_matches(['.', '。', '!', '！', '?', '？'])
+        .to_ascii_lowercase();
+    let lower = proposal::member_list_text(&request);
+    // A single name before a setting is still not a complete pair.
+    let partial_list = lower.len() < request.len()
+        && lower
+            .rsplit_once([',', ':'])
+            .is_some_and(|(prefix, _)| proposal::count(prefix) == Some(n));
+    let joined = partial_list
+        || lower.contains(['&', '、'])
+        || lower.matches([',', ':']).count() > 1
+        || lower
+            .split_whitespace()
+            .any(|word| matches!(word, "and" | "or" | "plus" | "和" | "与"));
+    // A local headcount without a list can include model or role details.
+    if !interpreted && !joined {
+        return Ok(Vec::new());
+    }
+    let mut hits = Vec::new();
+    for row in pool {
+        let Some(name) = row["name"].as_str().filter(|v| !v.is_empty()) else {
+            continue;
+        };
+        let name = name.to_ascii_lowercase();
+        for (start, _) in lower.match_indices(&name) {
+            let end = start + name.len();
+            if !whole_name(&lower[..start], &lower[end..]) {
+                continue;
+            }
+            hits.push((start, end, row));
+            if hits.len() > n {
+                return conflict("unverified_member_list");
+            }
+        }
+    }
+    // The count in "two engineers, Nora and Ellis" is still a named
+    // request, even if neither person is available.
+    if hits.is_empty()
+        && proposal::count(lower) == Some(n)
+        && !lower.contains([',', '，', '、', '&', '@', '和', '与', '及', '或', ':', '：'])
+        && !joined
+        && !lower.split_whitespace().any(|word| word == "named")
+        && [
+            "agents",
+            "members",
+            "engineers",
+            "teammates",
+            "人",
+            "名",
+            "位",
+            "个",
+            "工程师",
+            "同事",
+            "队员",
+            "成员",
+            "搭档",
+        ]
+        .iter()
+        .any(|unit| lower.ends_with(unit))
+    {
+        return Ok(Vec::new());
+    }
+    hits.sort_by_key(|hit| hit.0);
+    if hits.len() != n
+        || hits.windows(2).any(|pair| {
+            let separator = lower.get(pair[0].1..pair[1].0).map(str::trim);
+            !matches!(
+                separator,
+                Some("and" | "&" | "," | ", and" | "、" | "和" | "与" | "以及")
+            )
+        })
+    {
+        return conflict("unverified_member_list");
+    }
+    let mut selected = Vec::new();
+    for (_, _, row) in hits {
+        if selected.contains(&row) {
+            return conflict("unverified_member_list");
+        }
+        selected.push(row);
+    }
+    Ok(selected)
+}
+
 fn candidate_key(row: &Value) -> Value {
     json!({"id":row["id"],"identity":row["identity"],"name":row["name"],"review":row["review"]})
 }
@@ -264,6 +387,15 @@ impl Review<'_> {
                 return conflict("candidate_changed");
             }
             selected.push(row);
+        }
+        if selected.is_empty()
+            && !intent.change
+            && !intent.create
+            && !intent.leader
+            && intent.name.is_none()
+            && n > 1
+        {
+            selected = named_members(field(d, "original")?, pool, n, d["origin"] == "interpreted")?;
         }
         if selected.is_empty() {
             let candidates: Vec<_> = pool
