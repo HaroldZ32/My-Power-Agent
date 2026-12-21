@@ -1,4 +1,4 @@
-"""D3, E1–E4. Local daemon, tmux, disposable identities and no model calls."""
+"""A5, D3, E1–E4. Local daemon, tmux, disposable identities and no model calls."""
 from pathlib import Path
 import argparse
 import json
@@ -217,11 +217,26 @@ def question_links(lab):
             assert len(questions) == 1 and questions[0]["id"] == "q-000"
         print("Reviewed only the selected question beyond the first 100, stale reply rejected")
 
+        lab.new_project("b")
+        for agent in ["8115", "8116"]:
+            lab.spawn(agent)
+            lab.write("b", action="join", agent=agent, harness="pi")
+        lab.write("b", action="leader", agent="8115")
+        projects = lab.api("secretary", action="work.overview", view="projects")["items"]
+        teams = {p["project"]: (p["mode"], p["members"], p["leader"]["agent_id"]) for p in projects}
+        assert len(projects) == 2 and teams == {
+            "a": ("resident", 1, "8114"),
+            "b": ("on_demand", 2, "8115"),
+        }, teams
+        print("One overview shows the resident and on-demand teams with their own leaders and headcounts")
+
 
 def earlier_daemon(lab, bins):
     lab.env.update(TERM="xterm-256color", MPA_HOST_MODE="off")
     with lab.serve(bins=bins):
-        assert "work.overview.v1" not in lab.api("secretary", action="status")["capabilities"]
+        capabilities = lab.api("secretary", action="status")["capabilities"]
+        assert "work.overview.v1" not in capabilities
+        assert "secretary.staffing.v1" in capabilities and "secretary.drafts.v1" not in capabilities
         tty = Terminal(lab)
         with tty.open("en", 106, 30):
             tty.paste("legacy local draft?")
@@ -232,6 +247,27 @@ def earlier_daemon(lab, bins):
         with tty.open("en", 106, 30, legacy=True):
             tty.wait("Workspace")
         print("Earlier daemon · Work unavailable, original draft and --legacy intact")
+
+        # v0.3.0 has the manual team form but cannot review natural-language drafts.
+        lab.new_project("a")
+        for agent in ("8131", "8132"):
+            lab.spawn(agent, bins=bins)
+        lab.write(action="join", agent="8131", harness="codex")
+        lab.write(action="leader", agent="8131")
+        before = lab.board()
+        assert set(before["seats"]) == {"8131"} and not before["orders"] and not before["automatic"]
+        request = "给这个工程加个用 Codex 的工程成员，模型用 X，effort 选 high。"
+        with tty.open("zh", 128, 32):
+            tty.paste(request)
+            tty.keys("Enter")
+            tty.wait("项目组队 · a", also=("@8131", "@8132"))
+            tty.keys("Escape")
+            tty.wait("秘书对话", also=(request,))
+        assert lab.board() == before
+        assert not lab.api("conversation", action="messages", project="a")["messages"]
+        assert not lab.api("secretary", action="staffing", step="list", project="a",
+                           expected_instance=before["instance"])["history"]
+        print("Earlier daemon · add request opened manual staffing, Esc kept the text, no changes or messages")
 
 
 if __name__ == "__main__":

@@ -2,7 +2,7 @@
 
 **用户说清要做什么，秘书把它办成。用户想了解进度时，可以从工程找到人，也可以从人找到工单。**
 
-本轮以 [v0.3.0](releases/v0.3.0.md) 合回 `develop` 的 `83e1cfb` 为基线，接续 [M29–M35 联合验收](acceptance-m29-m35.zh-CN.md)。以下为拟议设计，尚未实施。分支拆分、接口、数据兼容、验收用例和回退方式见 [PLAN](plan-m36-m42.zh-CN.md)。文中的姓名、工程、工作状态和操作示例均为演示数据。
+本轮以 [v0.3.0](releases/v0.3.0.md) 合回 `develop` 的 `83e1cfb` 为基线，接续 [M29–M35 联合验收](acceptance-m29-m35.zh-CN.md)。下文保留基线问题和设计目标。分支拆分、接口、兼容和回退约定见 [PLAN](plan-m36-m42.zh-CN.md)。本轮实现、宿主支持范围和试用限制见[联合验收](acceptance-m36-m42.zh-CN.md)。实际操作可从[对话增员](secretary.zh-CN.md#在默认输入框增员)、[工作看板](work-overview.zh-CN.md)、[人员](people.zh-CN.md)和[小组](groups.zh-CN.md)开始。文中的姓名、工程、工作状态和操作示例均为演示数据。
 
 <a id="scenario"></a>
 ## 用一次增员检验整个界面

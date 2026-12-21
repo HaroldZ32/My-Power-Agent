@@ -270,6 +270,8 @@ fn overview_linked_actions_require_a_focused_review_and_explicit_confirmation() 
 fn aborted_project_shows_history_without_live_actions() {
     let mut state = app();
     state.work = panel("order");
+    state.room.status["capabilities"] =
+        json!(["work.overview.v1", "work.links.v1", "work.groups.v1"]);
     state.work.snapshot["historical"] = json!(true);
     state.work.snapshot["order"] = json!({"id":"closed","outcome":"Closed work","evidence":"Evidence",
         "parent":"goal","dependencies":["older"],"staffing":["need"],"meetings":["meeting"]});
@@ -289,7 +291,7 @@ fn aborted_project_shows_history_without_live_actions() {
         assert!(hints.contains("? Help"), "{hints}");
         assert!(!hints.contains('/'), "{hints}");
     }
-    for c in "xbtodg/".chars() {
+    for c in "xbtodga+m/".chars() {
         assert!(key(&mut state, Char(c)).is_none());
         assert!(!state.work_editing());
     }

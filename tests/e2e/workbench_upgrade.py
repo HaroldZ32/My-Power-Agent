@@ -152,7 +152,7 @@ def migrate(lab, old):
     second = lab.cli("agent-channel", "storage-migrate")
     assert first["writable"] and first["counts"] == second["counts"]
     assert writer(box) == 38 and writer(memory) == 3
-    print("Stopped migration after mailbox 29→38, old writer refused, resumed memory 2→3 twice", flush=True)
+    print(f"Stopped migration after mailbox 29→{writer(box)}, old writer refused, resumed memory 2→3 twice", flush=True)
 
 
 def compatible(lab, context, old):

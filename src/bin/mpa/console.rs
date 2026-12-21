@@ -1298,17 +1298,32 @@ mod tests {
             "{edge:?}"
         );
         app.data["progress"] = json!({"cards":(0..3).map(|i|json!({"id":format!("WO-{i}"),"outcome":"长目标".repeat(100),"phase":"running"})).collect::<Vec<_>>()});
-        app.room.messages = vec![json!({"kind":"reply","body":{"text":"最新答复"}})];
+        let history = "前一行内容足够长，需要自动折行。\n".repeat(120);
+        app.room.messages =
+            vec![json!({"kind":"reply","body":{"text":format!("{history}最新答复")}})];
         app.switch(Tab::Conversation);
-        let mut term = Terminal::new(TestBackend::new(32, 12)).unwrap();
-        let frame = term.draw(|f| app.draw(f)).unwrap();
-        let text = frame
-            .buffer
-            .content
-            .iter()
-            .map(|c| c.symbol())
-            .collect::<String>();
-        assert!(text.replace(' ', "").contains("最新答复"), "{text}");
+        for (width, height) in [(32, 12), (80, 24), (116, 32)] {
+            let mut term = Terminal::new(TestBackend::new(width, height)).unwrap();
+            for (stream, tail) in [
+                (String::new(), "最新答复"),
+                (format!("{history}流式末行"), "流式末行"),
+                (String::new(), "最新答复"),
+            ] {
+                app.composer.live = stream;
+                let frame = term.draw(|f| app.draw(f)).unwrap();
+                let text = frame
+                    .buffer
+                    .content
+                    .iter()
+                    .map(|c| c.symbol())
+                    .collect::<String>()
+                    .replace(' ', "");
+                assert!(text.contains(tail), "{width}x{height} {text}");
+                if app.composer.live.is_empty() {
+                    assert!(!text.contains("流式末行"), "{text}");
+                }
+            }
+        }
     }
 
     #[test]

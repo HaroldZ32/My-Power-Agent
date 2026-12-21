@@ -1,15 +1,68 @@
 """Opt-in secretary understanding with a real Pi SDK and loopback-only login."""
+import argparse
 import contextlib
 import json
 from pathlib import Path
+import sys
 import tempfile
 import threading
+import time
 
 from roadmap_lab import Lab, nonce
 from terminal_lab import Terminal
 
 
-def check(lab, stack):
+def slow_reply(lab, api, raw, before, scope):
+    """Allow the service to reach its real timeout without any paid provider."""
+    seen, release = threading.Event(), threading.Event()
+
+    def hold(_server, _request, _result):
+        seen.set()
+        release.wait(165)
+        return dict(action="add", count=1)
+
+    # The intentionally late response can reach the socket after Pi closes it.
+    previous_error = api.handle_error
+
+    def on_error(request, address):
+        if release.is_set() and isinstance(sys.exc_info()[1], (BrokenPipeError, ConnectionResetError)):
+            return
+        previous_error(request, address)
+
+    api.handle_error = on_error
+    api.workflow = hold
+    try:
+        with Terminal(lab).open("zh", 95, 27) as tty:
+            tty.type(raw)
+            tty.keys("Enter")
+            tty.wait("仅本次")
+            tty.keys("Down", "Enter")
+            tty.wait("可能收费")
+            start = time.monotonic()
+            tty.keys("Y")
+            assert seen.wait(20), api.error
+            calls = api.calls
+            assert api.checked and not api.error
+            tty.wait("结果未知", timeout=150)
+            elapsed = time.monotonic() - start
+            assert 110 <= elapsed <= 150, elapsed
+            for _ in range(2):
+                tty.keys("Escape")
+                tty.wait(raw)
+                tty.keys("Enter")
+                tty.wait("不会自动重发")
+                assert api.calls == calls
+            tty.keys("Escape")
+            tty.wait(raw)
+            assert lab.board()["seats"] == before["seats"]
+            assert lab.board()["orders"] == before["orders"]
+            assert lab.api("secretary", **scope, step="current")["status"] == "cancelled"
+            print(f"Timeout after {elapsed:.1f}s · original text retained, two receipt checks, no resend")
+    finally:
+        release.set()
+
+
+def check(lab, stack, stall):
     lab.env["TERM"] = "xterm-256color"
     api = lab.account(stack, "local", "unused", "pi")
     api.reply = json.dumps(dict(action="add", count=1))
@@ -67,6 +120,19 @@ def check(lab, stack):
             tty.keys("Enter")
             lab.until(lambda: lab.api("secretary", **scope, step="current"),
                       lambda d: d["status"] == "cancelled")
+            # The same session still has permission. A path next to CJK
+            # punctuation or a forwarded message must remain editable locally.
+            calls = api.calls
+            for private in ("请查看：/home/demo/private.txt", "转发：请过目"):
+                tty.paste(private)
+                tty.wait(private)
+                tty.keys("Enter")
+                tty.wait("原稿留在本机")
+                tty.keys("Escape")
+                tty.wait(private)
+                assert api.calls == calls
+                assert lab.api("secretary", **scope, step="current")["status"] == "cancelled"
+                tty.keys(*(["BSpace"] * len(private)))
             tty.type("/local")
             tty.keys("Enter")
             tty.wait("已关闭会话授权")
@@ -104,10 +170,15 @@ def check(lab, stack):
     with lab.serve():
         assert lab.api("secretary", **paid) == interrupted
         assert lab.api("secretary", **scope, step="current")["status"] == "cancelled"
+        if stall:
+            slow_reply(lab, api, raw, before, scope)
     print("Utterance-only opt-in, isolated Pi identity, cancellation and replay OK")
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--stall", action="store_true", help="Wait for the real 120-second turn timeout")
+    args = parser.parse_args()
     with contextlib.ExitStack() as active:
         tmp = active.enter_context(tempfile.TemporaryDirectory(prefix="intent-"))
-        check(Lab(Path(tmp)), active)
+        check(Lab(Path(tmp)), active, args.stall)

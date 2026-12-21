@@ -141,6 +141,23 @@ def run(lab):
                     assert len([m for m in lab.api("conversation", project="b", action="messages")["messages"]
                                 if m["kind"] == "user"]) == 1
                     print("Daemon restart, cursor replay and offline draft OK")
+                    # While browsing, an incoming message changes the row index.
+                    # The detail pane must stay on the same message and the
+                    # unsent editor text must survive the round trip.
+                    tty.keys("Escape")
+                    tty.wait("I Write")
+                    tty.keys("Home", "Down")
+                    tty.wait("▸ from another terminal")
+                    lab.api("conversation", project="b", action="chat", text="incoming update",
+                            use_host=False, request_id="external-next")
+                    view = tty.wait("incoming update")
+                    assert "▸ from another terminal" in view
+                    assert view.count("from another terminal") == 2, view
+                    assert view.count("incoming update") == 1, view
+                    tty.keys("i")
+                    view = tty.wait("keep my draft offline")
+                    assert "incoming update" in view
+                    print("Incoming message preserves the selected history entry and unsent input")
 
 
 if __name__ == "__main__":
