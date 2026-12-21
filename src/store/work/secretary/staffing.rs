@@ -29,6 +29,10 @@ pub(in crate::store) fn initialize_staffing(db: &mut Connection) -> rusqlite::Re
     tx.commit()
 }
 
+pub(super) fn available(p: &ProjectRecord) -> bool {
+    p.status == "active" && p.members.is_empty()
+}
+
 fn fields(v: &Value, allowed: &[&str]) -> Result<()> {
     if v.as_object()
         .is_none_or(|m| m.keys().any(|k| !allowed.contains(&k.as_str())))
@@ -417,7 +421,7 @@ pub(super) fn handle(tx: &Transaction<'_>, service: &Service, r: &Value) -> Resu
         return invalid("invalid_staffing_step");
     }
     let stopping = matches!(step, "preview" | "apply") && input["plan"]["kind"] == "delegate.stop";
-    if !stopping && (p.status != "active" || !p.members.is_empty()) {
+    if !stopping && !available(&p) {
         return conflict("staffing_requires_active_on_demand_project");
     }
     let mut b = Board::load(tx, &p)?;
