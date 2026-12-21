@@ -96,7 +96,7 @@
 ### 安装
 
 > [!IMPORTANT]
-> **升级到 0.3.0 前请先停写并核验备份。** 从 0.2.2 升级时，状态库最低写入版本从 29 升至 35，个人和工作记忆从 2 升至 3，共享知识库保持 2。请保留兼容副本并按[升级步骤](docs/releases/v0.3.0.md#从-022-升级)操作。
+> **升级到 0.4.0 前请先停写并核验备份。** 从 0.3.0 升级时，状态库最低写入版本从 35 升至 38，个人和工作记忆保持 3，共享知识库保持 2。请保留兼容副本并按[升级步骤](docs/releases/v0.4.0.md#从-030-升级)操作。
 
 - **Linux x86_64 完整包**已在 Debian 12 slim 和 Ubuntu 24.04 空容器验证，内置本地 Git 和 Node，普通用户即可安装，无需 Rust、Python 或预装 AI 客户端。
 - **macOS 包**需自行准备 Git 和相应运行环境。安装和试用本地示例无需 AI 客户端或账号。
@@ -112,14 +112,21 @@ export PATH="$HOME/.local/bin:$PATH"
 
 #### 离线安装包
 
-在[发布页](https://github.com/HaroldZ32/My-Power-Agent/releases)下载对应系统的二进制包（以 Linux 为例）：
+在[发布页](https://github.com/HaroldZ32/My-Power-Agent/releases)下载对应系统和架构的压缩包与同名 `.sha256` 文件。在下载目录执行以下命令，校验通过后再解压安装。
 
 ```sh
-mkdir -p mpa-release
-tar -xzf agent-channel-Linux-x86_64.tar.gz -C mpa-release
-cd mpa-release
-./mpa install
-export PATH="$HOME/.local/bin:$PATH"
+(
+  asset="agent-channel-$(uname -s)-$(uname -m).tar.gz"
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum -c "$asset.sha256"
+  else
+    shasum -a 256 -c "$asset.sha256"
+  fi &&
+    mkdir mpa-release &&
+    tar -xzf "$asset" -C mpa-release &&
+    cd mpa-release &&
+    ./mpa install
+) && export PATH="$HOME/.local/bin:$PATH"
 ```
 
 <details>
@@ -138,7 +145,7 @@ export PATH="$HOME/.local/bin:$PATH"
 ./mpa install --interactive
 ```
 
-直接执行 `./install.sh`（不带 `--from-source`）会下载已发布的预编译包。
+在源码目录中执行 `./install.sh` 会下载最新发行包。在已解压的发行包目录中执行同一命令会直接安装本地文件。
 
 Linux 安装器会在托管服务程序变化时等待工单收尾、核验备份并重启服务。遇到常驻会话或执行作业时会推迟升级，待其结束后重新安装。要保留原进程，请加 `--no-restart`。手动启动的服务需单独升级。详见[安装时更新托管服务](docs/storage-preflight.zh-CN.md#安装时更新托管服务)。
 
@@ -206,9 +213,9 @@ mpa status
 
 ```sh
 mpa init --snapshot-store my-app ~/projects/my-app
-# 核对预览清单、排除项与摘要后确认导入：
-mpa init --snapshot-store my-app ~/projects/my-app --confirm <预览摘要>
 ```
+
+核对预览清单和排除项。确认导入时，在原命令末尾加上 `--confirm` 和本次预览显示的摘要，再执行一次。
 
 > [!TIP]
 > - 默认状态目录为 `~/.local/state/my-power-agent`（启动异常可查看其中的 `daemon.log`）；运行时、记忆和托管工作区默认位于 `~/.local/share/my-power-agent`。
@@ -464,7 +471,7 @@ target/release/agent-channel call '{"op":"meeting_summaries","meeting_id":"revie
 | **M36–M42** | [秘书拟办、模型配置与分层工作看板路线图](docs/roadmap-m36-m42.zh-CN.md) · [实施计划](docs/plan-m36-m42.zh-CN.md) · [联合验收记录](docs/acceptance-m36-m42.zh-CN.md) |
 | **M29–M35** | [模型选择、秘书工作台与团队调度路线图](docs/roadmap-m29-m35.zh-CN.md) · [实施计划与验收矩阵](docs/plan-m29-m35.zh-CN.md) · [联合验收](docs/acceptance-m29-m35.zh-CN.md) |
 | **M26–M28** | [路线图](docs/roadmap-m26-m28.zh-CN.md) · [实施计划](docs/plan-m26-m28.zh-CN.md) · [联合验收](docs/acceptance-m26-m28.zh-CN.md) |
-| **版本记录与路线图** | [v0.3.0 发布与升级说明](docs/releases/v0.3.0.md) · [v0.2.2 发布与升级说明](docs/releases/v0.2.2.md) · [v0.2.1 发布与升级说明](docs/releases/v0.2.1.md) · [M26–M28 联合验收记录](docs/acceptance-m26-m28.zh-CN.md) · [v0.2.0 发布与升级说明](docs/releases/v0.2.0.md) · [M17–M25 联合验收记录](docs/acceptance-m17-m25.zh-CN.md) · [M10–M16](docs/roadmap-m10-m16.zh-CN.md) · [M17–M25 路线图](docs/roadmap-m17-m25.zh-CN.md) |
+| **版本记录与路线图** | [v0.4.0 发布与升级说明](docs/releases/v0.4.0.md) · [v0.3.0 发布与升级说明](docs/releases/v0.3.0.md) · [v0.2.2 发布与升级说明](docs/releases/v0.2.2.md) · [v0.2.1 发布与升级说明](docs/releases/v0.2.1.md) · [M26–M28 联合验收记录](docs/acceptance-m26-m28.zh-CN.md) · [v0.2.0 发布与升级说明](docs/releases/v0.2.0.md) · [M17–M25 联合验收记录](docs/acceptance-m17-m25.zh-CN.md) · [M10–M16](docs/roadmap-m10-m16.zh-CN.md) · [M17–M25 路线图](docs/roadmap-m17-m25.zh-CN.md) |
 | **工程规范与贡献** | [Agent 工程指南（`AGENT.md`）](AGENT.md) · [GitHub 分支与发布流程](docs/github.md) |
 
 ---

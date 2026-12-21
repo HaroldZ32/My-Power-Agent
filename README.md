@@ -96,7 +96,7 @@ Installing My-Power-Agent places **5 Rust binaries** in `~/.local/bin`:
 ### Install
 
 > [!IMPORTANT]
-> **Pause writes and verify a backup before upgrading to 0.3.0.** From 0.2.2 the minimum mailbox writer rises from 29 to 35 and private and work memory writers from 2 to 3. The shared knowledge base stays at 2. Keep a compatible copy and follow the [upgrade guide](docs/releases/v0.3.0.md#english).
+> **Pause writes and verify a backup before upgrading to 0.4.0.** From 0.3.0 the minimum mailbox writer rises from 35 to 38. Private and work memory stay at 3 and shared knowledge at 2. Keep a compatible copy and follow the [upgrade guide](docs/releases/v0.4.0.md#english).
 
 - **Linux x86_64** prebuilt archives bundle local **Git** and **Node** and run on clean Debian 12 slim or Ubuntu 24.04 containers with no compiler, Python, or preinstalled AI client.
 - **macOS** archives require local Git and the appropriate runtime.
@@ -112,14 +112,21 @@ export PATH="$HOME/.local/bin:$PATH"
 
 #### Offline Archive
 
-Download the binary archive for your platform from [GitHub Releases](https://github.com/HaroldZ32/My-Power-Agent/releases), then run:
+Download the archive for your platform and its matching `.sha256` file from [GitHub Releases](https://github.com/HaroldZ32/My-Power-Agent/releases). Run these commands in the download directory to verify and install it.
 
 ```sh
-mkdir -p mpa-release
-tar -xzf agent-channel-Linux-x86_64.tar.gz -C mpa-release
-cd mpa-release
-./mpa install
-export PATH="$HOME/.local/bin:$PATH"
+(
+  asset="agent-channel-$(uname -s)-$(uname -m).tar.gz"
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum -c "$asset.sha256"
+  else
+    shasum -a 256 -c "$asset.sha256"
+  fi &&
+    mkdir mpa-release &&
+    tar -xzf "$asset" -C mpa-release &&
+    cd mpa-release &&
+    ./mpa install
+) && export PATH="$HOME/.local/bin:$PATH"
 ```
 
 <details>
@@ -138,7 +145,7 @@ The installer leaves your shell profile and daily AI client configuration untouc
 ./mpa install --interactive
 ```
 
-Running `./install.sh` without `--from-source` downloads the latest published release.
+In a source checkout, `./install.sh` downloads the latest published release. In an unpacked release, the same script installs the local files.
 
 On Linux the installer drains a changed, locally managed daemon, verifies a private backup next to the state directory, then restarts and checks the installed program. Busy resident sessions and execution jobs defer the upgrade. Retry the installation after they finish. Pass `--no-restart` to keep the current process. Restart manually managed services separately.
 
@@ -203,9 +210,9 @@ Or import any plain folder (without initializing `.git`) or a specific commit vi
 
 ```sh
 mpa init --snapshot-store my-app ~/projects/my-app
-# Review the preview paths, exclusions, and digest, then confirm:
-mpa init --snapshot-store my-app ~/projects/my-app --confirm <DIGEST>
 ```
+
+Review the paths and exclusions. To confirm, repeat the command and append `--confirm` followed by the digest from the preview.
 
 > [!TIP]
 > - Default state lives under `~/.local/state/my-power-agent` (check `daemon.log` for startup issues); managed data and memory default to `~/.local/share/my-power-agent`.
@@ -390,7 +397,7 @@ See the [full static channel & Meeting protocol specification](README.zh-CN.md#�
 | **M36–M42** | [Secretary, model settings and team dashboards roadmap](docs/roadmap-m36-m42.zh-CN.md) · [Implementation plan](docs/plan-m36-m42.zh-CN.md) · [Acceptance report](docs/acceptance-m36-m42.zh-CN.md) |
 | **M29–M35** | [Model selection, secretary workspace and staffing roadmap](docs/roadmap-m29-m35.zh-CN.md) · [Implementation plan and acceptance criteria](docs/plan-m29-m35.zh-CN.md) · [Acceptance report](docs/acceptance-m29-m35.zh-CN.md) |
 | **M26–M28** | [Roadmap](docs/roadmap-m26-m28.zh-CN.md) · [Plan](docs/plan-m26-m28.zh-CN.md) · [Acceptance report](docs/acceptance-m26-m28.zh-CN.md) |
-| **Releases & Verification** | [v0.3.0 release notes](docs/releases/v0.3.0.md) · [v0.2.2 release notes](docs/releases/v0.2.2.md) · [v0.2.1 release notes](docs/releases/v0.2.1.md) · [M26–M28 acceptance report](docs/acceptance-m26-m28.zh-CN.md) · [v0.2.0 release notes](docs/releases/v0.2.0.md) · [M17–M25 acceptance report](docs/acceptance-m17-m25.zh-CN.md) · [M17–M25 roadmap](docs/roadmap-m17-m25.zh-CN.md) |
+| **Releases & Verification** | [v0.4.0 release notes](docs/releases/v0.4.0.md#english) · [v0.3.0 release notes](docs/releases/v0.3.0.md) · [v0.2.2 release notes](docs/releases/v0.2.2.md) · [v0.2.1 release notes](docs/releases/v0.2.1.md) · [M26–M28 acceptance report](docs/acceptance-m26-m28.zh-CN.md) · [v0.2.0 release notes](docs/releases/v0.2.0.md) · [M17–M25 acceptance report](docs/acceptance-m17-m25.zh-CN.md) · [M17–M25 roadmap](docs/roadmap-m17-m25.zh-CN.md) |
 | **Engineering & Contributing** | [Repository manual (`AGENT.md`)](AGENT.md) · [GitHub branch & release workflow](docs/github.md) |
 
 ---
