@@ -178,7 +178,22 @@ pub(crate) fn parse(raw: &str, active: bool) -> Turn {
             "blocked on",
         ],
     );
-    if progress && !add {
+    let named_status = any(s, &["在忙", "在做什么", "谁在等"])
+        || (s.starts_with("what is ") || s.starts_with("who is "))
+            && any(s, &[" working on", " blocked on"]);
+    let addressed = people
+        || s.contains('@')
+        || named_status
+        || ["卡在", "被什么", "卡哪", "怎么还没做完"]
+            .iter()
+            .any(|phrase| {
+                s.split_once(phrase).is_some_and(|(person, _)| {
+                    !person.trim().is_empty()
+                        && person.ends_with(' ')
+                        && person.split_whitespace().count() == 1
+                })
+            });
+    if progress && !add && addressed {
         return Turn::Progress;
     }
     let relevant = people || (add && (host.is_some() || model_words)) || active;
@@ -426,4 +441,32 @@ pub(crate) fn parse(raw: &str, active: bool) -> Turn {
 /// Keep ambiguous staffing input out of the order parser, even on an older daemon.
 pub fn handles(raw: &str, active: bool) -> bool {
     !matches!(parse(raw, active), Turn::Other)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn progress_requires_a_person_or_a_question_about_someones_work() {
+        for text in [
+            "Investigate what is causing the build failure",
+            "What is wrong with CI?",
+            "Keep working on the build",
+            "Tests are blocked on packaging",
+            "查一下构建卡在哪里",
+        ] {
+            assert!(!handles(text, false), "{text}");
+        }
+        for text in [
+            "What is @2 doing?",
+            "What is June working on?",
+            "Who is Alex blocked on?",
+            "June 在忙什么？",
+            "谁在等负责人？",
+            "@2 卡在哪里？",
+        ] {
+            assert_eq!(parse(text, false), Turn::Progress, "{text}");
+        }
+    }
 }
