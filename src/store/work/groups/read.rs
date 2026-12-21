@@ -47,22 +47,17 @@ impl View {
                         .get(id)
                         .cloned()
                         .unwrap_or_else(|| sha256_hex(&format!("legacy:{}:{id}", self.uid))),
-                    "member",
+                    if board.leader(id) { "leader" } else { "member" },
                 )
             } else if let Some(m) = assignments.get(id) {
                 (
                     "resident",
                     m.hired_ms.to_string(),
-                    if m.role.is_empty() {
-                        "member"
-                    } else {
-                        m.role.as_str()
-                    },
+                    people::resident_role(board.leader(id), &m.role),
                 )
             } else {
                 continue;
             };
-            let role = if board.leader(id) { "leader" } else { role };
             self.roster.insert(
                 id.clone(),
                 Member {
