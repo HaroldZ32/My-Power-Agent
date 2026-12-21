@@ -270,3 +270,33 @@ fn work_links_filter_attention_consistently_and_show_all_group_blockers() {
         assert_eq!(items[0]["order_id"], second);
     }
 }
+
+#[test]
+fn work_links_named_blocker_questions_find_the_task_beyond_generic_progress_cards() {
+    let f = Fixture::new();
+    f.db().execute("DELETE FROM project_members", []).unwrap();
+    let mut s = f.open();
+    automatic(&mut s, "a");
+    write(&mut s, "a", json!({"action":"automatic","on":false}));
+    let uid = user(&mut s, "a", json!({"action":"list"}))["instance"].clone();
+    for _ in 0..34 {
+        write(&mut s, "a", goal());
+    }
+    let mut pending = goal();
+    pending["approval"] = json!(true);
+    let id = write(&mut s, "a", pending)["id"].clone();
+    let named = internal(
+        &mut s,
+        W::Secretary {
+            request: json!({
+                "action":"staffing","installed":["codex","pi"],
+                "input":{"action":"draft","project":"a","expected_instance":uid,
+                    "step":"edit","request_id":"blockers","text":"@1 卡在哪？"}
+            }),
+        },
+    );
+    assert_eq!(named["reason"], "progress");
+    assert_eq!(named["topic"], "attention");
+    assert_eq!(named["cards"].as_array().unwrap().len(), 1);
+    assert_eq!(named["cards"][0]["id"], id);
+}
