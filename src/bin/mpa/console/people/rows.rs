@@ -36,9 +36,9 @@ pub(super) fn role(key: &str) -> &str {
         "queued" => tr("Queued", "排队"),
         "waiting" => tr("Waiting", "等待"),
         "review" => tr("Review", "待审"),
-        "starting" => tr("Starting", "启动中"),
+        "starting" | "STARTING" => tr("Starting", "启动中"),
         "running" => tr("Running", "执行中"),
-        "finishing" => tr("Finishing", "收尾中"),
+        "finishing" | "FINISHING" => tr("Finishing", "收尾中"),
         "unverified" => tr("Unverified", "未核实"),
         "user_review" => tr("Your review", "待用户验收"),
         "leader_review" => tr("Leader review", "待负责人验收"),
@@ -48,7 +48,6 @@ pub(super) fn role(key: &str) -> &str {
         "failed" => tr("Failed", "失败"),
         "RECORDED" => tr("Recorded", "已记录"),
         "UNKNOWN" => tr("Unknown", "未知"),
-        "FINISHING" => tr("Finishing", "收尾中"),
         _ => state_label(key),
     }
 }
