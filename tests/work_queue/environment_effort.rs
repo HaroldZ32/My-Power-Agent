@@ -108,6 +108,19 @@ fn resident_effort_survives_recovery_and_is_separate_for_subagents() {
     assert_eq!(launch["effort"], "high");
     assert_eq!(launch["sub_model"], "fast");
     assert_eq!(launch["sub_effort"], "low");
+    let mut change = json!({"action":"resident.preview","project":"demo","expected_instance":after["instance"],
+        "version":after["version"],"changes":[{"agent":"2","harness":"pi","model":"fixture/new","effort":null}]});
+    let refusal = s
+        .execute_control(ControlCommand::Work(role_models(change.clone())))
+        .err()
+        .unwrap();
+    assert_eq!(refusal.code(), "reselect_sub_effort");
+    change["changes"][0]["sub_effort"] = Value::Null;
+    let preview = internal(&mut s, role_models(change));
+    assert_eq!(preview["effects"][0]["sub_model"], "fast");
+    assert_eq!(preview["effects"][0]["sub_login_changed"], true);
+    assert!(preview["effects"][0]["sub_effort"].is_null());
+    assert_eq!(internal(&mut s, list())["sub_efforts"]["2"], "low");
 }
 
 #[test]
