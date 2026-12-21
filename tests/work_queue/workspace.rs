@@ -248,6 +248,132 @@ fn runs_are_attributed_by_claim_and_instance_and_never_expose_raw_results() {
     denied(&mut s, req);
 }
 
+fn legacy_child() -> (Fixture, Store, Value) {
+    let f = Fixture::new();
+    f.db().execute("DELETE FROM project_members", []).unwrap();
+    let mut s = f.open();
+    automatic(&mut s, "a");
+    write(&mut s, "a", goal());
+    let leader = internal(&mut s, W::Next);
+    complete(
+        &mut s,
+        &leader,
+        json!({"action":"wait","note":"review",
+        "actions":[{"action":"create","owner":"2","outcome":"check","scope":"unit","acceptance":"verified"}]}),
+    );
+    let child = internal(&mut s, W::Next);
+    assert_eq!(child["owner"], "2");
+    // v0.3.0 stored Run claims but no per-order assignment records.
+    drop(s);
+    f.db()
+        .execute(
+            "UPDATE work_boards SET body=json_remove(body,'$.assignments') WHERE project='a'",
+            [],
+        )
+        .unwrap();
+    let reopened = f.open();
+    (f, reopened, child)
+}
+
+#[test]
+fn legacy_claim_counts_once_in_the_directory_and_workspace_without_backfilling_the_board() {
+    let (f, mut s, child) = legacy_child();
+    let mut request = target(&mut s, "2");
+    request["section"] = json!("orders");
+    let dir = json!({"action":"people.list","q":"#2"});
+    let page = read(&mut s, request.clone());
+    let person = read(&mut s, dir.clone())["items"][0].clone();
+    assert_eq!(page["counts"]["active"], 1);
+    assert_eq!(person["counts"], page["counts"]);
+    assert_eq!(person["current"]["order_id"], child["order_id"]);
+    assert_eq!(person["current"], page["current"]);
+    assert_eq!(page["items"][0]["relation"], "owner");
+    complete(&mut s, &child, json!({"action":"submit","evidence":"done"}));
+    assert_eq!(read(&mut s, dir.clone())["items"][0]["counts"]["review"], 1);
+    write(
+        &mut s,
+        "a",
+        json!({"action":"accept","id":child["order_id"],"note":"ok"}),
+    );
+    let accepted = read(&mut s, request.clone());
+    assert_eq!(accepted["counts"]["accepted"], 1);
+    assert_eq!(accepted["items"][0]["relation"], "owner");
+    assert_eq!(read(&mut s, dir)["items"][0]["counts"], accepted["counts"]);
+    let body: String = f
+        .db()
+        .query_row("SELECT body FROM work_boards WHERE project='a'", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert!(!body.contains("assignments"));
+    assert!(!body.contains(request["identity"].as_str().unwrap()));
+    f.db()
+        .execute(
+            "UPDATE person_profiles SET identity=lower(hex(randomblob(16))) WHERE agent='2'",
+            [],
+        )
+        .unwrap();
+    denied(&mut s, request);
+    let mut successor = target(&mut s, "2");
+    successor["section"] = json!("orders");
+    let fresh = read(&mut s, successor);
+    assert_eq!(fresh["counts"]["accepted"], 0);
+    assert_eq!(fresh["items"], json!([]));
+}
+
+#[test]
+fn legacy_retry_needs_its_own_claim_and_the_live_instance() {
+    let (f, mut s, child) = legacy_child();
+    let mut request = target(&mut s, "2");
+    request["section"] = json!("orders");
+    complete(&mut s, &child, json!({"error":"failed"}));
+    let leader = internal(&mut s, W::Next);
+    assert_eq!(leader["owner"], "1");
+    complete(
+        &mut s,
+        &leader,
+        json!({"action":"wait","note":"retry",
+        "actions":[{"action":"retry","id":child["order_id"]}]}),
+    );
+    let retry = internal(&mut s, W::Next);
+    assert_eq!(retry["order_id"], child["order_id"]);
+    assert_ne!(retry["run"], child["run"]);
+    f.db()
+        .execute(
+            "UPDATE run_environments SET claim=json_set(claim,'$.instance','old') WHERE run=?",
+            [retry["run"].as_str().unwrap()],
+        )
+        .unwrap();
+    let page = read(&mut s, request.clone());
+    assert_eq!(page["items"][0]["relation"], "participant");
+    assert_eq!(page["counts"]["active"], 0);
+    assert!(page["current"].is_null());
+    complete(&mut s, &retry, json!({"error":"failed"}));
+    write(
+        &mut s,
+        "a",
+        json!({"action":"join","agent":"3","harness":"codex"}),
+    );
+    write(
+        &mut s,
+        "a",
+        json!({"action":"reassign","owner":"3","id":child["order_id"]}),
+    );
+    assert_eq!(
+        read(&mut s, request.clone())["items"][0]["relation"],
+        "participant"
+    );
+    let assigned = target(&mut s, "3");
+    assert_eq!(read(&mut s, assigned)["counts"]["queued"], 1);
+    f.db()
+        .execute(
+            "UPDATE run_environments SET claim=json_remove(claim,'$.owner_identity') WHERE run=?",
+            [child["run"].as_str().unwrap()],
+        )
+        .unwrap();
+    assert_eq!(read(&mut s, request)["items"], json!([]));
+}
+
 #[test]
 fn run_rejected_commit_is_not_projected_as_evidence() {
     let f = Fixture::new();
