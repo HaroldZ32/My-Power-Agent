@@ -113,7 +113,9 @@ impl App {
                 menu.query,
                 tr("↑↓ Enter  Esc Cancel", "↑↓ 回车 Esc 取消")
             );
-            let border = panel(&title, ACCENT).bg(INK);
+            // Clear resets both colors, including the foreground inherited
+            // from the page. Paint ordinary rows and the empty state too.
+            let border = panel(&title, ACCENT).bg(INK).fg(Color::Rgb(235, 241, 248));
             let hits = menu.matches();
             if hits.is_empty() {
                 f.render_widget(

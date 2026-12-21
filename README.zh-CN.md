@@ -446,6 +446,7 @@ target/release/agent-channel call '{"op":"meeting_summaries","meeting_id":"revie
 | **宿主插件与常驻团队** | [DSH、Codex、AGY 与 Pi 插件指南](docs/harnesses.md) |
 | **MemOS 记忆系统** | [MemOS 通用管理接口文档（`/api/v1`）](docs/memory-api.md) |
 | **升级、备份与换机** | [离线检查和升级旧库](docs/storage-preflight.zh-CN.md) · [本机停写、备份、核验、隔离还原与换机交接](docs/recovery.zh-CN.md) |
+| **M36–M42（规划中）** | [秘书拟办、模型配置与分层工作看板路线图](docs/roadmap-m36-m42.zh-CN.md) · [实施计划与验收矩阵](docs/plan-m36-m42.zh-CN.md) |
 | **M29–M35** | [模型选择、秘书工作台与团队调度路线图](docs/roadmap-m29-m35.zh-CN.md) · [实施计划与验收矩阵](docs/plan-m29-m35.zh-CN.md) · [联合验收](docs/acceptance-m29-m35.zh-CN.md) |
 | **M26–M28** | [路线图](docs/roadmap-m26-m28.zh-CN.md) · [实施计划](docs/plan-m26-m28.zh-CN.md) · [联合验收](docs/acceptance-m26-m28.zh-CN.md) |
 | **版本记录与路线图** | [v0.3.0 发布与升级说明](docs/releases/v0.3.0.md) · [v0.2.2 发布与升级说明](docs/releases/v0.2.2.md) · [v0.2.1 发布与升级说明](docs/releases/v0.2.1.md) · [M26–M28 联合验收记录](docs/acceptance-m26-m28.zh-CN.md) · [v0.2.0 发布与升级说明](docs/releases/v0.2.0.md) · [M17–M25 联合验收记录](docs/acceptance-m17-m25.zh-CN.md) · [M10–M16](docs/roadmap-m10-m16.zh-CN.md) · [M17–M25 路线图](docs/roadmap-m17-m25.zh-CN.md) |
