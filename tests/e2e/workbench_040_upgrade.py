@@ -270,16 +270,27 @@ def verify_child(lab, ctx, assigned):
     assert not board["automatic"] and not board.get("goal_execution") and not board["active_runs"]
     child = order(board, ctx["child"])
     assert child["owner"] == DEV and not child["hold"]
+    assert child["owner_verified"] is assigned
     assert child["state"] == ("READY" if assigned else "LOCKED")
     assert child["blockers"] == ([] if assigned else ["invalid_owner"])
     assert not lab.work(action="run.history", order_id=ctx["child"])["items"]
     card = lab.api("secretary", action="work.overview", view="order", project="a",
                    instance=ctx["before"]["instance"], order_id=ctx["child"])["order"]
     assert card["owner_verified"] is assigned
+    name = ctx["before"]["display_names"][DEV]
+    assert name and board["display_names"][DEV] == name
+    posts = [api.posts for api in lab.apis.values()]
+    status = lab.invoke("mpa", "--lang", "en", "-p", "a", "status").decode()
+    assert [api.posts for api in lab.apis.values()] == posts, "status contacted a model"
+    # The roster still names the member. Check the specific order line separately.
+    assert f"Member {name} #{DEV}" in status
+    row, = [line for line in status.splitlines() if line.startswith(ctx["child"] + " ")]
     if assigned:
         assert card["person"]["agent_id"] == DEV and card["person"]["identity"] == ctx["identity"]
+        assert f"{name} #{DEV}" in row and "Identity unverified" not in row, row
     else:
         assert card["person"] is None
+        assert f"Historical ID #{DEV} · Identity unverified" in row and name not in row, row
 
 
 def finish_draft(lab, ctx):
