@@ -4803,6 +4803,9 @@ async fn resident_preview_tracks_live_jobs_and_partial_restart_replays_without_n
     assert!(!receipt.to_string().contains("credentials_path"));
     assert_eq!(receipt["effects"][0]["result"], "started", "{receipt}");
     assert_eq!(receipt["effects"][1]["result"], "degraded");
+    // The second host failed before opening a session. Its old report must
+    // not be copied into the receipt, nor may it inherit the first host's.
+    assert!(receipt["effects"][1].get("observation").is_none());
     assert!(receipt["effects"][1]["reason"]
         .as_str()
         .unwrap()

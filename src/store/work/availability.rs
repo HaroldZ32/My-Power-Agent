@@ -113,7 +113,7 @@ impl<'a> Evidence<'a> {
              JOIN project_instances i ON w.project=i.project JOIN run_environments e ON e.run=w.id
              JOIN person_profiles p ON p.agent=w.owner AND p.identity=e.claim->>'owner_identity'
              WHERE e.claim->>'instance'=i.uid
-             UNION ALL SELECT scope,owner,body FROM role_observations",
+             UNION ALL SELECT scope,owner,body FROM role_observations WHERE scope!=''",
         )?;
         let mut rows = st.query([])?;
         while let Some(r) = rows.next()? {
@@ -295,7 +295,7 @@ fn service_roles(
     loads: &mut Loads,
     evidence: &mut Evidence<'_>,
 ) -> Result<()> {
-    let config = roles::services(db)?;
+    let mut config = roles::services(db)?;
     for (role, owner) in [
         ("secretary", Some(secretary)),
         ("manager", manager["agent"].as_str()),
@@ -305,6 +305,12 @@ fn service_roles(
         };
         let runtime = if config["seats"][role].is_object() {
             let seat: Seat = decode(config["seats"][role].to_string())?;
+            // Only roles::services has checked the current holder and epoch.
+            if let Some(report) = config["runtime_observations"].get_mut(role) {
+                evidence
+                    .observations
+                    .insert((String::new(), role.into()), report.take());
+            }
             evidence.describe(role, "", &seat, false)
         } else {
             json!({"model_state":"unconfigured"})

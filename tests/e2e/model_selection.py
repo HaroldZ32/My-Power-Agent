@@ -53,7 +53,10 @@ def exercise(lab):
                 view = tty.wait("Review changes")
                 assert "fixture/bench" in view and OWNER in view
                 tty.keys("Y")
-                tty.wait("batch")
+                receipt = tty.wait("Applied batch")
+                assert OWNER in receipt and "unverified" in receipt, receipt
+                tty.keys("Enter")
+                tty.wait("On demand")
                 seat = lab.board()["seats"][OWNER]
                 assert seat["source_ref"] == lab.refs["right"]
                 assert seat["profile_id"] != "left" and seat["model"] == "fixture/bench"

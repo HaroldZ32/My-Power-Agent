@@ -418,6 +418,7 @@ impl Board {
                 "agent",
                 "harness",
                 "expected_instance",
+                "expected_appointment",
                 "version",
                 "request_id",
             ],
@@ -462,6 +463,7 @@ impl Board {
                 "action",
                 "changes",
                 "expected_instance",
+                "expected_appointment",
                 "version",
                 "request_id",
                 "preview",
@@ -471,6 +473,7 @@ impl Board {
             return conflict("stale_work_version");
         }
         let uid = knowledge::uid(db, &p.name)?;
+        workspace::check_appointment(db, req, Some(("on_demand", &uid)))?;
         let changes = req["changes"]
             .as_array()
             .filter(|v| !v.is_empty() && v.len() <= 256)
@@ -527,6 +530,9 @@ impl Board {
         }
         let mut result =
             json!({"instance":uid,"version":self.version,"changes":changes,"effects":effects});
+        if let Some(expected) = req.get("expected_appointment") {
+            result["expected_appointment"] = expected.clone();
+        }
         let digest = sha256_hex(&result.to_string());
         result["preview"] = json!(digest);
         if apply {
