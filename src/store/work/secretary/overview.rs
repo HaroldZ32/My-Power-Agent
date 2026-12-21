@@ -41,10 +41,7 @@ impl<'a> Page<'a> {
                 }
                 k if allowed.contains(&k)
                     && v.as_str()
-                        .is_some_and(|s| !s.contains(char::is_control) && s.len() <= 256) =>
-                {
-                    ()
-                }
+                        .is_some_and(|s| !s.contains(char::is_control) && s.len() <= 256) => {}
                 _ => return invalid("invalid_work_query"),
             }
         }
