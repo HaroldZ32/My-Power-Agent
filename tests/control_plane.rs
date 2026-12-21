@@ -3312,6 +3312,23 @@ async fn http_questions_status_query_normalization() {
     assert_eq!(q2_res["ok"], true, "{q2_res}");
     let q2_id = q2_res["question_id"].as_str().unwrap().to_owned();
 
+    // A stale Work page must not answer a reused question ID or create a grant.
+    let stale = reqwest::Client::new()
+        .post(format!(
+            "{}/api/v1/projects/q-norm/questions/{q1_id}/answer",
+            daemon.http_url
+        ))
+        .bearer_auth(&daemon.token)
+        .json(&json!({"answer":"old decision","expected_instance":"retired","grant_git_once":true}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stale.status(), reqwest::StatusCode::CONFLICT);
+    assert_eq!(
+        stale.json::<Value>().await.unwrap()["error"],
+        "stale_project_instance"
+    );
+
     // Answer q1 so we have 1 answered and 1 pending
     http.answer_project_question("q-norm", &q1_id, "Yes to Q1", None, None)
         .await

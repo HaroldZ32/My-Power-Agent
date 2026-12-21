@@ -380,6 +380,7 @@ fn build_router_inner(
         .route("/api/v1/models",post(models_request))
         .route("/api/v1/director", post(director_request))
         .route("/api/v1/secretary",post(secretary_request))
+        .route("/api/v1/secretary/work/events",get(work_events))
         .route("/api/v1/snapshots",post(snapshot_request))
         .route("/api/v1/conversation",post(conversation::request))
         .route("/api/v1/conversation/events",get(conversation::events))
@@ -1372,6 +1373,63 @@ async fn snapshot_request(
     Ok(Json(with_ok(result)))
 }
 
+// Invalidation only. Clients subscribe before fetching a snapshot and
+// never merge a model message, event payload or stale state into that view.
+async fn work_events(State(state): State<AdminState>) -> Result<Response, ApiError> {
+    use futures_util::StreamExt;
+    if state.bearer_token.is_some() {
+        return Err(ControlError::Invalid("local_secretary_only".into()).into());
+    }
+    let rx = require_control(&state)?.subscribe_events();
+    let stream = futures_util::stream::unfold(
+        (rx, state.shutdown),
+        |(mut rx, mut shutdown)| async move {
+            loop {
+                let event = tokio::select! {
+                    _=wait_for_shutdown(&mut shutdown)=>return None,
+                    item=rx.recv()=>item,
+                };
+                let (kind, seq, project) = match event {
+                    Ok(e)
+                        if matches!(
+                            e.kind.as_str(),
+                            "work_changed"
+                                | "project_status"
+                                | "project_created"
+                                | "project_deleted"
+                                | "agent_hired"
+                                | "agent_fired"
+                                | "human_question_created"
+                                | "question_answered"
+                                | "manager_changed"
+                                | "snapshots_changed"
+                                | "agent_switched"
+                                | "leader_changed"
+                                | "people_changed"
+                                | "secretary_changed"
+                                | "secretary_notifications"
+                        ) =>
+                    {
+                        ("changed", e.seq, e.project_name)
+                    }
+                    Ok(_) => continue,
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        ("snapshot_required", 0, String::new())
+                    }
+                    Err(broadcast::error::RecvError::Closed) => return None,
+                };
+                let data = json!({"kind":kind,"seq":seq,"project_name":project,"timestamp_ms":crate::orchestrator::now_ms(),"payload":{}});
+                let event = Event::default().event(kind).data(data.to_string());
+                return Some((Ok::<_, Infallible>(event), (rx, shutdown)));
+            }
+        },
+    );
+    let hello = futures_util::stream::once(async { Ok(Event::default().comment("connected")) });
+    Ok(Sse::new(hello.chain(stream))
+        .keep_alive(KeepAlive::default())
+        .into_response())
+}
+
 async fn secretary_request(
     State(state): State<AdminState>,
     Json(request): Json<Value>,
@@ -1685,6 +1743,7 @@ enum GitBranchInput {
 
 #[derive(Deserialize)]
 struct AnswerQuestionBody {
+    expected_instance: Option<String>,
     #[serde(alias = "answer_text")]
     answer: String,
     grant_git_once: Option<GitOnceInput>,
@@ -1722,7 +1781,14 @@ async fn answer_project_question(
         ));
     }
     let res = control
-        .answer_question(&name, &qid, &body.answer, grant_git_once, grant_git_branch)
+        .answer_question_at(
+            &name,
+            &qid,
+            &body.answer,
+            grant_git_once,
+            grant_git_branch,
+            body.expected_instance.as_deref(),
+        )
         .await?;
     Ok(Json(with_ok(res)))
 }

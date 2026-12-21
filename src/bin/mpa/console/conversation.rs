@@ -265,8 +265,11 @@ fn short(value: &str) -> String {
 }
 
 impl App {
-    pub(super) fn two_pages(&self) -> bool {
-        matches!(self.tab, Tab::Conversation | Tab::Settings)
+    pub(super) fn modern(&self) -> bool {
+        matches!(
+            self.tab,
+            Tab::Conversation | Tab::Work | Tab::People | Tab::Settings
+        )
     }
 
     pub(super) fn choose_project(&mut self) {

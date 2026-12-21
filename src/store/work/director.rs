@@ -345,6 +345,9 @@ impl Store {
         let project = field(req, "project")?;
         let p = Self::query_project(&tx, project)?
             .ok_or_else(|| Error::NotFound("project_not_found".into()))?;
+        if req.get("expected_instance").is_some() {
+            Self::require_current_project(&tx, project, field(req, "expected_instance")?)?;
+        }
         let mut b = Board::load(&tx, &p)?;
         let out = match action {
             "share_skill" | "remove_skill" => {
@@ -383,8 +386,15 @@ impl Store {
             "inbox" => {
                 let mut stmt=tx.prepare("SELECT id,sender,payload,created_ms FROM submissions WHERE project_name=? AND destination='0' AND id>? ORDER BY id LIMIT 50")?;
                 let reports=stmt.query_map(params![project,req["after_report"].as_i64().unwrap_or(0)],|r|Ok(json!({"id":r.get::<_,i64>(0)?,"sender":r.get::<_,String>(1)?,"payload":stored_json(r.get(2)?)?,"created_ms":r.get::<_,i64>(3)?})))?.collect::<rusqlite::Result<Vec<_>>>()?;
-                let mut questions=tx.prepare("SELECT id,asked_by,prompt,kind FROM human_questions WHERE project_name=? AND status='pending' ORDER BY created_ms LIMIT 100")?;
-                let pending=questions.query_map([project],|r|Ok(json!({"id":r.get::<_,String>(0)?,"agent":r.get::<_,String>(1)?,"prompt":r.get::<_,String>(2)?,"kind":r.get::<_,String>(3)?})))?.collect::<rusqlite::Result<Vec<_>>>()?;
+                let focus = req
+                    .get("focus_question")
+                    .map(|_| field(req, "focus_question"))
+                    .transpose()?;
+                if focus.is_some() && (device.is_some() || req.get("expected_instance").is_none()) {
+                    return invalid("invalid_question_scope");
+                }
+                let mut questions=tx.prepare("SELECT id,asked_by,prompt,kind FROM human_questions WHERE project_name=?1 AND status='pending' AND (?2 IS NULL OR id=?2) ORDER BY created_ms,id LIMIT 100")?;
+                let pending=questions.query_map(params![project, focus],|r|Ok(json!({"id":r.get::<_,String>(0)?,"agent":r.get::<_,String>(1)?,"prompt":r.get::<_,String>(2)?,"kind":r.get::<_,String>(3)?})))?.collect::<rusqlite::Result<Vec<_>>>()?;
                 let (board, view) = if device.is_some() {
                     (proposal_board(&tx, &p, &b)?, HistoryView::ProposalDevice)
                 } else {
