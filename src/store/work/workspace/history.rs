@@ -161,6 +161,8 @@ fn failure(code: Option<String>) -> Option<String> {
                 | "wrong_parent"
                 | "issue_locked"
                 | "invalid_evidence"
+                | "invalid_commit"
+                | "commit_not_from_accepted_child"
                 | "verification_result_required"
                 | "invalid_note"
         )
@@ -211,16 +213,17 @@ pub(super) fn runs(
         if !q.matches(state, time) || !q.contains(&[&order_id, &project, &run]) {
             continue;
         }
-        let commit = row
-            .get::<_, Option<String>>(15)?
-            .filter(|s| matches!(s.len(), 40 | 64) && s.bytes().all(|b| b.is_ascii_hexdigit()));
+        let submitted = state == "SUBMITTED";
+        let commit = row.get::<_, Option<String>>(15)?.filter(|s| {
+            submitted && matches!(s.len(), 40 | 64) && s.bytes().all(|b| b.is_ascii_hexdigit())
+        });
         let item = json!({"project":project,"instance":row.get::<_,String>(2)?,"run":run,"order_id":order_id,
             "started_ms":time,"ended_ms":ended,"state":state,"reason":failure(row.get(8)?),
             "harness":row.get::<_,Option<String>>(9)?,"requested":row.get::<_,Option<String>>(10)?,
             "actual":row.get::<_,Option<String>>(11)?,"effort":row.get::<_,Option<String>>(12)?,
             "reported_effort":row.get::<_,Option<String>>(13)?,
             "kind":if row.get::<_,bool>(14)?{"meeting"}else{"work"},
-            "commit":commit,"evidence":row.get::<_,Option<bool>>(16)?.unwrap_or(false) && state=="SUBMITTED",
+            "commit":commit,"evidence":submitted && row.get::<_,Option<bool>>(16)?.unwrap_or(false),
             "host_observed":row.get::<_,bool>(17)?,"sent_effort":row.get::<_,Option<String>>(18)?,
             "effort_status":row.get::<_,Option<String>>(19)?,
             "meeting_id":row.get::<_,Option<String>>(20)?,"stage":row.get::<_,Option<String>>(21)?});
