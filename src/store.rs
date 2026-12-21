@@ -962,6 +962,7 @@ impl Store {
         work::grants::initialize(&mut db)?;
         work::initialize_delegation(&mut db)?;
         work::initialize_proposals(&mut db)?;
+        work::roles::initialize_effort(&mut db)?;
         Ok(Self {
             db,
             capacity,
@@ -4520,7 +4521,14 @@ impl Store {
         let next_model = model.unwrap_or(existing.model.clone());
         let next_sub_model = sub_model.unwrap_or(existing.sub_model.clone());
         if let Some(h) = &next_harness {
-            work::roles::sync_switch(tx, &existing, h, next_model.clone(), explicit)?;
+            work::roles::sync_switch(
+                tx,
+                &existing,
+                h,
+                next_model.clone(),
+                explicit,
+                next_sub_model.as_deref(),
+            )?;
         }
         let was_degraded_or_failed =
             matches!(existing.lifecycle_status.as_str(), "degraded" | "failed");

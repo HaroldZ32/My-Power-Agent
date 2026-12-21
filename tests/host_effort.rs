@@ -410,3 +410,115 @@ readline.createInterface({input:process.stdin}).on("line", line => {
     assert!(!base.join("unexpected").exists());
     host.stop_host().await.unwrap();
 }
+
+/// The opt-in launcher starts two subprocesses of this test with fresh
+/// environments. Neither the test nor the CLI needs an operator login.
+#[tokio::test]
+#[ignore = "set MPA_TEST_HOST to an installed CLI and run with --ignored"]
+async fn real_subagent_effort() {
+    use agent_channel::orchestrator::{
+        host::{DefaultHostFactory, HostEvent, HostFactory},
+        sources::{import_source, SourceKind},
+    };
+    use std::{env, process::Command, time::Duration};
+
+    let kind = env::var("MPA_TEST_HOST").expect("MPA_TEST_HOST=codex|dsh|pi|agy");
+    let source = match kind.as_str() {
+        "codex" => SourceKind::Codex,
+        "dsh" => SourceKind::Dsh,
+        "pi" => SourceKind::Pi,
+        "agy" => SourceKind::AgyGemini,
+        _ => panic!("unsupported test harness"),
+    };
+    let Ok(fixture) = env::var("MPA_TEST_FIXTURE") else {
+        let binary = env::current_exe().unwrap();
+        let tmp = tempfile::tempdir_in(binary.parent().unwrap()).unwrap();
+        let status = Command::new("python3")
+            .arg("-B")
+            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/e2e/subagent_effort.py"))
+            .arg(kind)
+            .arg(binary)
+            .env_clear()
+            .env("PATH", env::var_os("PATH").unwrap())
+            .env("HOME", tmp.path())
+            .current_dir(tmp.path())
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    };
+
+    let input: serde_json::Value = serde_json::from_str(&fixture).unwrap();
+    let model = input["model"].as_str().unwrap();
+    let level = input["level"].as_str().unwrap();
+    let shorthand = input["shorthand"] == true;
+    let root = env::current_dir().unwrap();
+    let mut cfg = config(&root, &kind, model, (!shorthand).then_some(level));
+    cfg.agent_id = input["owner"].as_str().unwrap().into();
+    // The test loads the exec tool list in process. No operator daemon is contacted.
+    cfg.exec_socket = None;
+    cfg.working_dir = root.join("workspace");
+    fs::create_dir(&cfg.working_dir).unwrap();
+    cfg.model = Some("captain-only".into());
+    cfg.effort = Some(if level == "low" { "high" } else { "low" }.into());
+    cfg.source_ref = Some(
+        import_source(
+            &cfg.state_dir,
+            source,
+            "loopback",
+            &root.join("login"),
+            None,
+        )
+        .unwrap()
+        .source_ref,
+    );
+    let host = DefaultHostFactory::new().create(cfg.harness, HostRole::Subagent);
+    let mut session = spec(&cfg.working_dir, None);
+    session.initial_prompt = "Reply briefly. Do not call tools.".into();
+    for resume in [false, true] {
+        if resume {
+            // The saved session must beat a new, incompatible host default.
+            if shorthand {
+                cfg.sub_model = Some(format!("fixture/bench:{}", cfg.effort.as_deref().unwrap()));
+            } else {
+                cfg.sub_effort.clone_from(&cfg.effort);
+            }
+        }
+        host.start_host(&cfg).await.unwrap();
+        let mut events = host.subscribe_events();
+        if resume {
+            host.resume_session("sample", None, "Continue briefly.")
+                .await
+                .unwrap();
+        } else {
+            host.start_session(&session).await.unwrap();
+        }
+        let evidence = report(host.as_ref());
+        if matches!(kind.as_str(), "codex" | "pi") || !evidence["sent_effort"].is_null() {
+            assert_eq!(evidence["sent_effort"], level);
+        }
+        if evidence["effort_status"] == "unverified" {
+            assert_eq!(kind, "agy");
+            assert!(evidence["effort"].is_null());
+            assert_eq!(evidence["sent_effort"], level);
+        } else {
+            assert_eq!(evidence["effort_status"], "verified");
+            assert_eq!(evidence["effort"], level);
+            assert_eq!(evidence["model"], input["native"]);
+        }
+        tokio::time::timeout(Duration::from_secs(60), async {
+            loop {
+                match events.recv().await.unwrap() {
+                    HostEvent::Completed { .. } => return,
+                    HostEvent::Failed { .. } | HostEvent::HostExited { .. } => {
+                        panic!("turn failed")
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .unwrap();
+        host.stop_host().await.unwrap();
+    }
+}

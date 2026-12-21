@@ -50,7 +50,14 @@ pub enum WorkCommand {
         owner: String,
         version: Option<i64>,
         session: String,
-        actual: Option<String>,
+        report: crate::orchestrator::environment::SessionReport,
+    },
+    ResidentLaunchFailed {
+        project: String,
+        owner: String,
+        nonce_hash: String,
+        session: String,
+        report: crate::orchestrator::environment::SessionReport,
     },
     RoleLaunch {
         project: Option<String>,
@@ -154,6 +161,8 @@ pub(super) struct Board {
 struct Seat {
     harness: String,
     model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    effort: Option<String>,
     #[serde(flatten)]
     profile: Option<models::Binding>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -511,6 +520,8 @@ impl Board {
                 "runtime_errors",
                 "runtime_observations",
                 "sub_models",
+                "sub_efforts",
+                "sub_preferences",
             ] {
                 view[field] = roles[field].clone();
             }
@@ -1786,14 +1797,28 @@ impl Store {
                 owner,
                 version,
                 session,
-                actual,
+                report,
             } => roles::observe(
                 &self.db,
                 project.as_deref(),
                 &owner,
                 version,
                 &session,
-                actual.as_deref(),
+                &report,
+            ),
+            WorkCommand::ResidentLaunchFailed {
+                project,
+                owner,
+                nonce_hash,
+                session,
+                report,
+            } => roles::observe_failed_launch(
+                &self.db,
+                &project,
+                &owner,
+                &nonce_hash,
+                &session,
+                &report,
             ),
             WorkCommand::RoleLaunch {
                 project,

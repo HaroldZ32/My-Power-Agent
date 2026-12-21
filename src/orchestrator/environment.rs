@@ -235,11 +235,7 @@ impl RunProbe {
         Ok(())
     }
 
-    pub(crate) fn reported_model(&self) -> Option<String> {
-        self.0.lock().unwrap().session.model.clone()
-    }
-
-    pub(super) fn observed(&self) -> bool {
+    pub(crate) fn observed(&self) -> bool {
         let sample = self.0.lock().unwrap();
         let session = &sample.session;
         session.model.is_some()
