@@ -264,6 +264,16 @@ fn local_headcounts_respect_exact_names_and_keep_unnamed_recommendations() {
         ),
         ("Please add two engineers.", Some(["2", "3"])),
         ("Bring two teammates aboard.", Some(["2", "3"])),
+        ("请加两名成员，林晓和黄明。", Some(["10", "11"])),
+        ("请加两名成员：黄明与林晓。", Some(["11", "10"])),
+        ("请加两名成员，林晓以及黄明，用 Codex。", Some(["10", "11"])),
+        ("请加两名成员，林晓和不存在。", None),
+        ("请加两名成员，黄明与林晓辉。", None),
+        ("请加两名成员，未知甲以及未知乙。", None),
+        ("请加两名成员，林晓或黄明。", None),
+        ("请加两名成员，林晓、黄明。", Some(["10", "11"])),
+        ("请加两名成员，用 Codex。", Some(["2", "3"])),
+        ("请加两名成员，用 Codex 和模型 X。", Some(["2", "3"])),
     ] {
         let (_fixture, mut s, q) = setup();
         let initial = approve(
@@ -273,7 +283,9 @@ fn local_headcounts_respect_exact_names_and_keep_unnamed_recommendations() {
             "seed",
         );
         staff(&mut s, initial).unwrap();
-        for (id, name) in (4..).zip(["Nora", "Ellis", "Jane Doe", "Jane", "Alex", "Alex"]) {
+        for (id, name) in (4..).zip([
+            "Nora", "Ellis", "Jane Doe", "Jane", "Alex", "Alex", "林晓", "黄明",
+        ]) {
             s.execute_control(ControlCommand::SpawnAgent {
                 id: id.to_string(),
                 name: name.into(),
