@@ -2753,7 +2753,11 @@ if (sub !== "exec") {{
 if (process.env.MOCK_TRAP_SIGTERM === "1") {{
   process.on("SIGTERM", () => {{ /* trap SIGTERM intentionally */ }});
 }}
-fs.writeFileSync(path.join(PIDS_DIR, `pid-${{process.pid}}.txt`), String(process.pid));
+// stop_host can interrupt between open and write. Publish a complete
+// marker before spawning any children so every published group is checked.
+const pending = path.join(PIDS_DIR, "..", `starting-${{process.pid}}.txt`);
+fs.writeFileSync(pending, String(process.pid));
+fs.renameSync(pending, path.join(PIDS_DIR, `pid-${{process.pid}}.txt`));
 spawn("sleep", ["30"], {{ stdio: "ignore" }});
 setInterval(() => {{}}, 1000);
 "#,
