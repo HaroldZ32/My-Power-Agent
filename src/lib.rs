@@ -10,4 +10,5 @@ pub mod secretary;
 mod snapshot;
 pub mod storage;
 pub mod store;
+pub mod theme;
 pub mod tui;

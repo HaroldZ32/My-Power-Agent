@@ -85,6 +85,7 @@ pub(super) struct Panel {
     wanted: Option<u8>,
     budget: Value,
     page: Page,
+    help: Option<u16>,
     pin: String,
     need: Value,
     selection: usize,
@@ -715,6 +716,19 @@ impl App {
 
     pub(super) fn staffing_key(&mut self, key: KeyCode) -> Dispatch {
         let panel = self.staffing.as_mut()?;
+        if let Some(y) = &mut panel.help {
+            match key {
+                KeyCode::Esc | KeyCode::Char('?') | KeyCode::Enter => panel.help = None,
+                KeyCode::Down | KeyCode::PageDown => *y = y.saturating_add(2),
+                KeyCode::Up | KeyCode::PageUp => *y = y.saturating_sub(2),
+                _ => {}
+            }
+            return None;
+        }
+        if key == KeyCode::Char('?') && panel.editor.is_none() {
+            panel.help = Some(0);
+            return None;
+        }
         if key == KeyCode::Char('M') && panel.page == Page::Recommend && panel.editor.is_none() {
             if self.project != panel.project || self.data["board"]["instance"] != panel.instance {
                 return panel.error(tr(
