@@ -1107,8 +1107,8 @@ impl Panel {
         } else if self.layered() {
             self.draw_layer(f, body);
             hint = tr(
-                "↑↓ Enter · Search · PgDn More · Esc Back",
-                "↑↓ 回车 · 输入筛选 · PgDn 详情 · Esc 返回",
+                "↑↓ Enter · Search · PgDn More · Esc Back · ? Help",
+                "↑↓ 回车 · 输入筛选 · PgDn 详情 · Esc 返回 · ? 帮助",
             );
         } else if let Some(form) = &self.form {
             message(body, &form.body(&self.catalog), f);
@@ -1119,7 +1119,7 @@ impl Panel {
         } else {
             let (name, rows): (String, Vec<String>) = if self.profiles {
                 hint = tr(
-                    "d Models · m ID · Enter Preview · Tab Team · R Resident · S Services · ?",
+                    "d Models · m ID · Enter Preview · Tab Team · R Resident · S Services · ? Help",
                     "d 模型 m 手填 Enter 预览 Tab 团队 R 常驻 S 服务 ? 帮助",
                 );
                 (

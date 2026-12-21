@@ -211,7 +211,10 @@ pub(super) fn read(db: &Connection, req: &Value) -> Result<Value> {
             }
             response["order"] = card;
         }
-        "team" => project.team(&mut page)?,
+        "team" => {
+            response["staffing_available"] = json!(staffing::available(&p));
+            project.team(&mut page)?;
+        }
         "orders" | "decisions" => {
             if view == "decisions" {
                 records::decisions(db, &mut page, uid)?;

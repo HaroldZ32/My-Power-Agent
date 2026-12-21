@@ -40,6 +40,9 @@ pub(super) fn process(
     };
     if input["step"] == "interrupt" {
         let pending = previous.ok_or_else(|| Error::NotFound("draft_receipt_not_found".into()))?;
+        if pending["kind"] == "interpret" && pending["status"] == "interrupted" {
+            return Ok(Next::Return(pending));
+        }
         if pending["kind"] != "interpret" || pending["status"] != "unknown" {
             return conflict("interpretation_not_pending");
         }
@@ -98,10 +101,7 @@ pub(super) fn process(
         return complete(json!({"kind":"interpret","instance":uid,"request_id":key,
             "status":"answer","reason":"not_understood"}));
     };
-    // save() or record() replaces the reservation in this same transaction.
-    tx.execute(
-        "DELETE FROM secretary_draft_receipts WHERE uid=? AND owner='0' AND request_id=?",
-        params![uid, key],
-    )?;
+    // record_reply replaces this reservation only at the final commit.
+    // Intermediate model lookups must not consume a billable receipt.
     Ok(Next::Extract(turn))
 }
