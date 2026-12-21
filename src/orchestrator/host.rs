@@ -108,8 +108,12 @@ pub struct HostConfig {
     pub data_dir: PathBuf,
     pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_ref: Option<super::sources::SourceRef>,
     pub sub_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sub_effort: Option<String>,
     pub session_nonce: Option<String>,
     pub daemon_api_base: Option<String>,
     pub admin_socket: Option<PathBuf>,
@@ -174,7 +178,30 @@ impl HostConfig {
                 .is_some_and(|v| v == "member")
     }
 
+    /// Subagents have independent defaults. Never inherit the captain's override.
+    pub(super) fn configured_effort(&self) -> Option<&str> {
+        match self.role {
+            HostRole::Captain => self.effort.as_deref(),
+            HostRole::Subagent => self.sub_effort.as_deref(),
+        }
+    }
+
+    pub(super) fn session_effort(&self, level: Option<&str>) -> Result<Option<String>, HostError> {
+        let level = level.or_else(|| self.configured_effort());
+        self.validate_effort(level)?;
+        Ok(level.map(str::to_owned))
+    }
+
+    fn validate_effort(&self, level: Option<&str>) -> Result<(), HostError> {
+        if level.is_some_and(|v| !super::environment::valid_effort(self.harness, v)) {
+            return Err(HostError::InvalidConfig("invalid_host_effort".into()));
+        }
+        Ok(())
+    }
+
     pub fn validate(&self) -> Result<(), HostError> {
+        self.validate_effort(self.effort.as_deref())?;
+        self.validate_effort(self.sub_effort.as_deref())?;
         validate_ai_agent_id(&self.agent_id).map_err(HostError::InvalidConfig)?;
         if let Some(source) = &self.source_ref {
             source.validate(self.harness)?;
@@ -186,6 +213,7 @@ impl HostConfig {
                 || self.session_nonce.is_none()
                 || self.exec_socket.is_some()
                 || self.sub_model.is_some()
+                || self.sub_effort.is_some()
                 || self.channel_env.get("AGENT_CHANNEL_ID") != Some(&self.agent_id)
                 || self
                     .channel_env
@@ -222,6 +250,8 @@ pub struct SessionSpec {
     pub role: HostRole,
     pub subagent_role: Option<SubagentRole>,
     pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
     pub system_prompt: String,
     pub initial_prompt: String,
     pub working_dir: PathBuf,
@@ -2827,6 +2857,8 @@ impl LiveOrchestratorHooks {
             data_dir: self.paths.data_root.clone(),
             model: ctx.model.clone(),
             source_ref: None,
+            effort: None,
+            sub_effort: None,
             sub_model: ctx.sub_model.clone(),
             session_nonce: Some(ctx.session_nonce.clone()),
             daemon_api_base: daemon_api_base.clone(),
@@ -2847,6 +2879,8 @@ impl LiveOrchestratorHooks {
             data_dir: self.paths.data_root.clone(),
             model: ctx.sub_model.clone(),
             source_ref: None,
+            effort: None,
+            sub_effort: None,
             sub_model: ctx.sub_model.clone(),
             session_nonce: None,
             daemon_api_base: None,
@@ -3034,8 +3068,9 @@ impl LiveOrchestratorHooks {
             self.build_host_configs(ctx, &state_dir, admin_token);
         let guard = self.cp().map(|cp| cp.resident_guard());
         if let Some(g) = &guard {
-            captain_cfg.source_ref = g.resolve(&captain_cfg).await?;
+            g.bind(&mut captain_cfg).await?;
             subagent_cfg.source_ref = captain_cfg.source_ref.clone();
+            subagent_cfg.sub_effort = captain_cfg.sub_effort.clone();
         }
         captain_cfg.validate().map_err(|e| e.to_string())?;
         subagent_cfg.validate().map_err(|e| e.to_string())?;
@@ -3124,6 +3159,7 @@ impl LiveOrchestratorHooks {
             role: HostRole::Captain,
             subagent_role: None,
             model: ctx.model.clone(),
+            effort: captain_handle.config.effort.clone(),
             system_prompt: Self::build_captain_system_prompt(ctx),
             initial_prompt: initial_prompt.clone(),
             working_dir: ctx.workspace_path.clone(),
@@ -4276,6 +4312,7 @@ pub(crate) async fn deliver_claimed_or_queued_captain_prompts(
                             role: HostRole::Captain,
                             subagent_role: None,
                             model: expected_handle.config.model.clone(),
+                            effort: expected_handle.config.effort.clone(),
                             system_prompt: LiveOrchestratorHooks::recovered_captain_system_prompt(
                                 registry,
                                 &expected_handle.config,
@@ -4780,6 +4817,8 @@ mod tests {
             data_dir: base,
             model: None,
             source_ref: None,
+            effort: None,
+            sub_effort: None,
             sub_model: None,
             session_nonce: Some("nonce".into()),
             daemon_api_base: None,

@@ -33,6 +33,8 @@ struct PiSessionMeta {
     role: HostRole,
     subagent_role: Option<SubagentRole>,
     model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    effort: Option<String>,
     system_prompt: String,
     working_dir: PathBuf,
     external_session_id: Option<String>,
@@ -461,7 +463,12 @@ impl PiHost {
         fs::canonicalize(&candidate).unwrap_or(candidate)
     }
 
-    fn verify_selection(&self, expected: Option<&str>, response: &Value) -> Result<(), HostError> {
+    fn verify_selection(
+        &self,
+        expected: Option<&str>,
+        effort: Option<&str>,
+        response: &Value,
+    ) -> Result<(), HostError> {
         let id = response["model"].as_str().filter(|s| !s.is_empty());
         let provider = response["provider"].as_str().filter(|s| !s.is_empty());
         let actual = match (provider, id) {
@@ -471,13 +478,32 @@ impl PiHost {
         };
         self.probe
             .session(actual.as_deref(), response["model_version"].as_str());
+        let sent = response["sent_effort"].as_str();
+        self.probe.sent_effort(HarnessKind::Pi, sent);
+        if effort.is_some() && sent != effort {
+            // Older bridges may silently ignore an unrecognized field.
+            self.probe.reject_effort();
+            return Err(HostError::Protocol("host_effort_rejected".into()));
+        }
+        self.probe
+            .checked_effort(HarnessKind::Pi, sent, response["effort"].as_str())?;
         let Some(request) = expected.map(str::trim).filter(|s| !s.is_empty()) else {
             return Ok(());
         };
+        // A provider may also use literal colons in the model ID. Only
+        // recognize a shorthand when the SDK applied the very same level.
+        let matches_id = |expected: &str| {
+            id.is_none_or(|actual| {
+                actual == expected
+                    || expected
+                        .rsplit_once(':')
+                        .is_some_and(|(base, level)| base == actual && sent == Some(level))
+            })
+        };
         let matches = if let Some((p, m)) = request.split_once('/') {
-            provider.is_none_or(|v| v == p) && id.is_none_or(|v| v == m || v == request)
+            provider.is_none_or(|v| v == p) && (matches_id(m) || id == Some(request))
         } else {
-            id.is_none_or(|v| v == request)
+            matches_id(request)
         };
         if !matches {
             return Err(HostError::Protocol("pi_model_mismatch".into()));
@@ -956,6 +982,15 @@ impl PiHost {
                 .as_str()
                 .unwrap_or("pi host command failed")
                 .to_owned();
+            if err_msg == "host_effort_mismatch" {
+                let sent = resp["sent_effort"].as_str();
+                self.probe.sent_effort(HarnessKind::Pi, sent);
+                self.probe
+                    .checked_effort(HarnessKind::Pi, sent, resp["effort"].as_str())?;
+            }
+            if err_msg.starts_with("host_effort_") || err_msg == "pi_effort_conflict" {
+                self.probe.reject_effort();
+            }
             if err_msg.contains("invalid_session_nonce") {
                 Err(HostError::SpawnFailed(err_msg))
             } else if err_msg.contains("pi_sdk_unavailable") {
@@ -1651,6 +1686,8 @@ impl HarnessHost for PiHost {
             if cfg.source_ref.is_some() && spec.resume_from.is_some() {
                 return Err(HostError::InvalidConfig("use_bound_resume_session".into()));
             }
+            self.probe.begin_session();
+            let effort = cfg.session_effort(spec.effort.as_deref())?;
             let resolved_model = self
                 .resolve_model(spec.model.as_deref(), &cfg)
                 .map(str::to_owned);
@@ -1671,24 +1708,25 @@ impl HarnessHost for PiHost {
                     "role": spec.role.as_str(),
                     "subagent_role": spec.subagent_role.map(|r| r.as_str()),
                     "model": resolved_model,
+                    "effort": effort,
                     "system_prompt": spec.system_prompt,
                     "initial_prompt": "",
                     "working_dir": spec.working_dir,
                     "resume_from": spec.resume_from,
                 });
+                // The bridge may have replaced the session even if verification fails.
+                // Keep persisted metadata for retry, but only route to a checked session.
+                self.sessions.lock().await.remove(&spec.session_id);
                 let resp = self
                     .send_mx_command(&stdin_tx, &pending, payload, Duration::from_secs(30))
                     .await?;
-                self.verify_selection(resolved_model.as_deref(), &resp)?;
-                if !spec.initial_prompt.trim().is_empty() {
-                    self.send_prompt(&spec.session_id, &spec.initial_prompt)
-                        .await?;
-                }
+                self.verify_selection(resolved_model.as_deref(), effort.as_deref(), &resp)?;
                 let ext_id = resp["external_session_id"]
                     .as_str()
                     .map(str::to_owned)
                     .or_else(|| spec.resume_from.clone());
                 let meta = PiSessionMeta {
+                    effort: effort.clone(),
                     session_id: spec.session_id.clone(),
                     role: spec.role,
                     subagent_role: spec.subagent_role,
@@ -1702,10 +1740,21 @@ impl HarnessHost for PiHost {
                     .lock()
                     .await
                     .insert(spec.session_id.clone(), meta);
+                if !spec.initial_prompt.trim().is_empty() {
+                    self.send_prompt(&spec.session_id, &spec.initial_prompt)
+                        .await?;
+                }
                 return Ok(SessionStartInfo {
                     session_id: spec.session_id.clone(),
                     external_session_id: ext_id,
                 });
+            }
+
+            if effort.is_some() {
+                self.probe.reject_effort();
+                return Err(HostError::Unavailable(
+                    "host_effort_requires_managed_session".into(),
+                ));
             }
 
             // HeadlessFallback
@@ -1752,6 +1801,7 @@ impl HarnessHost for PiHost {
             };
 
             let meta = PiSessionMeta {
+                effort: effort.clone(),
                 session_id: spec.session_id.clone(),
                 role: spec.role,
                 subagent_role: spec.subagent_role,
@@ -1813,6 +1863,9 @@ impl HarnessHost for PiHost {
             {
                 return Err(HostError::InvalidConfig("foreign_source_session".into()));
             }
+            self.probe.begin_session();
+            let effort =
+                cfg.session_effort(cached_meta.as_ref().and_then(|m| m.effort.as_deref()))?;
             let effective_ext = external_id.map(str::to_owned).or_else(|| {
                 cached_meta
                     .as_ref()
@@ -1840,22 +1893,24 @@ impl HarnessHost for PiHost {
                     "role": cached_meta.as_ref().map(|m| m.role.as_str()).unwrap_or(self.role.as_str()),
                     "subagent_role": cached_meta.as_ref().and_then(|m| m.subagent_role).map(|r| r.as_str()),
                     "model": expected,
+                    "effort": effort,
                     "system_prompt": cached_meta.as_ref().map(|m| m.system_prompt.clone()).unwrap_or_default(),
                     "working_dir": cached_meta.as_ref().map(|m| m.working_dir.clone()).unwrap_or_else(|| cfg.working_dir.clone()),
                     "prompt": "",
                 });
+                // The bridge may have replaced the session even if verification fails.
+                // Keep persisted metadata for retry, but only route to a checked session.
+                self.sessions.lock().await.remove(session_id);
                 let resp = self
                     .send_mx_command(&stdin_tx, &pending, payload, Duration::from_secs(30))
                     .await?;
-                self.verify_selection(expected, &resp)?;
-                if !prompt.trim().is_empty() {
-                    self.send_prompt(session_id, prompt).await?;
-                }
+                self.verify_selection(expected, effort.as_deref(), &resp)?;
                 let next_ext = resp["external_session_id"]
                     .as_str()
                     .map(str::to_owned)
                     .or(effective_ext);
                 let mut meta = cached_meta.unwrap_or(PiSessionMeta {
+                    effort: effort.clone(),
                     session_id: session_id.to_owned(),
                     role: self.role,
                     subagent_role: None,
@@ -1870,10 +1925,20 @@ impl HarnessHost for PiHost {
                     .lock()
                     .await
                     .insert(session_id.to_owned(), meta);
+                if !prompt.trim().is_empty() {
+                    self.send_prompt(session_id, prompt).await?;
+                }
                 return Ok(SessionStartInfo {
                     session_id: session_id.to_owned(),
                     external_session_id: next_ext,
                 });
+            }
+
+            if effort.is_some() {
+                self.probe.reject_effort();
+                return Err(HostError::Unavailable(
+                    "host_effort_requires_managed_session".into(),
+                ));
             }
 
             // HeadlessFallback resume
@@ -1942,6 +2007,7 @@ impl HarnessHost for PiHost {
             };
 
             let mut meta = cached_meta.unwrap_or(PiSessionMeta {
+                effort: effort.clone(),
                 session_id: session_id.to_owned(),
                 role: self.role,
                 subagent_role: sub_role,
@@ -1977,6 +2043,9 @@ impl HarnessHost for PiHost {
                         .ok_or_else(|| HostError::HostStopped("pi multiplexed host gone".into()))?;
                     (mx.stdin_tx.clone(), mx.pending.clone())
                 };
+                if !self.sessions.lock().await.contains_key(session_id) {
+                    return Err(HostError::SessionNotFound(session_id.into()));
+                }
                 let payload = json!({
                     "id": self.next_req_id(),
                     "type": "send_prompt",

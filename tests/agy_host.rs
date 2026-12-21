@@ -871,6 +871,8 @@ async fn agy_host_capabilities_and_isolated_non_tmp_home_mcp_and_hooks_config() 
     };
 
     let cap_cfg = HostConfig {
+        effort: None,
+        sub_effort: None,
         harness: HarnessKind::Agy,
         role: HostRole::Captain,
         agent_id: "1".into(),
@@ -1029,6 +1031,8 @@ async fn agy_host_capabilities_and_isolated_non_tmp_home_mcp_and_hooks_config() 
     // Subagent mcp_config.json check
     let sub_host = AgyHost::new(HostRole::Subagent);
     let sub_cfg = HostConfig {
+        effort: None,
+        sub_effort: None,
         harness: HarnessKind::Agy,
         role: HostRole::Subagent,
         agent_id: "1".into(),
@@ -1210,6 +1214,7 @@ async fn agy_host_acp_multiplexed_captain_subagent_permissions_model_resume_canc
     let reader_info = sub_handle
         .host
         .start_session(&SessionSpec {
+            effort: None,
             session_id: "sub-reader-1".into(),
             role: HostRole::Subagent,
             subagent_role: Some(SubagentRole::Reader),
@@ -1224,6 +1229,7 @@ async fn agy_host_acp_multiplexed_captain_subagent_permissions_model_resume_canc
     let worker_info = sub_handle
         .host
         .start_session(&SessionSpec {
+            effort: None,
             session_id: "sub-worker-1".into(),
             role: HostRole::Subagent,
             subagent_role: Some(SubagentRole::Worker),
@@ -1376,6 +1382,8 @@ async fn agy_host_subagent_os_credential_strip_and_missing_hook_script_fails_clo
 
     let sub_host = AgyHost::new(HostRole::Subagent);
     let cfg = HostConfig {
+        effort: None,
+        sub_effort: None,
         harness: HarnessKind::Agy,
         role: HostRole::Subagent,
         agent_id: "7".into(),
@@ -1453,6 +1461,8 @@ async fn agy_host_forged_and_missing_nonce_fail_closed() {
 
     let host = AgyHost::new(HostRole::Captain);
     let base_cfg = HostConfig {
+        effort: None,
+        sub_effort: None,
         harness: HarnessKind::Agy,
         role: HostRole::Captain,
         agent_id: "1".into(),
@@ -1500,6 +1510,8 @@ async fn agy_gemini_login_is_explicit_private_and_never_falls_back() {
     env.set("MOCK_AGY_MODE", "gemini");
     fs::write(ws.root.join("antigravity-oauth-token"), "other-account").unwrap();
     let cfg = HostConfig {
+        effort: None,
+        sub_effort: None,
         harness: HarnessKind::Agy,
         role: HostRole::Subagent,
         agent_id: "782".into(),
@@ -1645,6 +1657,8 @@ async fn agy_host_unexpected_exit_emits_host_exited_and_pre_init_exit_suppresses
     let mut rx = host.subscribe_events();
 
     let cfg = HostConfig {
+        effort: None,
+        sub_effort: None,
         harness: HarnessKind::Agy,
         role: HostRole::Subagent,
         agent_id: "3".into(),
@@ -1715,6 +1729,8 @@ async fn agy_host_headless_fallback_print_and_resume_with_dash_prompt() {
     let sub_host = AgyHost::new(HostRole::Subagent);
     let mut sub_rx = sub_host.subscribe_events();
     let sub_cfg = HostConfig {
+        effort: None,
+        sub_effort: None,
         harness: HarnessKind::Agy,
         role: HostRole::Subagent,
         agent_id: "4".into(),
@@ -1741,6 +1757,7 @@ async fn agy_host_headless_fallback_print_and_resume_with_dash_prompt() {
 
     sub_host
         .start_session(&SessionSpec {
+            effort: None,
             session_id: "hl-w1".into(),
             role: HostRole::Subagent,
             subagent_role: Some(SubagentRole::Worker),
@@ -1849,6 +1866,8 @@ async fn agy_host_headless_fallback_print_and_resume_with_dash_prompt() {
     let cap_host = AgyHost::new(HostRole::Captain);
     let cap_info = cap_host
         .start_host(&HostConfig {
+            effort: None,
+            sub_effort: None,
             harness: HarnessKind::Agy,
             role: HostRole::Captain,
             agent_id: "5".into(),
@@ -2589,6 +2608,8 @@ async fn agy_host_oauth_and_settings_symlink_safety_and_broken_symlink_cleanup()
 
     let host = AgyHost::new(HostRole::Subagent);
     let cfg = HostConfig {
+        effort: None,
+        sub_effort: None,
         harness: HarnessKind::Agy,
         role: HostRole::Subagent,
         agent_id: "11".into(),
@@ -2656,6 +2677,8 @@ async fn agy_host_headless_concurrent_start_session_persists_all_session_roles()
     let sub_host = AgyHost::new(HostRole::Subagent);
     let mut rx = sub_host.subscribe_events();
     let cfg = HostConfig {
+        effort: None,
+        sub_effort: None,
         harness: HarnessKind::Agy,
         role: HostRole::Subagent,
         agent_id: "8".into(),
@@ -2678,6 +2701,7 @@ async fn agy_host_headless_concurrent_start_session_persists_all_session_roles()
 
     let specs: Vec<SessionSpec> = (0..8)
         .map(|i| SessionSpec {
+            effort: None,
             session_id: format!("race-s-{i}"),
             role: HostRole::Subagent,
             subagent_role: Some(if i % 2 == 0 {
@@ -2782,6 +2806,8 @@ if (sub === "acp") {{
     let hl_host = AgyHost::new(HostRole::Subagent);
     hl_host
         .start_host(&HostConfig {
+            effort: None,
+            sub_effort: None,
             harness: HarnessKind::Agy,
             role: HostRole::Subagent,
             agent_id: "9".into(),
@@ -2804,6 +2830,7 @@ if (sub === "acp") {{
         .unwrap();
     hl_host
         .start_session(&SessionSpec {
+            effort: None,
             session_id: "drop-hl-1".into(),
             role: HostRole::Subagent,
             subagent_role: Some(SubagentRole::Reader),
@@ -2843,6 +2870,8 @@ if (sub === "acp") {{
     let mx_host = AgyHost::new(HostRole::Subagent);
     let mx_info = mx_host
         .start_host(&HostConfig {
+            effort: None,
+            sub_effort: None,
             harness: HarnessKind::Agy,
             role: HostRole::Subagent,
             agent_id: "10".into(),
@@ -2950,6 +2979,8 @@ process.exit(0);
     let sub_host = AgyHost::new(HostRole::Subagent);
     let mut rx = sub_host.subscribe_events();
     let cfg = HostConfig {
+        effort: None,
+        sub_effort: None,
         harness: HarnessKind::Agy,
         role: HostRole::Subagent,
         agent_id: "13".into(),
@@ -2972,6 +3003,7 @@ process.exit(0);
 
     let specs: Vec<SessionSpec> = (0..8)
         .map(|i| SessionSpec {
+            effort: None,
             session_id: format!("noisy-s-{i}"),
             role: HostRole::Subagent,
             subagent_role: Some(if i % 2 == 0 {
@@ -3066,6 +3098,8 @@ setInterval(() => {{}}, 1000);
     env.set("MPA_FORCE_HEADLESS", "1");
 
     let cfg = HostConfig {
+        effort: None,
+        sub_effort: None,
         harness: HarnessKind::Agy,
         role: HostRole::Subagent,
         agent_id: "14".into(),
@@ -3089,6 +3123,7 @@ setInterval(() => {{}}, 1000);
     for round in 0..10 {
         host.start_host(&cfg).await.unwrap();
         let spec = SessionSpec {
+            effort: None,
             session_id: format!("race-stop-{round}"),
             role: HostRole::Subagent,
             subagent_role: Some(SubagentRole::Reader),
@@ -3122,6 +3157,7 @@ setInterval(() => {{}}, 1000);
     env.set("MOCK_TRAP_SIGTERM", "1");
     host.start_host(&cfg).await.unwrap();
     host.start_session(&SessionSpec {
+        effort: None,
         session_id: "trap-cancel-1".into(),
         role: HostRole::Subagent,
         subagent_role: Some(SubagentRole::Reader),
@@ -3200,6 +3236,8 @@ if (pArg.includes("first-slow")) {{
     let sub_host = AgyHost::new(HostRole::Subagent);
     let mut rx = sub_host.subscribe_events();
     let cfg = HostConfig {
+        effort: None,
+        sub_effort: None,
         harness: HarnessKind::Agy,
         role: HostRole::Subagent,
         agent_id: "16".into(),
@@ -3222,6 +3260,7 @@ if (pArg.includes("first-slow")) {{
 
     sub_host
         .start_session(&SessionSpec {
+            effort: None,
             session_id: "same-sid".into(),
             role: HostRole::Subagent,
             subagent_role: Some(SubagentRole::Reader),
@@ -3256,6 +3295,7 @@ if (pArg.includes("first-slow")) {{
     tokio::time::sleep(Duration::from_millis(150)).await;
     sub_host
         .start_session(&SessionSpec {
+            effort: None,
             session_id: "same-sid".into(),
             role: HostRole::Subagent,
             subagent_role: Some(SubagentRole::Reader),
@@ -3367,6 +3407,8 @@ if (args.includes("--resume")) {{
     let sub_host = AgyHost::new(HostRole::Subagent);
     let mut rx = sub_host.subscribe_events();
     let cfg = HostConfig {
+        effort: None,
+        sub_effort: None,
         harness: HarnessKind::Agy,
         role: HostRole::Subagent,
         agent_id: "17".into(),
@@ -3389,6 +3431,7 @@ if (args.includes("--resume")) {{
 
     sub_host
         .start_session(&SessionSpec {
+            effort: None,
             session_id: "dup-1".into(),
             role: HostRole::Subagent,
             subagent_role: Some(SubagentRole::Reader),
@@ -3491,6 +3534,8 @@ async fn agy_host_acp_permission_fail_closed_without_name_across_all_roles() {
     let mut cap_rx = cap_host.subscribe_events();
     cap_host
         .start_host(&HostConfig {
+            effort: None,
+            sub_effort: None,
             harness: HarnessKind::Agy,
             role: HostRole::Captain,
             agent_id: "1".into(),
@@ -3514,6 +3559,7 @@ async fn agy_host_acp_permission_fail_closed_without_name_across_all_roles() {
 
     let cap_info = cap_host
         .start_session(&SessionSpec {
+            effort: None,
             session_id: "cap-fc".into(),
             role: HostRole::Captain,
             subagent_role: None,
@@ -3541,6 +3587,8 @@ async fn agy_host_acp_permission_fail_closed_without_name_across_all_roles() {
     let mut sub_rx = sub_host.subscribe_events();
     sub_host
         .start_host(&HostConfig {
+            effort: None,
+            sub_effort: None,
             harness: HarnessKind::Agy,
             role: HostRole::Subagent,
             agent_id: "1".into(),
@@ -3564,6 +3612,7 @@ async fn agy_host_acp_permission_fail_closed_without_name_across_all_roles() {
 
     let reader_ext = sub_host
         .start_session(&SessionSpec {
+            effort: None,
             session_id: "fc-reader".into(),
             role: HostRole::Subagent,
             subagent_role: Some(SubagentRole::Reader),
@@ -3579,6 +3628,7 @@ async fn agy_host_acp_permission_fail_closed_without_name_across_all_roles() {
         .unwrap();
     let reviewer_ext = sub_host
         .start_session(&SessionSpec {
+            effort: None,
             session_id: "fc-reviewer".into(),
             role: HostRole::Subagent,
             subagent_role: Some(SubagentRole::Reviewer),
@@ -3594,6 +3644,7 @@ async fn agy_host_acp_permission_fail_closed_without_name_across_all_roles() {
         .unwrap();
     let worker_ext = sub_host
         .start_session(&SessionSpec {
+            effort: None,
             session_id: "fc-worker".into(),
             role: HostRole::Subagent,
             subagent_role: Some(SubagentRole::Worker),
@@ -3764,6 +3815,8 @@ async fn agy_host_multiplexed_strips_inherited_mpa_subagent_role_and_hook_gates_
     let sub_host = AgyHost::new(HostRole::Subagent);
     let sub_info = sub_host
         .start_host(&HostConfig {
+            effort: None,
+            sub_effort: None,
             harness: HarnessKind::Agy,
             role: HostRole::Subagent,
             agent_id: "20".into(),
@@ -3803,6 +3856,8 @@ async fn agy_host_multiplexed_strips_inherited_mpa_subagent_role_and_hook_gates_
     let cap_host = AgyHost::new(HostRole::Captain);
     let cap_info = cap_host
         .start_host(&HostConfig {
+            effort: None,
+            sub_effort: None,
             harness: HarnessKind::Agy,
             role: HostRole::Captain,
             agent_id: "20".into(),
@@ -3842,6 +3897,8 @@ async fn agy_host_multiplexed_strips_inherited_mpa_subagent_role_and_hook_gates_
     env.set("MPA_FORCE_HEADLESS", "1");
     let hl_sub_info = sub_host
         .start_host(&HostConfig {
+            effort: None,
+            sub_effort: None,
             harness: HarnessKind::Agy,
             role: HostRole::Subagent,
             agent_id: "21".into(),
@@ -4129,6 +4186,8 @@ console.log("PREFIX_IMAGE_PARITY_OK");
     let mut cap_rx = cap_host.subscribe_events();
     let cap_info = cap_host
         .start_host(&HostConfig {
+            effort: None,
+            sub_effort: None,
             harness: HarnessKind::Agy,
             role: HostRole::Captain,
             agent_id: "22".into(),
@@ -4153,6 +4212,7 @@ console.log("PREFIX_IMAGE_PARITY_OK");
 
     cap_host
         .start_session(&SessionSpec {
+            effort: None,
             session_id: "hl-cap-nonce-check".into(),
             role: HostRole::Captain,
             subagent_role: None,
@@ -4585,6 +4645,8 @@ async fn agy_host_prefix_family_and_channel_allowlist_parity() {
     let mut cap_rx = cap_host.subscribe_events();
     cap_host
         .start_host(&HostConfig {
+            effort: None,
+            sub_effort: None,
             harness: HarnessKind::Agy,
             role: HostRole::Captain,
             agent_id: "30".into(),
@@ -4608,6 +4670,7 @@ async fn agy_host_prefix_family_and_channel_allowlist_parity() {
 
     let cap_ext_id = cap_host
         .start_session(&SessionSpec {
+            effort: None,
             session_id: "pp-cap".into(),
             role: HostRole::Captain,
             subagent_role: None,
@@ -4636,6 +4699,8 @@ async fn agy_host_prefix_family_and_channel_allowlist_parity() {
     let mut sub_rx = sub_host.subscribe_events();
     sub_host
         .start_host(&HostConfig {
+            effort: None,
+            sub_effort: None,
             harness: HarnessKind::Agy,
             role: HostRole::Subagent,
             agent_id: "30".into(),
@@ -4659,6 +4724,7 @@ async fn agy_host_prefix_family_and_channel_allowlist_parity() {
 
     let reader_ext = sub_host
         .start_session(&SessionSpec {
+            effort: None,
             session_id: "pp-reader".into(),
             role: HostRole::Subagent,
             subagent_role: Some(SubagentRole::Reader),
@@ -4674,6 +4740,7 @@ async fn agy_host_prefix_family_and_channel_allowlist_parity() {
         .unwrap();
     let reviewer_ext = sub_host
         .start_session(&SessionSpec {
+            effort: None,
             session_id: "pp-reviewer".into(),
             role: HostRole::Subagent,
             subagent_role: Some(SubagentRole::Reviewer),
@@ -4689,6 +4756,7 @@ async fn agy_host_prefix_family_and_channel_allowlist_parity() {
         .unwrap();
     let worker_ext = sub_host
         .start_session(&SessionSpec {
+            effort: None,
             session_id: "pp-worker".into(),
             role: HostRole::Subagent,
             subagent_role: Some(SubagentRole::Worker),
@@ -5093,6 +5161,8 @@ rl.on("line", (line) => {{
     let host = AgyHost::new(HostRole::Subagent);
     let mut rx = host.subscribe_events();
     let cfg = HostConfig {
+        effort: None,
+        sub_effort: None,
         harness: HarnessKind::Agy,
         role: HostRole::Subagent,
         agent_id: "31".into(),
@@ -5115,6 +5185,7 @@ rl.on("line", (line) => {{
     host.start_host(&cfg).await.unwrap();
     let started = host
         .start_session(&SessionSpec {
+            effort: None,
             session_id: "agy-paused-init".into(),
             role: HostRole::Subagent,
             subagent_role: Some(SubagentRole::Reader),
@@ -5263,6 +5334,8 @@ rl.on("line", (line) => {{
     let host = AgyHost::new(HostRole::Captain);
     let mut rx = host.subscribe_events();
     let cfg = HostConfig {
+        effort: None,
+        sub_effort: None,
         harness: HarnessKind::Agy,
         role: HostRole::Captain,
         agent_id: "32".into(),
@@ -5285,6 +5358,7 @@ rl.on("line", (line) => {{
     let info = host.start_host(&cfg).await.unwrap();
     let pid = info.pid.expect("expected live agy pid");
     host.start_session(&SessionSpec {
+        effort: None,
         session_id: "agy-kill-sess".into(),
         role: HostRole::Captain,
         subagent_role: None,
@@ -5419,6 +5493,8 @@ rl.on("line", (line) => {{
 
     let host = AgyHost::new(HostRole::Captain);
     let cfg = HostConfig {
+        effort: None,
+        sub_effort: None,
         harness: HarnessKind::Agy,
         role: HostRole::Captain,
         agent_id: "33".into(),
@@ -5450,6 +5526,7 @@ rl.on("line", (line) => {{
     let res = tokio::time::timeout(
         Duration::from_secs(3),
         host.start_session(&SessionSpec {
+            effort: None,
             session_id: "agy-fastfail-sess".into(),
             role: HostRole::Captain,
             subagent_role: None,
