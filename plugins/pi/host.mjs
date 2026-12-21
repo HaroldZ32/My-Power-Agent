@@ -180,9 +180,10 @@ function resolvePiMcpEntry(sdkEntryPath) {
 }
 
 let sdk;
+let sdkEntry;
 let piMcp = null;
 try {
-  const sdkEntry = resolvePiCodingAgentEntry();
+  sdkEntry = resolvePiCodingAgentEntry();
   sdk = await import(pathToFileURL(sdkEntry).href);
   const mcpEntry = resolvePiMcpEntry(sdkEntry);
   if (mcpEntry) {
@@ -209,13 +210,33 @@ async function localModelRuntime(agentDir) {
 
 }
 
+let levelsForModel;
+async function supportedLevels(model) {
+  try {
+    if (!levelsForModel) {
+      const entry = createRequire(sdkEntry).resolve("@earendil-works/pi-ai");
+      const ai = await import(pathToFileURL(entry).href);
+      levelsForModel = ai.getSupportedThinkingLevels;
+    }
+    return levelsForModel?.(model);
+  } catch {
+    // Missing metadata in older SDKs is unknown, never a guessed list.
+    return undefined;
+  }
+}
+
 // No sessions, MCP transport, nonce check or prompt on this path. Only export
 // model identities from an isolated, offline registry snapshot.
 if (process.argv[2] === "--discover-models") {
   try {
     const runtime = await localModelRuntime(process.env.PI_CODING_AGENT_DIR);
     const models = runtime.getAvailableSnapshot().slice(0, 257);
-    writeJsonLine({ models: models.map(({ provider, id, name }) => ({ provider, id, name })) });
+    const rows = [];
+    for (const model of models) {
+      const { provider, id, reasoning } = model;
+      rows.push({ provider, id, reasoning, levels: await supportedLevels(model) });
+    }
+    writeJsonLine({ models: rows });
     await flushStdout();
     process.exit(0);
   } catch {
