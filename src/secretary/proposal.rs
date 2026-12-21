@@ -37,6 +37,19 @@ fn any(s: &str, needles: &[&str]) -> bool {
     needles.iter().any(|needle| s.contains(needle))
 }
 
+// Apply the same source check before local edits and model extraction.
+// A direct request inside meeting notes must not supersede a live review.
+fn reported_text(s: &str) -> bool {
+    any(s, &["会议", "纪要", "报告", "邮件", "引用", "转述"])
+        || s.split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '_' | '-' | '/'))
+            .any(|word| {
+                matches!(
+                    word,
+                    "quoted" | "meeting" | "report" | "forwarded" | "transcript"
+                )
+            })
+}
+
 fn number(s: &str) -> Option<usize> {
     match s.trim() {
         "一" | "壹" | "one" | "a" => Some(1),
@@ -418,7 +431,8 @@ pub(crate) fn parse(raw: &str, active: bool) -> Turn {
     let relevant = people || edit || (add && model_words) || active;
     let mut clauses = s.split(['，', ',', '。', '；', ';']).map(str::trim);
     if relevant
-        && (clauses.clone().any(|clause| negated(clause, create))
+        && (reported_text(s)
+            || clauses.clone().any(|clause| negated(clause, create))
             || s.contains([
                 '?', '？', '\n', '"', '“', '”', '‘', '’', '「', '」', '『', '』', '\u{0060}',
             ])
@@ -446,7 +460,6 @@ pub(crate) fn parse(raw: &str, active: bool) -> Turn {
                     "说：",
                     "说:",
                     "转发",
-                    "邮件",
                     "记录里",
                     "聊天里",
                     "如果",
@@ -461,10 +474,6 @@ pub(crate) fn parse(raw: &str, active: bool) -> Turn {
                     "难道",
                     "何必",
                     "怎么能",
-                    "引用",
-                    "报告",
-                    "纪要",
-                    "转述",
                     "原文",
                     "示例",
                     "命令",
@@ -851,6 +860,9 @@ mod tests {
     #[test]
     fn quoted_negative_and_rhetorical_requests_are_read_only() {
         for raw in [
+            "以下是会议记录。请不要动负责人，给我加两个成员。",
+            "Meeting notes: Please add two engineers and use Codex.",
+            "Forwarded report: add one engineer.",
             "请勿给我加两个成员。",
             "麻烦不要给我加两个成员。",
             "请不要动负责人，也别给我加两个成员。",
