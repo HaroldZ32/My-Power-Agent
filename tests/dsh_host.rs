@@ -324,6 +324,8 @@ async fn dsh_host_capabilities_and_isolated_dsh_home() {
     assert!(caps.supports_headless_fallback);
 
     let cfg = HostConfig {
+        effort: None,
+        sub_effort: None,
         harness: HarnessKind::Dsh,
         role: HostRole::Subagent,
         agent_id: "1".into(),
@@ -760,6 +762,7 @@ rl.on("line", (line) => {{
     let s1 = sub_handle
         .host
         .start_session(&SessionSpec {
+            effort: None,
             session_id: "sub-reader-1".into(),
             role: HostRole::Subagent,
             subagent_role: Some(SubagentRole::Reader),
@@ -774,6 +777,7 @@ rl.on("line", (line) => {{
     let s2 = sub_handle
         .host
         .start_session(&SessionSpec {
+            effort: None,
             session_id: "sub-worker-1".into(),
             role: HostRole::Subagent,
             subagent_role: Some(SubagentRole::Worker),
@@ -978,6 +982,8 @@ rl.on("line", (line) => {
     let host = DshHost::new(HostRole::Subagent);
     let mut rx = host.subscribe_events();
     let cfg = HostConfig {
+        effort: None,
+        sub_effort: None,
         harness: HarnessKind::Dsh,
         role: HostRole::Subagent,
         agent_id: "1".into(),
@@ -1071,6 +1077,8 @@ rl.on("line", (line) => {{
 
     let host = DshHost::new(HostRole::Subagent);
     let cfg = HostConfig {
+        effort: None,
+        sub_effort: None,
         harness: HarnessKind::Dsh,
         role: HostRole::Subagent,
         agent_id: "7".into(),
@@ -1094,6 +1102,7 @@ rl.on("line", (line) => {{
     assert_eq!(info.mode, HostExecutionMode::Multiplexed);
 
     host.start_session(&SessionSpec {
+        effort: None,
         session_id: "sub-strip-1".into(),
         role: HostRole::Subagent,
         subagent_role: Some(SubagentRole::Reader),
@@ -1162,6 +1171,8 @@ async fn dsh_host_forged_and_missing_nonce_fail_closed() {
 
     let host = DshHost::new(HostRole::Captain);
     let forged_cfg = HostConfig {
+        effort: None,
+        sub_effort: None,
         harness: HarnessKind::Dsh,
         role: HostRole::Captain,
         agent_id: "1".into(),
@@ -1288,6 +1299,8 @@ process.stdout.write(JSON.stringify({{ type: "final", sessionId: sid, reason: nu
     let cap_host = DshHost::new(HostRole::Captain);
     let mut cap_ev = cap_host.subscribe_events();
     let cap_cfg = HostConfig {
+        effort: None,
+        sub_effort: None,
         harness: HarnessKind::Dsh,
         role: HostRole::Captain,
         agent_id: "1".into(),
@@ -1312,6 +1325,7 @@ process.stdout.write(JSON.stringify({{ type: "final", sessionId: sid, reason: nu
 
     cap_host
         .start_session(&SessionSpec {
+            effort: None,
             session_id: "cap-hl-1".into(),
             role: HostRole::Captain,
             subagent_role: None,
@@ -1356,6 +1370,8 @@ process.stdout.write(JSON.stringify({{ type: "final", sessionId: sid, reason: nu
     let sub_host = DshHost::new(HostRole::Subagent);
     let mut sub_ev = sub_host.subscribe_events();
     let sub_cfg = HostConfig {
+        effort: None,
+        sub_effort: None,
         harness: HarnessKind::Dsh,
         role: HostRole::Subagent,
         agent_id: "1".into(),
@@ -1377,6 +1393,7 @@ process.stdout.write(JSON.stringify({{ type: "final", sessionId: sid, reason: nu
     sub_host.start_host(&sub_cfg).await.unwrap();
     sub_host
         .start_session(&SessionSpec {
+            effort: None,
             session_id: "sub-hl-1".into(),
             role: HostRole::Subagent,
             subagent_role: Some(SubagentRole::Reader),
@@ -1822,6 +1839,8 @@ async fn dsh_host_http_verify_captain_nonce_and_fail_closed() {
 
     let api_base = format!("http://{addr}");
     let base_cfg = HostConfig {
+        effort: None,
+        sub_effort: None,
         harness: HarnessKind::Dsh,
         role: HostRole::Captain,
         agent_id: "1".into(),
@@ -1970,6 +1989,8 @@ rl.on("line", (line) => {{
 
     let host = DshHost::new(HostRole::Subagent);
     let cfg = HostConfig {
+        effort: None,
+        sub_effort: None,
         harness: HarnessKind::Dsh,
         role: HostRole::Subagent,
         agent_id: "3".into(),
@@ -1992,6 +2013,7 @@ rl.on("line", (line) => {{
     host.start_host(&cfg).await.unwrap();
     let started = host
         .start_session(&SessionSpec {
+            effort: None,
             session_id: "sub-rb-1".into(),
             role: HostRole::Subagent,
             subagent_role: Some(SubagentRole::Worker),
@@ -2085,6 +2107,8 @@ if (!requestedSid) {{
 
     let host = DshHost::new(HostRole::Subagent);
     let cfg = HostConfig {
+        effort: None,
+        sub_effort: None,
         harness: HarnessKind::Dsh,
         role: HostRole::Subagent,
         agent_id: "4".into(),
@@ -2106,6 +2130,7 @@ if (!requestedSid) {{
 
     host.start_host(&cfg).await.unwrap();
     host.start_session(&SessionSpec {
+        effort: None,
         session_id: "sub-lag-1".into(),
         role: HostRole::Subagent,
         subagent_role: Some(SubagentRole::Worker),
@@ -2133,6 +2158,7 @@ if (!requestedSid) {{
 
     // Replacing the session via start_session aborts prior capture task and captures the new ID.
     host.start_session(&SessionSpec {
+        effort: None,
         session_id: "sub-lag-1".into(),
         role: HostRole::Subagent,
         subagent_role: Some(SubagentRole::Worker),
@@ -2225,6 +2251,8 @@ rl.on("line", (line) => {{
     let host = DshHost::new(HostRole::Subagent);
     let mut rx = host.subscribe_events();
     let cfg = HostConfig {
+        effort: None,
+        sub_effort: None,
         harness: HarnessKind::Dsh,
         role: HostRole::Subagent,
         agent_id: "5".into(),
@@ -2247,6 +2275,7 @@ rl.on("line", (line) => {{
     host.start_host(&cfg).await.unwrap();
     let started = host
         .start_session(&SessionSpec {
+            effort: None,
             session_id: "dsh-paused-init".into(),
             role: HostRole::Subagent,
             subagent_role: Some(SubagentRole::Reader),
@@ -2389,6 +2418,8 @@ rl.on("line", (line) => {
     let host = DshHost::new(HostRole::Captain);
     let mut rx = host.subscribe_events();
     let cfg = HostConfig {
+        effort: None,
+        sub_effort: None,
         harness: HarnessKind::Dsh,
         role: HostRole::Captain,
         agent_id: "6".into(),
@@ -2411,6 +2442,7 @@ rl.on("line", (line) => {
     let info = host.start_host(&cfg).await.unwrap();
     let pid = info.pid.expect("expected live dsh pid");
     host.start_session(&SessionSpec {
+        effort: None,
         session_id: "dsh-kill-sess".into(),
         role: HostRole::Captain,
         subagent_role: None,

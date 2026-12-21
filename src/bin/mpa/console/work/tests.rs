@@ -266,3 +266,27 @@ fn work_links_keep_the_selected_meeting_or_task_on_related_pages() {
         assert_eq!(q[key_name], expected, "{view}");
     }
 }
+
+#[test]
+fn every_detail_line_can_be_read_in_a_two_row_viewport() {
+    let mut app = app();
+    let lines: Vec<_> = (0..17).map(|n| format!("detail-{n:02}")).collect();
+    app.rows[app.selected].detail = lines.join("\n");
+    let mut term = Terminal::new(TestBackend::new(32, 12)).unwrap();
+    for direction in [PageDown, KeyCode::PageUp] {
+        let mut seen = std::collections::BTreeSet::new();
+        for _ in 0..=lines.len() + 2 {
+            term.draw(|f| app.draw(f)).unwrap();
+            let screen = term
+                .backend()
+                .buffer()
+                .content()
+                .iter()
+                .map(|c| c.symbol())
+                .collect::<String>();
+            seen.extend(lines.iter().filter(|s| screen.contains(s.as_str())));
+            key(&mut app, direction);
+        }
+        assert_eq!(seen.len(), lines.len(), "{direction:?} {seen:?}");
+    }
+}

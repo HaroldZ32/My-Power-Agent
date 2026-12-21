@@ -1,6 +1,7 @@
 //! The composer and the local admin endpoint share the same routing rules.
 //! Only the current human utterance can enter this path. An intent carries
 //! constraints, never IDs for an operation, a grant, or a command.
+pub mod interpret;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]

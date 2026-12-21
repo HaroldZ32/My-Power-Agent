@@ -84,6 +84,8 @@ fn host_ref_is_bound_to_one_harness_and_keeps_paths_and_material_out_of_config()
     )
     .unwrap();
     let mut config = HostConfig {
+        effort: None,
+        sub_effort: None,
         harness: HarnessKind::Pi,
         role: HostRole::Subagent,
         agent_id: "991".into(),

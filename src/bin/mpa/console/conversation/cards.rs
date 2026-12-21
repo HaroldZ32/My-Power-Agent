@@ -286,6 +286,10 @@ impl App {
                 }
                 self.dialog = Some(Dialog::Notice(note));
             }
+            "clarify" if view["reason"] == "not_understood" => {
+                self.room.retry = None;
+                return self.offer_interpretation(client, &value).await;
+            }
             "needs_access" => {
                 self.room.retry = None;
                 self.switch(Tab::Settings);

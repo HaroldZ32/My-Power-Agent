@@ -207,7 +207,8 @@ impl Review<'_> {
             .filter(|item| item["on_team"] == false)
             .map(|item| {
                 json!({"agent":item["id"],"identity":item["identity"],"name":item["name"],
-                "runtime":item["runtime"],"origin":item["source"],"observation":item["review"]})
+                "runtime":item["runtime"],"origin":item["source"],"observation":item["review"],
+                "catalog_revision":item["observed"]["catalog_revision"]})
             })
             .collect();
         Ok(

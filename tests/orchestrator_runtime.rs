@@ -1995,6 +1995,8 @@ async fn headless_fallback_and_m4_1_stub_host_contracts() {
 
     let ws = TempWorkspace::new("headless");
     let cfg = HostConfig {
+        effort: None,
+        sub_effort: None,
         harness: HarnessKind::Agy,
         role: HostRole::Subagent,
         agent_id: "1".into(),

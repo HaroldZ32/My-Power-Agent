@@ -4,6 +4,7 @@
 //! and their draft receipts share the original staffing transaction.
 use super::*;
 use crate::secretary::proposal::{self, Intent, Turn};
+mod interpret;
 mod resolve;
 
 pub(in crate::store) fn initialize_proposals(db: &mut Connection) -> rusqlite::Result<()> {
@@ -75,6 +76,11 @@ fn save(tx: &Transaction<'_>, uid: &str, d: &Value, input: &Value) -> Result<Val
     tx.execute("INSERT INTO secretary_drafts VALUES(?1,'0',?2,?3,?4,?5)
         ON CONFLICT(uid,owner) DO UPDATE SET id=excluded.id,revision=excluded.revision,body=excluded.body,updated_ms=excluded.updated_ms",
         params![uid,field(d,"draft_id")?,d["revision"].as_i64(),d.to_string(),now_ms()])?;
+    record_reply(tx, uid, input, &reply)?;
+    Ok(reply)
+}
+
+fn record_reply(tx: &Transaction<'_>, uid: &str, input: &Value, reply: &Value) -> Result<()> {
     tx.execute(
         "INSERT INTO secretary_draft_receipts VALUES(?,'0',?,?,?,?)",
         params![
@@ -85,7 +91,7 @@ fn save(tx: &Transaction<'_>, uid: &str, d: &Value, input: &Value) -> Result<Val
             now_ms()
         ],
     )?;
-    Ok(reply)
+    Ok(())
 }
 
 fn snapshot(d: &Value) -> Value {
@@ -277,7 +283,15 @@ pub(super) fn handle(tx: &Transaction<'_>, service: &Service, r: &Value) -> Resu
     let mut allowed = vec!["action", "project", "expected_instance", "step"];
     match step {
         "current" => {}
-        "receipt" => allowed.push("request_id"),
+        "receipt" | "interrupt" | "recover_interpretation" => allowed.push("request_id"),
+        "interpret" => allowed.extend([
+            "request_id",
+            "draft_id",
+            "revision",
+            "text",
+            "expected_policy_version",
+            "permit",
+        ]),
         "edit" => allowed.extend(["request_id", "draft_id", "revision", "text"]),
         "apply" => allowed.extend(["request_id", "draft_id", "revision", "review_id"]),
         _ => return invalid("invalid_draft_step"),
@@ -299,7 +313,32 @@ pub(super) fn handle(tx: &Transaction<'_>, service: &Service, r: &Value) -> Resu
     let cached:Option<(String,String)>=tx.query_row(
         "SELECT digest,body FROM secretary_draft_receipts WHERE uid=? AND owner='0' AND request_id=?",
         params![uid,key],|row|Ok((row.get(0)?,row.get(1)?))).optional()?;
-    if let Some((digest, reply)) = cached {
+    if step == "recover_interpretation" {
+        if let Some((_, body)) = cached {
+            return Ok(ControlOutcome::plain(decode(body)?));
+        }
+        // Atomically retire a missing key. A delayed original request
+        // cannot reserve it after the client has obtained fresh consent.
+        let retired =
+            json!({"kind":"interpret","status":"unreserved","instance":uid,"request_id":key});
+        record_reply(tx, &uid, input, &retired)?;
+        return Ok(ControlOutcome::plain(retired));
+    }
+    let mut interpreted = None;
+    if matches!(step, "interpret" | "interrupt") {
+        match interpret::process(
+            tx,
+            service,
+            &uid,
+            &d,
+            r,
+            cached,
+            p.status == "active" && p.members.is_empty(),
+        )? {
+            interpret::Next::Return(value) => return Ok(ControlOutcome::plain(value)),
+            interpret::Next::Extract(turn) => interpreted = Some(turn),
+        }
+    } else if let Some((digest, reply)) = cached {
         if step != "receipt" {
             check_request_match(&digest, &sha256_hex(&input.to_string()))?;
         }
@@ -345,7 +384,7 @@ pub(super) fn handle(tx: &Transaction<'_>, service: &Service, r: &Value) -> Resu
     if raw.len() > 4096 || raw.is_empty() {
         return invalid("invalid_utterance");
     }
-    let turn = proposal::parse(raw, continuing);
+    let turn = interpreted.unwrap_or_else(|| proposal::parse(raw, continuing));
     if turn == Turn::Review {
         return Ok(ControlOutcome::plain(public(&d)));
     }
@@ -356,7 +395,11 @@ pub(super) fn handle(tx: &Transaction<'_>, service: &Service, r: &Value) -> Resu
     let review = Review::load(tx, &p, &uid, service, &installed)?;
     let b = Board::load(tx, &p)?;
     if matches!(turn, Turn::Progress | Turn::Inspect | Turn::Other) {
-        return Ok(ControlOutcome::plain(review.answer(&b, raw, turn)?));
+        let answer = review.answer(&b, raw, turn)?;
+        if step == "interpret" {
+            record_reply(tx, &uid, input, &answer)?;
+        }
+        return Ok(ControlOutcome::plain(answer));
     }
     if !continuing {
         d = json!({"draft_id":mint_random_hex(16)?,"owner":"0","instance":uid,"project":project,
@@ -364,6 +407,9 @@ pub(super) fn handle(tx: &Transaction<'_>, service: &Service, r: &Value) -> Resu
     }
     d["revision"] = json!(d["revision"].as_u64().unwrap() + 1);
     d["last"] = json!(raw);
+    if step == "interpret" {
+        d["origin"] = json!("interpreted");
+    }
     if turn == Turn::Cancel {
         invalidate(&mut d);
         d["status"] = json!("cancelled");

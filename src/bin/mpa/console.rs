@@ -12,6 +12,7 @@ mod people;
 mod promotion;
 mod proposals;
 mod staffing;
+mod understanding;
 mod view;
 mod work;
 use conversation::{Action, Room};
@@ -58,6 +59,8 @@ enum Op {
     Preview,
     Proposal,
     ApplyProposal,
+    Interpret(bool),
+    Local,
     Add,
     Open(usize),
     Practice,
@@ -101,6 +104,15 @@ impl Op {
             Self::Intake => tr("Review a local project", "接入本机项目"),
             Self::Drafts => tr("Resume intake", "续办项目"),
             Self::Proposal => tr("Local proposal", "本机拟办"),
+            Self::Local => tr(
+                "Keep local · revoke permission",
+                "仅本机处理 · 撤销会话授权",
+            ),
+            Self::Interpret(false) => tr("Secretary model · once", "秘书模型 · 仅本次"),
+            Self::Interpret(true) => tr(
+                "Allow here this session · 15 min",
+                "本工程本次会话允许 · 15 分钟",
+            ),
             Self::ApplyProposal => tr("Review this step", "核对本步"),
             Self::Preview => tr("Review action", "核对操作"),
             Self::Refresh => tr("Refresh", "刷新"),
@@ -250,6 +262,7 @@ struct App {
     tab: Tab,
     selected: usize,
     scroll: u16,
+    detail_step: u16,
     popup_scroll: u16,
     rows: Vec<Row>,
     dialog: Option<Dialog>,
@@ -372,6 +385,10 @@ impl App {
                 return Some((op, String::new()))
             }
             Op::OpenLink(i) => return self.follow_link(i),
+            Op::Local => self.local_only(),
+            Op::Interpret(session) => {
+                self.dialog = Some(Dialog::Confirm(op, self.consent_text(session)))
+            }
             Op::Theme => self.appearance.open(),
             Op::Intake => return self.start_intake(""),
             Op::Drafts => return self.resume_intake(),
@@ -679,8 +696,8 @@ impl App {
                 };
                 self.scroll = 0;
             }
-            PageDown => self.scroll = self.scroll.saturating_add(5),
-            PageUp => self.scroll = self.scroll.saturating_sub(5),
+            PageDown => self.scroll = self.scroll.saturating_add(self.detail_step.max(1)),
+            PageUp => self.scroll = self.scroll.saturating_sub(self.detail_step.max(1)),
             Enter => {
                 let row = self.rows.get(self.selected)?;
                 match row.ops.as_slice() {
@@ -735,6 +752,13 @@ impl App {
             Op::Models => return self.model_action(&client, &value).await,
             Op::Proposal | Op::ApplyProposal => {
                 return self.proposal_action(&client, op, value).await
+            }
+            Op::Interpret(session) => {
+                return self.interpret_action(&client, session, Some(&value)).await
+            }
+            Op::Local => {
+                self.local_only();
+                return Ok(());
             }
             Op::Preview => return self.preview_message(&client, value).await,
             Op::Talk(action) => return self.talk_action(&client, action, value, terminal).await,
@@ -977,7 +1001,12 @@ async fn session(app: &mut App) -> io::Result<()> {
                     panel.failed(tr("Disconnected", "连接中断").into());
                 }
                 app.composer.disconnected = true;
-                app.notice = tr("Disconnected · R reconnect", "连接中断 · R 重连").into();
+                app.notice = if app.editing() {
+                    tr("Disconnected · Ctrl+R reconnect", "连接中断 · Ctrl+R 重连")
+                } else {
+                    tr("Disconnected · R reconnect", "连接中断 · R 重连")
+                }
+                .into();
                 None
             }
             Input::Terminal(Event::Key(k)) if k.kind != KeyEventKind::Release => app.key(k),
@@ -991,7 +1020,9 @@ async fn session(app: &mut App) -> io::Result<()> {
             if op == Op::Memory {
                 return Ok(());
             }
-            let model = matches!(op, Op::Talk(a) if a.hosted());
+            let model = matches!(op, Op::Talk(a) if a.hosted())
+                || matches!(op, Op::Interpret(_))
+                || op == Op::Preview && app.session_permission();
             app.notice = if model {
                 tr("Generating…  Esc interrupt", "正在生成…  Esc 中断")
             } else {

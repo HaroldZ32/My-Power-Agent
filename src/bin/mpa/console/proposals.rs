@@ -74,7 +74,7 @@ fn reason(v: &Value) -> &str {
 }
 
 impl App {
-    fn proposal_active(&self) -> bool {
+    pub(super) fn proposal_active(&self) -> bool {
         matches!(
             text(&self.data["proposal"]["status"]),
             "choose" | "review" | "created"

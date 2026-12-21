@@ -248,3 +248,5 @@ fn draft_existing_member_change_keeps_other_seats_and_rechecks_the_board() {
         user(&mut s, "demo", json!({"action":"list"}))["seats"]
     );
 }
+
+mod understanding;
