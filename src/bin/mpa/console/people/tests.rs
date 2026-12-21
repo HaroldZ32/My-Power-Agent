@@ -60,6 +60,34 @@ fn people_filters_and_editing_preserve_identity_and_the_selected_row() {
 }
 
 #[test]
+fn people_run_stages_use_the_same_labels_in_rows_and_filters() {
+    let mut app = page("runs");
+    let filter = app.people.filter("state");
+    for (state, label) in [
+        ("STARTING", tr("Starting", "启动中")),
+        ("RUNNING", tr("In progress", "正在执行")),
+        ("FINISHING", tr("Finishing", "收尾中")),
+    ] {
+        app.people.query["state"] = json!(state);
+        app.people.data["items"][0]["state"] = json!(state);
+        let row = &app.people_rows()[0];
+        assert!(row.title.starts_with(label));
+        assert!(row.detail.contains(label));
+        assert!(app.people_heading().ends_with(label));
+        assert!(filter
+            .options
+            .iter()
+            .any(|(name, q)| name == label && q["state"] == state));
+    }
+    assert!(!page("orders")
+        .people
+        .filter("state")
+        .options
+        .iter()
+        .any(|(_, q)| q["state"] == "STARTING"));
+}
+
+#[test]
 fn people_configuration_passes_only_the_selected_assignment_to_the_picker() {
     let mut app = page("configuration");
     key(&mut app, Down);

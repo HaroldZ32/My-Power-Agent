@@ -38,10 +38,55 @@ fn role(leader: bool) -> &'static str {
         tr("Member", "成员")
     }
 }
+fn availability(v: &Value) -> &str {
+    if v["on_team"] == true {
+        return tr("On team", "已在队");
+    }
+    match text(&v["availability"]) {
+        "idle" => tr("Idle", "空闲"),
+        "shareable" => tr("Shared", "可兼任"),
+        "scheduled" => tr("Scheduled", "已有安排"),
+        "running" => tr("Running", "执行中"),
+        "ineligible" => tr("Unavailable", "暂不可选"),
+        other => other,
+    }
+}
+
+fn reason(v: &Value) -> &str {
+    match text(&v["reason"]) {
+        // This flag excludes a second appointment. The roster separately
+        // reports whether the current seat can run with its bound model.
+        "already_on_team" if v["eligible"] == false => match text(&v["observed"]["model_state"]) {
+            "mismatch" => tr("Model mismatch", "模型不匹配"),
+            "unavailable" => tr("Model unavailable", "模型不可用"),
+            _ => tr("Check model settings", "请核对模型设置"),
+        },
+        "already_on_team" | "no_assignments" => "",
+        "reserved_secretary" => tr("Serving as secretary", "担任秘书"),
+        "manager_appointment" => tr("Serving as manager", "担任总经理"),
+        "manager_release_required" => tr("Manager release required", "需先解除总经理任职"),
+        "identity_unavailable" => tr("Identity unavailable", "身份不可用"),
+        "resident_assignment" => tr("Assigned to a resident project", "已在常驻工程任职"),
+        "resident_project" => tr("Resident project", "常驻工程"),
+        "leader_already_assigned" => tr("Leader already assigned", "已有负责人"),
+        "finishing" => tr("Finishing a run", "执行收尾中"),
+        "meeting_run" => tr("In a meeting", "会议中"),
+        "work_run" => tr("Working on a task", "执行工单中"),
+        "meeting_pending" => tr("Meeting scheduled", "有待参加的会议"),
+        "orders_queued" => tr("Tasks queued", "有排队工单"),
+        "orders_waiting" => tr("Tasks waiting", "有等待中的工单"),
+        "orders_blocked" => tr("Tasks blocked", "有受阻工单"),
+        "pending_review" => tr("Pending review", "待审核"),
+        "pending_matter" => tr("Pending matter", "有待办事项"),
+        "on_demand_assignment" => tr("On-demand role", "按需任职"),
+        other => other,
+    }
+}
+
 fn load(v: &Value) -> String {
     format!(
         "{} · {} {} / {} {} / {} {} / {} {} / {} {}",
-        text(&v["availability"]),
+        availability(v),
         tr("active", "在途"),
         v["active"],
         tr("queued", "排队"),
@@ -56,22 +101,28 @@ fn load(v: &Value) -> String {
 }
 fn member(v: &Value) -> String {
     let seat = &v["runtime"];
-    let source = v["source"].as_str().unwrap_or_else(|| {
-        if seat["source_ref"].is_object() {
-            tr("private", "私有来源")
-        } else {
-            tr("host", "宿主登录")
-        }
-    });
+    let source = match text(&v["source"]) {
+        "global_default" => tr("Global default", "全局默认"),
+        "project_default" => tr("Project default", "工程默认"),
+        "profile" => tr("Profile", "模型配置"),
+        "explicit" => tr("Custom", "手动指定"),
+        _ if seat["source_ref"].is_object() => tr("private", "私有来源"),
+        _ => tr("host", "宿主登录"),
+    };
+    let mut status = load(v);
+    let note = reason(v);
+    if !note.is_empty() {
+        status.push_str(" · ");
+        status.push_str(note);
+    }
     format!(
-        "{} @{}  {} · {} · {}\n    {} · {}",
+        "{} @{}  {} · {} · {}\n    {}",
         role(v["role"] == "leader"),
         text(&v["id"]),
         text(&v["name"]),
         models::display(seat),
         source,
-        load(v),
-        text(&v["reason"])
+        status
     )
 }
 
@@ -112,7 +163,13 @@ impl Panel {
                 .iter()
                 .take(self.count())
                 .map(|m| {
-                    if m["profile_id"].is_string() {
+                    if m["customize"] == true {
+                        tr(
+                            "Choose harness, login, model and effort",
+                            "指定宿主、来源、模型和强度",
+                        )
+                        .to_string()
+                    } else if m["profile_id"].is_string() {
                         format!("{} · {}", text(&m["name"]), models::display(m))
                     } else {
                         format!(
@@ -137,6 +194,37 @@ impl Panel {
             _ => vec![],
         }
     }
+    pub(super) fn planned_runtime(&self, row: &Value) -> String {
+        if let Some(id) = row["profile_id"].as_str() {
+            let matching = items(&self.list["profiles"])
+                .iter()
+                .chain(&self.catalog)
+                .chain(
+                    items(&self.view["models"])
+                        .iter()
+                        .map(|entry| &entry["runtime"]),
+                )
+                .find(|m| m["profile_id"] == id && m["revision"] == row["revision"]);
+            return match matching {
+                Some(profile) => models::display(profile),
+                None => format!(
+                    "{} · {id}@{} · {}",
+                    text(&row["harness"]),
+                    row["revision"],
+                    tr("Check pinned revision", "请核对原实例修订")
+                ),
+            };
+        }
+        if row.get("model").is_none() && row.get("effort").is_none() {
+            return format!(
+                "{} · {}",
+                text(&row["harness"]),
+                tr("Inherit role settings", "沿用职位设置")
+            );
+        }
+        models::display(row)
+    }
+
     fn team_detail(&self) -> String {
         let mut lines = vec![];
         if self.need.is_object() {
@@ -168,7 +256,7 @@ impl Panel {
                 "+ {} @{} · {}",
                 role(row["agent"] == self.leader),
                 text(&row["agent"]),
-                models::display(row)
+                self.planned_runtime(row)
             ));
         }
         lines.extend(items(&self.list["team"]).iter().map(member));
@@ -217,7 +305,7 @@ impl Panel {
                 "× {} @{} · {}",
                 text(&row["name"]),
                 text(&row["id"]),
-                text(&row["reason"])
+                reason(row)
             ));
         }
         lines.join("\n")
@@ -303,7 +391,7 @@ impl Panel {
                 "{pick} · {} @{} · {} {}",
                 text(&p["name"]),
                 text(&p["id"]),
-                text(&p["availability"]),
+                availability(p),
                 p["load"]
             ));
             if let Some(i) = choice["model"].as_u64() {
@@ -330,7 +418,7 @@ impl Panel {
                 "− {} @{} · {}",
                 text(&p["name"]),
                 text(&p["id"]),
-                text(&p["reason"])
+                reason(p)
             ));
         }
         lines.extend(items(&v["team"]).iter().map(member));
@@ -585,8 +673,16 @@ impl Panel {
                 ));
                 lines.push(format!(
                     "{} {} · {}",
-                    tr("Add", "新增"),
-                    v["added"],
+                    if done && v["status"] == "done" {
+                        tr("Added", "已加入")
+                    } else {
+                        tr("Add", "新增")
+                    },
+                    items(&v["added"])
+                        .iter()
+                        .map(|id| format!("@{}", text(id)))
+                        .collect::<Vec<_>>()
+                        .join(", "),
                     if v["ready"] == true {
                         tr("Ready for a goal", "人员齐备")
                     } else {
@@ -613,6 +709,7 @@ impl Panel {
             Page::Team if self.delegating=>tr("m Add · ⌫ Undo · 1–5 Roles\np People · c Calls · t Minutes\nEnter Review · PgDn More · Esc","m 选人 · ⌫ 移除 · 1–5 职位\np 人数 · c 调用 · t 分钟\n回车核对 · PgDn 详情 · Esc"),
             Page::Receipt if self.delegating=>tr("Enter Audit · ↑↓ Details","回车查看记录 · ↑↓ 详情"),
             Page::Recommend=>tr("↑↓ Details  ←→ Models  c Count  Enter Pick  Esc Back\nb Cap  p Quote  Del Clear  M Models  n New  F5 Refresh","↑↓ 详情 ←→ 模型 c 人数 回车选用 Esc 返回\nb 上限 p 报价 Del 清除 M 配置 n 新建 F5 刷新"),
+            Page::Models if self.selecting_member()=>tr("Enter Inherit or customize · d Choose model\nEsc Return to people","回车沿用或自选 · d 指定模型\nEsc 返回人员"),
             Page::Needs=>tr("↑↓ Enter Add · x Decline\nPgDn Details · Esc Team","↑↓ 回车选人 · x 拒绝\nPgDn 详情 · Esc 组队"),
             Page::Closing=>tr("F5 Check again · Esc Back","F5 重新检查 · Esc 返回"),
             Page::Team if self.need.is_object()=>tr("m Add · / Find · ⌫ Undo\nEnter Review · h Requests\nv Suggest · n New · i Log · PgDn Details","m 增补 · / 查找 · ⌫ 移除\n回车核对 · h 申请列表\nv 推荐 · n 新建 · i 回执 · PgDn 详情"),
@@ -717,6 +814,12 @@ impl Panel {
             )
         } else if !self.message.is_empty() {
             self.message.clone()
+        } else if self.page == Page::Team && compact && end > 0 {
+            tr(
+                "l Leader  m Member  ? Help\nEnter Review  Esc Back\nPgUp/PgDn Details",
+                "l 负责人  m 成员  ? 帮助\nEnter 核对  Esc 返回\nPgUp/PgDn 翻阅详情",
+            )
+            .into()
         } else if self.page == Page::Team {
             tr(
                 "l Leader  m Member  Enter Review  ? Help",
@@ -738,5 +841,30 @@ impl Panel {
                 .fg(Color::Yellow),
             footer,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn team_staffing_feedback_separates_membership_from_runtime_problems() {
+        let mut person = json!({"id":"12","on_team":true,"eligible":true,
+            "availability":"ineligible","reason":"already_on_team"});
+        let mut panel = Panel::default();
+        panel.show("list", json!({"team":[person]}));
+        let roster = panel.detail();
+        assert!(roster.contains(tr("On team", "已在队")), "{roster}");
+        assert!(!roster.contains("ineligible") && !roster.contains("already_on_team"));
+        person["eligible"] = json!(false);
+        person["observed"] = json!({"model_state":"mismatch"});
+        panel.show("preview", json!({"team":[person],"kind":"team"}));
+        let preview = panel.detail();
+        assert!(
+            preview.contains(tr("Model mismatch", "模型不匹配")),
+            "{preview}"
+        );
+        assert!(preview.contains(tr("On team", "已在队")), "{preview}");
     }
 }

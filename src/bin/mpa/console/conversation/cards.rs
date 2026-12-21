@@ -245,6 +245,13 @@ impl App {
             }
             _ => {}
         }
+        if self.data["cards_supported"] != true {
+            self.dialog = Some(Dialog::Notice(tr(
+                "No review support on this server. Your draft is kept. Upgrade the server or use /staff or /model.",
+                "当前服务不支持核对，原稿已保留。请升级服务或用 /staff、/model 打开表单。",
+            ).into()));
+            return Ok(());
+        }
         let mut req = self.make_request(Action::Write, &value)?;
         req["action"] = json!("preview");
         req.as_object_mut().unwrap().remove("review_id");
