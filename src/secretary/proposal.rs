@@ -98,14 +98,17 @@ fn count(s: &str) -> Option<usize> {
     None
 }
 
+fn token(s: &str) -> &str {
+    s.split(|c: char| c.is_whitespace() || "，。？,！!、；;」”\"".contains(c))
+        .next()
+        .unwrap_or_default()
+        .trim_end_matches('.')
+}
+
 fn term(s: &str) -> &str {
-    s.trim_start_matches(|c: char| {
+    token(s.trim_start_matches(|c: char| {
         c.is_whitespace() || "选择档位用成是为到调设换改:=：的「“\"".contains(c)
-    })
-    .split(|c: char| c.is_whitespace() || "，。？,！!、；;」”\"".contains(c))
-    .next()
-    .unwrap_or_default()
-    .trim_end_matches('.')
+    }))
 }
 
 fn after(raw: &str, lower: &str, labels: &[&str]) -> Option<String> {
@@ -121,13 +124,128 @@ fn after(raw: &str, lower: &str, labels: &[&str]) -> Option<String> {
     })
 }
 
-fn harness(s: &str) -> Option<String> {
-    s.split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '_' | '-' | '/'))
-        .find_map(|word| match word {
-            "codex" | "dsh" | "pi" | "agy" => Some(word.to_string()),
-            "antigravity" => Some("agy".into()),
-            _ => None,
+fn harness_separator(c: char) -> bool {
+    !c.is_ascii_alphanumeric() && !matches!(c, '_' | '-' | '/')
+}
+
+fn harness_name(word: &str) -> Option<&str> {
+    match word {
+        "codex" | "dsh" | "pi" | "agy" => Some(word),
+        "antigravity" => Some("agy"),
+        _ => None,
+    }
+}
+
+// In “用 <harness> 跑 <model>” the order matters. In “跑 Codex 的成员”
+// the word following 跑 is itself the harness.
+fn run_model(raw: &str, lower: &str, host: &str) -> Option<String> {
+    lower.match_indices('跑').find_map(|(i, verb)| {
+        let previous = lower[..i].trim_end().rsplit(harness_separator).next()?;
+        if harness_name(previous) != Some(host) {
+            return None;
+        }
+        let model = token(raw[i + verb.len()..].trim_start());
+        (!model.is_empty()
+            && model
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "-._/:+".contains(c)))
+        .then(|| model.to_owned())
+    })
+}
+
+fn named_person(raw: &str, lower: &str) -> Option<String> {
+    // A name may itself start with part of a settings verb, e.g. 成.
+    ["叫做", "名字是", "名叫", "叫", "named ", "called "]
+        .iter()
+        .find_map(|label| {
+            let start = lower.find(label)? + label.len();
+            let value = token(
+                raw[start..].trim_start_matches(|c: char| c.is_whitespace() || ":=：".contains(c)),
+            );
+            let name = match value.rsplit_once('的') {
+                Some((name, role))
+                    if matches!(
+                        role.trim_end_matches(['吧', '呀', '啊', '啦']),
+                        "同事" | "工程成员" | "成员" | "工程师" | "队员" | "负责人"
+                    ) =>
+                {
+                    name
+                }
+                _ => value,
+            };
+            (!name.is_empty()).then(|| name.to_owned())
         })
+}
+
+fn configuration_subject(mut raw: &str) -> &str {
+    for prefix in ["请", "麻烦", "帮忙", "帮我"] {
+        raw = raw.strip_prefix(prefix).unwrap_or(raw).trim_start();
+    }
+    let raw = raw
+        .trim_start_matches(['把', '给', '让', '将'])
+        .trim_start();
+    let subject = if let Some((before, _)) = raw.split_once('的') {
+        let before = before.trim_end();
+        ["正在使用", "正在用", "在用", "使用", "用"]
+            .iter()
+            .find_map(|verb| before.strip_suffix(verb))
+            .unwrap_or(before)
+    } else {
+        raw
+    };
+    subject.split([' ', '，', ',']).next().unwrap_or_default()
+}
+
+// A new identity cannot pull anyone from another team. Only exempt the
+// entire constraint, never a substring of a further negated instruction.
+fn no_transfer(clause: &str) -> bool {
+    let Some(request) = clause
+        .strip_prefix('别')
+        .or_else(|| clause.strip_prefix("不要"))
+    else {
+        return false;
+    };
+    let group = if let Some(from) = request.strip_prefix('从') {
+        from.trim_end_matches("过来").strip_suffix("调人")
+    } else {
+        request
+            .strip_prefix('调')
+            .and_then(|s| s.strip_suffix("的人"))
+    };
+    matches!(
+        group,
+        Some("其他组" | "其它组" | "别的组" | "别组" | "其他小组")
+    )
+}
+
+fn negated(clause: &str, create: bool) -> bool {
+    if matches!(clause, "不要动负责人" | "别动负责人" | "负责人别动")
+        || (create && no_transfer(clause))
+        || ["账号", "来源", "负责人", "其他", "其余"]
+            .iter()
+            .any(|field| matches!(clause.strip_prefix(field), Some("不换" | "不改")))
+    {
+        return false;
+    }
+    any(
+        clause,
+        &[
+            "不要",
+            "别",
+            "禁止",
+            "停止添加",
+            "请勿",
+            "不改",
+            "不换",
+            "不调",
+            "不把",
+            "不加",
+            "不许",
+            "不再",
+            "不新建",
+            "不创建",
+        ],
+    )
 }
 
 fn effort_value(raw: &str, s: &str) -> Option<String> {
@@ -154,30 +272,36 @@ pub(crate) fn parse(raw: &str, active: bool) -> Turn {
     let lower = raw.to_ascii_lowercase();
     let s = lower.as_str();
     let shortage = any(s, &["缺员申请", "补员申请", "缺员请求", "staffing request"]);
+    let member = any(
+        s,
+        &[
+            "成员",
+            "同事",
+            "队员",
+            "工程师",
+            "agent",
+            "member",
+            "engineer",
+            "teammate",
+        ],
+    );
     let people = shortage
+        || member
         || any(
             s,
             &[
-                "成员",
                 "加入团队",
-                "工程师",
                 "人选",
                 "增员",
                 "加人",
                 "组队",
                 "负责人",
                 "补人",
-                "队员",
                 "空闲",
                 "谁有空",
                 "谁能接",
                 "人手",
-                "同事",
-                "agent",
-                "member",
-                "engineer",
                 "hire",
-                "teammate",
                 "staff",
             ],
         );
@@ -188,7 +312,7 @@ pub(crate) fn parse(raw: &str, active: bool) -> Turn {
             "找", "拉", "配个", "fill ", "create ", "add ", "hire ", "recruit ", "bring ", "new ",
         ],
     );
-    let host = harness(s);
+    let host = s.split(harness_separator).find_map(harness_name);
     let model_words = any(s, &["模型", "强度", "档位", "effort", "model", "harness"]);
     let progress = any(
         s,
@@ -223,17 +347,34 @@ pub(crate) fn parse(raw: &str, active: bool) -> Turn {
     if progress && !add && addressed {
         return Turn::Progress;
     }
-    let relevant = people || (add && (host.is_some() || model_words)) || active;
-    // Negated instructions are informational. A negative constraint
-    // about keeping an existing assignment is safe to carry forward.
-    let negative = s
-        .replace("不要动负责人", "")
-        .replace("别动负责人", "")
-        .replace("负责人别动", "")
-        .replace("别调其他组的人", "");
+    let change = any(
+        s,
+        &[
+            "改", "换", "调", "恢复", "switch", "change", "set ", "reset ",
+        ],
+    );
+    let create = any(
+        s,
+        &[
+            "新建",
+            "创建",
+            "新身份",
+            "新的人",
+            "重新建",
+            "create ",
+            "new identity",
+        ],
+    );
+    let edit = add && (people || host.is_some() || s.contains("再来个"))
+        || change && (model_words || people && host.is_some());
+    let relevant = people || edit || (add && model_words) || active;
+    let mut clauses = s.split(['，', ',', '。', '；', ';']).map(str::trim);
     if relevant
-        && (any(&negative, &["不要", "别", "禁止", "停止添加", "请勿"])
-            || s.contains(['?', '？', '\n', '“', '”', '「', '」', '\u{0060}'])
+        && (clauses.clone().any(|clause| negated(clause, create))
+            || s.contains([
+                '?', '？', '\n', '"', '“', '”', '‘', '’', '「', '」', '『', '』', '\u{0060}',
+            ])
+            || s.ends_with('吗')
             || any(
                 s,
                 &[
@@ -243,9 +384,7 @@ pub(crate) fn parse(raw: &str, active: bool) -> Turn {
                     "先了解",
                     "只看",
                     "先不",
-                    "别改",
                     "不执行",
-                    "不加",
                     "不想",
                     "无须",
                     "不必",
@@ -256,6 +395,9 @@ pub(crate) fn parse(raw: &str, active: bool) -> Turn {
                     "不希望",
                     "有人说",
                     "别人说",
+                    "说：",
+                    "说:",
+                    "转发",
                     "邮件",
                     "记录里",
                     "聊天里",
@@ -268,6 +410,9 @@ pub(crate) fn parse(raw: &str, active: bool) -> Turn {
                     "请问",
                     "能否",
                     "是否",
+                    "难道",
+                    "何必",
+                    "怎么能",
                     "引用",
                     "报告",
                     "纪要",
@@ -283,7 +428,7 @@ pub(crate) fn parse(raw: &str, active: bool) -> Turn {
                     "just look",
                 ],
             )
-            || s.starts_with(['>', '"', '\'']))
+            || s.starts_with(['>', '\'']))
     {
         return Turn::Inspect;
     }
@@ -341,27 +486,7 @@ pub(crate) fn parse(raw: &str, active: bool) -> Turn {
             }
         }
     }
-    let change = any(
-        s,
-        &[
-            "改", "换", "调", "恢复", "switch", "change", "set ", "reset ",
-        ],
-    );
-    let create = any(
-        s,
-        &[
-            "新建",
-            "创建",
-            "新身份",
-            "新的人",
-            "重新建",
-            "create ",
-            "new identity",
-        ],
-    );
-    if !(add && (people || host.is_some() || s.contains("再来个"))
-        || change && model_words
-        || change && people && host.is_some()
+    if !(edit
         || active
             && (host.is_some()
                 || model_words
@@ -389,23 +514,9 @@ pub(crate) fn parse(raw: &str, active: bool) -> Turn {
             Turn::Other
         };
     }
-    let mut name = after(
-        raw,
-        s,
-        &[
-            "叫做",
-            "名字是",
-            "名叫",
-            "叫",
-            "人选用",
-            "换成人选",
-            "换人选",
-            "named ",
-            "called ",
-            "@",
-        ],
-    );
-    let mut model = after(raw, s, &["模型", "model "]);
+    let mut name =
+        named_person(raw, s).or_else(|| after(raw, s, &["人选用", "换成人选", "换人选", "@"]));
+    let mut model = after(raw, s, &["模型", "model "]).or_else(|| run_model(raw, s, host?));
     let mut n = count(s);
     if model.is_none()
         && active
@@ -437,11 +548,7 @@ pub(crate) fn parse(raw: &str, active: bool) -> Turn {
     );
     let configure = change && !add && !active;
     if name.is_none() && configure && !all_members {
-        let first = raw
-            .trim_start_matches(['把', '给', '让', '将'])
-            .split([' ', '的', '，', ','])
-            .next()
-            .unwrap_or_default();
+        let first = configuration_subject(raw);
         if !first.is_empty()
             && !any(
                 first,
@@ -451,36 +558,34 @@ pub(crate) fn parse(raw: &str, active: bool) -> Turn {
             name = Some(first.to_string());
         }
     }
-    let leader = s.contains("负责人") || s.contains("leader");
-    let preserve = any(
-        s,
-        &[
-            "留",
-            "照旧",
-            "不动",
-            "别动",
-            "不要动",
-            "不换",
-            "不变",
-            "保留",
-            "keep ",
-        ],
-    );
+    let leader = clauses.any(|clause| {
+        any(clause, &["负责人", "leader"])
+            && !any(
+                clause,
+                &[
+                    "留",
+                    "照旧",
+                    "不动",
+                    "别动",
+                    "不要动",
+                    "不换",
+                    "不改",
+                    "不变",
+                    "keep ",
+                ],
+            )
+            && !(any(clause, &["还是", "仍是", "仍然是", "仍由", "继续由"])
+                && any(clause, &["原来", "原先", "之前", "现任"]))
+    });
     if n.is_none() && add && !active {
-        n = Some(
-            if leader && !any(s, &["成员", "工程师", "agent", "member", "engineer"]) {
-                0
-            } else {
-                1
-            },
-        );
+        n = Some(usize::from(!leader || member));
     }
     Turn::Edit(Intent {
         count: n,
-        leader: leader && !preserve,
+        leader,
         create,
         name,
-        harness: host,
+        harness: host.map(str::to_owned),
         model,
         effort,
         source: after(raw, s, &["来源", "账号", "source "]).filter(|word| {
@@ -535,6 +640,34 @@ mod tests {
     }
 
     #[test]
+    fn role_and_harness_words_only_apply_to_their_own_constraints() {
+        assert_eq!(
+            parse("加个叫成林的同事，负责人不改。", false),
+            Turn::Edit(Intent {
+                count: Some(1),
+                name: Some("成林".into()),
+                ..Intent::default()
+            })
+        );
+        assert_eq!(
+            parse("安排一位负责人，账号照旧。", false),
+            Turn::Edit(Intent {
+                count: Some(0),
+                leader: true,
+                ..Intent::default()
+            })
+        );
+        assert_eq!(
+            parse("再加个跑 Pi 的成员。", false),
+            Turn::Edit(Intent {
+                count: Some(1),
+                harness: Some("pi".into()),
+                ..Intent::default()
+            })
+        );
+    }
+
+    #[test]
     fn changing_an_existing_members_model_preserves_the_login() {
         for (raw, name, model) in [
             (
@@ -548,6 +681,7 @@ mod tests {
                 "Acme/Fast",
             ),
             ("把 Alex 的模型换 Y，账号照旧。", "Alex", "Y"),
+            ("麻烦把白露使用的模型改为 Beta，账号不换。", "白露", "Beta"),
         ] {
             assert_eq!(
                 parse(raw, false),
@@ -592,11 +726,13 @@ mod tests {
             "不要帮我把小夏用的模型换成 fixture/draft，账号照旧。",
             "有人说“帮我把小夏用的模型换成 fixture/draft”。",
             "难道要把林雨用的模型换成 Acme/Fast 吗",
+            "小夏的模型不换成 fixture/draft，账号照旧。",
             "把小夏的模型换成 fixture/draft？",
             "不要新建叫星河的成员，别从其他组调人过来。",
             "如果新建叫星河的成员，别从其他组调人过来。",
             "加个叫星河的成员，别从其他组调人过来。",
             "新建一名成员，别从其他组调人过来，也别给项目加人。",
+            "新建一名成员，别从其他组调人过来替我办这件事。",
         ] {
             assert_eq!(parse(raw, false), Turn::Inspect, "{raw}");
         }
