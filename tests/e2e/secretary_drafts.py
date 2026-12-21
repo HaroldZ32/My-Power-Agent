@@ -80,6 +80,11 @@ def exercise(lab):
     with lab.serve():
         current = call("current")
         assert current == created
+        for new in ("6513", "6514"):
+            lab.spawn(new)
+        lab.request("secretary", dict(scope, step="edit", request_id=nonce(),
+                    text="加两名成员", draft_id=current["draft_id"], revision=current["revision"]), code=409)
+        assert call("current") == created
         ready = edit("继续", current)
         assert ready["preview"]["added"] == [agent]
         result = approve(ready)

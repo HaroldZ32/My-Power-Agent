@@ -27,7 +27,6 @@ impl ControlPlaneHandle {
             .ok();
         req["answer"] = json!(answer);
         req["phase"] = json!("finish");
-        let _guard = self.lifecycle_lock.lock().await;
-        self.secretary_store(req).await
+        self.resolve_draft(req).await
     }
 }
