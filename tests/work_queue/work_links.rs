@@ -190,6 +190,16 @@ fn work_links_do_not_move_current_or_closed_assignment_links_to_a_reused_number(
             "person",
         )
     };
+    let progress = |s: &mut Store| {
+        internal(
+            s,
+            W::Conversation {
+                request: json!({"action":"progress","project":"a","expected_instance":uid}),
+                device: None,
+            },
+        )
+    };
+    assert!(progress(&mut s)["cards"][0]["display_name"].is_string());
     let original = named(&mut s);
     assert_eq!(original["reason"], "progress");
     assert_eq!(original["cards"].as_array().unwrap().len(), 2);
@@ -204,6 +214,10 @@ fn work_links_do_not_move_current_or_closed_assignment_links_to_a_reused_number(
     let replacement = named(&mut s);
     assert_eq!(replacement["people"][0]["identity"], "replacement");
     assert_eq!(replacement["cards"], json!([]));
+    let after = progress(&mut s);
+    let cards = after["cards"].as_array().unwrap();
+    assert_eq!(cards.len(), 2);
+    assert!(cards.iter().all(|card| card["display_name"].is_null()));
     assert!(!has_person(&mut s, &open));
     assert!(!has_person(&mut s, &closed));
 }
