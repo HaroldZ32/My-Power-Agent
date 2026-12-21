@@ -10,7 +10,6 @@ pub(super) struct Composer {
     pub browsing: bool,
     pub live: String,
     pub menu: Option<Search>,
-    pub position: (usize, u16),
     pub locating: bool,
     pub disconnected: bool,
 }
@@ -116,7 +115,6 @@ impl App {
         if next == previous {
             return;
         }
-        self.composer.position = (0, 0);
         let mut current = self.composer.saved.remove(&next).unwrap_or_default();
         let mut leaving = std::mem::take(&mut self.composer.draft);
         if std::mem::take(&mut self.composer.locating)
@@ -177,7 +175,19 @@ impl App {
                 };
                 add(alias, Op::Talk(Action::Jump(*section)));
             }
-            if self.meeting_center_available() {
+            if self.capability("work.overview.v1") {
+                add("work", Op::Work);
+                add("people", Op::People);
+                for (name, section) in [
+                    ("tasks", Section::Orders),
+                    ("team", Section::Team),
+                    ("meeting", Section::Meetings),
+                ] {
+                    if !self.room.sections.iter().any(|(s, _)| *s == section) {
+                        add(name, Op::Talk(Action::Jump(section)));
+                    }
+                }
+            } else if self.meeting_center_available() {
                 add("meeting", Op::Talk(Action::Jump(Section::Meetings)));
             }
             add("project", Op::Talk(Action::Projects));
@@ -385,6 +395,10 @@ impl App {
         } else {
             let editing = self.editing();
             match &mut self.dialog {
+                Some(Dialog::Pick(_, index)) => {
+                    self.nav.picker.insert(value);
+                    *index = 0;
+                }
                 Some(Dialog::Write(_, editor)) => editor.insert(value),
                 Some(Dialog::Targets(form)) => form.paste(value),
                 Some(Dialog::Meeting(form)) => form.paste(value),

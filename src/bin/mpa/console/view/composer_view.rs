@@ -1,7 +1,7 @@
 use super::*;
 use unicode_segmentation::UnicodeSegmentation;
 
-fn visible(value: &str) -> String {
+pub(in crate::console) fn visible(value: &str) -> String {
     value
         .chars()
         .filter(|c| {
