@@ -505,6 +505,104 @@ mod tests {
     use super::*;
 
     #[test]
+    fn adding_a_named_colleague_keeps_the_incumbent_and_the_exact_model() {
+        for (raw, name, host, model) in [
+            (
+                "咱们这个工程再加个叫小满的同事吧，用 Pi 跑 fixture/bench，负责人还是原来那位。",
+                "小满",
+                "pi",
+                "fixture/bench",
+            ),
+            (
+                "负责人照旧，给项目加位名叫江宁的工程师，用 Codex 跑 Acme/Test-v2。",
+                "江宁",
+                "codex",
+                "Acme/Test-v2",
+            ),
+        ] {
+            assert_eq!(
+                parse(raw, false),
+                Turn::Edit(Intent {
+                    count: Some(1),
+                    name: Some(name.into()),
+                    harness: Some(host.into()),
+                    model: Some(model.into()),
+                    ..Intent::default()
+                }),
+                "{raw}"
+            );
+        }
+    }
+
+    #[test]
+    fn changing_an_existing_members_model_preserves_the_login() {
+        for (raw, name, model) in [
+            (
+                "帮我把小夏用的模型换成 fixture/draft 就行，账号照旧。",
+                "小夏",
+                "fixture/draft",
+            ),
+            (
+                "请帮我将林雨正在用的模型改为 Acme/Fast，来源不变。",
+                "林雨",
+                "Acme/Fast",
+            ),
+            ("把 Alex 的模型换 Y，账号照旧。", "Alex", "Y"),
+        ] {
+            assert_eq!(
+                parse(raw, false),
+                Turn::Edit(Intent {
+                    change: true,
+                    name: Some(name.into()),
+                    model: Some(model.into()),
+                    ..Intent::default()
+                }),
+                "{raw}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_no_transfer_clause_is_compatible_with_explicit_creation() {
+        for (raw, name) in [
+            (
+                "给咱们项目新建一个叫星河的成员，别从其他组调人过来。",
+                "星河",
+            ),
+            ("创建一位叫做白露的同事，不要从别的组调人。", "白露"),
+            ("新建一名成员叫 June，别调其他组的人。", "June"),
+        ] {
+            assert_eq!(
+                parse(raw, false),
+                Turn::Edit(Intent {
+                    count: Some(1),
+                    create: true,
+                    name: Some(name.into()),
+                    ..Intent::default()
+                }),
+                "{raw}"
+            );
+        }
+    }
+
+    #[test]
+    fn quoted_negative_and_rhetorical_requests_are_read_only() {
+        for raw in [
+            "别给项目加个叫小满的同事，用 Pi 跑 fixture/bench。",
+            "不要帮我把小夏用的模型换成 fixture/draft，账号照旧。",
+            "有人说“帮我把小夏用的模型换成 fixture/draft”。",
+            "难道要把林雨用的模型换成 Acme/Fast 吗",
+            "把小夏的模型换成 fixture/draft？",
+            "不要新建叫星河的成员，别从其他组调人过来。",
+            "如果新建叫星河的成员，别从其他组调人过来。",
+            "加个叫星河的成员，别从其他组调人过来。",
+            "新建一名成员，别从其他组调人过来，也别给项目加人。",
+        ] {
+            assert_eq!(parse(raw, false), Turn::Inspect, "{raw}");
+        }
+    }
+
+    #[test]
     fn counts_survive_harness_qualifiers_and_order_changes() {
         for raw in [
             "add two Codex agents",
