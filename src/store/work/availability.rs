@@ -20,6 +20,8 @@ struct Load {
     #[serde(skip)]
     resident: bool,
     #[serde(skip)]
+    identity: Option<String>,
+    #[serde(skip)]
     changes: Vec<String>,
 }
 
@@ -111,7 +113,7 @@ impl<'a> Evidence<'a> {
              JOIN project_instances i ON w.project=i.project JOIN run_environments e ON e.run=w.id
              JOIN person_profiles p ON p.agent=w.owner AND p.identity=e.claim->>'owner_identity'
              WHERE e.claim->>'instance'=i.uid
-             UNION ALL SELECT scope,owner,body FROM role_observations",
+             UNION ALL SELECT scope,owner,body FROM role_observations WHERE scope!=''",
         )?;
         let mut rows = st.query([])?;
         while let Some(r) = rows.next()? {
@@ -247,7 +249,8 @@ fn residents(
 ) -> Result<ResidentSeats> {
     let mut seats = ResidentSeats::new();
     let mut st=db.prepare("SELECT a.id,a.lifecycle_status,pm.project_name,pm.is_leader,pm.role,
-        pm.harness,pm.model,i.uid,r.runtime,p.status,pm.hired_ms FROM agents a
+        pm.harness,pm.model,i.uid,r.runtime,p.status,pm.hired_ms,person.identity FROM agents a
+        LEFT JOIN person_profiles person ON person.agent=a.id
         LEFT JOIN project_members pm ON pm.agent_id=a.id LEFT JOIN project_instances i ON i.project=pm.project_name
         LEFT JOIN projects p ON p.name=pm.project_name
         LEFT JOIN role_preferences r ON r.scope=i.uid AND r.owner=a.id AND r.harness=pm.harness")?;
@@ -256,6 +259,7 @@ fn residents(
         let id: String = r.get(0)?;
         let load = loads.entry(id.clone()).or_default();
         load.lifecycle = Some(r.get(1)?);
+        load.identity = r.get(11)?;
         if let Some(project) = r.get::<_, Option<String>>(2)? {
             load.resident = true;
             let uid: String = r.get(7)?;
@@ -291,7 +295,7 @@ fn service_roles(
     loads: &mut Loads,
     evidence: &mut Evidence<'_>,
 ) -> Result<()> {
-    let config = roles::services(db)?;
+    let mut config = roles::services(db)?;
     for (role, owner) in [
         ("secretary", Some(secretary)),
         ("manager", manager["agent"].as_str()),
@@ -301,6 +305,12 @@ fn service_roles(
         };
         let runtime = if config["seats"][role].is_object() {
             let seat: Seat = decode(config["seats"][role].to_string())?;
+            // Only roles::services has checked the current holder and epoch.
+            if let Some(report) = config["runtime_observations"].get_mut(role) {
+                evidence
+                    .observations
+                    .insert((String::new(), role.into()), report.take());
+            }
             evidence.describe(role, "", &seat, false)
         } else {
             json!({"model_state":"unconfigured"})
@@ -370,6 +380,7 @@ fn projects(
         }
         if !board.orders.is_empty() {
             board.hydrate_orders(db, &project, head.as_deref())?;
+            board.verify_owners(|id| loads.get(id)?.identity.as_deref());
         }
         for order in &board.orders {
             if matches!(order.state.as_str(), "ACCEPTED" | "CANCELLED" | "RUNNING") {
@@ -380,6 +391,16 @@ fn projects(
             } else {
                 &order.owner
             };
+            if order.parent.is_some()
+                && matches!(order.state.as_str(), "SUBMITTED" | "FAILED" | "WAITING")
+            {
+                if let Some(leader) = board.leader.as_ref().filter(|v| *v != owner) {
+                    loads.entry(leader.clone()).or_default().reviews += 1;
+                }
+            }
+            if !order.owner_verified {
+                continue;
+            }
             let load = loads.entry(owner.clone()).or_default();
             load.changes
                 .push(format!("order:{}:{}:{}", uid, order.id, order.version));
@@ -388,13 +409,6 @@ fn projects(
                 "READY" | "DRAFT" => load.blocked += 1,
                 "SUBMITTED" => load.reviews += 1,
                 _ => load.waiting += 1,
-            }
-            if order.parent.is_some()
-                && matches!(order.state.as_str(), "SUBMITTED" | "FAILED" | "WAITING")
-            {
-                if let Some(leader) = board.leader.as_ref().filter(|v| *v != owner) {
-                    loads.entry(leader.clone()).or_default().reviews += 1;
-                }
             }
         }
     }
