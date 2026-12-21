@@ -261,7 +261,8 @@ fn collect(
                     None => {
                         !closed
                             && board.seats.contains_key(target)
-                            && ((o.parent.is_none() && board.leader(target)) || claimed.is_some())
+                            && o.parent.is_none()
+                            && board.leader(target)
                     }
                 };
             if !owner && claimed.is_none() && !history::participated(board, o, &person.identity) {

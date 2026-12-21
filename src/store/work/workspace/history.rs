@@ -25,6 +25,59 @@ impl Assignment {
 }
 
 impl Board {
+    // v0.3.0 persisted immutable Run claims, but no assignment map.
+    // Choose the last attempt before validating the evidence. A missing or
+    // stale claim on a retry must not revive a previous owner's claim.
+    pub(in crate::store::work) fn hydrate_legacy_owners(
+        &mut self,
+        db: &Connection,
+        project: &str,
+    ) -> Result<()> {
+        self.legacy_owners.clear();
+        let legacy: BTreeMap<_, _> = self
+            .orders
+            .iter()
+            .filter(|o| !self.assignments.contains_key(&o.id))
+            .map(|o| (o.id.as_str(), o))
+            .collect();
+        if legacy.is_empty() {
+            return Ok(());
+        }
+        let mut st = db.prepare_cached(
+            "WITH latest AS (
+                SELECT max(w.rowid) AS seq FROM work_runs w
+                WHERE w.project=? AND NOT EXISTS (SELECT 1 FROM meeting_runs m WHERE m.run=w.id)
+                GROUP BY w.order_id)
+             SELECT w.order_id,w.owner,p.identity,
+                CASE WHEN w.ended_ms IS NULL THEN w.id END,e.claim->>'order_version',
+                coalesce(w.ended_ms,w.started_ms)
+             FROM latest a JOIN work_runs w ON w.rowid=a.seq
+             JOIN project_instances i ON i.project=w.project
+             JOIN run_environments e ON e.run=w.id AND e.claim->>'instance'=i.uid
+             JOIN person_profiles p ON p.agent=w.owner AND p.identity=e.claim->>'owner_identity'
+             WHERE json_type(e.claim,'$.order_version')='integer' AND e.claim->>'meeting' IS NULL",
+        )?;
+        let mut rows = st.query([project])?;
+        while let Some(row) = rows.next()? {
+            let id: String = row.get(0)?;
+            let Some(order) = legacy.get(id.as_str()) else {
+                continue;
+            };
+            let owner: String = row.get(1)?;
+            let active: Option<String> = row.get(3)?;
+            let version: i64 = row.get(4)?;
+            if owner == order.owner
+                && active == order.run
+                && active.is_some() == (order.state == "RUNNING")
+                && version > 0
+                && (version as u64) <= order.version
+            {
+                self.legacy_owners.insert(id, (row.get(2)?, row.get(5)?));
+            }
+        }
+        Ok(())
+    }
+
     pub(in crate::store::work) fn record_assignments(&mut self, db: &Connection) -> Result<()> {
         if self.orders.is_empty() {
             return Ok(());
@@ -66,18 +119,26 @@ impl Board {
     }
 
     pub(in crate::store::work) fn owner_identity(&self, order: &Order) -> Option<&str> {
-        self.assignments
-            .get(&order.id)
-            .filter(|t| t.owner == order.owner)
-            .and_then(|t| t.identity.as_deref())
+        match self.assignments.get(&order.id) {
+            Some(t) if t.owner == order.owner => t.identity.as_deref(),
+            Some(_) => None,
+            None => self
+                .legacy_owners
+                .get(&order.id)
+                .map(|(identity, _)| identity.as_str()),
+        }
     }
 }
 
 pub(super) fn order_key(board: &Board, o: &Order) -> (i64, u64, i64) {
-    board
-        .assignments
-        .get(&o.id)
-        .map_or((0, 0, 0), |t| (t.created_ms, t.sequence, t.updated_ms))
+    match board.assignments.get(&o.id) {
+        Some(t) => (t.created_ms, t.sequence, t.updated_ms),
+        None => (
+            0,
+            0,
+            board.legacy_owners.get(&o.id).map_or(0, |(_, ms)| *ms),
+        ),
+    }
 }
 
 pub(super) fn milestones(board: &Board, o: &Order) -> Vec<Value> {
