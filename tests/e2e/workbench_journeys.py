@@ -35,6 +35,17 @@ def primary(lab, stack):
                 return d.get("status") == "review" and d["preview"]["kind"] == kind
             return lab.until(draft, matches, timeout=30)
 
+        with Terminal(lab).open("en", 104, 32) as tty:
+            tty.paste("Add one Codex agent, model gpt-5.5, effort high")
+            tty.keys("Enter")
+            english = view("profile")
+            assert english["intent"]["count"] == 1 and english["runtime"]["effort"] == "high"
+            assert english["runtime"]["source_ref"] == lab.refs["studio"]
+            tty.wait("Ctrl+Y")
+            tty.type("cancel")
+            tty.keys("Enter")
+            lab.until(draft, lambda d: d["status"] == "cancelled", timeout=15)
+        assert lab.board()["seats"] == base["seats"] and not lab.api("models", action="list")["profiles"]
         with Terminal(lab).open("zh", 104, 32) as tty:
             tty.paste("给这个工程加个用 Codex 的工程成员，模型用 gpt-5.5，effort 选 high。")
             tty.keys("Enter")
