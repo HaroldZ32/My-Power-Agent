@@ -167,6 +167,7 @@ fn resident_effort_failure_rejects_replaced_and_revoked_launches() {
             project: Some("demo".into()),
             owner: "1".into(),
             version: None,
+            appointment: None,
             session: "active".into(),
             report: Default::default(),
         },
