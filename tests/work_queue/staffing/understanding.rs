@@ -144,6 +144,19 @@ fn an_interpreted_headcount_never_substitutes_other_people_for_a_named_pair() {
         ("Please invite Nora and Ellis.", ["Nora", "Ellis"], true),
         ("请小云和小柏一起过来吧", ["小云", "小柏"], true),
         (
+            "Please invite two engineers, Nora and Ellis.",
+            ["other", "person"],
+            false,
+        ),
+        ("请让林晓和黄明辉一起过来吧", ["林晓", "黄明"], false),
+        ("请让王林晓和黄明一起过来吧", ["林晓", "黄明"], false),
+        ("请让林晓和黄明辉一起过来吧", ["林晓", "黄明辉"], true),
+        (
+            "请让林晓和黄明辉一起过来吧",
+            ["林晓和黄明辉", "黄明辉"],
+            false,
+        ),
+        (
             "Could you bring Nora and Ellis onto this project?",
             ["Nora", "Ellison"],
             false,
