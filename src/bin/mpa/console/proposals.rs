@@ -262,17 +262,24 @@ impl App {
                 .into(),
             );
         }
-        if d["status"] == "done" {
-            lines.push(format!(
-                "{} · {}",
-                tr("Completed · receipt", "已完成 · 回执"),
-                text(
-                    &d["steps"]
-                        .as_array()
-                        .and_then(|s| s.last())
-                        .unwrap_or(&Value::Null)["request_id"]
-                )
-            ));
+        let done = d["status"] == "done";
+        if done {
+            if let Some(id) = d["receipt_id"].as_str() {
+                lines.push(format!(
+                    "{} · {id}",
+                    tr("Completed · receipt", "已完成 · 回执")
+                ));
+            } else if let Some(id) = items(&d["steps"])
+                .last()
+                .and_then(|s| s["request_id"].as_str())
+            {
+                lines.push(format!(
+                    "{} · {id}",
+                    tr("Completed · step", "已完成 · 步骤")
+                ));
+            } else {
+                lines.push(tr("Completed", "已完成").into());
+            }
         }
         if d["status"] == "choose" {
             lines.push(format!(
@@ -309,11 +316,7 @@ impl App {
                     .join(" · ")
             ));
         }
-        let view = if d["status"] == "done" {
-            &d["receipt"]
-        } else {
-            view
-        };
+        let view = if done { &d["receipt"] } else { view };
         if view["need"].is_object() {
             lines.push(staffing::summary(&view["need"]));
             if view["remaining_after"] == 0 {
@@ -379,6 +382,9 @@ impl App {
                     text(&row["availability"]),
                     runtime_label(&row["runtime"])
                 ));
+                if done && row["runtime"].is_object() {
+                    lines.push(models::saved_effort(&row["runtime"]));
+                }
             }
         }
         for effect in items(&view["effects"]) {
@@ -409,6 +415,9 @@ impl App {
                     tr("next run", "下次启动")
                 }
             ));
+            if done && view["kind"] == "runtime" && effect["new"].is_object() {
+                lines.push(models::saved_effort(&effect["new"]));
+            }
         }
         if d["status"] == "review" {
             for evidence in items(&d["evidence"]) {
@@ -573,5 +582,134 @@ impl App {
             }
         }
         Ok(())
+    }
+}
+
+#[test]
+fn draft_receipt_number_from_the_console_recovers_the_applied_turn_after_reopen() {
+    use agent_channel::store::{ControlCommand as C, Store, WorkCommand as W};
+
+    let dir = tempfile::tempdir().unwrap();
+    let open = || Store::open(&dir.path().join("queue.db"), 16, Default::default()).unwrap();
+    let mut store = open();
+    let app = App {
+        project: "demo".into(),
+        ..App::default()
+    };
+    store
+        .execute_control(C::CreateProject {
+            name: app.project.clone(),
+            location: "/unused".into(),
+            hub_git_path: "/unused".into(),
+        })
+        .unwrap();
+    for id in ["71", "72"] {
+        store
+            .execute_control(C::SpawnAgent {
+                id: id.into(),
+                name: format!("Agent {id}"),
+                token_hash: sha256_hex(id),
+                credentials_path: "/unused".into(),
+            })
+            .unwrap();
+    }
+    let board = store
+        .execute_control(C::Work(W::User {
+            project: app.project.clone(),
+            request: json!({"action":"list"}),
+        }))
+        .unwrap()
+        .value;
+    let draft = |store: &mut Store, mut input: Value| {
+        input["action"] = json!("draft");
+        input["project"] = json!(app.project);
+        input["expected_instance"] = board["instance"].clone();
+        store
+            .execute_control(C::Work(W::Secretary {
+                request: json!({"action":"staffing","input":input,"installed":["codex","pi"]}),
+            }))
+            .unwrap()
+            .value
+    };
+    for (kind, raw) in [
+        ("team", "加一名工程成员和负责人，用 Codex"),
+        ("runtime", "给工程成员都换成 Pi，负责人别动"),
+    ] {
+        let review = draft(
+            &mut store,
+            json!({"step":"edit","request_id":format!("edit-{kind}"),"text":raw}),
+        );
+        assert_eq!(review["preview"]["kind"], kind, "{}", review["reason"]);
+        let apply = json!({"step":"apply","request_id":format!("apply-{kind}"),
+            "draft_id":review["draft_id"],"revision":review["revision"],"review_id":review["review_id"]});
+        let done = draft(&mut store, apply.clone());
+        let step = format!("draft-{}-{}", text(&review["draft_id"]), review["revision"]);
+        assert_eq!(done["steps"][0]["request_id"], step);
+        if kind == "team" {
+            assert_eq!(done["receipt"]["request_id"], step);
+        }
+        drop(store);
+        store = open();
+        let current = draft(&mut store, json!({"step":"current"}));
+        assert_eq!(current, done);
+        let body = app.proposal_text(&current);
+        let prefix = format!("{} · ", tr("Completed · receipt", "已完成 · 回执"));
+        let number = body.lines().find_map(|l| l.strip_prefix(&prefix)).unwrap();
+        assert_eq!(number, text(&apply["request_id"]));
+        assert_eq!(
+            draft(&mut store, json!({"step":"receipt","request_id":number})),
+            done
+        );
+        assert_eq!(draft(&mut store, apply), done);
+    }
+}
+
+#[test]
+fn draft_receipt_number_on_legacy_records_is_labeled_as_a_step() {
+    let body = App::default().proposal_text(&json!({
+        "status":"done","steps":[{"kind":"runtime","request_id":"draft-old-4"}],
+        "receipt":{"kind":"runtime","batch_id":"internal:proposal:old"}
+    }));
+    assert!(body.contains(tr("Completed · step", "已完成 · 步骤")));
+    assert!(body.contains("draft-old-4"));
+    assert!(!body.contains(tr("Completed · receipt", "已完成 · 回执")));
+}
+
+#[test]
+fn team_effort_proposals_only_report_applied_assignments() {
+    let app = App::default();
+    let team = json!({"kind":"team","leader":"11","added":["22"],"team":[
+        {"id":"11","on_team":true,"runtime":{"harness":"pi","effort":"low"}},
+        {"id":"22","on_team":false,"runtime":{"harness":"pi","effort":"high"},
+         "observed":{"sent_effort":"high","effort":"high","effort_status":"verified"}}
+    ]});
+    let runtime = json!({"kind":"runtime","effects":[
+        {"agent":"22","old":{"harness":"pi","effort":"low"},
+         "pending":{"harness":"pi","effort":"medium"},"after_run":"in-flight",
+         "new":{"harness":"pi","effort":"high"}},
+        {"agent":"33","new":{"harness":"pi"}}
+    ]});
+    let label = tr("requested → sent → reported", "选择 → 下发 → 报告");
+    let unverified = tr("unverified", "未核实");
+    for (view, count) in [(team, 1), (runtime, 2)] {
+        let mut draft = json!({"status":"review","preview":view,"receipt":view});
+        for state in ["review", "created", "cancelled"] {
+            draft["status"] = json!(state);
+            assert!(!app.proposal_text(&draft).contains(label));
+        }
+        draft["status"] = json!("done");
+        let body = app.proposal_text(&draft);
+        assert_eq!(body.matches(label).count(), count, "{body}");
+        assert!(
+            body.contains(&format!("high → — → — · {unverified}")),
+            "{body}"
+        );
+        if count == 2 {
+            assert!(
+                body.contains(&format!("— → — → — · {unverified}")),
+                "{body}"
+            );
+            assert!(body.contains(tr("after this run", "在途结束后")));
+        }
     }
 }

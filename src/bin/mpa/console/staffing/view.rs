@@ -692,7 +692,13 @@ impl Panel {
             }
             _ => {}
         }
-        lines.extend(items(&v["team"]).iter().map(member));
+        let applied = done && v["kind"] == "team" && v["status"] == "done";
+        for row in items(&v["team"]) {
+            lines.push(member(row));
+            if applied && row["on_team"] == false && row["runtime"].is_object() {
+                lines.push(models::saved_effort(&row["runtime"]));
+            }
+        }
         lines.push(format!(
             "{} v{} · {}",
             self.project, v["version"], self.instance
@@ -847,6 +853,36 @@ impl Panel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn team_effort_manual_receipt_reports_new_seats_only_on_a_narrow_screen() {
+        let mut panel = Panel::default();
+        let mut view = json!({"kind":"team","leader":"11","added":["22"],"team":[
+            {"id":"11","on_team":true,"runtime":{"harness":"pi","effort":"low"}},
+            {"id":"22","on_team":false,"runtime":{"harness":"pi","effort":"high"}}
+        ]});
+        let label = tr("requested → sent → reported", "选择 → 下发 → 报告");
+        panel.show("preview", view.clone());
+        assert!(!panel.detail().contains(label));
+        view["status"] = json!("done");
+        view["request_id"] = json!("test-request");
+        panel.show("receipt", view.clone());
+        let body = panel.detail();
+        let unverified = tr("unverified", "未核实");
+        assert_eq!(body.matches(label).count(), 1, "{body}");
+        assert!(
+            body.contains(&format!("high → — → — · {unverified}")),
+            "{body}"
+        );
+        let mut term = Terminal::new(ratatui::backend::TestBackend::new(32, 12)).unwrap();
+        panel.scroll = u16::MAX;
+        let frame = term.draw(|f| panel.draw(f)).unwrap();
+        let screen: String = frame.buffer.content.iter().map(|c| c.symbol()).collect();
+        assert!(screen.replace(' ', "").contains(unverified), "{screen}");
+        view["kind"] = json!("goal");
+        panel.show("receipt", view);
+        assert!(!panel.detail().contains(label));
+    }
 
     #[test]
     fn team_staffing_feedback_separates_membership_from_runtime_problems() {

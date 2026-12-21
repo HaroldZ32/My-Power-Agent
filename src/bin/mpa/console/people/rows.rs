@@ -87,12 +87,7 @@ fn report(value: &Value) -> &str {
 }
 
 fn effort_report(r: &Value) -> String {
-    let status = match text(&r["effort_status"]) {
-        "verified" => tr("verified", "已核实"),
-        "mismatch" => tr("mismatch", "不一致"),
-        "rejected" => tr("rejected", "已拒绝"),
-        _ => tr("unverified", "未核实"),
-    };
+    let status = models::effort_status(&r["effort_status"], &r["reported_effort"]);
     format!(
         "{}  {}\n{}  {} · {}  ({status})",
         tr("Sent effort", "下发强度"),
