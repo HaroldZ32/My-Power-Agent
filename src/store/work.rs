@@ -6,6 +6,7 @@ mod composition;
 mod delivery;
 mod environment;
 pub(in crate::store) mod grants;
+pub(super) mod groups;
 mod meetings;
 mod models;
 mod workspace;
