@@ -212,3 +212,22 @@ fn an_interpreted_headcount_never_substitutes_other_people_for_a_named_pair() {
         assert_eq!(staff(&mut s, q.clone()).unwrap(), before);
     }
 }
+
+#[test]
+fn an_unnamed_interpreted_headcount_can_still_review_two_recommendations() {
+    let (_fixture, mut s, q, mut input) = setup_call();
+    let initial = approve(
+        &mut s,
+        &q,
+        json!({"kind":"team","leader":"1","add":[{"agent":"1","harness":"codex"}]}),
+        "seed",
+    );
+    staff(&mut s, initial).unwrap();
+    let before = staff(&mut s, q.clone()).unwrap();
+    input["text"] = json!("Please invite two engineers.");
+    assert_eq!(staff(&mut s, input.clone()).unwrap()["dispatch"], true);
+    let d = finish(&mut s, &input, json!({"action":"add","count":2}));
+    assert_eq!(d["status"], "review", "{d}");
+    assert_eq!(d["preview"]["added"].as_array().unwrap().len(), 2);
+    assert_eq!(staff(&mut s, q).unwrap(), before);
+}

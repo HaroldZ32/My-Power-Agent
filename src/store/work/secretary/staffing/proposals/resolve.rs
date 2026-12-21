@@ -13,8 +13,10 @@ fn matches_name(row: &Value, name: &str) -> bool {
 // headcount alone is never a license to substitute the top-ranked people.
 // Match the original names against eligible identities in this transaction.
 fn named_members<'a>(raw: &str, pool: &'a [Value], n: usize) -> Result<Vec<&'a Value>> {
-    let lower = raw.trim_end_matches('.').to_ascii_lowercase();
-    let identifier = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.');
+    let lower = raw
+        .trim_end_matches(['.', '。', '!', '！', '?', '？'])
+        .to_ascii_lowercase();
+    let identifier = |c: char| c.is_alphanumeric() || matches!(c, '-' | '_' | '.');
     let mut hits = Vec::new();
     for row in pool {
         let Some(name) = row["name"].as_str().filter(|v| !v.is_empty()) else {
@@ -23,7 +25,22 @@ fn named_members<'a>(raw: &str, pool: &'a [Value], n: usize) -> Result<Vec<&'a V
         let name = name.to_ascii_lowercase();
         for (start, _) in lower.match_indices(&name) {
             let end = start + name.len();
-            if lower[..start].ends_with(identifier) || lower[end..].starts_with(identifier) {
+            // Chinese requests often have no spaces. Only accept adjacent
+            // words that actually introduce, join or close a list. In
+            // particular, 黄明 must never match the start of 黄明辉.
+            let before = &lower[..start];
+            let after = &lower[end..];
+            if (before.ends_with(identifier)
+                && ![
+                    "请", "让", "叫", "邀请", "叫上", "带上", "安排", "和", "与", "以及",
+                ]
+                .iter()
+                .any(|word| before.ends_with(word)))
+                || (after.starts_with(identifier)
+                    && !["和", "与", "以及", "一起", "过来", "加入", "帮忙", "参与"]
+                        .iter()
+                        .any(|word| after.starts_with(word)))
+            {
                 continue;
             }
             hits.push((start, end, row));
@@ -32,7 +49,32 @@ fn named_members<'a>(raw: &str, pool: &'a [Value], n: usize) -> Result<Vec<&'a V
             }
         }
     }
-    if hits.is_empty() && proposal::count(&lower) == Some(n) {
+    // The count in "two engineers, Nora and Ellis" is still a named
+    // request, even if neither person is available.
+    if hits.is_empty()
+        && proposal::count(&lower) == Some(n)
+        && !lower.contains([',', '，', '、', '&', '@', '和', '与', '及', '或', ':', '：'])
+        && !lower
+            .split_whitespace()
+            .any(|word| matches!(word, "and" | "or" | "plus" | "named"))
+        && [
+            "agents",
+            "members",
+            "engineers",
+            "teammates",
+            "人",
+            "名",
+            "位",
+            "个",
+            "工程师",
+            "同事",
+            "队员",
+            "成员",
+            "搭档",
+        ]
+        .iter()
+        .any(|unit| lower.ends_with(unit))
+    {
         return Ok(Vec::new());
     }
     hits.sort_by_key(|hit| hit.0);
