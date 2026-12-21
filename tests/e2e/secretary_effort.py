@@ -61,6 +61,10 @@ def exercise(lab):
             assert edit("取消", higher)["status"] == "cancelled"
             assert lab.board()["seats"] == mid["seats"]
             add = edit("再加一名工程成员，用 Pi，模型选 fixture/bench，强度 medium")
+            assert add["reason"] == "choose_source" and len(add["choices"]) == 2
+            pick = next(i for i, item in enumerate(add["choices"], 1)
+                        if item["runtime"]["source_ref"] == ref)
+            add = edit(f"第{pick}个，强度照旧", add)
             assert add["preview"]["kind"] == "team"
             approve(add)
             after = lab.board()

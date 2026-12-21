@@ -43,7 +43,14 @@ fn choose_runtime(
         .harness
         .as_deref()
         .or_else(|| current.and_then(|v| v["harness"].as_str()));
-    let specified = if intent.source.is_some() || d["pinned_source"].is_object() {
+    // A directory of saved profiles need not cover every imported login.
+    // A native model ID alone must not pick a private account by accident.
+    let lookup_login = r["probes"].is_array()
+        && intent.model.is_some()
+        && harness.is_some()
+        && !d["frozen"].is_object()
+        && current.is_none_or(|old| old["harness"].as_str() != harness);
+    let specified = if intent.source.is_some() || d["pinned_source"].is_object() || lookup_login {
         settings::login(d, r, intent, harness, current)?
     } else {
         None
@@ -101,6 +108,16 @@ fn choose_runtime(
         let rt = settings::resolve(d, r, role, old, intent, options, current)?;
         d["runtime"] = rt.clone();
         return Ok(rt);
+    }
+    if intent.model.is_none() {
+        if let Some(base) = specified
+            .as_ref()
+            .filter(|v| v["model"].is_string() || hits.is_empty())
+        {
+            let rt = settings::resolve(d, r, role, base, intent, options, current)?;
+            d["runtime"] = rt.clone();
+            return Ok(rt);
+        }
     }
     if let Some(model) = intent
         .model

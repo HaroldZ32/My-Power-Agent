@@ -173,6 +173,17 @@ fn advance_edit(d: &mut Value, turn: Turn) -> Result<()> {
                     d["binding"] = json!([choice]);
                     d["intent"]["name"] = Value::Null;
                     d["intent"]["all_members"] = json!(false);
+                } else if choice["discovered"] == true {
+                    let runtime = &choice["runtime"];
+                    d["intent"]["harness"] = runtime["harness"].clone();
+                    d["intent"]["model"] = runtime["model"].clone();
+                    d["intent"]["source"] = Value::Null;
+                    d["pinned_source"] = runtime["source_ref"].clone();
+                    d["frozen"] = if runtime["source_ref"].is_object() {
+                        Value::Null
+                    } else {
+                        runtime.clone()
+                    };
                 } else if choice["login"] == true {
                     d["pinned_source"] = choice["runtime"]["source_ref"].clone();
                     d["frozen"] = Value::Null;
@@ -208,6 +219,7 @@ fn invalidate(d: &mut Value) {
         "may_start",
         "changes",
         "evidence",
+        "available_levels",
         "basis",
         "_discover",
         "_profile",

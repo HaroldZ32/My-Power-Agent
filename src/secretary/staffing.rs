@@ -88,10 +88,27 @@ impl ControlPlaneHandle {
             .and_then(Result::ok)
             .unwrap_or_default();
             let row = discovery_row(&response, query);
+            // Return only native choices on the login that actually answered.
+            // In particular do not substitute the first saved profile when a
+            // requested model does not exist on this account.
+            let alternatives = if row.is_null() {
+                response["models"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|v| {
+                        v["harness"] == query["harness"] && v["source_ref"] == query["source_ref"]
+                    })
+                    .filter_map(|v| v["selection"].as_str())
+                    .take(32)
+                    .collect::<Vec<_>>()
+            } else {
+                Vec::new()
+            };
             request["probes"]
                 .as_array_mut()
                 .unwrap()
-                .push(json!({"query":query,"row":row}));
+                .push(json!({"query":query,"row":row,"alternatives":alternatives}));
         }
     }
 
