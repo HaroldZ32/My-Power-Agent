@@ -133,6 +133,30 @@ fn independent_named_groups_check_reviews_and_hold_no_project_authority() {
         s.execute("2", &request).unwrap_err().code(),
         "only_leader_can_delegate"
     );
+    // Even as the contact of the assigned group, agent 2 cannot accept
+    // work delegated by the project leader to agent 3.
+    let child = s.execute("1", &request).unwrap().0["id"].clone();
+    apply(
+        &mut s,
+        &project,
+        json!({"kind":"assign","group_id":one["group_id"],"order_id":child}),
+    );
+    let op = |action: &str, version: u64| {
+        json!({"op":"project_plan","action":"work","request":{
+        "action":action,"version":version,"id":child,"request_id":action,"note":"ok","evidence":"checked"}})
+    };
+    s.execute("3", &op("start", 2)).unwrap();
+    s.execute("3", &op("submit", 3)).unwrap();
+    assert!(s.execute("2", &op("accept", 4)).is_err());
+    assert_eq!(
+        detail(&mut s, &project, &one["group_id"])["orders"][0]["state"],
+        "SUBMITTED"
+    );
+    s.execute("1", &op("accept", 4)).unwrap();
+    assert_eq!(
+        detail(&mut s, &project, &one["group_id"])["orders"][0]["state"],
+        "ACCEPTED"
+    );
     let mut invalid = project.clone();
     invalid["action"] = json!("groups.list");
     invalid["instance"] = json!("other");
@@ -224,7 +248,8 @@ fn roster_or_order_changes_expire_the_review_and_rollback_does_not_issue_a_recei
     let f = Fixture::new();
     let mut s = f.open();
     let p = scope(&mut s, "demo");
-    let plan = json!({"kind":"create","name":"Build","members":[member(&groups(&mut s,&p),"2")],"contact":"2"});
+    let original = member(&groups(&mut s, &p), "2");
+    let plan = json!({"kind":"create","name":"Build","members":[original],"contact":"2"});
     let stale = preview(&mut s, &p, plan.clone());
     write(&mut s, "demo", goal());
     denied(&mut s, stale);
@@ -247,6 +272,50 @@ fn roster_or_order_changes_expire_the_review_and_rollback_does_not_issue_a_recei
     let ended = detail(&mut f.open(), &p, &id);
     assert_eq!(ended["members"], json!([]));
     assert!(ended["group"]["contact"].is_null());
+    s.execute_control(ControlCommand::KillAgent {
+        id: "2".into(),
+        confirm_id: "2".into(),
+    })
+    .unwrap();
+    s.execute_control(ControlCommand::SpawnAgent {
+        id: "2".into(),
+        name: "Agent 2".into(),
+        token_hash: sha256_hex("replacement-2"),
+        credentials_path: "/unused".into(),
+    })
+    .unwrap();
+    s.execute_control(ControlCommand::HireAgent {
+        agent_id: "2".into(),
+        project_name: "demo".into(),
+        harness: "codex".into(),
+        is_leader: false,
+        role: String::new(),
+        model: None,
+        sub_model: None,
+        workspace_path: "/unused".into(),
+        branch_name: "replacement".into(),
+    })
+    .unwrap();
+    let list = groups(&mut s, &p);
+    let replacement = member(&list, "2");
+    assert_ne!(original["identity"], replacement["identity"]);
+    assert_eq!(detail(&mut s, &p, &id)["members"], json!([]));
+    let mut stale = p.clone();
+    stale["action"] = json!("groups.preview");
+    stale["version"] = list["version"].clone();
+    stale["plan"] = json!({"kind":"members","group_id":id,"members":[original]});
+    denied(&mut s, stale);
+    apply(
+        &mut s,
+        &p,
+        json!({"kind":"members","group_id":id,"members":[replacement]}),
+    );
+    let current = detail(&mut s, &p, &id);
+    assert_eq!(current["members"][0]["identity"], replacement["identity"]);
+    assert_eq!(
+        current["membership_history"][0]["identity"],
+        original["identity"]
+    );
 }
 
 #[test]
