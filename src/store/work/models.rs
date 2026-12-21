@@ -324,7 +324,7 @@ fn list(db: &Connection, version: i64) -> Result<Value> {
     let mut st=db.prepare("SELECT scope,role,harness,profile_id,revision FROM model_defaults ORDER BY scope,role,harness")?;
     let defaults=st.query_map([],|r|Ok(json!({"instance":r.get::<_,String>(0)?,"role":r.get::<_,String>(1)?,"harness":r.get::<_,String>(2)?,"profile_id":r.get::<_,String>(3)?,"revision":r.get::<_,i64>(4)?})))?.collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(
-        json!({"capabilities":["models.v1","models.discover.v1","models.effort.v1","runtime.effort.v1","runtime.batch.v1","model.sources.v1","resident.models.v1","service.models.v1"],"version":version,"profiles":profiles,"defaults":defaults}),
+        json!({"capabilities":["models.v1","models.discover.v1","models.effort.v1","runtime.effort.v1","runtime.batch.v1","model.sources.v1","resident.models.v1","service.models.v1","models.appointment.v1"],"version":version,"profiles":profiles,"defaults":defaults}),
     )
 }
 
@@ -421,6 +421,7 @@ fn revise(db: &Connection, r: &Value) -> Result<Value> {
                 "model",
                 "effort",
                 "source_ref",
+                "expected_appointment",
             ],
         )?;
         if harness(r)? != profile.harness {
@@ -525,6 +526,12 @@ impl Store {
         }
         if r["version"] != current {
             return conflict("stale_catalog_version");
+        }
+        if r.get("expected_appointment").is_some() {
+            if action != "create" {
+                return invalid("invalid_model_setting");
+            }
+            workspace::check_appointment(&tx, r, None)?;
         }
         let mut reply = match action {
             "default.set" => set_default(&tx, &scope, r)?,

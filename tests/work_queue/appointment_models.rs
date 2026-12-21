@@ -59,6 +59,10 @@ fn reject(s: &mut Store, cmd: W, code: &str) {
 fn stale_resident_panel_cannot_preview_or_save_for_a_reused_number() {
     let f = Fixture::new();
     let mut s = f.open();
+    assert!(models(&mut s, json!({"action":"list"}))["capabilities"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("models.appointment.v1")));
     let old = appointment(&mut s, "2", "demo");
     s.execute_control(ControlCommand::UpdateAgentRuntime {
         id: "2".into(),
@@ -236,4 +240,15 @@ fn personal_runtime_review_binds_one_current_assignment_and_project() {
     let here = user(&mut s, "a", json!({"action":"list"}));
     assert_eq!(here["seats"]["2"]["model"], "local/blue");
     assert!(here["seats"]["1"]["model"].is_null());
+    let current = appointment(&mut s, "2", "a");
+    let mut forget = json!({"action":"runtime.forget","harness":"codex","agent":"1",
+        "request_id":"forget","expected_instance":current["instance"],"version":current["version"],
+        "expected_appointment":current});
+    reject(
+        &mut s,
+        command(forget.clone()),
+        "appointment_changed_refresh_people",
+    );
+    forget["agent"] = json!("2");
+    assert_eq!(internal(&mut s, command(forget))["agent"], "2");
 }

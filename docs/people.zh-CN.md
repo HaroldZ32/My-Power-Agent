@@ -32,3 +32,7 @@ mpa_project secretary '{"action":"people.workspace","agent_id":"17","identity":"
 `people.workspace` 返回 `person`、`counts`、`current`、`appointments`、`reports` 和当前页 `items`。可用 `section=summary|orders|runs|appointments|configuration`，在工单和执行记录中按 `state`、`q`、`from_ms`、`until_ms` 缩小范围。工单按最近一次已知更新时间筛选，执行记录按开始时间筛选。时间以 Unix 毫秒表示，两端均包含。每页默认 24 条，最多 50 条。翻页把上次返回的 `next_cursor` 放进相同请求的 `cursor`，更换对象或筛选条件时移除游标。
 
 配置入口传递 `view=appointment`，并复制所选任职的 `project`、`instance`、`mode`、`role`、`agent_id`、`person_id`、`identity`、`appointment` 和 `version`。服务角色的 `agent_id` 是 `secretary` 或 `manager`，`person_id` 仍为人员编号。返回人员页时按稳定任职键恢复选择。任职、身份或修订变化后应刷新重选。
+
+从人员页编辑前，向本机 `POST /api/v1/models` 发送 `{"action":"list"}`，检查 `capabilities` 中是否有 `models.appointment.v1`。旧服务可继续查看人员，按人修改前需升级。管理共享实例、职责默认值或其他席位，请从「配置」进入。
+
+按人编辑时，将上面九个任职字段组成 `expected_appointment` 对象，随预览、确认、清除偏好及新建模型实例的请求发送。每次只选一个席位。服务在写入事务中复核人员身份、工程实例、任职与版本。总经理换届或任期到期也会使旧预览失效。若先保存了新模型实例，常驻任职的 `version` 随目录版本加一，再用新版本预览席位变更。重复确认时使用原请求编号和相同参数获取回执。

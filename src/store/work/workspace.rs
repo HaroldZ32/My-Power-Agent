@@ -3,7 +3,9 @@
 use super::*;
 use std::cmp::Reverse;
 mod appointments;
+mod edit;
 mod history;
+pub(super) use edit::check_appointment;
 pub(super) use history::Assignment;
 
 #[derive(Deserialize)]
