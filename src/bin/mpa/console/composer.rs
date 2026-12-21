@@ -10,7 +10,6 @@ pub(super) struct Composer {
     pub browsing: bool,
     pub live: String,
     pub menu: Option<Search>,
-    pub position: (usize, u16),
     pub locating: bool,
     pub disconnected: bool,
     pub pending_proposal: Option<Value>,
@@ -117,7 +116,7 @@ impl App {
         if next == previous {
             return;
         }
-        self.composer.position = (0, 0);
+        self.nav.reset_conversation();
         self.composer.pending_proposal = None;
         let mut current = self.composer.saved.remove(&next).unwrap_or_default();
         let mut leaving = std::mem::take(&mut self.composer.draft);
@@ -179,7 +178,19 @@ impl App {
                 };
                 add(alias, Op::Talk(Action::Jump(*section)));
             }
-            if self.meeting_center_available() {
+            if self.capability("work.overview.v1") {
+                add("work", Op::Work);
+                add("people", Op::People);
+                for (name, section) in [
+                    ("tasks", Section::Orders),
+                    ("team", Section::Team),
+                    ("meeting", Section::Meetings),
+                ] {
+                    if !self.room.sections.iter().any(|(s, _)| *s == section) {
+                        add(name, Op::Talk(Action::Jump(section)));
+                    }
+                }
+            } else if self.meeting_center_available() {
                 add("meeting", Op::Talk(Action::Jump(Section::Meetings)));
             }
             add("project", Op::Talk(Action::Projects));
@@ -216,6 +227,7 @@ impl App {
                 }
             }
             add("model", Op::Models);
+            add("theme", Op::Theme);
             options.push((
                 format!("/settings  {}", tr("Settings", "配置")),
                 Choice::Settings,
@@ -297,6 +309,25 @@ impl App {
             {
                 draft.editor.multiline("\n")
             }
+            Char('?') if !ctrl && draft.editor.text.is_empty() => self.page_help(),
+            Char('g') if ctrl => {
+                let goals = items(&self.data["progress"]["cards"])
+                    .iter()
+                    .filter(|v| v["parent"].is_null())
+                    .map(|v| {
+                        format!(
+                            "{}\n{}",
+                            text(&v["outcome"]),
+                            conversation::cards::progress(v)
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                self.dialog = Some(Dialog::Notice(if goals.is_empty() {
+                    tr("No goals. /task to start.", "暂无目标，使用 /task 开始。").into()
+                } else {
+                    goals.join("\n\n")
+                }));
+            }
             Char('y') if ctrl => return self.review_proposal(),
             Char('k') if ctrl => self.search(false),
             Char('p') if ctrl => self.choose_project(),
@@ -371,6 +402,9 @@ impl App {
     }
 
     pub(super) fn paste(&mut self, value: &str) {
+        if self.appearance.showing() {
+            return;
+        }
         if let Some(panel) = &mut self.grant {
             panel.paste(value);
             return;
@@ -390,6 +424,10 @@ impl App {
         } else {
             let editing = self.editing();
             match &mut self.dialog {
+                Some(Dialog::Pick(_, index)) => {
+                    self.nav.picker.insert(value);
+                    *index = 0;
+                }
                 Some(Dialog::Write(_, editor)) => editor.insert(value),
                 Some(Dialog::Targets(form)) => form.paste(value),
                 Some(Dialog::Meeting(form)) => form.paste(value),
@@ -463,36 +501,40 @@ mod tests {
 
     #[test]
     fn menus_paint_both_colors_after_clear_including_empty_results() {
+        use agent_channel::theme::Theme;
         use ratatui::{
             backend::TestBackend,
             style::{Color, Modifier},
         };
-        for sign in ['/', '@'] {
-            let mut app = app();
-            press(&mut app, Char(sign));
-            for empty in [false, true] {
-                if empty {
-                    app.paste("nonexistent");
-                }
-                let mut term = Terminal::new(TestBackend::new(32, 12)).unwrap();
-                let frame = term.draw(|f| app.draw(f)).unwrap();
-                let mut focus = false;
-                let mut plain = false;
-                for y in 4..10 {
-                    for x in 1..31 {
-                        let cell = &frame.buffer[(x, y)];
-                        if cell.symbol().trim().is_empty() {
-                            continue;
-                        }
-                        assert_ne!(cell.fg, Color::Reset, "missing fg for {sign} at {x},{y}");
-                        assert_ne!(cell.bg, Color::Reset, "missing bg for {sign} at {x},{y}");
-                        assert_ne!(cell.fg, cell.bg);
-                        focus |= cell.symbol() == "›" && cell.modifier.contains(Modifier::BOLD);
-                        plain |= !cell.modifier.contains(Modifier::BOLD);
+        for theme in [Theme::Dark, Theme::Light, Theme::High] {
+            for sign in ['/', '@'] {
+                let mut app = app();
+                app.appearance.saved = theme;
+                press(&mut app, Char(sign));
+                for empty in [false, true] {
+                    if empty {
+                        app.paste("nonexistent");
                     }
+                    let mut term = Terminal::new(TestBackend::new(32, 12)).unwrap();
+                    let frame = term.draw(|f| app.draw(f)).unwrap();
+                    let mut focus = false;
+                    let mut plain = false;
+                    for y in 4..10 {
+                        for x in 1..31 {
+                            let cell = &frame.buffer[(x, y)];
+                            if cell.symbol().trim().is_empty() {
+                                continue;
+                            }
+                            assert_ne!(cell.fg, Color::Reset, "missing fg for {sign} at {x},{y}");
+                            assert_ne!(cell.bg, Color::Reset, "missing bg for {sign} at {x},{y}");
+                            assert_ne!(cell.fg, cell.bg);
+                            focus |= cell.symbol() == "›" && cell.modifier.contains(Modifier::BOLD);
+                            plain |= !cell.modifier.contains(Modifier::BOLD);
+                        }
+                    }
+                    assert!(plain);
+                    assert_eq!(focus, !empty);
                 }
-                assert!(plain);
-                assert_eq!(focus, !empty);
             }
         }
     }
@@ -617,5 +659,44 @@ mod tests {
         app.scope_changed("y", "selected");
         assert_eq!(app.composer.draft.editor.text, "design the new flow");
         assert!(app.dialog.is_none());
+    }
+}
+
+#[cfg(test)]
+mod navigation_tests {
+    use super::*;
+    use ratatui::{backend::TestBackend, Terminal};
+
+    #[test]
+    fn overview_navigation_preserves_multiline_input_and_question_marks() {
+        let mut app = App {
+            tab: Tab::Conversation,
+            ..Default::default()
+        };
+        app.reset();
+        for (w, h) in [(32, 12), (80, 24), (144, 40)] {
+            let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+            let frame = term.draw(|f| app.draw(f)).unwrap();
+            let screen = frame
+                .buffer
+                .content
+                .iter()
+                .map(|c| c.symbol())
+                .collect::<String>();
+            assert!(
+                screen.contains("Work") && screen.contains("People"),
+                "{screen}"
+            );
+        }
+        app.key(KeyEvent::from(KeyCode::Char('?')));
+        assert!(app.dialog.is_some());
+        app.key(KeyEvent::from(KeyCode::Esc));
+        app.paste("进度\nteam");
+        app.key(KeyEvent::from(KeyCode::Char('?')));
+        for _ in 0..4 {
+            app.key(KeyEvent::from(KeyCode::Tab));
+        }
+        assert!(app.editing());
+        assert_eq!(app.composer.draft.editor.text, "进度\nteam?");
     }
 }

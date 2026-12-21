@@ -1,0 +1,273 @@
+//! Read-only local projections. Every link is resolved against the original
+//! project instance. This module has no write, model, or notification path.
+use super::*;
+mod records;
+mod stages;
+use stages::{People, Progress};
+
+const LIMIT: usize = 32;
+const MAX_LIMIT: usize = 64;
+
+struct Page<'a> {
+    req: &'a Value,
+    after: &'a str,
+    context: String,
+    limit: usize,
+    needle: String,
+    last: String,
+    items: Vec<Value>,
+    more: bool,
+}
+
+impl<'a> Page<'a> {
+    fn new(req: &'a Value) -> Result<Self> {
+        let view = field(req, "view")?;
+        let allowed: &[&str] = match view {
+            "projects" => &["query", "filter"],
+            "project" | "decisions" => &[],
+            "team" => &["query", "goal"],
+            "orders" => &["query", "filter", "goal", "parent", "owner", "identity"],
+            "order" => &["order_id"],
+            "runs" => &["order_id", "run_id"],
+            "meetings" | "deliveries" => &["order_id"],
+            "history" => &[],
+            _ => return invalid("unknown_work_view"),
+        };
+        for (k, v) in req.as_object().unwrap() {
+            match k.as_str() {
+                "action" | "view" | "limit" | "cursor" => (),
+                "project" | "instance" if view != "projects" => {
+                    field(req, k)?;
+                }
+                k if allowed.contains(&k)
+                    && v.as_str()
+                        .is_some_and(|s| !s.contains(char::is_control) && s.len() <= 256) => {}
+                _ => return invalid("invalid_work_query"),
+            }
+        }
+        if view == "order" || view == "runs" {
+            field(req, "order_id")?;
+        }
+        if req.get("owner").is_some() != req.get("identity").is_some() {
+            return invalid("work_identity_required");
+        }
+        if let Some(filter) = req["filter"].as_str() {
+            let valid = match filter {
+                "all" | "attention" | "decisions" => true,
+                "goals" | "included" | "blocked" | "queued" | "starting" | "running"
+                | "finishing" | "waiting" | "failed" | "draft" | "accepted" | "cancelled"
+                | "unverified" | "user_review" | "leader_review" | "active" | "open" => {
+                    view == "orders"
+                }
+                _ => false,
+            };
+            if !valid {
+                return invalid("invalid_work_filter");
+            }
+        }
+        let limit = match req.get("limit") {
+            Some(n) => integer(Some(n), 1, MAX_LIMIT as i64, "invalid_work_limit")? as usize,
+            None => LIMIT,
+        };
+        let mut scope = req.clone();
+        scope.as_object_mut().unwrap().remove("cursor");
+        let context = sha256_hex(&scope.to_string());
+        let after = if let Some(cursor) = req.get("cursor") {
+            if cursor["context"] != context || cursor.as_object().is_none_or(|m| m.len() != 2) {
+                return conflict("work_cursor_expired");
+            }
+            field(cursor, "after")?
+        } else {
+            ""
+        };
+        Ok(Self {
+            req,
+            after,
+            context,
+            limit,
+            needle: req["query"].as_str().unwrap_or_default().to_lowercase(),
+            last: String::new(),
+            items: Vec::with_capacity(limit),
+            more: false,
+        })
+    }
+
+    fn matches(&self, text: &str) -> bool {
+        self.needle.is_empty() || text.to_lowercase().contains(&self.needle)
+    }
+
+    // Callers enumerate immutable keys in ascending order, independent of
+    // queue priority. A new item before the boundary cannot shift the page.
+    fn push(&mut self, key: &str, row: impl FnOnce() -> Value) -> bool {
+        if key <= self.after {
+            return true;
+        }
+        if self.items.len() == self.limit {
+            self.more = true;
+            return false;
+        }
+        self.last = key.into();
+        self.items.push(row());
+        true
+    }
+
+    fn finish(self, mut response: Value) -> Value {
+        response["view"] = self.req["view"].clone();
+        response["observed_ms"] = json!(now_ms());
+        response["items"] = Value::Array(self.items);
+        if self.more {
+            response["cursor"] = json!({"after":self.last,"context":self.context});
+        }
+        response
+    }
+}
+
+fn people(db: &Connection) -> Result<People> {
+    let mut stmt = db.prepare("SELECT agent,display_name,identity FROM person_profiles")?;
+    let people = stmt
+        .query_map([], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?))))?
+        .collect::<rusqlite::Result<People>>()?;
+    Ok(people)
+}
+
+pub(super) fn read(db: &Connection, req: &Value) -> Result<Value> {
+    let mut page = Page::new(req)?;
+    let view = field(req, "view")?;
+    if view == "projects" {
+        projects(db, &mut page)?;
+        return Ok(page.finish(json!({"scope":"local"})));
+    }
+    let name = field(req, "project")?;
+    let uid = field(req, "instance")?;
+    let p = Store::query_project(db, name)?
+        .ok_or_else(|| Error::NotFound("project_not_found".into()))?;
+    if !matches!(p.status.as_str(), "active" | "paused") || knowledge::uid(db, name)? != uid {
+        return conflict("stale_project_instance");
+    }
+    let board = Board::load(db, &p)?;
+    let mut response =
+        json!({"scope":"project","project":name,"instance":uid,"version":board.version});
+    if let Some(id) = req["order_id"].as_str() {
+        board.index(id)?;
+    }
+    if matches!(view, "runs" | "meetings" | "deliveries" | "history") {
+        records::list(db, &mut page, name, uid)?;
+        return Ok(page.finish(response));
+    }
+    let profiles = people(db)?;
+    let activity = Activity::load(db, name, &board)?;
+    let project = stages::Project {
+        board: &board,
+        activity: &activity,
+        profiles: &profiles,
+        status: &p.status,
+        updated: p.updated_ms,
+    };
+    match view {
+        "project" => {
+            let (pending, latest) = records::statistics(db, name, uid)?;
+            response = project.summary(name, uid, pending, latest);
+        }
+        "order" => {
+            let order = &board.orders[board.index(field(req, "order_id")?)?];
+            let progress = Progress::new(&board);
+            let mut card = project.card(order, &progress, true);
+            card["acceptance"] = json!(order.acceptance);
+            card["scope"] = json!(order.scope);
+            card["note"] = json!(order.note);
+            card["evidence"] = json!(order.result);
+            card["commit"] = json!(order.commit);
+            card["dependencies"] = json!(order.depends_on);
+            card["meetings"] = json!(order.meeting_waits);
+            card["staffing"] = json!(order.staffing_waits);
+            card["artifact_id"] = json!(order.artifact_id);
+            if let Some(integration) = &order.integration {
+                card["revision"] = integration["promoted_revision"].clone();
+            }
+            response["order"] = card;
+        }
+        "team" => project.team(&mut page)?,
+        "orders" | "decisions" => {
+            if view == "decisions" {
+                records::decisions(db, &mut page, uid)?;
+            }
+            if !page.more {
+                project.orders(&mut page)?;
+            }
+        }
+        _ => return invalid("unknown_work_view"),
+    }
+    Ok(page.finish(response))
+}
+
+// Never ask the director for every inbox. Read the resident seats, profiles
+// and live runs once, then decode only one matching board at a time.
+fn projects(db: &Connection, page: &mut Page<'_>) -> Result<()> {
+    let profiles = people(db)?;
+    let mut residents = BTreeMap::<String, BTreeMap<String, Seat>>::new();
+    let mut seats = db.prepare(
+        "SELECT project_name,agent_id,harness FROM project_members WHERE project_name>?",
+    )?;
+    let mut rows = seats.query([page.after])?;
+    while let Some(row) = rows.next()? {
+        residents
+            .entry(row.get(0)?)
+            .or_default()
+            .insert(row.get(1)?, Seat::native(&row.get::<_, String>(2)?, None));
+    }
+    let mut activity = Activity::all_runs(db)?;
+    let mut evidence = availability::Evidence::load(db, None)?;
+    let mut stmt = db.prepare(records::PROJECTS)?;
+    let mut rows = stmt.query([page.after])?;
+    while let Some(row) = rows.next()? {
+        let name: String = row.get(0)?;
+        if !page.matches(&name) {
+            continue;
+        }
+        let uid: String = row.get(1)?;
+        let status: String = row.get(2)?;
+        let updated: i64 = row.get(3)?;
+        let mut board: Board = row
+            .get::<_, Option<String>>(4)?
+            .map(decode)
+            .transpose()?
+            .unwrap_or_default();
+        let head: Option<String> = row.get(5)?;
+        if !board.enabled {
+            board.leader = row.get(6)?;
+            board.seats = residents.remove(&name).unwrap_or_default();
+        } else {
+            for (agent, seat) in &board.seats {
+                if let Some(error) = evidence.error(seat, head.is_some()) {
+                    board.runtime_errors.insert(agent.clone(), error.into());
+                }
+            }
+        }
+        if !board.orders.is_empty() {
+            board.hydrate_orders(db, &name, head.as_deref())?;
+        }
+        activity.scope = name.clone();
+        activity.execution = if board.automatic || row.get::<_, bool>(7)? {
+            grants::Gate::load(db, &name, &board)?
+        } else {
+            grants::Gate::Off
+        };
+        let project = stages::Project {
+            board: &board,
+            activity: &activity,
+            profiles: &profiles,
+            status: &status,
+            updated,
+        };
+        let summary = project.summary(&name, &uid, row.get::<_, u32>(8)? as usize, row.get(9)?);
+        match page.req["filter"].as_str() {
+            Some("decisions") if summary["decisions"] == 0 => continue,
+            Some("attention") if summary["attention"] == 0 => continue,
+            _ => (),
+        }
+        if !page.push(&name, || summary) {
+            break;
+        }
+    }
+    Ok(())
+}

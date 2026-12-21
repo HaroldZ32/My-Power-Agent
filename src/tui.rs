@@ -2775,6 +2775,7 @@ pub async fn run_connected_tui_in(
     zh: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let mut app = App::init(client).await.map_err(io::Error::other)?;
+    let theme = crate::theme::Theme::load();
     app.zh = zh;
 
     enable_raw_mode()?;
@@ -2786,7 +2787,10 @@ pub async fn run_connected_tui_in(
     let run_result: Result<(), io::Error> = async {
         loop {
             app.probes.poll();
-            terminal.draw(|frame| app.draw(frame))?;
+            terminal.draw(|frame| {
+                app.draw(frame);
+                theme.paint(frame.buffer_mut());
+            })?;
             if app.should_quit {
                 break;
             }

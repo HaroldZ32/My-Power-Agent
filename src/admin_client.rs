@@ -1015,6 +1015,11 @@ impl AdminClient {
             .await
     }
 
+    pub async fn subscribe_work_updates(&self) -> Result<ProjectEventStream, String> {
+        self.event_stream("/api/v1/secretary/work/events".into())
+            .await
+    }
+
     pub async fn subscribe_meeting_updates(
         &self,
         project: &str,

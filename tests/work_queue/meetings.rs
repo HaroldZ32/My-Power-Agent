@@ -1151,3 +1151,30 @@ fn goal_grants_apply_to_only_opted_in_meetings_and_share_the_call_limit() {
     assert_eq!(get(&mut s, &related)["calls"], 1);
     assert_eq!(board(&mut s)["automatic"], false);
 }
+
+#[test]
+fn overview_links_meeting_holds_to_a_single_user_decision() {
+    let (_f, mut s, spec) = setup(2);
+    let m = open(&mut s, &spec);
+    let order = overview::overview(
+        &mut s,
+        json!({"view":"order","project":"a","instance":spec["expected_instance"],"order_id":spec["goal"]}),
+    );
+    assert_eq!(order["order"]["next"], "meeting");
+    let meetings = overview::overview(
+        &mut s,
+        json!({"view":"meetings","project":"a","instance":spec["expected_instance"],"order_id":spec["goal"]}),
+    );
+    assert_eq!(meetings["items"][0]["id"], m["meeting_id"]);
+    collect_round(&mut s, 2);
+    let job = step(&mut s, "review");
+    let result = complete(&mut s, &job, conclusion(&job));
+    assert_eq!(result["phase"], "WAITING_USER");
+    let decisions = overview::overview(
+        &mut s,
+        json!({"view":"decisions","project":"a","instance":spec["expected_instance"]}),
+    );
+    assert_eq!(decisions["items"].as_array().unwrap().len(), 1);
+    assert_eq!(decisions["items"][0]["id"], m["meeting_id"]);
+    assert_eq!(get(&mut s, &m)["phase"], "WAITING_USER");
+}
