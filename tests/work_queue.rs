@@ -1109,5 +1109,8 @@ mod staffing;
 #[path = "work_queue/workspace.rs"]
 mod workspace;
 
+#[path = "work_queue/groups.rs"]
+mod groups;
+
 #[path = "work_queue/overview.rs"]
 mod overview;

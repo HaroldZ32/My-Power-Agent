@@ -2,6 +2,7 @@
 //! into a model editor passes an exact assignment, never a project name alone.
 use super::*;
 mod filters;
+mod groups;
 mod rows;
 use filters::Chooser;
 
@@ -23,6 +24,7 @@ pub(super) struct Panel {
     data: Value,
     editor: Option<Editor>,
     chooser: Option<Chooser>,
+    groups: Option<groups::Groups>,
 }
 impl Default for Panel {
     fn default() -> Self {
@@ -31,6 +33,7 @@ impl Default for Panel {
             data: Value::Null,
             editor: None,
             chooser: None,
+            groups: None,
         }
     }
 }
@@ -63,6 +66,20 @@ fn order_link(o: &Value) -> Option<(Op, String)> {
 }
 
 impl Panel {
+    fn instance(&self) -> &Value {
+        self.groups
+            .as_ref()
+            .map_or(&self.query["instance"], groups::Groups::instance)
+    }
+
+    pub(super) fn includes(&self, instance: &Value) -> bool {
+        instance.is_string()
+            && (self.instance() == instance
+                || items(&self.data["projects"])
+                    .iter()
+                    .any(|p| p["instance"] == *instance))
+    }
+
     fn section(&self) -> &str {
         if self.query["action"] == "people.list" {
             "directory"
@@ -141,10 +158,21 @@ impl App {
     }
 
     pub(super) fn people_editing(&self) -> bool {
-        self.people.editor.is_some() || self.people.chooser.is_some()
+        self.people.editor.is_some()
+            || self.people.chooser.is_some()
+            || self
+                .people
+                .groups
+                .as_ref()
+                .is_some_and(groups::Groups::editing)
     }
 
     pub(super) fn people_paste(&mut self, value: &str) {
+        if let Some(groups) = &mut self.people.groups {
+            groups.paste(value);
+            self.reset();
+            return;
+        }
         if let Some(editor) = &mut self.people.editor {
             editor.insert(value);
             self.reset();
@@ -153,6 +181,9 @@ impl App {
 
     pub(super) fn people_key(&mut self, key: KeyEvent) -> Option<(Op, String)> {
         use KeyCode::*;
+        if self.people.groups.is_some() {
+            return self.group_key(key);
+        }
         if let Some(mut editor) = self.people.editor.take() {
             match key.code {
                 Esc => self.back_page(),
@@ -221,14 +252,19 @@ impl App {
             Char('?') => {
                 let help = if directory {
                     tr(
-                        "Enter Open person · / Name or #ID\nP Project · F Role · B Workload",
-                        "Enter 打开个人页 · / 姓名或编号\nP 工程 · F 职位 · B 负载",
+                        "Enter Open person · / Name or #ID\nP Project · F Role · B Workload · G Project groups",
+                        "Enter 打开个人页 · / 姓名或编号\nP 工程 · F 职位 · B 负载 · G 工程小组",
                     )
                 } else {
-                    tr("← → Sections · 1 Overview · 2 Orders · 3 Runs · 4 Appointments · 5 Configuration\nP Project · A Ask in a project · D Directory\nOrders and Runs · / Search · F State · T Time\nEnter opens an order or the selected appointment. Model edits require a preview.",
-                        "← → 切换分区 · 1 工作概况 · 2 工单 · 3 执行记录 · 4 任职 · 5 配置\nP 工程 · A 在项目中询问秘书 · D 人员目录\n工单与执行记录 · / 搜索 · F 状态 · T 时间\nEnter 打开工单或选中任职。模型变更需另行核对。")
+                    tr("← → Sections · 1 Overview · 2 Orders · 3 Runs · 4 Appointments · 5 Configuration\nP Project · G Groups · D Directory\nOrders and Runs · / Search · F State · T Time\nEnter opens an order or the selected appointment. Model edits require a preview.",
+                        "← → 切换分区 · 1 工作概况 · 2 工单 · 3 执行记录 · 4 任职 · 5 配置\nP 工程 · G 小组 · D 人员目录\n工单与执行记录 · / 搜索 · F 状态 · T 时间\nEnter 打开工单或选中任职。模型变更需另行核对。")
                 };
-                self.dialog=Some(Dialog::Notice(format!("{help}\n{}",tr("X Clear filters · R Refresh · L 中文\nPgUp/PgDn Details · Esc Back · Tab Pages\nAdd someone in Conversation with /staff.","X 清除筛选 · R 刷新 · L English\nPgUp/PgDn 详情 · Esc 返回 · Tab 切页\n增员请到秘书对话输入 /staff。"))));
+                let ask = if !directory && self.capability("work.links.v1") {
+                    tr("\nA Ask in a project", "\nA 在工程中询问秘书")
+                } else {
+                    ""
+                };
+                self.dialog=Some(Dialog::Notice(format!("{help}{ask}\n{}",tr("X Clear filters · R Refresh · L 中文\nPgUp/PgDn Details · Esc Back · Tab Pages\nAdd someone in Conversation with /staff.","X 清除筛选 · R 刷新 · L English\nPgUp/PgDn 详情 · Esc 返回 · Tab 切页\n增员请到秘书对话输入 /staff。"))));
             }
             Char('x' | 'X') => {
                 let mut q = self.people.query.clone();
@@ -236,7 +272,8 @@ impl App {
                 return request(q, false);
             }
             Char('d' | 'D') if !directory => return request(Panel::default().query, true),
-            Char('a' | 'A') if !directory => {
+            Char('g' | 'G') => return self.open_groups(),
+            Char('a' | 'A') if !directory && self.capability("work.links.v1") => {
                 let q = &self.people.query;
                 if q["instance"].is_string() {
                     return Some((
@@ -273,13 +310,73 @@ impl App {
     }
 
     pub(super) async fn people_action(&mut self, client: &AdminClient, value: &str) -> Result<()> {
+        let current = value.is_empty()
+            || self
+                .people
+                .groups
+                .as_ref()
+                .is_some_and(groups::Groups::has_pending);
+        let Err(error) = self.load_people(client, value).await else {
+            return Ok(());
+        };
+        let removed =
+            error.contains("stale_project_instance") || error.contains("project_not_found");
+        let expired = removed
+            || [
+                "agent_not_found",
+                "stale_person_identity",
+                "person_not_in_project",
+                "group_not_found",
+                "unknown_work_order",
+            ]
+            .iter()
+            .any(|key| error.contains(key));
+        if !expired {
+            return Err(error);
+        }
+        if current {
+            if removed {
+                self.nav.drop_project(self.people.instance());
+            }
+            self.people = Panel::default();
+            self.back_page();
+            self.notice = tr(
+                "Object changed · back to a safe page · R refresh",
+                "对象已变化，已返回上一层。按 R 刷新",
+            )
+            .into();
+            return Ok(());
+        }
+        Err(tr(
+            "The original person, project or group is unavailable. Refresh and reopen.",
+            "原人员、工程或小组已失效，请刷新后重新打开。",
+        )
+        .into())
+    }
+
+    async fn load_people(&mut self, client: &AdminClient, value: &str) -> Result<()> {
+        if value.is_empty() && self.people.groups.is_some() {
+            return self.group_refresh(client).await;
+        }
         let mut push = false;
         let query = if value.is_empty() {
             self.people.query.clone()
         } else {
             let route: Value = serde_json::from_str(value).map_err(|_| "invalid_people_link")?;
             match route["view"].as_str() {
-                Some("person") => {
+                Some("groups" | "group_operation") => {
+                    return self.group_action(client, &route).await
+                }
+                Some("person")
+                    if route.as_object().is_some_and(|o| {
+                        o.keys().all(|k| {
+                            matches!(
+                                k.as_str(),
+                                "view" | "project" | "instance" | "agent_id" | "identity"
+                            )
+                        })
+                    }) =>
+                {
                     json!({"action":"people.workspace","project":route["project"],"instance":route["instance"],"agent_id":route["agent_id"],"identity":route["identity"]})
                 }
                 None if matches!(
@@ -347,6 +444,9 @@ impl App {
 
     pub(super) fn people_heading(&self) -> String {
         let panel = &self.people;
+        if let Some(groups) = &panel.groups {
+            return groups.heading();
+        }
         if panel.editor.is_some() {
             return tr("Search", "搜索").into();
         }
@@ -371,7 +471,10 @@ impl App {
         parts.join(" · ")
     }
 
-    pub(super) fn people_hints(&self) -> String {
+    pub(super) fn people_hints(&self, width: u16) -> String {
+        if let Some(groups) = &self.people.groups {
+            return groups.hints(self.capability("work.links.v1"), width);
+        }
         if self.people_editing() {
             return tr("Enter Select  Esc Cancel", "Enter 选择  Esc 取消").into();
         }

@@ -143,7 +143,7 @@ def migrate(lab, old):
         error = lab.invoke("agent-channel", "storage-migrate", fail=True, timeout=20)
         assert b"memory storage error: database is locked" in error, error[:160]
         locked.rollback()
-    assert writer(box) == 37 and writer(memory) == 2
+    assert writer(box) == 38 and writer(memory) == 2
     assert not lab.cli("agent-channel", "storage-check", bins=old)["writable"]
     lab.invoke("agent-channel", "storage-migrate", bins=old, fail=True)
     lab.invoke("agent-channel", "serve", bins=old, fail=True, timeout=10)
@@ -151,8 +151,8 @@ def migrate(lab, old):
     first = lab.cli("agent-channel", "storage-migrate")
     second = lab.cli("agent-channel", "storage-migrate")
     assert first["writable"] and first["counts"] == second["counts"]
-    assert writer(box) == 37 and writer(memory) == 3
-    print("Stopped migration after mailbox 29→35, old writer refused, resumed memory 2→3 twice", flush=True)
+    assert writer(box) == 38 and writer(memory) == 3
+    print("Stopped migration after mailbox 29→38, old writer refused, resumed memory 2→3 twice", flush=True)
 
 
 def compatible(lab, context, old):
@@ -314,7 +314,7 @@ def managed_upgrade(home, old):
         current = pid.read_text()
         assert b"Verified backup" not in lab.invoke("mpa", "install", "--no-plugins")
         assert pid.read_text() == current
-        assert writer(box) == 37
+        assert writer(box) == 38
         print("Linux · upgraded installed v0.2.2, verified backup and identity, repeat install kept PID", flush=True)
     finally:
         lab.invoke("mpa", "doctor", "--pause", bins=installed, timeout=90)

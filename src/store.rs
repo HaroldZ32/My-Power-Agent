@@ -963,6 +963,7 @@ impl Store {
         work::initialize_delegation(&mut db)?;
         work::initialize_proposals(&mut db)?;
         work::roles::initialize_effort(&mut db)?;
+        work::groups::initialize_groups(&mut db)?;
         Ok(Self {
             db,
             capacity,

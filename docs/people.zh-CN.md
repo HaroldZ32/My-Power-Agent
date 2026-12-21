@@ -9,6 +9,7 @@
 | 切换任职 | 按 4 选择一份任职，再按 Enter 限定到对应工程。P → 全部恢复跨工程视图。工程筛选同时作用于计数、工单、执行记录和配置 |
 | 核对工作与执行记录 | 按 2 或 3。按 `/` 搜索、F 选状态、T 选最近一天、一周或三十天。按 Enter 打开所选工单。下一页位于列表末尾 |
 | 修改一人的配置 | 按 5，明确选中对应工程的任职或服务角色，按 Enter 打开配置选择器。选择、预览和确认分开。已领取的 Run 保留原配置 |
+| 查看[工程小组](groups.zh-CN.md) | 按 P 选择工程后按 G。任职和配置页也可选中工程任职后按 G，成员关系与联络人标记随该次任职展示 |
 | 阅读或返回 | PgUp 与 PgDn 滚动详情，R 刷新，X 清除当前筛选，Esc 返回上一层。按 `?` 查看当前页帮助 |
 
 **如何读计数。** 工作概况只按责任工单计数。多次执行同一张单只计一张。已转交给他人的工单在原负责人的列表中标为「历史参与」。未验收、未取消的工单优先显示。排队、等待、待审核、已验收和失败分开列出。已加入工程、暂时不能再次增员和有无运行中的宿主分别判定。
@@ -34,3 +35,7 @@ mpa_project secretary '{"action":"people.workspace","agent_id":"17","identity":"
 `people.workspace` 返回 `person`、`counts`、`current`、`appointments`、`reports` 和当前页 `items`。可用 `section=summary|orders|runs|appointments|configuration`，在工单和执行记录中按 `state`、`q`、`from_ms`、`until_ms` 缩小范围。工单按最近一次已知更新时间筛选，执行记录按开始时间筛选。时间以 Unix 毫秒表示，两端均包含。每页默认 24 条，最多 50 条。翻页把上次返回的 `next_cursor` 放进相同请求的 `cursor`，更换对象或筛选条件时移除游标。
 
 配置入口传递 `view=appointment`，并复制所选任职的 `project`、`instance`、`mode`、`role`、`agent_id`、`person_id`、`identity`、`appointment` 和 `version`。服务角色的 `agent_id` 是 `secretary` 或 `manager`，`person_id` 仍为人员编号。返回人员页时按稳定任职键恢复选择。任职、身份或修订变化后应刷新重选。
+
+从人员页编辑前，向本机 `POST /api/v1/models` 发送 `{"action":"list"}`，检查 `capabilities` 中是否有 `models.appointment.v1`。旧服务可继续查看人员，按人修改前需升级。管理共享实例、职责默认值或其他席位，请从「配置」进入。
+
+按人编辑时，将上面九个任职字段组成 `expected_appointment` 对象，随预览、确认、清除偏好及新建模型实例的请求发送。每次只选一个席位。服务在写入事务中复核人员身份、工程实例、任职与版本。总经理换届或任期到期也会使旧预览失效。若先保存了新模型实例，常驻任职的 `version` 随目录版本加一，再用新版本预览席位变更。重复确认时使用原请求编号和相同参数获取回执。
