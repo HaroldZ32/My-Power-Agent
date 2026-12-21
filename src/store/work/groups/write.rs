@@ -44,6 +44,14 @@ fn validate_name(name: &str) -> Result<()> {
     Ok(())
 }
 
+// Keep the historical number on the order, but only associate a roster
+// member with an assignment proven to belong to their current identity.
+fn verified_owner(order: &Value) -> Option<&str> {
+    order["owner"]
+        .as_str()
+        .filter(|_| order["owner_verified"] == true)
+}
+
 impl View {
     fn live_group(&self, id: &str) -> Result<&Group> {
         let group = self.group(id)?;
@@ -148,10 +156,7 @@ impl View {
                 if let Some(others) = order["collaborators"].as_array() {
                     involved.extend(others.iter().filter_map(Value::as_str));
                 }
-                if let Some(owner) = order["owner"]
-                    .as_str()
-                    .filter(|a| self.roster.contains_key(*a))
-                {
+                if let Some(owner) = verified_owner(order) {
                     people.insert(owner);
                 }
             }
@@ -160,15 +165,17 @@ impl View {
             .iter()
             .filter_map(|agent| self.roster.get(*agent))
             .collect::<Vec<_>>();
+        let involved_group = |group: &Value| group.as_str().is_some_and(|id| involved.contains(id));
         let unfinished = self
             .orders
             .iter()
             .filter(|o| {
                 o["closed"] != true
-                    && (o["group_id"]
-                        .as_str()
-                        .is_some_and(|id| involved.contains(id))
-                        || o["owner"].as_str().is_some_and(|id| people.contains(id))
+                    && (involved_group(&o["group_id"])
+                        || o["collaborators"]
+                            .as_array()
+                            .is_some_and(|ids| ids.iter().any(involved_group))
+                        || verified_owner(o).is_some_and(|id| people.contains(id))
                         || matches!(plan,Plan::Assign{order_id,..} if o["order_id"]==*order_id))
             })
             .collect::<Vec<_>>();
