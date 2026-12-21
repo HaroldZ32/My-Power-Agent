@@ -14,7 +14,7 @@ fn fold(s: &str) -> String {
         .to_lowercase()
 }
 
-fn unsafe_char(c: char) -> bool {
+pub(super) fn unsafe_char(c: char) -> bool {
     c.is_control() || matches!(c,'\u{2028}'..='\u{202e}'|'\u{2066}'..='\u{2069}')
 }
 

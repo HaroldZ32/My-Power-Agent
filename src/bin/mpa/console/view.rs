@@ -629,7 +629,7 @@ impl App {
             let keys = if self.tab == Tab::Work {
                 self.work_hints(area.width < 44)
             } else {
-                self.people_hints()
+                self.people_hints(footer.width)
             };
             f.render_widget(Line::from(keys).fg(ACCENT), footer);
         } else if modern && area.width < 52 {
