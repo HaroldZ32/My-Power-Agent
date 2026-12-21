@@ -11,6 +11,10 @@ fn runtime_label(v: &Value) -> String {
     let source = v["source_ref"]["source_id"]
         .as_str()
         .unwrap_or(tr("native login", "宿主登录"));
+    let source = match v["source_ref"]["revision"].as_u64() {
+        Some(rev) => format!("{source} r{rev}"),
+        None => source.to_owned(),
+    };
     let model = v["model"]
         .as_str()
         .unwrap_or(tr("host default", "宿主默认"));
@@ -24,16 +28,68 @@ fn runtime_label(v: &Value) -> String {
     s
 }
 
+fn change_line(change: &Value) -> String {
+    let field = match text(&change["field"]) {
+        "version" => tr("Board revision", "看板版本"),
+        "policy_version" => tr("Policy revision", "策略版本"),
+        "automatic" => tr("Auto-run", "自动执行"),
+        "may_start" => tr("May start work", "可能启动工作"),
+        "remaining" => tr("Vacancies", "剩余缺口"),
+        "identity" => tr("Same identity", "身份一致"),
+        "availability" => tr("Availability", "可用性"),
+        "queued" => tr("Queued", "排队"),
+        "active" => tr("Running", "在跑"),
+        "waiting" => tr("Waiting", "等待"),
+        "blocked" => tr("Blocked", "阻塞"),
+        "meetings" => tr("Meetings", "会议"),
+        "name" => tr("Name", "姓名"),
+        "valid" => tr("Valid review", "核对单有效"),
+        "old" => tr("Current settings", "当前配置"),
+        "pending" => tr("Pending settings", "待生效配置"),
+        _ => tr("Proposed settings", "拟用配置"),
+    };
+    let label = |v: &Value| match v {
+        Value::Object(_) => runtime_label(v),
+        Value::Bool(true) => tr("Yes", "是").to_owned(),
+        Value::Bool(false) => tr("No", "否").to_owned(),
+        Value::String(s) => s.clone(),
+        Value::Number(n) => n.to_string(),
+        _ => "—".into(),
+    };
+    let who = change["agent"]
+        .as_str()
+        .map(|id| format!("#{id} "))
+        .unwrap_or_default();
+    format!(
+        "{who}{field}  {} → {}",
+        label(&change["old"]),
+        label(&change["new"])
+    )
+}
+
 fn reason(v: &Value) -> &str {
     match text(&v["reason"]) {
         "missing_leader" => tr(
             "No leader. Include a leader or use /staff.",
             "还没有负责人。可补充“安排一位负责人”或用 /staff。",
         ),
+        "no_staffing_need" | "unknown_staffing_need" | "stale_staffing_need" => tr(
+            "No matching live staffing request. Refresh or cancel and open /staff.",
+            "缺员申请不存在或已变化。请刷新，或取消后用 /staff 查看。",
+        ),
+        "choose_staffing_need" => tr(
+            "Choose the staffing request by number.",
+            "请按序号选择要处理的缺员申请。",
+        ),
+        "too_many_staffing_additions" => tr(
+            "Choose fewer members than the remaining vacancies or fill them exactly.",
+            "增补人数超过剩余缺口，请减少人数。",
+        ),
         "choose_source" => tr(
             "Choose the login by number.",
             "请选择登录来源，可回复“第二个”。",
         ),
+        "model_source_unavailable" => tr("Check this login and refresh.", "请核对登录来源后刷新。"),
         "name_required" => tr("Name the new person.", "请说明新成员叫什么。"),
         "insufficient_people" => tr(
             "Not enough available people. Wait or create a new person.",
@@ -55,6 +111,18 @@ fn reason(v: &Value) -> &str {
         "staffing_wait_for_run" => tr(
             "Wait for the current run to finish and refresh.",
             "当前执行还未收尾，请结束后刷新。",
+        ),
+        "effort_current_unknown" => tr(
+            "Current level unknown. Choose an explicit level.",
+            "当前档位未知，请明确指定档位。",
+        ),
+        "effort_limit" => tr(
+            "No next level. Select a level or cancel.",
+            "已到可用档位边界，请指定档位或取消。",
+        ),
+        "effort_unavailable" => tr(
+            "Level unavailable. Choose an offered level or reset.",
+            "此档位不可用，请改选可用档位或恢复默认。",
         ),
         "effort_unverified" => tr(
             "Cannot verify this effort. Choose another configuration.",
@@ -148,6 +216,10 @@ impl App {
             text(&d["original"]),
             d["revision"]
         )];
+        if !items(&d["changes"]).is_empty() {
+            lines.push(tr("Changed since last review", "与上次核对相比").into());
+            lines.extend(items(&d["changes"]).iter().map(change_line));
+        }
         if d["created"].is_object() {
             lines.push(format!(
                 "{} {}",
@@ -155,7 +227,16 @@ impl App {
                 person_label(&d["created"])
             ));
         }
-        if d["status"] == "created" {
+        if d["status"] == "created" && d["receipt"]["kind"] == "profile" {
+            lines.push(format!(
+                "{} · {}",
+                tr(
+                    "Saved profile only · Ctrl+Y review next step",
+                    "已单独保存实例，任职未变 · Ctrl+Y 核对下一步"
+                ),
+                runtime_label(&d["receipt"])
+            ));
+        } else if d["status"] == "created" {
             lines.push(
                 tr(
                     "Not on team · Ctrl+Y review joining",
@@ -195,7 +276,9 @@ impl App {
                 lines.push(format!(
                     "{}. {}",
                     i + 1,
-                    if choice["id"].is_string() {
+                    if choice["need"].is_object() {
+                        staffing::summary(&choice["need"])
+                    } else if choice["id"].is_string() {
                         person_label(choice)
                     } else {
                         format!(
@@ -207,11 +290,60 @@ impl App {
                 ));
             }
         }
+        if d["status"] == "choose" && !items(&d["available_levels"]).is_empty() {
+            lines.push(format!(
+                "{}  {}",
+                tr("Available levels", "可选档位"),
+                items(&d["available_levels"])
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(" · ")
+            ));
+        }
         let view = if d["status"] == "done" {
             &d["receipt"]
         } else {
             view
         };
+        if view["need"].is_object() {
+            lines.push(staffing::summary(&view["need"]));
+            if view["remaining_after"] == 0 {
+                lines.push(
+                    tr(
+                        "Clears this staffing wait only. Other holds remain.",
+                        "本次补齐，只解除这条缺员等待，其余阻塞保留。",
+                    )
+                    .into(),
+                );
+            } else if let Some(n) = view["remaining_after"].as_u64() {
+                lines.push(format!(
+                    "{} {n}",
+                    tr("Still waiting after this change", "本次后仍需等待，尚缺")
+                ));
+            }
+        } else if d["need"].is_object() {
+            lines.push(staffing::summary(&d["need"]));
+        } else if d["other_needs"].as_u64().is_some_and(|n| n > 0) && view["kind"] == "team" {
+            lines.push(
+                tr(
+                    "Open staffing requests stay pending. Use /staff to address one.",
+                    "已有缺员申请仍将等待。要补申请可用 /staff。",
+                )
+                .into(),
+            );
+        }
+        if view["kind"] == "profile" {
+            lines.push(format!(
+                "{} · {}\n{}",
+                tr("Save a separate profile", "单独保存新实例"),
+                runtime_label(&view["runtime"]),
+                tr(
+                    "Assignments need separate approval. No work starts.",
+                    "分配需另行确认，此步不启动工作。"
+                )
+            ));
+        }
         if view["kind"] == "person" {
             lines.push(format!(
                 "1. {} {} #{}\n2. {} · {}",
@@ -242,11 +374,27 @@ impl App {
             }
         }
         for effect in items(&view["effects"]) {
+            if effect["pending"].is_object() {
+                lines.push(format!(
+                    "#{} · {} · {}",
+                    text(&effect["agent"]),
+                    tr("Replaces pending change", "将替换待生效设置"),
+                    runtime_label(&effect["pending"])
+                ));
+            }
             lines.push(format!(
-                "#{}  {} → {} · {}",
+                "#{}  {} → {} · {} · {}",
                 text(&effect["agent"]),
                 runtime_label(&effect["old"]),
                 runtime_label(&effect["new"]),
+                match text(&effect["source"]) {
+                    "preference" => tr("Personal preference", "个人偏好"),
+                    "project_default" => tr("Project role default", "职位默认"),
+                    "global_default" => tr("Global default", "全局默认"),
+                    "host_default" => tr("Host default", "宿主默认"),
+                    "profile" => tr("Profile", "模型实例"),
+                    _ => tr("Explicit", "本次选择"),
+                },
                 if effect["after_run"].is_string() {
                     tr("after this run", "在途结束后")
                 } else {
@@ -255,6 +403,32 @@ impl App {
             ));
         }
         if d["status"] == "review" {
+            for evidence in items(&d["evidence"]) {
+                lines.push(format!(
+                    "{} · {} {} · {}",
+                    tr("Level support", "档位依据"),
+                    text(&evidence["harness"]),
+                    text(&evidence["host_version"]),
+                    text(&evidence["method"])
+                ));
+            }
+            if let Some(verified) = d["basis"]["verified_submissions"]
+                .as_u64()
+                .filter(|_| items(&view["added"]).len() == 1)
+            {
+                lines.push(format!(
+                    "{} · {} {verified}",
+                    match text(&d["basis"]["default"]) {
+                        "project_default" => tr("Project role default", "职位默认"),
+                        "global_default" => tr("Global default", "全局默认"),
+                        "host_default" => tr("Host default", "宿主默认"),
+                        _ => tr("Suggested profile", "建议实例"),
+                    },
+                    tr("verified submissions on this profile", "此配置已核实提交数")
+                ));
+            }
+        }
+        if d["status"] == "review" && matches!(text(&view["kind"]), "team" | "runtime") {
             lines.push(
                 if d["may_start"] == true {
                     tr(
@@ -371,7 +545,17 @@ impl App {
         let d = match response {
             Ok(d) => d,
             Err(e) => {
+                if e.contains("identity_already_created") {
+                    self.composer.pending_proposal = None;
+                    return Err(tr(
+                        "This person already exists. Continue with them, or cancel this draft before changing the headcount.",
+                        "成员已建，请输入“继续”核对这位成员。要修改人数，请先取消本次办理。",
+                    ).into());
+                }
                 if recovering
+                    || e.contains("conflicting_request")
+                    || e.contains("no_previous_edit")
+                    || e.contains("choose_current_candidate")
                     || e.contains("stale_")
                     || e.contains("invalid_")
                     || e.contains("changed")

@@ -736,13 +736,17 @@ impl App {
             }
             _ => {
                 let mut request = self.make_request(action, &value)?;
-                if action == Write && self.data["cards_supported"] == true {
+                if action == Write {
+                    if self.data["cards_supported"] != true {
+                        return Err("missing_action_review".into());
+                    }
                     let card = self
                         .room
                         .action_card
                         .as_ref()
                         .ok_or("missing_action_review")?;
-                    if card["text"] != value
+                    if !card["review_id"].is_string()
+                        || card["text"] != value
                         || card["request_id"] != request["request_id"]
                         || card["instance"] != request["expected_instance"]
                         || card["policy_version"] != request["expected_policy_version"]

@@ -493,6 +493,9 @@ impl App {
             if action["action"] == "close" {
                 self.models = None;
                 if let Some(panel) = self.staffing.as_mut() {
+                    if panel.selecting_member() {
+                        return None;
+                    }
                     return panel.suggest();
                 }
                 return Some((Op::Refresh, String::new()));
@@ -567,7 +570,7 @@ impl App {
                         self.composer.draft.editor = std::mem::take(editor);
                         return self.open_import_goal(&value);
                     }
-                    if *op == Op::Talk(Action::Write) && self.data["cards_supported"] == true {
+                    if *op == Op::Talk(Action::Write) {
                         self.composer.draft.editor = std::mem::take(editor);
                         return Some((Op::Preview, value));
                     }
