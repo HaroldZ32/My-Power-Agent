@@ -539,7 +539,7 @@ impl App {
                         self.composer.draft.editor = std::mem::take(editor);
                         return self.open_import_goal(&value);
                     }
-                    if *op == Op::Talk(Action::Write) && self.data["cards_supported"] == true {
+                    if *op == Op::Talk(Action::Write) {
                         self.composer.draft.editor = std::mem::take(editor);
                         return Some((Op::Preview, value));
                     }

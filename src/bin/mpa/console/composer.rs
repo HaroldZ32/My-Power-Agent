@@ -378,7 +378,7 @@ impl App {
                     && self.staffing_supported()
                 {
                     return self.open_import_goal(&value);
-                } else if action == Action::Write && self.data["cards_supported"] == true {
+                } else if action == Action::Write {
                     return Some((Op::Preview, value));
                 } else if action.hosted() && !self.room.status["policy"]["secretary"].is_object() {
                     return self.begin(Op::Talk(action));

@@ -11,6 +11,10 @@ fn runtime_label(v: &Value) -> String {
     let source = v["source_ref"]["source_id"]
         .as_str()
         .unwrap_or(tr("native login", "宿主登录"));
+    let source = match v["source_ref"]["revision"].as_u64() {
+        Some(rev) => format!("{source} r{rev}"),
+        None => source.to_owned(),
+    };
     let model = v["model"]
         .as_str()
         .unwrap_or(tr("host default", "宿主默认"));
@@ -327,6 +331,14 @@ impl App {
             }
         }
         for effect in items(&view["effects"]) {
+            if effect["pending"].is_object() {
+                lines.push(format!(
+                    "#{} · {} · {}",
+                    text(&effect["agent"]),
+                    tr("Replaces pending change", "将替换待生效设置"),
+                    runtime_label(&effect["pending"])
+                ));
+            }
             lines.push(format!(
                 "#{}  {} → {} · {} · {}",
                 text(&effect["agent"]),
@@ -462,7 +474,17 @@ impl App {
         let d = match response {
             Ok(d) => d,
             Err(e) => {
+                if e.contains("identity_already_created") {
+                    self.composer.pending_proposal = None;
+                    return Err(tr(
+                        "This person already exists. Continue with them, or cancel this draft before changing the headcount.",
+                        "成员已建，请输入“继续”核对这位成员。要修改人数，请先取消本次办理。",
+                    ).into());
+                }
                 if recovering
+                    || e.contains("conflicting_request")
+                    || e.contains("no_previous_edit")
+                    || e.contains("choose_current_candidate")
                     || e.contains("stale_")
                     || e.contains("invalid_")
                     || e.contains("changed")

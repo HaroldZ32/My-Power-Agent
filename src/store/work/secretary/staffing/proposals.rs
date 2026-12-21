@@ -123,6 +123,9 @@ fn merge(d: &mut Value, mut next: Intent) -> Result<()> {
         current.all_members = false;
     }
     if next.count.is_some() && next.count != current.count {
+        if d["created"].is_object() {
+            return conflict("identity_already_created");
+        }
         d["binding"] = Value::Null;
     }
     if next.harness.is_some() && next.harness != current.harness {
@@ -193,6 +196,16 @@ fn advance_edit(d: &mut Value, turn: Turn) -> Result<()> {
                     d["binding"] = json!([choice]);
                     d["intent"]["name"] = Value::Null;
                     d["intent"]["all_members"] = json!(false);
+                } else if d["intent"]["all_members"] == true
+                    && d["intent"]["source"].is_null()
+                    && d["pinned_source"].is_null()
+                    && choice["login"] != true
+                    && choice["runtime"]["model"].is_string()
+                {
+                    // Alternatives are scoped to the member whose lookup
+                    // failed. Recheck this model on every original login.
+                    d["intent"]["model"] = choice["runtime"]["model"].clone();
+                    d["frozen"] = Value::Null;
                 } else if choice["discovered"] == true {
                     let runtime = &choice["runtime"];
                     d["intent"]["harness"] = runtime["harness"].clone();
@@ -362,14 +375,18 @@ pub(super) fn handle(tx: &Transaction<'_>, service: &Service, r: &Value) -> Resu
     let cached:Option<(String,String)>=tx.query_row(
         "SELECT digest,body FROM secretary_draft_receipts WHERE uid=? AND owner='0' AND request_id=?",
         params![uid,key],|row|Ok((row.get(0)?,row.get(1)?))).optional()?;
-    if step == "recover_interpretation" {
+    if step == "recover_interpretation" || step == "interrupt" && cached.is_none() {
         if let Some((_, body)) = cached {
             return Ok(ControlOutcome::plain(decode(body)?));
         }
         // Atomically retire a missing key. A delayed original request
         // cannot reserve it after the client has obtained fresh consent.
-        let retired =
-            json!({"kind":"interpret","status":"unreserved","instance":uid,"request_id":key});
+        let status = if step == "interrupt" {
+            "interrupted"
+        } else {
+            "unreserved"
+        };
+        let retired = json!({"kind":"interpret","status":status,"instance":uid,"request_id":key});
         record_reply(tx, &uid, input, &retired)?;
         return Ok(ControlOutcome::plain(retired));
     }

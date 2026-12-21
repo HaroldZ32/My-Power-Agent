@@ -85,7 +85,12 @@ fn count(s: &str) -> Option<usize> {
         "teammate",
     ] {
         if let Some((prefix, _)) = s.split_once(marker) {
-            if let Some(n) = prefix.split_whitespace().next_back().and_then(number) {
+            if let Some(n) = prefix
+                .split_whitespace()
+                .rev()
+                .find(|word| !matches!(*word, "codex" | "pi" | "dsh" | "agy"))
+                .and_then(number)
+            {
                 return Some(n);
             }
         }
@@ -401,7 +406,13 @@ pub(crate) fn parse(raw: &str, active: bool) -> Turn {
         ],
     );
     let mut model = after(raw, s, &["模型", "model "]);
-    if model.is_none() && active && host.is_none() && !s.contains("强度") && !s.contains("人选")
+    let mut n = count(s);
+    if model.is_none()
+        && active
+        && host.is_none()
+        && n.is_none()
+        && !s.contains("强度")
+        && !s.contains("人选")
     {
         model = after(raw, s, &["换成", "改成", "改为"]);
     }
@@ -455,7 +466,6 @@ pub(crate) fn parse(raw: &str, active: bool) -> Turn {
             "keep ",
         ],
     );
-    let mut n = count(s);
     if n.is_none() && add && !active {
         n = Some(
             if leader && !any(s, &["成员", "工程师", "agent", "member", "engineer"]) {

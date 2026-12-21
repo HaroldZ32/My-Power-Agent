@@ -79,10 +79,7 @@ fn choose_runtime(
         .copied()
         .filter(|v| {
             let runtime = &v["runtime"];
-            intent
-                .model
-                .as_ref()
-                .is_none_or(|m| runtime["model"] == *m || v["name"] == *m)
+            intent.model.as_ref().is_none_or(|m| runtime["model"] == *m)
         })
         .collect();
     if d["frozen"].is_object() {
@@ -301,6 +298,19 @@ impl Review<'_> {
             }
             selected.extend(candidates.into_iter().take(n));
         }
+        if intent.all_members
+            && (selected.iter().any(|row| row["role"] != "member")
+                || selected.len() != pool.iter().filter(|row| row["role"] == "member").count())
+        {
+            return conflict("candidate_changed");
+        }
+        if d["created"].is_object()
+            && (selected.len() != 1
+                || selected[0]["id"] != d["created"]["id"]
+                || selected[0]["identity"] != d["created"]["identity"])
+        {
+            return conflict("identity_already_created");
+        }
         if selected.is_empty() || (!intent.all_members && selected.len() != n) {
             d["choices"] = json!(pool.iter().take(32).map(candidate_key).collect::<Vec<_>>());
             return conflict("insufficient_people");
@@ -387,7 +397,11 @@ impl Review<'_> {
             )?;
             let mut changes = vec![];
             for row in selected {
-                let old = &row["runtime"];
+                let pending = row["id"]
+                    .as_str()
+                    .and_then(|id| b.pending_runtimes.get(id))
+                    .map(|setting| json!(setting));
+                let old = pending.as_ref().unwrap_or(&row["runtime"]);
                 if intent.harness.is_some()
                     && intent.source.is_none()
                     && !d["pinned_source"].is_object()

@@ -40,6 +40,9 @@ pub(super) fn process(
     };
     if input["step"] == "interrupt" {
         let pending = previous.ok_or_else(|| Error::NotFound("draft_receipt_not_found".into()))?;
+        if pending["kind"] == "interpret" && pending["status"] == "interrupted" {
+            return Ok(Next::Return(pending));
+        }
         if pending["kind"] != "interpret" || pending["status"] != "unknown" {
             return conflict("interpretation_not_pending");
         }
