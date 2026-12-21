@@ -1,6 +1,6 @@
 """Real console + Playwright smoke test against an ephemeral loopback daemon.
 
-Requires pexpect and a Playwright Chromium installation. No real account,
+Requires tmux and a Playwright Chromium installation. No real account,
 workspace, bearer token or model is used. See docs/meetings.zh-CN.md.
 """
 import argparse
@@ -12,45 +12,51 @@ import shutil
 import subprocess
 import tempfile
 import time
+from types import SimpleNamespace
 
-import pexpect
+from terminal_lab import Terminal
+
+
+def quit_terminal(tty, key):
+    tty.run("set-window-option", "remain-on-exit", "on")
+    tty.keys(key)
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        status = tty.run("display-message", "-p", "#{pane_dead_status}").strip()
+        if status:
+            assert status == "0", status
+            return
+        time.sleep(.05)
+    raise AssertionError(tty.run("capture-pane", "-p")[-1000:])
 
 
 def open_from_terminal(root, bins, env, read_cards):
-    child = pexpect.spawn(str(bins / "mpa"), ["--lang", "en"], env=env, cwd=str(root),
-                          encoding="utf-8", dimensions=(24, 76), timeout=12)
-    try:
-        child.expect_exact("Conversation")
+    tty = Terminal(SimpleNamespace(home=root, env=env))
+    with tty.open("en", 76, 24, bins=bins):
+        tty.keys("/")
+        tty.wait("Tasks and evidence")
+        tty.type("tasks")
+        tty.keys("Enter")
+        tty.wait("Tasks  1/1")
+        tty.keys("Enter")
+        tty.wait("Task details")
+        tty.keys("End", "Enter")
+        tty.wait("Activity")
         for confirm in ("n", "y"):
-            child.send("/")
-            child.expect_exact("Tasks and evidence")
-            # Open the goal in Work and follow its reviewed project actions.
-            child.send("tasks\r")
-            child.expect_exact("Tasks  1/1")
-            child.send("\r")
-            child.expect_exact("Task details")
-            child.send("\x1b[F\r")
-            child.expect_exact("Activity")
-            child.send("\r")
-            # A runnable goal offers an independent, reviewed grant.
+            tty.keys("Enter")
             # Select discussion explicitly and leave execution disabled.
-            child.expect_exact("Run one goal")
-            child.expect_exact("Discuss this goal")
-            child.send("\x1b[B\r")
-            child.expect_exact("Topic")
+            assert "Run one goal" in tty.wait("Discuss this goal")
+            tty.keys("Down", "Enter")
+            tty.wait("Topic")
             for value in ["跨设备登录", "锁定多久？", "解锁边界测试", "十分钟|三十分钟", "", "771 772", ""]:
-                child.send(value + "\r")
-            child.expect_exact("Call budget")
+                if value:
+                    tty.type(value)
+                tty.keys("Enter")
+            tty.wait("Call budget")
             assert not read_cards()
-            child.send(confirm)
-            if confirm == "y":
-                child.expect_exact("0/2")
-        child.send("q")
-        child.expect(pexpect.EOF)
-    except (pexpect.TIMEOUT, pexpect.EOF) as err:
-        raise AssertionError(f"open meeting: {child.before[-1000:]!r}") from err
-    finally:
-        child.close(force=True)
+            tty.keys(confirm)
+            tty.wait("0/2" if confirm == "y" else "Activity")
+        quit_terminal(tty, "C-c")
     cards = read_cards()
     assert len(cards) == 1 and cards[0]["question"]["options"] == ["十分钟", "三十分钟"]
     print("Terminal preview, cancel and open once OK")
@@ -58,44 +64,34 @@ def open_from_terminal(root, bins, env, read_cards):
 
 
 def terminal(root, bins, env):
-    # Drive the same menu on a narrow terminal in each language.
-    for language, title, label, word, dimensions in [
-        ("en", "Conversation", "Requirement meetings", "Progress and summary", (16, 48)),
-        ("zh", "对话", "需求会议", "进度与汇总", (12, 32)),
+    tty = Terminal(SimpleNamespace(home=root, env=env))
+    for language, label, word, width, height in [
+        ("en", "Requirement meetings", "Progress and summary", 48, 16),
+        ("zh", "需求会议", "进度与汇总", 32, 12),
     ]:
-        child = pexpect.spawn(str(bins / "mpa"), ["--lang", language], env=env, cwd=str(root),
-                              encoding="utf-8", dimensions=dimensions, timeout=10)
-        def expect_label(label):
-            # Ratatui positions individual full-width glyphs with ANSI cursor moves.
-            child.expect(r"(?:\x1b\[[0-9;?]*[A-Za-z])*".join(map(re.escape, label)))
-
-        try:
-            expect_label(title)
-            child.send("/")
-            expect_label(label)
-            child.send("meeting\r")
-            expect_label("Meeting room" if language=="en" else "会议室")
-            child.expect_exact("0/2")
-            child.send("/No-match-774\r")
-            expect_label("No matching" if language=="en" else "暂无匹配会议")
-            child.send("x")
-            child.expect_exact("0/2")
-            child.send("/772\r")
-            child.expect_exact("/ 772")
-            child.send("\r")
-            expect_label(word)
-            child.send("\r")
-            child.expect_exact("0/2")
-            child.send("\r")
-            child.send("\x1b")
-            expect_label(title)
-            child.send("\x03")
-            child.expect(pexpect.EOF)
-            print(f"{dimensions[1]}x{dimensions[0]} · {label} · {word} · 0/2")
-        except (pexpect.TIMEOUT, pexpect.EOF) as err:
-            raise AssertionError(f"{language} terminal: {child.before[-1600:]!r}") from err
-        finally:
-            child.close(force=True)
+        with tty.open(language, width, height, bins=bins):
+            tty.keys("/")
+            tty.type("meeting")
+            tty.wait(label)
+            tty.keys("Enter")
+            tty.wait("Meeting room" if language == "en" else "会议室")
+            tty.wait("0/2")
+            tty.type("/No-match-774")
+            tty.keys("Enter")
+            tty.wait("No matching" if language == "en" else "暂无匹配会议")
+            tty.keys("x")
+            tty.wait("0/2")
+            tty.type("/772")
+            tty.keys("Enter")
+            tty.wait("/ 772")
+            tty.keys("Enter")
+            tty.wait(word)
+            tty.keys("Enter")
+            tty.wait("0/2")
+            tty.keys("Enter", "Escape")
+            tty.wait("Conversation" if language == "en" else "对话")
+            quit_terminal(tty, "C-c")
+            print(f"{width}x{height} · {label} · {word} · 0/2")
 
 
 def exercise(root, bins, no_browser):

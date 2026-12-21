@@ -452,6 +452,7 @@ pub enum ControlCommand {
     },
     AnswerQuestion {
         project_name: String,
+        expected_instance: Option<String>,
         question_id: String,
         answer_text: String,
         grant_git_once: Option<(String, Option<String>)>,
@@ -3096,12 +3097,16 @@ impl Store {
             }
             ControlCommand::AnswerQuestion {
                 project_name,
+                expected_instance,
                 question_id,
                 answer_text,
                 grant_git_once,
                 grant_git_branch,
             } => {
                 let tx = self.db.transaction()?;
+                if let Some(uid) = expected_instance {
+                    Self::require_current_project(&tx, &project_name, &uid)?;
+                }
                 let result = Self::answer_question_tx(
                     &tx,
                     project_name,
@@ -4049,6 +4054,20 @@ impl Store {
             active_exec_jobs,
             busy_reasons,
         })
+    }
+
+    // A question ID may be chosen by a project leader and reused after
+    // deletion. Validate the instance in the transaction that consumes it.
+    fn require_current_project(db: &Connection, project: &str, uid: &str) -> Result<()> {
+        if !db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM project_instances i JOIN projects p ON p.name=i.project
+             WHERE i.project=? AND i.uid=? AND p.status IN ('active','paused'))",
+            params![project, uid],
+            |row| row.get::<_, bool>(0),
+        )? {
+            return conflict("stale_project_instance");
+        }
+        Ok(())
     }
 
     fn answer_question_tx(

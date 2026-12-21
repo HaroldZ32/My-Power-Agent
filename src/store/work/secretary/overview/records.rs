@@ -84,7 +84,8 @@ pub(super) fn list(db: &Connection, page: &mut Page<'_>, project: &str, uid: &st
                 WHEN w.result->>'action' IN ('submit','wait','answer','accept','rework','create') THEN w.result->>'action'
                 ELSE 'ended' END,
             'harness',e.claim->>'harness','requested',e.claim->>'requested_model','reported',e.session->>'model',
-            'effort',e.claim->>'effort','reported_effort',e.session->>'effort')
+            'effort',e.claim->>'requested_effort','reported_effort',e.session->>'effort',
+            'sent_effort',e.session->>'sent_effort','effort_status',e.session->>'effort_status')
             FROM work_runs w LEFT JOIN run_environments e ON e.run=w.id
             WHERE w.project=?1 AND k>?2 AND w.order_id=?3 AND (?5 IS NULL OR w.id=?5)
                 AND (e.claim IS NULL OR e.claim->>'instance'=?6)

@@ -136,6 +136,13 @@ impl App {
                 } else {
                     request(if attention { "orders" } else { "decisions" }, snap)
                 };
+                if req["view"] == self.work.view() {
+                    for key in ["query", "owner", "identity", "goal", "parent"] {
+                        if let Some(value) = self.work.request.get(key) {
+                            req[key] = value.clone();
+                        }
+                    }
+                }
                 if attention || self.work.view() == "projects" {
                     req["filter"] = json!(if attention { "attention" } else { "decisions" });
                 }
@@ -298,6 +305,27 @@ impl App {
         title
     }
 
+    // Keep actions such as “Next page” and “Groups” out of task and
+    // membership counts. A trailing + means there are more records.
+    pub(super) fn work_count(&self) -> Option<String> {
+        if matches!(self.work.view(), "" | "project" | "order") {
+            return None;
+        }
+        let n = items(&self.work.snapshot["items"]).len();
+        if n == 0 {
+            return Some("0".into());
+        }
+        let page = if self.work.snapshot["cursor"].is_object() {
+            "+"
+        } else {
+            ""
+        };
+        if self.selected >= n {
+            return Some(format!("{n}{page}"));
+        }
+        Some(format!("{}/{n}{page}", self.selected + 1))
+    }
+
     pub(super) fn work_hints(&self, compact: bool) -> String {
         if self.work_editing() {
             return tr("Enter Search  Esc Cancel", "Enter 搜索  Esc 取消").into();
@@ -336,6 +364,13 @@ impl App {
 
 impl Panel {
     fn help(&self) -> String {
+        if self.view().is_empty() {
+            return tr(
+                "Work needs a newer daemon. R Refresh · Esc Conversation · mpa --legacy",
+                "工作看板需要更新本机服务。R 刷新 · Esc 对话 · mpa --legacy",
+            )
+            .into();
+        }
         let mut rows = vec![
             tr(
                 "↑↓ Choose · Enter Open · Esc Back",
@@ -366,6 +401,9 @@ impl Panel {
                 "/ Search · empty search clears the filter",
                 "/ 搜索 · 提交空搜索清除筛选",
             ));
+        }
+        if self.view() == "projects" {
+            rows.push(tr("◆ Your decisions · ! Issues", "◆ 待我处理 · ! 需关注"));
         }
         if self.next().is_some() {
             rows.push(tr("→ Next page · ← Back", "→ 下一页 · ← 返回"));

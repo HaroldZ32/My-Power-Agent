@@ -86,7 +86,7 @@ mpa_project work --name demo '{"action":"meeting.decide","expected_instance":"�
 
 ## 本机复测
 
-在已有 Node.js、Python 3、pexpect 和 Playwright Chromium 的测试环境中，可复跑窄屏终端与网页测试。测试只启动隔离项目和回环守护进程，不需要线上账号。只测终端可加 `--no-browser`，此时无需 Node.js 和 Playwright。
+在已有 Node.js、Python 3、tmux 和 Playwright Chromium 的测试环境中，可复跑窄屏终端与网页测试。测试只启动隔离项目和回环守护进程，不需要线上账号。只测终端可加 `--no-browser`，此时无需 Node.js 和 Playwright。
 
 ```sh
 cargo build --locked --release --bins
