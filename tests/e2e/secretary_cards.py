@@ -48,7 +48,13 @@ def exercise(lab):
             tty.keys("Enter")
             tty.wait("1 张就绪")
             tty.keys("Y")
-            tty.wait("已排队")
+            # The summary leaves the new receipt visible. Open all goals
+            # to verify both the original queue and the second client's edit.
+            tty.wait("目标 2 · Ctrl+G")
+            tty.keys("C-g")
+            details = tty.wait("已排队")
+            assert "给登录补测试" in details and "并发任务" in details
+            tty.keys("Escape")
             board = lab.until(lab.board, lambda current: len(current["orders"]) == 2, timeout=5)
             tty.wait("试试")
             assert not board["automatic"]
@@ -63,6 +69,19 @@ def exercise(lab):
             while "Enter / Esc 关闭" in tty.run("capture-pane", "-p"):
                 assert time.monotonic() < deadline
                 time.sleep(.05)
+            # The same progress reply opens the exact task without changing
+            # the queue or starting execution on the way back.
+            tty.wait("Ctrl+O 打开关联工作")
+            tty.keys("C-o")
+            tty.wait("打开工单")
+            target = board["orders"][1]["id"]
+            tty.paste(target)
+            tty.wait("/ " + target)
+            tty.keys("Enter")
+            assert target in tty.wait("工单详情")
+            tty.keys("Escape")
+            tty.wait("Ctrl+O 打开关联工作")
+            assert board == lab.board()
             tty.type("开工")
             tty.wait("开工")
             tty.keys("Enter")
