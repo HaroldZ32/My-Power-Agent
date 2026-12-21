@@ -489,7 +489,12 @@ impl Panel {
         )
     }
 
-    pub(super) fn accept_member(&mut self, target: &Value, selection: &Value) -> Result<()> {
+    pub(super) fn accept_member(
+        &mut self,
+        target: &Value,
+        selection: &Value,
+        profiles: &Value,
+    ) -> Result<()> {
         if self.member_target()? != *target || selection["agent"] != target["agent"] {
             return Err("stale_team_selection".into());
         }
@@ -504,6 +509,9 @@ impl Panel {
                 add[key] = value.clone();
             }
         }
+        // The picker may just have saved a new private revision. Keep the
+        // catalog for display only. The plan contains only its stable key.
+        self.list["profiles"] = profiles.clone();
         self.stage_member(add);
         Ok(())
     }

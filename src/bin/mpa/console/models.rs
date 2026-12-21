@@ -1243,7 +1243,7 @@ impl App {
                     self.staffing
                         .as_mut()
                         .ok_or("stale_team_selection")?
-                        .accept_member(target, &req["choice"])?;
+                        .accept_member(target, &req["choice"], &panel.catalog["profiles"])?;
                     self.models = None;
                     return Ok(());
                 }
