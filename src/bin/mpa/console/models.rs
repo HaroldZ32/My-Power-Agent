@@ -1627,8 +1627,9 @@ mod tests {
         p.edit_appointment(target.clone());
         // Opening the saved profile list must not offer global writes or a
         // change of audience while the selection still comes from People.
-        p.flow = layers::Flow::default();
-        p.profiles = true;
+        assert!(p.key(KeyCode::End).is_none());
+        assert!(p.key(Enter).is_none());
+        assert_eq!(p.current()["profile_id"], "daily");
         for key in [
             Switch,
             Char('R'),
