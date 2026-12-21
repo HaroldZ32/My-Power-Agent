@@ -372,6 +372,7 @@ See the [full static channel & Meeting protocol specification](README.zh-CN.md#�
 | **Harnesses & Plugins** | [DSH, Codex, AGY & Pi plugins and resident teams](docs/harnesses.md) |
 | **MemOS Memory Engine** | [MemOS Universal Management API (`/api/v1`)](docs/memory-api.md) |
 | **Upgrades, Backups & Handover** | [Offline storage preflight & upgrade](docs/storage-preflight.zh-CN.md) · [Offline backup, restore & handover](docs/recovery.zh-CN.md) |
+| **M36–M42 (planned)** | [Secretary, model settings and team dashboards roadmap](docs/roadmap-m36-m42.zh-CN.md) · [Implementation plan and acceptance criteria](docs/plan-m36-m42.zh-CN.md) |
 | **M29–M35** | [Model selection, secretary workspace and staffing roadmap](docs/roadmap-m29-m35.zh-CN.md) · [Implementation plan and acceptance criteria](docs/plan-m29-m35.zh-CN.md) · [Acceptance report](docs/acceptance-m29-m35.zh-CN.md) |
 | **M26–M28** | [Roadmap](docs/roadmap-m26-m28.zh-CN.md) · [Plan](docs/plan-m26-m28.zh-CN.md) · [Acceptance report](docs/acceptance-m26-m28.zh-CN.md) |
 | **Releases & Verification** | [v0.3.0 release notes](docs/releases/v0.3.0.md) · [v0.2.2 release notes](docs/releases/v0.2.2.md) · [v0.2.1 release notes](docs/releases/v0.2.1.md) · [M26–M28 acceptance report](docs/acceptance-m26-m28.zh-CN.md) · [v0.2.0 release notes](docs/releases/v0.2.0.md) · [M17–M25 acceptance report](docs/acceptance-m17-m25.zh-CN.md) · [M17–M25 roadmap](docs/roadmap-m17-m25.zh-CN.md) |

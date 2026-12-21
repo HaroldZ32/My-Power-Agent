@@ -432,6 +432,42 @@ mod tests {
     }
 
     #[test]
+    fn menus_paint_both_colors_after_clear_including_empty_results() {
+        use ratatui::{
+            backend::TestBackend,
+            style::{Color, Modifier},
+        };
+        for sign in ['/', '@'] {
+            let mut app = app();
+            press(&mut app, Char(sign));
+            for empty in [false, true] {
+                if empty {
+                    app.paste("nonexistent");
+                }
+                let mut term = Terminal::new(TestBackend::new(32, 12)).unwrap();
+                let frame = term.draw(|f| app.draw(f)).unwrap();
+                let mut focus = false;
+                let mut plain = false;
+                for y in 4..10 {
+                    for x in 1..31 {
+                        let cell = &frame.buffer[(x, y)];
+                        if cell.symbol().trim().is_empty() {
+                            continue;
+                        }
+                        assert_ne!(cell.fg, Color::Reset, "missing fg for {sign} at {x},{y}");
+                        assert_ne!(cell.bg, Color::Reset, "missing bg for {sign} at {x},{y}");
+                        assert_ne!(cell.fg, cell.bg);
+                        focus |= cell.symbol() == "›" && cell.modifier.contains(Modifier::BOLD);
+                        plain |= !cell.modifier.contains(Modifier::BOLD);
+                    }
+                }
+                assert!(plain);
+                assert_eq!(focus, !empty);
+            }
+        }
+    }
+
+    #[test]
     fn reviewed_write_goes_to_the_server_and_display_names_are_from_the_board() {
         let mut app = app();
         app.data["cards_supported"] = json!(true);
