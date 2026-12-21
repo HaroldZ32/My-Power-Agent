@@ -422,5 +422,5 @@ pub(super) async fn run(r: &Request, bin: PathBuf, material: Option<Material>) -
         Err(UNSUPPORTED) => ("unsupported", Some(UNSUPPORTED)),
         Err(e) => ("unavailable", Some(e)),
     };
-    response(r, version.as_deref(), scope, reason, models.rows)
+    response(r, version.as_deref(), scope, reason, models)
 }
