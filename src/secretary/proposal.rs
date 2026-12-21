@@ -264,15 +264,8 @@ fn effort_value(raw: &str, s: &str) -> Option<String> {
     effort
 }
 
-pub(crate) fn parse(raw: &str, active: bool) -> Turn {
-    let raw = raw
-        .trim()
-        .trim_end_matches(['。', '.', '!', '！'])
-        .trim_end();
-    let lower = raw.to_ascii_lowercase();
-    let s = lower.as_str();
-    let shortage = any(s, &["缺员申请", "补员申请", "缺员请求", "staffing request"]);
-    let member = any(
+fn mentions_member(s: &str) -> bool {
+    any(
         s,
         &[
             "成员",
@@ -284,9 +277,30 @@ pub(crate) fn parse(raw: &str, active: bool) -> Turn {
             "engineer",
             "teammate",
         ],
-    );
+    )
+}
+
+fn takes_lead(s: &str) -> bool {
+    let Some((before, _)) = s.split_once("负责人") else {
+        return false;
+    };
+    let before = before.trim_end();
+    let action = before.strip_suffix("项目").unwrap_or(before).trim_end();
+    ["当", "做", "担任", "作为"]
+        .iter()
+        .any(|verb| action.ends_with(verb))
+}
+
+pub(crate) fn parse(raw: &str, active: bool) -> Turn {
+    let raw = raw
+        .trim()
+        .trim_end_matches(['。', '.', '!', '！'])
+        .trim_end();
+    let lower = raw.to_ascii_lowercase();
+    let s = lower.as_str();
+    let shortage = any(s, &["缺员申请", "补员申请", "缺员请求", "staffing request"]);
     let people = shortage
-        || member
+        || mentions_member(s)
         || any(
             s,
             &[
@@ -577,8 +591,20 @@ pub(crate) fn parse(raw: &str, active: bool) -> Turn {
             && !(any(clause, &["还是", "仍是", "仍然是", "仍由", "继续由"])
                 && any(clause, &["原来", "原先", "之前", "现任"]))
     });
-    if n.is_none() && add && !active {
-        n = Some(usize::from(!leader || member));
+    if add && !active {
+        // The resolver adds the leader separately. In “找一位队员当负责人，
+        // 再加两名成员” only the second phrase contributes member seats.
+        n = Some(if leader {
+            let mut others = s
+                .split(['，', ',', '。', '；', ';', '和', '与', '、'])
+                .filter(|part| !takes_lead(part));
+            others
+                .clone()
+                .find_map(count)
+                .unwrap_or_else(|| usize::from(others.any(mentions_member)))
+        } else {
+            n.unwrap_or(1)
+        });
     }
     Turn::Edit(Intent {
         count: n,
