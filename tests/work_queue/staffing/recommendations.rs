@@ -341,3 +341,62 @@ fn reusing_an_agent_number_does_not_inherit_another_persons_model_history() {
     let log = user(&mut s, "demo", json!({"action":"run.history","run":id}));
     assert_eq!(log["items"][0]["session"]["model"], "fixture/same");
 }
+
+#[test]
+fn verified_acp_current_level_counts_without_an_unnecessary_set_request() {
+    for (h, model) in [("dsh", "fixture/same"), ("agy", "gemini-3.1-pro-high")] {
+        let (f, mut s, q) = setup();
+        internal(
+            &mut s,
+            W::Models {
+                request: json!({"action":"create","profile_id":"native","name":"native",
+            "harness":h,"model":model,"effort":"high","version":0,"request_id":"create"}),
+            },
+        );
+        let secretary = |s: &mut Store, input: &Value| {
+            internal(
+                s,
+                W::Secretary {
+                    request: json!({"action":"staffing","input":input,"installed":[h]}),
+                },
+            )
+        };
+        let mut plan = q.clone();
+        plan["step"] = json!("preview");
+        plan["plan"] = json!({"kind":"team","leader":"1","add":[{"agent":"1","harness":h,"profile_id":"native","revision":1}]});
+        let review = secretary(&mut s, &plan);
+        plan["step"] = json!("apply");
+        plan["request_id"] = json!("lead");
+        plan["review_id"] = review["review_id"].clone();
+        secretary(&mut s, &plan);
+        write(&mut s, "demo", goal());
+        write(&mut s, "demo", json!({"action":"automatic","on":true}));
+        let run = internal(&mut s, W::Next);
+        complete(&mut s, &run, json!({"action":"submit","evidence":"done"}));
+        let db = f.db();
+        let mut input = suggest(&q, 1);
+        input["plan"]["harness"] = json!(h);
+        for (sent, reported, status, count) in [
+            (None, "high", "verified", 1),
+            (Some("low"), "high", "verified", 0),
+            (None, "low", "verified", 0),
+            (None, "high", "unverified", 0),
+        ] {
+            let session =
+                json!({"model":model,"sent_effort":sent,"effort":reported,"effort_status":status});
+            db.execute(
+                "UPDATE run_environments SET session=? WHERE run=?",
+                params![session.to_string(), run["run"].as_str().unwrap()],
+            )
+            .unwrap();
+            let observed = secretary(&mut s, &input);
+            let profile = observed["models"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|v| v["runtime"]["profile_id"] == "native")
+                .unwrap();
+            assert_eq!(profile["verified_submissions"], count, "{h} · {session}");
+        }
+    }
+}
