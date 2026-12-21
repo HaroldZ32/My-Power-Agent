@@ -214,6 +214,7 @@ impl App {
                 }
             }
             add("model", Op::Models);
+            add("theme", Op::Theme);
             options.push((
                 format!("/settings  {}", tr("Settings", "配置")),
                 Choice::Settings,
@@ -295,6 +296,25 @@ impl App {
             {
                 draft.editor.multiline("\n")
             }
+            Char('?') if !ctrl && draft.editor.text.is_empty() => self.page_help(),
+            Char('g') if ctrl => {
+                let goals = items(&self.data["progress"]["cards"])
+                    .iter()
+                    .filter(|v| v["parent"].is_null())
+                    .map(|v| {
+                        format!(
+                            "{}\n{}",
+                            text(&v["outcome"]),
+                            conversation::cards::progress(v)
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                self.dialog = Some(Dialog::Notice(if goals.is_empty() {
+                    tr("No goals. /task to start.", "暂无目标，使用 /task 开始。").into()
+                } else {
+                    goals.join("\n\n")
+                }));
+            }
             Char('k') if ctrl => self.search(false),
             Char('p') if ctrl => self.choose_project(),
             Char('r') if ctrl => return Some((Op::Refresh, String::new())),
@@ -365,6 +385,9 @@ impl App {
     }
 
     pub(super) fn paste(&mut self, value: &str) {
+        if self.appearance.showing() {
+            return;
+        }
         if let Some(panel) = &mut self.grant {
             panel.paste(value);
             return;
