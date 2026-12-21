@@ -84,6 +84,19 @@ def exercise(lab, stack):
             action = recorded["action"]
             detail = result.get("reason") or result.get("preview", {}).get("kind")
             print(number, path, action, result["status"], detail, flush=True)
+            if recorded.get("name") == "小满":
+                # Reimporting the updated Pi catalog created two logins with
+                # the same label. Only the revised login has our desk profile.
+                assert result.get("reason") == "choose_source"
+                assert [v["name"] for v in result["selected"]] == ["小满"]
+                choices = result["choices"]
+                assert len(choices) == 2
+                pick, = [i for i, row in enumerate(choices, 1)
+                         if row["runtime"]["source_ref"] == lab.refs["desk"]]
+                result = lab.api("secretary", **scope, step="edit", text=f"第{pick}个",
+                                 request_id=nonce(), draft_id=result["draft_id"], revision=result["revision"])
+                assert api.calls == before
+                print(number, "selected login", result["status"], result.get("reason"), flush=True)
             if action == "unknown":
                 assert "review_id" not in result and "draft_id" not in result and api.calls == before
             elif action == "available":
@@ -100,6 +113,7 @@ def exercise(lab, stack):
                         assert [v["name"] for v in result["selected"]] == [recorded["name"]]
                         assert preview["added"] == ["8787"]
                         selected = next(row for row in preview["team"] if row["id"] == "8787")
+                        assert selected["runtime"]["source_ref"] == lab.refs["desk"]
                         assert selected["runtime"]["model"] == recorded["model"]
                         assert selected["runtime"]["harness"] == recorded["harness"]
                     if "Nora" in text:
