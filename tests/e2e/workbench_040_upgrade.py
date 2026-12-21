@@ -207,7 +207,7 @@ def migrate(lab, old):
     second = lab.cli("agent-channel", "storage-migrate")
     assert first["writable"] and first["counts"] == second["counts"] == before["counts"]
     current = writer(box)
-    assert current >= 37 and not lab.cli("agent-channel", "storage-check", bins=old)["writable"]
+    assert current >= 38 and not lab.cli("agent-channel", "storage-check", bins=old)["writable"]
     for cmd in ("storage-migrate", "serve"):
         error = lab.invoke("agent-channel", cmd, bins=old, fail=True, timeout=10)
         assert b"unsupported_storage_format" in error, error[:120]
@@ -385,6 +385,40 @@ def fresh_defaults(lab, ctx, expected):
     print("Blank mailbox · same default profile behavior, no automatic execution or explicit effort", flush=True)
 
 
+def offline_upgrade(lab, old):
+    # A cleanly stopped v0.3.0 service has no admin socket to pause and no
+    # maintenance ID to resume. Verify the backup before any newer client runs.
+    lab.select(old)
+    lab.env["MPA_HOST_MODE"] = "off"
+    lab.roots(lab.home / "offline")
+    with lab.serve(old):
+        lab.new_project("sample")
+    box = lab.root / "state/mailbox.sqlite3"
+    stopped = doctor(lab, "--storage")
+    assert not stopped.get("maintenance") and writer(box) == 35
+    bundle = lab.home / "offline-backup"
+    backup = doctor(lab, "--backup", bundle)
+    digest = hashlib.sha256((bundle / "manifest.json").read_bytes()).hexdigest()
+    assert backup["verified"] is True and backup["sha256"] == digest
+    assert doctor(lab, "--verify-backup", bundle, "--digest", digest) == backup
+    assert writer(box) == 35
+    lab.select(BINS)
+    lab.cli("agent-channel", "storage-migrate")
+    migrated = lab.cli("agent-channel", "storage-check")
+    assert writer(box) >= 38 and migrated["writable"]
+    # 0.4.0 reports additional counters for drafts, groups and resident settings.
+    assert stopped["counts"]["projects"] == 1
+    assert stopped["counts"].items() <= migrated["counts"].items()
+    assert all(migrated["counts"][k] == 0 for k in migrated["counts"].keys() - stopped["counts"].keys())
+    lab.select(old)
+    lab.roots(lab.home / "verify-offline")
+    restored = lab.home / "offline-copy"
+    result = doctor(lab, "--restore", bundle, "--into", restored, "--digest", digest)
+    assert result["phase"] == "isolated"
+    assert writer(restored / "copy/state/mailbox.sqlite3") == 35
+    print("Stopped v0.3.0 · verified backup, offline migration and isolated restore without pause", flush=True)
+
+
 def exercise(lab, stack, old):
     ctx = capture(lab, stack, old)
     current = migrate(lab, old)
@@ -424,6 +458,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--legacy-bin-dir", type=Path, required=True)
     legacy_bins = parser.parse_args().legacy_bin_dir.resolve()
+    with tempfile.TemporaryDirectory(prefix="o4-", dir=os.getenv("MPA_E2E_TMPDIR")) as home:
+        offline_upgrade(Workbench(Path(home)), legacy_bins)
     with ExitStack() as stack:
         home = stack.enter_context(tempfile.TemporaryDirectory(prefix="h4-", dir=os.getenv("MPA_E2E_TMPDIR")))
         exercise(Workbench(Path(home)), stack, legacy_bins)
