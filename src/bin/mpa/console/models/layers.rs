@@ -10,6 +10,7 @@ enum Page {
     Hosts,
     Logins(bool),
     Bound,
+    Sub,
 }
 
 struct Layer {
@@ -22,6 +23,7 @@ struct Layer {
 
 enum Action {
     Discover,
+    Effort,
     Manual,
     Native,
     Inherit,
@@ -48,6 +50,8 @@ pub(super) struct Flow {
     stack: Vec<Layer>,
     prior: BTreeSet<String>,
     staged: BTreeMap<String, Value>,
+    by_model: bool,
+    primary: Option<Value>,
     pub(super) saved: Option<Value>,
 }
 
@@ -105,22 +109,37 @@ impl Panel {
     fn back(&mut self) {
         self.scroll = 0;
         self.flow.saved = None;
+        if self.layer().is_some_and(|l| l.page == Page::Groups) {
+            self.flow.staged.clear();
+            self.flow.by_model = false;
+        }
+        if self.layer().is_some_and(|l| l.page == Page::Sub) {
+            self.flow.primary = None;
+            self.sub_model = None;
+            self.sub_effort = None;
+            self.clear_sub = false;
+        }
         self.flow.stack.pop();
         if self.flow.stack.is_empty() {
             self.selected = std::mem::take(&mut self.flow.prior);
             self.flow = Flow::default();
             self.sub_model = None;
             self.clear_sub = false;
+            self.sub_effort = None;
         }
     }
 
     fn groups(&self) -> Vec<Vec<String>> {
+        self.scoped_groups(self.flow.by_model)
+    }
+    fn scoped_groups(&self, by_model: bool) -> Vec<Vec<String>> {
         let mut groups: Vec<Vec<String>> = vec![];
         for id in &self.selected {
             let seat = &self.board["seats"][id];
             if let Some(group) = groups.iter_mut().find(|g| {
                 let first = &g[0];
                 group_key(&self.board["seats"][first]) == group_key(seat)
+                    && (!by_model || self.board["seats"][first]["model"] == seat["model"])
                     && (self.board["leader"] == *id) == (self.board["leader"] == *first)
             }) {
                 group.push(id.clone());
@@ -191,6 +210,9 @@ impl Panel {
                         add(Action::Logins, tr("Switch login", "切换登录来源"));
                     }
                     add(Action::Hosts, tr("Switch harness", "切换 Harness"));
+                    if self.supports_effort() {
+                        add(Action::Effort, tr("Change effort", "修改推理强度"));
+                    }
                 }
                 if !self.mixed() {
                     add(Action::Manual, tr("Enter model ID", "手填模型 ID"));
@@ -230,6 +252,13 @@ impl Panel {
                     );
                 }
             }
+            Page::Sub => {
+                add(
+                    Action::Sub,
+                    tr("Choose a sub-model on this login", "使用此登录选择子模型"),
+                );
+                add(Action::SubDefault, tr("Clear sub-model", "清除子模型"));
+            }
             Page::Groups => {
                 for ids in self.groups() {
                     let s = &self.board["seats"][&ids[0]];
@@ -239,9 +268,19 @@ impl Panel {
                         "[ ]"
                     };
                     let label = format!(
-                        "{marker} {} · {} · #{}",
+                        "{marker} {} · {} · {}#{}",
                         text(&s["harness"]),
                         describe_source(&self.catalog, &s["source_ref"]),
+                        if self.flow.by_model {
+                            format!(
+                                "{} · ",
+                                s["model"]
+                                    .as_str()
+                                    .unwrap_or(tr("Host default", "宿主默认"))
+                            )
+                        } else {
+                            String::new()
+                        },
                         ids.join(", #")
                     );
                     add(Action::Group(ids), &label);
@@ -372,6 +411,23 @@ impl Panel {
         self.discover(sub, false)
     }
 
+    fn current_effort(&mut self, seat: &Value) -> Option<Value> {
+        if !self.usable(seat) {
+            return None;
+        }
+        let Some(model) = seat["model"].as_str() else {
+            self.message = tr(
+                "Choose a model before setting effort.",
+                "请先指定型号，再选推理强度。",
+            )
+            .into();
+            return None;
+        };
+        let mut r = self.discover(false, false)?;
+        r["selection"] = json!(model);
+        Some(r)
+    }
+
     fn choose_login(&mut self, login: Value, ids: Vec<String>) -> Option<Value> {
         if !self.usable(&login) {
             return None;
@@ -390,6 +446,9 @@ impl Panel {
         match key {
             Esc => {
                 self.back();
+                if self.joining.is_some() && !self.layered() {
+                    return Some(json!({"action":"close"}));
+                }
                 return None;
             }
             Up | BackTab => {
@@ -434,7 +493,17 @@ impl Panel {
         }
         let action = items.into_iter().nth(p.index)?.action;
         match action {
-            Action::Discover if self.mixed() => self.open_layer(Page::Groups, target, ids),
+            Action::Effort if self.scoped_groups(true).len() > 1 => {
+                self.flow.by_model = true;
+                self.flow.staged.clear();
+                self.open_layer(Page::Groups, target, ids)
+            }
+            Action::Effort => return self.current_effort(&target),
+            Action::Discover if self.mixed() => {
+                self.flow.by_model = false;
+                self.flow.staged.clear();
+                self.open_layer(Page::Groups, target, ids)
+            }
             Action::Discover => return self.candidates(false),
             Action::Manual => {
                 if self.usable(&target) {
@@ -464,11 +533,19 @@ impl Panel {
                 } else {
                     host
                 };
-                self.open_layer(Page::Logins(target["harness"].is_string()), binding, ids);
+                self.open_layer(
+                    Page::Logins(self.joining.is_some() || target["harness"].is_string()),
+                    binding,
+                    ids,
+                );
             }
             Action::Login(row) => return self.choose_login(row, ids),
             Action::Group(subset) => {
                 let seat = self.board["seats"][&subset[0]].clone();
+                if self.flow.by_model {
+                    self.open_layer(Page::Bound, seat.clone(), subset);
+                    return self.current_effort(&seat);
+                }
                 return self.choose_login(seat, subset);
             }
             Action::Saved => return self.preview(json!({"harness":target["harness"]})),
@@ -502,8 +579,87 @@ impl Panel {
         None
     }
 
+    /// A different resident login must not inherit the previous account's
+    /// secondary model. Keep the primary selection while reviewing both.
+    pub(super) fn confirm_sub_login(&mut self, choice: &Value) -> bool {
+        if self.audience != Audience::Resident
+            || self.clear_sub
+            || self.sub_model.is_some()
+            || !self.layered()
+            || self.flow.primary.is_some()
+            || !self.supports_effort()
+        {
+            return false;
+        }
+        let next = if choice["profile_id"].is_string() {
+            let Some(profile) = items(&self.catalog["profiles"]).iter().find(|p| {
+                p["profile_id"] == choice["profile_id"] && p["revision"] == choice["revision"]
+            }) else {
+                self.message = tr("Profile changed. Refresh first.", "实例已变，请刷新。").into();
+                return true;
+            };
+            profile.clone()
+        } else if choice.get("model").is_some() {
+            choice.clone()
+        } else if choice["inherit"] == true || choice["harness"].is_string() {
+            let mut preferences = self.editing_ids().into_iter().map(|id| {
+                let role = if self.board["leader"] == id {
+                    "leader"
+                } else {
+                    "member"
+                };
+                let h = text(&choice["harness"]);
+                let pref = &self.board["preferences"][&id][h];
+                let configured = if choice["inherit"] != true && pref.is_object() {
+                    pref
+                } else {
+                    &self.board["runtime_defaults"][role][h]["runtime"]
+                };
+                if configured.is_object() {
+                    configured.clone()
+                } else {
+                    choice.clone()
+                }
+            });
+            let Some(first) = preferences.next() else {
+                return false;
+            };
+            if preferences.any(|p| group_key(&p) != group_key(&first)) {
+                self.message = tr(
+                    "Select one login group at a time.",
+                    "请分别核对不同登录的成员。",
+                )
+                .into();
+                return true;
+            }
+            first
+        } else {
+            return false;
+        };
+        let ids = self.editing_ids();
+        if !ids.iter().any(|id| {
+            let h = text(&choice["harness"]);
+            let restoring = choice["inherit"] != true
+                && choice.get("model").is_none()
+                && choice["profile_id"].is_null()
+                && self.board["preferences"][id][h].is_object()
+                && self.board["sub_preferences"][id][h].is_object();
+            !restoring
+                && self.board["sub_models"][id].is_string()
+                && group_key(&self.board["seats"][id]) != group_key(&next)
+        }) {
+            return false;
+        }
+        self.flow.primary = Some(choice.clone());
+        self.open_layer(Page::Sub, next, ids);
+        true
+    }
+
     pub(super) fn review_sub(&mut self) -> Option<Value> {
         self.layer()?;
+        if let Some(primary) = self.flow.primary.clone() {
+            return self.preview(primary);
+        }
         let rows = self
             .editing_ids()
             .into_iter()
@@ -515,6 +671,9 @@ impl Panel {
                     json!({"agent":id,"harness":s["harness"],"model":s["model"]})
                 };
                 row["sub_model"] = json!(self.sub_model.as_ref().map(|(_, v)| v));
+                if self.supports_effort() {
+                    row["sub_effort"] = self.sub_effort.clone().unwrap_or(Value::Null);
+                }
                 row
             })
             .collect::<Vec<_>>();
@@ -522,11 +681,28 @@ impl Panel {
     }
 
     pub(super) fn stage_changes(&mut self, changes: Vec<Value>) -> Option<Value> {
+        if let Some(target) = &self.joining {
+            let mut row = changes.first()?.clone();
+            if changes.len() != 1 || row["agent"] != target["agent"] {
+                self.message = "stale_team_selection".into();
+                return None;
+            }
+            if row["profile_id"].is_string() {
+                row["harness"] = items(&self.catalog["profiles"]).iter().find(|p| {
+                    p["profile_id"] == row["profile_id"] && p["revision"] == row["revision"]
+                })?["harness"]
+                    .clone();
+            }
+            return Some(json!({"action":"staffing.selection","choice":row}));
+        }
         if changes.len() == self.selected.len() {
             return Some(self.scoped("preview", json!({"changes":changes})));
         }
         for row in changes {
             self.flow.staged.insert(text(&row["agent"]).to_owned(), row);
+        }
+        if self.layer().is_some_and(|p| p.page == Page::Sub) {
+            self.back();
         }
         self.back();
         let groups = self.groups();
@@ -547,6 +723,7 @@ impl Panel {
             Page::Edit | Page::Bound => tr("Change settings", "修改配置"),
             Page::Groups => tr("Keep each login", "保留各自登录"),
             Page::Hosts => tr("Choose harness", "选择宿主"),
+            Page::Sub => tr("Review sub-model", "复核子模型"),
             Page::Logins(_) => tr("Choose login", "选择登录"),
         };
         let rows = self.entries(p);

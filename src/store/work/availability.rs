@@ -104,6 +104,8 @@ impl<'a> Evidence<'a> {
             "WITH last AS (SELECT max(rowid) AS n FROM work_runs GROUP BY owner,project)
              SELECT i.uid,w.owner,json_object('harness',e.claim->>'harness',
                'requested',e.claim->>'requested_model','actual',e.session->>'model',
+               'requested_effort',e.claim->>'requested_effort','effort',e.session->>'effort',
+               'sent_effort',e.session->>'sent_effort','effort_status',e.session->>'effort_status',
                'profile_id',e.claim->>'profile_id','profile_revision',e.claim->>'profile_revision')
              FROM last JOIN work_runs w ON w.rowid=last.n
              JOIN project_instances i ON w.project=i.project JOIN run_environments e ON e.run=w.id
@@ -173,6 +175,7 @@ impl<'a> Evidence<'a> {
                 || p.deleted
                 || p.harness != seat.harness
                 || p.model != seat.model
+                || p.effort != seat.effort
                 || p.source_ref != seat.source_ref
             {
                 return Some("profile_binding_mismatch");
@@ -194,22 +197,29 @@ impl<'a> Evidence<'a> {
         let issue = self.error(seat, snapshot);
         let prior = self.observations.get(&(uid.to_owned(), owner.to_owned()));
         let profile = seat.profile.as_ref();
-        let actual = prior
-            .filter(|p| {
-                p["harness"] == seat.harness
-                    && p["requested"] == json!(seat.model)
-                    && p["profile_id"] == json!(profile.map(|b| &b.profile_id))
-                    && p["profile_revision"] == json!(profile.map(|b| b.revision))
-            })
-            .and_then(|p| p["actual"].as_str());
+        let observation = prior.filter(|p| {
+            p["harness"] == seat.harness
+                && p["requested"] == json!(seat.model)
+                && p["requested_effort"] == json!(seat.effort)
+                && p["profile_id"] == json!(profile.map(|b| &b.profile_id))
+                && p["profile_revision"] == json!(profile.map(|b| b.revision))
+        });
+        let actual = observation.and_then(|p| p["actual"].as_str());
         let state = if issue.is_some() {
             "unavailable"
         } else if let Some(actual) = actual {
-            if seat
-                .model
-                .as_deref()
-                .is_some_and(|expected| expected != actual)
-            {
+            if seat.model.as_deref().is_some_and(|expected| {
+                expected != actual
+                    && !observation.is_some_and(|p| {
+                        seat.harness == "pi"
+                            && expected.rsplit_once(':').is_some_and(|(base, level)| {
+                                base == actual
+                                    && p["sent_effort"] == level
+                                    && p["effort"] == level
+                                    && p["effort_status"] == "verified"
+                            })
+                    })
+            }) {
                 "mismatch"
             } else {
                 "observed"
@@ -220,7 +230,13 @@ impl<'a> Evidence<'a> {
             "unverified"
         };
         json!({"harness":seat.harness,"model":seat.model,"model_state":state,"model_issue":issue,
-            "actual":actual,"profile_revision":profile.map(|b|b.revision)})
+            "actual":actual,"effort":seat.effort,
+            "sent_effort":observation.map(|p|&p["sent_effort"]),
+            "reported_effort":observation.map(|p|&p["effort"]),
+            "effort_status":observation.map(|p|&p["effort_status"]).filter(|s| s.is_string()).cloned()
+                .unwrap_or_else(|| if seat.effort.is_some(){json!("unverified")}else{Value::Null}),
+            "profile_revision":profile.map(|b|b.revision),
+            "catalog_revision":profile.and_then(|b|self.latest.get(&b.profile_id))})
     }
 }
 
@@ -442,6 +458,7 @@ pub(in crate::store) fn snapshot(
     }
     if (req.get("profile_id").is_some() != req.get("revision").is_some())
         || (req.get("model").is_some() && req.get("profile_id").is_some())
+        || (req.get("effort").is_some() && req.get("model").is_none())
         || (req.get("harness").is_none()
             && (req.get("model").is_some() || req.get("profile_id").is_some()))
     {
@@ -471,7 +488,7 @@ pub(in crate::store) fn snapshot(
             }
             seat
         } else if req.get("model").is_some() {
-            Seat::native(&h, models::model(req)?)
+            Seat::explicit(&h, req, None)?
         } else {
             models::default_seat(db, target["instance"].as_str().unwrap_or(""), role, &h)?.0
         };
@@ -582,7 +599,14 @@ pub(super) fn recheck(
 ) -> Result<()> {
     let id = field(req, "agent")?;
     let mut query = json!({"project":project, "expected_instance":review["instance"]});
-    for key in ["role", "harness", "model", "profile_id", "revision"] {
+    for key in [
+        "role",
+        "harness",
+        "model",
+        "effort",
+        "profile_id",
+        "revision",
+    ] {
         if let Some(value) = req.get(key) {
             query[key] = value.clone();
         }

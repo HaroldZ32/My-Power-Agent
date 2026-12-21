@@ -484,7 +484,7 @@ impl ControlPlaneHandle {
                     owner: name.into(),
                     version: status["version"].as_i64(),
                     session: sid.clone(),
-                    actual: host.runtime_probe().and_then(|p| p.reported_model()),
+                    report: host.runtime_probe().map(|p| p.report()).unwrap_or_default(),
                 })
                 .await;
             loop {

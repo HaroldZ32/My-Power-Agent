@@ -3249,9 +3249,10 @@ impl LiveOrchestratorHooks {
                     owner: ctx.agent_id.clone(),
                     version: None,
                     session: started_session.session_id.clone(),
-                    actual: captain_host
+                    report: captain_host
                         .runtime_probe()
-                        .and_then(|p| p.reported_model()),
+                        .map(|p| p.report())
+                        .unwrap_or_default(),
                 })
                 .await;
             let post_turn_active = self

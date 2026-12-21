@@ -1443,10 +1443,12 @@ async fn work_request(
     if (matches!(
         request["action"].as_str(),
         Some("runtime.preview" | "runtime.batch" | "runtime.forget")
-    ) || (request["action"] == "join"
-        && ["profile_id", "revision", "inherit", "expected_default"]
-            .iter()
-            .any(|k| request.get(*k).is_some())))
+    ) || request.get("effort").is_some()
+        || request.get("sub_effort").is_some()
+        || (request["action"] == "join"
+            && ["profile_id", "revision", "inherit", "expected_default"]
+                .iter()
+                .any(|k| request.get(*k).is_some())))
         && (state.mode != "live-unix" || state.bearer_token.is_some())
     {
         return Err(ControlError::Invalid("model_settings_local_only".into()).into());
