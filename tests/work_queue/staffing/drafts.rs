@@ -114,6 +114,41 @@ fn draft_understands_counts_and_blocks_unmet_constraints_and_advisory_input() {
 }
 
 #[test]
+fn meeting_notes_cannot_create_or_revise_a_staffing_draft() {
+    for (prefix, request) in [
+        ("以下是会议记录。", "请不要动负责人，给我加两个成员。"),
+        ("Meeting notes: ", "Please add two engineers and use Codex."),
+    ] {
+        let (_f, mut s, q) = setup();
+        let seed = approve(
+            &mut s,
+            &q,
+            json!({"kind":"team","leader":"1","add":[{"agent":"1","harness":"codex"}]}),
+            "seed",
+        );
+        staff(&mut s, seed).unwrap();
+        let before = user(&mut s, "demo", json!({"action":"list"}));
+        let current = json!({"action":"draft","project":"demo","expected_instance":q["expected_instance"],"step":"current"});
+        let notes = format!("{prefix}{request}");
+        let reply = staff(&mut s, turn(&q, &Value::Null, "notes", &notes)).unwrap();
+        assert!(
+            reply["draft_id"].is_null() && reply["review_id"].is_null(),
+            "{notes}"
+        );
+        assert!(staff(&mut s, current.clone()).unwrap().is_null(), "{notes}");
+
+        let draft = staff(&mut s, turn(&q, &Value::Null, "direct", request)).unwrap();
+        assert_eq!(draft["status"], "review", "{request} {draft}");
+        assert_eq!(draft["preview"]["added"], json!(["2", "3"]));
+        staff(&mut s, turn(&q, &draft, "more-notes", &notes)).unwrap();
+        assert_eq!(staff(&mut s, current).unwrap(), draft, "{notes}");
+        assert_eq!(user(&mut s, "demo", json!({"action":"list"})), before);
+        let done = staff(&mut s, confirm(&q, &draft, "confirm")).unwrap();
+        assert_eq!(done["receipt"]["added"], json!(["2", "3"]));
+    }
+}
+
+#[test]
 fn work_links_runtime_effects_retain_frozen_names_and_reject_a_reused_seat() {
     let (f, mut s, q) = setup();
     let team = approve(
