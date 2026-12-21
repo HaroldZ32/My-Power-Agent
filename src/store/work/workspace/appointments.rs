@@ -171,7 +171,7 @@ pub(super) fn load(
     if q.instance.is_none() {
         services(db, people)?;
     }
-    Ok(())
+    add_groups(db, q, people)
 }
 
 pub(super) fn services(db: &Connection, people: &mut BTreeMap<String, Person>) -> Result<()> {
@@ -192,7 +192,7 @@ pub(super) fn services(db: &Connection, people: &mut BTreeMap<String, Person>) -
                 "appointment":if role=="manager"{manager["epoch"].to_string()}else{person.identity.clone()},
                 "version":config["version"],"runtime":runtime(&config["seats"][role],&config["runtime_observations"][role])}));
     }
-    add_groups(db, q, people)
+    Ok(())
 }
 
 // The group list follows the same project and person filters as the
