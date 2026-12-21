@@ -179,6 +179,8 @@ mpa_project apply --name demo --operation-id "$op" --status
 
 `mpa_project work --name demo JSON` 等价于向 `/api/v1/projects/demo/work` 发 POST 请求。写入传入列表顶部的 `version` 和自己生成的唯一 `request_id`。领取和收尾也会变更版本。断线时原样重试，改动请求内容要换 ID。遇到 `stale_work_version` 时先刷新并核对目标。保留前缀 `internal:` 供守护进程使用。
 
+常驻成员的工单写入回执绑定提交时的人员身份和工程实例。换人复用编号后，即使已明确改派给新人，也不能重放前任的请求。旧版本缺少身份证据的成员回执仍在工程历史中，重放时返回 `request_id_conflict`。先查看历史和工单当前状态，确认仍需操作时再用新请求号办理。管理员原有的请求可继续原样重试。
+
 | 操作 | 字段和效果 |
 |---|---|
 | `create` | `outcome`、`scope`、`acceptance` 必填。用户工单自动归 Leader。Leader 创建子单还要给出 `parent` 和成员 `owner` |

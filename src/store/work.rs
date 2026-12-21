@@ -1141,16 +1141,28 @@ fn replay(
     key: &str,
     req: &Value,
 ) -> Result<Option<Value>> {
-    let prior: Option<(String, String)> = db
+    // A reassignment can make the same number a valid owner again.
+    // Verify the author of the original request, independent of today's order.
+    let prior: Option<(String, String, bool)> = db
         .query_row(
-            "SELECT request,response FROM work_log WHERE project=? AND actor=? AND request_id=?",
+            "SELECT l.request,l.response,l.actor='0' OR EXISTS(
+                SELECT 1 FROM person_profiles p
+                JOIN project_instances i ON i.project=l.project
+                JOIN person_signatures s ON s.kind='work-receipt:'||p.identity||':'||i.uid
+                    AND s.seq=l.seq AND s.agent=l.actor
+                WHERE p.agent=l.actor)
+             FROM work_log l WHERE l.project=? AND l.actor=? AND l.request_id=?",
             params![project, actor, key],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()?;
-    let Some((before, response)) = prior else {
+    let Some((before, response, verified)) = prior else {
         return Ok(None);
     };
+    if !verified {
+        // An unsigned legacy entry still reserves the key. Never run it again.
+        return conflict("request_id_conflict");
+    }
     check_request_match(&decode::<Value>(before)?, req)?;
     decode(response).map(Some)
 }
@@ -1423,14 +1435,6 @@ impl Store {
             return invalid("reserved_request_id");
         }
         if let Some(response) = replay(&tx, project, actor, key, req)? {
-            // A resident's replay key contains the reusable number. An old
-            // receipt cannot confirm a new occupant's start, wait or submission.
-            if actor != "0" && matches!(action, "start" | "wait" | "submit") {
-                let order = &b.orders[b.index(field(req, "id")?)?];
-                if order.owner == actor && !order.owner_verified {
-                    return invalid("forbidden_or_invalid_transition");
-                }
-            }
             return Ok(ControlOutcome::plain(response));
         }
         if matches!(action, "automatic" | "start" | "enable") && migration_pending(&tx, project)? {
@@ -1532,6 +1536,20 @@ impl Store {
         result["version"] = json!(b.version);
         b.save(&tx, project)?;
         log(&tx, project, actor, key, req, &result)?;
+        if actor != "0" {
+            // Keep the binding private and atomic with the original audit entry.
+            let signed = tx.execute(
+                "INSERT INTO person_signatures(kind,seq,agent,display_name)
+                 SELECT 'work-receipt:'||p.identity||':'||i.uid,l.seq,p.agent,p.display_name
+                 FROM work_log l JOIN project_instances i ON i.project=l.project
+                 JOIN person_profiles p ON p.agent=l.actor
+                 WHERE l.project=? AND l.actor=? AND l.request_id=?",
+                params![project, actor, key],
+            )?;
+            if signed != 1 {
+                return conflict("unverified_work_actor");
+            }
+        }
         tx.commit()?;
         if matches!(action, "knowledge.seed" | "knowledge.reindex") {
             flush_index(&self.db);
