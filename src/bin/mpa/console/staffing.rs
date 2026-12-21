@@ -78,6 +78,8 @@ pub(super) struct Panel {
     instance: String,
     draft: Value,
     list: Value,
+    // Kept separate from the previous roster until a fresh list arrives.
+    committed_version: Option<u64>,
     catalog: Vec<Value>,
     recommendations: bool,
     delegating: bool,
@@ -250,11 +252,15 @@ impl Panel {
                 self.need = Value::Null;
             }
             "list" => {
-                if self.list.is_object() && self.list["version"] != value["version"] {
+                let previous = self
+                    .committed_version
+                    .take()
+                    .or_else(|| self.list["version"].as_u64());
+                if let Some(version) = previous.filter(|old| value["version"] != *old) {
                     self.message = format!(
                         "{} v{} → v{} · {}",
                         self.project,
-                        self.list["version"],
+                        version,
                         value["version"],
                         tr("Review the updated roster", "请重新核对人选")
                     );
@@ -316,6 +322,14 @@ impl Panel {
                 self.view = value;
             }
             _ => {
+                if step == "apply"
+                    && value["status"] == "done"
+                    && value["project"] == self.project
+                    && value["instance"] == self.instance
+                    && matches!(value["kind"].as_str(), Some("team" | "goal" | "decline"))
+                {
+                    self.committed_version = value["version"].as_u64();
+                }
                 if step == "apply" && value["draft_revision"].is_number() {
                     self.draft["revision"] = value["draft_revision"].take();
                 }

@@ -8,6 +8,7 @@ from terminal_lab import Terminal
 
 def check_work(lab):
     before = lab.board("studio")
+    scope = dict(project="studio", expected_instance=before["instance"])
     for lang, width in [("zh", 110), ("en", 32)]:
         zh = lang == "zh"
         with Terminal(lab).open(lang, width, 32 if zh else 12) as tty:
@@ -34,6 +35,8 @@ def check_work(lab):
             tty.wait("keep this?")
             assert lab.board("studio") == before
             assert not lab.api("conversation", action="messages", project="studio")["messages"]
+            assert lab.api("secretary", action="draft", step="current", **scope)["result"] is None
+            assert not lab.api("secretary", action="staffing", step="list", **scope)["history"]
     print("Work · populated team, Chinese and narrow English, both paths restore the unsent draft")
 
 
@@ -44,7 +47,7 @@ def check_receipt(lab, external):
     with Terminal(lab).open(lang, 110, 36) as tty:
         tty.type("/staff")
         tty.keys("Enter")
-        tty.wait("Project team" if external else "项目组队")
+        tty.wait("Project team · studio" if external else "项目组队 · studio")
         tty.keys("m")
         tty.wait("Choose a model" if external else "选择模型")
         tty.keys("Enter")
@@ -53,13 +56,13 @@ def check_receipt(lab, external):
         review = tty.wait("Y Apply" if external else "Y 确认")
         assert lab.board("studio") == before
         tty.keys("Y")
-        receipt = tty.wait("Receipt" if external else "执行回执")
+        receipt = tty.wait("Receipt · studio" if external else "执行回执 · studio")
         board = lab.board("studio")
         assert board["version"] == 4 and set(board["seats"]) == {"8911", "8912", "8913"}
         if external:
             lab.write("studio", action="join", agent="8914", harness="pi")
         tty.keys("Enter")
-        page = tty.wait("Project team" if external else "项目组队")
+        page = tty.wait("Project team · studio" if external else "项目组队 · studio")
         if external:
             assert "studio v4 → v5" in page and "Review the updated roster" in page, page
         else:
@@ -77,7 +80,7 @@ def check_paging(lab):
     with Terminal(lab).open("en", 32, 12) as tty:
         tty.type("/staff")
         tty.keys("Enter")
-        page = tty.wait("Project team")
+        page = tty.wait("Project team · studio")
         assert "Lily" not in page
         for key in ("PgUp/PgDn", "Enter Review", "Esc Back"):
             assert key in page, page
@@ -92,7 +95,7 @@ def check_paging(lab):
         tty.keys("Enter")
         assert "Esc Back" in tty.wait("Y Apply")
         tty.keys("Escape")
-        tty.wait("Project team")
+        tty.wait("Project team · studio")
         assert lab.board("studio") == before
     print("32×12 /staff · discover PgDn, find Lily, review and cancel without a write")
 

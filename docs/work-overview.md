@@ -16,7 +16,16 @@ Open `mpa`. Press **Tab** from Conversation to open **Work**. The page lists act
 | X / T / O | Return to the overview / open this team / open all project tasks |
 | R / L / Q | Refresh or reconnect / change language / quit |
 
-From Conversation, use `/work`, `/team`, `/tasks` or `/meeting`. With no project selected, choose the target first for project-specific shortcuts. Open **Team** on an empty project to draft a request to the secretary or choose members manually.
+From Conversation, use `/work`, `/team`, `/tasks` or `/meeting`. With no project selected, choose the target first for project-specific shortcuts.
+
+## Add a teammate
+
+Open an active on-demand project and press **T** for the full **Team** list. These actions work with an empty team or an existing roster. Clear a member search first.
+
+- Press **+** to open a separate, unsent request to the secretary.
+- Press **M** to pick people manually. In the selector, **m** picks a member, **Enter** opens the review and **Y** applies it. **Esc** backs out. On a small screen, use **PgUp/PgDn** to read the roster.
+
+**On team** marks an existing seat. Check any model warning shown next to it. **Added** on the receipt confirms the change. Press **Enter** to reload the team. A later project version prompts you to review the new roster.
 
 ## Read the counts
 
@@ -42,6 +51,8 @@ Copy both identifiers from a result. The following example looks up a project's 
 ```
 
 All views except `projects` require `project` and `instance`. Use `project`, `team`, `orders`, `decisions`, `meetings`, `deliveries` or `history` to browse. For `order` and `runs`, pass `order_id` as well. A recreated project gets a new instance. Reopen it from the project list.
+
+The `team` view reports `staffing_available` for active projects without resident members. The service checks this again when you open the manual selector.
 
 Responses include `observed_ms` and `items`. Project-scoped responses include the board `version`. Pages default to 32 items and accept a `limit` from 1 to 64. For the next page pass the returned `cursor` unchanged with the same query. New items before that boundary appear on a fresh first page. Changing the query or receiving `work_cursor_expired` requires dropping the cursor.
 
