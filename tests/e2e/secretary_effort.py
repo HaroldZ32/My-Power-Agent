@@ -66,6 +66,25 @@ def exercise(lab):
             after = lab.board()
             assert after["seats"]["8534"] == mid["seats"]["8532"]
             assert after["orders"] == before["orders"] and not after["automatic"]
+            # A harness-only change should recover the exact previous private
+            # preference, even if another profile is the first in the catalog.
+            lab.batch([dict(agent="8532", harness="codex", model="sample", effort="low")])
+            restore = edit("@8532 切换 Harness 到 Pi")
+            assert restore["preview"]["kind"] == "runtime", restore.get("reason")
+            effect = restore["preview"]["effects"][0]
+            assert effect["source"] == "preference" and effect["new"] == mid["seats"]["8532"], effect
+            approve(restore)
+            assert lab.board()["seats"]["8532"] == mid["seats"]["8532"]
+            assert edit("@8532 的强度调低一档")["preview"]["runtime"]["effort"] == "low"
+            edit("取消", call("current"))
+            other = lab.account(stack, "second", "8532", "pi")
+            lab.api("models", action="create", profile_id="work", name="different",
+                    harness="pi", model="fixture/bench", source_ref=lab.refs["second"],
+                    version=lab.api("models", action="list")["version"], request_id=nonce())
+            different = edit("@8532 改模型为 fixture/bench，来源 second")
+            assert different["preview"]["effects"][0]["new"]["source_ref"] == lab.refs["second"], different.get("reason")
+            edit("取消", different)
+            assert other.calls == 0 and lab.board()["seats"]["8532"] == mid["seats"]["8532"]
             assert api.calls == 0 and api.secret not in json.dumps(call("current"))
         print("Scoped SDK levels, separate binding, restart, relative change, cancellation and reuse OK")
 
