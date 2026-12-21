@@ -258,7 +258,8 @@ impl App {
                 .into(),
             );
         }
-        if d["status"] == "done" {
+        let done = d["status"] == "done";
+        if done {
             lines.push(format!(
                 "{} · {}",
                 tr("Completed · receipt", "已完成 · 回执"),
@@ -305,11 +306,7 @@ impl App {
                     .join(" · ")
             ));
         }
-        let view = if d["status"] == "done" {
-            &d["receipt"]
-        } else {
-            view
-        };
+        let view = if done { &d["receipt"] } else { view };
         if view["need"].is_object() {
             lines.push(staffing::summary(&view["need"]));
             if view["remaining_after"] == 0 {
@@ -375,6 +372,9 @@ impl App {
                     text(&row["availability"]),
                     runtime_label(&row["runtime"])
                 ));
+                if done && row["runtime"].is_object() {
+                    lines.push(models::saved_effort(&row["runtime"]));
+                }
             }
         }
         for effect in items(&view["effects"]) {
@@ -405,6 +405,9 @@ impl App {
                     tr("next run", "下次启动")
                 }
             ));
+            if done && view["kind"] == "runtime" && effect["new"].is_object() {
+                lines.push(models::saved_effort(&effect["new"]));
+            }
         }
         if d["status"] == "review" {
             for evidence in items(&d["evidence"]) {

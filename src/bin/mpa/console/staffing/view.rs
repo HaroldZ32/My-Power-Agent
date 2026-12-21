@@ -633,7 +633,13 @@ impl Panel {
             }
             _ => {}
         }
-        lines.extend(items(&v["team"]).iter().map(member));
+        let applied = done && v["kind"] == "team" && v["status"] == "done";
+        for row in items(&v["team"]) {
+            lines.push(member(row));
+            if applied && row["on_team"] == false && row["runtime"].is_object() {
+                lines.push(models::saved_effort(&row["runtime"]));
+            }
+        }
         lines.push(format!(
             "{} v{} · {}",
             self.project, v["version"], self.instance

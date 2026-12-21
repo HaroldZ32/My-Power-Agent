@@ -113,6 +113,11 @@ pub(super) fn effort_report(last: &Value) -> String {
     effort_line(tr("Effort", "强度"), &last["requested_effort"], last)
 }
 
+pub(super) fn saved_effort(runtime: &Value) -> String {
+    // Staffing saves a selection for a future run. Roster observations predate it.
+    effort_line(tr("Effort", "强度"), &runtime["effort"], &Value::Null)
+}
+
 pub(super) fn effort_status(status: &Value, reported: &Value) -> &'static str {
     match text(status) {
         "verified" if !text(reported).trim().is_empty() => tr("verified", "已核实"),
