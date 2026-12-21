@@ -9,6 +9,46 @@ fn stale() -> String {
 }
 
 impl App {
+    // An overview decision may be older than the inbox's first page. Resolve
+    // its stable ID once, without walking all intervening pages or reusing
+    // another project's messages. The caller verifies the actionable row.
+    async fn focus_decision(&mut self, client: &AdminClient, kind: &str, id: &str) -> Result<()> {
+        let board = &self.data["board"];
+        let mut request = json!({"action":"inbox","project":self.project,
+            "expected_instance":board["instance"]});
+        let key = match kind {
+            "question" => {
+                if items(&self.data["questions"]).iter().any(|q| q["id"] == id) {
+                    return Ok(());
+                }
+                request["focus_question"] = json!(id);
+                "questions"
+            }
+            "proposal" => {
+                let seq = id
+                    .parse::<i64>()
+                    .ok()
+                    .filter(|v| *v > 0)
+                    .ok_or_else(stale)?;
+                if items(&self.data["entries"]).iter().any(|v| v["seq"] == seq) {
+                    return Ok(());
+                }
+                request["after_entry"] = json!(seq - 1);
+                "entries"
+            }
+            _ => return Ok(()),
+        };
+        let response = client.director(request).await?;
+        if response["board"]["instance"] != board["instance"]
+            || response["board"]["version"] != board["version"]
+        {
+            return Err(stale());
+        }
+        self.data[key] = response[key].clone();
+        self.reset();
+        Ok(())
+    }
+
     pub(in crate::console) async fn open_activity(
         &mut self,
         client: &AdminClient,
@@ -70,6 +110,7 @@ impl App {
                 .insert(tr("Add a project member", "给这个工程加一名成员")),
             "activity" => {
                 let id = link["id"].as_str().ok_or_else(stale)?;
+                next.focus_decision(client, text(&link["kind"]), id).await?;
                 let row_id = match text(&link["kind"]) {
                     "delivery" => {
                         let m = next

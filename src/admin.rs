@@ -1741,6 +1741,7 @@ enum GitBranchInput {
 
 #[derive(Deserialize)]
 struct AnswerQuestionBody {
+    expected_instance: Option<String>,
     #[serde(alias = "answer_text")]
     answer: String,
     grant_git_once: Option<GitOnceInput>,
@@ -1778,7 +1779,14 @@ async fn answer_project_question(
         ));
     }
     let res = control
-        .answer_question(&name, &qid, &body.answer, grant_git_once, grant_git_branch)
+        .answer_question_at(
+            &name,
+            &qid,
+            &body.answer,
+            grant_git_once,
+            grant_git_branch,
+            body.expected_instance.as_deref(),
+        )
         .await?;
     Ok(Json(with_ok(res)))
 }
