@@ -6,7 +6,9 @@
 
 **M26–M28**　[模型管理、服务验证与需求会议路线图](roadmap-m26-m28.zh-CN.md) · [实施计划与验收矩阵](plan-m26-m28.zh-CN.md)。
 
-**M29–M35（规划中）**　[多协议 LLM、模型选择、秘书工作台与团队调度路线图](roadmap-m29-m35.zh-CN.md) · [实施计划与验收矩阵](plan-m29-m35.zh-CN.md)。
+**M29–M35**　[多协议 LLM、模型选择、秘书工作台与团队调度路线图](roadmap-m29-m35.zh-CN.md) · [实施计划与验收矩阵](plan-m29-m35.zh-CN.md) · [联合验收](acceptance-m29-m35.zh-CN.md)。
+
+**M36–M42（规划中）**　[秘书拟办、模型配置与分层工作看板路线图](roadmap-m36-m42.zh-CN.md) · [实施计划与验收矩阵](plan-m36-m42.zh-CN.md)。
 
 **设计讨论**　[秘书的持续服务与工程升级恢复](continuity.zh-CN.md)补充 M6–M8，说明如何在会话重建、宿主切换、模型更换和 MPA 升级后接续工作。
 
