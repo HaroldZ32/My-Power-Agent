@@ -720,6 +720,25 @@ mod tests {
     }
 
     #[test]
+    fn a_polite_request_to_keep_the_leader_preserves_the_member_count() {
+        for raw in [
+            "请不要动负责人，给我加两个成员",
+            "麻烦 别动负责人，给我加两个成员",
+            "给我加两个成员，麻烦你不要动负责人。",
+            "请你别动负责人，再加两名成员。",
+        ] {
+            assert_eq!(
+                parse(raw, false),
+                Turn::Edit(Intent {
+                    count: Some(2),
+                    ..Intent::default()
+                }),
+                "{raw}"
+            );
+        }
+    }
+
+    #[test]
     fn changing_an_existing_members_model_preserves_the_login() {
         for (raw, name, model) in [
             (
@@ -774,6 +793,11 @@ mod tests {
     #[test]
     fn quoted_negative_and_rhetorical_requests_are_read_only() {
         for raw in [
+            "请勿给我加两个成员。",
+            "麻烦不要给我加两个成员。",
+            "请不要动负责人，也别给我加两个成员。",
+            "麻烦别动负责人也别加人。",
+            "有人说“请不要动负责人，给我加两个成员”。",
             "别给项目加个叫小满的同事，用 Pi 跑 fixture/bench。",
             "不要帮我把小夏用的模型换成 fixture/draft，账号照旧。",
             "有人说“帮我把小夏用的模型换成 fixture/draft”。",
