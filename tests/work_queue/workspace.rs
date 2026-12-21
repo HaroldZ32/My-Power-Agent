@@ -1,5 +1,8 @@
 use super::*;
 
+#[path = "owner_guard.rs"]
+mod owner_guard;
+
 fn read(s: &mut Store, request: Value) -> Value {
     let out = s
         .execute_control(ControlCommand::Work(delegation(request)))
