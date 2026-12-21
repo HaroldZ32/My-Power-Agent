@@ -315,3 +315,61 @@ fn every_detail_line_can_be_read_in_a_two_row_viewport() {
         assert_eq!(seen.len(), lines.len(), "{direction:?} {seen:?}");
     }
 }
+
+#[test]
+fn legacy_owner_overview_marks_historical_ids_and_avoids_unverified_links() {
+    let mut state = app();
+    state.room.status["capabilities"] = json!(["work.overview.v1", "people.workspace.v1"]);
+    state.work = panel("order");
+    let marker = tr("Identity unverified", "身份未核实");
+    let historical = tr("Historical ID", "历史编号");
+    state.work.snapshot["order"] = json!({
+        "id":"WO-1","owner":"2","owner_verified":false,"display_name":"Successor",
+        "person":{"agent_id":"2","identity":"new","display_name":"Successor"}
+    });
+    let entries = state.work.entries(&state);
+    let detail = &entries[0].row.detail;
+    assert!(
+        detail.contains(marker) && detail.contains(historical) && detail.contains("#2"),
+        "{detail}"
+    );
+    assert!(!detail.contains("Successor"));
+    assert!(!entries.iter().any(|e| e.target["view"] == "person"));
+    // A snapshot from an older daemon may contain an unproven person link.
+    state.work.snapshot["order"]
+        .as_object_mut()
+        .unwrap()
+        .remove("owner_verified");
+    assert!(!state
+        .work
+        .entries(&state)
+        .iter()
+        .any(|e| e.target["view"] == "person"));
+    state.work.snapshot["order"]["owner_verified"] = json!(true);
+    let verified = state.work.entries(&state);
+    assert!(verified
+        .iter()
+        .any(|e| e.target["view"] == "person" && e.target["identity"] == "new"));
+    state.work.snapshot["order"]["person"] = Value::Null;
+    state.work.snapshot["order"]["display_name"] = Value::Null;
+    let closed = state.work.entries(&state);
+    assert!(closed[0].row.detail.contains("#2"));
+    assert!(!closed[0].row.detail.contains(marker));
+    state.work.snapshot["order"]["owner"] = json!("");
+    assert!(!state.work.entries(&state)[0].row.detail.contains('#'));
+
+    state.work = panel("runs");
+    state.work.snapshot["items"] = json!([
+        {"kind":"run","id":"old","owner":"2","owner_verified":false},
+        {"kind":"run","id":"current","owner":"2","owner_verified":true},
+        {"kind":"run","id":"unknown","owner":""}
+    ]);
+    let runs = state.work.entries(&state);
+    let old = &runs[0].row.detail;
+    assert!(
+        old.contains(marker) && old.contains(historical) && old.contains("#2"),
+        "{old}"
+    );
+    assert!(runs[1].row.detail.contains("#2") && !runs[1].row.detail.contains(marker));
+    assert!(!runs[2].row.detail.contains('#'));
+}
