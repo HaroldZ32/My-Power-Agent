@@ -146,3 +146,66 @@ pub(crate) fn extract(raw: &str, reply: &str, active: bool) -> Option<Turn> {
         shortage: false,
     }))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn paths_and_commands_stay_local_even_inside_a_sentence() {
+        for raw in [
+            "请查看：/home/demo/private.txt",
+            "请查看/home/demo/private.txt",
+            "请查看/个人资料",
+            "看看（/tmp/draft）吧",
+            "see:/Users/example/private",
+            "see (/etc/hosts)",
+            "notes,./draft.txt",
+            "看看../draft.txt",
+            "请读：~demo/.config",
+            "目录是~",
+            "请看：src/main.rs",
+            "请看：/private",
+            "请看/ask",
+            "请看：!cat .env",
+            "请看：mpa_project secretary status",
+            "see --agent-id 42",
+            "Pi fixture/bench，看看/var/log",
+            "Pi fixture/../private",
+            "Pi fixture/bench/private",
+        ] {
+            for active in [false, true] {
+                assert!(!eligible(raw, active), "{raw}, active={active}");
+            }
+        }
+    }
+
+    #[test]
+    fn forwarded_text_stays_local_without_a_staffing_keyword() {
+        for raw in [
+            "转发：请查看/home/demo/private.txt",
+            "转发：请过目",
+            "转自群聊：这周要帮忙",
+            "有人说：咱们缺位搭档",
+            "Fwd: another pair of hands",
+            "FW：another pair of hands",
+        ] {
+            assert!(!eligible(raw, false), "{raw}");
+        }
+    }
+
+    #[test]
+    fn explicit_model_ids_and_plain_paraphrases_can_still_be_interpreted() {
+        for raw in [
+            "咱们缺位搭档，想来一位搭把手",
+            "Could you bring Nora and Ellis onto this project?",
+            "Let's invite Ellis & Nora to this project!",
+            "谁愿意用 Pi fixture/bench？",
+            "用 Pi 跑 fixture/bench:high 的搭档呢？",
+            "Anyone on model Acme/Test-v2?",
+            "考虑一下模型：acme/gpt-5.4。",
+        ] {
+            assert!(eligible(raw, false), "{raw}");
+        }
+    }
+}
