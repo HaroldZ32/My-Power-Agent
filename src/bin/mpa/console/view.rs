@@ -559,6 +559,9 @@ impl App {
         let max = paragraph
             .line_count(detail.width.saturating_sub(2))
             .saturating_sub(detail.height.saturating_sub(2) as usize);
+        // Keep one visible line as an anchor where possible. A narrow
+        // details pane can have only one or two rows inside its borders.
+        self.detail_step = detail.height.saturating_sub(3).clamp(1, 5);
         self.scroll = self.scroll.min(max.min(u16::MAX as usize) as u16);
         let read = if max > 0 {
             tr("Details · PgUp/PgDn", "详情 · PgUp/PgDn")

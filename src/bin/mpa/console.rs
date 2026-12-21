@@ -258,6 +258,7 @@ struct App {
     tab: Tab,
     selected: usize,
     scroll: u16,
+    detail_step: u16,
     popup_scroll: u16,
     rows: Vec<Row>,
     dialog: Option<Dialog>,
@@ -294,6 +295,11 @@ impl App {
     async fn get_inbox(&self, client: &AdminClient, name: &str, more: bool) -> Result<Value> {
         let mut request = json!({"action":"inbox","project":name});
         if more {
+            let uid = text(&self.data["board"]["instance"]);
+            if name != self.project || uid.is_empty() {
+                return Err(tr("Project changed. Reload.", "项目已变化，请重新加载。").into());
+            }
+            request["expected_instance"] = json!(uid);
             for (key, id, cursor) in [
                 ("entries", "seq", "after_entry"),
                 ("reports", "id", "after_report"),
@@ -315,6 +321,10 @@ impl App {
         data["has_more"] =
             json!(items(&data["entries"]).len() == 50 || items(&data["reports"]).len() == 50);
         if more {
+            // An older daemon may ignore expected_instance.
+            if data["board"]["instance"] != self.data["board"]["instance"] {
+                return Err(tr("Project changed. Reload.", "项目已变化，请重新加载。").into());
+            }
             for key in ["entries", "reports"] {
                 let mut records = items(&self.data[key]).to_vec();
                 records.extend_from_slice(items(&data[key]));
@@ -681,8 +691,8 @@ impl App {
                 };
                 self.scroll = 0;
             }
-            PageDown => self.scroll = self.scroll.saturating_add(5),
-            PageUp => self.scroll = self.scroll.saturating_sub(5),
+            PageDown => self.scroll = self.scroll.saturating_add(self.detail_step.max(1)),
+            PageUp => self.scroll = self.scroll.saturating_sub(self.detail_step.max(1)),
             Enter => {
                 let row = self.rows.get(self.selected)?;
                 match row.ops.as_slice() {
@@ -977,7 +987,12 @@ async fn session(app: &mut App) -> io::Result<()> {
                     panel.failed(tr("Disconnected", "连接中断").into());
                 }
                 app.composer.disconnected = true;
-                app.notice = tr("Disconnected · R reconnect", "连接中断 · R 重连").into();
+                app.notice = if app.editing() {
+                    tr("Disconnected · Ctrl+R reconnect", "连接中断 · Ctrl+R 重连")
+                } else {
+                    tr("Disconnected · R reconnect", "连接中断 · R 重连")
+                }
+                .into();
                 None
             }
             Input::Terminal(Event::Key(k)) if k.kind != KeyEventKind::Release => app.key(k),
@@ -1125,6 +1140,44 @@ mod tests {
         };
         app.switch(Tab::Tasks);
         app
+    }
+
+    #[tokio::test]
+    async fn more_requires_the_original_instance_even_if_the_server_ignores_it() {
+        use axum::{routing::post, Json, Router};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("inbox.sock");
+        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        let router = Router::new().route(
+            "/api/v1/director",
+            post(|Json(query): Json<Value>| async move {
+                Json(json!({
+                    "board":{"version":5,"orders":[],"instance":"second"},
+                    "entries":[{"seq":12}], "reports":[{"id":20}],"query":query
+                }))
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let client = AdminClient::connect_unix(path);
+        let mut app = project();
+        app.data["board"]["instance"] = json!("first");
+        app.data["reports"] = json!([{"id":14}]);
+        assert!(app.get_inbox(&client, "demo", true).await.is_err());
+        let fresh = app.get_inbox(&client, "demo", false).await.unwrap();
+        assert_eq!(fresh["entries"], json!([{"seq":12}]));
+        assert_eq!(fresh["reports"], json!([{"id":20}]));
+        assert_eq!(fresh["query"], json!({"action":"inbox","project":"demo"}));
+        app.data["board"]["instance"] = json!("second");
+        let page = app.get_inbox(&client, "demo", true).await.unwrap();
+        assert_eq!(
+            page["query"],
+            json!({"action":"inbox","project":"demo",
+            "expected_instance":"second","after_entry":8,"after_report":14})
+        );
+        assert_eq!(page["entries"][0]["seq"], 8);
+        assert_eq!(page["entries"][1]["seq"], 12);
+        assert_eq!(page["reports"], json!([{"id":14},{"id":20}]));
+        server.abort();
     }
 
     #[test]
