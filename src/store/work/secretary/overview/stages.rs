@@ -1,6 +1,6 @@
 use super::*;
 
-pub(super) type People = BTreeMap<String, (String, String)>;
+pub(in crate::store::work) type People = BTreeMap<String, (String, String)>;
 type Counts = BTreeMap<&'static str, usize>;
 
 #[derive(Default)]
@@ -370,15 +370,15 @@ pub(in crate::store::work) fn order_activity<'a>(
     board: &'a Board,
     activity: &'a Activity,
     status: &'a str,
+    profiles: &'a People,
 ) -> impl Iterator<Item = (&'a Order, OrderActivity)> + 'a {
     let progress = Progress::new(board);
-    let profiles = People::new();
     board.orders.iter().map(move |order| {
         let project = Project {
             board,
             activity,
             status,
-            profiles: &profiles,
+            profiles,
             updated: 0,
         };
         let stage = project.classify(order, &progress);

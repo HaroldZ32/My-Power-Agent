@@ -255,6 +255,9 @@ fn collect(
         (Some(id), Some(identity)) => history::claims(db, id, identity, q.instance.as_deref())?,
         _ => BTreeMap::new(),
     };
+    // The person filter may omit the owner of a blocking dependency.
+    // Verify all possible next actors once for this snapshot.
+    let profiles = secretary::overview_people(db)?;
     let mut rows = vec![];
     for p in projects {
         let board = &p.board;
@@ -262,7 +265,7 @@ fn collect(
             continue;
         }
         let activity = secretary::Activity::current(db, &p.project, board)?;
-        for (o, stage) in secretary::order_activity(board, &activity, &p.status) {
+        for (o, stage) in secretary::order_activity(board, &activity, &p.status, &profiles) {
             let closed = closed_order(&o.state);
             let claimed = claims.get(&(p.instance.clone(), o.id.clone()));
             let target = q.agent_id.as_ref().unwrap_or(&o.owner);

@@ -3,8 +3,8 @@
 use super::*;
 mod records;
 mod stages;
-pub(in crate::store::work) use stages::order_activity;
-use stages::{People, Progress};
+use stages::Progress;
+pub(in crate::store::work) use stages::{order_activity, People};
 
 const LIMIT: usize = 32;
 const MAX_LIMIT: usize = 64;
@@ -123,7 +123,7 @@ impl<'a> Page<'a> {
     }
 }
 
-fn people(db: &Connection) -> Result<People> {
+pub(in crate::store::work) fn people(db: &Connection) -> Result<People> {
     let mut stmt = db.prepare("SELECT agent,display_name,identity FROM person_profiles")?;
     let people = stmt
         .query_map([], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?))))?
