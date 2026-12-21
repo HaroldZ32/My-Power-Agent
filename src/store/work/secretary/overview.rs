@@ -189,7 +189,7 @@ pub(super) fn read(db: &Connection, req: &Value) -> Result<Value> {
                         "incompatible_host",
                     _ => "run_failed",
                 });
-            } else {
+            } else if !records::host_diagnostic(db, name, order)? {
                 card["note"] = json!(order.note);
             }
             card["evidence"] = json!(order.result);
