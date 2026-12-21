@@ -7,6 +7,7 @@ pub(crate) mod intent;
 pub mod proposal;
 mod service;
 mod staffing;
+mod understanding;
 use crate::control_plane::{ControlError, ControlPlaneHandle};
 use crate::orchestrator::{git::import::Source, HarnessKind};
 use crate::store::{validate_ai_agent_id, validate_project_name, ImportRequest, WorkCommand};
@@ -285,6 +286,14 @@ impl ControlPlaneHandle {
     pub async fn secretary_request(&self, request: Value) -> Result<Value, ControlError> {
         if request.to_string().len() > 65536 {
             return Err(invalid("request_too_large"));
+        }
+        if request["action"] == "draft"
+            && matches!(request["step"].as_str(), Some("interpret" | "interrupt"))
+        {
+            let cp = self.clone();
+            return tokio::spawn(async move { cp.understand_request(request).await })
+                .await
+                .map_err(|_| invalid("secretary_turn_interrupted"))?;
         }
         if request["action"] == "staffing" || request["action"] == "draft" {
             if request["step"] == "apply"
