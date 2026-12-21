@@ -243,3 +243,54 @@ pub(super) fn login(
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pi_legacy_selection_preserves_the_requested_level_on_the_same_login() {
+        let selection = "fixture/bench:high";
+        let target = json!({"harness":"pi","model":selection});
+        let query = json!({"action":"discover","harness":"pi","source_ref":null,"role":"member",
+            "scene":"work","selection":selection,"project":"a","instance":"uid"});
+        let probe = json!({"query":query, "row":{"selection":"fixture/bench",
+            "harness":"pi","legacy_selection":selection,"legacy_level":"high",
+            "effort":{"kind":"parameter","levels":["low","medium","high"]}}});
+        let request = json!({"probes":[probe]});
+        let plan = |old: &Value, model: Option<&str>, effort: Option<&str>| {
+            let mut draft = json!({"project":"a","instance":"uid"});
+            let intent = Intent {
+                model: model.map(str::to_owned),
+                effort: effort.map(str::to_owned),
+                ..Default::default()
+            };
+            resolve(
+                &mut draft,
+                &request,
+                "member",
+                &target,
+                &intent,
+                &[],
+                Some(old),
+            )
+        };
+        for prior in [Value::Null, json!("low")] {
+            let old = json!({"harness":"pi","model":"fixture/bench","effort":prior});
+            let runtime = plan(&old, Some(selection), None).unwrap();
+            assert_eq!(runtime["model"], "fixture/bench");
+            assert_eq!(runtime["effort"], "high");
+            assert_eq!(plan(&old, Some(selection), Some("high")).unwrap(), runtime);
+            assert_eq!(
+                plan(&old, Some(selection), Some("low")).unwrap_err().code(),
+                "pi_effort_conflict"
+            );
+        }
+        // An effort-only revision of an existing shorthand remains possible.
+        assert_eq!(
+            plan(&target, None, Some("lower")).unwrap()["effort"],
+            "medium"
+        );
+        assert!(plan(&target, None, Some("default")).unwrap()["effort"].is_null());
+    }
+}
