@@ -114,13 +114,7 @@ pub(super) fn load(
             .transpose()?
             .unwrap_or_default();
         let role: String = row.get(5)?;
-        let role = if p.board.leader(&id) {
-            "leader"
-        } else if role.is_empty() {
-            "member"
-        } else {
-            &role
-        };
+        let role = people::resident_role(p.board.leader(&id), &role);
         person.appointments.push(json!({"project":name,"instance":p.instance,
             "agent_id":id,"person_id":id,"identity":person.identity,"status":p.status,
             "mode":"resident","role":role,"version":version,"appointment":row.get::<_,i64>(6)?.to_string(),
