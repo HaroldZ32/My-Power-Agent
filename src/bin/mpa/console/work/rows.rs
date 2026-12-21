@@ -452,7 +452,7 @@ impl Panel {
                                 item[key].as_str().unwrap_or(tr("Unverified", "未核实"))
                             };
                             let info = format!(
-                                "{key} · {}\n{} — {}\n{} · {}\n{}  {} / {}\n{}  {}\n{}  {} / {}",
+                                "{key} · {}\n{} — {}\n{} · {}\n{}  {} / {}\n{}  {}\n{}  {} / {} · {}",
                                 owner(item),
                                 time(&item["started_ms"]),
                                 time(&item["ended_ms"]),
@@ -465,7 +465,8 @@ impl Panel {
                                 model("sent_effort"),
                                 tr("Reported", "报告"),
                                 model("reported"),
-                                model("reported_effort")
+                                model("reported_effort"),
+                                models::effort_status(&item["effort_status"], &item["reported_effort"])
                             );
                             (time(&item["started_ms"]), state.into(), info, Value::Null)
                         }

@@ -1259,10 +1259,16 @@ impl ControlPlaneHandle {
                 sub_model,
             })
             .await?;
-        self.finish_switch(agent_id, val).await
+        self.finish_switch(agent_id, val, &mut Default::default())
+            .await
     }
 
-    async fn finish_switch(&self, agent_id: &str, val: Value) -> Result<AgentRecord, ControlError> {
+    async fn finish_switch(
+        &self,
+        agent_id: &str,
+        val: Value,
+        observation: &mut crate::orchestrator::ResidentObservation,
+    ) -> Result<AgentRecord, ControlError> {
         let was_degraded_or_failed = val["was_degraded_or_failed"].as_bool().unwrap_or(false);
         let agent_val = if val.get("agent").is_some() {
             val["agent"].clone()
@@ -1276,12 +1282,13 @@ impl ControlPlaneHandle {
                 if let Err(err) = self
                     .orchestrator
                     .hooks()
-                    .on_agent_switched_with_recovery(
+                    .on_agent_switched_with_observation(
                         agent_id,
                         kind,
                         agent.model.as_deref(),
                         agent.sub_model.as_deref(),
                         was_degraded_or_failed,
+                        observation,
                     )
                     .await
                 {

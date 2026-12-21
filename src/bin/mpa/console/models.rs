@@ -110,21 +110,26 @@ fn source(v: &Value) -> &str {
 }
 
 pub(super) fn effort_report(last: &Value) -> String {
+    effort_line(tr("Effort", "强度"), &last["requested_effort"], last)
+}
+
+pub(super) fn effort_status(status: &Value, reported: &Value) -> &'static str {
+    match text(status) {
+        "verified" if !text(reported).trim().is_empty() => tr("verified", "已核实"),
+        "rejected" => tr("rejected", "已拒绝"),
+        "mismatch" => tr("mismatch", "不符"),
+        _ => tr("unverified", "未核实"),
+    }
+}
+
+fn effort_line(label: &str, requested: &Value, last: &Value) -> String {
     format!(
-        "{} {} → {} → {} · {}",
-        tr(
-            "Effort · requested → sent → reported",
-            "强度 · 选择 → 下发 → 报告"
-        ),
-        last["requested_effort"].as_str().unwrap_or("—"),
+        "{label} · {} {} → {} → {} · {}",
+        tr("requested → sent → reported", "选择 → 下发 → 报告"),
+        requested.as_str().unwrap_or("—"),
         last["sent_effort"].as_str().unwrap_or("—"),
         last["effort"].as_str().unwrap_or("—"),
-        match text(&last["effort_status"]) {
-            "verified" => tr("verified", "已核实"),
-            "rejected" => tr("rejected", "已拒绝"),
-            "mismatch" => tr("mismatch", "不符"),
-            _ => tr("unverified", "未核实"),
-        }
+        effort_status(&last["effort_status"], &last["effort"]),
     )
 }
 
@@ -191,11 +196,19 @@ pub(super) fn seat_detail(board: &Value, id: &str) -> String {
 }
 
 fn preview_text(board: &Value, p: &Value) -> String {
-    let mut lines = vec![format!(
-        "{} · v{}",
-        tr("Review changes", "核对改动"),
-        p["version"]
-    )];
+    let receipt = p["batch_id"].is_string() || p["request_id"].is_string();
+    let title = if let Some(id) = p["batch_id"].as_str() {
+        format!(
+            "{} · {}  {id}",
+            tr("Receipt", "回执"),
+            tr("Applied batch", "已应用批次")
+        )
+    } else if let Some(id) = p["request_id"].as_str() {
+        format!("{} {id}", tr("Receipt", "回执"))
+    } else {
+        tr("Review changes", "核对改动").to_owned()
+    };
+    let mut lines = vec![format!("{title} · v{}", p["version"])];
     for effect in items(&p["effects"]) {
         let when = match effect["after_run"].as_str() {
             _ if effect["impact"].is_object() => tr("Restart resident host", "重启常驻宿主").into(),
@@ -218,7 +231,11 @@ fn preview_text(board: &Value, p: &Value) -> String {
                 tr("Sub-model", "子模型"),
                 effect["old_sub_model"].as_str().unwrap_or("—"),
                 effect["sub_model"].as_str().unwrap_or("—"),
-                tr("Will stop", "将终止"),
+                if receipt {
+                    tr("Affected", "涉及")
+                } else {
+                    tr("Will stop", "将终止")
+                },
                 effect["impact"]["active_subagents"],
                 tr("subagents", "个子会话"),
                 effect["impact"]["active_exec_jobs"],
@@ -253,6 +270,30 @@ fn preview_text(board: &Value, p: &Value) -> String {
                 _ => status,
             };
             lines.push(format!("{label}  {}", text(&effect["reason"])));
+        }
+        if receipt && effect["new"].is_object() {
+            // A saved selection does not establish that a host saw it. Only
+            // the captain launched by this switch can report in its receipt.
+            let report = if effect["impact"].is_object() {
+                &effect["observation"]
+            } else {
+                &Value::Null
+            };
+            if let Some(model) = report["actual"].as_str() {
+                lines.push(format!("{}  {model}", tr("Reported model", "宿主报告模型")));
+            }
+            lines.push(effort_line(
+                tr("Effort", "强度"),
+                &effect["new"]["effort"],
+                report,
+            ));
+            if effect["sub_model"].is_string() {
+                lines.push(effort_line(
+                    tr("Sub-model effort", "子模型强度"),
+                    &effect["sub_effort"],
+                    &Value::Null,
+                ));
+            }
         }
         if !effect["pending"].is_null() {
             lines.push(format!(
@@ -600,6 +641,7 @@ impl Panel {
                     self.review = None;
                     self.scroll = 0;
                 }
+                Char('q') if r.is_null() => return Some(json!({"action":"close"})),
                 Down | PageDown => self.scroll = self.scroll.saturating_add(3),
                 Up | PageUp => self.scroll = self.scroll.saturating_sub(3),
                 Char('y' | 'Y') if !r.is_null() => {
@@ -1344,15 +1386,18 @@ impl App {
                     .into();
                     return Ok(());
                 }
-                "resident.apply" | "service.apply" => {
-                    let result = client.models(req).await?;
-                    receipt = Some(format!(
-                        "{} {}\n{}",
-                        tr("Receipt", "回执"),
-                        text(&result["request_id"]),
-                        preview_text(&panel.board, &result)
-                    ));
-                    focus_profile = false;
+                "runtime.batch" | "resident.apply" | "service.apply" => {
+                    let result = if req["action"] == "runtime.batch" {
+                        client.work(&panel.project, req).await?
+                    } else {
+                        focus_profile = false;
+                        client.models(req).await?
+                    };
+                    // A refresh may fail after the write succeeded. Retain
+                    // the receipt even then and retire the confirmation.
+                    let body = preview_text(&panel.board, &result);
+                    panel.inspect(body.clone(), Value::Null);
+                    receipt = Some(body);
                 }
                 "resident.forget" | "service.forget" => {
                     client.models(req).await?;
@@ -1377,14 +1422,6 @@ impl App {
                 "runtime.forget" => {
                     client.work(&panel.project, req).await?;
                     note = tr("Saved choice cleared.", "已清除偏好。").into();
-                }
-                "runtime.batch" => {
-                    let result = client.work(&panel.project, req).await?;
-                    note = format!(
-                        "{}  {}",
-                        tr("Applied batch", "已应用批次"),
-                        text(&result["batch_id"])
-                    );
                 }
                 "review_edit" => {
                     let profile = &req["profile"];
@@ -1595,6 +1632,81 @@ mod tests {
             ..Default::default()
         }
     }
+
+    #[test]
+    fn runtime_receipt_distinguishes_future_launches_from_previous_sessions() {
+        let mut p = panel();
+        let old = json!({"run":"previous","requested_effort":"max","sent_effort":"max",
+            "effort":"max","effort_status":"verified"});
+        p.board["runtime_observations"] = json!({"1":old,"2":old,"secretary":old});
+        let mut batch = json!({"version":7,"effects":[
+            {"agent":"1","new":{"harness":"codex","model":"bench","effort":"low"}},
+            {"agent":"2","new":{"harness":"codex","model":"bench","effort":"high"},"after_run":"in-flight"}
+        ]});
+        let unverified = tr("unverified", "未核实");
+        p.show_preview(batch.clone());
+        assert!(!p.review.as_ref().unwrap().0.contains(unverified));
+        assert!(p.key(Char('q')).is_none());
+        assert!(p.review.is_some());
+        batch["batch_id"] = json!("work-id");
+        let body = preview_text(&p.board, &batch);
+        assert!(body.contains(tr("Applied batch", "已应用批次")) && body.contains("work-id"));
+        assert!(body.contains("in-flight"));
+        assert!(!body.contains("max"));
+        assert_eq!(body.matches(unverified).count(), 2, "{body}");
+        for level in ["low", "high"] {
+            assert!(
+                body.contains(&format!("{level} → — → — · {unverified}")),
+                "{body}"
+            );
+        }
+        p.inspect(body, Value::Null);
+        assert!(p.key(Char('Y')).is_none());
+        assert_eq!(p.key(Char('q')).unwrap()["action"], "close");
+
+        let service = json!({"request_id":"service-id","version":8,"effects":[
+            {"agent":"secretary","new":{"harness":"codex","model":"bench","effort":"low"},
+             "result":"next_session","after_session":true}
+        ]});
+        let body = preview_text(&p.board, &service);
+        assert!(body.contains("service-id") && body.contains("#secretary"));
+        assert!(
+            body.contains(&format!("low → — → — · {unverified}")),
+            "{body}"
+        );
+        assert!(!body.contains("max"));
+    }
+
+    #[test]
+    fn runtime_receipt_uses_only_the_matching_captain_report_and_keeps_startup_results() {
+        let mut p = panel();
+        p.board["runtime_observations"]["3"] = json!({"run":"old","sent_effort":"max",
+            "effort":"max","effort_status":"verified"});
+        let receipt = json!({"request_id":"resident-id","version":8,"effects":[
+            {"agent":"1","impact":{},"result":"started",
+             "new":{"harness":"codex","model":"bench","effort":"high"},
+             "sub_model":"child","sub_effort":"low",
+             "observation":{"run":"new","requested_effort":"high","sent_effort":"high",
+                "effort":"high","effort_status":"verified"}},
+            {"agent":"2","impact":{},"result":"degraded","reason":"host_effort_mismatch",
+             "new":{"harness":"codex","model":"bench","effort":"medium"},
+             "observation":{"run":"failed","requested_effort":"medium","sent_effort":"medium",
+                "effort":"low","effort_status":"mismatch"}},
+            {"agent":"3","impact":{},"result":"started",
+             "new":{"harness":"codex","model":"bench","effort":"high"}}
+        ]});
+        let body = preview_text(&p.board, &receipt);
+        assert!(body.contains("host_effort_mismatch") && !body.contains("max"));
+        for (values, status) in [
+            ("high → high → high", tr("verified", "已核实")),
+            ("medium → medium → low", tr("mismatch", "不符")),
+            ("low → — → —", tr("unverified", "未核实")),
+            ("high → — → —", tr("unverified", "未核实")),
+        ] {
+            assert!(body.contains(&format!("{values} · {status}")), "{body}");
+        }
+    }
+
     #[test]
     fn personal_edit_keeps_one_appointment_through_profile_save_preview_and_confirmation() {
         let mut p = panel();
