@@ -120,6 +120,19 @@ def check(lab, stack, stall):
             tty.keys("Enter")
             lab.until(lambda: lab.api("secretary", **scope, step="current"),
                       lambda d: d["status"] == "cancelled")
+            # The same session still has permission. A path next to CJK
+            # punctuation or a forwarded message must remain editable locally.
+            calls = api.calls
+            for private in ("请查看：/home/demo/private.txt", "转发：请过目"):
+                tty.paste(private)
+                tty.wait(private)
+                tty.keys("Enter")
+                tty.wait("原稿留在本机")
+                tty.keys("Escape")
+                tty.wait(private)
+                assert api.calls == calls
+                assert lab.api("secretary", **scope, step="current")["status"] == "cancelled"
+                tty.keys(*(["BSpace"] * len(private)))
             tty.type("/local")
             tty.keys("Enter")
             tty.wait("已关闭会话授权")

@@ -135,6 +135,25 @@ def exercise(lab, stack):
             after = lab.board()
             for key in ["seats", "leader", "orders", "automatic", "version"]:
                 assert after[key] == base[key]
+        # Separate from the blind corpus. Changing the names while keeping
+        # the count must replace the recommended candidates without a call.
+        calls = api.calls
+
+        def edit(text, draft=None):
+            ref = dict(draft_id=draft["draft_id"], revision=draft["revision"]) if draft else {}
+            return lab.api("secretary", **scope, step="edit", text=text, request_id=nonce(), **ref)
+
+        initial = edit("请加两名成员。")
+        assert initial["preview"]["added"] == ["8783", "8784"]
+        named = edit("请加两名成员，Nora和Ellis。", initial)
+        assert named["preview"]["added"] == ["8785", "8786"]
+        assert named["original"] == initial["original"] and "selection_text" not in named
+        partial = edit("请加两名成员，Nora与未知。", named)
+        assert partial["reason"] == "unverified_member_list" and "review_id" not in partial
+        restored = edit("撤回上一步", partial)
+        assert restored["preview"]["added"] == named["preview"]["added"]
+        assert edit("取消", restored)["status"] == "cancelled"
+        assert api.calls == calls and lab.board()["seats"] == base["seats"]
         assert len(lab.api("models", action="list")["profiles"]) == 1
         print("No change to seats, profiles, authority, orders or active leader.")
 
