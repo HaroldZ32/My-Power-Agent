@@ -222,6 +222,7 @@ impl SubagentManager {
             role: HostRole::Subagent,
             subagent_role: Some(role),
             model: resolved_model,
+            effort: handle.config.sub_effort.clone(),
             system_prompt: subagent_system_prompt(
                 role,
                 &rec.project_name,

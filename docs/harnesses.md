@@ -284,3 +284,18 @@ DSH 和 Gemini 的单独地址文件只支持 HTTPS 或本机回环 HTTP，无�
 同一脚本加 `--roles` 可验证常驻 Leader 从原登录切到私有实例、重启后维持登录、离任、秘书与 Manager 分别使用两个来源。测试向本机服务发送工具调用并核对身份、请求模型和会话报告。常驻子模型使用同一来源，切换主模型前也要确认新来源提供该子模型。测试不会修改个人客户端配置。
 
 `python3 -B tests/e2e/model_selection.py` 用真实 Pi 和两个仅连接回环端点的临时来源，演练取消、刷新、实例保存、席位选择、服务角色预览以及一次带身份核对的工单。验证时比对 `claim.requested_model`、`claim.source_ref`、`session.model` 和实际收到请求的端点。宿主未报告时显示未知。明确冲突会中止正文派发。
+
+### 会话中的推理强度
+
+每次启动先读取已冻结的模型和档位。常驻主会话使用 `effort`，子代理独立使用 `sub_effort`。恢复已有会话时优先使用会话保存的显式值。清除覆盖后，新会话继续使用原来的客户端配置或 SDK 默认值。更改个人档位不会改写宿主的日常配置文件，也不会修改守护进程的环境变量。
+
+| 宿主 | 显式选择的下发和核对 |
+| --- | --- |
+| Codex | 写入该角色的隔离 `config.toml`。app-server 按当前 `model/list` 检查档位，在新建和恢复线程时传入 `model_reasoning_effort`，逐轮传入 `effort`。核对线程回报的 `reasoningEffort`。手动选择无头模式时用单次 `-c` 参数，无法取得线程回报 |
+| DSH | 先通过 ACP 选定模型，按新模型返回的 `configOptions` 核对可选值及选项 ID。当前值相同时无需再次设置。未显式选择时保留原有 `MPA_DSH_REASONING_EFFORT` 行为 |
+| Pi | SDK 解析原生模型规格和旧的 `:level` 简写。独立档位与简写须一致。桥接只向 SDK 传一份 `thinkingLevel`，再核对会话实际值 |
+| AGY | 仅对 Gemini 1.6.1 当前登录列出的、已验证的完整原生 ID 接受显式档位。通过 ACP 的 `session/set_model` 传递完整 ID。未知型号和旧绑定仍可按原生 ID 使用 |
+
+DSH、Pi 和 AGY 的无头模式无法完成相同的会话核对，显式设置档位时要求使用托管会话。宿主明确拒绝档位或回报冲突时不会发送工作正文。请重新发现并选择当前模型可用的档位，或清除显式覆盖后新建会话。
+
+Run 的 `session.sent_effort` 表示下发的档位，`session.effort` 和 `session.model` 记录宿主报告。ACP 已处于请求档位且未发送设置时，`sent_effort` 可以为空。空回执只代表请求得到响应，`effort_status` 为 `unverified`（未核实）。明确报告、明确拒绝和回报冲突分别记为 `verified`、`rejected` 和 `mismatch`。旧历史缺失的字段保持未知。宿主报告也不能代替对实际网关支持情况的核验。

@@ -812,7 +812,7 @@ impl App {
                 } else {
                     value
                 };
-                let preview = if *op == Op::ApplyProposal {
+                let preview = if matches!(op, Op::ApplyProposal | Op::Interpret(_)) {
                     value.clone()
                 } else if let Op::Talk(a) = op {
                     format!("{warning}\n\n{}", self.review_text(*a, value))
