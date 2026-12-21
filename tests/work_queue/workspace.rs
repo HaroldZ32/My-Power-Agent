@@ -288,12 +288,22 @@ fn legacy_owner_overview_excludes_a_reused_number_from_person_links_and_team_wor
     let runs = json!({"view":"runs","order_id":child["order_id"]});
     let original = view(&mut s, detail.clone());
     assert_eq!(original["order"]["person"]["agent_id"], "2");
-    f.db().execute(
-        "UPDATE person_profiles SET identity='replacement',display_name='Successor' WHERE agent='2'",
-        [],
-    ).unwrap();
+    let identity = &original["order"]["person"]["identity"];
+    let assigned = view(
+        &mut s,
+        json!({"view":"orders","owner":"2","identity":identity}),
+    );
+    assert_eq!(assigned["items"][0]["id"], child["order_id"]);
+    f.db()
+        .execute(
+            "UPDATE person_profiles SET identity='replacement',display_name='Successor'
+             WHERE agent='2'",
+            [],
+        )
+        .unwrap();
     let card = &view(&mut s, detail)["order"];
     assert_eq!(card["owner"], "2");
+    assert_ne!(card["actor"], "2");
     assert!(card["person"].is_null() && card["display_name"].is_null());
     assert_eq!(card["owner_verified"], false);
     assert_eq!(original["order"]["owner_verified"], true);
@@ -723,10 +733,19 @@ fn a_reused_owner_number_never_inherits_active_or_closed_history() {
     assert!(data["current"].is_null());
     assert_eq!(data["counts"]["cancelled"], 0);
     assert_eq!(data["items"], json!([]));
-    assert_eq!(
-        user(&mut s, "demo", json!({"action":"list"}))["orders"][0]["id"],
-        a["id"]
+    let board = user(&mut s, "demo", json!({"action":"list"}));
+    assert_eq!(board["orders"][0]["id"], a["id"]);
+    // A recorded identity mismatch overrides even a live root's leader fallback.
+    let history = crate::overview::overview(
+        &mut s,
+        json!({"view":"orders","project":"demo","instance":board["instance"]}),
     );
+    let cards = history["items"].as_array().unwrap();
+    assert_eq!(cards.len(), 2);
+    for card in cards {
+        assert_eq!(card["owner_verified"], false);
+        assert!(card["person"].is_null());
+    }
 }
 
 #[test]

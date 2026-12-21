@@ -285,6 +285,16 @@ fn legacy_owner_overview_marks_historical_ids_and_avoids_unverified_links() {
     );
     assert!(!detail.contains("Successor"));
     assert!(!entries.iter().any(|e| e.target["view"] == "person"));
+    // A snapshot from an older daemon may contain an unproven person link.
+    state.work.snapshot["order"]
+        .as_object_mut()
+        .unwrap()
+        .remove("owner_verified");
+    assert!(!state
+        .work
+        .entries(&state)
+        .iter()
+        .any(|e| e.target["view"] == "person"));
     state.work.snapshot["order"]["owner_verified"] = json!(true);
     let verified = state.work.entries(&state);
     assert!(verified

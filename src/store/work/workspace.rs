@@ -97,6 +97,23 @@ fn closed_order(state: &str) -> bool {
     matches!(state, "ACCEPTED" | "CANCELLED")
 }
 
+impl Board {
+    // Both work and people views compare the recorded owner with the
+    // profile for that number. Only a live root follows the current leader
+    // when the old board contains no record of the assignment.
+    pub(super) fn owner_verified(&self, order: &Order, identity: &str) -> bool {
+        match self.owner_identity(order) {
+            Some(recorded) => recorded == identity,
+            None => {
+                !closed_order(&order.state)
+                    && order.parent.is_none()
+                    && self.seats.contains_key(&order.owner)
+                    && self.leader(&order.owner)
+            }
+        }
+    }
+}
+
 // The order list sorts open work before closed work. A previously read order
 // can move past the cursor, or the anchor itself can move past unread orders.
 // Bind the closed partition to the cursor while allowing new open work at the top.
@@ -252,19 +269,7 @@ fn collect(
             let Some(person) = people.get_mut(target) else {
                 continue;
             };
-            let owner = target == &o.owner
-                && match board.owner_identity(o) {
-                    Some(identity) => identity == person.identity,
-                    // Live root responsibility always follows the current
-                    // leader. A numeric seat alone cannot prove who owned a
-                    // legacy child, even when the number is occupied again.
-                    None => {
-                        !closed
-                            && board.seats.contains_key(target)
-                            && o.parent.is_none()
-                            && board.leader(target)
-                    }
-                };
+            let owner = target == &o.owner && board.owner_verified(o, &person.identity);
             if !owner && claimed.is_none() && !history::participated(board, o, &person.identity) {
                 continue;
             }
