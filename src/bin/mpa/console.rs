@@ -294,6 +294,11 @@ impl App {
     async fn get_inbox(&self, client: &AdminClient, name: &str, more: bool) -> Result<Value> {
         let mut request = json!({"action":"inbox","project":name});
         if more {
+            let uid = text(&self.data["board"]["instance"]);
+            if name != self.project || uid.is_empty() {
+                return Err(tr("Project changed. Reload.", "项目已变化，请重新加载。").into());
+            }
+            request["expected_instance"] = json!(uid);
             for (key, id, cursor) in [
                 ("entries", "seq", "after_entry"),
                 ("reports", "id", "after_report"),
@@ -315,6 +320,10 @@ impl App {
         data["has_more"] =
             json!(items(&data["entries"]).len() == 50 || items(&data["reports"]).len() == 50);
         if more {
+            // An older daemon may ignore expected_instance.
+            if data["board"]["instance"] != self.data["board"]["instance"] {
+                return Err(tr("Project changed. Reload.", "项目已变化，请重新加载。").into());
+            }
             for key in ["entries", "reports"] {
                 let mut records = items(&self.data[key]).to_vec();
                 records.extend_from_slice(items(&data[key]));
