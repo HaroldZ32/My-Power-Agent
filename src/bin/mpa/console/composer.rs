@@ -389,7 +389,7 @@ impl App {
                     && self.staffing_supported()
                 {
                     return self.open_import_goal(&value);
-                } else if action == Action::Write && self.data["cards_supported"] == true {
+                } else if action == Action::Write {
                     return Some((Op::Preview, value));
                 } else if action.hosted() && !self.room.status["policy"]["secretary"].is_object() {
                     return self.begin(Op::Talk(action));
@@ -497,6 +497,27 @@ mod tests {
             let (op, _) = app.key(KeyEvent::from(Enter)).expect(raw);
             assert!(!matches!(op, Op::Preview | Op::Talk(_)), "{raw}");
             assert_eq!(app.composer.draft.editor.text, raw);
+        }
+    }
+
+    #[test]
+    fn legacy_default_input_cannot_dispatch_an_unreviewed_send() {
+        for raw in ["还差位搭档，想来一位搭把手", "换模型"] {
+            let mut app = app();
+            app.paste(raw);
+            let (op, value) = app.key(KeyEvent::from(Enter)).expect(raw);
+            assert!(op == Op::Preview);
+            assert_eq!(value, raw);
+            assert_eq!(app.composer.draft.editor.text, raw);
+            assert!(app.dialog.is_none());
+            app.dialog = Some(Dialog::Write(
+                Op::Talk(Action::Write),
+                std::mem::take(&mut app.composer.draft.editor),
+            ));
+            assert!(matches!(
+                app.key(KeyEvent::from(Enter)),
+                Some((Op::Preview, _))
+            ));
         }
     }
 
