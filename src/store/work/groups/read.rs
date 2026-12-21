@@ -44,7 +44,7 @@ impl View {
                     "on_demand",
                     board
                         .appointments
-                        .get(&id)
+                        .get(id)
                         .cloned()
                         .unwrap_or_else(|| sha256_hex(&format!("legacy:{}:{id}", self.uid))),
                     "member",
