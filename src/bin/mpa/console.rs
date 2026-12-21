@@ -1142,6 +1142,37 @@ mod tests {
         app
     }
 
+    #[test]
+    fn order_owner_captions_do_not_relabel_old_work_with_the_current_seat_name() {
+        let mut app = project();
+        app.data["board"]["display_names"] = json!({"42":"Leader","2":"Successor"});
+        app.data["board"]["orders"] = json!([
+            {"id":"goal","owner":"42","owner_verified":true,"state":"WAITING"},
+            {"id":"old","parent":"goal","owner":"2","owner_verified":false,"state":"LOCKED"},
+            {"id":"closed","parent":"goal","owner":"2","owner_verified":false,"state":"CANCELLED"},
+            {"id":"legacy","parent":"goal","owner":"2","state":"ACCEPTED"},
+            {"id":"reassigned","parent":"goal","owner":"2","owner_verified":true,"state":"READY"}
+        ]);
+        // Older services could also look up a progress card's name by number alone.
+        app.data["progress"] = json!({"cards":[
+            {"id":"legacy","owner":"2","display_name":"Successor","phase":"accepted"}
+        ]});
+        for tab in [Tab::Tasks, Tab::Conversation] {
+            app.switch(tab);
+            let detail = |id: &str| &app.rows.iter().find(|r| r.id == id).unwrap().detail;
+            for id in ["old", "closed", "legacy"] {
+                let row = detail(id);
+                assert!(
+                    row.contains("#2") && row.contains(tr("Identity unverified", "身份未核实")),
+                    "{row}"
+                );
+                assert!(!row.contains("Successor"), "{row}");
+            }
+            assert!(detail("goal").contains("Leader #42"));
+            assert!(detail("reassigned").contains("Successor #2"));
+        }
+    }
+
     #[tokio::test]
     async fn more_requires_the_original_instance_even_if_the_server_ignores_it() {
         use axum::{routing::post, Json, Router};
