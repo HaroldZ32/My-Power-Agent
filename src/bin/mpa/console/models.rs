@@ -1662,11 +1662,24 @@ mod tests {
            "source_ref":{"kind":"pi","source_id":"general","revision":1}}});
         p.board["runtime_defaults"]["leader"]["pi"] = json!({"runtime":{"harness":"pi",
            "source_ref":{"kind":"pi","source_id":"lead","revision":2}}});
+        p.board["seats"]["2"]["harness"] = json!("dsh");
         p.selected.extend(["1".into(), "2".into()]);
         p.edit_people(BTreeSet::new());
         let preview = p.preview(json!({"harness":"pi","inherit":true})).unwrap();
         assert_eq!(preview["action"], "resident.preview");
         assert_eq!(preview["changes"].as_array().unwrap().len(), 2);
+        // Switch harness and choose the saved/default option. Each role
+        // resolves its own login when neither member has used Pi yet.
+        for key in [KeyCode::Down, Enter, KeyCode::End, Enter] {
+            assert!(p.key(key).is_none());
+        }
+        let preview = p.key(Enter).unwrap();
+        assert_eq!(
+            preview["changes"],
+            json!([
+                {"agent":"1","harness":"pi"},{"agent":"2","harness":"pi"}
+            ])
+        );
     }
 
     #[test]

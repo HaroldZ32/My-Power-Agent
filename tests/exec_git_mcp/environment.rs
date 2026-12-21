@@ -123,16 +123,34 @@ async fn resident_effort_failure_records_the_current_launch_without_a_prompt() {
     request["request_id"] = json!("resident-mismatch");
     let receipt = c.models(request).await.unwrap();
     assert_eq!(receipt["effects"][0]["result"], "degraded", "{receipt}");
-    let state = c.models(list).await.unwrap();
+    let state = c.models(list.clone()).await.unwrap();
     let obs = &state["runtime_observations"]["91"];
     assert_eq!(obs["effort_status"], "mismatch", "{obs}");
     assert_ne!(obs["run"], original["run"]);
     assert_eq!(obs["requested_effort"], "high");
     assert_eq!(obs["sent_effort"], "high");
     assert_eq!(obs["effort"], "low");
+    let bin = p.ws.root.join("stub-bin");
+    fs::write(bin.join("reject"), "").unwrap();
+    assert!(c.restart_orchestrator_agent("91").await.is_err());
+    let rejected = c.models(list.clone()).await.unwrap();
+    let last = &rejected["runtime_observations"]["91"];
+    assert_eq!(last["effort_status"], "rejected", "{last}");
+    assert_eq!(last["requested_effort"], "high");
+    assert!(last["sent_effort"].is_null() && last["effort"].is_null());
+    assert_ne!(last["run"], obs["run"]);
+    assert_eq!(fs::read_to_string(bin.join("prompts")).unwrap(), "prompt\n");
+    fs::remove_file(bin.join("mismatch")).unwrap();
+    fs::remove_file(bin.join("reject")).unwrap();
+    c.restart_orchestrator_agent("91").await.unwrap();
+    let recovered = c.models(list).await.unwrap();
+    let current = &recovered["runtime_observations"]["91"];
+    assert_eq!(current["effort_status"], "verified");
+    assert_eq!(current["sent_effort"], "high");
+    assert_eq!(current["effort"], "high");
     assert_eq!(
-        fs::read_to_string(p.ws.root.join("stub-bin/prompts")).unwrap(),
-        "prompt\n"
+        fs::read_to_string(bin.join("prompts")).unwrap(),
+        "prompt\nprompt\n"
     );
 }
 

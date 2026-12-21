@@ -126,6 +126,67 @@ fn resident_inherited_login_matches_the_default_used_for_sub_model_review() {
 }
 
 #[test]
+fn resident_effort_failure_rejects_replaced_and_revoked_launches() {
+    let f = Fixture::new();
+    let mut s = f.open();
+    let mint = |s: &mut Store| {
+        let receipt = s
+            .execute_control(ControlCommand::MintSessionNonce {
+                agent_id: "1".into(),
+                project_name: "demo".into(),
+                role: "captain".into(),
+                harness: "codex".into(),
+                ttl_ms: 60_000,
+            })
+            .unwrap()
+            .value;
+        sha256_hex(receipt["nonce"].as_str().unwrap())
+    };
+    let stale = |s: &mut Store, nonce_hash| {
+        let cmd = W::ResidentLaunchFailed {
+            project: "demo".into(),
+            owner: "1".into(),
+            session: "old".into(),
+            nonce_hash,
+            report: Default::default(),
+        };
+        match s.execute_control(ControlCommand::Work(cmd)) {
+            Err(e) => assert_eq!(e.code(), "stale_role_session"),
+            Ok(_) => panic!("outdated launch replaced the current observation"),
+        }
+    };
+    f.db()
+        .execute(
+            "UPDATE agents SET host_session_id='active' WHERE id='1'",
+            [],
+        )
+        .unwrap();
+    internal(
+        &mut s,
+        W::RoleObserved {
+            project: Some("demo".into()),
+            owner: "1".into(),
+            version: None,
+            session: "active".into(),
+            report: Default::default(),
+        },
+    );
+    let older = mint(&mut s);
+    let newer = mint(&mut s);
+    stale(&mut s, older);
+    s.execute_control(ControlCommand::RevokeSessionNonces {
+        agent_id: "1".into(),
+    })
+    .unwrap();
+    stale(&mut s, newer);
+    let state = internal(
+        &mut s,
+        role_models(json!({"action":"resident.list","project":"demo"})),
+    );
+    assert_eq!(state["runtime_observations"]["1"]["run"], "active");
+}
+
+#[test]
 fn resident_effort_survives_recovery_and_is_separate_for_subagents() {
     let f = Fixture::new();
     let mut s = f.open();
