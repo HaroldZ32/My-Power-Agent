@@ -83,7 +83,7 @@
 
 | 二进制 | 用途 |
 | --- | --- |
-| `mpa` | 交互式对话与配置 TUI（`mpa` / `mpa 0`）、快捷项目命令、`mpa demo` 与 `mpa doctor` 运维 |
+| `mpa` | 对话、工作看板、人员与配置 TUI（`mpa` / `mpa 0`）、快捷项目命令、`mpa demo` 与 `mpa doctor` 运维 |
 | `agent-channel` | 本地守护进程（`serve`）、stdio MCP 服务（`mcp`）、独立管理 API（`admin-serve`）与底层 `call` |
 | `agent-memory-tui` | 独立记忆配置与浏览 TUI（`mpa memory`），支持模型测试、L1/L2/L3、技能与共享库管理 |
 | `mpa_project` | 进阶项目、工单、快照、秘书、跨端对话、项目知识库与交付管理 CLI |
@@ -219,7 +219,7 @@ mpa init --snapshot-store my-app ~/projects/my-app --confirm <预览摘要>
 
 ## 终端面板
 
-在交互终端运行 **`mpa`**（或 **`mpa 0`**）进入「对话」与「配置」。建议使用 80 × 24 以上终端窗口（窄窗口自动切换为上下布局）。
+在交互终端运行 **`mpa`**（或 **`mpa 0`**）进入「秘书对话」、[「工作看板」](docs/work-overview.zh-CN.md)、「人员」和「配置」。建议使用 80 × 24 以上终端窗口（窄窗口自动切换为上下布局）。
 
 | 按键 | 用途 |
 | --- | --- |
@@ -227,6 +227,7 @@ mpa init --snapshot-store my-app ~/projects/my-app --confirm <预览摘要>
 | ↑ ↓ / @ | 找回当前项目实例的已发输入 / 按编号选人 |
 | / 或 Ctrl+K | 搜索命令，可选 /chat、/ask、/tasks、/settings 等 |
 | Ctrl+P / Tab | 选择或添加项目 / 切页并保留草稿 |
+| ? / Shift+Tab | 空输入时查看帮助 / 反向切页 |
 | Esc | 浏览记录、取消预览或中断本次模型生成 |
 | 浏览时 I 或 Esc | 回到输入框 |
 | 浏览时 ↑ ↓ / Enter | 移动选择、查看详情并选择操作 |

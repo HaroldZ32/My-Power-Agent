@@ -6,11 +6,14 @@ mod conversation;
 mod grants;
 mod intake;
 mod models;
+mod navigation;
+mod people;
 mod promotion;
 mod proposals;
 mod staffing;
 mod understanding;
 mod view;
+mod work;
 use conversation::{Action, Room};
 
 use super::*;
@@ -34,11 +37,15 @@ enum Tab {
     Inbox,
     Team,
     Conversation,
+    Work,
+    People,
     Settings,
 }
 
 #[derive(Clone, Copy, PartialEq)]
 enum Op {
+    Work,
+    People,
     Talk(Action),
     GoalGrant,
     Staffing,
@@ -66,6 +73,8 @@ enum Op {
     Start,
     Stop,
     Answer,
+    ApproveOrder,
+    ReleaseOrder,
     Accept,
     Promote,
     Rework,
@@ -81,6 +90,8 @@ enum Op {
 impl Op {
     fn label(self) -> &'static str {
         match self {
+            Self::Work => tr("Work", "工作看板"),
+            Self::People => tr("People", "人员"),
             Self::Talk(action) => action.label(),
             Self::GoalGrant => tr("Run one goal", "单目标执行"),
             Self::Delegations => tr("Staffing delegation", "补员委托"),
@@ -116,6 +127,8 @@ impl Op {
             Self::Start => tr("Enable auto-run", "开启自动执行"),
             Self::Stop => tr("Stop auto-run", "停止自动执行"),
             Self::Answer => tr("Answer task", "答复任务"),
+            Self::ApproveOrder => tr("Approve task", "批准工单"),
+            Self::ReleaseOrder => tr("Release hold", "解除暂停"),
             Self::Retry => tr("Retry task", "重试任务"),
             Self::Reply => tr("Reply to leader", "回复负责人"),
             Self::Approve => tr("Approve proposal", "批准提案"),
@@ -150,7 +163,7 @@ impl Op {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Editor {
     text: String,
     // Byte offset, always on a UTF-8 character boundary.
@@ -227,6 +240,9 @@ impl Row {
 #[derive(Default)]
 struct App {
     appearance: appearance::Appearance,
+    nav: navigation::Navigation,
+    people: people::Panel,
+    work: work::Panel,
     room: Room,
     conference: Option<conversation::Conference>,
     composer: composer::Composer,
@@ -260,25 +276,13 @@ impl App {
         self.rows = match self.tab {
             Tab::Conversation if self.conference.is_some() => self.meeting_rows(),
             Tab::Conversation => self.conversation_rows(),
+            Tab::Work => self.work_rows(),
+            Tab::People => self.people_rows(),
             Tab::Settings => self.settings_rows(),
             other => self.legacy_rows(other),
         };
         self.selected = self.selected.min(self.rows.len().saturating_sub(1));
         self.scroll = 0;
-    }
-
-    fn switch(&mut self, tab: Tab) {
-        if self.tab == Tab::Conversation {
-            self.composer.position = (self.selected, self.scroll);
-        }
-        self.tab = tab;
-        self.selected = 0;
-        self.reset();
-        if self.tab == Tab::Conversation {
-            let (i, y) = self.composer.position;
-            self.selected = i.min(self.rows.len().saturating_sub(1));
-            self.scroll = y;
-        }
     }
 
     fn home(&mut self) {
@@ -321,7 +325,7 @@ impl App {
     }
 
     async fn load_project(&mut self, client: &AdminClient, name: String, more: bool) -> Result<()> {
-        if self.two_pages() {
+        if self.modern() {
             return self.load_room(client, name, more).await;
         }
         let initial = self.project != name;
@@ -346,7 +350,11 @@ impl App {
 
     async fn refresh(&mut self) -> Result<()> {
         let client = options()?.connect_client().await?;
-        if self.tab == Tab::Home {
+        if self.tab == Tab::Work {
+            self.visit(&client, Op::Work, "").await
+        } else if self.tab == Tab::People {
+            self.visit(&client, Op::People, "").await
+        } else if self.tab == Tab::Home {
             self.projects = client.list_projects().await?;
             self.reset();
             Ok(())
@@ -354,19 +362,6 @@ impl App {
             self.load_project(&client, self.project.clone(), false)
                 .await
         }
-    }
-
-    fn page_help(&mut self) {
-        let help=match self.tab {
-            Tab::Conversation if self.editing()=>tr(
-                "Enter sends this turn. Ctrl+N inserts a newline. ↑↓ browse input history. Paste never sends.\n\n/ commands · @ members · Ctrl+P projects · Ctrl+G goals · /theme colors\n\nEsc opens history. Tab switches pages. Ctrl+R refreshes. Ctrl+C quits.",
-                "Enter 发送本轮，Ctrl+N 换行，↑↓ 查输入历史。粘贴不会发送。\n\n/ 命令 · @ 成员 · Ctrl+P 切项目 · Ctrl+G 目标 · /theme 主题\n\nEsc 浏览历史，Tab 切页面，Ctrl+R 刷新，Ctrl+C 退出。"),
-            Tab::Settings=>tr("↑↓ Select · Enter Options · PgUp/PgDn Details\nP Projects · L Language · R Refresh · Esc Back · Q Quit",
-                "↑↓ 选择 · 回车查看选项 · PgUp/PgDn 详情\nP 项目 · L 语言 · R 刷新 · Esc 返回 · Q 退出"),
-            _=>tr("↑↓ Select · Enter Actions · PgUp/PgDn Read\nI Write · P Projects · / Jump · R Refresh · L Language · Q Quit",
-                "↑↓ 选择 · 回车查看操作 · PgUp/PgDn 阅读\nI 输入 · P 项目 · / 跳转 · R 刷新 · L 语言 · Q 退出")
-        };
-        self.dialog = Some(Dialog::Notice(help.into()));
     }
 
     fn begin(&mut self, op: Op) -> Option<(Op, String)> {
@@ -408,6 +403,11 @@ impl App {
                     self.dialog = Some(Dialog::Notice(format!("{source:#}")));
                 }
             }
+            Op::Talk(Action::Jump(
+                section @ (conversation::Section::Team
+                | conversation::Section::Orders
+                | conversation::Section::Meetings),
+            )) if self.capability("work.overview.v1") => return self.work_shortcut(section),
             Op::Talk(Action::Jump(conversation::Section::Meetings)) => {
                 return Some((
                     Op::Talk(Action::Meeting(conversation::Meet::Center)),
@@ -443,9 +443,13 @@ impl App {
                 self.reset();
             }
             Op::Help => self.scroll = 0,
-            Op::Open(_) | Op::More | Op::Memory | Op::Models | Op::Refresh => {
-                return Some((op, String::new()))
-            }
+            Op::Work
+            | Op::People
+            | Op::Open(_)
+            | Op::More
+            | Op::Memory
+            | Op::Models
+            | Op::Refresh => return Some((op, String::new())),
             _ if op.prompt().is_some() => self.dialog = Some(Dialog::Write(op, Editor::default())),
             _ => self.dialog = Some(Dialog::Confirm(op, String::new())),
         }
@@ -490,6 +494,7 @@ impl App {
             return self.menu_key(key.code);
         }
         if self.dialog.is_none() {
+            self.nav.picker = Editor::default();
             self.popup_scroll = 0;
         }
         if let Some(mut dialog) = self.dialog.take() {
@@ -506,8 +511,19 @@ impl App {
                     self.popup_scroll = self.popup_scroll.saturating_sub(3)
                 }
                 (Dialog::Pick(_, i), Up | Left) => *i = i.saturating_sub(1),
-                (Dialog::Pick(ops, i), Down | Right | Tab) => *i = (*i + 1) % ops.len(),
-                (Dialog::Pick(ops, i), Enter) => return self.begin(ops[*i]),
+                (Dialog::Pick(ops, i), Down | Right | Tab) => {
+                    *i = (*i + 1) % self.choices(ops).len().max(1)
+                }
+                (Dialog::Pick(_, i), code @ (Char(_) | Backspace | Delete)) => {
+                    self.nav.picker.edit(code);
+                    *i = 0;
+                }
+                (Dialog::Pick(ops, i), Enter) => {
+                    if let Some(&op) = self.choices(ops).get(*i) {
+                        self.nav.picker = Editor::default();
+                        return self.begin(op);
+                    }
+                }
                 (Dialog::Write(op, editor), Enter) if !editor.text.trim().is_empty() => {
                     let value = editor.text.trim().to_owned();
                     if *op == Op::Talk(Action::Write) && intake::explicit(&value) {
@@ -545,7 +561,14 @@ impl App {
                         _ => {
                             matches!(
                                 op,
-                                Op::Ask | Op::Send | Op::Reply | Op::Accept | Op::Promote | Op::Add
+                                Op::Ask
+                                    | Op::Send
+                                    | Op::Reply
+                                    | Op::Accept
+                                    | Op::Promote
+                                    | Op::Add
+                                    | Op::Answer
+                                    | Op::Rework
                             ) || self.data["board"]["automatic"] == true
                         }
                     };
@@ -578,29 +601,54 @@ impl App {
         if self.conference.is_some() {
             return self.conference_key(key.code);
         }
+        if self.tab == self::Tab::Conversation && key.code == Esc {
+            if let Some(origin) = self.nav.origin.take() {
+                let theme = self.appearance.saved;
+                *self = *origin;
+                self.appearance.saved = theme;
+                return Some((Op::Refresh, String::new()));
+            }
+        }
+        if self.tab == self::Tab::People && self.people_editing() {
+            return self.people_key(key);
+        }
+        if self.tab == self::Tab::Work && self.work_editing() {
+            return self.work_key(key);
+        }
         if self.editing() && !matches!(key.code, Tab | BackTab) {
             return self.compose_key(key);
         }
+        if self.modern() && matches!(key.code, Tab | BackTab) {
+            return self.next_page(key.code == BackTab);
+        }
+        if matches!(self.tab, self::Tab::Work | self::Tab::People) {
+            match key.code {
+                Esc => {
+                    self.back_page();
+                    return Some((Op::Refresh, String::new()));
+                }
+                Char('q' | 'Q' | 'l' | 'L' | 'r' | 'R')
+                | Home
+                | End
+                | Up
+                | Down
+                | PageUp
+                | PageDown => (),
+                _ if self.tab == self::Tab::Work => return self.work_key(key),
+                _ => return self.people_key(key),
+            }
+        }
         match key.code {
-            Char('?') if self.two_pages() => self.page_help(),
             Char('q' | 'Q') => self.quit = true,
-            Char('p' | 'P') if self.two_pages() => self.choose_project(),
+            Char('?') if self.modern() => self.page_help(),
+            Char('p' | 'P') if self.modern() => self.choose_project(),
             Char('/') if self.tab == self::Tab::Conversation => self.browse(),
             Char('i' | 'I') if self.tab == self::Tab::Conversation => {
                 self.composer.browsing = false
             }
             Esc if self.tab == self::Tab::Settings => self.switch(self::Tab::Conversation),
             Esc if self.tab == self::Tab::Conversation => self.composer.browsing = false,
-            Tab | BackTab | Right | Left if self.two_pages() => {
-                self.switch(if self.tab == self::Tab::Settings {
-                    self::Tab::Conversation
-                } else {
-                    self::Tab::Settings
-                });
-                if self.tab == self::Tab::Settings && self.room.status.is_null() {
-                    return Some((Op::Refresh, String::new()));
-                }
-            }
+            Right | Left if self.modern() => return self.next_page(key.code == Left),
             Esc if self.tab != self::Tab::Home => self.home(),
             Char('l' | 'L') => {
                 language::toggle();
@@ -653,7 +701,7 @@ impl App {
     ) -> Result<()> {
         if op == Op::Refresh {
             self.refresh().await?;
-            if self.conference.is_none() {
+            if self.conference.is_none() && self.notice.is_empty() {
                 self.notice = tr("Refreshed", "已刷新").into();
             }
             return Ok(());
@@ -665,6 +713,9 @@ impl App {
             .get(self.selected)
             .map(|r| r.id.clone())
             .unwrap_or_default();
+        if matches!(op, Op::Work | Op::People) {
+            return self.visit(&client, op, &value).await;
+        }
         // A failed reload must never pair a newer version with stale UI data.
         let board = &mut self.data["board"].clone();
         match op {
@@ -698,7 +749,7 @@ impl App {
             }
             Op::Join(tool) => {
                 init(&client, &name, board, tool).await?;
-                if !self.two_pages() {
+                if !self.modern() {
                     self.tab = Tab::Tasks;
                 }
                 self.selected = 0;
@@ -716,6 +767,14 @@ impl App {
                 .await?;
             }
             Op::Retry => change(&client, &name, board, &["retry", &id]).await?,
+            Op::ApproveOrder | Op::ReleaseOrder => {
+                let action = if op == Op::ApproveOrder {
+                    "approve"
+                } else {
+                    "release"
+                };
+                edit(&client, &name, board, json!({"action":action,"id":id})).await?;
+            }
             Op::Promote => {
                 let request = self.promotion_request(&value)?;
                 // edit pins the instance and work version from this same inbox.
@@ -754,12 +813,24 @@ impl App {
             }
             Op::Reply => {
                 client
-                    .answer_project_question(&name, &id, &value, None, None)
+                    .answer_project_question_at(
+                        &name,
+                        &id,
+                        &value,
+                        None,
+                        None,
+                        board["instance"].as_str(),
+                    )
                     .await?;
             }
             Op::Approve | Op::Reject => {
                 let seq = id.parse::<u64>().map_err(|e| e.to_string())?;
-                client.director(json!({"action":"decide","project":name,"seq":seq,"approve":op==Op::Approve})).await?;
+                let mut request =
+                    json!({"action":"decide","project":name,"seq":seq,"approve":op==Op::Approve});
+                if let Some(uid) = board["instance"].as_str() {
+                    request["expected_instance"] = json!(uid);
+                }
+                client.director(request).await?;
             }
             Op::Ask => {
                 let key = mint_random_hex(16).map_err(|e| e.to_string())?;
@@ -776,7 +847,7 @@ impl App {
             _ => unreachable!(),
         }
         self.load_project(&client, name, false).await?;
-        if op == Op::New && self.two_pages() {
+        if op == Op::New && self.modern() {
             self.jump(conversation::Section::Orders);
         } else if op == Op::New {
             self.selected = self.rows.len().saturating_sub(1);
@@ -828,15 +899,25 @@ async fn read_input(app: &mut App) -> io::Result<Input> {
             tokio::time::sleep(Duration::from_millis(60)).await;
         }
     }
-    let Some(stream) = app.room.stream.as_mut().filter(|_| {
-        app.dialog.is_none()
-            && !app.appearance.showing()
-            && app.grant.is_none()
-            && app.staffing.as_ref().is_none_or(staffing::Panel::waiting)
-            && app.intake.is_none()
-            && app.models.is_none()
-            && app.composer.menu.is_none()
-    }) else {
+    let overview = matches!(app.tab, Tab::Work | Tab::People);
+    if app.dialog.is_some()
+        || app.appearance.showing()
+        || app.grant.is_some()
+        || app.staffing.as_ref().is_some_and(|s| !s.waiting())
+        || app.intake.is_some()
+        || app.models.is_some()
+        || app.composer.menu.is_some()
+        || (app.tab == Tab::People && app.people_editing())
+        || (app.tab == Tab::Work && app.work_editing())
+    {
+        return event::read().map(Input::Terminal);
+    }
+    let source = if overview {
+        &mut app.nav.stream
+    } else {
+        &mut app.room.stream
+    };
+    let Some(stream) = source.as_mut() else {
         return event::read().map(Input::Terminal);
     };
     loop {
@@ -846,6 +927,10 @@ async fn read_input(app: &mut App) -> io::Result<Input> {
         tokio::select! {
             _=tokio::time::sleep(Duration::from_millis(70))=>{},
             next=stream.next_event()=>match next{
+                Ok(Some(e)) if overview=>{
+                    if !navigation::accept_event(&mut app.nav.seq, e.seq) {continue;}
+                    return Ok(Input::Update);
+                }
                 Ok(Some(e)) if e.kind=="delta"=>continue,
                 Ok(Some(_))=>return Ok(Input::Update),
                 _=>return Ok(Input::Disconnected),
@@ -869,7 +954,7 @@ async fn session(app: &mut App) -> io::Result<()> {
             None => read_input(app).await?,
         };
         let size = terminal.size()?;
-        let (width, height) = if app.two_pages() { (32, 12) } else { (44, 14) };
+        let (width, height) = if app.modern() { (32, 12) } else { (44, 14) };
         if (size.width < width || size.height < height)
             && matches!(next, Input::Terminal(_))
             && !matches!(next, Input::Terminal(Event::Key(k)) if k.modifiers.contains(KeyModifiers::CONTROL) && k.code == KeyCode::Char('c'))
@@ -883,6 +968,7 @@ async fn session(app: &mut App) -> io::Result<()> {
             }
             Input::Update => Some((Op::Refresh, String::new())),
             Input::Disconnected => {
+                app.nav.stream = None;
                 app.room.stream = None;
                 if let Some(panel) = &mut app.staffing {
                     panel.failed(tr("Disconnected", "连接中断").into());
@@ -913,8 +999,12 @@ async fn session(app: &mut App) -> io::Result<()> {
             .into();
             terminal.draw(|f| app.draw(f))?;
             app.notice.clear();
-            let typing = matches!(op, Op::Refresh | Op::Proposal)
-                && (app.editing() || app.conference.is_some());
+            let typing = op == Op::Work
+                || (op == Op::People && value.is_empty())
+                || (matches!(op, Op::Refresh | Op::Proposal)
+                    && (app.editing()
+                        || app.conference.is_some()
+                        || matches!(app.tab, Tab::Work | Tab::People)));
             let result = {
                 let long = model
                     || matches!(
@@ -955,6 +1045,7 @@ async fn session(app: &mut App) -> io::Result<()> {
             }) {
                 app.composer.locating = false;
                 if op == Op::Refresh {
+                    app.nav.stream = None;
                     app.room.stream = None;
                     app.composer.disconnected = true;
                 }
@@ -1149,6 +1240,10 @@ mod tests {
             && r.ops.contains(&Op::Accept)));
         press(&mut app, Esc);
         press(&mut app, Right);
+        assert!(app.tab == Tab::Work);
+        press(&mut app, KeyCode::Tab);
+        assert!(app.tab == Tab::People);
+        press(&mut app, KeyCode::Tab);
         assert!(app.tab == Tab::Settings);
         assert!(app.rows.iter().any(|r| r.ops.contains(&Op::Memory)));
         press(&mut app, Right);
