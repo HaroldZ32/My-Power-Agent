@@ -72,6 +72,9 @@ impl Answer {
         target["agent_id"] = row["agent_id"].clone();
         target["identity"] = row["identity"].clone();
         target["name"] = json!(brief(&row["display_name"]));
+        if row["relation"] == "historical_owner" {
+            target["relation"] = row["relation"].clone();
+        }
         self.push(target);
     }
 
@@ -220,7 +223,10 @@ impl Query {
             let detail = overview::read(db, &target)?;
             let item = &detail["order"];
             answer.task(&summary, item);
-            answer.person(&summary, &item["person"]);
+            answer.person(
+                &summary,
+                item.get("historical_owner").unwrap_or(&item["person"]),
+            );
             for dep in rows(&item["dependencies"]) {
                 answer.order(&summary, dep, "dependency", &Value::Null);
             }

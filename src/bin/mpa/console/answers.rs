@@ -118,6 +118,7 @@ fn destination(row: &Value, scope: &Value) -> Option<Link> {
         _ => return None,
     };
     let title = match view {
+        "person" if row["relation"] == "historical_owner" => tr("Former owner", "原责任人"),
         "person" => tr("View person", "查看成员"),
         "project" => tr("View project", "查看工程"),
         "order" => tr("Open task", "打开工单"),

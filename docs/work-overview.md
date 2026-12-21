@@ -80,6 +80,6 @@ The `work.links.v1` capability adds a local read operation on the secretary endp
 
 The `attention` filter uses the same rule for a project, person or group. A group’s `blocked` total includes every task with a blocker. Waiting for an available owner, enabling automatic runs or enabling an executor can explain a queued task without requiring operator attention.
 
-Topics include `progress`, `attention` and `decisions`. Use `groups` for the project group list. Choose one target within an instance using `order_id`, `meeting_id`, `group_id` or both `agent_id` and `identity`. Use `lines` for a short summary and `links` to request the relevant read views. Each destination checks access again.
+Topics include `progress`, `attention` and `decisions`. Use `groups` for the project group list. Choose one target within an instance using `order_id`, `meeting_id`, `group_id` or both `agent_id` and `identity`. Use `lines` for a short summary and `links` to request the relevant read views. Each destination checks access again. For an accepted or cancelled task, **Former owner** opens the verified participant’s history in that project. The link is omitted when the original identity cannot be verified.
 
 Answers are excerpts. The terminal shows the first five summary entries and offers up to 32 related items under **Ctrl+O**. To search the rest, open the related project, group or person.
