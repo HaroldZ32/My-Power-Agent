@@ -2,9 +2,19 @@
 //! this discovery response. No free-form response strings cross this API.
 use super::*;
 
-const CODEX: &[&str] = &["none", "minimal", "low", "medium", "high", "xhigh", "max"];
-const DSH: &[&str] = &["off", "low", "high", "max"];
-const PI: &[&str] = &["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+pub(crate) const CODEX: &[&str] = &[
+    "none",
+    "minimal",
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max",
+    "ultra",
+    "persistent",
+];
+pub(crate) const DSH: &[&str] = &["off", "low", "high", "max"];
+pub(crate) const PI: &[&str] = &["off", "minimal", "low", "medium", "high", "xhigh", "max"];
 
 fn parameter<'a>(
     evidence: &str,
@@ -110,7 +120,7 @@ pub(super) fn dsh(models: &mut Models, session: &Value, expected: Option<&str>) 
 
 // A tested allowlist, restricted to the enumerated IDs of this one login.
 // An unknown version, provider, suffix or base remains a standalone model.
-fn family(id: &str) -> Option<(&'static str, Option<&'static str>)> {
+pub(crate) fn family(id: &str) -> Option<(&'static str, Option<&'static str>)> {
     const SERIES: &[(&str, &[&str])] = &[
         ("gemini-4-neon", &["low", "medium", "high", "xhigh"]),
         ("gemini-4-hydrogen", &["low", "medium", "high", "xhigh"]),
@@ -265,5 +275,10 @@ mod tests {
             &json!({"supportedReasoningEfforts":[{"reasoningEffort":"high"}],"defaultReasoningEffort":"low"}),
         );
         assert!(c["default"].is_null());
+        let extra = codex(&json!({"supportedReasoningEfforts":[
+            {"reasoningEffort":"high"},{"reasoningEffort":"ultra"},{"reasoningEffort":"persistent"}
+        ]}));
+        assert_eq!(extra["levels"], json!(["high", "ultra", "persistent"]));
+        assert_eq!(c["levels"], json!(["high"]));
     }
 }
