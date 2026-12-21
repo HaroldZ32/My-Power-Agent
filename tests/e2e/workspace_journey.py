@@ -23,7 +23,53 @@ def back(tty, *labels):
         tty.wait(label)
 
 
-def navigate(lab, one, two, waiting):
+def run_evidence(tty):
+    tty.keys("3")
+    tty.wait("Runs · Alex #8911 · a")
+    tty.keys("Enter")
+    view = tty.wait("Task details")
+    assert "Baseline review" in view, view
+    if "PgUp/PgDn" in view and "scoped local call verified" not in view:
+        # A 32×12 details pane shows two lines. Open the full text and
+        # page through to the evidence, which wraps across two lines.
+        tty.keys("Enter")
+        tty.wait("Notice")
+        tty.keys("PageDown", "PageDown", "PageDown")
+        evidence = tty.wait("call verified")
+        assert "Evidence" in evidence and "scoped local" in evidence, evidence
+        back(tty, "Task details")
+    else:
+        assert "scoped local call verified" in view, view
+    tty.keys("g")
+    tty.wait("Ungrouped")
+    back(tty, "Task details", "Runs · Alex #8911 · a", "Overview · Alex #8911 · a")
+
+
+def other_appointment(tty, unrelated):
+    alex = "Overview · Alex #8911 · "
+    tty.wait("Directory")
+    tty.keys("/")
+    tty.wait("╭ Search")
+    tty.paste("#8911")
+    tty.keys("Enter")
+    view = tty.wait("Directory · All · #8911")
+    assert "Alex #8911" in view and "Alex #8912" not in view, view
+    tty.keys("Enter")
+    tty.wait(alex + "All")
+    tty.keys("4")
+    assert "a · Leader" in tty.wait("Appointments · Alex #8911")
+    tty.keys("Down")
+    tty.wait("▸ b · Leader")
+    tty.keys("Enter")
+    view = tty.wait(alex + "b")
+    assert "Separate work in b" in view and "Test release" not in view
+    tty.keys("Enter")
+    view = tty.wait("Task details")
+    assert unrelated in view and "Separate work in b" in view
+    back(tty, alex + "b", "Appointments · Alex #8911", alex + "All", "Directory")
+
+
+def navigate(lab, one, two, waiting, unrelated):
     draft = "Keep this draft?"
     team = "Testing · " + one[:8] + " · a"
     alex = "Overview · Alex #8911 · "
@@ -48,13 +94,8 @@ def navigate(lab, one, two, waiting):
         tty.wait(team)
         tty.keys("Down", "Enter")
         assert "Separate work in b" not in tty.wait(alex + "a")
-        tty.keys("3")
-        tty.wait("Runs · Alex #8911 · a")
-        tty.keys("Enter")
-        assert "Baseline review" in tty.wait("scoped local call verified")
-        tty.keys("g")
-        tty.wait("Ungrouped")
-        back(tty, "Task details", "Runs · Alex #8911 · a", alex + "a", team)
+        run_evidence(tty)
+        back(tty, team)
         tty.keys("Down", "Enter")
         tty.wait("Wait for upstream")
         tty.keys("Down", "Enter")
@@ -67,25 +108,87 @@ def navigate(lab, one, two, waiting):
         tty.keys("d")
         tty.wait("Project groups · a")
         tty.keys("d")
-        tty.wait("Directory")
-        tty.keys("/")
-        tty.wait("Search")
-        tty.paste("#8911")
-        tty.keys("Enter")
-        tty.wait("Alex #8911")
-        tty.keys("Enter")
-        tty.wait(alex + "All")
-        tty.keys("4")
-        tty.wait("Appointments · Alex #8911")
-        tty.keys("Down", "Enter")
-        view = tty.wait(alex + "b")
-        assert "Separate work in b" in view and "Test release" not in view
-        tty.keys("Enter")
-        assert "Separate work in b" in tty.wait("Task details")
-        back(tty, alex + "b", "Appointments · Alex #8911", alex + "All", "Directory",
-             "Project groups · a", team, "Task details", "Test release  1/1",
+        other_appointment(tty, unrelated)
+        back(tty, "Project groups · a", team, "Task details", "Test release  1/1",
              "Issues  1/1", "Projects  ", draft)
         print("Directory → same Alex → second appointment → unrelated task → draft")
+
+
+def member_blocker(tty, team, waiting, pending, colors):
+    alex = "Overview · Alex #8911 · a"
+    tty.keys("Tab", "b")
+    assert "◆ 1  a" in tty.wait("Projects · Issues  1/1")
+    tty.keys("Enter")
+    tty.wait("Tasks · Issues  1/2")
+    tty.keys("g")
+    tty.wait("Project groups · a")
+    tty.keys("/")
+    tty.wait("Search groups")
+    tty.paste("Testing")
+    tty.keys("Enter")
+    tty.wait("Project groups · a · Testing")
+    tty.keys("Enter")
+    tty.wait(team)
+    tty.keys("Down", "Enter")
+    assert "Separate work in b" not in tty.wait(alex)
+    run_evidence(tty)
+    tty.keys("2")
+    tty.wait("Orders · Alex #8911 · a")
+    tty.keys("/")
+    tty.wait("╭ Search")
+    tty.paste("Test release")
+    tty.keys("Enter")
+    view = tty.wait("╭ Orders  1/1")
+    assert "▸ Test release" in view and "#8911 · a" in view, view
+    tty.keys("Enter")
+    view = tty.wait("Task details")
+    assert waiting in view and "Test release" in view, view
+    ansi = tty.run("capture-pane", "-e", "-p")
+    page, focus = colors
+    assert f"48;2;{page}m" in ansi, page
+    assert any("▸ Test release" in line and f"48;2;{focus}m" in line for line in ansi.splitlines()), focus
+    if "Wait for upstream" not in view:
+        tty.keys("PageDown", "PageDown")
+    tty.wait("Wait for upstream")
+    tty.keys("Down", "Enter")
+    assert pending in tty.wait("Approve policy")
+    back(tty, "Wait for upstream", "╭ Orders  1/1", alex, team, "Project groups · a",
+         "Tasks · Issues", "Projects · Issues", "Projects  1/2")
+
+
+def themed_navigation(lab, one, waiting, pending, unrelated):
+    # Use the real picker and verify the saved palette on the blocked task.
+    # Both sizes share the same projects, Run, credentials and model fixture.
+    palettes = {"dark": ("14;21;32", "85;218;201"), "light": ("248;250;253", "0;91;88")}
+    pref = lab.home / ".config/mpa/theme"
+    team = "Testing · " + one[:8] + " · a"
+    for width, height in ((32, 12), (118, 34)):
+        for theme, colors in palettes.items():
+            draft = f"Draft {theme} {width}×{height}?"
+            with Terminal(lab).open("en", width, height) as tty:
+                tty.type("/theme")
+                tty.keys("Enter")
+                preview = tty.wait("Theme preview")
+                tty.keys("Up" if "[x] Light" in preview else "Down")
+                tty.wait("› [ ] " + theme.title())
+                tty.keys("Y")
+                tty.paste(draft)
+                tty.wait(draft)
+                assert pref.read_text().strip() == theme
+                member_blocker(tty, team, waiting, pending, colors)
+                back(tty, draft)
+
+                # Re-enter People from the top-level tabs after restoring the
+                # original editor. The tab remembers its last group filter.
+                tty.keys("Tab", "Tab")
+                tty.wait("Project groups · a · Testing")
+                tty.keys("d")
+                other_appointment(tty, unrelated)
+                back(tty, "Project groups · a · Testing", draft)
+                tty.type("!")
+                tty.wait(draft + "!")
+                print(f"{theme} {width}×{height} · Issues → Testing → Alex #8911 → evidence → blocker → "
+                      "upstream → draft → People → appointment b → task → editable draft")
 
 
 def choose_link(tty, key):
@@ -324,7 +427,8 @@ def exercise(lab, api):
             return [lab.api("conversation", action="messages", project=p)["messages"] for p in ("a", "b")]
 
         snapshot = groups(), messages()
-        navigate(lab, one, two, waiting)
+        navigate(lab, one, two, waiting, unrelated)
+        themed_navigation(lab, one, waiting, pending, unrelated)
         named_questions(lab, scope, other, waiting, pending)
         follow_up(lab, waiting, pending)
         assert (groups(), messages()) == snapshot
