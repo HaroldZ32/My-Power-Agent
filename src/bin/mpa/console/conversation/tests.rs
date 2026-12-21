@@ -21,6 +21,7 @@ fn room() -> App {
         json!({"project":"demo","instance":"u-1","matter_id":"tracked","revision":5,"goal":"demo","state":"waiting_user"}),
     ];
     app.reset();
+    key(&mut app, Esc);
     app
 }
 
@@ -31,7 +32,7 @@ fn key(app: &mut App, code: KeyCode) -> Option<(Op, String)> {
 #[test]
 fn choices_use_original_message_and_version_and_never_replace_approval_with_text() {
     let mut app = room();
-    app.selected = 1;
+    app.selected = 0;
     assert!(key(&mut app, Enter).is_none());
     assert!(key(&mut app, Enter).is_none());
     assert!(matches!(
@@ -98,17 +99,15 @@ fn paste_and_narrow_dialogs_never_convert_input_to_actions() {
     for (width, height) in [(28, 10), (32, 12), (36, 14), (52, 17), (88, 25)] {
         let mut term = Terminal::new(TestBackend::new(width, height)).unwrap();
         app.switch(Tab::Conversation);
-        key(&mut app, Char('i'));
-        if let Some(Dialog::Write(_, editor)) = &mut app.dialog {
-            editor.insert("检查\n登录\tQyL\u{1b}");
-        } else {
-            panic!("missing input field");
-        }
+        app.composer.browsing = false;
+        app.composer.draft = Default::default();
+        app.paste("检查\n登录\tQyL\u{1b}");
+        assert!(app.dialog.is_none());
         term.draw(|f| app.draw(f)).unwrap();
         key(&mut app, Enter);
         term.draw(|f| app.draw(f)).unwrap();
         assert!(
-            matches!(app.dialog,Some(Dialog::Confirm(Op::Talk(Action::Write),ref s)) if s=="检查 登录 QyL")
+            matches!(app.dialog,Some(Dialog::Confirm(Op::Talk(Action::Write),ref s)) if s=="检查\n登录 QyL")
         );
         key(&mut app, Esc);
         key(&mut app, Switch);
@@ -955,4 +954,135 @@ fn meeting_retries_only_the_selected_participant_and_displays_project_pauses() {
     assert_eq!(r["run"], "r2");
     assert_eq!(r["meeting_revision"], 14);
     assert!(app.meeting_request(Meet::Retry(Some(2)), "").is_err());
+}
+
+#[test]
+fn start_in_composer_keeps_hotkeys_and_pasted_commands_literal() {
+    let mut app = App {
+        tab: Tab::Conversation,
+        project: "demo".to_owned(),
+        data: json!({"board":{"instance":"u-1"}}),
+        ..App::default()
+    };
+    app.reset();
+    for c in "qPriL9中文".chars() {
+        assert!(key(&mut app, Char(c)).is_none());
+    }
+    assert!(!app.quit);
+    assert!(app.dialog.is_none());
+    key(&mut app, Enter);
+    assert!(
+        matches!(app.dialog, Some(Dialog::Confirm(Op::Talk(Action::Write), ref s)) if s=="qPriL9中文")
+    );
+    key(&mut app, Esc);
+    key(&mut app, Switch);
+    key(&mut app, Switch);
+    key(&mut app, Enter);
+    assert!(
+        matches!(app.dialog, Some(Dialog::Confirm(Op::Talk(Action::Write), ref s)) if s=="qPriL9中文")
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn delayed_receipt_retries_only_the_lookup_and_filters_buffered_output() {
+    let mut attempts = 0;
+    let mut buffered = PendingDeltas::default();
+    buffered.push("other", "foreign");
+    buffered.push("mine", "首");
+    buffered.push("mine", "尾");
+    let op = lookup_turn(|| {
+        attempts += 1;
+        let attempt = attempts;
+        async move {
+            match attempt {
+                1 => std::future::pending().await,
+                2 => Err("transient".into()),
+                _ => Ok(json!({"operation_id":"mine"})),
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(attempts, 3);
+    assert_eq!(buffered.take(&op), "首尾");
+    assert_eq!(buffered.take("other"), "");
+    let mut attempts = 0;
+    assert!(lookup_turn(|| {
+        attempts += 1;
+        async { Err("still offline".into()) }
+    })
+    .await
+    .is_none());
+    assert_eq!(attempts, 5);
+}
+
+#[test]
+fn meeting_room_command_and_goal_open_an_independent_view() {
+    let mut app = discussion();
+    let task = app.rows.iter().find(|r| r.id == "WO-login").unwrap();
+    assert!(task.ops.contains(&Op::Talk(Action::Meeting(Meet::Goal))));
+    assert!(matches!(
+        app.begin(Op::Talk(Action::Jump(Section::Meetings))),
+        Some((Op::Talk(Action::Meeting(Meet::Center)), _))
+    ));
+    let mut previous = room();
+    previous.project = String::new();
+    previous.scroll = 11;
+    previous.selected = 1;
+    previous.composer.draft.editor.insert("带回原项目");
+    app.room.meetings.search = true;
+    app.room.meetings.cards.extend([
+        json!({"meeting_id":"old","redirect":"second","phase":"CANCELLED"}),
+        json!({"meeting_id":"second","redirect":"RM-sample","phase":"CANCELLED"}),
+    ]);
+    let index = app.current_meeting("old").unwrap();
+    assert_eq!(index, 0);
+    app.room.meetings.cards[2]["redirect"] = json!("old");
+    assert!(app.current_meeting("old").is_err());
+    app.set_conference(&mut previous, index);
+    for (w, h) in [(32, 12), (84, 26), (46, 15)] {
+        Terminal::new(TestBackend::new(w, h))
+            .unwrap()
+            .draw(|frame| app.draw(frame))
+            .unwrap();
+    }
+    key(&mut app, Char('/'));
+    app.paste("会议\n材料");
+    key(&mut app, Esc);
+    assert!(app.conference.is_some());
+    assert!(matches!(
+        key(&mut app, Char('t')),
+        Some((Op::Talk(Action::Meeting(Meet::Events)), _))
+    ));
+    assert_eq!(
+        app.meeting_request(Meet::Choose(1), "").unwrap()["revision"],
+        2
+    );
+    key(&mut app, Esc);
+    assert!(app.project.is_empty());
+    assert_eq!((app.selected, app.scroll), (1, 11));
+    assert_eq!(app.composer.draft.editor.text, "带回原项目");
+    assert!(app.composer.browsing);
+}
+
+#[test]
+fn one_goal_intent_never_broadens_to_project_execution_on_old_daemons() {
+    let mut app = room();
+    app.composer.browsing = false;
+    app.paste("只运行这个目标");
+    let result = key(&mut app, Enter);
+    assert!(result.is_none());
+    assert!(matches!(app.dialog, Some(Dialog::Notice(_))));
+    assert_eq!(app.composer.draft.editor.text, "只运行这个目标");
+    key(&mut app, Esc);
+    app.data["board"]["capabilities"] = json!(["execution.grants.v1"]);
+    let (op, body) = key(&mut app, Enter).unwrap();
+    assert!(op == Op::GoalGrant);
+    assert_eq!(
+        serde_json::from_str::<Value>(&body).unwrap(),
+        json!({"action":"grant.list","expected_instance":"u-1"})
+    );
+    app.paste("Y");
+    assert_eq!(app.composer.draft.editor.text, "只运行这个目标");
+    assert!(key(&mut app, Char('Y')).is_none());
 }

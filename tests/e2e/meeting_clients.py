@@ -27,6 +27,11 @@ def open_from_terminal(root, bins, env, read_cards):
             # No messages or meetings yet. Jump to the task group, past
             # Create and Auto-run to the first goal, and review the preview.
             child.send("\r\x1b[B\x1b[B\r")
+            # A runnable goal offers an independent, reviewed grant.
+            # Select discussion explicitly and leave execution disabled.
+            child.expect_exact("Run one goal")
+            child.expect_exact("Discuss this goal")
+            child.send("\x1b[B\r")
             child.expect_exact("Topic")
             for value in ["跨设备登录", "锁定多久？", "解锁边界测试", "十分钟|三十分钟", "", "771 772", ""]:
                 child.send(value + "\r")
@@ -63,14 +68,23 @@ def terminal(root, bins, env):
             expect_label(title)
             child.send("/")
             expect_label(label)
-            # An active meeting precedes the messages section.
-            child.send("\r")
+            child.send("meeting\r")
+            expect_label("Meeting room" if language=="en" else "会议室")
+            child.expect_exact("0/2")
+            child.send("/No-match-774\r")
+            expect_label("No matching" if language=="en" else "暂无匹配会议")
+            child.send("x")
+            child.expect_exact("0/2")
+            child.send("/772\r")
+            child.expect_exact("/ 772")
             child.send("\r")
             expect_label(word)
             child.send("\r")
             child.expect_exact("0/2")
             child.send("\r")
-            child.send("q")
+            child.send("\x1b")
+            expect_label(title)
+            child.send("\x03")
             child.expect(pexpect.EOF)
             print(f"{dimensions[1]}x{dimensions[0]} · {label} · {word} · 0/2")
         except (pexpect.TIMEOUT, pexpect.EOF) as err:
@@ -147,4 +161,4 @@ if __name__ == "__main__":
     parser.add_argument("--no-browser", action="store_true")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="meeting-ui-") as folder:
-        exercise(Path(folder), Path("target/release").resolve(), args.no_browser)
+        exercise(Path(folder), Path(os.environ.get("MPA_E2E_BIN_DIR", "target/release")).resolve(), args.no_browser)

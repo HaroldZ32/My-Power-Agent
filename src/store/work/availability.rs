@@ -1,0 +1,600 @@
+//! One read transaction for a local staffing decision. Load people in sets,
+//! then check project and order dependencies. Never contact an inference host.
+use super::*;
+use crate::orchestrator::sources::SourceRef;
+
+#[derive(Default, Serialize)]
+struct Load {
+    appointments: Vec<Value>,
+    active: usize,
+    active_kind: Option<&'static str>,
+    active_run: Option<String>,
+    finishing: bool,
+    queued: usize,
+    waiting: usize,
+    blocked: usize,
+    reviews: usize,
+    meetings: usize,
+    matters: usize,
+    lifecycle: Option<String>,
+    #[serde(skip)]
+    resident: bool,
+    #[serde(skip)]
+    changes: Vec<String>,
+}
+
+type Loads = BTreeMap<String, Load>;
+type ResidentSeats = BTreeMap<String, BTreeMap<String, Seat>>;
+
+fn pending(db: &Connection, loads: &mut Loads) -> Result<()> {
+    let mut st = db.prepare(
+        "SELECT w.owner,w.id,w.result IS NOT NULL,m.run IS NOT NULL
+        FROM work_runs w LEFT JOIN meeting_runs m ON w.id=m.run WHERE w.ended_ms IS NULL",
+    )?;
+    let mut rows = st.query([])?;
+    while let Some(r) = rows.next()? {
+        let load = loads.entry(r.get(0)?).or_default();
+        load.active += 1;
+        load.active_run = Some(r.get(1)?);
+        load.finishing = r.get(2)?;
+        load.active_kind = Some(if r.get(3)? { "meeting" } else { "work" });
+    }
+    let mut st = db.prepare(
+        "SELECT DISTINCT c.value->>'agent',m.uid,m.id,m.revision
+        FROM (SELECT uid,id,body,json_extract(body,'$.revision') revision FROM requirement_meetings
+          WHERE phase NOT IN ('CLOSED','CANCELLED')) m
+        JOIN project_instances i USING(uid) JOIN projects p ON p.name=i.project,
+             json_each(m.body,'$.cells') c
+        WHERE p.status IN ('active','paused') ORDER BY 1,2,3",
+    )?;
+    let mut rows = st.query([])?;
+    while let Some(r) = rows.next()? {
+        let load = loads.entry(r.get(0)?).or_default();
+        load.meetings += 1;
+        load.changes.push(format!(
+            "meeting:{}:{}:{}",
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, i64>(3)?
+        ));
+    }
+    // A matter following an order is already counted with its owner.
+    let mut st = db.prepare(
+        "SELECT waiting_for,id,revision FROM secretary_matters
+        WHERE state='waiting_member' AND waiting_for IS NOT NULL AND order_id IS NULL ORDER BY id",
+    )?;
+    let mut rows = st.query([])?;
+    while let Some(r) = rows.next()? {
+        let load = loads.entry(r.get(0)?).or_default();
+        load.matters += 1;
+        load.changes.push(format!(
+            "matter:{}:{}",
+            r.get::<_, String>(1)?,
+            r.get::<_, i64>(2)?
+        ));
+    }
+    Ok(())
+}
+
+/// Evidence belongs to the exact harness, profile revision and selected model.
+/// An installed binary or a host default is not proof of a usable account.
+pub(super) struct Evidence<'a> {
+    installed: Option<&'a [&'a str]>,
+    profiles: BTreeMap<(String, i64), models::Profile>,
+    latest: BTreeMap<String, i64>,
+    observations: BTreeMap<(String, String), Value>,
+    sources: BTreeMap<(String, u64), bool>,
+    state: Option<&'a Path>,
+}
+
+impl<'a> Evidence<'a> {
+    pub(super) fn load(db: &'a Connection, installed: Option<&'a [&'a str]>) -> Result<Self> {
+        let mut profiles = BTreeMap::new();
+        let mut latest = BTreeMap::new();
+        let mut st = db.prepare("SELECT body FROM model_profiles ORDER BY id,revision")?;
+        let mut rows = st.query([])?;
+        while let Some(r) = rows.next()? {
+            let p: models::Profile = decode(r.get(0)?)?;
+            let key = (p.binding.profile_id.clone(), p.binding.revision);
+            latest.insert(key.0.clone(), key.1);
+            profiles.insert(key, p);
+        }
+        let mut observations = BTreeMap::new();
+        let mut st = db.prepare(
+            "WITH last AS (SELECT max(rowid) AS n FROM work_runs GROUP BY owner,project)
+             SELECT i.uid,w.owner,json_object('harness',e.claim->>'harness',
+               'requested',e.claim->>'requested_model','actual',e.session->>'model',
+               'profile_id',e.claim->>'profile_id','profile_revision',e.claim->>'profile_revision')
+             FROM last JOIN work_runs w ON w.rowid=last.n
+             JOIN project_instances i ON w.project=i.project JOIN run_environments e ON e.run=w.id
+             JOIN person_profiles p ON p.agent=w.owner AND p.identity=e.claim->>'owner_identity'
+             WHERE e.claim->>'instance'=i.uid
+             UNION ALL SELECT scope,owner,body FROM role_observations",
+        )?;
+        let mut rows = st.query([])?;
+        while let Some(r) = rows.next()? {
+            observations.insert((r.get(0)?, r.get(1)?), decode(r.get(2)?)?);
+        }
+        Ok(Self {
+            installed,
+            profiles,
+            latest,
+            observations,
+            sources: BTreeMap::new(),
+            state: db.path().and_then(|p| Path::new(p).parent()),
+        })
+    }
+
+    pub(super) fn current_profiles(&self) -> impl Iterator<Item = &models::Profile> {
+        self.profiles.iter().filter_map(|((id, rev), p)| {
+            (!p.deleted && self.latest.get(id) == Some(rev)).then_some(p)
+        })
+    }
+
+    fn source_present(&mut self, source: &SourceRef) -> bool {
+        *self
+            .sources
+            .entry((source.source_id.clone(), source.revision))
+            .or_insert_with(|| {
+                crate::orchestrator::sources::supports_private_sources()
+                    && self.state.is_some_and(|state| source.installed(state))
+            })
+    }
+
+    pub(super) fn error(&mut self, seat: &Seat, snapshot: bool) -> Option<&'static str> {
+        if snapshot && !seat.snapshot_allowed() {
+            return Some("agy_snapshot_requires_gemini");
+        }
+        if self
+            .installed
+            .is_some_and(|list| !list.contains(&seat.harness.as_str()))
+        {
+            return Some("host_unavailable");
+        }
+        if let Some(binding) = &seat.profile {
+            let id = &binding.profile_id;
+            let Some(latest) = self
+                .latest
+                .get(id)
+                .and_then(|rev| self.profiles.get(&(id.clone(), *rev)))
+            else {
+                return Some("profile_not_found");
+            };
+            if latest.deleted {
+                return Some("profile_not_found");
+            }
+            if latest.disabled {
+                return Some("profile_disabled");
+            }
+            let Some(p) = self.profiles.get(&(id.clone(), binding.revision)) else {
+                return Some("profile_revision_not_found");
+            };
+            if p.disabled
+                || p.deleted
+                || p.harness != seat.harness
+                || p.model != seat.model
+                || p.source_ref != seat.source_ref
+            {
+                return Some("profile_binding_mismatch");
+            }
+        } else if seat.source_ref.is_some() {
+            return Some("profile_binding_mismatch");
+        }
+        if seat
+            .source_ref
+            .as_ref()
+            .is_some_and(|source| !self.source_present(source))
+        {
+            return Some("model_source_unavailable");
+        }
+        None
+    }
+
+    fn describe(&mut self, owner: &str, uid: &str, seat: &Seat, snapshot: bool) -> Value {
+        let issue = self.error(seat, snapshot);
+        let prior = self.observations.get(&(uid.to_owned(), owner.to_owned()));
+        let profile = seat.profile.as_ref();
+        let actual = prior
+            .filter(|p| {
+                p["harness"] == seat.harness
+                    && p["requested"] == json!(seat.model)
+                    && p["profile_id"] == json!(profile.map(|b| &b.profile_id))
+                    && p["profile_revision"] == json!(profile.map(|b| b.revision))
+            })
+            .and_then(|p| p["actual"].as_str());
+        let state = if issue.is_some() {
+            "unavailable"
+        } else if let Some(actual) = actual {
+            if seat
+                .model
+                .as_deref()
+                .is_some_and(|expected| expected != actual)
+            {
+                "mismatch"
+            } else {
+                "observed"
+            }
+        } else if seat.model.is_none() {
+            "host_default"
+        } else {
+            "unverified"
+        };
+        json!({"harness":seat.harness,"model":seat.model,"model_state":state,"model_issue":issue,
+            "actual":actual,"profile_revision":profile.map(|b|b.revision)})
+    }
+}
+
+fn residents(
+    db: &Connection,
+    loads: &mut Loads,
+    evidence: &mut Evidence<'_>,
+) -> Result<ResidentSeats> {
+    let mut seats = ResidentSeats::new();
+    let mut st=db.prepare("SELECT a.id,a.lifecycle_status,pm.project_name,pm.is_leader,pm.role,
+        pm.harness,pm.model,i.uid,r.runtime,p.status,pm.hired_ms FROM agents a
+        LEFT JOIN project_members pm ON pm.agent_id=a.id LEFT JOIN project_instances i ON i.project=pm.project_name
+        LEFT JOIN projects p ON p.name=pm.project_name
+        LEFT JOIN role_preferences r ON r.scope=i.uid AND r.owner=a.id AND r.harness=pm.harness")?;
+    let mut rows = st.query([])?;
+    while let Some(r) = rows.next()? {
+        let id: String = r.get(0)?;
+        let load = loads.entry(id.clone()).or_default();
+        load.lifecycle = Some(r.get(1)?);
+        if let Some(project) = r.get::<_, Option<String>>(2)? {
+            load.resident = true;
+            let uid: String = r.get(7)?;
+            let role: String = r.get(4)?;
+            let role = if r.get(3)? {
+                "leader"
+            } else if role.is_empty() {
+                "member"
+            } else {
+                &role
+            };
+            let seat = match r.get::<_, Option<String>>(8)? {
+                Some(raw) => decode(raw)?,
+                None => Seat::native(&r.get::<_, String>(5)?, r.get(6)?),
+            };
+            let model = evidence.describe(&id, &uid, &seat, false);
+            seats.entry(project.clone()).or_default().insert(id, seat);
+            load.appointments.push(
+                json!({"project":project,"instance":uid,"mode":"resident","role":role,
+                "status":r.get::<_,String>(9)?,"runtime":model}),
+            );
+            load.changes
+                .push(format!("resident:{}", r.get::<_, i64>(10)?));
+        }
+    }
+    Ok(seats)
+}
+
+fn service_roles(
+    db: &Connection,
+    manager: &Value,
+    secretary: &str,
+    loads: &mut Loads,
+    evidence: &mut Evidence<'_>,
+) -> Result<()> {
+    let config = roles::services(db)?;
+    for (role, owner) in [
+        ("secretary", Some(secretary)),
+        ("manager", manager["agent"].as_str()),
+    ] {
+        let Some(id) = owner else {
+            continue;
+        };
+        let runtime = if config["seats"][role].is_object() {
+            let seat: Seat = decode(config["seats"][role].to_string())?;
+            evidence.describe(role, "", &seat, false)
+        } else {
+            json!({"model_state":"unconfigured"})
+        };
+        let load = loads.entry(id.to_owned()).or_default();
+        load.appointments.push(
+            json!({"mode":"service","role":role,"runtime":runtime,"version":config["version"]}),
+        );
+    }
+    Ok(())
+}
+
+fn projects(
+    db: &Connection,
+    target: Option<&str>,
+    mut seats: ResidentSeats,
+    loads: &mut Loads,
+    evidence: &mut Evidence<'_>,
+) -> Result<Value> {
+    let mut selected = Value::Null;
+    let mut st = db.prepare(
+        "SELECT p.name,p.status,i.uid,s.head,b.body,
+        p.leader_id, EXISTS(SELECT 1 FROM project_members m WHERE m.project_name=p.name)
+        FROM projects p JOIN project_instances i ON p.name=i.project
+        LEFT JOIN snapshot_projects s ON s.uid=i.uid LEFT JOIN work_boards b ON b.project=p.name
+        WHERE p.status IN ('paused','active') ORDER BY p.name",
+    )?;
+    let mut rows = st.query([])?;
+    while let Some(r) = rows.next()? {
+        let project: String = r.get(0)?;
+        let status: String = r.get(1)?;
+        let uid: String = r.get(2)?;
+        let head: Option<String> = r.get(3)?;
+        let snapshot = head.is_some();
+        let mut board: Board = r
+            .get::<_, Option<String>>(4)?
+            .map(decode)
+            .transpose()?
+            .unwrap_or_default();
+        if !board.enabled {
+            board.leader = r.get(5)?;
+            board.seats = seats.remove(&project).unwrap_or_default();
+        }
+        if target == Some(&project) {
+            selected = json!({"project":project,"instance":uid,"version":board.version,"status":status,
+                "leader":board.leader,"snapshot":snapshot,"resident":r.get::<_,bool>(6)?});
+        }
+        if board.enabled {
+            for (id, seat) in &board.seats {
+                let load = loads.entry(id.clone()).or_default();
+                let role = if board.leader(id) { "leader" } else { "member" };
+                let runtime = evidence.describe(id, &uid, seat, snapshot);
+                if let Some(error) = runtime["model_issue"].as_str() {
+                    board.runtime_errors.insert(id.clone(), error.to_owned());
+                }
+                load.appointments.push(
+                    json!({"project":project,"instance":uid,"version":board.version,
+                    "mode":"on_demand","status":status,"role":role,"runtime":runtime,
+                    "pending_change":board.pending_runtimes.contains_key(id)}),
+                );
+                load.changes.push(format!(
+                    "seat:{}:{}",
+                    uid,
+                    board.appointments.get(id).map_or("", String::as_str)
+                ));
+            }
+        }
+        if !board.orders.is_empty() {
+            board.hydrate_orders(db, &project, head.as_deref())?;
+        }
+        for order in &board.orders {
+            if matches!(order.state.as_str(), "ACCEPTED" | "CANCELLED" | "RUNNING") {
+                continue;
+            }
+            let owner = if order.parent.is_none() {
+                board.leader.as_ref().unwrap_or(&order.owner)
+            } else {
+                &order.owner
+            };
+            let load = loads.entry(owner.clone()).or_default();
+            load.changes
+                .push(format!("order:{}:{}:{}", uid, order.id, order.version));
+            match order.state.as_str() {
+                "READY" if board.blockers_for_status(order, &status).is_empty() => load.queued += 1,
+                "READY" | "DRAFT" => load.blocked += 1,
+                "SUBMITTED" => load.reviews += 1,
+                _ => load.waiting += 1,
+            }
+            if order.parent.is_some()
+                && matches!(order.state.as_str(), "SUBMITTED" | "FAILED" | "WAITING")
+            {
+                if let Some(leader) = board.leader.as_ref().filter(|v| *v != owner) {
+                    loads.entry(leader.clone()).or_default().reviews += 1;
+                }
+            }
+        }
+    }
+    if target.is_some() && selected.is_null() {
+        return Err(Error::NotFound("project_not_found".into()));
+    }
+    Ok(selected)
+}
+
+fn classify(load: &Load, blocked: Option<&str>) -> (&'static str, String) {
+    if let Some(reason) = blocked {
+        return ("ineligible", reason.to_owned());
+    }
+    let (state, reason) = if load.active > 0 {
+        (
+            "running",
+            if load.finishing {
+                "finishing"
+            } else if load.active_kind == Some("meeting") {
+                "meeting_run"
+            } else {
+                "work_run"
+            },
+        )
+    } else if load.meetings > 0 {
+        ("scheduled", "meeting_pending")
+    } else if load.queued > 0 {
+        ("scheduled", "orders_queued")
+    } else if load.waiting > 0 {
+        ("scheduled", "orders_waiting")
+    } else if load.blocked > 0 {
+        ("scheduled", "orders_blocked")
+    } else if load.reviews > 0 {
+        ("scheduled", "pending_review")
+    } else if load.matters > 0 {
+        ("scheduled", "pending_matter")
+    } else if !load.appointments.is_empty() {
+        ("shareable", "on_demand_assignment")
+    } else {
+        ("idle", "no_assignments")
+    };
+    (state, reason.into())
+}
+
+pub(in crate::store) fn snapshot(
+    db: &Connection,
+    req: &Value,
+    installed: Option<&[&str]>,
+) -> Result<Value> {
+    let project = req
+        .get("project")
+        .map(|_| field(req, "project"))
+        .transpose()?;
+    let role = req
+        .get("role")
+        .map(|_| field(req, "role"))
+        .transpose()?
+        .unwrap_or("member");
+    if !matches!(role, "leader" | "member") {
+        return invalid("invalid_candidate_role");
+    }
+    if (req.get("profile_id").is_some() != req.get("revision").is_some())
+        || (req.get("model").is_some() && req.get("profile_id").is_some())
+        || (req.get("harness").is_none()
+            && (req.get("model").is_some() || req.get("profile_id").is_some()))
+    {
+        return invalid("ambiguous_model_setting");
+    }
+    let now = now_ms();
+    let mut loads = Loads::new();
+    let mut evidence = Evidence::load(db, installed)?;
+    let seats = residents(db, &mut loads, &mut evidence)?;
+    pending(db, &mut loads)?;
+    let target = projects(db, project, seats, &mut loads, &mut evidence)?;
+    if req
+        .get("expected_instance")
+        .is_some_and(|v| v != &target["instance"])
+    {
+        return conflict("stale_project_instance");
+    }
+    let manager = director::appointment(db)?;
+    let secretary = secretary_id(db)?;
+    service_roles(db, &manager, &secretary, &mut loads, &mut evidence)?;
+    let runtime = if req.get("harness").is_some() {
+        let h = models::harness(req)?;
+        let seat = if req.get("profile_id").is_some() {
+            let seat = models::Binding::from_request(req)?.resolve(db)?;
+            if seat.harness != h {
+                return invalid("profile_harness_mismatch");
+            }
+            seat
+        } else if req.get("model").is_some() {
+            Seat::native(&h, models::model(req)?)
+        } else {
+            models::default_seat(db, target["instance"].as_str().unwrap_or(""), role, &h)?.0
+        };
+        Some(seat)
+    } else {
+        None
+    };
+    let requirement = runtime
+        .as_ref()
+        .map(|seat| evidence.describe("", "", seat, target["snapshot"] == true))
+        .unwrap_or_default();
+    let mut people = people::matches(db, "")?;
+    let mut candidates = Vec::new();
+    for row in &mut people {
+        let id = field(row, "id")?.to_owned();
+        let load = loads.remove(&id).unwrap_or_default();
+        if row["role"] == "agent" && load.appointments.iter().any(|a| a["mode"] == "on_demand") {
+            row["role"] = json!(if load.appointments.iter().any(|a| a["role"] == "leader") {
+                "leader"
+            } else {
+                "member"
+            });
+        }
+        let current = load
+            .appointments
+            .iter()
+            .find(|a| a["instance"].is_string() && a["instance"] == target["instance"]);
+        let rejection = if id == secretary {
+            Some("reserved_secretary")
+        } else if manager["agent"] == id {
+            Some(
+                if manager["policy"]["expires_ms"]
+                    .as_i64()
+                    .is_some_and(|until| until > now)
+                {
+                    "manager_appointment"
+                } else {
+                    "manager_release_required"
+                },
+            )
+        } else if load.lifecycle.is_none() {
+            Some("identity_unavailable")
+        } else if load.resident {
+            Some("resident_assignment")
+        } else if target["resident"] == true {
+            Some("resident_project")
+        } else if current.is_some() {
+            Some("already_on_team")
+        } else if role == "leader" && target["leader"].is_string() {
+            Some("leader_already_assigned")
+        } else {
+            requirement["model_issue"].as_str()
+        };
+        let (state, reason) = classify(&load, rejection);
+        if rejection.is_none() {
+            candidates.push(id.clone());
+        }
+        let mut version_material =
+            json!([row, load.changes, load, target, role, runtime, requirement]);
+        if manager["agent"] == id {
+            version_material
+                .as_array_mut()
+                .unwrap()
+                .push(manager["epoch"].clone());
+        }
+        let model_state = current
+            .or_else(|| {
+                load.appointments.iter().find(|a| {
+                    matches!(
+                        a["runtime"]["model_state"].as_str(),
+                        Some("unavailable" | "mismatch")
+                    )
+                })
+            })
+            .or_else(|| load.appointments.first())
+            .and_then(|a| a["runtime"]["model_state"].as_str())
+            .unwrap_or("unconfigured");
+        row["model_state"] = json!(model_state);
+        row["availability"] = json!(state);
+        row["eligible"] = json!(rejection.is_none());
+        row["reason"] = json!(reason);
+        let fingerprint = sha256_hex(&json!([version_material, reason]).to_string());
+        row["review"] = json!({"id":id,"identity":row["identity"],"revision":row["revision"],
+            "project":project,"instance":target["instance"],"role":role,"harness":req["harness"],"observation":fingerprint});
+        row.as_object_mut()
+            .unwrap()
+            .extend(json!(load).as_object().unwrap().clone());
+    }
+    let observation = sha256_hex(&json!([target, people, requirement]).to_string());
+    if req
+        .get("expected_observation")
+        .is_some_and(|expected| expected != &observation)
+    {
+        return conflict("availability_changed");
+    }
+    Ok(
+        json!({"capabilities":["people.v1","people.availability.v1"],"observed_ms":now,
+        "observation":observation,"target":target,"role":role,"requirement":requirement,"people":people,"candidates":candidates}),
+    )
+}
+
+pub(super) fn recheck(
+    db: &Connection,
+    project: &str,
+    req: &Value,
+    review: &Value,
+    installed: Option<&[&str]>,
+) -> Result<()> {
+    let id = field(req, "agent")?;
+    let mut query = json!({"project":project, "expected_instance":review["instance"]});
+    for key in ["role", "harness", "model", "profile_id", "revision"] {
+        if let Some(value) = req.get(key) {
+            query[key] = value.clone();
+        }
+    }
+    let report = snapshot(db, &query, installed)?;
+    let person = report["people"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == id);
+    if person.is_none_or(|p| p["eligible"] != true || &p["review"] != review) {
+        return conflict("person_changed");
+    }
+    Ok(())
+}

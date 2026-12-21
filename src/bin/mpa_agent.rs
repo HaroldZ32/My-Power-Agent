@@ -31,6 +31,9 @@ fn print_help() {
            fire --id XXX [--force]\n\
            kill --id XXX [--confirm-id XXX]\n\
            list\n\
+           people [NAME|#ID]\n\
+           availability [PROJECT [leader|member [HARNESS]]]\n\
+           rename ID NAME\n\
            status --id XXX\n\
            restart --id XXX\n\
            logs --id XXX [--tail N]"
@@ -63,6 +66,7 @@ async fn run(raw_args: &[String]) -> Result<(), String> {
         "switch" => cmd_switch(&global, sub_args).await,
         "fire" => cmd_fire(&global, sub_args).await,
         "kill" => cmd_kill(&global, sub_args).await,
+        "people" | "rename" | "availability" => cmd_people(&global, subcmd, sub_args).await,
         "list" => cmd_list(&global, sub_args).await,
         "status" => cmd_status(&global, sub_args).await,
         "restart" => cmd_restart(&global, sub_args).await,
@@ -426,6 +430,84 @@ async fn cmd_kill(global: &GlobalCliOptions, args: &[String]) -> Result<(), Stri
     Ok(())
 }
 
+async fn cmd_people(global: &GlobalCliOptions, cmd: &str, args: &[String]) -> Result<(), String> {
+    let client = global.connect_client().await?;
+    if cmd == "rename" {
+        let [id, name] = args else {
+            return Err("Usage: mpa_agent rename ID NAME".into());
+        };
+        let preview = client
+            .people(json!({"action":"preview_rename","id":id,"display_name":name}))
+            .await?;
+        if global.json {
+            return print_json(&preview);
+        }
+        let mut apply = preview["apply"].clone();
+        print!(
+            "{} #{} → {}  [y/N] ",
+            preview["current"]["display_name"], id, apply["display_name"]
+        );
+        io::stdout().flush().map_err(|e| e.to_string())?;
+        let mut confirm = String::new();
+        io::stdin()
+            .read_line(&mut confirm)
+            .map_err(|e| e.to_string())?;
+        if !confirm.trim().eq_ignore_ascii_case("y") {
+            return Ok(());
+        }
+        apply["request_id"] = agent_channel::store::mint_random_hex(16)
+            .map_err(|e| e.to_string())?
+            .into();
+        let reply = client.people(apply).await?;
+        println!("{} #{}", reply["person"]["display_name"], id);
+        return Ok(());
+    }
+    let req = if cmd == "availability" {
+        if args.len() > 3 {
+            return Err("Usage: mpa_agent availability [PROJECT [leader|member [HARNESS]]]".into());
+        }
+        let mut req = json!({"action":"availability"});
+        for (key, value) in ["project", "role", "harness"].into_iter().zip(args) {
+            req[key] = json!(value);
+        }
+        req
+    } else if args.is_empty() {
+        json!({"action":"list"})
+    } else {
+        json!({"action":"resolve","query":args.join(" ")})
+    };
+    let result = client.people(req).await?;
+    if global.json {
+        return print_json(&result);
+    }
+    if cmd == "availability" {
+        println!(
+            "Observed {} ms · {}",
+            result["observed_ms"],
+            result["observation"].as_str().unwrap_or_default()
+        );
+    }
+    for p in result["people"].as_array().ok_or("Invalid response")? {
+        if cmd == "availability" {
+            let field = |k: &str| p[k].as_str().unwrap_or("unknown");
+            println!("{} #{} · {} · {} ({}) · active {} · queued {} · waiting {} · blocked {} · reviews {} · meetings {} · matters {} · model {}",
+                field("display_name"),field("id"),field("role"),field("availability"),field("reason"),
+                p["active"],p["queued"],p["waiting"],p["blocked"],p["reviews"],p["meetings"],p["matters"],field("model_state"));
+            continue;
+        }
+        println!(
+            "{} #{} · {}",
+            p["display_name"].as_str().unwrap_or_default(),
+            p["id"].as_str().unwrap_or_default(),
+            p["role"].as_str().unwrap_or_default()
+        );
+    }
+    if result["ambiguous"] == true {
+        println!("Multiple matches. Select an ID.")
+    }
+    Ok(())
+}
+
 async fn cmd_list(global: &GlobalCliOptions, args: &[String]) -> Result<(), String> {
     if let Some(arg) = args.first() {
         return Err(format!("unexpected argument for 'list': {arg}"));
@@ -453,7 +535,11 @@ async fn cmd_list(global: &GlobalCliOptions, args: &[String]) -> Result<(), Stri
         println!(
             "{:<6} {:<16} {:<10} {:<16} {:<8} {:<10} {}",
             a.id,
-            a.name,
+            if a.display_name.is_empty() {
+                &a.name
+            } else {
+                &a.display_name
+            },
             a.lifecycle_status,
             a.project_name.as_deref().unwrap_or("-"),
             a.harness.as_deref().unwrap_or("-"),
@@ -479,7 +565,15 @@ async fn cmd_status(global: &GlobalCliOptions, args: &[String]) -> Result<(), St
     }
     let a = &detail.agent;
     println!("Agent ID:    {}", a.id);
-    println!("Name:        {}", a.name);
+    println!(
+        "Name:        {}",
+        if a.display_name.is_empty() {
+            &a.name
+        } else {
+            &a.display_name
+        }
+    );
+    println!("Label:       {}", a.name);
     println!("Status:      {}", a.lifecycle_status);
     println!("Host Alive:  {}", detail.host_running);
     println!("Project:     {}", a.project_name.as_deref().unwrap_or("-"));

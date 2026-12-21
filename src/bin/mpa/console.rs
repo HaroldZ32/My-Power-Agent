@@ -1,8 +1,12 @@
 //! Full-screen human console. Selection and edits refer to one immutable inbox
 //! snapshot until the user refreshes or completes an action.
+mod composer;
 mod conversation;
+mod grants;
+mod intake;
 mod models;
 mod promotion;
+mod staffing;
 mod view;
 use conversation::{Action, Room};
 
@@ -33,6 +37,13 @@ enum Tab {
 #[derive(Clone, Copy, PartialEq)]
 enum Op {
     Talk(Action),
+    GoalGrant,
+    Staffing,
+    StaffingNeed,
+    Delegations,
+    Intake,
+    Drafts,
+    Preview,
     Add,
     Open(usize),
     Practice,
@@ -63,6 +74,13 @@ impl Op {
     fn label(self) -> &'static str {
         match self {
             Self::Talk(action) => action.label(),
+            Self::GoalGrant => tr("Run one goal", "单目标执行"),
+            Self::Delegations => tr("Staffing delegation", "补员委托"),
+            Self::StaffingNeed => tr("Review request", "核对缺员"),
+            Self::Staffing => tr("Project team", "项目组队"),
+            Self::Intake => tr("Review a local project", "接入本机项目"),
+            Self::Drafts => tr("Resume intake", "续办项目"),
+            Self::Preview => tr("Review action", "核对操作"),
             Self::Refresh => tr("Refresh", "刷新"),
             Self::Add => tr("Add project", "添加项目"),
             Self::Open(_) => tr("Open project", "打开项目"),
@@ -129,15 +147,16 @@ impl Editor {
     }
 
     fn edit(&mut self, key: KeyCode) {
+        use unicode_segmentation::UnicodeSegmentation;
         let prev = self.text[..self.cursor]
-            .char_indices()
+            .grapheme_indices(true)
             .next_back()
             .map_or(0, |(i, _)| i);
         let next = self.cursor
             + self.text[self.cursor..]
-                .chars()
+                .graphemes(true)
                 .next()
-                .map_or(0, char::len_utf8);
+                .map_or(0, str::len);
         match key {
             KeyCode::Char(c) => self.insert(&c.to_string()),
             KeyCode::Left => self.cursor = prev,
@@ -188,7 +207,13 @@ impl Row {
 #[derive(Default)]
 struct App {
     room: Room,
+    conference: Option<conversation::Conference>,
+    composer: composer::Composer,
     models: Option<models::Panel>,
+    grant: Option<grants::Panel>,
+    staffing: Option<staffing::Panel>,
+    intake: Option<intake::Panel>,
+    imports: std::collections::BTreeMap<String, Value>,
     projects: Vec<ProjectRecord>,
     project: String,
     data: Value,
@@ -212,6 +237,7 @@ impl App {
     fn reset(&mut self) {
         self.room.forget_review();
         self.rows = match self.tab {
+            Tab::Conversation if self.conference.is_some() => self.meeting_rows(),
             Tab::Conversation => self.conversation_rows(),
             Tab::Settings => self.settings_rows(),
             other => self.legacy_rows(other),
@@ -221,9 +247,17 @@ impl App {
     }
 
     fn switch(&mut self, tab: Tab) {
+        if self.tab == Tab::Conversation {
+            self.composer.position = (self.selected, self.scroll);
+        }
         self.tab = tab;
         self.selected = 0;
         self.reset();
+        if self.tab == Tab::Conversation {
+            let (i, y) = self.composer.position;
+            self.selected = i.min(self.rows.len().saturating_sub(1));
+            self.scroll = y;
+        }
     }
 
     fn home(&mut self) {
@@ -307,11 +341,39 @@ impl App {
             Op::Talk(Action::Meeting(m)) if m.read_only() && m.prompt().is_none() => {
                 return Some((op, String::new()))
             }
+            Op::Intake => return self.start_intake(""),
+            Op::Drafts => return self.resume_intake(),
+            Op::Talk(Action::DefaultModel(role))
+                if self.room.status["policy"][role]["profile_id"].is_string() =>
+            {
+                return Some((Op::Models, format!("{role}.default")))
+            }
+            Op::Talk(Action::Model(role)) => return Some((Op::Models, role.into())),
             Op::Talk(Action::Projects) => self.choose_project(),
+            Op::Start if self.data["board"]["goal_execution"].is_object() => {
+                self.dialog = Some(Dialog::Notice(
+                    tr(
+                        "Stop the active grant in /run before enabling the entire queue.",
+                        "请用 /run 停止当前单目标授权，再核对整个项目队列。",
+                    )
+                    .into(),
+                ))
+            }
+            Op::GoalGrant => return self.open_goal_grant(),
+            Op::Delegations => return self.open_delegations(),
+            Op::StaffingNeed => return self.open_staffing_need(),
+            Op::Staffing => return self.start_staffing(Value::Null),
+            Op::Preview => return Some((op, "status".into())),
             Op::Talk(Action::Inspect) => {
                 if let Some(source) = self.selected_source() {
                     self.dialog = Some(Dialog::Notice(format!("{source:#}")));
                 }
+            }
+            Op::Talk(Action::Jump(conversation::Section::Meetings)) => {
+                return Some((
+                    Op::Talk(Action::Meeting(conversation::Meet::Center)),
+                    String::new(),
+                ));
             }
             Op::Talk(Action::Jump(g)) => self.jump(g),
             Op::Talk(Action::Prepare(choice)) => self.begin_targets(choice),
@@ -358,13 +420,28 @@ impl App {
             return None;
         }
         self.notice.clear();
+        if self.grant.is_some() {
+            return self.grant_key(key.code);
+        }
         if let Some(panel) = &mut self.models {
-            let action = panel.key(key.code)?;
+            let action = panel.input(key)?;
             if action["action"] == "close" {
                 self.models = None;
+                if let Some(panel) = self.staffing.as_mut() {
+                    return panel.suggest();
+                }
                 return Some((Op::Refresh, String::new()));
             }
             return Some((Op::Models, action.to_string()));
+        }
+        if self.staffing.is_some() {
+            return self.staffing_key(key.code);
+        }
+        if self.intake.is_some() {
+            return self.intake_key(key.code);
+        }
+        if self.composer.menu.is_some() {
+            return self.menu_key(key.code);
         }
         if self.dialog.is_none() {
             self.popup_scroll = 0;
@@ -373,6 +450,7 @@ impl App {
             match (&mut dialog, key.code) {
                 (_, Esc) | (Dialog::Notice(_), Enter) | (Dialog::Confirm(..), Char('n' | 'N')) => {
                     self.room.forget_review();
+                    self.composer.locating = false;
                     return None;
                 }
                 (Dialog::Notice(_) | Dialog::Confirm(..), PageDown | Down) => {
@@ -386,6 +464,29 @@ impl App {
                 (Dialog::Pick(ops, i), Enter) => return self.begin(ops[*i]),
                 (Dialog::Write(op, editor), Enter) if !editor.text.trim().is_empty() => {
                     let value = editor.text.trim().to_owned();
+                    if *op == Op::Talk(Action::Write) && intake::explicit(&value) {
+                        self.composer.draft.editor = std::mem::take(editor);
+                        return self.start_intake(&value);
+                    }
+                    if *op == Op::Talk(Action::Write)
+                        && (staffing::leader_hint(&value).is_some()
+                            || staffing::recommend_hint(&value))
+                    {
+                        self.composer.draft.editor = std::mem::take(editor);
+                        return self.lead_by_name(&value);
+                    }
+                    if *op == Op::Talk(Action::Write)
+                        && staffing::goal_hint(&value)
+                        && self.linked_intake().is_some()
+                        && self.staffing_supported()
+                    {
+                        self.composer.draft.editor = std::mem::take(editor);
+                        return self.open_import_goal(&value);
+                    }
+                    if *op == Op::Talk(Action::Write) && self.data["cards_supported"] == true {
+                        self.composer.draft.editor = std::mem::take(editor);
+                        return Some((Op::Preview, value));
+                    }
                     let confirm = match *op {
                         Op::Talk(action) => action.confirm_input(),
                         _ => {
@@ -421,18 +522,21 @@ impl App {
             self.dialog = Some(dialog);
             return None;
         }
+        if self.conference.is_some() {
+            return self.conference_key(key.code);
+        }
+        if self.editing() && !matches!(key.code, Tab | BackTab) {
+            return self.compose_key(key);
+        }
         match key.code {
             Char('q' | 'Q') => self.quit = true,
             Char('p' | 'P') if self.two_pages() => self.choose_project(),
             Char('/') if self.tab == self::Tab::Conversation => self.browse(),
             Char('i' | 'I') if self.tab == self::Tab::Conversation => {
-                return self.begin(Op::Talk(Action::Write))
+                self.composer.browsing = false
             }
             Esc if self.tab == self::Tab::Settings => self.switch(self::Tab::Conversation),
-            Esc if self.tab == self::Tab::Conversation => {
-                self.selected = 0;
-                self.scroll = 0;
-            }
+            Esc if self.tab == self::Tab::Conversation => self.composer.browsing = false,
             Tab | BackTab | Right | Left if self.two_pages() => {
                 self.switch(if self.tab == self::Tab::Settings {
                     self::Tab::Conversation
@@ -487,10 +591,17 @@ impl App {
         None
     }
 
-    async fn execute(&mut self, op: Op, value: String) -> Result<()> {
+    async fn execute(
+        &mut self,
+        op: Op,
+        value: String,
+        terminal: &mut ConsoleTerminal,
+    ) -> Result<()> {
         if op == Op::Refresh {
             self.refresh().await?;
-            self.notice = tr("Refreshed", "已刷新").into();
+            if self.conference.is_none() {
+                self.notice = tr("Refreshed", "已刷新").into();
+            }
             return Ok(());
         }
         let client = options()?.connect_client().await?;
@@ -503,8 +614,12 @@ impl App {
         // A failed reload must never pair a newer version with stale UI data.
         let board = &mut self.data["board"].clone();
         match op {
+            Op::GoalGrant => return self.grant_action(&client, &value).await,
+            Op::Staffing => return self.staffing_action(&client, &value).await,
+            Op::Intake | Op::Drafts => return self.intake_action(&client, &value).await,
             Op::Models => return self.model_action(&client, &value).await,
-            Op::Talk(action) => return self.talk_action(&client, action, value).await,
+            Op::Preview => return self.preview_message(&client, value).await,
+            Op::Talk(action) => return self.talk_action(&client, action, value, terminal).await,
             Op::Open(i) => {
                 return self
                     .load_project(&client, self.projects[i].name.clone(), false)
@@ -629,6 +744,7 @@ impl Drop for Screen {
 }
 
 enum Input {
+    Redraw,
     Terminal(Event),
     Update,
     Disconnected,
@@ -637,12 +753,25 @@ enum Input {
 // Keep stdin in the foreground. During confirmation, do not replace the
 // snapshot or change the action under the cursor, even if a peer acts.
 async fn read_input(app: &mut App) -> io::Result<Input> {
-    let Some(stream) = app
-        .room
-        .stream
-        .as_mut()
-        .filter(|_| app.dialog.is_none() && app.models.is_none())
-    else {
+    if let Some(panel) = app.models.as_mut().filter(|p| p.loading()) {
+        loop {
+            if event::poll(Duration::ZERO)? {
+                return event::read().map(Input::Terminal);
+            }
+            if panel.poll_discovery() {
+                return Ok(Input::Redraw);
+            }
+            tokio::time::sleep(Duration::from_millis(60)).await;
+        }
+    }
+    let Some(stream) = app.room.stream.as_mut().filter(|_| {
+        app.dialog.is_none()
+            && app.grant.is_none()
+            && app.staffing.as_ref().is_none_or(staffing::Panel::waiting)
+            && app.intake.is_none()
+            && app.models.is_none()
+            && app.composer.menu.is_none()
+    }) else {
         return event::read().map(Input::Terminal);
     };
     loop {
@@ -660,14 +789,20 @@ async fn read_input(app: &mut App) -> io::Result<Input> {
     }
 }
 
+type ConsoleTerminal = Terminal<CrosstermBackend<io::Stdout>>;
+
 async fn session(app: &mut App) -> io::Result<()> {
     enable_raw_mode()?;
     let _screen = Screen;
     execute!(io::stdout(), EnterAlternateScreen, EnableBracketedPaste)?;
     let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
+    let mut pending = std::collections::VecDeque::new();
     while !app.quit {
         terminal.draw(|f| app.draw(f))?;
-        let next = read_input(app).await?;
+        let next = match pending.pop_front() {
+            Some(event) => Input::Terminal(event),
+            None => read_input(app).await?,
+        };
         let size = terminal.size()?;
         let (width, height) = if app.two_pages() { (32, 12) } else { (44, 14) };
         if (size.width < width || size.height < height)
@@ -677,24 +812,23 @@ async fn session(app: &mut App) -> io::Result<()> {
             continue;
         }
         let action = match next {
+            Input::Redraw => None,
+            Input::Update if app.staffing.is_some() => {
+                app.staffing.as_mut().and_then(staffing::Panel::recheck)
+            }
             Input::Update => Some((Op::Refresh, String::new())),
             Input::Disconnected => {
                 app.room.stream = None;
+                if let Some(panel) = &mut app.staffing {
+                    panel.failed(tr("Disconnected", "连接中断").into());
+                }
+                app.composer.disconnected = true;
                 app.notice = tr("Disconnected · R reconnect", "连接中断 · R 重连").into();
                 None
             }
             Input::Terminal(Event::Key(k)) if k.kind != KeyEventKind::Release => app.key(k),
             Input::Terminal(Event::Paste(s)) => {
-                if let Some(panel) = &mut app.models {
-                    panel.paste(&s);
-                    continue;
-                }
-                match &mut app.dialog {
-                    Some(Dialog::Write(_, editor)) => editor.insert(&s),
-                    Some(Dialog::Targets(form)) => form.paste(&s),
-                    Some(Dialog::Meeting(form)) => form.paste(&s),
-                    _ => {}
-                }
+                app.paste(&s);
                 None
             }
             _ => None,
@@ -712,30 +846,38 @@ async fn session(app: &mut App) -> io::Result<()> {
             .into();
             terminal.draw(|f| app.draw(f))?;
             app.notice.clear();
+            let typing = op == Op::Refresh && (app.editing() || app.conference.is_some());
             let result = {
                 let long = model
                     || matches!(
                         op,
-                        Op::Ask
+                        Op::Staffing
+                            | Op::Intake
+                            | Op::Ask
                             | Op::Promote
                             | Op::Talk(Action::ReviewDelivery(_) | Action::DecideDelivery(_))
                     );
                 let result = tokio::time::timeout(
                     Duration::from_secs(if long { 150 } else { 30 }),
-                    app.execute(op, value),
+                    app.execute(op, value, &mut terminal),
                 );
                 tokio::pin!(result);
                 loop {
                     tokio::select! {
                         outcome = &mut result => break outcome,
                         _ = tokio::time::sleep(Duration::from_millis(100)), if !model => {
-                            if event::poll(Duration::ZERO)? && matches!(event::read()?, Event::Key(k) if k.modifiers.contains(KeyModifiers::CONTROL) && k.code == KeyCode::Char('c')) {
-                                return Err(io::Error::new(io::ErrorKind::Interrupted, tr("Exited. Check task status before retrying.", "已退出，请在重试前核对任务状态。")));
+                            if event::poll(Duration::ZERO)? {
+                                let event = event::read()?;
+                                if matches!(event, Event::Key(k) if k.modifiers.contains(KeyModifiers::CONTROL) && k.code == KeyCode::Char('c')) {
+                                    return Err(io::Error::new(io::ErrorKind::Interrupted, tr("Exited. Check task status before retrying.", "已退出，请在重试前核对任务状态。")));
+                                }
+                                if typing { pending.push_back(event); }
                             }
                         }
                     }
                 }
             };
+            app.composer.live.clear();
             if let Err(e) = result.unwrap_or_else(|_| {
                 Err(tr(
                     "Timed out. Refresh before retrying.",
@@ -743,8 +885,19 @@ async fn session(app: &mut App) -> io::Result<()> {
                 )
                 .into())
             }) {
+                app.composer.locating = false;
+                if op == Op::Refresh {
+                    app.room.stream = None;
+                    app.composer.disconnected = true;
+                }
                 app.notice.clear();
-                if let Some(panel) = &mut app.models {
+                if let Some(panel) = &mut app.grant {
+                    panel.failed(e);
+                } else if let Some(panel) = &mut app.models {
+                    panel.message = e;
+                } else if let Some(panel) = &mut app.staffing {
+                    panel.failed(e);
+                } else if let Some(panel) = &mut app.intake {
                     panel.message = e;
                 } else {
                     app.dialog = Some(Dialog::Notice(e));
@@ -765,6 +918,7 @@ pub(super) async fn run(legacy: bool) -> Result<()> {
         match tokio::time::timeout(Duration::from_secs(8), app.refresh()).await {
             Ok(Ok(())) => {}
             _ => {
+                app.composer.disconnected = true;
                 app.notice = tr(
                     "Press R to reconnect or use mpa --legacy.",
                     "按 R 重新连接，旧版可用 mpa --legacy。",
@@ -899,6 +1053,7 @@ mod tests {
         assert!(app.rows.iter().any(|r| r.id == "WO-second"
             && r.detail.contains("Tests passed")
             && r.ops.contains(&Op::Accept)));
+        press(&mut app, Esc);
         press(&mut app, Right);
         assert!(app.tab == Tab::Settings);
         assert!(app.rows.iter().any(|r| r.ops.contains(&Op::Memory)));

@@ -48,8 +48,8 @@ pub(super) fn validate_grants(paths: &[String], parent: Option<&Order>) -> Resul
 
 // A migrated SHA must have an exact mapping. Never substitute HEAD for an
 // unavailable dependency or a missing candidate on rework.
-pub(super) fn hydrate(db: &Connection, p: &ProjectRecord, b: &mut Board) -> Result<()> {
-    let uid = knowledge::uid(db, &p.name)?;
+pub(super) fn hydrate(db: &Connection, project: &str, head: &str, b: &mut Board) -> Result<()> {
+    let uid = knowledge::uid(db, project)?;
     delivery::drift::block_stale(db, &uid, b)?;
     let migration: Value = db
         .query_row(
@@ -75,7 +75,7 @@ pub(super) fn hydrate(db: &Connection, p: &ProjectRecord, b: &mut Board) -> Resu
         verified.insert(id.to_owned(), ok);
         Ok(ok)
     };
-    let ready = readable(p.snapshot_id.as_deref().unwrap())?;
+    let ready = readable(head)?;
     for o in &mut b.orders {
         if !ready {
             o.snapshot_blockers.push("missing_baseline".into());
@@ -262,7 +262,7 @@ pub(super) fn execute(db: &Connection, uid: &str, run: &str, action: RunOp) -> R
             let reply: Value = decode(result.unwrap())?;
             if !matches!(
                 reply["action"].as_str(),
-                Some("submit" | "wait" | "meeting.open")
+                Some("submit" | "wait" | "meeting.open" | "staffing.request")
             ) || reply.get("error").is_some()
                 || seal["identity"] != row["identity"]
                 || !seal["paths"].is_array()
@@ -280,7 +280,10 @@ pub(super) fn execute(db: &Connection, uid: &str, run: &str, action: RunOp) -> R
                 decode(result.ok_or_else(|| Error::Conflict("missing_staged_result".into()))?)?;
             let claim = &row["claim"];
             let seal = &row["seal"];
-            let purpose = if matches!(reply["action"].as_str(), Some("wait" | "meeting.open")) {
+            let purpose = if matches!(
+                reply["action"].as_str(),
+                Some("wait" | "meeting.open" | "staffing.request")
+            ) {
                 "working"
             } else {
                 "candidate"

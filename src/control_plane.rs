@@ -35,6 +35,42 @@ pub type TokenDigest = [u8; 32];
 pub type Roster = Arc<StdRwLock<BTreeMap<String, TokenDigest>>>;
 pub type Events = Arc<StdRwLock<BTreeMap<String, [watch::Sender<()>; 3]>>>;
 
+/// Complete a reviewed issuance interrupted after the database commit.
+/// A leftover pre-commit file cannot replace another incarnation's token.
+pub fn finish_credential(state: &Path, id: &str, digest: &TokenDigest) -> std::io::Result<bool> {
+    use std::io::{Error, ErrorKind};
+    use std::os::unix::fs::MetadataExt;
+    validate_ai_agent_id(id).map_err(|_| Error::from(ErrorKind::InvalidInput))?;
+    let directory = state.join("credentials");
+    let staged = directory.join(format!(".agent-{id}.json.issuing"));
+    let path = directory.join(format!("agent-{id}.json"));
+    let meta = match staged.symlink_metadata() {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(err),
+    };
+    if !meta.is_file() || meta.mode() & 0o777 != 0o600 || meta.len() > 4096 {
+        return Err(ErrorKind::InvalidData.into());
+    }
+    let body: Value = serde_json::from_slice(&fs::read(&staged)?)?;
+    if body["agent_id"] != id || body["token"].as_str().map(sha256_bytes).as_ref() != Some(digest) {
+        // A prior uncommitted creation attempt has no authority.
+        return Ok(false);
+    }
+    if let Err(err) = fs::hard_link(&staged, &path) {
+        if err.kind() != ErrorKind::AlreadyExists {
+            return Err(err);
+        }
+        let final_meta = path.symlink_metadata()?;
+        if (meta.dev(), meta.ino()) != (final_meta.dev(), final_meta.ino()) {
+            return Err(err);
+        }
+    }
+    fs::remove_file(&staged)?;
+    fs::File::open(directory)?.sync_all()?;
+    Ok(true)
+}
+
 fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -347,6 +383,15 @@ impl ControlPlaneHandle {
         name: &str,
     ) -> Result<SpawnAgentResult, ControlError> {
         let _guard = self.lifecycle_lock.lock().await;
+        self.spawn_agent_locked(id, name, None).await
+    }
+
+    pub(crate) async fn spawn_agent_locked(
+        &self,
+        id: &str,
+        name: &str,
+        staffing: Option<Value>,
+    ) -> Result<SpawnAgentResult, ControlError> {
         validate_ai_agent_id(id)?;
         if name.trim().is_empty() || name.len() > 128 {
             return Err(ControlError::Invalid("invalid_agent_name".into()));
@@ -361,7 +406,21 @@ impl ControlPlaneHandle {
             ControlError::Internal(format!("failed to create credentials dir: {e}"))
         })?;
         let creds_path = creds_dir.join(format!("agent-{id}.json"));
-        let creds_tmp = creds_dir.join(format!(".agent-{id}.json.tmp.{}", std::process::id()));
+        let reviewed = staffing.is_some();
+        let creds_tmp = if reviewed {
+            if self
+                .roster
+                .read()
+                .map_err(|_| ControlError::Internal("roster lock poisoned".into()))?
+                .contains_key(id)
+                || creds_path.symlink_metadata().is_ok()
+            {
+                return Err(ControlError::Conflict("agent_id_already_exists".into()));
+            }
+            creds_dir.join(format!(".agent-{id}.json.issuing"))
+        } else {
+            creds_dir.join(format!(".agent-{id}.json.tmp.{}", std::process::id()))
+        };
         let creds_body = json!({
             "agent_id": id,
             "token": raw_token,
@@ -376,6 +435,9 @@ impl ControlPlaneHandle {
                     .open(&creds_tmp)?;
                 writeln!(file, "{creds_body}")?;
                 file.sync_all()?;
+                if reviewed {
+                    fs::File::open(&creds_dir)?.sync_all()?;
+                }
                 Ok(())
             })();
             if let Err(e) = write_res {
@@ -386,23 +448,35 @@ impl ControlPlaneHandle {
             }
         }
 
-        let val = match self
-            .send_control(ControlCommand::SpawnAgent {
+        let inserted = if let Some(mut request) = staffing {
+            request["phase"] = json!("issue");
+            request["token_hash"] = json!(token_hash);
+            request["credentials_path"] = json!(creds_path);
+            self.secretary_store(request).await
+        } else {
+            self.send_control(ControlCommand::SpawnAgent {
                 id: id.to_owned(),
                 name: name.trim().to_owned(),
                 token_hash,
                 credentials_path: creds_path.display().to_string(),
             })
             .await
-        {
+        };
+        let val = match inserted {
             Ok(v) => v,
             Err(err) => {
-                let _ = fs::remove_file(&creds_tmp);
+                if !reviewed || !matches!(err, ControlError::Internal(_)) {
+                    let _ = fs::remove_file(&creds_tmp);
+                }
                 return Err(err);
             }
         };
 
-        if let Err(e) = fs::rename(&creds_tmp, &creds_path) {
+        if reviewed {
+            if !matches!(finish_credential(&self.state_dir, id, &digest), Ok(true)) {
+                return Err(ControlError::Internal("credential_pending_restart".into()));
+            }
+        } else if let Err(e) = fs::rename(&creds_tmp, &creds_path) {
             let _ = fs::remove_file(&creds_tmp);
             let _ = self
                 .send_control(ControlCommand::KillAgent {
@@ -418,6 +492,9 @@ impl ControlPlaneHandle {
         let agent: AgentRecord = match serde_json::from_value(val) {
             Ok(a) => a,
             Err(e) => {
+                if reviewed {
+                    return Err(ControlError::Internal("credential_pending_restart".into()));
+                }
                 let _ = self
                     .send_control(ControlCommand::KillAgent {
                         id: id.to_owned(),
@@ -449,6 +526,9 @@ impl ControlPlaneHandle {
             self.memory.register_agent(id)?;
             Ok(())
         })() {
+            if reviewed {
+                return Err(ControlError::Internal("credential_pending_restart".into()));
+            }
             let _ = self.roster.write().map(|mut g| g.remove(id));
             let _ = self.events.write().map(|mut g| g.remove(id));
             let _ = self
@@ -473,6 +553,27 @@ impl ControlPlaneHandle {
             .await?;
         serde_json::from_value(val)
             .map_err(|e| ControlError::Internal(format!("invalid agent record: {e}")))
+    }
+
+    pub(crate) fn installed_harnesses() -> Vec<&'static str> {
+        use crate::orchestrator::{ensure_harness_binary_available, HarnessKind::*};
+        [Codex, Dsh, Agy, Pi]
+            .into_iter()
+            .filter(|h| ensure_harness_binary_available(*h).is_ok())
+            .map(|h| h.as_str())
+            .collect()
+    }
+
+    pub async fn people(&self, request: Value) -> Result<Value, ControlError> {
+        let command = if request["action"] == "availability" {
+            ControlCommand::CheckedAvailability {
+                request,
+                installed: Self::installed_harnesses(),
+            }
+        } else {
+            ControlCommand::People(request)
+        };
+        self.send_control(command).await
     }
 
     pub async fn list_agents(&self) -> Result<Vec<AgentRecord>, ControlError> {
@@ -743,16 +844,11 @@ impl ControlPlaneHandle {
                 if matches!(
                     request["action"].as_str(),
                     Some("runtime.preview" | "runtime.batch" | "meeting.preview" | "meeting.open")
-                ) =>
+                ) || (request["action"] == "join" && request.get("person_review").is_some()) =>
             {
-                use crate::orchestrator::{ensure_harness_binary_available, HarnessKind::*};
                 // Resolve executables outside the SQLite transaction. The store
                 // still checks replay before inspecting current availability.
-                let installed = [Codex, Dsh, Agy, Pi]
-                    .into_iter()
-                    .filter(|h| ensure_harness_binary_available(*h).is_ok())
-                    .map(|h| h.as_str())
-                    .collect();
+                let installed = Self::installed_harnesses();
                 WorkCommand::CheckedRuntime {
                     project,
                     request,

@@ -72,11 +72,21 @@ Inside the configured `<memory-dir>`, shared knowledge and per-Agent memories ar
 Run `mpa memory` or `agent-memory-tui`. Opening the settings makes no provider
 requests. Select a field under LLM, Embedding or Rerank. Edit the base URL
 first, then the key. The TUI coalesces edits for 450 ms before requesting
-the model list. A preset requiring credentials waits for its key. Use
-`a` to turn automatic discovery off for this session, `d` to refresh and
-`/` to filter candidates. Enter applies a candidate to the draft. You can
-always type an ID in the model field. A missing list says nothing about
-inference support.
+the model list. A preset requiring credentials waits for its key.
+
+Press Enter on any **Model** row or `/` on a service field. Type to search,
+use the arrow keys, then press Enter to update only the draft. Esc keeps
+the previous ID. A number in brackets shows the list size, `+` indicates
+a partial list and `?` marks unknown types. Models of a known incompatible
+type cannot be picked. The list marks the current ID and recent successful
+tests for this endpoint. Switching credentials, protocol or address clears
+these results.
+
+Use `a` on the form to turn automatic discovery off for this session,
+`d` to refresh or `e` to type an ID. In the picker use F5 to refresh or
+Ctrl+E for manual entry. If a highlighted ID disappears, choose again.
+A missing list says nothing about inference support. Use
+`mpa --lang zh memory` for Chinese picker hints.
 
 **Tests may incur charges.** Press `T` for the selected service, even if
 disabled, or `t` for enabled drafts. Each receives one synthetic request.
@@ -86,6 +96,31 @@ the entire form. Reloading with `r` clears the results. `mpa memory test`
 tests saved enabled services. `mpa memory status` shows actual work usage.
 A passing sample neither enables a service nor indexes any stored text.
 See [embedding maintenance](#embedding-maintenance) before changing models.
+
+### LLM protocols
+
+Look for `llm_protocols_v1` in `config.capabilities`. Select **LLM Protocol**
+with Enter and check the full operation URL shown next to it. Changing
+protocol clears extra parameters and resets the output field. Verify the
+model again. The OpenAI preset selects Responses, Anthropic selects Messages,
+and compatible gateways start with Chat and the legacy output field.
+
+| `llm.protocol` | POST suffix | `llm.output_policy` | Authentication |
+| --- | --- | --- | --- |
+| `chat_completions` | `/chat/completions` | `max_completion_tokens` or `max_tokens` | Bearer |
+| `responses` | `/responses` | `max_output_tokens` | Bearer |
+| `anthropic_messages` | `/messages` | `max_tokens` | `x-api-key` and `anthropic-version: 2023-06-01` |
+
+Unversioned Chat configurations keep the previous temperature and output
+behavior. When specifying a protocol in a PUT or a draft, include the
+desired output field and `send_temperature` to preserve any overrides.
+Explicit protocols default to the first field above and omit temperature.
+A legacy client cannot update a non-legacy LLM configuration.
+The Responses adapter sends a self-contained input with `store: false`.
+All three adapters reject refusals, truncated generations and missing
+final text. A failed deduplication check stores the new item separately
+and returns `dedup_warning`. Invalid source references cannot consolidate
+the original records.
 
 The LLM output setting `llm.max_tokens` applies to probes, feedback,
 deduplication and memory generation. Set at least 64 tokens and stay within
@@ -98,7 +133,7 @@ includes the requested output limit, recognized finish reasons and numeric
 token counts when available.
 
 Each service accepts a base URL or its full operation URL. Discovery removes
-the matching `/chat/completions`, `/embeddings` or `/rerank` suffix and appends
+the matching LLM operation, `/embeddings` or `/rerank` suffix and appends
 `/models`. For example, `https://example.org/team/v1/rerank` in the rerank
 slot uses `https://example.org/team/v1/models` for discovery. The gateway
 prefix stays intact.
@@ -112,7 +147,7 @@ The compact object can contain up to 8192 bytes. Core fields such as
 are reserved. Keep credentials in the API key field.
 
 Omit the object to keep the saved settings for the same provider, address
-and model. Changing any of these resets the object unless you supply a new
+protocol and model. Changing any of these resets the object unless you supply a new
 one. Use `{}` to clear it, or press `x` on the TUI field and `s` to save.
 The private configuration stores the object. The admin read API reports
 only `llm.extra_body_set`, and portable backups exclude the object.
@@ -161,6 +196,57 @@ to `POST /api/v1/config/test`.
   target or using `"both"` retains the legacy LLM and optional embedding
   selection. Rerank is never added to that request. Probe traffic does
   not read memories, update work counters, persist drafts or start repairs.
+
+### Token budgets and recoverable batches
+
+With `llm_budget_v1`, **Q** on an LLM field asks for confirmation before
+sending a 64-token sample (`target: "quick_llm"`). **T** uses the configured
+settings. Quick and configured results are separate and expire on edits.
+Both can incur charges. Saving and listing do not submit a sample.
+
+Positive integer `max_input_tokens`, `context_window` and `max_output_tokens`
+in a catalog row appear under `limits` with `source: "model_list"`. A name
+alone gives no limit. Selecting a model shows the old and recommended output
+values. **B** accepts the conservative automatic budget. Editing the output
+value restores a fixed request. For manual limits and batch settings include
+the following fields inside `llm` along with the selected protocol.
+
+    "limits": {"context_window":32768,"max_output_tokens":8192,"source":"manual"},
+    "budget": {"automatic":false,"max_batches":16,"max_total_tokens":1048576}
+
+Preserve both fields in subsequent updates. When switching endpoint, account,
+protocol or model, pass the new limits or an empty object for unknown limits.
+Independent input caps apply to the estimated input and reserve only. A shared
+window must also cover the output, including reasoning. The local approximation
+uses UTF-8 byte length for the prompts and serialized records, model and options,
+64 tokens for framing and a 512-token reserve. It is intentionally conservative.
+An estimated 30,000 input tokens in a 32,768-token window leave 2,256 for output.
+Automatic mode uses at most 2,048. Fixed requests that cannot fit fail locally.
+
+Consolidation, skill extraction and task summaries split only at complete
+source records, preserving order. The default is at most 16 batches (configurable
+from 1 to 64) with a 1,048,576-token aggregate limit for a split job. A supplied
+total also applies to single batches. An oversized record, excessive cost or
+too many batches stops the job before the first request. Summaries inspect the
+whole task. Tasks above 4,096 events or 64 MiB of content and metadata require
+review. Originals are retained. A partially generated summary cannot close a task.
+
+With `llm_batches_v1`, inspect `GET /api/v1/agents/{id}/llm-batches`. Filter
+by `job` and page with `offset`. Each row reports the source IDs, ordinal,
+revision and state. Completed business results remain in the private agent
+database. An identical operation reuses them. Planned batches were never sent.
+Failed or unknown batches require review. A timeout or process interruption can
+mean a charge already occurred. Check provider records before releasing a retry.
+
+To allow a later attempt, send the following to the same endpoint by local UDS,
+using the observed job, ordinal and revision, and a fresh request ID.
+
+    {"action":"release_retry","job":"...","ordinal":1,"revision":3,
+     "request_id":"operator-confirmed-1","accept_possible_charge":true}
+
+This releases one batch for the next execution and returns a receipt. It sends
+no request itself. An active attempt cannot be released. Replay the same
+confirmation with the same request ID. Changed parameters conflict.
 
 ### Per-Agent L1 / L2 / L3 Memories, Conversations, Tasks & Skills
 

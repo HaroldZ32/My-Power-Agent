@@ -2,6 +2,7 @@ mod git_operations;
 mod project_imports;
 pub use git_operations::GitCommand;
 pub use project_imports::{ImportCommand, ImportRequest};
+mod people;
 mod plan;
 mod work;
 pub(crate) use work::snapshot_record;
@@ -161,6 +162,12 @@ fn stored_json(s: String) -> rusqlite::Result<Value> {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentRecord {
+    #[serde(default)]
+    pub display_name: String,
+    #[serde(default)]
+    pub identity: String,
+    #[serde(default)]
+    pub name_revision: i64,
     pub id: String,
     pub name: String,
     pub credentials_path: String,
@@ -347,6 +354,11 @@ pub enum ControlCommand {
         id: String,
     },
     ListAgents,
+    People(Value),
+    CheckedAvailability {
+        request: Value,
+        installed: Vec<&'static str>,
+    },
     UpdateAgentRuntime {
         id: String,
         lifecycle_status: Option<String>,
@@ -942,6 +954,12 @@ impl Store {
         work::initialize_models(&mut db)?;
         work::roles::initialize_roles(&mut db)?;
         work::initialize_meetings(&mut db)?;
+        people::initialize(&mut db)?;
+        work::initialize_drafts(&mut db)?;
+        work::initialize_staffing(&mut db)?;
+        work::shortages::initialize(&mut db)?;
+        work::grants::initialize(&mut db)?;
+        work::initialize_delegation(&mut db)?;
         Ok(Self {
             db,
             capacity,
@@ -1581,10 +1599,11 @@ impl Store {
             .optional()?
             .flatten();
         let mut stmt = self.db.prepare_cached(
-            "SELECT pm.agent_id, a.name, pm.role, pm.is_leader, pm.harness,
+            "SELECT pm.agent_id, n.display_name, pm.role, pm.is_leader, pm.harness,
                     a.lifecycle_status, a.last_heartbeat_ms, pm.branch_name
              FROM project_members pm
              JOIN agents a ON a.id = pm.agent_id
+             JOIN person_profiles n ON n.agent=a.id
              WHERE pm.project_name = ?1
              ORDER BY pm.agent_id",
         )?;
@@ -2276,6 +2295,46 @@ impl Store {
         ))
     }
 
+    fn check_new_agent(tx: &Connection, id: &str, name: &str) -> Result<()> {
+        validate_ai_agent_id(id)?;
+        if work::secretary_id(tx)? == id {
+            return conflict("reserved_secretary_identity");
+        }
+        if name.trim().is_empty() || name.len() > 128 {
+            return invalid("invalid_agent_name");
+        }
+
+        let exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM agents WHERE id = ?1)",
+            [id],
+            |r| r.get(0),
+        )?;
+        if exists {
+            return conflict("agent_id_already_exists");
+        }
+        Ok(())
+    }
+
+    fn insert_agent_record(
+        tx: &Connection,
+        id: &str,
+        name: &str,
+        token_hash: &str,
+        credentials_path: &str,
+    ) -> Result<AgentRecord> {
+        Self::check_new_agent(tx, id, name)?;
+        let now = now_ms();
+        tx.execute(
+            "INSERT INTO agents(id, name, token_hash, credentials_path, lifecycle_status, created_ms, updated_ms)
+             VALUES (?1, ?2, ?3, ?4, 'idle', ?5, ?5)",
+            params![id, name.trim(), token_hash, credentials_path, now],
+        )?;
+        people::insert(tx, id, name.trim())?;
+        let rec =
+            Self::query_agent(tx, id)?.ok_or_else(|| Error::NotFound("agent_not_found".into()))?;
+        Ok(rec)
+    }
+
     pub fn execute_control(&mut self, cmd: ControlCommand) -> Result<ControlOutcome> {
         match cmd {
             ControlCommand::ProjectImport(command) => {
@@ -2290,30 +2349,9 @@ impl Store {
                 token_hash,
                 credentials_path,
             } => {
-                validate_ai_agent_id(&id)?;
-                if work::secretary_id(&self.db)? == id {
-                    return conflict("reserved_secretary_identity");
-                }
-                if name.trim().is_empty() || name.len() > 128 {
-                    return invalid("invalid_agent_name");
-                }
-                let now = now_ms();
                 let tx = self.db.transaction()?;
-                let exists: bool = tx.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM agents WHERE id = ?1)",
-                    [&id],
-                    |r| r.get(0),
-                )?;
-                if exists {
-                    return conflict("agent_id_already_exists");
-                }
-                tx.execute(
-                    "INSERT INTO agents(id, name, token_hash, credentials_path, lifecycle_status, created_ms, updated_ms)
-                     VALUES (?1, ?2, ?3, ?4, 'idle', ?5, ?5)",
-                    params![id, name.trim(), token_hash, credentials_path, now],
-                )?;
-                let rec = Self::query_agent(&tx, &id)?
-                    .ok_or_else(|| Error::NotFound("agent_not_found".into()))?;
+                let rec =
+                    Self::insert_agent_record(&tx, &id, &name, &token_hash, &credentials_path)?;
                 tx.commit()?;
                 self.roster.insert(id.clone());
                 Ok(ControlOutcome {
@@ -2329,6 +2367,10 @@ impl Store {
                 Ok(ControlOutcome::plain(
                     serde_json::to_value(rec).unwrap_or(Value::Null),
                 ))
+            }
+            ControlCommand::People(req) => people::execute(&mut self.db, req, None),
+            ControlCommand::CheckedAvailability { request, installed } => {
+                people::execute(&mut self.db, request, Some(&installed))
             }
             ControlCommand::ListAgents => {
                 let list = Self::query_all_agents(&self.db)?;
@@ -2572,6 +2614,7 @@ impl Store {
                     return conflict("agent_has_work_seat");
                 }
                 tx.execute("DELETE FROM session_nonces WHERE agent_id = ?1", [&id])?;
+                tx.execute("DELETE FROM person_profiles WHERE agent=?1", [&id])?;
                 tx.execute("DELETE FROM agents WHERE id = ?1", [&id])?;
                 tx.commit()?;
                 self.roster.remove(&id);
@@ -3844,8 +3887,9 @@ impl Store {
                     a.model, a.sub_model, a.pid, a.subagent_pid, a.host_session_id,
                     a.last_heartbeat_ms, a.last_error, a.recovery_attempts,
                     a.recovery_snapshot_json, pm.project_name, coalesce(pm.is_leader, 0),
-                    pm.role, pm.workspace_path, pm.branch_name, a.created_ms, a.updated_ms
-             FROM agents a
+                    pm.role, pm.workspace_path, pm.branch_name, a.created_ms, a.updated_ms,
+                    n.display_name,n.identity,n.revision
+             FROM agents a JOIN person_profiles n ON n.agent=a.id
              LEFT JOIN project_members pm ON pm.agent_id = a.id
              WHERE a.id = ?1",
             [id],
@@ -3861,8 +3905,9 @@ impl Store {
                     a.model, a.sub_model, a.pid, a.subagent_pid, a.host_session_id,
                     a.last_heartbeat_ms, a.last_error, a.recovery_attempts,
                     a.recovery_snapshot_json, pm.project_name, coalesce(pm.is_leader, 0),
-                    pm.role, pm.workspace_path, pm.branch_name, a.created_ms, a.updated_ms
-             FROM agents a
+                    pm.role, pm.workspace_path, pm.branch_name, a.created_ms, a.updated_ms,
+                    n.display_name,n.identity,n.revision
+             FROM agents a JOIN person_profiles n ON n.agent=a.id
              LEFT JOIN project_members pm ON pm.agent_id = a.id
              ORDER BY CAST(a.id AS INTEGER), a.id",
         )?;
@@ -3907,11 +3952,12 @@ impl Store {
             return Ok(None);
         };
         let mut stmt = conn.prepare(
-            "SELECT pm.agent_id, a.name, pm.project_name, pm.role, pm.is_leader, pm.harness,
+            "SELECT pm.agent_id, n.display_name, pm.project_name, pm.role, pm.is_leader, pm.harness,
                     pm.model, pm.sub_model, a.lifecycle_status, a.last_heartbeat_ms,
                     pm.workspace_path, pm.branch_name, pm.hired_ms
              FROM project_members pm
              JOIN agents a ON a.id = pm.agent_id
+             JOIN person_profiles n ON n.agent=a.id
              WHERE pm.project_name = ?1
              ORDER BY CAST(pm.agent_id AS INTEGER), pm.agent_id",
         )?;
@@ -4296,6 +4342,9 @@ impl Store {
 
 fn row_to_agent(r: &rusqlite::Row<'_>) -> rusqlite::Result<AgentRecord> {
     Ok(AgentRecord {
+        display_name: r.get(21)?,
+        identity: r.get(22)?,
+        name_revision: r.get(23)?,
         id: r.get(0)?,
         name: r.get(1)?,
         credentials_path: r.get(2)?,

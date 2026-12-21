@@ -1,9 +1,11 @@
+pub mod tokens;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+pub use tokens::{TokenBudget, TokenLimits};
 
 pub const CONFIG_FILE_NAME: &str = "memory-config.json";
 pub const ENV_MEMORY_DIR: &str = "AGENT_MEMORY_DIR";
@@ -58,6 +60,14 @@ pub fn provider_presets() -> Vec<ProviderPreset> {
             base_url: "https://api.siliconflow.cn/v1".into(),
             default_llm_model: "Qwen/Qwen2.5-72B-Instruct".into(),
             default_embedding_model: "BAAI/bge-m3".into(),
+            requires_api_key: true,
+        },
+        ProviderPreset {
+            id: "anthropic".into(),
+            label: "Anthropic Messages".into(),
+            base_url: "https://api.anthropic.com/v1".into(),
+            default_llm_model: String::new(),
+            default_embedding_model: String::new(),
             requires_api_key: true,
         },
         ProviderPreset {
@@ -174,14 +184,83 @@ impl ApiOperation {
             .unwrap_or(address)
     }
 
-    fn endpoint(&self, configured: &str) -> String {
+    pub(crate) fn endpoint(&self, configured: &str) -> String {
         format!("{}{}", self.base(configured), self.0)
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LlmProtocol {
+    #[default]
+    ChatCompletions,
+    Responses,
+    AnthropicMessages,
+}
+
+impl LlmProtocol {
+    pub(crate) fn operation(self) -> ApiOperation {
+        match self {
+            Self::ChatCompletions => ApiOperation::CHAT,
+            Self::Responses => ApiOperation("/responses"),
+            Self::AnthropicMessages => ApiOperation("/messages"),
+        }
+    }
+
+    pub(crate) fn authenticate(
+        self,
+        mut request: reqwest::RequestBuilder,
+        key: &str,
+    ) -> reqwest::RequestBuilder {
+        if self == Self::AnthropicMessages {
+            request = request.header("anthropic-version", "2023-06-01");
+            if !key.trim().is_empty() {
+                request = request.header("x-api-key", key.trim());
+            }
+        } else if !key.trim().is_empty() {
+            request = request.bearer_auth(key.trim());
+        }
+        request
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OutputPolicy {
+    /// Includes legacy v0.2.2 Chat configurations.
+    #[default]
+    MaxTokens,
+    MaxCompletionTokens,
+    MaxOutputTokens,
+}
+
+impl OutputPolicy {
+    pub fn field(self) -> &'static str {
+        match self {
+            Self::MaxTokens => "max_tokens",
+            Self::MaxCompletionTokens => "max_completion_tokens",
+            Self::MaxOutputTokens => "max_output_tokens",
+        }
+    }
+    pub(crate) fn recommended(protocol: LlmProtocol) -> Self {
+        match protocol {
+            LlmProtocol::ChatCompletions => Self::MaxCompletionTokens,
+            LlmProtocol::Responses => Self::MaxOutputTokens,
+            LlmProtocol::AnthropicMessages => Self::MaxTokens,
+        }
+    }
+}
+
+fn legacy_temperature() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(default)]
+#[serde(from = "LlmConfigUpdate")]
 pub struct LlmConfig {
+    pub protocol: LlmProtocol,
+    pub output_policy: OutputPolicy,
+    pub send_temperature: bool,
     pub enabled: bool,
     pub provider: String,
     pub base_url: String,
@@ -189,14 +268,72 @@ pub struct LlmConfig {
     pub model: String,
     pub temperature: f32,
     pub max_tokens: u32,
+    #[serde(default)]
+    pub limits: TokenLimits,
+    #[serde(default)]
+    pub budget: TokenBudget,
     #[serde(skip_serializing_if = "Map::is_empty")]
     pub extra_body: Map<String, Value>,
     pub timeout_ms: u64,
 }
 
+// A private file and a PUT use the same protocol-specific defaults. The
+// wire format still accepts a complete v0.2.2 file without protocol fields.
+impl From<LlmConfigUpdate> for LlmConfig {
+    fn from(update: LlmConfigUpdate) -> Self {
+        MemoryConfig::default()
+            .overlay(&ConfigUpdateRequest {
+                llm: Some(update),
+                ..Default::default()
+            })
+            .llm
+    }
+}
+
 impl LlmConfig {
+    pub(super) fn requires_protocol_client(&self) -> bool {
+        self.protocol != LlmProtocol::ChatCompletions
+            || self.output_policy != OutputPolicy::MaxTokens
+            || !self.send_temperature
+    }
     pub(crate) fn endpoint(&self) -> String {
-        ApiOperation::CHAT.endpoint(&self.base_url)
+        self.protocol.operation().endpoint(&self.base_url)
+    }
+
+    pub(crate) fn validate_protocol(&self) -> Result<(), String> {
+        let op = self.protocol.operation();
+        if self.output_policy != OutputPolicy::recommended(self.protocol)
+            && !(self.protocol == LlmProtocol::ChatCompletions
+                && self.output_policy == OutputPolicy::MaxTokens)
+        {
+            return Err("Output parameter does not match the selected protocol.".into());
+        }
+        if let Ok(url) = reqwest::Url::parse(&self.base_url) {
+            let path = url.path().trim_end_matches('/');
+            if [
+                "/chat/completions",
+                "/responses",
+                "/messages",
+                "/embeddings",
+                "/rerank",
+                "/models",
+            ]
+            .iter()
+            .any(|&suffix| path.ends_with(suffix) && suffix != op.0)
+            {
+                return Err(
+                    "LLM operation path conflicts with the protocol. Use its base URL.".into(),
+                );
+            }
+            if !url.username().is_empty()
+                || url.password().is_some()
+                || url.query().is_some()
+                || url.fragment().is_some()
+            {
+                return Err("Use a base URL without credentials, query or fragment.".into());
+            }
+        }
+        self.validate_extra_body()
     }
 
     fn validate_extra_body(&self) -> Result<(), String> {
@@ -210,6 +347,25 @@ impl LlmConfig {
                     key.trim().to_ascii_lowercase().as_str(),
                     "model"
                         | "messages"
+                        | "input"
+                        | "instructions"
+                        | "system"
+                        | "max_output_tokens"
+                        | "store"
+                        | "previous_response_id"
+                        | "conversation"
+                        | "prompt"
+                        | "background"
+                        | "include"
+                        | "parallel_tool_calls"
+                        | "mcp_servers"
+                        | "truncation"
+                        | "container"
+                        | "context_management"
+                        | "x-api-key"
+                        | "anthropic-version"
+                        | "extra_headers"
+                        | "api-key"
                         | "temperature"
                         | "max_tokens"
                         | "max_completion_tokens"
@@ -242,13 +398,18 @@ impl LlmConfig {
 impl Default for LlmConfig {
     fn default() -> Self {
         Self {
+            protocol: LlmProtocol::default(),
+            output_policy: OutputPolicy::default(),
+            send_temperature: true,
             enabled: false,
             provider: "openai".into(),
             base_url: "https://api.openai.com/v1".into(),
             api_key: String::new(),
             model: "gpt-4o-mini".into(),
             temperature: 0.2,
-            max_tokens: 2048,
+            max_tokens: tokens::RECOMMENDED,
+            limits: TokenLimits::default(),
+            budget: TokenBudget::default(),
             extra_body: Map::new(),
             timeout_ms: 30_000,
         }
@@ -416,6 +577,12 @@ pub struct MaskedStorageConfig {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct MaskedLlmConfig {
     #[serde(default)]
+    pub protocol: LlmProtocol,
+    #[serde(default)]
+    pub output_policy: OutputPolicy,
+    #[serde(default = "legacy_temperature")]
+    pub send_temperature: bool,
+    #[serde(default)]
     pub extra_body_set: bool,
     pub enabled: bool,
     pub provider: String,
@@ -425,6 +592,10 @@ pub struct MaskedLlmConfig {
     pub model: String,
     pub temperature: f32,
     pub max_tokens: u32,
+    #[serde(default)]
+    pub limits: TokenLimits,
+    #[serde(default)]
+    pub budget: TokenBudget,
     pub timeout_ms: u64,
 }
 
@@ -463,6 +634,12 @@ pub struct StorageConfigUpdate {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct LlmConfigUpdate {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol: Option<LlmProtocol>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_policy: Option<OutputPolicy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub send_temperature: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extra_body: Option<Map<String, Value>>,
     pub enabled: Option<bool>,
     pub provider: Option<String>,
@@ -473,6 +650,10 @@ pub struct LlmConfigUpdate {
     pub model: Option<String>,
     pub temperature: Option<f32>,
     pub max_tokens: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limits: Option<TokenLimits>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget: Option<TokenBudget>,
     pub timeout_ms: Option<u64>,
 }
 
@@ -596,6 +777,9 @@ impl MemoryConfig {
                 "model_discovery".into(),
                 "single_model_probe".into(),
                 "llm_extra_body".into(),
+                "llm_protocols_v1".into(),
+                "llm_budget_v1".into(),
+                "llm_batches_v1".into(),
             ],
             storage: MaskedStorageConfig {
                 data_dir: self.storage.data_dir.clone(),
@@ -603,6 +787,9 @@ impl MemoryConfig {
                 overridden_by_cli_or_env: overridden,
             },
             llm: MaskedLlmConfig {
+                protocol: self.llm.protocol,
+                output_policy: self.llm.output_policy,
+                send_temperature: self.llm.send_temperature,
                 enabled: self.llm.enabled,
                 provider: self.llm.provider.clone(),
                 base_url: self.llm.base_url.clone(),
@@ -611,6 +798,8 @@ impl MemoryConfig {
                 model: self.llm.model.clone(),
                 temperature: self.llm.temperature,
                 max_tokens: self.llm.max_tokens,
+                limits: self.llm.limits.clone(),
+                budget: self.llm.budget.clone(),
                 extra_body_set: !self.llm.extra_body.is_empty(),
                 timeout_ms: self.llm.timeout_ms,
             },
@@ -638,6 +827,19 @@ impl MemoryConfig {
     }
 
     pub fn apply_update(&self, update: &ConfigUpdateRequest) -> Result<Self, String> {
+        if update.llm.as_ref().is_some_and(|v| v.protocol.is_none())
+            && self.llm.requires_protocol_client()
+        {
+            return Err("Refresh the LLM settings with a protocol-aware client.".into());
+        }
+        if update
+            .llm
+            .as_ref()
+            .is_some_and(|l| l.budget.is_none() || l.limits.is_none())
+            && (!self.llm.limits.unknown() || self.llm.budget != TokenBudget::default())
+        {
+            return Err("Refresh the budget and model limits before saving LLM settings.".into());
+        }
         let next = self.overlay(update);
         next.validate()?;
         Ok(next)
@@ -652,6 +854,17 @@ impl MemoryConfig {
             }
         }
         if let Some(llm) = &update.llm {
+            if let Some(protocol) = llm.protocol {
+                next.llm.protocol = protocol;
+                next.llm.output_policy = OutputPolicy::recommended(protocol);
+                next.llm.send_temperature = false;
+            }
+            if let Some(policy) = llm.output_policy {
+                next.llm.output_policy = policy;
+            }
+            if let Some(send) = llm.send_temperature {
+                next.llm.send_temperature = send;
+            }
             if let Some(v) = llm.enabled {
                 next.llm.enabled = v;
             }
@@ -668,9 +881,26 @@ impl MemoryConfig {
             if let Some(v) = &llm.model {
                 next.llm.model = v.trim().to_owned();
             }
+            if let Some(budget) = &llm.budget {
+                next.llm.budget.clone_from(budget);
+            }
+            if let Some(limits) = &llm.limits {
+                next.llm.limits.clone_from(limits);
+                if !limits.unknown() && limits.source.is_none() {
+                    next.llm.limits.source = Some(tokens::LimitSource::Manual);
+                }
+            } else if next.llm.protocol != self.llm.protocol
+                || next.llm.provider != self.llm.provider
+                || next.llm.base_url != self.llm.base_url
+                || next.llm.api_key != self.llm.api_key
+                || next.llm.model != self.llm.model
+            {
+                next.llm.limits = TokenLimits::default();
+            }
             if let Some(params) = &llm.extra_body {
                 next.llm.extra_body.clone_from(params);
-            } else if next.llm.base_url != self.llm.base_url
+            } else if next.llm.protocol != self.llm.protocol
+                || next.llm.base_url != self.llm.base_url
                 || next.llm.model != self.llm.model
                 || next.llm.provider != self.llm.provider
             {
@@ -846,7 +1076,7 @@ impl MemoryConfig {
 
     pub(super) fn validate_llm(&self, require_model: bool) -> Result<(), String> {
         validate_url("llm.base_url", &self.llm.base_url, require_model)?;
-        self.llm.validate_extra_body()?;
+        self.llm.validate_protocol()?;
         if require_model && self.llm.model.trim().is_empty() {
             return Err("llm.model must not be empty when llm is enabled".into());
         }
@@ -855,6 +1085,23 @@ impl MemoryConfig {
         }
         if self.llm.max_tokens < 64 {
             return Err("llm.max_tokens must be at least 64".into());
+        }
+        if !(1..=64).contains(&self.llm.budget.max_batches)
+            || self.llm.budget.max_total_tokens == Some(0)
+        {
+            return Err("Use 1..64 LLM batches and a positive total budget.".into());
+        }
+        if require_model || !self.llm.limits.unknown() {
+            self.llm
+                .limits
+                .output(0, self.llm.max_tokens, self.llm.budget.automatic)
+                .map_err(|reason| {
+                    format!(
+                        "{reason}: requested {}, recommended {}. Review the selected model limits.",
+                        self.llm.max_tokens,
+                        self.llm.limits.suggested()
+                    )
+                })?;
         }
         if !(1_000..=300_000).contains(&self.llm.timeout_ms) {
             return Err("llm.timeout_ms must be between 1000 and 300000".into());
@@ -975,6 +1222,24 @@ fn validate_url(field: &str, url: &str, required: bool) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::{validate_agent_id_segment, validate_ai_agent_id, MemoryConfig};
+
+    #[test]
+    fn old_files_keep_the_chat_wire_contract_and_new_protocols_have_native_defaults() {
+        let legacy:MemoryConfig=serde_json::from_value(serde_json::json!({"llm":{"enabled":true,"provider":"custom","max_tokens":9999,"extra_body":{"thinking":{"type":"disabled"}}}})).unwrap();
+        assert!(legacy.llm.send_temperature && legacy.llm.enabled);
+        assert_eq!(legacy.llm.output_policy, super::OutputPolicy::MaxTokens);
+        assert_eq!(legacy.llm.max_tokens, 9999);
+        assert_eq!(legacy.llm.extra_body["thinking"]["type"], "disabled");
+        let cfg: MemoryConfig =
+            serde_json::from_value(serde_json::json!({"llm":{"protocol":"responses"}})).unwrap();
+        assert_eq!(cfg.llm.output_policy, super::OutputPolicy::MaxOutputTokens);
+        assert!(!cfg.llm.send_temperature);
+        for config in [legacy, cfg] {
+            let round_trip: MemoryConfig =
+                serde_json::from_value(serde_json::to_value(&config).unwrap()).unwrap();
+            assert_eq!(config, round_trip);
+        }
+    }
 
     #[test]
     fn operation_suffixes_are_path_segments_not_hostnames_or_partial_matches() {

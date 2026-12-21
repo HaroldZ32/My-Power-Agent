@@ -1,6 +1,7 @@
 //! Bounded provider I/O shared by normal requests and synthetic probes.
 //! Only locally generated diagnostics may cross the admin boundary.
 use super::*;
+use crate::memory::config::LlmProtocol;
 use serde::de::DeserializeOwned;
 use std::{collections::HashSet, time::Instant};
 
@@ -12,18 +13,25 @@ const MODEL_BYTES: usize = 256;
 
 pub(super) type ProviderResult<T> = Result<T, ProviderFailure>;
 pub(super) struct ProviderFailure {
-    code: &'static str,
+    pub(super) code: &'static str,
+    evidence: Value,
     detail: String,
 }
 impl ProviderFailure {
+    pub(super) fn with_evidence(mut self, evidence: Value) -> Self {
+        self.evidence = evidence;
+        self
+    }
     pub(super) fn new(code: &'static str, message: &str) -> Self {
         Self {
             code,
+            evidence: Value::Null,
             detail: message.into(),
         }
     }
     pub(super) fn invalid(detail: String) -> Self {
         Self {
+            evidence: Value::Null,
             code: "invalid_response",
             detail,
         }
@@ -63,6 +71,7 @@ impl ProviderFailure {
         };
         Self {
             code,
+            evidence: Value::Null,
             detail: format!("HTTP {status}. {detail}"),
         }
     }
@@ -70,7 +79,7 @@ impl ProviderFailure {
 
 impl From<ProviderFailure> for MemoryError {
     fn from(value: ProviderFailure) -> Self {
-        Self::External(value.detail)
+        Self::External(format!("[{}] {}", value.code, value.detail))
     }
 }
 
@@ -110,16 +119,31 @@ pub(super) async fn read_json<T: DeserializeOwned>(
         bytes.extend_from_slice(&chunk);
     }
     if model_error {
-        if serde_json::from_slice::<Value>(&bytes).is_ok_and(|v| {
-            matches!(
-                v["error"]["code"].as_str(),
-                Some("model_not_found" | "invalid_model" | "unknown_model")
-            )
-        }) {
-            return Err(ProviderFailure::new(
-                "model",
-                "Model unavailable. Check the ID and model access.",
-            ));
+        if let Ok(v) = serde_json::from_slice::<Value>(&bytes) {
+            let error = &v["error"];
+            let failure = match error["code"].as_str() {
+                Some("model_not_found" | "invalid_model" | "unknown_model") => {
+                    ProviderFailure::new(
+                        "model",
+                        "Model unavailable. Check the ID and model access.",
+                    )
+                }
+                Some("context_length_exceeded" | "input_too_long" | "prompt_too_long") => {
+                    ProviderFailure::new(
+                        "input_limit",
+                        "Context exceeded. Reduce the input or shared output reservation.",
+                    )
+                }
+                Some("max_tokens_exceeded" | "max_output_tokens_exceeded" | "output_too_long") => {
+                    ProviderFailure::new("output_limit", "Reduce the output budget.")
+                }
+                Some("unsupported_parameter" | "invalid_parameter") => ProviderFailure::new(
+                    "parameter",
+                    "Check the protocol, output field and extra parameters.",
+                ),
+                _ => ProviderFailure::http(status.as_u16()),
+            };
+            return Err(failure);
         }
         return Err(ProviderFailure::http(status.as_u16()));
     }
@@ -134,6 +158,11 @@ pub(super) async fn read_json<T: DeserializeOwned>(
 pub struct ModelCandidate {
     pub id: String,
     pub capabilities: Vec<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "crate::memory::config::TokenLimits::unknown"
+    )]
+    pub limits: crate::memory::config::TokenLimits,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -191,6 +220,7 @@ fn candidates(body: Value, key: &str) -> ProviderResult<(Vec<ModelCandidate>, bo
         models.push(ModelCandidate {
             id: id.into(),
             capabilities,
+            limits: crate::memory::config::TokenLimits::from_model(row),
         });
     }
     Ok((models, rows.len() > MODEL_COUNT))
@@ -218,7 +248,14 @@ impl ConnectivityTestResult {
             "",
             Instant::now(),
             Err(ProviderFailure {
-                code: "configuration",
+                code: if detail.starts_with("output_limit:") {
+                    "output_limit"
+                } else if detail.starts_with("input_too_long:") {
+                    "input_too_long"
+                } else {
+                    "configuration"
+                },
+                evidence: Value::Null,
                 detail,
             }),
         )
@@ -234,7 +271,7 @@ impl ConnectivityTestResult {
             Ok((detail, evidence)) => (detail, evidence, None, None),
             Err(e) => (
                 String::new(),
-                Value::Null,
+                e.evidence,
                 Some(e.detail),
                 Some(e.code.into()),
             ),
@@ -260,18 +297,65 @@ impl LlmClient {
         base: &str,
         key: &str,
         timeout_ms: u64,
+        protocol: LlmProtocol,
     ) -> ModelDiscovery {
-        let mut request = self
-            .http
-            .get(format!("{}/models", base.trim_end_matches('/')))
-            .timeout(Duration::from_millis(timeout_ms.min(PROBE_TIMEOUT_MS)));
-        if !key.trim().is_empty() {
-            request = request.bearer_auth(key.trim())
-        }
-        match read_json(request, MODEL_LIST_LIMIT)
-            .await
-            .and_then(|value| candidates(value, key.trim()))
-        {
+        let budget = Duration::from_millis(timeout_ms.min(PROBE_TIMEOUT_MS));
+        let result = tokio::time::timeout(budget, async {
+            let mut all = Vec::new();
+            let mut seen = HashSet::new();
+            let mut cursors = HashSet::new();
+            let mut after = None;
+            for _ in 0..4 {
+                let mut request = self
+                    .http
+                    .get(format!("{}/models", base.trim_end_matches('/')));
+                if let Some(cursor) = after.take() {
+                    let field = if protocol == LlmProtocol::AnthropicMessages {
+                        "after_id"
+                    } else {
+                        "after"
+                    };
+                    request = request.query(&[(field, cursor)]);
+                }
+                let body: Value =
+                    read_json(protocol.authenticate(request, key), MODEL_LIST_LIMIT).await?;
+                let more = body["has_more"] == true;
+                let cursor = body["last_id"]
+                    .as_str()
+                    .filter(|id| {
+                        !id.is_empty()
+                            && id.len() <= MODEL_BYTES
+                            && !id.chars().any(char::is_control)
+                            && (key.is_empty() || !id.contains(key))
+                    })
+                    .map(str::to_string);
+                let (models, truncated) = candidates(body, key.trim())?;
+                for model in models {
+                    if seen.insert(model.id.clone()) {
+                        if all.len() >= MODEL_COUNT {
+                            return Ok((all, true));
+                        }
+                        all.push(model);
+                    }
+                }
+                if truncated || !more {
+                    return Ok((all, truncated));
+                }
+                after = cursor.filter(|c| cursors.insert(c.clone()));
+                if after.is_none() || all.len() == MODEL_COUNT {
+                    break;
+                }
+            }
+            Ok((all, true))
+        })
+        .await
+        .unwrap_or_else(|_| {
+            Err(ProviderFailure::new(
+                "timeout",
+                "Model list timed out. Refresh or enter a model manually.",
+            ))
+        });
+        match result {
             Ok((models, truncated)) => {
                 let empty = models.is_empty();
                 ModelDiscovery {
@@ -293,48 +377,36 @@ impl LlmClient {
     }
 
     pub async fn test_llm(&self, cfg: &LlmConfig) -> ConnectivityTestResult {
+        self.llm_sample(cfg, false).await
+    }
+    pub(crate) async fn llm_sample(&self, cfg: &LlmConfig, quick: bool) -> ConnectivityTestResult {
         let started = Instant::now();
         let mut probe = cfg.clone();
         probe.timeout_ms = probe.timeout_ms.min(PROBE_TIMEOUT_MS);
-        let mut evidence = json!({"max_tokens":cfg.max_tokens});
+        if quick {
+            probe.max_tokens = 64;
+            probe.budget.automatic = false;
+        }
         let result = self
-            .chat_response(
+            .generate(
                 &probe,
                 "You are a connectivity probe. Reply with exactly: OK",
                 "Ping",
                 None,
             )
             .await
-            .and_then(|response| {
-                // Never return untrusted strings, provider bodies or generated text.
-                if let Some(
-                    reason @ ("stop"
-                    | "length"
-                    | "content_filter"
-                    | "tool_calls"
-                    | "aborted"
-                    | "insufficient_system_resource"),
-                ) = response["choices"][0]["finish_reason"].as_str()
-                {
-                    evidence["finish_reason"] = reason.into();
-                }
-                for name in ["prompt_tokens", "completion_tokens", "total_tokens"] {
-                    if let Some(n) = response["usage"][name].as_u64() {
-                        evidence["usage"][name] = n.into();
-                    }
-                }
-                if let Some(n) =
-                    response["usage"]["completion_tokens_details"]["reasoning_tokens"].as_u64()
-                {
-                    evidence["usage"]["reasoning_tokens"] = n.into();
-                }
-                Self::chat_text(&response)?;
-                evidence["nonempty_text"] = true.into();
-                Ok(("Received non-empty chat text.".into(), Value::Null))
-            });
-        let mut row =
-            ConnectivityTestResult::finish("llm", &cfg.model, &cfg.endpoint(), started, result);
-        row.evidence = evidence;
+            .map(|response| ("Received non-empty chat text.".into(), response.evidence));
+        let mut row = ConnectivityTestResult::finish(
+            if quick { "quick_llm" } else { "llm" },
+            &cfg.model,
+            &cfg.endpoint(),
+            started,
+            result,
+        );
+        if row.evidence.is_null() {
+            row.evidence = json!({"max_tokens":probe.max_tokens,"protocol":cfg.protocol});
+        }
+        row.evidence["sample"] = json!(if quick { "quick" } else { "configured" });
         row
     }
     pub async fn test_embedding(&self, cfg: &EmbeddingConfig) -> ConnectivityTestResult {

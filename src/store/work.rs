@@ -1,9 +1,11 @@
 //! Durable, opt-in work orders. All decisions run on the mailbox actor.
 //! The caller identity is supplied by the transport, never taken from JSON.
 use super::*;
+pub(super) mod availability;
 mod composition;
 mod delivery;
 mod environment;
+pub(in crate::store) mod grants;
 mod meetings;
 mod models;
 pub(super) use meetings::{initialize as initialize_meetings, prepare_meeting_deletion};
@@ -25,9 +27,11 @@ mod relation;
 mod runs;
 pub(super) use runs::initialize_runs;
 mod secretary;
+pub(in crate::store) mod shortages;
 mod snapshots;
 pub(super) use secretary::{
-    initialize_followups, initialize_secretary, initialize_secretary_goals, secretary_id,
+    initialize_delegation, initialize_drafts, initialize_followups, initialize_secretary,
+    initialize_secretary_goals, initialize_staffing, secretary_id,
 };
 pub(crate) use snapshots::record as snapshot_record;
 pub(super) use snapshots::{
@@ -164,6 +168,10 @@ struct Order {
     depends_on: Vec<String>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     meeting_waits: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    staffing_waits: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    staffing_result: Option<Value>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     decisions: Vec<Value>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -288,18 +296,25 @@ impl Board {
                 .collect();
         }
         board.hydrate_runtimes(db, &project.name)?;
-        for o in &mut board.orders {
+        board.hydrate_orders(db, &project.name, project.snapshot_id.as_deref())?;
+        Ok(board)
+    }
+
+    // Derived blockers are deliberately absent from the serialized board.
+    // All readers must use the current appointments and the same checks.
+    fn hydrate_orders(&mut self, db: &Connection, project: &str, head: Option<&str>) -> Result<()> {
+        for o in &mut self.orders {
             if o.verifying.is_some() && !matches!(o.state.as_str(), "CANCELLED" | "ACCEPTED") {
-                o.verification_blocked = issue::verification(db, &project.name, o)?.is_none();
+                o.verification_blocked = issue::verification(db, project, o)?.is_none();
             }
             if o.parent.is_none() && !matches!(o.state.as_str(), "ACCEPTED" | "CANCELLED") {
-                o.owner = board.leader.clone().unwrap_or_default();
+                o.owner = self.leader.clone().unwrap_or_default();
             }
         }
-        if project.snapshot_id.is_some() {
-            runs::hydrate(db, project, &mut board)?;
+        if let Some(head) = head {
+            runs::hydrate(db, project, head, self)?;
         }
-        Ok(board)
+        Ok(())
     }
 
     pub(super) fn on_status(db: &Connection, p: &ProjectRecord) -> Result<()> {
@@ -328,6 +343,10 @@ impl Board {
                 .ok_or_else(|| Error::NotFound("project_not_found".into()))?;
             meetings::reconcile(db, &p, self)?;
         }
+        if self.orders.iter().any(|o| !o.staffing_waits.is_empty()) {
+            shortages::reconcile(db, project, self)?;
+        }
+        grants::reconcile(db, project, self)?;
         secretary::board_changes(db, project, self)?;
         db.execute("INSERT INTO work_boards VALUES(?,?) ON CONFLICT(project) DO UPDATE SET body=excluded.body",
             params![project,json!(self).to_string()])?;
@@ -344,13 +363,17 @@ impl Board {
         self.leader.as_deref() == Some(actor)
     }
     fn blockers(&self, o: &Order, project: &ProjectRecord) -> Vec<String> {
+        self.blockers_for_status(o, &project.status)
+    }
+    fn blockers_for_status(&self, o: &Order, status: &str) -> Vec<String> {
         let mut b: Vec<_> = o.issues.iter().map(|id| format!("issue:{id}")).collect();
         b.extend(o.meeting_waits.iter().map(|id| format!("meeting:{id}")));
+        b.extend(o.staffing_waits.iter().map(|id| format!("staffing:{id}")));
         if o.verification_blocked {
             b.push("verification_requires_coordination".into());
         }
-        if project.status != "active" {
-            b.push(format!("project_{}", project.status));
+        if status != "active" {
+            b.push(format!("project_{status}"));
         }
         if let Some(reason) = self.runtime_errors.get(&o.owner) {
             b.push(reason.clone());
@@ -455,6 +478,10 @@ impl Board {
             view["migration_paused"] = json!(true);
         }
         if self.enabled {
+            if let Some(active) = grants::Gate::load(db, &p.name, self)?.summary() {
+                view["goal_execution"] = active;
+            }
+            view["staffing_needs"] = json!(shortages::list(db, &scope)?);
             view["issues"] = json!(issue::list(db, &scope)?);
             view["relations"] = json!(relation::list(db, &scope)?);
         }
@@ -462,7 +489,14 @@ impl Board {
         view["runtime_defaults"] = models::defaults_preview(db, &scope)?;
         view["runtime_observations"] = environment::observations(db, p, self)?;
         if self.enabled {
-            view["capabilities"] = json!(["runtime.batch.v1", "models.v1", "meetings.v1"]);
+            view["capabilities"] = json!([
+                "runtime.batch.v1",
+                "models.v1",
+                "meetings.v1",
+                "staffing.requests.v1",
+                "meetings.receipts.v1",
+                "execution.grants.v1"
+            ]);
             view["preferences"] = json!(self.preferences);
             view["runtime_errors"] = json!(self.runtime_errors);
         } else if !p.members.is_empty() {
@@ -480,6 +514,17 @@ impl Board {
         if !self.pending_runtimes.is_empty() {
             view["pending_runtimes"] = json!(self.pending_runtimes);
             view["pending_after"] = json!(self.pending_after);
+        }
+        if let Some(seats) = view["seats"].as_object() {
+            let mut names = BTreeMap::new();
+            let mut stmt =
+                db.prepare_cached("SELECT display_name FROM person_profiles WHERE agent=?")?;
+            for id in seats.keys() {
+                if let Some(display) = stmt.query_row([id], |r| r.get::<_, String>(0)).optional()? {
+                    names.insert(id, display);
+                }
+            }
+            view["display_names"] = json!(names);
         }
         Ok(view)
     }
@@ -598,6 +643,8 @@ impl Board {
         let meeting_first = actor == "0" && (flag(r, "meeting_first")? || meetings::requested(r));
         self.orders.push(Order {
             meeting_waits: BTreeSet::new(),
+            staffing_waits: BTreeSet::new(),
+            staffing_result: None,
             decisions: Vec::new(),
             input_baseline: r
                 .get("input_baseline")
@@ -850,6 +897,9 @@ impl Board {
             && matches!(op, "start" | "accept" | "submit" | "answer" | "wait")
         {
             return conflict("meeting_required");
+        }
+        if !o.staffing_waits.is_empty() && matches!(op, "start" | "accept" | "answer") {
+            return conflict("staffing_required");
         }
         if o.meeting_first && matches!(op, "accept" | "submit") {
             return conflict("meeting_required");
@@ -1160,6 +1210,14 @@ impl Store {
             return invalid("agent_not_in_project");
         }
         let action = field(req, "action")?;
+        if action.starts_with("grant.") {
+            if actor != "0" {
+                return invalid("requires_local_user");
+            }
+            let out = grants::request(&tx, &p, &mut b, req)?;
+            tx.commit()?;
+            return Ok(out);
+        }
         if action.starts_with("meeting.") {
             if actor != "0" {
                 return invalid("requires_user");
@@ -1325,6 +1383,9 @@ impl Store {
         }
         if action == "join" {
             let id = field(req, "agent")?;
+            if let Some(review) = req.get("person_review") {
+                availability::recheck(&tx, project, req, review, installed)?;
+            }
             let agent = Self::query_agent(&tx, id)?
                 .ok_or_else(|| Error::NotFound("agent_not_found".into()))?;
             if agent.project_name.is_some()
@@ -1386,10 +1447,12 @@ impl Store {
             return conflict("circular_wait");
         }
         if matches!(action, "leave" | "leader") {
+            let uid = knowledge::uid(&tx, project)?;
+            secretary::reconcile_delegation(&tx, &uid, &b)?;
             delivery::invalidate(&tx, &p, Some(&b))?;
             tx.execute(
                 "DELETE FROM kb_seen WHERE uid=? AND owner=?",
-                params![knowledge::uid(&tx, project)?, field(req, "agent")?],
+                params![uid, field(req, "agent")?],
             )?;
         }
         b.version += 1;
@@ -1423,25 +1486,27 @@ impl Store {
             let mut stmt = tx.prepare(
                 "SELECT work_boards.project FROM work_boards JOIN projects ON name=work_boards.project
                 JOIN project_instances i ON i.project=work_boards.project
-                WHERE status='active' AND json_extract(body,'$.automatic')
+                WHERE status='active' AND (json_extract(body,'$.automatic')
+                    OR EXISTS(SELECT 1 FROM goal_grants g WHERE g.uid=i.uid AND g.state='active' AND g.expires_ms>?1))
                 AND (hub_git_path!='' OR EXISTS(SELECT 1 FROM snapshot_projects s WHERE s.uid=i.uid))
                 AND NOT EXISTS(SELECT 1 FROM snapshot_migrations m WHERE m.uid=i.uid
                     AND m.state IN ('paused','prepared')) ORDER BY work_boards.project",
             )?;
-            let mut rows = stmt.query([])?;
+            let mut rows = stmt.query([now_ms()])?;
             while let Some(row) = rows.next()? {
                 let project: String = row.get(0)?;
                 let p = Self::query_project(&tx, &project)?
                     .ok_or_else(|| Error::NotFound("project_not_found".into()))?;
                 let board = Board::load(&tx, &p)?;
-                if let Some((task, last)) = meetings::candidate(&tx, &p, &board)?
+                let gate = grants::Gate::load(&tx, &project, &board)?;
+                if let Some((task, last)) = meetings::candidate(&tx, &p, &board, &gate)?
                     .filter(|(_, last)| (-board.priority, *last) < best)
                 {
                     best = (-board.priority, last);
                     meeting = Some((p.clone(), board.clone(), task));
                 }
                 for (idx, o) in board.orders.iter().enumerate() {
-                    if o.state != "READY" {
+                    if o.state != "READY" || !gate.order(&board, o) {
                         continue;
                     }
                     let blockers = board.blockers(o, &p);
@@ -1485,6 +1550,10 @@ impl Store {
         let Some((p, mut b, idx)) = selected else {
             return Ok(ControlOutcome::plain(Value::Null));
         };
+        let gate = grants::Gate::load(&tx, &p.name, &b)?;
+        if !gate.order(&b, &b.orders[idx]) {
+            return Ok(ControlOutcome::plain(Value::Null));
+        }
         if b.orders[idx].integration.is_some() {
             let uid = knowledge::uid(&tx, &p.name)?;
             if let Err(err) = composition::check_input(&tx, &uid, &b, &b.orders[idx]) {
@@ -1561,6 +1630,7 @@ impl Store {
                 delivery::plan::annotate(&tx, &uid, std::slice::from_mut(&mut result["order"]))?;
             }
         }
+        gate.record(&tx, &mut result, "work", &o.id)?;
         environment::claim(&tx, &p, &result)?;
         log(
             &tx,
@@ -1665,6 +1735,9 @@ impl Store {
                 json!({"id":id,"error":err.code(),"state":b.orders[i].state})
             }
         };
+        if res["state"] == "FAILED" {
+            grants::failed(&tx, &project, run)?;
+        }
         b.promote_runtime(&actor, run, &mut res);
         b.version += 1;
         res["version"] = json!(b.version);
@@ -1844,13 +1917,13 @@ impl Store {
                     return Ok(out);
                 }
                 runs::sanitize(&self.db, &run, &mut result)?;
-                let staged=self.db.execute(
-                    "UPDATE work_runs SET result=? WHERE id=? AND result IS NULL AND ended_ms IS NULL",
-                    params![result.to_string(),run])?;
-                if staged != 1 {
+                let project: Option<String> = self.db.query_row(
+                    "UPDATE work_runs SET result=? WHERE id=? AND result IS NULL AND ended_ms IS NULL RETURNING project",
+                    params![result.to_string(),run],|r| r.get(0)).optional()?;
+                let Some(project) = project else {
                     return conflict("stale_run");
-                }
-                Ok(ControlOutcome::plain(json!({})))
+                };
+                Ok(changed(&project, json!({})))
             }
             WorkCommand::Finish { run } => self.finish_work(&run),
             WorkCommand::Recover => {
@@ -1895,6 +1968,10 @@ impl Board {
         run: &str,
         reply: &Value,
     ) -> Result<()> {
+        grants::validate_reply(db, self, run, reply)?;
+        if reply["action"] == "staffing.request" {
+            return shortages::request(db, p, self, actor, id, run, reply);
+        }
         if meetings::leader_open(db, p, self, actor, id, run, reply)? {
             return Ok(());
         }

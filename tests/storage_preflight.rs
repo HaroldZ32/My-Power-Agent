@@ -158,6 +158,11 @@ fn check_is_read_only_and_offline_upgrade_never_recovers_runs() {
     assert_eq!(report["counts"]["pending_proposals"], 1);
     assert_eq!(report["counts"]["unfinished_runs"], 1);
     assert_eq!(report["counts"]["open_issues"], 1);
+    assert_eq!(report["counts"]["staffing_steps"], 0);
+    assert_eq!(report["counts"]["staffing_needs"], 0);
+    assert_eq!(report["counts"]["goal_grants"], 0);
+    assert_eq!(report["counts"]["staffing_delegations"], 0);
+    assert_eq!(report["counts"]["staffing_decisions"], 0);
     for _ in 0..2 {
         let new = f.report("storage-migrate");
         assert_eq!(new["counts"], report["counts"]);
@@ -1255,6 +1260,43 @@ fn run_environments_upgrade_atomically_and_cannot_disappear() {
 }
 
 #[test]
+fn private_batch_journal_is_atomic_and_never_recreated_when_missing() {
+    let f = Fixture::new();
+    f.report("storage-migrate");
+    let path = f.memory.join("agents/801/memory.sqlite3");
+    {
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch(
+            "DROP TABLE llm_batches; DROP TABLE llm_batch_retries; UPDATE mpa_format SET min_writer=2;
+            CREATE TRIGGER crash BEFORE UPDATE OF min_writer ON mpa_format WHEN new.min_writer=3
+            BEGIN SELECT RAISE(ABORT, 'interrupted'); END;",
+        )
+        .unwrap();
+    }
+    assert!(!f.run("storage-migrate").status.success());
+    {
+        let db = Connection::open(&path).unwrap();
+        assert!(db.prepare("SELECT * FROM llm_batches").is_err());
+        assert_eq!(
+            db.query_row("SELECT min_writer FROM mpa_format", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            2
+        );
+        db.execute_batch("DROP TRIGGER crash").unwrap();
+    }
+    f.report("storage-migrate");
+    f.report("storage-migrate");
+    Connection::open(&path)
+        .unwrap()
+        .execute("DROP TABLE llm_batches", [])
+        .unwrap();
+    let before = f.snapshot();
+    assert!(!f.run("storage-migrate").status.success());
+    assert!(before == f.snapshot());
+}
+
+#[test]
 fn embedding_space_migration_is_atomic_and_never_labels_legacy_vectors() {
     let f = Fixture::new();
     let migrated = f.report("storage-migrate");
@@ -1263,11 +1305,11 @@ fn embedding_space_migration_is_atomic_and_never_labels_legacy_vectors() {
         .unwrap()
         .iter()
         .filter(|d| d["kind"] != "mailbox")
-        .all(|d| d["min_writer"] == 2));
+        .all(|d| d["min_writer"] == if d["kind"] == "memory" { 3 } else { 2 }));
     let path = f.memory.join("agents/801/memory.sqlite3");
     {
         let db = Connection::open(&path).unwrap();
-        db.execute_batch("ALTER TABLE memories DROP COLUMN embedding_space;
+        db.execute_batch("DROP TABLE llm_batches; DROP TABLE llm_batch_retries; ALTER TABLE memories DROP COLUMN embedding_space;
             ALTER TABLE skills DROP COLUMN embedding_space;
             UPDATE mpa_format SET min_writer=1;
             INSERT INTO memories(agent_id,tier,content,content_hash,embedding_model,embedding,embedding_dim,created_ms,updated_ms,last_accessed_ms)
@@ -1511,6 +1553,176 @@ fn meeting_ledger_upgrade_is_atomic_and_requires_exclusive_attempts() {
     Connection::open(&f.mailbox)
         .unwrap()
         .execute("DROP INDEX meeting_live", [])
+        .unwrap();
+    assert!(!f.run("storage-migrate").status.success());
+}
+
+#[test]
+fn display_names_migrate_atomically_with_a_distinct_secretary_identity() {
+    let f = Fixture::new();
+    f.report("storage-migrate");
+    let db = Connection::open(&f.mailbox).unwrap();
+    previous_writer(&db, 29);
+    let label = "app-lead-app-instance";
+    let lead = (u64::from_str_radix(&agent_channel::store::sha256_hex(label)[..12], 16).unwrap()
+        + 1)
+    .to_string();
+    for (id, name) in [("41", "Custom User"), (&lead[..], label)] {
+        db.execute("INSERT INTO agents(id,name,token_hash,credentials_path,lifecycle_status,created_ms,updated_ms) VALUES(?1,?2,?3,'/unused','idle',1,1)",rusqlite::params![id,name,agent_channel::store::sha256_hex(id)]).unwrap();
+    }
+    db.execute_batch("CREATE TRIGGER crash BEFORE UPDATE OF min_writer ON mpa_format WHEN new.min_writer=30 BEGIN SELECT RAISE(ABORT,'interrupted'); END;").unwrap();
+    drop(db);
+    assert!(!f.run("storage-migrate").status.success());
+    let db = Connection::open(&f.mailbox).unwrap();
+    assert!(db.prepare("SELECT * FROM person_profiles").is_err());
+    db.execute("DROP TRIGGER crash", []).unwrap();
+    drop(db);
+    f.report("storage-migrate");
+    let names = || {
+        let db = Connection::open(&f.mailbox).unwrap();
+        let mut stmt = db
+            .prepare(
+                "SELECT agent,display_name,origin,identity FROM person_profiles ORDER BY agent",
+            )
+            .unwrap();
+        stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+            ))
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap()
+    };
+    let people = names();
+    assert_eq!(people.len(), 3);
+    assert!(people
+        .iter()
+        .any(|(id, n, src, _)| id == "41" && n == "Custom User" && src == "custom"));
+    assert!(people
+        .iter()
+        .any(|(id, n, src, _)| id == &lead && n != label && src == "generated"));
+    f.report("storage-migrate");
+    assert_eq!(people, names());
+}
+
+#[test]
+fn intake_receipts_upgrade_atomically_and_missing_ledgers_stop_open() {
+    let f = Fixture::new();
+    f.report("storage-migrate");
+    let db = Connection::open(&f.mailbox).unwrap();
+    previous_writer(&db, 30);
+    db.execute_batch("CREATE TRIGGER crash BEFORE UPDATE OF min_writer ON mpa_format WHEN new.min_writer=31 BEGIN SELECT RAISE(ABORT,'interrupted'); END;").unwrap();
+    drop(db);
+    assert!(!f.run("storage-migrate").status.success());
+    let db = Connection::open(&f.mailbox).unwrap();
+    assert!(db.prepare("SELECT * FROM intake_drafts").is_err());
+    assert!(db.prepare("SELECT * FROM intake_receipts").is_err());
+    db.execute("DROP TRIGGER crash", []).unwrap();
+    drop(db);
+    let report = f.report("storage-migrate");
+    assert_eq!(report["databases"][0]["min_writer"], CURRENT_WRITER);
+    assert_eq!(report, f.report("storage-migrate"));
+    Connection::open(&f.mailbox)
+        .unwrap()
+        .execute("DROP TABLE intake_receipts", [])
+        .unwrap();
+    assert!(!f.run("storage-migrate").status.success());
+}
+
+#[test]
+fn staffing_ledger_migration_resumes_at_the_previous_writer_without_partial_receipts() {
+    let f = Fixture::new();
+    f.report("storage-migrate");
+    let db = Connection::open(&f.mailbox).unwrap();
+    previous_writer(&db, 31);
+    db.execute_batch("CREATE TRIGGER crash BEFORE UPDATE OF min_writer ON mpa_format WHEN new.min_writer=32 BEGIN SELECT RAISE(ABORT,'interrupted'); END;").unwrap();
+    drop(db);
+    assert!(!f.run("storage-migrate").status.success());
+    let db = Connection::open(&f.mailbox).unwrap();
+    assert!(db.prepare("SELECT * FROM staffing_steps").is_err());
+    db.execute("DROP TRIGGER crash", []).unwrap();
+    drop(db);
+    f.report("storage-migrate");
+    let db = Connection::open(&f.mailbox).unwrap();
+    assert_eq!(
+        db.query_row("SELECT COUNT(*) FROM staffing_steps", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+}
+
+#[test]
+fn unmet_staffing_needs_and_writer_upgrade_cannot_be_split() {
+    let f = Fixture::new();
+    f.report("storage-migrate");
+    let db = Connection::open(&f.mailbox).unwrap();
+    previous_writer(&db, 32);
+    db.execute_batch("CREATE TRIGGER stop BEFORE UPDATE OF min_writer ON mpa_format WHEN new.min_writer=33 BEGIN SELECT RAISE(ABORT,'stop'); END;").unwrap();
+    drop(db);
+    assert!(!f.run("storage-migrate").status.success());
+    let db = Connection::open(&f.mailbox).unwrap();
+    assert!(db.prepare("SELECT * FROM staffing_needs").is_err());
+    db.execute("DROP TRIGGER stop", []).unwrap();
+    drop(db);
+    let report = f.report("storage-migrate");
+    assert_eq!(report, f.report("storage-migrate"));
+    assert_eq!(report["databases"][0]["min_writer"], CURRENT_WRITER);
+    Connection::open(&f.mailbox)
+        .unwrap()
+        .execute("DROP TABLE staffing_needs", [])
+        .unwrap();
+    assert!(!f.run("storage-migrate").status.success());
+}
+
+#[test]
+fn goal_grants_and_writer_upgrade_cannot_be_split() {
+    let f = Fixture::new();
+    f.report("storage-migrate");
+    let db = Connection::open(&f.mailbox).unwrap();
+    previous_writer(&db, 33);
+    db.execute_batch("CREATE TRIGGER stop BEFORE UPDATE OF min_writer ON mpa_format WHEN new.min_writer=34 BEGIN SELECT RAISE(ABORT,'stop'); END;").unwrap();
+    drop(db);
+    assert!(!f.run("storage-migrate").status.success());
+    let db = Connection::open(&f.mailbox).unwrap();
+    assert!(db.prepare("SELECT * FROM goal_grants").is_err());
+    db.execute("DROP TRIGGER stop", []).unwrap();
+    drop(db);
+    let report = f.report("storage-migrate");
+    assert_eq!(report, f.report("storage-migrate"));
+    assert_eq!(report["databases"][0]["min_writer"], CURRENT_WRITER);
+    Connection::open(&f.mailbox)
+        .unwrap()
+        .execute("DROP TABLE goal_grants", [])
+        .unwrap();
+    assert!(!f.run("storage-migrate").status.success());
+}
+
+#[test]
+fn staffing_authority_and_its_audit_are_one_writer_upgrade() {
+    let f = Fixture::new();
+    f.report("storage-migrate");
+    let db = Connection::open(&f.mailbox).unwrap();
+    previous_writer(&db, 34);
+    db.execute_batch("CREATE TRIGGER stop BEFORE UPDATE OF min_writer ON mpa_format WHEN new.min_writer=35 BEGIN SELECT RAISE(ABORT,'stop'); END;").unwrap();
+    drop(db);
+    assert!(!f.run("storage-migrate").status.success());
+    let db = Connection::open(&f.mailbox).unwrap();
+    for table in ["staffing_delegations", "staffing_decisions"] {
+        assert!(db.prepare(&format!("SELECT * FROM {table}")).is_err());
+    }
+    db.execute("DROP TRIGGER stop", []).unwrap();
+    drop(db);
+    let report = f.report("storage-migrate");
+    assert_eq!(report, f.report("storage-migrate"));
+    assert_eq!(report["databases"][0]["min_writer"], CURRENT_WRITER);
+    Connection::open(&f.mailbox)
+        .unwrap()
+        .execute("DROP TABLE staffing_decisions", [])
         .unwrap();
     assert!(!f.run("storage-migrate").status.success());
 }

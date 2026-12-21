@@ -5,11 +5,21 @@ use crate::secretary::{intent, Policy};
 use rusqlite::Transaction;
 mod continuity;
 pub(in crate::store::work) use continuity::message as meeting_message;
+pub(in crate::store::work) use continuity::message as staffing_message;
+mod cards;
+mod staffing;
+pub(in crate::store::work) use staffing::delegate::{
+    admit as admit_delegation, reconcile_delegation, retire_delegations,
+};
+pub(in crate::store) use staffing::{delegate::initialize_delegation, initialize_staffing};
 mod conversation;
 mod events;
 pub(super) mod followups;
 pub(in crate::store) use followups::initialize_followups;
+mod drafts;
+pub(in crate::store) use drafts::initialize_drafts;
 mod intake;
+pub(in crate::store::work) use cards::Activity;
 pub(super) use events::board_changes;
 pub(in crate::store) use intake::initialize_secretary_goals;
 
@@ -98,7 +108,7 @@ impl Service {
     fn status(&self) -> Value {
         json!({"agent_id":self.id,"version":self.version,"policy":self.policy,
                "bound_instances":self.bindings["instances"],
-               "capabilities":["secretary.v1","director.proposals","secretary.continuity.v1","secretary.settings.v1","secretary.snapshots.v1","secretary.followups.v1","delivery.plan.v1"]})
+               "capabilities":["secretary.v1","director.proposals","secretary.continuity.v1","secretary.settings.v1","secretary.snapshots.v1","secretary.intake.v1","secretary.staffing.v1","staffing.recommend.v1","staffing.delegation.v1","staffing.requests.v1","secretary.followups.v1","delivery.plan.v1"]})
     }
 
     fn configure(&mut self, tx: &Transaction<'_>, r: &Value) -> Result<Value> {
@@ -257,6 +267,9 @@ impl Service {
         validate_request_id(request_id)?;
         field(input, "text")?;
         if let Some((saved, mut plan)) = lookup(tx, request_id)? {
+            if input["action"] == "preview" {
+                return conflict("request_id_conflict");
+            }
             check_request_match(&saved, input)?;
             if plan["status"] == "waiting" {
                 self.authorize(&plan)?;
@@ -313,6 +326,13 @@ impl Service {
             let b = Board::load(tx, &p)?;
             expected = b.version;
             if action == "query" {
+                if input["action"] == "preview" {
+                    return cards::progress(
+                        tx,
+                        &project,
+                        operation["target"].as_str().unwrap_or(""),
+                    );
+                }
                 let active = b
                     .orders
                     .iter()
@@ -664,6 +684,8 @@ impl Service {
                     "{project} 已办理工单 {id}。{}",
                     followups::summary(&plan["follow_up"])
                 ),
+                None if action == "automatic" && step["on"] == false =>
+                    format!("{project} 已暂停领取新任务。正在运行的任务继续收尾。"),
                 None if action == "automatic" => format!("{project} 已开启自动执行。"),
                 None => format!("{project} 已安排团队。"),
             });
@@ -679,6 +701,11 @@ impl Store {
         let tx = self.db.transaction()?;
         let outcome = Self::secretary_tx(&tx, req)?;
         tx.commit()?;
+        if req["action"] == "staffing" && req["phase"] == "issue" {
+            if let Some(id) = outcome.value["id"].as_str() {
+                self.roster.insert(id.to_owned());
+            }
+        }
         Ok(outcome)
     }
 
@@ -695,7 +722,20 @@ impl Store {
         let before = watermark()?;
         let mut outcome = ControlOutcome::plain(Value::Null);
         let value = match action {
+            "intake" => return drafts::handle(tx, &service, req),
             "status" => service.status(),
+            "staffing_claim" | "staffing_finish" => {
+                outcome = staffing::delegate::dispatch(tx, &service, req)?;
+                outcome.value.take()
+            }
+            "staffing_check" if req["context"]["delegation_id"].is_string() => {
+                staffing::delegate::check(tx, &service, req)?
+            }
+            "staffing_check" => staffing::check_dispatch(tx, &service, &req["context"])?,
+            "staffing" => {
+                outcome = staffing::handle(tx, &service, req)?;
+                outcome.value.take()
+            }
             "configure" => service.configure(tx, req)?,
             "profile" | "access" => service.update_settings(tx, req)?,
             "tick" => events::tick(tx, req["now_ms"].as_i64().unwrap_or_else(now_ms))?,
@@ -713,6 +753,12 @@ impl Store {
                 // Read-only and ambiguous utterances consume their key too.
                 // A replay must never turn a clarification into a write.
                 if plan.get("operation_id").is_none() {
+                    if req.get("review_id").is_some()
+                        && (!plan["pending"].is_array()
+                            || cards::review(tx, req, &mut plan)?["status"] != "review")
+                    {
+                        return conflict("action_review_changed");
+                    }
                     if plan["status"] == "clarify" && plan["instance"].is_null() {
                         if let Some(p) = plan["project"].as_str() {
                             if Store::query_project(tx, p)?.is_some() {

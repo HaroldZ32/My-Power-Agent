@@ -8,7 +8,7 @@
 
 第一次介入项目请先看[按状态决定下一步](../README.zh-CN.md#agent-0-如何介入)。普通按需团队通过工单交付。常驻团队的负责人另有消息和请示通道。
 
-在交互终端运行 `mpa` 或 `mpa 0` 打开[对话与配置](conversation.zh-CN.md#终端操作)。按 P 选择项目，I 写给秘书，`/` 跳到工单、证据、团队、请示和提案。上下键选择，回车操作，Tab 切换到配置页。按 R 刷新，按 L 切换语言，Esc 返回，Q 退出。`mpa --legacy` 和 `mpa 0 --legacy` 保留旧版面板。脚本里无参数的 `mpa` 遇到重定向时显示帮助，`mpa 0` 仍可从标准输入读取指令。
+在交互终端运行 `mpa` 或 `mpa 0` 打开[对话与配置](conversation.zh-CN.md#终端操作)。直接输入，Ctrl+N 换行，Ctrl+P 选择项目，`/` 跳到工单、证据、团队、请示和提案。按 Esc 浏览，上下键选择，回车操作，Tab 切换到配置页。浏览时按 R 刷新，按 L 切换语言，I 返回草稿，Q 退出。`mpa --legacy` 和 `mpa 0 --legacy` 保留旧版面板。脚本里无参数的 `mpa` 遇到重定向时显示帮助，`mpa 0` 仍可从标准输入读取指令。
 
 在系统终端执行 `mpa init --local ~/app ~/api` 批量初始化项目。单条命令如 `mpa 0 "status app"` 仍可使用。旧版提案会调用指定宿主，未指定时使用 Codex，提案需要另行批准。网页设备权限按入口单独授予。
 
@@ -24,6 +24,43 @@ mpa_project list
 ```
 
 若之前设置过自定义目录，请保留原值。`mpa_agent list` 的常驻职位和按需团队分开记录。按需成员请查看 `mpa status`，或用 `mpa_project work --name 项目名 '{"action":"list"}'` 查看 `seats`。
+
+## 按姓名找人和改名
+
+在本机使用 `mpa_agent people` 查看姓名、编号和职位。快速组队时自动分配英文姓名。已有自定义名称优先保留。秘书有自己的姓名，总经理沿用任职人员的姓名。切换项目、运行环境或职务不改名。
+
+```sh
+mpa_agent people Ethan
+mpa_agent people '#123'
+mpa_agent rename 123 'Ethan Chen'
+```
+
+完整姓名优先于短名，同名时先核对编号。改名预览后输入 `y` 确认。`--json` 模式只取预览。显示名最多 64 个字符，不接受控制字符。改名不改变内部标签、身份、凭据、记忆目录和已留存的署名。新会议创建时固定姓名。编号回收再用会产生不同的身份代次。
+
+本机管理端经 UDS 调用 `POST /api/v1/people`，`list` 和 `resolve`（`query`）返回 `people.v1` 能力。`preview_rename` 提交 `id` 与 `display_name`。用户核对后给返回的 `apply` 补上唯一 `request_id` 原样提交。重试沿用请求号，身份或姓名修订变化时重新预览。远程设备不能使用此接口。
+
+## 查看人员负载
+
+本机运行 `mpa_agent availability`。可指定待补员的项目、职位和宿主。以下命令分别查看全员状态、为 app 筛选 Pi 工程成员。
+
+```sh
+mpa_agent availability
+mpa_agent --json availability app member pi
+```
+
+| 状态 | 含义 |
+| --- | --- |
+| `ineligible` | 不能担任所选职位，查看 `reason` 处理常驻任职、管理任期、已有席位或宿主要求 |
+| `running` | 存在未收尾的工程或会议 Run。`finishing` 为真表示已有结果，仍占用执行名额 |
+| `scheduled` | 有排队、等待、阻塞、待审、会议或需要成员答复的事项 |
+| `shareable` | 已有按需任职，当前没有未了工作 |
+| `idle` | 没有任职或工作。选择后仍需检查宿主和模型 |
+
+使用本机 `POST /api/v1/people`，先从 `list` 检查 `people.availability.v1`，再发送 `{"action":"availability","project":"app","role":"member","harness":"pi"}`。职位可选 `leader` 或 `member`。可附 `expected_instance` 固定项目，选择 `model` 或用 `profile_id`、`revision` 引用实例。省略模型时按既有默认设置解析。`candidates` 只列可选编号，`people` 解释每个人的资格与当前负载，`appointments` 分项目给出职责和宿主证据。管理与常驻职位不进入工程候选。`meetings` 包含进行中的会议，不能与 `active` 相加。查看人员不启动宿主，也不运行推理。
+
+`observed_ms` 和 `observation` 标识本次观察。对同一筛选条件带 `expected_observation` 可检查变化。用户为目标项目选择人员后，将其 `review` 原样放进本机 `join` 请求的 `person_review`，保持项目实例、职位、宿主和模型选择不变，同时传入板版本和唯一请求号。身份、任职、模型或跨项目排期改变时重新核对。按需加入和任命 Leader 仍是两项操作。全局名单只通过本机套接字提供。
+
+模型单列 `model_state`。未配置、宿主默认、已配置但未核实、实际观测、观测不符和不可用分别显示为 `unconfigured`、`host_default`、`unverified`、`observed`、`mismatch` 和 `unavailable`。已有观测只对应当时的宿主、模型与实例修订。私有来源缺失时重新导入并复核绑定，不能依赖默认登录。
 
 ## 手动配置独立项目和网页服务
 
@@ -68,7 +105,7 @@ mpa_project --json new --name demo --location /path/to/repo --request-id demo-cr
 mpa_project --json imports
 ```
 
-空目录或普通目录仍会初始化 Git 并生成首次提交。已存在的仓库需要干净的工作区，明确选择 `--snapshot` 会暂存和提交本地修改。初始化和显式快照的提交中会写入 `MPA-Import` 操作标记。指定请求 ID 的流程在仓库根目录执行，拒绝仓库内的普通子目录、链接的 Git 目录和来源不明的既有 Hub。未带请求 ID 的旧建项命令保留原行为，不能用来恢复已登记的建项。
+空目录或普通目录仍会初始化 Git 并生成首次提交。已存在的仓库需要干净的工作区，明确选择 `--snapshot` 会暂存和提交本地修改。初始化和显式快照的提交中会写入 `MPA-Import` 操作标记。指定请求 ID 的流程在仓库根目录执行，拒绝仓库内的普通子目录、链接的 Git 目录和来源不明的既有 Hub。未带请求 ID 的旧建项命令同样拒绝仓库内的普通子目录，防止快照误提交父仓库的改动。旧命令不能用来恢复已登记的建项。
 
 带请求 ID 的导入在检查和暂存时沿用守护进程用户的 Git 忽略规则，包括 `core.excludesFile` 或默认的 `$XDG_CONFIG_HOME/git/ignore`（未设置时为 `~/.config/git/ignore`）。只读取有效的忽略文件路径，提交时仍禁用用户钩子。忽略规则不影响已经跟踪的文件。请先检查已暂存的内容。
 

@@ -94,7 +94,11 @@ pub(super) fn messages(db: &Connection, req: &Value) -> Result<Value> {
     let scope = project_scope(db, req)?;
     let after = req["after"].as_i64().unwrap_or(0);
     let mut stmt = db.prepare(
-        "SELECT seq,project,uid,origin,kind,op,matter,revision,body,created_ms
+        "SELECT seq,project,uid,origin,kind,op,matter,revision,body,created_ms,
+        (SELECT json_object('agent',s.agent,'display_name',s.display_name) FROM person_signatures s
+         WHERE s.kind=CASE WHEN m.origin='secretary' THEN 'secretary'
+         WHEN m.origin='project' AND m.kind='report' THEN 'report' END
+         AND s.seq=CASE WHEN m.origin='secretary' THEN m.seq ELSE json_extract(m.body,'$.submission_id') END)
         FROM secretary_messages m WHERE seq>?1 AND (?2 IS NULL OR uid=?2)
         AND (NOT ?5 OR NOT EXISTS(SELECT 1 FROM conversation_private x WHERE x.op=m.op))
         AND (?6 OR m.kind!='delivery') AND (?7 OR m.kind!='meeting')
@@ -116,7 +120,8 @@ pub(super) fn messages(db: &Connection, req: &Value) -> Result<Value> {
         "instance":r.get::<_,Option<String>>(2)?,"origin":r.get::<_,String>(3)?,
         "kind":r.get::<_,String>(4)?,"operation_id":r.get::<_,Option<String>>(5)?,
         "matter_id":r.get::<_,Option<String>>(6)?,"revision":r.get::<_,Option<i64>>(7)?,
-        "body":stored_json(r.get(8)?)?,"created_ms":r.get::<_,i64>(9)?}),
+        "body":stored_json(r.get(8)?)?,"created_ms":r.get::<_,i64>(9)?,
+        "signature":r.get::<_,Option<String>>(10)?.map(stored_json).transpose()?}),
             )
         },
     )?;

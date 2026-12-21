@@ -414,6 +414,8 @@ impl ControlPlaneHandle {
         };
         let (stop, mut interrupted) = tokio::sync::watch::channel(false);
         let stream = context["stream"].clone();
+        let staffing = (role == ServiceRole::Manager && context["context"]["staffing"] == true)
+            .then(|| context["context"].clone());
         {
             let mut sessions = self
                 .services
@@ -467,6 +469,10 @@ impl ControlPlaneHandle {
                 if active["visible"] != true {
                     return Err(invalid("secretary_turn_expired"));
                 }
+            }
+            if let Some(context) = staffing {
+                self.secretary_store(json!({"action":"staffing_check","context":context,"installed":Self::installed_harnesses()}))
+                    .await?;
             }
             host.start_session(&spec).await.map_err(|_| unavailable())?;
             let _ = self

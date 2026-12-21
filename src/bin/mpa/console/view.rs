@@ -1,4 +1,5 @@
 use super::*;
+mod composer_view;
 use ratatui::{
     layout::{Constraint, Layout, Rect},
     style::{Color, Style, Stylize},
@@ -24,9 +25,9 @@ fn order_row(board: &Value, order: &Value) -> Row {
     let state = text(&order["state"]);
     let child = !order["parent"].is_null();
     let mut detail = format!(
-        "{}  ·  #{}\n\n{}",
+        "{}  ·  {}\n\n{}",
         text(&order["id"]),
-        text(&order["owner"]),
+        person(board, text(&order["owner"])),
         text(&order["outcome"])
     );
     for (key, label) in [
@@ -57,7 +58,7 @@ fn order_row(board: &Value, order: &Value) -> Row {
             ));
         }
     }
-    let ops = match state {
+    let mut ops = match state {
         "SUBMITTED" if !child && group["kind"] == "goal" => {
             if let Some(review) = promotion::Review::new(board, order) {
                 detail = review.detail();
@@ -81,6 +82,12 @@ fn order_row(board: &Value, order: &Value) -> Row {
         "FAILED" => vec![Op::Retry],
         _ => vec![],
     };
+    if !child
+        && matches!(state, "READY" | "WAITING" | "DRAFT" | "RUNNING")
+        && grants::supported(board)
+    {
+        ops.push(Op::GoalGrant);
+    }
     Row {
         title: text(&order["outcome"]).into(),
         subtitle: format!(
@@ -179,7 +186,7 @@ impl App {
                                 tr("Member", "成员")
                             }
                             .into(),
-                            subtitle: text(&seat["harness"]).into(),
+                            subtitle: format!("{} · {}", person(board, id), text(&seat["harness"])),
                             detail: models::seat_detail(board, id),
                             ops: vec![Op::Models],
                             id: id.clone(),
@@ -303,8 +310,27 @@ impl App {
             );
             return;
         }
+        if let Some(panel) = &self.grant {
+            panel.draw(f);
+            return;
+        }
         if let Some(panel) = &self.models {
             panel.draw(f);
+            return;
+        }
+        if let Some(panel) = &self.staffing {
+            panel.draw(f);
+            return;
+        }
+        if let Some(panel) = &self.intake {
+            panel.draw(f, &self.notice);
+            return;
+        }
+        if self.conference.is_some() {
+            self.draw_conference(f);
+            if let Some(dialog) = &self.dialog {
+                self.popup_scroll = self.popup(f, dialog);
+            }
             return;
         }
         let compact = area.width < 76;
@@ -318,11 +344,13 @@ impl App {
         .areas(area);
         let mut title = vec![" MPA ".bg(ACCENT).fg(INK).bold()];
         if modern {
-            title.push(if self.room.stream.is_some() {
-                "  ● ".fg(ACCENT)
-            } else {
-                "  ○ ".fg(GOLD)
-            });
+            title.push(
+                if self.room.stream.is_some() && !self.composer.disconnected {
+                    "  ● ".fg(ACCENT)
+                } else {
+                    "  ○ ".fg(GOLD)
+                },
+            );
             title.push(if self.project.is_empty() {
                 tr("All projects", "全部项目").bold()
             } else {
@@ -354,7 +382,15 @@ impl App {
             }
             bar.push("  Tab".fg(MUTED));
             if !compact {
-                bar.push(tr("   P Projects   / Browse", "   P 项目   / 快捷操作").fg(MUTED));
+                let help = if self.editing() {
+                    tr(
+                        "   Ctrl+P Projects   / Commands   @ Member",
+                        "   Ctrl+P 项目   / 命令   @ 选人",
+                    )
+                } else {
+                    tr("   P Projects   / Browse", "   P 项目   / 快捷操作")
+                };
+                bar.push(help.fg(MUTED));
             }
         } else if self.tab == Tab::Home {
             bar.push(
@@ -392,6 +428,13 @@ impl App {
                 ..nav
             },
         );
+        if self.editing() || !self.composer.live.is_empty() {
+            self.draw_composer(f, body, hint, footer);
+            if let Some(dialog) = &self.dialog {
+                self.popup_scroll = self.popup(f, dialog);
+            }
+            return;
+        }
         let [list, detail] = if compact {
             Layout::vertical([Constraint::Percentage(44), Constraint::Fill(1)]).areas(body)
         } else {
@@ -479,6 +522,9 @@ impl App {
                 hints.extend(key_hint("/", tr("Browse", "跳转")));
             }
         }
+        if self.tab == Tab::Conversation {
+            hints.extend(key_hint("I", tr("Write", "输入")));
+        }
         if !compact {
             hints.extend(key_hint("↑↓", tr("Select", "选择")));
         }
@@ -491,8 +537,8 @@ impl App {
         if modern && area.width < 52 {
             let hint = if self.tab == Tab::Conversation {
                 tr(
-                    "P Pick / Jump  R ↻  L 中  Q Exit",
-                    "P 项目 / 跳转 R 刷新 L EN Q 退",
+                    "I Write P Pick / Go R ↻ L 中 Q",
+                    "I 输入 P 项目 / 跳转 R ↻ L EN Q",
                 )
             } else {
                 tr(
@@ -517,7 +563,10 @@ impl App {
             Dialog::Confirm(
                 Op::Promote
                     | Op::Talk(
-                        Action::DecideDelivery(_) | Action::SaveTargets | Action::Meeting(_)
+                        Action::Write
+                            | Action::DecideDelivery(_)
+                            | Action::SaveTargets
+                            | Action::Meeting(_)
                     ),
                 _
             )
@@ -654,6 +703,19 @@ impl App {
                 };
                 let preview = if let Op::Talk(a) = op {
                     format!("{warning}\n\n{}", self.review_text(*a, value))
+                } else if *op == Op::Start {
+                    let queued = items(&self.data["board"]["orders"])
+                        .iter()
+                        .filter(|o| o["state"] == "READY")
+                        .count();
+                    format!(
+                        "{warning}\n{} · {queued} {}",
+                        self.project,
+                        tr(
+                            "ready. Applies to the entire project queue.",
+                            "张已就绪。影响整个项目队列。"
+                        )
+                    )
                 } else if let Op::Join(h) = op {
                     format!(
                         "{warning}\n\n{}",

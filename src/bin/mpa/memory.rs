@@ -36,9 +36,12 @@ pub(super) async fn run(args: &[&str]) -> Result<()> {
         );
     }
     if args.is_empty() && interactive {
-        return agent_channel::tui::run_connected_tui(client)
-            .await
-            .map_err(|e| e.to_string());
+        return agent_channel::tui::run_connected_tui_in(
+            client,
+            language::CHINESE.load(std::sync::atomic::Ordering::Relaxed),
+        )
+        .await
+        .map_err(|e| e.to_string());
     }
     let rank = cfg.rerank.unwrap();
     let settings = cfg.consolidation;

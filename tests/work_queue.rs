@@ -1032,6 +1032,9 @@ fn snapshot_missing_accepted_input_blocks_only_that_order() {
     let third = write(&mut s, "a", goal())["id"].clone();
     let blocked = user(&mut s, "a", json!({"action":"list"}));
     assert_eq!(blocked["orders"][1]["state"], "LOCKED");
+    let screen = availability::people(&mut s);
+    assert_eq!(availability::person(&screen, "1")["blocked"], 1);
+    assert_eq!(availability::person(&screen, "1")["queued"], 1);
     assert_eq!(internal(&mut s, W::Next)["order_id"], third);
     assert!(
         db.query_row(
@@ -1048,3 +1051,57 @@ fn snapshot_missing_accepted_input_blocks_only_that_order() {
 mod environment;
 #[path = "work_queue/meetings.rs"]
 mod meetings;
+
+#[test]
+fn directory_resolves_on_demand_leaders_and_members_once_across_projects() {
+    fn roles(s: &mut Store) -> Vec<(String, String)> {
+        let people = s
+            .execute_control(ControlCommand::People(json!({"action":"list"})))
+            .unwrap()
+            .value;
+        people["people"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|p| p["role"] != "secretary")
+            .map(|p| {
+                (
+                    p["id"].as_str().unwrap().to_string(),
+                    p["role"].as_str().unwrap().to_string(),
+                )
+            })
+            .collect()
+    }
+    let f = Fixture::new();
+    let mut s = f.open();
+    let expected = vec![
+        ("1".into(), "leader".into()),
+        ("2".into(), "member".into()),
+        ("3".into(), "member".into()),
+    ];
+    assert_eq!(roles(&mut s), expected);
+    f.db().execute("DELETE FROM project_members", []).unwrap();
+    automatic(&mut s, "a");
+    let mut appointments = expected;
+    appointments[2].1 = "agent".into();
+    assert_eq!(roles(&mut s), appointments);
+    automatic(&mut s, "b");
+    write(&mut s, "b", json!({"action":"leader","agent":"2"}));
+    appointments[1].1 = "leader".into();
+    assert_eq!(roles(&mut s), appointments);
+    write(&mut s, "b", json!({"action":"leader","agent":"1"}));
+    appointments[1].1 = "member".into();
+    assert_eq!(roles(&mut s), appointments);
+}
+
+#[path = "work_queue/cards.rs"]
+mod cards;
+
+#[path = "work_queue/availability.rs"]
+mod availability;
+
+#[path = "work_queue/grants.rs"]
+mod grants;
+
+#[path = "work_queue/staffing.rs"]
+mod staffing;

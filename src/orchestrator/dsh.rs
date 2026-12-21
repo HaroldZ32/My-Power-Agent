@@ -243,7 +243,7 @@ impl DshHost {
         None
     }
 
-    fn resolve_dsh_binary() -> Option<PathBuf> {
+    pub(super) fn resolve_dsh_binary() -> Option<PathBuf> {
         crate::orchestrator::ensure_harness_binary_available(HarnessKind::Dsh).ok()
     }
 
@@ -370,7 +370,7 @@ impl DshHost {
         Ok(fs::canonicalize(&resolved).unwrap_or(resolved))
     }
 
-    fn source_dsh_home() -> Option<PathBuf> {
+    pub(super) fn source_dsh_home() -> Option<PathBuf> {
         if let Some(custom) = std::env::var_os("MPA_DSH_SOURCE_HOME").filter(|v| !v.is_empty()) {
             return Some(PathBuf::from(custom));
         }
@@ -860,7 +860,7 @@ impl DshHost {
         })
     }
 
-    fn collect_option_choices(options_val: &Value, out: &mut Vec<(String, String)>) {
+    pub(super) fn collect_option_choices(options_val: &Value, out: &mut Vec<(String, String)>) {
         let Some(arr) = options_val.as_array() else {
             return;
         };
@@ -909,7 +909,7 @@ impl DshHost {
         found.cloned()
     }
 
-    fn display_model(name: &str) -> String {
+    pub(super) fn display_model(name: &str) -> String {
         serde_json::from_str::<[String; 2]>(name)
             .map(|pair| pair.join("/"))
             .unwrap_or_else(|_| name.to_owned())

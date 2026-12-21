@@ -2,7 +2,7 @@ use super::*;
 use std::fmt::Write;
 use Meet::*;
 
-fn stage(m: &Value) -> &str {
+pub(super) fn stage(m: &Value) -> &str {
     match text(&m["phase"]) {
         "PREPARING" => tr("Checking in", "准备报到"),
         "EXCHANGE" => tr("Discussion", "收集意见"),
@@ -41,6 +41,18 @@ fn progress(m: &Value) -> String {
     )
 }
 
+fn role(name: &str) -> &str {
+    match name {
+        "leader" => tr("Chair", "主持人"),
+        "member" => tr("Member", "成员"),
+        "manager" => tr("Manager", "总经理"),
+        "secretary" => tr("Secretary", "秘书"),
+        "user" => tr("User", "用户"),
+        "system" => tr("System", "系统"),
+        other => other,
+    }
+}
+
 fn question(out: &mut String, q: &Value) {
     let _ = writeln!(
         out,
@@ -48,7 +60,7 @@ fn question(out: &mut String, q: &Value) {
         tr("Question", "问题"),
         q["revision"],
         text(&q["text"]),
-        tr("Impact", "影响"),
+        tr("Acceptance impact", "验收影响"),
         text(&q["impact"])
     );
     options(out, &q["options"]);
@@ -70,6 +82,100 @@ fn options(out: &mut String, opts: &Value) {
     }
 }
 
+fn target_status(t: &Value) -> String {
+    let phase = if t["claimable"] == true {
+        tr("Eligible to start", "可领取")
+    } else {
+        match text(&t["phase"]) {
+            "queued" => tr("Queued", "已排队"),
+            "starting" => tr("Starting", "正在启动"),
+            "running" => tr("Running", "执行中"),
+            "finishing" => tr("Finishing", "正在收尾"),
+            "waiting" => tr("Waiting", "等待中"),
+            "user_review" => tr("Review due", "待验收"),
+            "leader_review" => tr("Leader review", "待 Leader 复核"),
+            "draft" => tr("Draft", "草稿"),
+            "accepted" => tr("Accepted", "已验收"),
+            "failed" => tr("Failed", "失败"),
+            "cancelled" => tr("Cancelled", "已取消"),
+            _ => tr("Refresh to check", "刷新核对"),
+        }
+    };
+    let mut parts = vec![phase];
+    if t["released"] == true {
+        parts.push(tr("Meeting hold released", "已解除本会等待"));
+    }
+    for b in items(&t["blockers"]) {
+        parts.push(match text(b) {
+            "automatic_off" => tr("Automatic off", "自动执行关闭"),
+            "executor_off" => tr("Executor off", "执行器关闭"),
+            "manual" => tr("Manual hold", "人工暂停"),
+            "approval" => tr("Awaiting approval", "等待审批"),
+            "owner_busy" => tr("Owner busy", "负责人忙碌"),
+            "project_paused" => tr("Project paused", "项目暂停"),
+            code => code,
+        });
+    }
+    let mut label = parts.join(" · ");
+    if let Some(n) = t["more_blockers"].as_u64().filter(|n| *n > 0) {
+        let _ = write!(label, " · +{n}");
+    }
+    label
+}
+
+pub(super) fn return_line(m: &Value) -> String {
+    let receipt = &m["return_receipt"];
+    if receipt["minutes"].is_number() {
+        let t = items(&receipt["targets"])
+            .iter()
+            .find(|v| v["id"] == receipt["goal"]);
+        if let Some(t) = t {
+            return format!("{} · {}", target_status(t), text(&receipt["goal"]));
+        }
+    }
+    format!("{} · {} · {}", stage(m), next(m), text(&m["goal"]))
+}
+
+fn return_text(r: &Value) -> String {
+    let mut out = String::new();
+    if let Some(rev) = r["minutes"].as_i64() {
+        let _ = writeln!(
+            out,
+            "{} v{rev} · #{} · {} @{}\n{}\n{} · {}",
+            tr("Archived", "已归档"),
+            r["source"],
+            tr("Decided by", "决定人"),
+            text(&r["decided_by"]),
+            text(&r["conclusion"]),
+            tr("Conditions", "实施条件"),
+            text(&r["conditions"])
+        );
+        if let Some(seq) = r["decision_source"].as_i64() {
+            let _ = writeln!(out, "{} #{seq}", tr("Decision", "决定来源"));
+        }
+    } else if r["pending"].is_object() {
+        let _ = writeln!(
+            out,
+            "{} · {}",
+            tr("Unresolved", "未决事项"),
+            text(&r["pending"]["question"])
+        );
+    }
+    for t in items(&r["targets"]) {
+        let _ = writeln!(out, "{} · {}", text(&t["id"]), target_status(t));
+    }
+    let n = r["affected"].as_u64().unwrap_or_default();
+    if n > items(&r["targets"]).len() as u64 {
+        let _ = writeln!(
+            out,
+            "{} {n} · {}",
+            tr("Affected", "受影响工单"),
+            tr("Inspect for details", "进度与汇总查看详情")
+        );
+    }
+    out
+}
+
 pub(super) fn card(m: &Value) -> String {
     let q = &m["question"];
     let mut out = format!(
@@ -79,6 +185,9 @@ pub(super) fn card(m: &Value) -> String {
         tr("Next", "下一步"),
         next(m)
     );
+    if m["return_receipt"].is_object() {
+        out.push_str(&return_text(&m["return_receipt"]));
+    }
     if !ended(m) {
         let _ = writeln!(
             out,
@@ -92,13 +201,22 @@ pub(super) fn card(m: &Value) -> String {
         );
         if m["project_status"] == "paused" {
             let _ = writeln!(out, "{}", tr("Project paused", "项目已暂停"));
+        } else if m["goal_execution"] == true {
+            let _ = writeln!(
+                out,
+                "{}",
+                tr(
+                    "Meeting covered by the current goal grant",
+                    "当前单目标授权包含本会"
+                )
+            );
         } else if m["automatic"] == false {
             let _ = writeln!(
                 out,
                 "{}",
                 tr(
-                    "Manual queue · enable auto-run to proceed",
-                    "手动队列 · 开启自动执行后继续"
+                    "Manual queue · review execution permissions",
+                    "手动队列 · 请核对执行授权"
                 )
             );
         }
@@ -109,6 +227,14 @@ pub(super) fn card(m: &Value) -> String {
             "{} · {}",
             tr("Waiting for", "等待"),
             str_list(&m["waiting_for"])
+        );
+    }
+    for seat in items(&m["roster"]) {
+        let _ = writeln!(
+            out,
+            "{} · {}",
+            person(m, text(&seat["agent"])),
+            role(text(&seat["role"]))
         );
     }
     if can_decide(m) {
@@ -122,6 +248,9 @@ pub(super) fn card(m: &Value) -> String {
             text(&f["agent"]),
             text(&f["run"])
         );
+        if let Some(why) = f["reason"].as_str() {
+            let _ = writeln!(out, "{why}");
+        }
     }
     for key in ["stopped", "cancelled_for", "redirect"] {
         if let Some(v) = m[key].as_str() {
@@ -175,9 +304,9 @@ pub(super) fn detail(v: &Value) -> String {
     for c in items(&v["cells"]) {
         let _ = writeln!(
             out,
-            "{} #{} · {} {} · {} {}",
-            text(&c["role"]),
-            text(&c["agent"]),
+            "{} {} · {} {} · {} {}",
+            role(text(&c["role"])),
+            person(v, text(&c["agent"])),
             tr("Ready", "报到"),
             c["ready"],
             tr("Opinion", "发言"),
@@ -192,18 +321,61 @@ pub(super) fn detail(v: &Value) -> String {
                 "\n草稿 · 需核对原文\n",
             ));
         }
-        let _ = writeln!(out, "{}", text(&d["summary"]));
+        let _ = writeln!(out, "{} [{}]", text(&d["summary"]), d["event"]);
+        if let Some(reason) = d["fallback"].as_str() {
+            let _ = writeln!(
+                out,
+                "{} · {reason}",
+                tr("Verify fallback", "请核对后备汇总")
+            );
+        }
         for fact in items(&d["facts"]) {
             let _ = writeln!(
                 out,
-                "#{} · {} · {} [{}]",
-                text(&fact["agent"]),
+                "{} · {} · {} · {} [{}]",
+                tr("Fact", "事实"),
+                person(v, text(&fact["agent"])),
                 text(&fact["fact"]),
                 text(&fact["basis"]),
                 fact["source"]
             );
         }
-        let _ = writeln!(out, "{}", text(&d["followup"]["question"]));
+        for (key, label) in [
+            ("alternatives", tr("Disagreement", "分歧")),
+            ("consensus", tr("Consensus", "共识")),
+        ] {
+            for item in items(&d[key]) {
+                let _ = writeln!(
+                    out,
+                    "{label} · {} {}",
+                    text(&item["position"]),
+                    item["sources"]
+                );
+            }
+        }
+        for a in items(&d["assumptions"]) {
+            let _ = writeln!(
+                out,
+                "{} #{} · {}",
+                tr("Assumption", "假设"),
+                a["source"],
+                text(&a["assumption"])
+            );
+        }
+        for item in items(&d["unresolved"]) {
+            let _ = writeln!(
+                out,
+                "{} #{} · {} · {} · {}",
+                tr("Unverified", "待核实"),
+                item["source"],
+                text(&item["question"]),
+                tr("Acceptance impact", "验收影响"),
+                text(&item["impact"])
+            );
+        }
+        if let Some(follow) = d["followup"]["question"].as_str() {
+            let _ = writeln!(out, "{} · {follow}", tr("Follow up", "追问"));
+        }
     }
     let _ = writeln!(out, "\n{}\n{v:#}", tr("Source record", "原始记录"));
     out
@@ -213,11 +385,16 @@ pub(super) fn events(rows: &[Value]) -> String {
     for r in rows {
         let _ = writeln!(
             out,
-            "#{} · {} {} · {} · {}\n{}\n",
+            "#{} · {} {} · {} · {} · {}\n{}\n",
             r["seq"],
             tr("Round", "轮次"),
             r["round"],
-            text(&r["actor"]),
+            if let Some(name) = r["display_name"].as_str() {
+                format!("{name} #{}", text(&r["actor"]))
+            } else {
+                text(&r["actor"]).to_owned()
+            },
+            role(text(&r["role"])),
             text(&r["kind"]),
             r["body"]
         );
@@ -274,12 +451,15 @@ pub(super) fn proposal(p: &Value) -> String {
 }
 
 impl App {
-    pub(in crate::console::conversation) fn meeting_rows(&self) -> Vec<Row> {
+    pub(in crate::console) fn meeting_rows(&self) -> Vec<Row> {
         let book = &self.room.meetings;
         book.cards
             .iter()
             .map(|m| {
                 let mut ops = vec![Inspect, Events];
+                if self.conference.is_none() {
+                    ops.insert(0, Center);
+                }
                 if m["redirect"].is_string() {
                     ops.insert(0, Locate);
                 }
@@ -339,6 +519,16 @@ impl App {
 
     pub(in crate::console::conversation) fn meeting_order_rows(&self) -> Vec<Row> {
         let mut rows = self.legacy_rows(Tab::Tasks);
+        for row in &mut rows {
+            if let Some(v) = items(&self.data["progress"]["cards"])
+                .iter()
+                .find(|v| v["id"] == row.id)
+            {
+                let status = crate::console::conversation::cards::progress(v);
+                row.detail = format!("{status}\n\n{}", row.detail);
+                row.subtitle = status.lines().next().unwrap_or_default().into();
+            }
+        }
         if self.room.meetings.read {
             for row in &mut rows {
                 let Some(o) = items(&self.data["board"]["orders"])
@@ -347,6 +537,15 @@ impl App {
                 else {
                     continue;
                 };
+                if self
+                    .room
+                    .meetings
+                    .cards
+                    .iter()
+                    .any(|m| m["goal"] == o["id"] || items(&m["affected"]).contains(&o["id"]))
+                {
+                    row.ops.push(Op::Talk(Action::Meeting(Goal)));
+                }
                 if self.room.meetings.manage
                     && o["parent"].is_null()
                     && !matches!(text(&o["state"]), "ACCEPTED" | "CANCELLED" | "SUBMITTED")
@@ -378,6 +577,7 @@ pub(in crate::console::conversation) fn message(m: &Value) -> Row {
     let event = match text(&b["event"]) {
         "invitation" => tr("Meeting invitation", "会议邀请"),
         "decision" => tr("Decision receipt", "决定回执"),
+        "closed" => tr("Meeting receipt", "会议回执"),
         "user" => tr("User contribution", "用户发言"),
         "deferred" => tr("Deferred", "暂缓决定"),
         "unresolved" => tr("Unresolved", "仍待解决"),
@@ -397,8 +597,62 @@ pub(in crate::console::conversation) fn message(m: &Value) -> Row {
     shared(
         &format!("{event} · {}", short(body)),
         &format!("{} #{}", text(&m["project"]), m["message_id"]),
-        format!("{body}\n\n{b:#}"),
+        if data["return_receipt"].is_object() {
+            format!(
+                "{}\n{}",
+                tr(
+                    "At archive · reopen for current status",
+                    "归档时状态 · 进入会议查看最新进度"
+                ),
+                return_text(&data["return_receipt"])
+            )
+        } else {
+            format!("{body}\n\n{b:#}")
+        },
         format!("message:{}", m["message_id"]),
         vec![Action::Meeting(Locate), Action::Inspect],
     )
+}
+
+#[test]
+fn meeting_summary_and_timeline_keep_author_role_evidence_and_open_issues_visible() {
+    let line = events(&[json!({"seq":33,"round":2,"actor":"22","role":"member",
+        "display_name":"雨","kind":"opinion","body":{"opinion":"B"}})]);
+    for text in ["雨 #22", "#33", tr("Member", "成员")] {
+        assert!(line.contains(text), "{line}");
+    }
+    let v = json!({"draft":{"facts":[{"source":33,"fact":"retry","agent":"22","basis":"log"}],
+        "assumptions":[{"source":33,"assumption":"claim"}],"unresolved":[{"source":33,"question":"which","impact":"deadline"}],
+        "alternatives":[{"position":"choice","sources":[33]}],"needs_verification":true,"fallback":"missing_host"}});
+    let summary = detail(&v);
+    let body = summary
+        .split(tr("Source record", "原始记录"))
+        .next()
+        .unwrap();
+    for label in ["retry", "choice", "deadline", "claim", "missing_host"] {
+        assert!(body.contains(label), "{body}");
+    }
+}
+
+#[test]
+fn archived_status_retains_the_source_and_separates_release_from_eligibility() {
+    let mut r = json!({"goal":"WO-main","phase":"CLOSED","minutes":3,"source":19,"decided_by":"0",
+        "conditions":"only after tests","conclusion":"use UTC","affected":2,
+        "targets":[{"id":"WO-main","phase":"queued","claimable":false,"released":true,
+        "blockers":["manual","dependency:WO-b"]}]});
+    let status = return_text(&r);
+    for piece in [
+        "#19",
+        "@0",
+        "only after tests",
+        "dependency:WO-b",
+        "WO-main",
+        tr("Manual hold", "人工暂停"),
+    ] {
+        assert!(status.contains(piece), "{status}");
+    }
+    assert!(!status.contains(tr("Eligible to start", "可领取")));
+    r["targets"][0]["blockers"] = json!([]);
+    r["targets"][0]["claimable"] = json!(true);
+    assert!(return_line(&json!({"return_receipt":r})).contains(tr("Eligible to start", "可领取")));
 }

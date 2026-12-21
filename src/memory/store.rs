@@ -12,6 +12,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+pub(super) mod batches;
 pub mod embeddings;
 pub mod episodes;
 
@@ -568,6 +569,33 @@ fn tokenize_for_similarity(text: &str) -> HashSet<String> {
         tokens.insert(pair.iter().collect());
     }
     tokens
+}
+
+/// Validate the whole provider response before journaling it or consuming any source.
+pub(super) fn validate_memory_fields(
+    title: &str,
+    content: &str,
+    importance: f64,
+    tags: &[String],
+) -> MemoryResult<Vec<String>> {
+    let title = title.trim();
+    let content = content.trim();
+    if content.is_empty() || content.len() > MAX_MEMORY_CONTENT_BYTES {
+        return Err(MemoryError::Invalid(format!(
+            "content must be 1..={MAX_MEMORY_CONTENT_BYTES} bytes"
+        )));
+    }
+    if title.len() > MAX_TITLE_BYTES {
+        return Err(MemoryError::Invalid(format!(
+            "title must be <= {MAX_TITLE_BYTES} bytes"
+        )));
+    }
+    if !importance.is_finite() || !(0.0..=1.0).contains(&importance) {
+        return Err(MemoryError::Invalid(
+            "importance must be between 0.0 and 1.0".into(),
+        ));
+    }
+    sanitize_tags(tags)
 }
 
 pub fn sanitize_tags(tags: &[String]) -> MemoryResult<Vec<String>> {
@@ -1349,22 +1377,7 @@ impl AgentMemoryStore {
     pub fn add_memory(&mut self, input: NewMemory) -> MemoryResult<MemoryItem> {
         let title = input.title.trim();
         let content = input.content.trim();
-        if content.is_empty() || content.len() > MAX_MEMORY_CONTENT_BYTES {
-            return Err(MemoryError::Invalid(format!(
-                "content must be 1..={MAX_MEMORY_CONTENT_BYTES} bytes"
-            )));
-        }
-        if title.len() > MAX_TITLE_BYTES {
-            return Err(MemoryError::Invalid(format!(
-                "title must be <= {MAX_TITLE_BYTES} bytes"
-            )));
-        }
-        if !input.importance.is_finite() || !(0.0..=1.0).contains(&input.importance) {
-            return Err(MemoryError::Invalid(
-                "importance must be between 0.0 and 1.0".into(),
-            ));
-        }
-        let tags = sanitize_tags(&input.tags)?;
+        let tags = validate_memory_fields(title, content, input.importance, &input.tags)?;
         let tags_json = serde_json::to_string(&tags).unwrap_or_else(|_| "[]".into());
         let meta = if input.metadata.is_object() {
             input.metadata

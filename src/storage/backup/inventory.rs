@@ -311,6 +311,16 @@ pub(in crate::storage) fn collect(report: &Report, roots: &Roots) -> Result<Fact
                     "role_preferences",
                     "role_receipts",
                     "role_observations",
+                    "intake_drafts",
+                    "intake_receipts",
+                    "person_profiles",
+                    "person_signatures",
+                    "person_receipts",
+                    "staffing_delegations",
+                    "staffing_decisions",
+                    "goal_grants",
+                    "staffing_needs",
+                    "staffing_steps",
                     "meeting_policy",
                     "requirement_meetings",
                     "meeting_runs",
@@ -328,7 +338,16 @@ pub(in crate::storage) fn collect(report: &Report, roots: &Roots) -> Result<Fact
                 ],
             ),
             Kind::Knowledge => (&roots.memory, &["kb_documents", "kb_chunks"]),
-            Kind::Memory => (&roots.memory, &["memories", "skills", "tasks"]),
+            Kind::Memory => (
+                &roots.memory,
+                &[
+                    "memories",
+                    "skills",
+                    "tasks",
+                    "llm_batches",
+                    "llm_batch_retries",
+                ],
+            ),
         };
         let key = database
             .path

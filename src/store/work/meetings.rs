@@ -6,6 +6,7 @@ use rusqlite::Transaction;
 mod archive;
 mod execution;
 mod questions;
+mod receipt;
 mod roster;
 pub(super) use execution::{active, candidate, claim, deadline, expire, finish, recover, stage};
 pub(super) use roster::{manager_changed, reconcile};
@@ -112,6 +113,8 @@ struct Cell {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Meeting {
+    #[serde(default)]
+    display_names: BTreeMap<String, String>,
     id: String,
     instance: String,
     project: String,
@@ -235,7 +238,7 @@ impl Meeting {
             .collect::<Vec<_>>();
         json!({"meeting_id":self.id,"goal":self.goal,"instance":self.instance,"project":self.project,
             "topic":self.topic,"round":self.round,"revision":self.revision,"phase":self.phase,
-            "leader":self.leader,"manager":self.manager,"participants":self.cells.len(),
+            "leader":self.leader,"manager":self.manager,"participants":self.cells.len(),"display_names":self.display_names,
             "ready":self.cells.iter().filter(|c|c.ready.is_some()).count(),
             "opinions":self.cells.iter().filter(|c|c.opinion.is_some()).count(),"waiting_for":pending,
             "failures":self.cells.iter().filter_map(|c|c.failed.as_ref().map(|run|json!({"agent":c.agent,"run":run}))).collect::<Vec<_>>(),

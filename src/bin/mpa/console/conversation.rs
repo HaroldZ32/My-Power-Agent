@@ -2,10 +2,12 @@
 //! classic console. Keep the snapshot unchanged for the lifetime of a dialog.
 use super::*;
 use agent_channel::admin_client::ProjectEventStream;
+pub(super) mod cards;
 mod delivery;
 mod meetings;
-pub(super) use meetings::{Meet, MeetingForm};
+pub(super) use meetings::{Conference, Meet, MeetingForm};
 mod rows;
+pub(super) use rows::timestamp as time_label;
 mod targets;
 pub(super) use targets::{Choice, TargetForm};
 #[cfg(test)]
@@ -15,12 +17,13 @@ mod tests;
 pub(super) struct Room {
     pub(super) status: Value,
     devices: Vec<Value>,
-    messages: Vec<Value>,
+    pub(super) messages: Vec<Value>,
     matters: Vec<Value>,
     cursor: u64,
     pub(super) stream: Option<ProjectEventStream>,
-    sections: Vec<(Section, usize)>,
+    pub(super) sections: Vec<(Section, usize)>,
     retry: Option<(Value, String)>,
+    action_card: Option<Value>,
     delivery: delivery::Permissions,
     meetings: meetings::Meetings,
     review: Option<delivery::Review>,
@@ -29,6 +32,7 @@ pub(super) struct Room {
 
 impl Room {
     pub(super) fn forget_review(&mut self) {
+        self.action_card = None;
         self.review = None;
         self.meetings.proposal = None;
         self.targets = None;
@@ -85,6 +89,7 @@ pub(super) enum Action {
     All,
     Jump(Section),
     Write,
+    Private,
     Chat,
     ModelChat,
     Follow,
@@ -130,6 +135,7 @@ impl Action {
             Jump(Section::Team) => tr("Team", "团队"),
             Jump(Section::Help) => tr("Get started", "入门与示例"),
             Write => tr("Delegate or check progress", "交办或查询进度"),
+            Private => tr("Local private note", "本机私聊"),
             Chat => tr("Leave a message", "只记录消息"),
             ModelChat => tr("Ask the configured model", "请配置的模型回答"),
             Follow => tr("Quote and reply", "引用并回复"),
@@ -172,6 +178,7 @@ impl Action {
                 "e.g. status app, or assign a goal in Chinese",
                 "例如「进度怎么样？」或「交办 补齐登录测试」",
             ),
+            Private => tr("Save only in local history", "只记入本机记录"),
             Chat | Follow => tr("Shared message · no model call", "共享消息，不调用模型"),
             ModelChat | AskFollow => tr(
                 "Your question · model charges may apply",
@@ -207,7 +214,10 @@ impl Action {
             Meeting(m)=>m.warning(),
             Pair(Access::MeetingFull|Access::MeetingDecide)=>tr("Use only on your own device. This token can make project decisions as user 0 for 24 hours.","仅限本人设备。持令牌者可在 24 小时内代表用户 0 决定本项目的会议问题。"),
             Pair(Access::MeetingRead|Access::MeetingSpeak)=>tr("Share original meeting discussions and minutes for 24 hours?","允许设备在 24 小时内查看本项目的完整讨论和纪要？"),
-            Write=>tr("Only the current request can change tasks. Auto-run may incur costs.","只按本次原话办理。项目已开启自动执行时可能产生费用。"),
+            Write=>tr("Review the project, scope and cost before sharing.","请核对项目、范围与费用后再共享。"),
+            Private=>tr("Save only on this machine? No model call or shared message.","仅保存到本机？不调用模型，不对外共享。"),
+            Chat|Follow=>tr("Share your words with project readers? No model call.","向本项目读者共享原话？不调用模型。"),
+            Track =>tr("Shared with this project. No model call.", "本项目共享，不调用模型。"),
             ModelChat|AskFollow=>tr("Send shared context and your question to the model? Charges may apply.","把共享上下文和问题发送给模型？可能产生费用。"),
             Decide(true)=>tr("Approve the reviewed operation? Charges may apply.","同意这项操作？可能产生费用。"),
             Decide(false)=>tr("Decline this operation? This decision is final.","拒绝这项操作？决定后无法反向操作。"),
@@ -283,6 +293,15 @@ impl App {
         op.label().to_owned()
     }
 
+    pub(super) fn meeting_center_available(&self) -> bool {
+        self.room.meetings.read
+            && !self
+                .room
+                .sections
+                .iter()
+                .any(|(s, _)| *s == Section::Meetings)
+    }
+
     pub(super) fn browse(&mut self) {
         let groups = self
             .room
@@ -297,6 +316,7 @@ impl App {
 
     pub(super) fn jump(&mut self, group: Section) {
         if let Some((_, i)) = self.room.sections.iter().find(|(g, _)| *g == group) {
+            self.composer.browsing = true;
             self.selected = *i;
             self.scroll = 0;
         }
@@ -349,6 +369,15 @@ impl App {
             }
             req
         };
+        if project.is_some() && has("secretary.cards.v1") {
+            data["cards_supported"] = json!(true);
+            let current = client.conversation(request("progress")).await?;
+            if current["version"] == data["board"]["version"]
+                && current["instance"] == data["board"]["instance"]
+            {
+                data["progress"] = current;
+            }
+        }
         let mut reset = !reuse;
         loop {
             let mut query = request("messages");
@@ -399,7 +428,22 @@ impl App {
         } else {
             None
         };
-        let meetings = meetings::Meetings::load(client, &caps).await?;
+        if self.conference.is_some() && !reuse {
+            return Err(tr(
+                "Project changed. Leave the room.",
+                "项目已更新，请退出会议室。",
+            )
+            .into());
+        }
+        let meetings = meetings::Meetings::load(
+            client,
+            &caps,
+            self.conference
+                .as_ref()
+                .map(|c| c.filter.as_str())
+                .unwrap_or_default(),
+        )
+        .await?;
         let preserve = self
             .rows
             .get(self.selected)
@@ -410,7 +454,9 @@ impl App {
             std::mem::take(&mut self.room.messages)
         };
         messages.extend(continuation);
-        let retry = if same { self.room.retry.take() } else { None };
+        let retry = if reuse { self.room.retry.take() } else { None };
+        let scroll = self.scroll;
+        self.scope_changed(&name, text(&caps["instance"]));
         self.room = Room {
             status,
             delivery: delivery::Permissions::from_caps(&caps),
@@ -423,6 +469,7 @@ impl App {
             cursor,
             stream,
             retry,
+            action_card: None,
             sections: Vec::new(),
         };
         self.projects = projects;
@@ -431,7 +478,7 @@ impl App {
         self.tools = detected();
         self.selected = 0;
         self.reset();
-        if same {
+        if reuse {
             if let Some((id, ops)) = preserve {
                 if let Some(i) = self.rows.iter().position(|r| {
                     r.id == id
@@ -441,6 +488,7 @@ impl App {
                             || (self.tab == Tab::Settings && !id.is_empty()))
                 }) {
                     self.selected = i;
+                    self.scroll = scroll;
                 }
             }
         }
@@ -504,8 +552,12 @@ impl App {
             Action::Host(role, _) | Action::Model(role) | Action::DefaultModel(role) => {
                 format!("{}\n{}  {value}", role_name(role), action.label())
             }
-            Action::Write => format!("{}\n{value}", self.project),
-            Action::ModelChat => format!("{}\n{value}", self.project),
+            Action::Write if self.room.action_card.is_some() => {
+                cards::detail(self.room.action_card.as_ref().unwrap())
+            }
+            Action::Write | Action::Chat | Action::Private | Action::Track | Action::ModelChat => {
+                format!("{}\n{value}", self.project)
+            }
             _ => format!("{}\n{body}\n{value}", row.map_or("", |r| &r.subtitle)),
         };
         if action.hosted() {
@@ -526,6 +578,7 @@ impl App {
             ReviewDelivery(_) => return self.delivery_preview(),
             DecideDelivery(approve) => return self.delivery_decision(approve),
             Write => json!({"action":"send","text":value}),
+            Private => json!({"action":"private","text":value}),
             Chat | ModelChat => json!({"action":"chat","text":value,"use_host":action.hosted()}),
             Follow | AskFollow => {
                 let message = selected
@@ -636,6 +689,7 @@ impl App {
         client: &AdminClient,
         action: Action,
         value: String,
+        terminal: &mut ConsoleTerminal,
     ) -> Result<()> {
         use Action::*;
         let mut notice = format!("✓  {}", action.label());
@@ -652,13 +706,52 @@ impl App {
                 self.update_service(client, action, &value).await?;
             }
             _ => {
-                let request = self.make_request(action, &value)?;
+                let mut request = self.make_request(action, &value)?;
+                if action == Write && self.data["cards_supported"] == true {
+                    let card = self
+                        .room
+                        .action_card
+                        .as_ref()
+                        .ok_or("missing_action_review")?;
+                    if card["text"] != value
+                        || card["request_id"] != request["request_id"]
+                        || card["instance"] != request["expected_instance"]
+                        || card["policy_version"] != request["expected_policy_version"]
+                    {
+                        return Err("action_review_changed".into());
+                    }
+                    request["review_id"] = card["review_id"].clone();
+                }
                 let response = if action.hosted() {
-                    model_reply(client, request).await?
+                    self.notice = tr("Generating…  Esc interrupt", "正在生成…  Esc 中断").into();
+                    let cursor = if request["project"].as_str() == Some(&self.project) {
+                        self.room.cursor
+                    } else {
+                        0
+                    };
+                    model_reply(client, request, cursor, |chunk| {
+                        if self.composer.live.len().saturating_add(chunk.len()) <= 32768 {
+                            self.composer.live.push_str(chunk);
+                        }
+                        terminal.draw(|f| self.draw(f)).map_err(|e| e.to_string())?;
+                        Ok(())
+                    })
+                    .await?
                 } else {
-                    client.conversation(request).await?
+                    match client.conversation(request.clone()).await {
+                        Ok(v) => v,
+                        Err(e)
+                            if action == Write
+                                && self.room.action_card.is_some()
+                                && e.contains("action_review_changed") =>
+                        {
+                            return self.changed_review(client, request).await;
+                        }
+                        Err(e) => return Err(e),
+                    }
                 };
                 self.room.retry = None;
+                self.composer.draft.sent(action, &value);
                 if let Some(token) = response["token"].as_str() {
                     secret = Some(format!(
                         "{} · {value}\n{}\n\n{token}",
@@ -681,25 +774,117 @@ impl App {
         self.load_room(client, self.project.clone(), false).await?;
         self.notice = notice;
         if self.tab == Tab::Conversation {
-            self.selected = 1.min(self.rows.len().saturating_sub(1));
+            self.selected = 0;
             self.scroll = 0;
         }
         Ok(())
     }
 }
 
-async fn model_reply(client: &AdminClient, req: Value) -> Result<Value> {
+// A failed receipt lookup is safe to retry. Never resend the paid turn.
+// The lookup runs alongside the keyboard and the SSE reader, so it cannot
+// prevent interrupting generation or accidentally display a peer's text.
+async fn lookup_turn<F, Fut>(mut read: F) -> Option<String>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<Value>>,
+{
+    for delay in [0, 100, 200, 400, 800] {
+        tokio::time::sleep(Duration::from_millis(delay)).await;
+        if let Ok(Ok(record)) = tokio::time::timeout(Duration::from_secs(1), read()).await {
+            if let Some(id) = record["operation_id"].as_str().filter(|id| !id.is_empty()) {
+                return Some(id.to_owned());
+            }
+        }
+    }
+    None
+}
+
+#[derive(Default)]
+struct PendingDeltas {
+    entries: std::collections::BTreeMap<String, String>,
+    bytes: usize,
+}
+
+impl PendingDeltas {
+    fn push(&mut self, id: &str, chunk: &str) {
+        let cost = chunk.len().saturating_add(id.len());
+        if !chunk.is_empty() && self.bytes.saturating_add(cost) <= 64 * 1024 {
+            self.entries
+                .entry(id.to_owned())
+                .or_default()
+                .push_str(chunk);
+            self.bytes += cost;
+        }
+    }
+
+    fn take(&mut self, id: &str) -> String {
+        let value = self.entries.remove(id).unwrap_or_default();
+        *self = Self::default();
+        value
+    }
+}
+
+async fn model_reply(
+    client: &AdminClient,
+    req: Value,
+    cursor: u64,
+    mut display: impl FnMut(&str) -> Result<()>,
+) -> Result<Value> {
+    // Meeting streams can omit transient conversation deltas. Use a separate
+    // subscription and bind to the operation of this particular user turn.
+    let mut stream = tokio::time::timeout(
+        Duration::from_secs(2),
+        client.subscribe_conversation(req["project"].as_str(), cursor),
+    )
+    .await
+    .ok()
+    .and_then(std::result::Result::ok);
+    let mut operation = None;
+    let mut pending = PendingDeltas::default();
+    let mut finished = false;
     let mut interrupt =
         json!({"action":"interrupt","request_id":req["request_id"],"project":req["project"]});
     if req["expected_instance"].is_string() {
         interrupt["expected_instance"] = req["expected_instance"].clone();
     }
+    let mut receipt = interrupt.clone();
+    receipt["action"] = json!("receipt");
     let turn = client.conversation(req);
-    tokio::pin!(turn);
+    let lookup = lookup_turn(|| client.conversation(receipt.clone()));
+    tokio::pin!(turn, lookup);
+    let mut input = tokio::time::interval(Duration::from_millis(80));
     loop {
         tokio::select! {
             result=&mut turn=>return result,
-            _=tokio::time::sleep(Duration::from_millis(80))=>{
+            resolved=&mut lookup, if !finished && pending.bytes>0=>{
+                finished = true;
+                operation = resolved;
+                if let Some(id) = operation.as_deref() {
+                    let initial = pending.take(id);
+                    if !initial.is_empty() {display(&initial)?;}
+                } else {
+                    // The persisted answer can still arrive on the original request.
+                    stream = None;
+                }
+            }
+            next = async {
+                match stream.as_mut() {
+                    Some(s) => s.next_event().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                let Ok(Some(e)) = next else { stream = None; continue; };
+                if e.kind != "delta" { continue; }
+                let Some(id) = e.payload["operation_id"].as_str() else {continue;};
+                let chunk = text(&e.payload["text"]);
+                if !finished {
+                    pending.push(id,chunk);
+                } else if operation.as_deref()==Some(id) {
+                    display(chunk)?;
+                }
+            }
+            _=input.tick()=>{
                 if event::poll(Duration::ZERO).map_err(|e|e.to_string())? {
                     if let Event::Key(k)=event::read().map_err(|e|e.to_string())?{
                         if k.kind!=KeyEventKind::Release && (k.code==KeyCode::Esc ||

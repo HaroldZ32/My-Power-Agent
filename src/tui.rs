@@ -2,7 +2,8 @@ use crate::admin::ADMIN_TOKEN_FILE;
 use crate::admin_client::{AdminClient, HealthInfo};
 use crate::memory::config::{
     provider_presets, ConfigUpdateRequest, ConsolidationConfigUpdate, EmbeddingConfigUpdate,
-    LlmConfigUpdate, MaskedMemoryConfig, ProviderPreset, RerankConfigUpdate, StorageConfigUpdate,
+    LlmConfigUpdate, LlmProtocol, MaskedMemoryConfig, OutputPolicy, ProviderPreset,
+    RerankConfigUpdate, StorageConfigUpdate,
 };
 use crate::memory::llm::ConnectivityTestResult;
 use crate::memory::service::{ConfigTestRequest, SchedulerStatus, SearchRequest};
@@ -26,6 +27,7 @@ use std::io;
 use std::path::PathBuf;
 use std::time::Duration;
 
+pub mod model_picker;
 mod probes;
 use probes::{Picker, Probes, Target};
 
@@ -150,6 +152,9 @@ enum ConfigField {
     StorageDataDir,
     LlmEnabled,
     LlmProvider,
+    LlmProtocol,
+    LlmOutputPolicy,
+    LlmSendTemperature,
     LlmBaseUrl,
     LlmApiKey,
     LlmModel,
@@ -188,10 +193,13 @@ enum ConfigField {
 }
 
 impl ConfigField {
-    const ALL: [ConfigField; 38] = [
+    const ALL: [ConfigField; 41] = [
         ConfigField::StorageDataDir,
         ConfigField::LlmEnabled,
         ConfigField::LlmProvider,
+        ConfigField::LlmProtocol,
+        ConfigField::LlmOutputPolicy,
+        ConfigField::LlmSendTemperature,
         ConfigField::LlmBaseUrl,
         ConfigField::LlmApiKey,
         ConfigField::LlmModel,
@@ -234,6 +242,9 @@ impl ConfigField {
             Self::StorageDataDir => "Memory Data Dir",
             Self::LlmEnabled => "LLM Enabled",
             Self::LlmProvider => "LLM Provider Preset",
+            Self::LlmProtocol => "LLM Protocol",
+            Self::LlmOutputPolicy => "LLM Output Field",
+            Self::LlmSendTemperature => "Send Temperature",
             Self::LlmBaseUrl => "LLM Base URL",
             Self::LlmApiKey => "LLM API Key",
             Self::LlmModel => "LLM Model",
@@ -282,6 +293,9 @@ struct ConfigForm {
     storage_data_dir: String,
     storage_resolved_dir: String,
 
+    llm_protocol: LlmProtocol,
+    llm_output_policy: OutputPolicy,
+    llm_send_temperature: bool,
     llm_enabled: bool,
     llm_provider: String,
     llm_base_url: String,
@@ -292,6 +306,8 @@ struct ConfigForm {
     llm_model: String,
     llm_temperature: String,
     llm_max_tokens: String,
+    llm_limits: crate::memory::config::TokenLimits,
+    llm_budget: crate::memory::config::TokenBudget,
     llm_timeout_ms: String,
     llm_extra_input: String,
     llm_extra_set: bool,
@@ -342,6 +358,9 @@ impl ConfigForm {
             storage_data_dir: cfg.storage.data_dir.clone(),
             storage_resolved_dir: cfg.storage.resolved_data_dir.clone(),
 
+            llm_protocol: cfg.llm.protocol,
+            llm_output_policy: cfg.llm.output_policy,
+            llm_send_temperature: cfg.llm.send_temperature,
             llm_enabled: cfg.llm.enabled,
             llm_provider: cfg.llm.provider.clone(),
             llm_base_url: cfg.llm.base_url.clone(),
@@ -352,6 +371,8 @@ impl ConfigForm {
             llm_model: cfg.llm.model.clone(),
             llm_temperature: cfg.llm.temperature.to_string(),
             llm_max_tokens: cfg.llm.max_tokens.to_string(),
+            llm_limits: cfg.llm.limits.clone(),
+            llm_budget: cfg.llm.budget.clone(),
             llm_timeout_ms: cfg.llm.timeout_ms.to_string(),
             llm_extra_input: String::new(),
             llm_extra_set: cfg.llm.extra_body_set,
@@ -433,6 +454,13 @@ impl ConfigForm {
                     "[ ] Disabled".into()
                 }
             }
+            ConfigField::LlmProtocol => format!(
+                "{:?} · {}",
+                self.llm_protocol,
+                self.llm_protocol.operation().endpoint(&self.llm_base_url)
+            ),
+            ConfigField::LlmOutputPolicy => self.llm_output_policy.field().into(),
+            ConfigField::LlmSendTemperature => self.llm_send_temperature.to_string(),
             ConfigField::LlmProvider => self.llm_provider.clone(),
             ConfigField::LlmBaseUrl => self.llm_base_url.clone(),
             ConfigField::LlmApiKey => {
@@ -451,6 +479,9 @@ impl ConfigForm {
             }
             ConfigField::LlmModel => self.llm_model.clone(),
             ConfigField::LlmTemperature => self.llm_temperature.clone(),
+            ConfigField::LlmMaxTokens if self.capabilities.iter().any(|c| c == "llm_budget_v1") => {
+                self.budget_label()
+            }
             ConfigField::LlmMaxTokens => self.llm_max_tokens.clone(),
             ConfigField::LlmExtraBody => match self.llm_extra_input.trim() {
                 "{}" => "(clear on save)".into(),
@@ -593,7 +624,10 @@ impl ConfigForm {
             ConfigField::RrfK => self.rrf_k.clone(),
             ConfigField::LlmProvider => self.llm_provider.clone(),
             ConfigField::EmbProvider => self.emb_provider.clone(),
-            ConfigField::LlmEnabled
+            ConfigField::LlmProtocol
+            | ConfigField::LlmOutputPolicy
+            | ConfigField::LlmSendTemperature
+            | ConfigField::LlmEnabled
             | ConfigField::EmbEnabled
             | ConfigField::WorkEmbedding
             | ConfigField::RankEnabled
@@ -604,7 +638,31 @@ impl ConfigForm {
         }
     }
 
+    fn budget_label(&self) -> String {
+        let limits = &self.llm_limits;
+        let mode = if self.llm_budget.automatic {
+            "auto"
+        } else {
+            "fixed"
+        };
+        let value = |v: Option<u32>| v.map_or_else(|| "?".to_string(), |n| n.to_string());
+        let source = match limits.source {
+            Some(crate::memory::config::tokens::LimitSource::ModelList) => "catalog",
+            Some(crate::memory::config::tokens::LimitSource::Manual) => "manual",
+            None => "unknown",
+        };
+        format!(
+            "{} {mode} · B auto {} · {source} · in {} / window {} / out {}",
+            self.llm_max_tokens,
+            limits.suggested(),
+            value(limits.max_input_tokens),
+            value(limits.context_window),
+            value(limits.max_output_tokens)
+        )
+    }
+
     fn reset_llm_options(&mut self) {
+        self.llm_limits = Default::default();
         self.llm_extra_input = if self.llm_extra_set {
             "{}".into()
         } else {
@@ -632,12 +690,16 @@ impl ConfigForm {
                 }
             }
             ConfigField::LlmApiKey => {
+                self.llm_limits = Default::default();
                 self.llm_api_key_input = val;
                 self.llm_clear_key = false;
             }
             ConfigField::LlmModel => self.llm_model = val,
             ConfigField::LlmTemperature => self.llm_temperature = val,
-            ConfigField::LlmMaxTokens => self.llm_max_tokens = val,
+            ConfigField::LlmMaxTokens => {
+                self.llm_budget.automatic = false;
+                self.llm_max_tokens = val;
+            }
             ConfigField::LlmTimeoutMs => self.llm_timeout_ms = val,
             ConfigField::LlmExtraBody => self.llm_extra_input = val,
             ConfigField::EmbProvider => self.emb_provider = val,
@@ -683,7 +745,10 @@ impl ConfigForm {
             ConfigField::MaxL1Batch => self.max_l1_batch = val,
             ConfigField::RecencyDecayDays => self.recency_decay_days = val,
             ConfigField::RrfK => self.rrf_k = val,
-            ConfigField::LlmEnabled
+            ConfigField::LlmProtocol
+            | ConfigField::LlmOutputPolicy
+            | ConfigField::LlmSendTemperature
+            | ConfigField::LlmEnabled
             | ConfigField::EmbEnabled
             | ConfigField::WorkEmbedding
             | ConfigField::RankEnabled
@@ -692,6 +757,14 @@ impl ConfigForm {
             | ConfigField::AutoRecall
             | ConfigField::SchedulerEnabled => {}
         }
+        self.dirty = true;
+    }
+
+    fn select_protocol(&mut self, protocol: LlmProtocol) {
+        self.llm_protocol = protocol;
+        self.llm_output_policy = OutputPolicy::recommended(protocol);
+        self.llm_send_temperature = false;
+        self.reset_llm_options();
         self.dirty = true;
     }
 
@@ -705,11 +778,20 @@ impl ConfigForm {
             .position(|p| p.id == self.llm_provider)
             .map_or(0, |i| (i + 1) % self.presets.len());
         self.reset_llm_options();
+        if self.capabilities.iter().any(|c| c == "llm_protocols_v1") {
+            let protocol = match self.presets[next_idx].id.as_str() {
+                "openai" => LlmProtocol::Responses,
+                "anthropic" => LlmProtocol::AnthropicMessages,
+                _ => LlmProtocol::ChatCompletions,
+            };
+            self.select_protocol(protocol);
+            if protocol == LlmProtocol::ChatCompletions {
+                self.llm_output_policy = OutputPolicy::MaxTokens;
+            }
+        }
         let preset = &self.presets[next_idx];
         self.llm_provider = preset.id.clone();
-        if !preset.default_llm_model.is_empty() {
-            self.llm_model = preset.default_llm_model.clone();
-        }
+        self.llm_model = preset.default_llm_model.clone();
         self.set_value(ConfigField::LlmBaseUrl, preset.base_url.clone());
     }
 
@@ -722,7 +804,11 @@ impl ConfigForm {
             .iter()
             .position(|p| p.id == self.emb_provider)
             .map_or(0, |i| (i + 1) % self.presets.len());
-        let preset = &self.presets[next_idx];
+        let preset = &self.presets[if self.presets[next_idx].id == "anthropic" {
+            (next_idx + 1) % self.presets.len()
+        } else {
+            next_idx
+        }];
         self.emb_provider = preset.id.clone();
         if !preset.default_embedding_model.is_empty() {
             self.emb_model = preset.default_embedding_model.clone();
@@ -852,6 +938,7 @@ struct App {
     config_idx: usize,
     probes: Probes,
     picker: Option<Picker>,
+    zh: bool,
 
     agents: Vec<AgentStats>,
     agent_idx: usize,
@@ -894,6 +981,7 @@ impl App {
             config_idx: 0,
             probes:Default::default(),
             picker:None,
+            zh:false,
             agents,
             agent_idx: 0,
             mem_focus_right: false,
@@ -1114,7 +1202,7 @@ impl App {
             return;
         }
         if self.picker.is_some() {
-            self.picker_key(key.code);
+            self.picker_key(key);
             return;
         }
         if self.modal.is_some() {
@@ -1246,6 +1334,7 @@ impl App {
                 }
                 ConfigField::LlmApiKey => {
                     self.config_form.llm_api_key_input.clear();
+                    self.config_form.llm_limits = Default::default();
                     self.config_form.llm_clear_key = true;
                     self.config_form.dirty = true;
                     self.set_status("Marked LLM API key to be cleared on save.", false);
@@ -1258,6 +1347,9 @@ impl App {
                 }
                 _ => {}
             },
+            KeyCode::Enter if field.is_model() && self.supports("model_discovery") => {
+                self.open_picker(field.target().unwrap());
+            }
             KeyCode::Enter | KeyCode::Char('e' | ' ') => match field {
                 ConfigField::EmbRevision if self.config_form.emb_revision.is_none() => {
                     self.set_status(
@@ -1297,6 +1389,45 @@ impl App {
                     self.config_form.scheduler_enabled = !self.config_form.scheduler_enabled;
                     self.config_form.dirty = true;
                 }
+                ConfigField::LlmProtocol
+                | ConfigField::LlmOutputPolicy
+                | ConfigField::LlmSendTemperature
+                    if !self.supports("llm_protocols_v1") =>
+                {
+                    self.set_status("Upgrade the daemon before changing the LLM protocol.", true);
+                }
+                ConfigField::LlmProtocol => {
+                    self.config_form
+                        .select_protocol(match self.config_form.llm_protocol {
+                            LlmProtocol::ChatCompletions => LlmProtocol::Responses,
+                            LlmProtocol::Responses => LlmProtocol::AnthropicMessages,
+                            LlmProtocol::AnthropicMessages => LlmProtocol::ChatCompletions,
+                        });
+                    self.draft_changed(field);
+                    self.set_status(
+                        "Extra parameters reset. Check the endpoint, model and output budget.",
+                        false,
+                    );
+                }
+                ConfigField::LlmOutputPolicy => {
+                    if self.config_form.llm_protocol == LlmProtocol::ChatCompletions {
+                        self.config_form.llm_output_policy =
+                            if self.config_form.llm_output_policy == OutputPolicy::MaxTokens {
+                                OutputPolicy::MaxCompletionTokens
+                            } else {
+                                OutputPolicy::MaxTokens
+                            };
+                        self.config_form.dirty = true;
+                        self.draft_changed(field);
+                    } else {
+                        self.set_status("This protocol has one output field.", false);
+                    }
+                }
+                ConfigField::LlmSendTemperature => {
+                    self.config_form.llm_send_temperature = !self.config_form.llm_send_temperature;
+                    self.config_form.dirty = true;
+                    self.draft_changed(field);
+                }
                 ConfigField::LlmProvider => self.config_form.cycle_llm_preset(),
                 ConfigField::EmbProvider => self.config_form.cycle_emb_preset(),
                 _ if key.code == KeyCode::Char(' ') => {}
@@ -1309,7 +1440,21 @@ impl App {
                 }
             },
             KeyCode::Char('s') => self.save_config().await,
-            KeyCode::Char('t' | 'T' | 'a' | '/' | 'd') | KeyCode::Esc => {
+            KeyCode::Char('B')
+                if self.supports("llm_budget_v1") && field.target() == Some(Target::Llm) =>
+            {
+                let suggested = self.config_form.llm_limits.suggested();
+                if suggested < 64 {
+                    self.set_status("This model cannot provide 64 output tokens.", true);
+                } else {
+                    self.config_form.llm_max_tokens = suggested.to_string();
+                    self.config_form.llm_budget.automatic = true;
+                    self.config_form.dirty = true;
+                    self.draft_changed(ConfigField::LlmMaxTokens);
+                    self.set_status(self.config_form.budget_label(), false);
+                }
+            }
+            KeyCode::Char('t' | 'T' | 'a' | '/' | 'd' | 'Q') | KeyCode::Esc => {
                 self.probe_key(key.code, field)
             }
             _ => {}
@@ -1826,7 +1971,7 @@ impl App {
         if let Some(modal) = &self.modal {
             self.draw_modal(frame, modal);
         } else if let Some(picker) = &self.picker {
-            picker.draw(&self.probes, frame);
+            picker.draw(self, frame);
         }
     }
 
@@ -1841,6 +1986,9 @@ impl App {
             .iter()
             .map(|&field| {
                 let value = self.config_form.display_value(field);
+                if field.is_model() {
+                    return self.model_line(field, value, chunks[0].width);
+                }
                 let line = Line::from(vec![
                     Span::styled(
                         format!("{:<24}", field.label()),
@@ -1859,9 +2007,23 @@ impl App {
             ""
         };
         let list = List::new(items)
-            .block(Block::default().borders(Borders::ALL).title(format!(
-                " Model Config{dirty_tag} · Enter Edit | p Preset | s Save | x Clear key "
-            )))
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .title(format!(
+                        " {}{dirty_tag} · Enter · p · s · x ",
+                        if self.zh {
+                            "模型设置"
+                        } else {
+                            "Model Config"
+                        }
+                    ))
+                    .title_bottom(if self.zh {
+                        " Enter 选模型  e 手填  s 保存 "
+                    } else {
+                        " Enter Pick   e Edit   s Save "
+                    }),
+            )
             .highlight_style(
                 Style::default()
                     .bg(Color::DarkGray)
@@ -2422,7 +2584,11 @@ impl App {
     }
 
     fn draw_modal(&self, frame: &mut Frame<'_>, modal: &InputModal) {
-        let popup = centered_rect(70, 40, frame.area());
+        let popup = if frame.area().width < 60 || frame.area().height < 18 {
+            frame.area()
+        } else {
+            centered_rect(70, 40, frame.area())
+        };
         frame.render_widget(Clear, popup);
         let (title, lines) = match modal {
             InputModal::EditConfigField {
@@ -2439,6 +2605,8 @@ impl App {
                     "JSON object · {} clears · no credentials · Enter Confirm | Esc Cancel"
                 } else if field.is_secret() {
                     "Enter Confirm | Esc Cancel | Ctrl+V Show/Hide Secret"
+                } else if self.zh {
+                    "回车确认 | Esc 取消"
                 } else {
                     "Enter Confirm | Esc Cancel"
                 };
@@ -2588,11 +2756,30 @@ pub async fn run_tui(opts: TuiOptions) -> Result<(), Box<dyn std::error::Error>>
 }
 
 pub async fn run_connected_tui(client: AdminClient) -> Result<(), Box<dyn std::error::Error>> {
+    let zh = ["MPA_LANG", "LC_ALL", "LC_MESSAGES", "LANG"]
+        .into_iter()
+        .filter_map(|name| std::env::var(name).ok())
+        .find(|value| !value.trim().is_empty())
+        .is_some_and(|locale| {
+            locale
+                .trim()
+                .split(['_', '-', '.', '@'])
+                .next()
+                .is_some_and(|language| language.eq_ignore_ascii_case("zh"))
+        });
+    run_connected_tui_in(client, zh).await
+}
+
+pub async fn run_connected_tui_in(
+    client: AdminClient,
+    zh: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
     let mut app = App::init(client).await.map_err(io::Error::other)?;
+    app.zh = zh;
 
     enable_raw_mode()?;
     let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen)?;
+    execute!(stdout, EnterAlternateScreen, event::EnableBracketedPaste)?;
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
 
@@ -2611,8 +2798,37 @@ pub async fn run_connected_tui(client: AdminClient) -> Result<(), Box<dyn std::e
             })
             .await
             .map_err(io::Error::other)??;
-            if let Some(Event::Key(key)) = input {
-                app.handle_key(key).await;
+            match input {
+                Some(Event::Key(key)) => app.handle_key(key).await,
+                Some(Event::Paste(contents)) => {
+                    if let Some(picker) = &mut app.picker {
+                        picker.paste(&contents);
+                    } else if let Some(modal) = &mut app.modal {
+                        let buffer = match modal {
+                            InputModal::EditConfigField { buffer, .. }
+                            | InputModal::SearchQuery { buffer } => buffer,
+                            InputModal::AddMemory {
+                                step,
+                                title,
+                                content,
+                                tags,
+                                ..
+                            }
+                            | InputModal::AddKb {
+                                step,
+                                title,
+                                content,
+                                tags,
+                            } => match *step {
+                                0 => title,
+                                1 => content,
+                                _ => tags,
+                            },
+                        };
+                        buffer.extend(contents.chars().filter(|c| !c.is_control()));
+                    }
+                }
+                _ => {}
             }
         }
         Ok(())
@@ -2620,7 +2836,11 @@ pub async fn run_connected_tui(client: AdminClient) -> Result<(), Box<dyn std::e
     .await;
 
     let _ = disable_raw_mode();
-    let _ = execute!(terminal.backend_mut(), LeaveAlternateScreen);
+    let _ = execute!(
+        terminal.backend_mut(),
+        event::DisableBracketedPaste,
+        LeaveAlternateScreen
+    );
     let _ = terminal.show_cursor();
 
     run_result?;

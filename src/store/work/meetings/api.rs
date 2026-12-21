@@ -39,12 +39,37 @@ fn number(r: &Value, key: &str) -> Result<Option<i64>> {
 
 fn list(db: &Connection, uid: &str, r: &Value, b: &Board, p: &ProjectRecord) -> Result<Value> {
     let filter = |key| r.get(key).map(|_| field(r, key)).transpose();
-    let mut st=db.prepare("SELECT m.rowid,m.body FROM requirement_meetings m WHERE uid=?1 AND rowid>?2
+    let search = r
+        .get("search")
+        .map(|_| label(r, "search", 256))
+        .transpose()?;
+    // Filter before pagination. Search only the readable, instance-scoped
+    // projection and minute values. Never treat user text as a LIKE pattern.
+    let mut st=db.prepare("SELECT m.rowid,m.body,
+        CASE WHEN ?9 IS NOT NULL THEN (
+            SELECT h.revision FROM meeting_minutes h
+            WHERE h.uid=m.uid AND h.meeting=m.id
+                AND EXISTS(SELECT 1 FROM json_tree(h.body) j
+                    WHERE j.type='text' AND instr(lower(j.value),lower(?9)))
+            ORDER BY h.revision DESC LIMIT 1
+        ) END AS hit FROM requirement_meetings m WHERE m.uid=?1 AND m.rowid>?2
         AND (?3 IS NULL OR goal=?3) AND (?4 IS NULL OR created_ms>=?4)
         AND (?5 IS NULL OR created_ms<=?5) AND (?6 IS NULL OR id=?6)
         AND (?7 IS NULL OR json_extract(body,'$.question.question_id')=?7)
         AND (?8 IS NULL OR EXISTS(SELECT 1 FROM meeting_events e WHERE e.uid=?1 AND e.meeting=m.id AND
-            json_extract(e.body,'$.message_id')=?8)) ORDER BY rowid LIMIT 16")?;
+            json_extract(e.body,'$.message_id')=?8))
+        AND (?9 IS NULL OR instr(lower(m.id),lower(?9)) OR instr(lower(m.goal),lower(?9))
+            OR instr(lower(json_extract(m.body,'$.topic')),lower(?9))
+            OR EXISTS (SELECT 1 FROM json_each(m.body,'$.targets') t
+                WHERE instr(lower(json_extract(t.value,'$.requirement.outcome')),lower(?9)))
+            OR EXISTS (SELECT 1 FROM json_tree(m.body,'$.question') q
+                WHERE q.type='text' AND instr(lower(q.value),lower(?9)))
+            OR EXISTS (SELECT 1 FROM json_each(m.body,'$.cells') c
+                WHERE instr(json_extract(c.value,'$.agent'),?9))
+            OR EXISTS (SELECT 1 FROM json_each(m.body,'$.display_names') n
+                WHERE instr(lower(n.value),lower(?9)))
+            OR hit IS NOT NULL)
+        ORDER BY m.rowid LIMIT 16")?;
     let mut items = vec![];
     let mut after = number(r, "after")?.unwrap_or_default();
     let mut rows = st.query(params![
@@ -55,29 +80,66 @@ fn list(db: &Connection, uid: &str, r: &Value, b: &Board, p: &ProjectRecord) -> 
         number(r, "to_ms")?,
         filter("meeting_id")?,
         filter("question_id")?,
-        number(r, "message_id")?
+        number(r, "message_id")?,
+        search
     ])?;
+    let mut status = None;
+    let gate = grants::Gate::load(db, &p.name, b)?;
     while let Some(row) = rows.next()? {
         after = row.get(0)?;
-        items.push(decode::<Meeting>(row.get(1)?)?.status_card(b, p));
+        let meeting = decode::<Meeting>(row.get(1)?)?;
+        let mut card = meeting.status_card(b, p, &gate);
+        if meeting.terminal() {
+            let activity = match &status {
+                Some(v) => v,
+                None => status.insert(receipt::Status::load(db, &p.name, b)?),
+            };
+            card["return_receipt"] = meeting.receipt(db, b, p, activity, true)?;
+        }
+        if let Some(rev) = row.get::<_, Option<i64>>(2)? {
+            card["matched_minutes"] = json!(rev);
+        }
+        items.push(card);
     }
     Ok(json!({"items":items,"after":after,"instance":uid}))
 }
 
 impl Meeting {
-    fn status_card(&self, b: &Board, p: &ProjectRecord) -> Value {
+    fn status_card(&self, b: &Board, p: &ProjectRecord, gate: &grants::Gate) -> Value {
         let mut row = self.card();
+        row["affected"] = json!(self.targets.keys().collect::<Vec<_>>());
+        row["goal_outcome"] = self
+            .targets
+            .get(&self.goal)
+            .map(|v| v["requirement"]["outcome"].clone())
+            .unwrap_or_default();
+        row["roster"] = self
+            .cells
+            .iter()
+            .map(|c| json!({"agent":c.agent,"role":c.role}))
+            .collect();
         row["automatic"] = json!(b.automatic);
+        row["goal_execution"] =
+            json!(!b.automatic && gate.meeting(b, &self.goal, self.targets.keys()));
         row["project_status"] = json!(p.status);
         row
     }
     fn detail(&self, db: &Connection, b: &Board, p: &ProjectRecord) -> Result<Value> {
-        let mut row = self.status_card(b, p);
+        let mut row = self.status_card(b, p, &grants::Gate::load(db, &p.name, b)?);
         row["cells"] = json!(self.cells);
         row["targets"] = json!(self.targets);
+        row["return_receipt"] = self.return_receipt(db, b, p)?;
         row["draft"] = json!(self.draft);
         row["review"] = json!(self.review);
         row["initiator"] = json!(self.initiator);
+        for failure in row["failures"].as_array_mut().into_iter().flatten() {
+            if let Some(run) = failure["run"].as_str() {
+                let reason:Option<String>=db.query_row(
+                    "SELECT json_extract(receipt,'$.reason') FROM meeting_runs WHERE uid=? AND meeting=? AND run=?",
+                    params![self.instance,self.id,run], |row|row.get(0)).optional()?.flatten();
+                failure["reason"] = json!(reason);
+            }
+        }
         if !self.terminal() {
             let mut missing = json!({});
             for cell in &self.cells {
@@ -109,7 +171,7 @@ impl Meeting {
             AND (?5 IS NULL OR json_extract(body,'$.message_id')=?5) ORDER BY seq LIMIT 32",
         )?;
         let after = number(r, "after")?.unwrap_or_default();
-        let items = st
+        let mut items = st
             .query_map(
                 params![
                     self.instance,
@@ -121,6 +183,27 @@ impl Meeting {
                 source_row,
             )?
             .collect::<rusqlite::Result<Vec<_>>>()?;
+        for item in &mut items {
+            if let Some(actor) = item["actor"].as_str() {
+                let role = self
+                    .cells
+                    .iter()
+                    .find(|c| c.agent == actor)
+                    .map(|c| c.role.as_str())
+                    .unwrap_or(match actor {
+                        "0" => "user",
+                        "secretary" => "secretary",
+                        _ => "system",
+                    });
+                item["role"] = json!(role);
+            }
+            if let Some(display) = item["actor"]
+                .as_str()
+                .and_then(|id| self.display_names.get(id))
+            {
+                item["display_name"] = json!(display);
+            }
+        }
         let cursor = items
             .last()
             .and_then(|v| v["seq"].as_i64())

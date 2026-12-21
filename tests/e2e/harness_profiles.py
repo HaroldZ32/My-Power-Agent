@@ -19,7 +19,7 @@ from urllib.parse import urlsplit, parse_qs
 
 
 REPO = Path(__file__).resolve().parents[2]
-BINS = (Path(os.getenv("CARGO_TARGET_DIR", REPO / "target")) / "release").resolve()
+BINS = Path(os.getenv("MPA_E2E_BIN_DIR", Path(os.getenv("CARGO_TARGET_DIR", REPO / "target")) / "release")).resolve()
 MODELS = dict(codex="gpt-5.4", pi="fixture/bench", dsh="deepseek-official/deepseek-flash",
               agy="gemini-3.1-pro-low")
 DONE = json.dumps({"action": "submit", "evidence": "scoped local call verified"})
@@ -241,6 +241,7 @@ def login(path, api):
     if api.kind == "codex":
         put("auth.json", dict(OPENAI_API_KEY=api.secret))
         put("config.toml", f'''model_provider = "fixture"
+model = "{MODELS['codex']}"
 [model_providers.fixture]
 name = "Fixture"
 base_url = "{api.base}/v1"
@@ -361,6 +362,7 @@ def exercise(kind, root, endpoints, legacy=False, roles=False, meeting=False):
             time.sleep(0.2)
         row = work(i, action="run.history", run=order["delivery_run"])["items"][0]
         assert row["claim"]["requested_model"] == MODELS[kind]
+        assert row["session"]["model"] == MODELS[kind]
         assert row["mcp_protocol"] and api.checked == (n + 1 if count is None else count), (kind, i, n, api.checked)
         assert all(s.secret not in str(view) + str(row) for s in endpoints)
         if not legacy:
@@ -368,11 +370,43 @@ def exercise(kind, root, endpoints, legacy=False, roles=False, meeting=False):
         print(kind, "project", i, "run", n, "reported", row["session"]["model"],
               "protocol", row["mcp_protocol"], "whoami", api.owner, flush=True)
 
+    def discover(scene):
+        before = [s.calls for s in endpoints]
+        selected = None
+        for i, api in enumerate(endpoints):
+            ref = None if legacy else refs[i]
+            request = dict(action="discover", harness=kind, source_ref=ref,
+                           role="leader", scene=scene)
+            raw = call("mpa", "models", json.dumps(request))
+            assert all(s.secret.encode() not in raw for s in endpoints)
+            assert str(root).encode() not in raw
+            listing = json.loads(raw)
+            assert listing["scope"] in ("complete", "partial", "current_only"), listing
+            assert listing["source_ref"] == ref and listing["host_version"], listing
+            assert listing["verified_ms"] is None
+            rows = listing["models"]
+            assert rows and all(r["source_ref"] == ref and r["harness"] == kind for r in rows)
+            assert len({r["selection"] for r in rows}) == len(rows)
+            # Select explicitly from the isolated list. Newer CLI releases
+            # may remove a historical fixture ID from their built-in catalog.
+            chosen = next((r for r in rows if r["selection"] == MODELS[kind]), None)
+            if chosen is None:
+                chosen = next((r for r in rows if r["current"]), rows[0])
+            assert selected in (None, chosen["selection"])
+            selected = chosen["selection"]
+            print(kind, scene, listing["scope"], len(rows), "selected", selected, flush=True)
+            if ref:
+                replay = json.loads(call("mpa", "models", json.dumps(request)))
+                assert replay == listing
+        assert before == [s.calls for s in endpoints], "discovery sent inference"
+        MODELS[kind] = selected
+
     if meeting:
         if legacy or roles:
             raise ValueError("use --meeting separately")
         env["MPA_WORK_CONCURRENCY"] = "1"
         with daemon():
+            discover("meeting")
             exercise_meeting(kind, endpoints, refs, call, project, source, work, write, board)
         return
 
@@ -390,10 +424,12 @@ def exercise(kind, root, endpoints, legacy=False, roles=False, meeting=False):
         for key in ["OPENAI_API_KEY", "GOOGLE_API_KEY", "DEEPSEEK_API_KEY", "GEMINI_API_KEY"]:
             env.pop(key, None)
         with daemon():
+            discover("resident")
             exercise_roles(kind, endpoints, refs, call, project, source, env)
         return
 
     with daemon():
+        discover("snapshot")
         for i, api in enumerate(endpoints):
             spec = dict(project=f"test{i}", location=str(source))
             digest = project("snapshots", action="preview_import", **spec)["digest"]
@@ -441,6 +477,10 @@ def exercise(kind, root, endpoints, legacy=False, roles=False, meeting=False):
             write(0, action="automatic", on=False)
             revision = root / "state" / "model-sources" / refs[0]["source_id"] / "1"
             revision.rename(revision.with_name("offline"))
+            offline = dict(action="discover", harness=kind, scene="snapshot", role="leader", source_ref=refs[0])
+            missing = json.loads(call("mpa", "models", json.dumps(offline)))
+            assert missing["scope"] == "unavailable" and missing["reason"] == "model_source_unavailable"
+            assert missing["models"] == []
             assert board(0)["runtime_errors"][endpoints[0].owner] == "model_source_unavailable"
             assert all(s.secret not in call("mpa", "models").decode() for s in endpoints)
     for db in (root / "state").glob("mailbox.sqlite3*"):
@@ -622,6 +662,6 @@ if __name__ == "__main__":
     parser.add_argument("--roles", action="store_true", help="resident restart, secretary and Manager")
     args = parser.parse_args()
     with contextlib.ExitStack() as stack:
-        directory = stack.enter_context(tempfile.TemporaryDirectory(dir=BINS.parent))
+        directory = stack.enter_context(tempfile.TemporaryDirectory(dir=os.getenv("MPA_E2E_TMPDIR", BINS.parent)))
         servers = [stack.enter_context(endpoint(args.kind, i)) for i in range(1 if args.legacy else 2)]
         exercise(args.kind, Path(directory).resolve(), servers, args.legacy, args.roles, args.meeting)

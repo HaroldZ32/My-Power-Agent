@@ -1,5 +1,6 @@
 pub mod agy;
 pub mod codex;
+pub(crate) mod discovery;
 pub mod dsh;
 pub mod environment;
 pub mod exec;

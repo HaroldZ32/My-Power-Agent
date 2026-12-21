@@ -540,6 +540,7 @@ async fn serve(
         auth_map.insert(id, sha256_bytes(&token));
     }
     for (id, digest) in store.load_agent_auth()? {
+        agent_channel::control_plane::finish_credential(directory, &id, &digest)?;
         auth_map.entry(id).or_insert(digest);
     }
     let roster_ids: BTreeSet<String> = auth_map.keys().cloned().collect();

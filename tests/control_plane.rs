@@ -1090,7 +1090,15 @@ async fn hire_and_fire_memos_hooks_local_and_llm_modes() {
     // 5. Mock LLM on_agent_fire path
     let app = Router::new().route(
         "/v1/chat/completions",
-        post(|| async move {
+        post(|Json(body): Json<Value>| async move {
+            let payload = body["messages"][1]["content"]
+                .as_str()
+                .unwrap()
+                .split_once('\n')
+                .unwrap()
+                .1;
+            let rows: Vec<Value> = serde_json::from_str(payload).unwrap();
+            let source_ids = rows.iter().map(|r| &r["id"]).collect::<Vec<_>>();
             Json(json!({
                 "choices": [{
                     "message": {
@@ -1107,7 +1115,7 @@ async fn hire_and_fire_memos_hooks_local_and_llm_modes() {
                                 "content": "Verified with mock LLM",
                                 "tags": ["llm"],
                                 "importance": 0.9,
-                                "source_ids": [1]
+                                "source_ids": source_ids
                             }]
                         }).to_string()
                     }
@@ -4890,3 +4898,108 @@ mod snapshots;
 
 #[path = "control_plane/snapshot_import.rs"]
 mod snapshot_import;
+
+#[tokio::test]
+async fn local_names_are_unambiguous_replayable_and_bound_to_the_agent_incarnation() {
+    let ws = TempWorkspace::new("display");
+    let daemon = HttpDaemonProcess::spawn_serve(&ws.state_dir(), &ws.memory_dir(), &ws.data_dir());
+    let http = AdminClient::connect_http(&daemon.http_url, Some(daemon.token.clone())).unwrap();
+    let local = AdminClient::connect_unix(ws.state_dir().join(ADMIN_SOCK_FILE));
+    assert!(http
+        .people(json!({"action":"list"}))
+        .await
+        .unwrap_err()
+        .contains("people_local_only"));
+    let list = local.people(json!({"action":"list"})).await.unwrap();
+    assert_eq!(list["people"][0]["role"], "secretary");
+    assert!(http
+        .people(json!({"action":"availability"}))
+        .await
+        .unwrap_err()
+        .contains("people_local_only"));
+    assert!(list["capabilities"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("people.availability.v1")));
+    let first = local
+        .people(json!({"action":"availability"}))
+        .await
+        .unwrap();
+    assert_eq!(first["people"][0]["reason"], "reserved_secretary");
+    assert_eq!(first["candidates"], json!([]));
+    let cli = std::process::Command::new(MPA_AGENT_BIN)
+        .arg("--state-dir")
+        .arg(ws.state_dir())
+        .args(["--no-auto-launch", "--json", "availability"])
+        .output()
+        .unwrap();
+    assert!(
+        cli.status.success(),
+        "{}",
+        String::from_utf8_lossy(&cli.stderr)
+    );
+    let content: Value = serde_json::from_slice(&cli.stdout).unwrap();
+    assert_eq!(content["observation"], first["observation"]);
+    assert_eq!(content["people"], first["people"]);
+    for (id, label) in [("10", "Testan Carter"), ("11", "Testan Brook")] {
+        let agent = local
+            .spawn_orchestrator_agent(id, label)
+            .await
+            .unwrap()
+            .agent;
+        assert_eq!(agent.display_name, label);
+    }
+    let ambiguous = local
+        .people(json!({"action":"resolve","query":"TESTAN"}))
+        .await
+        .unwrap();
+    assert_eq!(ambiguous["ambiguous"], true);
+    assert_eq!(ambiguous["people"].as_array().unwrap().len(), 2);
+    let exact = local
+        .people(json!({"action":"resolve","query":"testan   carter"}))
+        .await
+        .unwrap();
+    assert_eq!(exact["people"][0]["id"], "10");
+    assert!(local
+        .people(json!({"action":"preview_rename","id":"10","display_name":"x\ny"}))
+        .await
+        .is_err());
+    let mut apply = local
+        .people(json!({"action":"preview_rename","id":"10","display_name":"Sophia Reed"}))
+        .await
+        .unwrap()["apply"]
+        .take();
+    apply["request_id"] = "rename-once".into();
+    let reply = local.people(apply.clone()).await.unwrap();
+    assert_eq!(reply["person"]["revision"], 2);
+    assert_eq!(reply, local.people(apply.clone()).await.unwrap());
+    let mut stale = apply.clone();
+    stale["display_name"] = "Another".into();
+    assert!(local
+        .people(stale.clone())
+        .await
+        .unwrap_err()
+        .contains("request_id_conflict"));
+    stale["request_id"] = "stale".into();
+    assert!(local
+        .people(stale.clone())
+        .await
+        .unwrap_err()
+        .contains("stale_person_revision"));
+    let agents = local.list_orchestrator_agents().await.unwrap();
+    assert_eq!(agents[0].name, "Testan Carter");
+    assert_eq!(agents[0].display_name, "Sophia Reed");
+    local.kill_orchestrator_agent("10", "10").await.unwrap();
+    let other = local
+        .spawn_orchestrator_agent("10", "Testan Carter")
+        .await
+        .unwrap();
+    assert_ne!(other.agent.identity, agents[0].identity);
+    for request in [stale, apply] {
+        assert!(local
+            .people(request)
+            .await
+            .unwrap_err()
+            .contains("stale_person_identity"));
+    }
+}

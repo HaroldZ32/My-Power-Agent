@@ -1,0 +1,45 @@
+"""Isolated terminal with a fresh tmux server under the fixture home."""
+import contextlib
+import subprocess
+import time
+
+from roadmap_lab import BINS
+
+
+class Terminal:
+    def __init__(self, lab):
+        self.lab = lab
+        self.args = ["tmux", "-S", str(lab.home / "terminal.sock"), "-f", "/dev/null"]
+
+    def run(self, *args, data=None, check=True):
+        return subprocess.run([*self.args, *args], cwd=self.lab.home, env=self.lab.env,
+                              capture_output=True, text=True, timeout=6, check=check, input=data).stdout
+
+    @contextlib.contextmanager
+    def open(self, lang="en", width=86, height=24, legacy=False, args=(), ready=None, bins=BINS):
+        self.run("new-session", "-d", "-x", str(width), "-y", str(height),
+                 str(bins / "mpa"), "--lang", lang, *(["--legacy"] if legacy else []), *args)
+        try:
+            self.wait(ready or ("Workspace" if legacy else ("对话" if lang == "zh" else "Conversation")))
+            yield self
+        finally:
+            self.run("kill-server", check=False)
+
+    def keys(self, *keys):
+        self.run("send-keys", *keys)
+
+    def type(self, text):
+        self.run("send-keys", "-l", "--", text)
+
+    def paste(self, text):
+        self.run("load-buffer", "-", data=text)
+        self.run("paste-buffer", "-p", "-d")
+
+    def wait(self, label, timeout=12):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            view = self.run("capture-pane", "-p")
+            if label in view:
+                return view
+            time.sleep(.05)
+        raise AssertionError((label, view[-1400:]))

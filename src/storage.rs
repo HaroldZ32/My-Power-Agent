@@ -253,6 +253,7 @@ impl Report {
                 "director_entries",
                 "SELECT count(*) FROM director_entries WHERE status='pending'",
             ),
+            ("person_profiles", "person_profiles", "SELECT count(*) FROM person_profiles"),
             (
                 "unfinished_runs",
                 "work_runs",
@@ -285,6 +286,15 @@ impl Report {
             ("role_preferences","role_preferences","SELECT count(*) FROM role_preferences"),
             ("meeting_policy","meeting_policy","SELECT count(*) FROM meeting_policy"),
             ("requirement_meetings","requirement_meetings","SELECT count(*) FROM requirement_meetings"),
+            ("person_signatures", "person_signatures", "SELECT count(*) FROM person_signatures"),
+            ("staffing_delegations","staffing_delegations","SELECT count(*) FROM staffing_delegations"),
+            ("staffing_decisions","staffing_decisions","SELECT count(*) FROM staffing_decisions"),
+            ("goal_grants","goal_grants","SELECT count(*) FROM goal_grants"),
+            ("staffing_needs","staffing_needs","SELECT count(*) FROM staffing_needs"),
+            ("staffing_steps", "staffing_steps", "SELECT count(*) FROM staffing_steps"),
+            ("intake_drafts","intake_drafts","SELECT count(*) FROM intake_drafts"),
+            ("intake_receipts","intake_receipts","SELECT count(*) FROM intake_receipts"),
+            ("person_receipts", "person_receipts", "SELECT count(*) FROM person_receipts"),
             ("meeting_runs","meeting_runs","SELECT count(*) FROM meeting_runs"),
             ("meeting_events","meeting_events","SELECT count(*) FROM meeting_events"),
             ("meeting_receipts","meeting_receipts","SELECT count(*) FROM meeting_receipts"),
@@ -341,6 +351,16 @@ impl Report {
                 0
             };
             counts.insert(key, count);
+        }
+        // Count the same logical identities on both sides of the upgrade.
+        // Every state database also owns one reserved secretary identity.
+        if !counts.contains_key("person_profiles") {
+            let agents = if has_table(db, "agents")? {
+                db.query_row("SELECT count(*) FROM agents", [], |r| r.get::<_, i64>(0))?
+            } else {
+                0
+            };
+            counts.insert("person_profiles", agents + 1);
         }
         // Writer 14 stored the one external step inline in each local order.
         // Count those operations on both sides of the upgrade.

@@ -342,6 +342,7 @@ fn build_router_inner(
             "/api/v1/agents/{agent_id}/consolidate",
             post(consolidate_agent_memories),
         )
+        .route("/api/v1/agents/{agent_id}/llm-batches",get(batch_status).post(release_batch))
         .route("/api/v1/agents/{agent_id}/tasks", get(list_agent_tasks))
         .route("/api/v1/agents/{agent_id}/episodes", get(list_agent_tasks))
         .route(
@@ -375,6 +376,7 @@ fn build_router_inner(
         )
         .route("/api/v1/search", post(search_all))
         // Control plane: Projects
+        .route("/api/v1/people",post(people_request))
         .route("/api/v1/models",post(models_request))
         .route("/api/v1/director", post(director_request))
         .route("/api/v1/secretary",post(secretary_request))
@@ -899,6 +901,39 @@ async fn get_episode(
     Ok(Json(json!({"ok":true,"page":page})))
 }
 
+#[derive(Deserialize)]
+struct BatchPage {
+    job: Option<String>,
+    offset: Option<usize>,
+}
+
+async fn batch_status(
+    State(state): State<AdminState>,
+    AxumPath(id): AxumPath<String>,
+    Query(q): Query<BatchPage>,
+) -> Result<Json<Value>, ApiError> {
+    Ok(Json(
+        state
+            .memory
+            .batch_status(&id, q.job, q.offset.unwrap_or_default())
+            .await?,
+    ))
+}
+
+async fn release_batch(
+    State(state): State<AdminState>,
+    AxumPath(id): AxumPath<String>,
+    Json(request): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    if state.bearer_token.is_some()
+        || !state.mode.ends_with("unix")
+        || request["action"] != "release_retry"
+    {
+        return Err(ControlError::Invalid("local_batch_confirmation_required".into()).into());
+    }
+    Ok(Json(state.memory.release_batch(&id, request).await?))
+}
+
 async fn list_agent_tasks(
     State(state): State<AdminState>,
     AxumPath(agent_id): AxumPath<String>,
@@ -1359,6 +1394,18 @@ async fn director_request(
     Ok(Json(with_ok(result)))
 }
 
+async fn people_request(
+    State(state): State<AdminState>,
+    Json(request): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    if state.mode != "live-unix" || state.bearer_token.is_some() {
+        return Err(ControlError::Invalid("people_local_only".into()).into());
+    }
+    Ok(Json(with_ok(
+        require_control(&state)?.people(request).await?,
+    )))
+}
+
 async fn models_request(
     State(state): State<AdminState>,
     Json(request): Json<Value>,
@@ -1367,6 +1414,11 @@ async fn models_request(
         return Err(ControlError::Invalid("model_settings_local_only".into()).into());
     }
     let control = require_control(&state)?;
+    if request["action"] == "discover" {
+        return Ok(Json(with_ok(
+            crate::orchestrator::discovery::discover(control, request).await?,
+        )));
+    }
     let enumerate = request["action"] == "list";
     let mut result = control
         .work(crate::store::WorkCommand::Models { request })
@@ -1405,6 +1457,13 @@ async fn work_request(
         && (state.mode != "live-unix" || state.bearer_token.is_some())
     {
         return Err(ControlError::Invalid("meeting_settings_local_only".into()).into());
+    }
+    if request["action"]
+        .as_str()
+        .is_some_and(|s| s.starts_with("grant."))
+        && (state.mode != "live-unix" || state.bearer_token.is_some())
+    {
+        return Err(ControlError::Invalid("goal_grants_local_only".into()).into());
     }
     if request["action"] == "delivery.plan"
         && (state.mode != "live-unix" || state.bearer_token.is_some())

@@ -201,6 +201,39 @@ fn leader_meets_first_one_slot_three_people_gated_exchange_and_versioned_minutes
     assert_eq!(final_copy["revision"], 2);
     assert_eq!(final_copy["question"]["decision"], decision);
     assert_eq!(final_copy["review"]["sources"][1], decision["source"]);
+    for (query, found) in [
+        ("Five Failed", true),
+        ("跨设备登录", true),
+        ("Lock after five", false),
+        ("Counter is global", true),
+        ("monotonic", true),
+        ("never recorded", false),
+        ("%_not_a_wildcard", false),
+    ] {
+        let result = user(
+            &mut s,
+            "a",
+            json!({"action":"meeting.list","expected_instance":b["instance"],"search":query}),
+        );
+        assert_eq!(
+            !result["items"].as_array().unwrap().is_empty(),
+            found,
+            "{query}"
+        );
+        if found {
+            let row = &result["items"][0];
+            assert_eq!(row["goal_outcome"], "先开会，再处理跨设备登录");
+            assert_eq!(row["roster"].as_array().unwrap().len(), 3);
+            assert!(row.get("draft").is_none());
+            if query == "monotonic" {
+                assert_eq!(row["matched_minutes"], 2);
+            }
+        }
+    }
+    rejected(
+        &mut s,
+        json!({"action":"meeting.list","expected_instance":b["instance"],"search":"x".repeat(257)}),
+    );
     let job = internal(&mut s, W::Next);
     assert_eq!(job["order_id"], spec["goal"]);
     assert!(job["order"]["meeting_first"].is_null());
@@ -465,6 +498,10 @@ fn independent_holds_survive_an_inflight_goal_a_manual_queue_and_multiple_meetin
     );
     let cancelled = op(&mut s, &other, json!({"action":"meeting.cancel"}));
     assert_eq!(cancelled["phase"], "CANCELLED");
+    let pending = get(&mut s, &cancelled)["return_receipt"].clone();
+    assert_eq!(pending["pending"]["reason"], "cancelled_by_user");
+    assert_eq!(pending["targets"][0]["released"], false);
+    assert_eq!(pending["targets"][0]["waiting_on_meeting"], true);
     assert_eq!(
         board(&mut s)["orders"][0]["meeting_waits"],
         json!([other["meeting_id"]])
@@ -970,3 +1007,147 @@ fn single_slot_leader_alternates_between_attendance_and_independent_work() {
 
 #[path = "meeting_crash.rs"]
 mod crash;
+
+#[test]
+fn availability_counts_live_meeting_once_and_includes_other_invitees() {
+    let (_f, mut s, spec) = setup(3);
+    open(&mut s, &spec);
+    let job = step(&mut s, "ready");
+    let list = availability::people(&mut s);
+    let live = availability::person(&list, job["owner"].as_str().unwrap());
+    assert_eq!(live["active"], 1);
+    assert_eq!(live["active_kind"], "meeting");
+    assert_eq!(live["meetings"], 1);
+    assert_eq!(live["availability"], "running");
+    let other = if job["owner"] == "2" { "3" } else { "2" };
+    let invited = availability::person(&list, other);
+    assert_eq!(invited["availability"], "scheduled");
+    assert_eq!(invited["meetings"], 1);
+    assert!(!list.to_string().contains("failed attempts"));
+}
+
+#[test]
+fn availability_describes_service_hosts_without_making_them_engineering_candidates() {
+    let (_f, mut s, _) = setup(3);
+    service(&mut s, "secretary");
+    appoint(&mut s, false);
+    let list = availability::people(&mut s);
+    for role in ["secretary", "manager"] {
+        let row = list["people"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["role"] == role)
+            .unwrap();
+        assert_eq!(row["eligible"], false);
+        assert_eq!(row["model_state"], "unverified");
+        assert_eq!(row["appointments"][0]["runtime"]["model"], "review");
+    }
+}
+
+#[test]
+fn return_receipt_reloads_archive_and_separates_release_eligibility_and_real_progress() {
+    let (f, mut s, spec) = setup(2);
+    let m = open(&mut s, &spec);
+    let pending = get(&mut s, &m);
+    assert_eq!(
+        pending["return_receipt"]["pending"]["question_id"],
+        m["question"]["question_id"]
+    );
+    op(
+        &mut s,
+        &m,
+        json!({"action":"meeting.speak","kind":"comment","text":"transcript-only xyz"}),
+    );
+    let m = get(&mut s, &m);
+    write(&mut s, "a", json!({"action":"hold","id":spec["goal"]}));
+    write(&mut s, "a", json!({"action":"automatic","on":false}));
+    let close = json!({"action":"meeting.takeover","conclusion":"Lock for 15 min","conditions":"Allow reset","basis":"private reasoning xyz"});
+    let request = command(&m, close);
+    let result = user(&mut s, "a", request.clone());
+    assert_eq!(result["phase"], "CLOSED");
+    drop(s);
+    let mut s = f.open();
+    assert_eq!(user(&mut s, "a", request), result);
+    let receipt = get(&mut s, &m)["return_receipt"].clone();
+    assert_eq!(receipt["goal"], spec["goal"]);
+    assert_eq!(receipt["minutes"], result["minutes"]);
+    assert_eq!(receipt["decided_by"], "0");
+    assert_eq!(receipt["conditions"], "Allow reset");
+    assert!(receipt["source"].is_number());
+    assert!(!receipt.to_string().contains("xyz"));
+    assert!(receipt["pending"].is_null());
+    let cards = op(&mut s, &m, json!({"action":"meeting.list"}));
+    assert_eq!(
+        cards["items"][0]["return_receipt"]["source"],
+        receipt["source"]
+    );
+    let target = &receipt["targets"][0];
+    assert_eq!(target["id"], spec["goal"]);
+    assert_eq!(target["released"], true);
+    assert_eq!(target["claimable"], false);
+    assert_eq!(target["phase"], "queued");
+    for blocker in ["manual", "automatic_off"] {
+        assert!(target["blockers"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(blocker)));
+    }
+    let stored:String=f.db().query_row("SELECT body FROM secretary_messages WHERE origin='meeting' AND json_extract(body,'$.event')='closed'",[],|r|r.get(0)).unwrap();
+    assert!(!stored.contains("xyz"));
+    assert_eq!(
+        serde_json::from_str::<Value>(&stored).unwrap()["data"]["return_receipt"]["source"],
+        receipt["source"]
+    );
+    write(&mut s, "a", json!({"action":"release","id":spec["goal"]}));
+    write(&mut s, "a", json!({"action":"automatic","on":true}));
+    let eligible = get(&mut s, &m)["return_receipt"]["targets"][0].clone();
+    assert_eq!(
+        eligible["claimable"],
+        !agent_channel::orchestrator::is_host_mode_off_env()
+    );
+    let job = internal(&mut s, W::Next);
+    assert_eq!(job["order_id"], spec["goal"]);
+    let started = get(&mut s, &m)["return_receipt"]["targets"][0].clone();
+    assert_eq!(started["claimable"], false);
+    assert_eq!(started["phase"], "starting");
+    assert_eq!(
+        board(&mut s)["orders"][0]["decisions"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(board(&mut s)["orders"][0]["decisions"][0]["return_receipt"].is_null());
+}
+
+#[test]
+fn goal_grants_apply_to_only_opted_in_meetings_and_share_the_call_limit() {
+    use super::grants::{allow, latest};
+    let (_f, mut s, mut spec) = setup(2);
+    write(&mut s, "a", json!({"action":"automatic","on":false}));
+    let target = spec["goal"].clone();
+    let other = write(&mut s, "a", goal())["id"].clone();
+    spec["goal"] = other;
+    let unrelated = open(&mut s, &spec);
+    spec["goal"] = target.clone();
+    let related = open(&mut s, &spec);
+    let g = allow(&mut s, &target, 5, "scope", false);
+    assert!(internal(&mut s, W::Next).is_null());
+    assert_eq!(latest(&mut s)["remaining"], 5);
+    user(
+        &mut s,
+        "a",
+        json!({"action":"grant.stop","grant_id":g["grant_id"],"request_id":"more","expected_instance":g["instance"]}),
+    );
+    let g = allow(&mut s, &target, 1, "scope", true);
+    let job = step(&mut s, "ready");
+    assert_eq!(job["grant_id"], g["grant_id"]);
+    assert!(internal(&mut s, W::Next).is_null());
+    complete(&mut s, &job, json!({"action":"ready"}));
+    assert_eq!(latest(&mut s)["state"], "exhausted");
+    assert!(internal(&mut s, W::Next).is_null());
+    assert_eq!(get(&mut s, &unrelated)["calls"], 0);
+    assert_eq!(get(&mut s, &related)["calls"], 1);
+    assert_eq!(board(&mut s)["automatic"], false);
+}

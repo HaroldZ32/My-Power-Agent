@@ -45,7 +45,7 @@ pub(crate) fn snapshot_enabled(source: Option<&super::sources::SourceRef>) -> bo
 
 // This operator setting is deliberately independent of whatever credentials
 // happen to be in the daemon's environment or the user's interactive profile.
-fn gemini_key() -> Result<Option<String>, HostError> {
+pub(super) fn gemini_key() -> Result<Option<String>, HostError> {
     let Some(path) = std::env::var_os(GEMINI_KEY_FILE) else {
         return Ok(None);
     };
@@ -416,7 +416,7 @@ impl AgyHost {
             )
     }
 
-    fn source_agy_app_dir(target_app_dir: &Path) -> Option<PathBuf> {
+    pub(super) fn source_agy_app_dir(target_app_dir: &Path) -> Option<PathBuf> {
         if let Some(custom) = std::env::var_os("MPA_AGY_SOURCE_HOME").filter(|v| !v.is_empty()) {
             let raw = PathBuf::from(custom);
             let nested = raw.join(".gemini").join("antigravity-cli");

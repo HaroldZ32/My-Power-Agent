@@ -2,8 +2,10 @@
 //! message or change the policy. A model may never construct a command.
 mod continuity;
 mod conversation;
+mod drafts;
 pub(crate) mod intent;
 mod service;
+mod staffing;
 use crate::control_plane::{ControlError, ControlPlaneHandle};
 use crate::orchestrator::{git::import::Source, HarnessKind};
 use crate::store::{validate_ai_agent_id, validate_project_name, ImportRequest, WorkCommand};
@@ -282,6 +284,19 @@ impl ControlPlaneHandle {
     pub async fn secretary_request(&self, request: Value) -> Result<Value, ControlError> {
         if request.to_string().len() > 65536 {
             return Err(invalid("request_too_large"));
+        }
+        if request["action"] == "staffing" {
+            if request["step"] == "apply" && request["plan"]["kind"] == "person" {
+                // Finish installing the credential even if the response channel is gone.
+                let handle = self.clone();
+                return tokio::spawn(async move { handle.staffing_request(request).await })
+                    .await
+                    .map_err(|_| ControlError::Internal("staffing_request_interrupted".into()))?;
+            }
+            return self.staffing_request(request).await;
+        }
+        if request["action"] == "intake" {
+            return self.intake_request(request).await;
         }
         let input: Request =
             serde_json::from_value(request).map_err(|_| invalid("invalid_secretary_request"))?;

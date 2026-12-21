@@ -39,6 +39,10 @@ impl Repo {
         })
     }
 
+    pub(crate) fn directory(&self) -> &File {
+        &self.dir
+    }
+
     pub fn path(&self) -> Result<&str> {
         self.path.to_str().ok_or("git_invalid_repository_path")
     }

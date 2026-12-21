@@ -309,6 +309,16 @@ fn fingerprints(db: &Connection, kind: Kind) -> Result<BTreeMap<&'static str, (u
             "role_preferences",
             "role_observations",
             "role_receipts",
+            "intake_drafts",
+            "intake_receipts",
+            "person_profiles",
+            "person_signatures",
+            "person_receipts",
+            "staffing_delegations",
+            "staffing_decisions",
+            "goal_grants",
+            "staffing_needs",
+            "staffing_steps",
             "meeting_policy",
             "requirement_meetings",
             "meeting_events",
@@ -331,7 +341,13 @@ fn fingerprints(db: &Connection, kind: Kind) -> Result<BTreeMap<&'static str, (u
             "delivery_steps",
         ],
         Kind::Knowledge => &["kb_documents", "kb_chunks"],
-        Kind::Memory => &["memories", "skills", "tasks"],
+        Kind::Memory => &[
+            "memories",
+            "skills",
+            "tasks",
+            "llm_batches",
+            "llm_batch_retries",
+        ],
     };
     let mut result = BTreeMap::new();
     for &table in tables {
