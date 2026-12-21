@@ -205,6 +205,8 @@ def question_links(lab):
             tty.wait("Decision fixture 000")
             tty.keys("Enter")
             tty.wait("Text replies grant no Git permissions.")
+            tty.keys("r")
+            assert "Decision fixture 000" in tty.wait("Refreshed")
             tty.keys("Enter")
             tty.type("Fixture answer")
             tty.keys("Enter")
