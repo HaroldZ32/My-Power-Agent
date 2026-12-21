@@ -63,7 +63,8 @@ pub(crate) fn count(s: &str) -> Option<usize> {
     for (i, unit) in s.match_indices(['个', '位', '名', '人']) {
         let digits = s[..i].trim_end();
         let after = s[i + unit.len()..].trim_start();
-        if after.starts_with("负责人") || after.starts_with("leader") {
+        let role = after.strip_prefix("项目").unwrap_or(after).trim_start();
+        if role.starts_with("负责人") || role.starts_with("leader") {
             continue;
         }
         let start = digits
@@ -264,6 +265,33 @@ fn effort_value(raw: &str, s: &str) -> Option<String> {
     effort
 }
 
+fn mentions_member(s: &str) -> bool {
+    any(
+        s,
+        &[
+            "成员",
+            "同事",
+            "队员",
+            "工程师",
+            "agent",
+            "member",
+            "engineer",
+            "teammate",
+        ],
+    )
+}
+
+fn takes_lead(s: &str) -> bool {
+    let Some((before, _)) = s.split_once("负责人") else {
+        return false;
+    };
+    let before = before.trim_end();
+    let action = before.strip_suffix("项目").unwrap_or(before).trim_end();
+    ["当", "做", "担任", "作为"]
+        .iter()
+        .any(|verb| action.ends_with(verb))
+}
+
 // Both the mention picker and the displayed #number identify a member.
 // Keep malformed ASCII suffixes so @12x can never resolve as @12. Chinese
 // text can start immediately after the number without a separating space.
@@ -288,21 +316,8 @@ pub(crate) fn parse(raw: &str, active: bool) -> Turn {
     let lower = raw.to_ascii_lowercase();
     let s = lower.as_str();
     let shortage = any(s, &["缺员申请", "补员申请", "缺员请求", "staffing request"]);
-    let member = any(
-        s,
-        &[
-            "成员",
-            "同事",
-            "队员",
-            "工程师",
-            "agent",
-            "member",
-            "engineer",
-            "teammate",
-        ],
-    );
     let people = shortage
-        || member
+        || mentions_member(s)
         || any(
             s,
             &[
@@ -594,8 +609,20 @@ pub(crate) fn parse(raw: &str, active: bool) -> Turn {
             && !(any(clause, &["还是", "仍是", "仍然是", "仍由", "继续由"])
                 && any(clause, &["原来", "原先", "之前", "现任"]))
     });
-    if n.is_none() && add && !active {
-        n = Some(usize::from(!leader || member));
+    if add && !active {
+        // The resolver adds the leader separately. In “找一位队员当负责人，
+        // 再加两名成员” only the second phrase contributes member seats.
+        n = Some(if leader {
+            let mut others = s
+                .split(['，', ',', '。', '；', ';', '和', '与', '、'])
+                .filter(|part| !takes_lead(part));
+            others
+                .clone()
+                .find_map(count)
+                .unwrap_or_else(|| usize::from(others.any(mentions_member)))
+        } else {
+            n.unwrap_or(1)
+        });
     }
     Turn::Edit(Intent {
         count: n,
@@ -682,6 +709,31 @@ mod tests {
                 ..Intent::default()
             })
         );
+    }
+
+    #[test]
+    fn a_colleague_taking_the_lead_does_not_fill_an_extra_seat() {
+        for (raw, leader, members) in [
+            ("找个同事当负责人", true, 0),
+            ("安排一名工程师担任项目负责人", true, 0),
+            ("找一位队员当负责人，再加两名成员", true, 2),
+            ("安排一位负责人和两名成员", true, 2),
+            ("安排两名成员和一位负责人", true, 2),
+            ("安排一位项目负责人", true, 0),
+            ("安排一位项目负责人和两名成员", true, 2),
+            ("安排两名成员和一位项目负责人", true, 2),
+            ("负责人照旧，再加个同事", false, 1),
+        ] {
+            assert_eq!(
+                parse(raw, false),
+                Turn::Edit(Intent {
+                    count: Some(members),
+                    leader,
+                    ..Intent::default()
+                }),
+                "{raw}"
+            );
+        }
     }
 
     #[test]
