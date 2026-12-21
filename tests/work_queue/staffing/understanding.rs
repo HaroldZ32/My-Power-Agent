@@ -433,7 +433,8 @@ fn numeric_mentions_never_select_a_different_member_with_the_same_display_name()
     assert!(draft.get("review_id").is_none());
     let corrected = staff(&mut s, turn(&q, &draft, "exact", "@2 的模型换 Y，账号照旧")).unwrap();
     assert_eq!(corrected["preview"]["effects"][0]["agent"], "2");
-    assert_eq!(corrected["preview"]["effects"][0]["name"], "9");
+    assert_eq!(corrected["selected"][0]["id"], "2");
+    assert_eq!(corrected["selected"][0]["name"], "9");
     assert_eq!(before, user(&mut s, "demo", json!({"action":"list"})));
     let done = staff(&mut s, confirm(&q, &corrected, "apply")).unwrap();
     assert_eq!(done["status"], "done");

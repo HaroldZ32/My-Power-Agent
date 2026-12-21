@@ -2,11 +2,17 @@
 //! set of available choices always come from this transaction.
 use super::*;
 
-fn matches_name(row: &Value, name: &str) -> bool {
-    row["id"] == name
-        || row["name"]
-            .as_str()
-            .is_some_and(|s| s.eq_ignore_ascii_case(name))
+// The mention menu inserts an Agent ID. A numeric display name neither
+// grants a match for an absent ID nor makes a present ID ambiguous.
+pub(super) fn numeric_mention(raw: &str, name: &str) -> bool {
+    !name.is_empty()
+        && name.bytes().all(|c| c.is_ascii_digit())
+        && raw.split('@').skip(1).any(|tail| {
+            tail.trim_start()
+                .split(|c: char| !c.is_ascii_digit())
+                .next()
+                == Some(name)
+        })
 }
 
 // Spaces can occur inside a name. Only accept a word next to a name if it
@@ -39,14 +45,9 @@ fn whole_name(before: &str, after: &str) -> bool {
     start && end
 }
 
-// Both local parsing and model extraction can preserve a count but lose
-// the names. Check the original list against eligible identities here.
-fn named_members<'a>(
-    raw: &str,
-    pool: &'a [Value],
-    n: usize,
-    interpreted: bool,
-) -> Result<Vec<&'a Value>> {
+// Keep ordinary model and leader clauses out of the name list. Chinese
+// conjunctions need no whitespace and a full-width comma can join names.
+pub(super) fn member_list(raw: &str, n: usize) -> (String, bool) {
     let request = raw
         .trim_end_matches(['.', '。', '!', '！', '?', '？'])
         .to_ascii_lowercase();
@@ -54,14 +55,36 @@ fn named_members<'a>(
     // A single name before a setting is still not a complete pair.
     let partial_list = lower.len() < request.len()
         && lower
-            .rsplit_once([',', ':'])
+            .rsplit_once([',', ':', '，', '：'])
             .is_some_and(|(prefix, _)| proposal::count(prefix) == Some(n));
     let joined = partial_list
-        || lower.contains(['&', '、'])
+        || lower.contains(['&', '、', '和', '或'])
+        || lower.contains("以及")
+        || lower
+            .match_indices('与')
+            .any(|(i, _)| !lower[..i].ends_with('参'))
         || lower.matches([',', ':']).count() > 1
         || lower
+            .split(['，', '：', ',', ':'])
+            .skip_while(|part| proposal::count(part) != Some(n))
+            .nth(2)
+            .is_some()
+        || lower
             .split_whitespace()
-            .any(|word| matches!(word, "and" | "or" | "plus" | "和" | "与"));
+            .any(|word| matches!(word, "and" | "or" | "plus"));
+    (lower.to_owned(), joined)
+}
+
+// Both local parsing and model extraction can preserve a count but lose
+// the names. Check the requested list against eligible identities here.
+fn named_members<'a>(
+    raw: &str,
+    pool: &'a [Value],
+    n: usize,
+    interpreted: bool,
+) -> Result<Vec<&'a Value>> {
+    let (list, joined) = member_list(raw, n);
+    let lower = list.as_str();
     // A local headcount without a list can include model or role details.
     if !interpreted && !joined {
         return Ok(Vec::new());
@@ -116,7 +139,7 @@ fn named_members<'a>(
             let separator = lower.get(pair[0].1..pair[1].0).map(str::trim);
             !matches!(
                 separator,
-                Some("and" | "&" | "," | ", and" | "、" | "和" | "与" | "以及")
+                Some("and" | "&" | "," | ", and" | "，" | "、" | "和" | "与" | "以及")
             )
         })
     {
@@ -377,13 +400,22 @@ impl Review<'_> {
         n: usize,
         refresh: bool,
     ) -> Result<Vec<&'a Value>> {
+        let selection = d["selection_text"]
+            .as_str()
+            .unwrap_or(field(d, "original")?);
+        let by_id = intent
+            .name
+            .as_deref()
+            .filter(|name| numeric_mention(selection, name));
         let mut selected = vec![];
         for old in rows(&d["binding"]) {
             let row = pool
                 .iter()
                 .find(|v| v["identity"] == old["identity"] && v["id"] == old["id"])
                 .ok_or_else(|| Error::Conflict("candidate_changed".into()))?;
-            if old["review"].is_object() && row["review"] != old["review"] && !refresh {
+            if by_id.is_some_and(|id| row["id"] != id)
+                || old["review"].is_object() && row["review"] != old["review"] && !refresh
+            {
                 return conflict("candidate_changed");
             }
             selected.push(row);
@@ -395,7 +427,7 @@ impl Review<'_> {
             && intent.name.is_none()
             && n > 1
         {
-            selected = named_members(field(d, "original")?, pool, n, d["origin"] == "interpreted")?;
+            selected = named_members(selection, pool, n, d["origin"] == "interpreted")?;
         }
         if selected.is_empty() {
             let candidates: Vec<_> = pool
@@ -405,7 +437,11 @@ impl Review<'_> {
                         return row["role"] == "member";
                     }
                     if let Some(name) = &intent.name {
-                        return matches_name(row, name);
+                        return row["id"] == *name
+                            || (by_id.is_none()
+                                && row["name"]
+                                    .as_str()
+                                    .is_some_and(|s| s.eq_ignore_ascii_case(name)));
                     }
                     !intent.change || intent.leader && row["role"] == "leader"
                 })

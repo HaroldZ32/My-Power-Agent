@@ -154,11 +154,12 @@ fn harness_name(word: &str) -> Option<&str> {
 // Strip only complete trailing clauses, so "Nora and Ellis and use Codex"
 // still requires both named people, even when neither is available.
 pub(crate) fn member_list_text(mut text: &str) -> &str {
-    while let Some((before, clause)) = [" and ", " & "]
+    while let Some((before, clause)) = [" and ", " & ", "和", "与", "以及", "，"]
         .into_iter()
         .filter_map(|join| text.rsplit_once(join))
         .max_by_key(|(prefix, _)| prefix.len())
     {
+        let clause = clause.trim();
         let words = clause.split_whitespace().collect::<Vec<_>>();
         let setting = match words.as_slice() {
             ["use" | "using" | "on", host] | ["run", "on", host] => harness_name(host).is_some(),
@@ -166,7 +167,24 @@ pub(crate) fn member_list_text(mut text: &str) -> &str {
             ["set" | "use" | "with", "effort" | "model" | "source", value] => {
                 !value.contains([',', '&', '@', '、'])
             }
-            _ => false,
+            _ => {
+                matches!(clause, "负责人照旧" | "负责人不变" | "保留负责人")
+                    || clause
+                        .strip_prefix('用')
+                        .is_some_and(|host| harness_name(host.trim()).is_some())
+                    || ["模型", "强度", "档位", "来源", "账号"]
+                        .iter()
+                        .any(|field| {
+                            clause.strip_prefix(field).is_some_and(|rest| {
+                                let value = term(rest);
+                                !value.is_empty()
+                                    && rest.ends_with(value)
+                                    && value
+                                        .chars()
+                                        .all(|c| c.is_ascii_alphanumeric() || "-._/:+".contains(c))
+                            })
+                        })
+            }
         };
         if !setting {
             break;
@@ -723,6 +741,9 @@ mod tests {
                 "nora and ellis",
             ),
             ("two members and keep the leader", "two members"),
+            ("两名成员，用 codex 和模型 x", "两名成员"),
+            ("两名成员，林晓和黄明，用 codex", "两名成员，林晓和黄明"),
+            ("两名成员，林晓与黄明", "两名成员，林晓与黄明"),
             ("nora and use ellis", "nora and use ellis"),
             (
                 "two members and use codex, nora and ellis",
