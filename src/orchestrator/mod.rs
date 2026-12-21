@@ -248,6 +248,11 @@ pub struct HireLaunchContext {
 
 pub type HookFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, String>> + Send + 'a>>;
 
+/// Only a validated captain observation from this launch may accompany its
+/// result. A switch can fail after the host has already reported a mismatch.
+#[derive(Debug, Clone, Default)]
+pub struct ResidentObservation(pub(crate) Option<Value>);
+
 pub trait OrchestratorHooks: Send + Sync {
     fn attach_control_plane(&self, _cp: ControlPlaneHandle) {}
     fn attach_exec_manager(&self, _exec: Arc<ExecManager>) {}
@@ -272,6 +277,23 @@ pub trait OrchestratorHooks: Send + Sync {
         _was_degraded_or_failed: bool,
     ) -> HookFuture<'a, ()> {
         self.on_agent_switched(agent_id, harness, model, sub_model)
+    }
+    fn on_agent_switched_with_observation<'a>(
+        &'a self,
+        agent_id: &'a str,
+        harness: HarnessKind,
+        model: Option<&'a str>,
+        sub_model: Option<&'a str>,
+        was_degraded_or_failed: bool,
+        _observation: &'a mut ResidentObservation,
+    ) -> HookFuture<'a, ()> {
+        self.on_agent_switched_with_recovery(
+            agent_id,
+            harness,
+            model,
+            sub_model,
+            was_degraded_or_failed,
+        )
     }
     fn on_agent_fired<'a>(&'a self, agent_id: &'a str, project_name: &'a str)
         -> HookFuture<'a, ()>;
