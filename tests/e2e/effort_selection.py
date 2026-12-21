@@ -26,7 +26,7 @@ def exercise(lab):
             lab.write(action="leader", agent="8521")
             before = lab.board()
             with Terminal(lab).open("en", 104, 30) as tty:
-                tty.keys("Tab", "Down", "Down", "Down", "Enter")
+                tty.keys("BTab", "Down", "Down", "Down", "Enter")
                 tty.wait("On demand")
                 tty.keys("Enter")
                 tty.wait("Change model")
@@ -74,7 +74,9 @@ def exercise(lab):
                 tty.paste("pi")
                 tty.keys("Enter")
                 tty.wait("Choose login")
-                tty.paste("reasoning")
+                # Reimporting the changed SDK catalog created a second
+                # login with the same alias. Pin the reviewed one by ID.
+                tty.paste(lab.refs["reasoning"]["source_id"])
                 tty.keys("Enter")
                 tty.wait("fixture/bench")
                 tty.keys("Enter")
