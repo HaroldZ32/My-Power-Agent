@@ -50,6 +50,7 @@ fn public(d: &Value) -> Value {
             "undo",
             "operation",
             "binding",
+            "selection_text",
             "frozen",
             "pinned_source",
             "pinned_need",
@@ -111,7 +112,7 @@ fn record_reply(tx: &Transaction<'_>, uid: &str, input: &Value, reply: &Value) -
 }
 
 fn snapshot(d: &Value) -> Value {
-    json!({"intent":d["intent"],"binding":d["binding"],"frozen":d["frozen"],"pinned_source":d["pinned_source"],"pinned_need":d["pinned_need"],"original":d["original"]})
+    json!({"intent":d["intent"],"binding":d["binding"],"selection_text":d["selection_text"],"frozen":d["frozen"],"pinned_source":d["pinned_source"],"pinned_need":d["pinned_need"],"original":d["original"]})
 }
 
 fn active(d: &Value) -> bool {
@@ -123,7 +124,29 @@ fn merge(d: &mut Value, mut next: Intent) -> Result<()> {
         return invalid("invalid_member_count");
     }
     let mut current: Intent = serde_json::from_value(d["intent"].clone()).unwrap_or_default();
-    if next.create && !current.create || next.name.is_some() && next.name != current.name {
+    // Keep the original utterance for display. Recheck an explicit list
+    // even when the number of seats did not change. Retain the latest
+    // request across refresh, retries and settings-only revisions.
+    let raw = field(d, "last")?;
+    let list = !next.change
+        && !next.create
+        && !next.leader
+        && next.name.is_none()
+        && next
+            .count
+            .is_some_and(|n| n > 1 && resolve::member_list(raw, n).1);
+    let changed_selector = next.name.as_deref().is_some_and(|name| {
+        let previous = d["selection_text"]
+            .as_str()
+            .or_else(|| d["original"].as_str())
+            .unwrap_or_default();
+        next.name != current.name
+            || resolve::numeric_mention(raw, name) != resolve::numeric_mention(previous, name)
+    });
+    if list || changed_selector {
+        d["selection_text"] = d["last"].clone();
+    }
+    if next.create && !current.create || list || changed_selector {
         if d["created"].is_object() {
             return conflict("identity_already_created");
         }
@@ -183,6 +206,7 @@ fn advance_edit(d: &mut Value, turn: Turn) -> Result<()> {
         for k in [
             "intent",
             "binding",
+            "selection_text",
             "frozen",
             "pinned_source",
             "pinned_need",
