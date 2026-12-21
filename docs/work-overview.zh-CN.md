@@ -83,6 +83,6 @@
 
 `attention` 在工程、人员与小组中按同一规则列出需关注的工单。小组的 `blocked` 汇总所有有阻塞原因的工单，包含仅关闭自动执行或执行器、仅等待成员空闲的排队单。这些前置条件本身不会进入需关注列表。
 
-可查 `progress`、`attention`、`decisions`。限定工程时同时传入 `project` 和 `instance`。工程内还可以指定一个对象，使用 `order_id`、`meeting_id`、`group_id` 或成对的 `agent_id` 和 `identity`。查询整个工程的小组时使用 `topic=groups`，必须指定工程和实例，不能再指定对象。读取 `lines` 查看摘要，按 `links` 查询相应只读页面。每个目标都会重新核对权限。
+可查 `progress`、`attention`、`decisions`。限定工程时同时传入 `project` 和 `instance`。工程内还可以指定一个对象，使用 `order_id`、`meeting_id`、`group_id` 或成对的 `agent_id` 和 `identity`。查询整个工程的小组时使用 `topic=groups`，必须指定工程和实例，不能再指定对象。读取 `lines` 查看摘要，按 `links` 查询相应只读页面。每个目标都会重新核对权限。工单已验收或取消时，通过**原责任人**可打开原参与者在该工程的记录。无法核实原身份时不显示人员链接。
 
 对于 `work.answer` 的答复，终端显示前五条摘要，**Ctrl+O** 最多列出 32 个关联对象。需要查找其余工单或成员时，请进入关联的工程、小组或个人页搜索。

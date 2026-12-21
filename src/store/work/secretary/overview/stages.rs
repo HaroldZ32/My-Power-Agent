@@ -173,11 +173,9 @@ impl Project<'_> {
         let stage = self.classify(o, progress);
         let empty = Children::default();
         let child = progress.children.get(o.id.as_str()).unwrap_or(&empty);
-        let owner_verified = self.verified_owner(o).is_some();
-        let owner = if owner_verified
-            && self.board.seats.contains_key(&o.owner)
-            && !matches!(stage.phase, "accepted" | "cancelled")
-        {
+        let profile = self.verified_owner(o);
+        let closed = matches!(stage.phase, "accepted" | "cancelled");
+        let owner = if profile.is_some() && self.board.seats.contains_key(&o.owner) && !closed {
             self.person(&o.owner)
         } else {
             Value::Null
@@ -188,11 +186,20 @@ impl Project<'_> {
         } else {
             abbreviate(&o.outcome)
         };
-        json!({"id":o.id,"parent":o.parent,"kind":"order","version":o.version,"owner":o.owner,
-            "owner_verified":owner_verified,"person":owner,"display_name":owner["display_name"],"outcome":outcome,
+        let mut card = json!({"id":o.id,"parent":o.parent,"kind":"order","version":o.version,"owner":o.owner,
+            "owner_verified":profile.is_some(),"person":owner,"display_name":owner["display_name"],"outcome":outcome,
             "phase":stage.phase,"next":stage.next,"actor":stage.actor,"blockers":stage.blockers,
             "decision":stage.decision,"attention":stage.attention,"accepted":child.accepted,
-            "children":child.total,"cancelled":child.cancelled,"updated_ms":updated})
+            "children":child.total,"cancelled":child.cancelled,"updated_ms":updated});
+        // A closed order can link to its verified participant without
+        // implying a live seat or projecting the person's current role.
+        if detail && closed {
+            if let Some((name, identity)) = profile {
+                card["historical_owner"] = json!({"agent_id":o.owner,"identity":identity,
+                    "display_name":name,"relation":"historical_owner"});
+            }
+        }
+        card
     }
 
     pub(super) fn summary(&self, name: &str, uid: &str, pending: usize, latest: i64) -> Value {

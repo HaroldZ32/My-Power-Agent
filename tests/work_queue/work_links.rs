@@ -204,7 +204,36 @@ fn work_links_do_not_move_current_or_closed_assignment_links_to_a_reused_number(
     assert_eq!(original["reason"], "progress");
     assert_eq!(original["cards"].as_array().unwrap().len(), 2);
     assert!(has_person(&mut s, &open));
-    assert!(has_person(&mut s, &closed));
+    let detail = crate::overview::overview(
+        &mut s,
+        json!({"view":"order","order_id":closed,"project":"a","instance":uid}),
+    );
+    assert!(detail["order"]["person"].is_null());
+    let reply = answer(
+        &mut s,
+        json!({"topic":"progress","project":"a","instance":uid,"order_id":closed}),
+    );
+    let owners: Vec<_> = reply["links"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|link| link["view"] == "person")
+        .collect();
+    assert_eq!(owners.len(), 1);
+    let owner = owners[0];
+    assert_eq!(owner["relation"], "historical_owner");
+    assert_eq!(owner["identity"], original["people"][0]["identity"]);
+    assert_eq!(owner["agent_id"], "1");
+    assert_eq!(owner["instance"], uid);
+    assert!(owner.get("role").is_none());
+    assert!(links_to(
+        &answer(
+            &mut s,
+            json!({"topic":"progress","project":"a","instance":uid,
+        "agent_id":owner["agent_id"],"identity":owner["identity"]}),
+        ),
+        "order"
+    ));
     f.db()
         .execute(
             "UPDATE person_profiles SET identity='replacement' WHERE agent='1'",
