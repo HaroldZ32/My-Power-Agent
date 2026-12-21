@@ -1,0 +1,339 @@
+use super::*;
+
+pub(super) type People = BTreeMap<String, (String, String)>;
+type Counts = BTreeMap<&'static str, usize>;
+
+#[derive(Default)]
+struct Children {
+    accepted: usize,
+    total: usize,
+    cancelled: usize,
+}
+
+pub(super) struct Progress<'a> {
+    children: BTreeMap<&'a str, Children>,
+    by_id: BTreeMap<&'a str, &'a Order>,
+}
+
+impl<'a> Progress<'a> {
+    pub(super) fn new(board: &'a Board) -> Self {
+        let mut children = BTreeMap::<&str, Children>::new();
+        let mut by_id = BTreeMap::new();
+        for order in &board.orders {
+            by_id.insert(order.id.as_str(), order);
+            if let Some(parent) = order.parent.as_deref() {
+                let row = children.entry(parent).or_default();
+                if order.state == "CANCELLED" {
+                    row.cancelled += 1;
+                } else {
+                    row.total += 1;
+                    row.accepted += usize::from(order.state == "ACCEPTED");
+                }
+            }
+        }
+        Self { children, by_id }
+    }
+
+    fn root(&self, id: &str) -> Result<()> {
+        if self.by_id.get(id).is_none_or(|o| o.parent.is_some()) {
+            return not_found("unknown_goal");
+        }
+        Ok(())
+    }
+}
+
+pub(super) struct Project<'a> {
+    pub(super) board: &'a Board,
+    pub(super) activity: &'a Activity,
+    pub(super) profiles: &'a People,
+    pub(super) status: &'a str,
+    pub(super) updated: i64,
+}
+
+struct Stage<'a> {
+    phase: &'static str,
+    next: &'static str,
+    actor: &'a str,
+    blockers: Vec<String>,
+    decision: bool,
+    attention: bool,
+}
+
+impl Stage<'_> {
+    fn matches(&self, filter: &str, order: &Order) -> bool {
+        match filter {
+            "all" => true,
+            "included" => self.phase != "cancelled",
+            "goals" => order.parent.is_none(),
+            "attention" => self.attention,
+            "decisions" => self.decision,
+            "blocked" => !self.blockers.is_empty(),
+            "active" => matches!(self.phase, "running" | "starting" | "finishing"),
+            "open" => !matches!(self.phase, "accepted" | "cancelled"),
+            phase => phase == self.phase,
+        }
+    }
+}
+
+impl Project<'_> {
+    // Primary phases come from the same service as conversation progress.
+    // Decisions are an overlay. A parent waiting on its children, a meeting,
+    // or a staffing request is not another independent user decision.
+    fn classify<'a>(&'a self, o: &'a Order, progress: &'a Progress<'_>) -> Stage<'a> {
+        let mut blockers = if matches!(o.state.as_str(), "ACCEPTED" | "CANCELLED" | "SUBMITTED") {
+            vec![]
+        } else {
+            self.board.blockers_for_status(o, self.status)
+        };
+        let (phase, mut next) = self.activity.phase(self.board, o, &mut blockers);
+        let child_wait = progress
+            .children
+            .get(o.id.as_str())
+            .is_some_and(|c| c.accepted < c.total);
+        let mut actor = match phase {
+            "user_review" => "user",
+            "leader_review" => "leader",
+            "waiting" if !o.meeting_waits.is_empty() => "meeting",
+            "waiting" if !o.staffing_waits.is_empty() => "staffing",
+            "waiting" if !o.issues.is_empty() => "leader",
+            "waiting" if child_wait => {
+                next = "children";
+                "team"
+            }
+            "waiting" if o.parent.is_none() => "user",
+            "waiting" => "leader",
+            "accepted" | "cancelled" | "unverified" => "",
+            "failed" if o.parent.is_none() => "user",
+            "failed" => "leader",
+            _ => &o.owner,
+        };
+        if matches!(phase, "queued" | "waiting") {
+            if o.approval {
+                actor = "user";
+                next = "approval";
+            } else if !o.staffing_waits.is_empty() {
+                actor = "staffing";
+                next = "staffing";
+            } else if !o.meeting_waits.is_empty() {
+                actor = "meeting";
+                next = "meeting";
+            } else if let Some(upstream) = o.depends_on.iter().find_map(|id| {
+                progress
+                    .by_id
+                    .get(id.as_str())
+                    .filter(|dep| dep.state != "ACCEPTED")
+            }) {
+                actor = &upstream.owner;
+                next = "dependency";
+            } else if o.hold || self.status == "paused" || self.board.leader.is_none() {
+                actor = "user";
+                next = "resolve_blockers";
+            }
+        }
+        let decision = phase == "user_review"
+            || (o.approval && phase == "queued")
+            || (phase == "waiting" && actor == "user" && next == "answer");
+        let attention = matches!(phase, "failed" | "waiting" | "unverified")
+            || blockers
+                .iter()
+                .any(|v| !matches!(v.as_str(), "automatic_off" | "executor_off" | "owner_busy"));
+        Stage {
+            phase,
+            next,
+            actor,
+            blockers,
+            decision,
+            attention,
+        }
+    }
+
+    fn person(&self, agent: &str) -> Value {
+        let Some((name, identity)) = self.profiles.get(agent) else {
+            return Value::Null;
+        };
+        json!({"agent_id":agent,"identity":identity,"display_name":name,
+        "role":if self.board.leader(agent){"leader"}else{"member"}})
+    }
+
+    pub(super) fn card(&self, o: &Order, progress: &Progress<'_>, detail: bool) -> Value {
+        let stage = self.classify(o, progress);
+        let empty = Children::default();
+        let child = progress.children.get(o.id.as_str()).unwrap_or(&empty);
+        let owner = if self.board.seats.contains_key(&o.owner)
+            && !matches!(stage.phase, "accepted" | "cancelled")
+        {
+            self.person(&o.owner)
+        } else {
+            Value::Null
+        };
+        let updated = self.activity.updated.get(&o.id).copied();
+        let outcome = if detail {
+            o.outcome.clone()
+        } else {
+            abbreviate(&o.outcome)
+        };
+        json!({"id":o.id,"parent":o.parent,"kind":"order","version":o.version,"owner":o.owner,
+            "person":owner,"display_name":owner["display_name"],"outcome":outcome,
+            "phase":stage.phase,"next":stage.next,"actor":stage.actor,"blockers":stage.blockers,
+            "decision":stage.decision,"attention":stage.attention,"accepted":child.accepted,
+            "children":child.total,"cancelled":child.cancelled,"updated_ms":updated})
+    }
+
+    pub(super) fn summary(&self, name: &str, uid: &str, pending: usize, latest: i64) -> Value {
+        let progress = Progress::new(self.board);
+        let mut counts = Counts::new();
+        let (mut attention, mut decisions, mut goals) = (0, pending, 0);
+        let (mut first, mut focus) = (None, None);
+        for order in &self.board.orders {
+            let stage = self.classify(order, &progress);
+            *counts.entry(stage.phase).or_default() += 1;
+            attention += usize::from(stage.attention);
+            decisions += usize::from(stage.decision);
+            if order.parent.is_none() {
+                goals += 1;
+                if focus.is_none() && stage.matches("open", order) {
+                    focus = Some(order);
+                }
+            }
+            if first.is_none() && (stage.attention || stage.decision) {
+                first = Some(order);
+            }
+        }
+        let leader = self.board.leader.as_deref().map(|id| self.person(id));
+        let goal = focus.or_else(|| self.board.orders.iter().find(|o| o.parent.is_none() && o.state == "ACCEPTED")).map(|o| {
+            let c = progress.children.get(o.id.as_str());
+            json!({"id":o.id,"outcome":abbreviate(&o.outcome),"accepted":c.map_or(0,|c|c.accepted),
+                "children":c.map_or(0,|c|c.total),"cancelled":c.map_or(0,|c|c.cancelled)})
+        });
+        let highlight = first.map(|o| {
+            let stage = self.classify(o, &progress);
+            json!({"id":o.id,"phase":stage.phase,"next":stage.next,"actor":stage.actor,
+                "blocker":stage.blockers.first(),"outcome":abbreviate(&o.outcome)})
+        });
+        json!({"project":name,"instance":uid,"version":self.board.version,"status":self.status,
+            "mode":if self.board.enabled{"on_demand"}else{"resident"},"members":self.board.seats.len(),
+            "leader":leader,"goals":goals,"goal":goal,"highlight":highlight,
+            "automatic":self.board.automatic,"goal_execution":self.activity.execution.summary(),
+            "executor":!crate::orchestrator::is_host_mode_off_env(),
+            "counts":counts,"total":self.board.orders.len(),"attention":attention,
+            "decisions":decisions,"updated_ms":self.updated.max(latest)})
+    }
+
+    pub(super) fn team(&self, page: &mut Page<'_>) -> Result<()> {
+        let progress = Progress::new(self.board);
+        let goal = page.req["goal"].as_str();
+        if let Some(id) = goal {
+            progress.root(id)?;
+        }
+        let mut load = BTreeMap::<&str, (usize, u8, &Order)>::new();
+        for order in &self.board.orders {
+            if goal.is_some_and(|g| g != order.id && Some(g) != order.parent.as_deref()) {
+                continue;
+            }
+            let rank = match order.state.as_str() {
+                "RUNNING" => 0,
+                "WAITING" | "FAILED" => 1,
+                "READY" => 2,
+                "SUBMITTED" => 3,
+                "ACCEPTED" | "CANCELLED" if goal.is_none() => continue,
+                _ => 4,
+            };
+            let item = load.entry(&order.owner).or_insert((0, rank, order));
+            item.0 += 1;
+            if rank < item.1 {
+                item.1 = rank;
+                item.2 = order;
+            }
+        }
+        // Seat IDs are stable across leadership changes during pagination.
+        for id in self.board.seats.keys() {
+            let current = load.get(id.as_str());
+            if goal.is_some() && current.is_none() {
+                continue;
+            }
+            if !page.matches(id)
+                && !self
+                    .profiles
+                    .get(id)
+                    .is_some_and(|(name, _)| page.matches(name))
+            {
+                continue;
+            }
+            if !page.push(id, || {
+                let mut row = self.person(id);
+                row["id"] = json!(id);
+                row["work"] = json!(current.map_or(0, |v| v.0));
+                if let Some((_, _, order)) = current {
+                    row["current"] = self.card(order, &progress, false);
+                }
+                row
+            }) {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn orders(&self, page: &mut Page<'_>) -> Result<()> {
+        let progress = Progress::new(self.board);
+        let goal = page.req["goal"].as_str();
+        let parent = page.req["parent"].as_str();
+        let owner = page.req["owner"].as_str();
+        if let Some(id) = goal {
+            progress.root(id)?;
+        }
+        if let Some(id) = parent {
+            progress.root(id)?;
+        }
+        if let Some(id) = owner {
+            if !self.board.seats.contains_key(id)
+                || self.person(id)["identity"] != page.req["identity"]
+            {
+                return conflict("work_identity_changed");
+            }
+        }
+        let filter = if page.req["view"] == "decisions" {
+            "decisions"
+        } else {
+            page.req["filter"].as_str().unwrap_or("all")
+        };
+        for (id, order) in &progress.by_id {
+            if parent.is_some() && parent != order.parent.as_deref() {
+                continue;
+            }
+            if goal.is_some_and(|g| g != *id && Some(g) != order.parent.as_deref()) {
+                continue;
+            }
+            if owner.is_some_and(|a| {
+                a != order.owner || matches!(order.state.as_str(), "ACCEPTED" | "CANCELLED")
+            }) {
+                continue;
+            }
+            if !page.matches(id)
+                && !page.matches(&order.outcome)
+                && !page.matches(&order.owner)
+                && !self
+                    .profiles
+                    .get(&order.owner)
+                    .is_some_and(|(v, _)| page.matches(v))
+            {
+                continue;
+            }
+            if !self.classify(order, &progress).matches(filter, order) {
+                continue;
+            }
+            if !page.push(&format!("work:{id}"), || self.card(order, &progress, false)) {
+                break;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn abbreviate(s: &str) -> String {
+    if s.chars().count() <= 120 {
+        s.to_owned()
+    } else {
+        format!("{}…", s.chars().take(119).collect::<String>())
+    }
+}

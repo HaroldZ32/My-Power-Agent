@@ -25,7 +25,7 @@ def exercise(lab):
             i = next(i for i, entry in enumerate(catalog["sources"])
                      if entry["source_ref"] == lab.refs["right"])
             with Terminal(lab).open("en", 105, 30) as tty:
-                tty.keys("Tab", "Down", "Down", "Down", "Enter")
+                tty.keys("BTab", "Down", "Down", "Down", "Enter")
                 tty.wait("On demand")
                 tty.keys("Enter")
                 tty.wait("Change model")

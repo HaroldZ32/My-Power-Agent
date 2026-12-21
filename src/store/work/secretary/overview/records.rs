@@ -1,0 +1,125 @@
+//! Keep the overview and its drill-down on one definition of a decision.
+//! Only project events, never the user's mailbox or provider payloads.
+use super::*;
+
+macro_rules! decisions {
+    () => { "
+    SELECT i.uid, 'question' AS kind, q.id AS ref, q.prompt AS label, q.created_ms AS stamp
+        FROM human_questions q JOIN project_instances i ON i.project=q.project_name
+        WHERE q.status='pending' AND q.kind!='alert'
+    UNION ALL SELECT i.uid,'proposal',cast(e.seq AS TEXT),e.reply->>'summary',e.created_ms
+        FROM director_entries e JOIN project_instances i ON i.project=e.project WHERE e.status='pending'
+    UNION ALL SELECT uid,'meeting',id,body->>'topic',updated_ms
+        FROM requirement_meetings WHERE phase='WAITING_USER'
+    UNION ALL SELECT uid,'staffing',id,body->>'reason',updated_ms
+        FROM staffing_needs WHERE state IN ('open','partial')
+    UNION ALL SELECT uid,'delivery',id,method,coalesce(body->>'updated_ms',created_ms)
+        FROM delivery_orders WHERE state='WAITING_APPROVAL'
+    " };
+}
+
+macro_rules! stats {
+    () => { concat!("WITH decisions AS (",decisions!(),"),
+    counts AS (SELECT uid,count(*) AS pending,max(stamp) AS stamp FROM decisions GROUP BY uid),
+    runs AS (SELECT project,max(coalesce(ended_ms,started_ms)) AS stamp FROM work_runs GROUP BY project)
+    SELECT p.name,i.uid,p.status,p.updated_ms,b.body,s.head,p.leader_id,
+        EXISTS(SELECT 1 FROM goal_grants g WHERE g.uid=i.uid AND g.state='active'),
+        coalesce(d.pending,0),max(coalesce(d.stamp,0),coalesce(r.stamp,0),
+            coalesce((SELECT created_ms FROM work_log WHERE project=p.name ORDER BY seq DESC LIMIT 1),0),
+            coalesce((SELECT max(updated_ms) FROM requirement_meetings WHERE uid=i.uid),0),
+            coalesce((SELECT created_ms FROM delivery_events WHERE uid=i.uid ORDER BY seq DESC LIMIT 1),0))
+    FROM projects p JOIN project_instances i ON i.project=p.name
+    LEFT JOIN snapshot_projects s ON s.uid=i.uid LEFT JOIN work_boards b ON b.project=p.name
+    LEFT JOIN counts d ON d.uid=i.uid LEFT JOIN runs r ON r.project=p.name
+    WHERE p.status IN ('active','paused') ") };
+}
+
+pub(super) const PROJECTS: &str = concat!(stats!(), "AND p.name>? ORDER BY p.name");
+
+pub(super) fn statistics(db: &Connection, name: &str, uid: &str) -> Result<(usize, i64)> {
+    Ok(db.query_row(
+        concat!(stats!(), "AND p.name=? AND i.uid=?"),
+        [name, uid],
+        |r| Ok((r.get::<_, u32>(8)? as usize, r.get(9)?)),
+    )?)
+}
+
+pub(super) fn decisions(db: &Connection, page: &mut Page<'_>, uid: &str) -> Result<()> {
+    let mut stmt = db.prepare(concat!(
+        "WITH decisions AS (",
+        decisions!(),
+        ")
+        SELECT kind,ref,substr(label,1,256),stamp,'decision:'||kind||':'||ref AS k
+        FROM decisions WHERE uid=? AND k>? ORDER BY k LIMIT ?"
+    ))?;
+    let mut rows = stmt.query(params![uid, page.after, page.limit as i64 + 1])?;
+    while let Some(r) = rows.next()? {
+        let row = json!({"kind":r.get::<_,String>(0)?,"id":r.get::<_,String>(1)?,
+            "title":r.get::<_,Option<String>>(2)?,"updated_ms":r.get::<_,i64>(3)?});
+        if !page.push(&r.get::<_, String>(4)?, || row) {
+            break;
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn list(db: &Connection, page: &mut Page<'_>, project: &str, uid: &str) -> Result<()> {
+    let sql=match field(page.req,"view")? {
+        "meetings"=>"SELECT id,json_object('id',id,'kind','meeting','goal',goal,
+            'title',body->>'topic','state',phase,'updated_ms',updated_ms)
+            FROM requirement_meetings WHERE uid=?1 AND id>?2 AND (?3 IS NULL OR goal=?3
+                OR EXISTS(SELECT 1 FROM json_each(body,'$.targets') WHERE key=?3))
+            ORDER BY id LIMIT ?4",
+        "deliveries"=>"SELECT id,json_object('id',id,'kind','delivery','title',method,
+            'order_id',body->>'$.source.order_id','state',state,'updated_ms',body->>'updated_ms',
+            'revision',body->>'$.source.revision')
+            FROM delivery_orders WHERE uid=?1 AND id>?2 AND (?3 IS NULL OR body->>'$.source.order_id'=?3)
+            ORDER BY id LIMIT ?4",
+        "runs"=>"SELECT printf('%020lld',9223372036854775807-w.rowid) AS k,
+            json_object('kind','run','id',w.id,'order_id',w.order_id,'owner',w.owner,
+            'started_ms',w.started_ms,'ended_ms',w.ended_ms,
+            'state',CASE WHEN w.ended_ms IS NULL THEN CASE WHEN w.result IS NOT NULL THEN 'finishing'
+                WHEN e.session IS NOT NULL THEN 'running' ELSE 'starting' END
+                WHEN w.result->>'error' IS NOT NULL THEN 'failed'
+                WHEN w.result->>'action' IN ('submit','wait','answer','accept','rework','create') THEN w.result->>'action'
+                ELSE 'ended' END,
+            'harness',e.claim->>'harness','requested',e.claim->>'requested_model','reported',e.session->>'model',
+            'effort',e.claim->>'requested_effort','reported_effort',e.session->>'effort',
+            'sent_effort',e.session->>'sent_effort','effort_status',e.session->>'effort_status')
+            FROM work_runs w LEFT JOIN run_environments e ON e.run=w.id
+            WHERE w.project=?1 AND k>?2 AND w.order_id=?3 AND (?5 IS NULL OR w.id=?5)
+                AND (e.claim IS NULL OR e.claim->>'instance'=?6)
+            ORDER BY w.rowid DESC LIMIT ?4",
+        "history"=>"SELECT printf('%020lld',9223372036854775807-seq) AS k,
+            json_object('kind','event','id',cast(seq as text),'actor',actor,
+            'order_id',coalesce(response->>'id',request->>'id'),'updated_ms',created_ms,
+            'title',substr(request->>'action',1,80))
+            FROM work_log WHERE project=?1 AND k>?2 AND ?3 IS NULL ORDER BY seq DESC LIMIT ?4",
+        _=>return invalid("unknown_work_view"),
+    };
+    let mut stmt = db.prepare(sql)?;
+    let order = page.req["order_id"].as_str();
+    let mut rows = match field(page.req, "view")? {
+        "runs" => stmt.query(params![
+            project,
+            page.after,
+            order,
+            page.limit as i64 + 1,
+            page.req["run_id"].as_str(),
+            uid
+        ])?,
+        "history" => stmt.query(params![project, page.after, order, page.limit as i64 + 1])?,
+        _ => stmt.query(params![uid, page.after, order, page.limit as i64 + 1])?,
+    };
+    while let Some(r) = rows.next()? {
+        let key: String = r.get(0)?;
+        let value = stored_json(r.get(1)?)?;
+        if !page.push(&key, || value) {
+            break;
+        }
+    }
+    if page.req.get("run_id").is_some() && page.items.is_empty() {
+        return not_found("unknown_work_run");
+    }
+    Ok(())
+}
