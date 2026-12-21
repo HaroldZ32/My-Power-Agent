@@ -224,6 +224,7 @@ Run **`mpa`** (or **`mpa 0`**) in an interactive terminal to open **Conversation
 | ↑ ↓ / @ | Recall sent drafts for this project instance / pick a member by ID |
 | / or Ctrl+K | Search commands, including /chat, /ask, /tasks and /settings |
 | Ctrl+P / Tab | Pick or add a project / switch pages without losing your draft |
+| Ctrl+O / A | Open related work from a secretary answer / ask about the selected task, person, group or meeting |
 | ? / Shift+Tab | Show help with an empty draft / switch to the previous page |
 | Esc | Browse activity, dismiss a preview or interrupt the current model reply |
 | I or Esc while browsing | Resume typing |

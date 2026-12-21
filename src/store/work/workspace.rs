@@ -336,7 +336,7 @@ fn collect(
             }
             let item = json!({"project":p.project,"instance":p.instance,"order_id":o.id,
                 "parent":o.parent,"outcome":o.outcome,"state":o.state,"phase":phase,"owner":o.owner,
-                "relation":if owner{"owner"}else{"participant"},"blockers":stage.blockers,"next":stage.next,"actor":stage.actor,"decision":stage.decision,
+                "relation":if owner{"owner"}else{"participant"},"blockers":stage.blockers,"next":stage.next,"actor":stage.actor,"decision":stage.decision,"attention":stage.attention,
                 "updated_ms":(updated>0).then_some(updated),"version":o.version,
                 "milestones":history::milestones(board,o)});
             if current {
@@ -387,6 +387,16 @@ fn directory(q: &Query, people: BTreeMap<String, Person>) -> Vec<Value> {
 }
 
 pub(super) fn query(db: &Connection, req: &Value) -> Result<Value> {
+    query_filtered(db, req, |_| true)
+}
+
+// Filter the secretary's local references before pagination, without
+// changing the counts, membership checks or the public workspace schema.
+pub(super) fn query_filtered(
+    db: &Connection,
+    req: &Value,
+    include: impl Fn(&Value) -> bool,
+) -> Result<Value> {
     let q = Query::parse(req)?;
     let observed = now_ms();
     let mut people = profiles(db, &q)?;
@@ -400,7 +410,8 @@ pub(super) fn query(db: &Connection, req: &Value) -> Result<Value> {
                 .verify_owners(|id| people.get(id).map(|p| p.identity.as_str()));
         }
     }
-    let orders = collect(db, &q, &mut people, &projects)?;
+    let mut orders = collect(db, &q, &mut people, &projects)?;
+    orders.retain(include);
     let mut result = json!({"capabilities":["people.workspace.v1"],"observed_ms":observed});
     let (items, next) = if let Some(id) = &q.agent_id {
         let mut person = people

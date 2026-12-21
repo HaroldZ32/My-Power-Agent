@@ -180,7 +180,7 @@ impl View {
                 .and_then(|m| m.groups.first());
             self.orders.push(json!({"project":self.project,"instance":self.uid,"order_id":order.id,"group_id":id,
                 "state":order.state,"phase":stage.phase,"next":stage.next,"closed":closed,"blockers":stage.blockers,
-                "decision":stage.decision,"actor":stage.actor,"blocked":blocked,"created_ms":board.order_created_ms(&order.id),
+                "decision":stage.decision,"attention":stage.attention,"actor":stage.actor,"blocked":blocked,"created_ms":board.order_created_ms(&order.id),
                 "parent":order.parent,"depends_on":order.depends_on,"outcome":order.outcome,"owner":order.owner,
                 "owner_verified":owner.is_some(),"collaborators":collaborators,"suggested_group":suggestion}));
         }

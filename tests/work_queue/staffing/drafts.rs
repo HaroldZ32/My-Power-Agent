@@ -149,6 +149,77 @@ fn meeting_notes_cannot_create_or_revise_a_staffing_draft() {
 }
 
 #[test]
+fn work_links_runtime_effects_retain_frozen_names_and_reject_a_reused_seat() {
+    let (f, mut s, q) = setup();
+    let team = approve(
+        &mut s,
+        &q,
+        json!({"kind":"team","leader":"1","add":[
+        {"agent":"1","harness":"codex"},{"agent":"2","harness":"pi","model":"old"}]}),
+        "team",
+    );
+    let roster = staff(&mut s, team).unwrap();
+    let person = roster["team"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == "2")
+        .unwrap();
+    let version = internal(
+        &mut s,
+        W::Models {
+            request: json!({"action":"list"}),
+        },
+    )["version"]
+        .clone();
+    internal(
+        &mut s,
+        W::Models {
+            request: json!({"action":"create","profile_id":"new","name":"new","harness":"pi","model":"Y","version":version,"request_id":"next"}),
+        },
+    );
+    let draft = staff(
+        &mut s,
+        turn(&q, &Value::Null, "choose", "@2 的模型换 Y，账号照旧"),
+    )
+    .unwrap();
+    let effect = &draft["preview"]["effects"][0];
+    assert!(person["identity"].is_string());
+    assert_eq!(effect["identity"], person["identity"]);
+    assert_eq!(effect["name"], person["name"]);
+    assert!(draft.get("binding").is_none());
+    let before = user(&mut s, "demo", json!({"action":"list"}));
+    let req = confirm(&q, &draft, "apply");
+    let db = f.db();
+    db.execute(
+        "UPDATE person_profiles SET identity='replacement' WHERE agent='2'",
+        [],
+    )
+    .unwrap();
+    let mut current = q.clone();
+    current["action"] = json!("draft");
+    current["step"] = json!("current");
+    let retained = staff(&mut s, current.clone()).unwrap();
+    assert_eq!(retained["preview"]["effects"][0], *effect);
+    assert!(staff(&mut s, req.clone()).is_err());
+    assert_eq!(user(&mut s, "demo", json!({"action":"list"})), before);
+    db.execute(
+        "UPDATE person_profiles SET identity=? WHERE agent='2'",
+        [person["identity"].as_str().unwrap()],
+    )
+    .unwrap();
+    let receipt = staff(&mut s, req.clone()).unwrap();
+    assert_eq!(receipt["receipt"]["effects"][0], *effect);
+    db.execute(
+        "UPDATE person_profiles SET identity='replacement' WHERE agent='2'",
+        [],
+    )
+    .unwrap();
+    assert_eq!(staff(&mut s, current).unwrap(), receipt);
+    assert_eq!(staff(&mut s, req).unwrap(), receipt);
+}
+
+#[test]
 fn draft_existing_member_change_keeps_other_seats_and_rechecks_the_board() {
     let (_f, mut s, q) = setup();
     let req = approve(

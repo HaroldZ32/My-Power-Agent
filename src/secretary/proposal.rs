@@ -338,6 +338,25 @@ fn takes_lead(s: &str) -> bool {
         .any(|verb| action.ends_with(verb))
 }
 
+// Keep one result for every explicit marker. Dropping a malformed number
+// would let a matching name or another valid marker select the wrong person.
+pub(crate) fn progress_ids(raw: &str) -> impl Iterator<Item = Option<&str>> {
+    raw.split(['@', '#', '＠', '＃']).skip(1).map(|s| {
+        let digits = s.bytes().take_while(u8::is_ascii_digit).count();
+        let (id, rest) = s.split_at(digits);
+        // Chinese questions can follow the number directly. Reject partial
+        // matches such as @1x, @1-2, @1.2 and mixed full-width digits.
+        let boundary = rest.is_empty()
+            || rest == "."
+            || rest.starts_with(|c: char| {
+                c.is_whitespace()
+                    || ('\u{3400}'..='\u{9fff}').contains(&c)
+                    || ",?!:;)]，、。？！：；）】」".contains(c)
+            });
+        (!id.is_empty() && boundary).then_some(id)
+    })
+}
+
 pub(crate) fn parse(raw: &str, active: bool) -> Turn {
     let raw = raw
         .trim()
@@ -395,6 +414,7 @@ pub(crate) fn parse(raw: &str, active: bool) -> Turn {
             && any(s, &[" working on", " blocked on"]);
     let addressed = people
         || s.contains('@')
+        || progress_ids(s).next().is_some()
         || named_status
         || ["卡在", "被什么", "卡哪", "怎么还没做完"]
             .iter()

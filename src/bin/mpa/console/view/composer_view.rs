@@ -57,13 +57,28 @@ impl App {
             Action::Track => tr("Track a shared matter", "共享待办"),
             _ => tr("Secretary · review before sending", "秘书 · 发送前核对"),
         };
-        let border = panel(mode, ACCENT);
+        let focused = if self.nav.focus.is_object() {
+            let focus = &self.nav.focus;
+            let key = ["order_id", "agent_id", "group_id", "meeting_id", "project"]
+                .into_iter()
+                .find_map(|k| focus[k].as_str())
+                .unwrap_or_default();
+            Some(format!("{} · {key}", tr("Local question", "本机追问")))
+        } else {
+            None
+        };
+        let border = panel(focused.as_deref().unwrap_or(mode), ACCENT);
         let inside = border.inner(input);
         f.render_widget(border, input);
         let top = (y + 1).saturating_sub(inside.height as usize);
         if draft.editor.text.is_empty() {
             f.render_widget(
-                Line::from(tr("Try “status” or /help", "试试「进度怎么样？」或 /help")).fg(MUTED),
+                Line::from(if self.nav.focus.is_object() {
+                    tr("Try progress or blockers", "试试「进度」或「为什么卡住了」")
+                } else {
+                    tr("Try “status” or /help", "试试「进度怎么样？」或 /help")
+                })
+                .fg(MUTED),
                 inside,
             );
         } else {
@@ -91,7 +106,12 @@ impl App {
             ""
         };
         f.render_widget(Line::from(status).fg(GOLD), hint);
-        let keys = if narrow {
+        let keys = if self.nav.focus.is_object() {
+            tr(
+                "Enter Ask  ^O Open  Esc Return",
+                "Enter 追问 ^O 打开 Esc 返回",
+            )
+        } else if narrow {
             tr(
                 "Enter Send  / Menu  ? Help  ^C",
                 "回车发送  / 命令  ? 帮助  ^C",
@@ -139,7 +159,7 @@ impl App {
 
     fn timeline(&self, f: &mut Frame, rect: Rect) {
         let mut lines = Vec::new();
-        if self.room.messages.is_empty() {
+        if self.room.messages.is_empty() && !self.nav.focus.is_object() {
             let welcome = if self.projects.is_empty() {
                 tr("/new Open a local project", "/new 打开本机项目")
             } else if self.project.is_empty() {

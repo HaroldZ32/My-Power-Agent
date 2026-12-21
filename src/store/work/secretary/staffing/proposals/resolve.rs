@@ -331,29 +331,76 @@ impl Review<'_> {
         match turn {
             Turn::Progress => {
                 let members = self.roster(b)?;
-                let ids: Vec<_> = members
+                let question = raw.to_lowercase();
+                let explicit: BTreeSet<_> = proposal::progress_ids(raw).collect();
+                let mut ids: Vec<_> = members
                     .iter()
                     .filter(|p| {
+                        if !explicit.is_empty() {
+                            return p["id"]
+                                .as_str()
+                                .is_some_and(|id| explicit.contains(&Some(id)));
+                        }
                         p["name"].as_str().is_some_and(|name| {
-                            !name.is_empty() && raw.to_lowercase().contains(&name.to_lowercase())
-                        }) || p["id"]
-                            .as_str()
-                            .is_some_and(|id| raw.contains(&format!("@{id}")))
+                            !name.is_empty() && question.contains(&name.to_lowercase())
+                        })
                     })
                     .map(candidate_key)
                     .collect();
+                // Do not silently ignore an out-of-project or malformed ID
+                // when another member happens to match the rest of the text.
+                if !explicit.is_empty() && explicit.len() != ids.len() {
+                    ids.clear();
+                }
+                if ids.len() != 1 {
+                    result["reason"] = json!(if ids.is_empty() {
+                        "unknown_member"
+                    } else {
+                        "choose_member"
+                    });
+                    result["people"] = json!(ids);
+                    result["cards"] = json!([]);
+                    return Ok(result);
+                }
+                let person = &ids[0];
                 let progress = cards::progress(self.tx, &self.p.name, "")?;
+                let blockers = ["卡在", "卡哪", "被什么", "blocked on"]
+                    .iter()
+                    .any(|word| question.contains(word));
+                // Select by the same owner proof and attention filter as Work
+                // before applying the generic progress card limit.
+                let filtered = if blockers {
+                    result["topic"] = json!("attention");
+                    Some(overview::read(
+                        self.tx,
+                        &json!({"project":self.p.name,
+                            "instance":self.uid,"view":"orders","filter":"attention",
+                            "owner":person["id"],"identity":person["identity"]}),
+                    )?)
+                } else {
+                    None
+                };
+                let mut owned = BTreeSet::new();
+                if let Some(page) = &filtered {
+                    owned.extend(
+                        rows(&page["items"])
+                            .iter()
+                            .filter_map(|item| item["id"].as_str()),
+                    );
+                } else if let Some(identity) = person["identity"].as_str() {
+                    for order in &b.orders {
+                        if person["id"] == order.owner && b.owner_verified(order, identity) {
+                            owned.insert(order.id.as_str());
+                        }
+                    }
+                }
                 result["people"] = json!(ids);
                 result["cards"] = json!(rows(&progress["cards"])
                     .iter()
-                    .filter(|c| ids.len() == 1 && c["owner"] == ids[0]["id"])
+                    .filter(|card| card["id"].as_str().is_some_and(|id| owned.contains(id)))
                     .take(32)
                     .collect::<Vec<_>>());
-                result["reason"] = json!(match ids.len() {
-                    0 => "unknown_member",
-                    1 => "progress",
-                    _ => "choose_member",
-                });
+                result["reason"] = json!("progress");
             }
             Turn::Inspect => {
                 result["people"] = json!(rows(&self.availability["people"])

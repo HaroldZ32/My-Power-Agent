@@ -227,6 +227,7 @@ mpa init --snapshot-store my-app ~/projects/my-app --confirm <预览摘要>
 | ↑ ↓ / @ | 找回当前项目实例的已发输入 / 按编号选人 |
 | / 或 Ctrl+K | 搜索命令，可选 /chat、/ask、/tasks、/settings 等 |
 | Ctrl+P / Tab | 选择或添加项目 / 切页并保留草稿 |
+| Ctrl+O / A | 从秘书回答打开关联页面 / 从所选工单、成员、小组或会议回秘书追问 |
 | ? / Shift+Tab | 空输入时查看帮助 / 反向切页 |
 | Esc | 浏览记录、取消预览或中断本次模型生成 |
 | 浏览时 I 或 Esc | 回到输入框 |

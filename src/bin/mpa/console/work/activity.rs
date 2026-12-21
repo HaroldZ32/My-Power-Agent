@@ -71,9 +71,9 @@ impl App {
             .as_str()
             .filter(|s| !s.is_empty())
             .ok_or_else(stale)?;
-        let mut ancestor = self.nav.origin.as_deref();
+        let mut ancestor = self.earlier();
         for _ in 0..7 {
-            ancestor = ancestor.and_then(|a| a.nav.origin.as_deref());
+            ancestor = ancestor.and_then(App::earlier);
         }
         if ancestor.is_some() {
             return Err(tr(
@@ -81,6 +81,9 @@ impl App {
                 "请先按 Esc 退出先前的核对",
             )
             .into());
+        }
+        if link["view"] == "ask" {
+            return self.ask_about(client, link).await;
         }
         let mut next = App {
             tab: Tab::Conversation,
