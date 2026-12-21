@@ -94,8 +94,10 @@ fn overview_search_is_editable_at_all_widths_and_never_becomes_a_command() {
             .iter()
             .map(|cell| cell.symbol())
             .collect::<String>();
-        assert!(output.contains("任务中文"), "{output}");
-        assert!(term.get_cursor_position().is_ok());
+        // TestBackend leaves a continuation cell after each wide glyph.
+        assert!(output.replace(' ', "").contains("任务中文?"), "{output}");
+        let cursor = term.get_cursor_position().unwrap();
+        assert_eq!((cursor.x, cursor.y), (12, h - 2));
     }
     let (op, v) = key(&mut app, Enter).unwrap();
     assert!(op == Op::Work);
@@ -163,4 +165,56 @@ fn overview_empty_picker_search_never_selects_an_unrelated_command() {
     assert!(matches!(app.dialog, Some(Dialog::Pick(..))));
     key(&mut app, Esc);
     assert!(app.dialog.is_none());
+}
+
+#[test]
+fn overview_linked_actions_require_a_focused_review_and_explicit_confirmation() {
+    let mut app = app();
+    app.switch(Tab::Conversation);
+    app.composer.browsing = true;
+    for op in [Op::ApproveOrder, Op::ReleaseOrder] {
+        assert!(app.begin(op).is_none());
+        assert!(matches!(app.dialog, Some(Dialog::Confirm(..))));
+        assert!(key(&mut app, Enter).is_none());
+        assert!(key(&mut app, Esc).is_none());
+        assert!(app.dialog.is_none());
+        app.begin(op);
+        assert!(matches!(key(&mut app, Char('Y')), Some((chosen,_)) if chosen == op));
+    }
+}
+
+#[test]
+fn overview_long_evidence_is_rendered_once_even_with_many_dependencies() {
+    let mut app = app();
+    app.work = panel("order");
+    let evidence = "recorded proof ".repeat(2048);
+    let upstream = (0..256).map(|n| format!("WO-{n}")).collect::<Vec<_>>();
+    app.work.snapshot["order"] = json!({"id":"WO-300","phase":"queued","outcome":"one task","dependencies":upstream,"evidence":evidence});
+    app.reset();
+    assert_eq!(
+        app.rows.iter().filter(|r| r.id.starts_with("dep:")).count(),
+        256
+    );
+    assert_eq!(
+        app.rows
+            .iter()
+            .filter(|r| r.detail.contains(&evidence))
+            .count(),
+        1
+    );
+    assert!(app.rows[0].detail.contains(&evidence));
+}
+
+#[test]
+fn overview_next_page_action_never_counts_as_an_extra_task() {
+    let mut app = app();
+    app.work.snapshot["cursor"] = json!({"after":"work:WO-2","context":"fixture"});
+    app.reset();
+    assert_eq!(app.rows.len(), 3);
+    assert_eq!(app.work_count().as_deref(), Some("1/2+"));
+    key(&mut app, KeyCode::End);
+    assert_eq!(app.work_count().as_deref(), Some("2+"));
+    app.work = panel("orders");
+    app.reset();
+    assert_eq!(app.work_count().as_deref(), Some("0"));
 }

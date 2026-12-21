@@ -175,7 +175,24 @@ pub(super) fn read(db: &Connection, req: &Value) -> Result<Value> {
             let mut card = project.card(order, &progress, true);
             card["acceptance"] = json!(order.acceptance);
             card["scope"] = json!(order.scope);
-            card["note"] = json!(order.note);
+            // Execution failures can contain provider diagnostics. Only
+            // project-authored notes and known failure categories are public.
+            if order.state == "FAILED" {
+                card["failure"] = json!(match order.note.as_str() {
+                    "run timed out" => "run_timeout",
+                    "interrupted; inspect workspace before retry" => "run_interrupted",
+                    "host exited before delivery" => "host_exited",
+                    "result too long" | "snapshot_result_contains_reserved_fields" =>
+                        "invalid_result",
+                    "invalid commit" | "commit not found on assigned hub branch" =>
+                        "invalid_commit",
+                    "missing_work_host_probe" | "incompatible_work_host_protocol" =>
+                        "incompatible_host",
+                    _ => "run_failed",
+                });
+            } else {
+                card["note"] = json!(order.note);
+            }
             card["evidence"] = json!(order.result);
             card["commit"] = json!(order.commit);
             card["dependencies"] = json!(order.depends_on);
@@ -271,4 +288,46 @@ fn projects(db: &Connection, page: &mut Page<'_>) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[test]
+fn overview_batches_the_project_list_without_per_project_inbox_queries() {
+    use rusqlite::trace::{TraceEvent, TraceEventCodes};
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+    let mut store = Store::open(Path::new(":memory:"), 16, Default::default()).unwrap();
+    for n in 0..70 {
+        store
+            .execute_control(ControlCommand::CreateProject {
+                name: format!("proj-{n:03}"),
+                location: "/unused".into(),
+                hub_git_path: "/unused".into(),
+            })
+            .unwrap();
+    }
+    let statements = Arc::new(AtomicUsize::new(0));
+    let counter = statements.clone();
+    store
+        .db
+        .trace_v2(
+            TraceEventCodes::SQLITE_TRACE_STMT,
+            Some(move |_: TraceEvent<'_>| {
+                counter.fetch_add(1, Ordering::Relaxed);
+            }),
+        )
+        .unwrap();
+    let query_count = |limit: usize| {
+        statements.store(0, Ordering::Relaxed);
+        let value = read(&store.db, &json!({"view":"projects","limit":limit})).unwrap();
+        assert_eq!(value["items"].as_array().unwrap().len(), limit);
+        assert!(value["cursor"].is_object());
+        statements.load(Ordering::Relaxed)
+    };
+    let single = query_count(1);
+    let full = query_count(MAX_LIMIT);
+    eprintln!("70 resident projects, statements for one row = {single}, for 64 = {full}");
+    assert_eq!(single, full);
+    assert!(full <= 8);
 }

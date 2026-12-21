@@ -46,3 +46,7 @@ All views except `projects` require `project` and `instance`. Use `project`, `te
 Responses include `observed_ms` and `items`. Project-scoped responses include the board `version`. Pages default to 32 items and accept a `limit` from 1 to 64. For the next page pass the returned `cursor` unchanged with the same query. New items before that boundary appear on a fresh first page. Changing the query or receiving `work_cursor_expired` requires dropping the cursor.
 
 Daemons advertising `work.overview.events.v1` expose `GET /api/v1/secretary/work/events`. Subscribe before reading. Each notification tells the terminal to re-read its current view. Refresh after a stream gap or reconnect. The stream omits event bodies and task contents.
+
+## Review a linked question
+
+The terminal looks up the selected question by ID, even beyond the first 100 pending questions. A local administrator can pass `focus_question` and `expected_instance` to the director's `inbox` action. To send an answer, pass the same `expected_instance` to `POST /api/v1/projects/{name}/questions/{id}/answer` alongside `answer`. A stale link returns a conflict before any reply or Git grant is stored. The terminal sends a text reply only.

@@ -200,7 +200,7 @@ impl Project<'_> {
             }
         }
         let leader = self.board.leader.as_deref().map(|id| self.person(id));
-        let goal = focus.map(|o| {
+        let goal = focus.or_else(|| self.board.orders.iter().find(|o| o.parent.is_none() && o.state == "ACCEPTED")).map(|o| {
             let c = progress.children.get(o.id.as_str());
             json!({"id":o.id,"outcome":abbreviate(&o.outcome),"accepted":c.map_or(0,|c|c.accepted),
                 "children":c.map_or(0,|c|c.total),"cancelled":c.map_or(0,|c|c.cancelled)})
@@ -245,14 +245,8 @@ impl Project<'_> {
                 item.2 = order;
             }
         }
-        let mut members = self
-            .board
-            .seats
-            .keys()
-            .map(|id| (format!("{}:{id}", u8::from(!self.board.leader(id))), id))
-            .collect::<Vec<_>>();
-        members.sort_unstable();
-        for (key, id) in members {
+        // Seat IDs are stable across leadership changes during pagination.
+        for id in self.board.seats.keys() {
             let current = load.get(id.as_str());
             if goal.is_some() && current.is_none() {
                 continue;
@@ -265,7 +259,7 @@ impl Project<'_> {
             {
                 continue;
             }
-            if !page.push(&key, || {
+            if !page.push(id, || {
                 let mut row = self.person(id);
                 row["id"] = json!(id);
                 row["work"] = json!(current.map_or(0, |v| v.0));

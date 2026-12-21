@@ -46,3 +46,7 @@
 响应包含 `observed_ms` 和 `items`，工程查询另有工作板版本 `version`。默认每页 32 项，可用 `limit` 指定 1 到 64 项。翻页时保留原查询并原样附上返回的 `cursor`。游标之前的新项可回首页刷新查看。更改筛选或收到 `work_cursor_expired` 时，清除游标重新查询。
 
 服务提供 `work.overview.events.v1` 时，可先订阅 `GET /api/v1/secretary/work/events` 再读取数据。通知只提示重新读取当前页，不含事件正文或工单内容。流有缺口或重连后，请重新读取当前页。
+
+## 核对并答复请示
+
+终端按编号定位请示，超过前 100 条也能打开。本机管理员可在 director 的 `inbox` 请求中同时传入 `focus_question` 和 `expected_instance`。答复时，向 `POST /api/v1/projects/{name}/questions/{id}/answer` 提交 `answer` 以及相同的 `expected_instance`。工程实例过期会返回冲突，不会写入回复或授予 Git 权限。终端只发送文字回复。

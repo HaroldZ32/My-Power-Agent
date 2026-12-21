@@ -1,6 +1,9 @@
 """D3, E1–E4. Local daemon, tmux, disposable identities and no model calls."""
 from pathlib import Path
+import argparse
 import json
+import socket
+import subprocess
 import tempfile
 import time
 
@@ -44,15 +47,26 @@ def exercise(lab):
                                      instance=scope["instance"], order_id=waiting), code=409)
         lab.request("secretary", dict(action="work.overview", view="projects", use_host=True), code=400)
         assert "work.overview.v1" in lab.api("secretary", action="status")["capabilities"]
+        def memory_kib():
+            status = Path(f"/proc/{daemon.pid}/status")
+            if status.exists():
+                return next(line.split()[1] for line in status.read_text().splitlines()
+                            if line.startswith("VmRSS:"))
+            return "unknown"
+
+        before_kib = memory_kib()
         start = time.monotonic()
         summary = overview("projects")["items"]
         elapsed = time.monotonic() - start
         assert len(summary) == 2 and summary[0]["total"] == 67 and summary[0]["decisions"] == 1
         assert "Verify fixtures" not in json.dumps(summary)
         print(f"Two projects, 67 tasks, first summary {elapsed * 1000:.1f} ms, "
-              f"{len(json.dumps(summary).encode())} bytes")
+              f"{len(json.dumps(summary).encode())} bytes, daemon RSS {before_kib} → {memory_kib()} KiB")
         first = overview("orders", **scope)
         assert len(first["items"]) == 32
+        rejected = lab.request("secretary", dict(action="work.overview", view="orders", query="other",
+                                                  cursor=first["cursor"], **scope), code=409)
+        assert "work_cursor_expired" in str(rejected)
         original = {o["id"] for o in lab.board()["orders"]}
         goal("Inserted between pages")
         seen = [v["id"] for v in first["items"]]
@@ -134,13 +148,15 @@ def exercise(lab):
             tty.wait("Review scope")
             assert lab.board() == before
             print("32×12 Chinese task and decision navigation")
+        with tty.open(legacy=True):
+            tty.wait("Workspace")
         with tty.open("en", 80, 24):
             tty.keys("Tab")
             tty.wait("Projects  1/2")
             tty.keys("Enter")
             tty.wait("Overview")
             tty.keys("o")
-            tty.wait("Tasks  1/33")
+            tty.wait("Tasks  1/32+")
             tty.keys("/")
             tty.type("Event probe")
             tty.keys("Enter")
@@ -156,10 +172,74 @@ def exercise(lab):
                 tty.wait("Event probe 2")
                 assert not lab.board()["automatic"]
                 print("Live invalidation, disconnect, refresh with filter preserved")
-        with tty.open(legacy=True):
+
+
+def question_links(lab):
+    lab.env.update(TERM="xterm-256color", MPA_HOST_MODE="off")
+    with lab.serve():
+        repo = lab.home / "fixture"
+        for args in [["init", "-q", "-b", "develop", str(repo)],
+                     ["-C", str(repo), "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                      "commit", "-qm", "sample", "--allow-empty"]]:
+            subprocess.run(["git", *args], env=lab.env, cwd=lab.home, check=True, timeout=10)
+        lab.cli("mpa_project", "--no-auto-launch", "--json", "new", "--name", "a", "--location", str(repo))
+        lab.spawn("8114")
+        lab.api("orchestrator/agents/8114/hire", project_name="a", harness="codex", is_leader=True)
+        creds = json.loads((lab.home / "state/credentials/agent-8114.json").read_text())
+        for n in reversed(range(105)):
+            req = dict(**creds, op="ask_human", kind="decision", question_id=f"q-{n:03d}",
+                       prompt=f"Decision fixture {n:03d}")
+            with socket.socket(socket.AF_UNIX) as sock:
+                sock.settimeout(5)
+                sock.connect(str(lab.home / "state/channel.sock"))
+                sock.sendall((json.dumps(req) + "\n").encode())
+                with sock.makefile() as reply:
+                    assert json.loads(reply.readline())["ok"]
+        assert all(q["id"] != "q-000" for q in lab.api("director", project="a", action="inbox")["questions"])
+        route = "projects/a/questions/q-000/answer"
+        assert "stale_project_instance" == lab.request(
+            route, dict(answer="stale", expected_instance="retired"), code=409)["error"]
+        tty = Terminal(lab)
+        with tty.open("en", 95, 26):
+            tty.keys("Tab", "d", "Enter")
+            tty.wait("Decision fixture 000")
+            tty.keys("Enter")
+            tty.wait("Text replies grant no Git permissions.")
+            tty.keys("Enter")
+            tty.type("Fixture answer")
+            tty.keys("Enter")
+            tty.wait("Fixture answer")
+            tty.keys("y")
+            questions = lab.until(lambda: lab.request("projects/a/questions?status=answered"),
+                                  lambda q: q["questions"], timeout=8)["questions"]
+            assert len(questions) == 1 and questions[0]["id"] == "q-000"
+        print("Reviewed only the selected question beyond the first 100, stale reply rejected")
+
+
+def earlier_daemon(lab, bins):
+    lab.env.update(TERM="xterm-256color", MPA_HOST_MODE="off")
+    with lab.serve(bins=bins):
+        assert "work.overview.v1" not in lab.api("secretary", action="status")["capabilities"]
+        tty = Terminal(lab)
+        with tty.open("en", 106, 30):
+            tty.paste("legacy local draft?")
+            tty.keys("Tab")
+            tty.wait("Work overview unavailable")
+            tty.keys("Escape")
+            tty.wait("legacy local draft?")
+        with tty.open("en", 106, 30, legacy=True):
             tty.wait("Workspace")
+        print("Earlier daemon · Work unavailable, original draft and --legacy intact")
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--legacy-bin-dir", type=Path)
+    legacy = parser.parse_args().legacy_bin_dir
+    if legacy:
+        with tempfile.TemporaryDirectory(prefix="mpa-work-old-") as tmp:
+            earlier_daemon(Lab(Path(tmp)), legacy.resolve())
     with tempfile.TemporaryDirectory(prefix="mpa-work-") as tmp:
         exercise(Lab(Path(tmp)))
+    with tempfile.TemporaryDirectory(prefix="mpa-q-") as tmp:
+        question_links(Lab(Path(tmp)))

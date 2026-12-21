@@ -790,12 +790,24 @@ impl App {
             }
             Op::Reply => {
                 client
-                    .answer_project_question(&name, &id, &value, None, None)
+                    .answer_project_question_at(
+                        &name,
+                        &id,
+                        &value,
+                        None,
+                        None,
+                        board["instance"].as_str(),
+                    )
                     .await?;
             }
             Op::Approve | Op::Reject => {
                 let seq = id.parse::<u64>().map_err(|e| e.to_string())?;
-                client.director(json!({"action":"decide","project":name,"seq":seq,"approve":op==Op::Approve})).await?;
+                let mut request =
+                    json!({"action":"decide","project":name,"seq":seq,"approve":op==Op::Approve});
+                if let Some(uid) = board["instance"].as_str() {
+                    request["expected_instance"] = json!(uid);
+                }
+                client.director(request).await?;
             }
             Op::Ask => {
                 let key = mint_random_hex(16).map_err(|e| e.to_string())?;
