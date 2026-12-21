@@ -143,8 +143,12 @@ def exercise(lab, stack):
             ref = dict(draft_id=draft["draft_id"], revision=draft["revision"]) if draft else {}
             return lab.api("secretary", **scope, step="edit", text=text, request_id=nonce(), **ref)
 
+        settings = edit("请加两名成员，用 Pi，账号照旧。")
+        assert settings["intent"]["harness"] == "pi" and not settings["intent"]["source"]
+        assert settings["preview"]["added"] == ["8783", "8784"]
+        assert edit("取消", settings)["status"] == "cancelled"
         initial = edit("请加两名成员。")
-        assert initial["preview"]["added"] == ["8783", "8784"]
+        assert initial["preview"]["added"] == settings["preview"]["added"]
         named = edit("请加两名成员，Nora和Ellis。", initial)
         assert named["preview"]["added"] == ["8785", "8786"]
         assert named["original"] == initial["original"] and "selection_text" not in named
