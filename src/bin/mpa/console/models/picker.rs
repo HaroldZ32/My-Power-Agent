@@ -10,6 +10,8 @@ pub(super) struct Picker {
     tasks: JoinSet<Result<Value>>,
     rows: Vec<OptionRow>,
     choices: Vec<String>,
+    assigned: Option<String>,
+    target: String,
     status: String,
 }
 
@@ -31,6 +33,8 @@ impl Picker {
             tasks: JoinSet::new(),
             rows: vec![],
             choices: vec![],
+            assigned: None,
+            target: String::new(),
             status: tr("Loading… Esc Back", "加载中… Esc 返回").into(),
         }
     }
@@ -74,7 +78,10 @@ impl Picker {
                     label: m["display_name"].as_str().unwrap_or(selection).to_owned(),
                     detail: selection.to_owned(),
                     provider: text(&m["provider"]).to_owned(),
-                    current: m["current"] == true,
+                    current: self
+                        .assigned
+                        .as_deref()
+                        .map_or(m["current"] == true, |assigned| assigned == selection),
                     recent: m["verified_ms"].as_i64().map(|v| v.to_string()),
                     compatible: Some(true),
                 });
@@ -85,7 +92,8 @@ impl Picker {
     pub(super) fn draw(&self, f: &mut Frame, catalog: &Value) {
         let req = &self.request;
         let source = format!(
-            "{} {} · {}",
+            "{}{} {} · {}",
+            self.target,
             text(&req["harness"]),
             text(&req["role"]),
             describe_source(catalog, &req["source_ref"])
@@ -111,6 +119,31 @@ impl Panel {
     pub(super) fn start(&mut self, client: &AdminClient, request: Value) {
         let menu = self.picker.take().map(|p| p.menu).unwrap_or_default();
         let mut picker = Picker::new(request.clone(), menu);
+        let ids = self.editing_ids();
+        if self.layered() || self.audience == Audience::Service {
+            let target = self.current();
+            if let Some(first) = ids.first() {
+                let seat = &self.board["seats"][first];
+                let sub = request["role"] == "subagent";
+                let chosen = |id: &str| {
+                    if sub {
+                        self.board["sub_models"][id].as_str()
+                    } else {
+                        self.board["seats"][id]["model"].as_str()
+                    }
+                };
+                if binding(seat) == binding(&target)
+                    && ids.iter().all(|k| chosen(k) == chosen(first))
+                {
+                    picker.assigned = chosen(first).map(str::to_owned);
+                }
+                picker.target = if ids.len() == 1 {
+                    format!("#{first} · ")
+                } else {
+                    format!("{} {} · ", ids.len(), tr("selected", "已选"))
+                };
+            }
+        }
         let client = client.clone();
         picker.tasks.spawn(async move {
             tokio::time::timeout(Duration::from_secs(25), client.models(request))
@@ -183,6 +216,7 @@ impl Panel {
                     f.picked = true;
                 } else if sub {
                     self.sub_choice(Some(selected));
+                    return self.review_sub();
                 } else {
                     return self.choose_model(Some(selected));
                 }
