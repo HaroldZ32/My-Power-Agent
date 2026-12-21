@@ -136,6 +136,55 @@ fn reassigned_and_cancelled_orders_survive_rename_without_following_recycled_num
 }
 
 #[test]
+fn aborted_project_preserves_read_only_evidence_from_both_people_links() {
+    let f = Fixture::new();
+    f.db().execute("DELETE FROM project_members", []).unwrap();
+    let mut s = f.open();
+    automatic(&mut s, "a");
+    let id = write(&mut s, "a", goal())["id"].clone();
+    let run = internal(&mut s, W::Next);
+    complete(
+        &mut s,
+        &run,
+        json!({"action":"submit","evidence":"Reviewed patch"}),
+    );
+    write(&mut s, "a", json!({"action":"accept","id":id,"note":"ok"}));
+    s.execute_control(ControlCommand::SetProjectStatus {
+        project_name: "a".into(),
+        status: "aborted".into(),
+    })
+    .unwrap();
+
+    let mut person = target(&mut s, "1");
+    for section in ["orders", "runs"] {
+        person["section"] = json!(section);
+        let link = read(&mut s, person.clone())["items"][0].clone();
+        assert_eq!(link["order_id"], id);
+        let mut q = json!({"action":"work.overview","view":"order","project":link["project"],
+            "instance":link["instance"],"order_id":link["order_id"]});
+        let detail = read(&mut s, q.clone());
+        assert_eq!(detail["historical"], true);
+        assert_eq!(detail["order"]["evidence"], "Reviewed patch");
+        q["view"] = json!("runs");
+        let attempts = read(&mut s, q.clone());
+        assert_eq!(attempts["historical"], true);
+        assert_eq!(attempts["items"][0]["id"], run["run"]);
+        for view in ["runs", "order"] {
+            q["view"] = json!(view);
+            q["instance"] = json!("replacement");
+            denied(&mut s, q.clone());
+        }
+        for view in ["team", "decisions", "project", "orders"] {
+            denied(
+                &mut s,
+                json!({"action":"work.overview","view":view,
+                "project":link["project"],"instance":link["instance"]}),
+            );
+        }
+    }
+}
+
+#[test]
 fn runs_are_attributed_by_claim_and_instance_and_never_expose_raw_results() {
     let f = Fixture::new();
     f.db().execute("DELETE FROM project_members", []).unwrap();
