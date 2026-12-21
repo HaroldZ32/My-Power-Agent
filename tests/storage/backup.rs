@@ -42,6 +42,54 @@ fn manifest(dest: &Path) -> Value {
 }
 
 #[test]
+fn upgrade_backup_preserves_only_counts_known_to_the_source_mailbox() {
+    // v0.2.2 and v0.3.0 verify every manifest count by name during
+    // isolated restore. Even a zero for a future table breaks rollback.
+    for writer in [35, 29, 36, 37, CURRENT_WRITER] {
+        let f = Fixture::new();
+        f.report("storage-migrate");
+        if writer < CURRENT_WRITER {
+            previous_writer(&Connection::open(&f.mailbox).unwrap(), writer);
+        }
+        let before = f.report("storage-check");
+        let dest = f.root.join("before-upgrade");
+        let saved = save(&f, &dest);
+        assert_eq!(saved, verify(&f, &dest));
+        assert_eq!(before, f.report("storage-check"));
+        let mut expected = before["counts"].as_object().unwrap().clone();
+        for (since, name) in [
+            (30, "person_profiles"),
+            (30, "person_signatures"),
+            (30, "person_receipts"),
+            (31, "intake_drafts"),
+            (31, "intake_receipts"),
+            (32, "staffing_steps"),
+            (33, "staffing_needs"),
+            (34, "goal_grants"),
+            (35, "staffing_delegations"),
+            (35, "staffing_decisions"),
+            (36, "secretary_drafts"),
+            (36, "secretary_draft_receipts"),
+            (37, "resident_sub_preferences"),
+            (38, "work_groups"),
+            (38, "work_group_members"),
+            (38, "work_group_orders"),
+            (38, "work_group_receipts"),
+        ] {
+            assert!(expected.contains_key(name));
+            if writer < since {
+                expected.remove(name);
+                assert!(
+                    saved["source"]["counts"].get(name).is_none(),
+                    "writer {writer} cannot restore {name}"
+                );
+            }
+        }
+        assert_eq!(saved["source"]["counts"], Value::Object(expected));
+    }
+}
+
+#[test]
 fn backup_includes_live_wal_dirty_files_and_private_configuration_without_keys() {
     let f = Fixture::new();
     let db = Connection::open(&f.mailbox).unwrap();
