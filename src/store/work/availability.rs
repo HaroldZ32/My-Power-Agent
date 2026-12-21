@@ -208,11 +208,18 @@ impl<'a> Evidence<'a> {
         let state = if issue.is_some() {
             "unavailable"
         } else if let Some(actual) = actual {
-            if seat
-                .model
-                .as_deref()
-                .is_some_and(|expected| expected != actual)
-            {
+            if seat.model.as_deref().is_some_and(|expected| {
+                expected != actual
+                    && !observation.is_some_and(|p| {
+                        seat.harness == "pi"
+                            && expected.rsplit_once(':').is_some_and(|(base, level)| {
+                                base == actual
+                                    && p["sent_effort"] == level
+                                    && p["effort"] == level
+                                    && p["effort_status"] == "verified"
+                            })
+                    })
+            }) {
                 "mismatch"
             } else {
                 "observed"
@@ -228,7 +235,8 @@ impl<'a> Evidence<'a> {
             "reported_effort":observation.map(|p|&p["effort"]),
             "effort_status":observation.map(|p|&p["effort_status"]).filter(|s| s.is_string()).cloned()
                 .unwrap_or_else(|| if seat.effort.is_some(){json!("unverified")}else{Value::Null}),
-            "profile_revision":profile.map(|b|b.revision)})
+            "profile_revision":profile.map(|b|b.revision),
+            "catalog_revision":profile.and_then(|b|self.latest.get(&b.profile_id))})
     }
 }
 

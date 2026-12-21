@@ -1164,6 +1164,7 @@ impl Watchdog {
                         session_id: new_sid,
                         role: HostRole::Captain,
                         subagent_role: None,
+                        effort: orig_handle.config.effort.clone(),
                         model: orig_handle.config.model.clone(),
                         system_prompt: LiveOrchestratorHooks::recovered_captain_system_prompt(
                             &self.registry,
@@ -1503,6 +1504,7 @@ impl Watchdog {
                         session_id: sub.subagent_id.clone(),
                         role: HostRole::Subagent,
                         subagent_role: Some(sub.role),
+                        effort: orig_handle.config.sub_effort.clone(),
                         model: sub
                             .model
                             .clone()
@@ -2287,6 +2289,7 @@ impl Watchdog {
                                     session_id: format!("cap-{agent_id}-host-{now}"),
                                     role: HostRole::Captain,
                                     subagent_role: None,
+                                    effort: new_handle.config.effort.clone(),
                                     model: new_handle.config.model.clone(),
                                     system_prompt:
                                         LiveOrchestratorHooks::recovered_captain_system_prompt(
@@ -2795,6 +2798,7 @@ impl Watchdog {
                                                 session_id: sub.id.clone(),
                                                 role: HostRole::Subagent,
                                                 subagent_role: Some(sub_role),
+                                                effort: new_handle.config.sub_effort.clone(),
                                                 model: sub.model.clone().or_else(|| {
                                                     new_handle.config.sub_model.clone()
                                                 }),

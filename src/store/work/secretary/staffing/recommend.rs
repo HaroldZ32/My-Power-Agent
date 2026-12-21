@@ -87,9 +87,14 @@ impl Review<'_> {
              JOIN run_environments e ON e.run=r.id
              JOIN work_log l ON l.project=r.project AND l.actor=r.owner AND l.request_id='internal:finish-'||r.id
              WHERE r.project=?1 AND e.claim->>'instance'=?2 AND r.ended_ms>=?3
-               AND e.claim->>'requested_model'=e.session->>'model'
+               AND (e.claim->>'requested_model'=e.session->>'model'
+                 OR (e.claim->>'harness'='pi' AND e.session->>'effort_status'='verified'
+                     AND e.session->>'sent_effort'=e.session->>'effort'
+                     AND e.claim->>'requested_model'=(e.session->>'model')||':'||(e.session->>'effort')))
                AND (e.claim->>'requested_effort' IS NULL OR
-                    (e.session->>'effort_status'='verified' AND e.claim->>'requested_effort'=e.session->>'effort'))
+                    (e.session->>'effort_status'='verified'
+                     AND e.session->>'sent_effort'=e.session->>'effort'
+                     AND e.claim->>'requested_effort'=e.session->>'effort'))
                AND l.response->>'state'='SUBMITTED' AND l.response->>'error' IS NULL
              ORDER BY r.ended_ms DESC,r.id LIMIT 256"
         )?;

@@ -79,6 +79,7 @@ pub(super) struct Panel {
     draft: Value,
     list: Value,
     catalog: Vec<Value>,
+    layered: bool,
     recommendations: bool,
     delegating: bool,
     limits: delegations::Limits,
@@ -227,6 +228,10 @@ impl Panel {
             .iter()
             .map(|h| json!({"harness":h}))
             .collect();
+        if self.layered {
+            self.catalog.push(json!({"customize":true}));
+            return;
+        }
         self.catalog.extend(
             items(profiles)
                 .iter()
@@ -437,6 +442,9 @@ impl Panel {
 
     fn choose_model(&mut self) -> Dispatch {
         let model = self.catalog.get(self.selection)?;
+        if model["customize"] == true {
+            return Some((Op::Models, "staffing".into()));
+        }
         self.page = Page::Team;
         self.selection = self.assigning["index"].as_u64().unwrap_or_default() as usize;
         if self.assigning["kind"] == "advice" {
@@ -450,6 +458,14 @@ impl Panel {
                 add[k] = model[k].clone();
             }
         }
+        self.stage_member(add);
+        None
+    }
+
+    fn stage_member(&mut self, add: Value) {
+        self.page = Page::Team;
+        self.selection = self.assigning["index"].as_u64().unwrap_or_default() as usize;
+        let agent = &self.assigning["agent"];
         if self.assigning["leader"] == true {
             self.leader = text(agent).to_owned();
         } else if self.leader == agent.as_str().unwrap_or_default() {
@@ -457,7 +473,39 @@ impl Panel {
         }
         self.add.retain(|row| row["agent"] != *agent);
         self.add.push(add);
-        None
+    }
+
+    pub(super) fn selecting_member(&self) -> bool {
+        self.page == Page::Models && self.layered && self.assigning["agent"].is_string()
+    }
+
+    pub(super) fn member_target(&self) -> Result<Value> {
+        if !self.selecting_member() {
+            return Err("stale_team_selection".into());
+        }
+        Ok(
+            json!({"project":self.project,"instance":self.instance,"agent":self.assigning["agent"],
+            "leader":self.assigning["leader"],"version":self.list["version"],"pinned":self.delegating}),
+        )
+    }
+
+    pub(super) fn accept_member(&mut self, target: &Value, selection: &Value) -> Result<()> {
+        if self.member_target()? != *target || selection["agent"] != target["agent"] {
+            return Err("stale_team_selection".into());
+        }
+        let mut add = json!({"agent":selection["agent"],"harness":selection["harness"]});
+        let fields = if selection["profile_id"].is_string() {
+            &["profile_id", "revision"][..]
+        } else {
+            &["model", "effort"][..]
+        };
+        for &key in fields {
+            if let Some(value) = selection.get(key) {
+                add[key] = value.clone();
+            }
+        }
+        self.stage_member(add);
+        Ok(())
     }
 
     fn team_key(&mut self, key: KeyCode) -> Dispatch {
@@ -615,6 +663,9 @@ impl Panel {
                 r["request_id"] =
                     items(&self.list["history"]).get(self.selection)?["request_id"].clone();
                 return self.send(r);
+            }
+            (Char('d'), Page::Models) if self.selecting_member() => {
+                return Some((Op::Models, "staffing".into()))
             }
             (Enter, Page::Models) => return self.choose_model(),
             (_, Page::Delegations) => return self.ledger_key(key),
@@ -775,7 +826,12 @@ impl App {
         let step = text(&request["step"]).to_owned();
         let mut value = c.secretary(request).await?;
         if matches!(step.as_str(), "list" | "recommend") {
-            value["profiles"] = c.models(json!({"action":"list"})).await?["profiles"].take();
+            let mut catalog = c.models(json!({"action":"list"})).await?;
+            if let Some(panel) = self.staffing.as_mut() {
+                panel.layered =
+                    items(&catalog["capabilities"]).contains(&json!("runtime.effort.v1"));
+            }
+            value["profiles"] = catalog["profiles"].take();
         }
         if let Some(panel) = self.staffing.as_mut() {
             if step == "apply"

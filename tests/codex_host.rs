@@ -641,6 +641,8 @@ async fn codex_host_capabilities_and_isolated_non_tmp_codex_home_and_config_toml
     };
 
     let cap_cfg = HostConfig {
+        effort: Some("high".into()),
+        sub_effort: Some("medium".into()),
         harness: HarnessKind::Codex,
         role: HostRole::Captain,
         agent_id: "1".into(),
@@ -701,6 +703,7 @@ async fn codex_host_capabilities_and_isolated_non_tmp_codex_home_and_config_toml
         0o600
     );
     let cap_toml = fs::read_to_string(&cap_toml_path).unwrap();
+    assert!(cap_toml.contains(r#"model_reasoning_effort = "high""#));
     assert!(cap_toml.contains("approval_policy = \"never\""));
     assert!(cap_toml.contains("sandbox_mode = \"read-only\""));
     assert!(cap_toml.contains("shell_tool = false"));
@@ -726,13 +729,19 @@ async fn codex_host_capabilities_and_isolated_non_tmp_codex_home_and_config_toml
         .to_owned();
     let mut cap_cfg2 = cap_cfg.clone();
     cap_cfg2.session_nonce = Some(nonce2);
+    cap_cfg2.effort = None;
     cap_host.start_host(&cap_cfg2).await.unwrap();
+    assert!(!fs::read_to_string(&cap_toml_path)
+        .unwrap()
+        .contains("model_reasoning_effort"));
     assert!(!copied_auth.exists());
     cap_host.stop_host().await.unwrap();
 
     // Subagent config.toml check
     let sub_host = CodexHost::new(HostRole::Subagent);
     let sub_cfg = HostConfig {
+        effort: None,
+        sub_effort: None,
         harness: HarnessKind::Codex,
         role: HostRole::Subagent,
         agent_id: "1".into(),
@@ -768,6 +777,13 @@ async fn codex_host_capabilities_and_isolated_non_tmp_codex_home_and_config_toml
     assert!(!sub_toml.contains("agent_channel"));
     sub_host.stop_host().await.unwrap();
 
+    let mut explicit = sub_cfg;
+    explicit.effort = cap_cfg.effort;
+    explicit.sub_effort = cap_cfg.sub_effort;
+    sub_host.start_host(&explicit).await.unwrap();
+    let config = fs::read_to_string(sub_host.config_toml_path().unwrap()).unwrap();
+    assert!(config.contains(r#"model_reasoning_effort = "medium""#));
+    sub_host.stop_host().await.unwrap();
     cp.shutdown().await;
 }
 
@@ -920,6 +936,7 @@ async fn codex_host_app_server_multiplexed_captain_subagent_approvals_resume_can
     let reader_info = sub_handle
         .host
         .start_session(&SessionSpec {
+            effort: None,
             session_id: "sub-reader-1".into(),
             role: HostRole::Subagent,
             subagent_role: Some(SubagentRole::Reader),
@@ -934,6 +951,7 @@ async fn codex_host_app_server_multiplexed_captain_subagent_approvals_resume_can
     let worker_info = sub_handle
         .host
         .start_session(&SessionSpec {
+            effort: None,
             session_id: "sub-worker-1".into(),
             role: HostRole::Subagent,
             subagent_role: Some(SubagentRole::Worker),
@@ -1103,6 +1121,8 @@ async fn codex_host_subagent_os_credential_strip_and_exec_mcp_config() {
 
     let sub_host = CodexHost::new(HostRole::Subagent);
     let cfg = HostConfig {
+        effort: None,
+        sub_effort: None,
         harness: HarnessKind::Codex,
         role: HostRole::Subagent,
         agent_id: "7".into(),
@@ -1176,6 +1196,8 @@ async fn codex_host_forged_and_missing_nonce_fail_closed() {
 
     let host = CodexHost::new(HostRole::Captain);
     let base_cfg = HostConfig {
+        effort: None,
+        sub_effort: None,
         harness: HarnessKind::Codex,
         role: HostRole::Captain,
         agent_id: "1".into(),
@@ -1230,6 +1252,8 @@ async fn codex_host_unexpected_exit_emits_host_exited() {
     let mut rx = host.subscribe_events();
 
     let cfg = HostConfig {
+        effort: None,
+        sub_effort: None,
         harness: HarnessKind::Codex,
         role: HostRole::Subagent,
         agent_id: "3".into(),
@@ -1294,6 +1318,8 @@ async fn codex_host_headless_fallback_exec_and_exec_resume() {
     let sub_host = CodexHost::new(HostRole::Subagent);
     let mut sub_rx = sub_host.subscribe_events();
     let sub_cfg = HostConfig {
+        effort: None,
+        sub_effort: None,
         harness: HarnessKind::Codex,
         role: HostRole::Subagent,
         agent_id: "4".into(),
@@ -1320,6 +1346,7 @@ async fn codex_host_headless_fallback_exec_and_exec_resume() {
 
     sub_host
         .start_session(&SessionSpec {
+            effort: None,
             session_id: "hl-w1".into(),
             role: HostRole::Subagent,
             subagent_role: Some(SubagentRole::Worker),
@@ -1427,6 +1454,8 @@ async fn codex_host_headless_fallback_exec_and_exec_resume() {
     let cap_host = CodexHost::new(HostRole::Captain);
     let cap_info = cap_host
         .start_host(&HostConfig {
+            effort: None,
+            sub_effort: None,
             harness: HarnessKind::Codex,
             role: HostRole::Captain,
             agent_id: "5".into(),
@@ -2047,6 +2076,8 @@ async fn codex_host_headless_concurrent_start_session_persists_all_session_roles
     let sub_host = CodexHost::new(HostRole::Subagent);
     let mut rx = sub_host.subscribe_events();
     let cfg = HostConfig {
+        effort: None,
+        sub_effort: None,
         harness: HarnessKind::Codex,
         role: HostRole::Subagent,
         agent_id: "8".into(),
@@ -2076,6 +2107,7 @@ async fn codex_host_headless_concurrent_start_session_persists_all_session_roles
                 SubagentRole::Worker
             };
             SessionSpec {
+                effort: None,
                 session_id: format!("race-s-{i}"),
                 role: HostRole::Subagent,
                 subagent_role: Some(sub_role),
@@ -2210,6 +2242,8 @@ if (sub === "exec") {{
     let hl_host = CodexHost::new(HostRole::Subagent);
     hl_host
         .start_host(&HostConfig {
+            effort: None,
+            sub_effort: None,
             harness: HarnessKind::Codex,
             role: HostRole::Subagent,
             agent_id: "9".into(),
@@ -2232,6 +2266,7 @@ if (sub === "exec") {{
         .unwrap();
     hl_host
         .start_session(&SessionSpec {
+            effort: None,
             session_id: "drop-hl-1".into(),
             role: HostRole::Subagent,
             subagent_role: Some(SubagentRole::Reader),
@@ -2278,6 +2313,8 @@ if (sub === "exec") {{
     let mx_host = CodexHost::new(HostRole::Subagent);
     let mx_info = mx_host
         .start_host(&HostConfig {
+            effort: None,
+            sub_effort: None,
             harness: HarnessKind::Codex,
             role: HostRole::Subagent,
             agent_id: "10".into(),
@@ -2361,6 +2398,8 @@ async fn codex_host_auth_json_symlink_safety_and_broken_symlink_cleanup() {
 
     let host = CodexHost::new(HostRole::Subagent);
     let cfg = HostConfig {
+        effort: None,
+        sub_effort: None,
         harness: HarnessKind::Codex,
         role: HostRole::Subagent,
         agent_id: "11".into(),
@@ -2432,6 +2471,8 @@ async fn codex_host_toml_escape_del_and_pre_init_exit_suppresses_host_exited() {
     let mut rx = host.subscribe_events();
 
     let cfg = HostConfig {
+        effort: None,
+        sub_effort: None,
         harness: HarnessKind::Codex,
         role: HostRole::Subagent,
         agent_id: "12".into(),
@@ -2543,6 +2584,8 @@ process.exit(0);
     let sub_host = CodexHost::new(HostRole::Subagent);
     let mut rx = sub_host.subscribe_events();
     let cfg = HostConfig {
+        effort: None,
+        sub_effort: None,
         harness: HarnessKind::Codex,
         role: HostRole::Subagent,
         agent_id: "13".into(),
@@ -2566,6 +2609,7 @@ process.exit(0);
 
     let specs: Vec<SessionSpec> = (0..8)
         .map(|i| SessionSpec {
+            effort: None,
             session_id: format!("noisy-s-{i}"),
             role: HostRole::Subagent,
             subagent_role: Some(if i % 2 == 0 {
@@ -2720,6 +2764,8 @@ setInterval(() => {{}}, 1000);
     env.set("MPA_FORCE_HEADLESS", "1");
 
     let cfg = HostConfig {
+        effort: None,
+        sub_effort: None,
         harness: HarnessKind::Codex,
         role: HostRole::Subagent,
         agent_id: "14".into(),
@@ -2744,6 +2790,7 @@ setInterval(() => {{}}, 1000);
     for round in 0..10 {
         host.start_host(&cfg).await.unwrap();
         let spec = SessionSpec {
+            effort: None,
             session_id: format!("race-stop-{round}"),
             role: HostRole::Subagent,
             subagent_role: Some(SubagentRole::Reader),
@@ -2788,6 +2835,7 @@ setInterval(() => {{}}, 1000);
     env.set("MOCK_TRAP_SIGTERM", "1");
     host.start_host(&cfg).await.unwrap();
     host.start_session(&SessionSpec {
+        effort: None,
         session_id: "trap-cancel-1".into(),
         role: HostRole::Subagent,
         subagent_role: Some(SubagentRole::Reader),
@@ -2865,6 +2913,8 @@ setInterval(() => {{}}, 1000);
     assert!(hl.is_alive());
 
     let cfg = HostConfig {
+        effort: None,
+        sub_effort: None,
         harness: HarnessKind::Codex,
         role: HostRole::Subagent,
         agent_id: "15".into(),
@@ -2994,6 +3044,8 @@ if (promptArg.includes("first-slow")) {{
     let sub_host = CodexHost::new(HostRole::Subagent);
     let mut rx = sub_host.subscribe_events();
     let cfg = HostConfig {
+        effort: None,
+        sub_effort: None,
         harness: HarnessKind::Codex,
         role: HostRole::Subagent,
         agent_id: "16".into(),
@@ -3017,6 +3069,7 @@ if (promptArg.includes("first-slow")) {{
 
     let s1 = sub_host
         .start_session(&SessionSpec {
+            effort: None,
             session_id: "same-sid".into(),
             role: HostRole::Subagent,
             subagent_role: Some(SubagentRole::Reader),
@@ -3056,6 +3109,7 @@ if (promptArg.includes("first-slow")) {{
     // Start replacement s2 on the exact same session_id without calling cancel_session/stop_host
     let s2 = sub_host
         .start_session(&SessionSpec {
+            effort: None,
             session_id: "same-sid".into(),
             role: HostRole::Subagent,
             subagent_role: Some(SubagentRole::Reader),
@@ -3205,6 +3259,8 @@ if (process.argv[3] === "resume") {{
     let sub_host = CodexHost::new(HostRole::Subagent);
     let mut rx = sub_host.subscribe_events();
     let cfg = HostConfig {
+        effort: None,
+        sub_effort: None,
         harness: HarnessKind::Codex,
         role: HostRole::Subagent,
         agent_id: "17".into(),
@@ -3228,6 +3284,7 @@ if (process.argv[3] === "resume") {{
 
     sub_host
         .start_session(&SessionSpec {
+            effort: None,
             session_id: "dup-1".into(),
             role: HostRole::Subagent,
             subagent_role: Some(SubagentRole::Reader),
@@ -3473,6 +3530,8 @@ assert.equal(mod.evaluateCodexToolPolicy("subagent", "worker", "mcp__mpa_read__g
     let sub_host = CodexHost::new(HostRole::Subagent);
     let mut rx = sub_host.subscribe_events();
     let cfg = HostConfig {
+        effort: None,
+        sub_effort: None,
         harness: HarnessKind::Codex,
         role: HostRole::Subagent,
         agent_id: "1".into(),
@@ -3509,6 +3568,7 @@ assert.equal(mod.evaluateCodexToolPolicy("subagent", "worker", "mcp__mpa_read__g
 
     sub_host
         .start_session(&SessionSpec {
+            effort: None,
             session_id: "sub-v2-1".into(),
             role: HostRole::Subagent,
             subagent_role: Some(SubagentRole::Reader),
@@ -3817,6 +3877,8 @@ rl.on("line", (line) => {{
     let host = CodexHost::new(HostRole::Subagent);
     let mut rx = host.subscribe_events();
     let cfg = HostConfig {
+        effort: None,
+        sub_effort: None,
         harness: HarnessKind::Codex,
         role: HostRole::Subagent,
         agent_id: "1".into(),
@@ -3839,6 +3901,7 @@ rl.on("line", (line) => {{
     assert_eq!(info.mode, HostExecutionMode::Multiplexed);
 
     host.start_session(&SessionSpec {
+        effort: None,
         session_id: "sub-g5".into(),
         role: HostRole::Subagent,
         subagent_role: Some(SubagentRole::Reader),

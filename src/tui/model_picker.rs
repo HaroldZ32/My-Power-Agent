@@ -4,6 +4,7 @@ use super::*;
 
 #[derive(Default)]
 pub struct ModelMenu {
+    choices_only: bool,
     query: String,
     anchor: Option<String>,
 }
@@ -29,6 +30,14 @@ pub enum MenuEvent {
 }
 
 impl ModelMenu {
+    /// A closed choice set such as the levels returned for a single model.
+    pub fn choices() -> Self {
+        Self {
+            choices_only: true,
+            ..Self::default()
+        }
+    }
+
     pub fn paste(&mut self, s: &str) {
         self.query.extend(
             s.chars()
@@ -82,7 +91,7 @@ impl ModelMenu {
                 return MenuEvent::Refresh;
             }
             Char('/') if self.query.is_empty() => return MenuEvent::Stay,
-            Char('e') if ctrl || empty => return MenuEvent::Manual,
+            Char('e') if (ctrl || empty) && !self.choices_only => return MenuEvent::Manual,
             Char('d') if empty => return MenuEvent::Refresh,
             Enter | Up | Down | PageUp | PageDown | Home | End => {
                 let visible = self.filter(rows);
@@ -217,7 +226,9 @@ impl ModelMenu {
                 help,
             );
         }
-        let hint = if rows.is_empty() && self.query.is_empty() {
+        let hint = if self.choices_only {
+            tr("↑↓ Enter  F5 ↻  Esc Back", "↑↓ 回车 F5 刷新 Esc 返回")
+        } else if rows.is_empty() && self.query.is_empty() {
             tr("d Refresh  e Manual  Esc Back", "d 刷新  e 手填  Esc 返回")
         } else if inner.width < 61 {
             tr("↑↓ Enter  F5 ↻  ^E ID  Esc", "↑↓ 回车 F5 刷新 ^E 手填 Esc")
