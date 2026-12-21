@@ -23,6 +23,11 @@ fn overview_separates_modes_counts_and_private_detail() {
     assert!(!page.to_string().contains("/unused"));
     assert!(!page.to_string().contains("verified"));
     let instance = project["instance"].clone();
+    let resident = overview(
+        &mut s,
+        json!({"view":"team","project":"demo","instance":instance}),
+    );
+    assert_eq!(resident["staffing_available"], false);
     let order = overview(
         &mut s,
         json!({"view":"order","project":"demo","instance":instance,"order_id":id}),
@@ -246,6 +251,7 @@ fn overview_failures_pauses_and_approvals_use_the_same_read_only_projection() {
     );
     let query =
         |s: &mut Store, view: &str| overview(s, json!({"view":view,"project":"a","instance":uid}));
+    assert_eq!(query(&mut s, "team")["staffing_available"], true);
     assert_eq!(query(&mut s, "project")["counts"]["failed"], 1);
     assert_eq!(query(&mut s, "decisions")["items"][0]["id"], held);
     let runs = overview(
@@ -279,6 +285,7 @@ fn overview_failures_pauses_and_approvals_use_the_same_read_only_projection() {
         .contains(&json!("project_paused")));
     assert_eq!(waiting["order"]["next"], "approval");
     assert_eq!(query(&mut s, "project")["status"], "paused");
+    assert_eq!(query(&mut s, "team")["staffing_available"], false);
 }
 
 #[test]
