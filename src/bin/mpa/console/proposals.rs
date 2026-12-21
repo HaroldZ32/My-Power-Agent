@@ -28,6 +28,45 @@ fn runtime_label(v: &Value) -> String {
     s
 }
 
+fn change_line(change: &Value) -> String {
+    let field = match text(&change["field"]) {
+        "version" => tr("Board revision", "看板版本"),
+        "policy_version" => tr("Policy revision", "策略版本"),
+        "automatic" => tr("Auto-run", "自动执行"),
+        "may_start" => tr("May start work", "可能启动工作"),
+        "remaining" => tr("Vacancies", "剩余缺口"),
+        "identity" => tr("Same identity", "身份一致"),
+        "availability" => tr("Availability", "可用性"),
+        "queued" => tr("Queued", "排队"),
+        "active" => tr("Running", "在跑"),
+        "waiting" => tr("Waiting", "等待"),
+        "blocked" => tr("Blocked", "阻塞"),
+        "meetings" => tr("Meetings", "会议"),
+        "name" => tr("Name", "姓名"),
+        "valid" => tr("Valid review", "核对单有效"),
+        "old" => tr("Current settings", "当前配置"),
+        "pending" => tr("Pending settings", "待生效配置"),
+        _ => tr("Proposed settings", "拟用配置"),
+    };
+    let label = |v: &Value| match v {
+        Value::Object(_) => runtime_label(v),
+        Value::Bool(true) => tr("Yes", "是").to_owned(),
+        Value::Bool(false) => tr("No", "否").to_owned(),
+        Value::String(s) => s.clone(),
+        Value::Number(n) => n.to_string(),
+        _ => "—".into(),
+    };
+    let who = change["agent"]
+        .as_str()
+        .map(|id| format!("#{id} "))
+        .unwrap_or_default();
+    format!(
+        "{who}{field}  {} → {}",
+        label(&change["old"]),
+        label(&change["new"])
+    )
+}
+
 fn reason(v: &Value) -> &str {
     match text(&v["reason"]) {
         "missing_leader" => tr(
@@ -177,6 +216,10 @@ impl App {
             text(&d["original"]),
             d["revision"]
         )];
+        if !items(&d["changes"]).is_empty() {
+            lines.push(tr("Changed since last review", "与上次核对相比").into());
+            lines.extend(items(&d["changes"]).iter().map(change_line));
+        }
         if d["created"].is_object() {
             lines.push(format!(
                 "{} {}",

@@ -252,6 +252,7 @@ impl Review<'_> {
         intent: &Intent,
         pool: &'a [Value],
         n: usize,
+        refresh: bool,
     ) -> Result<Vec<&'a Value>> {
         let mut selected = vec![];
         for old in rows(&d["binding"]) {
@@ -259,11 +260,7 @@ impl Review<'_> {
                 .iter()
                 .find(|v| v["identity"] == old["identity"] && v["id"] == old["id"])
                 .ok_or_else(|| Error::Conflict("candidate_changed".into()))?;
-            if old["review"].is_object()
-                && row["review"] != old["review"]
-                && d["last"] != "刷新"
-                && d["last"] != "refresh"
-            {
+            if old["review"].is_object() && row["review"] != old["review"] && !refresh {
                 return conflict("candidate_changed");
             }
             selected.push(row);
@@ -321,19 +318,24 @@ impl Review<'_> {
             .collect::<Vec<_>>());
         d["selected"] = json!(selected
             .iter()
-            .map(|row| candidate(row))
+            .map(|row| {
+                // Both the roster and the ranked list already use candidate().
+                let mut item = candidate(row);
+                item["name"] = row["name"].clone();
+                item
+            })
             .collect::<Vec<_>>());
         Ok(selected)
     }
 
-    pub(super) fn prepare(&self, b: &Board, r: &Value, d: &mut Value) -> Result<()> {
-        match self.prepare_step(b, r, d) {
+    pub(super) fn prepare(&self, b: &Board, r: &Value, d: &mut Value, refresh: bool) -> Result<()> {
+        match self.prepare_step(b, r, d, refresh) {
             Err(_) if d["_profile"].is_object() => settings::profile_review(self.tx, d),
             other => other,
         }
     }
 
-    fn prepare_step(&self, b: &Board, r: &Value, d: &mut Value) -> Result<()> {
+    fn prepare_step(&self, b: &Board, r: &Value, d: &mut Value, refresh: bool) -> Result<()> {
         let intent: Intent = decode(d["intent"].to_string())?;
         let mut request = json!({"kind":"recommend","members":1});
         // Ordinary team additions never settle a request. An explicit link
@@ -346,9 +348,7 @@ impl Review<'_> {
             let need = if d["pinned_need"].is_object() {
                 let pin = &d["pinned_need"];
                 let current = shortages::review(self.tx, b, self.uid, field(pin, "id")?)?;
-                if current["version"] != pin["version"]
-                    && !matches!(d["last"].as_str(), Some("刷新" | "refresh"))
-                {
+                if current["version"] != pin["version"] && !refresh {
                     return conflict("stale_staffing_need");
                 }
                 current
@@ -394,6 +394,7 @@ impl Review<'_> {
                 &intent,
                 &team,
                 if intent.all_members { team.len() } else { 1 },
+                refresh,
             )?;
             let mut changes = vec![];
             for row in selected {
@@ -469,7 +470,7 @@ impl Review<'_> {
                 json!({"kind":"person","agent":id,"name":name})
             } else {
                 let pool = rows(&report["people"]);
-                let selected = self.people(d, &intent, pool, count)?;
+                let selected = self.people(d, &intent, pool, count, refresh)?;
                 let mut add = vec![];
                 let mut team = json!({"kind":"team"});
                 for (i, row) in selected.into_iter().enumerate() {

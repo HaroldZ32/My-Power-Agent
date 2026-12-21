@@ -4,6 +4,7 @@
 //! and their draft receipts share the original staffing transaction.
 use super::*;
 use crate::secretary::proposal::{self, Intent, Turn};
+mod differences;
 mod interpret;
 mod resolve;
 mod settings;
@@ -441,7 +442,7 @@ pub(super) fn handle(tx: &Transaction<'_>, service: &Service, r: &Value) -> Resu
         let mut fresh = d.clone();
         invalidate(&mut fresh);
         fresh["version"] = json!(board.version);
-        if let Err(e) = review.prepare(&board, r, &mut fresh) {
+        if let Err(e) = review.prepare(&board, r, &mut fresh, false) {
             if fresh["_discover"].is_object() {
                 return Ok(ControlOutcome::plain(
                     json!({"_discover":fresh["_discover"]}),
@@ -488,6 +489,7 @@ pub(super) fn handle(tx: &Transaction<'_>, service: &Service, r: &Value) -> Resu
         invalidate(&mut d);
         d["status"] = json!("cancelled");
     } else {
+        let previous = (continuing && turn == Turn::Refresh).then(|| d.clone());
         advance_edit(&mut d, turn)?;
         invalidate(&mut d);
         d["status"] = json!("choose");
@@ -495,7 +497,7 @@ pub(super) fn handle(tx: &Transaction<'_>, service: &Service, r: &Value) -> Resu
         d["policy_version"] = json!(service.version);
         if p.status != "active" || !p.members.is_empty() {
             d["reason"] = json!("staffing_requires_active_on_demand_project");
-        } else if let Err(e) = review.prepare(&b, r, &mut d) {
+        } else if let Err(e) = review.prepare(&b, r, &mut d, previous.is_some()) {
             if d["_discover"].is_object() {
                 return Ok(ControlOutcome::plain(json!({"_discover":d["_discover"]})));
             }
@@ -503,6 +505,9 @@ pub(super) fn handle(tx: &Transaction<'_>, service: &Service, r: &Value) -> Resu
                 return Err(e);
             }
             d["reason"] = json!(e.code());
+        }
+        if let Some(old) = previous {
+            review.explain_changes(&old, &mut d);
         }
     }
     Ok(ControlOutcome::plain(save(tx, &uid, &d, input)?))
