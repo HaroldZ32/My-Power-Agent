@@ -47,3 +47,13 @@ mpa_project secretary '{"action":"groups.detail","project":"app","instance":"实
 先用 `groups.preview` 提交工程范围、列表版本 `version` 和 `plan`。核对响应中的 `groups`、`affected` 和 `unfinished`。确认后保持原请求内容，将 `action` 改成 `groups.apply` 并附上返回的 `review_id` 和本次操作唯一的 `request_id`。中断后用相同实例和请求号查询 `groups.receipt`，或完整重放同一条确认请求。重复确认只返回原回执。复用请求号提交不同内容、伪造预览或提交旧版本会被拒绝。
 
 小组、成员历史、分配记录和回执随邮箱数据库一起备份。升级到写入版本 38 时，小组表和约束在同一事务中建立。升级前请保留已核验的备份。
+
+## 本机复查
+
+先构建发布模式二进制。下列脚本在临时目录创建两个工程，使用一次性身份，关闭宿主。它们会验证本机套接字权限、并发确认、跨页返回和重启恢复。完整界面检查使用 tmux。没有 tmux 时可单独运行 `python3 -B tests/e2e/work_groups.py --api-only`。
+
+```sh
+cargo build --locked --release --bins
+python3 -B tests/e2e/people_workspace.py
+python3 -B tests/e2e/work_groups.py
+```

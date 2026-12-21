@@ -491,6 +491,13 @@ impl Groups {
             };
             out.push(row("empty", hint, "", hint));
         }
+        if let Some(receipt) = &self.last_receipt {
+            for entry in &mut out {
+                entry
+                    .detail
+                    .push_str(&format!("\n\n{} · {receipt}", tr("Saved", "已保存")));
+            }
+        }
         out
     }
 }

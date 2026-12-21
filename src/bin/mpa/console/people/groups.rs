@@ -14,6 +14,7 @@ pub(super) struct Groups {
     filter: String,
     archived: Option<bool>,
     pending: Option<Value>,
+    last_receipt: Option<String>,
 }
 
 #[derive(Clone, Default)]
@@ -235,6 +236,11 @@ impl App {
         let mut fresh = Groups::load(client, &route).await?;
         fresh.filter.clone_from(&state.filter);
         fresh.archived = state.archived;
+        // The work event for a local save may arrive before the next frame.
+        // Preserve its receipt across the matching automatic refresh.
+        if fresh.list["version"] == state.list["version"] {
+            fresh.last_receipt.clone_from(&state.last_receipt);
+        }
         self.people.groups = Some(fresh);
         self.reset();
         Ok(())
@@ -287,6 +293,7 @@ impl App {
                 .iter()
                 .position(|g| g["group_id"] == response["group_id"] && state.id().is_empty())
                 .unwrap_or_default();
+            state.last_receipt = response["request_id"].as_str().map(str::to_owned);
             self.notice = format!(
                 "{} · {}",
                 tr("Saved", "已保存"),

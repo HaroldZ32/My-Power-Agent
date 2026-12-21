@@ -184,3 +184,16 @@ fn group_search_distinguishes_same_names_by_id_or_current_member() {
         "G-1"
     );
 }
+
+#[test]
+fn group_save_receipt_remains_visible_after_a_repaint_until_the_next_edit() {
+    let mut app = app();
+    app.people.groups.as_mut().unwrap().last_receipt = Some("group-transaction".into());
+    app.notice.clear();
+    app.reset();
+    assert!(app.rows[0].detail.contains("group-transaction"));
+    key(&mut app, Char('m'));
+    assert!(!app.rows[0].detail.contains("group-transaction"));
+    key(&mut app, Esc);
+    assert!(!app.rows[0].detail.contains("group-transaction"));
+}

@@ -75,6 +75,7 @@ impl App {
             return None;
         }
         state.focus = self.selected;
+        state.last_receipt = None;
         let detail = &state.detail;
         let member = items(&detail["members"])
             .iter()
