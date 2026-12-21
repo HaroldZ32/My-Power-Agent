@@ -287,6 +287,16 @@ impl App {
                     text(&row["availability"])
                 ));
             }
+            if answer["topic"] == "attention" {
+                out.push(
+                    if items(&answer["cards"]).is_empty() {
+                        tr("No tasks currently need attention.", "暂无需关注的工单。")
+                    } else {
+                        tr("Tasks needing attention", "需关注的工单")
+                    }
+                    .into(),
+                );
+            }
             for card in items(&answer["cards"]).iter().take(3) {
                 out.push(conversation::cards::progress(card));
             }

@@ -122,8 +122,32 @@ impl Review<'_> {
                     .map(candidate_key)
                     .collect();
                 let progress = cards::progress(self.tx, &self.p.name, "")?;
+                let question = raw.to_lowercase();
+                let blockers = ["卡在", "卡哪", "被什么", "blocked on"]
+                    .iter()
+                    .any(|word| question.contains(word));
+                // Select by the same owner proof and attention filter as Work
+                // before applying the generic progress card limit.
+                let filtered = match ids.as_slice() {
+                    [person] if blockers => {
+                        result["topic"] = json!("attention");
+                        Some(overview::read(
+                            self.tx,
+                            &json!({"project":self.p.name,
+                            "instance":self.uid,"view":"orders","filter":"attention",
+                            "owner":person["id"],"identity":person["identity"]}),
+                        )?)
+                    }
+                    _ => None,
+                };
                 let mut owned = BTreeSet::new();
-                if let [person] = ids.as_slice() {
+                if let Some(page) = &filtered {
+                    owned.extend(
+                        rows(&page["items"])
+                            .iter()
+                            .filter_map(|item| item["id"].as_str()),
+                    );
+                } else if let [person] = ids.as_slice() {
                     if let Some(identity) = person["identity"].as_str() {
                         for order in &b.orders {
                             if person["id"] == order.owner && overview::owns(b, order, identity) {

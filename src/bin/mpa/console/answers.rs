@@ -146,8 +146,16 @@ fn links(source: &Value) -> Vec<Value> {
         out.extend(items(&source["people"]).iter().map(|p| person(scope, p)));
     }
     if named || source["status"] == "done" {
+        let relation = if source["topic"] == "attention" {
+            "attention"
+        } else {
+            "task"
+        };
         for task in items(&source["cards"]).iter().take(24) {
-            out.push(json!({"view":"order","project":scope["project"],"instance":scope["instance"],"order_id":task["id"],"name":task["outcome"]}));
+            out.push(
+                json!({"view":"order","project":scope["project"],"instance":scope["instance"],
+                "order_id":task["id"],"name":task["outcome"],"relation":relation}),
+            );
         }
     }
     let reviewed = match text(&source["status"]) {
