@@ -88,6 +88,19 @@ fn merge(d: &mut Value, mut next: Intent) -> Result<()> {
         d["binding"] = Value::Null;
         current.name = None;
     }
+    if next.all_members {
+        if d["created"].is_object() || current.create {
+            return conflict("conflicting_request");
+        }
+        // A frozen person (including an indexed choice) is not the member
+        // set. Rebuild the whole selection with the role filter.
+        d["binding"] = Value::Null;
+        current.name = None;
+        next.name = None;
+        current.all_members = true;
+    } else if next.name.is_some() {
+        current.all_members = false;
+    }
     if next.count.is_some() && next.count != current.count {
         d["binding"] = Value::Null;
     }
@@ -102,7 +115,6 @@ fn merge(d: &mut Value, mut next: Intent) -> Result<()> {
     current.create |= next.create;
     current.leader |= next.leader;
     current.change |= next.change;
-    current.all_members |= next.all_members;
     current.name = next.name.take().or(current.name);
     current.model = next.model.or(current.model);
     current.harness = next.harness.or(current.harness);
@@ -139,6 +151,7 @@ fn advance_edit(d: &mut Value, turn: Turn) -> Result<()> {
                 if choice["identity"].is_string() {
                     d["binding"] = json!([choice]);
                     d["intent"]["name"] = Value::Null;
+                    d["intent"]["all_members"] = json!(false);
                 } else if choice["runtime"].is_object() {
                     d["frozen"] = choice["runtime"].clone();
                     d["intent"]["harness"] = choice["runtime"]["harness"].clone();

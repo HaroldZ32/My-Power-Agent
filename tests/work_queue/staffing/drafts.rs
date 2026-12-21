@@ -120,7 +120,7 @@ fn draft_existing_member_change_keeps_other_seats_and_rechecks_the_board() {
         &mut s,
         &q,
         json!({"kind":"team","leader":"1","add":[
-        {"agent":"1","harness":"codex"},{"agent":"2","harness":"pi","model":"old"}]}),
+        {"agent":"1","harness":"codex"},{"agent":"2","harness":"pi","model":"old"},{"agent":"3","harness":"pi","model":"other"}]}),
         "start",
     );
     staff(&mut s, req).unwrap();
@@ -146,13 +146,24 @@ fn draft_existing_member_change_keeps_other_seats_and_rechecks_the_board() {
     assert_eq!(draft["preview"]["kind"], "runtime", "{draft}");
     assert_eq!(draft["preview"]["effects"][0]["new"]["model"], "Y");
     assert_eq!(before, user(&mut s, "demo", json!({"action":"list"})));
+    let expanded = staff(&mut s, turn(&q, &draft, "expand", "所有成员的模型改为 Y")).unwrap();
+    assert_eq!(expanded["preview"]["effects"].as_array().unwrap().len(), 2);
+    assert_eq!(expanded["intent"]["name"], Value::Null);
+    let draft = staff(&mut s, turn(&q, &expanded, "narrow", "只改 @2 的模型换 Y")).unwrap();
+    assert_eq!(draft["intent"]["all_members"], false);
+    assert_eq!(draft["preview"]["effects"].as_array().unwrap().len(), 1);
     let r = confirm(&q, &draft, "confirmed");
     let reply = staff(&mut s, r.clone()).unwrap();
     assert_eq!(staff(&mut s, r).unwrap(), reply);
     let after = user(&mut s, "demo", json!({"action":"list"}));
     assert_eq!(after["seats"]["2"]["model"], "Y");
     assert_eq!(after["seats"]["1"], before["seats"]["1"]);
-    let d = staff(&mut s, turn(&q, &Value::Null, "add", "再加一个工程成员")).unwrap();
+    assert_eq!(after["seats"]["3"], before["seats"]["3"]);
+    let d = staff(
+        &mut s,
+        turn(&q, &Value::Null, "add", "@3 的模型换 Y，账号照旧"),
+    )
+    .unwrap();
     write(&mut s, "demo", json!({"action":"automatic","on":true}));
     assert!(staff(&mut s, confirm(&q, &d, "late")).is_err());
     let pending = staff(&mut s, turn(&q, &d, "recheck", "刷新")).unwrap();
