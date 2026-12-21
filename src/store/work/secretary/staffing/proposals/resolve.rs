@@ -9,6 +9,54 @@ fn matches_name(row: &Value, name: &str) -> bool {
             .is_some_and(|s| s.eq_ignore_ascii_case(name))
 }
 
+// A model can count a list of people without returning their names. A
+// headcount alone is never a license to substitute the top-ranked people.
+// Match the original names against eligible identities in this transaction.
+fn named_members<'a>(raw: &str, pool: &'a [Value], n: usize) -> Result<Vec<&'a Value>> {
+    let lower = raw.trim_end_matches('.').to_ascii_lowercase();
+    let identifier = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.');
+    let mut hits = Vec::new();
+    for row in pool {
+        let Some(name) = row["name"].as_str().filter(|v| !v.is_empty()) else {
+            continue;
+        };
+        let name = name.to_ascii_lowercase();
+        for (start, _) in lower.match_indices(&name) {
+            let end = start + name.len();
+            if lower[..start].ends_with(identifier) || lower[end..].starts_with(identifier) {
+                continue;
+            }
+            hits.push((start, end, row));
+            if hits.len() > n {
+                return conflict("unverified_member_list");
+            }
+        }
+    }
+    if hits.is_empty() && proposal::count(&lower) == Some(n) {
+        return Ok(Vec::new());
+    }
+    hits.sort_by_key(|hit| hit.0);
+    if hits.len() != n
+        || hits.windows(2).any(|pair| {
+            let separator = lower.get(pair[0].1..pair[1].0).map(str::trim);
+            !matches!(
+                separator,
+                Some("and" | "&" | "," | ", and" | "、" | "和" | "与" | "以及")
+            )
+        })
+    {
+        return conflict("unverified_member_list");
+    }
+    let mut selected = Vec::new();
+    for (_, _, row) in hits {
+        if selected.contains(&row) {
+            return conflict("unverified_member_list");
+        }
+        selected.push(row);
+    }
+    Ok(selected)
+}
+
 fn candidate_key(row: &Value) -> Value {
     json!({"id":row["id"],"identity":row["identity"],"name":row["name"],"review":row["review"]})
 }
@@ -309,6 +357,16 @@ impl Review<'_> {
                 return conflict("candidate_changed");
             }
             selected.push(row);
+        }
+        if selected.is_empty()
+            && d["origin"] == "interpreted"
+            && !intent.change
+            && !intent.create
+            && !intent.leader
+            && intent.name.is_none()
+            && n > 1
+        {
+            selected = named_members(field(d, "original")?, pool, n)?;
         }
         if selected.is_empty() {
             let candidates: Vec<_> = pool
