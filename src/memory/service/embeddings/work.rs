@@ -34,13 +34,20 @@ struct Binding {
     memory_key: String,
 }
 
+#[derive(Deserialize)]
+struct Checked {
+    #[serde(flatten)]
+    binding: Binding,
+    verified: Vec<bool>,
+}
+
 impl ControlPlaneHandle {
     async fn work_memory_binding(
         &self,
         project: &str,
         selection: &Selection,
         rows: &[Row],
-    ) -> Result<Binding, ControlError> {
+    ) -> Result<Checked, ControlError> {
         let binding = self
             .work(WorkCommand::WorkMemory {
                 project: project.into(),
@@ -52,8 +59,10 @@ impl ControlPlaneHandle {
                     .collect(),
             })
             .await?;
-        serde_json::from_value(binding)
-            .map_err(|_| ControlError::Internal("invalid work memory identity".into()))
+        serde_json::from_value::<Checked>(binding)
+            .ok()
+            .filter(|checked| checked.verified.len() == rows.len())
+            .ok_or_else(|| ControlError::Internal("invalid work memory identity".into()))
     }
 
     pub(crate) async fn work_embedding_request(
@@ -81,7 +90,10 @@ impl ControlPlaneHandle {
             return Err(ControlError::Invalid("work_embedding_disabled".into()));
         }
         memory.check_embedding_service(&cfg)?;
-        let binding = self.work_memory_binding(project, &selection, &[]).await?;
+        let binding = self
+            .work_memory_binding(project, &selection, &[])
+            .await?
+            .binding;
         let target = Target {
             project: project.into(),
             key: binding.memory_key.clone(),
@@ -101,6 +113,18 @@ impl ControlPlaneHandle {
             .await?;
         let done = rows.len() <= limit;
         rows.truncate(limit);
+        // Advance across the scanned page even if it only contains the
+        // previous holder's records. The preview includes no such records.
+        let next = rows.last().map_or(selection.after_id, |r| r.id);
+        let checked = self.work_memory_binding(project, &selection, &rows).await?;
+        if checked.binding != binding {
+            return Err(stale().into());
+        }
+        rows = rows
+            .into_iter()
+            .zip(checked.verified)
+            .filter_map(|(row, verified)| verified.then_some(row))
+            .collect();
         // Reject obsolete or unfiltered captures, even if their IDs line up.
         if rows
             .iter()
@@ -108,16 +132,13 @@ impl ControlPlaneHandle {
         {
             return Err(ControlError::Conflict("work_memory_requires_review".into()));
         }
-        if self.work_memory_binding(project, &selection, &rows).await? != binding {
-            return Err(stale().into());
-        }
         let scope = Scope {
             project: project.to_owned(),
             board_version: binding.version,
             runs: rows.iter().map(|r| r.run.clone()).collect(),
             selection: selection.clone(),
         };
-        let proposed = preview(
+        let mut proposed = preview(
             &cfg,
             selection.after_id,
             scope,
@@ -125,6 +146,7 @@ impl ControlPlaneHandle {
             done,
             key.clone(),
         );
+        proposed.next_after_id = next;
         let fingerprint = crate::store::sha256_bytes(
             &serde_json::to_string(&(&proposed, &binding.memory_key, &rows))
                 .map_err(|_| stale())?,
@@ -148,8 +170,10 @@ impl ControlPlaneHandle {
             let vectors = memory.llm.embed_texts(&embedding, &inputs).await?;
             let _guard = self.lifecycle_lock.lock().await;
             let _cfg = memory.config.read().await;
+            let checked = self.work_memory_binding(project, &selection, &rows).await?;
             if memory.confirmations()?.generation != generation
-                || self.work_memory_binding(project, &selection, &rows).await? != binding
+                || checked.binding != binding
+                || checked.verified.contains(&false)
             {
                 return Err(stale().into());
             }

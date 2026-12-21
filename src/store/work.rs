@@ -92,6 +92,11 @@ pub enum WorkCommand {
         agent: String,
         project: String,
     },
+    // Only Run and order IDs cross back to the mailbox during automatic recall.
+    RecallWork {
+        run: String,
+        candidates: Vec<(String, String)>,
+    },
     // Internal lookup only. The memory directory key never comes from a client.
     WorkMemory {
         project: String,
@@ -1856,6 +1861,9 @@ impl Store {
                 check_resident(&self.db, &agent, &project)?;
                 Ok(ControlOutcome::plain(json!({})))
             }
+            WorkCommand::RecallWork { run, candidates } => {
+                environment::recall(&self.db, &run, &candidates)
+            }
             WorkCommand::WorkMemory {
                 project,
                 instance,
@@ -1877,20 +1885,14 @@ impl Store {
                 {
                     return invalid("requires_current_work_seat");
                 }
-                let mut stmt = db.prepare(
-                    "SELECT EXISTS(SELECT 1 FROM work_runs WHERE id=? AND order_id=?
-                       AND project=? AND owner=? AND ended_ms IS NOT NULL
-                       AND NOT EXISTS(SELECT 1 FROM meeting_runs m WHERE m.run=work_runs.id))",
-                )?;
-                for (run, order) in runs {
-                    if !stmt.query_row(params![run, order, project, agent], |row| {
-                        row.get::<_, bool>(0)
-                    })? {
-                        return conflict("work_memory_run_mismatch");
-                    }
-                }
+                let Some(verified) = environment::verified_captures(db, &project, &agent, &runs)?
+                    .into_iter()
+                    .collect::<Option<Vec<_>>>()
+                else {
+                    return conflict("work_memory_run_mismatch");
+                };
                 Ok(ControlOutcome::plain(
-                    json!({"version":b.version, "memory_key":knowledge::memory_key(db,&project)?}),
+                    json!({"version":b.version, "memory_key":knowledge::memory_key(db,&project)?, "verified":verified}),
                 ))
             }
             WorkCommand::Director {
@@ -1975,13 +1977,21 @@ impl Store {
                     [json!({"error":"interrupted; inspect workspace before retry"}).to_string()],
                 )?;
                 let mut stmt = self.db.prepare(
-                    "SELECT id,owner,project,result,(SELECT created_ms FROM projects WHERE name=project),order_id,(SELECT memory_key FROM project_instances i WHERE i.project=work_runs.project) FROM work_runs WHERE ended_ms IS NULL",
+                    "SELECT w.id,w.owner,w.project,w.result,p.created_ms,w.order_id,i.memory_key,
+                            COALESCE(i.uid=e.claim->>'instance' AND a.identity=e.claim->>'owner_identity',0)
+                     FROM work_runs w
+                     JOIN projects p ON p.name=w.project
+                     JOIN project_instances i ON i.project=w.project
+                     LEFT JOIN run_environments e ON e.run=w.id
+                     LEFT JOIN person_profiles a ON a.agent=w.owner
+                     WHERE w.ended_ms IS NULL",
                 )?;
                 let rows = stmt
                     .query_map([], |r| {
                         Ok(
                             json!({"run":r.get::<_,String>(0)?,"owner":r.get::<_,String>(1)?,
-                    "project":r.get::<_,String>(2)?,"reply":stored_json(r.get(3)?)?,"created_ms":r.get::<_,i64>(4)?,"order_id":r.get::<_,String>(5)?,"memory_key":r.get::<_,String>(6)?}),
+                    "project":r.get::<_,String>(2)?,"reply":stored_json(r.get(3)?)?,"created_ms":r.get::<_,i64>(4)?,"order_id":r.get::<_,String>(5)?,"memory_key":r.get::<_,String>(6)?,
+                    "memory_owner_verified":r.get::<_,bool>(7)?}),
                         )
                     })?
                     .collect::<rusqlite::Result<Vec<_>>>()?;
