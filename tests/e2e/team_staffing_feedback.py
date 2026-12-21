@@ -31,7 +31,11 @@ def check_work(lab):
             tty.wait("秘书对话" if zh else "Chat")
             tty.keys("Escape")
             tty.wait("团队  1/2" if zh else "Team  1/2")
-            tty.keys("Escape", "Escape", "Escape")
+            tty.keys("Escape")
+            tty.wait("工程概况" if zh else "Overview")
+            tty.keys("Escape")
+            tty.wait("全部工程" if zh else "Projects")
+            tty.keys("Escape")
             tty.wait("keep this?")
             assert lab.board("studio") == before
             assert not lab.api("conversation", action="messages", project="studio")["messages"]
