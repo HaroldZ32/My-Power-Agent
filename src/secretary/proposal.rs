@@ -338,20 +338,23 @@ fn takes_lead(s: &str) -> bool {
         .any(|verb| action.ends_with(verb))
 }
 
-// Both the mention picker and the displayed #number identify a member.
-// Keep malformed ASCII suffixes so @12x can never resolve as @12. Chinese
-// text can start immediately after the number without a separating space.
-pub(crate) fn progress_ids(raw: &str) -> impl Iterator<Item = &str> {
-    raw.split(['@', '#'])
-        .skip(1)
-        .filter(|s| s.starts_with(|c: char| c.is_ascii_digit()))
-        .map(|s| {
-            let len = s
-                .bytes()
-                .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
-                .count();
-            &s[..len]
-        })
+// Keep one result for every explicit marker. Dropping a malformed number
+// would let a matching name or another valid marker select the wrong person.
+pub(crate) fn progress_ids(raw: &str) -> impl Iterator<Item = Option<&str>> {
+    raw.split(['@', '#', '＠', '＃']).skip(1).map(|s| {
+        let digits = s.bytes().take_while(u8::is_ascii_digit).count();
+        let (id, rest) = s.split_at(digits);
+        // Chinese questions can follow the number directly. Reject partial
+        // matches such as @1x, @1-2, @1.2 and mixed full-width digits.
+        let boundary = rest.is_empty()
+            || rest == "."
+            || rest.starts_with(|c: char| {
+                c.is_whitespace()
+                    || ('\u{3400}'..='\u{9fff}').contains(&c)
+                    || ",?!:;)]，、。？！：；）】」".contains(c)
+            });
+        (!id.is_empty() && boundary).then_some(id)
+    })
 }
 
 pub(crate) fn parse(raw: &str, active: bool) -> Turn {
