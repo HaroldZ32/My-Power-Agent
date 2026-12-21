@@ -50,10 +50,11 @@ mpa_project secretary '{"action":"groups.detail","project":"app","instance":"实
 
 ## 本机复查
 
-先构建发布模式二进制。下列脚本在临时目录创建两个工程，使用一次性身份，关闭宿主。它们会验证本机套接字权限、并发确认、跨页返回和重启恢复。完整界面检查使用 tmux。没有 tmux 时可单独运行 `python3 -B tests/e2e/work_groups.py --api-only`。
+先构建发布模式二进制。下列脚本在临时目录创建两个工程，使用一次性身份，关闭宿主。它们会验证本机套接字权限、并发确认、跨页返回和重启恢复。完整界面检查使用 tmux。没有 tmux 时可单独运行 `python3 -B tests/e2e/work_groups.py --api-only`。最后一个脚本创建 128 个同名小组和 80 张协作工单，转移其中 40 张的主责，核对去重计数并记录 16 次列表请求的耗时。
 
 ```sh
 cargo build --locked --release --bins
 python3 -B tests/e2e/people_workspace.py
 python3 -B tests/e2e/work_groups.py
+python3 -B tests/e2e/group_scale.py
 ```
