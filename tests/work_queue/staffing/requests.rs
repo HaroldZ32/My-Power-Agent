@@ -347,3 +347,24 @@ fn attaching_or_declining_a_staffing_wait_preserves_an_inflight_snapshot_deliver
         assert_eq!(needs(&mut s, &q).is_empty(), decline);
     }
 }
+
+#[test]
+fn overview_counts_a_staffing_need_once_and_opening_it_does_not_assign_anyone() {
+    let (_f, mut s, q, root) = team();
+    let job = internal(&mut s, W::Next);
+    complete(&mut s, &job, need(2));
+    let id = needs(&mut s, &q)[0]["id"].clone();
+    let item = overview::overview(
+        &mut s,
+        json!({"view":"order","project":"team","instance":q["expected_instance"],"order_id":root["id"]}),
+    );
+    assert_eq!(item["order"]["staffing"], json!([id]));
+    assert_eq!(item["order"]["next"], "staffing");
+    let pending = overview::overview(
+        &mut s,
+        json!({"view":"decisions","project":"team","instance":q["expected_instance"]}),
+    );
+    assert_eq!(pending["items"].as_array().unwrap().len(), 1);
+    assert_eq!(pending["items"][0]["id"], id);
+    assert_eq!(needs(&mut s, &q)[0]["remaining"], 2);
+}

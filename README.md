@@ -216,7 +216,7 @@ mpa init --snapshot-store my-app ~/projects/my-app --confirm <DIGEST>
 
 ## Terminal Dashboard
 
-Run **`mpa`** (or **`mpa 0`**) in an interactive terminal to open **Conversation** and **Settings**. Use an 80 × 24 or larger terminal for side-by-side panes (narrow windows stack vertically).
+Run **`mpa`** (or **`mpa 0`**) in an interactive terminal to open **Conversation**, [**Work**](docs/work-overview.md), **People** and **Settings**. Use an 80 × 24 or larger terminal for side-by-side panes (narrow windows stack vertically).
 
 | Keys | Action |
 | --- | --- |
@@ -224,6 +224,7 @@ Run **`mpa`** (or **`mpa 0`**) in an interactive terminal to open **Conversation
 | ↑ ↓ / @ | Recall sent drafts for this project instance / pick a member by ID |
 | / or Ctrl+K | Search commands, including /chat, /ask, /tasks and /settings |
 | Ctrl+P / Tab | Pick or add a project / switch pages without losing your draft |
+| ? / Shift+Tab | Show help with an empty draft / switch to the previous page |
 | Esc | Browse activity, dismiss a preview or interrupt the current model reply |
 | I or Esc while browsing | Resume typing |
 | ↑ ↓ / Enter while browsing | Select an item and inspect its actions |

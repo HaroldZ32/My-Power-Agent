@@ -1,0 +1,165 @@
+"""D3, E1–E4. Local daemon, tmux, disposable identities and no model calls."""
+from pathlib import Path
+import json
+import tempfile
+import time
+
+from roadmap_lab import Lab
+from terminal_lab import Terminal
+
+
+def exercise(lab):
+    lab.env.update(TERM="xterm-256color", MPA_HOST_MODE="off")
+    tty = Terminal(lab)
+    with lab.serve() as daemon:
+        def overview(view, **args):
+            return lab.api("secretary", action="work.overview", view=view, **args)
+
+        assert not overview("projects")["items"]
+        with tty.open("zh", 32, 12):
+            tty.keys("Tab")
+            tty.wait("暂无记录")
+            tty.keys("Escape")
+            tty.wait("试试")
+        for project in ["a", "b"]:
+            lab.new_project(project)
+        for agent in ["8121", "8122"]:
+            lab.spawn(agent)
+            lab.write(action="join", agent=agent, harness="pi")
+        lab.write(action="leader", agent="8121")
+        scope = dict(project="a", instance=lab.board()["instance"])
+
+        def goal(title, **fields):
+            return lab.write(action="create", outcome=title, scope="docs", acceptance="Verify fixtures", **fields)["id"]
+
+        pending = goal("Review scope", approval=True)
+        waiting = goal("Wait for upstream", depends_on=[pending])
+        for n in range(65):
+            goal(f"Batch {n:03d}")
+        device = lab.pair("read-only")
+        for route, data in [("secretary", dict(action="work.overview", view="projects")),
+                            ("secretary/work/events", None)]:
+            lab.request(route, data, token=device, code=401)
+        lab.request("secretary", dict(action="work.overview", view="order", project="b",
+                                     instance=scope["instance"], order_id=waiting), code=409)
+        lab.request("secretary", dict(action="work.overview", view="projects", use_host=True), code=400)
+        assert "work.overview.v1" in lab.api("secretary", action="status")["capabilities"]
+        start = time.monotonic()
+        summary = overview("projects")["items"]
+        elapsed = time.monotonic() - start
+        assert len(summary) == 2 and summary[0]["total"] == 67 and summary[0]["decisions"] == 1
+        assert "Verify fixtures" not in json.dumps(summary)
+        print(f"Two projects, 67 tasks, first summary {elapsed * 1000:.1f} ms, "
+              f"{len(json.dumps(summary).encode())} bytes")
+        first = overview("orders", **scope)
+        assert len(first["items"]) == 32
+        original = {o["id"] for o in lab.board()["orders"]}
+        goal("Inserted between pages")
+        seen = [v["id"] for v in first["items"]]
+        page = first
+        while "cursor" in page:
+            page = overview("orders", cursor=page["cursor"], **scope)
+            seen.extend(v["id"] for v in page["items"])
+        assert len(seen) == len(set(seen)) and original <= set(seen)
+        assert overview("decisions", **scope)["items"][0]["id"] == pending
+        check = overview("order", order_id=waiting, **scope)["order"]
+        assert check["dependencies"] == [pending] and check["actor"] == "8121"
+        before = lab.board()
+        with tty.open("en", 106, 30):
+            tty.type("?")
+            tty.wait("History")
+            tty.keys("Escape")
+            tty.paste("保留我的草稿\nReview?")
+            tty.wait("Review?")
+            tty.keys("Tab")
+            tty.wait("Projects  1/2")
+            tty.keys("b")
+            tty.wait("Issues  1/1")
+            tty.keys("Enter")
+            tty.wait("Wait for upstream")
+            tty.keys("/")
+            tty.paste("Wait for")
+            tty.wait("/ Wait for")
+            tty.keys("Enter")
+            tty.wait("Wait for  1/1")
+            tty.keys("Enter")
+            tty.wait("Task details")
+            tty.keys("Down", "Enter")
+            tty.wait("Review scope")
+            tty.keys("End", "Enter")
+            tty.wait("Activity")
+            tty.keys("Escape")
+            tty.wait("Task details")
+            tty.keys("Escape")
+            tty.wait("Wait for upstream")
+            tty.keys("Escape")
+            tty.wait("Wait for  1/1")
+            tty.keys("Escape")
+            tty.wait("Issues  1/1")
+            tty.keys("Escape")
+            tty.wait("Projects  1/2")
+            tty.keys("Escape")
+            tty.wait("Review?")
+            tty.keys("C-p")
+            tty.wait("Choose action")
+            tty.type("a")
+            tty.wait("/ a")
+            tty.keys("Escape")
+            tty.wait("Review?")
+            tty.keys("C-k")
+            tty.type("team")
+            tty.keys("Enter")
+            tty.wait("Choose project")
+            tty.keys("Enter")
+            tty.wait("Team  1/2")
+            tty.keys("Escape")
+            tty.wait("Choose project")
+            tty.keys("Escape")
+            tty.wait("Review?")
+            assert lab.board() == before
+            assert not lab.api("conversation", action="messages", project="a")["messages"]
+            print("Issue → task → upstream → review → search → original input, no writes")
+        with tty.open("zh", 32, 12):
+            tty.type("原稿?")
+            tty.keys("Tab")
+            tty.wait("全部工程")
+            tty.keys("d")
+            tty.wait("待我处理")
+            tty.keys("Enter")
+            tty.wait("Review scope")
+            tty.keys("Enter")
+            tty.wait("工单详情")
+            tty.keys("PageDown")
+            tty.keys("Escape")
+            tty.wait("Review scope")
+            assert lab.board() == before
+            print("32×12 Chinese task and decision navigation")
+        with tty.open("en", 80, 24):
+            tty.keys("Tab")
+            tty.wait("Projects  1/2")
+            tty.keys("Enter")
+            tty.wait("Overview")
+            tty.keys("o")
+            tty.wait("Tasks  1/33")
+            tty.keys("/")
+            tty.type("Event probe")
+            tty.keys("Enter")
+            tty.wait("No results")
+            goal("Event probe 1")
+            tty.wait("Event probe 1")
+            daemon.terminate()
+            daemon.wait(timeout=10)
+            tty.wait("Disconnected")
+            with lab.serve():
+                goal("Event probe 2")
+                tty.keys("r")
+                tty.wait("Event probe 2")
+                assert not lab.board()["automatic"]
+                print("Live invalidation, disconnect, refresh with filter preserved")
+        with tty.open(legacy=True):
+            tty.wait("Workspace")
+
+
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory(prefix="mpa-work-") as tmp:
+        exercise(Lab(Path(tmp)))

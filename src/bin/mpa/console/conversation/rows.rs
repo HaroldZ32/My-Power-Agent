@@ -156,7 +156,7 @@ impl App {
                 .filter(|row| matches!(row.ops.first(), Some(Op::Practice | Op::Add))),
         );
         help.push(Row::action(Op::Help,tr("Operating the console","操作说明"),tr(
-            "Use ↑↓ to select. Enter opens actions. Press / for tasks and reports, P for projects, Tab for settings. Review before accepting. Changes never trigger a Git merge.","上下键选择，回车操作。按 / 查看工单和报告，P 选择项目，Tab 配置。核对证据后再验收，验收不会合并 Git 分支。")));
+            "Use ↑↓ to select. Enter opens actions. Press / for tasks and reports, P for projects, Tab to switch pages. Review before accepting. Changes never trigger a Git merge.","上下键选择，回车操作。按 / 查看工单和报告，P 选择项目，Tab 切页。核对证据后再验收，验收不会合并 Git 分支。")));
         groups.push((Section::Help, help));
         for (group, mut entries) in groups {
             if entries.is_empty() {
@@ -186,7 +186,7 @@ impl App {
                 if self.staffing_supported()
                     && n["instance"].is_string()
                     && n["instance"] == self.data["board"]["instance"]
-                    && n["state"] == "open"
+                    && matches!(text(&n["state"]), "open" | "partial")
                 {
                     ops.insert(0, Op::StaffingNeed);
                 }
@@ -437,6 +437,14 @@ impl App {
                 vec![Revoke],
             ));
         }
+        rows.push(Row::action(
+            Op::Theme,
+            self.appearance.name(),
+            tr(
+                "Preview with ↑↓. Save with Y or cancel with Esc. /theme also opens this menu.",
+                "↑↓ 预览，Y 保存，Esc 取消。也可以在输入框用 /theme 打开。",
+            ),
+        ));
         rows
     }
 }

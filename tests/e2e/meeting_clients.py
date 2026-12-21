@@ -24,9 +24,14 @@ def open_from_terminal(root, bins, env, read_cards):
         for confirm in ("n", "y"):
             child.send("/")
             child.expect_exact("Tasks and evidence")
-            # No messages or meetings yet. Jump to the task group, past
-            # Create and Auto-run to the first goal, and review the preview.
-            child.send("\r\x1b[B\x1b[B\r")
+            # Open the goal in Work and follow its reviewed project actions.
+            child.send("tasks\r")
+            child.expect_exact("Tasks  1/1")
+            child.send("\r")
+            child.expect_exact("Task details")
+            child.send("\x1b[F\r")
+            child.expect_exact("Activity")
+            child.send("\r")
             # A runnable goal offers an independent, reviewed grant.
             # Select discussion explicitly and leave execution disabled.
             child.expect_exact("Run one goal")
