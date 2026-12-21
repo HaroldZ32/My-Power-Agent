@@ -96,7 +96,7 @@ Installing My-Power-Agent places **5 Rust binaries** in `~/.local/bin`:
 ### Install
 
 > [!IMPORTANT]
-> **Upgrading from 0.2.0?** Pause writes and verify a backup of state, managed data and memory before starting 0.2.2. The minimum mailbox writer version rises from 25 to 29. See the [upgrade steps](docs/releases/v0.2.1.md#english).
+> **Pause writes and verify a backup before upgrading to 0.3.0.** From 0.2.2 the minimum mailbox writer rises from 29 to 35 and private and work memory writers from 2 to 3. The shared knowledge base stays at 2. Keep a compatible copy and follow the [upgrade guide](docs/releases/v0.3.0.md#english).
 
 - **Linux x86_64** prebuilt archives bundle local **Git** and **Node** and run on clean Debian 12 slim or Ubuntu 24.04 containers with no compiler, Python, or preinstalled AI client.
 - **macOS** archives require local Git and the appropriate runtime.
@@ -140,7 +140,7 @@ The installer leaves your shell profile and daily AI client configuration untouc
 
 Running `./install.sh` without `--from-source` downloads the latest published release.
 
-On Linux the 0.2.2 installer drains a changed, locally managed daemon, verifies a private backup next to the state directory, then restarts and checks the installed program. Busy resident sessions and execution jobs defer the upgrade. Retry the installation after they finish. Pass `--no-restart` to keep the current process. Restart manually managed services separately.
+On Linux the installer drains a changed, locally managed daemon, verifies a private backup next to the state directory, then restarts and checks the installed program. Busy resident sessions and execution jobs defer the upgrade. Retry the installation after they finish. Pass `--no-restart` to keep the current process. Restart manually managed services separately.
 
 </details>
 
@@ -374,7 +374,7 @@ See the [full static channel & Meeting protocol specification](README.zh-CN.md#�
 | **Upgrades, Backups & Handover** | [Offline storage preflight & upgrade](docs/storage-preflight.zh-CN.md) · [Offline backup, restore & handover](docs/recovery.zh-CN.md) |
 | **M29–M35** | [Model selection, secretary workspace and staffing roadmap](docs/roadmap-m29-m35.zh-CN.md) · [Implementation plan and acceptance criteria](docs/plan-m29-m35.zh-CN.md) · [Acceptance report](docs/acceptance-m29-m35.zh-CN.md) |
 | **M26–M28** | [Roadmap](docs/roadmap-m26-m28.zh-CN.md) · [Plan](docs/plan-m26-m28.zh-CN.md) · [Acceptance report](docs/acceptance-m26-m28.zh-CN.md) |
-| **Releases & Verification** | [v0.2.2 release notes](docs/releases/v0.2.2.md) · [v0.2.1 release notes](docs/releases/v0.2.1.md) · [M26–M28 acceptance report](docs/acceptance-m26-m28.zh-CN.md) · [v0.2.0 release notes](docs/releases/v0.2.0.md) · [M17–M25 acceptance report](docs/acceptance-m17-m25.zh-CN.md) · [M17–M25 roadmap](docs/roadmap-m17-m25.zh-CN.md) |
+| **Releases & Verification** | [v0.3.0 release notes](docs/releases/v0.3.0.md) · [v0.2.2 release notes](docs/releases/v0.2.2.md) · [v0.2.1 release notes](docs/releases/v0.2.1.md) · [M26–M28 acceptance report](docs/acceptance-m26-m28.zh-CN.md) · [v0.2.0 release notes](docs/releases/v0.2.0.md) · [M17–M25 acceptance report](docs/acceptance-m17-m25.zh-CN.md) · [M17–M25 roadmap](docs/roadmap-m17-m25.zh-CN.md) |
 | **Engineering & Contributing** | [Repository manual (`AGENT.md`)](AGENT.md) · [GitHub branch & release workflow](docs/github.md) |
 
 ---
