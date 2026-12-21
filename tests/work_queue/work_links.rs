@@ -374,7 +374,7 @@ fn work_links_resolve_only_exact_member_numbers_when_an_id_is_present() {
         "Alex #1 在做什么？",
         "@1在做什么？",
         "What is #1 working on?",
-        "Alex @1，卡在哪？",
+        "Alex @1，在做什么？",
         "Alex (#1) 在做什么？",
     ] {
         let result = ask(&mut s, text);
