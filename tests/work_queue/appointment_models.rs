@@ -141,10 +141,7 @@ fn stale_resident_panel_cannot_preview_or_save_for_a_reused_number() {
     assert!(internal(&mut s, role_models(req)).get("_launch").is_none());
 }
 
-#[test]
-fn personal_service_review_expires_with_the_manager_even_if_the_policy_did_not_change() {
-    let f = Fixture::new();
-    let mut s = f.open();
+fn advisors(s: &mut Store) {
     for id in ["4", "5"] {
         s.execute_control(ControlCommand::SpawnAgent {
             id: id.into(),
@@ -154,14 +151,22 @@ fn personal_service_review_expires_with_the_manager_even_if_the_policy_did_not_c
         })
         .unwrap();
     }
-    let appoint = |s: &mut Store, id: &str, epoch: u64| {
-        internal(
-            s,
-            direct(json!({
-                "action":"appoint","agent":id,"projects":["demo"],"epoch":epoch,"level":1,"expires_ms":4102444800000i64
-            })),
-        )
-    };
+}
+
+fn appoint(s: &mut Store, id: &str, epoch: u64) {
+    internal(
+        s,
+        direct(json!({
+            "action":"appoint","agent":id,"projects":["demo"],"epoch":epoch,"level":1,"expires_ms":4102444800000i64
+        })),
+    );
+}
+
+#[test]
+fn personal_service_review_expires_with_the_manager_even_if_the_policy_did_not_change() {
+    let f = Fixture::new();
+    let mut s = f.open();
+    advisors(&mut s);
     appoint(&mut s, "4", 0);
     let old = appointment(&mut s, "4", "");
     let mut req = preview(&old);
@@ -251,4 +256,100 @@ fn personal_runtime_review_binds_one_current_assignment_and_project() {
     );
     forget["agent"] = json!("2");
     assert_eq!(internal(&mut s, command(forget))["agent"], "2");
+}
+
+fn configure_service(s: &mut Store, role: &str) {
+    let status = internal(s, delegation(json!({"action":"status"})));
+    internal(
+        s,
+        delegation(
+            json!({"action":"profile","role":role,"version":status["version"],
+        "profile":{"harness":"codex","model":"sample"}}),
+        ),
+    );
+}
+
+fn service_runtime(s: &mut Store, id: &str) -> Value {
+    let list = internal(
+        s,
+        delegation(json!({"action":"people.list","q":format!("#{id}")})),
+    );
+    let runtime = &list["items"][0]["appointments"][0]["runtime"];
+    assert_eq!(runtime["model"], "sample");
+    runtime.clone()
+}
+
+fn pending_report(s: &mut Store, role: &str, session: &str) -> W {
+    let version = internal(s, delegation(json!({"action":"status"})))["version"].as_i64();
+    let launch = internal(
+        s,
+        W::RoleLaunch {
+            project: None,
+            owner: role.into(),
+            version,
+        },
+    );
+    assert_eq!(launch["model"], "sample");
+    W::RoleObserved {
+        project: None,
+        owner: role.into(),
+        version,
+        session: session.into(),
+        report: Default::default(),
+    }
+}
+
+#[test]
+fn service_observations_are_local_to_one_manager_appointment() {
+    let f = Fixture::new();
+    let mut s = f.open();
+    advisors(&mut s);
+    configure_service(&mut s, "manager");
+    appoint(&mut s, "4", 0);
+    let first = pending_report(&mut s, "manager", "first");
+    internal(&mut s, first);
+    assert!(service_runtime(&mut s, "4")["observed_ms"].is_i64());
+    appoint(&mut s, "5", 1);
+    assert!(service_runtime(&mut s, "5")["observed_ms"].is_null());
+    let second = pending_report(&mut s, "manager", "second");
+    internal(&mut s, second);
+    appoint(&mut s, "5", 2);
+    assert!(service_runtime(&mut s, "5")["observed_ms"].is_null());
+}
+
+#[test]
+fn service_observations_reject_a_late_report_even_when_the_manager_is_reappointed() {
+    let f = Fixture::new();
+    let mut s = f.open();
+    advisors(&mut s);
+    configure_service(&mut s, "manager");
+    appoint(&mut s, "4", 0);
+    let late = pending_report(&mut s, "manager", "late");
+    appoint(&mut s, "4", 1);
+    let fresh = pending_report(&mut s, "manager", "fresh");
+    internal(&mut s, fresh);
+    reject(&mut s, late, "stale_role_session");
+    let roles = internal(&mut s, role_models(json!({"action":"service.list"})));
+    assert_eq!(roles["runtime_observations"]["manager"]["run"], "fresh");
+}
+
+#[test]
+fn service_observations_without_an_appointment_do_not_identify_a_person() {
+    let f = Fixture::new();
+    let mut s = f.open();
+    advisors(&mut s);
+    appoint(&mut s, "4", 0);
+    let status = internal(&mut s, delegation(json!({"action":"status"})));
+    for (role, id) in [
+        ("manager", "4"),
+        ("secretary", status["agent_id"].as_str().unwrap()),
+    ] {
+        configure_service(&mut s, role);
+        f.db().execute("INSERT INTO role_observations VALUES('',?,?)",
+            params![role,json!({"harness":"codex","requested":"sample","actual":"legacy","observed_ms":1}).to_string()]).unwrap();
+        assert!(service_runtime(&mut s, id)["actual"].is_null());
+        let people = crate::availability::people(&mut s);
+        let current = crate::availability::person(&people, id);
+        assert!(current["appointments"][0]["runtime"]["actual"].is_null());
+    }
 }
