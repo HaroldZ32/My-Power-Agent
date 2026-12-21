@@ -2,6 +2,43 @@
 //! batch preview and its confirmation can change a model.
 use super::*;
 
+pub(super) async fn validate_appointment(client: &AdminClient, raw: &str) -> Result<Value> {
+    let a: Value = serde_json::from_str(raw).map_err(|_| "invalid_appointment")?;
+    if a["view"] != "appointment"
+        || !matches!(text(&a["mode"]), "on_demand" | "resident" | "service")
+        || ["person_id", "agent_id", "identity", "appointment"]
+            .iter()
+            .any(|k| text(&a[*k]).is_empty())
+    {
+        return Err("invalid_appointment".into());
+    }
+    let mut query =
+        json!({"action":"people.workspace","agent_id":a["person_id"],"identity":a["identity"]});
+    if a["mode"] != "service" {
+        query["project"] = a["project"].clone();
+        query["instance"] = a["instance"].clone();
+    }
+    let scoped = client.secretary(query).await?;
+    if !items(&scoped["appointments"]).iter().any(|r| {
+        [
+            "agent_id",
+            "person_id",
+            "identity",
+            "appointment",
+            "mode",
+            "project",
+            "instance",
+            "role",
+            "version",
+        ]
+        .iter()
+        .all(|key| r[*key] == a[*key])
+    }) {
+        return Err("appointment_changed_refresh_people".into());
+    }
+    Ok(a)
+}
+
 fn matching(board: &Value, who: &str) -> Vec<String> {
     let needle = who.trim().trim_start_matches(['@', '#']).to_lowercase();
     let seats = board["seats"]
@@ -58,6 +95,13 @@ impl Panel {
         self.profiles = true;
         self.role = if who == "工程成员" { 2 } else { 0 };
         if desired.is_empty() {
+            self.profiles = false;
+            self.index = self
+                .members()
+                .iter()
+                .position(|id| self.selected.contains(*id))
+                .unwrap_or(0);
+            self.edit_people(BTreeSet::new());
             return Ok(());
         }
         let desired = desired.trim_end_matches("，负责人不动").trim();
