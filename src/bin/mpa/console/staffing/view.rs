@@ -740,3 +740,28 @@ impl Panel {
         );
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn team_staffing_feedback_separates_membership_from_runtime_problems() {
+        let mut person = json!({"id":"12","on_team":true,"eligible":true,
+            "availability":"ineligible","reason":"already_on_team"});
+        let mut panel = Panel::default();
+        panel.show("list", json!({"team":[person]}));
+        let roster = panel.detail();
+        assert!(roster.contains(tr("On team", "已在队")), "{roster}");
+        assert!(!roster.contains("ineligible") && !roster.contains("already_on_team"));
+        person["eligible"] = json!(false);
+        person["observed"] = json!({"model_state":"mismatch"});
+        panel.show("preview", json!({"team":[person],"kind":"team"}));
+        let preview = panel.detail();
+        assert!(
+            preview.contains(tr("Model mismatch", "模型不匹配")),
+            "{preview}"
+        );
+        assert!(preview.contains(tr("On team", "已在队")), "{preview}");
+    }
+}
