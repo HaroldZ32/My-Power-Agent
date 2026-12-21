@@ -2,8 +2,33 @@
 //! Never query the resident roster or the global KB here.
 use super::automatic::clean;
 use super::*;
+use crate::control_plane::ControlPlaneHandle;
+use crate::memory::store::embeddings::work::Row;
 use crate::memory::store::{mmr_rerank, AgentMemoryStore, AGENT_DB_FILE};
+use crate::store::WorkCommand;
 use tokio::time::{timeout, timeout_at, Instant};
+
+impl ControlPlaneHandle {
+    pub(crate) async fn work_memory(
+        &self,
+        job: &Value,
+        result: Option<&Value>,
+    ) -> MemoryResult<Vec<String>> {
+        self.memory()
+            .collect_work_memory(job, result, async |candidates| {
+                let checked = self
+                    .work(WorkCommand::RecallWork {
+                        run: job["run"].as_str().unwrap().to_owned(),
+                        candidates,
+                    })
+                    .await
+                    .map_err(|_| MemoryError::Conflict("work memory owner unavailable".into()))?;
+                serde_json::from_value(checked)
+                    .map_err(|_| MemoryError::Conflict("invalid work memory check".into()))
+            })
+            .await
+    }
+}
 
 impl MemoryService {
     async fn work_vector(
@@ -31,11 +56,17 @@ impl MemoryService {
         vector.map(|v| EmbeddedVector::new(v, &cfg.embedding))
     }
 
-    pub(crate) async fn work_memory(
+    async fn collect_work_memory(
         &self,
         job: &Value,
         result: Option<&Value>,
+        verify: impl AsyncFnOnce(Vec<(String, String)>) -> MemoryResult<Vec<bool>>,
     ) -> MemoryResult<Vec<String>> {
+        // Recover the original order even if the staged Run predates owner
+        // claims. It cannot be sent for embedding or copied into this store.
+        if job["memory_owner_verified"] == false {
+            return Ok(vec![]);
+        }
         // A Leader can ask for a meeting or more staff in an engineering
         // turn. Keep those private requests out of automatic memory capture.
         if job.get("meeting").is_some()
@@ -112,52 +143,73 @@ impl MemoryService {
         let term = query.clone();
         let tune = settings.clone();
         let pool_size = if cfg.rerank.enabled { 12 } else { 4 };
-        let local = tokio::task::spawn_blocking(move || -> MemoryResult<Vec<String>> {
+        // Keep the mailbox check bounded while leaving room for unverified
+        // records in both the ranked set and the most recent handoffs.
+        let window = pool_size * 4;
+        let local = tokio::task::spawn_blocking(move || {
             let db = AgentMemoryStore::open(owner, root)?;
             let pool = db.search_memories_with_embeddings(
                 &term,
                 vector.as_ref(),
                 &BTreeSet::from(["l1"]),
                 None,
-                pool_size * 2,
+                window,
                 tune.rrf_k,
                 tune.recency_decay_days,
                 now_ms(),
             )?;
-            let hits = mmr_rerank(pool, pool_size, tune.mmr_lambda);
-            let mut ids = HashSet::new();
-            let mut docs = Vec::new();
-            for hit in hits {
-                ids.insert(hit.id);
-                docs.push(clean(&hit.content, 1000));
-            }
-            // Older runs may have no vector or lexical match. Fill free slots with recent handoffs.
-            if docs.len() < pool_size {
-                for item in db
-                    .list_memories(
-                        Some(MemoryTier::L1),
-                        Some(MemoryStatus::Active),
-                        None,
-                        pool_size,
-                        0,
-                    )?
-                    .0
-                {
-                    if ids.insert(item.id.to_string()) {
-                        docs.push(clean(&item.content, 1000));
-                    }
-                    if docs.len() == pool_size {
-                        break;
-                    }
-                }
-            }
-            Ok(docs)
+            let ids = pool
+                .iter()
+                .filter_map(|(hit, _)| hit.id.parse().ok())
+                .collect::<Vec<_>>();
+            let rows = db.work_candidates(&project, &ids, window)?;
+            Ok::<_, MemoryError>((pool, rows))
         });
-        let docs = timeout_at(deadline, local)
+        let timed_out = || MemoryError::External("work recall timed out".into());
+        let (mut pool, rows) = timeout_at(deadline, local)
             .await
-            .map_err(|_| MemoryError::External("work recall timed out".into()))?
+            .map_err(|_| timed_out())?
             .map_err(|e| MemoryError::External(e.to_string()))??;
-        if cfg.rerank.enabled && docs.len() > 1 && !query.is_empty() {
+        if rows.is_empty() {
+            return Ok(vec![]);
+        }
+        // Drop the memory database before handing just the identifiers to
+        // the mailbox. No candidate text can reach a provider before this.
+        let pairs = rows
+            .iter()
+            .map(|r| (r.run.clone(), r.order.clone()))
+            .collect();
+        let allowed = timeout_at(deadline, verify(pairs))
+            .await
+            .map_err(|_| timed_out())??;
+        let lambda = settings.mmr_lambda;
+        let rank = tokio::task::spawn_blocking(move || {
+            let mut verified: Vec<Row> = rows
+                .into_iter()
+                .zip(allowed)
+                .filter_map(|(row, ok)| ok.then_some(row))
+                .collect();
+            let ids: HashSet<_> = verified.iter().map(|r| r.id.to_string()).collect();
+            pool.retain(|(hit, _)| ids.contains(&hit.id));
+            pool.truncate(pool_size * 2);
+            let ranked: HashMap<_, _> = mmr_rerank(pool, pool_size, lambda)
+                .into_iter()
+                .enumerate()
+                .map(|(position, hit)| (hit.id, position))
+                .collect();
+            // Stable sort keeps the original recency order for any free slots.
+            verified.sort_by_key(|r| ranked.get(&r.id.to_string()).copied().unwrap_or(usize::MAX));
+            verified
+                .into_iter()
+                .take(pool_size)
+                .map(|row| clean(&row.text, 1000))
+                .collect::<Vec<_>>()
+        });
+        let docs = timeout_at(deadline, rank)
+            .await
+            .map_err(|_| timed_out())?
+            .map_err(|e| MemoryError::External(e.to_string()))?;
+        if cfg.rerank.enabled && docs.len() > 1 && !query.is_empty() && Instant::now() < deadline {
             let ranking = timeout_at(deadline, self.llm.rerank(&cfg.rerank, &query, &docs)).await;
             if let Ok(mut stats) = self.work_stats.lock() {
                 if matches!(ranking, Ok(Ok(_))) {
@@ -182,6 +234,18 @@ impl MemoryService {
 mod tests {
     use super::*;
     use axum::{routing::post, Json, Router};
+
+    impl MemoryService {
+        // Isolated ranking fixtures have no mailbox or actual Run ledger.
+        async fn work_memory(
+            &self,
+            job: &Value,
+            result: Option<&Value>,
+        ) -> MemoryResult<Vec<String>> {
+            self.collect_work_memory(job, result, async |rows| Ok(vec![true; rows.len()]))
+                .await
+        }
+    }
 
     #[tokio::test]
     async fn work_provider_redirect_cannot_resend_private_documents() {
@@ -244,6 +308,12 @@ mod tests {
             let docs = body["documents"].as_array().unwrap();
             assert_eq!(body["top_n"], docs.len());
             assert!(!body.to_string().contains("excluded"));
+            if body["query"] == "verified handoffs" {
+                assert_eq!(docs.len(), 2);
+                for marker in ["quasar", "planet"] {
+                    assert!(docs.iter().any(|v| v.as_str().unwrap().contains(marker)));
+                }
+            }
             let rows: Vec<_> = docs
                 .iter()
                 .enumerate()
@@ -336,6 +406,20 @@ mod tests {
         assert_eq!(stats.embedding_failures, 1);
         assert_eq!(stats.reranks, 2);
         assert_eq!(stats.embeddings, 12);
+        // The two verified rows are older than four unverified handoffs.
+        // Only the verified text may reach the loopback rerank endpoint.
+        job["order"]["outcome"] = json!("verified handoffs");
+        let hits = svc
+            .collect_work_memory(&job, None, async |pairs| {
+                Ok(pairs
+                    .iter()
+                    .map(|(run, _)| matches!(run.as_str(), "old" | "planet"))
+                    .collect())
+            })
+            .await
+            .unwrap();
+        assert_eq!(hits.len(), 2);
+        assert_eq!(svc.stats().await.unwrap().work.reranks, 3);
         svc.update_config(
             serde_json::from_value(
                 json!({"embedding":{"enabled":false},"rerank":{"enabled":false}}),

@@ -524,3 +524,47 @@ fn a_deleted_or_recreated_project_cannot_replay_old_group_links_or_receipts() {
     assert_eq!(list["groups"], json!([]));
     assert!(!list.to_string().contains("Old private label"));
 }
+
+#[test]
+fn resident_leadership_changes_have_one_current_leader_across_rosters() {
+    let f = Fixture::new();
+    // Reproduce the two defaults used by the public hire endpoint and a
+    // custom job title. Changing leaders must not rewrite the hire record.
+    f.db()
+        .execute(
+            "UPDATE project_members SET role=CASE agent_id WHEN '1' THEN 'leader'
+         WHEN '2' THEN 'peer' ELSE 'reviewer' END",
+            [],
+        )
+        .unwrap();
+    let mut s = f.open();
+    let project = scope(&mut s, "demo");
+    for (leader, member_id) in [("2", "1"), ("1", "2")] {
+        s.execute_control(ControlCommand::SetProjectLeader {
+            project_name: "demo".into(),
+            agent_id: leader.into(),
+        })
+        .unwrap();
+        let roster = groups(&mut s, &project);
+        let availability = availability::people(&mut s);
+        for (id, role) in [(leader, "leader"), (member_id, "member"), ("3", "reviewer")] {
+            let mut req = project.clone();
+            req["action"] = json!("people.list");
+            req["role"] = json!(role);
+            let page = call(&mut s, req);
+            let rows = page["items"].as_array().unwrap();
+            assert_eq!(rows.len(), 1, "{role}");
+            assert_eq!(rows[0]["id"], id);
+            let entry = roster["roster"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|m| m["agent_id"] == id)
+                .unwrap();
+            assert_eq!(entry["role"], role);
+            let candidate = availability::person(&availability, id);
+            assert_eq!(candidate["role"], role);
+            assert_eq!(candidate["appointments"][0]["role"], role);
+        }
+    }
+}

@@ -191,6 +191,101 @@ fn snapshot_recovery_reconciles_before_finalizing_a_staged_reply_once() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn snapshot_recovery_finishes_without_capturing_a_reply_missing_owner_identity() {
+    use agent_channel::admin_client::AdminClient;
+    use tokio::sync::mpsc;
+
+    let p = TestProject::new();
+    let mut daemon = p.start();
+    let db = p.db();
+    db.execute_batch("CREATE TRIGGER stop_capture BEFORE UPDATE OF phase ON snapshot_runs WHEN new.phase='captured'
+        BEGIN SELECT RAISE(ABORT,'test interruption'); END;").unwrap();
+    p.init("once");
+    p.until(|_| {
+        db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM snapshots WHERE purpose='candidate')",
+            [],
+            |r| r.get::<_, bool>(0),
+        )
+        .unwrap()
+    });
+
+    // Enable work embeddings only after the original turn has staged its reply.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let (tx, mut requests) = mpsc::unbounded_channel();
+    let app = axum::Router::new().fallback(move || {
+        tx.send(()).unwrap();
+        async { axum::Json(json!({"data":[{"index":0,"embedding":[1,0,0,0]}]})) }
+    });
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let client = || AdminClient::connect_unix(p.ws.state_dir().join("admin.sock"));
+    let settings = serde_json::from_value(json!({
+        "embedding":{"enabled":true,"base_url":url,"model":"work-only","dimensions":4},
+        "consolidation":{"auto_capture":true,"work_embedding":true}
+    }))
+    .unwrap();
+    client().update_config(&settings).await.unwrap();
+    daemon.stop();
+    db.execute("DROP TRIGGER stop_capture", []).unwrap();
+    let (run, key): (String, String) = db
+        .query_row(
+            "SELECT s.run,i.memory_key FROM snapshot_runs s JOIN work_runs w ON w.id=s.run
+             JOIN project_instances i ON i.project=w.project
+             WHERE s.phase='sealed' AND w.ended_ms IS NULL AND w.owner='61'
+               AND w.result->>'evidence'='done'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    // Simulate a legacy claim without changing the current person or seat.
+    assert_eq!(
+        db.execute(
+            "UPDATE run_environments SET claim=json_remove(claim,'$.owner_identity')
+             WHERE run=? AND claim->>'owner_identity' IS NOT NULL",
+            [&run],
+        )
+        .unwrap(),
+        1
+    );
+    for _ in 0..2 {
+        let mut daemon = p.start();
+        let cfg = client().get_config().await.unwrap();
+        assert!(cfg.embedding.enabled && cfg.consolidation.work_embedding);
+        assert!(cfg.consolidation.auto_capture);
+        assert_eq!(cfg.embedding.base_url, url);
+        let board = p.until(|b| b["orders"][0]["state"] == "SUBMITTED");
+        assert_eq!(board["orders"][0]["delivery_run"], run);
+        assert_eq!(board["orders"][0]["result"], "done");
+        p.until(|_| p.work(json!({"action":"snapshot.run","run":run}))["phase"] == "cleaned");
+        daemon.stop();
+    }
+    for sql in [
+        "SELECT count(*) FROM snapshots WHERE purpose='candidate'",
+        "SELECT count(*) FROM work_log WHERE request_id LIKE 'internal:finish-%'",
+        "SELECT count(*) FROM work_runs WHERE ended_ms IS NOT NULL",
+    ] {
+        assert_eq!(db.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap(), 1);
+    }
+    assert!(
+        matches!(requests.try_recv(), Err(mpsc::error::TryRecvError::Empty)),
+        "recovery must skip embedding a reply without a verified owner"
+    );
+    let memory =
+        p.ws.memory_dir()
+            .join("work/snap")
+            .join(key)
+            .join("61/memory.sqlite3");
+    if memory.try_exists().unwrap() {
+        let store = Connection::open(memory).unwrap();
+        let rows: i64 = store
+            .query_row("SELECT count(*) FROM memories", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(rows, 0);
+    }
+}
+
 #[test]
 fn snapshot_leader_cannot_grant_sibling_paths() {
     let p = TestProject::new();

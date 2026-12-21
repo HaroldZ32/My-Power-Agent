@@ -251,7 +251,7 @@ impl ControlPlaneHandle {
         };
         let mut saved = false;
         for attempt in 0..3 {
-            match self.memory().work_memory(job, Some(reply)).await {
+            match self.work_memory(job, Some(reply)).await {
                 Ok(_) => {
                     saved = true;
                     break;
@@ -366,11 +366,7 @@ impl ControlPlaneHandle {
         if !snapshot {
             context["branch_name"] = json!(ManagedPaths::agent_branch_name(owner));
         }
-        context["memory"] = json!(self
-            .memory()
-            .work_memory(job, None)
-            .await
-            .unwrap_or_default());
+        context["memory"] = json!(self.work_memory(job, None).await.unwrap_or_default());
         self.run_tokens
             .write()
             .await

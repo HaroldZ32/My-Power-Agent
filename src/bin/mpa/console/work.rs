@@ -373,21 +373,24 @@ impl App {
     }
 
     pub(super) fn work_hints(&self, compact: bool) -> String {
-        if self.work.snapshot["historical"] == true {
-            return tr("Enter Open  → Next  Esc Back", "Enter 打开 → 下页 Esc 返回").into();
-        }
         if self.work_editing() {
             return tr("Enter Search  Esc Cancel", "Enter 搜索  Esc 取消").into();
         }
         if self.work.can_staff() {
             let add = if self.staffing_supported() {
-                tr("+ Add  M Pick", "+ 增员  M 手选")
+                tr("+ Add M Pick", "+ 增员 M 手选")
             } else {
                 tr("+ Add", "+ 增员")
             };
-            let rest = if compact {
-                "Enter  Esc  ?"
-            } else if self.work.next().is_some() {
+            if compact {
+                let next = if self.work.next().is_some() {
+                    " →"
+                } else {
+                    ""
+                };
+                return format!("{add} Enter{next} Esc ? {}", tr("Help", "帮助"));
+            }
+            let rest = if self.work.next().is_some() {
                 tr(
                     "Enter Open  → Next  Esc Back  ?",
                     "Enter 打开  → 下页  Esc 返回  ?",
@@ -400,27 +403,43 @@ impl App {
             };
             return format!("{add}  {rest}");
         }
-        if compact {
-            return tr(
-                "Enter Open  / Find  Esc Back  ?",
-                "Enter 打开 / 搜索 Esc 返回 ?",
-            )
-            .into();
-        }
         if self.work.next().is_some() {
+            if compact {
+                return tr(
+                    "Enter Open →Next Esc Back ? Help",
+                    "Enter 打开 →下页 Esc 返回 ? 帮助",
+                )
+                .into();
+            }
             return tr(
-                "Enter Open  → Next  Esc Back  ?",
-                "Enter 打开 → 下页 Esc 返回 ?",
+                "Enter Open  → Next  Esc Back  ? Help",
+                "Enter 打开 → 下页 Esc 返回 ? 帮助",
             )
             .into();
         }
-        if !matches!(
-            self.work.view(),
-            "projects" | "project" | "team" | "order" | "orders"
-        ) {
+        if self.work.snapshot["historical"] == true
+            || !matches!(
+                self.work.view(),
+                "projects" | "project" | "team" | "order" | "orders"
+            )
+        {
+            if compact {
+                return tr(
+                    "Enter Open  Esc Back  ? Help",
+                    "Enter 打开  Esc 返回  ? 帮助",
+                )
+                .into();
+            }
             return tr(
                 "Enter Open  R Refresh  Esc Back  ? Help",
                 "Enter 打开 R 刷新 Esc 返回 ? 帮助",
+            )
+            .into();
+        }
+        if compact {
+            return tr(
+                "Enter Open /Find Esc Back ? Help",
+                "Enter 打开 /搜索 Esc 返回 ? 帮助",
             )
             .into();
         }
@@ -435,8 +454,14 @@ impl App {
 impl Panel {
     fn help(&self, ask: bool) -> String {
         if self.snapshot["historical"] == true {
-            return tr("Project aborted. Evidence is read-only.\n↑↓ Choose · Enter Open · → Next page · Esc Back",
-                "工程已中止，仅可查阅历史证据。\n↑↓ 选择 · Enter 打开 · → 下页 · Esc 返回").into();
+            let mut help = tr(
+                "Project aborted. Evidence is read-only.\n↑↓ Choose · Enter Open · Esc Back\nPgUp/PgDn Details · R Refresh",
+                "工程已中止，仅可查阅历史证据。\n↑↓ 选择 · Enter 打开 · Esc 返回\nPgUp/PgDn 查看详情 · R 刷新",
+            ).to_owned();
+            if self.next().is_some() {
+                help.push_str(tr("\n→ Next page", "\n→ 下页"));
+            }
+            return help;
         }
         if self.view().is_empty() {
             return tr(

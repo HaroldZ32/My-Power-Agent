@@ -264,13 +264,7 @@ fn residents(
             load.resident = true;
             let uid: String = r.get(7)?;
             let role: String = r.get(4)?;
-            let role = if r.get(3)? {
-                "leader"
-            } else if role.is_empty() {
-                "member"
-            } else {
-                &role
-            };
+            let role = people::resident_role(r.get(3)?, &role);
             let seat = match r.get::<_, Option<String>>(8)? {
                 Some(raw) => decode(raw)?,
                 None => Seat::native(&r.get::<_, String>(5)?, r.get(6)?),

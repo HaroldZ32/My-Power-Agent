@@ -63,6 +63,67 @@ pub(super) fn claim(db: &Connection, p: &ProjectRecord, job: &Value) -> Result<(
     Ok(())
 }
 
+// Old work stores are keyed by project incarnation and agent number.
+// A number alone cannot connect a previous capture to the current person.
+// None means the Run/order pair is invalid. Some(false) means a real Run
+// without proof that it belongs to this person in this project instance.
+pub(super) fn verified_captures(
+    db: &Connection,
+    project: &str,
+    agent: &str,
+    candidates: &[(String, String)],
+) -> Result<Vec<Option<bool>>> {
+    if candidates.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut stmt = db.prepare_cached(
+        "SELECT (
+             SELECT i.uid IS NOT NULL AND p.identity IS NOT NULL FROM work_runs w
+             LEFT JOIN run_environments e ON e.run=w.id
+             LEFT JOIN project_instances i ON i.project=w.project AND i.uid=e.claim->>'instance'
+             LEFT JOIN person_profiles p ON p.agent=w.owner AND p.identity=e.claim->>'owner_identity'
+             WHERE w.id=c.value->>0 AND w.order_id=c.value->>1
+               AND w.project=?1 AND w.owner=?2 AND w.ended_ms IS NOT NULL
+               AND NOT EXISTS(SELECT 1 FROM meeting_runs m WHERE m.run=w.id)
+         ) FROM json_each(?3) c ORDER BY c.key",
+    )?;
+    let verified = stmt
+        .query_map(
+            params![project, agent, json!(candidates).to_string()],
+            |r| r.get(0),
+        )?
+        .collect::<rusqlite::Result<Vec<Option<bool>>>>()?;
+    Ok(verified)
+}
+
+pub(super) fn recall(
+    db: &Connection,
+    run: &str,
+    candidates: &[(String, String)],
+) -> Result<ControlOutcome> {
+    // Derive the reader from the active Run, not from the memory database.
+    let reader: Option<(String, String)> = db
+        .query_row(
+            "SELECT w.project,w.owner FROM work_runs w
+         JOIN run_environments e ON e.run=w.id
+         JOIN project_instances i ON i.project=w.project AND i.uid=e.claim->>'instance'
+         JOIN person_profiles p ON p.agent=w.owner AND p.identity=e.claim->>'owner_identity'
+         WHERE w.id=? AND w.ended_ms IS NULL AND w.result IS NULL
+           AND NOT EXISTS(SELECT 1 FROM meeting_runs m WHERE m.run=w.id)",
+            [run],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((project, agent)) = reader else {
+        return conflict("work_memory_run_mismatch");
+    };
+    let allowed: Vec<_> = verified_captures(db, &project, &agent, candidates)?
+        .into_iter()
+        .map(Option::unwrap_or_default)
+        .collect();
+    Ok(ControlOutcome::plain(json!(allowed)))
+}
+
 pub(super) fn observe(db: &Connection, run: &str, update: RunUpdate) -> Result<ControlOutcome> {
     let (column, value) = match update {
         RunUpdate::Host(info) => ("host", json!(info).to_string()),
