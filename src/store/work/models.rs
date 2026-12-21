@@ -67,6 +67,8 @@ pub(super) struct Profile {
     pub harness: String,
     pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_ref: Option<SourceRef>,
     pub disabled: bool,
     pub deleted: bool,
@@ -109,6 +111,38 @@ pub(super) fn model(r: &Value) -> Result<Option<String>> {
             .ok_or_else(|| Error::Request("invalid_model".into())),
         _ => invalid("invalid_model"),
     }
+}
+
+/// Check the native encoding without consulting a host while holding a
+/// write transaction. Discovery narrows these sets per login and model.
+/// A worker must still verify the actual session before starting work.
+pub(super) fn effort(harness: &str, model: Option<&str>, value: &Value) -> Result<Option<String>> {
+    use crate::orchestrator::discovery::effort::{family, CODEX, DSH, PI};
+    if value.is_null() {
+        return Ok(None);
+    }
+    let (Some(model), Some(level)) = (model, value.as_str()) else {
+        return invalid("invalid_effort");
+    };
+    let supported = match harness {
+        "codex" => CODEX.contains(&level),
+        "dsh" => DSH.contains(&level),
+        "pi" => {
+            if let Some((_, old)) = model.rsplit_once(':') {
+                if PI.contains(&old) && old != level {
+                    return invalid("conflicting_effort");
+                }
+            }
+            PI.contains(&level)
+        }
+        // A variant is always the complete native ID. No suffix synthesis.
+        "agy" => family(model).is_some_and(|(_, variant)| variant == Some(level)),
+        _ => false,
+    };
+    if !supported {
+        return invalid("invalid_effort");
+    }
+    Ok(Some(level.into()))
 }
 
 pub(super) fn version(db: &Connection) -> Result<i64> {
@@ -156,6 +190,7 @@ impl Binding {
         Ok(Seat {
             harness: revision.harness,
             model: revision.model,
+            effort: revision.effort,
             source_ref: revision.source_ref,
             profile: Some(self.clone()),
         })
@@ -289,7 +324,7 @@ fn list(db: &Connection, version: i64) -> Result<Value> {
     let mut st=db.prepare("SELECT scope,role,harness,profile_id,revision FROM model_defaults ORDER BY scope,role,harness")?;
     let defaults=st.query_map([],|r|Ok(json!({"instance":r.get::<_,String>(0)?,"role":r.get::<_,String>(1)?,"harness":r.get::<_,String>(2)?,"profile_id":r.get::<_,String>(3)?,"revision":r.get::<_,i64>(4)?})))?.collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(
-        json!({"capabilities":["models.v1","models.discover.v1","runtime.batch.v1","model.sources.v1","resident.models.v1","service.models.v1"],"version":version,"profiles":profiles,"defaults":defaults}),
+        json!({"capabilities":["models.v1","models.discover.v1","models.effort.v1","runtime.effort.v1","runtime.batch.v1","model.sources.v1","resident.models.v1","service.models.v1"],"version":version,"profiles":profiles,"defaults":defaults}),
     )
 }
 
@@ -356,6 +391,7 @@ fn revise(db: &Connection, r: &Value) -> Result<Value> {
             },
             harness: harness(r)?,
             model: None,
+            effort: None,
             source_ref: None,
             name: String::new(),
             disabled: false,
@@ -383,6 +419,7 @@ fn revise(db: &Connection, r: &Value) -> Result<Value> {
                 "name",
                 "harness",
                 "model",
+                "effort",
                 "source_ref",
             ],
         )?;
@@ -394,11 +431,20 @@ fn revise(db: &Connection, r: &Value) -> Result<Value> {
             return invalid("invalid_display_name");
         }
         profile.name = display.into();
-        profile.model = model(r)?;
+        let prior_source = profile.source_ref.clone();
+        let next_model = model(r)?;
         if let Some(value) = r.get("source_ref") {
             profile.source_ref = serde_json::from_value(value.clone())
                 .map_err(|_| Error::Request("invalid_source_ref".into()))?;
         }
+        if let Some(value) = r.get("effort") {
+            profile.effort = effort(&profile.harness, next_model.as_deref(), value)?;
+        } else if profile.effort.is_some()
+            && (next_model != profile.model || prior_source != profile.source_ref)
+        {
+            return conflict("reselect_effort");
+        }
+        profile.model = next_model;
         profile.check_source(db)?;
     } else {
         check_fields(

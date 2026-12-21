@@ -117,7 +117,17 @@ impl Service {
         if r["version"] != self.version {
             return conflict("secretary_policy_changed");
         }
-        let policy: Policy = decode(r["policy"].to_string())?;
+        let mut policy: Policy = decode(r["policy"].to_string())?;
+        roles::preserve_service(
+            &r["policy"]["secretary"],
+            self.policy.secretary.as_ref(),
+            policy.secretary.as_mut(),
+        )?;
+        roles::preserve_service(
+            &r["policy"]["manager"],
+            self.policy.manager.as_ref(),
+            policy.manager.as_mut(),
+        )?;
         if let Some(zone) = &policy.timezone {
             events::offset(zone)?;
         }
@@ -136,15 +146,40 @@ impl Service {
                 bindings["instances"][project] = json!(uid);
             }
         }
-        for m in &policy.team {
+        for (i, m) in policy.team.iter_mut().enumerate() {
+            if r["policy"]["team"][i].get("effort").is_none() {
+                if let Some(prior) = self
+                    .policy
+                    .team
+                    .iter()
+                    .find(|p| p.agent == m.agent && p.effort.is_some())
+                {
+                    if prior.model != m.model
+                        || prior.harness != m.harness
+                        || m.inherit
+                        || m.profile_id.is_some()
+                    {
+                        return conflict("reselect_effort");
+                    }
+                    m.effort.clone_from(&prior.effort);
+                }
+            }
             if m.profile_id.is_some() || m.revision.is_some() {
                 let selected = models::Binding::from_request(&json!(m))?.resolve(tx)?;
-                if m.model.is_some() || m.inherit || models::harness(&json!(m))? != selected.harness
+                if m.model.is_some()
+                    || m.effort.is_some()
+                    || m.inherit
+                    || models::harness(&json!(m))? != selected.harness
                 {
                     return invalid("ambiguous_model_setting");
                 }
             }
-            if m.inherit && m.model.is_some() {
+            models::effort(
+                &models::harness(&json!(m))?,
+                m.model.as_deref(),
+                &json!(m.effort),
+            )?;
+            if m.inherit && (m.model.is_some() || m.effort.is_some()) {
                 return invalid("ambiguous_model_setting");
             }
             bindings["agents"][&m.agent] = json!(team_member(tx, &m.agent)?);
@@ -174,13 +209,14 @@ impl Service {
             return conflict("secretary_policy_changed");
         }
         if r["action"] == "profile" {
-            let profile: Option<crate::secretary::Profile> = decode(r["profile"].to_string())?;
+            let mut profile: Option<crate::secretary::Profile> = decode(r["profile"].to_string())?;
             let role = field(r, "role")?;
             let slot = match role {
                 "secretary" => &mut self.policy.secretary,
                 "manager" => &mut self.policy.manager,
                 _ => return invalid("invalid_service_role"),
             };
+            roles::preserve_service(&r["profile"], slot.as_ref(), profile.as_mut())?;
             roles::sync_service(tx, role, slot.as_ref(), profile.as_ref())?;
             *slot = profile;
         } else {
