@@ -28,7 +28,6 @@ use tokio::net::UnixStream;
 use tokio::process::Command;
 use tokio::sync::{broadcast, mpsc, oneshot, Mutex as AsyncMutex};
 
-const VALID_REASONING_EFFORTS: &[&str] = &["off", "low", "high", "max"];
 const ACP_INIT_TIMEOUT: Duration = Duration::from_secs(15);
 const ACP_CONTROL_TIMEOUT: Duration = Duration::from_secs(30);
 const ACP_PROMPT_TIMEOUT: Duration = Duration::from_secs(3600);
@@ -40,6 +39,8 @@ struct DshSessionMeta {
     role: HostRole,
     subagent_role: Option<SubagentRole>,
     model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    effort: Option<String>,
     system_prompt: String,
     working_dir: PathBuf,
     external_session_id: Option<String>,
@@ -959,6 +960,7 @@ impl DshHost {
         ext_id: &str,
         config_options: Option<&Value>,
         target_model: Option<&str>,
+        explicit: Option<&str>,
     ) -> Result<(), HostError> {
         let opts_arr = config_options.and_then(Value::as_array);
         let model_opt = opts_arr.and_then(|arr| {
@@ -966,6 +968,8 @@ impl DshHost {
                 o["id"].as_str() == Some("model") || o["category"].as_str() == Some("model")
             })
         });
+        let changed;
+        let mut active_options = config_options;
         let mut selected = model_opt
             .and_then(|opt| opt["currentValue"].as_str())
             .map(str::to_owned);
@@ -985,52 +989,93 @@ impl DshHost {
                 })?
             };
             if selected.as_deref() != Some(target.as_str()) {
-                let reply = self
+                let id = model_opt.and_then(|o| o["id"].as_str()).unwrap_or("model");
+                changed = self
                     .send_acp_request(
                         stdin_tx,
                         pending,
                         "session/set_config_option",
-                        json!({"sessionId":ext_id,"configId":"model","value":target}),
+                        json!({"sessionId":ext_id,"configId":id,"value":target}),
                         ACP_CONTROL_TIMEOUT,
                     )
                     .await?;
-                selected = self.selected_model(&reply, &target)?;
+                selected = self.selected_model(&changed, &target)?;
+                // A model switch can change both the selector ID and the
+                // choices. Never use the previous model's currentValue.
+                active_options = changed.get("configOptions");
             }
         }
-        let selected = selected.as_deref().map(Self::display_model);
-        self.probe.session(selected.as_deref(), None);
+        self.probe.session(
+            selected.as_deref().map(Self::display_model).as_deref(),
+            None,
+        );
 
-        if let Ok(raw_effort) = std::env::var("MPA_DSH_REASONING_EFFORT") {
-            if let Some(effort) = normalize_reasoning_effort(&raw_effort)? {
-                debug_assert!(VALID_REASONING_EFFORTS.contains(&effort));
-                let effort_opt = opts_arr.and_then(|arr| {
-                    arr.iter().find(|o| {
-                        o["id"].as_str() == Some("reasoning_effort")
-                            || o["category"].as_str() == Some("thought_level")
-                    })
-                });
-                let should_send = match effort_opt {
-                    Some(opt) => opt["currentValue"].as_str() != Some(effort),
-                    None => true,
-                };
-                if should_send {
-                    self.send_acp_request(
-                        stdin_tx,
-                        pending,
-                        "session/set_config_option",
-                        json!({
-                            "sessionId": ext_id,
-                            "configId": "reasoning_effort",
-                            "value": effort,
-                        }),
-                        ACP_CONTROL_TIMEOUT,
-                    )
-                    .await?;
+        let requested = if explicit.is_some() {
+            explicit
+        } else {
+            std::env::var("MPA_DSH_REASONING_EFFORT")
+                .ok()
+                .as_deref()
+                .map(normalize_reasoning_effort)
+                .transpose()?
+                .flatten()
+        };
+        let selector = Self::effort_option(active_options);
+        let current = selector.and_then(|o| o["currentValue"].as_str());
+        let Some(level) = requested else {
+            return self.probe.checked_effort(HarnessKind::Dsh, None, current);
+        };
+        debug_assert!(super::discovery::effort::DSH.contains(&level));
+        if explicit.is_some() {
+            let mut offered = Vec::new();
+            if let Some(option) = selector {
+                Self::collect_option_choices(&option["options"], &mut offered);
+            }
+            if selected.is_none() || !offered.iter().any(|(v, _)| v == level) {
+                self.probe.reject_effort();
+                return Err(HostError::InvalidConfig("host_effort_not_offered".into()));
+            }
+        }
+        if current == Some(level) {
+            return self
+                .probe
+                .checked_effort(HarnessKind::Dsh, requested, current);
+        }
+        let id = selector
+            .and_then(|o| o["id"].as_str())
+            .unwrap_or("reasoning_effort");
+        self.probe.sent_effort(HarnessKind::Dsh, requested);
+        let reply = self
+            .send_acp_request(
+                stdin_tx,
+                pending,
+                "session/set_config_option",
+                json!({"sessionId":ext_id, "configId":id, "value":level}),
+                ACP_CONTROL_TIMEOUT,
+            )
+            .await
+            .map_err(|err| {
+                self.probe.reject_effort();
+                if explicit.is_some() && matches!(err, HostError::ExecutionFailed(_)) {
+                    HostError::ExecutionFailed("host_effort_rejected".into())
+                } else {
+                    err
                 }
-            }
+            })?;
+        if let Some(expected) = selected {
+            self.selected_model(&reply, &expected)?;
         }
+        let reported = Self::effort_option(reply.get("configOptions"))
+            .and_then(|o| o["currentValue"].as_str());
+        self.probe
+            .checked_effort(HarnessKind::Dsh, requested, reported)
+    }
 
-        Ok(())
+    fn effort_option(options: Option<&Value>) -> Option<&Value> {
+        options?
+            .as_array()?
+            .iter()
+            .find(|o| o["id"] == "reasoning_effort" || o["category"] == "thought_level")
     }
 
     async fn sync_role_map(&self) -> Result<(), HostError> {
@@ -2038,6 +2083,8 @@ impl HarnessHost for DshHost {
             if cfg.source_ref.is_some() && spec.resume_from.is_some() {
                 return Err(HostError::InvalidConfig("use_bound_resume_session".into()));
             }
+            self.probe.begin_session();
+            let effort = cfg.session_effort(spec.effort.as_deref())?;
             let resolved_model = self
                 .resolve_model(spec.model.as_deref(), &cfg)
                 .map(str::to_owned);
@@ -2078,6 +2125,7 @@ impl HarnessHost for DshHost {
                     .to_owned();
 
                 let meta = DshSessionMeta {
+                    effort: effort.clone(),
                     session_id: spec.session_id.clone(),
                     role: spec.role,
                     subagent_role: spec.subagent_role,
@@ -2091,7 +2139,6 @@ impl HarnessHost for DshHost {
                     .lock()
                     .await
                     .insert(ext_id.clone(), spec.session_id.clone());
-                self.active_ext_sessions.lock().await.insert(ext_id.clone());
                 self.sessions.lock().await.insert(
                     spec.session_id.clone(),
                     DshSessionState {
@@ -2105,7 +2152,6 @@ impl HarnessHost for DshHost {
                         headless_capture_task: None,
                     },
                 );
-                Self::persist_session_meta(&meta_dir, &meta);
 
                 if let Err(err) = self.sync_role_map().await {
                     self.ext_to_mpa.lock().await.remove(&ext_id);
@@ -2130,6 +2176,7 @@ impl HarnessHost for DshHost {
                         &ext_id,
                         new_res.get("configOptions"),
                         resolved_model.as_deref(),
+                        effort.as_deref(),
                     )
                     .await
                 {
@@ -2148,6 +2195,8 @@ impl HarnessHost for DshHost {
                     return Err(err);
                 }
 
+                self.active_ext_sessions.lock().await.insert(ext_id.clone());
+                Self::persist_session_meta(&meta_dir, &meta);
                 if !spec.initial_prompt.trim().is_empty() {
                     let full_prompt =
                         Self::combine_system_and_prompt(&spec.system_prompt, &spec.initial_prompt);
@@ -2167,10 +2216,18 @@ impl HarnessHost for DshHost {
                 });
             }
 
+            if effort.is_some() {
+                self.probe.reject_effort();
+                return Err(HostError::Unavailable(
+                    "host_effort_requires_managed_session".into(),
+                ));
+            }
+
             // HeadlessFallback
             let full_prompt =
                 Self::combine_system_and_prompt(&spec.system_prompt, &spec.initial_prompt);
             let meta = DshSessionMeta {
+                effort: effort.clone(),
                 session_id: spec.session_id.clone(),
                 role: spec.role,
                 subagent_role: spec.subagent_role,
@@ -2289,6 +2346,9 @@ impl HarnessHost for DshHost {
             {
                 return Err(HostError::InvalidConfig("foreign_source_session".into()));
             }
+            self.probe.begin_session();
+            let effort =
+                cfg.session_effort(cached_meta.as_ref().and_then(|m| m.effort.as_deref()))?;
             let effective_ext = external_id
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
@@ -2374,6 +2434,7 @@ impl HarnessHost for DshHost {
                 };
 
                 let mut meta = cached_meta.unwrap_or(DshSessionMeta {
+                    effort: effort.clone(),
                     session_id: session_id.to_owned(),
                     role: self.role,
                     subagent_role: sub_role,
@@ -2389,7 +2450,6 @@ impl HarnessHost for DshHost {
                     .lock()
                     .await
                     .insert(ext_id.clone(), session_id.to_owned());
-                self.active_ext_sessions.lock().await.insert(ext_id.clone());
                 {
                     let mut guard = self.sessions.lock().await;
                     let entry =
@@ -2439,6 +2499,7 @@ impl HarnessHost for DshHost {
                         &ext_id,
                         config_opts.as_ref(),
                         model_owned.as_deref(),
+                        effort.as_deref(),
                     )
                     .await
                 {
@@ -2465,6 +2526,7 @@ impl HarnessHost for DshHost {
                     return Err(err);
                 }
 
+                self.active_ext_sessions.lock().await.insert(ext_id.clone());
                 Self::persist_session_meta(&meta_dir, &meta);
 
                 if !prompt.trim().is_empty() {
@@ -2484,8 +2546,16 @@ impl HarnessHost for DshHost {
                 });
             }
 
+            if effort.is_some() {
+                self.probe.reject_effort();
+                return Err(HostError::Unavailable(
+                    "host_effort_requires_managed_session".into(),
+                ));
+            }
+
             // HeadlessFallback resume
             let mut meta = cached_meta.unwrap_or(DshSessionMeta {
+                effort: effort.clone(),
                 session_id: session_id.to_owned(),
                 role: self.role,
                 subagent_role: sub_role,
@@ -2558,6 +2628,10 @@ impl HarnessHost for DshHost {
                     HostError::SessionNotFound(format!("dsh session '{session_id}' not found"))
                 })?;
 
+                // Failed resume keeps metadata for retry but closes the ACP session.
+                if !self.active_ext_sessions.lock().await.contains(&ext_id) {
+                    return Err(HostError::SessionNotFound(session_id.into()));
+                }
                 self.spawn_acp_prompt(
                     stdin_tx,
                     pending,

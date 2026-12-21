@@ -389,6 +389,9 @@ impl ControlPlaneHandle {
                 .join(project)
                 .join(job["memory_key"].as_str().unwrap()),
             model: model.clone(),
+            effort: serde_json::from_value(job["seat"]["effort"].clone())
+                .map_err(|_| "invalid_host_effort")?,
+            sub_effort: None,
             source_ref: serde_json::from_value(job["seat"]["source_ref"].clone())
                 .map_err(|_| "invalid_source_ref")?,
             sub_model: None,
@@ -460,6 +463,7 @@ impl ControlPlaneHandle {
             role: HostRole::Captain,
             subagent_role: None,
             model,
+            effort: cfg.effort.clone(),
             system_prompt: if snapshot {
                 let delegation = if leader && job["order"]["delivery_plan"].is_object() {
                     r#"Review the read-only input against order.delivery_plan. The user has privately bound destinations to this approved version. To propose all its requests reply {"action":"submit","evidence":"what you verified","actions":[{"action":"delivery.propose"}]}. Otherwise wait with a note and no actions. Do not supply targets, edit the workspace, authorize, publish, merge or report delivery success."#

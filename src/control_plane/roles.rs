@@ -8,8 +8,15 @@ use crate::store::WorkCommand as W;
 #[derive(Clone)]
 pub(crate) struct ResidentGuard(mpsc::WeakSender<WorkerJob>);
 
+#[derive(serde::Deserialize)]
+struct ResidentSelection {
+    source_ref: Option<SourceRef>,
+    effort: Option<String>,
+    sub_effort: Option<String>,
+}
+
 impl ResidentGuard {
-    pub(crate) async fn resolve(&self, cfg: &HostConfig) -> Result<Option<SourceRef>, String> {
+    async fn resolve(&self, cfg: &HostConfig) -> Result<ResidentSelection, String> {
         let jobs = self.0.upgrade().ok_or("resident_control_unavailable")?;
         let (tx, rx) = oneshot::channel();
         jobs.send(WorkerJob {
@@ -29,14 +36,27 @@ impl ResidentGuard {
         let seat = result.map_err(|e| e.code().to_owned())?;
         if seat["harness"] != cfg.harness.as_str()
             || (cfg.role == HostRole::Captain && seat["model"] != json!(cfg.model))
+            || (seat.get("sub_model").is_some() && seat["sub_model"] != json!(cfg.sub_model))
         {
             return Err("resident_selection_changed".into());
         }
-        serde_json::from_value(seat["source_ref"].clone()).map_err(|_| "invalid_source_ref".into())
+        serde_json::from_value(seat).map_err(|_| "invalid_resident_selection".into())
+    }
+
+    pub(crate) async fn bind(&self, cfg: &mut HostConfig) -> Result<(), String> {
+        let current = self.resolve(cfg).await?;
+        cfg.source_ref = current.source_ref;
+        cfg.effort = current.effort;
+        cfg.sub_effort = current.sub_effort;
+        Ok(())
     }
 
     pub(crate) async fn check(&self, cfg: &HostConfig) -> Result<(), String> {
-        if self.resolve(cfg).await? != cfg.source_ref {
+        let current = self.resolve(cfg).await?;
+        if current.source_ref != cfg.source_ref
+            || (cfg.role == HostRole::Captain && current.effort != cfg.effort)
+            || current.sub_effort != cfg.sub_effort
+        {
             return Err("resident_selection_changed".into());
         }
         Ok(())

@@ -414,8 +414,9 @@ function extractLastAssistantSummary(session, fallbackText) {
   };
 }
 
-function resolveModelOrThrow(modelSpec) {
+async function resolveModelOrThrow(modelSpec, explicitEffort) {
   if (!modelSpec || !String(modelSpec).trim()) {
+    if (explicitEffort != null) throw new Error("host_effort_requires_model");
     return { model: undefined, thinkingLevel: undefined };
   }
   const spec = String(modelSpec).trim();
@@ -423,10 +424,22 @@ function resolveModelOrThrow(modelSpec) {
   if (resolved?.error || !resolved?.model) {
     throw new Error(resolved?.error || `model_unavailable: ${spec}`);
   }
-  return {
-    model: resolved.model,
-    thinkingLevel: resolved.thinkingLevel,
-  };
+  // The SDK distinguishes a literal colon in an ID from a thinking suffix.
+  // Give it the original spec once and never construct a second suffix.
+  const { model, thinkingLevel: legacy } = resolved;
+  if (legacy != null && explicitEffort != null && legacy !== explicitEffort) {
+    throw new Error("pi_effort_conflict");
+  }
+  const thinkingLevel = explicitEffort ?? legacy;
+  if (thinkingLevel != null) {
+    const levels = await supportedLevels(model);
+    if (model.reasoning === false ||
+        (levels != null && (!Array.isArray(levels) || !levels.includes(thinkingLevel))) ||
+        (explicitEffort != null && (levels == null || resolved.warning))) {
+      throw new Error("host_effort_not_offered");
+    }
+  }
+  return { model, thinkingLevel };
 }
 
 function openSessionManager({ cwd, sessionDir, resumeFrom }) {
@@ -452,6 +465,7 @@ async function createAndBindSession({
   role,
   subagentRole,
   modelSpec,
+  effort,
   systemPrompt,
   workingDir,
   resumeFrom,
@@ -487,7 +501,7 @@ async function createAndBindSession({
     effectiveRole === "subagent" ? normalizeSubagentRole(subagentRole) : null;
   const resolvedModelSpec =
     modelSpec ?? (effectiveRole === "subagent" ? initState.subModel : initState.model);
-  const { model, thinkingLevel } = resolveModelOrThrow(resolvedModelSpec);
+  const { model, thinkingLevel } = await resolveModelOrThrow(resolvedModelSpec, effort);
 
   const cwd = workingDir || initState.workingDir;
   const sessionDir = initState.sessionDir;
@@ -574,8 +588,17 @@ async function createAndBindSession({
     throw new Error("pi_model_mismatch");
   }
 
+  if (thinkingLevel != null && session.thinkingLevel != null &&
+      thinkingLevel !== session.thinkingLevel) {
+    const mismatch = new Error("host_effort_mismatch");
+    mismatch.report = { sent_effort: thinkingLevel, effort: session.thinkingLevel };
+    await session.dispose?.();
+    throw mismatch;
+  }
+
   const entry = {
     sessionId,
+    thinkingLevel,
     role: effectiveRole,
     subagentRole: effectiveSubRole,
     modelSpec: resolvedModelSpec ?? null,
@@ -664,6 +687,7 @@ async function createAndBindSession({
         role: effectiveRole,
         subagent_role: effectiveSubRole,
         model: resolvedModelSpec ?? null,
+        effort: effort ?? null,
         system_prompt: systemPrompt ?? "",
         working_dir: cwd,
         external_session_id: extId,
@@ -724,6 +748,7 @@ async function createAndBindSession({
     role: effectiveRole,
     subagent_role: effectiveSubRole,
     model: resolvedModelSpec ?? null,
+    effort: effort ?? null,
     system_prompt: systemPrompt ?? "",
     working_dir: cwd,
     external_session_id: extId,
@@ -739,6 +764,8 @@ function modelReport(entry) {
     model: model?.id ?? null,
     provider: model?.provider ?? null,
     model_version: model?.version ?? null,
+    sent_effort: entry.thinkingLevel ?? null,
+    effort: entry.session.thinkingLevel ?? null,
   };
 }
 
@@ -902,6 +929,10 @@ async function handleMessage(msg) {
         command: cmd,
         ok: false,
         error: error instanceof Error ? error.message : String(error),
+        ...(error?.message === "host_effort_mismatch" ? {
+          sent_effort: error.report?.sent_effort,
+          effort: error.report?.effort,
+        } : {}),
       });
     }
   };
@@ -920,6 +951,7 @@ async function handleMessage(msg) {
         role: msg.role,
         subagentRole: msg.subagent_role,
         modelSpec: msg.model,
+        effort: msg.effort,
         systemPrompt: msg.system_prompt,
         workingDir: msg.working_dir,
         resumeFrom: msg.resume_from,
@@ -944,7 +976,17 @@ async function handleMessage(msg) {
         meta?.external_session_id ??
         null;
 
+      const effort = Object.hasOwn(msg, "effort") ? msg.effort : meta?.effort;
       if (existing && !msg.force_reopen) {
+        if (effort != null && (existing.thinkingLevel !== effort ||
+            (existing.session.thinkingLevel != null && existing.session.thinkingLevel !== effort))) {
+          const mismatch = new Error("host_effort_mismatch");
+          mismatch.report = {
+            sent_effort: existing.thinkingLevel,
+            effort: existing.session.thinkingLevel,
+          };
+          throw mismatch;
+        }
         const extId =
           existing.session.sessionFile ||
           existing.sessionManager.getSessionFile?.() ||
@@ -960,6 +1002,7 @@ async function handleMessage(msg) {
         role: msg.role ?? meta?.role ?? initState?.role,
         subagentRole: msg.subagent_role ?? meta?.subagent_role ?? null,
         modelSpec: msg.model ?? meta?.model ?? null,
+        effort,
         systemPrompt: msg.system_prompt ?? meta?.system_prompt ?? "",
         workingDir: msg.working_dir ?? meta?.working_dir ?? initState?.workingDir,
         resumeFrom: resumeTarget,
