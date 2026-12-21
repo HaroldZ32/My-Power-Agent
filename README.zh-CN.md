@@ -219,7 +219,7 @@ mpa init --snapshot-store my-app ~/projects/my-app --confirm <预览摘要>
 
 ## 终端面板
 
-在交互终端运行 **`mpa`**（或 **`mpa 0`**）进入「秘书对话」、[「工作看板」](docs/work-overview.zh-CN.md)、「人员」和「配置」。建议使用 80 × 24 以上终端窗口（窄窗口自动切换为上下布局）。
+在交互终端运行 **`mpa`**（或 **`mpa 0`**）进入「秘书对话」、[「工作看板」](docs/work-overview.zh-CN.md)、[「人员」](docs/people.zh-CN.md)和「配置」。按 G 从工程或团队进入[工程小组](docs/groups.zh-CN.md)。建议使用 80 × 24 以上终端窗口（窄窗口自动切换为上下布局）。
 
 | 按键 | 用途 |
 | --- | --- |
