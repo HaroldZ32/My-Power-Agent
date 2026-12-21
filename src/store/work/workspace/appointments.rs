@@ -56,10 +56,18 @@ fn runtime(seat: &Value, observation: &Value) -> Value {
     } else {
         &Value::Null
     };
+    // Resident and service observations can carry a structured host report.
+    // Select only verified presentation fields from either persisted format.
+    let report = if actual["report"].is_object() {
+        &actual["report"]
+    } else {
+        actual
+    };
     json!({"harness":seat["harness"],"model":seat["model"],"effort":seat["effort"],
         "profile_id":seat["profile_id"],"revision":seat["revision"],
-        "actual":actual["actual"],"reported_effort":actual["effort"],"sent_effort":actual["sent_effort"],
-        "effort_status":actual["effort_status"],"observed_ms":actual["observed_ms"]})
+        "actual":report["model"].as_str().or_else(||actual["actual"].as_str()),
+        "reported_effort":report["effort"],"sent_effort":report["sent_effort"],
+        "effort_status":report["effort_status"],"observed_ms":actual["observed_ms"]})
 }
 
 pub(super) fn load(

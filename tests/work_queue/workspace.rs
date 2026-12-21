@@ -108,6 +108,14 @@ fn reassigned_and_cancelled_orders_survive_rename_without_following_recycled_num
     assert_eq!(rows["items"][0]["order_id"], child);
     assert_eq!(rows["items"][0]["relation"], "participant");
     assert_eq!(rows["items"][0]["state"], "CANCELLED");
+    s.execute_control(ControlCommand::UpdateAgentRuntime {
+        id: "2".into(),
+        lifecycle_status: Some("idle".into()),
+        pid: None,
+        host_session_id: None,
+        last_error: None,
+    })
+    .unwrap();
     s.execute_control(ControlCommand::FireAgent { id: "2".into() })
         .unwrap();
     s.execute_control(ControlCommand::KillAgent {
@@ -264,4 +272,98 @@ fn reports_are_scoped_after_the_cursor_advances_but_messages_stay_private() {
         .unwrap();
     let new = target(&mut s, "1");
     assert_eq!(read(&mut s, new)["reports"], json!([]));
+}
+
+#[test]
+fn meeting_runs_link_the_work_order_instead_of_a_cell_and_show_only_verified_effort() {
+    let f = Fixture::new();
+    f.db().execute("DELETE FROM project_members", []).unwrap();
+    let mut s = f.open();
+    automatic(&mut s, "a");
+    let root = write(&mut s, "a", goal());
+    let instance = user(&mut s, "a", json!({"action":"list"}))["instance"].clone();
+    let mut open = json!({"action":"meeting.preview","expected_instance":instance,
+        "goal":root["id"],"question":"When?","topic":"Proposed release","impact":"Publication deadline","options":["Today","Tomorrow"]});
+    let preview = user(&mut s, "a", open.clone());
+    open["action"] = json!("meeting.open");
+    open["preview"] = preview["preview"].clone();
+    let meeting = write(&mut s, "a", open);
+    let run = internal(&mut s, W::Next);
+    assert_eq!(run["meeting"]["stage"], "ready");
+    complete(&mut s, &run, json!({"action":"ready"}));
+    let mut who = target(&mut s, run["owner"].as_str().unwrap());
+    who["section"] = json!("runs");
+    let old = read(&mut s, who.clone());
+    assert_eq!(old["items"][0]["state"], "RECORDED");
+    assert_eq!(old["items"][0]["order_id"], root["id"]);
+    assert_eq!(old["items"][0]["meeting_id"], meeting["meeting_id"]);
+    assert!(old["items"][0]["reported_effort"].is_null());
+    f.db().execute("UPDATE run_environments SET claim=json_set(claim,'$.requested_effort','high'),session=? WHERE run=?",
+        params![json!({"sent_effort":"high","effort":"medium","effort_status":"mismatch","raw":"never expose"}).to_string(),run["run"].as_str().unwrap()]).unwrap();
+    let record = read(&mut s, who);
+    let item = &record["items"][0];
+    assert_eq!(item["effort"], "high");
+    assert_eq!(item["sent_effort"], "high");
+    assert_eq!(item["reported_effort"], "medium");
+    assert_eq!(item["effort_status"], "mismatch");
+    assert!(!record.to_string().contains("never expose"));
+}
+
+#[test]
+fn a_reused_owner_number_never_inherits_active_or_closed_history() {
+    let f = Fixture::new();
+    let mut s = f.open();
+    let a = write(&mut s, "demo", goal());
+    let b = write(&mut s, "demo", goal());
+    write(&mut s, "demo", json!({"action":"cancel","id":b["id"]}));
+    let old = target(&mut s, "1");
+    assert_eq!(
+        read(&mut s, old.clone())["items"].as_array().unwrap().len(),
+        2
+    );
+    f.db()
+        .execute(
+            "UPDATE person_profiles SET identity='replacement' WHERE agent='1'",
+            [],
+        )
+        .unwrap();
+    denied(&mut s, old);
+    let new = target(&mut s, "1");
+    let data = read(&mut s, new);
+    assert!(data["current"].is_null());
+    assert_eq!(data["counts"]["cancelled"], 0);
+    assert_eq!(data["items"], json!([]));
+    assert_eq!(
+        user(&mut s, "demo", json!({"action":"list"}))["orders"][0]["id"],
+        a["id"]
+    );
+}
+
+#[test]
+fn observations_follow_the_selected_role_and_never_copy_opaque_host_fields() {
+    let f = Fixture::new();
+    let mut s = f.open();
+    let person = target(&mut s, "1");
+    let uid = read(&mut s, person.clone())["appointments"][0]["instance"].clone();
+    let observation = json!({"harness":"codex","requested":null,"report":{"model":"host-native","sent_effort":"medium","effort":"high","effort_status":"mismatch","private":"opaque host response"}});
+    f.db()
+        .execute(
+            "INSERT INTO role_observations VALUES(?,?,?)",
+            params![uid.as_str().unwrap(), "1", observation.to_string()],
+        )
+        .unwrap();
+    let data = read(&mut s, person.clone());
+    let runtime = &data["appointments"][0]["runtime"];
+    assert_eq!(runtime["actual"], "host-native");
+    assert_eq!(runtime["effort_status"], "mismatch");
+    assert_eq!(runtime["reported_effort"], "high");
+    assert!(!data.to_string().contains("opaque host response"));
+    f.db()
+        .execute(
+            "UPDATE role_observations SET body=json_set(body,'$.requested','old-model')",
+            [],
+        )
+        .unwrap();
+    let stale = read(&mut s, person);
+    assert!(stale["appointments"][0]["runtime"]["reported_effort"].is_null());
 }

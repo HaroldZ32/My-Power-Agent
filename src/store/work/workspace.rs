@@ -239,7 +239,14 @@ fn collect(
             let owner = target == &o.owner
                 && match board.owner_identity(o) {
                     Some(identity) => identity == person.identity,
-                    None => !closed && board.seats.contains_key(target),
+                    // Live root responsibility always follows the current
+                    // leader. A numeric seat alone cannot prove who owned a
+                    // legacy child, even when the number is occupied again.
+                    None => {
+                        !closed
+                            && board.seats.contains_key(target)
+                            && ((o.parent.is_none() && board.leader(target)) || claimed.is_some())
+                    }
                 };
             if !owner && claimed.is_none() && !history::participated(board, o, &person.identity) {
                 continue;

@@ -36,6 +36,15 @@ pub(super) fn role(key: &str) -> &str {
         "queued" => tr("Queued", "排队"),
         "waiting" => tr("Waiting", "等待"),
         "review" => tr("Review", "待审"),
+        "starting" => tr("Starting", "启动中"),
+        "running" => tr("Running", "执行中"),
+        "finishing" => tr("Finishing", "收尾中"),
+        "unverified" => tr("Unverified", "未核实"),
+        "user_review" => tr("Your review", "待用户验收"),
+        "leader_review" => tr("Leader review", "待负责人验收"),
+        "accepted" => tr("Accepted", "已验收"),
+        "cancelled" => tr("Cancelled", "已取消"),
+        "draft" => tr("Draft", "草稿"),
         "failed" => tr("Failed", "失败"),
         "RECORDED" => tr("Recorded", "已记录"),
         "UNKNOWN" => tr("Unknown", "未知"),
@@ -144,6 +153,10 @@ fn runtime(a: &Value) -> String {
     lines.join("\n")
 }
 
+fn order_phase(o: &Value) -> &str {
+    role(o["phase"].as_str().unwrap_or_else(|| text(&o["state"])))
+}
+
 fn order_description(o: &Value) -> String {
     let relation = if o["relation"] == "participant" {
         tr("Participated", "历史参与")
@@ -151,11 +164,7 @@ fn order_description(o: &Value) -> String {
         tr("Responsible", "负责")
     };
     let mut lines = vec![
-        format!(
-            "{} · {} · {relation}",
-            text(&o["project"]),
-            role(text(&o["state"]))
-        ),
+        format!("{} · {} · {relation}", text(&o["project"]), order_phase(o)),
         text(&o["outcome"]).into(),
         text(&o["order_id"]).into(),
     ];
@@ -236,7 +245,7 @@ fn order_row(o: &Value) -> Row {
     row(
         format!("order:{}:{}", text(&o["instance"]), text(&o["order_id"])),
         text(&o["outcome"]),
-        format!("{} · {}", text(&o["project"]), role(text(&o["state"]))),
+        format!("{} · {}", text(&o["project"]), order_phase(o)),
         order_description(o),
     )
 }

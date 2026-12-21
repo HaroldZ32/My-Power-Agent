@@ -27,8 +27,9 @@ def exercise(lab):
         status = lab.api("secretary", action="status")
         assert "people.workspace.v1" in status["capabilities"]
         directory = lab.api("secretary", action="people.list", q="Alex")
-        assert [p["id"] for p in directory["items"]] == ["8411", "8412"]
-        identity = directory["items"][1]["identity"]
+        alex = [p for p in directory["items"] if p["display_name"] == "Alex"]
+        assert [p["id"] for p in alex] == ["8411", "8412"]
+        identity = alex[1]["identity"]
         query = dict(action="people.workspace", agent_id="8412", identity=identity)
         person = lab.api("secretary", **query)
         assert len(person["appointments"]) == 2 and person["counts"]["queued"] == 1
@@ -53,21 +54,25 @@ def exercise(lab):
             tty.keys("Enter")
             tty.wait("Overview")
             tty.keys("4")
-            view = tty.wait("Appointments")
+            view = tty.wait("Appointments · Alex #8412")
             assert "a · Member" in view and "b · Leader" in view
             tty.keys("Down", "Enter")
             view = tty.wait("Overview")
-            assert "Work for b" in view and "a · Member" not in view
+            assert "Work for b" in view and "a · Member" not in view, view
             tty.keys("2")
             tty.wait("Orders")
             tty.keys("f")
             tty.wait("Order status")
-            tty.keys("Escape", "3")
+            tty.keys("Escape")
+            tty.wait("Orders · Alex #8412 · b")
+            tty.keys("3")
             tty.wait("No verified Runs")
             tty.keys("5")
             tty.wait("Configuration")
-            tty.keys("Escape", "Escape", "Escape", "Escape", "Escape")
-            tty.wait("preserve draft")
+            for label in ("Overview · Alex #8412 · b", "Appointments · Alex #8412",
+                          "Overview · Alex #8412 · All", "Directory", "preserve draft"):
+                tty.keys("Escape")
+                tty.wait(label)
         with Terminal(lab).open("zh", 32, 12) as tty:
             tty.keys("Tab", "Tab")
             tty.wait("人员目录")
@@ -81,6 +86,13 @@ def exercise(lab):
             tty.keys("3")
             tty.wait("执行记录")
         assert before == [lab.board(p) for p in ("a", "b")]
+        # Apply only to the exact assignment selected on the page.
+        seat, = scoped["appointments"]
+        preview, _, _ = lab.batch([dict(agent=seat["agent_id"], harness="pi", model="fixture/bench")],
+                                  project=seat["project"])
+        assert preview["version"] == seat["version"] and preview["instance"] == seat["instance"]
+        assert lab.board("a")["seats"]["8412"]["model"] == "fixture/bench"
+        assert lab.board("b") == before[1]
     with lab.serve():
         again = lab.api("secretary", **query)
         assert again["person"] == person["person"]
