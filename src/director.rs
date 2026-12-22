@@ -28,6 +28,12 @@ impl ControlPlaneHandle {
         request: Value,
         device: Option<String>,
     ) -> Result<Value, ControlError> {
+        if request["action"] == "coordination.decide" && device.is_none() {
+            let installed = Self::installed_harnesses();
+            return self
+                .director_call(request, Some(json!({"installed":installed})), None)
+                .await;
+        }
         if request["action"] == "coordination.review" && device.is_none() {
             return self.coordinate(request, false).await;
         }
@@ -135,7 +141,7 @@ impl ControlPlaneHandle {
         let reserved = self
             .director_call(
                 request.clone(),
-                Some(json!({"reserve":true,"watch":watch})),
+                Some(json!({"reserve":true,"watch":watch,"installed":Self::installed_harnesses()})),
                 None,
             )
             .await?;
@@ -159,6 +165,7 @@ impl ControlPlaneHandle {
             Ok(reply) => result["reply"] = serde_json::from_str(&reply).unwrap_or(Value::Null),
             Err(e) => result["error"] = json!(e.code()),
         }
+        result["installed"] = json!(Self::installed_harnesses());
         self.director_call(request, Some(result), None).await
     }
 
