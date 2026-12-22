@@ -114,6 +114,7 @@ impl Activity {
             },
             "WAITING" if !order.meeting_waits.is_empty() => ("waiting", "meeting"),
             "WAITING" => ("waiting", "answer"),
+            "SUBMITTED" if board.needs_transfer(order) => ("user_review", "review_evidence"),
             "SUBMITTED" if order.parent.is_some() => ("leader_review", "leader_decides"),
             "SUBMITTED" => ("user_review", "review_evidence"),
             "ACCEPTED" => ("accepted", "check_delivery"),

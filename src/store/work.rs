@@ -31,6 +31,7 @@ pub(super) use director::coordination::initialize as initialize_manager_reviews;
 mod inspection;
 mod issue;
 mod knowledge;
+mod leadership;
 pub(super) use knowledge::flush_index;
 mod relation;
 mod runs;
@@ -493,7 +494,9 @@ impl Board {
         if self.leader.is_none() {
             b.push("missing_leader".into());
         }
-        if !o.owner_verified
+        if self.needs_transfer(o) {
+            b.push("needs_reassignment".into());
+        } else if !o.owner_verified
             || !self.seats.contains_key(&o.owner)
             || (o.parent.is_some() && self.leader(&o.owner))
         {
@@ -609,6 +612,7 @@ impl Board {
                 "models.v1",
                 "meetings.v1",
                 "staffing.requests.v1",
+                "leader.handover.v1",
                 "meetings.receipts.v1",
                 "execution.grants.v1"
             ]);
@@ -665,6 +669,9 @@ impl Board {
             .filter(|o| all || o.owned_by(actor))
             .map(|o| {
                 let mut value = json!(o);
+                if all && self.needs_transfer(o) {
+                    value["assignment_required"] = self.transfer_task(o, &o.owner);
+                }
                 if actor == "0" {
                     value["owner_verified"] = json!(o.owner_verified);
                 } else if !o.owned_by(actor) {
@@ -1024,6 +1031,7 @@ impl Board {
                                 o.version += 1;
                             }
                         }
+                        return self.transfer_children(p, id, r);
                     }
                     return Ok(json!({}));
                 }
@@ -1532,6 +1540,15 @@ impl Store {
             return Ok(ControlOutcome::plain(
                 b.runtime_batch(&tx, &p, req, false, installed)?,
             ));
+        }
+        if action == "leader.preview" && actor == "0" {
+            let uid = knowledge::uid(&tx, project)?;
+            if req["expected_instance"] != uid {
+                return conflict("stale_project_instance");
+            }
+            let mut preview = b.leadership_preview(field(req, "agent")?)?;
+            preview["instance"] = json!(uid);
+            return Ok(ControlOutcome::plain(preview));
         }
         if action == "snapshot.run" && actor == "0" {
             return Ok(ControlOutcome::plain(runs::inspect(
