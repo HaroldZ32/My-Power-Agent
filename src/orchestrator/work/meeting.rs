@@ -21,13 +21,88 @@ fn instructions(stage: &str) -> &'static str {
     }
 }
 
+// A host can take its process handle out of its slot before waiting on
+// exit. A timeout does not prove the slot is idle. Keep the dispatch lock
+// while a group member is still alive, including after daemon recovery.
+async fn dialogue_exited(group: i32, mut stop: watch::Receiver<bool>) -> bool {
+    if group <= 1 {
+        return false;
+    }
+    loop {
+        if unsafe { libc::kill(-group, 0) } == 0 {
+            if !super::super::exec::has_live_pgid_member(group) {
+                return true;
+            }
+        } else if std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+            return true;
+        }
+        if *stop.borrow() {
+            return false;
+        }
+        tokio::select! {
+            _ = stop.changed() => return false,
+            _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+        }
+    }
+}
+
+#[tokio::test]
+async fn private_shutdown_keeps_a_live_group_reserved_even_if_the_daemon_stops() {
+    let mut command = tokio::process::Command::new("sleep");
+    let mut child = command
+        .arg("30")
+        .process_group(0)
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let group = i32::try_from(child.id().unwrap()).unwrap();
+    let (shutdown, stop) = watch::channel(false);
+    assert!(timeout(
+        Duration::from_millis(50),
+        dialogue_exited(group, stop.clone())
+    )
+    .await
+    .is_err());
+    shutdown.send_replace(true);
+    assert!(!dialogue_exited(group, stop.clone()).await);
+    child.kill().await.unwrap();
+    assert!(dialogue_exited(group, stop).await);
+}
+
 impl ControlPlaneHandle {
+    pub(super) async fn recover_dialogue(
+        &self,
+        item: &Value,
+        group: i32,
+        mut stop: watch::Receiver<bool>,
+    ) {
+        let (Some(owner), Some(run)) = (item["owner"].as_str(), item["run"].as_str()) else {
+            return;
+        };
+        let gate = self.event_bus().dispatch_gate(owner);
+        let _guard = tokio::select! {
+            guard = gate.write_owned() => guard,
+            _ = stop.changed() => return,
+        };
+        if dialogue_exited(group, stop).await {
+            if let Err(e) = self
+                .work(W::DirectStopped {
+                    run: run.to_owned(),
+                })
+                .await
+            {
+                eprintln!("dialogue recovery {run}: {e}");
+            }
+        }
+    }
+
     pub(super) async fn execute_meeting(&self, job: Value, mut stop: watch::Receiver<bool>) {
         let run = job["run"].as_str().unwrap().to_owned();
         let mut rx = self.subscribe_events();
         let private = job["dialogue"].is_object();
         let mut direct = self.event_bus().subscribe_direct();
         let mut handle = None;
+        let mut private_group = None;
         let mut guard = None;
         let base = self
             .state_dir()
@@ -56,7 +131,7 @@ impl ControlPlaneHandle {
                 if let Some(lock) = lock {
                     guard = Some(lock.lock_owned().await);
                 }
-                self.meeting_host(&job, &run, &base, lifetime, &mut handle)
+                self.meeting_host(&job, &run, &base, lifetime, &mut handle, &mut private_group)
                     .await
             };
             tokio::pin!(launch);
@@ -103,13 +178,24 @@ impl ControlPlaneHandle {
             .await
         };
         let stopped = if let Some(host) = handle {
+            let group = private_group
+                .or_else(|| host.pid())
+                .and_then(|p| i32::try_from(p).ok());
             if failed {
                 let _ = timeout(Duration::from_secs(3), host.cancel_session(&run)).await;
             }
-            matches!(
+            let stopped = matches!(
                 timeout(Duration::from_secs(10), host.stop_host()).await,
                 Ok(Ok(()))
-            )
+            ) && !host.is_alive();
+            if private {
+                match group {
+                    Some(group) => dialogue_exited(group, stop).await,
+                    None => stopped,
+                }
+            } else {
+                stopped
+            }
         } else {
             true
         };
@@ -121,6 +207,11 @@ impl ControlPlaneHandle {
             return;
         }
         if private {
+            if stopped {
+                if let Err(e) = self.work(W::DirectStopped { run: run.clone() }).await {
+                    eprintln!("dialogue stop {run}: {e}");
+                }
+            }
             return;
         }
         if let Err(e) = self.work(W::Finish { run: run.clone() }).await {
@@ -135,6 +226,7 @@ impl ControlPlaneHandle {
         base: &Path,
         lifetime: Duration,
         handle: &mut Option<Arc<dyn HarnessHost>>,
+        private_group: &mut Option<u32>,
     ) -> Result<Value, &'static str> {
         let active =
             || async { self.work(W::Active { run: run.into() }).await.ok() == Some(json!(true)) };
@@ -225,7 +317,16 @@ impl ControlPlaneHandle {
         let probe = host.runtime_probe().ok_or("host_not_observable")?;
         let report = probe.host(harness, &started, host.capabilities(), None);
         let restricted = report.compatible && started.mode == HostExecutionMode::Multiplexed;
-        if !private {
+        if private {
+            let group = host.pid().ok_or("host_not_observable")?;
+            *private_group = Some(group);
+            self.work(W::DirectStarted {
+                run: run.into(),
+                group,
+            })
+            .await
+            .map_err(|_| "host_not_observable")?;
+        } else {
             self.work(W::ObserveRun {
                 run: run.into(),
                 update: RunUpdate::Host(report),

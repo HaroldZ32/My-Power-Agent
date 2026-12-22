@@ -55,6 +55,13 @@ pub enum WorkCommand {
         op: String,
         request: Value,
     },
+    DirectStarted {
+        run: String,
+        group: u32,
+    },
+    DirectStopped {
+        run: String,
+    },
     DirectFinish {
         run: String,
         result: Value,
@@ -2096,6 +2103,10 @@ impl Store {
                 op,
                 request,
             } => self.direct_run(&run, &actor, &op, &request),
+            WorkCommand::DirectStarted { run, group } => {
+                direct::dialogue::started(&self.db, &run, group)
+            }
+            WorkCommand::DirectStopped { run } => direct::dialogue::stopped(&self.db, &run),
             WorkCommand::DirectFinish { run, result } => self.finish_dialogue(&run, &result),
             WorkCommand::Direct { request } => self.direct_messages("0", &request),
             WorkCommand::Contacts { request } => Ok(ControlOutcome::plain(address::directory(
@@ -2286,7 +2297,7 @@ impl Store {
             }
             WorkCommand::Finish { run } => self.finish_work(&run),
             WorkCommand::Recover => {
-                direct::dialogue::interrupt(&self.db)?;
+                let draining = direct::dialogue::interrupt(&self.db)?;
                 roles::recover(&mut self.db)?;
                 meetings::recover(&mut self.db)?;
                 delivery::recover(&mut self.db)?;
@@ -2318,7 +2329,9 @@ impl Store {
                         )
                     })?
                     .collect::<rusqlite::Result<Vec<_>>>()?;
-                Ok(ControlOutcome::plain(runs::pending(&self.db, rows)?))
+                let mut pending = rows;
+                pending.extend(draining);
+                Ok(ControlOutcome::plain(runs::pending(&self.db, pending)?))
             }
         }
     }
