@@ -161,10 +161,11 @@ pub(super) fn inspect(
     Ok(ControlOutcome::plain(view))
 }
 
-pub(super) fn authors(plan: &Value) -> BTreeSet<&str> {
+pub(super) fn authors<'a>(plan: &'a Value, resolutions: &'a Value) -> BTreeSet<&'a str> {
     ["members", "inherited"]
         .into_iter()
         .flat_map(|k| plan[k].as_array().into_iter().flatten())
+        .chain(resolutions.as_array().into_iter().flatten())
         .flat_map(|m| {
             m["owner"].as_str().into_iter().chain(
                 m["prior_authors"]
@@ -178,8 +179,7 @@ pub(super) fn authors(plan: &Value) -> BTreeSet<&str> {
         .collect()
 }
 
-pub(super) fn independent(plan: &Value, verifier: &str) -> bool {
-    let authors = authors(plan);
+pub(super) fn independent(plan: &Value, authors: &BTreeSet<&str>, verifier: &str) -> bool {
     !authors.is_empty()
         && !authors.contains(verifier)
         && plan["members"].as_array().is_some_and(|m| {
