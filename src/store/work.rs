@@ -15,6 +15,7 @@ pub(super) mod roles;
 pub(super) use environment::initialize_environments;
 pub(super) use models::initialize_models;
 mod promotion;
+mod questions;
 mod resolution;
 pub(super) use composition::initialize_compositions;
 pub(super) use delivery::plan::initialize_delivery_plans;
@@ -212,6 +213,10 @@ struct Order {
     approval: bool,
     state: String,
     note: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    question_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    questions: Vec<questions::Question>,
     result: Option<String>,
     commit: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -340,6 +345,7 @@ impl Board {
     // All readers must use the current appointments and the same checks.
     fn hydrate_orders(&mut self, db: &Connection, project: &str, head: Option<&str>) -> Result<()> {
         for o in &mut self.orders {
+            o.reconcile_question(true);
             if o.verifying.is_some() && !matches!(o.state.as_str(), "CANCELLED" | "ACCEPTED") {
                 o.verification_blocked = issue::verification(db, project, o)?.is_none();
             }
@@ -383,6 +389,9 @@ impl Board {
             shortages::reconcile(db, project, self)?;
         }
         grants::reconcile(db, project, self)?;
+        for order in &mut self.orders {
+            order.reconcile_question(false);
+        }
         self.record_assignments(db)?;
         secretary::board_changes(db, project, self)?;
         db.execute("INSERT INTO work_boards VALUES(?,?) ON CONFLICT(project) DO UPDATE SET body=excluded.body",
@@ -724,6 +733,8 @@ impl Board {
             approval: flag(r, "approval")?,
             state: if flag(r, "draft")? { "DRAFT" } else { "READY" }.into(),
             note: String::new(),
+            question_id: None,
+            questions: vec![],
             result: None,
             commit: None,
             write_paths,
@@ -1074,8 +1085,7 @@ impl Board {
                 wake = o.parent.clone();
             }
             "answer" if manager && o.state == "WAITING" => {
-                o.note = field(r, "note")?.into();
-                o.state = "READY".into();
+                o.answer_question(actor, r)?;
             }
             "accept" | "rework" if manager && !owner && o.state == "SUBMITTED" => {
                 if op == "accept"
@@ -1731,6 +1741,7 @@ impl Store {
         }
         gate.record(&tx, &mut result, "work", &o.id)?;
         if o.parent.is_none() {
+            result["questions"] = questions::claim(&b, o);
             result["reviews"] = if p.snapshot_id.is_some() {
                 result["snapshot"]["reviews"].clone()
             } else {
@@ -1739,6 +1750,7 @@ impl Store {
         }
         environment::claim(&tx, &p, &result)?;
         result.as_object_mut().unwrap().remove("reviews");
+        result.as_object_mut().unwrap().remove("questions");
         log(
             &tx,
             &p.name,
@@ -1822,7 +1834,9 @@ impl Store {
                 let o = &mut b.orders[i];
                 o.state = if retired || matches!(p.status.as_str(), "aborted" | "deleted") {
                     "CANCELLED"
-                } else if detached || err.code() == "stale_child_review" {
+                } else if detached
+                    || matches!(err.code(), "stale_child_review" | "stale_child_question")
+                {
                     // The next claim still goes through the scheduler and the
                     // original budget. Do not charge a stale review as failure.
                     o.pending = false;
@@ -2156,6 +2170,7 @@ impl Board {
             return Ok(());
         }
         if self.leader(actor) {
+            questions::validate(db, p, self, id, run, reply)?;
             composition::validate_reviews(db, p, self, id, run, reply)?;
         }
         if reply.get("actions").is_some_and(|a| !a.is_array()) {
