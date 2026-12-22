@@ -1,6 +1,7 @@
 //! Durable, opt-in work orders. All decisions run on the mailbox actor.
 //! The caller identity is supplied by the transport, never taken from JSON.
 use super::*;
+pub(super) mod address;
 pub(super) mod availability;
 mod composition;
 mod delivery;
@@ -15,6 +16,7 @@ pub(super) mod roles;
 pub(super) use environment::initialize_environments;
 pub(super) use models::initialize_models;
 mod promotion;
+mod questions;
 mod resolution;
 pub(super) use composition::initialize_compositions;
 pub(super) use delivery::plan::initialize_delivery_plans;
@@ -43,6 +45,9 @@ pub(super) use snapshots::{
 
 #[derive(Debug, Clone)]
 pub enum WorkCommand {
+    Contacts {
+        request: Value,
+    },
     RoleModels {
         request: Value,
         installed: Vec<&'static str>,
@@ -93,6 +98,10 @@ pub enum WorkCommand {
         device: Option<String>,
     },
     CheckResident {
+        agent: String,
+        project: String,
+    },
+    ResidentPending {
         agent: String,
         project: String,
     },
@@ -221,6 +230,10 @@ struct Order {
     approval: bool,
     state: String,
     note: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    question_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    questions: Vec<questions::Question>,
     result: Option<String>,
     commit: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -349,6 +362,7 @@ impl Board {
     // All readers must use the current appointments and the same checks.
     fn hydrate_orders(&mut self, db: &Connection, project: &str, head: Option<&str>) -> Result<()> {
         for o in &mut self.orders {
+            o.reconcile_question(true);
             if o.verifying.is_some() && !matches!(o.state.as_str(), "CANCELLED" | "ACCEPTED") {
                 o.verification_blocked = issue::verification(db, project, o)?.is_none();
             }
@@ -392,6 +406,9 @@ impl Board {
             shortages::reconcile(db, project, self)?;
         }
         grants::reconcile(db, project, self)?;
+        for order in &mut self.orders {
+            order.reconcile_question(false);
+        }
         self.record_assignments(db)?;
         secretary::board_changes(db, project, self)?;
         db.execute("INSERT INTO work_boards VALUES(?,?) ON CONFLICT(project) DO UPDATE SET body=excluded.body",
@@ -741,6 +758,8 @@ impl Board {
             approval: flag(r, "approval")?,
             state: if flag(r, "draft")? { "DRAFT" } else { "READY" }.into(),
             note: String::new(),
+            question_id: None,
+            questions: vec![],
             result: None,
             commit: None,
             write_paths,
@@ -1097,8 +1116,7 @@ impl Board {
                 wake = o.parent.clone();
             }
             "answer" if manager && o.state == "WAITING" => {
-                o.note = field(r, "note")?.into();
-                o.state = "READY".into();
+                o.answer_question(actor, r)?;
             }
             "accept" | "rework" if manager && !owner && o.state == "SUBMITTED" => {
                 if op == "accept"
@@ -1758,6 +1776,7 @@ impl Store {
         }
         gate.record(&tx, &mut result, "work", &o.id)?;
         if o.parent.is_none() {
+            result["questions"] = questions::claim(&b, o);
             result["reviews"] = if p.snapshot_id.is_some() {
                 result["snapshot"]["reviews"].clone()
             } else {
@@ -1766,6 +1785,7 @@ impl Store {
         }
         environment::claim(&tx, &p, &result)?;
         result.as_object_mut().unwrap().remove("reviews");
+        result.as_object_mut().unwrap().remove("questions");
         log(
             &tx,
             &p.name,
@@ -1849,7 +1869,9 @@ impl Store {
                 let o = &mut b.orders[i];
                 o.state = if retired || matches!(p.status.as_str(), "aborted" | "deleted") {
                     "CANCELLED"
-                } else if detached || err.code() == "stale_child_review" {
+                } else if detached
+                    || matches!(err.code(), "stale_child_review" | "stale_child_question")
+                {
                     // The next claim still goes through the scheduler and the
                     // original budget. Do not charge a stale review as failure.
                     o.pending = false;
@@ -1968,6 +1990,9 @@ impl Store {
                 installed,
             } => self.checked_work_request(&project, "0", &request, Some(&installed)),
             WorkCommand::Snapshot(cmd) => self.snapshot_command(*cmd),
+            WorkCommand::Contacts { request } => Ok(ControlOutcome::plain(address::directory(
+                &self.db, "0", &request,
+            )?)),
             WorkCommand::Secretary { request } => self.secretary(&request),
             WorkCommand::Conversation { request, device } => {
                 self.conversation(request, device.as_deref())
@@ -1975,6 +2000,53 @@ impl Store {
             WorkCommand::CheckResident { agent, project } => {
                 check_resident(&self.db, &agent, &project)?;
                 Ok(ControlOutcome::plain(json!({})))
+            }
+            WorkCommand::ResidentPending { agent, project } => {
+                validate_project_name(&project)?;
+                validate_ai_agent_id(&agent)?;
+                let db = &self.db;
+                let p = Self::query_project(db, &project)?
+                    .ok_or_else(|| Error::NotFound("project_not_found".into()))?;
+                if p.status != "active"
+                    || !p.members.iter().any(|m| m.agent_id == agent)
+                    || migration_pending(db, &project)?
+                {
+                    return Ok(ControlOutcome::plain(json!({})));
+                }
+                let board = Board::load(db, &p)?;
+                // A crash while working does not put a resident order back
+                // into READY. Its owner must resume without a second start.
+                let pending = !board.enabled
+                    && (board.resident_targets(&p).values().any(|id| id == &agent)
+                        || board.orders.iter().any(|o| {
+                            o.state == "RUNNING"
+                                && o.run.is_none()
+                                && o.owner == agent
+                                && board.blockers(o, &p).is_empty()
+                        }));
+                let plan = if !board.enabled {
+                    let leader = p.leader_id.as_ref() == Some(&agent);
+                    let queue = self.work_queue(&project, (!leader).then_some(agent.as_str()))?;
+                    queue["orders"].as_array().is_some_and(|orders| {
+                        orders.iter().any(|o| {
+                            if leader {
+                                o["status"] == "NEEDS_REVIEW"
+                                    || o["blockers"].as_array().is_some_and(|list| {
+                                        list.iter().any(|s| {
+                                            s == "confirm_assignment" || s == "revise_assignment"
+                                        })
+                                    })
+                            } else {
+                                o["blockers"].as_array().is_some_and(|list| {
+                                    list.iter().any(|s| s == "awaiting_delivery")
+                                })
+                            }
+                        })
+                    })
+                } else {
+                    false
+                };
+                Ok(ControlOutcome::plain(json!({"work":pending,"plan":plan})))
             }
             WorkCommand::RecallWork { run, candidates } => {
                 environment::recall(&self.db, &run, &candidates)
@@ -2148,6 +2220,7 @@ impl Board {
             return Ok(());
         }
         if self.leader(actor) {
+            questions::validate(db, p, self, id, run, reply)?;
             composition::validate_reviews(db, p, self, id, run, reply)?;
         }
         if reply.get("actions").is_some_and(|a| !a.is_array()) {

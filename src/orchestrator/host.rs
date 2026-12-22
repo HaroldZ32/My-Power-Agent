@@ -2519,12 +2519,64 @@ impl CaptainWakeupDispatcher {
         .await;
     }
 
+    async fn resident_hint(&self, agent: &str, project: &str) -> Option<String> {
+        let state = self
+            .cp()?
+            .work(crate::store::WorkCommand::ResidentPending {
+                agent: agent.into(),
+                project: project.into(),
+            })
+            .await;
+        match state {
+            Ok(v) if v["plan"] == true || v["work"] == true => {
+                let mut hints = Vec::new();
+                if v["plan"] == true {
+                    hints.push("Check project_plan action=queue. A member may submit their current PLAN assignment, and only a Leader may accept an observed delivery.".to_owned());
+                }
+                if v["work"] == true {
+                    hints.push(format!(
+                r#"Outstanding work in project '{project}'. Inspect project_plan {{"action":"work","request":{{"action":"list"}}}}. Resume your own RUNNING orders without a new start. Start only your own unblocked READY orders. Leader: inspect children needing your answer or review. Refresh the board and use the current version and a fresh request_id for every change. Do not duplicate orders via project_assign."#
+            ));
+                }
+                Some(hints.join("\n"))
+            }
+            Ok(_) => None,
+            Err(_) => {
+                self.logs
+                    .append_line(agent, "[wakeup] could not check pending resident work");
+                None
+            }
+        }
+    }
+
+    async fn replay_work(&self, project: Option<&str>) {
+        for agent in self.registry.active_agent_ids() {
+            let Some(slot) = self.registry.slot_state(&agent) else {
+                continue;
+            };
+            if slot.paused || project.is_some_and(|p| p != slot.project_name) {
+                continue;
+            }
+            if let Some(prompt) = self.resident_hint(&agent, &slot.project_name).await {
+                self.deliver_prompt(&agent, &slot.project_name, prompt)
+                    .await;
+            }
+        }
+    }
+
     pub async fn handle_project_event(&self, ev: ProjectEvent) {
         let mut dispatches: Vec<(String, String)> = Vec::new();
         match ev.kind.as_str() {
             "work_inbox" if ev.payload["plan"] == true => {
                 if let Some(id) = &ev.agent_id {
                     dispatches.push((id.clone(),"Check project_plan action=queue. Members submit evidence for their assignment with revision, task_id, submission_id and request_id. Leader: independently check the member delivery and cite its delivery_id on accept.".into()));
+                }
+            }
+            "leader_changed" => {
+                if let Some(id) = &ev.agent_id {
+                    if let Some(prompt) = self.resident_hint(id, &ev.project_name).await {
+                        dispatches.push((id.clone(), prompt));
+                    }
                 }
             }
             "work_inbox" => {
@@ -2658,6 +2710,7 @@ impl CaptainWakeupDispatcher {
                         if let Some(aid) = self.registry.active_agent_ids().first() {
                             self.logs.append_line(aid, &format!("[wakeup] EventBus lagged by {skipped} events"));
                         }
+                        self.replay_work(None).await;
                     }
                     Err(broadcast::error::RecvError::Closed) => break,
                 }
@@ -3158,8 +3211,17 @@ impl LiveOrchestratorHooks {
             slot_state,
         );
 
+        // Register the slot before reading the board. Concurrent events
+        // are then queued even while the first turn is being prepared.
+        let next = self
+            .wakeups
+            .resident_hint(&ctx.agent_id, &ctx.project_name)
+            .await
+            .unwrap_or_else(|| {
+                "Then end your turn immediately to await event-driven wakeups.".into()
+            });
         let initial_prompt = format!(
-            "You are hired as '{}' (leader={}) on project '{}'. Work strictly in your assigned workspace '{}' on branch '{}'; never touch `project_info.location` (ZZZ). Inspect project state via `project_info`, `project_peers`, and `inbox` (do not block on `receive(wait_ms>0)`), then end your turn immediately to await event-driven wakeups.",
+            "You are hired as '{}' (leader={}) on project '{}'. Work strictly in your assigned workspace '{}' on branch '{}'; never touch `project_info.location` (ZZZ). Inspect project state via `project_info`, `project_peers`, and `inbox` (do not block on `receive(wait_ms>0)`). {next}",
             ctx.role,
             ctx.is_leader,
             ctx.project_name,
@@ -3932,6 +3994,7 @@ impl OrchestratorHooks for LiveOrchestratorHooks {
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn(async move {
                 wakeups.drain_resumed_project(&proj).await;
+                wakeups.replay_work(Some(&proj)).await;
             });
         }
         Ok(())

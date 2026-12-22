@@ -733,6 +733,77 @@ fn appoint(s: &mut Store, technical: bool) {
 }
 
 #[test]
+fn meeting_runtime_requires_a_configured_manager_before_locks_and_can_resume_the_same_roster() {
+    let (f, mut s, spec) = setup(2);
+    spawn(&mut s, "5");
+    internal(
+        &mut s,
+        direct(
+            json!({"action":"appoint","agent":"5","projects":["a"],"level":1,
+        "epoch":0,"expires_ms":4102444800000i64}),
+        ),
+    );
+    let p = user(&mut s, "a", spec.clone());
+    let attempted = prepare(&mut s, &spec);
+    rejected(&mut s, attempted);
+    assert_eq!(p["can_open"], false);
+    assert_eq!(p["missing_runtime"][0]["role"], "manager");
+    assert_eq!(p["missing_runtime"][0]["agent"], "5");
+    assert_eq!(
+        p["missing_runtime"][0]["unavailable"],
+        "service_host_not_configured"
+    );
+    assert_eq!(board(&mut s)["orders"][0]["state"], "READY");
+    let job = internal(&mut s, W::Next);
+    let mut spec2 = spec.clone();
+    spec2.as_object_mut().unwrap().remove("expected_instance");
+    spec2["action"] = json!("meeting.open");
+    let bad = complete(&mut s, &job, spec2);
+    assert_eq!(bad["error"], "meeting_participant_unavailable");
+    write(&mut s, "a", json!({"action":"retry","id":spec["goal"]}));
+    service(&mut s, "manager");
+    let m = open(&mut s, &spec);
+    f.db()
+        .execute(
+            "UPDATE secretary_service SET policy=json_remove(policy,'$.manager'),version=version+1",
+            [],
+        )
+        .unwrap();
+    let blocked = get(&mut s, &m);
+    assert_eq!(blocked["unavailable"]["5"], "service_host_not_configured");
+    assert_eq!(
+        blocked["recovery"]["actions"],
+        json!(["meeting.resume", "meeting.cancel"])
+    );
+    rejected(
+        &mut s,
+        command(&blocked, json!({"action":"meeting.resume"})),
+    );
+    drop(s);
+    let mut s = f.open();
+    service(&mut s, "manager");
+    let req = command(&blocked, json!({"action":"meeting.resume"}));
+    assert_eq!(
+        s.execute_control(ControlCommand::Work(W::CheckedRuntime {
+            project: "a".into(),
+            request: req.clone(),
+            installed: vec![],
+        }))
+        .unwrap_err()
+        .code(),
+        "meeting_participant_unavailable"
+    );
+    let resumed = user(&mut s, "a", req.clone());
+    assert_eq!(resumed, user(&mut s, "a", req));
+    assert_eq!(resumed["meeting_id"], m["meeting_id"]);
+    let active = get(&mut s, &resumed);
+    assert_eq!(active["participants"], blocked["participants"]);
+    assert_eq!(active["unavailable"], json!({}));
+    let job = step(&mut s, "ready");
+    assert_eq!(job["meeting"]["meeting_id"], m["meeting_id"]);
+}
+
+#[test]
 fn authorized_manager_votes_are_scoped_and_can_never_change_acceptance() {
     for (appointed, technical, reserved) in [
         (false, false, true),
