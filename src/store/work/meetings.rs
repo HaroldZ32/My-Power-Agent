@@ -300,11 +300,28 @@ fn notify(project: &str, value: Value) -> ControlOutcome {
     changed(project, value)
 }
 
-pub(super) fn requested(r: &Value) -> bool {
-    ["outcome", "scope", "acceptance", "text"]
-        .iter()
-        .filter_map(|k| r[*k].as_str())
-        .any(|s| s.contains("先开会") || s.to_ascii_lowercase().contains("meet first"))
+pub(super) fn requested(r: &Value) -> Result<bool> {
+    if r.get("meeting_first").is_some() {
+        return flag(r, "meeting_first");
+    }
+    // Preserve the documented opening imperative for older clients. Examples,
+    // negation, questions and words in acceptance criteria are not directives.
+    let outcome = r["outcome"]
+        .as_str()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let Some(rest) = outcome
+        .strip_prefix("先开会")
+        .or_else(|| outcome.strip_prefix("meet first"))
+    else {
+        return Ok(false);
+    };
+    Ok(rest.is_empty()
+        || rest.starts_with(['，', ',', '。', '.', '！', '!', '；', ';', '\n'])
+        || rest.starts_with("再")
+        || rest.starts_with(" then ")
+        || rest.starts_with(" and "))
 }
 
 pub(super) fn leader_open(

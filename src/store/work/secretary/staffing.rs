@@ -312,7 +312,7 @@ impl<'a> Review<'a> {
             .unwrap_or("project");
         let request = json!({"action":"create","scope":scope,"outcome":field(plan,"outcome")?,
             "acceptance":field(plan,"acceptance")?,"draft":draft,"write_paths":runs::grants(plan,None)?,
-            "meeting_first":flag(plan,"meeting_first")? || meetings::requested(plan)});
+            "meeting_first":meetings::requested(plan)?});
         if self.p.snapshot_id.is_none() && !rows(&request["write_paths"]).is_empty() {
             return invalid("requires_snapshot_project");
         }
