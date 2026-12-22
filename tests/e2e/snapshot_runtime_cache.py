@@ -22,9 +22,12 @@ def exercise(lab, stack):
         if server.owner == "8231":
             if len(lab.board()["orders"]) > 1:
                 return dict(action="wait", note="ready for inspection")
+            # Ordinary test runs need a scoped execution workspace. Allow only
+            # optional report files, then verify that both source trees stayed clean.
             first = dict(action="create", owner="8232", outcome="test", acceptance="verified")
-            return dict(action="wait", note="test", actions=[dict(first, scope="import"),
-                                                             dict(first, scope="no bytecode")])
+            return dict(action="wait", note="test", actions=[
+                dict(first, scope="import", write_paths=["reports/normal.txt"]),
+                dict(first, scope="no bytecode", write_paths=["reports/no-bytecode.txt"])])
         active, = [o for o in lab.board()["orders"] if o["owner"] == "8232" and o.get("run")]
         tool = [m for m in req["messages"] if m["role"] == "tool"]
         if len(tool) == 1:
@@ -34,7 +37,8 @@ def exercise(lab, stack):
         return dict(action="submit", evidence="verified")
 
     lead.workflow = worker.workflow = workflow
-    lab.write(action="create", outcome="test", scope="module", acceptance="verified")
+    lab.write(action="create", outcome="test", scope="module", acceptance="verified",
+              write_paths=["reports/normal.txt", "reports/no-bytecode.txt"])
     lab.write(action="automatic", on=True)
     board = lab.until(lab.board, lambda b: len(b["orders"]) == 3 and
                       all(o["state"] == "SUBMITTED" for o in b["orders"][1:]) and not b["active_runs"])

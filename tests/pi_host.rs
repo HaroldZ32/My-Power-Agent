@@ -1194,6 +1194,30 @@ assert.equal(member.mcp[0].cfg.env.MPA_PROJECT_ROLE, "member");
 assert.equal(member.excluded.size,0);
 assert.equal(member.handlers.has("tool_call"),false);
 
+// The SDK receives channelEnv directly. The headless CLI reads it from env.
+for (const source of ["channelEnv", "env"]) {{
+  const ro = makeMockPi();
+  await mod.createMpaExtensionFactory({{
+    mode: "captain", preverifiedCaptain: true,
+    [source]: {{MPA_PROJECT_ROLE: "member", MPA_SOURCE_READ_ONLY: "1"}},
+  }})(ro.api);
+  assert.equal(ro.mcp.length, 1);
+  for (const name of ["write", "edit", "bash", "powershell", "codemode",
+                      "mcp__agent_channel_exec__*", "mcp__agent-channel-exec__*"]) {{
+    assert.ok(ro.excluded.has(name), name);
+  }}
+  await ro.emit("before_agent_start", {{}});
+  assert.deepEqual(ro.getActive(), ["read", "mcp__agent_channel__whoami"]);
+  for (const toolName of ["write", "edit", "apply_patch", "bash", "powershell", "codemode",
+                          "mcp__agent_channel_exec__bash_start", "mcp__agent-channel-exec__bash_start"]) {{
+    assert.equal((await ro.emit("tool_call", {{toolName}}))?.block, true, toolName);
+  }}
+  for (const toolName of ["read", "grep", "find", "ls", "mcp__agent_channel__whoami",
+                          "mcp__agent_channel__project_info", "mcp__agent_channel__project_work"]) {{
+    assert.notEqual((await ro.emit("tool_call", {{toolName}}))?.block, true, toolName);
+  }}
+}}
+
 // 2. Captain mode: valid nonce verifies ONCE, blocks native tools, allows agent_channel & mpa_subagent
 await withEnv({{
   MPA_ROLE: "captain",
