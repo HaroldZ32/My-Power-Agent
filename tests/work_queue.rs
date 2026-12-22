@@ -1467,3 +1467,63 @@ mod groups;
 mod overview;
 #[path = "work_queue/work_links.rs"]
 mod work_links;
+
+#[test]
+fn git_verification_cannot_be_independent_of_its_transitive_author() {
+    let fixture = Fixture::new();
+    fixture
+        .db()
+        .execute("DELETE FROM project_members", [])
+        .unwrap();
+    let mut s = fixture.open();
+    automatic(&mut s, "deps");
+    write(
+        &mut s,
+        "deps",
+        json!({"action":"join","agent":"3","harness":"codex"}),
+    );
+    let mut root = goal();
+    root["require_independent"] = json!(true);
+    write(&mut s, "deps", root);
+    let lead = internal(&mut s, W::Next);
+    complete(
+        &mut s,
+        &lead,
+        json!({"action":"wait","note":"dependents","actions":[
+            {"action":"create","ref":"a","owner":"2","scope":"first","outcome":"schema","acceptance":"test"},
+            {"action":"create","ref":"b","owner":"3","scope":"second","outcome":"server","acceptance":"test","depends_on":["a"]},
+            {"action":"create","owner":"3","scope":"third","outcome":"package","acceptance":"test","depends_on":["b"]}
+        ]}),
+    );
+    for (step, sha) in ["a", "b", "c"].into_iter().enumerate() {
+        let child = internal(&mut s, W::Next);
+        let result = complete(
+            &mut s,
+            &child,
+            json!({"action":"submit","evidence":"test","commit":sha.repeat(40)}),
+        );
+        assert_eq!(result["state"], "SUBMITTED", "{result}");
+        let lead = internal(&mut s, W::Next);
+        let id = &child["order"]["id"];
+        let mut actions = vec![json!({"action":"accept","id":id,"note":"accepted"})];
+        if step == 2 {
+            actions.push(json!({"action":"create","owner":"2","scope":"check","outcome":"verify","acceptance":"tests",
+             "verify_order":id,"verify_run":child["run"],"independent":true}));
+        }
+        complete(
+            &mut s,
+            &lead,
+            json!({"action":"wait","note":"checking","actions":actions}),
+        );
+    }
+    let board = user(&mut s, "deps", json!({"action":"list"}));
+    assert_eq!(
+        board["orders"][0]["note"],
+        "independent_verification_required"
+    );
+    assert_eq!(board["orders"].as_array().unwrap().len(), 4);
+    assert_eq!(board["orders"][3]["state"], "SUBMITTED");
+}
+
+#[path = "work_queue/scope.rs"]
+mod scope;

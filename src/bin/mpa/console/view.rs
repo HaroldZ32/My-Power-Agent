@@ -921,10 +921,28 @@ impl App {
                 } else {
                     value
                 };
-                let preview = if matches!(
+                let preview = if *op == Op::New {
+                    let hint = if self.staffing_supported() && self.data["board"]["enabled"] == true
+                    {
+                        scope::hint()
+                    } else {
+                        ""
+                    };
+                    let charge = if self.data["board"]["automatic"] == true {
+                        cost()
+                    } else {
+                        ""
+                    };
+                    format!(
+                        "{} · {value}\n{}\n{hint}\n{charge}",
+                        self.project,
+                        scope::description(&json!([]), value)
+                    )
+                } else if matches!(
                     op,
                     Op::ApplyProposal
                         | Op::Interpret(_)
+                        | Op::Scope(..)
                         | Op::Direct(_)
                         | Op::Dialogue
                         | Op::Inquiry(_)

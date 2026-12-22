@@ -12,6 +12,7 @@ mod navigation;
 mod people;
 mod promotion;
 mod proposals;
+mod scope;
 mod staffing;
 mod understanding;
 mod view;
@@ -46,6 +47,8 @@ enum Tab {
 
 #[derive(Clone, Copy, PartialEq)]
 enum Op {
+    ScopeMenu,
+    Scope(usize, bool),
     Direct(direct::Operation),
     WorkQuestion,
     Inquiry(bool),
@@ -97,6 +100,9 @@ enum Op {
 impl Op {
     fn label(self) -> &'static str {
         match self {
+            Self::ScopeMenu => tr("Review write requests", "核对写入申请"),
+            Self::Scope(_, true) => tr("Approve write scope", "批准写入范围"),
+            Self::Scope(_, false) => tr("Decline write scope", "拒绝写入范围"),
             Self::Direct(_) => tr("Private messages", "私信"),
             Self::Work => tr("Work", "工作看板"),
             Self::Inquiry(_) => tr("Ask the leader", "向负责人查证"),
@@ -432,6 +438,8 @@ impl App {
             }
             Op::GoalGrant => return self.open_goal_grant(),
             Op::Delegations => return self.open_delegations(),
+            Op::ScopeMenu => self.scope_menu(),
+            Op::Scope(i, approve) => self.review_scope(i, approve),
             Op::StaffingNeed => return self.open_staffing_need(),
             Op::Staffing => return self.start_staffing(Value::Null),
             Op::Preview => return Some((op, "status".into())),
@@ -603,6 +611,7 @@ impl App {
                             matches!(
                                 op,
                                 Op::Ask
+                                    | Op::New
                                     | Op::Send
                                     | Op::Reply
                                     | Op::Accept
@@ -629,6 +638,14 @@ impl App {
                     if let Some(request) = form.key(code) {
                         self.room.targets = Some(request);
                         return Some((Op::Talk(Action::CheckTargets), String::new()));
+                    }
+                }
+                (
+                    Dialog::Confirm(op @ (Op::New | Op::Talk(Action::Write)), value),
+                    Char('w' | 'W'),
+                ) if self.staffing_supported() && self.data["board"]["enabled"] == true => {
+                    if let Some(next) = self.edit_goal_scope(*op, value) {
+                        return Some(next);
                     }
                 }
                 (Dialog::Confirm(op, value), Char('y' | 'Y')) => {
@@ -822,6 +839,10 @@ impl App {
                     self.tab = Tab::Tasks;
                 }
                 self.selected = 0;
+            }
+            Op::Scope(i, approve) => {
+                let request = self.scope_change(i, approve)?;
+                edit(&client, &name, board, request).await?;
             }
             Op::New => {
                 change(&client, &name, board, &["task", &value]).await?;

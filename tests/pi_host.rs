@@ -841,6 +841,8 @@ if (args.includes("rpc")) {{
     let mut cap_ev = cap_host.subscribe_events();
     let mut ch_env = BTreeMap::new();
     ch_env.insert("AGENT_CHANNEL_ID".into(), "1".into());
+    ch_env.insert("MPA_VERIFICATION_RUN".into(), "1".into());
+    ch_env.insert("MPA_SNAPSHOT_RUN".into(), "0".into());
     let cap_cfg = HostConfig {
         effort: None,
         sub_effort: None,
@@ -896,6 +898,10 @@ if (args.includes("rpc")) {{
         }
     }
     assert_eq!(rpc_outputs, vec!["rpc:ping1"]);
+    assert!(
+        cap_host.pid().is_some_and(|pid| pid > 1),
+        "verification needs the RPC process group"
+    );
 
     // Second turn via send_prompt
     cap_host.send_prompt("cap-fb-1", "ping2").await.unwrap();
@@ -910,6 +916,7 @@ if (args.includes("rpc")) {{
     }
     assert_eq!(rpc_outputs, vec!["rpc:ping1", "rpc:ping2"]);
     cap_host.stop_host().await.unwrap();
+    assert_eq!(cap_host.pid(), None);
 
     // 2. Secondary HeadlessFallback: --mode json -p when --mode rpc exits 1
     env_guard.set("MPA_TEST_FAIL_RPC", "1");

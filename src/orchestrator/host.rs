@@ -163,6 +163,7 @@ impl HostConfig {
                 "MPA_EXEC_SOCKET",
                 "MPA_WORK_RUN",
                 "MPA_SNAPSHOT_RUN",
+                "MPA_VERIFICATION_RUN",
             ] {
                 cmd.env_remove(key);
             }
@@ -170,6 +171,11 @@ impl HostConfig {
     }
     // Only an explicitly identified project member gets native tools. Missing
     // role metadata (including old runtime state) retains the restricted policy.
+    pub fn source_read_only(&self) -> bool {
+        self.channel_env
+            .get("MPA_SOURCE_READ_ONLY")
+            .is_some_and(|v| v == "1")
+    }
     pub fn native_member(&self) -> bool {
         self.role == HostRole::Captain
             && self
@@ -625,6 +631,7 @@ pub fn evaluate_tool_approval(
             | "project_kb_search"
             | "project_kb_get"
             | "project_kb_history"
+            | "project_candidate"
             | "project_snapshot"
             | "project_info"
             | "project_peers"
@@ -3284,28 +3291,21 @@ impl LiveOrchestratorHooks {
             }
         };
 
-        let slot_matches = self
-            .registry
-            .captain_host(&ctx.agent_id)
-            .is_some_and(|cur| Arc::ptr_eq(&cur, &captain_handle));
-        if !slot_matches {
-            return Ok(true);
-        }
-        let turn_still_active = self
-            .registry
-            .slot_state(&ctx.agent_id)
-            .is_some_and(|s| s.captain_turn_active);
-
+        // The event loop may already have handled Completed (or begun
+        // the next queued turn). Commit only the session metadata, preserving
+        // the live state under the same slot lock as the handle check.
         captain_handle.record_external_session(
             &started_session.session_id,
             started_session.external_session_id.clone(),
         );
-        self.registry.set_captain_session(
+        let Some(turn_still_active) = self.registry.commit_captain_session_if_matching(
             &ctx.agent_id,
-            Some(started_session.session_id.clone()),
+            &captain_handle,
+            started_session.session_id.clone(),
             started_session.external_session_id.clone(),
-            turn_still_active,
-        );
+        ) else {
+            return Ok(true);
+        };
 
         if let Some(cp) = self.cp() {
             let cap_pid = captain_handle.pid().map(i64::from);
@@ -4986,6 +4986,51 @@ mod tests {
             paused: false,
             wakeup_queue: VecDeque::new(),
         }
+    }
+
+    #[test]
+    fn initial_session_commit_cannot_reactivate_an_already_completed_turn() {
+        let base = std::env::temp_dir().join("mpa-host-unit-unused");
+        let logs = Arc::new(AgentLogStore::new(ManagedPaths::resolve(
+            &base.join("state"),
+            Some(&base.join("data")),
+        )));
+        let registry = HostRegistry::new(Arc::new(DefaultHostFactory::new()), logs.clone());
+        let handle = make_test_handle(&logs, 101, true);
+        registry.insert_slot(
+            "1",
+            handle.clone(),
+            make_test_handle(&logs, 201, true),
+            make_test_slot_state(),
+        );
+
+        // An immediate Completed arrives between the initial state sample
+        // and recording the returned session identifiers.
+        let sampled = registry.slot_state("1").unwrap().captain_turn_active;
+        assert!(sampled);
+        assert!(registry.pop_next_captain_wakeup_or_idle("1").is_none());
+        handle.record_external_session("cap-1-init", Some("thread".into()));
+        assert_eq!(
+            registry.commit_captain_session_if_matching(
+                "1",
+                &handle,
+                "cap-1-init".into(),
+                Some("thread".into())
+            ),
+            Some(false)
+        );
+        assert_eq!(
+            registry.commit_captain_session_if_matching(
+                "1",
+                &make_test_handle(&logs, 102, true),
+                "other".into(),
+                Some("other".into())
+            ),
+            None
+        );
+        let state = registry.slot_state("1").unwrap();
+        assert!(!state.captain_turn_active);
+        assert_eq!(state.captain_external_session_id.as_deref(), Some("thread"));
     }
 
     #[test]
