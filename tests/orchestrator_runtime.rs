@@ -1582,11 +1582,27 @@ async fn watchdog_respects_project_paused_and_abort_cleans_all() {
     // Resume project -> heartbeat refreshed, agent returns to running
     let resumed = h.cp.set_project_status("proj-pa", "active").await.unwrap();
     assert_eq!(resumed.status, "active");
-    tokio::time::sleep(Duration::from_millis(40)).await;
-    assert_eq!(
-        h.cp.get_agent("1").await.unwrap().lifecycle_status,
-        "running"
-    );
+    // The project commit clears paused to idle. A separate watchdog task
+    // then publishes the active host state under the runtime DB lock.
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let status = h.cp.get_agent("1").await.unwrap().lifecycle_status;
+            if status == "running" {
+                assert!(
+                    h.hooks
+                        .registry()
+                        .slot_state("1")
+                        .unwrap()
+                        .captain_turn_active
+                );
+                break;
+            }
+            assert_eq!(status, "idle");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the active captain must resume after the project commit");
 
     // Spawn subagent + start exec_job, then abort project
     let sub =

@@ -329,6 +329,31 @@ async fn managed_serve_without_roster_and_restart_persistence() {
     let from_user = local.contacts(json!({"id":"1"})).await.unwrap();
     assert_eq!(from_user["contacts"][0], view["me"]);
     assert_eq!(from_user["me"]["address"]["role"], "human");
+    let dm = json!({"op":"direct","request":{"action":"send","text":"private smoke","to":[view["contacts"][0]["address"]],"request_id":"to-zero"}});
+    assert_eq!(
+        channel_call(&sock, "1", "bad", dm.clone())["error"],
+        "unauthorized"
+    );
+    let sent = channel_call(&sock, "1", &tok, dm);
+    assert_eq!(sent["status"], "delivered", "{sent}");
+    let mine = local
+        .direct_messages(json!({"action":"list","unread":true}))
+        .await
+        .unwrap();
+    assert_eq!(mine["items"][0]["text"], "private smoke");
+    let reply=local.direct_messages(json!({"action":"send","text":"private answer","request_id":"back","to":[view["me"]["address"]],"reply_to":sent["message_id"]})).await.unwrap();
+    assert_eq!(reply["thread_id"], sent["thread_id"]);
+    let theirs = channel_call(
+        &sock,
+        "1",
+        &tok,
+        json!({"op":"direct","request":{"action":"list","unread":true}}),
+    );
+    assert_eq!(theirs["items"][0]["text"], "private answer");
+    assert_eq!(
+        channel_call(&sock, "1", &tok, json!({"op":"inbox"}))["pending"],
+        0
+    );
 
     let mem_add = channel_call(
         &sock,

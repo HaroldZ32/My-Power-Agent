@@ -379,6 +379,8 @@ fn build_router_inner(
         .route("/api/v1/people",post(people_request))
         .route("/api/v1/models",post(models_request))
         .route("/api/v1/contacts", post(contacts_request))
+        .route("/api/v1/direct", post(direct_request))
+        .route("/api/v1/direct/events", get(direct_events))
         .route("/api/v1/director", post(director_request))
         .route("/api/v1/secretary",post(secretary_request))
         .route("/api/v1/secretary/work/events",get(work_events))
@@ -1450,6 +1452,51 @@ async fn director_request(
     let cp = require_control(&state)?;
     let digest = device.map(|axum::Extension(Device(digest))| digest);
     let result = cp.director_request(request, digest).await?;
+    Ok(Json(with_ok(result)))
+}
+
+// No mailbox contents, project metadata or participant IDs on this stream.
+// Connecting before listing closes the read/subscribe race on reconnect.
+async fn direct_events(State(state): State<AdminState>) -> Result<Response, ApiError> {
+    use futures_util::StreamExt;
+    if state.mode != "live-unix" || state.bearer_token.is_some() {
+        return Err(ControlError::Invalid("direct_local_only".into()).into());
+    }
+    let rx = require_control(&state)?.event_bus().subscribe_human_mail();
+    let stream = futures_util::stream::unfold(
+        (rx, state.shutdown),
+        |(mut rx, mut shutdown)| async move {
+            tokio::select! {
+                _=wait_for_shutdown(&mut shutdown)=>return None,
+                change=rx.changed()=>change.ok()?,
+            }
+            let data = json!({"kind":"direct_changed","seq":0,"project_name":"","timestamp_ms":crate::orchestrator::now_ms(),"payload":{}});
+            Some((
+                Ok::<_, Infallible>(
+                    Event::default()
+                        .event("direct_changed")
+                        .data(data.to_string()),
+                ),
+                (rx, shutdown),
+            ))
+        },
+    );
+    let hello = futures_util::stream::once(async { Ok(Event::default().comment("connected")) });
+    Ok(Sse::new(hello.chain(stream))
+        .keep_alive(KeepAlive::default())
+        .into_response())
+}
+
+async fn direct_request(
+    State(state): State<AdminState>,
+    Json(request): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    if state.mode != "live-unix" || state.bearer_token.is_some() {
+        return Err(ControlError::Invalid("direct_local_only".into()).into());
+    }
+    let result = require_control(&state)?
+        .work(crate::store::WorkCommand::Direct { request })
+        .await?;
     Ok(Json(with_ok(result)))
 }
 

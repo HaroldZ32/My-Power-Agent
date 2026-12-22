@@ -253,7 +253,7 @@ pub(super) fn execute(db: &Connection, uid: &str, run: &str, action: RunOp) -> R
             let reply: Value = decode(result.unwrap())?;
             if !matches!(
                 reply["action"].as_str(),
-                Some("submit" | "wait" | "meeting.open" | "staffing.request")
+                Some("submit" | "wait" | "scope.request" | "meeting.open" | "staffing.request")
             ) || reply.get("error").is_some()
                 || seal["identity"] != row["identity"]
                 || !seal["paths"].is_array()
@@ -273,7 +273,7 @@ pub(super) fn execute(db: &Connection, uid: &str, run: &str, action: RunOp) -> R
             let seal = &row["seal"];
             let purpose = if matches!(
                 reply["action"].as_str(),
-                Some("wait" | "meeting.open" | "staffing.request")
+                Some("wait" | "scope.request" | "meeting.open" | "staffing.request")
             ) {
                 "working"
             } else {

@@ -163,6 +163,7 @@ impl HostConfig {
                 "MPA_EXEC_SOCKET",
                 "MPA_WORK_RUN",
                 "MPA_SNAPSHOT_RUN",
+                "MPA_VERIFICATION_RUN",
             ] {
                 cmd.env_remove(key);
             }
@@ -170,6 +171,11 @@ impl HostConfig {
     }
     // Only an explicitly identified project member gets native tools. Missing
     // role metadata (including old runtime state) retains the restricted policy.
+    pub fn source_read_only(&self) -> bool {
+        self.channel_env
+            .get("MPA_SOURCE_READ_ONLY")
+            .is_some_and(|v| v == "1")
+    }
     pub fn native_member(&self) -> bool {
         self.role == HostRole::Captain
             && self
@@ -589,6 +595,8 @@ pub fn evaluate_tool_approval(
     let is_channel_mcp = matches!(
         tool.as_str(),
         "whoami"
+            | "contacts"
+            | "direct"
             | "secretary_context"
             | "secretary_team"
             | "secretary_step"
@@ -623,6 +631,8 @@ pub fn evaluate_tool_approval(
             | "project_kb_search"
             | "project_kb_get"
             | "project_kb_history"
+            | "project_work"
+            | "project_candidate"
             | "project_snapshot"
             | "project_info"
             | "project_peers"
@@ -4143,6 +4153,7 @@ async fn mark_captain_idle_if_active_inner(
         if !is_quiesced() {
             return;
         }
+        cp_handle.event_bus().direct_changed(&[]);
         if let Ok(rec) = cp_handle.get_agent(agent_id).await {
             if matches!(rec.lifecycle_status.as_str(), "running" | "starting") && is_quiesced() {
                 let _ = cp_handle

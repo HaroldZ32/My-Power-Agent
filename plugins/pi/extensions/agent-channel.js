@@ -192,6 +192,8 @@ const FILE_READ_TOOLS = new Set([
 
 const CHANNEL_MCP_TOOLS = new Set([
   "whoami",
+  "contacts",
+  "direct",
   "secretary_context",
   "secretary_team",
   "secretary_step",
@@ -226,6 +228,8 @@ const CHANNEL_MCP_TOOLS = new Set([
   "project_kb_search",
   "project_kb_get",
   "project_kb_history",
+  "project_work",
+  "project_candidate",
   "project_snapshot",
   "project_info",
   "project_peers",

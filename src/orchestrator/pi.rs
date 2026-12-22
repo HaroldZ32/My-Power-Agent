@@ -21,6 +21,8 @@ use tokio::process::Command;
 use tokio::sync::{broadcast, mpsc, oneshot, Mutex as AsyncMutex};
 
 const CAPTAIN_EXCLUDE_TOOLS_CSV: &str = "read,write,edit,bash,powershell,grep,find,ls,codemode,tool_search,list_mcp_resources,list_mcp_resource_templates,read_mcp_resource,mcp__agent_channel_exec__*,mcp__agent-channel-exec__*";
+const MEMBER_READ_ONLY_EXCLUDE: &str =
+    "write,edit,bash,powershell,codemode,mcp__agent_channel_exec__*,mcp__agent-channel-exec__*";
 const READER_TOOLS_CSV: &str =
     "read,grep,find,ls,mcp__agent_channel_exec__bash_status,mcp__agent_channel_exec__bash_output";
 const READER_EXCLUDE_TOOLS_CSV: &str = "write,edit,bash,powershell,codemode,tool_search,list_mcp_resources,list_mcp_resource_templates,read_mcp_resource,mcp__agent_channel__*,mcp__agent-channel__*,mcp__mpa_subagent__*,mcp__agent_channel_exec__bash_start,mcp__agent_channel_exec__bash_kill,mcp__agent-channel-exec__bash_start,mcp__agent-channel-exec__bash_kill,*__bash_start,*__bash_kill";
@@ -126,6 +128,12 @@ impl Drop for PiHost {
 }
 
 impl PiHost {
+    fn tracked_session(cfg: &HostConfig) -> bool {
+        ["MPA_SNAPSHOT_RUN", "MPA_VERIFICATION_RUN"]
+            .iter()
+            .any(|key| cfg.channel_env.get(*key).is_some_and(|v| v == "1"))
+    }
+
     pub fn new(role: HostRole) -> Self {
         let (events, _) = broadcast::channel(512);
         Self {
@@ -1112,7 +1120,12 @@ impl PiHost {
             args.push("--append-system-prompt".into());
             args.push(system_prompt.to_owned());
         }
-        if !cfg.native_member() {
+        if cfg.source_read_only() && cfg.native_member() {
+            args.extend([
+                "--exclude-tools".to_owned(),
+                MEMBER_READ_ONLY_EXCLUDE.to_owned(),
+            ]);
+        } else if !cfg.native_member() {
             args.extend(Self::build_headless_tool_args(self.role, subagent_role));
         }
 
@@ -1443,13 +1456,9 @@ impl PiHost {
             },
         );
 
-        // A snapshot host owns a single disposable RPC session. Its group
-        // must be observable until shutdown is confirmed by the scheduler.
-        if cfg
-            .channel_env
-            .get("MPA_SNAPSHOT_RUN")
-            .is_some_and(|v| v == "1")
-        {
+        // Disposable snapshot and Git verification workspaces each have
+        // a single RPC process group to confirm before collecting results.
+        if Self::tracked_session(cfg) {
             if let Ok(mut active) = self.pid.write() {
                 *active = Some(pid);
             }
@@ -1560,7 +1569,12 @@ impl PiHost {
             args.push("--append-system-prompt".into());
             args.push(system_prompt.to_owned());
         }
-        if !cfg.native_member() {
+        if cfg.source_read_only() && cfg.native_member() {
+            args.extend([
+                "--exclude-tools".to_owned(),
+                MEMBER_READ_ONLY_EXCLUDE.to_owned(),
+            ]);
+        } else if !cfg.native_member() {
             args.extend(Self::build_headless_tool_args(self.role, subagent_role));
         }
         args.push("-p".into());
@@ -1773,14 +1787,7 @@ impl HarnessHost for PiHost {
                 .await
             {
                 Ok(ext) => ext,
-                Err(e)
-                    if cfg
-                        .channel_env
-                        .get("MPA_SNAPSHOT_RUN")
-                        .is_some_and(|v| v == "1") =>
-                {
-                    return Err(e)
-                }
+                Err(e) if Self::tracked_session(&cfg) => return Err(e),
                 Err(HostError::Unavailable(_)) => {
                     let sf = self
                         .spawn_headless_json_session(HeadlessSessionParams {

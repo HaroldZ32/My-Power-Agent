@@ -1,0 +1,335 @@
+//! A progress receipt is immediate. A submission receipt records an intention
+//! until host shutdown, sealed output, and the board decision all succeed.
+use super::*;
+
+pub(in crate::store) fn initialize(db: &mut Connection) -> rusqlite::Result<()> {
+    if database::has_table(db, "work_interactions")? {
+        return Ok(());
+    }
+    let tx = db.transaction()?;
+    tx.execute_batch(
+        "CREATE TABLE work_interactions(
+        run TEXT NOT NULL REFERENCES work_runs(id) ON DELETE CASCADE,
+        request_id TEXT NOT NULL,ticket TEXT NOT NULL UNIQUE,kind TEXT NOT NULL,
+        digest TEXT NOT NULL,body TEXT NOT NULL,receipt TEXT NOT NULL,created_ms INTEGER NOT NULL,
+        PRIMARY KEY(run,request_id));
+        CREATE UNIQUE INDEX one_work_confirmation ON work_interactions(run) WHERE kind='confirm';",
+    )?;
+    tx.execute(
+        "UPDATE mpa_format SET min_writer=?1 WHERE slot=1 AND min_writer<?1",
+        [database::INTERACTION_WRITER],
+    )?;
+    tx.commit()
+}
+
+pub(super) fn decision(db: &Connection, run: &str) -> Result<Value> {
+    let accepted = db
+        .query_row(
+            "SELECT body FROM work_interactions WHERE run=? AND kind='confirm'",
+            [run],
+            |r| stored_json(r.get(0)?),
+        )
+        .optional()?;
+    if let Some(a) = accepted {
+        return Ok(a);
+    }
+    let started: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM work_interactions WHERE run=?)",
+        [run],
+        |r| r.get(0),
+    )?;
+    Ok(if started {
+        json!({"result":{"error":"interactive_result_not_confirmed"}})
+    } else {
+        Value::Null
+    })
+}
+
+pub(super) fn finalize(db: &Connection, run: &str, out: &Value, order: &Order) -> Result<()> {
+    let row = db
+        .query_row(
+            "SELECT receipt FROM work_interactions WHERE run=? AND kind='confirm'",
+            [run],
+            |r| stored_json(r.get(0)?),
+        )
+        .optional()?;
+    if let Some(mut receipt) = row {
+        let success =
+            out["error"].is_null() && !matches!(order.state.as_str(), "FAILED" | "CANCELLED");
+        receipt["status"] = json!(if success { "completed" } else { "failed" });
+        receipt["outcome"] = out.clone();
+        receipt["order_version"] = json!(order.version);
+        receipt["ended_ms"] = json!(now_ms());
+        if success {
+            receipt["commit"] = json!(order.commit);
+            receipt["snapshot_id"] = json!(order.snapshot_id);
+        } else {
+            receipt["reason"] = json!(order.note);
+            receipt["next"] = json!("inspect_run_and_retry");
+        }
+        db.execute(
+            "UPDATE work_interactions SET receipt=? WHERE run=? AND kind='confirm'",
+            params![receipt.to_string(), run],
+        )?;
+    }
+    Ok(())
+}
+
+pub(super) fn lookup(db: &Connection, project: &str, actor: &str, ticket: &str) -> Result<Value> {
+    db.query_row("SELECT t.receipt FROM work_interactions t JOIN work_runs r ON t.run=r.id
+        JOIN run_environments e ON e.run=t.run JOIN project_instances i ON i.uid=e.claim->>'instance'
+        WHERE t.ticket=?1 AND r.project=?2 AND i.project=?2 AND (?3='0' OR (r.owner=?3 AND
+            e.claim->>'owner_identity'=(SELECT identity FROM person_profiles WHERE agent=?3)))",
+        params![ticket,project,actor],|r|stored_json(r.get(0)?)).optional()?
+        .ok_or_else(||Error::NotFound("work_receipt_not_found".into()))
+}
+
+pub(super) fn progress(db: &Connection, view: &mut Value) -> Result<()> {
+    // Attach facts only to the orders already included by the viewer's board.
+    // The data is public to the owner and the current project leadership.
+    let mut stmt = db.prepare_cached(
+        "SELECT body->>'text',created_ms FROM work_interactions
+        WHERE run=? AND kind='progress' ORDER BY rowid DESC LIMIT 1",
+    )?;
+    for o in view["orders"].as_array_mut().into_iter().flatten() {
+        let Some(run) = o["run"].as_str() else {
+            continue;
+        };
+        if let Some(progress) = stmt
+            .query_row([run], |r| {
+                Ok(json!({"text":r.get::<_,String>(0)?,"created_ms":r.get::<_,i64>(1)?}))
+            })
+            .optional()?
+        {
+            o["progress"] = progress;
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn history(db: &Connection, project: &str, id: &str, owner: &str) -> Result<Value> {
+    let mut st=db.prepare("SELECT t.receipt FROM work_interactions t JOIN work_runs r ON r.id=t.run
+        JOIN run_environments e ON e.run=t.run JOIN project_instances i ON i.uid=e.claim->>'instance'
+        JOIN person_profiles a ON a.identity=e.claim->>'owner_identity' AND a.agent=r.owner
+        WHERE r.project=?1 AND i.project=?1 AND r.order_id=?2 AND r.owner=?3
+        ORDER BY t.created_ms DESC, t.rowid DESC LIMIT 8")?;
+    let rows = st
+        .query_map(params![project, id, owner], |r| stored_json(r.get(0)?))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(json!(rows))
+}
+
+fn validate(
+    db: &Connection,
+    p: &ProjectRecord,
+    b: &Board,
+    run: &str,
+    o: &Order,
+    reply: &Value,
+) -> Result<()> {
+    if !matches!(
+        reply["action"].as_str(),
+        Some("submit" | "wait" | "scope.request" | "staffing.request" | "meeting.open")
+    ) || reply.get("error").is_some()
+        || reply.as_object().is_none_or(|obj| {
+            obj.keys().any(|k| {
+                k.starts_with('_') && !matches!(k.as_str(), "_scope_head" | "_changed_paths")
+            })
+        })
+    {
+        return invalid("invalid_work_result");
+    }
+    if p.snapshot_id.is_some() && crate::snapshot::reserved_fields(reply) {
+        return invalid("snapshot_result_contains_reserved_fields");
+    }
+    if reply["action"] == "submit" {
+        field(reply, "evidence")?;
+    }
+    if reply["action"] == "wait" {
+        field(reply, "note")?;
+    }
+    let mut preview = b.clone();
+    let idx = preview.index(&o.id)?;
+    preview.orders[idx].run = None;
+    db.execute_batch("SAVEPOINT interactive_preview")?;
+    let checked = preview
+        .complete(db, p, &o.owner, &o.id, run, reply)
+        .and_then(|()| {
+            if preview.orders[idx].meeting_waits.is_empty() {
+                knowledge::capture(db, p, &mut preview.orders[idx], run, reply)
+            } else {
+                Ok(())
+            }
+        });
+    db.execute_batch("ROLLBACK TO interactive_preview; RELEASE interactive_preview")?;
+    checked
+}
+
+pub(super) fn handle(
+    db: &mut Connection,
+    run: &str,
+    actor: &str,
+    r: &Value,
+    observed: &Value,
+) -> Result<ControlOutcome> {
+    if r.to_string().len() > 65536 {
+        return invalid("request_too_large");
+    }
+    let tx = db.transaction()?;
+    let (project,id,claim):(String,String,Value)=tx.query_row(
+        "SELECT w.project,w.order_id,e.claim FROM work_runs w JOIN run_environments e ON e.run=w.id
+         JOIN project_instances i ON i.project=w.project AND i.uid=e.claim->>'instance'
+         JOIN person_profiles a ON a.agent=w.owner AND a.identity=e.claim->>'owner_identity'
+         WHERE w.id=? AND w.owner=? AND w.ended_ms IS NULL AND w.result IS NULL AND e.claim->>'meeting' IS NULL",
+        params![run,actor],|r|Ok((r.get(0)?,r.get(1)?,stored_json(r.get(2)?)?))).optional()?
+        .ok_or_else(||Error::Conflict("stale_run".into()))?;
+    let p =
+        Store::query_project(&tx, &project)?.ok_or_else(|| Error::Conflict("stale_run".into()))?;
+    let b = Board::load(&tx, &p)?;
+    let o = &b.orders[b.index(&id)?];
+    if !b.enabled
+        || !matches!(p.status.as_str(), "active" | "paused")
+        || !o.owned_by(actor)
+        || !b.seats.contains_key(actor)
+        || o.run.as_deref() != Some(run)
+        || o.state != "RUNNING"
+        || claim["appointment"] != json!(b.appointments.get(actor))
+    {
+        return conflict("stale_run");
+    }
+    let action = field(r, "action")?;
+    match action {
+        "read" => {
+            let mut view = b.view(&p, actor);
+            view["instance"] = claim["instance"].clone();
+            view["observed_ms"] = json!(now_ms());
+            view["receipts"] = history(&tx, &project, &id, actor)?;
+            view["assigned_order"] = json!(id);
+            progress(&tx, &mut view)?;
+            return Ok(ControlOutcome::plain(view));
+        }
+        "receipt" => {
+            return Ok(ControlOutcome::plain(lookup(
+                &tx,
+                &project,
+                actor,
+                field(r, "ticket")?,
+            )?))
+        }
+        "preview" | "confirm" | "progress" | "writable" => {}
+        _ => return invalid("invalid_work_tool_action"),
+    }
+    let digest = sha256_hex(&r.to_string());
+    let key = if matches!(action, "progress" | "confirm") {
+        let key = field(r, "request_id")?;
+        validate_request_id(key)?;
+        if let Some((prior, value)) = tx
+            .query_row(
+                "SELECT digest,receipt FROM work_interactions WHERE run=? AND request_id=?",
+                params![run, key],
+                |r| Ok((r.get::<_, String>(0)?, stored_json(r.get(1)?)?)),
+            )
+            .optional()?
+        {
+            check_request_match(&prior, &digest)?;
+            return Ok(ControlOutcome::plain(value));
+        }
+        key
+    } else {
+        ""
+    };
+    if action == "confirm" && observed["retry_only"] == true {
+        return Ok(ControlOutcome::plain(Value::Null));
+    }
+    if decision(&tx, run)?["confirmed"] == true {
+        return conflict("run_submission_locked");
+    }
+    if p.status != "active" && action == "progress" {
+        return conflict("project_not_active");
+    }
+    if claim["order_version"] != o.version {
+        return conflict("stale_run_version");
+    }
+    if let Some(grant) = claim["grant_id"].as_str() {
+        let valid: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM goal_grants WHERE id=? AND
+            expires_ms>? AND state IN ('active','exhausted'))",
+            params![grant, now_ms()],
+            |r| r.get(0),
+        )?;
+        if !valid {
+            return conflict("goal_grant_expired");
+        }
+    }
+    if action == "writable" {
+        return Ok(ControlOutcome::plain(json!(true)));
+    }
+    let at = now_ms();
+    let mut receipt = json!({"run":run,"order_id":id,"created_ms":at,"request_id":key,"ticket":mint_random_hex(16)?});
+    let body = if action == "progress" {
+        let text = field(r, "text")?;
+        if text.len() > 2048 {
+            return invalid("progress_too_long");
+        }
+        let count: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM work_interactions WHERE run=?",
+            [run],
+            |r| r.get(0),
+        )?;
+        if count >= 128 {
+            return conflict("run_progress_limit");
+        }
+        receipt["status"] = json!("recorded");
+        receipt["text"] = json!(text);
+        json!({"text":text})
+    } else {
+        let mut reply = r["result"].clone();
+        if reply
+            .as_object()
+            .is_none_or(|fields| fields.keys().any(|k| k.starts_with('_')))
+        {
+            return invalid("invalid_work_result");
+        }
+        for key in ["_scope_head", "_changed_paths"] {
+            if !observed[key].is_null() {
+                reply[key] = observed[key].clone();
+            }
+        }
+        if p.snapshot_id.is_some() && !observed["seal"].is_string() {
+            return invalid("missing_workspace_preview");
+        }
+        validate(&tx, &p, &b, run, o, &reply)?;
+        let review = sha256_hex(&json!([run, id, o.version, reply, observed]).to_string());
+        if action == "preview" {
+            return Ok(ControlOutcome::plain(
+                json!({"status":"preflight","review_id":review,
+                "order_id":id,"order_version":o.version,"changed":observed["changed"]}),
+            ));
+        }
+        if r["review_id"] != review {
+            return conflict("work_preview_changed");
+        }
+        receipt["status"] = json!("accepted");
+        let base: Option<String> = tx.query_row(
+            "SELECT host->>'workspace_commit' FROM run_environments WHERE run=?",
+            [run],
+            |r| r.get(0),
+        )?;
+        json!({"confirmed":true,"result":reply,"seal":observed["seal"],"workspace_commit":base})
+    };
+    tx.execute(
+        "INSERT INTO work_interactions VALUES(?,?,?,?,?,?,?,?)",
+        params![
+            run,
+            key,
+            receipt["ticket"].as_str(),
+            action,
+            digest,
+            body.to_string(),
+            receipt.to_string(),
+            at
+        ],
+    )?;
+    tx.commit()?;
+    Ok(changed(&project, receipt))
+}
