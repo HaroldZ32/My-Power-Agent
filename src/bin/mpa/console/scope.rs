@@ -81,6 +81,7 @@ impl App {
                 query: String::new(),
                 selected: 0,
                 mention: false,
+                contacts: false,
             });
         }
     }

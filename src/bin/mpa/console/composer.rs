@@ -69,12 +69,14 @@ impl Draft {
 
 #[derive(Clone)]
 pub(super) enum Choice {
+    Contact(Value),
     Mention(String),
     Perform(Op),
     Settings,
 }
 
 pub(super) struct Search {
+    pub contacts: bool,
     pub mention: bool,
     pub query: String,
     pub selected: usize,
@@ -208,6 +210,7 @@ impl App {
                 add("status", Op::Refresh);
             }
             add("scope", Op::ScopeMenu);
+            add("dm", Op::Direct(direct::Operation::Contacts));
             add("write", Op::Talk(Action::Write));
             add("chat", Op::Talk(Action::Chat));
             add("ask", Op::Talk(Action::ModelChat));
@@ -237,6 +240,7 @@ impl App {
             ));
         }
         self.composer.menu = Some(Search {
+            contacts: false,
             mention,
             query: String::new(),
             selected: 0,
@@ -256,22 +260,29 @@ impl App {
             }
             Up => menu.selected = menu.selected.saturating_sub(1),
             Down | Tab => menu.selected = (menu.selected + 1) % menu.matches().len().max(1),
-            Char(c) if menu.query.is_empty() && c == (if menu.mention { '@' } else { '/' }) => {
+            Char(c)
+                if !menu.contacts
+                    && menu.query.is_empty()
+                    && c == (if menu.mention { '@' } else { '/' }) =>
+            {
                 self.composer.draft.editor.insert(&c.to_string());
                 return None;
             }
             Char(c) => menu.insert(&c.to_string()),
             Enter => {
-                if !menu.mention && menu.query.eq_ignore_ascii_case("delegate") {
+                if !menu.contacts && !menu.mention && menu.query.eq_ignore_ascii_case("delegate") {
                     return self.begin(Op::Delegations);
                 }
-                if !menu.mention && menu.query.eq_ignore_ascii_case("run") {
+                if !menu.contacts && !menu.mention && menu.query.eq_ignore_ascii_case("run") {
                     // Do not let substring search turn /run into /start
                     // against a daemon that only supports the whole queue.
                     return self.begin(Op::GoalGrant);
                 }
                 if let Some((_, choice)) = menu.matches().get(menu.selected) {
                     match choice.clone() {
+                        Choice::Contact(peer) => {
+                            return Some((Op::Direct(direct::Operation::Open), peer.to_string()))
+                        }
                         Choice::Mention(id) => {
                             self.composer.draft.editor.insert(&format!("@{id} "))
                         }
@@ -334,6 +345,7 @@ impl App {
             }
             Char('y') if ctrl => return self.review_proposal(),
             Char('k') if ctrl => self.search(false),
+            Char('d') if ctrl => return self.begin(Op::Direct(direct::Operation::Contacts)),
             Char('p') if ctrl => self.choose_project(),
             Char('r') if ctrl => return Some((Op::Refresh, String::new())),
             Char(_) if ctrl => {}

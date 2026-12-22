@@ -592,6 +592,18 @@ fn resident_plan_dispatch_alone_cannot_pass_review_and_unlock_dependents() {
     s.execute("1", &save).unwrap();
     let dispatch = json!({"op":"project_assign","task_id":"base","revision":1});
     let sent = s.execute("1", &dispatch).unwrap().0;
+    let pending = |s: &mut Store, id: &str| {
+        internal(
+            s,
+            W::ResidentPending {
+                agent: id.into(),
+                project: "demo".into(),
+            },
+        )["plan"]
+            .clone()
+    };
+    assert_eq!(pending(&mut s, "2"), true);
+    assert_eq!(pending(&mut s, "1"), false);
     let mut review = json!({"op":"project_plan","action":"accept","task_id":"base","revision":1,"evidence":"leader only"});
     assert_eq!(
         s.execute("1", &review).unwrap_err().code(),
@@ -611,6 +623,8 @@ fn resident_plan_dispatch_alone_cannot_pass_review_and_unlock_dependents() {
         .any(|e| e.kind == "work_inbox" && e.agent_id.as_deref() == Some("1")));
     drop(s);
     let mut s = f.open();
+    assert_eq!(pending(&mut s, "2"), false);
+    assert_eq!(pending(&mut s, "1"), true);
     let (retry, _, events) = s.execute_with_events("2", &submit).unwrap();
     assert_eq!(delivered, retry);
     assert!(events.is_empty());
@@ -1176,6 +1190,10 @@ fn snapshot_missing_accepted_input_blocks_only_that_order() {
     );
 }
 
+#[path = "work_queue/contacts.rs"]
+mod contacts;
+#[path = "work_queue/direct_messages.rs"]
+mod direct_messages;
 #[path = "work_queue/environment.rs"]
 mod environment;
 #[path = "work_queue/meetings.rs"]
