@@ -492,3 +492,43 @@ fn resident_running_order_blocks_an_idle_reply_without_charging_for_it() {
     s.execute("2",&mcp(json!({"action":"submit","id":child["id"],"version":3,"request_id":"done","evidence":"checked"}))).unwrap();
     assert_eq!(internal(&mut s, W::Next)["dialogue"]["text"], "later");
 }
+
+#[test]
+fn private_reply_is_delivered_but_the_owner_is_reserved_until_host_exit() {
+    for engineering in [true, false] {
+        let f = Fixture::new();
+        let mut s = f.open();
+        f.db().execute("DELETE FROM project_members", []).unwrap();
+        automatic(&mut s, "other");
+        let to = person(&mut s, "1");
+        let from = person(&mut s, "0");
+        let policy = permission(&mut s, &to, &from, "other", 2);
+        dm(&mut s, "0", policy).unwrap();
+        for id in ["first", "second"] {
+            dm(
+                &mut s,
+                "0",
+                json!({"action":"send","to":[to],"text":id,"request_id":id}),
+            )
+            .unwrap();
+        }
+        let first = internal(&mut s, W::Next);
+        let run = first["run"].as_str().unwrap().to_owned();
+        assert_eq!(first["dialogue"]["text"], "first");
+        internal(
+            &mut s,
+            W::DirectFinish {
+                run: run.clone(),
+                result: json!({"action":"reply","text":"one"}),
+            },
+        );
+        assert_eq!(unread(&mut s, "0"), 1);
+        assert_eq!(unread(&mut s, "1"), 1);
+        assert_eq!(internal(&mut s, W::Active { run: run.clone() }), false);
+        if engineering {
+            write(&mut s, "other", goal());
+        }
+        // No second slot can use the owner during a slow or failed stop.
+        assert!(internal(&mut s, W::Next).is_null());
+    }
+}
