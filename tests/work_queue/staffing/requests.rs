@@ -400,3 +400,58 @@ fn a_staffing_draft_links_only_an_explicit_need_and_previews_the_remaining_wait(
     assert!(needs(&mut s, &q).is_empty());
     assert_eq!(internal(&mut s, W::Next)["order_id"], root["id"]);
 }
+
+#[test]
+fn reworked_goal_can_request_staffing_only_from_the_current_run() {
+    let (f, mut s, q, root) = team();
+    let v1 = internal(&mut s, W::Next);
+    let receipt = complete(
+        &mut s,
+        &v1,
+        json!({"action":"submit","evidence":"tested original"}),
+    );
+    assert_eq!(receipt["state"], "SUBMITTED");
+    write(
+        &mut s,
+        "team",
+        json!({"action":"rework","id":root["id"],"note":"need another test"}),
+    );
+    let next = internal(&mut s, W::Next);
+    assert_ne!(next["run"], v1["run"]);
+    let stage = |run: &Value| {
+        ControlCommand::Work(W::Stage {
+            run: run["run"].as_str().unwrap().into(),
+            result: need(1),
+        })
+    };
+    assert_eq!(
+        s.execute_control(stage(&v1)).unwrap_err().code(),
+        "stale_run"
+    );
+    assert!(needs(&mut s, &q).is_empty());
+    s.execute_control(stage(&next)).unwrap();
+    drop(s);
+    let mut s = f.open();
+    let finish = || W::Finish {
+        run: next["run"].as_str().unwrap().into(),
+    };
+    let done = internal(&mut s, finish());
+    assert_eq!(done["state"], "READY", "{done}");
+    assert!(s.execute_control(ControlCommand::Work(finish())).is_err());
+    assert_eq!(messages(&f, "requested"), 1);
+    let open = needs(&mut s, &q);
+    assert_eq!(open.len(), 1);
+    assert_eq!(open[0]["goal"], root["id"]);
+    assert_eq!(open[0]["role"], "tester");
+    assert_eq!(
+        f.db()
+            .query_row(
+                "SELECT result->>'evidence' FROM work_runs WHERE id=? AND ended_ms IS NOT NULL",
+                [v1["run"].as_str().unwrap()],
+                |r| r.get::<_, String>(0)
+            )
+            .unwrap(),
+        "tested original"
+    );
+    assert!(internal(&mut s, W::Next).is_null());
+}
