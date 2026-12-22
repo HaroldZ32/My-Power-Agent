@@ -850,6 +850,74 @@ mod promotion {
     include!("../fixtures/verified.rs");
 
     #[test]
+    fn refreshed_verifier_review_survives_preview_confirmation_and_promotion() {
+        let p = TestProject::new();
+        // Only the test controller can return the verifier's first delivery.
+        // Wait until the running Leader has inspected it before doing so.
+        let script = VERIFY.replace(
+            r#"            return dict(action="submit",actions=actions,integration_id=g["id"],evidence="peer reviewed",
+                project_handoff=dict(progress="tested",remaining="approve",verify="combined suite"))"#,
+            r#"            import time
+            def inspect():
+                return call("project_candidate",action="evidence",order_id=test["id"])["review_ref"]
+            first=inspect()
+            deadline=time.monotonic()+35
+            while not Path(__file__).with_name("redelivered").exists():
+                assert time.monotonic()<deadline
+                time.sleep(.05)
+            assert actions[0]["id"]==test["id"]
+            submit=dict(action="submit",actions=actions,integration_id=g["id"],evidence="peer reviewed")
+            def preview():
+                return call("project_work",action="preview",result=submit)
+            prior=preview()
+            assert prior["error"]=="stale_child_review",prior
+            actions[0]["review_ref"]=first
+            prior=preview()
+            assert prior["error"]=="stale_child_review",prior
+            actions[0]["review_ref"]=inspect()
+            assert first!=actions[0]["review_ref"]
+            ticket=preview()
+            assert ticket.get("status")=="preflight",ticket
+            result=call("project_work",action="confirm",result=submit,review_id=ticket["review_id"],request_id="new-check")
+            assert result["status"]=="accepted",result
+            return dict(action="wait",note="ignored legacy reply")"#,
+        );
+        p.assignment(&script);
+        let _daemon = p.start();
+        p.setup("a");
+        p.join("63");
+        p.write(json!({"action":"automatic","on":true}));
+        let db = p.db();
+        let before = p.until(|_| {
+            db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM work_log WHERE actor='inspection')",
+                [],
+                |row| row.get::<_, bool>(0),
+            )
+            .unwrap()
+        });
+        let check = &before["orders"][2];
+        assert_eq!(check["state"], "SUBMITTED");
+        p.write(json!({"action":"rework","id":check["id"],"note":"repeat on the same input"}));
+        let second = submitted(&p, 2);
+        let latest = &second["orders"][2]["delivery_run"];
+        assert_ne!(*latest, check["delivery_run"]);
+        assert_eq!(second["orders"][0]["run"], before["orders"][0]["run"]);
+        fs::write(p.ws.root.join("stub-bin/redelivered"), "").unwrap();
+        let ready = submitted(&p, 0);
+        assert_eq!(ready["orders"][2]["state"], "ACCEPTED");
+        assert_eq!(
+            ready["orders"][0]["delivery_run"],
+            before["orders"][0]["run"]
+        );
+        let request = approve(&ready, 0);
+        assert_eq!(request["verification_run"], *latest);
+        let receipt = p.work(request.clone());
+        assert_eq!(receipt["verification"]["run"], *latest);
+        assert_eq!(p.work(request), receipt);
+    }
+
+    #[test]
     fn status_guides_snapshot_goals_to_integration_review() {
         let p = TestProject::new();
         p.assignment(VERIFY);
