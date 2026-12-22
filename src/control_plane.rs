@@ -101,6 +101,7 @@ pub struct EventBus {
     direct: tokio::sync::watch::Sender<()>,
     dispatch: Arc<DispatchGates>,
     human_mail: tokio::sync::watch::Sender<()>,
+    briefings: tokio::sync::watch::Sender<()>,
     seq: Arc<AtomicU64>,
 }
 
@@ -113,6 +114,7 @@ impl EventBus {
             direct: tokio::sync::watch::channel(()).0,
             dispatch: Default::default(),
             human_mail: tokio::sync::watch::channel(()).0,
+            briefings: tokio::sync::watch::channel(()).0,
         }
     }
 
@@ -155,6 +157,12 @@ impl EventBus {
         }
     }
 
+    pub(crate) fn briefing_changed(&self) {
+        self.briefings.send_replace(());
+    }
+    pub(crate) fn subscribe_briefings(&self) -> tokio::sync::watch::Receiver<()> {
+        self.briefings.subscribe()
+    }
     pub(crate) fn subscribe_human_mail(&self) -> tokio::sync::watch::Receiver<()> {
         self.human_mail.subscribe()
     }

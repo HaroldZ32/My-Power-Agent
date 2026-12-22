@@ -201,3 +201,197 @@ fn briefing_source_failure_rolls_back_the_business_decision_and_request() {
     report(&mut s);
     assert_eq!(events(&mut s)["items"].as_array().unwrap().len(), 2);
 }
+
+fn enter(s: &mut Store, session: &str) -> Value {
+    call(
+        s,
+        json!({"action":"presence.open","session":session,"client":"terminal"}),
+    )
+}
+fn leave(s: &mut Store, session: &str) {
+    assert_eq!(
+        call(s, json!({"action":"presence.close","session":session}))["closed"],
+        true
+    );
+}
+fn depart(f: &Fixture, s: &mut Store) {
+    let key = mint_random_hex(32).unwrap();
+    assert!(enter(s, &key)["issued"].is_null());
+    leave(s, &key);
+    f.db()
+        .execute("UPDATE presence_state SET left_ms=left_ms-14000", [])
+        .unwrap();
+}
+
+#[test]
+fn briefing_only_after_last_terminal_left_and_filters_short_reconnections() {
+    let (f, mut s) = setup();
+    let (a, b) = (mint_random_hex(32).unwrap(), mint_random_hex(32).unwrap());
+    for attempted in [
+        json!({"action":"presence.open","session":a,"client":"background"}),
+        json!({"action":"presence.pulse","session":b}),
+        json!({"action":"presence.open","session":"short","client":"terminal"}),
+        json!({"action":"presence.open","session":b,"client":"terminal","now":0}),
+    ] {
+        assert!(s
+            .execute_control(ControlCommand::Work(delegation(attempted)))
+            .is_err());
+    }
+    assert_eq!(enter(&mut s, &a)["notify"], false);
+    enter(&mut s, &b);
+    leave(&mut s, &a);
+    write(&mut s, "demo", goal());
+    assert!(enter(&mut s, &a)["issued"].is_null());
+    leave(&mut s, &b);
+    leave(&mut s, &a);
+    report(&mut s);
+    assert!(enter(&mut s, &b)["issued"].is_null());
+    leave(&mut s, &b);
+    f.db()
+        .execute("UPDATE presence_state SET left_ms=left_ms-14000", [])
+        .unwrap();
+    assert!(enter(&mut s, &a)["issued"].is_null());
+    let stored: String = f
+        .db()
+        .query_row("SELECT digest FROM presence_sessions", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(stored, sha256_hex(&a));
+    // Expire offline after a crash. No daemon heartbeat should renew this lease.
+    f.db()
+        .execute(
+            "UPDATE presence_sessions SET expires_ms=expires_ms-61000",
+            [],
+        )
+        .unwrap();
+    private(&mut s);
+    let issued = enter(&mut s, &b);
+    assert!(issued["issued"].is_string(), "{issued}");
+    assert_eq!(issued["issued"], issued["latest"]);
+    let b = call(&mut s, json!({"action":"briefing.get"}));
+    assert_eq!(b["items"][0]["kind"], "unread");
+    assert!(!b.to_string().contains("SECRET MESSAGE"));
+}
+
+#[test]
+fn briefing_two_sessions_and_lost_receipts_reuse_the_frozen_window_across_restart() {
+    let (f, mut s) = setup();
+    depart(&f, &mut s);
+    write(&mut s, "demo", goal());
+    report(&mut s);
+    let (a, b) = (mint_random_hex(32).unwrap(), mint_random_hex(32).unwrap());
+    let first = enter(&mut s, &a);
+    assert!(first["issued"].is_string(), "{first}");
+    let id = first["issued"].clone();
+    drop(s); // no delivery acknowledgement
+    let mut s = f.open();
+    private(&mut s);
+    let other = enter(&mut s, &b);
+    assert!(other["issued"].is_null());
+    assert_eq!(other["latest"], id);
+    assert_eq!(other["notify"], true);
+    let first_page = call(&mut s, json!({"action":"briefing.get","limit":1}));
+    assert_eq!(first_page["id"], id);
+    assert!(first_page["delivered_ms"].is_null());
+    assert_eq!(first_page["items"][0]["kind"], "report");
+    let second_page = call(
+        &mut s,
+        json!({"action":"briefing.get","briefing_id":id,"offset":first_page["next"]}),
+    );
+    assert_eq!(second_page["items"][0]["kind"], "order");
+    assert!(second_page["next"].is_null());
+    let before = queue(&mut s);
+    let ack = json!({"action":"briefing.received","briefing_id":id,"session":b});
+    let delivered = call(&mut s, ack.clone());
+    assert!(delivered["read_ms"].is_null());
+    drop(s);
+    let mut s = f.open();
+    assert_eq!(call(&mut s, ack), delivered);
+    let read = json!({"action":"briefing.read","briefing_id":id,"session":a});
+    let opened = call(&mut s, read.clone());
+    assert_eq!(opened["delivered_ms"], delivered["delivered_ms"]);
+    assert!(opened["read_ms"].is_number());
+    assert_eq!(queue(&mut s), before);
+    assert_eq!(enter(&mut s, &b)["notify"], false);
+    leave(&mut s, &a);
+    assert!(s
+        .execute_control(ControlCommand::Work(delegation(read)))
+        .is_err());
+    assert_eq!(
+        f.db()
+            .query_row("SELECT count(*) FROM briefings", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+    let disable = set(&mut s, false);
+    call(&mut s, disable);
+    assert!(call(&mut s, json!({"action":"briefing.get"}))["id"].is_null());
+    let old = json!({"action":"briefing.get","briefing_id":id});
+    assert!(s
+        .execute_control(ControlCommand::Work(delegation(old)))
+        .is_err());
+}
+
+#[test]
+fn briefing_device_needs_a_separate_grant_and_only_sees_its_project_orders() {
+    let (f, mut s) = setup();
+    depart(&f, &mut s);
+    write(&mut s, "demo", goal());
+    report(&mut s);
+    private(&mut s);
+    let id = enter(&mut s, &mint_random_hex(32).unwrap())["issued"].clone();
+    let get = json!({"action":"briefing.get","project":"demo","briefing_id":id});
+    let read = |s: &mut Store, grant: bool| {
+        let permissions = if grant {
+            json!(["read", "briefing_read"])
+        } else {
+            json!(["read"])
+        };
+        let pair = internal(
+            s,
+            W::Conversation {
+                device: None,
+                request: json!({"action":"pair","project":"demo",
+            "label":if grant {"phone"}else{"other"},"permissions":permissions}),
+            },
+        );
+        let device = Some(sha256_hex(pair["token"].as_str().unwrap()));
+        for request in [
+            json!({"action":"presence.open","session":mint_random_hex(32).unwrap(),"client":"terminal","project":"demo"}),
+            json!({"action":"briefing.read","briefing_id":id,"project":"demo"}),
+        ] {
+            assert!(s
+                .execute_control(ControlCommand::Work(W::Conversation {
+                    device: device.clone(),
+                    request
+                }))
+                .is_err());
+        }
+        s.execute_control(ControlCommand::Work(W::Conversation {
+            device,
+            request: get.clone(),
+        }))
+    };
+    assert!(read(&mut s, false).is_err());
+    let scoped = read(&mut s, true).unwrap().value;
+    assert_eq!(scoped["id"], id);
+    assert_eq!(scoped["items"].as_array().unwrap().len(), 1);
+    assert_eq!(scoped["items"][0]["kind"], "order");
+    for word in [
+        "unread",
+        "report",
+        "source",
+        "read_ms",
+        "delivered_ms",
+        "since_ms",
+        "returned_ms",
+        "event_id",
+    ] {
+        assert!(!scoped.to_string().contains(word), "{scoped}");
+    }
+    assert!(s
+        .execute_control(ControlCommand::Work(W::Conversation {
+            device: None,
+            request: get
+        }))
+        .is_err());
+}

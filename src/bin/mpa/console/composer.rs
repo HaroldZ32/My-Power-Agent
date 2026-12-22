@@ -210,6 +210,7 @@ impl App {
             } else {
                 add("status", Op::Refresh);
             }
+            add("briefing", Op::Briefing);
             add("scope", Op::ScopeMenu);
             add("dm", Op::Direct(direct::Operation::Contacts));
             add("write", Op::Talk(Action::Write));

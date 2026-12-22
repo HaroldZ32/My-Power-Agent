@@ -381,6 +381,7 @@ fn build_router_inner(
         .route("/api/v1/contacts", post(contacts_request))
         .route("/api/v1/direct", post(direct_request))
         .route("/api/v1/direct/events", get(direct_events))
+        .route("/api/v1/secretary/briefings/events", get(briefing_events))
         .route("/api/v1/director", post(director_request))
         .route("/api/v1/secretary",post(secretary_request))
         .route("/api/v1/secretary/work/events",get(work_events))
@@ -1440,6 +1441,13 @@ async fn secretary_request(
     if state.bearer_token.is_some() {
         return Err(ControlError::Invalid("local_secretary_only".into()).into());
     }
+    if state.mode != "live-unix"
+        && request["action"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("presence.") || s.starts_with("briefing."))
+    {
+        return Err(ControlError::Invalid("local_secretary_only".into()).into());
+    }
     let result = require_control(&state)?.secretary_request(request).await?;
     Ok(Json(with_ok(result)))
 }
@@ -1458,25 +1466,34 @@ async fn director_request(
 // No mailbox contents, project metadata or participant IDs on this stream.
 // Connecting before listing closes the read/subscribe race on reconnect.
 async fn direct_events(State(state): State<AdminState>) -> Result<Response, ApiError> {
+    private_signal(state, "direct_changed")
+}
+
+async fn briefing_events(State(state): State<AdminState>) -> Result<Response, ApiError> {
+    private_signal(state, "briefing_changed")
+}
+
+fn private_signal(state: AdminState, kind: &'static str) -> Result<Response, ApiError> {
     use futures_util::StreamExt;
     if state.mode != "live-unix" || state.bearer_token.is_some() {
         return Err(ControlError::Invalid("direct_local_only".into()).into());
     }
-    let rx = require_control(&state)?.event_bus().subscribe_human_mail();
+    let bus = require_control(&state)?.event_bus();
+    let rx = if kind == "briefing_changed" {
+        bus.subscribe_briefings()
+    } else {
+        bus.subscribe_human_mail()
+    };
     let stream = futures_util::stream::unfold(
         (rx, state.shutdown),
-        |(mut rx, mut shutdown)| async move {
+        move |(mut rx, mut shutdown)| async move {
             tokio::select! {
                 _=wait_for_shutdown(&mut shutdown)=>return None,
                 change=rx.changed()=>change.ok()?,
             }
-            let data = json!({"kind":"direct_changed","seq":0,"project_name":"","timestamp_ms":crate::orchestrator::now_ms(),"payload":{}});
+            let data = json!({"kind":kind,"seq":0,"project_name":"","timestamp_ms":crate::orchestrator::now_ms(),"payload":{}});
             Some((
-                Ok::<_, Infallible>(
-                    Event::default()
-                        .event("direct_changed")
-                        .data(data.to_string()),
-                ),
+                Ok::<_, Infallible>(Event::default().event(kind).data(data.to_string())),
                 (rx, shutdown),
             ))
         },
