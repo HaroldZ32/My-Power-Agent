@@ -119,6 +119,7 @@ impl App {
         if next == previous {
             return;
         }
+        self.clear_dialogue();
         self.nav.reset_conversation();
         self.composer.pending_proposal = None;
         let mut current = self.composer.saved.remove(&next).unwrap_or_default();
@@ -370,6 +371,9 @@ impl App {
                 }
                 let action = draft.action();
                 if action == Action::Write {
+                    if let Some(control) = self.dialogue_control(&value) {
+                        return control;
+                    }
                     if let Some(question) = self.work_question(&value) {
                         return Some(question);
                     }

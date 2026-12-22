@@ -473,6 +473,12 @@ fn team_question(prompt: &str, follow: bool) -> Option<&'static str> {
         "谁有空" | "谁现在有空" | "大家忙不忙" | "who is free" | "who is available" => {
             "team_load"
         }
+        "最近登录老出错，先看看谁在管"
+        | "谁在管"
+        | "谁是负责人"
+        | "谁在带队"
+        | "谁负责这个项目"
+        | "who is in charge" => "team_leader",
         "项目里都有谁"
         | "团队名单"
         | "谁在这个项目里"
@@ -527,7 +533,13 @@ fn team_summary(answer: &Value) -> String {
     }
     let n = &answer["total"];
     let leaders = &answer["leaders"];
-    let count = if answer["topic"] == "team_members" {
+    let count = if answer["topic"] == "team_leader" {
+        if leaders == 0 {
+            tr("No leader assigned", "尚未任命负责人").to_owned()
+        } else {
+            tr("Current leader", "现任负责人").to_owned()
+        }
+    } else if answer["topic"] == "team_members" {
         format!(
             "{n} {}",
             tr("people, excluding the leader", "人，不含负责人")

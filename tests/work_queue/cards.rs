@@ -195,3 +195,35 @@ fn resident_review_warns_of_direct_dispatch_with_automatic_off() {
     assert_eq!(view["card"]["automatic"], false);
     assert_eq!(view["card"]["may_charge"], true);
 }
+
+#[test]
+fn recover_dialogue_fences_late_requests_and_keeps_existing_receipts() {
+    let (fixture, mut s, scope) = setup();
+    let mut recovery = json!({"action":"recover_dialogue","request_id":"absent","expected_instance":scope["expected_instance"],"project":"app"});
+    let mut chat = json!({"action":"chat","request_id":"absent","project":"app","text":"literal question","expected_instance":scope["expected_instance"]});
+    let closed = internal(&mut s, conversation(recovery.clone()));
+    assert_eq!(closed["reason"], "dialogue_not_reserved");
+    drop(s);
+    let mut s = fixture.open();
+    assert_eq!(internal(&mut s, conversation(recovery.clone())), closed);
+    assert_eq!(
+        s.execute_control(ControlCommand::Work(conversation(chat.clone())))
+            .unwrap_err()
+            .code(),
+        "request_id_conflict"
+    );
+    assert_eq!(
+        fixture
+            .db()
+            .query_row("SELECT count(*) FROM secretary_messages", [], |row| row
+                .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+    chat["request_id"] = json!("resumed");
+    recovery["request_id"] = json!("resumed");
+    let actual = internal(&mut s, conversation(chat));
+    let saved = internal(&mut s, conversation(recovery));
+    assert_eq!(saved["operation_id"], actual["operation_id"]);
+    assert_ne!(saved["reason"], "dialogue_not_reserved");
+}

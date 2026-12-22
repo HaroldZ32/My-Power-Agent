@@ -62,6 +62,7 @@ enum Op {
     Proposal,
     ApplyProposal,
     Interpret(bool),
+    Dialogue,
     Local,
     Add,
     Open(usize),
@@ -110,6 +111,10 @@ impl Op {
             Self::Local => tr(
                 "Keep local · revoke permission",
                 "仅本机处理 · 撤销会话授权",
+            ),
+            Self::Dialogue => tr(
+                "Chat with project access · 15 min",
+                "与秘书对话并查项目 · 15 分钟",
             ),
             Self::Interpret(false) => tr("Secretary model · once", "秘书模型 · 仅本次"),
             Self::Interpret(true) => tr(
@@ -399,6 +404,7 @@ impl App {
             }
             Op::OpenLink(i) => return self.follow_link(i),
             Op::Local => self.local_only(),
+            Op::Dialogue => self.dialog = Some(Dialog::Confirm(op, self.dialogue_consent())),
             Op::Interpret(session) => {
                 self.dialog = Some(Dialog::Confirm(op, self.consent_text(session)))
             }
@@ -784,8 +790,16 @@ impl App {
                 self.local_only();
                 return Ok(());
             }
-            Op::Preview => return self.preview_message(&client, value).await,
-            Op::Talk(action) => return self.talk_action(&client, action, value, terminal).await,
+            Op::Dialogue => {
+                let raw = self.approve_dialogue(&value)?;
+                return self.dialogue_turn(&client, raw, terminal).await;
+            }
+            Op::Preview => return self.preview_message(&client, value, terminal).await,
+            Op::Talk(action) => {
+                return self
+                    .talk_action(&client, action, value, terminal, false)
+                    .await
+            }
             Op::Open(i) => {
                 return self
                     .load_project(&client, self.projects[i].name.clone(), false)
@@ -1052,7 +1066,8 @@ async fn session(app: &mut App) -> io::Result<()> {
             }
             let model = matches!(op, Op::Talk(a) if a.hosted())
                 || matches!(op, Op::Interpret(_))
-                || op == Op::Preview && app.session_permission();
+                || op == Op::Dialogue
+                || op == Op::Preview && (app.session_permission() || app.dialogue_permitted());
             app.notice = if model {
                 tr("Generating…  Esc interrupt", "正在生成…  Esc 中断")
             } else {
