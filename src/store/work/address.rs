@@ -56,7 +56,7 @@ pub(super) fn person(db: &Connection, id: &str) -> Result<Contact> {
     }
     validate_ai_agent_id(id)?;
     db.query_row(
-        "SELECT agent,identity,display_name FROM person_profiles WHERE agent=?",
+        "SELECT agent,identity,display_name FROM contact_directory WHERE agent=?",
         [id],
         profile,
     )
@@ -190,7 +190,7 @@ pub(in crate::store) fn directory(db: &Connection, actor: &str, r: &Value) -> Re
             .map(|_| field(r, "name").map(people::fold))
             .transpose()?;
         let mut st = db.prepare(
-            "SELECT agent,identity,display_name FROM person_profiles
+            "SELECT agent,identity,display_name FROM contact_directory
             ORDER BY length(agent),agent",
         )?;
         let rows = st.query_map([], profile)?;

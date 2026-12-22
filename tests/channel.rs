@@ -616,3 +616,39 @@ fn pi_plugin_manifests_and_extension_bridge() {
         .unwrap();
     assert!(status.success(), "Pi extension integration test failed");
 }
+
+#[test]
+fn roster_only_contacts_survive_restart_and_do_not_follow_reassigned_numbers() {
+    let mut f = Fixture::new();
+    let contacts = |r: Value| json!({"op":"contacts","request":r});
+    let view = f.call("1", contacts(json!({"role":"human"})));
+    assert_eq!(view["ok"], true, "{view}");
+    assert_eq!(view["contacts"][0]["address"]["id"], "0");
+    let member = f.call("1", contacts(json!({"id":"2"})))["contacts"][0].clone();
+    assert_eq!(member["address"]["role"], "person");
+    assert!(!member.to_string().contains(&token("2")));
+    assert!(!member
+        .to_string()
+        .contains(&agent_channel::store::sha256_hex(&token("2"))));
+    f.crash();
+    f.start();
+    assert_eq!(f.call("2", contacts(json!({})))["me"], member);
+    f.crash();
+    fs::write(
+        f.root.join("roster"),
+        json!({"1":token("1"),"2":token("9")}).to_string(),
+    )
+    .unwrap();
+    f.start();
+    let old = f.call("1", contacts(json!({"address":member["address"]})));
+    assert_eq!(old["error"], "contact_changed");
+    let new = f.call("1", contacts(json!({"id":"2"})));
+    assert_ne!(
+        new["contacts"][0]["address"]["identity"],
+        member["address"]["identity"]
+    );
+    assert_eq!(
+        f.call("1", contacts(json!({"id":"3"})))["error"],
+        "contact_not_found"
+    );
+}
