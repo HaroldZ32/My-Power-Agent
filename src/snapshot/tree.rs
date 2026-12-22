@@ -111,7 +111,7 @@ fn fold(s: &str) -> String {
     unicase::UniCase::new(s).to_folded_case().nfc().collect()
 }
 
-pub(super) fn excluded(name: &str) -> bool {
+pub(crate) fn excluded(name: &str) -> bool {
     let n = fold(name);
     let n = n.trim_end_matches([' ', '.']);
     protected(n)
@@ -305,6 +305,37 @@ pub(super) fn issues(tree: &Tree) -> Vec<String> {
 }
 
 impl Archive {
+    // Called only on a fresh restore or on the stopped, verified cleanup
+    // tree. Leave the workspace root available for temporary build outputs.
+    pub(crate) fn review_permissions(&self, path: &Path, readonly: bool) -> io::Result<()> {
+        let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK;
+        let root = File::from(at::open(path, flags | OFlags::DIRECTORY, Mode::empty())?);
+        for (name, entry) in &self.tree {
+            if entry.0 == 'l' || (!readonly && entry.0 != 'd') {
+                continue;
+            }
+            let mut parts = name.split('/').peekable();
+            let mut parent = None;
+            while let Some(part) = parts.next() {
+                let dir = parent.as_ref().unwrap_or(&root);
+                let f = File::from(at::openat(dir, part, flags, Mode::empty())?);
+                if parts.peek().is_none() {
+                    let mode = if !readonly {
+                        0o700
+                    } else if entry.0 == 'f' {
+                        0o400
+                    } else {
+                        0o500
+                    };
+                    f.set_permissions(fs::Permissions::from_mode(mode))?;
+                } else {
+                    parent = Some(f)
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn root(&self) -> io::Result<String> {
         Ok(self.manifests()?.0)
     }
@@ -438,7 +469,7 @@ pub(super) fn scan_source(source: &Path, scratch: &Path) -> io::Result<Scan> {
     scan_directory(source, scratch, true, false)
 }
 
-pub(super) fn scan_run(source: &Path, scratch: &Path) -> io::Result<Scan> {
+pub(crate) fn scan_run(source: &Path, scratch: &Path) -> io::Result<Scan> {
     scan_directory(source, scratch, true, true)
 }
 

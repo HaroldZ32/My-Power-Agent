@@ -51,6 +51,15 @@ const MIGRATION_TABLES: &[&str] = &[
     "work_group_members",
     "work_group_orders",
     "plan_deliveries",
+    "direct_envelopes",
+    "direct_parties",
+    "direct_receipts",
+    "direct_permissions",
+    "direct_turns",
+    "work_interactions",
+    "work_captures",
+    "briefing_settings",
+    "briefing_sources",
     "work_group_receipts",
 ];
 

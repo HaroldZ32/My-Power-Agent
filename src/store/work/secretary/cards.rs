@@ -196,7 +196,7 @@ pub(super) fn review(tx: &Transaction<'_>, input: &Value, plan: &mut Value) -> R
             "model":seat.model}),
         );
     }
-    if p.snapshot_id.is_some() && card["action"] == "create" && card["write_paths"].is_null() {
+    if card["action"] == "create" && card["write_paths"].is_null() {
         card["write_paths"] = json!([]);
     }
     card["members"] = json!(people);

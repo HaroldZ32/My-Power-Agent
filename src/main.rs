@@ -44,7 +44,10 @@ fn success(mut value: Value) -> Value {
     value
 }
 
-fn wake_targets(events: &Events, kind: Wake, targets: &[String]) {
+fn wake_targets(events: &Events, bus: &EventBus, kind: Wake, targets: &[String]) {
+    if kind == Wake::Direct {
+        bus.direct_changed(targets);
+    }
     if let Ok(guard) = events.read() {
         for target in targets {
             if let Some(watches) = guard.get(target) {
@@ -66,7 +69,7 @@ fn worker(
                 match store.execute_with_events(&agent, &request) {
                     Ok((result, notification, store_events)) => {
                         if let Some((kind, targets)) = notification {
-                            wake_targets(&events, kind, &targets);
+                            wake_targets(&events, &event_bus, kind, &targets);
                         }
                         for ev in store_events {
                             event_bus.publish_store_event(ev);
@@ -87,7 +90,7 @@ fn worker(
             WorkerOp::Control(cmd) => match store.execute_control(cmd) {
                 Ok(outcome) => {
                     if let Some((kind, targets)) = outcome.wake {
-                        wake_targets(&events, kind, &targets);
+                        wake_targets(&events, &event_bus, kind, &targets);
                     }
                     for ev in outcome.events {
                         event_bus.publish_store_event(ev);
@@ -191,9 +194,6 @@ impl Channel {
         }
         if !authorized {
             return failure("unauthorized");
-        }
-        if request["op"] == "whoami" {
-            return success(json!({"agent_id":agent}));
         }
         if let Some(op) = request["op"].as_str() {
             if is_memory_op(op) {
@@ -363,7 +363,9 @@ impl Channel {
                 _ => {}
             }
         }
-        let can_wait = matches!(request["op"].as_str(), Some("receive" | "meeting_status"));
+        let direct = request["op"] == "direct" && request["request"]["action"] == "list";
+        let can_wait =
+            direct || matches!(request["op"].as_str(), Some("receive" | "meeting_status"));
         let wait = if can_wait {
             match request.get("wait_ms").map_or(Some(0), Value::as_u64) {
                 Some(n @ 0..=60_000) => n,
@@ -384,6 +386,7 @@ impl Channel {
         let event = match until {
             Some("exchange") => Wake::Exchange,
             Some("complete") => Wake::Complete,
+            _ if direct => Wake::Direct,
             _ => Wake::Mail,
         };
         let until = until.map(str::to_owned);
@@ -421,6 +424,7 @@ impl Channel {
             };
             let pending = match request["op"].as_str() {
                 Some("receive") => value["messages"].as_array().is_some_and(Vec::is_empty),
+                Some("direct") if direct => value["items"].as_array().is_some_and(Vec::is_empty),
                 Some("meeting_status") if until.as_deref() == Some("exchange") => {
                     value["phase"] == "preparing"
                 }
@@ -533,12 +537,13 @@ async fn serve(
     }
 
     let static_ids: BTreeSet<String> = static_roster.keys().cloned().collect();
-    let store = Store::open(&directory.join("mailbox.sqlite3"), capacity, static_ids)?;
+    let mut store = Store::open(&directory.join("mailbox.sqlite3"), capacity, static_ids)?;
 
     let mut auth_map: BTreeMap<String, TokenDigest> = BTreeMap::new();
     for (id, token) in static_roster {
         auth_map.insert(id, sha256_bytes(&token));
     }
+    store.bind_static_contacts(&auth_map)?;
     for (id, digest) in store.load_agent_auth()? {
         agent_channel::control_plane::finish_credential(directory, &id, &digest)?;
         auth_map.entry(id).or_insert(digest);

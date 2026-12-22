@@ -591,7 +591,7 @@ impl Panel {
             }
             Char('g') => self.edit("outcome", self.outcome.clone()),
             Char('a') => self.edit("acceptance", self.acceptance.clone()),
-            Char('w') if self.list["snapshot"] == true => self.edit("paths", self.paths.join(", ")),
+            Char('w') => self.edit("paths", self.paths.join(", ")),
             Char('b') => self.meeting = !self.meeting,
             Char('d' | 'q') => {
                 if !self.add.is_empty() {
@@ -704,6 +704,30 @@ impl App {
         items(&self.room.status["capabilities"])
             .iter()
             .any(|cap| cap == "secretary.staffing.v1")
+    }
+
+    pub(super) fn edit_goal_scope(&mut self, op: Op, value: &str) -> Dispatch {
+        let card = if op == Op::New {
+            json!({"action":"create","outcome":value,"acceptance":default_acceptance()})
+        } else {
+            self.room.action_card.as_ref()?["card"].clone()
+        };
+        if card["action"] != "create" {
+            return None;
+        }
+        let next = self.start_staffing(self.linked_intake().cloned().unwrap_or_default())?;
+        let panel = self.staffing.as_mut()?;
+        panel.outcome = text(&card["outcome"]).into();
+        panel.acceptance = text(&card["acceptance"]).into();
+        panel.meeting = card["meeting_first"] == true;
+        panel.paths = items(&card["write_paths"])
+            .iter()
+            .map(|v| text(v).to_owned())
+            .collect();
+        panel.original = value.into();
+        panel.from_goal = true;
+        self.room.forget_review();
+        Some(next)
     }
 
     pub(super) fn open_import_goal(&mut self, raw: &str) -> Dispatch {

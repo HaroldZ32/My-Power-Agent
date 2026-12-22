@@ -75,6 +75,15 @@ fn upgrade_backup_preserves_only_counts_known_to_the_source_mailbox() {
             (38, "work_group_members"),
             (38, "work_group_orders"),
             (40, "plan_deliveries"),
+            (41, "direct_envelopes"),
+            (41, "direct_parties"),
+            (41, "direct_receipts"),
+            (42, "direct_permissions"),
+            (42, "direct_turns"),
+            (43, "work_interactions"),
+            (44, "work_captures"),
+            (45, "briefing_settings"),
+            (45, "briefing_sources"),
             (38, "work_group_receipts"),
         ] {
             assert!(expected.contains_key(name));

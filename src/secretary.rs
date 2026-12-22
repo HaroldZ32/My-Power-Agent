@@ -293,7 +293,15 @@ impl ControlPlaneHandle {
         }
         if matches!(
             request["action"].as_str(),
-            Some("work.overview" | "work.answer")
+            Some(
+                "work.overview"
+                    | "work.answer"
+                    | "inquiry.preview"
+                    | "inquiry.send"
+                    | "briefing.settings"
+                    | "briefing.set"
+                    | "briefing.sources"
+            )
         ) {
             // The local secretary route excludes remote bearers and devices.
             // The store checks the closed view schema before reading any rows.

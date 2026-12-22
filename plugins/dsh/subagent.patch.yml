@@ -39,7 +39,7 @@
         mapPath: !!js 'process.env.MPA_DSH_ROLE_MAP_FILE || process.env.MPA_DSH_GUARD_MAP || ""'
     - id: mcp-agent-channel-exec
       name: '@deepseek-ai/dsh-mcp-client'
-      disabled: !!js "ctx.get('profileContext')?.name === 'acp'"
+      disabled: !!js "process.env.MPA_EXCERPT_ONLY === '1' || ctx.get('profileContext')?.name === 'acp'"
       config:
         serverName: agent_channel_exec
         transport: stdio

@@ -24,8 +24,8 @@ fn prompt(k: &str) -> &'static str {
         "outcome" => tr("Goal text", "目标描述"),
         "acceptance" => tr("How to verify", "验收方法"),
         "paths" => tr(
-            "Write paths · comma separated · blank for read only",
-            "写入范围 · 逗号分隔 · 空白只读",
+            "Write paths · commas · blank read-only · . whole copy",
+            "写入范围 · 逗号分隔 · 空白只读 · . 整工程副本",
         ),
         "count" => tr("Members needed · 1–16", "还需成员数 · 1 至 16"),
         _ => "",
@@ -265,7 +265,7 @@ impl Panel {
                 "g {} · a {}\nw {} · b {}",
                 self.outcome,
                 self.acceptance,
-                self.paths.join(", "),
+                scope::description(&json!(self.paths), &self.outcome),
                 if self.meeting {
                     tr("Meeting first", "先开会")
                 } else {
@@ -647,7 +647,7 @@ impl Panel {
                     tr("Acceptance", "验收"),
                     text(&c["acceptance"]),
                     tr("Write scope", "写入范围"),
-                    c["write_paths"],
+                    scope::description(&c["write_paths"], text(&c["outcome"])),
                     tr("Meeting first", "先开会"),
                     c["meeting_first"]
                 ));

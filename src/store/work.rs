@@ -1,12 +1,16 @@
 //! Durable, opt-in work orders. All decisions run on the mailbox actor.
 //! The caller identity is supplied by the transport, never taken from JSON.
 use super::*;
+pub(super) mod address;
 pub(super) mod availability;
 mod composition;
+pub(super) mod continuation;
 mod delivery;
+pub(super) mod direct;
 mod environment;
 pub(in crate::store) mod grants;
 pub(super) mod groups;
+pub(super) mod interaction;
 mod meetings;
 mod models;
 mod workspace;
@@ -15,6 +19,7 @@ pub(super) mod roles;
 pub(super) use environment::initialize_environments;
 pub(super) use models::initialize_models;
 mod promotion;
+mod questions;
 mod resolution;
 pub(super) use composition::initialize_compositions;
 pub(super) use delivery::plan::initialize_delivery_plans;
@@ -22,15 +27,18 @@ pub(super) use delivery::{initialize_deliveries, prepare_delivery_deletion};
 pub(super) use promotion::initialize_versions;
 pub(super) use resolution::initialize_resolutions;
 mod director;
+mod inspection;
 mod issue;
 mod knowledge;
 pub(super) use knowledge::flush_index;
 mod relation;
 mod runs;
+mod scope;
 pub(super) use runs::initialize_runs;
 mod secretary;
 pub(in crate::store) mod shortages;
 mod snapshots;
+pub(super) use secretary::briefing::initialize as initialize_briefing;
 pub(super) use secretary::{
     initialize_delegation, initialize_drafts, initialize_followups, initialize_proposals,
     initialize_secretary, initialize_secretary_goals, initialize_staffing, secretary_id,
@@ -42,6 +50,22 @@ pub(super) use snapshots::{
 
 #[derive(Debug, Clone)]
 pub enum WorkCommand {
+    DirectRun {
+        run: String,
+        actor: String,
+        op: String,
+        request: Value,
+    },
+    DirectFinish {
+        run: String,
+        result: Value,
+    },
+    Direct {
+        request: Value,
+    },
+    Contacts {
+        request: Value,
+    },
     RoleModels {
         request: Value,
         installed: Vec<&'static str>,
@@ -121,6 +145,31 @@ pub enum WorkCommand {
         project: String,
         request: Value,
     },
+    FinalizeWork {
+        run: String,
+        capture: bool,
+    },
+    CaptureNext,
+    CaptureFinish {
+        run: String,
+        attempt: i64,
+        outcome: String,
+    },
+    Interact {
+        run: String,
+        actor: String,
+        request: Value,
+        observed: Value,
+    },
+    InteractionDecision {
+        run: String,
+    },
+    InspectCandidate {
+        run: String,
+        actor: String,
+        order: Option<String>,
+        opened: Option<Value>,
+    },
     Knowledge {
         run: String,
         actor: String,
@@ -129,6 +178,10 @@ pub enum WorkCommand {
     MeetingDeadline,
     MeetingExpire,
     Next,
+    Schedule {
+        deferred: Vec<String>,
+        reserved: Option<String>,
+    },
     ObserveRun {
         run: String,
         update: crate::orchestrator::environment::RunUpdate,
@@ -206,16 +259,32 @@ struct Order {
     meeting_first: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     technical_meeting: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    require_independent: bool,
+    #[serde(default)]
+    assistant_limit: u8,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    feedback: Vec<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    git_check: Option<Value>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    prior_authors: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     input_baseline: Option<String>,
     hold: bool,
     approval: bool,
     state: String,
     note: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    question_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    questions: Vec<questions::Question>,
     result: Option<String>,
     commit: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     write_paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "Value::is_null")]
+    scope_request: Value,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     snapshot_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -340,6 +409,7 @@ impl Board {
     // All readers must use the current appointments and the same checks.
     fn hydrate_orders(&mut self, db: &Connection, project: &str, head: Option<&str>) -> Result<()> {
         for o in &mut self.orders {
+            o.reconcile_question(true);
             if o.verifying.is_some() && !matches!(o.state.as_str(), "CANCELLED" | "ACCEPTED") {
                 o.verification_blocked = issue::verification(db, project, o)?.is_none();
             }
@@ -383,6 +453,9 @@ impl Board {
             shortages::reconcile(db, project, self)?;
         }
         grants::reconcile(db, project, self)?;
+        for order in &mut self.orders {
+            order.reconcile_question(false);
+        }
         self.record_assignments(db)?;
         secretary::board_changes(db, project, self)?;
         db.execute("INSERT INTO work_boards VALUES(?,?) ON CONFLICT(project) DO UPDATE SET body=excluded.body",
@@ -696,6 +769,11 @@ impl Board {
                 .as_deref()
                 .and_then(|id| self.orders.iter().find(|o| o.id == id)),
         )?;
+        let git_check = self.git_check(r, &owner, parent.as_deref(), &write_paths)?;
+        let require_independent = flag(r, "require_independent")?;
+        if require_independent && (parent.is_some() || !self.enabled) {
+            return invalid("independent_check_requires_managed_goal");
+        }
         let meeting_first = actor == "0" && meetings::requested(r)?;
         if meeting_first && !self.enabled {
             return invalid("meeting_requires_on_demand");
@@ -709,6 +787,17 @@ impl Board {
                 .get("input_baseline")
                 .map(|_| field(r, "input_baseline").map(str::to_owned))
                 .transpose()?,
+            prior_authors: BTreeSet::new(),
+            require_independent,
+            assistant_limit: if r.get("assistant_limit").is_none() {
+                0
+            } else if actor == "0" {
+                integer(r.get("assistant_limit"), 0, 2, "invalid_assistant_limit")? as u8
+            } else {
+                return invalid("only_user_can_authorize_assistants");
+            },
+            feedback: vec![],
+            git_check,
             technical_meeting: actor == "0" && flag(r, "technical_meeting")?,
             meeting_first,
             id: id.clone(),
@@ -724,9 +813,12 @@ impl Board {
             approval: flag(r, "approval")?,
             state: if flag(r, "draft")? { "DRAFT" } else { "READY" }.into(),
             note: String::new(),
+            question_id: None,
+            questions: vec![],
             result: None,
             commit: None,
             write_paths,
+            scope_request: Value::Null,
             snapshot_id: None,
             snapshot_base: None,
             artifact_id: None,
@@ -812,6 +904,7 @@ impl Board {
                     group["state"] = json!("stale");
                 }
                 o.note.clear();
+                o.scope_request = Value::Null;
                 o.version += 1;
             }
         }
@@ -976,11 +1069,18 @@ impl Board {
         if !o.issues.is_empty() && matches!(op, "accept" | "answer") {
             return conflict("issue_locked");
         }
+        if o.scope_request["status"] == "pending" && !matches!(op, "cancel" | "reassign" | "revise")
+        {
+            return conflict("scope_decision_required");
+        }
+        if op == "reassign" && o.git_check.is_some() {
+            return conflict("reissue_verification_required");
+        }
         if op == "accept" && o.integration.as_ref().is_some_and(|g| g["kind"] == "goal") {
             return conflict("integration_verification_required");
         }
         if op == "revise" && manager {
-            if o.resolution.is_some() || o.integration_check.is_some() {
+            if o.resolution.is_some() || o.integration_check.is_some() || o.git_check.is_some() {
                 return conflict("revise_integration_source");
             }
             return self.revise(i, r);
@@ -1032,7 +1132,10 @@ impl Board {
             "approve" if user && o.state == "READY" => o.approval = false,
             "start" if owner && o.state == "READY" => o.state = "RUNNING".into(),
             "submit" if owner && o.state == "RUNNING" => {
-                if let Some(check) = &mut o.integration_check {
+                if o.git_check.is_some() && r.get("commit").is_some() {
+                    return invalid("verification_is_read_only");
+                }
+                if let Some(check) = o.integration_check.as_mut().or(o.git_check.as_mut()) {
                     if !r["passed"].is_boolean() {
                         return invalid("verification_result_required");
                     }
@@ -1074,22 +1177,27 @@ impl Board {
                 wake = o.parent.clone();
             }
             "answer" if manager && o.state == "WAITING" => {
-                o.note = field(r, "note")?.into();
-                o.state = "READY".into();
+                o.answer_question(actor, r)?;
             }
             "accept" | "rework" if manager && !owner && o.state == "SUBMITTED" => {
                 if op == "accept"
                     && o.integration_check
                         .as_ref()
+                        .or(o.git_check.as_ref())
                         .is_some_and(|c| c["passed"] != true)
                 {
                     return conflict("integration_checks_failed");
                 }
                 if op == "rework" {
+                    o.feedback.push(json!({"note":field(r,"note")?,"by":actor,"at_ms":now_ms(),
+                      "delivery_run":o.delivery_run,"version":o.version,"commit":o.commit,"snapshot":o.snapshot_id}));
+                    if o.feedback.len() > 12 {
+                        o.feedback.remove(0);
+                    }
                     if let Some(g) = o.integration.as_mut().filter(|g| g["kind"] == "goal") {
                         g["state"] = json!("stale");
                     }
-                    if let Some(check) = &mut o.integration_check {
+                    if let Some(check) = o.integration_check.as_mut().or(o.git_check.as_mut()) {
                         check["passed"] = Value::Null;
                     }
                 }
@@ -1111,9 +1219,17 @@ impl Board {
             {
                 knowledge::prepare_handover(o);
                 if !o.owned_by(field(r, "owner")?) {
+                    if o.delivery_run.is_some() || o.snapshot_id.is_some() || o.commit.is_some() {
+                        o.prior_authors.insert(o.owner.clone());
+                    }
                     o.decisions.clear();
+                    o.questions.clear();
+                    o.question_id = None;
+                    o.feedback.clear();
+                    o.note.clear();
                 }
                 self.assignments.entry(o.id.clone()).or_default().rebind();
+                o.scope_request = Value::Null;
                 o.owner = field(r, "owner")?.into();
                 o.owner_verified = true;
                 o.state = "READY".into();
@@ -1375,12 +1491,21 @@ impl Store {
             }
         }
         if action == "list" {
-            let view = if actor == "0" {
+            let mut view = if actor == "0" {
                 b.user_view(&tx, &p)?
             } else {
                 b.view(&p, actor)
             };
+            interaction::progress(&tx, &mut view)?;
             return Ok(ControlOutcome::plain(view));
+        }
+        if action == "run.capture" && actor == "0" {
+            return continuation::status(&tx, project, field(req, "run")?)
+                .map(ControlOutcome::plain);
+        }
+        if action == "run.receipt" && actor == "0" {
+            return interaction::lookup(&tx, project, actor, field(req, "ticket")?)
+                .map(ControlOutcome::plain);
         }
         if action == "history" && actor == "0" {
             return Ok(ControlOutcome::plain(history(
@@ -1445,6 +1570,11 @@ impl Store {
         if let Some(response) = replay(&tx, project, actor, key, req)? {
             return Ok(ControlOutcome::plain(response));
         }
+        if action == "start" && tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM direct_turns WHERE status='running' AND body->>'owner'=?)",
+            [actor], |r|r.get::<_,bool>(0))? {
+            return conflict("private_turn_active");
+        }
         if matches!(action, "automatic" | "start" | "enable") && migration_pending(&tx, project)? {
             return conflict("migration_paused");
         }
@@ -1501,6 +1631,11 @@ impl Store {
             delivery::drift::integrate(&tx, &p, &mut b, req)?
         } else if action.starts_with("delivery.") {
             delivery::edit(&tx, &p, &b, actor, req)?
+        } else if action == "scope.decide" && actor == "0" {
+            if field(req, "expected_instance")? != knowledge::uid(&tx, project)? {
+                return conflict("stale_project_instance");
+            }
+            scope::decide(&tx, &p, &mut b, actor, req)?
         } else if action == "integration.retry" && actor == "0" {
             composition::retry(&tx, &p, &mut b, field(req, "id")?)?
         } else if action.starts_with("knowledge.") {
@@ -1565,7 +1700,7 @@ impl Store {
         Ok(b.notify(&p, before, result))
     }
 
-    fn next_work(&mut self) -> Result<ControlOutcome> {
+    fn next_work(&mut self, schedule: Option<(&[String], Option<&str>)>) -> Result<ControlOutcome> {
         let tx = self.db.transaction()?;
         if crate::storage::maintenance::blocked(&tx)? {
             return Ok(ControlOutcome::plain(Value::Null));
@@ -1613,7 +1748,8 @@ impl Store {
                         continue;
                     }
                     if tx.query_row(
-                        "SELECT EXISTS(SELECT 1 FROM work_runs WHERE owner=? AND ended_ms IS NULL)",
+                        "SELECT EXISTS(SELECT 1 FROM work_runs WHERE owner=?1 AND ended_ms IS NULL)
+                        OR EXISTS(SELECT 1 FROM direct_turns WHERE status='running' AND body->>'owner'=?1)",
                         [&o.owner],
                         |r| r.get::<_, bool>(0),
                     )? {
@@ -1647,7 +1783,9 @@ impl Store {
             return Ok(job);
         }
         let Some((p, mut b, idx)) = selected else {
-            return Ok(ControlOutcome::plain(Value::Null));
+            let next = direct::dialogue::next(&tx, schedule)?;
+            tx.commit()?;
+            return Ok(ControlOutcome::plain(next));
         };
         let gate = grants::Gate::load(&tx, &p.name, &b)?;
         if !gate.order(&b, &b.orders[idx]) {
@@ -1678,7 +1816,24 @@ impl Store {
             return Ok(changed(&p.name, job));
         }
         let run = mint_random_hex(16)?;
+        let resuming = b.orders[idx].scope_request["status"] == "approved"
+            && b.orders[idx].scope_request["resumed"].is_null();
+        if resuming && !scope::current(&tx, &p, &b, &b.orders[idx])? {
+            let o = &mut b.orders[idx];
+            o.state = "WAITING".into();
+            o.note = "scope_baseline_changed".into();
+            o.scope_request["status"] = json!("stale");
+            o.write_paths = decode(o.scope_request["previous"].to_string())?;
+            o.version += 1;
+            b.version += 1;
+            b.save(&tx, &p.name)?;
+            tx.commit()?;
+            return Ok(changed(&p.name, json!({"stale":true})));
+        }
         let o = &mut b.orders[idx];
+        if resuming {
+            o.scope_request["resumed"] = json!(run);
+        }
         o.state = "RUNNING".into();
         o.run = Some(run.clone());
         o.version += 1;
@@ -1731,14 +1886,19 @@ impl Store {
         }
         gate.record(&tx, &mut result, "work", &o.id)?;
         if o.parent.is_none() {
+            result["questions"] = questions::claim(&b, o);
             result["reviews"] = if p.snapshot_id.is_some() {
                 result["snapshot"]["reviews"].clone()
             } else {
                 composition::reviews(&b, o)
             };
         }
+        result["appointment"] = json!(b.appointments.get(&o.owner));
+        result["receipts"] = interaction::history(&tx, &p.name, &o.id, &o.owner)?;
+        result["continuation"] = continuation::context(&tx, &p, &b, o)?;
         environment::claim(&tx, &p, &result)?;
         result.as_object_mut().unwrap().remove("reviews");
+        result.as_object_mut().unwrap().remove("questions");
         log(
             &tx,
             &p.name,
@@ -1752,7 +1912,7 @@ impl Store {
         Ok(ControlOutcome::plain(result))
     }
 
-    fn finish_work(&mut self, run: &str) -> Result<ControlOutcome> {
+    fn finish_work(&mut self, run: &str, capture: bool) -> Result<ControlOutcome> {
         let tx = self.db.transaction()?;
         if let Some(out) = meetings::finish(&tx, run)? {
             tx.commit()?;
@@ -1822,7 +1982,9 @@ impl Store {
                 let o = &mut b.orders[i];
                 o.state = if retired || matches!(p.status.as_str(), "aborted" | "deleted") {
                     "CANCELLED"
-                } else if detached || err.code() == "stale_child_review" {
+                } else if detached
+                    || matches!(err.code(), "stale_child_review" | "stale_child_question")
+                {
                     // The next claim still goes through the scheduler and the
                     // original budget. Do not charge a stale review as failure.
                     o.pending = false;
@@ -1859,6 +2021,8 @@ impl Store {
             "UPDATE work_runs SET ended_ms=? WHERE id=?",
             params![now_ms(), run],
         )?;
+        interaction::finalize(&tx, run, &res, &b.orders[i])?;
+        continuation::enqueue(&tx, run, &b.orders[i], &reply, &res, capture)?;
         let mut audit = reply.clone();
         if let Some(fields) = audit.as_object_mut() {
             fields.remove("handoff");
@@ -1941,6 +2105,17 @@ impl Store {
                 installed,
             } => self.checked_work_request(&project, "0", &request, Some(&installed)),
             WorkCommand::Snapshot(cmd) => self.snapshot_command(*cmd),
+            WorkCommand::DirectRun {
+                run,
+                actor,
+                op,
+                request,
+            } => self.direct_run(&run, &actor, &op, &request),
+            WorkCommand::DirectFinish { run, result } => self.finish_dialogue(&run, &result),
+            WorkCommand::Direct { request } => self.direct_messages("0", &request),
+            WorkCommand::Contacts { request } => Ok(ControlOutcome::plain(address::directory(
+                &self.db, "0", &request,
+            )?)),
             WorkCommand::Secretary { request } => self.secretary(&request),
             WorkCommand::Conversation { request, device } => {
                 self.conversation(request, device.as_deref())
@@ -2036,6 +2211,27 @@ impl Store {
                 device,
             } => self.director(&request, generated, device.as_deref()),
             WorkCommand::User { project, request } => self.work_request(&project, "0", &request),
+            WorkCommand::Interact {
+                run,
+                actor,
+                request,
+                observed,
+            } => interaction::handle(&mut self.db, &run, &actor, &request, &observed),
+            WorkCommand::InteractionDecision { run } => {
+                interaction::decision(&self.db, &run).map(ControlOutcome::plain)
+            }
+            WorkCommand::InspectCandidate {
+                run,
+                actor,
+                order,
+                opened,
+            } => inspection::inspect(
+                &mut self.db,
+                &run,
+                &actor,
+                order.as_deref(),
+                opened.as_ref(),
+            ),
             WorkCommand::Knowledge {
                 run,
                 actor,
@@ -2070,8 +2266,14 @@ impl Store {
             }
             WorkCommand::MeetingDeadline => meetings::deadline(&self.db),
             WorkCommand::MeetingExpire => meetings::expire(&mut self.db),
-            WorkCommand::Next => self.next_work(),
+            WorkCommand::Next => self.next_work(None),
+            WorkCommand::Schedule { deferred, reserved } => {
+                self.next_work(Some((&deferred, reserved.as_deref())))
+            }
             WorkCommand::ObserveRun { run, update } => environment::observe(&self.db, &run, update),
+            WorkCommand::Active { run } if run.starts_with("DM-") => Ok(ControlOutcome::plain(
+                json!(direct::dialogue::active(&self.db, &run)?.is_some()),
+            )),
             WorkCommand::Active { run } => {
                 if let Some(active) = meetings::active(&self.db, &run)? {
                     return Ok(ControlOutcome::plain(json!(active)));
@@ -2097,8 +2299,17 @@ impl Store {
                 };
                 Ok(changed(&project, json!({})))
             }
-            WorkCommand::Finish { run } => self.finish_work(&run),
+            WorkCommand::Finish { run } => self.finish_work(&run, true),
+            WorkCommand::FinalizeWork { run, capture } => self.finish_work(&run, capture),
+            WorkCommand::CaptureNext => continuation::claim(&mut self.db),
+            WorkCommand::CaptureFinish {
+                run,
+                attempt,
+                outcome,
+            } => continuation::finish(&self.db, &run, attempt, &outcome),
             WorkCommand::Recover => {
+                direct::dialogue::interrupt(&self.db)?;
+                continuation::recover(&self.db)?;
                 roles::recover(&mut self.db)?;
                 meetings::recover(&mut self.db)?;
                 delivery::recover(&mut self.db)?;
@@ -2149,6 +2360,17 @@ impl Board {
         reply: &Value,
     ) -> Result<()> {
         grants::validate_reply(db, self, run, reply)?;
+        if reply["_scope_stale"] == true && reply["action"] == "wait" {
+            let index = self.index(id)?;
+            let o = &mut self.orders[index];
+            if o.scope_request["resumed"] == run && o.scope_request["status"] == "approved" {
+                o.scope_request["status"] = json!("stale");
+                o.write_paths = decode(o.scope_request["previous"].to_string())?;
+            }
+        }
+        if reply["action"] == "scope.request" {
+            return scope::request(db, p, self, actor, id, run, reply);
+        }
         if reply["action"] == "staffing.request" {
             return shortages::request(db, p, self, actor, id, run, reply);
         }
@@ -2156,6 +2378,7 @@ impl Board {
             return Ok(());
         }
         if self.leader(actor) {
+            questions::validate(db, p, self, id, run, reply)?;
             composition::validate_reviews(db, p, self, id, run, reply)?;
         }
         if reply.get("actions").is_some_and(|a| !a.is_array()) {
@@ -2214,6 +2437,7 @@ impl Board {
                         || !matches!(
                             op.as_str(),
                             "accept"
+                                | "scope.decide"
                                 | "rework"
                                 | "revise"
                                 | "release"
@@ -2228,7 +2452,11 @@ impl Board {
                         return invalid("wrong_parent");
                     }
                 }
-                let res = self.apply(p, actor, &a)?;
+                let res = if op == "scope.decide" {
+                    scope::decide(db, p, self, actor, &a)?
+                } else {
+                    self.apply(p, actor, &a)?
+                };
                 self.after_action(db, p, actor, &a)?;
                 if op == "revise" && issue::cyclic(db, p, self)? {
                     return conflict("circular_wait");
@@ -2247,6 +2475,20 @@ impl Board {
             return invalid("expected_submit_or_wait");
         }
         if self.leader(actor) && op == "submit" {
+            let root = &self.orders[self.index(id)?];
+            if root.require_independent {
+                if p.snapshot_id.is_some() {
+                    if !root
+                        .integration
+                        .as_ref()
+                        .is_some_and(|g| g["check_id"].is_string())
+                    {
+                        return conflict("independent_verification_required");
+                    }
+                } else if !self.has_git_check(id, reply) {
+                    return conflict("independent_verification_required");
+                }
+            }
             if let Some(sha) = reply["commit"].as_str() {
                 if !self.orders.iter().any(|child| {
                     child.parent.as_deref() == Some(id)
