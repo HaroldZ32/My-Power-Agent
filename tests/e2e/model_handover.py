@@ -211,9 +211,19 @@ def resume(lab, context):
         assert not half["active"] and half["ready"] == 1 and half["opinions"] == 0, (
             {k: half[k] for k in ("phase", "ready", "opinions", "active", "failures", "stopped")},
             [(row.get("kind"), row.get("agent")) for row in events(lab, half)])
-        assert former["phase"] == "CANCELLED" and former["redirect"]
-        new = get(lab, dict(former, meeting_id=former["redirect"]))
-        assert not new["manager"] and new["previous"] == former["meeting_id"]
+        # Activation invalidates the appointment and removes all private
+        # sources. Keep the hold until the new user can open a runnable roster.
+        assert former["phase"] == "CANCELLED" and former["cancelled_for"] == "appointment_changed"
+        assert not former["redirect"] and former["next"] == "reopen_or_resolve"
+
+        def held_by():
+            return next(o["meeting_waits"] for o in lab.board()["orders"] if o["id"] == former["goal"])
+
+        reopen = dict(action="meeting.reopen", meeting_id=former["meeting_id"],
+                      meeting_revision=former["revision"], expected_instance=former["instance"])
+        blocked = lab.request("projects/a/work", dict(reopen, request_id=nonce()), code=409)
+        assert blocked["error"] == "meeting_participant_unavailable"
+        assert not get(lab, former)["redirect"] and held_by() == [former["meeting_id"]]
         decision = dict(action="meeting.decide", choice="A", **question_args(waiting))
         lab.request("conversation", decision, token=context["token"], code=401)
         assert not get(lab, waiting)["question"]["decision"]
@@ -229,7 +239,13 @@ def resume(lab, context):
         assert not lab.board().get("runtime_errors")
         assert not lab.api("models", action="service.list")["seats"]["manager"]
         lab.service("manager", "manager", revision=2)
-        assert not get(lab, new)["manager"]
+        request = dict(reopen, request_id=nonce())
+        new = lab.work(**request)
+        assert lab.work(**request) == new
+        assert not new["manager"] and new["previous"] == former["meeting_id"]
+        assert get(lab, former)["redirect"] == new["meeting_id"] and held_by() == [new["meeting_id"]]
+        assert new["participants"] == 2 and not get(lab, new)["manager"]
+        print("Reopened once after rebind, original hold transferred, former Manager not reappointed")
         cards = (waiting, half, new)
 
         def respond(api, request, identity):
