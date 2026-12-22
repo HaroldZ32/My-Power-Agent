@@ -184,10 +184,13 @@ fn tools() -> Vec<Value> {
             json!({"doc_id": name}), true),
         tool("kb_delete", "Delete a document from the shared knowledge base.", &["doc_id"],
             json!({"doc_id": name}), false),
-        tool("project_plan", "Read the shared PLAN. Use work with request {action:list} for goal work orders. Writes require request_id and version. Use queue for a read-only view of your work orders (Leader: entire project), blockers and original dispatch receipts. READY means eligible for assignment, not permission to start. Leader only: save a complete revision in dependency order with one independently verifiable outcome per task, or accept an assigned task after independent review. Supply current revision for save/accept (initially 0). Saving preserves acceptances only for unchanged tasks with unchanged prerequisites.", &["action"],
+        tool("project_plan", "Read the shared PLAN. Use work with request {action:list} for goal work orders. Work writes require request_id and version. Use queue to inspect blockers, dispatch receipts and deliveries. READY means eligible for assignment. Members: submit the assigned task with current revision, task_id, submission_id, request_id and evidence. Leader only: save a complete revision in dependency order (initially 0), or independently review a submitted task and accept with current revision, task_id, delivery_id and review evidence. Saving preserves acceptances only for unchanged tasks with unchanged prerequisites.", &["action"],
             json!({
                 "request":{"type":"object","additionalProperties":true},
-                "action":{"type":"string","enum":["read","queue","work","save","accept"]},
+                "action":{"type":"string","enum":["read","queue","work","save","submit","accept"]},
+                "submission_id":{"type":"integer","minimum":1},
+                "request_id":name,
+                "delivery_id":name,
                 "revision":{"type":"integer","minimum":0},
                 "task_id":name,
                 "evidence":{"type":"string","minLength":1,"maxLength":1024},
@@ -203,8 +206,8 @@ fn tools() -> Vec<Value> {
                     }
                 }}
             }), false),
-        tool("project_assign", "Leader only. Send one ready atomic task from the current PLAN to its non-leader owner. Dependencies require acceptance first. Retries reuse the same message.", &["revision","task_id"],
-            json!({"revision":{"type":"integer","minimum":1},"task_id":name}), false),
+        tool("project_assign", "Leader only. Send one ready atomic task from the current PLAN to its non-leader owner. Dependencies require acceptance first. Retries reuse the same message. For confirm_assignment, check the member and set confirm_owner to their current ID before requesting fresh evidence.", &["revision","task_id"],
+            json!({"revision":{"type":"integer","minimum":1},"task_id":name,"confirm_owner":agent}), false),
         tool("project_info", "Get the current managed project, role, assigned workspace_path, branch_name, and leader metadata for this agent. Always operate inside workspace_path on branch_name; NEVER read or modify location (protected original repository).", &[],
             json!({}), true),
         tool("project_peers", "List peer AI members in this agent's current managed project (excluding human ID 0).", &[],

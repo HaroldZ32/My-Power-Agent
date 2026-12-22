@@ -116,7 +116,8 @@ fn legacy_plan_backfill_reopens_and_hands_off_without_redelivery() {
     assert_eq!(snapshot["revision"], 7);
     assert_eq!(rows[0]["status"], "ACCEPTED");
     assert_eq!(rows[0]["evidence"], "verified base");
-    assert_eq!(rows[1]["status"], "NEEDS_REVIEW");
+    assert_eq!(rows[1]["status"], "LOCKED");
+    assert_eq!(rows[1]["blockers"], json!(["confirm_assignment"]));
     assert_eq!(rows[1]["assigned_by"], "1");
     assert_eq!(rows[2]["status"], "LOCKED");
     assert_eq!(rows[2]["pending_dependencies"], json!(["api"]));
@@ -164,7 +165,30 @@ fn legacy_plan_backfill_reopens_and_hands_off_without_redelivery() {
         )
         .unwrap();
     assert_eq!(pending, 1);
-    store.execute("3",&json!({"op":"project_plan","action":"accept","task_id":"api","revision":7,"evidence":"api checked"})).unwrap();
+    let submit = json!({"op":"project_plan","action":"submit","task_id":"api","revision":7,
+        "submission_id":rows[1]["submission_id"],"request_id":"resubmit","evidence":"api checks"});
+    assert_eq!(
+        store.execute("2", &submit).unwrap_err().code(),
+        "confirm_plan_assignment"
+    );
+    let mut confirm = retry.clone();
+    confirm["confirm_owner"] = json!("2");
+    let (again, _, events) = store.execute_with_events("3", &confirm).unwrap();
+    assert_eq!(again, result);
+    assert_eq!(events.len(), 1);
+    assert!(store
+        .execute_with_events("3", &confirm)
+        .unwrap()
+        .2
+        .is_empty());
+    let proof = store.execute("2", &submit).unwrap().0;
+    store
+        .execute(
+            "3",
+            &json!({"op":"project_plan","action":"accept","task_id":"api","revision":7,
+        "delivery_id":proof["delivery_id"],"evidence":"api checked"}),
+        )
+        .unwrap();
     drop(store);
     let updated = queue(&mut fixture.open());
     assert_eq!(updated["orders"][1]["assigned_by"], "1");
@@ -655,12 +679,29 @@ fn plan_acceptance_survives_reordering_but_not_changed_prerequisites() {
     let save = |revision, tasks: Value| json!({"op":"project_plan","action":"save","revision":revision,"tasks":tasks});
     s.execute("1", &save(0, tasks())).unwrap();
     for id in ["base", "api", "test", "docs"] {
+        let dispatch = s
+            .execute(
+                "1",
+                &json!({"op":"project_assign","revision":1,"task_id":id}),
+            )
+            .unwrap()
+            .0;
+        let owner = if id == "docs" { "3" } else { "2" };
+        let proof = s
+            .execute(
+                owner,
+                &json!({"op":"project_plan","action":"submit","revision":1,
+            "task_id":id,"submission_id":dispatch["thread_id"],"request_id":format!("proof-{id}"),
+            "evidence":format!("verified {id}")}),
+            )
+            .unwrap()
+            .0;
         s.execute(
             "1",
-            &json!({"op":"project_assign","revision":1,"task_id":id}),
+            &json!({"op":"project_plan","action":"accept","revision":1,"task_id":id,
+            "delivery_id":proof["delivery_id"],"evidence":format!("reviewed {id}")}),
         )
         .unwrap();
-        s.execute("1",&json!({"op":"project_plan","action":"accept","revision":1,"task_id":id,"evidence":format!("reviewed {id}")})).unwrap();
     }
     let mut revised = tasks();
     revised.as_array_mut().unwrap().rotate_right(1);

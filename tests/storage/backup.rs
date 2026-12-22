@@ -74,6 +74,7 @@ fn upgrade_backup_preserves_only_counts_known_to_the_source_mailbox() {
             (38, "work_groups"),
             (38, "work_group_members"),
             (38, "work_group_orders"),
+            (40, "plan_deliveries"),
             (38, "work_group_receipts"),
         ] {
             assert!(expected.contains_key(name));
