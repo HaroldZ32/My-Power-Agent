@@ -45,7 +45,8 @@ if [[ "$suite" == journeys || "$suite" == all ]]; then
       secretary_dialogue secretary_inquiry briefing_presence briefing_followups \
       manager_coordination manager_delegation local_execution goal_grants cross_project \
       delegated_staffing workbench_journeys work_groups intake_drafts keyboard_review \
-      snapshot_runtime_cache mixed_runtime staffing_requests model_meeting people_workspace \
+      snapshot_runtime_cache git_verification_runtime mixed_runtime staffing_requests \
+      model_meeting people_workspace \
       effort_reviews effort_selection project_staffing workspace_journey secretary_understanding \
       secretary_effort pi_effort terminal_theme resident_batch team_staffing_feedback \
       group_scale terminal_emulator model_fields model_selection model_console \
