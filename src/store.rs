@@ -964,6 +964,10 @@ impl Store {
         work::initialize_proposals(&mut db)?;
         work::roles::initialize_effort(&mut db)?;
         work::groups::initialize_groups(&mut db)?;
+        db.execute(
+            "UPDATE mpa_format SET min_writer=?1 WHERE slot=1 AND min_writer<?1",
+            [database::REVIEW_WRITER],
+        )?;
         Ok(Self {
             db,
             capacity,

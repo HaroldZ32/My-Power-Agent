@@ -145,8 +145,22 @@ fn selection(b: &Board, target: &Order, kind: &str, selected: &[String]) -> Resu
     Ok(ordered)
 }
 
-pub(super) fn reviewed(o: &Order) -> Value {
-    json!({"version":o.version,"run":o.delivery_run,"snapshot_id":o.snapshot_id})
+fn reviewed(o: &Order) -> Value {
+    json!({"version":o.version,"owner":o.owner,"state":o.state,"run":o.delivery_run,
+        "commit":o.commit,"snapshot_id":o.snapshot_id})
+}
+
+pub(super) fn reviews(b: &Board, root: &Order) -> Value {
+    Value::Object(
+        b.orders
+            .iter()
+            .filter(|child| {
+                child.parent.as_ref() == Some(&root.id)
+                    && matches!(child.state.as_str(), "SUBMITTED" | "ACCEPTED")
+            })
+            .map(|child| (child.id.clone(), reviewed(child)))
+            .collect(),
+    )
 }
 
 // A child may have been reworked and resubmitted while its parent was
@@ -166,19 +180,37 @@ pub(super) fn validate_reviews(
             reviews.insert(b.index(field(a, "id")?)?);
         }
     }
-    if let Some(group) = reply.get("integrate") {
+    // A root submission cites its accepted children even for a report
+    // without a SHA. Other goals and unrelated board edits do not matter.
+    if reply["action"] == "submit" {
+        reviews.extend(b.orders.iter().enumerate().filter_map(|(i, c)| {
+            (c.parent.as_deref() == Some(id) && c.state == "ACCEPTED").then_some(i)
+        }));
+    }
+    if let Some(group) = reply.get("integrate").filter(|_| p.snapshot_id.is_some()) {
         let selected: Vec<String> = serde_json::from_value(group["orders"].clone())
             .map_err(|_| Error::Request("invalid_integration_selection".into()))?;
         reviews.extend(selection(b, &b.orders[b.index(id)?], "goal", &selected)?);
     }
     if !reviews.is_empty() {
-        let row = runs::inspect(db, &knowledge::uid(db, &p.name)?, run)?;
+        // This read and all effects share the completion transaction.
+        // Never reconstruct a missing pre-upgrade claim from today's board.
+        let seen = db
+            .query_row(
+                "SELECT coalesce(e.claim->'reviews','{}') FROM run_environments e
+             JOIN project_instances i ON i.uid=e.claim->>'instance'
+             WHERE e.run=? AND i.project=?",
+                params![run, p.name],
+                |row| stored_json(row.get(0)?),
+            )
+            .optional()?
+            .unwrap_or_default();
         for i in reviews {
             let child = &b.orders[i];
             if child.parent.as_deref() != Some(id) {
                 return invalid("wrong_parent");
             }
-            if row["claim"]["reviews"][&child.id] != reviewed(child) {
+            if seen[&child.id] != reviewed(child) {
                 return conflict("stale_child_review");
             }
         }
