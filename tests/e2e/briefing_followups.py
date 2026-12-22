@@ -49,7 +49,7 @@ def run(lab, stack):
         if not children:
             return dict(action="wait", note="Delegate", actions=[
                 dict(action="create", owner=dev.owner, scope="check", outcome="Check sample",
-                     acceptance="Run check.py")])
+                     acceptance="Run check.py", write_paths=["reports/sample.txt"])])
         child, = children
         if child["state"] == "WAITING":
             return dict(action="wait", note="Recheck", actions=[
@@ -87,7 +87,8 @@ def run(lab, stack):
         direct(lab, dev.owner, "8395", "private-marker-peer")
         direct(lab, "8395", dev.owner, "private-marker-answer")
         direct(lab, "8395", "0", "private-marker-owner")
-        lab.write(action="create", outcome="Verify interval", scope="sample", acceptance="Run check.py")
+        lab.write(action="create", outcome="Verify interval", scope="sample", acceptance="Run check.py",
+                  write_paths=["reports/sample.txt"])
         lab.write(action="automatic", on=True)
         b = lab.until(lab.board, lambda b: b["orders"][0]["state"] == "SUBMITTED" and not b["active_runs"])
         assert b["orders"][1]["state"] == "ACCEPTED" and blocked
