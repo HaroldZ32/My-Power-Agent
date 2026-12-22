@@ -15,10 +15,12 @@ struct ResidentSelection {
     sub_effort: Option<String>,
 }
 
+// Resident recovery can hand off while an old host is stuck in its RPC.
+// Only private replies take the exclusive side of this gate.
 // The host can report completion before the dispatch RPC itself returns.
 // Release the gate first and signal again so that fast completions cannot
 // leave an unread message waiting indefinitely.
-pub(crate) struct ResidentDispatch(Option<tokio::sync::OwnedMutexGuard<()>>, EventBus);
+pub(crate) struct ResidentDispatch(Option<tokio::sync::OwnedRwLockReadGuard<()>>, EventBus);
 
 impl Drop for ResidentDispatch {
     fn drop(&mut self) {
@@ -30,7 +32,7 @@ impl Drop for ResidentDispatch {
 impl ResidentGuard {
     pub(crate) async fn dispatch(&self, actor: &str) -> ResidentDispatch {
         ResidentDispatch(
-            Some(self.1.dispatch_gate(actor).lock_owned().await),
+            Some(self.1.dispatch_gate(actor).read_owned().await),
             self.1.clone(),
         )
     }
