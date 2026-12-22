@@ -3,6 +3,7 @@
 use super::*;
 use rusqlite::Transaction;
 
+mod actions;
 mod scan;
 
 pub(in crate::store) fn initialize(db: &mut Connection) -> rusqlite::Result<()> {
@@ -46,6 +47,11 @@ fn public(body: &Value) -> Value {
         && body["deadline_ms"].as_i64().unwrap_or_default() <= now_ms()
     {
         review = json!({"status":"unavailable","reason":"timeout","next":"user_or_leader"});
+    }
+    if review["status"] == "pending"
+        && review["expires_ms"].as_i64().unwrap_or_default() <= now_ms()
+    {
+        review = json!({"status":"stale","changed":["expired"],"next":"user_or_leader"});
     }
     if body["contact"].is_object() {
         review["contact"] = json!({"status":body["contact"]["status"],"created_ms":body["contact"]["created_ms"],
@@ -159,6 +165,23 @@ pub(super) fn handle(
     if r["action"] == "coordination.list" {
         return Ok(ControlOutcome::plain(snapshot));
     }
+    if r["action"] == "coordination.decide" {
+        return actions::decide(tx, m, &snapshot, r, generated.unwrap_or(&Value::Null));
+    }
+    if r["action"] == "coordination.receipt" {
+        let problem = field(r, "problem")?;
+        let Some(body) = load(tx, problem)? else {
+            return not_found("unknown_manager_proposal");
+        };
+        let mut receipt = public(&body);
+        if receipt["status"] == "pending"
+            && (snapshot["status"] != "active" || snapshot["epoch"] != body["epoch"])
+        {
+            receipt =
+                json!({"status":"stale","next":"user_or_leader","changed":["epoch","authority"]});
+        }
+        return Ok(ControlOutcome::plain(receipt));
+    }
     if r["action"] != "coordination.review" {
         return invalid("invalid_coordination_action");
     }
@@ -185,8 +208,9 @@ pub(super) fn handle(
         let at = now_ms();
         let ticket = mint_random_hex(16)?;
         let input = context(&snapshot, row);
-        let body = json!({"epoch":m["epoch"],"ticket":ticket,"deadline_ms":at+135_000,"source":input,
+        let mut body = json!({"epoch":m["epoch"],"ticket":ticket,"deadline_ms":at+135_000,"source":input,
             "result":{"status":"reviewing","next":"user_or_leader"}});
+        actions::reserve(tx, m, row, gen, &mut body)?;
         tx.execute(
             "INSERT INTO manager_reviews(problem,epoch,body,created_ms) VALUES(?,?,?,?)",
             params![problem, m["epoch"].as_i64(), body.to_string(), at],
@@ -226,8 +250,12 @@ pub(super) fn handle(
                 Err(e) => return Err(e),
             }
         }
-        json!({"status":if m["policy"]["level"]==0 {"observation"}else{"suggestion"},
-            "choice":choice,"next":"user_or_leader","reviewed_ms":now_ms()})
+        if choice == Some("move") && m["policy"]["level"] != 0 {
+            actions::recommend(tx, m, row, gen, &mut body, &mut outcome)?
+        } else {
+            json!({"status":if m["policy"]["level"]==0 {"observation"}else{"suggestion"},
+                "choice":choice,"next":"user_or_leader","reviewed_ms":now_ms()})
+        }
     };
     body["result"] = result;
     save(tx, problem, &body)?;
