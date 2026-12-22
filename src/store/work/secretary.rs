@@ -20,7 +20,7 @@ pub(in crate::store::work) use staffing::delegate::{
 pub(in crate::store) use staffing::{
     delegate::initialize_delegation, initialize_proposals, initialize_staffing,
 };
-pub(in crate::store::work) mod briefing;
+pub(in crate::store) mod briefing;
 mod conversation;
 mod events;
 pub(super) mod followups;
@@ -117,7 +117,7 @@ impl Service {
     fn status(&self) -> Value {
         json!({"agent_id":self.id,"version":self.version,"policy":self.policy,
                "bound_instances":self.bindings["instances"],
-               "capabilities":["secretary.v1","director.proposals","secretary.continuity.v1","secretary.settings.v1","secretary.snapshots.v1","secretary.intake.v1","secretary.staffing.v1","secretary.drafts.v1","secretary.interpret.v1","secretary.drafts.read.v1","secretary.drafts.preview.v1","secretary.drafts.apply.v1","staffing.recommend.v1","staffing.delegation.v1","staffing.requests.v1","secretary.followups.v1","delivery.plan.v1","work.overview.v1","work.overview.events.v1","work.links.v1","secretary.team.v1","secretary.dialogue.v1","secretary.inquiries.v1","briefing.sources.v1","people.workspace.v1","work.groups.v1"]})
+               "capabilities":["secretary.v1","director.proposals","secretary.continuity.v1","secretary.settings.v1","secretary.snapshots.v1","secretary.intake.v1","secretary.staffing.v1","secretary.drafts.v1","secretary.interpret.v1","secretary.drafts.read.v1","secretary.drafts.preview.v1","secretary.drafts.apply.v1","staffing.recommend.v1","staffing.delegation.v1","staffing.requests.v1","secretary.followups.v1","delivery.plan.v1","work.overview.v1","work.overview.events.v1","work.links.v1","secretary.team.v1","secretary.dialogue.v1","secretary.inquiries.v1","briefing.sources.v1","briefing.presence.v1","people.workspace.v1","work.groups.v1"]})
     }
 
     fn configure(&mut self, tx: &Transaction<'_>, r: &Value) -> Result<Value> {
@@ -771,6 +771,14 @@ impl Store {
         }
         if matches!(action, "people.list" | "people.workspace") {
             return workspace::query(tx, req).map(ControlOutcome::plain);
+        }
+        if action.starts_with("presence.")
+            || matches!(
+                action,
+                "briefing.get" | "briefing.read" | "briefing.received"
+            )
+        {
+            return briefing::presence::request(tx, req);
         }
         if action.starts_with("briefing.") {
             return briefing::request(tx, req);

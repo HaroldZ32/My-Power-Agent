@@ -294,6 +294,23 @@ impl ControlPlaneHandle {
         if matches!(
             request["action"].as_str(),
             Some(
+                "presence.open"
+                    | "presence.pulse"
+                    | "presence.close"
+                    | "briefing.get"
+                    | "briefing.read"
+                    | "briefing.received"
+            )
+        ) {
+            let result = self.secretary_store(request).await?;
+            if result["issued"].is_string() {
+                self.event_bus().briefing_changed();
+            }
+            return Ok(result);
+        }
+        if matches!(
+            request["action"].as_str(),
+            Some(
                 "work.overview"
                     | "work.answer"
                     | "inquiry.preview"

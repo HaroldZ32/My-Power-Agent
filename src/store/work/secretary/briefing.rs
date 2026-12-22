@@ -1,5 +1,6 @@
 //! Retain references, never copies of private mail or model output.
 use super::*;
+pub(in crate::store) mod presence;
 
 const RETAIN_MS: i64 = 30 * 86_400_000;
 
@@ -56,6 +57,12 @@ pub(super) fn reconcile(db: &Connection, service: &Service) -> Result<()> {
 }
 
 pub(super) fn collect(db: &Connection) -> Result<()> {
+    db.execute(
+        "DELETE FROM briefings WHERE id IN (SELECT id FROM briefings b WHERE
+        returned_ms<? OR NOT EXISTS(SELECT 1 FROM briefing_entries e WHERE e.briefing=b.id)
+        LIMIT 512)",
+        [now_ms() - RETAIN_MS],
+    )?;
     db.execute(
         "DELETE FROM briefing_sources WHERE seq IN
         (SELECT seq FROM briefing_sources WHERE created_ms<? ORDER BY created_ms LIMIT 512)",

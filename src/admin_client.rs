@@ -994,6 +994,11 @@ impl AdminClient {
             .await
     }
 
+    pub async fn subscribe_briefings(&self) -> Result<ProjectEventStream, String> {
+        self.event_stream("/api/v1/secretary/briefings/events".into())
+            .await
+    }
+
     pub async fn subscribe_direct(&self) -> Result<ProjectEventStream, String> {
         self.event_stream("/api/v1/direct/events".into()).await
     }
