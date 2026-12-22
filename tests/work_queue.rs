@@ -347,6 +347,149 @@ fn goal() -> Value {
 }
 
 #[test]
+fn legacy_questions_require_a_fresh_claim_but_keep_the_original_note() {
+    let f = Fixture::new();
+    f.db().execute("DELETE FROM project_members", []).unwrap();
+    let mut s = f.open();
+    automatic(&mut s, "a");
+    write(&mut s, "a", goal());
+    let lead = internal(&mut s, W::Next);
+    complete(
+        &mut s,
+        &lead,
+        json!({"action":"wait","note":"review","actions":[
+        {"action":"create","owner":"2","outcome":"login","scope":"login","acceptance":"test"}]}),
+    );
+    let worker = internal(&mut s, W::Next);
+    complete(
+        &mut s,
+        &worker,
+        json!({"action":"wait","note":"legacy prompt"}),
+    );
+    let old = internal(&mut s, W::Next);
+    f.db()
+        .execute(
+            "UPDATE work_boards SET body=json_remove(body,'$.orders[1].question_id',
+        '$.orders[1].questions') WHERE project='a'",
+            [],
+        )
+        .unwrap();
+    f.db()
+        .execute(
+            "UPDATE run_environments SET claim=json_remove(claim,'$.questions') WHERE run=?",
+            [old["run"].as_str().unwrap()],
+        )
+        .unwrap();
+    let answer = json!({"action":"wait","note":"done","actions":[
+        {"action":"answer","id":worker["order_id"],"note":"verified answer"}]});
+    assert_eq!(
+        complete(&mut s, &old, answer.clone())["error"],
+        "stale_child_question"
+    );
+    let fresh = internal(&mut s, W::Next);
+    assert_eq!(
+        fresh["board"]["orders"][1]["questions"][0]["question"],
+        "legacy prompt"
+    );
+    assert_eq!(complete(&mut s, &fresh, answer)["state"], "WAITING");
+    let result = internal(&mut s, W::Next);
+    assert_eq!(result["order"]["questions"][0]["answer"], "verified answer");
+}
+
+#[test]
+fn answer_is_bound_to_the_question_in_the_leader_claim_even_after_restart() {
+    let f = Fixture::new();
+    f.db().execute("DELETE FROM project_members", []).unwrap();
+    let mut s = f.open();
+    automatic(&mut s, "a");
+    write(&mut s, "a", goal());
+    let lead = internal(&mut s, W::Next);
+    complete(
+        &mut s,
+        &lead,
+        json!({"action":"wait","note":"review","actions":[
+        {"action":"create","owner":"2","outcome":"login","scope":"login","acceptance":"test"}]}),
+    );
+    let first = internal(&mut s, W::Next);
+    let id = &first["order_id"];
+    complete(
+        &mut s,
+        &first,
+        json!({"action":"wait","note":"A: how many failures?"}),
+    );
+    let old = internal(&mut s, W::Next);
+    assert_eq!(old["board"]["orders"][1]["note"], "A: how many failures?");
+    write(
+        &mut s,
+        "a",
+        json!({"action":"answer","id":id,"note":"five"}),
+    );
+    let second = internal(&mut s, W::Next);
+    assert_eq!(second["order"]["note"], "five");
+    complete(
+        &mut s,
+        &second,
+        json!({"action":"wait","note":"B: what duration?"}),
+    );
+    internal(
+        &mut s,
+        W::Stage {
+            run: old["run"].as_str().unwrap().into(),
+            result: json!({
+        "action":"wait","note":"answered","actions":[
+            {"action":"create","owner":"2","outcome":"must roll back","scope":"x","acceptance":"test"},
+            {"action":"answer","id":id,"note":"old answer to A"}]}),
+        },
+    );
+    drop(s);
+    let mut s = f.open();
+    internal(&mut s, W::Recover);
+    let res = internal(
+        &mut s,
+        W::Finish {
+            run: old["run"].as_str().unwrap().into(),
+        },
+    );
+    let b = user(&mut s, "a", json!({"action":"list"}));
+    assert_eq!(b["orders"][1]["state"], "WAITING", "{res}");
+    assert_eq!(res["error"], "stale_child_question");
+    assert_eq!(b["orders"].as_array().unwrap().len(), 2);
+    let child = &b["orders"][1];
+    assert_eq!(child["note"], "B: what duration?");
+    assert_eq!(child["questions"][0]["question"], "A: how many failures?");
+    assert_eq!(child["questions"][0]["answer"], "five");
+    assert_eq!(child["questions"][0]["answered_by"], "0");
+    assert_ne!(child["questions"][0]["id"], child["question_id"]);
+    assert_eq!(child["questions"][1]["id"], child["question_id"]);
+    let stale = ControlCommand::Work(W::User {
+        project: "a".into(),
+        request: json!({
+        "action":"answer","id":id,"version":b["version"],"request_id":"wrong",
+        "question_id":child["questions"][0]["id"],"note":"wrong target"}),
+    });
+    assert!(s.execute_control(stale).is_err());
+    let fresh = internal(&mut s, W::Next);
+    assert_eq!(fresh["owner"], "1");
+    assert!(internal(&mut s, W::Next).is_null());
+    write(&mut s, "a", json!({"action":"priority","priority":3}));
+    complete(
+        &mut s,
+        &fresh,
+        json!({"action":"wait","note":"answered","actions":[
+        {"action":"answer","id":id,"note":"ten minutes"}]}),
+    );
+    drop(s);
+    let got = internal(&mut f.open(), W::Next);
+    assert_eq!(got["owner"], "2");
+    let o = &got["order"];
+    assert!(o["question_id"].is_null());
+    assert_eq!(o["questions"][1]["question"], "B: what duration?");
+    assert_eq!(o["questions"][1]["answer"], "ten minutes");
+    assert_eq!(o["questions"][1]["answered_by"], "1");
+    assert!(!o.to_string().contains("old answer to A"));
+}
+
+#[test]
 fn hierarchy_permissions_and_idempotency() {
     let f = Fixture::new();
     let mut s = f.open();
@@ -1324,3 +1467,68 @@ mod groups;
 mod overview;
 #[path = "work_queue/work_links.rs"]
 mod work_links;
+
+#[test]
+fn git_verification_cannot_be_independent_of_its_transitive_author() {
+    let fixture = Fixture::new();
+    fixture
+        .db()
+        .execute("DELETE FROM project_members", [])
+        .unwrap();
+    let mut s = fixture.open();
+    automatic(&mut s, "deps");
+    write(
+        &mut s,
+        "deps",
+        json!({"action":"join","agent":"3","harness":"codex"}),
+    );
+    let mut root = goal();
+    root["require_independent"] = json!(true);
+    write(&mut s, "deps", root);
+    let lead = internal(&mut s, W::Next);
+    complete(
+        &mut s,
+        &lead,
+        json!({"action":"wait","note":"dependents","actions":[
+            {"action":"create","ref":"a","owner":"2","scope":"first","outcome":"schema","acceptance":"test"},
+            {"action":"create","ref":"b","owner":"3","scope":"second","outcome":"server","acceptance":"test","depends_on":["a"]},
+            {"action":"create","owner":"3","scope":"third","outcome":"package","acceptance":"test","depends_on":["b"]}
+        ]}),
+    );
+    for (step, sha) in ["a", "b", "c"].into_iter().enumerate() {
+        let child = internal(&mut s, W::Next);
+        let result = complete(
+            &mut s,
+            &child,
+            json!({"action":"submit","evidence":"test","commit":sha.repeat(40)}),
+        );
+        assert_eq!(result["state"], "SUBMITTED", "{result}");
+        let lead = internal(&mut s, W::Next);
+        let id = &child["order"]["id"];
+        let mut actions = vec![json!({"action":"accept","id":id,"note":"accepted"})];
+        if step == 2 {
+            actions.push(json!({"action":"create","owner":"2","scope":"check","outcome":"verify","acceptance":"tests",
+             "verify_order":id,"verify_run":child["run"],"independent":true}));
+        }
+        complete(
+            &mut s,
+            &lead,
+            json!({"action":"wait","note":"checking","actions":actions}),
+        );
+    }
+    let board = user(&mut s, "deps", json!({"action":"list"}));
+    assert_eq!(
+        board["orders"][0]["note"],
+        "independent_verification_required"
+    );
+    assert_eq!(board["orders"].as_array().unwrap().len(), 4);
+    assert_eq!(board["orders"][3]["state"], "SUBMITTED");
+}
+
+#[path = "work_queue/interactive.rs"]
+mod interactive;
+#[path = "work_queue/scope.rs"]
+mod scope;
+
+#[path = "work_queue/continuation.rs"]
+mod continuation;

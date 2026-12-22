@@ -203,6 +203,7 @@ impl ControlPlaneHandle {
             admin_token: None,
             mcp_bin: resolve_agent_channel_binary(),
             exec_socket: None,
+            excerpt_only: false,
             channel_env: BTreeMap::from([
                 ("MPA_PROJECT_ROLE".into(), "meeting".into()),
                 ("MPA_MANAGED_SUBAGENTS".into(), "0".into()),

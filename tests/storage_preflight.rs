@@ -1852,3 +1852,49 @@ fn named_groups_and_assignment_history_require_one_atomic_upgrade() {
         .unwrap();
     assert!(!f.run("storage-migrate").status.success());
 }
+
+#[test]
+fn interactive_upgrade_rolls_back_and_requires_single_confirmation_per_run() {
+    let f = Fixture::new();
+    f.report("storage-migrate");
+    let db = Connection::open(&f.mailbox).unwrap();
+    previous_writer(&db, 42);
+    db.execute_batch("CREATE TRIGGER stop BEFORE UPDATE OF min_writer ON mpa_format WHEN new.min_writer=43 BEGIN SELECT RAISE(ABORT,'stop'); END;").unwrap();
+    drop(db);
+    assert!(!f.run("storage-migrate").status.success());
+    let db = Connection::open(&f.mailbox).unwrap();
+    assert!(db.prepare("SELECT * FROM work_interactions").is_err());
+    db.execute("DROP TRIGGER stop", []).unwrap();
+    drop(db);
+    let report = f.report("storage-migrate");
+    assert_eq!(report, f.report("storage-migrate"));
+    assert_eq!(report["counts"]["work_interactions"], 0);
+    Connection::open(&f.mailbox)
+        .unwrap()
+        .execute("DROP INDEX one_work_confirmation", [])
+        .unwrap();
+    assert!(!f.run("storage-migrate").status.success());
+}
+
+#[test]
+fn work_capture_upgrade_rolls_back_and_refuses_missing_retry_index() {
+    let f = Fixture::new();
+    f.report("storage-migrate");
+    let db = Connection::open(&f.mailbox).unwrap();
+    previous_writer(&db, 43);
+    db.execute_batch("CREATE TRIGGER stop BEFORE UPDATE OF min_writer ON mpa_format WHEN new.min_writer=44 BEGIN SELECT RAISE(ABORT,'stop'); END;").unwrap();
+    drop(db);
+    assert!(!f.run("storage-migrate").status.success());
+    let db = Connection::open(&f.mailbox).unwrap();
+    assert!(db.prepare("SELECT * FROM work_captures").is_err());
+    db.execute("DROP TRIGGER stop", []).unwrap();
+    drop(db);
+    let report = f.report("storage-migrate");
+    assert_eq!(report, f.report("storage-migrate"));
+    assert_eq!(report["counts"]["work_captures"], 0);
+    Connection::open(&f.mailbox)
+        .unwrap()
+        .execute("DROP INDEX work_capture_due", [])
+        .unwrap();
+    assert!(!f.run("storage-migrate").status.success());
+}

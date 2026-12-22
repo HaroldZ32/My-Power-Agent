@@ -721,6 +721,7 @@ pub(super) async fn publish_work_branch(
     workspace: &Path,
     hub: &Path,
     branch: &str,
+    inspected: Option<&str>,
 ) -> Result<(), &'static str> {
     let source = std::path::absolute(workspace).map_err(|_| "workspace_missing")?;
     let reference = format!("refs/heads/{branch}");
@@ -734,7 +735,7 @@ pub(super) async fn publish_work_branch(
             "--",
         ])
         .arg(source)
-        .arg(format!("{reference}:{reference}"))
+        .arg(format!("{}:{reference}", inspected.unwrap_or(&reference)))
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -1556,8 +1557,8 @@ mod tests {
         std::fs::write(ws.join("result"), "ok").unwrap();
         run_git(&["add", "result"], Some(&ws)).unwrap();
         git_commit_with_fallback(&ws, "work", false).unwrap();
-        publish_work_branch(&ws, &hub, branch).await.unwrap();
-        publish_work_branch(&ws, &hub, branch).await.unwrap();
+        publish_work_branch(&ws, &hub, branch, None).await.unwrap();
+        publish_work_branch(&ws, &hub, branch, None).await.unwrap();
         let new = git_stdout_trimmed(&["rev-parse", "HEAD"], Some(&ws)).unwrap();
         assert_ne!(new, head);
         assert_eq!(
@@ -1575,7 +1576,7 @@ mod tests {
         .unwrap()
         .status
         .success());
-        assert!(publish_work_branch(&ws, &hub, branch).await.is_err());
+        assert!(publish_work_branch(&ws, &hub, branch, None).await.is_err());
         assert_eq!(
             git_stdout_trimmed(&["rev-parse", branch], Some(&hub)).unwrap(),
             new

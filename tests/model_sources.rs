@@ -102,6 +102,7 @@ fn host_ref_is_bound_to_one_harness_and_keeps_paths_and_material_out_of_config()
         admin_token: None,
         mcp_bin: "agent-channel".into(),
         exec_socket: None,
+        excerpt_only: false,
         channel_env: Default::default(),
     };
     assert!(config.validate().is_err());

@@ -6,6 +6,7 @@
 
 ## 本机 0 号入口
 
+需要负责人逐行核对交付或安排另一名成员独立验证时，请参阅[候选文件、差异和复验](candidate-inspection.zh-CN.md)。
 查找联系人、区分同名人员和复核角色地址，见[联络目录](contacts.zh-CN.md)。
 
 第一次介入项目请先看[按状态决定下一步](../README.zh-CN.md#agent-0-如何介入)。普通按需团队通过工单交付。常驻团队的负责人另有消息和请示通道。
@@ -198,6 +199,8 @@ mpa_project apply --name demo --operation-id "$op" --status
 | `retry`、`cancel`、`reassign` | 失败后确认工作区才重试。取消不解锁下游。改派未结子单用 `id` 和 `owner`，由用户或项目负责人指定在任的非负责人。旧单缺少可靠身份时可在核对后指定同号成员。需先等在途 Run 结束。改派会把子单转为 `READY`，已有执行授权可能立即生效 |
 | `automatic`、`priority` | `on:false` 停止新领取。项目 `priority` 从 0 到 100，值大优先，同级按最近领取记录轮转 |
 | `join`、`leader`、`leave` | `agent` 为正整数字符串。加入或更新任职需 `harness`，可带 `model`。交接前先停止新领取并等活动 Run 结束，卸任后才能离开 |
+
+等待答复的工单会显示 `question_id` 和最近 16 轮 `questions`，更早的操作保存在工程历史里。答复可显式传入 `question_id`。Leader 的批量答复只对本轮领取时看到的具体问题和版本有效。遇到 `stale_child_question` 时整批动作作废，原问题和有效答复保留。重读当前问题后再继续，调度仍遵守原有授权和预算。
 
 改派时核对 `handover` 中的交付 Run、版本、证据及提交或快照。新交付未附共享交接说明时，系统会从本次公开证据生成交接，未说明的剩余工作和复验方法标为未知。上一份说明以 `previous.historical=true` 标记，仅供查阅。个人记忆中的停点不会转交给接手人。
 

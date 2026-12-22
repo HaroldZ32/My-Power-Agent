@@ -725,9 +725,25 @@ pub async fn serve(directory: &Path) -> MainResult<()> {
                         | "project_peers"
                         | "project_plan"
                 )
-            ) || (member && !snapshots && t["name"] == "mpa_git_sync")
+            ) || (member
+                && !snapshots
+                && std::env::var("MPA_VERIFICATION_RUN").as_deref() != Ok("1")
+                && t["name"] == "mpa_git_sync")
         });
         let id = json!({"type":"string","minLength":1,"maxLength":128});
+        available.push(tool("project_context","Read continuation, skills (query/offset) or private recall (query). Authorized reader/reviewer: pass request_id, question and a read-only project_candidate request in source. Consumes one assistant budget unit.", &["action"],json!({
+          "action":{"enum":["continuation","skills","recall","reader","reviewer"]},
+          "query":{"type":"string","maxLength":512},"offset":{"type":"integer","minimum":0,"maximum":10000},
+          "question":{"type":"string","minLength":1,"maxLength":1024},"request_id":id,
+          "source":{"type":"object","additionalProperties":true}}),false));
+        available.push(tool("project_work","Live board (read); record public text (progress). Preview a complete wait or submit result object with any child actions. Correct errors, then confirm the same result with review_id and a unique request_id. Stop after acceptance; query the ticket with receipt in a later session. Do not combine with a final JSON write.",&["action"],json!({
+          "action":{"enum":["read","progress","preview","confirm","receipt"]},"ticket":id,"request_id":id,"review_id":id,
+          "text":{"type":"string","minLength":1,"maxLength":2048},"result":{"type":"object","additionalProperties":true}}),false));
+        available.push(tool("project_candidate","Inspect your fixed input or, as Leader, a submitted/accepted child by order_id. An omitted path lists changed files for diff. Use version to pin subsequent pages and cite review_ref when deciding. Read only.",
+            &["action"], json!({"action":{"enum":["evidence","tree","file","diff"]},"order_id":id,
+                "version":{"type":"integer","minimum":1},"side":{"enum":["candidate","baseline"]},
+                "path":{"type":"string","minLength":1,"maxLength":3072},"offset":{"type":"integer","minimum":0},
+                "limit":{"type":"integer","minimum":1,"maximum":100}}), true));
         if snapshots {
             available.push(tool("project_snapshot","Read source or history of assigned inputs, or list path differences from baseline to input. For a resolution order use conflict with an assigned path to inspect base, left and right, up to 8192 bytes per side at byte offset.",&["action"],
                 json!({"action":{"enum":["source","history","diff","conflict"]},"id":id,"from":id,"to":id,"path":{"type":"string","maxLength":3072},"offset":{"type":"integer","minimum":0}}),true));
@@ -746,7 +762,7 @@ pub async fn serve(directory: &Path) -> MainResult<()> {
         if let Some(plan) = available.iter_mut().find(|t| t["name"] == "project_plan") {
             plan["inputSchema"] = json!({"type":"object","required":["action"],"additionalProperties":false,
                 "properties":{"action":{"enum":["read","queue"]}}});
-            plan["description"]=json!("Read the assigned project's work board as of this Run. Return the work result in the final message.");
+            plan["description"]=json!("Read current authorized work board and receipt history. This does not change this Run's fixed source input.");
         }
     }
     serve_rpc_stdio("agent-channel", available, McpBackend::Channel(client)).await

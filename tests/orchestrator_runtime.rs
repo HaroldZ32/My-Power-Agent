@@ -2137,6 +2137,7 @@ async fn headless_fallback_and_m4_1_stub_host_contracts() {
         admin_token: None,
         mcp_bin: PathBuf::from("agent-channel"),
         exec_socket: Some(ws.state_dir().join("exec.sock")),
+        excerpt_only: false,
         channel_env: BTreeMap::new(),
     };
     assert!(matches!(
