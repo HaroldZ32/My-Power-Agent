@@ -151,10 +151,22 @@ pub(super) fn request(
     )?;
     let i = b.index(id)?;
     let root = &b.orders[i];
-    if !b.enabled || !b.leader(actor) || root.owner!=actor || root.parent.is_some() || root.state!="RUNNING"
-        || root.delivery_run.is_some() || !db.query_row("SELECT EXISTS(SELECT 1 FROM work_runs WHERE id=? AND project=? AND owner=? AND order_id=? AND ended_ms IS NULL AND result IS NOT NULL)",
-        params![run,p.name,actor,id], |r|r.get::<_,bool>(0))?{
-        return conflict("staffing_requires_current_leader_run")
+    // finish_work checked and detached this exact run in the same transaction.
+    // Rework retains the last delivery as evidence for the next attempt.
+    if !b.enabled
+        || !b.leader(actor)
+        || !root.owned_by(actor)
+        || root.parent.is_some()
+        || root.state != "RUNNING"
+        || root.delivery_run.as_deref() == Some(run)
+        || !db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM work_runs WHERE id=? AND project=? AND owner=?
+              AND order_id=? AND ended_ms IS NULL AND result IS NOT NULL)",
+            params![run, p.name, actor, id],
+            |r| r.get::<_, bool>(0),
+        )?
+    {
+        return conflict("staffing_requires_current_leader_run");
     }
     let role = field(r, "role")?;
     let priority = field(r, "priority")?;
