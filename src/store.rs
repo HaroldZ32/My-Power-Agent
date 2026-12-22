@@ -977,6 +977,7 @@ impl Store {
             "UPDATE mpa_format SET min_writer=?1 WHERE slot=1 AND min_writer<?1",
             [database::REVIEW_WRITER],
         )?;
+        plan::delivery::initialize(&mut db)?;
         Ok(Self {
             db,
             capacity,
@@ -1274,6 +1275,11 @@ impl Store {
             params![agent, key, destination, content, reply, thread, ts, project_name],
         )?;
         let id = tx.last_insert_rowid();
+        if req["payload"]["kind"] == "project_assignment" {
+            if let Some(project) = &project_name {
+                plan::delivery::bind(&tx, project, id, &req["payload"])?;
+            }
+        }
         if destination == "0" && project_name.is_some() {
             people::sign_work_report(&tx, id)?;
         }
