@@ -128,6 +128,7 @@ pub(in crate::console) enum Meet {
     Choose(u8),
     Custom,
     Retry(Option<usize>),
+    RestoreRuntime,
     Cancel,
 }
 impl Meet {
@@ -153,6 +154,7 @@ impl Meet {
             Speak(_) => tr("Add a comment", "补充意见"),
             Choose(_) => tr("Decide as user 0", "代表 0 号决定"),
             Custom => tr("Decide with your own answer", "决定采用自定方案"),
+            RestoreRuntime => tr("Recheck participants and resume", "复查参会服务并恢复"),
             Retry(Some(_)) => tr("Retry a failed attempt", "重试失败的任务"),
             Retry(None) => tr("Resume this round", "继续本轮"),
             Cancel => tr("Cancel and keep the hold", "取消并保留未决事项"),
@@ -328,9 +330,11 @@ impl App {
         let m = self.selected_card()?;
         let q = &m["question"];
         let mut r = json!({"meeting_id":m["meeting_id"],"expected_instance":instance});
-        if matches!(action, Cancel | Retry(_)) {
+        if matches!(action, Cancel | Retry(_) | RestoreRuntime) {
             r["action"] = json!(if action == Cancel {
                 "meeting.cancel"
+            } else if action == RestoreRuntime {
+                "meeting.resume"
             } else {
                 "meeting.retry"
             });
@@ -399,6 +403,14 @@ impl App {
                 return Err("invalid meeting preview".into());
             }
             r["action"] = json!("meeting.open");
+            if preview["can_open"] == false {
+                self.room.meetings.proposal = None;
+                let body = render::proposal(&json!({"request":r,"preview":preview}));
+                self.dialog=Some(Dialog::Notice(format!("{}\n{body}",tr(
+                    "Configure unavailable participant models and review again. Work remains unlocked.",
+                    "请先配置缺少的参会模型，再重新预览。本次未加会议锁。"))));
+                return Ok(());
+            }
             r["preview"] = preview["preview"].clone();
             r["version"] = preview["version"].clone();
             self.room.meetings.proposal = Some(json!({"request":r,"preview":preview}));

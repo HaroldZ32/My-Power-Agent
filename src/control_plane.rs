@@ -843,7 +843,13 @@ impl ControlPlaneHandle {
             WorkCommand::User { project, request }
                 if matches!(
                     request["action"].as_str(),
-                    Some("runtime.preview" | "runtime.batch" | "meeting.preview" | "meeting.open")
+                    Some(
+                        "runtime.preview"
+                            | "runtime.batch"
+                            | "meeting.preview"
+                            | "meeting.open"
+                            | "meeting.resume"
+                    )
                 ) || (request["action"] == "join" && request.get("person_review").is_some()) =>
             {
                 // Resolve executables outside the SQLite transaction. The store
