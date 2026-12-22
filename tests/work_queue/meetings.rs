@@ -707,6 +707,16 @@ fn meeting_runtime_requires_a_configured_manager_before_locks_and_can_resume_the
     let mut s = f.open();
     service(&mut s, "manager");
     let req = command(&blocked, json!({"action":"meeting.resume"}));
+    assert_eq!(
+        s.execute_control(ControlCommand::Work(W::CheckedRuntime {
+            project: "a".into(),
+            request: req.clone(),
+            installed: vec![],
+        }))
+        .unwrap_err()
+        .code(),
+        "meeting_participant_unavailable"
+    );
     let resumed = user(&mut s, "a", req.clone());
     assert_eq!(resumed, user(&mut s, "a", req));
     assert_eq!(resumed["meeting_id"], m["meeting_id"]);
