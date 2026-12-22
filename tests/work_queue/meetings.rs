@@ -130,6 +130,82 @@ fn conclusion(job: &Value) -> Value {
 }
 
 #[test]
+fn meeting_prerequisite_obeys_explicit_choice_and_only_clear_opening_instructions() {
+    let (_f, mut s, _) = setup(2);
+    for (outcome, choice, expected) in [
+        ("不用先开会，直接做", None, false),
+        ("记录里写了先开会", None, false),
+        ("Do not meet first", None, false),
+        ("Meet firstly", None, false),
+        ("先开会吗？", None, false),
+        ("先开会，再做", Some(false), false),
+        ("先开会，再做", None, true),
+        ("test", Some(true), true),
+    ] {
+        let mut r = goal();
+        r["outcome"] = json!(outcome);
+        r["scope"] = json!("先开会");
+        r["acceptance"] = json!("documentation includes meet first");
+        if let Some(choice) = choice {
+            r["meeting_first"] = json!(choice);
+        }
+        write(&mut s, "a", r);
+        let b = board(&mut s);
+        let row = b["orders"].as_array().unwrap().last().unwrap();
+        assert_eq!(row["meeting_first"] == true, expected, "{outcome}");
+    }
+}
+
+#[test]
+fn meeting_prerequisite_can_be_removed_but_an_open_discussion_still_blocks_work() {
+    let (_f, mut s, spec) = setup(2);
+    let mut req = json!({"action":"revise","id":spec["goal"],"outcome":"work","acceptance":"works",
+        "meeting_first":true});
+    write(&mut s, "a", req.clone());
+    assert_eq!(board(&mut s)["orders"][0]["meeting_first"], true);
+    req["meeting_first"] = json!(false);
+    write(&mut s, "a", req.clone());
+    assert_ne!(board(&mut s)["orders"][0]["meeting_first"], true);
+    let m = open(&mut s, &spec);
+    write(&mut s, "a", req);
+    let b = board(&mut s);
+    assert_eq!(b["orders"][0]["state"], "LOCKED");
+    assert!(b["orders"][0]["meeting_waits"]
+        .as_array()
+        .unwrap()
+        .contains(&m["meeting_id"]));
+}
+
+#[test]
+fn meeting_prerequisite_is_rejected_before_resident_creation_and_legacy_holds_can_be_released() {
+    let f = Fixture::new();
+    let mut s = f.open();
+    let mut req = goal();
+    req["meeting_first"] = json!(true);
+    req["version"] = json!(0);
+    req["request_id"] = json!("unsupported");
+    let err = s
+        .execute_control(ControlCommand::Work(W::User {
+            project: "demo".into(),
+            request: req,
+        }))
+        .unwrap_err();
+    assert_eq!(err.code(), "meeting_requires_on_demand");
+    assert_eq!(user(&mut s, "demo", json!({"action":"list"}))["version"], 0);
+    let mut r = goal();
+    r["outcome"] = json!("不用先开会");
+    let g = write(&mut s, "demo", r.clone());
+    f.db().execute("UPDATE work_boards SET body=json_set(body,'$.orders[0].meeting_first',json('true')) WHERE project='demo'", []).unwrap();
+    r["action"] = json!("revise");
+    r["id"] = g["id"].clone();
+    r["meeting_first"] = json!(false);
+    write(&mut s, "demo", r);
+    let b = user(&mut s, "demo", json!({"action":"list"}));
+    assert_ne!(b["orders"][0]["meeting_first"], true);
+    assert_eq!(b["orders"][0]["state"], "READY");
+}
+
+#[test]
 fn leader_meets_first_one_slot_three_people_gated_exchange_and_versioned_minutes() {
     let (f, mut s, spec) = setup(3);
     let mut r = goal();
