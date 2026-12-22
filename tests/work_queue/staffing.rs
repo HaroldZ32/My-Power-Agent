@@ -299,6 +299,12 @@ fn approved_intake_caps_goal_scope_and_rolls_back_both_step_and_order_on_a_recei
     invalid["plan"]["write_paths"] = json!(["tests-neighbor"]);
     assert!(staff(&mut s, invalid.clone()).is_err());
     invalid["plan"] = plan.clone();
+    invalid["plan"]["meeting_first"] = json!(false);
+    assert_eq!(
+        staff(&mut s, invalid.clone()).unwrap()["create"]["meeting_first"],
+        false
+    );
+    invalid["plan"] = plan.clone();
     let preview = staff(&mut s, invalid).unwrap();
     assert_eq!(preview["may_start"], true);
     assert_eq!(preview["create"]["meeting_first"], true);

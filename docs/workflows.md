@@ -197,6 +197,8 @@ mpa_project apply --name demo --operation-id "$op" --status
 
 等待答复的工单会显示 `question_id` 和最近 16 轮 `questions`，更早的操作保存在工程历史里。答复可显式传入 `question_id`。Leader 的批量答复只对本轮领取时看到的具体问题和版本有效。遇到 `stale_child_question` 时整批动作作废，原问题和有效答复保留。重读当前问题后再继续，调度仍遵守原有授权和预算。
 
+改派时核对 `handover` 中的交付 Run、版本、证据及提交或快照。新交付未附共享交接说明时，系统会从本次公开证据生成交接，未说明的剩余工作和复验方法标为未知。上一份说明以 `previous.historical=true` 标记，仅供查阅。个人记忆中的停点不会转交给接手人。
+
 例如，用户验收已提交的目标工单时，用实际 ID 和最新版本替换示例值。
 
 ```bash
@@ -205,7 +207,7 @@ mpa_project work --name demo '{"action":"accept","id":"WO-替换","note":"复核
 
 ## 为具体目标开会
 
-在项目对话用 `/tasks` 打开根目标详情。在底部选择「在工程中核对」并按 Enter，返回工程后再按 Enter 选择「为此目标开会」。首次交办可写「先开会」或在创建工单时设 `meeting_first=true`。Leader 需先完成讨论再拆分实施。旧常驻会议仍走原通道。
+在项目对话用 `/tasks` 打开根目标详情。在底部选择「在工程中核对」并按 Enter，返回工程后再按 Enter 选择「为此目标开会」。按需项目可在创建主单时设 `meeting_first=true`，Leader 需先完成讨论再拆分实施。显式 `false` 优先。省略时只兼容目标开头的明确指令，如「先开会，再处理登录」，范围和验收文字里的例子不会触发。用 `revise` 传入原目标和验收标准及 `meeting_first=false` 可解除未开始的要求，已开会议仍需按会议规则处理。常驻外置工单不支持这个前置条件，建单会返回 `meeting_requires_on_demand`。旧单也可按上述方式修订，常驻会议仍走原通道。
 
 [会议指南](meetings.zh-CN.md)说明参会名单、预览、按轮报到、只读发言及跨设备决定。每个参会人只在实际执行时占用一个 Run。如有待切换的模型实例，在对应 Run 收尾后生效。项目手动队列和暂停仍然有效。工单的 `meeting_waits` 逐项列出等待中的会议，`decisions` 提供获准的摘录。不能用普通答复、验收或重试解除会议等待。未决问题需在[共享对话](conversation.zh-CN.md#设备参与会议)决定，或者本机明确接手。
 

@@ -590,6 +590,7 @@ pub fn evaluate_tool_approval(
         tool.as_str(),
         "whoami"
             | "secretary_context"
+            | "secretary_team"
             | "secretary_step"
             | "send"
             | "receive"
@@ -2519,6 +2520,11 @@ impl CaptainWakeupDispatcher {
     pub async fn handle_project_event(&self, ev: ProjectEvent) {
         let mut dispatches: Vec<(String, String)> = Vec::new();
         match ev.kind.as_str() {
+            "work_inbox" if ev.payload["plan"] == true => {
+                if let Some(id) = &ev.agent_id {
+                    dispatches.push((id.clone(),"Check project_plan action=queue. Members submit evidence for their assignment with revision, task_id, submission_id and request_id. Leader: independently check the member delivery and cite its delivery_id on accept.".into()));
+                }
+            }
             "work_inbox" => {
                 if let Some(id) = &ev.agent_id {
                     dispatches.push((id.clone(),format!(

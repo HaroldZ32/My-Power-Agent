@@ -231,3 +231,45 @@ fn work_links_disambiguate_matching_roster_members_without_guessing_a_task() {
     assert!(links[1].title.contains("Alex #2"));
     assert_eq!(links[1].target["identity"], "b");
 }
+
+#[test]
+fn default_team_followups_are_scoped_to_the_last_local_project_answer() {
+    let mut app = scoped();
+    app.room.status["capabilities"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!("secretary.team.v1"));
+    for prompt in [
+        "这个工程一共有几个人？",
+        "咱项目里有几个人",
+        "我们团队现在总共有多少人",
+        "How big is the team?",
+    ] {
+        let (op, q) = app.work_question(prompt).unwrap();
+        assert!(op == Op::WorkQuestion);
+        assert_eq!(
+            serde_json::from_str::<Value>(&q).unwrap()["topic"],
+            "team_count"
+        );
+    }
+    for prompt in [
+        "分别是谁",
+        "不算带队的呢",
+        "给我调几个人",
+        "这个项目有几个人，给他们派活",
+        "另一个工程有几个人",
+    ] {
+        assert!(app.work_question(prompt).is_none());
+    }
+    app.data["local_answer"] = json!({"project":"demo","instance":"current","topic":"team_count"});
+    for (prompt, topic) in [
+        ("分别是谁", "team_names"),
+        ("不算带队的呢", "team_members"),
+        ("先别动他们", "team_unchanged"),
+    ] {
+        let (_, q) = app.work_question(prompt).unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&q).unwrap()["topic"], topic);
+    }
+    app.data["board"]["instance"] = json!("rebuilt");
+    assert!(app.work_question("分别是谁").is_none());
+}

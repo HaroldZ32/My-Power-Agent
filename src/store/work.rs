@@ -701,7 +701,10 @@ impl Board {
                 .as_deref()
                 .and_then(|id| self.orders.iter().find(|o| o.id == id)),
         )?;
-        let meeting_first = actor == "0" && (flag(r, "meeting_first")? || meetings::requested(r));
+        let meeting_first = actor == "0" && meetings::requested(r)?;
+        if meeting_first && !self.enabled {
+            return invalid("meeting_requires_on_demand");
+        }
         self.orders.push(Order {
             meeting_waits: BTreeSet::new(),
             staffing_waits: BTreeSet::new(),
@@ -782,6 +785,14 @@ impl Board {
         }
         let target = &mut self.orders[index];
         let prior = meetings::requirement(target);
+        if target.parent.is_none()
+            && (r.get("meeting_first").is_some() || r["outcome"] != target.outcome)
+        {
+            target.meeting_first = meetings::requested(r)?;
+            if target.meeting_first && !self.enabled {
+                return invalid("meeting_requires_on_demand");
+            }
+        }
         target.outcome = field(r, "outcome")?.into();
         target.acceptance = field(r, "acceptance")?.into();
         if r.get("input_baseline").is_some() {
@@ -790,8 +801,6 @@ impl Board {
         if prior != meetings::requirement(target) {
             target.decisions.clear();
             target.technical_meeting = target.parent.is_none() && flag(r, "technical_meeting")?;
-            target.meeting_first |=
-                target.parent.is_none() && (flag(r, "meeting_first")? || meetings::requested(r));
         }
         for o in &mut self.orders {
             if affected.contains(&o.id) {
@@ -1106,12 +1115,7 @@ impl Board {
             "reassign"
                 if manager && o.parent.is_some() && (o.state != "RUNNING" || !o.owner_verified) =>
             {
-                if o.handover.is_none() {
-                    o.handover = Some(
-                        json!({"author":o.owner,"progress":o.result,"commit":o.commit,"snapshot_id":o.snapshot_id,"blocker":o.note,
-                        "remaining":"Unknown. Inspect the prior workspace and verify any unsynced changes before resuming."}),
-                    );
-                }
+                knowledge::prepare_handover(o);
                 if !o.owned_by(field(r, "owner")?) {
                     o.decisions.clear();
                 }
