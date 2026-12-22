@@ -1,0 +1,192 @@
+//! Private mail never enters submissions, project events, or secretary feeds.
+//! Access is indexed by the immutable person identity, including for the human.
+use super::*;
+use address::{Address, Contact};
+mod read;
+
+pub(in crate::store) fn initialize(db: &mut Connection) -> rusqlite::Result<()> {
+    if database::has_table(db, "direct_envelopes")? {
+        return Ok(());
+    }
+    let tx = db.transaction()?;
+    tx.execute_batch(
+        "CREATE TABLE direct_envelopes(
+            seq INTEGER PRIMARY KEY AUTOINCREMENT, message_id TEXT NOT NULL UNIQUE,
+            thread_id TEXT NOT NULL, body TEXT NOT NULL, created_ms INTEGER NOT NULL);
+         CREATE INDEX direct_thread ON direct_envelopes(thread_id,seq);
+         CREATE TABLE direct_parties(
+            identity TEXT NOT NULL, seq INTEGER NOT NULL REFERENCES direct_envelopes(seq),
+            recipient INTEGER NOT NULL CHECK(recipient IN (0,1)), read_ms INTEGER,
+            CHECK(recipient=1 OR read_ms IS NULL), PRIMARY KEY(identity,seq));
+         CREATE INDEX direct_unread ON direct_parties(identity,seq)
+            WHERE recipient=1 AND read_ms IS NULL;
+         CREATE INDEX direct_audience ON direct_parties(seq,identity);
+         CREATE TABLE direct_receipts(
+            identity TEXT NOT NULL, request_id TEXT NOT NULL, digest TEXT NOT NULL,
+            response TEXT NOT NULL, PRIMARY KEY(identity,request_id));",
+    )?;
+    tx.execute(
+        "UPDATE mpa_format SET min_writer=?1 WHERE slot=1 AND min_writer<?1",
+        [database::DIRECT_WRITER],
+    )?;
+    tx.commit()
+}
+
+fn fields(r: &Value, allowed: &[&str]) -> Result<()> {
+    if r.as_object().is_none_or(|m| {
+        m.keys()
+            .any(|k| k != "action" && !allowed.contains(&k.as_str()))
+    }) {
+        return invalid("invalid_direct_request");
+    }
+    Ok(())
+}
+
+impl Store {
+    pub(in crate::store) fn direct_messages(
+        &mut self,
+        actor: &str,
+        r: &Value,
+    ) -> Result<ControlOutcome> {
+        let tx = self.db.transaction()?;
+        let me = address::person(&tx, actor)?;
+        let result = exchange(&tx, &me, self.capacity, r)?;
+        tx.commit()?;
+        Ok(result)
+    }
+}
+
+pub(super) fn exchange(
+    db: &Connection,
+    me: &Contact,
+    capacity: i64,
+    r: &Value,
+) -> Result<ControlOutcome> {
+    let identity = &me.address.identity;
+    let action = field(r, "action")?;
+    match action {
+        "list" | "get" | "inbox" => {
+            return Ok(ControlOutcome::plain(read::view(db, me, r, action)?))
+        }
+        "send" => fields(r, &["to", "text", "reply_to", "reference", "request_id"])?,
+        "ack" => fields(r, &["message_id", "request_id"])?,
+        _ => return invalid("invalid_direct_action"),
+    }
+    let key = field(r, "request_id")?;
+    validate_request_id(key)?;
+    let digest = sha256_hex(&r.to_string());
+    if let Some((prior, v)) = db
+        .query_row(
+            "SELECT digest,response FROM direct_receipts WHERE identity=? AND request_id=?",
+            params![identity, key],
+            |row| Ok((row.get::<_, String>(0)?, stored_json(row.get(1)?)?)),
+        )
+        .optional()?
+    {
+        check_request_match(&prior, &digest)?;
+        return Ok(ControlOutcome::plain(v));
+    }
+    let mut result = match action {
+        "send" => send(db, me, capacity, r)?,
+        _ => ControlOutcome::plain(ack(db, identity, field(r, "message_id")?)?),
+    };
+    result.value["request_id"] = json!(key);
+    db.execute(
+        "INSERT INTO direct_receipts VALUES(?,?,?,?)",
+        params![identity, key, digest, result.value.to_string()],
+    )?;
+    Ok(result)
+}
+
+fn ack(db: &Connection, identity: &str, message: &str) -> Result<Value> {
+    let read_ms = db.query_row(
+        "UPDATE direct_parties SET read_ms=coalesce(read_ms,?)
+         WHERE identity=? AND recipient=1 AND seq=(SELECT seq FROM direct_envelopes WHERE message_id=?)
+         RETURNING read_ms",params![now_ms(),identity,message],|row|row.get::<_,i64>(0)
+    ).optional()?.ok_or_else(||Error::NotFound("direct_message_not_found".into()))?;
+    Ok(json!({"status":"read","kind":"direct","message_id":message,"read_ms":read_ms}))
+}
+
+fn reply_thread(
+    db: &Connection,
+    key: &str,
+    identity: &str,
+    parties: &BTreeSet<String>,
+) -> Result<String> {
+    let (seq, thread) = db
+        .query_row(
+            "SELECT d.seq,d.thread_id FROM direct_envelopes d JOIN direct_parties p USING(seq)
+        WHERE d.message_id=? AND p.identity=?",
+            params![key, identity],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+        )
+        .optional()?
+        .ok_or_else(|| Error::NotFound("direct_message_not_found".into()))?;
+    let mut query = db.prepare("SELECT identity FROM direct_parties WHERE seq=?")?;
+    let previous = query
+        .query_map([seq], |row| row.get(0))?
+        .collect::<rusqlite::Result<BTreeSet<String>>>()?;
+    if &previous != parties {
+        return conflict("direct_audience_changed");
+    }
+    Ok(thread)
+}
+
+fn send(db: &Connection, me: &Contact, capacity: i64, r: &Value) -> Result<ControlOutcome> {
+    let text = field(r, "text")?;
+    let recipients = r["to"]
+        .as_array()
+        .filter(|a| (1..=32).contains(&a.len()))
+        .ok_or_else(|| Error::Request("invalid_direct_recipients".into()))?;
+    let mut parties = BTreeSet::from([me.address.identity.clone()]);
+    let mut contacts = Vec::new();
+    for value in recipients {
+        let address: Address = serde_json::from_value(value.clone())
+            .map_err(|_| Error::Request("invalid_address".into()))?;
+        let dest = address::check(db, &me.address.id, &address)?;
+        if !parties.insert(address.identity.clone()) {
+            return invalid("duplicate_or_self_recipient");
+        }
+        if read::unread(db, &address.identity)? >= capacity {
+            return conflict("direct_mailbox_full");
+        }
+        contacts.push(dest);
+    }
+    let reply = r
+        .get("reply_to")
+        .map(|_| field(r, "reply_to"))
+        .transpose()?;
+    let thread = match reply {
+        Some(key) => reply_thread(db, key, &me.address.identity, &parties)?,
+        None => mint_random_hex(16)?,
+    };
+    if let Some(source) = r.get("reference") {
+        fields(source, &["project", "instance", "order_id", "version"])?;
+        if source.get("action").is_some() || read::reference(db, &me.address.id, source)?.is_none()
+        {
+            return conflict("direct_reference_unavailable");
+        }
+    }
+    let id = mint_random_hex(16)?;
+    let at = now_ms();
+    let body =
+        json!({"from":me,"to":contacts,"text":text,"reply_to":reply,"reference":r["reference"]});
+    db.execute(
+        "INSERT INTO direct_envelopes(message_id,thread_id,body,created_ms) VALUES(?,?,?,?)",
+        params![id, thread, body.to_string(), at],
+    )?;
+    let seq = db.last_insert_rowid();
+    for identity in &parties {
+        db.execute(
+            "INSERT INTO direct_parties(identity,seq,recipient) VALUES(?,?,?)",
+            params![identity, seq, identity != &me.address.identity],
+        )?;
+    }
+    let mut outcome = ControlOutcome::plain(json!({"status":"delivered","kind":"direct",
+        "message_id":id,"thread_id":thread,"seq":seq,"created_ms":at,"recipients":contacts.len()}));
+    outcome.wake = Some((
+        Wake::Direct,
+        contacts.into_iter().map(|c| c.address.id).collect(),
+    ));
+    Ok(outcome)
+}

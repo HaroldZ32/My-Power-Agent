@@ -363,7 +363,9 @@ impl Channel {
                 _ => {}
             }
         }
-        let can_wait = matches!(request["op"].as_str(), Some("receive" | "meeting_status"));
+        let direct = request["op"] == "direct" && request["request"]["action"] == "list";
+        let can_wait =
+            direct || matches!(request["op"].as_str(), Some("receive" | "meeting_status"));
         let wait = if can_wait {
             match request.get("wait_ms").map_or(Some(0), Value::as_u64) {
                 Some(n @ 0..=60_000) => n,
@@ -384,6 +386,7 @@ impl Channel {
         let event = match until {
             Some("exchange") => Wake::Exchange,
             Some("complete") => Wake::Complete,
+            _ if direct => Wake::Direct,
             _ => Wake::Mail,
         };
         let until = until.map(str::to_owned);
@@ -421,6 +424,7 @@ impl Channel {
             };
             let pending = match request["op"].as_str() {
                 Some("receive") => value["messages"].as_array().is_some_and(Vec::is_empty),
+                Some("direct") if direct => value["items"].as_array().is_some_and(Vec::is_empty),
                 Some("meeting_status") if until.as_deref() == Some("exchange") => {
                     value["phase"] == "preparing"
                 }

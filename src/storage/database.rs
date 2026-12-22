@@ -74,7 +74,8 @@ pub(crate) const GROUPS_WRITER: i64 = 38;
 // v0.4 would finish staged reviews without checking their delivery identity.
 pub(crate) const REVIEW_WRITER: i64 = 39;
 pub(crate) const PLAN_DELIVERY_WRITER: i64 = 40;
-pub(crate) const MAILBOX_WRITER: i64 = PLAN_DELIVERY_WRITER;
+pub(crate) const DIRECT_WRITER: i64 = 41;
+pub(crate) const MAILBOX_WRITER: i64 = DIRECT_WRITER;
 // Applies to per-agent stores (including work orders) and the shared KB.
 // An older writer could replace a vector but leave its origin untouched.
 const VECTOR_WRITER: i64 = 2;
@@ -288,6 +289,9 @@ impl Database {
                 (PROPOSAL_WRITER,"secretary_drafts","uid,owner,id,revision,body,updated_ms"),
                 (PROPOSAL_WRITER,"secretary_draft_receipts","uid,owner,request_id,digest,body,created_ms"),
                 (PLAN_DELIVERY_WRITER,"plan_deliveries","submission,order_id,revision,owner,identity,hired_ms,retired,request_id,delivery"),
+                (DIRECT_WRITER,"direct_envelopes","seq,message_id,thread_id,body,created_ms"),
+                (DIRECT_WRITER,"direct_parties","identity,seq,recipient,read_ms"),
+                (DIRECT_WRITER,"direct_receipts","identity,request_id,digest,response"),
                 (GROUPS_WRITER,"work_groups","uid,group_id,name,version,contact,archived,created_ms,updated_ms"),
                 (GROUPS_WRITER,"work_group_members","seq,uid,group_id,agent,identity,appointment,mode,display_name,joined_ms,ended_ms"),
                 (GROUPS_WRITER,"work_group_orders","seq,uid,order_id,group_id,collaborators,assigned_ms,ended_ms"),
@@ -324,6 +328,22 @@ impl Database {
                 {
                     return Err(incompatible(&format!("invalid {table} ledger")));
                 }
+            }
+            if min_writer >= DIRECT_WRITER
+                && !db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM pragma_index_list('direct_parties')
+                   WHERE name='direct_unread' AND partial=1)
+                 AND EXISTS(SELECT 1 FROM pragma_index_list('direct_parties')
+                   WHERE name='direct_audience')
+                 AND EXISTS(SELECT 1 FROM pragma_index_list('direct_envelopes')
+                   WHERE name='direct_thread')
+                 AND NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='trigger'
+                   AND tbl_name IN ('direct_envelopes','direct_parties','direct_receipts'))",
+                    [],
+                    |r| r.get::<_, bool>(0),
+                )?
+            {
+                return Err(incompatible("invalid private message indexes or triggers"));
             }
             if min_writer >= PLAN_DELIVERY_WRITER
                 && db.query_row(

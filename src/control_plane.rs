@@ -33,7 +33,7 @@ use tokio::sync::{broadcast, mpsc, oneshot, watch, Mutex};
 
 pub type TokenDigest = [u8; 32];
 pub type Roster = Arc<StdRwLock<BTreeMap<String, TokenDigest>>>;
-pub type Events = Arc<StdRwLock<BTreeMap<String, [watch::Sender<()>; 3]>>>;
+pub type Events = Arc<StdRwLock<BTreeMap<String, [watch::Sender<()>; 4]>>>;
 
 /// Complete a reviewed issuance interrupted after the database commit.
 /// A leftover pre-commit file cannot replace another incarnation's token.

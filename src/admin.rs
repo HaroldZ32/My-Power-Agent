@@ -379,6 +379,7 @@ fn build_router_inner(
         .route("/api/v1/people",post(people_request))
         .route("/api/v1/models",post(models_request))
         .route("/api/v1/contacts", post(contacts_request))
+        .route("/api/v1/direct", post(direct_request))
         .route("/api/v1/director", post(director_request))
         .route("/api/v1/secretary",post(secretary_request))
         .route("/api/v1/secretary/work/events",get(work_events))
@@ -1450,6 +1451,19 @@ async fn director_request(
     let cp = require_control(&state)?;
     let digest = device.map(|axum::Extension(Device(digest))| digest);
     let result = cp.director_request(request, digest).await?;
+    Ok(Json(with_ok(result)))
+}
+
+async fn direct_request(
+    State(state): State<AdminState>,
+    Json(request): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    if state.mode != "live-unix" || state.bearer_token.is_some() {
+        return Err(ControlError::Invalid("direct_local_only".into()).into());
+    }
+    let result = require_control(&state)?
+        .work(crate::store::WorkCommand::Direct { request })
+        .await?;
     Ok(Json(with_ok(result)))
 }
 

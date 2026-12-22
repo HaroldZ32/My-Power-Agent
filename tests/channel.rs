@@ -652,3 +652,33 @@ fn roster_only_contacts_survive_restart_and_do_not_follow_reassigned_numbers() {
         "contact_not_found"
     );
 }
+
+#[test]
+fn private_wait_wakes_only_on_delivery_and_replays_unacknowledged_after_restart() {
+    let mut f = Fixture::new();
+    let target = f.call("1", json!({"op":"contacts","request":{"id":"2"}}))["contacts"][0]
+        ["address"]
+        .clone();
+    let list = json!({"op":"direct","request":{"action":"list","unread":true}});
+    let mut wait = list.clone();
+    wait["wait_ms"] = json!(2500);
+    let rx = waiting(&f, "2", wait);
+    std::thread::sleep(Duration::from_millis(30));
+    let send = json!({"op":"direct","request":{"action":"send","to":[target],"request_id":"first","text":"mine"}});
+    let receipt = f.call("1", send.clone());
+    assert_eq!(receipt["status"], "delivered", "{receipt}");
+    let messages = rx.recv_timeout(Duration::from_secs(2)).unwrap()["items"].clone();
+    assert_eq!(messages[0]["text"], "mine");
+    assert_eq!(f.call("2", json!({"op":"inbox"}))["pending"], 0);
+    f.crash();
+    f.start();
+    assert_eq!(f.call("1", send), receipt);
+    assert_eq!(f.call("2", list.clone())["items"], messages);
+    let ack = json!({"op":"direct","request":{"action":"ack","request_id":"ack","message_id":receipt["message_id"]}});
+    assert_eq!(
+        f.call("3", ack.clone())["error"],
+        "direct_message_not_found"
+    );
+    assert_eq!(f.call("2", ack)["status"], "read");
+    assert_eq!(f.call("2", list)["items"], json!([]));
+}
