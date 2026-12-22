@@ -395,6 +395,8 @@ impl App {
                 "Ask about progress, blockers or decisions. Only local work data is read.\nCtrl+O Open · Esc Return",
                 "可以问进度、阻塞或待我处理。仅查本机工作记录。\nCtrl+O 打开 · Esc 返回").into())),
             Enter=>{
+                let raw=self.composer.draft.editor.text.trim();
+                if self.briefing_command(raw){return Some((Op::Briefing,raw.to_owned()));}
                 if let Some(action)=self.work_question(&self.composer.draft.editor.text){return Some(action);}
                 self.notice=tr("Try progress, blockers or my decisions","请问进度、阻塞或待我处理").into();
             }

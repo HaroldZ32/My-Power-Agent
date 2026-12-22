@@ -317,6 +317,7 @@ impl ControlPlaneHandle {
                     | "inquiry.send"
                     | "briefing.settings"
                     | "briefing.set"
+                    | "briefing.track"
                     | "briefing.sources"
             )
         ) {

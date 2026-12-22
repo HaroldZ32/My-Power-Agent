@@ -395,3 +395,141 @@ fn briefing_device_needs_a_separate_grant_and_only_sees_its_project_orders() {
         }))
         .is_err());
 }
+
+#[test]
+fn briefing_rechecks_the_original_item_after_a_decision_without_rewriting_history() {
+    let (f, mut s) = setup();
+    depart(&f, &mut s);
+    let id = write(&mut s, "demo", goal())["id"].clone();
+    for (action, version) in [("start", 1), ("wait", 2)] {
+        s.execute(
+            "1",
+            &json!({"op":"project_plan","action":"work","request":{"action":action,
+            "id":id,"request_id":action,"note":"which sample?","version":version}}),
+        )
+        .unwrap();
+    }
+    let issued = enter(&mut s, &mint_random_hex(32).unwrap());
+    let first = call(&mut s, json!({"action":"briefing.get"}))["items"][0].clone();
+    assert_eq!(first["object"], id);
+    assert_eq!(first["category"], "decision", "{first}");
+    assert_eq!(first["current"]["actor"], "user");
+    assert_eq!(first["current"]["next"], "answer");
+    let query = json!({"action":"briefing.get","briefing_id":issued["issued"],"event_id":first["event_id"]});
+    write(
+        &mut s,
+        "demo",
+        json!({"action":"answer","id":id,"note":"use the fixture"}),
+    );
+    let after = call(&mut s, query.clone())["items"][0].clone();
+    assert_eq!(after["category"], "progress", "{after}");
+    assert_eq!(after["changed_since"], true);
+    assert_eq!(after["version"], first["version"]);
+    assert_eq!(after["source"], first["source"]);
+    assert_eq!(after["current"]["actor"], "1");
+    assert_ne!(after["current"]["version"], first["version"]);
+    for (action, version) in [("start", 4), ("submit", 5)] {
+        s.execute(
+            "1",
+            &json!({"op":"project_plan","action":"work","request":{"action":action,
+            "id":id,"request_id":format!("next-{action}"),"evidence":"checked","version":version}}),
+        )
+        .unwrap();
+    }
+    assert_eq!(
+        call(&mut s, query.clone())["items"][0]["current"]["phase"],
+        "user_review"
+    );
+    write(
+        &mut s,
+        "demo",
+        json!({"action":"accept","id":id,"note":"verified"}),
+    );
+    let done = call(&mut s, query.clone())["items"][0].clone();
+    assert_eq!(done["category"], "complete");
+    assert_eq!(done["current"]["phase"], "accepted");
+    assert_eq!(done["current"]["actor"], "");
+    let mut outside = query;
+    outside["event_id"] = json!(first["event_id"].as_i64().unwrap() + 1);
+    assert!(s
+        .execute_control(ControlCommand::Work(delegation(outside)))
+        .is_err());
+}
+
+#[test]
+fn briefing_matter_uses_the_same_closure_as_followups_and_keeps_reports_separate() {
+    let (f, mut s) = setup();
+    depart(&f, &mut s);
+    report(&mut s);
+    private(&mut s);
+    call(
+        &mut s,
+        json!({"action":"track","project":"demo","request_id":"track",
+        "text":"review the change","waiting_for":"0"}),
+    );
+    enter(&mut s, &mint_random_hex(32).unwrap());
+    let b = call(&mut s, json!({"action":"briefing.get"}));
+    let item = &b["items"][0];
+    assert_eq!(item["category"], "decision", "{b}");
+    assert_eq!(b["items"][1]["category"], "unread");
+    assert_eq!(b["items"][2]["current"]["phase"], "reported");
+    assert!(!b.to_string().contains("report body") && !b.to_string().contains("SECRET MESSAGE"));
+    call(
+        &mut s,
+        json!({"action":"finish","project":"demo","request_id":"finished",
+        "matter_id":item["object"],"revision":item["current"]["version"]}),
+    );
+    let done = call(
+        &mut s,
+        json!({"action":"briefing.get","briefing_id":b["id"],"event_id":item["event_id"]}),
+    );
+    assert_eq!(done["items"][0]["category"], "complete", "{done}");
+    assert!(done["items"][0]["current"]["actor"].is_null());
+}
+
+#[test]
+fn briefing_track_reuses_open_matter_and_preserves_deadlines_after_replay() {
+    for previous in [true, false] {
+        let (f, mut s) = setup();
+        depart(&f, &mut s);
+        let id = write(&mut s, "demo", goal())["id"].clone();
+        let existing = if previous {
+            call(
+                &mut s,
+                json!({"action":"track","project":"demo","request_id":"follow",
+                "text":"independent check","order_id":id,"due_ms":4_102_444_800_000i64}),
+            )
+        } else {
+            Value::Null
+        };
+        enter(&mut s, &mint_random_hex(32).unwrap());
+        let b = call(&mut s, json!({"action":"briefing.get"}));
+        let row = b["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v["kind"] == "order")
+            .unwrap();
+        let track = json!({"action":"briefing.track","briefing_id":b["id"],"event_id":row["event_id"],
+            "project":"demo","expected_instance":row["instance"],"order_id":id,"version":row["current"]["version"]});
+        let before = queue(&mut s);
+        let receipt = call(&mut s, track.clone());
+        assert_eq!(call(&mut s, track.clone()), receipt);
+        assert_eq!(queue(&mut s), before);
+        let list = call(&mut s, json!({"action":"matters","project":"demo"}));
+        assert_eq!(list["matters"].as_array().unwrap().len(), 1);
+        if previous {
+            assert_eq!(receipt["matter_id"], existing["matter_id"]);
+            assert_eq!(list["matters"][0]["due_ms"], 4_102_444_800_000i64);
+        }
+        s.execute(
+            "1",
+            &json!({"op":"project_plan","action":"work","request":{
+            "action":"start","id":id,"request_id":"start","version":1}}),
+        )
+        .unwrap();
+        assert!(s
+            .execute_control(ControlCommand::Work(delegation(track)))
+            .is_err());
+    }
+}
