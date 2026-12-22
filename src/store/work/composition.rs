@@ -660,7 +660,8 @@ pub(super) fn complete(
             .as_ref()
             .is_some_and(|g| g["check_id"].is_string())
         {
-            let proof = promotion::verify(db, &uid, b, o, &review)?;
+            let preflight = matches!(completion, Completion::Preflight(_)).then_some(reply);
+            let proof = promotion::verify(db, &uid, b, o, &review, preflight)?;
             let version = o.version;
             if let Some(g) = &mut b.orders[i].integration {
                 g["verification"] = proof;

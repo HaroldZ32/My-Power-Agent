@@ -314,15 +314,26 @@ impl Board {
 
 // Revalidate a refreshed review when promoting a goal, including when the
 // Leader accepted the check in the same reply and incremented its version.
-pub(super) fn reopened(db: &Connection, run: &str, check: &Order) -> Result<bool> {
-    let Some((project, reply)) = db
+pub(super) fn reopened(
+    db: &Connection,
+    run: &str,
+    check: &Order,
+    preflight: Option<&Value>,
+) -> Result<bool> {
+    // The interactive preview and confirmation run before staging. During
+    // completion and promotion only the persisted result is authoritative.
+    let Some((project, staged)) = db
         .query_row(
-            "SELECT project,result FROM work_runs WHERE id=? AND result IS NOT NULL",
+            "SELECT project,result FROM work_runs WHERE id=?",
             [run],
-            |r| Ok((r.get::<_, String>(0)?, stored_json(r.get(1)?)?)),
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)),
         )
         .optional()?
     else {
+        return Ok(false);
+    };
+    let stored = staged.map(stored_json).transpose()?;
+    let Some(reply) = stored.as_ref().or(preflight) else {
         return Ok(false);
     };
     let accepted = reply["actions"]

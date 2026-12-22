@@ -254,7 +254,18 @@ pub(super) fn handle(
     if p.status != "active" && action == "progress" {
         return conflict("project_not_active");
     }
-    if claim["order_version"] != o.version {
+    // Child reports wake an active Leader by setting pending and bumping
+    // the root version. As at snapshot capture, this does not revise the
+    // assignment. Preview still checks each cited delivery, and confirmation
+    // binds the exact live version to the ticket.
+    let notified = o.parent.is_none()
+        && o.pending
+        && b.leader(actor)
+        && claim["order_version"]
+            .as_u64()
+            .is_some_and(|v| v < o.version)
+        && claim["acceptance"] == o.acceptance;
+    if claim["order_version"] != o.version && !notified {
         return conflict("stale_run_version");
     }
     if let Some(grant) = claim["grant_id"].as_str() {
