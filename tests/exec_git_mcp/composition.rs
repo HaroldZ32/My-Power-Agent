@@ -257,6 +257,7 @@ fn snapshot_composition_rejects_an_unseen_resubmission_after_the_leader_stops() 
         second["orders"][1]["snapshot_id"]
     );
     assert_eq!(b["orders"][0]["note"], "stale_child_review");
+    assert_eq!(b["orders"][0]["state"], "READY");
     assert_eq!(
         db.query_row("SELECT count(*) FROM snapshot_compositions", [], |r| r
             .get::<_, i64>(0))

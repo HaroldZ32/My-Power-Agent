@@ -675,3 +675,6 @@ fn snapshot_runtime_output_is_private_and_excluded_source_is_still_retained() {
         }
     }
 }
+
+#[path = "review_version.rs"]
+mod review_version;

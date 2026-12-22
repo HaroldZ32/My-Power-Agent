@@ -394,6 +394,8 @@ See the [full static channel & Meeting protocol specification](README.zh-CN.md#�
 | **Harnesses & Plugins** | [DSH, Codex, AGY & Pi plugins and resident teams](docs/harnesses.md) |
 | **MemOS Memory Engine** | [MemOS Universal Management API (`/api/v1`)](docs/memory-api.md) |
 | **Upgrades, Backups & Handover** | [Offline storage preflight & upgrade](docs/storage-preflight.zh-CN.md) · [Offline backup, restore & handover](docs/recovery.zh-CN.md) |
+| **M43–M49 (proposed)** | [Single-machine agent collaboration roadmap](docs/roadmap-m43-m49.zh-CN.md) · [Implementation plan and acceptance criteria](docs/plan-m43-m49.zh-CN.md) · [First two PRs](docs/plan-m43-m49.zh-CN.md#start) |
+| **Long-term direction** | [General-purpose projects, non-code deliverables and distributed execution](docs/roadmap-long-term.zh-CN.md) |
 | **M36–M42** | [Secretary, model settings and team dashboards roadmap](docs/roadmap-m36-m42.zh-CN.md) · [Implementation plan](docs/plan-m36-m42.zh-CN.md) · [Acceptance report](docs/acceptance-m36-m42.zh-CN.md) |
 | **M29–M35** | [Model selection, secretary workspace and staffing roadmap](docs/roadmap-m29-m35.zh-CN.md) · [Implementation plan and acceptance criteria](docs/plan-m29-m35.zh-CN.md) · [Acceptance report](docs/acceptance-m29-m35.zh-CN.md) |
 | **M26–M28** | [Roadmap](docs/roadmap-m26-m28.zh-CN.md) · [Plan](docs/plan-m26-m28.zh-CN.md) · [Acceptance report](docs/acceptance-m26-m28.zh-CN.md) |

@@ -182,16 +182,7 @@ pub(super) fn claim(
     let mut claim = json!({"uid":uid,"order_id":o.id,"order_version":o.version,"revision":revision,
         "input":input,"base":base,"baseline":baseline,"dependencies":dependencies,"write_paths":writes});
     if o.parent.is_none() {
-        let children = b
-            .orders
-            .iter()
-            .filter(|child| {
-                child.parent.as_ref() == Some(&o.id)
-                    && matches!(child.state.as_str(), "SUBMITTED" | "ACCEPTED")
-            })
-            .map(|child| (&child.id, composition::reviewed(child)))
-            .collect::<BTreeMap<_, _>>();
-        claim["reviews"] = json!(children);
+        claim["reviews"] = composition::reviews(b, o);
     }
     db.execute(
         "INSERT INTO snapshot_runs(run,uid,claim,phase) VALUES(?,?,?,'claimed')",

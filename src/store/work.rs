@@ -1722,7 +1722,15 @@ impl Store {
             }
         }
         gate.record(&tx, &mut result, "work", &o.id)?;
+        if o.parent.is_none() {
+            result["reviews"] = if p.snapshot_id.is_some() {
+                result["snapshot"]["reviews"].clone()
+            } else {
+                composition::reviews(&b, o)
+            };
+        }
         environment::claim(&tx, &p, &result)?;
+        result.as_object_mut().unwrap().remove("reviews");
         log(
             &tx,
             &p.name,
@@ -1806,7 +1814,10 @@ impl Store {
                 let o = &mut b.orders[i];
                 o.state = if retired || matches!(p.status.as_str(), "aborted" | "deleted") {
                     "CANCELLED"
-                } else if detached {
+                } else if detached || err.code() == "stale_child_review" {
+                    // The next claim still goes through the scheduler and the
+                    // original budget. Do not charge a stale review as failure.
+                    o.pending = false;
                     "READY"
                 } else {
                     "FAILED"
@@ -2089,7 +2100,7 @@ impl Board {
         if meetings::leader_open(db, p, self, actor, id, run, reply)? {
             return Ok(());
         }
-        if p.snapshot_id.is_some() && self.leader(actor) {
+        if self.leader(actor) {
             composition::validate_reviews(db, p, self, id, run, reply)?;
         }
         if reply.get("actions").is_some_and(|a| !a.is_array()) {
