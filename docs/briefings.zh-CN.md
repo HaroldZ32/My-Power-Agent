@@ -36,4 +36,4 @@
 - 输入「盯一下简报第1条」，或追问工单后说「盯一下」，确认后加入项目共享事项。已有跟踪继续沿用，原有提醒时间不变。关闭简报不会取消跟踪。
 - 输入「办理第1条」进入原事项，核对后再单独确认业务操作。若工单版本或访问权已变化，重新打开简报核对。
 
-本机客户端可向 \`briefing.get\` 同时传入 \`briefing_id\` 与 \`event_id\` 重查一项。确认跟踪时用 \`briefing.track\` 提交这两个编号、\`project\`、\`expected_instance\`、\`order_id\` 与当前工单的 \`version\`。简报送达、已读和事项办结各有独立记录。
+本机客户端可向 `briefing.get` 同时传入 `briefing_id` 与 `event_id` 重查一项。确认跟踪时用 `briefing.track` 提交这两个编号、`project`、`expected_instance`、`order_id` 与当前工单的 `version`。简报送达、已读和事项办结各有独立记录。
