@@ -300,6 +300,47 @@ fn snapshot_composition_retry_uses_the_same_selection_and_private_ref() {
 }
 
 #[test]
+fn latest_handover_restores_exact_resubmitted_snapshot_without_a_private_checkpoint() {
+    let p = TestProject::new();
+    p.assignment(r#"    if info["is_leader"]:
+        children=[o for o in call("project_plan",action="queue")["orders"] if o["parent"]==job["id"]]
+        if not children:
+            return wait(create("code",write_paths=["src/data"]))
+        c=children[0]
+        assert c["state"]=="SUBMITTED"
+        if c["result"]=="first":
+            return wait(dict(action="rework",id=c["id"],note="update"))
+        if c["owner"]=="62":
+            return wait(dict(action="reassign",id=c["id"],owner="63"))
+        return wait(dict(action="accept",id=c["id"],note="verified"))
+    path=Path("src/data")
+    if job["owner"]=="62":
+        if not job.get("delivery_run"):
+            path.write_text("first")
+            return dict(action="submit",evidence="first",project_handoff=dict(progress="old",remaining="test",verify="old check"))
+        path.write_text("second")
+        return dict(action="submit",evidence="second",handoff="private v2")
+    h=job["handover"]
+    assert path.read_text()=="second" and snap["input"]==h["snapshot_id"]
+    assert h["run"]==job["delivery_run"] and h["evidence"]=="second"
+    assert h["previous"]["historical"] and h["previous"]["progress"]=="old"
+    assert "private v2" not in str(info)
+    return dict(action="submit",evidence="verified")"#);
+    let _daemon = p.start();
+    begin(&p);
+    let b = p.until(|b| {
+        b["orders"][1]["state"] == "ACCEPTED"
+            || b["orders"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|o| o["state"] == "FAILED")
+    });
+    assert_eq!(b["orders"][1]["state"], "ACCEPTED", "{b}");
+    assert_eq!(b["orders"][1]["owner"], "63");
+}
+
+#[test]
 fn snapshot_composition_preserves_working_changes_when_a_dependent_order_changes_hands() {
     let p = TestProject::new();
     p.assignment(r#"    if info["is_leader"]:

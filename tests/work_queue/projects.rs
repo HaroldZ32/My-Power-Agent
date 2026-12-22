@@ -92,6 +92,63 @@ fn deny(s: &mut Store, p: &str, mut r: Value) -> String {
 }
 
 #[test]
+fn latest_handover_preserves_the_new_git_evidence_but_not_private_notes() {
+    let (f, mut s) = setup();
+    seat(&mut s, "a", "3");
+    write(&mut s, "a", goal());
+    let leader = next(&mut s, "1");
+    end(
+        &mut s,
+        &leader,
+        json!({"action":"wait","note":"review","actions":[
+        {"action":"create","owner":"2","scope":"payments","acceptance":"repro","outcome":"regression"}]}),
+    );
+    let first = next(&mut s, "2");
+    let id = &first["order_id"];
+    end(
+        &mut s,
+        &first,
+        json!({"action":"submit","evidence":"old","commit":"a".repeat(40),
+        "project_handoff":{"progress":"v1","remaining":"test","verify":"check one"}}),
+    );
+    let leader = next(&mut s, "1");
+    end(
+        &mut s,
+        &leader,
+        json!({"action":"wait","note":"again","actions":[
+        {"action":"rework","id":id,"note":"repeat tests"}]}),
+    );
+    let second = next(&mut s, "2");
+    end(
+        &mut s,
+        &second,
+        json!({"action":"submit","evidence":"new checks","commit":"b".repeat(40),
+        "handoff":"PRIVATE CHECKPOINT"}),
+    );
+    let prior = user(&mut s, "a", json!({"action":"list"}))["orders"][1].clone();
+    drop(s);
+    let mut s = f.open();
+    let leader = next(&mut s, "1");
+    end(
+        &mut s,
+        &leader,
+        json!({"action":"wait","note":"review","actions":[
+        {"action":"reassign","id":id,"owner":"3"}]}),
+    );
+    let job = next(&mut s, "3");
+    let h = &job["order"]["handover"];
+    assert_eq!(h["run"], second["run"]);
+    assert_eq!(h["order_version"], prior["version"]);
+    assert_eq!(h["commit"], "b".repeat(40));
+    assert_eq!(h["evidence"], "new checks");
+    assert_eq!(h["previous"]["run"], first["run"]);
+    assert_eq!(h["previous"]["historical"], true);
+    assert_eq!(h["previous"]["progress"], "v1");
+    assert!(h["remaining"].as_str().unwrap().contains("Unknown"));
+    assert!(!job.to_string().contains("PRIVATE CHECKPOINT"));
+}
+
+#[test]
 fn replacement_leader_reviews_durable_candidate_and_new_member_resumes() {
     let (f, mut s) = setup();
     seat(&mut s, "a", "3");
