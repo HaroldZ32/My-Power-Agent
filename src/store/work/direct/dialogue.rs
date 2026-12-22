@@ -164,7 +164,10 @@ fn still_current(db: &Connection, scope: &Value) -> Result<bool> {
     }
 }
 
-pub(in crate::store::work) fn next(db: &Connection) -> Result<Value> {
+pub(in crate::store::work) fn next(
+    db: &Connection,
+    schedule: Option<(&[String], Option<&str>)>,
+) -> Result<Value> {
     if db.query_row(
         "SELECT EXISTS(SELECT 1 FROM direct_turns WHERE status='running')",
         [],
@@ -182,14 +185,26 @@ pub(in crate::store::work) fn next(db: &Connection) -> Result<Value> {
          AND d.body->>'$.from.address.identity'=a.body->>'$.from.identity'
          AND d.body->'$.to[0].address'=a.body->'to'
          AND NOT EXISTS(SELECT 1 FROM work_runs WHERE owner=a.agent AND ended_ms IS NULL)
+         AND NOT EXISTS(SELECT 1 FROM project_members m JOIN work_boards b ON b.project=m.project_name
+             JOIN json_each(b.body,'$.orders') o
+             WHERE m.agent_id=a.agent AND o.value->>'owner'=a.agent AND o.value->>'state'='RUNNING')
          AND NOT EXISTS(SELECT 1 FROM direct_turns t WHERE t.identity=p.identity AND t.seq=p.seq)
          ORDER BY d.seq",
     )?;
     let mut rows = query.query([now_ms()])?;
     while let Some(row) = rows.next()? {
         let scope = stored_json(row.get(2)?)?;
+        let id = field(&scope["to"], "id")?;
+        if schedule.is_some_and(|(deferred, _)| deferred.iter().any(|agent| agent == id)) {
+            continue;
+        }
         if !still_current(db, &scope)? {
             continue;
+        }
+        // The daemon acquires the same per-agent gate used at resident dispatch
+        // before coming back to recheck all database conditions and debit.
+        if schedule.is_some_and(|(_, reserved)| reserved != Some(id)) {
+            return Ok(json!({"idle_candidate":id}));
         }
         let identity: String = row.get(0)?;
         let version: i64 = row.get(1)?;

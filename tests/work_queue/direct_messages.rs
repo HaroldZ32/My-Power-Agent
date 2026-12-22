@@ -428,3 +428,67 @@ fn active_run_only_sees_its_own_mail_and_idle_replies_wait_until_after_work() {
         .is_err());
     assert_eq!(internal(&mut s, W::Next)["dialogue"]["text"], "working");
 }
+
+#[test]
+fn private_acknowledgement_wakes_only_the_original_sender_once() {
+    let f = Fixture::new();
+    let mut s = f.open();
+    let a = person(&mut s, "2");
+    let other = person(&mut s, "3");
+    let sent = dm(
+        &mut s,
+        "0",
+        json!({"action":"send","to":[a,other],"request_id":"message","text":"private"}),
+    )
+    .unwrap();
+    let request = |key: &str| json!({"op":"direct","request":{"action":"ack","message_id":sent["message_id"],"request_id":key}});
+    let (receipt, wake, events) = s.execute_with_events("2", &request("read")).unwrap();
+    assert!(events.is_empty());
+    assert_eq!(wake, Some((Wake::Direct, vec!["0".to_owned()])));
+    for key in ["read", "read-again"] {
+        let (again, wake, events) = s.execute_with_events("2", &request(key)).unwrap();
+        assert_eq!(again["read_ms"], receipt["read_ms"]);
+        assert!(wake.is_none() && events.is_empty());
+    }
+}
+
+#[test]
+fn resident_running_order_blocks_an_idle_reply_without_charging_for_it() {
+    let f = Fixture::new();
+    let mut s = f.open();
+    let a = person(&mut s, "2");
+    let b = person(&mut s, "3");
+    let permit = permission(&mut s, &a, &b, "demo", 1);
+    dm(&mut s, "0", permit).unwrap();
+    let g = write(&mut s, "demo", goal());
+    let mcp = |q: Value| json!({"op":"project_plan","action":"work","request":q});
+    let child = s
+        .execute(
+            "1",
+            &mcp(json!({"action":"create","owner":"2","parent":g["id"],
+      "outcome":"change","scope":"child","acceptance":"test","request_id":"delegate","version":1})),
+        )
+        .unwrap()
+        .0;
+    s.execute(
+        "2",
+        &mcp(json!({"action":"start","id":child["id"],"version":2,"request_id":"start"})),
+    )
+    .unwrap();
+    dm(
+        &mut s,
+        "3",
+        json!({"action":"send","to":[a],"text":"later","request_id":"incoming"}),
+    )
+    .unwrap();
+    assert!(internal(&mut s, W::Next).is_null());
+    assert_eq!(
+        f.db()
+            .query_row("SELECT budget FROM direct_permissions", [], |r| r
+                .get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+    s.execute("2",&mcp(json!({"action":"submit","id":child["id"],"version":3,"request_id":"done","evidence":"checked"}))).unwrap();
+    assert_eq!(internal(&mut s, W::Next)["dialogue"]["text"], "later");
+}
