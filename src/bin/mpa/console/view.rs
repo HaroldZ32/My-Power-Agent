@@ -922,7 +922,27 @@ impl App {
                 } else {
                     value
                 };
-                let preview = if matches!(op, Op::ApplyProposal | Op::Interpret(_) | Op::Dialogue) {
+                let preview = if *op == Op::New {
+                    let hint = if self.staffing_supported() && self.data["board"]["enabled"] == true
+                    {
+                        scope::hint()
+                    } else {
+                        ""
+                    };
+                    let charge = if self.data["board"]["automatic"] == true {
+                        cost()
+                    } else {
+                        ""
+                    };
+                    format!(
+                        "{} · {value}\n{}\n{hint}\n{charge}",
+                        self.project,
+                        scope::description(&json!([]), value)
+                    )
+                } else if matches!(
+                    op,
+                    Op::ApplyProposal | Op::Interpret(_) | Op::Scope(..) | Op::Dialogue
+                ) {
                     value.clone()
                 } else if let Op::Talk(a) = op {
                     format!("{warning}\n\n{}", self.review_text(*a, value))

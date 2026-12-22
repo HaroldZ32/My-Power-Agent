@@ -21,6 +21,8 @@ use tokio::process::Command;
 use tokio::sync::{broadcast, mpsc, oneshot, Mutex as AsyncMutex};
 
 const CAPTAIN_EXCLUDE_TOOLS_CSV: &str = "read,write,edit,bash,powershell,grep,find,ls,codemode,tool_search,list_mcp_resources,list_mcp_resource_templates,read_mcp_resource,mcp__agent_channel_exec__*,mcp__agent-channel-exec__*";
+const MEMBER_READ_ONLY_EXCLUDE: &str =
+    "write,edit,bash,powershell,codemode,mcp__agent_channel_exec__*,mcp__agent-channel-exec__*";
 const READER_TOOLS_CSV: &str =
     "read,grep,find,ls,mcp__agent_channel_exec__bash_status,mcp__agent_channel_exec__bash_output";
 const READER_EXCLUDE_TOOLS_CSV: &str = "write,edit,bash,powershell,codemode,tool_search,list_mcp_resources,list_mcp_resource_templates,read_mcp_resource,mcp__agent_channel__*,mcp__agent-channel__*,mcp__mpa_subagent__*,mcp__agent_channel_exec__bash_start,mcp__agent_channel_exec__bash_kill,mcp__agent-channel-exec__bash_start,mcp__agent-channel-exec__bash_kill,*__bash_start,*__bash_kill";
@@ -1118,7 +1120,12 @@ impl PiHost {
             args.push("--append-system-prompt".into());
             args.push(system_prompt.to_owned());
         }
-        if !cfg.native_member() {
+        if cfg.source_read_only() && cfg.native_member() {
+            args.extend([
+                "--exclude-tools".to_owned(),
+                MEMBER_READ_ONLY_EXCLUDE.to_owned(),
+            ]);
+        } else if !cfg.native_member() {
             args.extend(Self::build_headless_tool_args(self.role, subagent_role));
         }
 
@@ -1562,7 +1569,12 @@ impl PiHost {
             args.push("--append-system-prompt".into());
             args.push(system_prompt.to_owned());
         }
-        if !cfg.native_member() {
+        if cfg.source_read_only() && cfg.native_member() {
+            args.extend([
+                "--exclude-tools".to_owned(),
+                MEMBER_READ_ONLY_EXCLUDE.to_owned(),
+            ]);
+        } else if !cfg.native_member() {
             args.extend(Self::build_headless_tool_args(self.role, subagent_role));
         }
         args.push("-p".into());

@@ -141,13 +141,11 @@ pub(super) fn detail(v: &Value) -> String {
             lines.push(format!("{name}  {value}"))
         }
     }
-    if let Some(paths) = c["write_paths"].as_array() {
-        let paths = paths.iter().map(text).collect::<Vec<_>>().join(", ");
-        lines.push(if paths.is_empty() {
-            tr("Read-only", "只读").into()
-        } else {
-            format!("{}  {paths}", tr("Write paths", "可写路径"))
-        });
+    if c["action"] == "create" {
+        lines.push(scope::description(&c["write_paths"], text(&c["outcome"])));
+        if c["mode"] != "resident" {
+            lines.push(scope::hint().into());
+        }
     }
     for member in items(&c["members"]) {
         let role = if member["leader"] == true {
