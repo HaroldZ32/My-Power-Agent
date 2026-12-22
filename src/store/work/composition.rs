@@ -89,10 +89,12 @@ pub(super) fn member(db: &Connection, uid: &str, o: &Order) -> Result<Value> {
         }
         base.clone()
     };
-    Ok(
-        json!({"order_id":o.id,"owner":o.owner,"version":o.version,"run":o.delivery_run,
-        "base":base,"snapshot_id":id,"commit":o.commit}),
-    )
+    let mut proof = json!({"order_id":o.id,"owner":o.owner,"version":o.version,"run":o.delivery_run,
+        "base":base,"snapshot_id":id,"commit":o.commit});
+    if !o.prior_authors.is_empty() {
+        proof["prior_authors"] = json!(o.prior_authors);
+    }
+    Ok(proof)
 }
 
 fn selection(b: &Board, target: &Order, kind: &str, selected: &[String]) -> Result<Vec<usize>> {
@@ -145,7 +147,7 @@ fn selection(b: &Board, target: &Order, kind: &str, selected: &[String]) -> Resu
     Ok(ordered)
 }
 
-fn reviewed(o: &Order) -> Value {
+pub(super) fn reviewed(o: &Order) -> Value {
     json!({"version":o.version,"owner":o.owner,"state":o.state,"run":o.delivery_run,
         "commit":o.commit,"snapshot_id":o.snapshot_id})
 }
@@ -210,7 +212,21 @@ pub(super) fn validate_reviews(
             if child.parent.as_deref() != Some(id) {
                 return invalid("wrong_parent");
             }
-            if seen[&child.id] != reviewed(child) {
+            let mut references = reply["actions"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|a| {
+                    a["id"] == child.id && matches!(a["action"].as_str(), Some("accept" | "rework"))
+                })
+                .filter_map(|a| a.get("review_ref"))
+                .chain(reply.get("review_refs").and_then(|v| v.get(&child.id)))
+                .peekable();
+            if references.peek().is_some() {
+                for reference in references {
+                    inspection::validate(db, p, run, child, reference)?;
+                }
+            } else if seen[&child.id] != reviewed(child) {
                 return conflict("stale_child_review");
             }
         }
@@ -259,7 +275,8 @@ fn enqueue(
     let id = mint_random_hex(16)?;
     let mut plan = json!({"target":target.id,"version":target.version,"owner":target.owner,
         "leader":b.leader,"kind":kind,"baseline":head,"revision":revision,"selected":selected,"members":members,
-        "resolver":options["resolver"],"verifier":options["verifier"],"checks":options["checks"]});
+        "resolver":options["resolver"],"verifier":options["verifier"],"checks":options["checks"],
+        "require_independent":kind=="goal" && (target.require_independent || flag(options,"independent")?)});
     if plan["members"][0]["external"]["resolver"].is_string() {
         plan["resolver"] = plan["members"][0]["external"]["resolver"].clone();
     }
@@ -271,6 +288,12 @@ fn enqueue(
         }
     }
     plan["inherited"] = json!(inherited);
+    if plan["require_independent"] == true {
+        let verifier = field(&plan, "verifier")?;
+        if !inspection::independent(&plan, &inspection::authors(&plan, &Value::Null), verifier) {
+            return conflict("independent_verification_required");
+        }
+    }
     db.execute(
         "INSERT INTO snapshot_compositions VALUES(?,?,?,'queued',0,?,'{}',?)",
         params![id, uid, plan.to_string(), head, now_ms()],
@@ -560,9 +583,12 @@ pub(super) fn complete(
                 .as_ref()
                 .is_some_and(|g| g["state"] != "ready")
             || req.as_object().is_none_or(|fields| {
-                fields
-                    .keys()
-                    .any(|k| !matches!(k.as_str(), "orders" | "resolver" | "verifier" | "checks"))
+                fields.keys().any(|k| {
+                    !matches!(
+                        k.as_str(),
+                        "orders" | "resolver" | "verifier" | "checks" | "independent"
+                    )
+                })
             })
         {
             return invalid("invalid_integration_request");

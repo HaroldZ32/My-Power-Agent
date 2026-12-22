@@ -318,7 +318,9 @@ impl DshHost {
 
     fn permission_mode(cfg: &HostConfig) -> &'static str {
         match cfg.role {
-            HostRole::Captain if cfg.native_member() => "workspace-write",
+            HostRole::Captain if cfg.native_member() && !cfg.source_read_only() => {
+                "workspace-write"
+            }
             HostRole::Captain => "read-only",
             HostRole::Subagent => "danger-full-access",
         }

@@ -163,6 +163,7 @@ impl HostConfig {
                 "MPA_EXEC_SOCKET",
                 "MPA_WORK_RUN",
                 "MPA_SNAPSHOT_RUN",
+                "MPA_VERIFICATION_RUN",
             ] {
                 cmd.env_remove(key);
             }
@@ -170,6 +171,11 @@ impl HostConfig {
     }
     // Only an explicitly identified project member gets native tools. Missing
     // role metadata (including old runtime state) retains the restricted policy.
+    pub fn source_read_only(&self) -> bool {
+        self.channel_env
+            .get("MPA_SOURCE_READ_ONLY")
+            .is_some_and(|v| v == "1")
+    }
     pub fn native_member(&self) -> bool {
         self.role == HostRole::Captain
             && self
@@ -625,6 +631,7 @@ pub fn evaluate_tool_approval(
             | "project_kb_search"
             | "project_kb_get"
             | "project_kb_history"
+            | "project_candidate"
             | "project_snapshot"
             | "project_info"
             | "project_peers"
