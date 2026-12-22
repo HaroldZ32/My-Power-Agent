@@ -153,7 +153,7 @@ fn validate(
     preview.orders[idx].run = None;
     db.execute_batch("SAVEPOINT interactive_preview")?;
     let checked = preview
-        .complete(db, p, &o.owner, &o.id, run, reply)
+        .complete(db, p, &o.owner, &o.id, Completion::Preflight(run), reply)
         .and_then(|()| {
             if preview.orders[idx].meeting_waits.is_empty() {
                 knowledge::capture(db, p, &mut preview.orders[idx], run, reply)

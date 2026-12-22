@@ -569,6 +569,7 @@ pub(super) fn complete(
     b: &mut Board,
     actor: &str,
     id: &str,
+    completion: Completion<'_>,
     reply: &Value,
 ) -> Result<()> {
     let i = b.index(id)?;
@@ -627,21 +628,39 @@ pub(super) fn complete(
         }
         let uid = knowledge::uid(db, &p.name)?;
         check_input(db, &uid, b, o)?;
-        let output = snapshots::record(db, &uid, o.snapshot_id.as_deref().unwrap_or_default())?;
         let input = o.snapshot_base.as_deref().unwrap_or_default();
-        if output.parents != [input] || output.root != snapshots::record(db, &uid, input)?.root {
+        let review = runs::inspect(db, &uid, completion.run())?;
+        if review["claim"]["order_id"] != id
+            || review["claim"]["input"] != input
+            || review["claim"]["base"] != input
+            || review["claim"]["write_paths"] != json!([])
+        {
             return conflict("integration_delivery_mismatch");
+        }
+        match completion {
+            // The service has scanned the read-only input. The Leader's
+            // delivery will only exist after stopping the writer.
+            Completion::Preflight(_) => {
+                if review["phase"] != "prepared" {
+                    return conflict("missing_workspace_preview");
+                }
+            }
+            Completion::Final(run) => {
+                let output =
+                    snapshots::record(db, &uid, o.snapshot_id.as_deref().unwrap_or_default())?;
+                if output.source.run.as_deref() != Some(run)
+                    || output.parents != [input]
+                    || output.root != snapshots::record(db, &uid, input)?.root
+                {
+                    return conflict("integration_delivery_mismatch");
+                }
+            }
         }
         if o.integration
             .as_ref()
             .is_some_and(|g| g["check_id"].is_string())
         {
-            let review_run = output
-                .source
-                .run
-                .as_deref()
-                .ok_or_else(|| Error::Conflict("missing_goal_run".into()))?;
-            let proof = promotion::verify(db, &uid, b, o, &runs::inspect(db, &uid, review_run)?)?;
+            let proof = promotion::verify(db, &uid, b, o, &review)?;
             let version = o.version;
             if let Some(g) = &mut b.orders[i].integration {
                 g["verification"] = proof;
