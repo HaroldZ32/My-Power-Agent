@@ -1,6 +1,7 @@
 //! One versioned PLAN per project. Only the store actor reads and updates it.
 //! Assignments use the same durable, idempotent mailbox path as ordinary mail.
 use super::*;
+pub(super) mod delivery;
 
 #[derive(Debug, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -108,14 +109,14 @@ impl Store {
             "assign"
         } else {
             match req["action"].as_str() {
-                Some(a @ ("read" | "save" | "accept")) => a,
+                Some(a @ ("read" | "save" | "accept" | "submit")) => a,
                 _ => return invalid("invalid_plan_action"),
             }
         };
         if action == "read" {
             return Ok((json!(plan), None, vec![]));
         }
-        if !is_leader {
+        if !is_leader && action != "submit" {
             return invalid("only_leader_can_manage_plan");
         }
         if req["revision"].as_i64() != Some(plan.revision) {
@@ -163,6 +164,9 @@ impl Store {
             if !members.contains(&task.owner) {
                 return invalid("task_owner_must_be_project_member");
             }
+            if action == "submit" && agent != task.owner {
+                return invalid("only_assigned_member_can_submit");
+            }
             if !task
                 .depends_on
                 .iter()
@@ -178,6 +182,28 @@ impl Store {
                     return conflict("task_already_accepted");
                 }
                 if let Some((submission_id, _)) = receipt {
+                    let status = delivery::status(&self.db, submission_id)?;
+                    if matches!(status, delivery::Status::Stale) {
+                        return conflict("stale_plan_assignment");
+                    }
+                    if let Some(confirm) = req.get("confirm_owner") {
+                        if confirm != &task.owner {
+                            return conflict("stale_plan_assignment");
+                        }
+                        if matches!(status, delivery::Status::Legacy) {
+                            let tx = self.db.transaction()?;
+                            delivery::bind(&tx, &project_name, submission_id, &assignment)?;
+                            let mut out = Self::mail_receipt(&tx, submission_id, submission_id)?;
+                            tx.commit()?;
+                            out.2.push(StoreEvent {
+                                project_name,
+                                agent_id: Some(task.owner.clone()),
+                                kind: "work_inbox".into(),
+                                payload: json!({"plan":true}),
+                            });
+                            return Ok(out);
+                        }
+                    }
                     return Self::mail_receipt(&self.db, submission_id, submission_id);
                 }
                 return self.send(
@@ -188,12 +214,30 @@ impl Store {
                     }),
                 );
             }
+            let (dispatch, _) =
+                receipt.ok_or_else(|| Error::Conflict("task_not_assigned".into()))?;
+            if action == "submit" {
+                return delivery::submit(&mut self.db, &project, task, dispatch, req);
+            }
             let evidence = req["evidence"]
                 .as_str()
                 .filter(|s| single_line(s))
                 .ok_or_else(|| Error::Request("invalid_acceptance_evidence".into()))?;
-            if receipt.is_none() {
-                return conflict("task_not_assigned");
+            let proof = match delivery::status(&self.db, dispatch)? {
+                delivery::Status::Submitted(proof) => proof,
+                delivery::Status::Stale => return conflict("stale_plan_assignment"),
+                delivery::Status::Legacy | delivery::Status::Awaiting => {
+                    return conflict("task_delivery_required")
+                }
+            };
+            if req["delivery_id"] != proof["delivery_id"] {
+                return conflict("review_delivery_required");
+            }
+            if let Some(previous) = plan.accepted.get(id) {
+                if previous != evidence {
+                    return conflict("task_already_accepted");
+                }
+                return Ok((json!(plan), None, vec![]));
             }
             plan.accepted.insert(id.to_owned(), evidence.to_owned());
         }

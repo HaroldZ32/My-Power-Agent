@@ -67,8 +67,9 @@ PLAN 由守护进程保存在项目的 SQLite 记录中，成员通过 `project_
 
 1. 只有 Leader 能保存整份计划。每版最多 128 项，整次请求需在 64 KiB 以内。每项都要显式列出依赖，只能引用前面的任务，且不能重复。相同 `scope` 的任务必须有依赖顺序。不同范围的就绪任务可并行。保存递增版本。仅调序保留验收。变更任务后，该任务和受影响的下游重新验收。
 2. Leader 调用 `project_assign`，传入 `{"revision":1,"task_id":"parse-empty"}`。每次只发送一项，收件人和验收条件取自 PLAN。同一版本同一任务重试会复用消息，换任后的 Leader 也可沿用原派单并验收。受管项目保留 `project_assignment` 消息类型，普通 `send` 不能用它派单。没有可用成员时，先通过 `ask_human` 请求增派成员。
-3. 成员核对版本、负责人和范围，用 `send` 回报证据。Leader 独立核验后调用 `project_plan`，传入 `{"action":"accept","revision":1,"task_id":"parse-empty","evidence":"已核对空输入的错误类型和输出"}`。完成后才可派发 `test-empty`。任务过大或范围变化时先重拆并保存新版本。
-4. 由成员集成和推送成果。Leader 使用 `mpa_git_request_merge` 显式指定已审查的成员分支，例如 `mpa/agent-2`，等待人工授权。
+3. 收到派单的成员核对版本和范围，通过 `project_plan` 提交 `{"action":"submit","revision":1,"task_id":"parse-empty","submission_id":25,"request_id":"proof-1","evidence":"运行空输入测试，返回预期错误"}`。用队列里的实际 `submission_id`。本轮一份交付，同参重试取回同一回执。普通消息、已读和派单记录都无法代替提交。
+4. Leader 在 `project_plan` 的 `queue` 中查看 `delivery`，独立核验后传入 `{"action":"accept","revision":1,"task_id":"parse-empty","delivery_id":"PD-替换","evidence":"已核对空输入的错误类型和输出"}`。完成后才可派发 `test-empty`。任务过大、范围变化或需重新提交时先核对并保存新版本。
+5. 由成员集成和推送成果。Leader 使用 `mpa_git_request_merge` 显式指定已审查的成员分支，例如 `mpa/agent-2`，等待人工授权。
 
 守护进程校验结构、身份、依赖、版本及相同范围的写入顺序。自然语言描述是否只含一个目标、两个范围是否实际重叠、证据是否充分，仍需 Leader 和成员审查。
 
@@ -89,8 +90,10 @@ mpa_project --json queue --name demo
 |---|---|
 | `READY` | 具备派单条件，仍需 Leader 调用 `project_assign` |
 | `LOCKED` | 查看 `blockers` 中的项目、负责人或依赖问题，`pending_dependencies` 列出未验收的前置任务 ID |
-| `NEEDS_REVIEW` | 已派未验收，`assigned_by` 与 `submission_id` 指向原派单。仅凭消息无法判断执行进度，需核对交付 |
+| `NEEDS_REVIEW` | 成员已提交，`delivery` 记录交付编号、成员、版本、证据和时间。独立核验后才可验收 |
 | `ACCEPTED` | 已验收，`evidence` 保存验收证据 |
+
+已派单但缺少交付时，队列为 `LOCKED`，`assigned_by` 和 `submission_id` 保留原派单。遇到 `awaiting_delivery` 由原成员执行第 3 步。旧派单出现 `confirm_assignment` 时，Leader 核实当前在任者后在原 `project_assign` 参数里加 `"confirm_owner":"2"`（换成实际成员 ID），再通知成员补交。该操作不重发旧邮件。遇到 `revise_assignment` 说明任职已变更，应保存新版本并重新派单。旧客户端看不到交付编号时要先升级，不能沿用旧版仅填写验收文字的操作。
 
 守护进程升级时自动为现存 PLAN 补建工单记录，不派单、不确认邮件、不启动执行。相同项目中相同 `task_id` 的 `work_order_id` 跨版本保持稳定，全新任务请使用新 ID。历史快照保留各版任务和验收证据。当前版沿用未变化且前置验收仍有效的证据。查询队列不会自动执行任何工单。
 

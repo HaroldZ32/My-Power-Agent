@@ -73,7 +73,8 @@ pub(crate) const EFFORT_WRITER: i64 = 37;
 pub(crate) const GROUPS_WRITER: i64 = 38;
 // v0.4 would finish staged reviews without checking their delivery identity.
 pub(crate) const REVIEW_WRITER: i64 = 39;
-pub(crate) const MAILBOX_WRITER: i64 = REVIEW_WRITER;
+pub(crate) const PLAN_DELIVERY_WRITER: i64 = 40;
+pub(crate) const MAILBOX_WRITER: i64 = PLAN_DELIVERY_WRITER;
 // Applies to per-agent stores (including work orders) and the shared KB.
 // An older writer could replace a vector but leave its origin untouched.
 const VECTOR_WRITER: i64 = 2;
@@ -286,6 +287,7 @@ impl Database {
                 (PEOPLE_WRITER,"person_receipts","request_id,digest,reply,created_ms"),
                 (PROPOSAL_WRITER,"secretary_drafts","uid,owner,id,revision,body,updated_ms"),
                 (PROPOSAL_WRITER,"secretary_draft_receipts","uid,owner,request_id,digest,body,created_ms"),
+                (PLAN_DELIVERY_WRITER,"plan_deliveries","submission,order_id,revision,owner,identity,hired_ms,retired,request_id,delivery"),
                 (GROUPS_WRITER,"work_groups","uid,group_id,name,version,contact,archived,created_ms,updated_ms"),
                 (GROUPS_WRITER,"work_group_members","seq,uid,group_id,agent,identity,appointment,mode,display_name,joined_ms,ended_ms"),
                 (GROUPS_WRITER,"work_group_orders","seq,uid,order_id,group_id,collaborators,assigned_ms,ended_ms"),
@@ -322,6 +324,16 @@ impl Database {
                 {
                     return Err(incompatible(&format!("invalid {table} ledger")));
                 }
+            }
+            if min_writer >= PLAN_DELIVERY_WRITER
+                && db.query_row(
+                    "SELECT count(*) FROM sqlite_schema WHERE type='trigger'
+                 AND name IN ('plan_member_changed','plan_member_left')",
+                    [],
+                    |r| r.get::<_, i64>(0),
+                )? != 2
+            {
+                return Err(incompatible("missing PLAN appointment guards"));
             }
             if min_writer >= GROUPS_WRITER && !db.query_row(
                 "SELECT EXISTS(SELECT 1 FROM pragma_index_list('work_group_orders') WHERE name='work_group_primary' AND [unique]=1 AND partial=1)
