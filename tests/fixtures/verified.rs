@@ -28,7 +28,10 @@ const VERIFY: &str = r#"    if info["is_leader"]:
         test=job["integration_check"]
         assert job["owner"]=="63" and not snap["write_paths"] and snap["input"]==test["snapshot_id"]
         assert job["acceptance"]=="combined suite" and not Path("target").exists()
+        assert not Path("src/data").stat().st_mode & 0o222
+        assert not Path("src").stat().st_mode & 0o222
         Path("target").mkdir()
+        Path("target/checked").write_text("temporary output")
         if snap["revision"]==2 and Path("src/data").read_text()!="old":
             assert Path("src/data").read_text()=="both"
             return dict(action="submit",passed=True,evidence="tested resolution")

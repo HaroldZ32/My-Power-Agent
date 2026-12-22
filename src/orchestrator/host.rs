@@ -163,6 +163,7 @@ impl HostConfig {
                 "MPA_EXEC_SOCKET",
                 "MPA_WORK_RUN",
                 "MPA_SNAPSHOT_RUN",
+                "MPA_VERIFICATION_RUN",
             ] {
                 cmd.env_remove(key);
             }
@@ -623,6 +624,7 @@ pub fn evaluate_tool_approval(
             | "project_kb_search"
             | "project_kb_get"
             | "project_kb_history"
+            | "project_candidate"
             | "project_snapshot"
             | "project_info"
             | "project_peers"

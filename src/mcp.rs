@@ -716,9 +716,17 @@ pub async fn serve(directory: &Path) -> MainResult<()> {
             matches!(
                 t["name"].as_str(),
                 Some("whoami" | "project_info" | "project_peers" | "project_plan")
-            ) || (member && !snapshots && t["name"] == "mpa_git_sync")
+            ) || (member
+                && !snapshots
+                && std::env::var("MPA_VERIFICATION_RUN").as_deref() != Ok("1")
+                && t["name"] == "mpa_git_sync")
         });
         let id = json!({"type":"string","minLength":1,"maxLength":128});
+        available.push(tool("project_candidate","Inspect your fixed input or, as Leader, a submitted/accepted child by order_id. An omitted path lists changed files for diff. Use version to pin subsequent pages and cite review_ref when deciding. Read only.",
+            &["action"], json!({"action":{"enum":["evidence","tree","file","diff"]},"order_id":id,
+                "version":{"type":"integer","minimum":1},"side":{"enum":["candidate","baseline"]},
+                "path":{"type":"string","minLength":1,"maxLength":3072},"offset":{"type":"integer","minimum":0},
+                "limit":{"type":"integer","minimum":1,"maximum":100}}), true));
         if snapshots {
             available.push(tool("project_snapshot","Read source or history of assigned inputs, or list path differences from baseline to input. For a resolution order use conflict with an assigned path to inspect base, left and right, up to 8192 bytes per side at byte offset.",&["action"],
                 json!({"action":{"enum":["source","history","diff","conflict"]},"id":id,"from":id,"to":id,"path":{"type":"string","maxLength":3072},"offset":{"type":"integer","minimum":0}}),true));
