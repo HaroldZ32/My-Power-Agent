@@ -290,7 +290,7 @@ fn enqueue(
     plan["inherited"] = json!(inherited);
     if plan["require_independent"] == true {
         let verifier = field(&plan, "verifier")?;
-        if !inspection::independent(&plan, verifier) {
+        if !inspection::independent(&plan, &inspection::authors(&plan, &Value::Null), verifier) {
             return conflict("independent_verification_required");
         }
     }
