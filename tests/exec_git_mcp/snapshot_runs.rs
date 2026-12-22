@@ -590,3 +590,6 @@ fn snapshot_meeting_uses_short_scoped_turns_without_candidate_trees_or_project_t
     );
     assert_eq!(count("SELECT count(*) FROM project_knowledge"), 0);
 }
+
+#[path = "review_version.rs"]
+mod review_version;

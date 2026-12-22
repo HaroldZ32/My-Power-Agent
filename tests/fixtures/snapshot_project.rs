@@ -120,6 +120,7 @@ impl TestProject {
             Some(&self.path),
             &[
                 ("MPA_HOST_MODE", "on"),
+                ("MPA_WORK_CONCURRENCY", "2"),
                 (
                     "MPA_CODEX_BIN",
                     ws.root.join("stub-bin/codex").to_str().unwrap(),
