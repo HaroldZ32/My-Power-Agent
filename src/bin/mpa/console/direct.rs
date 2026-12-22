@@ -14,6 +14,7 @@ pub(super) enum Operation {
     Send,
     Ack,
     Authorize,
+    Inquiry,
     Revoke,
     Confirm,
 }
@@ -77,6 +78,7 @@ impl App {
                 Operation::Update
             }
             Char('a') if ctrl => Operation::Ack,
+            Char('f') if ctrl => Operation::Inquiry,
             Char('w') if ctrl => Operation::Authorize,
             Char('x') if ctrl => Operation::Revoke,
             Char('n' | 'j') if ctrl => {
@@ -158,9 +160,20 @@ impl App {
         Ok(())
     }
 
-    async fn authorize_dialogue(&mut self, client: &AdminClient, revoke: bool) -> Result<()> {
+    async fn authorize_dialogue(
+        &mut self,
+        client: &AdminClient,
+        operation: Operation,
+    ) -> Result<()> {
         let peer = &self.direct.peer["address"];
         let mut req = json!({"action":"policy.preview","to":peer,"from":{"id":"0","identity":"human:0","role":"human"},"project":self.project});
+        let revoke = operation == Operation::Revoke;
+        let inquiry = operation == Operation::Inquiry;
+        if inquiry {
+            req["from"] = client.contacts(json!({"role":"secretary"})).await?["contacts"][0]
+                ["address"]
+                .clone();
+        }
         let current = client
             .direct_messages(if revoke {
                 json!({"action":"policy.get","to":peer})
@@ -179,12 +192,22 @@ impl App {
             req["action"] = json!("policy.set");
             req["version"] = current["version"].clone();
             req["scope"] = current["scope"].clone();
-            req["budget"] = json!(3);
+            req["budget"] = json!(if inquiry { 1 } else { 3 });
             req["seconds"] = json!(900);
-            format!("{} · {} · {}\n{}\n{} {}",self.project,text(&current["harness"]),current["model"].as_str().unwrap_or("default"),
-              tr("Replace the current permission. For 15 minutes, up to three new one-to-one messages from you can each start one paid reply. Only that text is shared. No files or jobs. Ctrl+X revokes.",
-                 "替换当前许可。15 分钟内，你接下来发的最多 3 条单人私信可各启动一次付费回复。仅分享该条原话，无文件或工单权限。Ctrl+X 撤销。"),
-              tr("Previous turns left","原许可剩余次数"),current["current"]["remaining"].as_i64().unwrap_or(0))
+            format!(
+                "{} · {} · {}\n{}\n{} {}",
+                self.project,
+                text(&current["harness"]),
+                current["model"].as_str().unwrap_or("default"),
+                if inquiry {
+                    tr("Replace current permission. For 15 minutes the next confirmed inquiry from the secretary can start one paid reply. No file access. Ctrl+X revokes.","替换当前许可。15 分钟内仅下次经确认的秘书代问可启动一次付费回复。无文件权限，Ctrl+X 撤销。")
+                } else {
+                    tr("Replace the current permission. For 15 minutes, up to three new one-to-one messages from you can each start one paid reply. Only that text is shared. No files or jobs. Ctrl+X revokes.",
+                 "替换当前许可。15 分钟内，你接下来发的最多 3 条单人私信可各启动一次付费回复。仅分享该条原话，无文件或工单权限。Ctrl+X 撤销。")
+                },
+                tr("Previous turns left", "原许可剩余次数"),
+                current["current"]["remaining"].as_i64().unwrap_or(0)
+            )
         };
         req["request_id"] = json!(mint_random_hex(16).map_err(|e| e.to_string())?);
         self.direct.policy = Some(req);
@@ -211,10 +234,8 @@ impl App {
             }
             _ if !self.direct.open() => return Err(tr("Select a contact", "请先选择联系人").into()),
             Operation::Update | Operation::Older => {}
-            Operation::Authorize | Operation::Revoke => {
-                return self
-                    .authorize_dialogue(client, op == Operation::Revoke)
-                    .await
+            Operation::Authorize | Operation::Inquiry | Operation::Revoke => {
+                return self.authorize_dialogue(client, op).await
             }
             Operation::Confirm => {
                 let req = self

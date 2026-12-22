@@ -324,25 +324,24 @@ impl App {
         Ok(())
     }
 
+    pub(super) fn pending_dialogue(&self, raw: &str) -> Option<&Value> {
+        self.composer.consent.in_flight.iter().find(|v| {
+            v["text"] == raw
+                && v["project"] == self.project
+                && v["expected_instance"].is_string()
+                && v["expected_instance"] == self.data["board"]["instance"]
+        })
+    }
+
     pub(super) async fn dialogue_turn(
         &mut self,
         client: &AdminClient,
         raw: String,
         terminal: &mut ConsoleTerminal,
     ) -> Result<()> {
-        if !self.dialogue_permitted() {
-            return Err("project_dialogue_expired".into());
-        }
-        // A preview can overwrite the generic retry key. Recover a paid turn by
-        // its own key before allowing another submission of this same text.
-        if let Some(key) = self
-            .composer
-            .consent
-            .in_flight
-            .iter()
-            .find(|v| v["text"] == raw && v["expected_instance"] == self.data["board"]["instance"])
-            .cloned()
-        {
+        // A paid turn may have used the last allowed call. A receipt lookup
+        // authorizes no new model use, even after expiry or local revocation.
+        if let Some(key) = self.pending_dialogue(&raw).cloned() {
             let receipt = client
                 .conversation(
                     json!({"action":"recover_dialogue","request_id":key["request_id"],
@@ -376,12 +375,139 @@ impl App {
             )
             .into());
         }
+        if !self.dialogue_permitted() {
+            return Err("project_dialogue_expired".into());
+        }
         self.talk_action(client, Action::ModelChat, raw, terminal, true)
             .await
     }
 
+    pub(super) async fn inquiry_action(
+        &mut self,
+        client: &AdminClient,
+        value: &str,
+        send: bool,
+    ) -> Result<()> {
+        let raw = self.composer.draft.editor.text.trim().to_owned();
+        if !send {
+            let mut request = json!({"action":"inquiry.preview","project":self.project,"expected_instance":self.data["board"]["instance"],
+                "request_id":mint_random_hex(16).map_err(|e|e.to_string())?,"text":value});
+            if let Some((old, req)) = &self.inquiry {
+                if *old == raw
+                    && req["project"] == self.project
+                    && req["expected_instance"] == request["expected_instance"]
+                {
+                    // The previous response may have been lost. Reuse the exact
+                    // reviewed request, without reissuing an uncertain send.
+                    if req["sent"] == true {
+                        let receipt = client
+                            .secretary(json!({"action":"receipt","request_id":req["request_id"]}))
+                            .await;
+                        if let Ok(done) = receipt {
+                            self.inquiry = None;
+                            self.composer.draft.sent(Action::Write, &raw);
+                            self.refresh().await?;
+                            self.notice = text(&done["summary"]).into();
+                            return Ok(());
+                        }
+                        request["request_id"] = req["request_id"].clone();
+                    }
+                }
+            }
+            let view = client.secretary(request.clone()).await.map_err(|e| {
+                if e.contains("secretary_authority_changed") {
+                    tr(
+                        "Allow this project in secretary settings first.",
+                        "请先在秘书设置中授权本项目。",
+                    )
+                    .to_owned()
+                } else {
+                    e
+                }
+            })?;
+            let target = &view["source"]["leader"];
+            let id = text(&target["address"]["id"]);
+            if view["status"] != "review"
+                || view["source"]["instance"] != request["expected_instance"]
+                || !view["review_id"].is_string()
+                || id.is_empty()
+            {
+                return Err("inquiry_review_changed".into());
+            }
+            let preview = format!(
+                "{} · {} #{}\n{}\n\n{}",
+                self.project,
+                view::visible(text(&target["name"])),
+                id,
+                view::visible(text(&view["question"])),
+                tr(
+                    "Send only this question? An authorized idle reply may incur a charge.",
+                    "仅发送这条问题？已授权的空闲回复可能产生费用。"
+                )
+            );
+            request["action"] = json!("inquiry.send");
+            request["confirm"] = json!(true);
+            request["review_id"] = view["review_id"].clone();
+            self.inquiry = Some((raw, request));
+            self.dialog = Some(Dialog::Confirm(Op::Inquiry(true), preview));
+            return Ok(());
+        }
+        let (old, request) = self.inquiry.as_mut().ok_or("inquiry_review_changed")?;
+        if raw != *old
+            || request["project"] != self.project
+            || request["expected_instance"] != self.data["board"]["instance"]
+        {
+            return Err("inquiry_review_changed".into());
+        }
+        let outbound = request.clone();
+        request["sent"] = json!(true);
+        let result = client.secretary(outbound).await?;
+        self.inquiry = None;
+        self.composer.draft.sent(Action::Write, &raw);
+        self.refresh().await?;
+        self.notice = text(&result["summary"]).into();
+        Ok(())
+    }
+
     pub(super) fn dialogue_control(&mut self, raw: &str) -> Option<Routed> {
         let key = raw.trim().trim_end_matches(['。', '？', '?', '.']);
+        if self.capability("secretary.inquiries.v1") {
+            let question = match key {
+                "问他卡在哪儿了"
+                | "问她卡在哪儿了"
+                | "问他卡在哪了"
+                | "问他卡在哪里了"
+                | "问负责人卡在哪儿了"
+                | "ask the lead what's blocked" => {
+                    Some("目前卡在哪儿了？请说一下原因和需要的协助。")
+                }
+                _ => key
+                    .strip_prefix("问负责人 ")
+                    .or_else(|| key.strip_prefix("ask the lead "))
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty()),
+            };
+            if let Some(text) = question {
+                let last = &self.data["local_answer"];
+                let implicit = key.starts_with("问他") || key.starts_with("问她");
+                if self.project.is_empty()
+                    || (implicit
+                        && (last["project"] != self.project
+                            || last["instance"] != self.data["board"]["instance"]
+                            || last["topic"] != "team_leader"))
+                {
+                    self.dialog = Some(Dialog::Notice(
+                        tr(
+                            "Which project's leader? Select a project and ask who leads it first.",
+                            "要问哪个项目的负责人？请选中项目，先查「谁在管」。",
+                        )
+                        .into(),
+                    ));
+                    return Some(None);
+                }
+                return Some(Some((Op::Inquiry(false), text.to_owned())));
+            }
+        }
         let index = match key {
             "只办第一件" | "只办第一个" | "only the first" => Some(0),
             "只办第二件" | "只办第二个" | "only the second" => Some(1),
@@ -509,6 +635,34 @@ mod dialogue_tests {
         app.scope_changed("demo", "v2");
         assert!(!app.dialogue_permitted());
         assert!(app.composer.consent.project.is_none());
+    }
+
+    #[test]
+    fn exhausted_or_expired_dialogue_can_recover_only_its_existing_request() {
+        for calls in [1, 20] {
+            let mut app = configured();
+            app.approve_dialogue(&app.dialogue_consent()).unwrap();
+            for n in 1..=calls {
+                app.reserve_dialogue(&json!({"request_id":n,"text":format!("turn {n}"),
+                    "project":"demo","expected_instance":"v"}))
+                    .unwrap();
+            }
+            let text = format!("turn {calls}");
+            if calls == 1 {
+                app.composer.consent.project.as_mut().unwrap().0 -= Duration::from_secs(901);
+            }
+            assert!(!app.dialogue_permitted());
+            assert_eq!(app.pending_dialogue(&text).unwrap()["request_id"], calls);
+            assert!(app.pending_dialogue("different").is_none());
+            assert!(app.reserve_dialogue(&json!({})).is_err());
+            app.local_only();
+            assert!(app.pending_dialogue(&text).is_some());
+            app.data["board"]["instance"] = json!("other");
+            assert!(app.pending_dialogue(&text).is_none());
+            app.data["board"]["instance"] = json!("v");
+            app.remember_suggestions(&json!({"request_id":calls}));
+            assert!(app.pending_dialogue(&text).is_none());
+        }
     }
 
     #[test]

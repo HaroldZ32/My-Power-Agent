@@ -215,6 +215,9 @@ impl App {
         value: String,
         terminal: &mut ConsoleTerminal,
     ) -> Result<()> {
+        if self.pending_dialogue(&value).is_some() {
+            return self.dialogue_turn(client, value, terminal).await;
+        }
         let literal = value.trim_end_matches(['？', '?', '。']).trim();
         if let Some(name) = literal
             .strip_prefix("切到")
