@@ -324,9 +324,9 @@ fn check_cursor(tx: &Transaction<'_>, req: &Value, uid: Option<&str>) -> Result<
     }
     let valid: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM secretary_messages m
-        WHERE seq=?1 AND (?2 IS NULL OR uid=?2) AND (?3 OR kind!='delivery') AND (?4 OR kind!='meeting') AND NOT EXISTS(
+        WHERE seq=?1 AND (?2 IS NULL OR uid=?2) AND (?3 OR kind!='delivery') AND (?4 OR kind!='meeting') AND (?5 OR coalesce(m.matter,'') NOT GLOB 'IQ-*') AND NOT EXISTS(
         SELECT 1 FROM conversation_private p WHERE p.op=m.op))",
-        params![req["after"].as_i64(), uid, req["_delivery_read"] == true,req["_meeting_read"]==true],
+        params![req["after"].as_i64(), uid, req["_delivery_read"] == true,req["_meeting_read"]==true,req["_device"].is_null()],
         |r| r.get(0),
     )?;
     if !valid {
@@ -341,7 +341,7 @@ fn check_reference(tx: &Transaction<'_>, req: &Value, uid: Option<&str>) -> Resu
     }
     let visible: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM secretary_messages m
-        WHERE seq=?1 AND uid IS ?2 AND project IS ?3 AND kind NOT IN ('delivery','meeting')
+        WHERE seq=?1 AND uid IS ?2 AND project IS ?3 AND coalesce(m.matter,'') NOT GLOB 'IQ-*' AND kind NOT IN ('delivery','meeting')
         AND NOT EXISTS(SELECT 1 FROM conversation_private x WHERE x.op=m.op))",
         params![req["reply_to"].as_i64(), uid, req["project"].as_str()],
         |r| r.get(0),
@@ -462,6 +462,12 @@ impl Store {
             req["_meeting_read"] = json!(meeting_read);
         }
         if let Some(matter) = req["matter_id"].as_str() {
+            if matter.starts_with("IQ-")
+                && (device.is_some()
+                    || !matches!(action.as_str(), "messages" | "matters" | "cancel"))
+            {
+                return deny();
+            }
             if matter.starts_with("RM-")
                 && (!meeting_read || !matches!(action.as_str(), "messages" | "matters"))
             {

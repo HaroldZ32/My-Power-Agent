@@ -48,6 +48,7 @@ enum Tab {
 enum Op {
     Direct(direct::Operation),
     WorkQuestion,
+    Inquiry(bool),
     OpenLink(usize),
     Work,
     People,
@@ -98,6 +99,7 @@ impl Op {
         match self {
             Self::Direct(_) => tr("Private messages", "私信"),
             Self::Work => tr("Work", "工作看板"),
+            Self::Inquiry(_) => tr("Ask the leader", "向负责人查证"),
             Self::WorkQuestion | Self::OpenLink(_) => tr("Related work", "关联工作"),
             Self::People => tr("People", "人员"),
             Self::Talk(action) => action.label(),
@@ -259,6 +261,7 @@ struct App {
     conference: Option<conversation::Conference>,
     composer: composer::Composer,
     direct: direct::Mailbox,
+    inquiry: Option<(String, Value)>,
     models: Option<models::Panel>,
     grant: Option<grants::Panel>,
     staffing: Option<staffing::Panel>,
@@ -770,6 +773,7 @@ impl App {
         // A failed reload must never pair a newer version with stale UI data.
         let board = &mut self.data["board"].clone();
         match op {
+            Op::Inquiry(send) => return self.inquiry_action(&client, &value, send).await,
             Op::WorkQuestion => {
                 let raw = self.composer.draft.editor.text.trim().to_owned();
                 self.query_work(&client, &value).await?;

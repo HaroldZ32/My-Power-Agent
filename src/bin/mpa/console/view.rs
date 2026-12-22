@@ -923,7 +923,11 @@ impl App {
                 };
                 let preview = if matches!(
                     op,
-                    Op::ApplyProposal | Op::Interpret(_) | Op::Direct(_) | Op::Dialogue
+                    Op::ApplyProposal
+                        | Op::Interpret(_)
+                        | Op::Direct(_)
+                        | Op::Dialogue
+                        | Op::Inquiry(_)
                 ) {
                     value.clone()
                 } else if let Op::Talk(a) = op {
