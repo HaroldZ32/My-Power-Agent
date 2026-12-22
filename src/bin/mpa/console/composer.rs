@@ -78,7 +78,7 @@ pub(super) struct Search {
     pub mention: bool,
     pub query: String,
     pub selected: usize,
-    options: Vec<(String, Choice)>,
+    pub(super) options: Vec<(String, Choice)>,
 }
 
 impl Search {
@@ -207,6 +207,7 @@ impl App {
             } else {
                 add("status", Op::Refresh);
             }
+            add("scope", Op::ScopeMenu);
             add("write", Op::Talk(Action::Write));
             add("chat", Op::Talk(Action::Chat));
             add("ask", Op::Talk(Action::ModelChat));

@@ -273,3 +273,97 @@ fn git_verifier_gets_a_clean_read_only_copy_and_cannot_publish_a_commit() {
     );
     assert_eq!(board["orders"][2]["result"], "peer test");
 }
+
+#[test]
+fn scope_checkpoint_and_review_resume_the_same_git_or_snapshot_assignment() {
+    let script = r#"    if info["is_leader"]:
+        children=[o for o in call("project_plan",action="queue")["orders"] if o["parent"]==job["id"]]
+        if not children:return wait(create("limited",write_paths=["src/before"]))
+        c=children[0]
+        if c["state"]=="WAITING":
+            request=c["scope_request"]
+            assert not request["requires_user"]
+            if "snapshot" in info:assert request["checkpoint"]==c["snapshot_id"]
+            else:assert request["baseline"]["commit"]
+            return wait(dict(action="scope.decide",scope_id=request["scope_id"],id=c["id"],approve=True,note="approved"))
+        if c["state"]=="SUBMITTED":return wait(dict(action="accept",id=c["id"],note="checked both"))
+        return wait()
+    if "scope_request" not in job:
+        Path("src").mkdir(exist_ok=True)
+        Path("src/before").write_text("checkpoint")
+        if "snapshot" not in info:
+            assert call("mpa_git_sync",action="push",paths=["src/after"])["error"]=="outside_write_paths"
+        return dict(action="scope.request",reason="also need src/after",write_paths=["src/after"],checkpoint="first part")
+    assert job["note"]=="approved" and Path("src/before").read_text()=="checkpoint"
+    assert job["write_paths"]==["src/before","src/after"]
+    Path("src/after").write_text("continued")
+    reply=dict(action="submit",evidence="resumed the same assignment")
+    if "snapshot" not in info:
+        sent=call("mpa_git_sync",action="push",paths=["src/before","src/after"])
+        assert sent.get("updated"),sent
+        reply["commit"]=sent["commit"]
+    return reply"#;
+    for snapshot in [true, false] {
+        let p = TestProject::new();
+        if snapshot {
+            p.assignment(script)
+        } else {
+            p.git_assignment(script)
+        }
+        let _daemon = p.start();
+        if snapshot {
+            p.setup("resume")
+        } else {
+            p.git_setup("resume")
+        }
+        p.write(json!({"action":"automatic","on":true}));
+        let board = p.until(|b| {
+            b["orders"][1]["state"] == "ACCEPTED"
+                || b["orders"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|v| v["state"] == "FAILED")
+        });
+        assert_eq!(board["orders"][1]["state"], "ACCEPTED", "{board}");
+        assert_eq!(board["orders"].as_array().unwrap().len(), 2);
+        assert_eq!(board["orders"][1]["scope_request"]["status"], "approved");
+    }
+}
+
+#[test]
+fn scope_git_sync_checks_intermediate_commits_even_when_final_diff_is_inside_the_grant() {
+    let p = TestProject::new();
+    p.git_assignment(r#"    if info["is_leader"]:
+        children=[o for o in call("project_plan",action="queue")["orders"] if o["parent"]==job["id"]]
+        if not children:return wait(create("one",write_paths=["src"]))
+        return wait()
+    def git(*args):
+        return subprocess.run(["git","-c","user.name=fixture","-c","user.email=fixture@example.invalid",*args],capture_output=True,check=True)
+    Path("outside").write_text("not part of the assignment")
+    git("add","outside")
+    git("commit","-m","out of scope")
+    Path("outside").unlink()
+    Path("src").mkdir(exist_ok=True)
+    Path("src/only").write_text("ok")
+    git("add","-A")
+    git("commit","-m","final file")
+    result=call("mpa_git_sync",action="push")
+    assert result["error"]=="outside_write_paths",result
+    return dict(action="submit",evidence="rejected full history")"#);
+    let _daemon = p.start();
+    p.git_setup("outside");
+    p.write(json!({"action":"automatic","on":true}));
+    let board = p.until(|b| {
+        b["orders"][1]["state"] == "SUBMITTED"
+            || b["orders"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v["state"] == "FAILED")
+    });
+    assert_eq!(
+        board["orders"][1]["result"], "rejected full history",
+        "{board}"
+    );
+}

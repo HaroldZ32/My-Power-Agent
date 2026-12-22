@@ -23,7 +23,7 @@ pub(super) struct Room {
     pub(super) stream: Option<ProjectEventStream>,
     pub(super) sections: Vec<(Section, usize)>,
     retry: Option<(Value, String)>,
-    action_card: Option<Value>,
+    pub(super) action_card: Option<Value>,
     delivery: delivery::Permissions,
     meetings: meetings::Meetings,
     review: Option<delivery::Review>,

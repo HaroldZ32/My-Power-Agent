@@ -609,7 +609,7 @@ impl AgyHost {
             "verified": true,
             "harness": "agy",
             "role": self.role.as_str(),
-            "native_member": cfg.native_member(),
+            "native_member": cfg.native_member() && !cfg.source_read_only(),
             "meeting": cfg.service_role()==Some(super::ServiceRole::Meeting),
             "agent_id": cfg.agent_id,
             "project": cfg.project,
@@ -1699,7 +1699,7 @@ impl AgyHost {
         let pending_reader = pending.clone();
         let sessions_ref = self.sessions.clone();
         let ext_to_mpa_ref = self.ext_to_mpa.clone();
-        let native_member = config.native_member();
+        let native_member = config.native_member() && !config.source_read_only();
         let meeting = config.service_role() == Some(super::ServiceRole::Meeting);
         let host_role = self.role;
         let stdin_reply_tx = stdin_tx.clone();

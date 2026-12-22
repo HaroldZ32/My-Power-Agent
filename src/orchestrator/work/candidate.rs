@@ -48,11 +48,11 @@ fn path_allowed(name: &str) -> bool {
             .all(|s| !matches!(s, "" | "." | "..") && !tree::excluded(s))
 }
 
-fn oid(id: &str) -> bool {
+pub(super) fn oid(id: &str) -> bool {
     matches!(id.len(), 40 | 64) && id.bytes().all(|c| c.is_ascii_hexdigit())
 }
 
-async fn git(hub: &Path, args: &[&str], limit: usize) -> Result<Vec<u8>, String> {
+pub(super) async fn git(hub: &Path, args: &[&str], limit: usize) -> Result<Vec<u8>, String> {
     let read = async {
         let repo =
             crate::snapshot::source::repository(hub).map_err(|_| "candidate_git_unavailable")?;

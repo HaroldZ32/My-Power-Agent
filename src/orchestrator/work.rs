@@ -2,6 +2,7 @@
 //! the resident watchdog registry, so an expected stop cannot respawn one.
 mod candidate;
 mod meeting;
+mod scope;
 use super::environment::RunUpdate;
 use super::*;
 use crate::memory::service::automatic::clean;
@@ -363,6 +364,14 @@ impl ControlPlaneHandle {
                     json!({"action":"wait","note":format!("Missing accepted dependency commit {sha} in workspace. Restore the branch before resuming.")}),
                 );
             }
+            let permission = &job["order"]["scope_request"];
+            if permission["status"] == "approved"
+                && permission["resumed"] == job["run"]
+                && permission["baseline"]["commit"].is_string()
+                && permission["baseline"]["commit"].as_str() != head.as_deref()
+            {
+                return Ok(json!({"action":"wait","note":"scope_baseline_changed"}));
+            }
             (workspace, head)
         };
         let harness = HarnessKind::parse(job["seat"]["harness"].as_str().unwrap())?;
@@ -385,6 +394,7 @@ impl ControlPlaneHandle {
             context["knowledge"]["items"] = json!([]);
         }
         context["workspace_path"] = json!(workspace);
+        context["workspace_commit"] = json!(workspace_commit);
         if !snapshot && verification.is_none() {
             context["branch_name"] = json!(ManagedPaths::agent_branch_name(owner));
         }
@@ -427,6 +437,21 @@ impl ControlPlaneHandle {
                 ("MPA_MANAGED_SUBAGENTS".into(), "0".into()),
                 ("MPA_WORK_RUN".into(), "1".into()),
                 (
+                    "MPA_SOURCE_READ_ONLY".into(),
+                    if !leader
+                        && verification.is_none()
+                        && !job["order"]["integration_check"].is_object()
+                        && job["order"]["write_paths"]
+                            .as_array()
+                            .is_none_or(Vec::is_empty)
+                    {
+                        "1"
+                    } else {
+                        "0"
+                    }
+                    .into(),
+                ),
+                (
                     "MPA_VERIFICATION_RUN".into(),
                     if verification.is_some() { "1" } else { "0" }.into(),
                 ),
@@ -450,7 +475,12 @@ impl ControlPlaneHandle {
             .await
             .map_err(|e| cfg.launch_error(&e))?;
         let probe = host.runtime_probe().ok_or("missing_work_host_probe")?;
-        let report = probe.host(harness, &started, host.capabilities(), workspace_commit);
+        let report = probe.host(
+            harness,
+            &started,
+            host.capabilities(),
+            workspace_commit.clone(),
+        );
         let compatible = report.compatible;
         self.work(W::ObserveRun {
             run: run.into(),
@@ -478,9 +508,11 @@ impl ControlPlaneHandle {
             "You are a member. Use native tools only in this workspace. Verify dependency commits before working. After verification, use agent_channel MCP mpa_git_sync with action push and paths listing your changed files to commit and publish them in your assigned local hub branch. If you already committed, omit paths to publish the existing commit. Do not push with shell commands or access the hub path directly. Report missing dependencies via wait."
         };
         let role = if leader {
-            role.to_owned()
+            format!(
+                r#"{role} On a child with pending scope_request, check the exact request. Only within order.write_paths and when requires_user is false may you resolve it in actions via {{"action":"scope.decide","id":"child order","scope_id":"exact id","approve":true,"note":"reason"}}. Otherwise wait for the human. Child create actions must specify write_paths within this goal. Omission is read-only."#
+            )
         } else {
-            format!("{role} Report staffing gaps to the Leader using wait and a note. Only the Leader can make a staffing request.")
+            format!("{role} Never write outside order.write_paths. The default empty list is read-only. If more access is needed, stop first and return action scope.request with reason, write_paths (relative files or subtrees, or a single dot for the project copy) and optional checkpoint. After refusal narrow the task or ask a question. Report staffing gaps to the Leader using wait and a note. Only the Leader can make a staffing request.")
         };
         let spec = SessionSpec {
             session_id: run.into(),
@@ -532,48 +564,17 @@ impl ControlPlaneHandle {
                         .as_str()
                         .filter(|_| !leader && reply["action"] == "submit")
                     {
-                        if !matches!(sha.len(), 40 | 64)
-                            || !sha.bytes().all(|b| b.is_ascii_hexdigit())
-                        {
-                            return Err("invalid commit".into());
-                        }
-                        let hub = PathBuf::from(job["hub"].as_str().unwrap());
-                        let sha = sha.to_owned();
-                        let reference =
-                            format!("refs/heads/{}", ManagedPaths::agent_branch_name(owner));
-                        let diff = tokio::task::spawn_blocking(move || {
-                            let ok = run_git(
-                                &["merge-base", "--is-ancestor", &sha, &reference],
-                                Some(&hub),
-                            )?;
-                            if !ok.status.success() {
-                                return Err("commit not found on assigned hub branch".to_owned());
-                            }
-                            let out = run_git(
-                                &[
-                                    "diff-tree",
-                                    "--no-commit-id",
-                                    "--root",
-                                    "-m",
-                                    "-r",
-                                    "--name-only",
-                                    "-z",
-                                    &sha,
-                                ],
-                                Some(&hub),
-                            );
-                            Ok(out
-                                .ok()
-                                .filter(|v| v.status.success() && v.stdout.len() <= 32768)
-                                .and_then(|v| String::from_utf8(v.stdout).ok())
-                                .map(|paths| {
-                                    json!(paths.split_terminator('\0').collect::<Vec<_>>())
-                                }))
-                        })
-                        .await
-                        .map_err(|e| e.to_string())??;
-                        if let Some(paths) = diff {
-                            reply["_changed_paths"] = paths;
+                        let hub = PathBuf::from(job["hub"].as_str().ok_or("missing_hub")?);
+                        let changed = scope::delivered(
+                            job,
+                            &hub,
+                            workspace_commit.as_deref().ok_or("missing_work_baseline")?,
+                            sha,
+                            &ManagedPaths::agent_branch_name(owner),
+                        )
+                        .await?;
+                        if changed.to_string().len() <= 32768 {
+                            reply["_changed_paths"] = changed;
                         }
                     }
                     return Ok(reply);
@@ -649,22 +650,10 @@ impl ControlPlaneHandle {
                 let workspace = paths.agent_workspace_dir(project, agent).ok()?;
                 let hub = paths.hub_git_dir(project).ok()?;
                 let branch = ManagedPaths::agent_branch_name(agent);
-                let mut result = json!({"branch":branch,"action":"push"});
-                if let Some(files) = r.get("paths") {
-                    let order = job["order_id"].as_str()?;
-                    match commit_work_files(&workspace, &branch, order, files).await {
-                        Ok(sha) => result["commit"] = json!(sha),
-                        Err(e) => return Some(json!({"ok":false,"error":e})),
-                    }
+                match scope::push(job, r, &workspace, &hub, &branch).await {
+                    Ok(value) => value,
+                    Err(error) => json!({"ok":false,"error":error}),
                 }
-                match publish_work_branch(&workspace, &hub, &branch).await {
-                    Ok(()) => result["updated"] = json!(true),
-                    Err(e) => {
-                        result["ok"] = json!(false);
-                        result["error"] = json!(e);
-                    }
-                }
-                result
             }
             Some("project_kb_search" | "project_kb_get" | "project_kb_history") => {
                 let mut request = r.clone();
