@@ -55,6 +55,14 @@ impl App {
             Action::Private => tr("Local only · no model", "仅本机 · 不调用模型"),
             Action::Chat => tr("Shared message · no model", "共享原话 · 不调用模型"),
             Action::Track => tr("Track a shared matter", "共享待办"),
+            _ if self.dialogue_permitted() => tr(
+                "Project chat · may charge · /local to revoke",
+                "项目对话 · 可能计费 · /local 撤销",
+            ),
+            _ if self.session_permission() => tr(
+                "Interpret text only · /local to revoke",
+                "仅解释原话 · /local 撤销",
+            ),
             _ => tr("Secretary · review before sending", "秘书 · 发送前核对"),
         };
         let focused = if self.nav.focus.is_object() {
