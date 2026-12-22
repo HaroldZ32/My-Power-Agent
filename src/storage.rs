@@ -293,6 +293,7 @@ impl Report {
             ("work_groups","work_groups","SELECT count(*) FROM work_groups"),
             ("work_group_members","work_group_members","SELECT count(*) FROM work_group_members"),
             ("work_group_orders","work_group_orders","SELECT count(*) FROM work_group_orders"),
+            ("plan_deliveries","plan_deliveries","SELECT count(*) FROM plan_deliveries"),
             ("work_group_receipts","work_group_receipts","SELECT count(*) FROM work_group_receipts"),
             ("resident_sub_preferences","resident_sub_preferences","SELECT count(*) FROM resident_sub_preferences"),
             ("staffing_decisions","staffing_decisions","SELECT count(*) FROM staffing_decisions"),

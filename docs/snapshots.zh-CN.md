@@ -64,6 +64,7 @@ demo_work '{"action":"list"}' | jq '{orders,active_runs}'
 
 - `scope` 描述工作内容。`write_paths` 才授予文件或子目录的改动范围，最多 128 项，按相对路径逐段匹配。省略或空数组表示只读。`.` 显式授权整个工程，仍须遵守排除规则。Leader 自身只读，派单的 `create` 必须显式传入允许的子集。旧 Hub 切换后没有范围授权的旧单保持只读。不得向不可信的宿主开放系统权限。路径校验控制哪些文件可以进入成果，宿主自身仍需配置操作系统隔离。
 - 调度按项目实例、工单版本、当前基线和依赖版本固定输入。同一 Agent 全局只有一张活动工单。无依赖时从当前基线开始，单依赖必须已有验收且能读到对应快照。旧提交使用迁移时的精确映射。多个依赖会先生成组合输入。缺少记录时查看 `blockers`。缺少对象时等待，核对并修复原版本后用 `answer` 唤醒。
+- 每次快照执行单独分配临时目录，Python 默认不写字节码，pip、npm 和 Node 编译缓存重定向到源码目录之外。授权安装的 Node 依赖可用 `npm install --prefix "$MPA_DEPENDENCY_DIR" <包名>`，CommonJS 可通过 `NODE_PATH` 查找。运行结束后清理这些临时内容。需要保留的构建产物写到 `target/`。源码目录内的 `node_modules/`、`.env`、异常链接及越权路径仍会阻止交付并保留现场。
 - 每轮还原到托管数据目录的 `snapshots/runs/<uid>/<run>`。文件是独立副本，不创建工作树 Git 元数据。支持 Codex app-server、DSH ACP、Pi 和使用[显式 Gemini API 登录](harnesses.md#守护进程中的-gemini-api-登录)的 AGY ACP。AGY 未指定绝对密钥路径或强制打印模式时显示 `snapshot_harness_unverified`。文件安全检查和 ACP 握手在实际启动时执行，失败则停止该次执行。
 - 成员用原生工具完成任务，返回 `{"action":"submit","evidence":"实际验证结果","handoff":"余留风险"}` 或 `{"action":"wait","note":"所需信息"}`。不要提供提交、快照 ID 或差异清单。只读 MCP 工具 `project_snapshot` 支持 `source`、`history` 和 `diff`，默认查询本轮输入、沿第一父快照的最近 16 条记录，以及相对基线的路径变化。差异每页 32 条，传 `offset` 继续读取。可指定已授权的 `id` 或 `from` 和 `to`。不提供 Git 同步和外部写入。
 - 成功等待产生 `working`，提交产生 `candidate`。构建结果放在顶层 `target/`，独立保存为 `artifact`，并应用相同的文件安全检查。下游还原不混入构建产物。其他排除项、越权、硬链接、异常文件或身份不明会保留现场。只读单允许没有文件变更。续做和返工会得到新目录，加载此前快照和最新意见。改派可继续使用同一份工程成果。旧证据与每轮差异都保留。
