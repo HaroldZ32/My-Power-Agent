@@ -5,6 +5,7 @@ pub(super) mod address;
 pub(super) mod availability;
 mod composition;
 mod delivery;
+pub(super) mod direct;
 mod environment;
 pub(in crate::store) mod grants;
 pub(super) mod groups;
@@ -47,6 +48,9 @@ pub(super) use snapshots::{
 
 #[derive(Debug, Clone)]
 pub enum WorkCommand {
+    Direct {
+        request: Value,
+    },
     Contacts {
         request: Value,
     },
@@ -2039,6 +2043,7 @@ impl Store {
                 installed,
             } => self.checked_work_request(&project, "0", &request, Some(&installed)),
             WorkCommand::Snapshot(cmd) => self.snapshot_command(*cmd),
+            WorkCommand::Direct { request } => self.direct_messages("0", &request),
             WorkCommand::Contacts { request } => Ok(ControlOutcome::plain(address::directory(
                 &self.db, "0", &request,
             )?)),
