@@ -617,6 +617,7 @@ pub enum Wake {
     Mail,
     Exchange,
     Complete,
+    Direct,
 }
 
 pub type Outcome = (Value, Option<(Wake, Vec<String>)>);
@@ -978,6 +979,7 @@ impl Store {
             [database::REVIEW_WRITER],
         )?;
         plan::delivery::initialize(&mut db)?;
+        work::direct::initialize(&mut db)?;
         Ok(Self {
             db,
             capacity,
@@ -1054,6 +1056,10 @@ impl Store {
                 None,
                 Vec::new(),
             )),
+            Some("direct") => {
+                let result = self.direct_messages(agent, &req["request"])?;
+                Ok((result.value, result.wake, result.events))
+            }
             Some("send") => self.send(agent, req),
             Some("receive") => Ok((self.receive(agent, req)?, None, Vec::new())),
             Some("inbox") => {
