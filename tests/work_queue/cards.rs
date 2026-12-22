@@ -195,3 +195,174 @@ fn resident_review_warns_of_direct_dispatch_with_automatic_off() {
     assert_eq!(view["card"]["automatic"], false);
     assert_eq!(view["card"]["may_charge"], true);
 }
+
+#[test]
+fn recover_dialogue_fences_late_requests_and_keeps_existing_receipts() {
+    let (fixture, mut s, scope) = setup();
+    let mut recovery = json!({"action":"recover_dialogue","request_id":"absent","expected_instance":scope["expected_instance"],"project":"app"});
+    let mut chat = json!({"action":"chat","request_id":"absent","project":"app","text":"literal question","expected_instance":scope["expected_instance"]});
+    let closed = internal(&mut s, conversation(recovery.clone()));
+    assert_eq!(closed["reason"], "dialogue_not_reserved");
+    drop(s);
+    let mut s = fixture.open();
+    assert_eq!(internal(&mut s, conversation(recovery.clone())), closed);
+    assert_eq!(
+        s.execute_control(ControlCommand::Work(conversation(chat.clone())))
+            .unwrap_err()
+            .code(),
+        "request_id_conflict"
+    );
+    assert_eq!(
+        fixture
+            .db()
+            .query_row("SELECT count(*) FROM secretary_messages", [], |row| row
+                .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+    chat["request_id"] = json!("resumed");
+    recovery["request_id"] = json!("resumed");
+    let actual = internal(&mut s, conversation(chat));
+    let saved = internal(&mut s, conversation(recovery));
+    assert_eq!(saved["operation_id"], actual["operation_id"]);
+    assert_ne!(saved["reason"], "dialogue_not_reserved");
+}
+
+fn inquiry(s: &mut Store, scope: &Value, key: &str) -> Value {
+    let mut q = json!({"action":"inquiry.preview","request_id":key,"project":"app",
+        "expected_instance":scope["expected_instance"],"text":format!("question {key}")});
+    let preview = internal(s, delegation(q.clone()));
+    assert_eq!(preview["source"]["leader"]["address"]["id"], "1");
+    q["action"] = json!("inquiry.send");
+    q["confirm"] = json!(true);
+    q["review_id"] = preview["review_id"].clone();
+    q
+}
+fn respond(s: &mut Store, item: &Value, text: &str) -> Value {
+    let q = json!({"action":"send","text":text,"request_id":text,"to":[item["source"]["secretary"]["address"]],
+        "reply_to":item["delivery"]["message_id"]});
+    s.execute("1", &json!({"op":"direct","request":q}))
+        .unwrap()
+        .0
+}
+#[test]
+fn inquiry_threads_require_fresh_confirmation_and_only_forward_the_first_exact_reply() {
+    let (f, mut s, mut scope) = setup();
+    let preview = json!({"action":"inquiry.preview","request_id":"no","project":"app",
+        "expected_instance":scope["expected_instance"],"text":"ignored"});
+    assert!(s
+        .execute_control(ControlCommand::Work(delegation(preview)))
+        .is_err());
+    allow(&mut s, &mut scope);
+    let first = inquiry(&mut s, &scope, "alpha");
+    for (attr, val) in [
+        ("confirm", json!(false)),
+        ("request_id", json!("different")),
+        ("text", json!("new")),
+    ] {
+        let mut stale = first.clone();
+        stale[attr] = val;
+        assert!(s
+            .execute_control(ControlCommand::Work(delegation(stale)))
+            .is_err());
+    }
+    assert_eq!(
+        f.db()
+            .query_row("SELECT count(*) FROM direct_envelopes", [], |r| r
+                .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+    let a = internal(&mut s, delegation(first.clone()));
+    assert_eq!(a["status"], "waiting_member");
+    let second = inquiry(&mut s, &scope, "beta");
+    let b = internal(&mut s, delegation(second));
+    assert_ne!(a["matter_id"], b["matter_id"]);
+    drop(s);
+    let mut s = f.open();
+    assert_eq!(a, internal(&mut s, delegation(first)));
+    let private = internal(
+        &mut s,
+        conversation(
+            json!({"action":"pair","label":"desk","project":"app","permissions":["read"]}),
+        ),
+    );
+    let remote = |op: &str| W::Conversation {
+        request: json!({"action":op,"project":"app"}),
+        device: Some(sha256_hex(private["token"].as_str().unwrap())),
+    };
+    let waiting = internal(
+        &mut s,
+        conversation(json!({"action":"matters","project":"app"})),
+    );
+    assert_eq!(waiting["matters"].as_array().unwrap().len(), 2);
+    assert!(!internal(&mut s, remote("matters"))
+        .to_string()
+        .contains("question alpha"));
+    let reply = respond(&mut s, &b, "beta private answer");
+    respond(&mut s, &b, "not part of initial answer");
+    let messages = |item: &Value| {
+        conversation(json!({"action":"messages","project":"app","matter_id":item["matter_id"]}))
+    };
+    let returned = internal(&mut s, messages(&b));
+    assert_eq!(returned["messages"].as_array().unwrap().len(), 3);
+    let body = &returned["messages"][2]["body"];
+    assert_eq!(body["author"]["address"]["id"], "1");
+    assert_eq!(body["reply_to"], b["message_id"]);
+    assert_eq!(body["observed_ms"], reply["created_ms"]);
+    assert!(body["text"]
+        .as_str()
+        .unwrap()
+        .contains("beta private answer"));
+    for out in [
+        internal(&mut s, messages(&a)),
+        internal(&mut s, remote("messages")),
+        internal(&mut s, remote("matters")),
+        internal(
+            &mut s,
+            delegation(json!({"action":"context","project":"app"})),
+        ),
+    ] {
+        assert!(!out.to_string().contains("beta private answer"));
+    }
+    let result = internal(
+        &mut s,
+        conversation(json!({"action":"cancel","project":"app",
+        "request_id":"stop","matter_id":a["matter_id"],"revision":1})),
+    );
+    assert_eq!(result["state"], "cancelled");
+    assert_eq!(result["receipt"]["delivery"], a["delivery"]);
+    respond(&mut s, &a, "late answer");
+    assert!(!internal(&mut s, messages(&a))
+        .to_string()
+        .contains("late answer"));
+    assert_eq!(board(&mut s)["orders"], json!([]));
+}
+#[test]
+fn inquiry_turns_do_not_cross_a_change_of_appointment_or_authority() {
+    let (_f, mut s, mut scope) = setup();
+    allow(&mut s, &mut scope);
+    let q = inquiry(&mut s, &scope, "sent");
+    let a = internal(&mut s, delegation(q));
+    let stale = inquiry(&mut s, &scope, "stale");
+    write(&mut s, "app", json!({"action":"leader","agent":"2"}));
+    assert!(s
+        .execute_control(ControlCommand::Work(delegation(stale)))
+        .is_err());
+    respond(&mut s, &a, "old office");
+    write(&mut s, "app", json!({"action":"leader","agent":"1"}));
+    let q = inquiry(&mut s, &scope, "after");
+    let b = internal(&mut s, delegation(q));
+    internal(
+        &mut s,
+        delegation(json!({"action":"access","enabled":false,"project":"app",
+        "instance":scope["expected_instance"],"version":scope["expected_policy_version"]})),
+    );
+    respond(&mut s, &b, "revoked");
+    let messages = internal(
+        &mut s,
+        conversation(json!({"action":"messages","project":"app"})),
+    );
+    assert!(!messages.to_string().contains("old office"));
+    assert!(!messages.to_string().contains("revoked"));
+}

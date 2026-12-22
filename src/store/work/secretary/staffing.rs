@@ -313,9 +313,6 @@ impl<'a> Review<'a> {
         let request = json!({"action":"create","scope":scope,"outcome":field(plan,"outcome")?,
             "acceptance":field(plan,"acceptance")?,"draft":draft,"write_paths":runs::grants(plan,None)?,
             "meeting_first":meetings::requested(plan)?});
-        if self.p.snapshot_id.is_none() && !rows(&request["write_paths"]).is_empty() {
-            return invalid("requires_snapshot_project");
-        }
         Ok(
             json!({"kind":"goal","grant_supported":true,"team":team,"owner":b.leader,"ready":ready(&team),
             "create":request,"may_start":!draft&&b.automatic}),

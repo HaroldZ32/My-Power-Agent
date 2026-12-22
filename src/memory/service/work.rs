@@ -56,10 +56,29 @@ impl MemoryService {
         vector.map(|v| EmbeddedVector::new(v, &cfg.embedding))
     }
 
+    pub(crate) async fn capture_final_work(&self, job: &Value) -> MemoryResult<bool> {
+        let mut saved = false;
+        self.collect_inner(job, Some(&job["reply"]), &mut saved, async |_| {
+            Ok(Vec::new())
+        })
+        .await?;
+        Ok(saved)
+    }
+
     async fn collect_work_memory(
         &self,
         job: &Value,
         result: Option<&Value>,
+        verify: impl AsyncFnOnce(Vec<(String, String)>) -> MemoryResult<Vec<bool>>,
+    ) -> MemoryResult<Vec<String>> {
+        self.collect_inner(job, result, &mut false, verify).await
+    }
+
+    async fn collect_inner(
+        &self,
+        job: &Value,
+        result: Option<&Value>,
+        saved: &mut bool,
         verify: impl AsyncFnOnce(Vec<(String, String)>) -> MemoryResult<Vec<bool>>,
     ) -> MemoryResult<Vec<String>> {
         // Recover the original order even if the staged Run predates owner
@@ -113,7 +132,7 @@ impl MemoryService {
             // Recovery has the run and reply, but may not have the original order.
             // Keep the stable idempotency key and stored text independent of the model.
             let embedding = self.work_vector(&cfg, &content, budget).await;
-            return tokio::task::spawn_blocking(move || {
+            tokio::task::spawn_blocking(move || {
                 let mut db = AgentMemoryStore::open(owner.clone(), root)?;
                 db.add_memory(NewMemory {
                     agent_id: owner,
@@ -129,10 +148,12 @@ impl MemoryService {
                     source_ids: vec![],
                     embedding,
                 })?;
-                Ok(Vec::new())
+                Ok::<_, MemoryError>(())
             })
             .await
-            .map_err(|e| MemoryError::External(e.to_string()))?;
+            .map_err(|e| MemoryError::External(e.to_string()))??;
+            *saved = true;
+            return Ok(Vec::new());
         }
         if !root.join(AGENT_DB_FILE).is_file() {
             return Ok(vec![]);

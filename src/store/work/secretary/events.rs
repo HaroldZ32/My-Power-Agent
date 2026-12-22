@@ -117,7 +117,8 @@ pub(in crate::store::work) fn board_changes(
         [&uid],
         |r| r.get(0),
     )?;
-    if !interested {
+    let retain = briefing::enabled(db, &uid)?;
+    if !interested && !retain {
         return Ok(());
     }
     let prior: Option<String> = db
@@ -128,13 +129,16 @@ pub(in crate::store::work) fn board_changes(
         )
         .optional()?;
     let previous = prior.map(decode::<Board>).transpose()?.unwrap_or_default();
-    let before: BTreeMap<_, _> = previous
-        .orders
-        .iter()
-        .map(|o| (&o.id, (&o.state, &o.owner, o.hold, o.approval)))
-        .collect();
+    let before: BTreeMap<_, _> = previous.orders.iter().map(|o| (&o.id, o)).collect();
     for o in &board.orders {
-        if before.get(&o.id) == Some(&(&o.state, &o.owner, o.hold, o.approval)) {
+        let old = before.get(&o.id);
+        let same = old.is_some_and(|v| {
+            v.state == o.state && v.owner == o.owner && v.hold == o.hold && v.approval == o.approval
+        });
+        if retain && (!same || old.is_none_or(|v| v.version != o.version)) {
+            briefing::order(db, &uid, o, board.version)?;
+        }
+        if !interested || same {
             continue;
         }
         let kind = match o.state.as_str() {
@@ -186,7 +190,7 @@ fn consume(
         }
         // A report may prompt a check. Its text never decides or executes anything.
         tx.execute("UPDATE secretary_matters SET state='review',next_action='核对成员汇报',updated_ms=?
-            WHERE uid=? AND waiting_for=? AND order_id IS NULL AND state='waiting_member' AND since_event<?",
+            WHERE uid=? AND waiting_for=? AND order_id IS NULL AND id NOT GLOB 'IQ-*' AND state='waiting_member' AND since_event<?",
             params![now,uid,body["sender"].as_str(),seq])?;
         message(tx, scope, "project", "report", &body, now)?;
     } else {
@@ -298,6 +302,7 @@ fn digest(tx: &Transaction<'_>, now: i64) -> Result<()> {
 }
 
 pub(super) fn tick(tx: &Transaction<'_>, now: i64) -> Result<Value> {
+    briefing::collect(tx)?;
     let before = tx.query_row("SELECT seq FROM secretary_cursor WHERE slot=1", [], |r| {
         r.get::<_, i64>(0)
     })?;
@@ -325,6 +330,7 @@ pub(super) fn tick(tx: &Transaction<'_>, now: i64) -> Result<Value> {
     tx.execute("UPDATE secretary_matters SET state='review',next_action='项目实例已移除，请核对',due_ms=NULL,
             waiting_for=NULL,updated_ms=? WHERE uid IS NOT NULL AND state NOT IN ('done','cancelled')
             AND next_action!='项目实例已移除，请核对' AND NOT EXISTS(SELECT 1 FROM project_instances i WHERE i.uid=secretary_matters.uid)",[now])?;
+    inquiries::reconcile(tx, now)?;
     reminders(tx, now)?;
     digest(tx, now)?;
     let next:Option<i64>=tx.query_row("SELECT min(due) FROM (

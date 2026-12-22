@@ -129,13 +129,13 @@ class Lab:
         return self.cli("mpa", "models", "source", "import", api.kind, key,
                         str(self.home / ("private-" + key)))["source_ref"]
 
-    def profile(self, key, revision=None):
+    def profile(self, key, revision=None, model=None):
         version = self.api("models", action="list")["version"]
         kind = self.apis[key].kind
         params = {} if revision is None else {"revision": revision}
         return self.api("models", action="create" if revision is None else "edit", version=version,
                         request_id=nonce(), profile_id=key, name=key, harness=kind,
-                        model=MODELS[kind], source_ref=self.refs[key], **params)
+                        model=model or MODELS[kind], source_ref=self.refs[key], **params)
 
     def spawn(self, agent, bins=BINS):
         self.invoke("mpa_agent", "--no-auto-launch", "spawn", "--name", "Seat" + agent,

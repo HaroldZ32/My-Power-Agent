@@ -120,6 +120,9 @@ pub struct HostConfig {
     pub admin_token: Option<String>,
     pub mcp_bin: PathBuf,
     pub exec_socket: Option<PathBuf>,
+    /// A work helper may examine the supplied excerpt only. No tool transport.
+    #[serde(default)]
+    pub excerpt_only: bool,
     pub channel_env: BTreeMap<String, String>,
 }
 
@@ -152,8 +155,16 @@ impl HostConfig {
         }
     }
 
+    pub(crate) fn excerpt_only(&self) -> bool {
+        self.role == HostRole::Subagent && self.excerpt_only
+    }
+
     pub(crate) fn restrict_service_env(&self, cmd: &mut Command) {
-        if self.service_role().is_some() {
+        if self.excerpt_only() {
+            cmd.env("MPA_EXCERPT_ONLY", "1")
+                .env_remove("MPA_ADMIN_SOCKET");
+        }
+        if self.service_role().is_some() || self.excerpt_only() {
             for key in [
                 "MPA_ADMIN_TOKEN",
                 "MPA_DAEMON_API_BASE",
@@ -163,6 +174,7 @@ impl HostConfig {
                 "MPA_EXEC_SOCKET",
                 "MPA_WORK_RUN",
                 "MPA_SNAPSHOT_RUN",
+                "MPA_VERIFICATION_RUN",
             ] {
                 cmd.env_remove(key);
             }
@@ -170,6 +182,11 @@ impl HostConfig {
     }
     // Only an explicitly identified project member gets native tools. Missing
     // role metadata (including old runtime state) retains the restricted policy.
+    pub fn source_read_only(&self) -> bool {
+        self.channel_env
+            .get("MPA_SOURCE_READ_ONLY")
+            .is_some_and(|v| v == "1")
+    }
     pub fn native_member(&self) -> bool {
         self.role == HostRole::Captain
             && self
@@ -227,6 +244,17 @@ impl HostConfig {
             }
         } else {
             validate_project_segment(&self.project).map_err(HostError::InvalidConfig)?;
+        }
+        if self.excerpt_only
+            && (self.role != HostRole::Subagent
+                || self.exec_socket.is_some()
+                || self.admin_socket.is_some()
+                || self.admin_token.is_some()
+                || self.daemon_api_base.is_some())
+        {
+            return Err(HostError::InvalidConfig(
+                "invalid work excerpt scope".into(),
+            ));
         }
         if self.role == HostRole::Subagent {
             if !self.channel_env.is_empty() {
@@ -589,6 +617,8 @@ pub fn evaluate_tool_approval(
     let is_channel_mcp = matches!(
         tool.as_str(),
         "whoami"
+            | "contacts"
+            | "direct"
             | "secretary_context"
             | "secretary_team"
             | "secretary_step"
@@ -623,6 +653,9 @@ pub fn evaluate_tool_approval(
             | "project_kb_search"
             | "project_kb_get"
             | "project_kb_history"
+            | "project_context"
+            | "project_work"
+            | "project_candidate"
             | "project_snapshot"
             | "project_info"
             | "project_peers"
@@ -880,6 +913,9 @@ impl HeadlessFallback {
             cmd.env(k, v);
         }
 
+        if config.excerpt_only() {
+            config.restrict_service_env(&mut cmd);
+        }
         let spawn_guard = self.spawn_gate.read().await;
         if !self.alive.load(Ordering::SeqCst) {
             return Err(HostError::HostStopped("headless fallback stopped".into()));
@@ -2925,6 +2961,7 @@ impl LiveOrchestratorHooks {
             admin_token,
             mcp_bin: mcp_bin.clone(),
             exec_socket: None,
+            excerpt_only: false,
             channel_env,
         };
 
@@ -2947,6 +2984,7 @@ impl LiveOrchestratorHooks {
             admin_token: None,
             mcp_bin,
             exec_socket: Some(state_dir.join(crate::orchestrator::exec::EXEC_SOCK_FILE)),
+            excerpt_only: false,
             channel_env: BTreeMap::new(),
         };
 
@@ -4150,6 +4188,7 @@ async fn mark_captain_idle_if_active_inner(
         if !is_quiesced() {
             return;
         }
+        cp_handle.event_bus().direct_changed(&[]);
         if let Ok(rec) = cp_handle.get_agent(agent_id).await {
             if matches!(rec.lifecycle_status.as_str(), "running" | "starting") && is_quiesced() {
                 let _ = cp_handle
@@ -4950,6 +4989,7 @@ mod tests {
             admin_token: None,
             mcp_bin: PathBuf::from("/bin/true"),
             exec_socket: None,
+            excerpt_only: false,
             channel_env: BTreeMap::new(),
         };
         Arc::new(HostHandle::new(

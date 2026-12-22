@@ -390,10 +390,13 @@ fn snapshot_conflict_dependency_lock_during_review_preserves_evidence_but_releas
     assert_eq!(done["orders"][4]["note"], "superseded_conflict_order");
     assert_eq!(done["orders"][3]["issues"].as_array().unwrap().len(), 1);
     assert!(done["orders"][3]["integration"].is_null());
+    // Concurrent child submissions can also invalidate a leader review.
+    // Require retained proof for this specific resolver, never a different run.
     assert_eq!(
         db.query_row(
-            "SELECT count(*) FROM snapshot_runs WHERE phase='retained' AND output IS NOT NULL",
-            [],
+            "SELECT count(*) FROM snapshot_runs s JOIN work_runs w ON w.id=s.run
+             WHERE s.phase='retained' AND s.output IS NOT NULL AND w.order_id=?",
+            [done["orders"][4]["id"].as_str().unwrap()],
             |r| r.get::<_, i64>(0)
         )
         .unwrap(),

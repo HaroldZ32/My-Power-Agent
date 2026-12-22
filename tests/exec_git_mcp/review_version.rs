@@ -33,7 +33,7 @@ impl TestProject {
             self.join(id);
         }
         self.write(json!({"action":"leader","agent":"61"}));
-        self.write(json!({"action":"create","outcome":outcome,"scope":"source","write_paths":["src"],"acceptance":"verified"}));
+        self.write(json!({"action":"create","outcome":outcome,"require_independent":outcome=="must-verify","scope":"source","write_paths":["src"],"acceptance":"verified"}));
     }
 }
 
@@ -45,6 +45,9 @@ const REVIEW: &str = r#"    if info["is_leader"]:
         if c["state"]!="SUBMITTED":return wait()
         if c["result"]=="tests FAILED v2":return dict(action="wait",note="reviewed v2")
         review=dict(action="rework" if job["outcome"]=="report" else "accept",id=c["id"],note="reviewed v1")
+        if job["outcome"]=="forged":
+            proof=call("project_candidate",action="evidence",order_id=c["id"])
+            review["review_ref"]=proof["review_ref"]+"-changed"
         if job["outcome"]=="cite":
             return dict(action="submit",actions=[dict(action="cancel",id=children[1]["id"]),review],commit=c["commit"],evidence="v1")
         return wait(create("sibling",hold=True),review)
@@ -62,7 +65,7 @@ const REVIEW: &str = r#"    if info["is_leader"]:
 
 #[test]
 fn git_review_replays_only_the_seen_submission() {
-    for mode in ["accept", "cite", "report", "legacy", "unrelated"] {
+    for mode in ["accept", "cite", "report", "legacy", "unrelated", "forged"] {
         let p = TestProject::new();
         p.git_assignment(REVIEW);
         let mut daemon = p.start();
@@ -79,7 +82,7 @@ fn git_review_replays_only_the_seen_submission() {
             db.query_row("SELECT EXISTS(SELECT 1 FROM work_runs WHERE owner='61' AND ended_ms IS NULL AND instr(result,'reviewed v1')>0)",[],|r|r.get::<_,bool>(0)).unwrap());
         let original = &first["orders"][1];
         assert_eq!(original["result"], "tests passed v1", "{first}");
-        if !matches!(mode, "legacy" | "unrelated") {
+        if !matches!(mode, "legacy" | "unrelated" | "forged") {
             p.write(json!({"action":"rework","id":original["id"],"note":"repair"}));
             p.until(|b| {
                 b["orders"][1]["state"] == "SUBMITTED"
@@ -114,11 +117,15 @@ fn git_review_replays_only_the_seen_submission() {
         assert_eq!(b["orders"][2]["state"], "LOCKED");
         assert_eq!(
             b["orders"].as_array().unwrap().len(),
-            if mode == "legacy" { 4 } else { 3 }
+            if matches!(mode, "legacy" | "forged") {
+                4
+            } else {
+                3
+            }
         );
         assert_eq!(b["orders"][0]["note"], "stale_child_review");
         assert_eq!(b["orders"][0]["state"], "READY");
-        if mode != "legacy" {
+        if !matches!(mode, "legacy" | "forged") {
             assert_eq!(child["result"], "tests FAILED v2");
             if mode == "report" {
                 assert!(child["commit"].is_null() && original["commit"].is_null());
@@ -139,4 +146,358 @@ fn git_review_replays_only_the_seen_submission() {
             });
         }
     }
+}
+
+#[test]
+fn candidate_inspection_returns_only_authorized_content_and_durable_review_references() {
+    const INSPECT: &str = r#"    def see(action, **kwargs):
+        return call("project_candidate", action=action, **kwargs)
+    denied=see("file",path="../src/data")
+    assert not denied["ok"],denied
+    assert not see("evidence",order_id="other-order")["ok"]
+    if info["is_leader"]:
+        children=[o for o in call("project_plan",action="queue")["orders"] if o["parent"]==job["id"]]
+        if not children:return wait(create("inspect",write_paths=["src"]))
+        c=children[0]
+        if c["state"]!="SUBMITTED":return wait()
+        args=dict(order_id=c["id"],version=c["version"])
+        result=see("evidence",**args)
+        assert result.get("evidence")=="verified 2 lines",result
+        ref=result["review_ref"]
+        assert not see("tree",order_id=c["id"],version=c["version"]+1)["ok"]
+        assert not see("file",path=".env",**args)["ok"]
+        assert not see("file",path="src/example",id="0"*40,**args)["ok"]
+        assert not see("file",side="baseline",path="src/example",**args)["ok"]
+        tree=see("tree",path="src",**args)
+        assert any(f["path"]=="src/example" for f in tree["data"]["items"]),tree
+        changed=see("diff",**args)
+        assert changed["data"]["items"]==[dict(kind="add",path="src/example")],changed
+        contents=see("file",path="src/example",limit=1,**args)
+        assert contents["data"]["items"][0]["text"]=="first\n" and contents["data"]["next"]==1,contents
+        lines=see("diff",path="src/example",limit=1,offset=1,**args)
+        assert lines["data"]["items"][0]==dict(kind="add",text="second",line=2,truncated=False),lines
+        assert lines["data"]["next"] is None and lines["review_ref"]==ref
+        return wait(dict(action="accept",id=c["id"],review_ref=ref,note="read both lines"))
+    assert not see("evidence",order_id=job["parent"])["ok"]
+    Path("src").mkdir(exist_ok=True)
+    Path("src/example").write_text("first\nsecond")
+    reply=dict(action="submit",evidence="verified 2 lines")
+    if "snapshot" not in info:
+        pushed=call("mpa_git_sync",action="push",paths=["src/example"])
+        assert pushed.get("updated"),pushed
+        reply["commit"]=pushed["commit"]
+    return reply"#;
+    for snapshot in [false, true] {
+        let p = TestProject::new();
+        if snapshot {
+            p.assignment(INSPECT)
+        } else {
+            p.git_assignment(INSPECT)
+        }
+        let _daemon = p.start();
+        if snapshot {
+            p.setup("review")
+        } else {
+            p.git_setup("review")
+        }
+        p.write(json!({"action":"automatic","on":true}));
+        let board = p.until(|b| {
+            b["orders"][1]["state"] == "ACCEPTED"
+                || b["orders"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|o| o["state"] == "FAILED")
+        });
+        assert_eq!(
+            board["orders"][1]["state"], "ACCEPTED",
+            "{snapshot} {board}"
+        );
+        let count: i64 = p
+            .db()
+            .query_row(
+                "SELECT count(*) FROM work_log WHERE actor='inspection'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 1);
+    }
+}
+
+#[test]
+fn git_verifier_gets_a_clean_read_only_copy_and_cannot_publish_a_commit() {
+    let p = TestProject::new();
+    p.git_assignment(r#"    if info["is_leader"]:
+        children=[o for o in call("project_plan",action="queue")["orders"] if o["parent"]==job["id"]]
+        if not children:return wait(create("source",write_paths=["src"]))
+        src=children[0]
+        if len(children)==1:
+            if src["state"]!="SUBMITTED":return wait()
+            test=dict(create("verify",verify_order=src["id"],verify_run=src["delivery_run"],independent=True),owner="63")
+            return wait(dict(action="accept",id=src["id"],note="inspected"),test)
+        check=children[1]
+        if check["state"]!="SUBMITTED":return wait()
+        assert check["git_check"]["passed"] and check["git_check"]["independent"]
+        assert not check.get("commit")
+        def inspect(action,**args):
+            result=call("project_candidate",action=action,order_id=check["id"],version=check["version"],**args)
+            assert result["ok"] and result["candidate"]==src["commit"]==result["baseline"],result
+            assert result["evidence"]=="peer test"
+            return result
+        proof=inspect("tree",path="src")
+        paths=[f["path"] for f in proof["data"]["items"]]
+        assert "src/test" in paths and "src/private" not in paths,paths
+        assert inspect("file",path="src/test")["data"]["items"][0]["text"]=="pass"
+        assert inspect("diff")["data"]["items"]==[]
+        return dict(action="submit",actions=[dict(action="accept",id=check["id"],note="reviewed tests",review_ref=proof["review_ref"])],commit=src["commit"],evidence="verified")
+    if job["owner"]=="62":
+        Path("src").mkdir(exist_ok=True)
+        Path("src/test").write_text("pass")
+        Path("src/private").write_text("not committed")
+        push=call("mpa_git_sync",action="push",paths=["src/test"])
+        return dict(action="submit",evidence="self test",commit=push["commit"])
+    assert job["owner"]=="63" and job["git_check"]["author"]=="62"
+    assert not Path(".git").exists() and not Path("src/private").exists()
+    assert not Path("src/test").stat().st_mode & 0o222
+    assert Path("src/test").read_text()=="pass"
+    assert not call("mpa_git_sync",action="push")["ok"]
+    Path("target").mkdir()
+    Path("target/check.txt").write_text("pass")
+    return dict(action="submit",evidence="peer test",passed=True)"#);
+    let _daemon = p.start();
+    p.git_setup("must-verify");
+    p.join("63");
+    p.write(json!({"action":"automatic","on":true}));
+    let board = p.until(|b| {
+        b["orders"][0]["state"] == "SUBMITTED"
+            || b["orders"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|o| o["state"] == "FAILED")
+    });
+    assert_eq!(board["orders"][0]["state"], "SUBMITTED", "{board}");
+    assert_eq!(
+        board["orders"][2]["git_check"]["commit"],
+        board["orders"][1]["commit"]
+    );
+    assert_eq!(board["orders"][2]["result"], "peer test");
+}
+
+#[test]
+fn scope_checkpoint_and_review_resume_the_same_git_or_snapshot_assignment() {
+    let script = r#"    if info["is_leader"]:
+        children=[o for o in call("project_plan",action="queue")["orders"] if o["parent"]==job["id"]]
+        if not children:return wait(create("limited",write_paths=["src/before"]))
+        c=children[0]
+        if c["state"]=="WAITING":
+            request=c["scope_request"]
+            assert not request["requires_user"]
+            if "snapshot" in info:assert request["checkpoint"]==c["snapshot_id"]
+            else:assert request["baseline"]["commit"]
+            return wait(dict(action="scope.decide",scope_id=request["scope_id"],id=c["id"],approve=True,note="approved"))
+        if c["state"]=="SUBMITTED":return wait(dict(action="accept",id=c["id"],note="checked both"))
+        return wait()
+    if "scope_request" not in job:
+        Path("src").mkdir(exist_ok=True)
+        Path("src/before").write_text("checkpoint")
+        if "snapshot" not in info:
+            assert call("mpa_git_sync",action="push",paths=["src/after"])["error"]=="outside_write_paths"
+        return dict(action="scope.request",reason="also need src/after",write_paths=["src/after"],checkpoint="first part")
+    assert job["note"]=="approved" and Path("src/before").read_text()=="checkpoint"
+    assert job["write_paths"]==["src/before","src/after"]
+    Path("src/after").write_text("continued")
+    reply=dict(action="submit",evidence="resumed the same assignment")
+    if "snapshot" not in info:
+        sent=call("mpa_git_sync",action="push",paths=["src/before","src/after"])
+        assert sent.get("updated"),sent
+        reply["commit"]=sent["commit"]
+    return reply"#;
+    for snapshot in [true, false] {
+        let p = TestProject::new();
+        if snapshot {
+            p.assignment(script)
+        } else {
+            p.git_assignment(script)
+        }
+        let _daemon = p.start();
+        if snapshot {
+            p.setup("resume")
+        } else {
+            p.git_setup("resume")
+        }
+        p.write(json!({"action":"automatic","on":true}));
+        let board = p.until(|b| {
+            b["orders"][1]["state"] == "ACCEPTED"
+                || b["orders"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|v| v["state"] == "FAILED")
+        });
+        assert_eq!(board["orders"][1]["state"], "ACCEPTED", "{board}");
+        assert_eq!(board["orders"].as_array().unwrap().len(), 2);
+        assert_eq!(board["orders"][1]["scope_request"]["status"], "approved");
+    }
+}
+
+#[test]
+fn scope_git_sync_checks_intermediate_commits_even_when_final_diff_is_inside_the_grant() {
+    let p = TestProject::new();
+    p.git_assignment(r#"    if info["is_leader"]:
+        children=[o for o in call("project_plan",action="queue")["orders"] if o["parent"]==job["id"]]
+        if not children:return wait(create("one",write_paths=["src"]))
+        if children[0]["state"]=="WAITING":
+            return wait(dict(action="answer",id=children[0]["id"],note="check on restart"))
+        return wait()
+    if job.get("note")=="check on restart":
+        assert call("mpa_git_sync",action="push")["error"]=="outside_write_paths"
+        return dict(action="submit",evidence="rejected full history")
+    def git(*args):
+        return subprocess.run(["git","-c","user.name=fixture","-c","user.email=fixture@example.invalid",*args],capture_output=True,check=True)
+    Path("outside").write_text("not part of the assignment")
+    git("add","outside")
+    git("commit","-m","out of scope")
+    Path("outside").unlink()
+    Path("src").mkdir(exist_ok=True)
+    Path("src/only").write_text("ok")
+    git("add","-A")
+    git("commit","-m","final file")
+    result=call("mpa_git_sync",action="push")
+    assert result["error"]=="outside_write_paths",result
+    return dict(action="wait",note="retry in another run")"#);
+    let _daemon = p.start();
+    p.git_setup("outside");
+    p.write(json!({"action":"automatic","on":true}));
+    let board = p.until(|b| {
+        b["orders"][1]["state"] == "SUBMITTED"
+            || b["orders"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v["state"] == "FAILED")
+    });
+    assert_eq!(
+        board["orders"][1]["result"], "rejected full history",
+        "{board}"
+    );
+}
+
+#[test]
+fn interactive_tools_commit_the_confirmed_result_only_after_shutdown_and_recheck_the_source() {
+    for (snapshot, late) in [(true, false), (true, true), (false, false)] {
+        let p = TestProject::new();
+        let script=r#"    def work(action,**kw):return call("project_work",action=action,**kw)
+    assert work("read")["assigned_order"]==job["id"]
+    if info["is_leader"]:
+        children=[o for o in call("project_plan",action="queue")["orders"] if o["parent"]==job["id"]]
+        if children:return wait()
+        result=wait(create("code",write_paths=["src"]))
+    else:
+        assert work("progress",text="observed input",request_id="p")["status"]=="recorded"
+        assert "error" in work("preview",result={"action":"submit"})
+        Path("src/data").write_text("new")
+        result=dict(action="submit",evidence="verified")
+        if "snapshot" not in info:
+            result["commit"]=call("mpa_git_sync",action="push",paths=["src/data"])["commit"]
+        else:
+            Path("elsewhere").write_text("unexpected")
+            assert "error" in work("preview",result=result)
+            Path("elsewhere").unlink()
+    checked=work("preview",result=result)
+    assert checked["status"]=="preflight",checked
+    if "snapshot" in info and not info["is_leader"]:
+        Path("src/data").write_text("between")
+        assert work("confirm",result=result,review_id=checked["review_id"],request_id="once")["error"]=="work_preview_changed"
+        Path("src/data").write_text("new")
+    request=dict(result=result,review_id=checked["review_id"],request_id="once")
+    accepted=work("confirm",**request)
+    assert accepted["status"]=="accepted" and work("confirm",**request)==accepted,accepted
+    assert work("receipt",ticket=accepted["ticket"])==accepted
+    assert work("progress",text="too late",request_id="late")["error"]=="run_submission_locked"
+    if not info["is_leader"]:
+        if LATE:Path("src/data").write_text("after")
+    return dict(action="submit",evidence="legacy result must not override tool")"#.replace("LATE",if late{"True"}else{"False"});
+        if snapshot {
+            p.assignment(&script)
+        } else {
+            p.git_assignment(&script)
+        }
+        let _daemon = p.start();
+        if snapshot {
+            p.setup("interactive")
+        } else {
+            p.git_setup("interactive")
+        }
+        p.write(json!({"action":"automatic","on":true}));
+        let b = p.until(|b| {
+            b["orders"][0]["state"] == "FAILED"
+                || matches!(
+                    b["orders"][1]["state"].as_str(),
+                    Some("SUBMITTED" | "FAILED")
+                )
+        });
+        if late {
+            assert_eq!(b["orders"][1]["state"], "FAILED", "{b}");
+            assert!(
+                b["orders"][1]["note"]
+                    .as_str()
+                    .unwrap()
+                    .contains("submission_changed_after_accept"),
+                "{b}"
+            );
+        } else {
+            assert_eq!(b["orders"][1]["result"], "verified", "{b}");
+        }
+    }
+}
+
+#[test]
+fn excerpt_helper_has_no_channel_admin_or_exec_credentials_and_cannot_choose_another_source() {
+    let p = TestProject::new();
+    p.assignment(r#"
+    if job["outcome"]!="probe":return dict(action="submit",evidence="setup")
+    req=dict(action="reviewer",request_id="one",source=dict(action="file",path="src/data"),question="read test")
+    assert not call("project_work",action="assistant.reserve",role="reviewer",digest="chosen",request_id="bypass")["ok"]
+    assert not call("project_context",**dict(req,source=dict(action="file",path="../other")))["ok"]
+    result=call("project_context",**req)
+    assert result.get("status")=="completed" and "excerpt checked" in result["answer"],result
+    assert call("project_context",**req)==result and "seat" not in result
+    assert call("project_context",**dict(req, request_id="twice"))["error"]=="assistant_budget_exhausted"
+    return dict(action="submit",evidence="one isolated review")
+"#);
+    let host = p.ws.root.join("stub-bin/codex");
+    let script=fs::read_to_string(&host).unwrap().replace("def assignment():",r#"def assignment():
+    if os.environ.get("MPA_EXCERPT_ONLY")=="1":
+        assert os.environ["MPA_ROLE"]=="subagent"
+        for k in ["AGENT_CHANNEL_ID","AGENT_CHANNEL_TOKEN","AGENT_CHANNEL_CREDENTIALS_FILE","MPA_ADMIN_TOKEN",
+                 "MPA_ADMIN_SOCKET","MPA_EXEC_SOCKET","MPA_SESSION_NONCE","MPA_WORK_RUN","MPA_SNAPSHOT_RUN"]:
+            assert not os.environ.get(k),k
+        assert not Path("src").exists()
+        return dict(note="excerpt checked")"#);
+    fs::write(&host, script).unwrap();
+    let _daemon = p.start();
+    p.setup("one");
+    p.write(json!({"action":"create","outcome":"probe","scope":"reader","assistant_limit":1,"acceptance":"identity"}));
+    p.write(json!({"action":"automatic","on":true}));
+    let board = p.until(|b| {
+        matches!(
+            b["orders"][1]["state"].as_str(),
+            Some("SUBMITTED" | "FAILED")
+        )
+    });
+    assert_eq!(
+        board["orders"][1]["result"], "one isolated review",
+        "{board}"
+    );
+    let count: i64 = p
+        .db()
+        .query_row(
+            "SELECT count(*) FROM work_interactions WHERE kind='assistant'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(count, 1);
 }

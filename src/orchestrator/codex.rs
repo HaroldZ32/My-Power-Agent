@@ -741,6 +741,7 @@ impl CodexHost {
                     }
                 }
             }
+            HostRole::Subagent if cfg.excerpt_only() => {}
             HostRole::Subagent => {
                 let abs_state_dir = Self::abs_path(&cfg.state_dir);
                 let abs_working_dir = Self::abs_path(&cfg.working_dir);
@@ -1045,7 +1046,9 @@ impl CodexHost {
         subagent_role: Option<SubagentRole>,
     ) -> &'static str {
         match self.role {
-            HostRole::Captain if cfg.native_member() => "workspace-write",
+            HostRole::Captain if cfg.native_member() && !cfg.source_read_only() => {
+                "workspace-write"
+            }
             HostRole::Captain => "read-only",
             HostRole::Subagent => match subagent_role.unwrap_or(SubagentRole::Reader) {
                 SubagentRole::Worker => "workspace-write",
