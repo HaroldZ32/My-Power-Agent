@@ -6,7 +6,7 @@ use crate::store::WorkCommand as W;
 
 /// Avoid retaining the whole orchestrator in its own host registry.
 #[derive(Clone)]
-pub(crate) struct ResidentGuard(mpsc::WeakSender<WorkerJob>);
+pub(crate) struct ResidentGuard(mpsc::WeakSender<WorkerJob>, EventBus);
 
 #[derive(serde::Deserialize)]
 struct ResidentSelection {
@@ -15,7 +15,26 @@ struct ResidentSelection {
     sub_effort: Option<String>,
 }
 
+// The host can report completion before the dispatch RPC itself returns.
+// Release the gate first and signal again so that fast completions cannot
+// leave an unread message waiting indefinitely.
+pub(crate) struct ResidentDispatch(Option<tokio::sync::OwnedMutexGuard<()>>, EventBus);
+
+impl Drop for ResidentDispatch {
+    fn drop(&mut self) {
+        drop(self.0.take());
+        self.1.direct_changed(&[]);
+    }
+}
+
 impl ResidentGuard {
+    pub(crate) async fn dispatch(&self, actor: &str) -> ResidentDispatch {
+        ResidentDispatch(
+            Some(self.1.dispatch_gate(actor).lock_owned().await),
+            self.1.clone(),
+        )
+    }
+
     async fn resolve(&self, cfg: &HostConfig) -> Result<ResidentSelection, String> {
         let jobs = self.0.upgrade().ok_or("resident_control_unavailable")?;
         let (tx, rx) = oneshot::channel();
@@ -65,7 +84,7 @@ impl ResidentGuard {
 
 impl ControlPlaneHandle {
     pub(crate) fn resident_guard(&self) -> ResidentGuard {
-        ResidentGuard(self.jobs.downgrade())
+        ResidentGuard(self.jobs.downgrade(), self.event_bus().clone())
     }
 
     pub(super) async fn role_models(&self, request: Value) -> Result<Value, ControlError> {

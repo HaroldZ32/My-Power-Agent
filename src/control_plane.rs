@@ -1,6 +1,6 @@
 mod git_operations;
 mod project_imports;
-mod roles;
+pub(crate) mod roles;
 use crate::memory::config::ensure_private_dir;
 use crate::memory::service::{FireSummary, HireContextSummary, MemoryService};
 use crate::memory::store::MemoryError;
@@ -89,11 +89,17 @@ pub struct ProjectEvent {
     pub payload: Value,
 }
 
+#[derive(Default)]
+struct DispatchGates(
+    std::sync::Mutex<std::collections::HashMap<String, std::sync::Weak<tokio::sync::Mutex<()>>>>,
+);
+
 #[derive(Clone)]
 pub struct EventBus {
     tx: broadcast::Sender<ProjectEvent>,
     // Coalesced, content-free wakeups are never forwarded to project clients.
     direct: tokio::sync::watch::Sender<()>,
+    dispatch: Arc<DispatchGates>,
     human_mail: tokio::sync::watch::Sender<()>,
     seq: Arc<AtomicU64>,
 }
@@ -105,6 +111,7 @@ impl EventBus {
             tx,
             seq: Arc::new(AtomicU64::new(1)),
             direct: tokio::sync::watch::channel(()).0,
+            dispatch: Default::default(),
             human_mail: tokio::sync::watch::channel(()).0,
         }
     }
@@ -126,6 +133,17 @@ impl EventBus {
         };
         let _ = self.tx.send(ev.clone());
         ev
+    }
+
+    pub(crate) fn dispatch_gate(&self, actor: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut locks = self.dispatch.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(lock) = locks.get(actor).and_then(|l| l.upgrade()) {
+            return lock;
+        }
+        locks.retain(|_, l| l.strong_count() != 0);
+        let lock = Arc::new(tokio::sync::Mutex::new(()));
+        locks.insert(actor.into(), Arc::downgrade(&lock));
+        lock
     }
 
     pub fn direct_changed(&self, targets: &[String]) {
