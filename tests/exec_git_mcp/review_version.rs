@@ -297,7 +297,15 @@ fn git_verification(checks: &str) -> Value {
 #[test]
 fn git_verifier_gets_a_clean_read_only_copy_and_cannot_publish_a_commit() {
     let board = git_verification(
-        r#"    subprocess.run(["python3", "-c", "import verifier_input; assert verifier_input.VALUE == 42"], check=True)"#,
+        r#"    assert os.environ["MPA_VERIFICATION_RUN"]=="1" and os.environ["MPA_SNAPSHOT_RUN"]=="0"
+    tmp=Path(os.environ["TMPDIR"])
+    assert tmp.is_absolute() and tmp.stat().st_mode & 0o077 == 0
+    assert tmp!=Path.cwd() and Path.cwd() not in tmp.parents
+    for key in ["PYTHONPYCACHEPREFIX","PIP_CACHE_DIR","npm_config_cache","NODE_COMPILE_CACHE"]:
+        assert Path(os.environ[key]).parent==tmp
+    for args in [[],["-B"]]:
+        subprocess.run(["python3",*args,"-c","import verifier_input; assert verifier_input.VALUE == 42"],check=True)
+        assert not Path("__pycache__").exists()"#,
     );
     assert_eq!(board["orders"][0]["state"], "SUBMITTED", "{board}");
     assert_eq!(

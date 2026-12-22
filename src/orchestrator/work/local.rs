@@ -134,7 +134,9 @@ const SNAPSHOT_INSTRUCTIONS: &str = r#"Your assignment is the single order in th
 
 // These paths are per attempt and never descendants of the candidate. Keep
 // the collector strict even for an excluded directory with a familiar name.
-fn snapshot_environment(env: &mut BTreeMap<String, String>) -> std::io::Result<tempfile::TempDir> {
+fn disposable_environment(
+    env: &mut BTreeMap<String, String>,
+) -> std::io::Result<tempfile::TempDir> {
     use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::Builder::new()
         .prefix("mpa-run-")
@@ -459,11 +461,15 @@ impl ControlPlaneHandle {
                 ),
             ]),
         };
-        if snapshot {
-            *scratch = Some(
-                snapshot_environment(&mut cfg.channel_env)
-                    .map_err(|_| "snapshot_runtime_unavailable")?,
-            );
+        if snapshot || verification.is_some() {
+            // Git verification also scans the entire pinned copy after exit.
+            // Redirect runtime writes, keeping the source comparison strict.
+            let unavailable = if snapshot {
+                "snapshot_runtime_unavailable"
+            } else {
+                "verification_runtime_unavailable"
+            };
+            *scratch = Some(disposable_environment(&mut cfg.channel_env).map_err(|_| unavailable)?);
         }
         let host = DefaultHostFactory::new().create(harness, HostRole::Captain);
         *handle = Some(host.clone());
