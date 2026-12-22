@@ -82,6 +82,13 @@ fn upgrade_backup_preserves_only_counts_known_to_the_source_mailbox() {
             (42, "direct_turns"),
             (43, "work_interactions"),
             (44, "work_captures"),
+            (45, "briefing_settings"),
+            (45, "briefing_sources"),
+            (46, "presence_sessions"),
+            (46, "presence_state"),
+            (46, "briefings"),
+            (46, "briefing_entries"),
+            (47, "manager_reviews"),
             (38, "work_group_receipts"),
         ] {
             assert!(expected.contains_key(name));

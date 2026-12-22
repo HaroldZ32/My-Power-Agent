@@ -2,8 +2,10 @@
 //! snapshot until the user refreshes or completes an action.
 mod answers;
 mod appearance;
+mod briefing;
 mod composer;
 mod conversation;
+mod coordination;
 mod direct;
 mod grants;
 mod intake;
@@ -47,6 +49,10 @@ enum Tab {
 
 #[derive(Clone, Copy, PartialEq)]
 enum Op {
+    Coordination,
+    Coordinate,
+    Briefing,
+    BriefingApply,
     ScopeMenu,
     Scope(usize, bool),
     Direct(direct::Operation),
@@ -103,6 +109,10 @@ impl Op {
             Self::ScopeMenu => tr("Review write requests", "核对写入申请"),
             Self::Scope(_, true) => tr("Approve write scope", "批准写入范围"),
             Self::Scope(_, false) => tr("Decline write scope", "拒绝写入范围"),
+            Self::Coordination => tr("Cross-project scheduling", "跨项目协调"),
+            Self::Coordinate => tr("Review scheduling", "请总经理核对排期"),
+            Self::BriefingApply => tr("Confirm briefing action", "确认简报操作"),
+            Self::Briefing => tr("Briefing", "上线简报"),
             Self::Direct(_) => tr("Private messages", "私信"),
             Self::Work => tr("Work", "工作看板"),
             Self::Inquiry(_) => tr("Ask the leader", "向负责人查证"),
@@ -260,6 +270,8 @@ impl Row {
 #[derive(Default)]
 struct App {
     appearance: appearance::Appearance,
+    briefing: briefing::Panel,
+    coordination: coordination::Panel,
     nav: navigation::Navigation,
     people: people::Panel,
     work: work::Panel,
@@ -488,7 +500,9 @@ impl App {
                 self.reset();
             }
             Op::Help => self.scroll = 0,
-            Op::Direct(_)
+            Op::Coordination
+            | Op::Briefing
+            | Op::Direct(_)
             | Op::Work
             | Op::People
             | Op::Open(_)
@@ -656,6 +670,13 @@ impl App {
             self.dialog = Some(dialog);
             return None;
         }
+        if key.modifiers.contains(KeyModifiers::CONTROL)
+            && key.code == Char('b')
+            && self.conference.is_none()
+            && !self.direct.open()
+        {
+            return self.begin(Op::Briefing);
+        }
         if self.direct.open() {
             return self.direct_key(key);
         }
@@ -763,6 +784,16 @@ impl App {
         value: String,
         terminal: &mut ConsoleTerminal,
     ) -> Result<()> {
+        if matches!(op, Op::Coordination | Op::Coordinate) {
+            return self
+                .coordination_action(&options()?.connect_client().await?, op, &value)
+                .await;
+        }
+        if matches!(op, Op::Briefing | Op::BriefingApply) {
+            return self
+                .briefing_action(&options()?.connect_client().await?, op, &value)
+                .await;
+        }
         if let Op::Direct(operation) = op {
             let client = options()?.connect_client().await?;
             return self.direct_action(&client, operation, &value).await;
@@ -975,6 +1006,15 @@ enum Input {
     Disconnected,
 }
 
+async fn terminal_input() -> io::Result<Input> {
+    loop {
+        if event::poll(Duration::ZERO)? {
+            return event::read().map(Input::Terminal);
+        }
+        tokio::time::sleep(Duration::from_millis(60)).await;
+    }
+}
+
 // Keep stdin in the foreground. During confirmation, do not replace the
 // snapshot or change the action under the cursor, even if a peer acts.
 async fn read_input(app: &mut App) -> io::Result<Input> {
@@ -1000,7 +1040,7 @@ async fn read_input(app: &mut App) -> io::Result<Input> {
         || (app.tab == Tab::People && app.people_editing())
         || (app.tab == Tab::Work && app.work_editing())
     {
-        return event::read().map(Input::Terminal);
+        return terminal_input().await;
     }
     let source = if app.direct.open() {
         &mut app.direct.stream
@@ -1010,7 +1050,7 @@ async fn read_input(app: &mut App) -> io::Result<Input> {
         &mut app.room.stream
     };
     let Some(stream) = source.as_mut() else {
-        return event::read().map(Input::Terminal);
+        return terminal_input().await;
     };
     loop {
         if event::poll(Duration::ZERO)? {
@@ -1033,17 +1073,22 @@ async fn read_input(app: &mut App) -> io::Result<Input> {
 
 type ConsoleTerminal = Terminal<CrosstermBackend<io::Stdout>>;
 
-async fn session(app: &mut App) -> io::Result<()> {
+async fn session(app: &mut App, listener: &mut briefing::Listener) -> io::Result<()> {
     enable_raw_mode()?;
     let _screen = Screen;
     execute!(io::stdout(), EnterAlternateScreen, EnableBracketedPaste)?;
     let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
     let mut pending = std::collections::VecDeque::new();
     while !app.quit {
+        listener.prepare(app);
         terminal.draw(|f| app.draw(f))?;
+        listener.drawn(app).await;
         let next = match pending.pop_front() {
             Some(event) => Input::Terminal(event),
-            None => read_input(app).await?,
+            None => tokio::select! {
+                input=read_input(app)=>input?,
+                _=listener.changed()=>Input::Redraw
+            },
         };
         let size = terminal.size()?;
         let (width, height) = if app.modern() { (32, 12) } else { (44, 14) };
@@ -1112,6 +1157,7 @@ async fn session(app: &mut App) -> io::Result<()> {
                     || matches!(
                         op,
                         Op::Staffing
+                            | Op::Coordinate
                             | Op::Intake
                             | Op::Ask
                             | Op::Promote
@@ -1190,7 +1236,10 @@ pub(super) async fn run(legacy: bool) -> Result<()> {
         }
     }
     loop {
-        session(&mut app).await.map_err(|e| e.to_string())?;
+        let mut listener = briefing::Listener::start();
+        let result = session(&mut app, &mut listener).await;
+        listener.stop().await;
+        result.map_err(|e| e.to_string())?;
         if app.quit {
             return Ok(());
         }

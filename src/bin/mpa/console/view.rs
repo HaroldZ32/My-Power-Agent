@@ -327,6 +327,32 @@ fn key_hint<'a>(key: &'a str, label: &'a str) -> [Span<'a>; 2] {
 impl App {
     pub(super) fn draw(&mut self, f: &mut Frame) {
         self.draw_page(f);
+        let area = f.area();
+        if area.width >= if self.modern() { 32 } else { 44 }
+            && area.height >= if self.modern() { 12 } else { 14 }
+            && !self.appearance.showing()
+            && self.staffing.is_none()
+            && self.grant.is_none()
+            && self.models.is_none()
+            && self.intake.is_none()
+            && self.conference.is_none()
+            && !self.direct.open()
+            && self.composer.menu.is_none()
+        {
+            if self.dialog.is_some() {
+                self.briefing.visible = self.briefing.read.is_some();
+            } else if self.briefing.badge && self.notice.is_empty() {
+                let hint = Rect::new(area.x, area.bottom() - 2, area.width, 1);
+                f.render_widget(Block::new().bg(INK), hint);
+                f.render_widget(
+                    Line::from(tr(" Ctrl+B · New briefing", " Ctrl+B · 查看上线简报"))
+                        .fg(GOLD)
+                        .bold(),
+                    hint,
+                );
+                self.briefing.visible = true;
+            }
+        }
         self.appearance.draw(f);
         self.appearance.paint(f);
     }
@@ -753,6 +779,7 @@ impl App {
             dialog,
             Dialog::Confirm(
                 Op::Promote
+                    | Op::Coordinate
                     | Op::Talk(
                         Action::Write
                             | Action::DecideDelivery(_)
@@ -941,6 +968,8 @@ impl App {
                 } else if matches!(
                     op,
                     Op::ApplyProposal
+                        | Op::Coordinate
+                        | Op::BriefingApply
                         | Op::Interpret(_)
                         | Op::Scope(..)
                         | Op::Direct(_)

@@ -23,6 +23,7 @@ pub(super) fn initialize(db: &mut Connection) -> rusqlite::Result<()> {
 
 const PERMISSIONS: &[&str] = &[
     "read",
+    "briefing_read",
     "chat",
     "model",
     "create",
@@ -209,6 +210,7 @@ impl Device {
         match field(req, "action")? {
             "capabilities" | "messages" | "matters" | "receipt" | "subscriptions" | "context"
             | "stream_delta" => {}
+            "briefing.get" => self.require("briefing_read")?,
             "meeting.list" | "meeting.get" | "meeting.events" | "meeting.minutes" => {
                 self.require("meeting_read")?
             }
@@ -447,6 +449,14 @@ impl Store {
             Some(p) => Some(resolve(&tx, p)?),
             None => None,
         };
+        if action == "briefing.get" {
+            let Some(scope) = uid.as_deref().filter(|_| device.is_some()) else {
+                return deny();
+            };
+            let result = briefing::presence::view(&tx, &req, Some(scope))?;
+            tx.commit()?;
+            return Ok(ControlOutcome::plain(result));
+        }
         if matches!(action.as_str(), "delivery_preview" | "delivery_decide") {
             let scope = uid
                 .as_deref()
@@ -514,6 +524,12 @@ impl Store {
                     "secretary.continuity.v1",
                     "secretary.followups.v1",
                 ];
+                if device
+                    .as_ref()
+                    .is_some_and(|d| d.permissions.contains("briefing_read"))
+                {
+                    names.push("briefing.read.v1");
+                }
                 if meeting_read && tx.query_row(
                     "SELECT EXISTS(SELECT 1 FROM work_boards WHERE project=? AND json_extract(body,'$.enabled')=1)",
                     [project.as_deref()], |r| r.get::<_,bool>(0),

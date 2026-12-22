@@ -264,6 +264,9 @@ fn send(db: &Connection, me: &Contact, capacity: i64, r: &Value) -> Result<Contr
             params![identity, seq, identity != &me.address.identity],
         )?;
     }
+    if contacts.iter().any(|to| to.address.id == "0") {
+        secretary::briefing::unread(db, seq, at)?;
+    }
     let mut outcome = ControlOutcome::plain(json!({"status":"delivered","kind":"direct",
         "message_id":id,"thread_id":thread,"seq":seq,"created_ms":at,"recipients":contacts.len()}));
     outcome.wake = Some((
@@ -271,7 +274,9 @@ fn send(db: &Connection, me: &Contact, capacity: i64, r: &Value) -> Result<Contr
         contacts.into_iter().map(|c| c.address.id).collect(),
     ));
     if let Some(key) = reply {
-        if secretary::inquiries::respond(db, key, &body, &outcome.value)? {
+        if director::coordination::respond(db, key, &body, &outcome.value)? {
+            ack(db, field(&body["to"][0]["address"], "identity")?, &id)?;
+        } else if secretary::inquiries::respond(db, key, &body, &outcome.value)? {
             ack(db, field(&body["to"][0]["address"], "identity")?, &id)?;
             outcome.events.push(StoreEvent {
                 kind: "secretary_changed".into(),

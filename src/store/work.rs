@@ -27,6 +27,7 @@ pub(super) use delivery::{initialize_deliveries, prepare_delivery_deletion};
 pub(super) use promotion::initialize_versions;
 pub(super) use resolution::initialize_resolutions;
 mod director;
+pub(super) use director::coordination::initialize as initialize_manager_reviews;
 mod inspection;
 mod issue;
 mod knowledge;
@@ -39,6 +40,8 @@ pub(super) use runs::initialize_runs;
 mod secretary;
 pub(in crate::store) mod shortages;
 mod snapshots;
+pub(super) use secretary::briefing::initialize as initialize_briefing;
+pub(super) use secretary::briefing::presence::initialize as initialize_presence;
 pub(super) use secretary::{
     initialize_delegation, initialize_drafts, initialize_followups, initialize_proposals,
     initialize_secretary, initialize_secretary_goals, initialize_staffing, secretary_id,
@@ -1888,7 +1891,7 @@ impl Store {
             rows
         };
         let knowledge = knowledge::briefing(&tx, &p, &b, o, true)?;
-        let mut result = json!({"knowledge":knowledge,"memory_key":knowledge::memory_key(&tx,&p.name)?,"order_id":o.id,"skills":skills,"created_ms":p.created_ms,"run":run,"project":p.name,"hub":p.hub_git_path,"owner":o.owner,
+        let mut result = json!({"knowledge":knowledge,"memory_key":knowledge::memory_key(&tx,&p.name)?,"order_id":o.id,"skills":skills,"created_ms":p.created_ms,"run":run,"project":p.name,"owner":o.owner,
             "seat":b.seats[&o.owner],"leader":b.leader(&o.owner),"order":o,"dependencies":dependencies,
             "board":b.view(&p,&o.owner)});
         if o.verifying.is_some() {
@@ -1896,7 +1899,6 @@ impl Store {
                 .ok_or_else(|| Error::Conflict("verification_requires_coordination".into()))?;
         }
         if p.snapshot_id.is_some() {
-            result.as_object_mut().unwrap().remove("hub");
             result["snapshot"] = runs::claim(&tx, &p, &b, o, &run)?;
             if b.leader(&o.owner) {
                 let uid = knowledge::uid(&tx, &p.name)?;

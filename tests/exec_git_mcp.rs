@@ -1947,6 +1947,24 @@ for line in sys.stdin:
     assert_eq!(board["orders"][1]["note"], "verified in menu");
     let inbox = director(json!({"action":"inbox","project":"cold"}));
     assert_eq!(inbox["entries"].as_array().unwrap().len(), 2);
+    // Acceptance can finish before the independent memory worker. Wait for
+    // both delivery receipts before opening the store, including on retries.
+    let capture_started = Instant::now();
+    for order in board["orders"].as_array().unwrap() {
+        let run = order["delivery_run"].as_str().unwrap();
+        loop {
+            let receipt = work(json!({"action":"run.capture","run":run}));
+            if receipt["state"] == "saved" {
+                break;
+            }
+            assert!(
+                matches!(receipt["state"].as_str(), Some("pending" | "collecting"))
+                    && capture_started.elapsed() < Duration::from_secs(15),
+                "memory capture for {run}: {receipt}"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
     let dir = fs::read_dir(ws.memory_dir().join("work/cold"))
         .unwrap()
         .next()

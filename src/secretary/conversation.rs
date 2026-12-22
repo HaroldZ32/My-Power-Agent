@@ -5,6 +5,13 @@ use super::*;
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 enum DeviceRequest {
+    #[serde(rename = "briefing.get")]
+    BriefingGet {
+        project: String,
+        briefing_id: Option<String>,
+        offset: Option<u64>,
+        limit: Option<u64>,
+    },
     Capabilities {
         project: Option<String>,
     },
@@ -102,7 +109,7 @@ enum DeviceRequest {
 fn normalize(mut input: Value) -> Result<Value, ControlError> {
     let error = || invalid("invalid_conversation_request");
     let action = input["action"].as_str().ok_or_else(error)?.to_owned();
-    if action.starts_with("meeting.") {
+    if action.starts_with("meeting.") || action == "briefing.get" {
         let typed: DeviceRequest = serde_json::from_value(input).map_err(|_| error())?;
         let mut out = json!(typed);
         out.as_object_mut().unwrap().retain(|_, v| !v.is_null());
