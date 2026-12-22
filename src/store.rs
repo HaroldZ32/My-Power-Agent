@@ -983,6 +983,7 @@ impl Store {
         work::direct::dialogue::initialize(&mut db)?;
         work::interaction::initialize(&mut db)?;
         work::continuation::initialize(&mut db)?;
+        work::initialize_briefing(&mut db)?;
         Ok(Self {
             db,
             capacity,

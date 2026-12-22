@@ -117,7 +117,8 @@ pub(in crate::store::work) fn board_changes(
         [&uid],
         |r| r.get(0),
     )?;
-    if !interested {
+    let retain = briefing::enabled(db, &uid)?;
+    if !interested && !retain {
         return Ok(());
     }
     let prior: Option<String> = db
@@ -128,13 +129,16 @@ pub(in crate::store::work) fn board_changes(
         )
         .optional()?;
     let previous = prior.map(decode::<Board>).transpose()?.unwrap_or_default();
-    let before: BTreeMap<_, _> = previous
-        .orders
-        .iter()
-        .map(|o| (&o.id, (&o.state, &o.owner, o.hold, o.approval)))
-        .collect();
+    let before: BTreeMap<_, _> = previous.orders.iter().map(|o| (&o.id, o)).collect();
     for o in &board.orders {
-        if before.get(&o.id) == Some(&(&o.state, &o.owner, o.hold, o.approval)) {
+        let old = before.get(&o.id);
+        let same = old.is_some_and(|v| {
+            v.state == o.state && v.owner == o.owner && v.hold == o.hold && v.approval == o.approval
+        });
+        if retain && (!same || old.is_none_or(|v| v.version != o.version)) {
+            briefing::order(db, &uid, o, board.version)?;
+        }
+        if !interested || same {
             continue;
         }
         let kind = match o.state.as_str() {
@@ -298,6 +302,7 @@ fn digest(tx: &Transaction<'_>, now: i64) -> Result<()> {
 }
 
 pub(super) fn tick(tx: &Transaction<'_>, now: i64) -> Result<Value> {
+    briefing::collect(tx)?;
     let before = tx.query_row("SELECT seq FROM secretary_cursor WHERE slot=1", [], |r| {
         r.get::<_, i64>(0)
     })?;

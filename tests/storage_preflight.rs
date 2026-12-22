@@ -1898,3 +1898,26 @@ fn work_capture_upgrade_rolls_back_and_refuses_missing_retry_index() {
         .unwrap();
     assert!(!f.run("storage-migrate").status.success());
 }
+
+#[test]
+fn briefing_source_upgrade_is_atomic_and_checks_the_report_trigger() {
+    let f = Fixture::new();
+    f.report("storage-migrate");
+    let db = Connection::open(&f.mailbox).unwrap();
+    previous_writer(&db, 44);
+    db.execute_batch("CREATE TRIGGER stop BEFORE UPDATE OF min_writer ON mpa_format WHEN new.min_writer=45 BEGIN SELECT RAISE(ABORT,'stop'); END;").unwrap();
+    drop(db);
+    assert!(!f.run("storage-migrate").status.success());
+    let db = Connection::open(&f.mailbox).unwrap();
+    assert!(db.prepare("SELECT * FROM briefing_sources").is_err());
+    db.execute("DROP TRIGGER stop", []).unwrap();
+    drop(db);
+    let report = f.report("storage-migrate");
+    assert_eq!(report, f.report("storage-migrate"));
+    assert_eq!(report["counts"]["briefing_sources"], 0);
+    Connection::open(&f.mailbox)
+        .unwrap()
+        .execute("DROP TRIGGER briefing_report", [])
+        .unwrap();
+    assert!(!f.run("storage-migrate").status.success());
+}
