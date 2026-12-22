@@ -561,6 +561,94 @@ fn human_retains_authority_over_independent_adviser_and_devices() {
 }
 
 #[test]
+fn resident_plan_dispatch_alone_cannot_pass_review_and_unlock_dependents() {
+    let f = Fixture::new();
+    let mut s = f.open();
+    let save = json!({"op":"project_plan","action":"save","revision":0,"tasks":tasks()});
+    s.execute("1", &save).unwrap();
+    let dispatch = json!({"op":"project_assign","task_id":"base","revision":1});
+    let sent = s.execute("1", &dispatch).unwrap().0;
+    let mut review = json!({"op":"project_plan","action":"accept","task_id":"base","revision":1,"evidence":"leader only"});
+    assert_eq!(
+        s.execute("1", &review).unwrap_err().code(),
+        "task_delivery_required"
+    );
+    assert_eq!(queue(&mut s)["orders"][1]["status"], "LOCKED");
+    let mut submit = json!({"op":"project_plan","action":"submit","task_id":"base","revision":1,
+        "request_id":"submit-base","evidence":"checked empty input","submission_id":sent["thread_id"]});
+    assert!(s.execute("3", &submit).is_err());
+    assert!(s.execute("1", &submit).is_err());
+    submit["submission_id"] = json!(0);
+    assert!(s.execute("2", &submit).is_err());
+    submit["submission_id"] = sent["thread_id"].clone();
+    let (delivered, _, events) = s.execute_with_events("2", &submit).unwrap();
+    assert!(events
+        .iter()
+        .any(|e| e.kind == "work_inbox" && e.agent_id.as_deref() == Some("1")));
+    drop(s);
+    let mut s = f.open();
+    let (retry, _, events) = s.execute_with_events("2", &submit).unwrap();
+    assert_eq!(delivered, retry);
+    assert!(events.is_empty());
+    submit["evidence"] = json!("changed");
+    assert_eq!(
+        s.execute("2", &submit).unwrap_err().code(),
+        "request_id_conflict"
+    );
+    let rows = queue(&mut s);
+    assert_eq!(rows["orders"][0]["status"], "NEEDS_REVIEW");
+    assert_eq!(
+        rows["orders"][0]["delivery"]["evidence"],
+        "checked empty input"
+    );
+    assert_eq!(rows["orders"][1]["status"], "LOCKED");
+    assert_eq!(s.execute("1", &dispatch).unwrap().0, sent);
+    assert_eq!(
+        s.execute("1", &review).unwrap_err().code(),
+        "review_delivery_required"
+    );
+    review["delivery_id"] = json!("unseen");
+    assert!(s.execute("1", &review).is_err());
+    review["delivery_id"] = delivered["delivery_id"].clone();
+    s.execute("1", &review).unwrap();
+    assert_eq!(queue(&mut s)["orders"][1]["status"], "READY");
+}
+
+#[test]
+fn resident_plan_submission_is_scoped_to_membership_and_revision() {
+    let f = Fixture::new();
+    let mut s = f.open();
+    let mut save = json!({"op":"project_plan","action":"save","revision":0,"tasks":tasks()});
+    s.execute("1", &save).unwrap();
+    let dispatch = json!({"op":"project_assign","task_id":"base","revision":1});
+    let sent = s.execute("1", &dispatch).unwrap().0;
+    let mut submit = json!({"op":"project_plan","action":"submit","task_id":"base","revision":1,
+        "request_id":"old","evidence":"tested","submission_id":sent["thread_id"]});
+    f.db()
+        .execute(
+            "UPDATE project_members SET hired_ms=hired_ms+1 WHERE agent_id='2'",
+            [],
+        )
+        .unwrap();
+    assert_eq!(
+        s.execute("2", &submit).unwrap_err().code(),
+        "stale_plan_assignment"
+    );
+    assert_eq!(
+        queue(&mut s)["orders"][0]["blockers"],
+        json!(["revise_assignment"])
+    );
+    save["revision"] = json!(1);
+    s.execute("1", &save).unwrap();
+    assert_eq!(
+        s.execute("2", &submit).unwrap_err().code(),
+        "stale_plan_revision"
+    );
+    submit["revision"] = json!(2);
+    assert!(s.execute("2", &submit).is_err());
+}
+
+#[test]
 fn plan_acceptance_survives_reordering_but_not_changed_prerequisites() {
     let f = Fixture::new();
     let mut s = f.open();
