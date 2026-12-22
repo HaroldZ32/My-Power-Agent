@@ -85,7 +85,7 @@ def exercise(lab, stack):
             assert "staffing_result" in prompt and "filled" in prompt
             turns.append("assigned")
             task = dict(action="create", owner=QA, scope="Login", outcome="Check the duration",
-                        acceptance="Run verify.py and confirm 600 seconds")
+                        acceptance="Run verify.py and confirm 600 seconds", write_paths=["reports/duration.txt"])
             return dict(action="wait", actions=[task], note="Test with the new team member")
         child, = [o for o in lab.board()["orders"] if o.get("parent") == goal]
         assert child["owner"] == QA and child["result"] == "10 minutes = 600 seconds"
@@ -124,7 +124,8 @@ def exercise(lab, stack):
         lab.batch([change(LEAD, "leader"), change(DEV, "daily")])
         assert snapshot(lab) == baseline
         lab.write(action="create", outcome="Out of scope", scope="Later", acceptance="Review")
-        goal = lab.write(action="create", outcome="A-only", scope="Login", acceptance="Duration")["id"]
+        goal = lab.write(action="create", outcome="A-only", scope="Login", acceptance="Duration",
+                         write_paths=["reports/duration.txt"])["id"]
         initial = grant(goal, True)
         b = lab.until(lab.board, lambda b: b.get("staffing_needs"), timeout=40)
         need, = b["staffing_needs"]

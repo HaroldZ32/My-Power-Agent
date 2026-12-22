@@ -200,3 +200,213 @@ fn manager_review_is_bound_to_its_term_contact_grant_and_exact_work() {
         0
     );
 }
+
+fn recommended(s: &mut Store, level: i64) -> (Value, Value) {
+    internal(
+        s,
+        delegation(
+            json!({"action":"profile","version":0,"role":"manager","profile":{"harness":"codex","model":"review"}}),
+        ),
+    );
+    appointment(s, 0, level, false);
+    let r = review(&view(s));
+    let reserved = reserve(s, &r);
+    // Operation, project and position must be derived from the verified facts.
+    let reply = json!({"ticket":reserved["ticket"],"reply":{"choice":"move","action":"cancel","project":"a","position":1}});
+    let result = internal(s, model(&r, reply));
+    (r, result)
+}
+fn decide(req: &Value, plan: &Value, approve: bool) -> Value {
+    json!({"action":"coordination.decide","epoch":req["epoch"],"problem":req["problem"],
+        "proposal_id":plan["proposal_id"],"approve":approve})
+}
+fn board(s: &mut Store) -> Value {
+    user(s, "b", json!({"action":"list"}))
+}
+#[test]
+fn manager_can_only_move_the_verified_ready_alternative_once() {
+    for level in [0, 1, 2] {
+        let f = Fixture::new();
+        let mut s = conflict_fixture(&f);
+        let before = board(&mut s);
+        let elsewhere = user(&mut s, "a", json!({"action":"list"}));
+        let (req, proposal) = recommended(&mut s, level);
+        let confirm = decide(&req, &proposal, true);
+        if level == 0 {
+            assert_eq!(proposal["status"], "observation");
+            assert_eq!(before, board(&mut s));
+            assert!(s
+                .execute_control(ControlCommand::Work(direct(confirm)))
+                .is_err());
+            continue;
+        }
+        let receipt = if level == 1 {
+            assert_eq!(proposal["status"], "pending", "{proposal}");
+            assert_eq!(before, board(&mut s));
+            drop(s);
+            s = f.open();
+            let receipt = internal(&mut s, direct(confirm.clone()));
+            assert_eq!(receipt["mode"], "confirmed", "{receipt}");
+            assert_eq!(internal(&mut s, direct(confirm)), receipt);
+            receipt
+        } else {
+            assert_eq!(proposal["mode"], "automatic", "{proposal}");
+            assert!(s
+                .execute_control(ControlCommand::Work(direct(confirm)))
+                .is_err());
+            proposal
+        };
+        assert_eq!(receipt["status"], "applied");
+        let after = board(&mut s);
+        assert_eq!(
+            after["version"].as_u64().unwrap(),
+            before["version"].as_u64().unwrap() + 1
+        );
+        assert_eq!(after["priority"], before["priority"]);
+        assert_eq!(after["seats"], before["seats"]);
+        assert_eq!(after["orders"][1]["id"], before["orders"][2]["id"]);
+        assert_eq!(after["orders"][2]["id"], before["orders"][1]["id"]);
+        assert_eq!(user(&mut s, "a", json!({"action":"list"})), elsewhere);
+        assert_eq!(
+            internal(
+                &mut s,
+                direct(json!({"action":"coordination.receipt","problem":req["problem"]}))
+            ),
+            receipt
+        );
+        assert_eq!(review(&view(&mut s)), req);
+        assert_eq!(reserve(&mut s, &req), receipt);
+    }
+}
+
+#[test]
+fn changed_board_returns_a_new_proposal_and_never_reuses_the_old_confirmation() {
+    let f = Fixture::new();
+    let mut s = conflict_fixture(&f);
+    let (req, plan) = recommended(&mut s, 1);
+    let approve = decide(&req, &plan, true);
+    let mut held = goal();
+    held["hold"] = json!(true);
+    write(&mut s, "a", held);
+    let before = board(&mut s);
+    let stale = internal(&mut s, direct(approve.clone()));
+    assert_eq!(stale["status"], "stale");
+    assert!(stale["changed"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("boards")));
+    assert_eq!(stale["replacement"]["status"], "pending");
+    assert_ne!(stale["replacement"]["proposal_id"], plan["proposal_id"]);
+    assert!(s
+        .execute_control(ControlCommand::Work(direct(approve)))
+        .is_err());
+    assert_eq!(board(&mut s), before);
+    let next = decide(&req, &stale["replacement"], true);
+    assert_eq!(internal(&mut s, direct(next))["status"], "applied");
+}
+
+#[test]
+fn stale_delegation_assignment_model_budget_and_expiry_fall_back_to_the_user() {
+    for fault in [
+        "term",
+        "withdraw",
+        "project",
+        "owner",
+        "load",
+        "model",
+        "missing_host",
+        "expiry",
+        "budget",
+    ] {
+        let f = Fixture::new();
+        let mut s = conflict_fixture(&f);
+        let (req, plan) = recommended(&mut s, 1);
+        let apply = decide(&req, &plan, true);
+        assert_eq!(plan["status"], "pending", "{plan}");
+        let mut generated = None;
+        match fault {
+            "term" => {
+                appointment(&mut s, 1, 0, false);
+            }
+            "withdraw" => {
+                let stop = decide(&req, &plan, false);
+                assert_eq!(internal(&mut s, direct(stop))["status"], "withdrawn");
+                assert!(s
+                    .execute_control(ControlCommand::Work(direct(apply)))
+                    .is_err());
+                continue;
+            }
+            "project" => {
+                s.execute_control(ControlCommand::DeleteProject {
+                    project_name: "a".into(),
+                    force: true,
+                })
+                .unwrap();
+                automatic(&mut s, "a");
+            }
+            "owner" => {
+                s.execute_control(ControlCommand::SpawnAgent {
+                    id: "4".into(),
+                    name: "Replacement".into(),
+                    token_hash: sha256_hex("4"),
+                    credentials_path: "/unused".into(),
+                })
+                .unwrap();
+                write(
+                    &mut s,
+                    "a",
+                    json!({"action":"join","agent":"4","harness":"codex"}),
+                );
+                write(&mut s, "a", json!({"action":"leader","agent":"4"}));
+            }
+            "load" => {
+                automatic(&mut s, "other");
+                write(&mut s, "other", goal());
+            }
+            "model" => {
+                internal(
+                    &mut s,
+                    delegation(
+                        json!({"action":"profile","version":1,"role":"manager","profile":{"harness":"pi","model":"new"}}),
+                    ),
+                );
+            }
+            "missing_host" => generated = Some(json!({"installed":[]})),
+            "expiry" => {
+                f.db()
+                    .execute(
+                        "UPDATE manager_reviews SET body=json_set(body,'$.result.expires_ms',0)",
+                        [],
+                    )
+                    .unwrap();
+            }
+            "budget" => {
+                f.db().execute("INSERT INTO staffing_delegations SELECT uid,'new-delegation','active',4102444800000,
+                    json_object('max_calls',1,'calls_used',1,'people_used',0),1 FROM project_instances WHERE project='a'",[]).unwrap();
+            }
+            _ => unreachable!(),
+        }
+        let before = board(&mut s);
+        let out = internal(
+            &mut s,
+            W::Director {
+                request: apply.clone(),
+                generated,
+                device: None,
+            },
+        );
+        assert_eq!(out["status"], "stale", "{fault}: {out}");
+        assert_eq!(out["next"], "user_or_leader");
+        assert!(out["changed"].as_array().is_some_and(|a| !a.is_empty()));
+        assert_eq!(board(&mut s), before);
+        assert!(s
+            .execute_control(ControlCommand::Work(direct(apply)))
+            .is_err());
+        if fault == "budget" {
+            assert!(out["changed"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("budgets")));
+        }
+    }
+}

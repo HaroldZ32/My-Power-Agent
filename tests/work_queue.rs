@@ -546,6 +546,8 @@ fn scheduled_work_survives_offline_review_and_honors_dependencies() {
     let root = write(&mut s, "a", goal());
     let job = internal(&mut s, W::Next);
     assert_eq!(job["order"]["id"], root["id"]);
+    assert!(job.get("hub").is_none());
+    assert!(!job.to_string().contains("/unused"));
     assert_eq!(internal(&mut s, W::Next), Value::Null);
     let r = complete(
         &mut s,
