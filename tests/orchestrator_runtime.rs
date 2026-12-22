@@ -1630,6 +1630,7 @@ async fn resident_work_replays_only_outstanding_actions_for_the_current_identity
 
     let h = RuntimeTestHarness::start("replay", WatchdogConfig::default(), false).await;
     let ctrl = MockHostController::new();
+    ctrl.behavior.lock().unwrap().auto_complete_prompts = true;
     ctrl.behavior.lock().unwrap().auto_complete_initial = true;
     h.hooks
         .register_host_override(HarnessKind::Pi, ctrl.builder(HarnessKind::Pi));
@@ -1676,6 +1677,39 @@ async fn resident_work_replays_only_outstanding_actions_for_the_current_identity
     h.cp.restart_agent("1").await.unwrap();
     assert!(last_prompt().contains("project_plan"), "{}", last_prompt());
     assert!(!last_prompt().contains("do not echo"));
+    // Lose a broadcast while a slot is live. Neither the missing event
+    // nor the last event carries a usable work hint.
+    let (tx, rx) = broadcast::channel(1);
+    for seq in [1, 2] {
+        tx.send(ProjectEvent {
+            seq,
+            timestamp_ms: 0,
+            project_name: "replay".into(),
+            kind: "unrelated".into(),
+            agent_id: None,
+            payload: json!({}),
+        })
+        .unwrap();
+    }
+    drop(tx);
+    let (_stop, shutdown) = watch::channel(false);
+    h.hooks.wakeups().clone().run_loop(rx, shutdown).await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if ctrl
+                .sent_prompts
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(_, p)| p.contains("Outstanding work"))
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("lost event did not replay a targeted work hint");
     let work = |request: Value| json!({"op":"project_plan","action":"work","request":request});
     let child = h.channel_op("1", work(json!({"action":"create","parent":goal["id"],"owner":"2",
         "outcome":"do not echo child","scope":"lib","acceptance":"test","version":1,"request_id":"c"}))).await;

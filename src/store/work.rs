@@ -95,6 +95,10 @@ pub enum WorkCommand {
         agent: String,
         project: String,
     },
+    ResidentPending {
+        agent: String,
+        project: String,
+    },
     // Only Run and order IDs cross back to the mailbox during automatic recall.
     RecallWork {
         run: String,
@@ -1940,6 +1944,31 @@ impl Store {
             WorkCommand::CheckResident { agent, project } => {
                 check_resident(&self.db, &agent, &project)?;
                 Ok(ControlOutcome::plain(json!({})))
+            }
+            WorkCommand::ResidentPending { agent, project } => {
+                validate_project_name(&project)?;
+                validate_ai_agent_id(&agent)?;
+                let db = &self.db;
+                let p = Self::query_project(db, &project)?
+                    .ok_or_else(|| Error::NotFound("project_not_found".into()))?;
+                if p.status != "active"
+                    || !p.members.iter().any(|m| m.agent_id == agent)
+                    || migration_pending(db, &project)?
+                {
+                    return Ok(ControlOutcome::plain(json!({})));
+                }
+                let board = Board::load(db, &p)?;
+                // A crash while working does not put a resident order back
+                // into READY. Its owner must resume without a second start.
+                let pending = !board.enabled
+                    && (board.resident_targets(&p).values().any(|id| id == &agent)
+                        || board.orders.iter().any(|o| {
+                            o.state == "RUNNING"
+                                && o.run.is_none()
+                                && o.owner == agent
+                                && board.blockers(o, &p).is_empty()
+                        }));
+                Ok(ControlOutcome::plain(json!({"work":pending})))
             }
             WorkCommand::RecallWork { run, candidates } => {
                 environment::recall(&self.db, &run, &candidates)
