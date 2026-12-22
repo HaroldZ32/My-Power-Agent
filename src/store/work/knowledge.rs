@@ -362,6 +362,25 @@ fn shared_handover(o: &Order, run: Option<&str>) -> Value {
     if o.state == "WAITING" {
         h["blocker"] = json!(o.note);
     }
+    // Reassignment clears the current worker's result and commit. A new
+    // progress report on a Git wait still refers to the inherited delivery.
+    if o.snapshot_id.is_none() && run != o.delivery_run.as_deref() && o.delivery_run.is_some() {
+        if let Some(old) = &o.handover {
+            let source = old.get("delivery_run").unwrap_or(&old["run"]);
+            if source.as_str() == o.delivery_run.as_deref() {
+                for key in ["commit", "evidence"] {
+                    if h[key].is_null() {
+                        h[key] = old[key].clone();
+                    }
+                }
+                h["delivery_author"] = old.get("delivery_author").unwrap_or(&old["author"]).clone();
+                h["delivery_version"] = old
+                    .get("delivery_version")
+                    .unwrap_or(&old["order_version"])
+                    .clone();
+            }
+        }
+    }
     // Keep one prior public explanation, without recursively embedding history.
     if let Some(old) = &o.handover {
         let mut previous = json!({"historical":true});
@@ -420,7 +439,9 @@ pub(super) fn capture(
         }
         o.handover = Some(report);
     } else if (o.handover.is_some() && reply["action"] == "submit")
-        || (o.parent.is_some() && reply["action"] == "wait")
+        || (o.parent.is_some()
+            && reply["action"] == "wait"
+            && (o.handover.is_none() || o.snapshot_id.is_some()))
     {
         o.handover = Some(shared_handover(o, Some(run)));
     }

@@ -92,6 +92,39 @@ fn deny(s: &mut Store, p: &str, mut r: Value) -> String {
 }
 
 #[test]
+fn latest_handover_repairs_a_legacy_submission_on_reassignment_without_a_run_replay() {
+    let (f, mut s) = setup();
+    seat(&mut s, "a", "3");
+    write(&mut s, "a", goal());
+    let leader = next(&mut s, "1");
+    end(
+        &mut s,
+        &leader,
+        json!({"action":"wait","note":"review","actions":[
+        {"action":"create","owner":"2","scope":"x","acceptance":"verified","outcome":"test"}]}),
+    );
+    let worker = next(&mut s, "2");
+    end(
+        &mut s,
+        &worker,
+        json!({"action":"submit","evidence":"new evidence","commit":"b".repeat(40)}),
+    );
+    let old = json!({"run":"old","author":"2","progress":"old report","commit":"a".repeat(40)});
+    f.db().execute("UPDATE work_boards SET body=json_set(body,'$.orders[1].handover',json(?)) WHERE project='a'",[old.to_string()]).unwrap();
+    write(
+        &mut s,
+        "a",
+        json!({"action":"reassign","owner":"3","id":worker["order_id"]}),
+    );
+    let b = user(&mut s, "a", json!({"action":"list"}));
+    let report = &b["orders"][1]["handover"];
+    assert_eq!(report["commit"], "b".repeat(40));
+    assert_eq!(report["run"], worker["run"]);
+    assert_eq!(report["evidence"], "new evidence");
+    assert_eq!(report["previous"]["progress"], "old report");
+}
+
+#[test]
 fn latest_handover_preserves_the_new_git_evidence_but_not_private_notes() {
     let (f, mut s) = setup();
     seat(&mut s, "a", "3");
@@ -146,6 +179,32 @@ fn latest_handover_preserves_the_new_git_evidence_but_not_private_notes() {
     assert_eq!(h["previous"]["progress"], "v1");
     assert!(h["remaining"].as_str().unwrap().contains("Unknown"));
     assert!(!job.to_string().contains("PRIVATE CHECKPOINT"));
+    let mut current = job;
+    for pass in 0..3 {
+        let mut wait = json!({"action":"wait","note":"need detail"});
+        if pass == 2 {
+            wait["project_handoff"] =
+                json!({"progress":"investigated","remaining":"check","verify":"rerun"});
+        }
+        end(&mut s, &current, wait);
+        let leader = next(&mut s, "1");
+        end(
+            &mut s,
+            &leader,
+            json!({"action":"wait","note":"answered","actions":[
+            {"action":"answer","id":id,"note":"continue"}]}),
+        );
+        current = next(&mut s, "3");
+        let h = &current["order"]["handover"];
+        assert_eq!(h["commit"], "b".repeat(40));
+        assert_eq!(h["delivery_run"], second["run"]);
+        assert_eq!(h["evidence"], "new checks");
+        if pass < 2 {
+            assert_eq!(h["run"], second["run"]);
+        } else {
+            assert_eq!(h["progress"], "investigated");
+        }
+    }
 }
 
 #[test]
