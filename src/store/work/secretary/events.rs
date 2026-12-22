@@ -186,7 +186,7 @@ fn consume(
         }
         // A report may prompt a check. Its text never decides or executes anything.
         tx.execute("UPDATE secretary_matters SET state='review',next_action='核对成员汇报',updated_ms=?
-            WHERE uid=? AND waiting_for=? AND order_id IS NULL AND state='waiting_member' AND since_event<?",
+            WHERE uid=? AND waiting_for=? AND order_id IS NULL AND id NOT GLOB 'IQ-*' AND state='waiting_member' AND since_event<?",
             params![now,uid,body["sender"].as_str(),seq])?;
         message(tx, scope, "project", "report", &body, now)?;
     } else {
@@ -325,6 +325,7 @@ pub(super) fn tick(tx: &Transaction<'_>, now: i64) -> Result<Value> {
     tx.execute("UPDATE secretary_matters SET state='review',next_action='项目实例已移除，请核对',due_ms=NULL,
             waiting_for=NULL,updated_ms=? WHERE uid IS NOT NULL AND state NOT IN ('done','cancelled')
             AND next_action!='项目实例已移除，请核对' AND NOT EXISTS(SELECT 1 FROM project_instances i WHERE i.uid=secretary_matters.uid)",[now])?;
+    inquiries::reconcile(tx, now)?;
     reminders(tx, now)?;
     digest(tx, now)?;
     let next:Option<i64>=tx.query_row("SELECT min(due) FROM (

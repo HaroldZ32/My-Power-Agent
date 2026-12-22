@@ -945,6 +945,7 @@ impl App {
                         | Op::Scope(..)
                         | Op::Direct(_)
                         | Op::Dialogue
+                        | Op::Inquiry(_)
                 ) {
                     value.clone()
                 } else if let Op::Talk(a) = op {

@@ -124,8 +124,8 @@ impl App {
         f.render_widget(Line::from(status).fg(GOLD), hint);
         let keys = if self.direct.open() {
             tr(
-                "^D Switch  ^A Read  ^W Idle replies  ^X Revoke  Esc Back",
-                "^D 切换  ^A 已读  ^W 允许空闲回复  ^X 撤销  Esc 返回",
+                "^D Switch  ^A Read  ^W Idle replies  ^F Inquiry  ^X Revoke  Esc Back",
+                "^D 切换  ^A 已读  ^W 空闲回复  ^F 代问  ^X 撤销  Esc 返回",
             )
         } else if self.nav.focus.is_object() {
             tr(
@@ -261,6 +261,8 @@ impl App {
                 .find_map(|k| body[k].as_str())
                 .or(staffing.as_deref());
             let speaker = match text(&message["kind"]) {
+                "inquiry" => tr("Your question", "代问"),
+                "inquiry_answer" => tr("Leader's reply", "负责人答复"),
                 "user" => tr("You", "你"),
                 "reply" => tr("Secretary", "秘书"),
                 "confirmation" => tr("Review", "待确认"),
