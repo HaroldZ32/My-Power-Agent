@@ -1105,12 +1105,7 @@ impl Board {
             "reassign"
                 if manager && o.parent.is_some() && (o.state != "RUNNING" || !o.owner_verified) =>
             {
-                if o.handover.is_none() {
-                    o.handover = Some(
-                        json!({"author":o.owner,"progress":o.result,"commit":o.commit,"snapshot_id":o.snapshot_id,"blocker":o.note,
-                        "remaining":"Unknown. Inspect the prior workspace and verify any unsynced changes before resuming."}),
-                    );
-                }
+                knowledge::prepare_handover(o);
                 if !o.owned_by(field(r, "owner")?) {
                     o.decisions.clear();
                 }
