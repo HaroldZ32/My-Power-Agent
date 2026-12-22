@@ -64,6 +64,7 @@ const MIGRATION_TABLES: &[&str] = &[
     "presence_state",
     "briefings",
     "briefing_entries",
+    "manager_reviews",
     "work_group_receipts",
 ];
 

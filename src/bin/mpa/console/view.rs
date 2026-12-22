@@ -779,6 +779,7 @@ impl App {
             dialog,
             Dialog::Confirm(
                 Op::Promote
+                    | Op::Coordinate
                     | Op::Talk(
                         Action::Write
                             | Action::DecideDelivery(_)
@@ -967,6 +968,7 @@ impl App {
                 } else if matches!(
                     op,
                     Op::ApplyProposal
+                        | Op::Coordinate
                         | Op::BriefingApply
                         | Op::Interpret(_)
                         | Op::Scope(..)
