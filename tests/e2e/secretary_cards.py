@@ -25,8 +25,8 @@ def exercise(lab):
         with Terminal(lab).open("zh", 94, 28) as tty:
             tty.type("谁有空？")
             tty.keys("Enter")
-            people = tty.wait("当前负载")
-            assert "#8101" in people and "#8102" in people and not messages()
+            people = tty.wait("2 人，含 1 位负责人", also=("#8101", "#8102", "Ctrl+O 打开团队"))
+            assert people.count("未结 0") == 2 and not messages()
 
         with Terminal(lab).open("zh", 94, 28) as tty:
             tty.type("给登录补测试")
@@ -34,7 +34,7 @@ def exercise(lab):
             view = tty.wait("新建目标")
             assert "8101" in view and "验收" in view and not messages()
             tty.keys("Escape")
-            tty.wait("给登录补测试")
+            tty.wait("给登录补测试", absent=("新建目标", "action_review_changed"))
             assert not lab.board()["orders"]
             tty.keys("Enter")
             tty.wait("新建目标")
@@ -44,7 +44,7 @@ def exercise(lab):
             assert "queued  0 → 1" in tty.wait("action_review_changed")
             assert not messages()
             tty.keys("Escape")
-            tty.wait("给登录补测试")
+            tty.wait("给登录补测试", absent=("新建目标", "action_review_changed"))
             tty.keys("Enter")
             tty.wait("1 张就绪")
             tty.keys("Y")
