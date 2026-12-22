@@ -264,6 +264,9 @@ fn send(db: &Connection, me: &Contact, capacity: i64, r: &Value) -> Result<Contr
             params![identity, seq, identity != &me.address.identity],
         )?;
     }
+    if contacts.iter().any(|to| to.address.id == "0") {
+        secretary::briefing::unread(db, seq, at)?;
+    }
     let mut outcome = ControlOutcome::plain(json!({"status":"delivered","kind":"direct",
         "message_id":id,"thread_id":thread,"seq":seq,"created_ms":at,"recipients":contacts.len()}));
     outcome.wake = Some((

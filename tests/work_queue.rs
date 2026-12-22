@@ -1532,3 +1532,6 @@ mod scope;
 
 #[path = "work_queue/continuation.rs"]
 mod continuation;
+
+#[path = "work_queue/briefing.rs"]
+mod briefing;

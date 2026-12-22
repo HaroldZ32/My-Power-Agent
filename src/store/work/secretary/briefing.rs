@@ -1,0 +1,247 @@
+//! Retain references, never copies of private mail or model output.
+use super::*;
+
+const RETAIN_MS: i64 = 30 * 86_400_000;
+
+pub(in crate::store) fn initialize(db: &mut Connection) -> rusqlite::Result<()> {
+    if database::has_table(db, "briefing_sources")? {
+        return Ok(());
+    }
+    let tx = db.transaction()?;
+    tx.execute_batch(include_str!("briefing.sql"))?;
+    tx.execute(
+        "UPDATE mpa_format SET min_writer=?1 WHERE slot=1 AND min_writer<?1",
+        [database::BRIEFING_WRITER],
+    )?;
+    tx.commit()
+}
+
+pub(super) fn enabled(db: &Connection, uid: &str) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM briefing_settings WHERE uid=? AND enabled)",
+        [uid],
+        |r| r.get(0),
+    )?)
+}
+
+fn granted(service: &Service, project: &str, uid: &str) -> bool {
+    service.policy.roots.contains_key(project) && service.bindings["instances"][project] == uid
+}
+
+fn forget(db: &Connection, uid: &str) -> Result<()> {
+    db.execute("DELETE FROM briefing_sources WHERE uid=?", [uid])?;
+    db.execute(
+        "DELETE FROM briefing_sources WHERE uid IS NULL
+        AND NOT EXISTS(SELECT 1 FROM briefing_settings WHERE enabled)",
+        [],
+    )?;
+    Ok(())
+}
+
+pub(super) fn reconcile(db: &Connection, service: &Service) -> Result<()> {
+    let mut stmt=db.prepare("SELECT g.uid,i.project FROM briefing_settings g JOIN project_instances i USING(uid) WHERE g.enabled")?;
+    let revoked = stmt
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (uid, project) in revoked {
+        if !granted(service, &project, &uid) {
+            db.execute(
+                "UPDATE briefing_settings SET enabled=0,version=version+1,updated_ms=? WHERE uid=?",
+                params![now_ms(), uid],
+            )?;
+            forget(db, &uid)?;
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn collect(db: &Connection) -> Result<()> {
+    db.execute(
+        "DELETE FROM briefing_sources WHERE seq IN
+        (SELECT seq FROM briefing_sources WHERE created_ms<? ORDER BY created_ms LIMIT 512)",
+        [now_ms() - RETAIN_MS],
+    )?;
+    Ok(())
+}
+
+pub(super) fn order(db: &Connection, uid: &str, o: &Order, board: u64) -> Result<()> {
+    let source = json!({"board":board,"order_id":o.id,"delivery":o.delivery_run});
+    db.execute(
+        "INSERT INTO briefing_sources(uid,kind,object,version,source_ref,created_ms)
+        VALUES(?,'order',?,?,?,?)",
+        params![
+            uid,
+            o.id,
+            i64::try_from(o.version)
+                .map_err(|_| Error::Conflict("invalid_order_version".into()))?,
+            source.to_string(),
+            now_ms()
+        ],
+    )?;
+    Ok(())
+}
+
+pub(in crate::store::work) fn unread(db: &Connection, seq: i64, at: i64) -> Result<()> {
+    // No project linkage, sender, message text, message ID or thread ID.
+    db.execute("INSERT INTO briefing_sources(uid,kind,object,version,source_ref,created_ms)
+        SELECT NULL,'unread','inbox',?,'{}',? WHERE EXISTS(SELECT 1 FROM briefing_settings WHERE enabled)",
+        params![seq,at])?;
+    Ok(())
+}
+
+fn watermark(db: &Connection) -> Result<i64> {
+    Ok(db.query_row(
+        "SELECT coalesce((SELECT seq FROM sqlite_sequence WHERE name='briefing_sources'),0)",
+        [],
+        |r| r.get(0),
+    )?)
+}
+
+fn settings(db: &Connection, service: &Service, project: &str) -> Result<Value> {
+    let uid = knowledge::uid(db, project)?;
+    let (enabled, version) = db
+        .query_row(
+            "SELECT enabled,version FROM briefing_settings WHERE uid=?",
+            [&uid],
+            |r| Ok((r.get::<_, bool>(0)?, r.get::<_, i64>(1)?)),
+        )
+        .optional()?
+        .unwrap_or_default();
+    Ok(
+        json!({"project":project,"instance":uid,"enabled":enabled && granted(service,project,&uid),
+        "granted":granted(service,project,&uid),"version":version,"policy_version":service.version}),
+    )
+}
+
+fn set(db: &Connection, service: &Service, r: &Value) -> Result<Value> {
+    let key = field(r, "request_id")?;
+    validate_request_id(key)?;
+    if let Some((request, receipt)) = lookup(db, key)? {
+        check_request_match(&request, r)?;
+        return Ok(receipt);
+    }
+    let project = field(r, "project")?;
+    let current = settings(db, service, project)?;
+    let uid = field(&current, "instance")?;
+    let on = r["enabled"]
+        .as_bool()
+        .ok_or_else(|| Error::Request("invalid_briefing_setting".into()))?;
+    if r["expected_instance"] != uid
+        || r["version"] != current["version"]
+        || r["policy_version"] != current["policy_version"]
+    {
+        return conflict("stale_briefing_settings");
+    }
+    if on && current["granted"] != true {
+        return conflict("secretary_authority_changed");
+    }
+    // A project may have disappeared by cascade while the daemon was stopped.
+    // Never carry a previous inbox hint across a gap in all opt-ins.
+    if on {
+        db.execute(
+            "DELETE FROM briefing_sources WHERE uid IS NULL AND NOT EXISTS
+            (SELECT 1 FROM briefing_settings WHERE enabled)",
+            [],
+        )?;
+    }
+    let time = now_ms();
+    db.execute(
+        "INSERT INTO briefing_settings VALUES(?,?,1,?) ON CONFLICT(uid) DO UPDATE SET
+        enabled=excluded.enabled,version=version+1,updated_ms=excluded.updated_ms",
+        params![uid, on, time],
+    )?;
+    if !on {
+        forget(db, uid)?;
+    }
+    let mut receipt = settings(db, service, project)?;
+    receipt["request_id"] = json!(key);
+    db.execute(
+        "INSERT INTO secretary_requests VALUES(?,?,?,?,?)",
+        params![
+            format!("briefing-{}", mint_random_hex(16)?),
+            key,
+            r.to_string(),
+            receipt.to_string(),
+            time
+        ],
+    )?;
+    Ok(receipt)
+}
+
+// Group over a fixed event range BEFORE seeking the next page. A newer change
+// after 'through' must not move an object out of an in-flight briefing.
+fn sources(db: &Connection, service: &Service, r: &Value) -> Result<Value> {
+    let bound = watermark(db)?;
+    let through = r.get("through").map_or(Ok(bound), |v| {
+        integer(Some(v), 0, bound, "invalid_briefing_bound")
+    })?;
+    let after = r.get("after").map_or(Ok(0), |v| {
+        integer(Some(v), 0, through, "invalid_briefing_bound")
+    })?;
+    let limit = r.get("limit").map_or(Ok(50), |v| {
+        integer(Some(v), 1, 100, "invalid_briefing_limit")
+    })?;
+    let mut stmt = db.prepare(
+        "WITH latest AS (
+        SELECT max(seq) AS seq, count(*) AS changes FROM briefing_sources
+        WHERE seq>? AND seq<=? AND created_ms>=? GROUP BY uid,kind,object)
+        SELECT s.seq,s.uid,i.project,s.kind,s.object,s.version,s.source_ref,s.created_ms,l.changes
+        FROM latest l JOIN briefing_sources s ON s.seq=l.seq
+        LEFT JOIN briefing_settings g ON g.uid=s.uid LEFT JOIN project_instances i ON i.uid=s.uid
+        WHERE g.enabled OR (s.uid IS NULL AND EXISTS(SELECT 1 FROM briefing_settings WHERE enabled))
+        ORDER BY s.seq LIMIT ?",
+    )?;
+    let mut rows = stmt.query(params![after, through, now_ms() - RETAIN_MS, limit + 1])?;
+    let mut items = Vec::new();
+    let mut next = None;
+    while let Some(row) = rows.next()? {
+        let uid: Option<String> = row.get(1)?;
+        let name: Option<String> = row.get(2)?;
+        if let Some(uid) = &uid {
+            if !name.as_ref().is_some_and(|p| granted(service, p, uid)) {
+                continue;
+            }
+        }
+        if items.len() == limit as usize {
+            next = items.last().map(|v: &Value| v["event_id"].clone());
+            break;
+        }
+        items.push(
+            json!({"event_id":row.get::<_,i64>(0)?,"instance":uid,"project":name,
+            "kind":row.get::<_,String>(3)?,"object":row.get::<_,String>(4)?,
+            "version":row.get::<_,i64>(5)?,"source":stored_json(row.get(6)?)?,
+            "created_ms":row.get::<_,i64>(7)?,"changes":row.get::<_,i64>(8)?}),
+        );
+    }
+    Ok(json!({"through":through,"items":items,"next":next}))
+}
+
+pub(super) fn request(tx: &Transaction<'_>, r: &Value) -> Result<ControlOutcome> {
+    let allowed: &[&str] = match field(r, "action")? {
+        "briefing.settings" => &["project"],
+        "briefing.set" => &[
+            "project",
+            "expected_instance",
+            "enabled",
+            "policy_version",
+            "version",
+            "request_id",
+        ],
+        "briefing.sources" => &["through", "after", "limit"],
+        _ => return invalid("invalid_briefing_action"),
+    };
+    if r.as_object().is_none_or(|map| {
+        map.keys()
+            .any(|k| k != "action" && !allowed.contains(&k.as_str()))
+    }) {
+        return invalid("invalid_briefing_request");
+    }
+    let service = Service::load(tx)?;
+    let result = match field(r, "action")? {
+        "briefing.settings" => settings(tx, &service, field(r, "project")?)?,
+        "briefing.set" => set(tx, &service, r)?,
+        "briefing.sources" => sources(tx, &service, r)?,
+        _ => return invalid("invalid_briefing_action"),
+    };
+    Ok(ControlOutcome::plain(result))
+}
