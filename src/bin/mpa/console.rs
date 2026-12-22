@@ -2,8 +2,10 @@
 //! snapshot until the user refreshes or completes an action.
 mod answers;
 mod appearance;
+mod briefing;
 mod composer;
 mod conversation;
+mod direct;
 mod grants;
 mod intake;
 mod models;
@@ -11,6 +13,7 @@ mod navigation;
 mod people;
 mod promotion;
 mod proposals;
+mod scope;
 mod staffing;
 mod understanding;
 mod view;
@@ -45,7 +48,12 @@ enum Tab {
 
 #[derive(Clone, Copy, PartialEq)]
 enum Op {
+    Briefing,
+    ScopeMenu,
+    Scope(usize, bool),
+    Direct(direct::Operation),
     WorkQuestion,
+    Inquiry(bool),
     OpenLink(usize),
     Work,
     People,
@@ -60,6 +68,7 @@ enum Op {
     Proposal,
     ApplyProposal,
     Interpret(bool),
+    Dialogue,
     Local,
     Add,
     Open(usize),
@@ -93,7 +102,13 @@ enum Op {
 impl Op {
     fn label(self) -> &'static str {
         match self {
+            Self::ScopeMenu => tr("Review write requests", "核对写入申请"),
+            Self::Scope(_, true) => tr("Approve write scope", "批准写入范围"),
+            Self::Scope(_, false) => tr("Decline write scope", "拒绝写入范围"),
+            Self::Briefing => tr("Briefing", "上线简报"),
+            Self::Direct(_) => tr("Private messages", "私信"),
             Self::Work => tr("Work", "工作看板"),
+            Self::Inquiry(_) => tr("Ask the leader", "向负责人查证"),
             Self::WorkQuestion | Self::OpenLink(_) => tr("Related work", "关联工作"),
             Self::People => tr("People", "人员"),
             Self::Talk(action) => action.label(),
@@ -107,6 +122,10 @@ impl Op {
             Self::Local => tr(
                 "Keep local · revoke permission",
                 "仅本机处理 · 撤销会话授权",
+            ),
+            Self::Dialogue => tr(
+                "Chat with project access · 15 min",
+                "与秘书对话并查项目 · 15 分钟",
             ),
             Self::Interpret(false) => tr("Secretary model · once", "秘书模型 · 仅本次"),
             Self::Interpret(true) => tr(
@@ -244,12 +263,15 @@ impl Row {
 #[derive(Default)]
 struct App {
     appearance: appearance::Appearance,
+    briefing: briefing::Panel,
     nav: navigation::Navigation,
     people: people::Panel,
     work: work::Panel,
     room: Room,
     conference: Option<conversation::Conference>,
     composer: composer::Composer,
+    direct: direct::Mailbox,
+    inquiry: Option<(String, Value)>,
     models: Option<models::Panel>,
     grant: Option<grants::Panel>,
     staffing: Option<staffing::Panel>,
@@ -395,6 +417,7 @@ impl App {
             }
             Op::OpenLink(i) => return self.follow_link(i),
             Op::Local => self.local_only(),
+            Op::Dialogue => self.dialog = Some(Dialog::Confirm(op, self.dialogue_consent())),
             Op::Interpret(session) => {
                 self.dialog = Some(Dialog::Confirm(op, self.consent_text(session)))
             }
@@ -419,6 +442,8 @@ impl App {
             }
             Op::GoalGrant => return self.open_goal_grant(),
             Op::Delegations => return self.open_delegations(),
+            Op::ScopeMenu => self.scope_menu(),
+            Op::Scope(i, approve) => self.review_scope(i, approve),
             Op::StaffingNeed => return self.open_staffing_need(),
             Op::Staffing => return self.start_staffing(Value::Null),
             Op::Preview => return Some((op, "status".into())),
@@ -467,7 +492,9 @@ impl App {
                 self.reset();
             }
             Op::Help => self.scroll = 0,
-            Op::Work
+            Op::Briefing
+            | Op::Direct(_)
+            | Op::Work
             | Op::People
             | Op::Open(_)
             | Op::More
@@ -589,6 +616,7 @@ impl App {
                             matches!(
                                 op,
                                 Op::Ask
+                                    | Op::New
                                     | Op::Send
                                     | Op::Reply
                                     | Op::Accept
@@ -617,6 +645,14 @@ impl App {
                         return Some((Op::Talk(Action::CheckTargets), String::new()));
                     }
                 }
+                (
+                    Dialog::Confirm(op @ (Op::New | Op::Talk(Action::Write)), value),
+                    Char('w' | 'W'),
+                ) if self.staffing_supported() && self.data["board"]["enabled"] == true => {
+                    if let Some(next) = self.edit_goal_scope(*op, value) {
+                        return Some(next);
+                    }
+                }
                 (Dialog::Confirm(op, value), Char('y' | 'Y')) => {
                     return Some((*op, std::mem::take(value)))
                 }
@@ -624,6 +660,16 @@ impl App {
             }
             self.dialog = Some(dialog);
             return None;
+        }
+        if key.modifiers.contains(KeyModifiers::CONTROL)
+            && key.code == Char('b')
+            && self.conference.is_none()
+            && !self.direct.open()
+        {
+            return self.begin(Op::Briefing);
+        }
+        if self.direct.open() {
+            return self.direct_key(key);
         }
         if self.conference.is_some() {
             return self.conference_key(key.code);
@@ -729,6 +775,15 @@ impl App {
         value: String,
         terminal: &mut ConsoleTerminal,
     ) -> Result<()> {
+        if op == Op::Briefing {
+            return self
+                .open_briefing(&options()?.connect_client().await?)
+                .await;
+        }
+        if let Op::Direct(operation) = op {
+            let client = options()?.connect_client().await?;
+            return self.direct_action(&client, operation, &value).await;
+        }
         if op == Op::Refresh {
             self.refresh().await?;
             if self.conference.is_none() && self.notice.is_empty() {
@@ -752,6 +807,7 @@ impl App {
         // A failed reload must never pair a newer version with stale UI data.
         let board = &mut self.data["board"].clone();
         match op {
+            Op::Inquiry(send) => return self.inquiry_action(&client, &value, send).await,
             Op::WorkQuestion => {
                 let raw = self.composer.draft.editor.text.trim().to_owned();
                 self.query_work(&client, &value).await?;
@@ -772,8 +828,16 @@ impl App {
                 self.local_only();
                 return Ok(());
             }
-            Op::Preview => return self.preview_message(&client, value).await,
-            Op::Talk(action) => return self.talk_action(&client, action, value, terminal).await,
+            Op::Dialogue => {
+                let raw = self.approve_dialogue(&value)?;
+                return self.dialogue_turn(&client, raw, terminal).await;
+            }
+            Op::Preview => return self.preview_message(&client, value, terminal).await,
+            Op::Talk(action) => {
+                return self
+                    .talk_action(&client, action, value, terminal, false)
+                    .await
+            }
             Op::Open(i) => {
                 return self
                     .load_project(&client, self.projects[i].name.clone(), false)
@@ -792,6 +856,10 @@ impl App {
                     self.tab = Tab::Tasks;
                 }
                 self.selected = 0;
+            }
+            Op::Scope(i, approve) => {
+                let request = self.scope_change(i, approve)?;
+                edit(&client, &name, board, request).await?;
             }
             Op::New => {
                 change(&client, &name, board, &["task", &value]).await?;
@@ -924,6 +992,15 @@ enum Input {
     Disconnected,
 }
 
+async fn terminal_input() -> io::Result<Input> {
+    loop {
+        if event::poll(Duration::ZERO)? {
+            return event::read().map(Input::Terminal);
+        }
+        tokio::time::sleep(Duration::from_millis(60)).await;
+    }
+}
+
 // Keep stdin in the foreground. During confirmation, do not replace the
 // snapshot or change the action under the cursor, even if a peer acts.
 async fn read_input(app: &mut App) -> io::Result<Input> {
@@ -949,15 +1026,17 @@ async fn read_input(app: &mut App) -> io::Result<Input> {
         || (app.tab == Tab::People && app.people_editing())
         || (app.tab == Tab::Work && app.work_editing())
     {
-        return event::read().map(Input::Terminal);
+        return terminal_input().await;
     }
-    let source = if overview {
+    let source = if app.direct.open() {
+        &mut app.direct.stream
+    } else if overview {
         &mut app.nav.stream
     } else {
         &mut app.room.stream
     };
     let Some(stream) = source.as_mut() else {
-        return event::read().map(Input::Terminal);
+        return terminal_input().await;
     };
     loop {
         if event::poll(Duration::ZERO)? {
@@ -980,17 +1059,22 @@ async fn read_input(app: &mut App) -> io::Result<Input> {
 
 type ConsoleTerminal = Terminal<CrosstermBackend<io::Stdout>>;
 
-async fn session(app: &mut App) -> io::Result<()> {
+async fn session(app: &mut App, listener: &mut briefing::Listener) -> io::Result<()> {
     enable_raw_mode()?;
     let _screen = Screen;
     execute!(io::stdout(), EnterAlternateScreen, EnableBracketedPaste)?;
     let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
     let mut pending = std::collections::VecDeque::new();
     while !app.quit {
+        listener.prepare(app);
         terminal.draw(|f| app.draw(f))?;
+        listener.drawn(app).await;
         let next = match pending.pop_front() {
             Some(event) => Input::Terminal(event),
-            None => read_input(app).await?,
+            None => tokio::select! {
+                input=read_input(app)=>input?,
+                _=listener.changed()=>Input::Redraw
+            },
         };
         let size = terminal.size()?;
         let (width, height) = if app.modern() { (32, 12) } else { (44, 14) };
@@ -1005,8 +1089,12 @@ async fn session(app: &mut App) -> io::Result<()> {
             Input::Update if app.staffing.is_some() => {
                 app.staffing.as_mut().and_then(staffing::Panel::recheck)
             }
+            Input::Update if app.direct.open() => {
+                Some((Op::Direct(direct::Operation::Update), String::new()))
+            }
             Input::Update => Some((Op::Refresh, String::new())),
             Input::Disconnected => {
+                app.direct.stream = None;
                 app.nav.stream = None;
                 app.room.stream = None;
                 if let Some(panel) = &mut app.staffing {
@@ -1034,7 +1122,8 @@ async fn session(app: &mut App) -> io::Result<()> {
             }
             let model = matches!(op, Op::Talk(a) if a.hosted())
                 || matches!(op, Op::Interpret(_))
-                || op == Op::Preview && app.session_permission();
+                || op == Op::Dialogue
+                || op == Op::Preview && (app.session_permission() || app.dialogue_permitted());
             app.notice = if model {
                 tr("Generating…  Esc interrupt", "正在生成…  Esc 中断")
             } else {
@@ -1043,7 +1132,7 @@ async fn session(app: &mut App) -> io::Result<()> {
             .into();
             terminal.draw(|f| app.draw(f))?;
             app.notice.clear();
-            let typing = matches!(op, Op::Work | Op::WorkQuestion)
+            let typing = matches!(op, Op::Work | Op::WorkQuestion | Op::Direct(_))
                 || (op == Op::People && value.is_empty())
                 || (matches!(op, Op::Refresh | Op::Proposal)
                     && (app.editing()
@@ -1132,7 +1221,10 @@ pub(super) async fn run(legacy: bool) -> Result<()> {
         }
     }
     loop {
-        session(&mut app).await.map_err(|e| e.to_string())?;
+        let mut listener = briefing::Listener::start();
+        let result = session(&mut app, &mut listener).await;
+        listener.stop().await;
+        result.map_err(|e| e.to_string())?;
         if app.quit {
             return Ok(());
         }

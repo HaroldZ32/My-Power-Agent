@@ -379,6 +379,19 @@ pub(super) fn failed(db: &Connection, project: &str, id: &str) -> Result<()> {
     Ok(())
 }
 
+pub(super) fn locks_child(db: &Connection, run: &str, id: &str) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM goal_grants g JOIN run_environments e
+        ON g.id=e.claim->>'grant_id' WHERE e.run=?1 AND g.body->>'children'='current'
+        AND EXISTS(SELECT 1 FROM json_each(g.body,'$.approved') WHERE key=?2))",
+        params![run, id],
+        |r| r.get(0),
+    )?)
+}
+pub(super) fn current_children_only(db: &Connection, project: &str, parent: &str) -> Result<bool> {
+    Ok(Grant::open(db, project)?.is_some_and(|g| g.goal == parent && g.children == "current"))
+}
+
 pub(super) fn validate_reply(db: &Connection, b: &Board, run: &str, reply: &Value) -> Result<()> {
     let raw: Option<String> = db
         .query_row(
@@ -397,7 +410,15 @@ pub(super) fn validate_reply(db: &Connection, b: &Board, run: &str, reply: &Valu
         }
         if matches!(
             op,
-            "accept" | "rework" | "revise" | "answer" | "hold" | "release" | "cancel" | "reassign"
+            "accept"
+                | "rework"
+                | "revise"
+                | "answer"
+                | "scope.decide"
+                | "hold"
+                | "release"
+                | "cancel"
+                | "reassign"
         ) {
             let child = &b.orders[b.index(field(a, "id")?)?];
             if !g.allows(b, child) {

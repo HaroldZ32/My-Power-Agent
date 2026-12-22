@@ -327,6 +327,32 @@ fn key_hint<'a>(key: &'a str, label: &'a str) -> [Span<'a>; 2] {
 impl App {
     pub(super) fn draw(&mut self, f: &mut Frame) {
         self.draw_page(f);
+        let area = f.area();
+        if area.width >= if self.modern() { 32 } else { 44 }
+            && area.height >= if self.modern() { 12 } else { 14 }
+            && !self.appearance.showing()
+            && self.staffing.is_none()
+            && self.grant.is_none()
+            && self.models.is_none()
+            && self.intake.is_none()
+            && self.conference.is_none()
+            && !self.direct.open()
+            && self.composer.menu.is_none()
+        {
+            if self.dialog.is_some() {
+                self.briefing.visible = self.briefing.read.is_some();
+            } else if self.briefing.badge && self.notice.is_empty() {
+                let hint = Rect::new(area.x, area.bottom() - 2, area.width, 1);
+                f.render_widget(Block::new().bg(INK), hint);
+                f.render_widget(
+                    Line::from(tr(" Ctrl+B · New briefing", " Ctrl+B · 查看上线简报"))
+                        .fg(GOLD)
+                        .bold(),
+                    hint,
+                );
+                self.briefing.visible = true;
+            }
+        }
         self.appearance.draw(f);
         self.appearance.paint(f);
     }
@@ -766,7 +792,7 @@ impl App {
             matches!(dialog, Dialog::Pick(ops, _) if matches!(ops.first(), Some(Op::OpenLink(_))));
         let height = match dialog {
             Dialog::Pick(ops, _) if related => (ops.len().min(5) as u16 * 2 + 4).max(7),
-            Dialog::Pick(ops, _) => (ops.len().min(10) as u16 + 3).max(7),
+            Dialog::Pick(ops, _) => (ops.len().min(10) as u16 + 4).max(7),
             Dialog::Write(..) => 8,
             Dialog::Targets(_) | Dialog::Meeting(_) => 10,
             _ if extended => 30,
@@ -913,16 +939,40 @@ impl App {
                     _ if self.data["board"]["automatic"]==true => cost(),
                     _ => tr("Check the workspace before retrying.","重试前请检查工作区。"),
                 };
-                let row = &self.rows[self.selected];
                 let preview = if matches!(
                     op,
                     Op::Approve | Op::Reject | Op::ApproveOrder | Op::ReleaseOrder
                 ) {
-                    &row.detail
+                    &self.rows[self.selected].detail
                 } else {
                     value
                 };
-                let preview = if matches!(op, Op::ApplyProposal | Op::Interpret(_)) {
+                let preview = if *op == Op::New {
+                    let hint = if self.staffing_supported() && self.data["board"]["enabled"] == true
+                    {
+                        scope::hint()
+                    } else {
+                        ""
+                    };
+                    let charge = if self.data["board"]["automatic"] == true {
+                        cost()
+                    } else {
+                        ""
+                    };
+                    format!(
+                        "{} · {value}\n{}\n{hint}\n{charge}",
+                        self.project,
+                        scope::description(&json!([]), value)
+                    )
+                } else if matches!(
+                    op,
+                    Op::ApplyProposal
+                        | Op::Interpret(_)
+                        | Op::Scope(..)
+                        | Op::Direct(_)
+                        | Op::Dialogue
+                        | Op::Inquiry(_)
+                ) {
                     value.clone()
                 } else if let Op::Talk(a) = op {
                     format!("{warning}\n\n{}", self.review_text(*a, value))
@@ -956,10 +1006,13 @@ impl App {
                     format!(
                         "{warning}{auto}\n\n{} {value:?}\n\n{}",
                         tr("Review note", "验收意见"),
-                        row.detail
+                        self.rows[self.selected].detail
                     )
                 } else {
-                    format!("{}  {}\n\n{warning}\n\n{preview}", self.project, row.id)
+                    format!(
+                        "{}  {}\n\n{warning}\n\n{preview}",
+                        self.project, self.rows[self.selected].id
+                    )
                 };
                 let long = message(f, preview);
                 if long {

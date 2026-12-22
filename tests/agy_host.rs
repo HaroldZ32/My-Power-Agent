@@ -889,6 +889,7 @@ async fn agy_host_capabilities_and_isolated_non_tmp_home_mcp_and_hooks_config() 
         admin_token: Some("test-admin-token".into()),
         mcp_bin: mcp_bin.clone(),
         exec_socket: None,
+        excerpt_only: false,
         channel_env,
     };
 
@@ -1049,6 +1050,7 @@ async fn agy_host_capabilities_and_isolated_non_tmp_home_mcp_and_hooks_config() 
         admin_token: None,
         mcp_bin,
         exec_socket: Some(cp.ws.state_dir().join("exec.sock")),
+        excerpt_only: false,
         channel_env: BTreeMap::new(),
     };
     sub_host.start_host(&sub_cfg).await.unwrap();
@@ -1400,6 +1402,7 @@ async fn agy_host_subagent_os_credential_strip_and_missing_hook_script_fails_clo
         admin_token: None,
         mcp_bin: PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/release/agent-channel"),
         exec_socket: Some(ws.state_dir().join("exec.sock")),
+        excerpt_only: false,
         channel_env: BTreeMap::new(),
     };
 
@@ -1479,6 +1482,7 @@ async fn agy_host_forged_and_missing_nonce_fail_closed() {
         admin_token: Some("test-admin-token".into()),
         mcp_bin: PathBuf::from("agent-channel"),
         exec_socket: None,
+        excerpt_only: false,
         channel_env: BTreeMap::new(),
     };
 
@@ -1528,6 +1532,7 @@ async fn agy_gemini_login_is_explicit_private_and_never_falls_back() {
         admin_token: None,
         mcp_bin: PathBuf::from(env!("CARGO_BIN_EXE_agent-channel")),
         exec_socket: Some(ws.state_dir().join("exec.sock")),
+        excerpt_only: false,
         channel_env: BTreeMap::new(),
     };
     let host = AgyHost::new(HostRole::Subagent);
@@ -1675,6 +1680,7 @@ async fn agy_host_unexpected_exit_emits_host_exited_and_pre_init_exit_suppresses
         admin_token: None,
         mcp_bin: PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/release/agent-channel"),
         exec_socket: Some(ws.state_dir().join("exec.sock")),
+        excerpt_only: false,
         channel_env: BTreeMap::new(),
     };
     host.start_host(&cfg).await.unwrap();
@@ -1747,6 +1753,7 @@ async fn agy_host_headless_fallback_print_and_resume_with_dash_prompt() {
         admin_token: None,
         mcp_bin: PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/release/agent-channel"),
         exec_socket: Some(cp.ws.state_dir().join("exec.sock")),
+        excerpt_only: false,
         channel_env: BTreeMap::new(),
     };
 
@@ -1884,6 +1891,7 @@ async fn agy_host_headless_fallback_print_and_resume_with_dash_prompt() {
             admin_token: Some("test-admin-token".into()),
             mcp_bin: PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/release/agent-channel"),
             exec_socket: None,
+            excerpt_only: false,
             channel_env: BTreeMap::new(),
         })
         .await
@@ -2626,6 +2634,7 @@ async fn agy_host_oauth_and_settings_symlink_safety_and_broken_symlink_cleanup()
         admin_token: None,
         mcp_bin: PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/release/agent-channel"),
         exec_socket: Some(ws.state_dir().join("exec.sock")),
+        excerpt_only: false,
         channel_env: BTreeMap::new(),
     };
     host.start_host(&cfg).await.unwrap();
@@ -2695,6 +2704,7 @@ async fn agy_host_headless_concurrent_start_session_persists_all_session_roles()
         admin_token: None,
         mcp_bin: PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/release/agent-channel"),
         exec_socket: Some(ws.state_dir().join("exec.sock")),
+        excerpt_only: false,
         channel_env: BTreeMap::new(),
     };
     sub_host.start_host(&cfg).await.unwrap();
@@ -2824,6 +2834,7 @@ if (sub === "acp") {{
             admin_token: None,
             mcp_bin: mcp_bin.clone(),
             exec_socket: Some(ws.state_dir().join("exec.sock")),
+            excerpt_only: false,
             channel_env: BTreeMap::new(),
         })
         .await
@@ -2888,6 +2899,7 @@ if (sub === "acp") {{
             admin_token: None,
             mcp_bin,
             exec_socket: Some(ws.state_dir().join("exec.sock")),
+            excerpt_only: false,
             channel_env: BTreeMap::new(),
         })
         .await
@@ -2997,6 +3009,7 @@ process.exit(0);
         admin_token: None,
         mcp_bin: PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/release/agent-channel"),
         exec_socket: Some(ws.state_dir().join("exec.sock")),
+        excerpt_only: false,
         channel_env: BTreeMap::new(),
     };
     sub_host.start_host(&cfg).await.unwrap();
@@ -3116,6 +3129,7 @@ setInterval(() => {{}}, 1000);
         admin_token: None,
         mcp_bin: PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/release/agent-channel"),
         exec_socket: Some(ws.state_dir().join("exec.sock")),
+        excerpt_only: false,
         channel_env: BTreeMap::new(),
     };
 
@@ -3254,6 +3268,7 @@ if (pArg.includes("first-slow")) {{
         admin_token: None,
         mcp_bin: PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/release/agent-channel"),
         exec_socket: Some(ws.state_dir().join("exec.sock")),
+        excerpt_only: false,
         channel_env: BTreeMap::new(),
     };
     sub_host.start_host(&cfg).await.unwrap();
@@ -3425,6 +3440,7 @@ if (args.includes("--resume")) {{
         admin_token: None,
         mcp_bin: PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/release/agent-channel"),
         exec_socket: Some(ws.state_dir().join("exec.sock")),
+        excerpt_only: false,
         channel_env: BTreeMap::new(),
     };
     sub_host.start_host(&cfg).await.unwrap();
@@ -3552,6 +3568,7 @@ async fn agy_host_acp_permission_fail_closed_without_name_across_all_roles() {
             admin_token: Some("test-admin-token".into()),
             mcp_bin: mcp_bin.clone(),
             exec_socket: None,
+            excerpt_only: false,
             channel_env: BTreeMap::new(),
         })
         .await
@@ -3605,6 +3622,7 @@ async fn agy_host_acp_permission_fail_closed_without_name_across_all_roles() {
             admin_token: None,
             mcp_bin,
             exec_socket: Some(cp.ws.state_dir().join("exec.sock")),
+            excerpt_only: false,
             channel_env: BTreeMap::new(),
         })
         .await
@@ -3833,6 +3851,7 @@ async fn agy_host_multiplexed_strips_inherited_mpa_subagent_role_and_hook_gates_
             admin_token: None,
             mcp_bin: mcp_bin.clone(),
             exec_socket: Some(cp.ws.state_dir().join("exec.sock")),
+            excerpt_only: false,
             channel_env: BTreeMap::new(),
         })
         .await
@@ -3874,6 +3893,7 @@ async fn agy_host_multiplexed_strips_inherited_mpa_subagent_role_and_hook_gates_
             admin_token: Some("test-admin-token".into()),
             mcp_bin: mcp_bin.clone(),
             exec_socket: None,
+            excerpt_only: false,
             channel_env: BTreeMap::new(),
         })
         .await
@@ -3915,6 +3935,7 @@ async fn agy_host_multiplexed_strips_inherited_mpa_subagent_role_and_hook_gates_
             admin_token: None,
             mcp_bin,
             exec_socket: Some(cp.ws.state_dir().join("exec.sock")),
+            excerpt_only: false,
             channel_env: BTreeMap::new(),
         })
         .await
@@ -4204,6 +4225,7 @@ console.log("PREFIX_IMAGE_PARITY_OK");
             admin_token: Some("test-admin-token".into()),
             mcp_bin: PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/release/agent-channel"),
             exec_socket: None,
+            excerpt_only: false,
             channel_env: BTreeMap::new(),
         })
         .await
@@ -4663,6 +4685,7 @@ async fn agy_host_prefix_family_and_channel_allowlist_parity() {
             admin_token: Some("test-admin-token".into()),
             mcp_bin: mcp_bin.clone(),
             exec_socket: None,
+            excerpt_only: false,
             channel_env: BTreeMap::new(),
         })
         .await
@@ -4717,6 +4740,7 @@ async fn agy_host_prefix_family_and_channel_allowlist_parity() {
             admin_token: None,
             mcp_bin,
             exec_socket: Some(cp.ws.state_dir().join("exec.sock")),
+            excerpt_only: false,
             channel_env: BTreeMap::new(),
         })
         .await
@@ -5179,6 +5203,7 @@ rl.on("line", (line) => {{
         admin_token: None,
         mcp_bin: mock_mcp,
         exec_socket: Some(ws.state_dir().join("exec.sock")),
+        excerpt_only: false,
         channel_env: BTreeMap::new(),
     };
 
@@ -5352,6 +5377,7 @@ rl.on("line", (line) => {{
         admin_token: None,
         mcp_bin: mock_mcp,
         exec_socket: None,
+        excerpt_only: false,
         channel_env: BTreeMap::new(),
     };
 
@@ -5511,6 +5537,7 @@ rl.on("line", (line) => {{
         admin_token: None,
         mcp_bin: mock_mcp,
         exec_socket: None,
+        excerpt_only: false,
         channel_env: BTreeMap::new(),
     };
 
