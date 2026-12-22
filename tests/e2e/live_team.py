@@ -271,5 +271,7 @@ if __name__ == "__main__":
     parser.add_argument("--live", action="store_true", required=True)
     parser.add_argument("--max-calls", type=int, choices=range(1, 21), required=True)
     args = parser.parse_args()
+    if not __debug__:
+        parser.error("The live exercise requires Python assertions. Run without -O.")
     with tempfile.TemporaryDirectory(prefix="mpa-team-") as folder:
         run(Path(folder), args.max_calls)
