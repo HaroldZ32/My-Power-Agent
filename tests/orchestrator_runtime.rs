@@ -1625,6 +1625,96 @@ async fn watchdog_respects_project_paused_and_abort_cleans_all() {
 }
 
 #[tokio::test]
+async fn resident_work_replays_only_outstanding_actions_for_the_current_identity() {
+    use agent_channel::store::WorkCommand;
+
+    let h = RuntimeTestHarness::start("replay", WatchdogConfig::default(), false).await;
+    let ctrl = MockHostController::new();
+    ctrl.behavior.lock().unwrap().auto_complete_initial = true;
+    h.hooks
+        .register_host_override(HarnessKind::Pi, ctrl.builder(HarnessKind::Pi));
+    init_git_repo(&h.ws.repo_dir());
+    h.cp.create_project("replay", &h.ws.repo_dir(), false)
+        .await
+        .unwrap();
+    let last_prompt = || {
+        ctrl.started_sessions
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|s| s.role == HostRole::Captain)
+            .unwrap()
+            .initial_prompt
+            .clone()
+    };
+    for id in ["1", "2", "3"] {
+        h.cp.spawn_agent(id, &format!("Agent{id}")).await.unwrap();
+        h.cp.hire_agent(HireAgentRequest {
+            agent_id: id.into(),
+            project_name: "replay".into(),
+            harness: HarnessKind::Pi,
+            is_leader: id == "1",
+            role: if id == "1" { "leader" } else { "peer" }.into(),
+            model: None,
+            sub_model: None,
+        })
+        .await
+        .unwrap();
+        assert!(!last_prompt().contains("project_plan"));
+        h.hooks.on_agent_fired(id, "replay").await.unwrap();
+    }
+    let user = |request| WorkCommand::User {
+        project: "replay".into(),
+        request,
+    };
+    let goal =
+        h.cp.work(user(json!({"action":"create","version":0,"request_id":"g",
+        "outcome":"do not echo goal","scope":"lib","acceptance":"test"})))
+            .await
+            .unwrap();
+    h.cp.restart_agent("1").await.unwrap();
+    assert!(last_prompt().contains("project_plan"), "{}", last_prompt());
+    assert!(!last_prompt().contains("do not echo"));
+    let work = |request: Value| json!({"op":"project_plan","action":"work","request":request});
+    let child = h.channel_op("1", work(json!({"action":"create","parent":goal["id"],"owner":"2",
+        "outcome":"do not echo child","scope":"lib","acceptance":"test","version":1,"request_id":"c"}))).await;
+    assert_eq!(child["ok"], true, "{child}");
+    h.cp.restart_agent("3").await.unwrap();
+    assert!(!last_prompt().contains("project_plan"));
+    h.cp.restart_agent("2").await.unwrap();
+    assert!(last_prompt().contains("project_plan"));
+    assert!(!last_prompt().contains("do not echo"));
+    let started = h
+        .channel_op(
+            "2",
+            work(json!({"action":"start","id":child["id"],
+        "version":2,"request_id":"start"})),
+        )
+        .await;
+    assert_eq!(started["ok"], true, "{started}");
+    h.cp.restart_agent("2").await.unwrap();
+    assert!(last_prompt().contains("project_plan"));
+    let submitted = h
+        .channel_op(
+            "2",
+            work(json!({"action":"submit","id":child["id"],
+        "evidence":"tested","version":3,"request_id":"submit"})),
+        )
+        .await;
+    assert_eq!(submitted["ok"], true, "{submitted}");
+    h.cp.restart_agent("2").await.unwrap();
+    assert!(!last_prompt().contains("project_plan"));
+    h.cp.set_leader("replay", "3").await.unwrap();
+    h.cp.restart_agent("3").await.unwrap();
+    assert!(last_prompt().contains("project_plan"));
+    h.cp.restart_agent("1").await.unwrap();
+    assert!(!last_prompt().contains("project_plan"));
+    let board = h.cp.work(user(json!({"action":"list"}))).await.unwrap();
+    assert_eq!(board["orders"][0]["owner"], "3", "{board}");
+}
+
+#[tokio::test]
 async fn captain_wakeup_delivery_on_human_message_channel_and_answer() {
     let h = RuntimeTestHarness::start("wake", WatchdogConfig::default(), false).await;
     let ctrl = MockHostController::new();
