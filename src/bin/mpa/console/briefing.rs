@@ -7,6 +7,7 @@ pub(super) struct Panel {
     pub(super) badge: bool,
     pub(super) visible: bool,
     pub(super) read: Option<String>,
+    next: Option<(String, i64)>,
 }
 
 pub(super) struct Listener {
@@ -142,7 +143,12 @@ impl Listener {
 
 impl App {
     pub(super) async fn open_briefing(&mut self, client: &AdminClient) -> Result<()> {
-        let b = client.secretary(json!({"action":"briefing.get"})).await?;
+        let mut request = json!({"action":"briefing.get"});
+        if let Some((id, offset)) = self.briefing.next.take() {
+            request["briefing_id"] = json!(id);
+            request["offset"] = json!(offset);
+        }
+        let b = client.secretary(request).await?;
         let Some(id) = b["id"].as_str() else {
             self.dialog = Some(Dialog::Notice(
                 tr("No recent briefing", "暂无上线简报").into(),
@@ -150,6 +156,19 @@ impl App {
             return Ok(());
         };
         let mut lines = vec![format!("{} · {id}", tr("Briefing", "上线简报"))];
+        self.briefing.read = None;
+        if let Some(offset) = b["next"].as_i64() {
+            self.briefing.next = Some((id.to_owned(), offset));
+            lines.push(
+                tr(
+                    "Esc then Ctrl+B for the next page.",
+                    "按 Esc 返回，再按 Ctrl+B 查看下一页。",
+                )
+                .into(),
+            );
+        } else {
+            self.briefing.read = Some(id.to_owned());
+        }
         for row in items(&b["items"]) {
             let time = conversation::time_label(row["created_ms"].as_i64().unwrap_or_default());
             let what = match row["kind"].as_str() {
@@ -168,7 +187,6 @@ impl App {
                 row["object"].as_str().unwrap_or_default()
             ));
         }
-        self.briefing.read = Some(id.to_owned());
         self.dialog = Some(Dialog::Notice(lines.join("\n")));
         Ok(())
     }

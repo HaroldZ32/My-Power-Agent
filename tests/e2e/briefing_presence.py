@@ -51,6 +51,8 @@ def run(lab):
             one.wait("暂无上线简报")
             quit_client(one)
         work = lab.write(action="create", scope="test", outcome="Inspect first run", acceptance="Reviewed")
+        for index in range(50):
+            lab.write(action="create", scope="test", outcome=f"Page {index}", acceptance="Verified")
         # No client pulses. Background reads do not open a foreground lease.
         for _ in range(13):
             assert not latest()["items"]
@@ -62,17 +64,25 @@ def run(lab):
                 stack.enter_context(tty.open("zh", 108, 33))
                 tty.wait("查看上线简报")
             b = lab.until(latest, lambda v: v.get("delivered_ms"), timeout=5)
-            assert b["read_ms"] is None and b["items"][0]["object"] == work["id"]
+            assert b["read_ms"] is None and b["next"] == 50 and len(b["items"]) == 50
+            last = lab.api("secretary", action="briefing.get", briefing_id=b["id"], offset=b["next"])
+            assert last["items"][0]["object"] == work["id"] and last["next"] is None
             lookup = dict(action="briefing.get", project="a", briefing_id=b["id"])
             lab.request("conversation", lookup, token=reader, code=403)
             view = lab.request("conversation", lookup, token=allowed)
-            assert view["items"][0]["object"] == work["id"]
+            assert view["items"][0]["object"] == b["items"][0]["object"]
             assert all(k not in str(view) for k in ["read_ms", "delivered_ms", "source", "since_ms"])
             assert latest()["read_ms"] is None
             for tty in [one, two]:
                 tty.type("未发送的草稿")
                 tty.keys("C-b")
-                tty.wait("上线简报", also=[b["id"]])
+                tty.wait("上线简报", also=[b["id"], "下一页"])
+                tty.keys("Escape")
+                tty.wait("未发送的草稿")
+            assert latest()["read_ms"] is None
+            for tty in [one,two]:
+                tty.keys("C-b")
+                tty.wait("上线简报", also=[b["id"], work["id"]])
                 tty.keys("Escape")
                 tty.wait("未发送的草稿")
             opened = lab.until(latest, lambda v: v.get("read_ms"), timeout=5)
