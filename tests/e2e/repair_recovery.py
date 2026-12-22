@@ -81,7 +81,25 @@ def script(lab, mode, reviewing, review, answering, answer, revisions):
                 return dict(action="wait", note="Implement", actions=[
                     dict(action="create", owner=FIRST, outcome=GOAL, scope="display",
                          write_paths=["login.py"], acceptance="Sample and exact boundary")])
-            _, child = orders
+            parent, child = orders
+            if child["state"] == "ACCEPTED":
+                # Only the fixed V3 can become the integrated input. The
+                # Leader still has a live workspace when previewing it.
+                assert mode == "snapshot" and child["result"] == "v3 passed"
+                group = parent["integration"]
+                assert group["state"] == "ready" and group["snapshot_id"] == parent["snapshot_base"]
+                result = dict(action="submit", integration_id=group["id"], evidence="Checked final values")
+                if len(turns) == 1:
+                    return "project_candidate", dict(action="file", path="login.py")
+                if len(turns) == 2:
+                    assert "# v3" in str(turns[-1])
+                    return "project_work", dict(action="preview", result=result)
+                if len(turns) == 3:
+                    assert "preflight" in str(turns[-1])
+                    return "project_work", dict(action="confirm", request_id="v3-final",
+                                                result=result, review_id=field(turns[-1], "review_id"))
+                assert "accepted" in str(turns[-1]) and "ticket" in str(turns[-1])
+                return dict(action="wait", note="Already submitted by ticket")
             if child["state"] in ("READY", "RUNNING"):
                 assert child["owner"] == SECOND
                 return dict(action="wait", note="Waiting for replacement")
@@ -106,7 +124,11 @@ def script(lab, mode, reviewing, review, answering, answer, revisions):
                 return dict(action="wait", note="Repair", actions=[
                     dict(action, action="rework", note="Exact boundary still fails")])
             assert version == "v3"
-            return dict(action="submit", evidence="Checked final values", actions=[action])
+            if mode == "snapshot":
+                return dict(action="wait", actions=[action], note="Combine the verified file",
+                            integrate=dict(orders=[child["id"]]))
+            return dict(action="submit", evidence="Checked final values", actions=[action],
+                        commit=child["commit"])
 
         assert len(orders) == 2
         child = orders[1]
@@ -216,6 +238,14 @@ def exercise(lab, stack, mode):
         parent, last = b["orders"]
         assert last["id"] == old["id"] and last["owner"] == SECOND
         assert last["state"] == "ACCEPTED" and last["result"] == "v3 passed"
+        assert parent["result"] == "Checked final values"
+        if mode == "snapshot":
+            integrated = lab.work(action="integration.get", id=parent["integration"]["id"])
+            source, = integrated["plan"]["members"]
+            assert source["run"] == last["delivery_run"] and source["snapshot_id"] == last["snapshot_id"]
+            assert parent["snapshot_base"] == integrated["output"]
+        else:
+            assert parent["commit"] == last["commit"]
         assert revisions == [(FIRST, "v1"), (FIRST, "v2"), (SECOND, "v3")]
         assert not any(a.error for a in lab.apis.values())
         print(mode, "same order, recovered both questions, handover of V2 only, V3 passed once.")

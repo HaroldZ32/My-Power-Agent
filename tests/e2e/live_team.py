@@ -54,6 +54,12 @@ TOOL_NAMES = ("whoami", "project_info", "project_work", "project_candidate", "pr
               "tool_search", "write_stdin", "update_plan", "view_file", "list_dir", "read_file")
 
 
+WATCHED_ERRORS = ("snapshot_unavailable", "invalid_work_result", "integration_not_selected",
+                  "stale_child_review", "work_preview_changed", "run_submission_locked",
+                  "invalid_integration_selection", "integration_delivery_mismatch",
+                  "stale_child_question", "independent_verification_required")
+
+
 def fingerprint(value):
     return value[:10] if isinstance(value, str) and re.fullmatch("[a-f0-9]{16,128}", value) else None
 
@@ -99,6 +105,9 @@ def observe_sessions(folder):
                     total = (data.get("info") or {}).get("total_token_usage") or total
                 if data.get("type") in ("function_call_output", "custom_tool_call_output"):
                     output = str(data.get("output", ""))
+                    for code in WATCHED_ERRORS:
+                        if code in output:
+                            count["observed." + code] += 1
                     if re.search(r"Ran \d+ tests? in ", output):
                         for result in ("OK", "FAILED"):
                             if result in output:
@@ -216,15 +225,20 @@ def audit(b, runs, opened, calls):
         print("Evidence markers", o["owner"], o["state"], markers)
     parent, *children = b["orders"]
     assert parent["state"] == "SUBMITTED", "goal not submitted"
-    assert all(run[6] and run[3] for run in runs), "missing version or closure"
+    assert all(run[2] and run[3] and run[4] and run[6] for run in runs), "missing version or closure"
     integrated = parent["integration"]
     check, = [o for o in children if o["id"] == integrated["check_id"]]
     assert check["state"] == "ACCEPTED" and check["integration_check"]["passed"]
     authors = {o["owner"] for o in children if o.get("write_paths") and o["state"] == "ACCEPTED"}
     assert authors and check["owner"] not in authors and TEAM[0] not in authors
+    assert parent["snapshot_base"] == integrated["snapshot_id"] == check["integration_check"]["snapshot_id"]
+    assert integrated["verification"]["independent"] and integrated["verification"]["passed"]
+    assert integrated["verification"]["run"] == check["delivery_run"]
     assert opened >= 2
     leader = calls[TEAM[0]]
     assert leader["project_candidate.file"] or leader["project_candidate.diff"], "no source review"
+    assert any(calls[owner]["command.status.py"] or calls[owner]["command.sample("]
+               or calls[owner]["project_candidate.file"] for owner in authors), "no provider inspection"
     assert calls[check["owner"]]["command.unittest"], "independent test execution missing"
     assert calls[check["owner"]]["unittest.OK"], "no passing unittest output"
     assert any("delay_ms" in o.get("result", "") and "wait_seconds" in o.get("result", "")
