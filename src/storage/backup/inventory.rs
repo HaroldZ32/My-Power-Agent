@@ -50,6 +50,12 @@ const MIGRATION_TABLES: &[&str] = &[
     "work_groups",
     "work_group_members",
     "work_group_orders",
+    "work_group_receipts",
+];
+
+// v0.4.0 verifies both counts and migration_counts by name, even for
+// absent tables. Keep newer projections in a section that it ignores.
+const MIGRATION_TABLES_V47: &[&str] = &[
     "plan_deliveries",
     "direct_envelopes",
     "direct_parties",
@@ -65,7 +71,11 @@ const MIGRATION_TABLES: &[&str] = &[
     "briefings",
     "briefing_entries",
     "manager_reviews",
-    "work_group_receipts",
+];
+
+const MIGRATION_SECTIONS: &[(&str, &[&str])] = &[
+    ("migration_counts", MIGRATION_TABLES),
+    ("migration_counts_v47", MIGRATION_TABLES_V47),
 ];
 
 impl Facts {
@@ -76,19 +86,21 @@ impl Facts {
         };
         // Older restore tools require every source count to exist by name.
         // Keep projections separately so the new restore still checks them.
-        let counts = source["counts"]
-            .as_object_mut()
-            .ok_or("backup_missing_counts")?;
-        let mut projected = serde_json::Map::new();
-        for &name in MIGRATION_TABLES {
-            if !tables.contains_key(name) {
-                if let Some(value) = counts.remove(name) {
-                    projected.insert(name.to_owned(), value);
+        for &(section, names) in MIGRATION_SECTIONS {
+            let counts = source["counts"]
+                .as_object_mut()
+                .ok_or("backup_missing_counts")?;
+            let mut projected = serde_json::Map::new();
+            for &name in names {
+                if !tables.contains_key(name) {
+                    if let Some(value) = counts.remove(name) {
+                        projected.insert(name.to_owned(), value);
+                    }
                 }
             }
-        }
-        if !projected.is_empty() {
-            source["migration_counts"] = Value::Object(projected);
+            if !projected.is_empty() {
+                source[section] = Value::Object(projected);
+            }
         }
         Ok(source)
     }
@@ -410,7 +422,8 @@ pub(in crate::storage) fn collect(report: &Report, roots: &Roots) -> Result<Fact
                 return Err(format!("backup_database_integrity: {key}").into());
             }
             let mut counts = BTreeMap::new();
-            let extra = if database.kind == Kind::Mailbox { MIGRATION_TABLES } else { &[] };
+            let sections = if database.kind == Kind::Mailbox { MIGRATION_SECTIONS } else { &[] };
+            let extra = sections.iter().flat_map(|(_, names)| names.iter());
             for &table in tables.iter().chain(extra) {
                 if has_table(db, table)? {
                     counts.insert(
