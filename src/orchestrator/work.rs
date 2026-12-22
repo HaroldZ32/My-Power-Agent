@@ -182,10 +182,18 @@ impl ControlPlaneHandle {
     }
 
     pub async fn run_work_scheduler(&self, stop: watch::Receiver<bool>) {
+        let mut jobs = tokio::task::JoinSet::new();
         match self.work(W::Recover).await {
             Ok(items) => {
                 for item in items.as_array().into_iter().flatten() {
-                    if item["cleanup"] == true {
+                    if let Some(group) = item["dialogue_group"].as_i64() {
+                        let cp = self.clone();
+                        let shutdown = stop.clone();
+                        let item = item.clone();
+                        jobs.spawn(async move {
+                            cp.recover_dialogue(&item, group as i32, shutdown).await;
+                        });
+                    } else if item["cleanup"] == true {
                         if let Err(err) = self.cleanup_snapshot_run(item).await {
                             eprintln!("workspace retained: {err}");
                         }
@@ -199,14 +207,20 @@ impl ControlPlaneHandle {
                 return;
             }
         }
-        tokio::join!(self.capture_loop(stop.clone()), self.schedule_work(stop));
+        tokio::join!(
+            self.capture_loop(stop.clone()),
+            self.schedule_work(stop, jobs)
+        );
     }
 
-    async fn schedule_work(&self, mut stop: watch::Receiver<bool>) {
+    async fn schedule_work(
+        &self,
+        mut stop: watch::Receiver<bool>,
+        mut jobs: tokio::task::JoinSet<()>,
+    ) {
         let mut drain = self.memory().maintenance();
         let mut rx = self.subscribe_events();
         let mut direct = self.event_bus().subscribe_direct();
-        let mut jobs = tokio::task::JoinSet::new();
         let capacity = if is_host_mode_off_env() {
             0
         } else {
