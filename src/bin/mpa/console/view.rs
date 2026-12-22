@@ -766,7 +766,7 @@ impl App {
             matches!(dialog, Dialog::Pick(ops, _) if matches!(ops.first(), Some(Op::OpenLink(_))));
         let height = match dialog {
             Dialog::Pick(ops, _) if related => (ops.len().min(5) as u16 * 2 + 4).max(7),
-            Dialog::Pick(ops, _) => (ops.len().min(10) as u16 + 3).max(7),
+            Dialog::Pick(ops, _) => (ops.len().min(10) as u16 + 4).max(7),
             Dialog::Write(..) => 8,
             Dialog::Targets(_) | Dialog::Meeting(_) => 10,
             _ if extended => 30,
@@ -940,7 +940,11 @@ impl App {
                     )
                 } else if matches!(
                     op,
-                    Op::ApplyProposal | Op::Interpret(_) | Op::Scope(..) | Op::Direct(_)
+                    Op::ApplyProposal
+                        | Op::Interpret(_)
+                        | Op::Scope(..)
+                        | Op::Direct(_)
+                        | Op::Dialogue
                 ) {
                     value.clone()
                 } else if let Op::Talk(a) = op {
