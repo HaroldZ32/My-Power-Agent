@@ -590,3 +590,88 @@ fn snapshot_meeting_uses_short_scoped_turns_without_candidate_trees_or_project_t
     );
     assert_eq!(count("SELECT count(*) FROM project_knowledge"), 0);
 }
+
+#[test]
+fn snapshot_runtime_output_is_private_and_excluded_source_is_still_retained() {
+    for mode in [
+        "python",
+        "python-b",
+        "node",
+        "unmanaged",
+        "escape",
+        "forbidden",
+    ] {
+        let p = TestProject::new();
+        fs::write(p.source.join("module.py"), "VALUE = 42\n").unwrap();
+        fs::write(
+            p.source.join("check.py"),
+            "import module\nassert module.VALUE == 42\n",
+        )
+        .unwrap();
+        p.assignment(
+            r#"    mode=job["outcome"]
+    tmp=Path(os.environ["TMPDIR"])
+    assert tmp.is_absolute() and Path.cwd() not in tmp.parents and tmp!=Path.cwd()
+    assert tmp.stat().st_mode & 0o077 == 0
+    (tmp / "temporary.txt").write_text("discard")
+    if mode.startswith("python"):
+        subprocess.run(["python3"]+(["-B"] if mode=="python-b" else [])+["check.py"],check=True)
+        assert not Path("__pycache__").exists()
+    if mode=="node":
+        deps=Path(os.environ["MPA_DEPENDENCY_DIR"])/"node_modules"/"fixture"
+        deps.mkdir(parents=True)
+        (deps/"index.js").write_text("module.exports=42")
+        subprocess.run(["node","-e","if(require('fixture')!==42)process.exit(1)"],check=True)
+        Path("target").mkdir()
+        Path("target/build.txt").write_text("keep")
+    if mode=="unmanaged":
+        Path("node_modules").mkdir()
+        Path("node_modules/.env").write_text("fixture")
+    if mode=="escape":Path("leak").symlink_to(tmp/"temporary.txt")
+    if mode=="forbidden":Path("outside").write_text("outside scope")
+    return dict(action="submit",evidence="tested")"#,
+        );
+        let _daemon = p.start();
+        p.init(mode);
+        let b = p.until(|b| {
+            matches!(
+                b["orders"][0]["state"].as_str(),
+                Some("SUBMITTED" | "FAILED")
+            )
+        });
+        let o = &b["orders"][0];
+        if matches!(mode, "python" | "python-b" | "node") {
+            assert_eq!(o["state"], "SUBMITTED", "{b}");
+            let run = p.work(json!({"action":"snapshot.run","run":o["delivery_run"]}));
+            assert_eq!(run["seal"]["paths"], json!([]));
+            assert_eq!(o["artifact_id"].is_string(), mode == "node");
+        } else {
+            assert_eq!(o["state"], "FAILED", "{b}");
+            assert!(
+                o["note"]
+                    .as_str()
+                    .unwrap()
+                    .contains(if mode == "forbidden" {
+                        "run_path_not_authorized"
+                    } else {
+                        "unsupported_or_excluded_run_file"
+                    }),
+                "{b}"
+            );
+            let run = p
+                .db()
+                .query_row(
+                    "SELECT run FROM snapshot_runs WHERE phase='retained'",
+                    [],
+                    |r| r.get::<_, String>(0),
+                )
+                .unwrap();
+            let retained =
+                p.ws.data_dir()
+                    .join("snapshots/runs")
+                    .join(b["instance"].as_str().unwrap())
+                    .join(run);
+            assert!(retained.exists());
+        }
+    }
+}
