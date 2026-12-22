@@ -71,7 +71,9 @@ pub(crate) const PROPOSAL_WRITER: i64 = 36;
 // Older writers drop explicit reasoning levels when rewriting JSON seats.
 pub(crate) const EFFORT_WRITER: i64 = 37;
 pub(crate) const GROUPS_WRITER: i64 = 38;
-pub(crate) const MAILBOX_WRITER: i64 = GROUPS_WRITER;
+// v0.4 would finish staged reviews without checking their delivery identity.
+pub(crate) const REVIEW_WRITER: i64 = 39;
+pub(crate) const MAILBOX_WRITER: i64 = REVIEW_WRITER;
 // Applies to per-agent stores (including work orders) and the shared KB.
 // An older writer could replace a vector but leave its origin untouched.
 const VECTOR_WRITER: i64 = 2;

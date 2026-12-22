@@ -1,5 +1,5 @@
 // Construct an older schema only in an offline, disposable test database.
-const CURRENT_WRITER: i64 = 38;
+const CURRENT_WRITER: i64 = 39;
 
 fn previous_writer(db: &Connection, version: i64) {
     assert!((1..CURRENT_WRITER).contains(&version));
