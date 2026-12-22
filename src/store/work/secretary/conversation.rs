@@ -372,6 +372,11 @@ impl Store {
         token: Option<&str>,
     ) -> Result<ControlOutcome> {
         let tx = self.db.transaction()?;
+        if req["action"] == "recover_dialogue"
+            && (token.is_some() || !req["expected_instance"].is_string())
+        {
+            return deny();
+        }
         let project = req["project"].as_str().map(str::to_owned);
         let device = token
             .map(|d| Device::load(&tx, d, project.as_deref()))
@@ -573,9 +578,31 @@ impl Store {
                 check_cursor(&tx, &req, uid.as_deref())?;
                 Self::secretary_tx(&tx, &req)?
             }
-            "interrupt" | "receipt" => {
-                let (input, plan) = lookup(&tx, field(&req, "request_id")?)?
-                    .ok_or_else(|| Error::NotFound("unknown_secretary_request".into()))?;
+            "interrupt" | "receipt" | "recover_dialogue" => {
+                let key = field(&req, "request_id")?;
+                let Some((input, plan)) = lookup(&tx, key)? else {
+                    if action != "recover_dialogue" {
+                        return not_found("unknown_secretary_request");
+                    }
+                    // Fence the old key in the same transaction that observed
+                    // its absence. A delayed POST cannot start a paid turn.
+                    validate_request_id(key)?;
+                    let id = mint_random_hex(16)?;
+                    let plan = json!({"operation_id":id,"request_id":key,"project":project,
+                        "instance":uid,"status":"interrupted","reason":"dialogue_not_reserved"});
+                    let marker = json!({"action":"chat","_shared":true,"_retired":true});
+                    tx.execute(
+                        "INSERT INTO secretary_requests VALUES(?,?,?,?,?)",
+                        params![id, key, marker.to_string(), plan.to_string(), now_ms()],
+                    )?;
+                    tx.commit()?;
+                    return Ok(ControlOutcome::plain(plan));
+                };
+                if action == "recover_dialogue"
+                    && (input["action"] != "chat" || input["_device"].is_string())
+                {
+                    return deny();
+                }
                 if uid.is_some() && plan["instance"].as_str() != uid.as_deref()
                     || input["_device"] != req["_device"] && device.is_some()
                     || input["action"] == "remember"

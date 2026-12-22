@@ -344,13 +344,29 @@ impl App {
             .cloned()
         {
             let receipt = client
-                .conversation(json!({"action":"receipt","request_id":key["request_id"],
-                "project":key["project"],"expected_instance":key["expected_instance"]}))
+                .conversation(
+                    json!({"action":"recover_dialogue","request_id":key["request_id"],
+                "project":key["project"],"expected_instance":key["expected_instance"]}),
+                )
                 .await?;
             if matches!(text(&receipt["status"]), "done" | "interrupted")
                 && receipt["request_id"] == key["request_id"]
             {
+                if receipt["instance"] != key["expected_instance"] {
+                    return Err("stale_dialogue_receipt".into());
+                }
                 self.remember_suggestions(&receipt);
+                self.room.forget_request(&key["request_id"]);
+                if receipt["status"] == "interrupted"
+                    && receipt["reason"] == "dialogue_not_reserved"
+                {
+                    // Keep the draft editable. A fresh Enter is required to
+                    // start another turn under the current scope and budget.
+                    self.dialog=Some(Dialog::Notice(tr(
+                        "The request never arrived. Its old key is closed. Review your draft and press Enter to resend.",
+                        "请求尚未送达，旧请求号已关闭。请核对保留的原稿，按回车重新发送。").into()));
+                    return Ok(());
+                }
                 self.composer.draft.sent(Action::Write, &raw);
                 return self.load_room(client, self.project.clone(), false).await;
             }

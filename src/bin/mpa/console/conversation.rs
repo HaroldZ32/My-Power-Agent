@@ -31,6 +31,11 @@ pub(super) struct Room {
 }
 
 impl Room {
+    pub(super) fn forget_request(&mut self, key: &Value) {
+        if self.retry.as_ref().is_some_and(|(_, k)| key == k.as_str()) {
+            self.retry = None;
+        }
+    }
     pub(super) fn forget_review(&mut self) {
         self.action_card = None;
         self.review = None;

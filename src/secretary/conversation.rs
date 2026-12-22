@@ -135,9 +135,14 @@ fn normalize(mut input: Value) -> Result<Value, ControlError> {
         }
         input["action"] = json!("chat");
     }
+    // Parse the same key as a receipt. Only the local conversation API
+    // accepts this explicit recovery operation.
+    if action == "recover_dialogue" {
+        input["action"] = json!("receipt");
+    }
     let scoped = matches!(
         action.as_str(),
-        "receipt" | "interrupt" | "confirm" | "cancel" | "revise" | "finish"
+        "receipt" | "recover_dialogue" | "interrupt" | "confirm" | "cancel" | "revise" | "finish"
     );
     let project = if scoped {
         input.as_object_mut().unwrap().remove("project")
@@ -146,6 +151,9 @@ fn normalize(mut input: Value) -> Result<Value, ControlError> {
     };
     let req: Request = serde_json::from_value(input).map_err(|_| error())?;
     let mut out = json!(req);
+    if action == "recover_dialogue" {
+        out["action"] = json!(action);
+    }
     if let Some(p) = project.filter(|p| !p.is_null()) {
         if !p.is_string() {
             return Err(error());
