@@ -91,6 +91,113 @@ fn deny(s: &mut Store, p: &str, mut r: Value) -> String {
     .into()
 }
 
+fn queued_git_verification() -> (Fixture, Store) {
+    let (f, mut s) = setup();
+    seat(&mut s, "a", "3");
+    seat(&mut s, "a", "4");
+    let mut root = goal();
+    root["require_independent"] = json!(true);
+    write(&mut s, "a", root);
+    let lead = next(&mut s, "1");
+    end(
+        &mut s,
+        &lead,
+        json!({"action":"wait","note":"dispatch","actions":[
+        {"action":"create","owner":"2","scope":"source","outcome":"source","acceptance":"tests"}]}),
+    );
+    let author = next(&mut s, "2");
+    let sha = "a".repeat(40);
+    end(
+        &mut s,
+        &author,
+        json!({"action":"submit","evidence":"self test","commit":sha}),
+    );
+    let lead = next(&mut s, "1");
+    end(
+        &mut s,
+        &lead,
+        json!({"action":"wait","note":"verify","actions":[
+        {"action":"accept","id":author["order_id"],"note":"inspected"},
+        {"action":"create","owner":"3","scope":"check","outcome":"verify","acceptance":"test",
+         "verify_order":author["order_id"],"verify_run":author["run"],"independent":true}]}),
+    );
+    (f, s)
+}
+
+#[test]
+fn git_verifier_reassignment_during_leader_handover_requires_reissue() {
+    let (_f, mut s) = queued_git_verification();
+    let before = list(&mut s, "a");
+    let check = &before["orders"][2];
+    let preview = user(
+        &mut s,
+        "a",
+        json!({"action":"leader.preview","agent":"3",
+        "expected_instance":before["instance"]}),
+    );
+    assert_eq!(preview["handover"][0]["action"], "reissue_verification");
+    assert_eq!(
+        deny(
+            &mut s,
+            "a",
+            json!({"action":"leader","agent":"3",
+        "expected_instance":before["instance"],"transfers":[{"id":check["id"],"owner":"4"}]})
+        ),
+        "reissue_verification_required"
+    );
+    assert_eq!(list(&mut s, "a"), before);
+
+    write(&mut s, "a", json!({"action":"leader","agent":"3"}));
+    let moved = list(&mut s, "a");
+    assert_eq!(
+        moved["orders"][2]["assignment_required"]["action"],
+        "reissue_verification"
+    );
+    let detail = super::overview::overview(
+        &mut s,
+        json!({"view":"order","project":"a",
+        "instance":before["instance"],"order_id":check["id"]}),
+    );
+    assert_eq!(detail["order"]["next"], "reissue_verification");
+    assert_eq!(detail["order"]["actor"], "leader");
+}
+
+#[test]
+fn git_verifier_reassignment_keeps_the_original_binding_before_claim() {
+    let (_f, mut s) = queued_git_verification();
+    let before = list(&mut s, "a");
+    let check = &before["orders"][2];
+    assert_eq!(check["state"], "READY");
+    assert_eq!(check["git_check"]["verifier"], "3");
+    let sha = &before["orders"][1]["commit"];
+    for recipient in ["4", "2"] {
+        assert_eq!(
+            deny(
+                &mut s,
+                "a",
+                json!({"action":"reassign","id":check["id"],"owner":recipient})
+            ),
+            "reissue_verification_required"
+        );
+        assert_eq!(list(&mut s, "a"), before);
+    }
+    let job = next(&mut s, "3");
+    assert_eq!(job["order_id"], check["id"]);
+    end(
+        &mut s,
+        &job,
+        json!({"action":"submit","passed":true,"evidence":"independent check"}),
+    );
+    let lead = next(&mut s, "1");
+    end(
+        &mut s,
+        &lead,
+        json!({"action":"submit","commit":sha,"evidence":"verified",
+        "actions":[{"action":"accept","id":check["id"],"note":"checked"}]}),
+    );
+    assert_eq!(list(&mut s, "a")["orders"][0]["state"], "SUBMITTED");
+}
+
 #[test]
 fn latest_handover_repairs_a_legacy_submission_on_reassignment_without_a_run_replay() {
     let (f, mut s) = setup();
