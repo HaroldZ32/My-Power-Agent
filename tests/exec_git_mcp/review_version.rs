@@ -239,7 +239,18 @@ fn git_verifier_gets_a_clean_read_only_copy_and_cannot_publish_a_commit() {
         check=children[1]
         if check["state"]!="SUBMITTED":return wait()
         assert check["git_check"]["passed"] and check["git_check"]["independent"]
-        return dict(action="submit",actions=[dict(action="accept",id=check["id"],note="reviewed tests")],commit=src["commit"],evidence="verified")
+        assert not check.get("commit")
+        def inspect(action,**args):
+            result=call("project_candidate",action=action,order_id=check["id"],version=check["version"],**args)
+            assert result["ok"] and result["candidate"]==src["commit"]==result["baseline"],result
+            assert result["evidence"]=="peer test"
+            return result
+        proof=inspect("tree",path="src")
+        paths=[f["path"] for f in proof["data"]["items"]]
+        assert "src/test" in paths and "src/private" not in paths,paths
+        assert inspect("file",path="src/test")["data"]["items"][0]["text"]=="pass"
+        assert inspect("diff")["data"]["items"]==[]
+        return dict(action="submit",actions=[dict(action="accept",id=check["id"],note="reviewed tests",review_ref=proof["review_ref"])],commit=src["commit"],evidence="verified")
     if job["owner"]=="62":
         Path("src").mkdir(exist_ok=True)
         Path("src/test").write_text("pass")
@@ -371,4 +382,73 @@ fn scope_git_sync_checks_intermediate_commits_even_when_final_diff_is_inside_the
         board["orders"][1]["result"], "rejected full history",
         "{board}"
     );
+}
+
+#[test]
+fn interactive_tools_commit_the_confirmed_result_only_after_shutdown_and_recheck_the_source() {
+    for (snapshot, late) in [(true, false), (true, true), (false, false)] {
+        let p = TestProject::new();
+        let script=r#"    def work(action,**kw):return call("project_work",action=action,**kw)
+    assert work("read")["assigned_order"]==job["id"]
+    if info["is_leader"]:
+        children=[o for o in call("project_plan",action="queue")["orders"] if o["parent"]==job["id"]]
+        if children:return wait()
+        result=wait(create("code",write_paths=["src"]))
+    else:
+        assert work("progress",text="observed input",request_id="p")["status"]=="recorded"
+        assert "error" in work("preview",result={"action":"submit"})
+        Path("src/data").write_text("new")
+        result=dict(action="submit",evidence="verified")
+        if "snapshot" not in info:
+            result["commit"]=call("mpa_git_sync",action="push",paths=["src/data"])["commit"]
+        else:
+            Path("elsewhere").write_text("unexpected")
+            assert "error" in work("preview",result=result)
+            Path("elsewhere").unlink()
+    checked=work("preview",result=result)
+    assert checked["status"]=="preflight",checked
+    if "snapshot" in info and not info["is_leader"]:
+        Path("src/data").write_text("between")
+        assert work("confirm",result=result,review_id=checked["review_id"],request_id="once")["error"]=="work_preview_changed"
+        Path("src/data").write_text("new")
+    request=dict(result=result,review_id=checked["review_id"],request_id="once")
+    accepted=work("confirm",**request)
+    assert accepted["status"]=="accepted" and work("confirm",**request)==accepted,accepted
+    assert work("receipt",ticket=accepted["ticket"])==accepted
+    assert work("progress",text="too late",request_id="late")["error"]=="run_submission_locked"
+    if not info["is_leader"]:
+        if LATE:Path("src/data").write_text("after")
+    return dict(action="submit",evidence="legacy result must not override tool")"#.replace("LATE",if late{"True"}else{"False"});
+        if snapshot {
+            p.assignment(&script)
+        } else {
+            p.git_assignment(&script)
+        }
+        let _daemon = p.start();
+        if snapshot {
+            p.setup("interactive")
+        } else {
+            p.git_setup("interactive")
+        }
+        p.write(json!({"action":"automatic","on":true}));
+        let b = p.until(|b| {
+            b["orders"][0]["state"] == "FAILED"
+                || matches!(
+                    b["orders"][1]["state"].as_str(),
+                    Some("SUBMITTED" | "FAILED")
+                )
+        });
+        if late {
+            assert_eq!(b["orders"][1]["state"], "FAILED", "{b}");
+            assert!(
+                b["orders"][1]["note"]
+                    .as_str()
+                    .unwrap()
+                    .contains("submission_changed_after_accept"),
+                "{b}"
+            );
+        } else {
+            assert_eq!(b["orders"][1]["result"], "verified", "{b}");
+        }
+    }
 }

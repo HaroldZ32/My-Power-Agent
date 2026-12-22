@@ -731,6 +731,9 @@ pub async fn serve(directory: &Path) -> MainResult<()> {
                 && t["name"] == "mpa_git_sync")
         });
         let id = json!({"type":"string","minLength":1,"maxLength":128});
+        available.push(tool("project_work","Live board (read); record public text (progress). Preview a complete wait or submit result object with any child actions. Correct errors, then confirm the same result with review_id and a unique request_id. Stop after acceptance; query the ticket with receipt in a later session. Do not combine with a final JSON write.",&["action"],json!({
+          "action":{"enum":["read","progress","preview","confirm","receipt"]},"ticket":id,"request_id":id,"review_id":id,
+          "text":{"type":"string","minLength":1,"maxLength":2048},"result":{"type":"object","additionalProperties":true}}),false));
         available.push(tool("project_candidate","Inspect your fixed input or, as Leader, a submitted/accepted child by order_id. An omitted path lists changed files for diff. Use version to pin subsequent pages and cite review_ref when deciding. Read only.",
             &["action"], json!({"action":{"enum":["evidence","tree","file","diff"]},"order_id":id,
                 "version":{"type":"integer","minimum":1},"side":{"enum":["candidate","baseline"]},
@@ -754,7 +757,7 @@ pub async fn serve(directory: &Path) -> MainResult<()> {
         if let Some(plan) = available.iter_mut().find(|t| t["name"] == "project_plan") {
             plan["inputSchema"] = json!({"type":"object","required":["action"],"additionalProperties":false,
                 "properties":{"action":{"enum":["read","queue"]}}});
-            plan["description"]=json!("Read the assigned project's work board as of this Run. Return the work result in the final message.");
+            plan["description"]=json!("Read current authorized work board and receipt history. This does not change this Run's fixed source input.");
         }
     }
     serve_rpc_stdio("agent-channel", available, McpBackend::Channel(client)).await
