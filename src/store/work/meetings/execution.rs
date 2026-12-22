@@ -61,40 +61,44 @@ pub(in crate::store::work) fn candidate(
         {
             continue;
         }
-        let mut consider =
-            |owner: &str, cell: &str, stage: &'static str, role: &str| -> Result<()> {
-                let busy: bool = db.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM work_runs WHERE owner=? AND ended_ms IS NULL)",
+        let mut consider = |owner: &str,
+                            cell: &str,
+                            stage: &'static str,
+                            role: &str|
+         -> Result<()> {
+            let busy: bool = db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM work_runs WHERE owner=?1 AND ended_ms IS NULL)
+                        OR EXISTS(SELECT 1 FROM direct_turns WHERE status='running' AND body->>'owner'=?1)",
                     [owner],
                     |r| r.get(0),
                 )?;
-                if busy {
-                    return Ok(());
-                }
-                let runtime = available(db, &m, b, owner, role)?;
-                if runtime.is_none() && stage != "summary" {
-                    return Ok(());
-                }
-                let last = db.query_row(
-                    "SELECT coalesce(max(rowid),0) FROM work_runs WHERE owner=? AND project=?",
-                    params![owner, p.name],
-                    |row| row.get::<_, i64>(0),
-                )?;
-                if selected.as_ref().is_none_or(|(_, prior)| last < *prior) {
-                    selected = Some((
-                        Task {
-                            meeting: id.clone(),
-                            stage,
-                            owner: owner.into(),
-                            cell: cell.into(),
-                            role: role.into(),
-                            runtime,
-                        },
-                        last,
-                    ));
-                }
-                Ok(())
-            };
+            if busy {
+                return Ok(());
+            }
+            let runtime = available(db, &m, b, owner, role)?;
+            if runtime.is_none() && stage != "summary" {
+                return Ok(());
+            }
+            let last = db.query_row(
+                "SELECT coalesce(max(rowid),0) FROM work_runs WHERE owner=? AND project=?",
+                params![owner, p.name],
+                |row| row.get::<_, i64>(0),
+            )?;
+            if selected.as_ref().is_none_or(|(_, prior)| last < *prior) {
+                selected = Some((
+                    Task {
+                        meeting: id.clone(),
+                        stage,
+                        owner: owner.into(),
+                        cell: cell.into(),
+                        role: role.into(),
+                        runtime,
+                    },
+                    last,
+                ));
+            }
+            Ok(())
+        };
         match m.phase {
             Preparing | Exchange => {
                 for c in &m.cells {

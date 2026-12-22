@@ -589,6 +589,8 @@ pub fn evaluate_tool_approval(
     let is_channel_mcp = matches!(
         tool.as_str(),
         "whoami"
+            | "contacts"
+            | "direct"
             | "secretary_context"
             | "secretary_team"
             | "secretary_step"

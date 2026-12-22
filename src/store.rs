@@ -980,6 +980,7 @@ impl Store {
         )?;
         plan::delivery::initialize(&mut db)?;
         work::direct::initialize(&mut db)?;
+        work::direct::dialogue::initialize(&mut db)?;
         Ok(Self {
             db,
             capacity,
@@ -1041,7 +1042,21 @@ impl Store {
     }
 
     pub fn execute_with_events(&mut self, agent: &str, req: &Value) -> Result<EventOutcome> {
+        let mut out = self.channel_action(agent, req)?;
+        if matches!(
+            req["op"].as_str(),
+            Some(
+                "whoami" | "project_plan" | "project_info" | "project_peers" | "receive" | "inbox"
+            )
+        ) {
+            work::direct::remind(&self.db, agent, &mut out.0)?;
+        }
+        Ok(out)
+    }
+
+    fn channel_action(&mut self, agent: &str, req: &Value) -> Result<EventOutcome> {
         match req["op"].as_str() {
+            Some("whoami") => Ok((json!({"agent_id":agent}), None, Vec::new())),
             Some("send")
                 if req["payload"]["kind"] == "project_assignment"
                     && matches!(

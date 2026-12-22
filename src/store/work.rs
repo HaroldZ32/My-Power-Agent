@@ -44,6 +44,16 @@ pub(super) use snapshots::{
 
 #[derive(Debug, Clone)]
 pub enum WorkCommand {
+    DirectRun {
+        run: String,
+        actor: String,
+        op: String,
+        request: Value,
+    },
+    DirectFinish {
+        run: String,
+        result: Value,
+    },
     Direct {
         request: Value,
     },
@@ -1626,7 +1636,8 @@ impl Store {
                         continue;
                     }
                     if tx.query_row(
-                        "SELECT EXISTS(SELECT 1 FROM work_runs WHERE owner=? AND ended_ms IS NULL)",
+                        "SELECT EXISTS(SELECT 1 FROM work_runs WHERE owner=?1 AND ended_ms IS NULL)
+                        OR EXISTS(SELECT 1 FROM direct_turns WHERE status='running' AND body->>'owner'=?1)",
                         [&o.owner],
                         |r| r.get::<_, bool>(0),
                     )? {
@@ -1660,7 +1671,9 @@ impl Store {
             return Ok(job);
         }
         let Some((p, mut b, idx)) = selected else {
-            return Ok(ControlOutcome::plain(Value::Null));
+            let next = direct::dialogue::next(&tx)?;
+            tx.commit()?;
+            return Ok(ControlOutcome::plain(next));
         };
         let gate = grants::Gate::load(&tx, &p.name, &b)?;
         if !gate.order(&b, &b.orders[idx]) {
@@ -1954,6 +1967,13 @@ impl Store {
                 installed,
             } => self.checked_work_request(&project, "0", &request, Some(&installed)),
             WorkCommand::Snapshot(cmd) => self.snapshot_command(*cmd),
+            WorkCommand::DirectRun {
+                run,
+                actor,
+                op,
+                request,
+            } => self.direct_run(&run, &actor, &op, &request),
+            WorkCommand::DirectFinish { run, result } => self.finish_dialogue(&run, &result),
             WorkCommand::Direct { request } => self.direct_messages("0", &request),
             WorkCommand::Contacts { request } => Ok(ControlOutcome::plain(address::directory(
                 &self.db, "0", &request,
@@ -2089,6 +2109,9 @@ impl Store {
             WorkCommand::MeetingExpire => meetings::expire(&mut self.db),
             WorkCommand::Next => self.next_work(),
             WorkCommand::ObserveRun { run, update } => environment::observe(&self.db, &run, update),
+            WorkCommand::Active { run } if run.starts_with("DM-") => Ok(ControlOutcome::plain(
+                json!(direct::dialogue::active(&self.db, &run)?.is_some()),
+            )),
             WorkCommand::Active { run } => {
                 if let Some(active) = meetings::active(&self.db, &run)? {
                     return Ok(ControlOutcome::plain(json!(active)));
@@ -2116,6 +2139,7 @@ impl Store {
             }
             WorkCommand::Finish { run } => self.finish_work(&run),
             WorkCommand::Recover => {
+                direct::dialogue::interrupt(&self.db)?;
                 roles::recover(&mut self.db)?;
                 meetings::recover(&mut self.db)?;
                 delivery::recover(&mut self.db)?;

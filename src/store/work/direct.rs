@@ -2,7 +2,55 @@
 //! Access is indexed by the immutable person identity, including for the human.
 use super::*;
 use address::{Address, Contact};
+pub(in crate::store) mod dialogue;
 mod read;
+
+pub(in crate::store) fn remind(db: &Connection, actor: &str, value: &mut Value) -> Result<()> {
+    if !value.is_object() {
+        return Ok(());
+    }
+    let pending: i64 = db.query_row(
+        "SELECT count(*) FROM direct_parties p JOIN contact_directory c USING(identity)
+        WHERE c.agent=? AND p.recipient=1 AND p.read_ms IS NULL",
+        [actor],
+        |r| r.get(0),
+    )?;
+    if pending > 0 {
+        value["direct_unread"] = json!(pending);
+    }
+    Ok(())
+}
+
+impl Store {
+    pub(in crate::store::work) fn direct_run(
+        &mut self,
+        run: &str,
+        actor: &str,
+        op: &str,
+        request: &Value,
+    ) -> Result<ControlOutcome> {
+        let tx = self.db.transaction()?;
+        let me = address::person(&tx, actor)?;
+        let valid:bool=tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM work_runs w JOIN run_environments e ON w.id=e.run
+            JOIN project_instances i ON i.project=w.project AND i.uid=e.claim->>'instance'
+            JOIN projects p ON p.name=w.project AND p.status IN ('paused','active')
+            WHERE w.id=? AND w.owner=? AND e.claim->>'owner_identity'=? AND w.ended_ms IS NULL AND w.result IS NULL
+            AND NOT EXISTS(SELECT 1 FROM meeting_runs WHERE run=w.id))",
+            params![run,actor,me.address.identity],|r|r.get(0))?;
+        if !valid {
+            return conflict("stale_run");
+        }
+        let result = match op {
+            "contacts" => ControlOutcome::plain(address::directory(&tx, actor, request)?),
+            "direct" => exchange(&tx, &me, self.capacity, request)?,
+            "notice" => ControlOutcome::plain(json!(read::unread(&tx, &me.address.identity)?)),
+            _ => return invalid("invalid_direct_request"),
+        };
+        tx.commit()?;
+        Ok(result)
+    }
+}
 
 pub(in crate::store) fn initialize(db: &mut Connection) -> rusqlite::Result<()> {
     if database::has_table(db, "direct_envelopes")? {
@@ -68,6 +116,10 @@ pub(super) fn exchange(
         "list" | "get" | "inbox" => {
             return Ok(ControlOutcome::plain(read::view(db, me, r, action)?))
         }
+        "policy.get" | "policy.preview" if me.address.id == "0" => {
+            return Ok(ControlOutcome::plain(dialogue::preview(db, r)?))
+        }
+        "policy.set" | "policy.revoke" if me.address.id == "0" => {}
         "send" => fields(r, &["to", "text", "reply_to", "reference", "request_id"])?,
         "ack" => fields(r, &["message_id", "request_id"])?,
         _ => return invalid("invalid_direct_action"),
@@ -88,6 +140,7 @@ pub(super) fn exchange(
     }
     let mut result = match action {
         "send" => send(db, me, capacity, r)?,
+        "policy.set" | "policy.revoke" => dialogue::change(db, r)?,
         _ => ControlOutcome::plain(ack(db, identity, field(r, "message_id")?)?),
     };
     result.value["request_id"] = json!(key);
