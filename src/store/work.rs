@@ -1931,7 +1931,14 @@ impl Store {
             conflict("superseded_conflict_order")
         } else if current {
             candidate
-                .complete(&tx, &completion_project, &actor, &id, run, &reply)
+                .complete(
+                    &tx,
+                    &completion_project,
+                    &actor,
+                    &id,
+                    Completion::Final(run),
+                    &reply,
+                )
                 .and_then(|()| {
                     if candidate.orders[i].meeting_waits.is_empty() {
                         knowledge::capture(&tx, &p, &mut candidate.orders[i], run, &reply)
@@ -2317,6 +2324,22 @@ impl Store {
     }
 }
 
+// Preflight runs inside a rolled-back savepoint while the host is active.
+// Only Final can consume a captured output and commit the board.
+#[derive(Clone, Copy)]
+enum Completion<'a> {
+    Preflight(&'a str),
+    Final(&'a str),
+}
+
+impl<'a> Completion<'a> {
+    fn run(self) -> &'a str {
+        match self {
+            Self::Preflight(run) | Self::Final(run) => run,
+        }
+    }
+}
+
 impl Board {
     // The host can act only on this Run and its own children. Reject the
     // entire batch on any invalid operation, including attempts to self-review.
@@ -2326,9 +2349,10 @@ impl Board {
         p: &ProjectRecord,
         actor: &str,
         id: &str,
-        run: &str,
+        completion: Completion<'_>,
         reply: &Value,
     ) -> Result<()> {
+        let run = completion.run();
         grants::validate_reply(db, self, run, reply)?;
         if reply["_scope_stale"] == true && reply["action"] == "wait" {
             let index = self.index(id)?;
@@ -2486,7 +2510,7 @@ impl Board {
         }) {
             composition::invalidate(db, p, self)?;
         }
-        composition::complete(db, p, self, actor, id, reply)?;
+        composition::complete(db, p, self, actor, id, completion, reply)?;
         Ok(())
     }
 }
