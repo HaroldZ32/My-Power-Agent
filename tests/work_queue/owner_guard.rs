@@ -46,6 +46,104 @@ fn ready_child() -> (Fixture, Store, Value) {
 }
 
 #[test]
+fn promotion_handover_lists_open_children_and_wakes_the_new_leader_without_self_assignment() {
+    let (f, mut s, child) = ready_child();
+    write(&mut s, "a", json!({"action":"automatic","on":false}));
+    let before = user(&mut s, "a", json!({"action":"list"}));
+    let preview = user(
+        &mut s,
+        "a",
+        json!({"action":"leader.preview","agent":"2",
+        "expected_instance":before["instance"]}),
+    );
+    assert_eq!(preview["version"], before["version"]);
+    assert_eq!(preview["handover"].as_array().unwrap().len(), 1);
+    assert_eq!(preview["handover"][0]["id"], child);
+    assert_eq!(preview["candidates"], json!(["1"]));
+    let result = write(&mut s, "a", json!({"action":"leader","agent":"2"}));
+    assert_eq!(result["handover"][0]["next_actor"], "2");
+    write(&mut s, "a", json!({"action":"leave","agent":"1"}));
+    drop(s);
+    let mut s = f.open();
+    let b = user(&mut s, "a", json!({"action":"list"}));
+    assert_eq!(b["orders"][0]["blockers"], json!(["needs_reassignment"]));
+    assert_eq!(b["orders"][0]["assignment_required"]["next_actor"], "0");
+    assert_eq!(
+        b["orders"][0]["assignment_required"]["action"],
+        "add_member"
+    );
+    assert_eq!(b["orders"][1]["state"], "READY");
+    assert!(internal(&mut s, W::Next).is_null());
+    write(
+        &mut s,
+        "a",
+        json!({"action":"join","agent":"3","harness":"codex"}),
+    );
+    write(&mut s, "a", json!({"action":"automatic","on":true}));
+    let lead = internal(&mut s, W::Next);
+    assert_eq!(lead["owner"], "2");
+    assert_eq!(
+        lead["board"]["orders"][0]["assignment_required"]["next_actor"],
+        "2"
+    );
+    complete(
+        &mut s,
+        &lead,
+        json!({"action":"wait","note":"review","actions":[
+        {"action":"reassign","id":child,"owner":"3"}]}),
+    );
+    let worker = internal(&mut s, W::Next);
+    assert_eq!(worker["order_id"], child);
+    assert_eq!(worker["owner"], "3");
+}
+
+#[test]
+fn promotion_handover_is_atomic_and_cannot_make_the_new_leader_review_own_work() {
+    let (_f, mut s, child) = ready_child();
+    let b = user(&mut s, "a", json!({"action":"list"}));
+    let transfer = |owner: &str| {
+        json!({"action":"leader","agent":"2","version":b["version"],
+        "request_id":"promote","expected_instance":b["instance"],"transfers":[{"id":child,"owner":owner}]})
+    };
+    let bad = ControlCommand::Work(W::User {
+        project: "a".into(),
+        request: transfer("2"),
+    });
+    assert!(s.execute_control(bad).is_err());
+    assert_eq!(user(&mut s, "a", json!({"action":"list"})), b);
+    let got = user(&mut s, "a", transfer("1"));
+    assert_eq!(got, user(&mut s, "a", transfer("1")));
+    assert_eq!(got["handover"], json!([]));
+    let next = internal(&mut s, W::Next);
+    assert_eq!(next["order_id"], child);
+    assert_eq!(next["owner"], "1");
+    complete(
+        &mut s,
+        &next,
+        json!({"action":"submit","evidence":"checks pass"}),
+    );
+    let result = write(&mut s, "a", json!({"action":"leader","agent":"1"}));
+    assert_eq!(result["handover"][0]["action"], "user_review");
+    let lead = internal(&mut s, W::Next);
+    let review = complete(
+        &mut s,
+        &lead,
+        json!({"action":"wait","note":"review","actions":[
+        {"action":"accept","id":child,"note":"self review"}]}),
+    );
+    assert!(review["error"].is_string());
+    assert_eq!(
+        user(&mut s, "a", json!({"action":"list"}))["orders"][0]["state"],
+        "SUBMITTED"
+    );
+    write(
+        &mut s,
+        "a",
+        json!({"action":"accept","id":child,"note":"checked by user"}),
+    );
+}
+
+#[test]
 fn order_owner_captions_are_verified_per_order_for_the_admin_only() {
     let (f, mut s, child) = ready_child();
     let original = target(&mut s, "2");
