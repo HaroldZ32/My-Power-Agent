@@ -493,6 +493,67 @@ fn direct(r: Value) -> W {
     }
 }
 #[test]
+fn manager_proposal_refresh_never_reuses_old_authority_or_loses_an_interrupted_suggestion() {
+    let f = Fixture::new();
+    let mut s = f.open();
+    s.execute_control(ControlCommand::SpawnAgent {
+        id: "4".into(),
+        name: "Manager".into(),
+        token_hash: sha256_hex("4"),
+        credentials_path: "/unused".into(),
+    })
+    .unwrap();
+    internal(
+        &mut s,
+        direct(json!({"action":"appoint","agent":"4","projects":["demo"],
+        "epoch":0,"level":2,"expires_ms":4102444800000i64})),
+    );
+    let first = write(&mut s, "demo", goal());
+    let ask = json!({"action":"advise","project":"demo","request_id":"before","text":"reorder"});
+    let op = json!({"action":"move","id":first["id"],"position":1});
+    let initial = proposal(&mut s, &ask, op.clone());
+    let other = write(&mut s, "demo", goal());
+    let stale = internal(&mut s, initial);
+    assert_eq!(stale["status"], "stale");
+    assert_eq!(stale["reply"]["operation"], op);
+    assert_eq!(stale["observed_version"], first["version"]);
+    assert_eq!(stale["current_version"], other["version"]);
+    let refresh = |entry: &Value, key: &str| {
+        let mut req = entry["refresh"].clone();
+        req["request_id"] = json!(key);
+        req
+    };
+    let fresh = refresh(&stale, "again");
+    let call = proposal(&mut s, &fresh, op.clone());
+    let pending = internal(&mut s, call);
+    assert_eq!(pending["status"], "pending");
+    assert_eq!(internal(&mut s, direct(fresh)), pending);
+    write(&mut s, "demo", json!({"action":"hold","id":other["id"]}));
+    let decide = |p: &Value| {
+        direct(json!({"action":"decide","project":"demo","seq":p["seq"],"approve":true}))
+    };
+    let outdated = internal(&mut s, decide(&pending));
+    assert_eq!(outdated["status"], "stale");
+    assert_eq!(outdated["reply"]["operation"], op);
+    let entry = refresh(&outdated, "next");
+    drop(s);
+    let mut s = f.open();
+    let call = proposal(&mut s, &entry, op);
+    let new = internal(&mut s, call);
+    assert_ne!(new["seq"], pending["seq"]);
+    assert_eq!(new["status"], "pending");
+    assert_eq!(internal(&mut s, decide(&new))["status"], "approved");
+    let inbox = internal(&mut s, direct(json!({"action":"inbox","project":"demo"})));
+    assert_eq!(inbox["entries"].as_array().unwrap().len(), 3);
+    assert_eq!(inbox["entries"][0]["status"], "stale");
+    assert_eq!(inbox["entries"][1]["status"], "stale");
+    internal(&mut s, direct(json!({"action":"dismiss","epoch":1})));
+    assert!(s
+        .execute_control(ControlCommand::Work(direct(refresh(&outdated, "revoked"))))
+        .is_err());
+}
+
+#[test]
 fn human_retains_authority_over_independent_adviser_and_devices() {
     let f = Fixture::new();
     let mut s = f.open();
