@@ -147,10 +147,16 @@ impl Meeting {
                     missing[&cell.agent] = json!(e)
                 }
                 if cell.role == "manager" {
-                    if let Err(e) = roles::service_seat(db, "manager") {
-                        missing[&cell.agent] = json!(e.code());
+                    match roles::service_seat(db, "manager") {
+                        Ok(_) => {}
+                        Err(e @ Error::Storage(_)) => return Err(e),
+                        Err(e) => missing[&cell.agent] = json!(e.code()),
                     }
                 }
+            }
+            if missing.as_object().is_some_and(|m| !m.is_empty()) {
+                row["recovery"] = json!({"by":"0","steps":"restore_participant_runtime",
+                    "actions":["meeting.resume","meeting.cancel"]});
             }
             row["unavailable"] = missing;
         }
@@ -285,6 +291,19 @@ impl Meeting {
             }
             "meeting.amend" => self.amend(db, r, actor)?,
             "meeting.retry" => self.retry(db, r)?,
+            "meeting.resume" => {
+                if !matches!(self.phase, Preparing | Exchange)
+                    || self.stopped.is_some()
+                    || self.deadline_ms <= now_ms()
+                    || self.calls >= self.policy.max_calls
+                    || self.cells.iter().any(|c| c.failed.is_some())
+                {
+                    return conflict("meeting_resume_unavailable");
+                }
+                // Rechecking availability wakes the existing scheduler. Keep
+                // the admitted callers, deadline, consumed budget and material.
+                self.event(db, actor, "runtime_restored", &json!({}))?;
+            }
             "meeting.cancel" => {
                 self.cancel(db, b, "cancelled_by_user", false)?;
                 self.unresolved(db, b)?;
@@ -390,8 +409,12 @@ pub(in crate::store::work) fn request(
     let result = match op {
         "meeting.open" => {
             let mut m = Meeting::new(tx, p, b, actor, r, None)?;
-            if r["preview"] != m.preview(tx, b, installed)?["preview"] {
+            let review = m.preview(tx, b, installed)?;
+            if r["preview"] != review["preview"] {
                 return conflict("stale_meeting_preview");
+            }
+            if review["can_open"] != true {
+                return conflict("meeting_participant_unavailable");
             }
             m.open(tx, b, false)?;
             m.card()
@@ -405,6 +428,13 @@ pub(in crate::store::work) fn request(
         }
         _ => {
             let mut m = meeting()?;
+            if op == "meeting.resume"
+                && (m.terminal()
+                    || !m.valid_authority(tx, b)?
+                    || m.preview(tx, b, installed)?["can_open"] != true)
+            {
+                return conflict("meeting_participant_unavailable");
+            }
             let previous = m.revision;
             let value = m.edit(tx, p, b, r, actor, op)?;
             update = previous != m.revision;

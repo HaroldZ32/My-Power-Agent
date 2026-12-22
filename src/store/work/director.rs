@@ -41,13 +41,65 @@ fn entry(
     key: &str,
     req: &Value,
 ) -> Result<Option<Value>> {
-    let row=db.query_row("SELECT seq,input,reply,status FROM director_entries WHERE project=? AND author=? AND request_id=?",
-        params![project,author,key],|r|Ok((r.get::<_,i64>(0)?,stored_json(r.get(1)?)?,stored_json(r.get(2)?)?,r.get::<_,String>(3)?))).optional()?;
-    if let Some((seq, input, reply, status)) = row {
+    let row=db.query_row("SELECT seq,input,reply,status,version FROM director_entries WHERE project=? AND author=? AND request_id=?",
+        params![project,author,key],|r|Ok((r.get::<_,i64>(0)?,stored_json(r.get(1)?)?,stored_json(r.get(2)?)?,r.get::<_,String>(3)?,r.get::<_,i64>(4)?))).optional()?;
+    if let Some((seq, input, reply, status, version)) = row {
         check_request_match(&input, req)?;
+        if status == "stale" {
+            return Ok(Some(stale_entry(db, project, seq, version, &reply)?));
+        }
         return Ok(Some(json!({"seq":seq,"reply":reply,"status":status})));
     }
     Ok(None)
+}
+
+fn stale_entry(
+    db: &Connection,
+    project: &str,
+    seq: i64,
+    version: i64,
+    reply: &Value,
+) -> Result<Value> {
+    let current: i64 = db.query_row(
+        "SELECT coalesce((SELECT json_extract(body,'$.version')
+        FROM work_boards WHERE project=?),0)",
+        [project],
+        |r| r.get(0),
+    )?;
+    Ok(
+        json!({"seq":seq,"status":"stale","observed_version":version,"current_version":current,
+        "reply":reply,"refresh":{"action":"refresh","project":project,"seq":seq,
+        "expected_instance":knowledge::uid(db,project)?}}),
+    )
+}
+
+// Only the original, still-appointed Manager may see the old suggestion in
+// a fresh model call. Never resubmit the operation under a newer board version.
+fn refresh_source(
+    db: &Connection,
+    p: &ProjectRecord,
+    req: &Value,
+    manager: &Value,
+) -> Result<Value> {
+    let seq = integer(req.get("seq"), 1, i64::MAX, "invalid_seq")?;
+    if req["expected_instance"] != knowledge::uid(db, &p.name)? {
+        return conflict("stale_project_instance");
+    }
+    let (version, reply) = db
+        .query_row(
+            "SELECT version,reply FROM director_entries
+        WHERE project=? AND seq=? AND author=? AND epoch=? AND status='stale'",
+            params![
+                p.name,
+                seq,
+                manager["agent"].as_str(),
+                manager["epoch"].as_i64()
+            ],
+            |row| Ok((row.get::<_, i64>(0)?, stored_json(row.get(1)?)?)),
+        )
+        .optional()?
+        .ok_or_else(|| Error::Conflict("proposal_not_refreshable".into()))?;
+    Ok(json!({"seq":seq,"version":version,"previous":reply}))
 }
 
 // Proposal replies are shared with paired devices, including when the
@@ -95,6 +147,24 @@ fn execute_proposal(
         "SELECT author,epoch,version,reply,status FROM director_entries WHERE project=? AND seq=?",
         params![p.name,seq],|r|Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?,r.get::<_,i64>(2)?,stored_json(r.get(3)?)?,r.get::<_,String>(4)?)))
         .optional()?.ok_or_else(||Error::NotFound("unknown_proposal".into()))?;
+    if !auto
+        && accept
+        && author != "secretary"
+        && (status == "stale" || (status == "pending" && version != b.version as i64))
+    {
+        let m = appointment(tx)?;
+        if m["epoch"] != epoch || m["agent"] != author {
+            return conflict("appointment_changed");
+        }
+        check_scope(tx, &m["policy"], p)?;
+        tx.execute(
+            "UPDATE director_entries SET status='stale' WHERE seq=? AND status='pending'",
+            [seq],
+        )?;
+        return Ok(ControlOutcome::plain(stale_entry(
+            tx, &p.name, seq, version, &reply,
+        )?));
+    }
     if status != "pending" {
         if !auto && ((accept && status == "approved") || (!accept && status == "rejected")) {
             return Ok(ControlOutcome::plain(tx.query_row(
@@ -412,10 +482,13 @@ impl Store {
                 if yes && device.is_some() && tx.query_row("SELECT EXISTS(SELECT 1 FROM director_entries WHERE seq=? AND json_extract(reply,'$.operation.action')='issue.authorize')",[seq],|row|row.get::<_,bool>(0))?{return invalid("device_not_authorized");}
                 execute_proposal(&tx, &p, &mut b, seq, yes, false)?
             }
-            "ask" | "advise" => {
+            "ask" | "advise" | "refresh" => {
                 let key = name(req.get("request_id"), "missing_request_id")?;
-                field(req, "text")?;
-                let manager = action == "advise";
+                let refresh = action == "refresh";
+                if !refresh {
+                    field(req, "text")?;
+                }
+                let manager = action != "ask";
                 let author = if manager {
                     check_scope(&tx, &m["policy"], &p)?;
                     m["agent"]
@@ -427,6 +500,11 @@ impl Store {
                 if let Some(prior) = entry(&tx, project, author, key, req)? {
                     return Ok(ControlOutcome::plain(prior));
                 }
+                let source = if refresh {
+                    refresh_source(&tx, &p, req, &m)?
+                } else {
+                    Value::Null
+                };
                 let Some(gen) = generated else {
                     let mut recent=tx.prepare("SELECT input,reply,status FROM director_entries WHERE project=? AND author=? ORDER BY seq DESC LIMIT 4")?;
                     let past=recent.query_map(params![project,author],|r|Ok(json!({"input":stored_json(r.get(0)?)?,"reply":stored_json(r.get(1)?)?,"status":r.get::<_,String>(2)?})))?.collect::<rusqlite::Result<Vec<_>>>()?;
@@ -447,12 +525,14 @@ impl Store {
                         })?
                         .collect::<rusqlite::Result<Vec<_>>>()?;
                     return Ok(ControlOutcome::plain(
-                        json!({"reports":reports,"questions":questions,"context":proposal_board(&tx,&p,&b)?,"instance":knowledge::uid(&tx,project)?,"past":past,"author":author,"epoch":m["epoch"],"created_ms":p.created_ms}),
+                        json!({"reports":reports,"questions":questions,"context":proposal_board(&tx,&p,&b)?,"instance":knowledge::uid(&tx,project)?,"past":past,"author":author,"epoch":m["epoch"],"created_ms":p.created_ms,"refresh_source":source}),
                     ));
                 };
                 if gen["instance"] != knowledge::uid(&tx, project)?
                     || gen["created_ms"] != p.created_ms
-                    || gen["version"] != b.version
+                    || (!manager && gen["version"] != b.version)
+                    || gen["version"].as_u64().is_none_or(|v| v > b.version)
+                    || (refresh && gen["refresh_source"] != source)
                     || gen["author"] != author
                     || (manager && gen["epoch"] != m["epoch"])
                 {
@@ -460,7 +540,9 @@ impl Store {
                 }
                 let reply = &gen["reply"];
                 field(reply, "summary")?;
-                let status = if manager && m["policy"]["level"] == 0 {
+                let status = if manager && gen["version"] != b.version {
+                    "stale"
+                } else if manager && m["policy"]["level"] == 0 {
                     "observation"
                 } else if reply["operation"].is_object() {
                     "pending"
@@ -468,9 +550,18 @@ impl Store {
                     "report"
                 };
                 tx.execute("INSERT INTO director_entries(project,author,epoch,version,request_id,input,reply,status,created_ms) VALUES(?,?,?,?,?,?,?,?,?)",
-                    params![project,author,m["epoch"].as_i64(),b.version as i64,key,req.to_string(),reply.to_string(),status,now_ms()])?;
+                    params![project,author,m["epoch"].as_i64(),gen["version"].as_i64(),key,req.to_string(),reply.to_string(),status,now_ms()])?;
                 let seq = tx.last_insert_rowid();
-                if manager
+                if status == "stale" {
+                    ControlOutcome::plain(stale_entry(
+                        &tx,
+                        project,
+                        seq,
+                        gen["version"].as_i64().unwrap(),
+                        reply,
+                    )?)
+                } else if manager
+                    && !refresh
                     && ((m["policy"]["level"] == 2 && can_delegate(&b, &p, &reply["operation"]))
                         || (m["policy"]["level"] == 3
                             && reply["operation"]["action"] == "issue.authorize"))

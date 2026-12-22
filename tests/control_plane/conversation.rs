@@ -502,8 +502,16 @@ async fn secretary_followup_device_needs_both_create_and_track() {
 #[tokio::test]
 async fn meeting_devices_revalidate_read_speech_and_decision_at_commit_and_on_reconnect() {
     let ws = TempWorkspace::new("meeting-scope");
-    let start =
-        || HttpDaemonProcess::spawn_serve(&ws.state_dir(), &ws.memory_dir(), &ws.data_dir());
+    // Opening and resuming recheck both seats, even with runtime launches off.
+    let path = create_stub_harness_bin_dir(&ws.root, &["pi", "dsh"]);
+    let start = || {
+        HttpDaemonProcess::spawn_serve_with_path(
+            &ws.state_dir(),
+            &ws.memory_dir(),
+            &ws.data_dir(),
+            Some(&path),
+        )
+    };
     let daemon = start();
     let local = AdminClient::connect_unix(ws.state_dir().join(ADMIN_SOCK_FILE));
     local
@@ -582,6 +590,7 @@ async fn meeting_devices_revalidate_read_speech_and_decision_at_commit_and_on_re
     let mut req = json!({"action":"meeting.preview","goal":goal["id"],"expected_instance":instance,
         "topic":"private-session","question":"duration-v1","impact":"recovery","options":["10 min","30 min"]});
     let p = local.work("app", req.clone()).await.unwrap();
+    assert_eq!(p["can_open"], true, "{p}");
     req["preview"] = p["preview"].clone();
     req["version"] = p["version"].clone();
     req["action"] = json!("meeting.open");

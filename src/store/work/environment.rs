@@ -51,6 +51,9 @@ pub(super) fn claim(db: &Connection, p: &ProjectRecord, job: &Value) -> Result<(
     if let Some(seen) = job.get("reviews") {
         claim["reviews"] = seen.clone();
     }
+    if let Some(questions) = job.get("questions") {
+        claim["questions"] = questions.clone();
+    }
     if let Some(id) = job.get("grant_id") {
         claim["grant_id"] = id.clone()
     }
