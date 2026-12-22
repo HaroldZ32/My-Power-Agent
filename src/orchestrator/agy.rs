@@ -536,6 +536,7 @@ impl AgyHost {
                     }
                 })
             }
+            HostRole::Subagent if cfg.excerpt_only() => json!({"mcpServers":{}}),
             HostRole::Subagent => {
                 let abs_state_dir = Self::abs_path(&cfg.state_dir);
                 let abs_working_dir = Self::abs_path(&cfg.working_dir);

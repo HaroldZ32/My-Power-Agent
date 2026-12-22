@@ -322,6 +322,7 @@ impl DshHost {
                 "workspace-write"
             }
             HostRole::Captain => "read-only",
+            HostRole::Subagent if cfg.excerpt_only() => "read-only",
             HostRole::Subagent => "danger-full-access",
         }
     }
@@ -750,6 +751,7 @@ impl DshHost {
                     "env": env_arr,
                 }])
             }
+            HostRole::Subagent if cfg.excerpt_only() => json!([]),
             HostRole::Subagent => {
                 let abs_cwd = Self::abs_working_dir(&cfg.working_dir);
                 let mut env_arr = vec![

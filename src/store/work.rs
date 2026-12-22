@@ -4,6 +4,7 @@ use super::*;
 pub(super) mod address;
 pub(super) mod availability;
 mod composition;
+pub(super) mod continuation;
 mod delivery;
 pub(super) mod direct;
 mod environment;
@@ -143,6 +144,16 @@ pub enum WorkCommand {
         project: String,
         request: Value,
     },
+    FinalizeWork {
+        run: String,
+        capture: bool,
+    },
+    CaptureNext,
+    CaptureFinish {
+        run: String,
+        attempt: i64,
+        outcome: String,
+    },
     Interact {
         run: String,
         actor: String,
@@ -245,6 +256,10 @@ struct Order {
     technical_meeting: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     require_independent: bool,
+    #[serde(default)]
+    assistant_limit: u8,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    feedback: Vec<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     git_check: Option<Value>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
@@ -769,6 +784,14 @@ impl Board {
                 .transpose()?,
             prior_authors: BTreeSet::new(),
             require_independent,
+            assistant_limit: if r.get("assistant_limit").is_none() {
+                0
+            } else if actor == "0" {
+                integer(r.get("assistant_limit"), 0, 2, "invalid_assistant_limit")? as u8
+            } else {
+                return invalid("only_user_can_authorize_assistants");
+            },
+            feedback: vec![],
             git_check,
             technical_meeting: actor == "0" && flag(r, "technical_meeting")?,
             meeting_first,
@@ -1161,6 +1184,11 @@ impl Board {
                     return conflict("integration_checks_failed");
                 }
                 if op == "rework" {
+                    o.feedback.push(json!({"note":field(r,"note")?,"by":actor,"at_ms":now_ms(),
+                      "delivery_run":o.delivery_run,"version":o.version,"commit":o.commit,"snapshot":o.snapshot_id}));
+                    if o.feedback.len() > 12 {
+                        o.feedback.remove(0);
+                    }
                     if let Some(g) = o.integration.as_mut().filter(|g| g["kind"] == "goal") {
                         g["state"] = json!("stale");
                     }
@@ -1190,6 +1218,10 @@ impl Board {
                         o.prior_authors.insert(o.owner.clone());
                     }
                     o.decisions.clear();
+                    o.questions.clear();
+                    o.question_id = None;
+                    o.feedback.clear();
+                    o.note.clear();
                 }
                 self.assignments.entry(o.id.clone()).or_default().rebind();
                 o.scope_request = Value::Null;
@@ -1461,6 +1493,10 @@ impl Store {
             };
             interaction::progress(&tx, &mut view)?;
             return Ok(ControlOutcome::plain(view));
+        }
+        if action == "run.capture" && actor == "0" {
+            return continuation::status(&tx, project, field(req, "run")?)
+                .map(ControlOutcome::plain);
         }
         if action == "run.receipt" && actor == "0" {
             return interaction::lookup(&tx, project, actor, field(req, "ticket")?)
@@ -1849,6 +1885,7 @@ impl Store {
         }
         result["appointment"] = json!(b.appointments.get(&o.owner));
         result["receipts"] = interaction::history(&tx, &p.name, &o.id, &o.owner)?;
+        result["continuation"] = continuation::context(&tx, &p, &b, o)?;
         environment::claim(&tx, &p, &result)?;
         result.as_object_mut().unwrap().remove("reviews");
         result.as_object_mut().unwrap().remove("questions");
@@ -1865,7 +1902,7 @@ impl Store {
         Ok(ControlOutcome::plain(result))
     }
 
-    fn finish_work(&mut self, run: &str) -> Result<ControlOutcome> {
+    fn finish_work(&mut self, run: &str, capture: bool) -> Result<ControlOutcome> {
         let tx = self.db.transaction()?;
         if let Some(out) = meetings::finish(&tx, run)? {
             tx.commit()?;
@@ -1975,6 +2012,7 @@ impl Store {
             params![now_ms(), run],
         )?;
         interaction::finalize(&tx, run, &res, &b.orders[i])?;
+        continuation::enqueue(&tx, run, &b.orders[i], &reply, &res, capture)?;
         let mut audit = reply.clone();
         if let Some(fields) = audit.as_object_mut() {
             fields.remove("handoff");
@@ -2248,9 +2286,17 @@ impl Store {
                 };
                 Ok(changed(&project, json!({})))
             }
-            WorkCommand::Finish { run } => self.finish_work(&run),
+            WorkCommand::Finish { run } => self.finish_work(&run, true),
+            WorkCommand::FinalizeWork { run, capture } => self.finish_work(&run, capture),
+            WorkCommand::CaptureNext => continuation::claim(&mut self.db),
+            WorkCommand::CaptureFinish {
+                run,
+                attempt,
+                outcome,
+            } => continuation::finish(&self.db, &run, attempt, &outcome),
             WorkCommand::Recover => {
                 direct::dialogue::interrupt(&self.db)?;
+                continuation::recover(&self.db)?;
                 roles::recover(&mut self.db)?;
                 meetings::recover(&mut self.db)?;
                 delivery::recover(&mut self.db)?;

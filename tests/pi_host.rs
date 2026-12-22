@@ -349,6 +349,7 @@ async fn pi_host_capabilities_and_isolated_agent_dir() {
         admin_token: None,
         mcp_bin: PathBuf::from("agent-channel"),
         exec_socket: None,
+        excerpt_only: false,
         channel_env: BTreeMap::new(),
     };
 
@@ -729,6 +730,7 @@ process.stdout.write(JSON.stringify({{ type: "ready", pid: process.pid }}) + "\n
         admin_token: None,
         mcp_bin: PathBuf::from("/usr/local/bin/agent-channel"),
         exec_socket: Some(ws.state_dir().join("exec.sock")),
+        excerpt_only: false,
         channel_env: BTreeMap::new(),
     };
 
@@ -862,6 +864,7 @@ if (args.includes("rpc")) {{
         admin_token: Some("tok-admin-1".into()),
         mcp_bin: PathBuf::from("agent-channel"),
         exec_socket: None,
+        excerpt_only: false,
         channel_env: ch_env,
     };
 
@@ -941,6 +944,7 @@ if (args.includes("rpc")) {{
         admin_token: None,
         mcp_bin: PathBuf::from("agent-channel"),
         exec_socket: Some(ws.state_dir().join("exec.sock")),
+        excerpt_only: false,
         channel_env: BTreeMap::new(),
     };
     sub_host.start_host(&sub_cfg).await.unwrap();
@@ -1073,6 +1077,7 @@ process.stdout.write(JSON.stringify({{ type: "ready", pid: process.pid }}) + "\n
         admin_token: None,
         mcp_bin: PathBuf::from("agent-channel"),
         exec_socket: None,
+        excerpt_only: false,
         channel_env: BTreeMap::new(),
     };
 
@@ -1366,6 +1371,7 @@ process.stdout.write(JSON.stringify({ type: "ready", pid: process.pid }) + "\n")
         admin_token: None,
         mcp_bin: PathBuf::from("agent-channel"),
         exec_socket: Some(ws.state_dir().join("exec.sock")),
+        excerpt_only: false,
         channel_env: BTreeMap::new(),
     };
 
@@ -1552,6 +1558,7 @@ export async function createAgentSession() { return { session: { subscribe() { r
         admin_token: None,
         mcp_bin: PathBuf::from(env!("CARGO_BIN_EXE_agent-channel")),
         exec_socket: Some(ws.state_dir().join("exec.sock")),
+        excerpt_only: false,
         channel_env: BTreeMap::new(),
     };
     let start_info = pi_host.start_host(&cfg).await.unwrap();

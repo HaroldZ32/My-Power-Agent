@@ -332,6 +332,7 @@ fn fingerprints(db: &Connection, kind: Kind) -> Result<BTreeMap<&'static str, (u
             "direct_permissions",
             "direct_turns",
             "work_interactions",
+            "work_captures",
             "work_group_receipts",
             "meeting_policy",
             "requirement_meetings",

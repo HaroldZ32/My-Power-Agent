@@ -731,6 +731,11 @@ pub async fn serve(directory: &Path) -> MainResult<()> {
                 && t["name"] == "mpa_git_sync")
         });
         let id = json!({"type":"string","minLength":1,"maxLength":128});
+        available.push(tool("project_context","Read continuation, skills (query/offset) or private recall (query). Authorized reader/reviewer: pass request_id, question and a read-only project_candidate request in source. Consumes one assistant budget unit.", &["action"],json!({
+          "action":{"enum":["continuation","skills","recall","reader","reviewer"]},
+          "query":{"type":"string","maxLength":512},"offset":{"type":"integer","minimum":0,"maximum":10000},
+          "question":{"type":"string","minLength":1,"maxLength":1024},"request_id":id,
+          "source":{"type":"object","additionalProperties":true}}),false));
         available.push(tool("project_work","Live board (read); record public text (progress). Preview a complete wait or submit result object with any child actions. Correct errors, then confirm the same result with review_id and a unique request_id. Stop after acceptance; query the ticket with receipt in a later session. Do not combine with a final JSON write.",&["action"],json!({
           "action":{"enum":["read","progress","preview","confirm","receipt"]},"ticket":id,"request_id":id,"review_id":id,
           "text":{"type":"string","minLength":1,"maxLength":2048},"result":{"type":"object","additionalProperties":true}}),false));

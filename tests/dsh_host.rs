@@ -342,6 +342,7 @@ async fn dsh_host_capabilities_and_isolated_dsh_home() {
         admin_token: None,
         mcp_bin: PathBuf::from("/usr/local/bin/agent-channel"),
         exec_socket: Some(ws.state_dir().join("exec.sock")),
+        excerpt_only: false,
         channel_env: BTreeMap::new(),
     };
 
@@ -1000,6 +1001,7 @@ rl.on("line", (line) => {
         admin_token: None,
         mcp_bin: mock_mcp,
         exec_socket: Some(ws.state_dir().join("exec.sock")),
+        excerpt_only: false,
         channel_env: BTreeMap::new(),
     };
 
@@ -1095,6 +1097,7 @@ rl.on("line", (line) => {{
         admin_token: None,
         mcp_bin: mock_mcp.clone(),
         exec_socket: Some(ws.state_dir().join("exec.sock")),
+        excerpt_only: false,
         channel_env: BTreeMap::new(),
     };
 
@@ -1189,6 +1192,7 @@ async fn dsh_host_forged_and_missing_nonce_fail_closed() {
         admin_token: None,
         mcp_bin: mock_mcp.clone(),
         exec_socket: None,
+        excerpt_only: false,
         channel_env: BTreeMap::new(),
     };
     let err = host.start_host(&forged_cfg).await.unwrap_err();
@@ -1317,6 +1321,7 @@ process.stdout.write(JSON.stringify({{ type: "final", sessionId: sid, reason: nu
         admin_token: None,
         mcp_bin: mock_mcp.clone(),
         exec_socket: None,
+        excerpt_only: false,
         channel_env: ch_env,
     };
 
@@ -1388,6 +1393,7 @@ process.stdout.write(JSON.stringify({{ type: "final", sessionId: sid, reason: nu
         admin_token: None,
         mcp_bin: mock_mcp,
         exec_socket: Some(h.ws.state_dir().join("exec.sock")),
+        excerpt_only: false,
         channel_env: BTreeMap::new(),
     };
     sub_host.start_host(&sub_cfg).await.unwrap();
@@ -1857,6 +1863,7 @@ async fn dsh_host_http_verify_captain_nonce_and_fail_closed() {
         admin_token: Some(bearer_token.clone()),
         mcp_bin: mock_mcp,
         exec_socket: None,
+        excerpt_only: false,
         channel_env: BTreeMap::new(),
     };
 
@@ -2007,6 +2014,7 @@ rl.on("line", (line) => {{
         admin_token: None,
         mcp_bin: mock_mcp,
         exec_socket: Some(ws.state_dir().join("exec.sock")),
+        excerpt_only: false,
         channel_env: BTreeMap::new(),
     };
 
@@ -2125,6 +2133,7 @@ if (!requestedSid) {{
         admin_token: None,
         mcp_bin: mock_mcp,
         exec_socket: Some(ws.state_dir().join("exec.sock")),
+        excerpt_only: false,
         channel_env: BTreeMap::new(),
     };
 
@@ -2269,6 +2278,7 @@ rl.on("line", (line) => {{
         admin_token: None,
         mcp_bin: mock_mcp,
         exec_socket: Some(ws.state_dir().join("exec.sock")),
+        excerpt_only: false,
         channel_env: BTreeMap::new(),
     };
 
@@ -2436,6 +2446,7 @@ rl.on("line", (line) => {
         admin_token: None,
         mcp_bin: mock_mcp,
         exec_socket: None,
+        excerpt_only: false,
         channel_env: BTreeMap::new(),
     };
 

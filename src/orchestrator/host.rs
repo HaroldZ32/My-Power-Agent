@@ -120,6 +120,9 @@ pub struct HostConfig {
     pub admin_token: Option<String>,
     pub mcp_bin: PathBuf,
     pub exec_socket: Option<PathBuf>,
+    /// A work helper may examine the supplied excerpt only. No tool transport.
+    #[serde(default)]
+    pub excerpt_only: bool,
     pub channel_env: BTreeMap<String, String>,
 }
 
@@ -152,8 +155,16 @@ impl HostConfig {
         }
     }
 
+    pub(crate) fn excerpt_only(&self) -> bool {
+        self.role == HostRole::Subagent && self.excerpt_only
+    }
+
     pub(crate) fn restrict_service_env(&self, cmd: &mut Command) {
-        if self.service_role().is_some() {
+        if self.excerpt_only() {
+            cmd.env("MPA_EXCERPT_ONLY", "1")
+                .env_remove("MPA_ADMIN_SOCKET");
+        }
+        if self.service_role().is_some() || self.excerpt_only() {
             for key in [
                 "MPA_ADMIN_TOKEN",
                 "MPA_DAEMON_API_BASE",
@@ -233,6 +244,17 @@ impl HostConfig {
             }
         } else {
             validate_project_segment(&self.project).map_err(HostError::InvalidConfig)?;
+        }
+        if self.excerpt_only
+            && (self.role != HostRole::Subagent
+                || self.exec_socket.is_some()
+                || self.admin_socket.is_some()
+                || self.admin_token.is_some()
+                || self.daemon_api_base.is_some())
+        {
+            return Err(HostError::InvalidConfig(
+                "invalid work excerpt scope".into(),
+            ));
         }
         if self.role == HostRole::Subagent {
             if !self.channel_env.is_empty() {
@@ -631,6 +653,7 @@ pub fn evaluate_tool_approval(
             | "project_kb_search"
             | "project_kb_get"
             | "project_kb_history"
+            | "project_context"
             | "project_work"
             | "project_candidate"
             | "project_snapshot"
@@ -890,6 +913,9 @@ impl HeadlessFallback {
             cmd.env(k, v);
         }
 
+        if config.excerpt_only() {
+            config.restrict_service_env(&mut cmd);
+        }
         let spawn_guard = self.spawn_gate.read().await;
         if !self.alive.load(Ordering::SeqCst) {
             return Err(HostError::HostStopped("headless fallback stopped".into()));
@@ -2935,6 +2961,7 @@ impl LiveOrchestratorHooks {
             admin_token,
             mcp_bin: mcp_bin.clone(),
             exec_socket: None,
+            excerpt_only: false,
             channel_env,
         };
 
@@ -2957,6 +2984,7 @@ impl LiveOrchestratorHooks {
             admin_token: None,
             mcp_bin,
             exec_socket: Some(state_dir.join(crate::orchestrator::exec::EXEC_SOCK_FILE)),
+            excerpt_only: false,
             channel_env: BTreeMap::new(),
         };
 
@@ -4960,6 +4988,7 @@ mod tests {
             admin_token: None,
             mcp_bin: PathBuf::from("/bin/true"),
             exec_socket: None,
+            excerpt_only: false,
             channel_env: BTreeMap::new(),
         };
         Arc::new(HostHandle::new(

@@ -23,3 +23,13 @@
 旧宿主仍可直接返回最终 JSON。在一次运行里开始用工具写进度或确认后，最终消息不再重复写入工单。私信走 contacts 和 direct，进度、证据和交接只写明允许团队查看的内容。
 
 状态库存储格式 43 增加交互回执，旧写入者会被拒绝。升级前停写并备份，恢复时使用匹配版本和独立目录。可复跑 `tests/e2e/interactive_tool_profiles.py` 并指定 pi、codex、dsh 或 agy。
+
+## 续做和记忆
+
+领取工单时，运行资料中的 `continuation` 汇集目标、当前工单、原问题与答复、决定、返工意见和最近交付。再次调用 `project_context`，选择 `continuation` 可以刷新。最近六次运行可附 `checkpoint`、`remaining` 和 `handoff`，只按同一项目实例和本人身份恢复。对接任者公开的进度、待办和验证方法请单独写进 `project_handoff`。自动记忆和自动召回都关闭时也能续做。
+
+- `skills` 按 `query` 和 `offset` 查询本人技能。允许自动召回时，`recall` 会按当前项目实例和本人身份召回工作记忆。项目共享知识仍用 `project_kb_search`。历史材料可能过时，行动前要复核当前工单。
+- 运行结束时，同一事务内释放席位、记录最终结果并登记采集任务。本机管理端可用 `run.capture` 和运行编号检查状态。`pending` 表示排队或退避重试，`collecting` 表示正在写入，`saved` 表示已写入，`skipped` 带有跳过原因。关闭自动采集时不新建记忆。存储故障恢复后自动重试，重启按原运行编号去重。
+- 默认不启用助手。0 号可以用 `mpa task "核对登录重试次数" --assistants 1` 为整个目标分配至多两次只读协助。也可以在 `--assistants` 前指定 `--write src,tests`。在限次授权下，每次助手启动还要占用一次原授权额度。停止授权后不能继续调用。
+
+需要阅读或审查时，向 `project_context` 传 `reader` 或 `reviewer`、`request_id`、`question` 和 `source`。其中 `source` 按 `project_candidate` 的参数指定一个有权查阅的页面。助手只接收本次问题和页面片段，使用独立临时目录，不取得通道、执行或管理凭据。复用同一个请求号和相同输入可查上一次结果。返回的意见供本人复核，无法作为第二人独立复验的证明。
