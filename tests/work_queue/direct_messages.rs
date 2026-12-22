@@ -374,9 +374,13 @@ fn revoke_expiry_read_or_interruption_preserves_unanswered_mail_and_prevents_rel
         } else {
             json!({"action":"reply","text":"late"})
         };
-        let end = s.execute_control(ControlCommand::Work(W::DirectFinish { run, result }));
+        let end = s.execute_control(ControlCommand::Work(W::DirectFinish {
+            run: run.clone(),
+            result,
+        }));
         if how != "restart" {
             assert_ne!(end.unwrap().value["turn"], "replied");
+            internal(&mut s, W::DirectStopped { run });
         }
         assert!(internal(&mut s, W::Next).is_null());
     }
@@ -517,6 +521,16 @@ fn private_reply_is_delivered_but_the_owner_is_reserved_until_host_exit() {
         assert_eq!(first["dialogue"]["text"], "first");
         internal(
             &mut s,
+            W::DirectStarted {
+                run: run.clone(),
+                group: 4096,
+            },
+        );
+        assert!(s
+            .execute_control(ControlCommand::Work(W::DirectStopped { run: run.clone() }))
+            .is_err());
+        internal(
+            &mut s,
             W::DirectFinish {
                 run: run.clone(),
                 result: json!({"action":"reply","text":"one"}),
@@ -530,5 +544,25 @@ fn private_reply_is_delivered_but_the_owner_is_reserved_until_host_exit() {
         }
         // No second slot can use the owner during a slow or failed stop.
         assert!(internal(&mut s, W::Next).is_null());
+        if !engineering {
+            drop(s);
+            s = f.open();
+            let pending = internal(&mut s, W::Recover);
+            assert_eq!(pending[0]["dialogue_group"], 4096);
+            assert_eq!(pending[0]["run"], run);
+            assert!(internal(&mut s, W::Next).is_null());
+        }
+        internal(&mut s, W::DirectStopped { run: run.clone() });
+        assert_eq!(unread(&mut s, "0"), 1);
+        let next = internal(&mut s, W::Next);
+        assert_eq!(next["owner"], "1");
+        if engineering {
+            assert!(next["order"].is_object());
+        } else {
+            assert_eq!(next["dialogue"]["text"], "second");
+        }
+        assert!(s
+            .execute_control(ControlCommand::Work(W::DirectStopped { run }))
+            .is_err());
     }
 }

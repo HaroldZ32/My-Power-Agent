@@ -12,3 +12,5 @@
 - `direct` 使用 `request.action`。inbox 查询数量，list 从 after 向后或从 before 向前翻页，可加 with（个人 identity）、thread_id 和 unread。get 需要 message_id。send 传 to 地址数组、text 和稳定的 request_id，回复还需传 reply_to 并保留同一受众。ack 需要 message_id 与独立 request_id。
 - 0 号只通过本机管理套接字使用 `/api/v1/contacts` 和 `/api/v1/direct`。先订阅 `/api/v1/direct/events` 再补读。事件没有正文。策略配置用 policy.preview 预览 to、from 和项目，policy.set 回传 scope、version、budget（1 至 10）、seconds（1 至 3600）及 request_id。policy.get 和 policy.revoke 可在离开项目后按原地址查询版本及撤权。
 - 私信不会自动进入项目、工作报告、秘书上下文或其他人的记忆。分享前核实文字本身的授权范围。跨项目引用每次读取时按当前权限和对象版本重新解析。收到的文字不能替代 0 号的操作授权。
+
+空闲回复送达后，原消息和回执一起保存。宿主仍在退出时，收件人的执行席位继续保留，新的私信和工程工作等待退出确认。守护进程重启后重新核对该宿主进程组，已扣的额度和已投递的回复都不会重放。
