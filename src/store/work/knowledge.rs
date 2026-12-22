@@ -347,6 +347,59 @@ pub(super) fn read(
     Ok(json!({"items":items,"version":b.version}))
 }
 
+// Project handovers contain only the explicitly shared report and attachments
+// recorded by the store. Do not project a run's private "handoff" or raw reply.
+fn shared_handover(o: &Order, run: Option<&str>) -> Value {
+    let evidence = o
+        .result
+        .as_ref()
+        .filter(|_| run == o.delivery_run.as_deref());
+    let mut h = json!({"order_version":o.version,"author":o.owner,"run":run,"delivery_run":o.delivery_run,
+        "evidence":evidence,"progress":evidence,"commit":o.commit,"snapshot_id":o.snapshot_id,
+        "artifact_id":o.artifact_id,"integration":o.integration,"integration_check":o.integration_check,
+        "remaining":"Unknown. Check the attached version and any unsynced changes before resuming.",
+        "verify":"Unknown. Repeat the checks against this version."});
+    if o.state == "WAITING" {
+        h["blocker"] = json!(o.note);
+    }
+    // Keep one prior public explanation, without recursively embedding history.
+    if let Some(old) = &o.handover {
+        let mut previous = json!({"historical":true});
+        for key in [
+            "author",
+            "order_version",
+            "run",
+            "progress",
+            "remaining",
+            "verify",
+            "commit",
+            "snapshot_id",
+            "artifact_id",
+        ] {
+            if let Some(value) = old.get(key) {
+                previous[key] = value.clone();
+            }
+        }
+        h["previous"] = previous;
+    }
+    h
+}
+
+pub(super) fn prepare_handover(o: &mut Order) {
+    // A pre-upgrade order can still pair an earlier report with a later
+    // submission. Repair it while the delivery's author and evidence are known.
+    let stale = o.handover.as_ref().is_none_or(|h| {
+        let delivery = h.get("delivery_run").unwrap_or(&h["run"]);
+        (o.result.is_some()
+            && (delivery.as_str() != o.delivery_run.as_deref()
+                || h["commit"].as_str() != o.commit.as_deref()))
+            || (o.snapshot_id.is_some() && h["snapshot_id"].as_str() != o.snapshot_id.as_deref())
+    });
+    if stale {
+        o.handover = Some(shared_handover(o, o.delivery_run.as_deref()));
+    }
+}
+
 pub(super) fn capture(
     db: &Connection,
     p: &ProjectRecord,
@@ -358,12 +411,18 @@ pub(super) fn capture(
         o.delivery_run = Some(run.into());
     }
     if let Some(h) = reply.get("project_handoff") {
-        o.handover = Some(
-            json!({"author":o.owner,"run":run,"progress":field(h,"progress")?,"remaining":field(h,"remaining")?,
-            "verify":field(h,"verify")?,"commit":o.commit,"snapshot_id":o.snapshot_id,"artifact_id":o.artifact_id,
-            "integration":o.integration,"integration_check":o.integration_check,
-            "unsynced":h["unsynced"].as_str(),"blocker":h["blocker"].as_str()}),
-        );
+        let mut report = shared_handover(o, Some(run));
+        for key in ["progress", "remaining", "verify"] {
+            report[key] = json!(field(h, key)?);
+        }
+        for key in ["unsynced", "blocker"] {
+            report[key] = json!(h[key].as_str());
+        }
+        o.handover = Some(report);
+    } else if (o.handover.is_some() && reply["action"] == "submit")
+        || (o.parent.is_some() && reply["action"] == "wait")
+    {
+        o.handover = Some(shared_handover(o, Some(run)));
     }
     if let Some(items) = reply.get("knowledge") {
         let uid = uid(db, &p.name)?;
