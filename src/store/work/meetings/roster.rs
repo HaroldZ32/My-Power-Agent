@@ -260,6 +260,12 @@ impl Meeting {
             "leader":self.leader,"manager":self.manager,"topic":self.topic,"question":self.question.text,
             "impact":self.question.impact,"options":self.question.options,"reserved":self.reserved,
             "participants":roster,"policy":self.policy,"minimum_calls":self.cells.len()*2+1});
+        let missing:Vec<_>=roster.iter().filter(|v|v["unavailable"].is_string())
+            .map(|v|json!({"agent":v["agent"],"role":v["role"],"unavailable":v["unavailable"],
+                "action":if v["role"]=="manager" {"configure_manager_service"} else {"configure_project_seat"}}))
+            .collect();
+        result["can_open"] = json!(missing.is_empty());
+        result["missing_runtime"] = json!(missing);
         // Summary can start automatically after every ready and opinion
         // turn. It consumes a call but never adds a voting participant.
         if self.policy.max_calls as usize > self.cells.len() * 2 {
@@ -282,6 +288,9 @@ impl Meeting {
         b: &mut Board,
         force_invite: bool,
     ) -> Result<()> {
+        if self.preview(db, b, None)?["can_open"] != true {
+            return conflict("meeting_participant_unavailable");
+        }
         if open_ids(db, &self.instance)?.len() >= 128 {
             return conflict("too_many_meetings");
         }
@@ -369,6 +378,11 @@ impl Meeting {
             }
         }
         let mut next = Self::new(db, p, b, "0", &spec, Some(self))?;
+        // Reconciliation must not retire the old invitation or change locks
+        // until the replacement has an executable roster.
+        if next.preview(db, b, None)?["can_open"] != true {
+            return conflict("meeting_participant_unavailable");
+        }
         if reason != "reopened_by_user" {
             next.initiator = "system".into();
         }
@@ -468,9 +482,15 @@ pub(in crate::store::work) fn reconcile(
                     names.insert(leader.clone());
                 }
                 if names.len() >= 2 {
-                    m.reopen(db, p, b, &json!({"participants":names}), reason)?;
-                    changed = true;
-                    continue;
+                    match m.reopen(db, p, b, &json!({"participants":names}), reason) {
+                        Ok(_) => {
+                            changed = true;
+                            continue;
+                        }
+                        Err(Error::Conflict(code)) if code == "meeting_participant_unavailable" => {
+                        }
+                        Err(err) => return Err(err),
+                    }
                 }
             }
             m.cancel(db, b, reason, false)?;
