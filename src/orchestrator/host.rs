@@ -3214,28 +3214,21 @@ impl LiveOrchestratorHooks {
             }
         };
 
-        let slot_matches = self
-            .registry
-            .captain_host(&ctx.agent_id)
-            .is_some_and(|cur| Arc::ptr_eq(&cur, &captain_handle));
-        if !slot_matches {
-            return Ok(true);
-        }
-        let turn_still_active = self
-            .registry
-            .slot_state(&ctx.agent_id)
-            .is_some_and(|s| s.captain_turn_active);
-
+        // The event loop may already have handled Completed (or begun
+        // the next queued turn). Commit only the session metadata, preserving
+        // the live state under the same slot lock as the handle check.
         captain_handle.record_external_session(
             &started_session.session_id,
             started_session.external_session_id.clone(),
         );
-        self.registry.set_captain_session(
+        let Some(turn_still_active) = self.registry.commit_captain_session_if_matching(
             &ctx.agent_id,
-            Some(started_session.session_id.clone()),
+            &captain_handle,
+            started_session.session_id.clone(),
             started_session.external_session_id.clone(),
-            turn_still_active,
-        );
+        ) else {
+            return Ok(true);
+        };
 
         if let Some(cp) = self.cp() {
             let cap_pid = captain_handle.pid().map(i64::from);
@@ -4938,11 +4931,23 @@ mod tests {
         assert!(sampled);
         assert!(registry.pop_next_captain_wakeup_or_idle("1").is_none());
         handle.record_external_session("cap-1-init", Some("thread".into()));
-        registry.set_captain_session(
-            "1",
-            Some("cap-1-init".into()),
-            Some("thread".into()),
-            sampled,
+        assert_eq!(
+            registry.commit_captain_session_if_matching(
+                "1",
+                &handle,
+                "cap-1-init".into(),
+                Some("thread".into())
+            ),
+            Some(false)
+        );
+        assert_eq!(
+            registry.commit_captain_session_if_matching(
+                "1",
+                &make_test_handle(&logs, 102, true),
+                "other".into(),
+                Some("other".into())
+            ),
+            None
         );
         let state = registry.slot_state("1").unwrap();
         assert!(!state.captain_turn_active);
