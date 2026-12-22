@@ -372,3 +372,21 @@ impl Verification {
         .map_err(|_| "verification_check_failed")?
     }
 }
+
+#[cfg(test)]
+#[tokio::test]
+async fn unconfirmed_verifier_retains_the_tree_for_recovery() {
+    let parent = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir_in(parent.path()).unwrap();
+    let verifier = Verification {
+        dir,
+        root: String::new(),
+    };
+    let path = verifier.workspace();
+    std::fs::create_dir(&path).unwrap();
+    assert_eq!(
+        verifier.finish(false).await.unwrap_err(),
+        "verification_host_not_stopped"
+    );
+    assert!(path.is_dir());
+}
