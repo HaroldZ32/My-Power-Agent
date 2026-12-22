@@ -36,10 +36,18 @@ fn address_at(db: &Connection, r: &Value, key: &str) -> Result<Address> {
 fn binding(db: &Connection, r: &Value) -> Result<Value> {
     let to = address_at(db, r, "to")?;
     let from = address_at(db, r, "from")?;
-    if to.id == "0" || from.id == to.id || !matches!(from.role.as_str(), "human" | "person") {
+    if to.id == "0"
+        || from.id == to.id
+        || !matches!(from.role.as_str(), "human" | "person" | "secretary")
+    {
         return invalid("invalid_dialogue_parties");
     }
     let id = &to.id;
+    if from.role == "secretary"
+        && (to.role != "person" || !secretary::inquiries::is_leader(db, field(r, "project")?, id)?)
+    {
+        return invalid("invalid_inquiry_grant");
+    }
     let (appointment, seat) = if matches!(to.role.as_str(), "secretary" | "manager") {
         if r["project"].is_string() {
             return invalid("unexpected_project");
@@ -141,7 +149,16 @@ pub(super) fn change(db: &Connection, r: &Value) -> Result<ControlOutcome> {
         if r["scope"] != sha256_hex(&body.to_string()) {
             return conflict("stale_dialogue_policy");
         }
-        let budget = integer(r.get("budget"), 1, 10, "invalid_dialogue_budget")?;
+        let budget = integer(
+            r.get("budget"),
+            1,
+            if body["from"]["role"] == "secretary" {
+                1
+            } else {
+                10
+            },
+            "invalid_dialogue_budget",
+        )?;
         let seconds = integer(r.get("seconds"), 1, 3600, "invalid_dialogue_duration")?;
         (body, budget, now_ms() + seconds * 1000)
     };
@@ -211,6 +228,9 @@ pub(in crate::store::work) fn next(
         let deadline: i64 = row.get(3)?;
         let seq: i64 = row.get(4)?;
         let message: String = row.get(5)?;
+        if !secretary::inquiries::active(db, &message, &scope)? {
+            continue;
+        }
         let incoming = stored_json(row.get(6)?)?;
         let run = format!("DM-{}", mint_random_hex(16)?);
         let owner = &scope["to"]["id"];
@@ -241,7 +261,9 @@ pub(in crate::store::work) fn active(db: &Connection, run: &str) -> Result<Optio
     let Some((scope, mut turn)) = data else {
         return Ok(None);
     };
-    if !still_current(db, &scope)? {
+    if !still_current(db, &scope)?
+        || !secretary::inquiries::active(db, field(&turn, "message_id")?, &scope)?
+    {
         return Ok(None);
     }
     turn["from"] = scope["from"].clone();
