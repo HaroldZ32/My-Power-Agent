@@ -323,6 +323,56 @@ fn goal() -> Value {
 }
 
 #[test]
+fn legacy_questions_require_a_fresh_claim_but_keep_the_original_note() {
+    let f = Fixture::new();
+    f.db().execute("DELETE FROM project_members", []).unwrap();
+    let mut s = f.open();
+    automatic(&mut s, "a");
+    write(&mut s, "a", goal());
+    let lead = internal(&mut s, W::Next);
+    complete(
+        &mut s,
+        &lead,
+        json!({"action":"wait","note":"review","actions":[
+        {"action":"create","owner":"2","outcome":"login","scope":"login","acceptance":"test"}]}),
+    );
+    let worker = internal(&mut s, W::Next);
+    complete(
+        &mut s,
+        &worker,
+        json!({"action":"wait","note":"legacy prompt"}),
+    );
+    let old = internal(&mut s, W::Next);
+    f.db()
+        .execute(
+            "UPDATE work_boards SET body=json_remove(body,'$.orders[1].question_id',
+        '$.orders[1].questions') WHERE project='a'",
+            [],
+        )
+        .unwrap();
+    f.db()
+        .execute(
+            "UPDATE run_environments SET claim=json_remove(claim,'$.questions') WHERE run=?",
+            [old["run"].as_str().unwrap()],
+        )
+        .unwrap();
+    let answer = json!({"action":"wait","note":"done","actions":[
+        {"action":"answer","id":worker["order_id"],"note":"verified answer"}]});
+    assert_eq!(
+        complete(&mut s, &old, answer.clone())["error"],
+        "stale_child_question"
+    );
+    let fresh = internal(&mut s, W::Next);
+    assert_eq!(
+        fresh["board"]["orders"][1]["questions"][0]["question"],
+        "legacy prompt"
+    );
+    assert_eq!(complete(&mut s, &fresh, answer)["state"], "WAITING");
+    let result = internal(&mut s, W::Next);
+    assert_eq!(result["order"]["questions"][0]["answer"], "verified answer");
+}
+
+#[test]
 fn answer_is_bound_to_the_question_in_the_leader_claim_even_after_restart() {
     let f = Fixture::new();
     f.db().execute("DELETE FROM project_members", []).unwrap();
