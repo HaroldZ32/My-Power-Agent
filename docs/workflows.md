@@ -7,6 +7,7 @@
 ## 本机 0 号入口
 
 需要负责人逐行核对交付或安排另一名成员独立验证时，请参阅[候选文件、差异和复验](candidate-inspection.zh-CN.md)。
+
 查找联系人、区分同名人员和复核角色地址，见[联络目录](contacts.zh-CN.md)。
 
 第一次介入项目请先看[按状态决定下一步](../README.zh-CN.md#agent-0-如何介入)。普通按需团队通过工单交付。常驻团队的负责人另有消息和请示通道。
@@ -195,6 +196,7 @@ mpa_project apply --name demo --operation-id "$op" --status
 | `move` | `id`、`position`，从 1 开始的项目内位置。调度时跳过锁定项，不打断当前执行 |
 | `start`、`wait`、`submit` | 负责人领取、等待答复或提交。等待需 `note`，提交需 `evidence`，代码交付应另附完整 `commit` |
 | `answer`、`accept`、`rework` | `id` 和 `note`。答复等待项、验收或退回。Leader 审成员，用户审 Leader。换任后不能自验，用户可接手复核 |
+| `staffing.request` | 仅限当前 Leader 在运行中的主单回包里申请增员。主单退回返工后可在新一轮申请，前次交付仍可查。相同需求沿用原申请及决定 |
 | `revise` | `id`、新 `outcome` 和 `acceptance`。列出重新打开的工单及下游，历史保留。不覆盖正在执行的工单。修改范围和依赖请取消后重新发单 |
 | `retry`、`cancel`、`reassign` | 失败后确认工作区才重试。取消不解锁下游。改派未结子单用 `id` 和 `owner`，由用户或项目负责人指定在任的非负责人。旧单缺少可靠身份时可在核对后指定同号成员。需先等在途 Run 结束。改派会把子单转为 `READY`，已有执行授权可能立即生效 |
 | `automatic`、`priority` | `on:false` 停止新领取。项目 `priority` 从 0 到 100，值大优先，同级按最近领取记录轮转 |
