@@ -189,6 +189,44 @@ pub(super) fn independent(plan: &Value, verifier: &str) -> bool {
 }
 
 impl Board {
+    // A verified commit may incorporate transitive dependencies. Walk the
+    // accepted graph iteratively, deduplicating shared ancestors. Recompute
+    // this proof when submitting the goal so revision drift invalidates it.
+    fn git_contributors<'a>(&'a self, source: &'a Order) -> Result<(BTreeSet<&'a str>, String)> {
+        let mut contributors = BTreeSet::new();
+        let mut inputs = BTreeMap::new();
+        let mut pending = vec![source];
+        while let Some(item) = pending.pop() {
+            if inputs.contains_key(&item.id) {
+                continue;
+            }
+            if item.parent != source.parent
+                || item.state != "ACCEPTED"
+                || !item.owner_verified
+                || item.delivery_run.is_none()
+            {
+                return conflict("invalid_verification_source");
+            }
+            contributors.insert(item.owner.as_str());
+            contributors.extend(item.prior_authors.iter().map(String::as_str));
+            inputs.insert(
+                &item.id,
+                json!([
+                    item.version,
+                    item.delivery_run,
+                    item.commit,
+                    self.owner_identity(item),
+                    item.depends_on,
+                    item.prior_authors
+                ]),
+            );
+            for dep in &item.depends_on {
+                pending.push(&self.orders[self.index(dep)?]);
+            }
+        }
+        Ok((contributors, sha256_hex(&json!(inputs).to_string())))
+    }
+
     pub(super) fn git_check(
         &self,
         r: &Value,
@@ -213,7 +251,8 @@ impl Board {
         {
             return conflict("invalid_verification_source");
         }
-        let independent = verifier != source.owner && !source.prior_authors.contains(verifier);
+        let (authors, inputs) = self.git_contributors(source)?;
+        let independent = !authors.contains(verifier);
         if !independent
             && (flag(r, "independent")?
                 || self.orders[self.index(parent.unwrap_or_default())?].require_independent)
@@ -223,7 +262,7 @@ impl Board {
         Ok(Some(
             json!({"target":source.id,"version":source.version,"author":source.owner,
             "author_identity":self.owner_identity(source),"run":source.delivery_run,"commit":source.commit,
-            "verifier":verifier,"independent":independent,"prior_authors":source.prior_authors}),
+            "verifier":verifier,"independent":independent,"authors":authors,"inputs":inputs}),
         ))
     }
 
@@ -253,6 +292,13 @@ impl Board {
                         && proof["version"] == source.version
                         && proof["run"] == json!(source.delivery_run)
                         && source.commit.as_deref() == Some(sha)
+                        && self
+                            .git_contributors(source)
+                            .is_ok_and(|(authors, inputs)| {
+                                !authors.contains(check.owner.as_str())
+                                    && proof["inputs"] == inputs
+                                    && proof["authors"] == json!(authors)
+                            })
                 })
         })
     }

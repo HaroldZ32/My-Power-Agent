@@ -126,6 +126,12 @@ impl Drop for PiHost {
 }
 
 impl PiHost {
+    fn tracked_session(cfg: &HostConfig) -> bool {
+        ["MPA_SNAPSHOT_RUN", "MPA_VERIFICATION_RUN"]
+            .iter()
+            .any(|key| cfg.channel_env.get(*key).is_some_and(|v| v == "1"))
+    }
+
     pub fn new(role: HostRole) -> Self {
         let (events, _) = broadcast::channel(512);
         Self {
@@ -1443,13 +1449,9 @@ impl PiHost {
             },
         );
 
-        // A snapshot host owns a single disposable RPC session. Its group
-        // must be observable until shutdown is confirmed by the scheduler.
-        if cfg
-            .channel_env
-            .get("MPA_SNAPSHOT_RUN")
-            .is_some_and(|v| v == "1")
-        {
+        // Disposable snapshot and Git verification workspaces each have
+        // a single RPC process group to confirm before collecting results.
+        if Self::tracked_session(cfg) {
             if let Ok(mut active) = self.pid.write() {
                 *active = Some(pid);
             }
@@ -1773,14 +1775,7 @@ impl HarnessHost for PiHost {
                 .await
             {
                 Ok(ext) => ext,
-                Err(e)
-                    if cfg
-                        .channel_env
-                        .get("MPA_SNAPSHOT_RUN")
-                        .is_some_and(|v| v == "1") =>
-                {
-                    return Err(e)
-                }
+                Err(e) if Self::tracked_session(&cfg) => return Err(e),
                 Err(HostError::Unavailable(_)) => {
                     let sf = self
                         .spawn_headless_json_session(HeadlessSessionParams {
