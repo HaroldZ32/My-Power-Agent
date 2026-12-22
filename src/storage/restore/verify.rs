@@ -166,8 +166,9 @@ fn compare(manifest: &Manifest, current: &Facts, report: &Report) -> Result<()> 
             }
         }
     }
-    for values in
-        std::iter::once(&manifest.source["counts"]).chain(manifest.source.get("migration_counts"))
+    for values in std::iter::once(&manifest.source["counts"])
+        .chain(manifest.source.get("migration_counts"))
+        .chain(manifest.source.get("migration_counts_v47"))
     {
         let before: BTreeMap<String, i64> = serde_json::from_value(values.clone())?;
         for (key, n) in before {
