@@ -231,6 +231,24 @@ impl ControlPlaneHandle {
         if scope.agent != agent || scope.nonce.is_some() || Instant::now() >= scope.expires {
             return Some(denied());
         }
+        if req["op"] == "secretary_team" {
+            if scope.role != ServiceRole::Secretary
+                || !scope.context["team_query"].is_string()
+                || !req
+                    .as_object()?
+                    .keys()
+                    .all(|k| matches!(k.as_str(), "op" | "agent_id" | "token" | "view" | "cursor"))
+            {
+                return Some(denied());
+            }
+            let data=self.secretary_store(json!({"action":"tool.team","request_id":scope.delegation,
+                "operation_id":scope.context["stream"]["operation_id"],"agent":agent,"view":req["view"],"cursor":req["cursor"]})).await;
+            return Some(if self.services.live(token) {
+                data.unwrap_or_else(|e| json!({"ok":false,"error":e.code()}))
+            } else {
+                denied()
+            });
+        }
         if !req
             .as_object()?
             .keys()
