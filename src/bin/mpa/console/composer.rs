@@ -211,6 +211,7 @@ impl App {
                 add("status", Op::Refresh);
             }
             add("briefing", Op::Briefing);
+            add("coordinate", Op::Coordination);
             add("scope", Op::ScopeMenu);
             add("dm", Op::Direct(direct::Operation::Contacts));
             add("write", Op::Talk(Action::Write));
@@ -373,6 +374,9 @@ impl App {
                 }
                 let action = draft.action();
                 if action == Action::Write {
+                    if coordination::command(&value) {
+                        return Some((Op::Coordination, value));
+                    }
                     if self.briefing_command(&value) {
                         return Some((Op::Briefing, value));
                     }

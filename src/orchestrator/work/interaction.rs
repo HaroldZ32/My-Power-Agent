@@ -2,7 +2,7 @@
 //! The caller cannot author the source observation or select another order.
 use super::*;
 
-pub(super) const INSTRUCTIONS: &str = r#"Use project_context to recover continuation, skills or authorized recall; project_kb_search for project knowledge. Checkpoints, remaining and handoff are private to your work identity. Use project_handoff only for explicit public coordination. Only when the goal assistant_limit is positive, you may request a read-only reader or reviewer for one authorized source page. The helper cannot verify independently or act. Prefer project_work for interactive work. Use action read for the current board. The source input remains fixed. Progress is visible to your team: action progress with request_id and text, no private material. To submit or ask for help use action preview with result set to the complete work-result object described above (including any Leader actions as an atomic batch). Correct any errors now. A preview has no effect. Then action confirm with a fresh request_id, the exact same result and review_id from preview. Accepted means queued; give only the ticket and stop. Do not edit, call other tools or send another result. Receipts are in the next session or action receipt with ticket. Alternatively, without any project_work writes, use the legacy final JSON protocol. Never combine the two writing paths. Plain prose cannot submit or approve."#;
+pub(super) const INSTRUCTIONS: &str = r#"Use project_context to recover continuation, skills or authorized recall. Use project_kb_search for project knowledge. Checkpoints, remaining and handoff are private to your work identity. Use project_handoff only for explicit public coordination. Only when the goal assistant_limit is positive, you may request a read-only reader or reviewer for one authorized source page. The helper cannot verify independently or act. Prefer project_work for interactive work. Use action read for the current board. The source input remains fixed. Progress is visible to your team: action progress with request_id and text, no private material. To submit or ask for help use action preview with result set to the complete work-result object described above (including any Leader actions as an atomic batch). Correct any errors now. A preview has no effect. Then action confirm with a fresh request_id, the exact same result and review_id from preview. After an accepted response, give only the ticket and stop. The service will verify the work after shutdown. Do not edit, call other tools or send a second result. Check receipts in a later session with action receipt and the ticket. Recording progress commits this run to the tool protocol. The legacy alternative is available only if you have neither recorded progress nor confirmed. In that case the final message must be the result object alone, without commentary or Markdown fences. Plain prose cannot submit or approve."#;
 
 impl ControlPlaneHandle {
     pub(super) async fn interact(&self, job: &Value, r: &Value) -> Result<Value, String> {
@@ -66,41 +66,5 @@ impl ControlPlaneHandle {
         self.work(invoke(observed))
             .await
             .map_err(|e| e.code().to_string())
-    }
-
-    pub(super) async fn selected_result(
-        &self,
-        job: &Value,
-        host: &mut Option<Arc<dyn HarnessHost>>,
-        unconfirmed: &mut bool,
-        prior: Result<Value, String>,
-    ) -> Result<Value, String> {
-        let run = job["run"].as_str().ok_or("invalid_run")?;
-        let mut choice = self
-            .work(W::InteractionDecision { run: run.into() })
-            .await
-            .map_err(|e| e.code().to_string())?;
-        if choice.is_null() {
-            return prior;
-        }
-        let result = choice["result"].take();
-        if choice["confirmed"] == true && !job["snapshot"].is_object() {
-            if !stop_owned_writer(host).await {
-                *unconfirmed = true;
-                return Err("run_shutdown_not_confirmed".into());
-            }
-            if job["leader"] == false && result["commit"].is_string() {
-                let base = &choice["workspace_commit"];
-                scope::delivered(
-                    job,
-                    Path::new(job["hub"].as_str().ok_or("missing_hub")?),
-                    base.as_str().ok_or("missing_work_baseline")?,
-                    result["commit"].as_str().unwrap(),
-                    &ManagedPaths::agent_branch_name(job["owner"].as_str().ok_or("invalid_owner")?),
-                )
-                .await?;
-            }
-        }
-        Ok(result)
     }
 }

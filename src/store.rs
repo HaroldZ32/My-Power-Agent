@@ -985,6 +985,7 @@ impl Store {
         work::continuation::initialize(&mut db)?;
         work::initialize_briefing(&mut db)?;
         work::initialize_presence(&mut db)?;
+        work::initialize_manager_reviews(&mut db)?;
         Ok(Self {
             db,
             capacity,

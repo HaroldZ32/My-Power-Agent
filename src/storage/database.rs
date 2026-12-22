@@ -80,7 +80,8 @@ pub(crate) const INTERACTION_WRITER: i64 = 43;
 pub(crate) const CAPTURE_WRITER: i64 = 44;
 pub(crate) const BRIEFING_WRITER: i64 = 45;
 pub(crate) const PRESENCE_WRITER: i64 = 46;
-pub(crate) const MAILBOX_WRITER: i64 = PRESENCE_WRITER;
+pub(crate) const MANAGER_REVIEW_WRITER: i64 = 47;
+pub(crate) const MAILBOX_WRITER: i64 = MANAGER_REVIEW_WRITER;
 // Applies to per-agent stores (including work orders) and the shared KB.
 // An older writer could replace a vector but leave its origin untouched.
 const VECTOR_WRITER: i64 = 2;
@@ -307,6 +308,7 @@ impl Database {
                 (PRESENCE_WRITER,"presence_state","slot,epoch,left_ms,after_seq"),
                 (PRESENCE_WRITER,"briefings","id,epoch,since_ms,returned_ms,after_seq,through_seq,delivered_ms,read_ms"),
                 (PRESENCE_WRITER,"briefing_entries","briefing,seq,changes"),
+                (MANAGER_REVIEW_WRITER,"manager_reviews","problem,epoch,body,created_ms"),
                 (GROUPS_WRITER,"work_groups","uid,group_id,name,version,contact,archived,created_ms,updated_ms"),
                 (GROUPS_WRITER,"work_group_members","seq,uid,group_id,agent,identity,appointment,mode,display_name,joined_ms,ended_ms"),
                 (GROUPS_WRITER,"work_group_orders","seq,uid,order_id,group_id,collaborators,assigned_ms,ended_ms"),
@@ -343,6 +345,12 @@ impl Database {
                 {
                     return Err(incompatible(&format!("invalid {table} ledger")));
                 }
+            }
+            if min_writer >= MANAGER_REVIEW_WRITER && !db.query_row(
+                "SELECT (SELECT count(*) FROM pragma_index_list('manager_reviews') WHERE name IN ('manager_review_epoch','manager_question'))=2
+                 AND NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='trigger' AND tbl_name='manager_reviews')",
+                [],|r|r.get::<_,bool>(0))? {
+                return Err(incompatible("invalid manager review index or trigger"));
             }
             if min_writer >= PRESENCE_WRITER && !db.query_row(
                 "SELECT EXISTS(SELECT 1 FROM pragma_index_list('presence_sessions') WHERE name='session_expiry')

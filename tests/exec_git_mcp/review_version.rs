@@ -225,10 +225,23 @@ fn candidate_inspection_returns_only_authorized_content_and_durable_review_refer
     }
 }
 
-#[test]
-fn git_verifier_gets_a_clean_read_only_copy_and_cannot_publish_a_commit() {
+fn git_verification(checks: &str) -> Value {
     let p = TestProject::new();
-    p.git_assignment(r#"    if info["is_leader"]:
+    assert!(run_git_cmd(&p.source, &["init", "-b", "develop"])
+        .status
+        .success());
+    assert!(
+        run_git_cmd(&p.source, &["add", "README.md", "src/data", "src/deleted"])
+            .status
+            .success()
+    );
+    git_commit_file(
+        &p.source,
+        "verifier_input.py",
+        "VALUE = 42\n",
+        "Add module for verification",
+    );
+    p.git_assignment(&format!(r#"    if info["is_leader"]:
         children=[o for o in call("project_plan",action="queue")["orders"] if o["parent"]==job["id"]]
         if not children:return wait(create("source",write_paths=["src"]))
         src=children[0]
@@ -262,27 +275,61 @@ fn git_verifier_gets_a_clean_read_only_copy_and_cannot_publish_a_commit() {
     assert not Path("src/test").stat().st_mode & 0o222
     assert Path("src/test").read_text()=="pass"
     assert not call("mpa_git_sync",action="push")["ok"]
+    assert not Path("verifier_input.py").stat().st_mode & 0o222
+{checks}
     Path("target").mkdir()
     Path("target/check.txt").write_text("pass")
-    return dict(action="submit",evidence="peer test",passed=True)"#);
+    return dict(action="submit",evidence="peer test",passed=True)"#));
     let _daemon = p.start();
     p.git_setup("must-verify");
     p.join("63");
     p.write(json!({"action":"automatic","on":true}));
-    let board = p.until(|b| {
+    p.until(|b| {
         b["orders"][0]["state"] == "SUBMITTED"
             || b["orders"]
                 .as_array()
                 .unwrap()
                 .iter()
                 .any(|o| o["state"] == "FAILED")
-    });
+    })
+}
+
+#[test]
+fn git_verifier_gets_a_clean_read_only_copy_and_cannot_publish_a_commit() {
+    let board = git_verification(
+        r#"    assert os.environ["MPA_VERIFICATION_RUN"]=="1" and os.environ["MPA_SNAPSHOT_RUN"]=="0"
+    tmp=Path(os.environ["TMPDIR"])
+    assert tmp.is_absolute() and tmp.stat().st_mode & 0o077 == 0
+    assert tmp!=Path.cwd() and Path.cwd() not in tmp.parents
+    for key in ["PYTHONPYCACHEPREFIX","PIP_CACHE_DIR","npm_config_cache","NODE_COMPILE_CACHE"]:
+        assert Path(os.environ[key]).parent==tmp
+    for args in [[],["-B"]]:
+        subprocess.run(["python3",*args,"-c","import verifier_input; assert verifier_input.VALUE == 42"],check=True)
+        assert not Path("__pycache__").exists()"#,
+    );
     assert_eq!(board["orders"][0]["state"], "SUBMITTED", "{board}");
     assert_eq!(
         board["orders"][2]["git_check"]["commit"],
         board["orders"][1]["commit"]
     );
     assert_eq!(board["orders"][2]["result"], "peer test");
+}
+
+#[test]
+fn git_verifier_rejects_unmanaged_cache_files_in_the_candidate() {
+    let board = git_verification(
+        r#"    Path("__pycache__").mkdir()
+    Path("__pycache__/unexpected.pyc").write_bytes(b"unmanaged")"#,
+    );
+    let check = &board["orders"][2];
+    assert_eq!(check["state"], "FAILED", "{board}");
+    assert!(
+        check["note"]
+            .as_str()
+            .is_some_and(|note| note.contains("verification_tree_changed")),
+        "{board}"
+    );
+    assert_ne!(board["orders"][0]["state"], "SUBMITTED");
 }
 
 #[test]

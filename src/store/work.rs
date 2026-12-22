@@ -27,6 +27,7 @@ pub(super) use delivery::{initialize_deliveries, prepare_delivery_deletion};
 pub(super) use promotion::initialize_versions;
 pub(super) use resolution::initialize_resolutions;
 mod director;
+pub(super) use director::coordination::initialize as initialize_manager_reviews;
 mod inspection;
 mod issue;
 mod knowledge;
@@ -1890,7 +1891,7 @@ impl Store {
             rows
         };
         let knowledge = knowledge::briefing(&tx, &p, &b, o, true)?;
-        let mut result = json!({"knowledge":knowledge,"memory_key":knowledge::memory_key(&tx,&p.name)?,"order_id":o.id,"skills":skills,"created_ms":p.created_ms,"run":run,"project":p.name,"hub":p.hub_git_path,"owner":o.owner,
+        let mut result = json!({"knowledge":knowledge,"memory_key":knowledge::memory_key(&tx,&p.name)?,"order_id":o.id,"skills":skills,"created_ms":p.created_ms,"run":run,"project":p.name,"owner":o.owner,
             "seat":b.seats[&o.owner],"leader":b.leader(&o.owner),"order":o,"dependencies":dependencies,
             "board":b.view(&p,&o.owner)});
         if o.verifying.is_some() {
@@ -1898,7 +1899,6 @@ impl Store {
                 .ok_or_else(|| Error::Conflict("verification_requires_coordination".into()))?;
         }
         if p.snapshot_id.is_some() {
-            result.as_object_mut().unwrap().remove("hub");
             result["snapshot"] = runs::claim(&tx, &p, &b, o, &run)?;
             if b.leader(&o.owner) {
                 let uid = knowledge::uid(&tx, &p.name)?;
@@ -1977,7 +1977,14 @@ impl Store {
             conflict("superseded_conflict_order")
         } else if current {
             candidate
-                .complete(&tx, &completion_project, &actor, &id, run, &reply)
+                .complete(
+                    &tx,
+                    &completion_project,
+                    &actor,
+                    &id,
+                    Completion::Final(run),
+                    &reply,
+                )
                 .and_then(|()| {
                     if candidate.orders[i].meeting_waits.is_empty() {
                         knowledge::capture(&tx, &p, &mut candidate.orders[i], run, &reply)
@@ -2378,6 +2385,22 @@ impl Store {
     }
 }
 
+// Preflight runs inside a rolled-back savepoint while the host is active.
+// Only Final can consume a captured output and commit the board.
+#[derive(Clone, Copy)]
+enum Completion<'a> {
+    Preflight(&'a str),
+    Final(&'a str),
+}
+
+impl<'a> Completion<'a> {
+    fn run(self) -> &'a str {
+        match self {
+            Self::Preflight(run) | Self::Final(run) => run,
+        }
+    }
+}
+
 impl Board {
     // The host can act only on this Run and its own children. Reject the
     // entire batch on any invalid operation, including attempts to self-review.
@@ -2387,9 +2410,10 @@ impl Board {
         p: &ProjectRecord,
         actor: &str,
         id: &str,
-        run: &str,
+        completion: Completion<'_>,
         reply: &Value,
     ) -> Result<()> {
+        let run = completion.run();
         grants::validate_reply(db, self, run, reply)?;
         if reply["_scope_stale"] == true && reply["action"] == "wait" {
             let index = self.index(id)?;
@@ -2547,7 +2571,7 @@ impl Board {
         }) {
             composition::invalidate(db, p, self)?;
         }
-        composition::complete(db, p, self, actor, id, reply)?;
+        composition::complete(db, p, self, actor, id, completion, reply)?;
         Ok(())
     }
 }

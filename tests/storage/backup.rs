@@ -43,9 +43,24 @@ fn manifest(dest: &Path) -> Value {
 
 #[test]
 fn upgrade_backup_preserves_only_counts_known_to_the_source_mailbox() {
-    // v0.2.2 and v0.3.0 verify every manifest count by name during
+    // v0.2.2 through v0.4.0 verify every manifest count by name during
     // isolated restore. Even a zero for a future table breaks rollback.
-    for writer in [35, 29, 36, 37, CURRENT_WRITER] {
+    for writer in [
+        38,
+        35,
+        29,
+        36,
+        37,
+        39,
+        40,
+        41,
+        42,
+        43,
+        44,
+        45,
+        46,
+        CURRENT_WRITER,
+    ] {
         let f = Fixture::new();
         f.report("storage-migrate");
         if writer < CURRENT_WRITER {
@@ -88,12 +103,24 @@ fn upgrade_backup_preserves_only_counts_known_to_the_source_mailbox() {
             (46, "presence_state"),
             (46, "briefings"),
             (46, "briefing_entries"),
+            (47, "manager_reviews"),
             (38, "work_group_receipts"),
         ] {
             assert!(expected.contains_key(name));
             if writer < since {
                 let projected = expected.remove(name).unwrap();
-                assert_eq!(saved["source"]["migration_counts"][name], projected);
+                // A 0.4.0 restore also reads migration_counts, but knows
+                // none of the tables introduced after writer 38.
+                let section = if since > 38 {
+                    assert!(
+                        saved["source"]["migration_counts"].get(name).is_none(),
+                        "{name}"
+                    );
+                    "migration_counts_v47"
+                } else {
+                    "migration_counts"
+                };
+                assert_eq!(saved["source"][section][name], projected);
                 assert!(
                     saved["source"]["counts"].get(name).is_none(),
                     "writer {writer} cannot restore {name}"
@@ -101,8 +128,11 @@ fn upgrade_backup_preserves_only_counts_known_to_the_source_mailbox() {
             }
         }
         assert_eq!(saved["source"]["counts"], Value::Object(expected));
-        if writer == CURRENT_WRITER {
+        if writer >= 38 {
             assert!(saved["source"].get("migration_counts").is_none());
+        }
+        if writer == CURRENT_WRITER {
+            assert!(saved["source"].get("migration_counts_v47").is_none());
         }
     }
 }

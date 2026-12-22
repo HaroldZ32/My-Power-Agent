@@ -140,23 +140,35 @@ pub(super) fn briefing_cards(
     ids: &BTreeSet<String>,
     profiles: &People,
 ) -> Result<BTreeMap<String, Value>> {
-    let mut result = BTreeMap::new();
     let Some(p) = Store::query_project(db, name)? else {
-        return Ok(result);
+        return Ok(BTreeMap::new());
     };
     if knowledge::uid(db, name)? != uid {
-        return Ok(result);
+        return Ok(BTreeMap::new());
     }
     let board = Board::load(db, &p)?;
-    let activity = Activity::load(db, name, &board)?;
+    current_cards(db, &p, &board, ids, profiles)
+}
+
+// The caller authorizes the project for its own role. Reuse the same rules
+// for deciding who is expected to act, independently of the delivery channel.
+pub(in crate::store::work) fn current_cards(
+    db: &Connection,
+    p: &ProjectRecord,
+    board: &Board,
+    ids: &BTreeSet<String>,
+    profiles: &People,
+) -> Result<BTreeMap<String, Value>> {
+    let mut result = BTreeMap::new();
+    let activity = Activity::load(db, &p.name, board)?;
     let project = stages::Project {
-        board: &board,
+        board,
         activity: &activity,
         profiles,
         status: &p.status,
         updated: p.updated_ms,
     };
-    let progress = Progress::new(&board);
+    let progress = Progress::new(board);
     for order in board.orders.iter().filter(|o| ids.contains(&o.id)) {
         let mut card = project.card(order, &progress, false);
         if p.status == "aborted" {

@@ -40,6 +40,23 @@ export const CAPTAIN_BLOCKED_TOOLS = [
   "mcp__agent-channel-exec__*",
 ];
 
+export const READ_ONLY_MEMBER_BLOCKED_TOOLS = [
+  "write",
+  "edit",
+  "bash",
+  "powershell",
+  "codemode",
+  "mcp__agent_channel_exec__*",
+  "mcp__agent-channel-exec__*",
+];
+
+// Work members run in a captain process. Keep the same policy when the
+// SDK starts or resumes a session and when the CLI loads the extension.
+export function captainToolPolicy(channelEnv) {
+  if (channelEnv?.MPA_PROJECT_ROLE !== "member") return "captain";
+  return channelEnv.MPA_SOURCE_READ_ONLY === "1" ? "read-only-member" : "member";
+}
+
 export const SUBAGENT_READONLY_TOOLS = [
   "read",
   "grep",
@@ -300,17 +317,20 @@ export function evaluatePiToolPolicy(role, subagentRole, toolName) {
   const isFileRead = FILE_READ_TOOLS.has(tool);
   const isChannelMcp = CHANNEL_MCP_TOOLS.has(tool);
 
-  if (role === "captain") {
+  if (role === "captain" || role === "read-only-member") {
+    if (role === "read-only-member" && FILE_READ_TOOLS.has(rawLower)) {
+      return { allow: true };
+    }
     if (isNativeShell || isExecMcp || MCP_META_TOOLS.has(tool)) {
       return {
         allow: false,
-        reason: `captain role forbids shell/exec tool '${toolName}'`,
+        reason: `${role} role forbids shell/exec tool '${toolName}'`,
       };
     }
     if (isFileRead || isFileWrite) {
       return {
         allow: false,
-        reason: `captain role forbids native file tool '${toolName}'`,
+        reason: `${role} role forbids native file tool '${toolName}'`,
       };
     }
     if (
@@ -324,7 +344,7 @@ export function evaluatePiToolPolicy(role, subagentRole, toolName) {
     }
     return {
       allow: false,
-      reason: `captain role permits only agent-channel/mpa-subagent/meta MCP tools (denied '${toolName}')`,
+      reason: `${role} role does not permit tool '${toolName}'`,
     };
   }
 
@@ -973,6 +993,8 @@ function installPolicyGuards(pi, role, subagentRole) {
   if (typeof pi?.excludeTools === "function") {
     if (role === "captain") {
       pi.excludeTools(CAPTAIN_BLOCKED_TOOLS);
+    } else if (role === "read-only-member") {
+      pi.excludeTools(READ_ONLY_MEMBER_BLOCKED_TOOLS);
     } else {
       const effectiveSubRole = normalizeSubagentRole(subagentRole);
       pi.excludeTools(
@@ -1112,8 +1134,9 @@ export function createMpaExtensionFactory(options = {}) {
         );
       }
 
-      if ((options.channelEnv ?? env)?.MPA_PROJECT_ROLE !== "member") {
-        installPolicyGuards(pi, "captain", null);
+      const policy = captainToolPolicy(options.channelEnv ?? env);
+      if (policy !== "member") {
+        installPolicyGuards(pi, policy, null);
       }
       return;
     }
