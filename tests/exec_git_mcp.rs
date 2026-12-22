@@ -891,8 +891,9 @@ fn mcp_project_human_and_server_discover_contracts() {
         .as_array()
         .unwrap()
         .clone();
-    assert_eq!(tools.len(), 45);
+    assert_eq!(tools.len(), 47);
     let tool_names: BTreeSet<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
+    assert!(tool_names.contains("direct") && tool_names.contains("contacts"));
     assert!(!tool_names.contains("bash_start"));
     assert!(!tool_names.contains("bash_output"));
 

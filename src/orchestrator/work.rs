@@ -115,14 +115,61 @@ fn parse_work_result(output: &str) -> Result<Value, String> {
 }
 
 impl ControlPlaneHandle {
+    async fn scheduled_job(
+        &self,
+    ) -> Result<
+        (Value, Option<tokio::sync::OwnedRwLockWriteGuard<()>>),
+        crate::control_plane::ControlError,
+    > {
+        let mut deferred = Vec::new();
+        let mut reserved = None;
+        let mut guard = None;
+        loop {
+            let job = self
+                .work(W::Schedule {
+                    deferred: deferred.clone(),
+                    reserved: reserved.take(),
+                })
+                .await?;
+            let Some(owner) = job["idle_candidate"].as_str() else {
+                if !job["dialogue"].is_object() {
+                    guard = None;
+                }
+                return Ok((job, guard));
+            };
+            // A resident prompt already dispatched is covered by the slot.
+            // Prevent a new dispatch between the idle check and host exit.
+            drop(guard.take());
+            let hooks = self.orchestrator().hooks();
+            let lock = self.event_bus().dispatch_gate(owner).try_write_owned().ok();
+            if lock.is_none()
+                || hooks.captain_turn_active(owner)
+                || hooks.captain_wakeup_queue_len(owner) > 0
+            {
+                deferred.push(owner.to_owned());
+                continue;
+            }
+            guard = lock;
+            reserved = Some(owner.to_owned());
+        }
+    }
+
     pub async fn run_work_scheduler(&self, mut stop: watch::Receiver<bool>) {
         let mut drain = self.memory().maintenance();
         let mut rx = self.subscribe_events();
+        let mut direct = self.event_bus().subscribe_direct();
         let mut jobs = tokio::task::JoinSet::new();
         match self.work(W::Recover).await {
             Ok(items) => {
                 for item in items.as_array().into_iter().flatten() {
-                    if item["cleanup"] == true {
+                    if let Some(group) = item["dialogue_group"].as_i64() {
+                        let cp = self.clone();
+                        let shutdown = stop.clone();
+                        let item = item.clone();
+                        jobs.spawn(async move {
+                            cp.recover_dialogue(&item, group as i32, shutdown).await;
+                        });
+                    } else if item["cleanup"] == true {
                         if let Err(err) = self.cleanup_snapshot_run(item).await {
                             eprintln!("workspace retained: {err}");
                         }
@@ -147,11 +194,12 @@ impl ControlPlaneHandle {
         };
         loop {
             while jobs.len() < capacity && !*stop.borrow() && !*drain.borrow() {
-                match self.work(W::Next).await {
-                    Ok(job) if job.is_object() => {
+                match self.scheduled_job().await {
+                    Ok((job, dispatch)) if job.is_object() => {
                         let cp = self.clone();
                         let shutdown = stop.clone();
                         jobs.spawn(async move {
+                            let _dispatch = dispatch;
                             if job["delivery"].is_object() {
                                 if let Err(err) = cp.dispatch_delivery(&job["delivery"]).await {
                                     eprintln!("delivery: {err}");
@@ -160,7 +208,7 @@ impl ControlPlaneHandle {
                                 if let Err(err) = cp.execute_composition(&job).await {
                                     eprintln!("snapshot composition: {err}");
                                 }
-                            } else if job["meeting"].is_object() {
+                            } else if job["meeting"].is_object() || job["dialogue"].is_object() {
                                 cp.execute_meeting(job, shutdown).await;
                             } else if job["run"].is_string() {
                                 cp.execute_work(job, shutdown).await;
@@ -202,6 +250,7 @@ impl ControlPlaneHandle {
                         break;
                     },
                     _=drain.changed()=>break,
+                    _=direct.changed()=>break,
                     _=stop.changed()=>break,
                     _=jobs.join_next(),if !jobs.is_empty()=>break,
                     event=rx.recv()=>match event{
@@ -650,7 +699,26 @@ impl ControlPlaneHandle {
         if job["owner"] != agent {
             return None;
         }
-        let payload = match r["op"].as_str() {
+        let mailbox = |op: &str, request: Value| W::DirectRun {
+            actor: agent.into(),
+            run: job["run"].as_str().unwrap_or_default().into(),
+            op: op.into(),
+            request,
+        };
+        let mut payload = match r["op"].as_str() {
+            Some(op @ ("contacts" | "direct")) => {
+                if !r
+                    .as_object()?
+                    .keys()
+                    .all(|k| matches!(k.as_str(), "agent_id" | "token" | "request" | "op"))
+                {
+                    return Some(json!({"ok":false,"error":"invalid_direct_request"}));
+                }
+                match self.work(mailbox(op, r["request"].clone())).await {
+                    Ok(v) => v,
+                    Err(e) => json!({"ok":false,"error":e.code()}),
+                }
+            }
             // Only the first tool discovery of this exact live Run is recorded.
             // This observation never changes grants, dispatch or completion.
             Some("run_protocol")
@@ -741,6 +809,16 @@ impl ControlPlaneHandle {
             }
             _ => return Some(json!({"ok":false,"error":"run_operation_denied"})),
         };
+        if payload.is_object()
+            && payload["ok"] != false
+            && !matches!(r["op"].as_str(), Some("direct" | "run_protocol"))
+        {
+            if let Ok(pending) = self.work(mailbox("notice", Value::Null)).await {
+                if pending.as_i64().unwrap_or_default() > 0 {
+                    payload["direct_unread"] = pending;
+                }
+            }
+        }
         Some(payload)
     }
 }

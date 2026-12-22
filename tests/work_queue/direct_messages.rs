@@ -259,3 +259,310 @@ fn cross_project_reference_is_resolved_again_for_each_reader() {
         json!({"unavailable":true})
     );
 }
+
+fn permission(s: &mut Store, to: &Value, from: &Value, project: &str, budget: i64) -> Value {
+    let pre = dm(
+        s,
+        "0",
+        json!({"action":"policy.preview","to":to,"from":from,"project":project}),
+    )
+    .unwrap();
+    json!({"action":"policy.set","scope":pre["scope"],"version":pre["version"],"to":to,"from":from,
+        "project":project,"budget":budget,"seconds":300,"request_id":mint_random_hex(16).unwrap()})
+}
+
+#[test]
+fn private_turn_is_single_bounded_and_cannot_become_work_or_trigger_an_answer_loop() {
+    let f = Fixture::new();
+    let mut s = f.open();
+    let a = person(&mut s, "2");
+    let b = person(&mut s, "3");
+    let send = |k: &str| json!({"action":"send","to":[a],"text":"not authority","request_id":k});
+    dm(&mut s, "3", send("unauthorized")).unwrap();
+    assert!(internal(&mut s, W::Next).is_null());
+    let enable = permission(&mut s, &a, &b, "demo", 1);
+    assert!(dm(&mut s, "3", enable.clone()).is_err());
+    let enabled = dm(&mut s, "0", enable.clone()).unwrap();
+    assert!(internal(&mut s, W::Next).is_null());
+    let reverse = permission(&mut s, &b, &a, "demo", 1);
+    dm(&mut s, "0", reverse).unwrap();
+    dm(&mut s, "0", send("another-sender")).unwrap();
+    assert!(internal(&mut s, W::Next).is_null());
+    let sent = dm(&mut s, "3", send("yes")).unwrap();
+    let notice = s.execute("2", &json!({"op":"whoami"})).unwrap().0;
+    assert_eq!(notice["direct_unread"], 3);
+    assert!(!notice.to_string().contains("not authority"));
+    drop(s);
+    let mut s = f.open();
+    internal(&mut s, W::Recover);
+    let job = internal(&mut s, W::Next);
+    assert_eq!(job["dialogue"]["text"], "not authority");
+    assert!(job["board"].is_null() && job["order"].is_null());
+    let run = job["run"].as_str().unwrap().to_owned();
+    assert_eq!(internal(&mut s, W::Active { run: run.clone() }), true);
+    assert!(internal(&mut s, W::Next).is_null());
+    assert!(s
+        .execute_control(ControlCommand::Work(W::Stage {
+            run: run.clone(),
+            result: goal()
+        }))
+        .is_err());
+    let reply = W::DirectFinish {
+        run,
+        result: json!({"action":"reply","text":"hello"}),
+    };
+    let done = internal(&mut s, reply.clone());
+    assert_eq!(done["thread_id"], sent["thread_id"]);
+    assert_eq!(done["turn"], "replied");
+    assert!(s.execute_control(ControlCommand::Work(reply)).is_err());
+    assert_eq!(unread(&mut s, "3"), 1);
+    assert_eq!(unread(&mut s, "2"), 2);
+    assert_eq!(dm(&mut s, "0", enable).unwrap(), enabled);
+    dm(&mut s, "3", send("over-budget")).unwrap();
+    assert!(internal(&mut s, W::Next).is_null());
+    assert_eq!(
+        f.db()
+            .query_row("SELECT count(*) FROM work_runs", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+}
+
+#[test]
+fn revoke_expiry_read_or_interruption_preserves_unanswered_mail_and_prevents_relaunch() {
+    let f = Fixture::new();
+    let mut s = f.open();
+    let to = person(&mut s, "1");
+    let from = person(&mut s, "0");
+    for how in ["revoke", "expire", "read", "restart", "invalid"] {
+        let req = permission(&mut s, &to, &from, "demo", 2);
+        let state = dm(&mut s, "0", req).unwrap();
+        let sent = dm(
+            &mut s,
+            "0",
+            json!({"action":"send","to":[to],"text":"no work","request_id":how}),
+        )
+        .unwrap();
+        let job = internal(&mut s, W::Next);
+        let run = job["run"].as_str().unwrap().to_owned();
+        match how {
+            "revoke" => {
+                dm(&mut s,"0",json!({"action":"policy.revoke","to":to,"version":state["version"],"request_id":"off"})).unwrap();
+            }
+            "expire" => {
+                f.db()
+                    .execute("UPDATE direct_permissions SET deadline=1", [])
+                    .unwrap();
+            }
+            "read" => {
+                dm(
+                    &mut s,
+                    "1",
+                    json!({"action":"ack","message_id":sent["message_id"],"request_id":"read"}),
+                )
+                .unwrap();
+            }
+            "restart" => {
+                drop(s);
+                s = f.open();
+                internal(&mut s, W::Recover);
+            }
+            _ => {}
+        }
+        let result = if how == "invalid" {
+            goal()
+        } else {
+            json!({"action":"reply","text":"late"})
+        };
+        let end = s.execute_control(ControlCommand::Work(W::DirectFinish {
+            run: run.clone(),
+            result,
+        }));
+        if how != "restart" {
+            assert_ne!(end.unwrap().value["turn"], "replied");
+            internal(&mut s, W::DirectStopped { run });
+        }
+        assert!(internal(&mut s, W::Next).is_null());
+    }
+    assert_eq!(unread(&mut s, "1"), 4);
+    assert_eq!(unread(&mut s, "0"), 0);
+}
+
+#[test]
+fn active_run_only_sees_its_own_mail_and_idle_replies_wait_until_after_work() {
+    let f = Fixture::new();
+    let mut s = f.open();
+    f.db().execute("DELETE FROM project_members", []).unwrap();
+    automatic(&mut s, "other");
+    write(&mut s, "other", goal());
+    let job = internal(&mut s, W::Next);
+    let to = person(&mut s, "1");
+    let from = person(&mut s, "0");
+    let enable = permission(&mut s, &to, &from, "other", 1);
+    dm(&mut s, "0", enable).unwrap();
+    dm(
+        &mut s,
+        "0",
+        json!({"action":"send","to":[to],"text":"working","request_id":"one"}),
+    )
+    .unwrap();
+    assert!(internal(&mut s, W::Next).is_null());
+    let runmail = |actor: &str, op: &str, request: Value| W::DirectRun {
+        run: job["run"].as_str().unwrap().into(),
+        actor: actor.into(),
+        op: op.into(),
+        request,
+    };
+    assert!(s
+        .execute_control(ControlCommand::Work(runmail("2", "contacts", json!({}))))
+        .is_err());
+    assert_eq!(internal(&mut s, runmail("1", "notice", json!({}))), 1);
+    let mail = internal(
+        &mut s,
+        runmail("1", "direct", json!({"action":"list","unread":true})),
+    );
+    assert_eq!(mail["items"][0]["text"], "working");
+    complete(&mut s, &job, json!({"action":"wait","note":"question"}));
+    assert!(s
+        .execute_control(ControlCommand::Work(runmail(
+            "1",
+            "direct",
+            json!({"action":"inbox"})
+        )))
+        .is_err());
+    assert_eq!(internal(&mut s, W::Next)["dialogue"]["text"], "working");
+}
+
+#[test]
+fn private_acknowledgement_wakes_only_the_original_sender_once() {
+    let f = Fixture::new();
+    let mut s = f.open();
+    let a = person(&mut s, "2");
+    let other = person(&mut s, "3");
+    let sent = dm(
+        &mut s,
+        "0",
+        json!({"action":"send","to":[a,other],"request_id":"message","text":"private"}),
+    )
+    .unwrap();
+    let request = |key: &str| json!({"op":"direct","request":{"action":"ack","message_id":sent["message_id"],"request_id":key}});
+    let (receipt, wake, events) = s.execute_with_events("2", &request("read")).unwrap();
+    assert!(events.is_empty());
+    assert_eq!(wake, Some((Wake::Direct, vec!["0".to_owned()])));
+    for key in ["read", "read-again"] {
+        let (again, wake, events) = s.execute_with_events("2", &request(key)).unwrap();
+        assert_eq!(again["read_ms"], receipt["read_ms"]);
+        assert!(wake.is_none() && events.is_empty());
+    }
+}
+
+#[test]
+fn resident_running_order_blocks_an_idle_reply_without_charging_for_it() {
+    let f = Fixture::new();
+    let mut s = f.open();
+    let a = person(&mut s, "2");
+    let b = person(&mut s, "3");
+    let permit = permission(&mut s, &a, &b, "demo", 1);
+    dm(&mut s, "0", permit).unwrap();
+    let g = write(&mut s, "demo", goal());
+    let mcp = |q: Value| json!({"op":"project_plan","action":"work","request":q});
+    let child = s
+        .execute(
+            "1",
+            &mcp(json!({"action":"create","owner":"2","parent":g["id"],
+      "outcome":"change","scope":"child","acceptance":"test","request_id":"delegate","version":1})),
+        )
+        .unwrap()
+        .0;
+    s.execute(
+        "2",
+        &mcp(json!({"action":"start","id":child["id"],"version":2,"request_id":"start"})),
+    )
+    .unwrap();
+    dm(
+        &mut s,
+        "3",
+        json!({"action":"send","to":[a],"text":"later","request_id":"incoming"}),
+    )
+    .unwrap();
+    assert!(internal(&mut s, W::Next).is_null());
+    assert_eq!(
+        f.db()
+            .query_row("SELECT budget FROM direct_permissions", [], |r| r
+                .get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+    s.execute("2",&mcp(json!({"action":"submit","id":child["id"],"version":3,"request_id":"done","evidence":"checked"}))).unwrap();
+    assert_eq!(internal(&mut s, W::Next)["dialogue"]["text"], "later");
+}
+
+#[test]
+fn private_reply_is_delivered_but_the_owner_is_reserved_until_host_exit() {
+    for engineering in [true, false] {
+        let f = Fixture::new();
+        let mut s = f.open();
+        f.db().execute("DELETE FROM project_members", []).unwrap();
+        automatic(&mut s, "other");
+        let to = person(&mut s, "1");
+        let from = person(&mut s, "0");
+        let policy = permission(&mut s, &to, &from, "other", 2);
+        dm(&mut s, "0", policy).unwrap();
+        for id in ["first", "second"] {
+            dm(
+                &mut s,
+                "0",
+                json!({"action":"send","to":[to],"text":id,"request_id":id}),
+            )
+            .unwrap();
+        }
+        let first = internal(&mut s, W::Next);
+        let run = first["run"].as_str().unwrap().to_owned();
+        assert_eq!(first["dialogue"]["text"], "first");
+        internal(
+            &mut s,
+            W::DirectStarted {
+                run: run.clone(),
+                group: 4096,
+            },
+        );
+        assert!(s
+            .execute_control(ControlCommand::Work(W::DirectStopped { run: run.clone() }))
+            .is_err());
+        internal(
+            &mut s,
+            W::DirectFinish {
+                run: run.clone(),
+                result: json!({"action":"reply","text":"one"}),
+            },
+        );
+        assert_eq!(unread(&mut s, "0"), 1);
+        assert_eq!(unread(&mut s, "1"), 1);
+        assert_eq!(internal(&mut s, W::Active { run: run.clone() }), false);
+        if engineering {
+            write(&mut s, "other", goal());
+        }
+        // No second slot can use the owner during a slow or failed stop.
+        assert!(internal(&mut s, W::Next).is_null());
+        if !engineering {
+            drop(s);
+            s = f.open();
+            let pending = internal(&mut s, W::Recover);
+            assert_eq!(pending[0]["dialogue_group"], 4096);
+            assert_eq!(pending[0]["run"], run);
+            assert!(internal(&mut s, W::Next).is_null());
+        }
+        internal(&mut s, W::DirectStopped { run: run.clone() });
+        assert_eq!(unread(&mut s, "0"), 1);
+        let next = internal(&mut s, W::Next);
+        assert_eq!(next["owner"], "1");
+        if engineering {
+            assert!(next["order"].is_object());
+        } else {
+            assert_eq!(next["dialogue"]["text"], "second");
+        }
+        assert!(s
+            .execute_control(ControlCommand::Work(W::DirectStopped { run }))
+            .is_err());
+    }
+}

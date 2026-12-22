@@ -44,7 +44,10 @@ fn success(mut value: Value) -> Value {
     value
 }
 
-fn wake_targets(events: &Events, kind: Wake, targets: &[String]) {
+fn wake_targets(events: &Events, bus: &EventBus, kind: Wake, targets: &[String]) {
+    if kind == Wake::Direct {
+        bus.direct_changed(targets);
+    }
     if let Ok(guard) = events.read() {
         for target in targets {
             if let Some(watches) = guard.get(target) {
@@ -66,7 +69,7 @@ fn worker(
                 match store.execute_with_events(&agent, &request) {
                     Ok((result, notification, store_events)) => {
                         if let Some((kind, targets)) = notification {
-                            wake_targets(&events, kind, &targets);
+                            wake_targets(&events, &event_bus, kind, &targets);
                         }
                         for ev in store_events {
                             event_bus.publish_store_event(ev);
@@ -87,7 +90,7 @@ fn worker(
             WorkerOp::Control(cmd) => match store.execute_control(cmd) {
                 Ok(outcome) => {
                     if let Some((kind, targets)) = outcome.wake {
-                        wake_targets(&events, kind, &targets);
+                        wake_targets(&events, &event_bus, kind, &targets);
                     }
                     for ev in outcome.events {
                         event_bus.publish_store_event(ev);
@@ -191,9 +194,6 @@ impl Channel {
         }
         if !authorized {
             return failure("unauthorized");
-        }
-        if request["op"] == "whoami" {
-            return success(json!({"agent_id":agent}));
         }
         if let Some(op) = request["op"].as_str() {
             if is_memory_op(op) {

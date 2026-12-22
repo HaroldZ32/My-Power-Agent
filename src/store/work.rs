@@ -48,6 +48,23 @@ pub(super) use snapshots::{
 
 #[derive(Debug, Clone)]
 pub enum WorkCommand {
+    DirectRun {
+        run: String,
+        actor: String,
+        op: String,
+        request: Value,
+    },
+    DirectStarted {
+        run: String,
+        group: u32,
+    },
+    DirectStopped {
+        run: String,
+    },
+    DirectFinish {
+        run: String,
+        result: Value,
+    },
     Direct {
         request: Value,
     },
@@ -147,6 +164,10 @@ pub enum WorkCommand {
     MeetingDeadline,
     MeetingExpire,
     Next,
+    Schedule {
+        deferred: Vec<String>,
+        reserved: Option<String>,
+    },
     ObserveRun {
         run: String,
         update: crate::orchestrator::environment::RunUpdate,
@@ -1521,6 +1542,11 @@ impl Store {
         if let Some(response) = replay(&tx, project, actor, key, req)? {
             return Ok(ControlOutcome::plain(response));
         }
+        if action == "start" && tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM direct_turns WHERE status='running' AND body->>'owner'=?)",
+            [actor], |r|r.get::<_,bool>(0))? {
+            return conflict("private_turn_active");
+        }
         if matches!(action, "automatic" | "start" | "enable") && migration_pending(&tx, project)? {
             return conflict("migration_paused");
         }
@@ -1646,7 +1672,7 @@ impl Store {
         Ok(b.notify(&p, before, result))
     }
 
-    fn next_work(&mut self) -> Result<ControlOutcome> {
+    fn next_work(&mut self, schedule: Option<(&[String], Option<&str>)>) -> Result<ControlOutcome> {
         let tx = self.db.transaction()?;
         if crate::storage::maintenance::blocked(&tx)? {
             return Ok(ControlOutcome::plain(Value::Null));
@@ -1694,7 +1720,8 @@ impl Store {
                         continue;
                     }
                     if tx.query_row(
-                        "SELECT EXISTS(SELECT 1 FROM work_runs WHERE owner=? AND ended_ms IS NULL)",
+                        "SELECT EXISTS(SELECT 1 FROM work_runs WHERE owner=?1 AND ended_ms IS NULL)
+                        OR EXISTS(SELECT 1 FROM direct_turns WHERE status='running' AND body->>'owner'=?1)",
                         [&o.owner],
                         |r| r.get::<_, bool>(0),
                     )? {
@@ -1728,7 +1755,9 @@ impl Store {
             return Ok(job);
         }
         let Some((p, mut b, idx)) = selected else {
-            return Ok(ControlOutcome::plain(Value::Null));
+            let next = direct::dialogue::next(&tx, schedule)?;
+            tx.commit()?;
+            return Ok(ControlOutcome::plain(next));
         };
         let gate = grants::Gate::load(&tx, &p.name, &b)?;
         if !gate.order(&b, &b.orders[idx]) {
@@ -2043,6 +2072,17 @@ impl Store {
                 installed,
             } => self.checked_work_request(&project, "0", &request, Some(&installed)),
             WorkCommand::Snapshot(cmd) => self.snapshot_command(*cmd),
+            WorkCommand::DirectRun {
+                run,
+                actor,
+                op,
+                request,
+            } => self.direct_run(&run, &actor, &op, &request),
+            WorkCommand::DirectStarted { run, group } => {
+                direct::dialogue::started(&self.db, &run, group)
+            }
+            WorkCommand::DirectStopped { run } => direct::dialogue::stopped(&self.db, &run),
+            WorkCommand::DirectFinish { run, result } => self.finish_dialogue(&run, &result),
             WorkCommand::Direct { request } => self.direct_messages("0", &request),
             WorkCommand::Contacts { request } => Ok(ControlOutcome::plain(address::directory(
                 &self.db, "0", &request,
@@ -2188,8 +2228,14 @@ impl Store {
             }
             WorkCommand::MeetingDeadline => meetings::deadline(&self.db),
             WorkCommand::MeetingExpire => meetings::expire(&mut self.db),
-            WorkCommand::Next => self.next_work(),
+            WorkCommand::Next => self.next_work(None),
+            WorkCommand::Schedule { deferred, reserved } => {
+                self.next_work(Some((&deferred, reserved.as_deref())))
+            }
             WorkCommand::ObserveRun { run, update } => environment::observe(&self.db, &run, update),
+            WorkCommand::Active { run } if run.starts_with("DM-") => Ok(ControlOutcome::plain(
+                json!(direct::dialogue::active(&self.db, &run)?.is_some()),
+            )),
             WorkCommand::Active { run } => {
                 if let Some(active) = meetings::active(&self.db, &run)? {
                     return Ok(ControlOutcome::plain(json!(active)));
@@ -2217,6 +2263,7 @@ impl Store {
             }
             WorkCommand::Finish { run } => self.finish_work(&run),
             WorkCommand::Recover => {
+                let draining = direct::dialogue::interrupt(&self.db)?;
                 roles::recover(&mut self.db)?;
                 meetings::recover(&mut self.db)?;
                 delivery::recover(&mut self.db)?;
@@ -2248,7 +2295,9 @@ impl Store {
                         )
                     })?
                     .collect::<rusqlite::Result<Vec<_>>>()?;
-                Ok(ControlOutcome::plain(runs::pending(&self.db, rows)?))
+                let mut pending = rows;
+                pending.extend(draining);
+                Ok(ControlOutcome::plain(runs::pending(&self.db, pending)?))
             }
         }
     }

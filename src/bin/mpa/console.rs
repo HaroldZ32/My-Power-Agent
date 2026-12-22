@@ -4,6 +4,7 @@ mod answers;
 mod appearance;
 mod composer;
 mod conversation;
+mod direct;
 mod grants;
 mod intake;
 mod models;
@@ -48,6 +49,7 @@ enum Tab {
 enum Op {
     ScopeMenu,
     Scope(usize, bool),
+    Direct(direct::Operation),
     WorkQuestion,
     OpenLink(usize),
     Work,
@@ -100,6 +102,7 @@ impl Op {
             Self::ScopeMenu => tr("Review write requests", "核对写入申请"),
             Self::Scope(_, true) => tr("Approve write scope", "批准写入范围"),
             Self::Scope(_, false) => tr("Decline write scope", "拒绝写入范围"),
+            Self::Direct(_) => tr("Private messages", "私信"),
             Self::Work => tr("Work", "工作看板"),
             Self::WorkQuestion | Self::OpenLink(_) => tr("Related work", "关联工作"),
             Self::People => tr("People", "人员"),
@@ -261,6 +264,7 @@ struct App {
     room: Room,
     conference: Option<conversation::Conference>,
     composer: composer::Composer,
+    direct: direct::Mailbox,
     models: Option<models::Panel>,
     grant: Option<grants::Panel>,
     staffing: Option<staffing::Panel>,
@@ -481,7 +485,8 @@ impl App {
                 self.reset();
             }
             Op::Help => self.scroll = 0,
-            Op::Work
+            Op::Direct(_)
+            | Op::Work
             | Op::People
             | Op::Open(_)
             | Op::More
@@ -648,6 +653,9 @@ impl App {
             self.dialog = Some(dialog);
             return None;
         }
+        if self.direct.open() {
+            return self.direct_key(key);
+        }
         if self.conference.is_some() {
             return self.conference_key(key.code);
         }
@@ -752,6 +760,10 @@ impl App {
         value: String,
         terminal: &mut ConsoleTerminal,
     ) -> Result<()> {
+        if let Op::Direct(operation) = op {
+            let client = options()?.connect_client().await?;
+            return self.direct_action(&client, operation, &value).await;
+        }
         if op == Op::Refresh {
             self.refresh().await?;
             if self.conference.is_none() && self.notice.is_empty() {
@@ -986,7 +998,9 @@ async fn read_input(app: &mut App) -> io::Result<Input> {
     {
         return event::read().map(Input::Terminal);
     }
-    let source = if overview {
+    let source = if app.direct.open() {
+        &mut app.direct.stream
+    } else if overview {
         &mut app.nav.stream
     } else {
         &mut app.room.stream
@@ -1040,8 +1054,12 @@ async fn session(app: &mut App) -> io::Result<()> {
             Input::Update if app.staffing.is_some() => {
                 app.staffing.as_mut().and_then(staffing::Panel::recheck)
             }
+            Input::Update if app.direct.open() => {
+                Some((Op::Direct(direct::Operation::Update), String::new()))
+            }
             Input::Update => Some((Op::Refresh, String::new())),
             Input::Disconnected => {
+                app.direct.stream = None;
                 app.nav.stream = None;
                 app.room.stream = None;
                 if let Some(panel) = &mut app.staffing {
@@ -1079,7 +1097,7 @@ async fn session(app: &mut App) -> io::Result<()> {
             .into();
             terminal.draw(|f| app.draw(f))?;
             app.notice.clear();
-            let typing = matches!(op, Op::Work | Op::WorkQuestion)
+            let typing = matches!(op, Op::Work | Op::WorkQuestion | Op::Direct(_))
                 || (op == Op::People && value.is_empty())
                 || (matches!(op, Op::Refresh | Op::Proposal)
                     && (app.editing()

@@ -81,7 +81,10 @@ pub(super) fn view(db: &Connection, me: &Contact, r: &Value, action: &str) -> Re
             );
         }
         "get" => fields(r, &["message_id"])?,
-        _ => fields(r, &["thread_id", "after", "limit", "unread", "with"])?,
+        _ => fields(
+            r,
+            &["thread_id", "after", "before", "limit", "unread", "with"],
+        )?,
     }
     let id = if action == "get" {
         Some(field(r, "message_id")?)
@@ -98,24 +101,41 @@ pub(super) fn view(db: &Connection, me: &Contact, r: &Value, action: &str) -> Re
         .map(|v| integer(Some(v), 0, i64::MAX, "invalid_cursor"))
         .transpose()?
         .unwrap_or_default();
+    let before = r
+        .get("before")
+        .map(|v| integer(Some(v), 1, i64::MAX, "invalid_cursor"))
+        .transpose()?;
+    if before.is_some() && r.get("after").is_some() {
+        return invalid("invalid_cursor");
+    }
     let only_unread = flag(r, "unread")?;
     let limit = r
         .get("limit")
         .map(|v| integer(Some(v), 1, 25, "invalid_limit"))
         .transpose()?
         .unwrap_or(15);
-    let mut query=db.prepare(
+    let sort = if before.is_some() { "DESC" } else { "ASC" };
+    let mut query=db.prepare(&format!(
         "SELECT d.seq,d.message_id,d.thread_id,d.created_ms,d.body,p.recipient,p.read_ms
          FROM direct_parties p JOIN direct_envelopes d USING(seq)
          WHERE p.identity=?1 AND p.seq>?2 AND (?3 IS NULL OR d.message_id=?3)
          AND (?4 IS NULL OR d.thread_id=?4) AND (NOT ?5 OR (p.recipient=1 AND p.read_ms IS NULL))
          AND (?6 IS NULL OR (EXISTS(SELECT 1 FROM direct_parties q WHERE q.identity=?6 AND q.seq=p.seq)
            AND json_array_length(d.body,'$.to')=1))
-         ORDER BY p.seq LIMIT ?7")?;
+         AND (?8 IS NULL OR p.seq<?8) ORDER BY p.seq {sort} LIMIT ?7"))?;
     let mut items = Vec::new();
     let mut more = false;
     let rows = query.query_map(
-        params![identity, after, id, thread, only_unread, peer, limit + 1],
+        params![
+            identity,
+            after,
+            id,
+            thread,
+            only_unread,
+            peer,
+            limit + 1,
+            before
+        ],
         |row| {
             let mut body = stored_json(row.get(4)?)?;
             body["seq"] = json!(row.get::<_, i64>(0)?);
@@ -145,6 +165,9 @@ pub(super) fn view(db: &Connection, me: &Contact, r: &Value, action: &str) -> Re
         .last()
         .and_then(|v| v["seq"].as_i64())
         .unwrap_or(after);
+    if before.is_some() {
+        items.reverse();
+    }
     Ok(
         json!({"kind":"direct","items":items,"through":through,"next":more.then_some(through),"observed_ms":now_ms()}),
     )

@@ -204,10 +204,21 @@ impl ControlPlaneHandle {
             let mut live = self.meeting_services.0.lock().ok()?;
             let session = live.get_mut(token)?;
             session.identified = true;
-            return Some(json!({"agent_id":agent,"role":"meeting"}));
+            return Some(
+                json!({"agent_id":agent,"role":if run.starts_with("DM-") {"dialogue"}else{"meeting"}}),
+            );
         }
         if op == "run_protocol" {
             let protocol = req["protocol"].as_str()?;
+            if run.starts_with("DM-") {
+                return Some(
+                    if crate::orchestrator::environment::MCP_VERSIONS.contains(&protocol) {
+                        json!({})
+                    } else {
+                        denied()
+                    },
+                );
+            }
             return Some(
                 self.work(WorkCommand::ObserveRun {
                     run,

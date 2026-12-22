@@ -595,6 +595,8 @@ pub fn evaluate_tool_approval(
     let is_channel_mcp = matches!(
         tool.as_str(),
         "whoami"
+            | "contacts"
+            | "direct"
             | "secretary_context"
             | "secretary_team"
             | "secretary_step"
@@ -4150,6 +4152,7 @@ async fn mark_captain_idle_if_active_inner(
         if !is_quiesced() {
             return;
         }
+        cp_handle.event_bus().direct_changed(&[]);
         if let Ok(rec) = cp_handle.get_agent(agent_id).await {
             if matches!(rec.lifecycle_status.as_str(), "running" | "starting") && is_quiesced() {
                 let _ = cp_handle
