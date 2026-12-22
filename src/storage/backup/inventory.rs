@@ -50,6 +50,7 @@ const MIGRATION_TABLES: &[&str] = &[
     "work_groups",
     "work_group_members",
     "work_group_orders",
+    "plan_deliveries",
     "work_group_receipts",
 ];
 

@@ -28,6 +28,8 @@ pub struct WorkOrder {
     pub evidence: Option<String>,
     pub assigned_by: Option<String>,
     pub submission_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery: Option<Value>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -207,10 +209,24 @@ impl Store {
                     reasons.push("dependencies_pending".into());
                 }
             }
+            let mut delivery = None;
+            if let Some((dispatch, _)) = &receipt {
+                use super::plan::delivery::{status, Status};
+                match status(&self.db, *dispatch)? {
+                    Status::Submitted(value) => delivery = Some(value),
+                    Status::Legacy if evidence.is_none() => {
+                        reasons.push("confirm_assignment".into())
+                    }
+                    Status::Stale if evidence.is_none() => reasons.push("revise_assignment".into()),
+                    Status::Awaiting if evidence.is_none() => {
+                        reasons.push("awaiting_delivery".into())
+                    }
+                    _ => {}
+                }
+            }
             let status = if evidence.is_some() {
                 WorkStatus::Accepted
-            } else if receipt.is_some() {
-                // A message, even when acknowledged, is not evidence of completion.
+            } else if delivery.is_some() {
                 WorkStatus::NeedsReview
             } else if reasons.is_empty() {
                 WorkStatus::Ready
@@ -233,6 +249,7 @@ impl Store {
                 evidence,
                 assigned_by,
                 submission_id,
+                delivery,
             });
         }
         let workflow =
