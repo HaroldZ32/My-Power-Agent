@@ -12,6 +12,12 @@ def step(api, req, turns):
     prior = str(turns[-1]).replace("\\", "")
     result = dict(action="submit", evidence="interactive-only")
     if n == 1:
+        # Inspect the actual model request. A mandatory JSON final answer
+        # contradicts the instruction to stop after receiving a ticket.
+        prompt = str(req)
+        assert "Return ONE JSON object" not in prompt
+        assert "give only the ticket and stop" in prompt
+        assert "legacy alternative" in prompt
         return "project_work", dict(action="read")
     if n == 2:
         assert "assigned_order" in prior
