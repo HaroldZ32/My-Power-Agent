@@ -1013,6 +1013,11 @@ impl Store {
             {
                 invalid("use_project_assign")
             }
+            Some("contacts") => Ok((
+                work::address::directory(&self.db, agent, &req["request"])?,
+                None,
+                Vec::new(),
+            )),
             Some("send") => self.send(agent, req),
             Some("receive") => Ok((self.receive(agent, req)?, None, Vec::new())),
             Some("inbox") => {
@@ -2705,7 +2710,7 @@ impl Store {
                     params![project_name, agent_id],
                 )?;
                 tx.execute(
-                    "UPDATE projects SET leader_id = ?1, updated_ms = ?2 WHERE name = ?3",
+                    "UPDATE projects SET leader_id = ?1, updated_ms = MAX(updated_ms + 1, ?2) WHERE name = ?3",
                     params![agent_id, now, project_name],
                 )?;
                 let updated = Self::query_project(&tx, &project_name)?
