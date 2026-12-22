@@ -147,6 +147,10 @@ pub enum WorkCommand {
     MeetingDeadline,
     MeetingExpire,
     Next,
+    Schedule {
+        deferred: Vec<String>,
+        reserved: Option<String>,
+    },
     ObserveRun {
         run: String,
         update: crate::orchestrator::environment::RunUpdate,
@@ -1463,6 +1467,11 @@ impl Store {
         if let Some(response) = replay(&tx, project, actor, key, req)? {
             return Ok(ControlOutcome::plain(response));
         }
+        if action == "start" && tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM direct_turns WHERE status='running' AND body->>'owner'=?)",
+            [actor], |r|r.get::<_,bool>(0))? {
+            return conflict("private_turn_active");
+        }
         if matches!(action, "automatic" | "start" | "enable") && migration_pending(&tx, project)? {
             return conflict("migration_paused");
         }
@@ -1583,7 +1592,7 @@ impl Store {
         Ok(b.notify(&p, before, result))
     }
 
-    fn next_work(&mut self) -> Result<ControlOutcome> {
+    fn next_work(&mut self, schedule: Option<(&[String], Option<&str>)>) -> Result<ControlOutcome> {
         let tx = self.db.transaction()?;
         if crate::storage::maintenance::blocked(&tx)? {
             return Ok(ControlOutcome::plain(Value::Null));
@@ -1666,7 +1675,7 @@ impl Store {
             return Ok(job);
         }
         let Some((p, mut b, idx)) = selected else {
-            let next = direct::dialogue::next(&tx)?;
+            let next = direct::dialogue::next(&tx, schedule)?;
             tx.commit()?;
             return Ok(ControlOutcome::plain(next));
         };
@@ -2102,7 +2111,10 @@ impl Store {
             }
             WorkCommand::MeetingDeadline => meetings::deadline(&self.db),
             WorkCommand::MeetingExpire => meetings::expire(&mut self.db),
-            WorkCommand::Next => self.next_work(),
+            WorkCommand::Next => self.next_work(None),
+            WorkCommand::Schedule { deferred, reserved } => {
+                self.next_work(Some((&deferred, reserved.as_deref())))
+            }
             WorkCommand::ObserveRun { run, update } => environment::observe(&self.db, &run, update),
             WorkCommand::Active { run } if run.starts_with("DM-") => Ok(ControlOutcome::plain(
                 json!(direct::dialogue::active(&self.db, &run)?.is_some()),

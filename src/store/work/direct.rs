@@ -142,7 +142,7 @@ pub(super) fn exchange(
     let mut result = match action {
         "send" => send(db, me, capacity, r)?,
         "policy.set" | "policy.revoke" => dialogue::change(db, r)?,
-        _ => ControlOutcome::plain(ack(db, identity, field(r, "message_id")?)?),
+        _ => ack(db, identity, field(r, "message_id")?)?,
     };
     result.value["request_id"] = json!(key);
     db.execute(
@@ -152,13 +152,35 @@ pub(super) fn exchange(
     Ok(result)
 }
 
-fn ack(db: &Connection, identity: &str, message: &str) -> Result<Value> {
-    let read_ms = db.query_row(
-        "UPDATE direct_parties SET read_ms=coalesce(read_ms,?)
-         WHERE identity=? AND recipient=1 AND seq=(SELECT seq FROM direct_envelopes WHERE message_id=?)
-         RETURNING read_ms",params![now_ms(),identity,message],|row|row.get::<_,i64>(0)
-    ).optional()?.ok_or_else(||Error::NotFound("direct_message_not_found".into()))?;
-    Ok(json!({"status":"read","kind":"direct","message_id":message,"read_ms":read_ms}))
+fn ack(db: &Connection, identity: &str, message: &str) -> Result<ControlOutcome> {
+    let (seq, prior, sender, author): (i64, Option<i64>, String, String) = db
+        .query_row(
+            "SELECT p.seq,p.read_ms,e.body->>'$.from.address.id',e.body->>'$.from.address.identity'
+         FROM direct_envelopes e JOIN direct_parties p USING(seq)
+         WHERE e.message_id=? AND p.identity=? AND p.recipient=1",
+            params![message, identity],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .optional()?
+        .ok_or_else(|| Error::NotFound("direct_message_not_found".into()))?;
+    let read_ms = prior.unwrap_or_else(now_ms);
+    let mut out = ControlOutcome::plain(
+        json!({"status":"read","kind":"direct","message_id":message,"read_ms":read_ms}),
+    );
+    if prior.is_none() {
+        db.execute(
+            "UPDATE direct_parties SET read_ms=? WHERE seq=? AND identity=? AND read_ms IS NULL",
+            params![read_ms, seq, identity],
+        )?;
+        match address::person(db, &sender) {
+            Ok(me) if me.address.identity == author => {
+                out.wake = Some((Wake::Direct, vec![sender]))
+            }
+            Err(e @ Error::Storage(_)) => return Err(e),
+            _ => {}
+        }
+    }
+    Ok(out)
 }
 
 fn reply_thread(

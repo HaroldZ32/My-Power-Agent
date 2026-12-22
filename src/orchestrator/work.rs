@@ -113,6 +113,43 @@ fn parse_work_result(output: &str) -> Result<Value, String> {
 }
 
 impl ControlPlaneHandle {
+    async fn scheduled_job(
+        &self,
+    ) -> Result<(Value, Option<tokio::sync::OwnedMutexGuard<()>>), crate::control_plane::ControlError>
+    {
+        let mut deferred = Vec::new();
+        let mut reserved = None;
+        let mut guard = None;
+        loop {
+            let job = self
+                .work(W::Schedule {
+                    deferred: deferred.clone(),
+                    reserved: reserved.take(),
+                })
+                .await?;
+            let Some(owner) = job["idle_candidate"].as_str() else {
+                if !job["dialogue"].is_object() {
+                    guard = None;
+                }
+                return Ok((job, guard));
+            };
+            // A resident prompt already dispatched is covered by the slot.
+            // Prevent a new dispatch between the idle check and host exit.
+            drop(guard.take());
+            let hooks = self.orchestrator().hooks();
+            let lock = self.event_bus().dispatch_gate(owner).try_lock_owned().ok();
+            if lock.is_none()
+                || hooks.captain_turn_active(owner)
+                || hooks.captain_wakeup_queue_len(owner) > 0
+            {
+                deferred.push(owner.to_owned());
+                continue;
+            }
+            guard = lock;
+            reserved = Some(owner.to_owned());
+        }
+    }
+
     pub async fn run_work_scheduler(&self, mut stop: watch::Receiver<bool>) {
         let mut drain = self.memory().maintenance();
         let mut rx = self.subscribe_events();
@@ -146,11 +183,12 @@ impl ControlPlaneHandle {
         };
         loop {
             while jobs.len() < capacity && !*stop.borrow() && !*drain.borrow() {
-                match self.work(W::Next).await {
-                    Ok(job) if job.is_object() => {
+                match self.scheduled_job().await {
+                    Ok((job, dispatch)) if job.is_object() => {
                         let cp = self.clone();
                         let shutdown = stop.clone();
                         jobs.spawn(async move {
+                            let _dispatch = dispatch;
                             if job["delivery"].is_object() {
                                 if let Err(err) = cp.dispatch_delivery(&job["delivery"]).await {
                                     eprintln!("delivery: {err}");
