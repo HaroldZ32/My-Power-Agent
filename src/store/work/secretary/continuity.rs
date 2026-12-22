@@ -480,6 +480,9 @@ pub(super) fn finish_turn(tx: &Transaction<'_>, req: &Value) -> Result<Value> {
         "waiting"
     } else {
         reply["summary"] = req["summary"].clone();
+        if req["suggestions"].is_array() && reply["status"] == "generating" {
+            reply["suggestions"] = req["suggestions"].clone();
+        }
         reply["status"] = json!("done");
         if req["memory_id"].is_number() {
             reply["memory_id"] = req["memory_id"].clone();
