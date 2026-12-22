@@ -44,6 +44,31 @@ fn snapshot_environment(env: &mut BTreeMap<String, String>) -> std::io::Result<t
     Ok(dir)
 }
 
+// Retain ownership on failed shutdown. The staged error may be recovered,
+// but the live scheduler must not release the seat or a verifier's tree.
+async fn stop_owned_writer(host: &mut Option<Arc<dyn HarnessHost>>) -> bool {
+    let Some(writer) = host.as_ref() else {
+        return true;
+    };
+    if !stop_writer(writer).await {
+        return false;
+    }
+    *host = None;
+    true
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn unconfirmed_writer_shutdown_keeps_the_handle_for_recovery() {
+    // A host with no confirmed process group cannot prove writer exit,
+    // even when its transport says that the stop call succeeded.
+    let writer: Arc<dyn HarnessHost> = Arc::new(CodexHost::new(HostRole::Captain));
+    let mut host = Some(writer.clone());
+    assert!(!stop_owned_writer(&mut host).await);
+    assert!(host.as_ref().is_some_and(|h| Arc::ptr_eq(h, &writer)));
+    assert!(!stop_owned_writer(&mut host).await);
+}
+
 async fn stop_writer(host: &Arc<dyn HarnessHost>) -> bool {
     let group = host
         .pid()
@@ -300,14 +325,19 @@ impl ControlPlaneHandle {
             }
         };
         self.run_tokens.write().await.retain(|_, v| v["run"] != run);
-        result = self.selected_result(&job, &mut host, result).await;
+        let mut unconfirmed = false;
+        result = self
+            .selected_result(&job, &mut host, &mut unconfirmed, result)
+            .await;
         if let Some(tree) = verification {
-            let stopped = match host.take() {
-                Some(h) => stop_writer(&h).await,
-                None => true,
-            };
-            if let Err(e) = tree.finish(stopped).await {
+            unconfirmed = unconfirmed || !stop_owned_writer(&mut host).await;
+            if let Err(e) = tree.finish(!unconfirmed).await {
                 result = Err(e);
+            }
+        }
+        if unconfirmed {
+            if let Some(dir) = scratch.take() {
+                let _ = dir.keep();
             }
         }
         let reply = result.unwrap_or_else(|e| json!({"error":clean(&e,1024)}));
@@ -322,6 +352,10 @@ impl ControlPlaneHandle {
             if let Some(host) = host {
                 let _ = host.stop_host().await;
             }
+            return;
+        }
+        if unconfirmed {
+            eprintln!("shutdown not confirmed for run {run}; keeping the seat for recovery");
             return;
         }
         self.close_work(&job, &reply, host).await;
