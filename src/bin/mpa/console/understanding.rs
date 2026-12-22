@@ -6,6 +6,9 @@ use std::time::Instant;
 #[derive(Default)]
 pub(super) struct Consent {
     permitted: Option<(Instant, Value)>,
+    project: Option<(Instant, Value, u8)>,
+    suggestions: Option<(Value, Vec<String>)>,
+    in_flight: Vec<Value>,
     request: Option<Value>,
     unknown: Vec<Value>,
 }
@@ -27,6 +30,7 @@ impl App {
     }
 
     pub(super) fn local_only(&mut self) {
+        self.clear_dialogue();
         self.composer.consent.permitted = None;
         self.composer.consent.request = None;
         self.dialog=Some(Dialog::Notice(tr(
@@ -96,10 +100,11 @@ impl App {
             return self.interpret_action(client, true, None).await;
         }
         self.composer.consent.permitted = None;
-        self.dialog = Some(Dialog::Pick(
-            vec![Op::Local, Op::Interpret(false), Op::Interpret(true)],
-            0,
-        ));
+        let mut options = vec![Op::Local, Op::Interpret(false), Op::Interpret(true)];
+        if self.capability("secretary.dialogue.v1") && self.capability("secretary.team.v1") {
+            options.push(Op::Dialogue);
+        }
+        self.dialog = Some(Dialog::Pick(options, 0));
         Ok(())
     }
 
@@ -231,5 +236,295 @@ impl App {
             }
         };
         self.interpreted(client, request, answer).await
+    }
+}
+
+type Routed = Option<(Op, String)>;
+
+impl App {
+    pub(super) fn clear_dialogue(&mut self) {
+        self.composer.consent.permitted = None;
+        self.composer.consent.request = None;
+        self.composer.consent.project = None;
+        self.composer.consent.suggestions = None;
+    }
+    pub(super) fn dialogue_consent(&self) -> String {
+        let scope = self.scope();
+        let profile = &scope["profile"];
+        format!("{} · {} / {} · {}\n{}\n\n{}",
+            self.project,text(&profile["harness"]),profile["model"].as_str().unwrap_or(tr("Host default","宿主默认")),
+            profile["profile_id"].as_str().unwrap_or(tr("Host login","宿主登录")),
+            tr("For 15 minutes or 20 questions, send unresolved messages, shared history and project context to this model. It may read names, workload, tasks and decisions. Charges may apply. Replies are shared in this project. Review any action separately. /local revokes.",
+            "最多 15 分钟、20 轮。向该模型发送当前及后续未识别原话、项目共享历史和上下文，可查姓名、负载、工单、待决事项。可能产生费用，答复在本项目共享。每项操作另行核对。输入 /local 撤销。"),
+            self.composer.consent.request.as_ref().map(|r|text(&r["text"])).unwrap_or_default())
+    }
+
+    pub(super) fn approve_dialogue(&mut self, approval: &str) -> Result<String> {
+        if approval != self.dialogue_consent() || !self.capability("secretary.dialogue.v1") {
+            return Err("stale_dialogue_permission".into());
+        }
+        let pending = self
+            .composer
+            .consent
+            .request
+            .take()
+            .ok_or("missing_dialogue_request")?;
+        if pending["expected_instance"] != self.data["board"]["instance"]
+            || pending["expected_policy_version"] != self.room.status["version"]
+            || pending["project"] != self.project
+            || !pending["text"].is_string()
+        {
+            return Err("stale_dialogue_permission".into());
+        }
+        self.clear_dialogue();
+        self.composer.consent.project = Some((Instant::now(), self.scope(), 20));
+        Ok(text(&pending["text"]).to_owned())
+    }
+
+    pub(super) fn dialogue_permitted(&self) -> bool {
+        self.capability("secretary.dialogue.v1")
+            && self
+                .composer
+                .consent
+                .project
+                .as_ref()
+                .is_some_and(|(start, scope, left)| {
+                    *left > 0
+                        && start.elapsed() < Duration::from_secs(900)
+                        && *scope == self.scope()
+                })
+    }
+
+    pub(super) fn remember_suggestions(&mut self, reply: &Value) {
+        self.composer
+            .consent
+            .in_flight
+            .retain(|v| v["request_id"] != reply["request_id"]);
+        let choices = items(&reply["suggestions"])
+            .iter()
+            .filter_map(|v| v.as_str().map(str::to_owned))
+            .take(4)
+            .collect::<Vec<_>>();
+        self.composer.consent.suggestions = (!choices.is_empty()
+            && reply["status"] == "done"
+            && reply["instance"] == self.data["board"]["instance"]
+            && reply["authority_version"] == self.room.status["version"])
+            .then(|| (self.scope(), choices));
+    }
+
+    pub(super) fn reserve_dialogue(&mut self, request: &Value) -> Result<()> {
+        if !self.dialogue_permitted() {
+            return Err("project_dialogue_expired".into());
+        }
+        let consent = &mut self.composer.consent;
+        if let Some((_, _, left)) = &mut consent.project {
+            *left -= 1;
+        }
+        consent.in_flight.push(request.clone());
+        Ok(())
+    }
+
+    pub(super) async fn dialogue_turn(
+        &mut self,
+        client: &AdminClient,
+        raw: String,
+        terminal: &mut ConsoleTerminal,
+    ) -> Result<()> {
+        if !self.dialogue_permitted() {
+            return Err("project_dialogue_expired".into());
+        }
+        // A preview can overwrite the generic retry key. Recover a paid turn by
+        // its own key before allowing another submission of this same text.
+        if let Some(key) = self
+            .composer
+            .consent
+            .in_flight
+            .iter()
+            .find(|v| v["text"] == raw && v["expected_instance"] == self.data["board"]["instance"])
+            .cloned()
+        {
+            let receipt = client
+                .conversation(
+                    json!({"action":"recover_dialogue","request_id":key["request_id"],
+                "project":key["project"],"expected_instance":key["expected_instance"]}),
+                )
+                .await?;
+            if matches!(text(&receipt["status"]), "done" | "interrupted")
+                && receipt["request_id"] == key["request_id"]
+            {
+                if receipt["instance"] != key["expected_instance"] {
+                    return Err("stale_dialogue_receipt".into());
+                }
+                self.remember_suggestions(&receipt);
+                self.room.forget_request(&key["request_id"]);
+                if receipt["status"] == "interrupted"
+                    && receipt["reason"] == "dialogue_not_reserved"
+                {
+                    // Keep the draft editable. A fresh Enter is required to
+                    // start another turn under the current scope and budget.
+                    self.dialog=Some(Dialog::Notice(tr(
+                        "The request never arrived. Its old key is closed. Review your draft and press Enter to resend.",
+                        "请求尚未送达，旧请求号已关闭。请核对保留的原稿，按回车重新发送。").into()));
+                    return Ok(());
+                }
+                self.composer.draft.sent(Action::Write, &raw);
+                return self.load_room(client, self.project.clone(), false).await;
+            }
+            return Err(tr(
+                "Pending receipt. No repeat charge.",
+                "正在核对回执，未再次发送。",
+            )
+            .into());
+        }
+        self.talk_action(client, Action::ModelChat, raw, terminal, true)
+            .await
+    }
+
+    pub(super) fn dialogue_control(&mut self, raw: &str) -> Option<Routed> {
+        let key = raw.trim().trim_end_matches(['。', '？', '?', '.']);
+        let index = match key {
+            "只办第一件" | "只办第一个" | "only the first" => Some(0),
+            "只办第二件" | "只办第二个" | "only the second" => Some(1),
+            "只办第三件" | "只办第三个" | "only the third" => Some(2),
+            "只办第四件" | "只办第四个" | "only the fourth" => Some(3),
+            _ => None,
+        };
+        if let Some(i) = index {
+            let next = self
+                .composer
+                .consent
+                .suggestions
+                .as_ref()
+                .filter(|(k, _)| *k == self.scope())
+                .and_then(|(_, v)| v.get(i))
+                .cloned();
+            let Some(choice) = next else {
+                self.dialog = Some(Dialog::Notice(
+                    tr(
+                        "Which proposal do you mean? No action taken.",
+                        "指的是哪一项？还没有办理。",
+                    )
+                    .into(),
+                ));
+                return Some(None);
+            };
+            self.composer.consent.suggestions = None;
+            self.composer.draft.sent(Action::Write, raw);
+            // Copy the selected line to the editable composer only. The user
+            // can revise it before previewing through the usual local route.
+            let line = if self.proposal_route(&choice) || choice.starts_with("交办 ") {
+                choice
+            } else {
+                format!("交办 {choice}")
+            };
+            self.composer.draft.editor.insert(&line);
+            self.notice = tr(
+                "Selected draft only. Edit or press Enter to review.",
+                "只保留所选草稿。可修改，回车核对。",
+            )
+            .into();
+            return Some(None);
+        }
+        match key {
+            "先不做" | "先别办" | "先不要调人" | "not now" => {
+                self.composer.consent.suggestions = None;
+                self.room.forget_review();
+                if self.proposal_active() && key != "先不要调人" {
+                    self.composer.draft.sent(Action::Write, raw);
+                    return Some(self.start_proposal("取消草案".into()));
+                }
+                self.composer.draft.sent(Action::Write, raw);
+                self.dialog = Some(Dialog::Notice(
+                    tr(
+                        "No new action. Earlier receipts are unchanged.",
+                        "没有办理新操作，已办回执不变。",
+                    )
+                    .into(),
+                ));
+            }
+            "刚才说的是另一个项目" | "说的是另一个工程" | "another project" => {
+                self.composer.draft.sent(Action::Write, raw);
+                self.clear_dialogue();
+                self.room.forget_review();
+                self.choose_project();
+            }
+            "那给他加个测试" | "给他加个测试" | "加一个测试" => {
+                self.dialog = Some(Dialog::Notice(
+                    tr(
+                        "Add a test case or a tester?",
+                        "要加一个测试用例，还是加一名测试人员？",
+                    )
+                    .into(),
+                ));
+                self.composer.draft.sent(Action::Write, raw);
+            }
+            "只在本机" | "撤销会话授权" | "关闭会话授权" => {
+                self.composer.draft.sent(Action::Write, raw);
+                self.local_only();
+            }
+            _ => return None,
+        }
+        Some(None)
+    }
+}
+
+#[cfg(test)]
+mod dialogue_tests {
+    use super::*;
+    fn configured() -> App {
+        let mut app = App {
+            project: "demo".into(),
+            data: json!({"board":{"instance":"v"}}),
+            ..App::default()
+        };
+        app.room.status = json!({"version":5,"policy":{"secretary":{"harness":"pi","model":"example"}},
+            "capabilities":["secretary.dialogue.v1","secretary.team.v1"]});
+        app.composer.consent.request = Some(
+            json!({"text":"hello","project":"demo","expected_instance":"v","expected_policy_version":5}),
+        );
+        app
+    }
+
+    #[test]
+    fn project_grant_is_distinct_bounded_and_revoked_on_instance_or_policy_change() {
+        let mut app = configured();
+        assert!(!app.dialogue_permitted());
+        let preview = app.dialogue_consent();
+        app.room.status["version"] = json!(6);
+        assert!(app.approve_dialogue(&preview).is_err());
+        let mut app = configured();
+        app.approve_dialogue(&app.dialogue_consent()).unwrap();
+        assert!(!app.session_permission());
+        for n in 0..20 {
+            app.reserve_dialogue(&json!({"request_id":n})).unwrap();
+        }
+        assert!(app.reserve_dialogue(&json!({})).is_err());
+        let mut app = configured();
+        app.approve_dialogue(&app.dialogue_consent()).unwrap();
+        assert!(app.dialogue_permitted());
+        app.composer.consent.project.as_mut().unwrap().0 -= Duration::from_secs(902);
+        assert!(!app.dialogue_permitted());
+        let mut app = configured();
+        app.approve_dialogue(&app.dialogue_consent()).unwrap();
+        app.scope_changed("demo", "v2");
+        assert!(!app.dialogue_permitted());
+        assert!(app.composer.consent.project.is_none());
+    }
+
+    #[test]
+    fn selecting_an_alternative_only_populates_the_local_editor() {
+        let mut app = configured();
+        let reply = json!({"status":"done","authority_version":5,"instance":"v","suggestions":["增加两个人","交办 面板回归"]});
+        app.remember_suggestions(&reply);
+        assert!(matches!(app.dialogue_control("只办第二件"), Some(None)));
+        assert_eq!(app.composer.draft.editor.text, "交办 面板回归");
+        assert!(app.composer.consent.suggestions.is_none());
+        app.remember_suggestions(&reply);
+        app.dialogue_control("刚才说的是另一个项目");
+        assert!(matches!(app.dialog, Some(Dialog::Pick(..))));
+        assert!(app.composer.consent.suggestions.is_none());
+        app.remember_suggestions(&reply);
+        app.local_only();
+        assert!(app.composer.consent.suggestions.is_none());
     }
 }
