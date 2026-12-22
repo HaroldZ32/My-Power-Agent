@@ -256,7 +256,7 @@ pub(in crate::store::work) fn active(db: &Connection, run: &str) -> Result<Optio
     let data=db.query_row(
         "SELECT a.body,t.body FROM direct_turns t JOIN direct_permissions a USING(identity,version)
          JOIN direct_parties p USING(identity,seq)
-         WHERE t.id=? AND t.status='running' AND a.deadline>? AND p.recipient=1 AND p.read_ms IS NULL",
+         WHERE t.id=? AND t.status='running' AND t.body->>'finished' IS NULL AND a.deadline>? AND p.recipient=1 AND p.read_ms IS NULL",
         params![run,now_ms()],|r|Ok((stored_json(r.get(0)?)?,stored_json(r.get(1)?)?))).optional()?;
     let Some((scope, mut turn)) = data else {
         return Ok(None);
@@ -270,12 +270,59 @@ pub(in crate::store::work) fn active(db: &Connection, run: &str) -> Result<Optio
     Ok(Some(turn))
 }
 
-pub(in crate::store::work) fn interrupt(db: &Connection) -> Result<()> {
+// The running row reserves the owner independently of the message receipt.
+// Only the scheduler observes host process groups, never a tool caller.
+pub(in crate::store::work) fn started(
+    db: &Connection,
+    run: &str,
+    group: u32,
+) -> Result<ControlOutcome> {
+    if group <= 1
+        || group > i32::MAX as u32
+        || db.execute(
+            "UPDATE direct_turns SET body=json_set(body,'$.pgid',?)
+         WHERE id=? AND status='running' AND body->>'pgid' IS NULL AND body->>'finished' IS NULL",
+            params![group, run],
+        )? != 1
+    {
+        return conflict("stale_dialogue");
+    }
+    Ok(ControlOutcome::plain(json!({})))
+}
+
+pub(in crate::store::work) fn stopped(db: &Connection, run: &str) -> Result<ControlOutcome> {
+    if db.execute(
+        "UPDATE direct_turns SET status=body->>'finished'
+         WHERE id=? AND status='running' AND body->>'finished' IS NOT NULL",
+        [run],
+    )? != 1
+    {
+        return conflict("stale_dialogue");
+    }
+    Ok(ControlOutcome::plain(json!({})))
+}
+
+pub(in crate::store::work) fn interrupt(db: &Connection) -> Result<Option<Value>> {
+    // Never replay a paid turn. Keep a staged outcome even if the daemon
+    // stopped before recording host exit. At most one turn can be running.
     db.execute(
-        "UPDATE direct_turns SET status='interrupted' WHERE status='running'",
+        "UPDATE direct_turns SET body=json_set(body,'$.finished',COALESCE(body->>'finished','interrupted')),
+         status=CASE WHEN body->>'pgid' IS NULL THEN COALESCE(body->>'finished','interrupted')
+                     ELSE 'running' END WHERE status='running'",
         [],
     )?;
-    Ok(())
+    Ok(db
+        .query_row(
+            "SELECT id, body->>'owner', body->>'pgid' FROM direct_turns WHERE status='running'",
+            [],
+            |row| {
+                Ok(
+                    json!({"run":row.get::<_,String>(0)?,"owner":row.get::<_,String>(1)?,
+                         "dialogue_group":row.get::<_,i32>(2)?}),
+                )
+            },
+        )
+        .optional()?)
 }
 
 impl Store {
@@ -310,7 +357,8 @@ impl Store {
             }
         }
         if tx.execute(
-            "UPDATE direct_turns SET status=? WHERE id=? AND status='running'",
+            "UPDATE direct_turns SET body=json_set(body,'$.finished',?)
+             WHERE id=? AND status='running' AND body->>'finished' IS NULL",
             params![status, run],
         )? != 1
         {

@@ -162,7 +162,14 @@ impl ControlPlaneHandle {
         match self.work(W::Recover).await {
             Ok(items) => {
                 for item in items.as_array().into_iter().flatten() {
-                    if item["cleanup"] == true {
+                    if let Some(group) = item["dialogue_group"].as_i64() {
+                        let cp = self.clone();
+                        let shutdown = stop.clone();
+                        let item = item.clone();
+                        jobs.spawn(async move {
+                            cp.recover_dialogue(&item, group as i32, shutdown).await;
+                        });
+                    } else if item["cleanup"] == true {
                         if let Err(err) = self.cleanup_snapshot_run(item).await {
                             eprintln!("workspace retained: {err}");
                         }
