@@ -1535,3 +1535,6 @@ mod continuation;
 
 #[path = "work_queue/briefing.rs"]
 mod briefing;
+
+#[path = "work_queue/coordination.rs"]
+mod coordination;

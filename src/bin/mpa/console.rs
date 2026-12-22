@@ -5,6 +5,7 @@ mod appearance;
 mod briefing;
 mod composer;
 mod conversation;
+mod coordination;
 mod direct;
 mod grants;
 mod intake;
@@ -48,6 +49,8 @@ enum Tab {
 
 #[derive(Clone, Copy, PartialEq)]
 enum Op {
+    Coordination,
+    Coordinate,
     Briefing,
     BriefingApply,
     ScopeMenu,
@@ -106,6 +109,8 @@ impl Op {
             Self::ScopeMenu => tr("Review write requests", "核对写入申请"),
             Self::Scope(_, true) => tr("Approve write scope", "批准写入范围"),
             Self::Scope(_, false) => tr("Decline write scope", "拒绝写入范围"),
+            Self::Coordination => tr("Cross-project scheduling", "跨项目协调"),
+            Self::Coordinate => tr("Review scheduling", "请总经理核对排期"),
             Self::BriefingApply => tr("Confirm briefing action", "确认简报操作"),
             Self::Briefing => tr("Briefing", "上线简报"),
             Self::Direct(_) => tr("Private messages", "私信"),
@@ -266,6 +271,7 @@ impl Row {
 struct App {
     appearance: appearance::Appearance,
     briefing: briefing::Panel,
+    coordination: coordination::Panel,
     nav: navigation::Navigation,
     people: people::Panel,
     work: work::Panel,
@@ -494,7 +500,8 @@ impl App {
                 self.reset();
             }
             Op::Help => self.scroll = 0,
-            Op::Briefing
+            Op::Coordination
+            | Op::Briefing
             | Op::Direct(_)
             | Op::Work
             | Op::People
@@ -777,6 +784,11 @@ impl App {
         value: String,
         terminal: &mut ConsoleTerminal,
     ) -> Result<()> {
+        if matches!(op, Op::Coordination | Op::Coordinate) {
+            return self
+                .coordination_action(&options()?.connect_client().await?, op, &value)
+                .await;
+        }
         if matches!(op, Op::Briefing | Op::BriefingApply) {
             return self
                 .briefing_action(&options()?.connect_client().await?, op, &value)
@@ -1145,6 +1157,7 @@ async fn session(app: &mut App, listener: &mut briefing::Listener) -> io::Result
                     || matches!(
                         op,
                         Op::Staffing
+                            | Op::Coordinate
                             | Op::Intake
                             | Op::Ask
                             | Op::Promote

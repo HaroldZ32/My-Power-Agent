@@ -1,6 +1,7 @@
 //! Human inbox and proposal ledger. Model output never enters the user command
 //! path directly. Check the appointment and the order version again at commit.
 use super::*;
+pub(super) mod coordination;
 
 pub(super) fn initialize(db: &Connection) -> rusqlite::Result<()> {
     db.execute_batch("CREATE TABLE IF NOT EXISTS work_skills(agent TEXT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
@@ -323,6 +324,11 @@ impl Store {
             }
         }
         let m = appointment(&tx)?;
+        if action.starts_with("coordination.") {
+            let result = coordination::handle(&tx, &m, req, generated.as_ref(), self.capacity)?;
+            tx.commit()?;
+            return Ok(result);
+        }
         if action == "projects" {
             let mut projects = vec![];
             let filter = req.get("agent").map(|_| field(req, "agent")).transpose()?;
@@ -384,6 +390,12 @@ impl Store {
                     "invalid_expiry",
                 )?;
                 policy = json!({"level":level,"projects":projects,"expires_ms":until,"watch":flag(req,"watch")?});
+                if flag(req, "contact")? {
+                    if level == 0 {
+                        return invalid("contact_requires_adviser");
+                    }
+                    policy["contact"] = json!(true);
+                }
                 if flag(req, "meeting_technical")? {
                     if level < 1 {
                         return invalid("meeting_authority_requires_adviser");
@@ -490,6 +502,12 @@ impl Store {
                 }
                 let manager = action != "ask";
                 let author = if manager {
+                    if req
+                        .get("expected_epoch")
+                        .is_some_and(|epoch| *epoch != m["epoch"])
+                    {
+                        return conflict("appointment_changed");
+                    }
                     check_scope(&tx, &m["policy"], &p)?;
                     m["agent"]
                         .as_str()
