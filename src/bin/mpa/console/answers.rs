@@ -291,6 +291,16 @@ impl App {
         .trim()
         .trim_end_matches(['？', '?', '。', '.', '呢', '吗', '吧']);
         let focused = self.nav.focus.is_object();
+        if !focused && !self.project.is_empty() && self.capability("secretary.team.v1") {
+            let last = &self.data["local_answer"];
+            let follow = last["project"] == self.project
+                && last["instance"] == self.data["board"]["instance"]
+                && text(&last["topic"]).starts_with("team_");
+            if let Some(topic) = team_question(prompt, follow) {
+                let q = json!({"action":"work.answer","topic":topic,"project":self.project,"instance":self.data["board"]["instance"]});
+                return Some((Op::WorkQuestion, q.to_string()));
+            }
+        }
         let (topic, global) = match prompt {
             "所有项目进展"
             | "各个项目进展怎么样"
@@ -441,7 +451,134 @@ impl App {
     }
 }
 
+fn team_question(prompt: &str, follow: bool) -> Option<&'static str> {
+    let topic = match prompt {
+        "分别是谁" | "都有谁" | "哪几位" | "他们是谁" | "who are they" | "names" if follow => {
+            "team_names"
+        }
+        "不算带队的"
+        | "去掉负责人"
+        | "不包括负责人"
+        | "不算负责人"
+        | "只看成员"
+        | "excluding the leader"
+        | "without the lead"
+            if follow =>
+        {
+            "team_members"
+        }
+        "先别动他们" | "先别调整" | "先不动" | "leave them alone" if follow => {
+            "team_unchanged"
+        }
+        "谁有空" | "谁现在有空" | "大家忙不忙" | "who is free" | "who is available" => {
+            "team_load"
+        }
+        "项目里都有谁"
+        | "团队名单"
+        | "谁在这个项目里"
+        | "谁在这个工程里"
+        | "团队都有谁"
+        | "who is on the team"
+        | "team roster" => "team_names",
+        "how big is the team"
+        | "how many people are on this project"
+        | "how many people are on the team"
+        | "team size" => "team_count",
+        _ => {
+            // Accept independent variations in the subject, measure and question.
+            // An appended action or a different project must not be consumed.
+            let tail = [
+                "咱们",
+                "咱",
+                "我们",
+                "当前",
+                "这个",
+                "本",
+                "这支",
+                "这个项目的",
+                "这边的",
+            ]
+            .into_iter()
+            .find_map(|p| prompt.strip_prefix(p))
+            .unwrap_or(prompt);
+            let tail = ["项目", "工程", "团队", "组", "队伍"]
+                .into_iter()
+                .find_map(|p| tail.strip_prefix(p))?;
+            let tail = tail.trim_start_matches(['里', '中', '内', '的']);
+            let tail = tail.strip_prefix("现在").unwrap_or(tail);
+            let tail = ["一共", "总共", "总计", "共有", "有"]
+                .into_iter()
+                .find_map(|p| tail.strip_prefix(p))
+                .unwrap_or(tail);
+            match tail.strip_prefix('有').unwrap_or(tail) {
+                "多少人" | "几个人" | "几人" | "几位" | "几号人" | "多少位" | "多少个人"
+                | "人数" | "几名成员" => "team_count",
+                "谁" | "哪些人" | "哪几位" | "都有谁" => "team_names",
+                _ => return None,
+            }
+        }
+    };
+    Some(topic)
+}
+
+fn team_summary(answer: &Value) -> String {
+    if answer["topic"] == "team_unchanged" {
+        return tr("No changes made to the team.", "好的，团队未变更。").into();
+    }
+    let n = &answer["total"];
+    let leaders = &answer["leaders"];
+    let count = if answer["topic"] == "team_members" {
+        format!(
+            "{n} {}",
+            tr("people, excluding the leader", "人，不含负责人")
+        )
+    } else {
+        format!(
+            "{n} {} {leaders} {}",
+            tr("people, including", "人，含"),
+            tr("leader(s)", "位负责人")
+        )
+    };
+    let when = conversation::time_label(answer["observed_ms"].as_i64().unwrap_or_default());
+    let mut lines = vec![format!("{count} · {when}")];
+    let people = items(&answer["people"]);
+    if !people.is_empty() {
+        lines.push(
+            people
+                .iter()
+                .take(12)
+                .map(|p| {
+                    let role = if p["role"] == "leader" {
+                        tr("Leader", "负责人")
+                    } else {
+                        tr("Member", "成员")
+                    };
+                    let work = if p["work"].is_number() {
+                        format!(" · {} {}", tr("open", "未结"), p["work"])
+                    } else {
+                        String::new()
+                    };
+                    format!(
+                        "{} #{} ({role}{work})",
+                        text(&p["display_name"]),
+                        text(&p["agent_id"])
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("  "),
+        );
+    }
+    if people.len() > 12 {
+        lines.push(tr("First 12 shown", "仅显示前 12 人").into());
+    }
+    lines.push(tr("Ctrl+O Open team", "Ctrl+O 打开团队").into());
+    lines.join("\n")
+}
+
 pub(super) fn summary(answer: &Value) -> String {
+    if text(&answer["topic"]).starts_with("team_") {
+        return team_summary(answer);
+    }
     let mut lines = vec![];
     for row in items(&answer["lines"]).iter().take(5) {
         let title = if row["group_id"] == "ungrouped" {

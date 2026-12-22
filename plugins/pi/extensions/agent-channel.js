@@ -193,6 +193,7 @@ const FILE_READ_TOOLS = new Set([
 const CHANNEL_MCP_TOOLS = new Set([
   "whoami",
   "secretary_context",
+  "secretary_team",
   "secretary_step",
   "send",
   "receive",
