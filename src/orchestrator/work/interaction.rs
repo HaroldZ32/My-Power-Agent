@@ -67,40 +67,4 @@ impl ControlPlaneHandle {
             .await
             .map_err(|e| e.code().to_string())
     }
-
-    pub(super) async fn selected_result(
-        &self,
-        job: &Value,
-        host: &mut Option<Arc<dyn HarnessHost>>,
-        unconfirmed: &mut bool,
-        prior: Result<Value, String>,
-    ) -> Result<Value, String> {
-        let run = job["run"].as_str().ok_or("invalid_run")?;
-        let mut choice = self
-            .work(W::InteractionDecision { run: run.into() })
-            .await
-            .map_err(|e| e.code().to_string())?;
-        if choice.is_null() {
-            return prior;
-        }
-        let result = choice["result"].take();
-        if choice["confirmed"] == true && !job["snapshot"].is_object() {
-            if !stop_owned_writer(host).await {
-                *unconfirmed = true;
-                return Err("run_shutdown_not_confirmed".into());
-            }
-            if job["leader"] == false && result["commit"].is_string() {
-                let base = &choice["workspace_commit"];
-                scope::delivered(
-                    job,
-                    Path::new(job["hub"].as_str().ok_or("missing_hub")?),
-                    base.as_str().ok_or("missing_work_baseline")?,
-                    result["commit"].as_str().unwrap(),
-                    &ManagedPaths::agent_branch_name(job["owner"].as_str().ok_or("invalid_owner")?),
-                )
-                .await?;
-            }
-        }
-        Ok(result)
-    }
 }
