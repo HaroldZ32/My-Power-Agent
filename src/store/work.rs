@@ -9,6 +9,7 @@ pub(super) mod direct;
 mod environment;
 pub(in crate::store) mod grants;
 pub(super) mod groups;
+pub(super) mod interaction;
 mod meetings;
 mod models;
 mod workspace;
@@ -140,6 +141,15 @@ pub enum WorkCommand {
     User {
         project: String,
         request: Value,
+    },
+    Interact {
+        run: String,
+        actor: String,
+        request: Value,
+        observed: Value,
+    },
+    InteractionDecision {
+        run: String,
     },
     InspectCandidate {
         run: String,
@@ -1434,12 +1444,17 @@ impl Store {
             }
         }
         if action == "list" {
-            let view = if actor == "0" {
+            let mut view = if actor == "0" {
                 b.user_view(&tx, &p)?
             } else {
                 b.view(&p, actor)
             };
+            interaction::progress(&tx, &mut view)?;
             return Ok(ControlOutcome::plain(view));
+        }
+        if action == "run.receipt" && actor == "0" {
+            return interaction::lookup(&tx, project, actor, field(req, "ticket")?)
+                .map(ControlOutcome::plain);
         }
         if action == "history" && actor == "0" {
             return Ok(ControlOutcome::plain(history(
@@ -1821,6 +1836,8 @@ impl Store {
                 composition::reviews(&b, o)
             };
         }
+        result["appointment"] = json!(b.appointments.get(&o.owner));
+        result["receipts"] = interaction::history(&tx, &p.name, &o.id, &o.owner)?;
         environment::claim(&tx, &p, &result)?;
         result.as_object_mut().unwrap().remove("reviews");
         log(
@@ -1943,6 +1960,7 @@ impl Store {
             "UPDATE work_runs SET ended_ms=? WHERE id=?",
             params![now_ms(), run],
         )?;
+        interaction::finalize(&tx, run, &res, &b.orders[i])?;
         let mut audit = reply.clone();
         if let Some(fields) = audit.as_object_mut() {
             fields.remove("handoff");
@@ -2131,6 +2149,15 @@ impl Store {
                 device,
             } => self.director(&request, generated, device.as_deref()),
             WorkCommand::User { project, request } => self.work_request(&project, "0", &request),
+            WorkCommand::Interact {
+                run,
+                actor,
+                request,
+                observed,
+            } => interaction::handle(&mut self.db, &run, &actor, &request, &observed),
+            WorkCommand::InteractionDecision { run } => {
+                interaction::decision(&self.db, &run).map(ControlOutcome::plain)
+            }
             WorkCommand::InspectCandidate {
                 run,
                 actor,

@@ -80,6 +80,7 @@ fn upgrade_backup_preserves_only_counts_known_to_the_source_mailbox() {
             (41, "direct_receipts"),
             (42, "direct_permissions"),
             (42, "direct_turns"),
+            (43, "work_interactions"),
             (38, "work_group_receipts"),
         ] {
             assert!(expected.contains_key(name));

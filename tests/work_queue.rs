@@ -1321,5 +1321,7 @@ fn git_verification_cannot_be_independent_of_its_transitive_author() {
     assert_eq!(board["orders"][3]["state"], "SUBMITTED");
 }
 
+#[path = "work_queue/interactive.rs"]
+mod interactive;
 #[path = "work_queue/scope.rs"]
 mod scope;

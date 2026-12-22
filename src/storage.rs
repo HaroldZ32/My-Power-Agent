@@ -299,6 +299,7 @@ impl Report {
             ("direct_receipts","direct_receipts","SELECT count(*) FROM direct_receipts"),
             ("direct_permissions","direct_permissions","SELECT count(*) FROM direct_permissions"),
             ("direct_turns","direct_turns","SELECT count(*) FROM direct_turns"),
+            ("work_interactions","work_interactions","SELECT count(*) FROM work_interactions"),
             ("work_group_receipts","work_group_receipts","SELECT count(*) FROM work_group_receipts"),
             ("resident_sub_preferences","resident_sub_preferences","SELECT count(*) FROM resident_sub_preferences"),
             ("staffing_decisions","staffing_decisions","SELECT count(*) FROM staffing_decisions"),

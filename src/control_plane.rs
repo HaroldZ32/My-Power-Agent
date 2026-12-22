@@ -298,6 +298,7 @@ pub struct ControlPlaneHandle {
     // the background management services stopped by a maintenance pause.
     pub(crate) meeting_services: crate::secretary::Services,
     pub(crate) manager_lock: Arc<Mutex<()>>,
+    pub(crate) submission_lock: Arc<tokio::sync::Mutex<()>>,
     pub(crate) run_tokens: Arc<tokio::sync::RwLock<BTreeMap<TokenDigest, Value>>>,
     pub(crate) lifecycle_lock: Arc<Mutex<()>>,
     pub(crate) exec_admission: Arc<tokio::sync::RwLock<()>>,
@@ -327,6 +328,7 @@ impl ControlPlaneHandle {
             services: Default::default(),
             meeting_services: Default::default(),
             manager_lock: Default::default(),
+            submission_lock: Default::default(),
             run_tokens: Default::default(),
             lifecycle_lock: Arc::new(Mutex::new(())),
             exec_admission: Default::default(),

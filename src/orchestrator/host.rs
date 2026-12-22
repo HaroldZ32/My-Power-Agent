@@ -631,6 +631,7 @@ pub fn evaluate_tool_approval(
             | "project_kb_search"
             | "project_kb_get"
             | "project_kb_history"
+            | "project_work"
             | "project_candidate"
             | "project_snapshot"
             | "project_info"

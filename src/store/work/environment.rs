@@ -28,7 +28,7 @@ pub(super) fn claim(db: &Connection, p: &ProjectRecord, job: &Value) -> Result<(
     ).collect();
     let seat = &job["seat"];
     let mut claim = json!({
-        "instance":knowledge::uid(db,&p.name)?,"order_version":job["order"]["version"],
+        "instance":knowledge::uid(db,&p.name)?,"appointment":job["appointment"],"order_version":job["order"]["version"],
         "acceptance":job["order"]["acceptance"],"dependencies":deps,
         "baseline":snapshot["baseline"],"input":snapshot["input"],"revision":snapshot["revision"],
         "mpa_version":env!("CARGO_PKG_VERSION"),"writer":database::MAILBOX_WRITER,

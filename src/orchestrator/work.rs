@@ -1,6 +1,7 @@
 //! A short-lived captain per claimed work order. These hosts never enter
 //! the resident watchdog registry, so an expected stop cannot respawn one.
 mod candidate;
+mod interaction;
 mod meeting;
 mod scope;
 use super::environment::RunUpdate;
@@ -229,6 +230,9 @@ impl ControlPlaneHandle {
             let result = self.launch_work(&job, &mut host, &mut verification, &mut scratch);
             tokio::pin!(result);
             let timer = tokio::time::sleep(Duration::from_secs(3600));
+            // Give the tool transport time to deliver the receipt. Once the
+            // request is durable, the writer cannot keep the seat indefinitely.
+            let mut accepted = false;
             tokio::pin!(timer);
             loop {
                 if *stop.borrow() {
@@ -239,6 +243,11 @@ impl ControlPlaneHandle {
                     _=&mut timer=>break Err("run timed out".into()),
                     _=stop.changed()=>break Err("daemon stopping".into()),
                     ev=events.recv()=>{
+                        if !accepted && ev.as_ref().map_or(true,|e|e.kind=="work_changed" && job["project"]==e.project_name) &&
+                           self.work(W::InteractionDecision{run:run.clone()}).await.is_ok_and(|v|v["confirmed"]==true) {
+                            accepted=true;
+                            timer.as_mut().reset(tokio::time::Instant::now()+Duration::from_secs(3));
+                        }
                         if (ev.is_err() || ev.is_ok_and(|e|e.kind=="project_status" || e.kind=="project_deleted"))
                             && self.work(W::Active{run:run.clone()}).await.ok()!=Some(json!(true)){break Err("run cancelled".into());}
                     }
@@ -246,6 +255,7 @@ impl ControlPlaneHandle {
             }
         };
         self.run_tokens.write().await.retain(|_, v| v["run"] != run);
+        result = self.selected_result(&job, &mut host, result).await;
         if let Some(tree) = verification {
             let stopped = match host.take() {
                 Some(h) => stop_writer(&h).await,
@@ -577,9 +587,12 @@ impl ControlPlaneHandle {
                 } else {
                     ""
                 };
-                format!("{SNAPSHOT_INSTRUCTIONS}\n{role}\n{delegation}")
+                format!(
+                    "{SNAPSHOT_INSTRUCTIONS}\n{role}\n{delegation}\n{}",
+                    interaction::INSTRUCTIONS
+                )
             } else {
-                format!("{RUN_INSTRUCTIONS}\n{role}")
+                format!("{RUN_INSTRUCTIONS}\n{role}\n{}", interaction::INSTRUCTIONS)
             },
             initial_prompt: context.to_string(),
             working_dir: workspace.clone(),
@@ -652,6 +665,13 @@ impl ControlPlaneHandle {
         if job["owner"] != agent {
             return None;
         }
+        let _publishing = if r["op"] == "mpa_git_sync"
+            || (r["op"] == "project_work" && r["action"] == "confirm")
+        {
+            Some(self.submission_lock.lock().await)
+        } else {
+            None
+        };
         let mailbox = |op: &str, request: Value| W::DirectRun {
             actor: agent.into(),
             run: job["run"].as_str().unwrap_or_default().into(),
@@ -693,6 +713,18 @@ impl ControlPlaneHandle {
                     Err(e) => json!({"ok":false,"error":e.code()}),
                 }
             }
+            Some("project_work") => {
+                let mut request = r.clone();
+                for field in ["op", "token", "agent_id"] {
+                    request.as_object_mut()?.remove(field);
+                }
+                if request["action"] == "writable" {
+                    return Some(json!({"ok":false,"error":"invalid_work_tool_action"}));
+                }
+                self.interact(job, &request)
+                    .await
+                    .unwrap_or_else(|e| json!({"ok":false,"error":e}))
+            }
             Some("project_candidate") => match self.inspect_candidate(job, r).await {
                 Ok(v) => v,
                 Err(e) => json!({"ok":false,"error":e}),
@@ -716,6 +748,9 @@ impl ControlPlaneHandle {
                         matches!(k.as_str(), "agent_id" | "token" | "op" | "action" | "paths")
                     }) =>
             {
+                if let Err(e) = self.interact(job, &json!({"action":"writable"})).await {
+                    return Some(json!({"ok":false,"error":e}));
+                }
                 // Keep the Run alive until this bounded local transfer completes.
                 let run = job["run"].as_str()?.to_owned();
                 if self.work(W::Active { run }).await.ok() != Some(json!(true)) {
@@ -755,11 +790,14 @@ impl ControlPlaneHandle {
             }
             Some("project_peers") => json!({"seats":job["board"]["seats"]}),
             Some("project_plan") if r["action"] == "work" && r["request"]["action"] == "list" => {
-                job["board"].clone()
+                self.interact(job, &json!({"action":"read"}))
+                    .await
+                    .unwrap_or_else(|e| json!({"ok":false,"error":e}))
             }
-            Some("project_plan") if matches!(r["action"].as_str(), Some("read" | "queue")) => {
-                job["board"].clone()
-            }
+            Some("project_plan") if matches!(r["action"].as_str(), Some("read" | "queue")) => self
+                .interact(job, &json!({"action":"read"}))
+                .await
+                .unwrap_or_else(|e| json!({"ok":false,"error":e})),
             _ => return Some(json!({"ok":false,"error":"run_operation_denied"})),
         };
         if payload.is_object()

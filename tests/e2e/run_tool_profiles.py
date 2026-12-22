@@ -122,6 +122,8 @@ def exercise(home, kind, required="project_candidate", script=None):
                            ("SUBMITTED", "FAILED", "WAITING"))
         assert not api.error, api.error
         assert board["orders"][0]["state"] == "SUBMITTED", board["orders"][0]["note"]
+        if required == "project_work":
+            assert api.sealed and board["orders"][0]["result"] == "interactive-only"
         assert api.checked >= 3, api.checked
         print(kind, "authenticated whoami,", required, "permitted and denied", flush=True)
 

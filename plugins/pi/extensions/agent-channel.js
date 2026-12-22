@@ -228,6 +228,7 @@ const CHANNEL_MCP_TOOLS = new Set([
   "project_kb_search",
   "project_kb_get",
   "project_kb_history",
+  "project_work",
   "project_candidate",
   "project_snapshot",
   "project_info",

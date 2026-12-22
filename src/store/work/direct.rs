@@ -41,6 +41,12 @@ impl Store {
         if !valid {
             return conflict("stale_run");
         }
+        if op == "direct"
+            && matches!(request["action"].as_str(), Some("send" | "ack"))
+            && interaction::decision(&tx, run)?["confirmed"] == true
+        {
+            return conflict("run_submission_locked");
+        }
         let result = match op {
             "contacts" => ControlOutcome::plain(address::directory(&tx, actor, request)?),
             "direct" => exchange(&tx, &me, self.capacity, request)?,
