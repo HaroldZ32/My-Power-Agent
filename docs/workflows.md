@@ -194,6 +194,9 @@ mpa_project apply --name demo --operation-id "$op" --status
 | `retry`、`cancel`、`reassign` | 失败后确认工作区才重试。取消不解锁下游。改派未结子单用 `id` 和 `owner`，由用户或项目负责人指定在任的非负责人。旧单缺少可靠身份时可在核对后指定同号成员。需先等在途 Run 结束。改派会把子单转为 `READY`，已有执行授权可能立即生效 |
 | `automatic`、`priority` | `on:false` 停止新领取。项目 `priority` 从 0 到 100，值大优先，同级按最近领取记录轮转 |
 | `join`、`leader`、`leave` | `agent` 为正整数字符串。加入或更新任职需 `harness`，可带 `model`。交接前先停止新领取并等活动 Run 结束，卸任后才能离开 |
+| `leader.preview` | 传 `agent` 和 `expected_instance`，只读列出拟任者待移交的子单和候选人。确认后可在同版 `leader` 请求中附 `expected_instance` 和 `transfers:[{"id":"WO-…","owner":"…"}]`，任一目标不合法则全部回滚 |
+
+未指定接手人时，子单显示 `assignment_required`。新 Leader 收到主单后可改派，0 号也可以直接指定。团队没有其他成员时由 0 号先补员。升任前本人已提交的子单由 0 号审核，禁止自己验收。
 
 例如，用户验收已提交的目标工单时，用实际 ID 和最新版本替换示例值。
 
