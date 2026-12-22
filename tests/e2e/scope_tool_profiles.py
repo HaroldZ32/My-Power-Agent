@@ -9,7 +9,19 @@ import tempfile
 from run_tool_profiles import RunTools, Lab, MODELS, REPO, endpoint, login
 
 
-def seats(lab, stack, kind):
+def git_project(lab):
+    lab.env.update(GIT_AUTHOR_NAME="Fixture", GIT_COMMITTER_NAME="Fixture",
+                   GIT_AUTHOR_EMAIL="test@example.invalid", GIT_COMMITTER_EMAIL="test@example.invalid")
+    source = lab.home / "input-a"
+    (source / "src").mkdir(parents=True)
+    (source / "src/data").write_text("sample\n")
+    for args in [["init", "-q", "-b", "develop"], ["add", "src/data"], ["commit", "-qm", "test input"]]:
+        subprocess.run(["git", *args], cwd=source, env=lab.env, check=True, timeout=10)
+    lab.cli("mpa_project", "--no-auto-launch", "--json", "new", "--name", "a", "--location", str(source))
+    lab.write(action="enable")
+
+
+def seats(lab, stack, kind, git):
     cli = shutil.which(kind)
     assert cli, kind
     lab.env.update(MPA_AGY_HOOK_SCRIPT=str(REPO / "plugins/agy/mpa-hook.mjs"),
@@ -27,7 +39,10 @@ def seats(lab, stack, kind):
         lab.refs[role] = lab.cli("mpa", "models", "source", "import", mode, role,
                                  str(folder))["source_ref"]
     stack.enter_context(lab.serve())
-    lab.new_project("a")
+    if git:
+        git_project(lab)
+    else:
+        lab.new_project("a")
     changes = []
     for role, api in lab.apis.items():
         lab.spawn(api.owner)
@@ -81,10 +96,10 @@ def scope(api, req, turns):
     return dict(action="submit", evidence="same order with delegated access")
 
 
-def exercise(home, kind):
+def exercise(home, kind, git=False):
     lab = Lab(home)
     with contextlib.ExitStack() as stack:
-        seats(lab, stack, kind)
+        seats(lab, stack, kind, git)
         for api in lab.apis.values():
             api.script, api.required = scope, "project_info"
         lab.write(action="create", scope="parser", outcome="inspect", acceptance="read",
@@ -94,12 +109,16 @@ def exercise(home, kind):
                            or any(o["state"] == "ACCEPTED" for o in b["orders"]))["orders"]
         assert len(orders) == 2 and orders[1]["state"] == "ACCEPTED", [(o["state"], o["note"]) for o in orders]
         assert all(api.checked >= 6 for api in lab.apis.values())
-        print(kind, "two authenticated seats, denied foreign source, read-only to approved on original order",
-              flush=True)
+        print(kind, "Git" if git else "snapshot", "two authenticated seats, denied foreign source,",
+              "read-only to approved on original order", flush=True)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("kind", choices=list(MODELS))
+    kind = parser.parse_args().kind
     with tempfile.TemporaryDirectory(prefix="scope-") as work:
-        exercise(Path(work), parser.parse_args().kind)
+        exercise(Path(work), kind)
+    if kind == "pi":
+        with tempfile.TemporaryDirectory(prefix="scope-git-") as work:
+            exercise(Path(work), kind, git=True)
