@@ -25,7 +25,9 @@ pub(super) fn delegate(b: &mut Board, row: &Value, output: &str) -> Result<Strin
     let plan = &row["plan"];
     let id = field(row, "id")?;
     let verifier = field(plan, "verifier")?;
-    let independent = inspection::independent(plan, verifier);
+    // The accepted conflict orders may have been reassigned since planning.
+    let authors = inspection::authors(plan, &row["resolutions"]);
+    let independent = inspection::independent(plan, &authors, verifier);
     if plan["require_independent"] == true && !independent {
         return conflict("independent_verification_required");
     }
@@ -41,7 +43,7 @@ pub(super) fn delegate(b: &mut Board, row: &Value, output: &str) -> Result<Strin
     b.orders[i].snapshot_base = Some(output.into());
     b.orders[i].integration_check = Some(json!({"target":plan["target"],"composition":id,
         "snapshot_id":output,"revision":plan["revision"],"verifier":verifier,
-        "independent":independent,"authors":inspection::authors(plan)}));
+        "independent":independent,"authors":authors}));
     Ok(order)
 }
 
@@ -404,4 +406,27 @@ pub(super) fn approved(db: &Connection, uid: &str, r: &Value) -> Result<Value> {
         return conflict("unapproved_version");
     }
     Ok(original)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn actual_and_previous_resolvers_cannot_independently_verify_a_composition() {
+        let mut b = Board::default();
+        for verifier in ["63", "64"] {
+            let row = json!({"id":"composition",
+                "plan":{"leader":"61", "members":[{"owner":"62"}], "resolver":"62",
+                    "verifier":verifier,"require_independent":true},
+                "resolutions":[{"owner":"63","prior_authors":["64"]}]});
+            assert_eq!(
+                inspection::authors(&row["plan"], &row["resolutions"]),
+                ["62", "63", "64"].into_iter().collect()
+            );
+            let error = delegate(&mut b, &row, "composed").unwrap_err();
+            assert_eq!(error.code(), "independent_verification_required");
+            assert!(b.orders.is_empty());
+        }
+    }
 }
