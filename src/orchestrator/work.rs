@@ -371,7 +371,7 @@ impl ControlPlaneHandle {
                     .unwrap()
                     .push(job["order"]["handover"].clone());
             }
-            let (missing, head) = tokio::task::spawn_blocking(move || {
+            let (missing, head, base) = tokio::task::spawn_blocking(move || {
                 prepare_work_workspace(&hub, &cwd, &branch)?;
                 for dep in dependencies.as_array().into_iter().flatten() {
                     if let Some(sha) = dep["commit"].as_str() {
@@ -380,7 +380,7 @@ impl ControlPlaneHandle {
                             Some(&cwd),
                         )?;
                         if !check.status.success() {
-                            return Ok::<_, String>((Some(sha.to_owned()), None));
+                            return Ok::<_, String>((Some(sha.to_owned()), None, None));
                         }
                     }
                 }
@@ -389,7 +389,12 @@ impl ControlPlaneHandle {
                 let valid = rev.status.success()
                     && matches!(head.len(), 40 | 64)
                     && head.bytes().all(|b| b.is_ascii_hexdigit());
-                Ok((None, valid.then_some(head)))
+                let base = if valid && !leader {
+                    Some(scope::trusted(&hub, &branch)?)
+                } else {
+                    valid.then(|| head.clone())
+                };
+                Ok((None, valid.then_some(head), base))
             })
             .await
             .map_err(|e| e.to_string())??;
@@ -404,9 +409,11 @@ impl ControlPlaneHandle {
                 && permission["baseline"]["commit"].is_string()
                 && permission["baseline"]["commit"].as_str() != head.as_deref()
             {
-                return Ok(json!({"action":"wait","note":"scope_baseline_changed"}));
+                return Ok(
+                    json!({"action":"wait","note":"scope_baseline_changed","_scope_stale":true}),
+                );
             }
-            (workspace, head)
+            (workspace, base)
         };
         let harness = HarnessKind::parse(job["seat"]["harness"].as_str().unwrap())?;
         let nonce = self
@@ -573,7 +580,7 @@ impl ControlPlaneHandle {
                 format!("{RUN_INSTRUCTIONS}\n{role}")
             },
             initial_prompt: context.to_string(),
-            working_dir: workspace,
+            working_dir: workspace.clone(),
             resume_from: None,
         };
         let opened = host.start_session(&spec).await;
@@ -597,7 +604,15 @@ impl ControlPlaneHandle {
                         }
                         return Ok(reply);
                     }
-                    reply.as_object_mut().unwrap().remove("_changed_paths");
+                    for key in ["_changed_paths", "_scope_head", "_scope_stale"] {
+                        reply.as_object_mut().unwrap().remove(key);
+                    }
+                    if reply["action"] == "scope.request" && !leader {
+                        if let Some(base) = workspace_commit.as_deref() {
+                            reply["_scope_head"] =
+                                json!(scope::checkpoint(job, &workspace.join(".git"), base).await?);
+                        }
+                    }
                     // The store checks a Leader's citation against the children
                     // accepted in the same transaction, never the Leader's branch.
                     if let Some(sha) = reply["commit"]

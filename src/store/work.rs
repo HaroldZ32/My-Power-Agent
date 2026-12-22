@@ -2173,6 +2173,14 @@ impl Board {
         reply: &Value,
     ) -> Result<()> {
         grants::validate_reply(db, self, run, reply)?;
+        if reply["_scope_stale"] == true && reply["action"] == "wait" {
+            let index = self.index(id)?;
+            let o = &mut self.orders[index];
+            if o.scope_request["resumed"] == run && o.scope_request["status"] == "approved" {
+                o.scope_request["status"] = json!("stale");
+                o.write_paths = decode(o.scope_request["previous"].to_string())?;
+            }
+        }
         if reply["action"] == "scope.request" {
             return scope::request(db, p, self, actor, id, run, reply);
         }

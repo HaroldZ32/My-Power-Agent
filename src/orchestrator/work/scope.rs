@@ -3,6 +3,33 @@
 use super::*;
 use crate::snapshot::{includes, writable_path};
 
+// A failed publication can leave local commits behind. The next run
+// must check those commits too, even when its own diff would be empty.
+pub(super) fn trusted(hub: &Path, branch: &str) -> Result<String, String> {
+    let name = format!("refs/heads/{branch}^{{commit}}");
+    for rev in [name.as_str(), "HEAD^{commit}"] {
+        let out = run_git(&["rev-parse", "--verify", "--quiet", rev], Some(hub))?;
+        let id = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        if out.status.success() && candidate::oid(&id) {
+            return Ok(id);
+        }
+    }
+    Err("missing_work_baseline".into())
+}
+
+pub(super) async fn checkpoint(job: &Value, repo: &Path, base: &str) -> Result<String, String> {
+    let head = String::from_utf8(
+        candidate::git(repo, &["rev-parse", "--verify", "HEAD^{commit}"], 128).await?,
+    )
+    .map_err(|_| "invalid_commit")?
+    .trim()
+    .to_owned();
+    if head != base {
+        verify(repo, base, &head, &grants(job)?).await?;
+    }
+    Ok(head)
+}
+
 fn grants(job: &Value) -> Result<Vec<String>, String> {
     let paths: Vec<String> = serde_json::from_value(
         job["order"]

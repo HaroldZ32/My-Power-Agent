@@ -58,7 +58,7 @@ pub(super) fn request(
             [run],
             |r| r.get(0),
         )?;
-        json!({"commit":sha})
+        json!({"commit":reply["_scope_head"].as_str().or(sha.as_deref()),"base":sha})
     };
     let mut requested = o.write_paths.clone();
     for path in paths {

@@ -337,7 +337,12 @@ fn scope_git_sync_checks_intermediate_commits_even_when_final_diff_is_inside_the
     p.git_assignment(r#"    if info["is_leader"]:
         children=[o for o in call("project_plan",action="queue")["orders"] if o["parent"]==job["id"]]
         if not children:return wait(create("one",write_paths=["src"]))
+        if children[0]["state"]=="WAITING":
+            return wait(dict(action="answer",id=children[0]["id"],note="check on restart"))
         return wait()
+    if job.get("note")=="check on restart":
+        assert call("mpa_git_sync",action="push")["error"]=="outside_write_paths"
+        return dict(action="submit",evidence="rejected full history")
     def git(*args):
         return subprocess.run(["git","-c","user.name=fixture","-c","user.email=fixture@example.invalid",*args],capture_output=True,check=True)
     Path("outside").write_text("not part of the assignment")
@@ -350,7 +355,7 @@ fn scope_git_sync_checks_intermediate_commits_even_when_final_diff_is_inside_the
     git("commit","-m","final file")
     result=call("mpa_git_sync",action="push")
     assert result["error"]=="outside_write_paths",result
-    return dict(action="submit",evidence="rejected full history")"#);
+    return dict(action="wait",note="retry in another run")"#);
     let _daemon = p.start();
     p.git_setup("outside");
     p.write(json!({"action":"automatic","on":true}));
