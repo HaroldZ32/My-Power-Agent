@@ -194,10 +194,13 @@ mpa_project apply --name demo --operation-id "$op" --status
 | `move` | `id`、`position`，从 1 开始的项目内位置。调度时跳过锁定项，不打断当前执行 |
 | `start`、`wait`、`submit` | 负责人领取、等待答复或提交。等待需 `note`，提交需 `evidence`，代码交付应另附完整 `commit` |
 | `answer`、`accept`、`rework` | `id` 和 `note`。答复等待项、验收或退回。Leader 审成员，用户审 Leader。换任后不能自验，用户可接手复核 |
+| `staffing.request` | 仅限当前 Leader 在运行中的主单回包里申请增员。主单退回返工后可在新一轮申请，前次交付仍可查。相同需求沿用原申请及决定 |
 | `revise` | `id`、新 `outcome` 和 `acceptance`。列出重新打开的工单及下游，历史保留。不覆盖正在执行的工单。修改范围和依赖请取消后重新发单 |
 | `retry`、`cancel`、`reassign` | 失败后确认工作区才重试。取消不解锁下游。改派未结子单用 `id` 和 `owner`，由用户或项目负责人指定在任的非负责人。旧单缺少可靠身份时可在核对后指定同号成员。需先等在途 Run 结束。改派会把子单转为 `READY`，已有执行授权可能立即生效 |
 | `automatic`、`priority` | `on:false` 停止新领取。项目 `priority` 从 0 到 100，值大优先，同级按最近领取记录轮转 |
 | `join`、`leader`、`leave` | `agent` 为正整数字符串。加入或更新任职需 `harness`，可带 `model`。交接前先停止新领取并等活动 Run 结束，卸任后才能离开 |
+
+等待答复的工单会显示 `question_id` 和最近 16 轮 `questions`，更早的操作保存在工程历史里。答复可显式传入 `question_id`。Leader 的批量答复只对本轮领取时看到的具体问题和版本有效。遇到 `stale_child_question` 时整批动作作废，原问题和有效答复保留。重读当前问题后再继续，调度仍遵守原有授权和预算。
 
 改派时核对 `handover` 中的交付 Run、版本、证据及提交或快照。新交付未附共享交接说明时，系统会从本次公开证据生成交接，未说明的剩余工作和复验方法标为未知。上一份说明以 `previous.historical=true` 标记，仅供查阅。个人记忆中的停点不会转交给接手人。
 
@@ -264,6 +267,8 @@ mpa_project director '{"action":"dismiss","epoch":1}'
 ```
 
 L0 只记录判断，L1 默认等待确认。L2 只允许在授权项目内移动已就绪工单。任免会撤销旧任期的待批提案。`watch:true` 在阻塞情况变化时请求分析。L3 可单独委托限定范围的跨项目修复目标，默认关闭。
+
+总经理生成或用户确认提案时若看板已变化，会返回 `status=stale`，保留原提案、观察版本和当前版本，未执行任何调整。管理员可在返回的 `refresh` 对象中补入新 `request_id` 后调用 `mpa_project director`，让同一任期的总经理按当前看板重新核实。新建议使用独立编号，即使原委托允许自动调序，也要先核对再批准。撤任、过期或实例变化后不能沿用这次复核。
 
 网页通过同一守护进程的 `/desk` 接入。默认使用[项目对话](conversation.zh-CN.md)，对应 `mpa_project conversation JSON`。以下旧接口需要选择「旧版提案」，并先在服务端生成限项目的提案令牌。令牌仅返回一次，请通过私密渠道传递。设备只能收件、询问秘书和决定本项目提案，不能获取完整管理权限。
 
