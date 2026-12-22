@@ -92,7 +92,7 @@ impl<'a> SnapshotStore<'a> {
         self.op(Op::Run(run.into(), action)).await
     }
 
-    async fn seal(&self, row: &Value, reply: &Value) -> Result<(Value, Files)> {
+    async fn scan_run(&self, row: &Value, reply: &Value) -> Result<(Value, Files)> {
         let claim = &row["claim"];
         let original = self.read(text(&claim["input"])?).await?;
         let base = if claim["base"] == claim["input"] {
@@ -131,6 +131,20 @@ impl<'a> SnapshotStore<'a> {
         seal["evidence_digest"] = json!(sha256_hex(
             &json!([reply["evidence"], reply["note"]]).to_string()
         ));
+        Ok((seal, data))
+    }
+
+    async fn seal(&self, row: &Value, reply: &Value) -> Result<(Value, Files)> {
+        let (seal, data) = self.scan_run(row, reply).await?;
+        let decision = self
+            .cp
+            .work(crate::store::WorkCommand::InteractionDecision {
+                run: text(&row["run"])?.into(),
+            })
+            .await?;
+        if decision["confirmed"] == true && decision["seal"] != sha256_hex(&seal.to_string()) {
+            return Err(Error::Conflict("submission_changed_after_accept".into()));
+        }
         let row = self.phase(text(&row["run"])?, RunOp::Seal(seal)).await?;
         Ok((row, data))
     }
@@ -228,6 +242,19 @@ impl<'a> SnapshotStore<'a> {
 }
 
 impl ControlPlaneHandle {
+    pub(crate) async fn preview_snapshot_run(&self, job: &Value, reply: &Value) -> Result<Value> {
+        let _reader = self.snapshot_lock.read().await;
+        let store = SnapshotStore::for_job(self, job).await?;
+        let row = store.phase(text(&job["run"])?, RunOp::Inspect).await?;
+        if row["phase"] != "prepared" || row["claim"] != job["snapshot"] {
+            return Err(invalid());
+        }
+        let (seal, _) = store.scan_run(&row, reply).await?;
+        Ok(
+            json!({"seal":sha256_hex(&seal.to_string()),"changed":seal["paths"].as_array().map(Vec::len)}),
+        )
+    }
+
     pub(crate) async fn prepare_snapshot_run(&self, job: &Value) -> Result<PathBuf> {
         let _reader = self.snapshot_lock.read().await;
         let store = SnapshotStore::for_job(self, job).await?;
@@ -238,8 +265,12 @@ impl ControlPlaneHandle {
             .await
             .map_err(|_| Error::Conflict("snapshot_input_unavailable".into()))?;
         let dir = store.dir.clone();
+        let review = job["order"]["integration_check"].is_object();
         let (path, id) = blocking(move || {
             input.restore(&path, &dir)?;
+            if review {
+                input.review_permissions(&path, true)?;
+            }
             let id = identity(&path)?;
             Ok((path, id))
         })
@@ -297,7 +328,7 @@ impl ControlPlaneHandle {
         if row["phase"] == "sealed" {
             let kind = if matches!(
                 reply["action"].as_str(),
-                Some("wait" | "meeting.open" | "staffing.request")
+                Some("wait" | "scope.request" | "meeting.open" | "staffing.request")
             ) {
                 "working"
             } else {
@@ -350,7 +381,9 @@ impl ControlPlaneHandle {
                 tree::install_new(&path, &trash)?;
             }
             if exists(&trash)? {
-                Files::scan(&trash, &dir, &expected)?.verify(&row["seal"])?;
+                let files = Files::scan(&trash, &dir, &expected)?;
+                files.verify(&row["seal"])?;
+                files.contents.review_permissions(&trash, false)?;
                 fs::remove_dir_all(&trash)?;
                 fs::File::open(trash.parent().unwrap())?.sync_all()?;
             }
@@ -365,6 +398,11 @@ impl ControlPlaneHandle {
 impl ControlPlaneHandle {
     /// Only the frozen briefing authorizes inspection. No ambient project ID,
     /// source path, unfiltered evidence, private handoff or mutable branch.
+    pub(crate) async fn read_candidate_archive(&self, job: &Value, id: &str) -> Result<Archive> {
+        let _reader = self.snapshot_lock.read().await;
+        SnapshotStore::for_job(self, job).await?.read(id).await
+    }
+
     pub(crate) async fn snapshot_run_query(&self, job: &Value, req: &Value) -> Result<Value> {
         let _reader = self.snapshot_lock.read().await;
         let store = SnapshotStore::for_job(self, job).await?;

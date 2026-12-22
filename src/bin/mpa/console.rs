@@ -4,6 +4,7 @@ mod answers;
 mod appearance;
 mod composer;
 mod conversation;
+mod direct;
 mod grants;
 mod intake;
 mod models;
@@ -11,6 +12,7 @@ mod navigation;
 mod people;
 mod promotion;
 mod proposals;
+mod scope;
 mod staffing;
 mod understanding;
 mod view;
@@ -45,6 +47,9 @@ enum Tab {
 
 #[derive(Clone, Copy, PartialEq)]
 enum Op {
+    ScopeMenu,
+    Scope(usize, bool),
+    Direct(direct::Operation),
     WorkQuestion,
     OpenLink(usize),
     Work,
@@ -93,6 +98,10 @@ enum Op {
 impl Op {
     fn label(self) -> &'static str {
         match self {
+            Self::ScopeMenu => tr("Review write requests", "核对写入申请"),
+            Self::Scope(_, true) => tr("Approve write scope", "批准写入范围"),
+            Self::Scope(_, false) => tr("Decline write scope", "拒绝写入范围"),
+            Self::Direct(_) => tr("Private messages", "私信"),
             Self::Work => tr("Work", "工作看板"),
             Self::WorkQuestion | Self::OpenLink(_) => tr("Related work", "关联工作"),
             Self::People => tr("People", "人员"),
@@ -250,6 +259,7 @@ struct App {
     room: Room,
     conference: Option<conversation::Conference>,
     composer: composer::Composer,
+    direct: direct::Mailbox,
     models: Option<models::Panel>,
     grant: Option<grants::Panel>,
     staffing: Option<staffing::Panel>,
@@ -419,6 +429,8 @@ impl App {
             }
             Op::GoalGrant => return self.open_goal_grant(),
             Op::Delegations => return self.open_delegations(),
+            Op::ScopeMenu => self.scope_menu(),
+            Op::Scope(i, approve) => self.review_scope(i, approve),
             Op::StaffingNeed => return self.open_staffing_need(),
             Op::Staffing => return self.start_staffing(Value::Null),
             Op::Preview => return Some((op, "status".into())),
@@ -467,7 +479,8 @@ impl App {
                 self.reset();
             }
             Op::Help => self.scroll = 0,
-            Op::Work
+            Op::Direct(_)
+            | Op::Work
             | Op::People
             | Op::Open(_)
             | Op::More
@@ -589,6 +602,7 @@ impl App {
                             matches!(
                                 op,
                                 Op::Ask
+                                    | Op::New
                                     | Op::Send
                                     | Op::Reply
                                     | Op::Accept
@@ -617,6 +631,14 @@ impl App {
                         return Some((Op::Talk(Action::CheckTargets), String::new()));
                     }
                 }
+                (
+                    Dialog::Confirm(op @ (Op::New | Op::Talk(Action::Write)), value),
+                    Char('w' | 'W'),
+                ) if self.staffing_supported() && self.data["board"]["enabled"] == true => {
+                    if let Some(next) = self.edit_goal_scope(*op, value) {
+                        return Some(next);
+                    }
+                }
                 (Dialog::Confirm(op, value), Char('y' | 'Y')) => {
                     return Some((*op, std::mem::take(value)))
                 }
@@ -624,6 +646,9 @@ impl App {
             }
             self.dialog = Some(dialog);
             return None;
+        }
+        if self.direct.open() {
+            return self.direct_key(key);
         }
         if self.conference.is_some() {
             return self.conference_key(key.code);
@@ -729,6 +754,10 @@ impl App {
         value: String,
         terminal: &mut ConsoleTerminal,
     ) -> Result<()> {
+        if let Op::Direct(operation) = op {
+            let client = options()?.connect_client().await?;
+            return self.direct_action(&client, operation, &value).await;
+        }
         if op == Op::Refresh {
             self.refresh().await?;
             if self.conference.is_none() && self.notice.is_empty() {
@@ -792,6 +821,10 @@ impl App {
                     self.tab = Tab::Tasks;
                 }
                 self.selected = 0;
+            }
+            Op::Scope(i, approve) => {
+                let request = self.scope_change(i, approve)?;
+                edit(&client, &name, board, request).await?;
             }
             Op::New => {
                 change(&client, &name, board, &["task", &value]).await?;
@@ -951,7 +984,9 @@ async fn read_input(app: &mut App) -> io::Result<Input> {
     {
         return event::read().map(Input::Terminal);
     }
-    let source = if overview {
+    let source = if app.direct.open() {
+        &mut app.direct.stream
+    } else if overview {
         &mut app.nav.stream
     } else {
         &mut app.room.stream
@@ -1005,8 +1040,12 @@ async fn session(app: &mut App) -> io::Result<()> {
             Input::Update if app.staffing.is_some() => {
                 app.staffing.as_mut().and_then(staffing::Panel::recheck)
             }
+            Input::Update if app.direct.open() => {
+                Some((Op::Direct(direct::Operation::Update), String::new()))
+            }
             Input::Update => Some((Op::Refresh, String::new())),
             Input::Disconnected => {
+                app.direct.stream = None;
                 app.nav.stream = None;
                 app.room.stream = None;
                 if let Some(panel) = &mut app.staffing {
@@ -1043,7 +1082,7 @@ async fn session(app: &mut App) -> io::Result<()> {
             .into();
             terminal.draw(|f| app.draw(f))?;
             app.notice.clear();
-            let typing = matches!(op, Op::Work | Op::WorkQuestion)
+            let typing = matches!(op, Op::Work | Op::WorkQuestion | Op::Direct(_))
                 || (op == Op::People && value.is_empty())
                 || (matches!(op, Op::Refresh | Op::Proposal)
                     && (app.editing()

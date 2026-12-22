@@ -107,9 +107,9 @@ const agent1 = await initLegacyInstance(cred1Path);
 const agent2 = await initLegacyInstance(cred2Path);
 
 try {
-  // All 45 tools discovered dynamically from Rust MCP server.
-  assert.equal(agent1.tools.size, 45);
-  assert.equal(agent2.tools.size, 45);
+  // All 47 tools discovered dynamically from Rust MCP server.
+  assert.equal(agent1.tools.size, 47);
+  assert.equal(agent2.tools.size, 47);
   assert.ok(agent1.tools.has("mcp__agent_channel__whoami"));
   assert.ok(agent1.tools.has("mcp__agent_channel__memory_search"));
   assert.ok(agent1.tools.has("mcp__agent_channel__kb_upsert"));
@@ -131,6 +131,23 @@ try {
     .execute("call-2", {});
   assert.equal(who2.isError, undefined);
   assert.equal(who2.details.agent_id, "2");
+
+  const to = await agent1.tools.get("mcp__agent_channel__contacts")
+    .execute("lookup", {request:{id:"2"}});
+  const address = to.details.contacts[0].address;
+  const dict = {action:"send", to:[address], text:"private", request_id:"dm"};
+  const mail = await agent1.tools.get("mcp__agent_channel__direct")
+    .execute("send-private", {request:dict});
+  assert.equal(mail.details.status, "delivered");
+  const pending = await agent2.tools.get("mcp__agent_channel__whoami")
+    .execute("notice", {});
+  assert.equal(pending.details.direct_unread, 1);
+  const denied = await agent1.tools.get("mcp__agent_channel__direct")
+    .execute("deny-ack", {request:{action:"ack", message_id:mail.details.message_id, request_id:"deny"}});
+  assert.equal(denied.isError, true);
+  const ackMail = await agent2.tools.get("mcp__agent_channel__direct")
+    .execute("read", {request:{action:"ack", message_id:mail.details.message_id, request_id:"ack"}});
+  assert.equal(ackMail.details.status, "read");
 
   // Caller-supplied agent_id is rejected by MCP schema.
   const impersonate = await agent1.tools

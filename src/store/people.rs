@@ -5,7 +5,7 @@ use unicode_normalization::UnicodeNormalization;
 const GIVEN: &str = include_str!("people/given.txt");
 const FAMILY: &str = include_str!("people/family.txt");
 
-fn fold(s: &str) -> String {
+pub(super) fn fold(s: &str) -> String {
     s.nfkc()
         .collect::<String>()
         .split_whitespace()

@@ -690,10 +690,20 @@ async fn project(args: &[&str], named: Option<&str>) -> Result<()> {
 }
 
 // Use the same board version that the user reviewed, including after a prompt.
+fn default_acceptance() -> &'static str {
+    tr("Meet the stated requirements. Provide evidence, verification results and unresolved issues.","满足任务中列出的要求，提供可复核的依据、验证结果及未解决的问题。")
+}
+
 async fn change(client: &AdminClient, name: &str, board: &mut Value, args: &[&str]) -> Result<()> {
     let request = match args {
-        ["task", outcome] => {
-            json!({"action":"create","outcome":outcome,"scope":"project","acceptance":tr("Meet the stated requirements. Provide evidence, verification results and unresolved issues.","满足任务中列出的要求，提供可复核的依据、验证结果及未解决的问题。")})
+        ["task", outcome] | ["task", outcome, "--write", _] => {
+            let paths: Vec<_> = args
+                .get(3)
+                .into_iter()
+                .flat_map(|v| v.split(','))
+                .map(str::trim)
+                .collect();
+            json!({"action":"create","outcome":outcome,"scope":"project","acceptance":default_acceptance(),"write_paths":paths})
         }
         ["start" | "stop"] => json!({"action":"automatic","on":args[0]=="start"}),
         ["retry", id] => json!({"action":"retry","id":id}),
@@ -767,6 +777,7 @@ async fn project_command(args: &[&str], named: Option<&str>) -> Result<()> {
         ["init", rest @ ..] => setup::initialize(rest, named).await,
         ["status" | "start" | "stop" | "knowledge"]
         | ["task" | "retry" | "knowledge", _]
+        | ["task", _, "--write", _]
         | ["answer" | "accept" | "rework", _, _]
             if args.iter().all(|s| !s.trim().is_empty()) =>
         {

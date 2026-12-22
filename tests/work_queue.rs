@@ -592,6 +592,18 @@ fn resident_plan_dispatch_alone_cannot_pass_review_and_unlock_dependents() {
     s.execute("1", &save).unwrap();
     let dispatch = json!({"op":"project_assign","task_id":"base","revision":1});
     let sent = s.execute("1", &dispatch).unwrap().0;
+    let pending = |s: &mut Store, id: &str| {
+        internal(
+            s,
+            W::ResidentPending {
+                agent: id.into(),
+                project: "demo".into(),
+            },
+        )["plan"]
+            .clone()
+    };
+    assert_eq!(pending(&mut s, "2"), true);
+    assert_eq!(pending(&mut s, "1"), false);
     let mut review = json!({"op":"project_plan","action":"accept","task_id":"base","revision":1,"evidence":"leader only"});
     assert_eq!(
         s.execute("1", &review).unwrap_err().code(),
@@ -611,6 +623,8 @@ fn resident_plan_dispatch_alone_cannot_pass_review_and_unlock_dependents() {
         .any(|e| e.kind == "work_inbox" && e.agent_id.as_deref() == Some("1")));
     drop(s);
     let mut s = f.open();
+    assert_eq!(pending(&mut s, "2"), false);
+    assert_eq!(pending(&mut s, "1"), true);
     let (retry, _, events) = s.execute_with_events("2", &submit).unwrap();
     assert_eq!(delivered, retry);
     assert!(events.is_empty());
@@ -1176,6 +1190,10 @@ fn snapshot_missing_accepted_input_blocks_only_that_order() {
     );
 }
 
+#[path = "work_queue/contacts.rs"]
+mod contacts;
+#[path = "work_queue/direct_messages.rs"]
+mod direct_messages;
 #[path = "work_queue/environment.rs"]
 mod environment;
 #[path = "work_queue/meetings.rs"]
@@ -1245,3 +1263,65 @@ mod groups;
 mod overview;
 #[path = "work_queue/work_links.rs"]
 mod work_links;
+
+#[test]
+fn git_verification_cannot_be_independent_of_its_transitive_author() {
+    let fixture = Fixture::new();
+    fixture
+        .db()
+        .execute("DELETE FROM project_members", [])
+        .unwrap();
+    let mut s = fixture.open();
+    automatic(&mut s, "deps");
+    write(
+        &mut s,
+        "deps",
+        json!({"action":"join","agent":"3","harness":"codex"}),
+    );
+    let mut root = goal();
+    root["require_independent"] = json!(true);
+    write(&mut s, "deps", root);
+    let lead = internal(&mut s, W::Next);
+    complete(
+        &mut s,
+        &lead,
+        json!({"action":"wait","note":"dependents","actions":[
+            {"action":"create","ref":"a","owner":"2","scope":"first","outcome":"schema","acceptance":"test"},
+            {"action":"create","ref":"b","owner":"3","scope":"second","outcome":"server","acceptance":"test","depends_on":["a"]},
+            {"action":"create","owner":"3","scope":"third","outcome":"package","acceptance":"test","depends_on":["b"]}
+        ]}),
+    );
+    for (step, sha) in ["a", "b", "c"].into_iter().enumerate() {
+        let child = internal(&mut s, W::Next);
+        let result = complete(
+            &mut s,
+            &child,
+            json!({"action":"submit","evidence":"test","commit":sha.repeat(40)}),
+        );
+        assert_eq!(result["state"], "SUBMITTED", "{result}");
+        let lead = internal(&mut s, W::Next);
+        let id = &child["order"]["id"];
+        let mut actions = vec![json!({"action":"accept","id":id,"note":"accepted"})];
+        if step == 2 {
+            actions.push(json!({"action":"create","owner":"2","scope":"check","outcome":"verify","acceptance":"tests",
+             "verify_order":id,"verify_run":child["run"],"independent":true}));
+        }
+        complete(
+            &mut s,
+            &lead,
+            json!({"action":"wait","note":"checking","actions":actions}),
+        );
+    }
+    let board = user(&mut s, "deps", json!({"action":"list"}));
+    assert_eq!(
+        board["orders"][0]["note"],
+        "independent_verification_required"
+    );
+    assert_eq!(board["orders"].as_array().unwrap().len(), 4);
+    assert_eq!(board["orders"][3]["state"], "SUBMITTED");
+}
+
+#[path = "work_queue/interactive.rs"]
+mod interactive;
+#[path = "work_queue/scope.rs"]
+mod scope;

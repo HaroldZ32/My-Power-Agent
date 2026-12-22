@@ -33,7 +33,7 @@ use tokio::sync::{broadcast, mpsc, oneshot, watch, Mutex};
 
 pub type TokenDigest = [u8; 32];
 pub type Roster = Arc<StdRwLock<BTreeMap<String, TokenDigest>>>;
-pub type Events = Arc<StdRwLock<BTreeMap<String, [watch::Sender<()>; 3]>>>;
+pub type Events = Arc<StdRwLock<BTreeMap<String, [watch::Sender<()>; 4]>>>;
 
 /// Complete a reviewed issuance interrupted after the database commit.
 /// A leftover pre-commit file cannot replace another incarnation's token.
@@ -92,6 +92,9 @@ pub struct ProjectEvent {
 #[derive(Clone)]
 pub struct EventBus {
     tx: broadcast::Sender<ProjectEvent>,
+    // Coalesced, content-free wakeups are never forwarded to project clients.
+    direct: tokio::sync::watch::Sender<()>,
+    human_mail: tokio::sync::watch::Sender<()>,
     seq: Arc<AtomicU64>,
 }
 
@@ -101,6 +104,8 @@ impl EventBus {
         Self {
             tx,
             seq: Arc::new(AtomicU64::new(1)),
+            direct: tokio::sync::watch::channel(()).0,
+            human_mail: tokio::sync::watch::channel(()).0,
         }
     }
 
@@ -121,6 +126,23 @@ impl EventBus {
         };
         let _ = self.tx.send(ev.clone());
         ev
+    }
+
+    pub fn direct_changed(&self, targets: &[String]) {
+        if targets.iter().any(|t| t == "0") {
+            self.human_mail.send_replace(());
+        }
+        if targets.is_empty() || targets.iter().any(|t| t != "0") {
+            self.direct.send_replace(());
+        }
+    }
+
+    pub(crate) fn subscribe_human_mail(&self) -> tokio::sync::watch::Receiver<()> {
+        self.human_mail.subscribe()
+    }
+
+    pub(crate) fn subscribe_direct(&self) -> tokio::sync::watch::Receiver<()> {
+        self.direct.subscribe()
     }
 
     pub fn publish_store_event(&self, ev: StoreEvent) -> ProjectEvent {
@@ -276,6 +298,7 @@ pub struct ControlPlaneHandle {
     // the background management services stopped by a maintenance pause.
     pub(crate) meeting_services: crate::secretary::Services,
     pub(crate) manager_lock: Arc<Mutex<()>>,
+    pub(crate) submission_lock: Arc<tokio::sync::Mutex<()>>,
     pub(crate) run_tokens: Arc<tokio::sync::RwLock<BTreeMap<TokenDigest, Value>>>,
     pub(crate) lifecycle_lock: Arc<Mutex<()>>,
     pub(crate) exec_admission: Arc<tokio::sync::RwLock<()>>,
@@ -305,6 +328,7 @@ impl ControlPlaneHandle {
             services: Default::default(),
             meeting_services: Default::default(),
             manager_lock: Default::default(),
+            submission_lock: Default::default(),
             run_tokens: Default::default(),
             lifecycle_lock: Arc::new(Mutex::new(())),
             exec_admission: Default::default(),
