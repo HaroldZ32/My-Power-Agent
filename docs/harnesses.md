@@ -164,7 +164,7 @@ export MPA_AGY_GEMINI_KEY_FILE="$HOME/.config/mpa/agy.key"
 
 密钥无效、CLI 没有声明所需方法、认证失败或强制使用打印模式时会停止。撤下设置并重启可恢复原登录流程。未指定文件时，MPA 不主动选择 API 账户。只在启动环境中设置 `GEMINI_API_KEY` 不会启用这套登录流程。
 
-在装有 AGY、Node.js、Git 和 Python 3 的机器上，从仓库根目录运行下面的[独立演练](../tests/e2e/agy_loopback.py)。它使用真实 AGY 1.6.0、临时 HOME、一次性测试值与本地回环模型。检查无 Git 工作区、秘书和工单身份、原生文件操作、快照验收、重启、重放与中断。没有使用服务商账户。
+在装有 AGY、Node.js、Git 和 Python 3 的机器上，从仓库根目录运行下面的[独立演练](../tests/e2e/agy_loopback.py)。它使用真实 AGY 1.6.1、临时 HOME、一次性测试值与本地回环模型。检查无 Git 工作区、秘书和工单身份、原生文件操作、快照验收、重启、重放与中断。没有使用服务商账户。
 
 ```sh
 cargo build --locked --release --bins
@@ -208,6 +208,21 @@ pi mcp list
 | Pi | 当前 host 脚本加载的 SDK 版本和新会话实际选择的模型。旧脚本未返回这些字段时为未知 |
 
 通过 MCP 列工具时，工具服务器使用本次 Run 的受限凭据登记协商版本。旧程序缺少诊断接口时仍可完成工具发现。会话标识、私密环境变量和原始握手内容不进入版本记录。按需任务遇到不兼容的 ACP 协议时停止派发本次提示，查看工单诊断后再决定是否重试。
+
+## 按会话核对工具
+
+四种宿主共用本机服务。命名可以带宿主前缀，先查看本会话实际公布的工具，用 `whoami` 核对身份。可发现的工具仍按当前身份和任职逐次检查权限。
+
+| 使用场景 | 入口与边界 |
+| --- | --- |
+| 与指定的人联系 | 用 [`contacts`](contacts.zh-CN.md) 确认返回的身份或本次任职，原样传给 [`direct`](direct-messages.zh-CN.md)。同名先消歧。原有 `send` 和 `receive` 保留旧语义 |
+| 秘书查询 | [`secretary_team`](secretary.zh-CN.md) 按本轮许可返回在任团队和指定项目事实。仅解释原话时不发送项目资料 |
+| 按需工单 | [`project_candidate`](candidate-inspection.zh-CN.md) 查看固定输入或子单候选。Leader 可以查看文件、差异和证据。要求独立复验时，另派非作者验证整合结果 |
+| 工单会话收尾 | [`project_work`](work-interactive.zh-CN.md) 读取进度、预检、确认、查结果。收到 `accepted` 就停止写入，凭票据查询最终回执。同一轮只选一种提交途径 |
+| 工作接续 | [`project_context`](work-interactive.zh-CN.md) 返回可见的检查点、决定和反馈。只读助手还要有单独限额，只能阅读选中的摘录 |
+| 常驻 PLAN | 成员用 `project_plan` 交付，Leader 核实 `delivery_id` 后验收。旧的派单编号只能表明已经派过 |
+
+本轮验证覆盖四种 CLI 的隔离登录、工具发现、允许和拒绝调用。实模自主项目单列在[联合演练记录](acceptance-m43-m49.zh-CN.md#j5)。使用其他宿主版本时重新核对原生工具、模型参数和实际读写隔离能力。写入范围和交付前的差异检查无法限制宿主进程的网络和文件访问。
 
 ## 跨 harness 验证
 

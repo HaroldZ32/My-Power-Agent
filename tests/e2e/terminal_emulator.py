@@ -45,8 +45,9 @@ def capture():
                         for menu in ("commands", "people"):
                             if menu == "people":
                                 tty.keys("Escape")
+                                tty.wait("Enter 发送", absent=("Esc 取消",))
                                 tty.type("@")
-                                tty.wait("@8791")
+                                tty.wait("@8791", also=("@8792",))
                                 tty.keys("Down")
                             # Let the emulator's transient geometry overlay expire.
                             time.sleep(1.6 if menu == "commands" else .35)

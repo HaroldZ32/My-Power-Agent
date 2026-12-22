@@ -13,7 +13,7 @@ import time
 
 
 REPO = Path(__file__).resolve().parents[2]
-BINS = (Path(os.getenv("CARGO_TARGET_DIR", REPO / "target")) / "release").resolve()
+BINS = Path(os.getenv("MPA_E2E_BIN_DIR", Path(os.getenv("CARGO_TARGET_DIR", REPO / "target")) / "release")).resolve()
 LEAD, MEMBER = "671", "672"
 
 

@@ -35,9 +35,9 @@ def slow_reply(lab, api, raw, before, scope):
         with Terminal(lab).open("zh", 95, 27) as tty:
             tty.type(raw)
             tty.keys("Enter")
-            tty.wait("仅本次")
+            tty.wait("选择操作", also=("仅本次", "本工程本次会话允许"))
             tty.keys("Down", "Enter")
-            tty.wait("可能收费")
+            tty.wait("可能收费", also=("仅本次。", "Y 确认"))
             start = time.monotonic()
             tty.keys("Y")
             assert seen.wait(20), api.error
@@ -48,12 +48,12 @@ def slow_reply(lab, api, raw, before, scope):
             assert 110 <= elapsed <= 150, elapsed
             for _ in range(2):
                 tty.keys("Escape")
-                tty.wait(raw)
+                tty.wait(raw, absent=("结果未知", "不会自动重发"))
                 tty.keys("Enter")
                 tty.wait("不会自动重发")
                 assert api.calls == calls
             tty.keys("Escape")
-            tty.wait(raw)
+            tty.wait(raw, absent=("不会自动重发",))
             assert lab.board()["seats"] == before["seats"]
             assert lab.board()["orders"] == before["orders"]
             assert lab.api("secretary", **scope, step="current")["status"] == "cancelled"
@@ -100,16 +100,16 @@ def check(lab, stack, stall):
         with tty.open("zh", 90, 26):
             tty.type(raw)
             tty.keys("Enter")
-            tty.wait("仅本次")
+            tty.wait("选择操作", also=("仅本次", "本工程本次会话允许"))
             tty.keys("Down", "Enter")
-            tty.wait("可能收费")
+            tty.wait("可能收费", also=("仅本次。", "Y 确认"))
             tty.keys("Escape")
-            tty.wait(raw)
+            tty.wait(raw, absent=("Y 确认", "选择操作", "仅本次。"))
             assert api.calls == 0
             tty.keys("Enter")
-            tty.wait("仅本次")
+            tty.wait("选择操作", also=("仅本次", "本工程本次会话允许"))
             tty.keys("Down", "Down", "Enter")
-            tty.wait("/local")
+            tty.wait("/local", also=("仅向秘书模型发送本轮原话", "Y 确认"))
             tty.keys("Y")
             tty.wait("Ctrl+Y 核对", timeout=35)
             assert api.checked and not api.error
@@ -129,7 +129,7 @@ def check(lab, stack, stall):
                 tty.keys("Enter")
                 tty.wait("原稿留在本机")
                 tty.keys("Escape")
-                tty.wait(private)
+                tty.wait(private, absent=("原稿留在本机",))
                 assert api.calls == calls
                 assert lab.api("secretary", **scope, step="current")["status"] == "cancelled"
                 tty.keys(*(["BSpace"] * len(private)))
@@ -137,9 +137,10 @@ def check(lab, stack, stall):
             tty.keys("Enter")
             tty.wait("已关闭会话授权")
             tty.keys("Escape")
+            tty.wait("Enter 发送", absent=("已关闭会话授权",))
             tty.type(raw)
             tty.keys("Enter")
-            tty.wait("仅本次")
+            tty.wait("选择操作", also=("仅本次", "本工程本次会话允许"))
             tty.keys("Escape")
         api.reply = json.dumps(dict(action="add", count=1, grant="all", request_id="forged"))
         invalid = lab.api("secretary", **paid)

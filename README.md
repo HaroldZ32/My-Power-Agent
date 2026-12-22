@@ -96,7 +96,7 @@ Installing My-Power-Agent places **5 Rust binaries** in `~/.local/bin`:
 ### Install
 
 > [!IMPORTANT]
-> **Pause writes and verify a backup before upgrading to 0.4.0.** From 0.3.0 the minimum mailbox writer rises from 35 to 38. Private and work memory stay at 3 and shared knowledge at 2. Keep a compatible copy and follow the [upgrade guide](docs/releases/v0.4.0.md#english).
+> **Pause writes and verify a backup before upgrading to 0.5.0.** From 0.4.0 the minimum mailbox writer rises from 38 to 47. Private and work memory stay at 3 and shared knowledge at 2. Keep a compatible copy and [test the restore](docs/storage-preflight.zh-CN.md) in a separate directory.
 
 - **Linux x86_64** prebuilt archives bundle local **Git** and **Node** and run on clean Debian 12 slim or Ubuntu 24.04 containers with no compiler, Python, or preinstalled AI client.
 - **macOS** archives require local Git and the appropriate runtime.
@@ -231,6 +231,9 @@ Run **`mpa`** (or **`mpa 0`**) in an interactive terminal to open **Conversation
 | ↑ ↓ / @ | Recall sent drafts for this project instance / pick a member by ID |
 | / or Ctrl+K | Search commands, including /chat, /ask, /tasks and /settings |
 | Ctrl+P / Tab | Pick or add a project / switch pages without losing your draft |
+| Ctrl+D / `/dm` | Confirm a [private contact](docs/direct-messages.zh-CN.md). Ctrl+A acknowledges the latest unread message. Ctrl+X revokes idle replies |
+| Ctrl+B / `/briefing` | Read a [return briefing](docs/briefings.zh-CN.md). Press Esc before following up or opening the original item |
+| `/scope` / `/coordinate` | Review [write requests](docs/work-scope.zh-CN.md) or [conflicts across delegated projects](docs/manager-coordination.zh-CN.md) |
 | Ctrl+Y / Y | Inspect a staffing or settings proposal / confirm the reviewed step |
 | Ctrl+G / `/theme` | Expand goal progress / preview terminal colors |
 | Ctrl+O / A | Open a link from a secretary answer / ask about the current work item, open group or project-scoped person |
@@ -240,6 +243,10 @@ Run **`mpa`** (or **`mpa 0`**) in an interactive terminal to open **Conversation
 | ↑ ↓ / Enter while browsing | Select an item and inspect its actions |
 | PgUp / PgDn | Scroll details and receipts |
 | Ctrl+R / Ctrl+C | Refresh or reconnect / quit. In browse mode R, L and Q refresh, change language and quit |
+
+Ask about the current team in the default conversation. The local roster uses active appointments. You can allow the secretary to send your words, shared history and selected project facts to a model for up to 15 minutes and 20 turns in the same project. Use `/local` to end that permission. Forwarding a question, hiring and assigning work each need a separate review. To let an idle leader answer one forwarded question, select the leader with Ctrl+D and review the one-call allowance with Ctrl+F before sending. This replaces any previous idle reply allowance and may incur a charge.
+
+After granting project access, enable return briefings for that project. On return, read the same briefing on multiple terminals. It shows who is waiting, what changed and the number of unread private messages. Reading a briefing leaves project decisions and private receipts open.
 
 Start typing directly. Plain letters are part of your message. Choose `/private` to save a note locally, `/chat` to share a message or `/ask` to request a model reply. A later authorized private model conversation can include local notes and recalled memories. Type `status` or open `/tasks` for progress and evidence. The project queue review shows how many other orders could start. Review the scope before confirming with Y. Unsent input and typing history stay in this terminal session.
 
@@ -394,7 +401,8 @@ See the [full static channel & Meeting protocol specification](README.zh-CN.md#�
 | **Harnesses & Plugins** | [DSH, Codex, AGY & Pi plugins and resident teams](docs/harnesses.md) |
 | **MemOS Memory Engine** | [MemOS Universal Management API (`/api/v1`)](docs/memory-api.md) |
 | **Upgrades, Backups & Handover** | [Offline storage preflight & upgrade](docs/storage-preflight.zh-CN.md) · [Offline backup, restore & handover](docs/recovery.zh-CN.md) |
-| **M43–M49 (proposed)** | [Single-machine agent collaboration roadmap](docs/roadmap-m43-m49.zh-CN.md) · [Implementation plan and acceptance criteria](docs/plan-m43-m49.zh-CN.md) · [First two PRs](docs/plan-m43-m49.zh-CN.md#start) |
+| **M43–M49** | [Single-machine agent collaboration roadmap](docs/roadmap-m43-m49.zh-CN.md) · [Implementation plan and acceptance criteria](docs/plan-m43-m49.zh-CN.md) · [Joint acceptance](docs/acceptance-m43-m49.zh-CN.md) |
+| **Working together** | [Write access](docs/work-scope.zh-CN.md) · [Candidate inspection and independent checks](docs/candidate-inspection.zh-CN.md) · [Submission receipts and continuation](docs/work-interactive.zh-CN.md) · [Local execution and recovery](docs/local-execution.zh-CN.md) |
 | **Long-term direction** | [General-purpose projects, non-code deliverables and distributed execution](docs/roadmap-long-term.zh-CN.md) |
 | **M36–M42** | [Secretary, model settings and team dashboards roadmap](docs/roadmap-m36-m42.zh-CN.md) · [Implementation plan](docs/plan-m36-m42.zh-CN.md) · [Acceptance report](docs/acceptance-m36-m42.zh-CN.md) |
 | **M29–M35** | [Model selection, secretary workspace and staffing roadmap](docs/roadmap-m29-m35.zh-CN.md) · [Implementation plan and acceptance criteria](docs/plan-m29-m35.zh-CN.md) · [Acceptance report](docs/acceptance-m29-m35.zh-CN.md) |

@@ -152,8 +152,11 @@ def check(lab):
             tty.type("?")
             tty.wait("Ctrl+N")
             tty.keys("Escape")
+            # Wait for the input box before sending text. An adjacent Escape
+            # and character can be interpreted as one Alt-modified key.
+            tty.wait("试试", absent=("Ctrl+N", "提示"))
             tty.type("中文?")
-            tty.wait("中文?")
+            tty.wait("中文?", absent=("提示",))
             tty.keys("C-k")
             tty.type("theme")
             tty.keys("Enter")
@@ -162,7 +165,7 @@ def check(lab):
             tty.wait("主题预览")
             assert not pref.exists()
             tty.keys("Escape")
-            tty.wait("中文?")
+            tty.wait("中文?", absent=("主题预览",))
             assert not pref.exists()
         for n, value in enumerate(("dark", "light", "high-contrast", "auto")):
             lab.env["COLORFGBG"] = "0;15" if n % 2 else "15;0"
