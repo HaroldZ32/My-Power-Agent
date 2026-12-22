@@ -1,15 +1,17 @@
-"""H1. Three utterances through acceptance, on a new or upgraded installation."""
+"""H1/J1. From first conversation to independent delivery regression."""
 import argparse
 from contextlib import ExitStack
 from http.server import ThreadingHTTPServer
 import json
 from pathlib import Path
+import subprocess
 import tempfile
 import threading
+import time
 
 from model_fields import Catalog
 from model_meeting import CHECK, CHECKS, DEV, LEAD, MODULE, QA, change
-from roadmap_lab import BINS, Local
+from roadmap_lab import BINS, Local, nonce
 from terminal_lab import Terminal
 from workbench_upgrade import UpgradeLab
 
@@ -92,6 +94,17 @@ def onboard(lab, tty, create_people):
     if not create_people:
         assert set(team["seats"]) == {LEAD, DEV, QA}
     print("Imported and reviewed the team", flush=True)
+    if create_people:
+        for q, labels in [
+                ("这个工程一共有几个人", ["3 people, including 1 leader"]),
+                ("分别是谁", create_people),
+                ("不算带队的呢", ["2 people, excluding the leader"]),
+                ("先别动他们", ["No changes made to the team"])]:
+            tty.paste(q)
+            tty.keys("Enter")
+            tty.wait(labels[0], also=labels[1:])
+        assert lab.board(PROJECT) == team
+        print("Four local questions, no dispatch or change", flush=True)
     tty.paste(GOAL)
     tty.keys("Enter")
     tty.wait("How to verify")
@@ -175,13 +188,13 @@ def deliver(lab, tty, api, goal, leader, engineer, verifier):
     assert not b["automatic"] and stages == ["planned", "implemented", "reviewed code", "tested", "reviewed tests"]
     assert b["orders"][0]["result"] == signature and api.checked == 7
     print("Five Pi runs · plan, code, review, verify, submit", flush=True)
-    tty.type("/tasks")
+    tty.paste("还有哪些要我处理？")
     tty.keys("Enter")
-    tty.wait("Tasks  ")
-    tty.keys("/")
+    tty.wait(GOAL)
+    tty.keys("C-o")
+    tty.wait("Choose action")
     tty.paste(GOAL)
-    tty.keys("Enter")
-    tty.wait("Awaiting your review")
+    tty.wait("/ " + GOAL)
     tty.keys("Enter")
     tty.wait("Task details")
     tty.keys("End", "Enter")
@@ -199,6 +212,32 @@ def deliver(lab, tty, api, goal, leader, engineer, verifier):
     assert final["orders"][0]["integration"]["promoted_revision"] == 2
     assert not final["automatic"]
     print("Accepted revision 2 in the conversation", flush=True)
+
+
+def verify_delivery(lab):
+    version = lab.work(PROJECT, action="version.get", revision=2)
+    assert version["approved_revision"] == 2
+    target = lab.home / "independent"
+    order = lab.write(PROJECT, action="delivery.create", method="directory",
+                      destination=str(target), snapshot_id=version["snapshot_id"], revision=2,
+                      acceptance="Run the accepted version outside the import and project workspace")
+
+    def reference(value):
+        return dict(id=value["id"], serial=value["serial"], operation_id=value["operation_id"],
+                    expected_instance=value["uid"])
+
+    review = lab.work(PROJECT, action="delivery.preview", **reference(order))
+    assert review["actions"] == ["restore"]
+    ready = lab.work(PROJECT, action="delivery.authorize", **reference(order),
+                     version=review["version"], digest=review["digest"], actions=review["actions"],
+                     request_id=nonce(), expires_ms=int(time.time()*1000)+900_000)
+    sent = lab.work(PROJECT, action="delivery.execute", **reference(ready))
+    assert sent["state"] == "SUCCEEDED", sent.get("reason")
+    assert (target / "verify_login.py").read_text() == CHECK
+    result = subprocess.check_output(["python3", "-B", "verify_login.py"], cwd=target,
+                                     env=lab.env, timeout=12)
+    assert b"login contract passed first" in result
+    print("Independent directory delivery of approved revision 2 passed its contract", flush=True)
 
 
 def previous_project(lab, old):
@@ -233,6 +272,7 @@ def exercise(lab, server, old):
             internal(lab, server)
             if not old:
                 lab.profile("localpi")
+                lab.service("secretary", "localpi")
             with Terminal(lab).open("en", 110, 30) as tty:
                 goal, leader, engineer, verifier = onboard(lab, tty, create_people)
                 index, = lab.api("secretary", action="intake", step="list")["drafts"]
@@ -244,6 +284,7 @@ def exercise(lab, server, old):
                 print("Queued · no automatic execution or host calls", flush=True)
                 deliver(lab, tty, api, goal, leader, engineer, verifier)
                 assert (source / "login.py").read_text() == "# stub"
+            verify_delivery(lab)
             if old:
                 after = lab.board()
                 for key in ["instance", "seats", "leader", "automatic"]:
@@ -251,7 +292,7 @@ def exercise(lab, server, old):
                 # This open root still belongs to the incumbent leader. The
                 # admin view adds the live check without changing the order.
                 original, = before["orders"]
-                assert after["orders"] == [dict(original, owner_verified=True)]
+                assert after["orders"] == [dict(original, owner_verified=True, assistant_limit=0)]
                 print("Reused the 0.2.2 team and source without disturbing its original project", flush=True)
 
 
