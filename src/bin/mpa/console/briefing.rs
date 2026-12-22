@@ -1,13 +1,17 @@
 //! Presence belongs to the local terminal, never to an open background stream.
 use super::*;
+mod actions;
+mod render;
 use tokio::{sync::watch, task::JoinHandle, time::timeout};
 
 #[derive(Default)]
 pub(super) struct Panel {
+    page: Value,
+    focus: Option<(Value, Value)>,
+    change: Option<(String, Value)>,
     pub(super) badge: bool,
     pub(super) visible: bool,
     pub(super) read: Option<String>,
-    next: Option<(String, i64)>,
 }
 
 pub(super) struct Listener {
@@ -103,10 +107,8 @@ impl Listener {
         let read = app.briefing.read.is_some();
         let id = if read {
             app.briefing.read.clone()
-        } else if app.briefing.visible {
-            self.changes.borrow().clone()
         } else {
-            None
+            self.changes.borrow().clone()
         };
         let Some(id) = id else {
             return;
@@ -138,56 +140,5 @@ impl Listener {
             )
             .await;
         }
-    }
-}
-
-impl App {
-    pub(super) async fn open_briefing(&mut self, client: &AdminClient) -> Result<()> {
-        let mut request = json!({"action":"briefing.get"});
-        if let Some((id, offset)) = self.briefing.next.take() {
-            request["briefing_id"] = json!(id);
-            request["offset"] = json!(offset);
-        }
-        let b = client.secretary(request).await?;
-        let Some(id) = b["id"].as_str() else {
-            self.dialog = Some(Dialog::Notice(
-                tr("No recent briefing", "暂无上线简报").into(),
-            ));
-            return Ok(());
-        };
-        let mut lines = vec![format!("{} · {id}", tr("Briefing", "上线简报"))];
-        self.briefing.read = None;
-        if let Some(offset) = b["next"].as_i64() {
-            self.briefing.next = Some((id.to_owned(), offset));
-            lines.push(
-                tr(
-                    "Esc then Ctrl+B for the next page.",
-                    "按 Esc 返回，再按 Ctrl+B 查看下一页。",
-                )
-                .into(),
-            );
-        } else {
-            self.briefing.read = Some(id.to_owned());
-        }
-        for row in items(&b["items"]) {
-            let time = conversation::time_label(row["created_ms"].as_i64().unwrap_or_default());
-            let what = match row["kind"].as_str() {
-                Some("unread") => format!(
-                    "{} × {}",
-                    tr("Unread private messages", "未读私信"),
-                    row["pending"]
-                ),
-                Some("report") => tr("Report", "报告").into(),
-                Some("matter") => tr("Follow-up", "跟进事项").into(),
-                _ => tr("Work order", "工单").into(),
-            };
-            lines.push(format!(
-                "{time}  {} {what} {}",
-                row["project"].as_str().unwrap_or_default(),
-                row["object"].as_str().unwrap_or_default()
-            ));
-        }
-        self.dialog = Some(Dialog::Notice(lines.join("\n")));
-        Ok(())
     }
 }

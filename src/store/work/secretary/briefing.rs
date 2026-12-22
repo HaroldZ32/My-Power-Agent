@@ -1,5 +1,6 @@
 //! Retain references, never copies of private mail or model output.
 use super::*;
+mod facts;
 pub(in crate::store) mod presence;
 
 const RETAIN_MS: i64 = 30 * 86_400_000;
@@ -226,6 +227,14 @@ fn sources(db: &Connection, service: &Service, r: &Value) -> Result<Value> {
 pub(super) fn request(tx: &Transaction<'_>, r: &Value) -> Result<ControlOutcome> {
     let allowed: &[&str] = match field(r, "action")? {
         "briefing.settings" => &["project"],
+        "briefing.track" => &[
+            "briefing_id",
+            "event_id",
+            "project",
+            "expected_instance",
+            "order_id",
+            "version",
+        ],
         "briefing.set" => &[
             "project",
             "expected_instance",
@@ -246,6 +255,7 @@ pub(super) fn request(tx: &Transaction<'_>, r: &Value) -> Result<ControlOutcome>
     let service = Service::load(tx)?;
     let result = match field(r, "action")? {
         "briefing.settings" => settings(tx, &service, field(r, "project")?)?,
+        "briefing.track" => facts::track(tx, &service, r)?,
         "briefing.set" => set(tx, &service, r)?,
         "briefing.sources" => sources(tx, &service, r)?,
         _ => return invalid("invalid_briefing_action"),

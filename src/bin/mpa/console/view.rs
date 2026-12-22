@@ -967,6 +967,7 @@ impl App {
                 } else if matches!(
                     op,
                     Op::ApplyProposal
+                        | Op::BriefingApply
                         | Op::Interpret(_)
                         | Op::Scope(..)
                         | Op::Direct(_)
