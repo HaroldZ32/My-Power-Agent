@@ -550,7 +550,8 @@ async function createAndBindSession({
   await loader.reload();
 
   const nativeMember = effectiveRole === "captain" && initState.channelEnv.MPA_PROJECT_ROLE === "member";
-  const toolOptions = nativeMember ? {} :
+  const toolOptions = process.env.MPA_EXCERPT_ONLY === "1" ? { noTools: "builtin" } :
+    nativeMember ? {} :
     effectiveRole === "captain"
       ? {
           noTools: "builtin",

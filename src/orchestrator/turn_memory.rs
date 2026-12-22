@@ -362,10 +362,16 @@ impl HostHandle {
         }
     }
 
+    async fn resident_dispatch(&self) -> Option<crate::control_plane::roles::ResidentDispatch> {
+        let guard = self.guard.as_ref()?;
+        Some(guard.dispatch(&self.config.agent_id).await)
+    }
+
     pub(super) async fn start_session(
         &self,
         spec: &SessionSpec,
     ) -> Result<SessionStartInfo, HostError> {
+        let _turn = self.resident_dispatch().await;
         self.check_resident().await?;
         let mut wire = spec.clone();
         if self.config.role == HostRole::Captain {
@@ -405,6 +411,7 @@ impl HostHandle {
         external: Option<&str>,
         prompt: &str,
     ) -> Result<SessionStartInfo, HostError> {
+        let _turn = self.resident_dispatch().await;
         self.check_resident().await?;
         let wire = self.prepare(sid, prompt, None).await;
         self.host
@@ -414,6 +421,7 @@ impl HostHandle {
     }
 
     pub(super) async fn send_prompt(&self, sid: &str, prompt: &str) -> Result<(), HostError> {
+        let _turn = self.resident_dispatch().await;
         let wire = self.prepare(sid, prompt, None).await;
         self.host
             .send_prompt(sid, &wire)

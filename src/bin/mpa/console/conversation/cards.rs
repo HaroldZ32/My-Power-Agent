@@ -141,13 +141,11 @@ pub(super) fn detail(v: &Value) -> String {
             lines.push(format!("{name}  {value}"))
         }
     }
-    if let Some(paths) = c["write_paths"].as_array() {
-        let paths = paths.iter().map(text).collect::<Vec<_>>().join(", ");
-        lines.push(if paths.is_empty() {
-            tr("Read-only", "只读").into()
-        } else {
-            format!("{}  {paths}", tr("Write paths", "可写路径"))
-        });
+    if c["action"] == "create" {
+        lines.push(scope::description(&c["write_paths"], text(&c["outcome"])));
+        if c["mode"] != "resident" {
+            lines.push(scope::hint().into());
+        }
     }
     for member in items(&c["members"]) {
         let role = if member["leader"] == true {
@@ -215,7 +213,11 @@ impl App {
         &mut self,
         client: &AdminClient,
         value: String,
+        terminal: &mut ConsoleTerminal,
     ) -> Result<()> {
+        if self.pending_dialogue(&value).is_some() {
+            return self.dialogue_turn(client, value, terminal).await;
+        }
         let literal = value.trim_end_matches(['？', '?', '。']).trim();
         if let Some(name) = literal
             .strip_prefix("切到")
@@ -307,6 +309,14 @@ impl App {
                 self.dialog = Some(Dialog::Notice(note));
             }
             "clarify" if view["reason"] == "not_understood" => {
+                if self.dialogue_permitted()
+                    && agent_channel::secretary::proposal::interpret::eligible(
+                        &value,
+                        self.proposal_active(),
+                    )
+                {
+                    return self.dialogue_turn(client, value, terminal).await;
+                }
                 self.room.retry = None;
                 return self.offer_interpretation(client, &value).await;
             }

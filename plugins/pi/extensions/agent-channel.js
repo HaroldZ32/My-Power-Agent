@@ -192,6 +192,8 @@ const FILE_READ_TOOLS = new Set([
 
 const CHANNEL_MCP_TOOLS = new Set([
   "whoami",
+  "contacts",
+  "direct",
   "secretary_context",
   "secretary_team",
   "secretary_step",
@@ -226,6 +228,9 @@ const CHANNEL_MCP_TOOLS = new Set([
   "project_kb_search",
   "project_kb_get",
   "project_kb_history",
+  "project_context",
+  "project_work",
+  "project_candidate",
   "project_snapshot",
   "project_info",
   "project_peers",
@@ -1015,6 +1020,13 @@ export function createMpaExtensionFactory(options = {}) {
     const mode = options.mode ?? "daily";
 
     if (mode === "subagent") {
+      if (env.MPA_EXCERPT_ONLY === "1") {
+        pi.on("tool_call", async () => ({
+          block: true,
+          reason: "Read only the supplied work excerpt.",
+        }));
+        return;
+      }
       const effectiveSubRole = normalizeSubagentRole(
         options.subagentRole ?? env?.MPA_SUBAGENT_ROLE,
       );

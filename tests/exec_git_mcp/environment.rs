@@ -454,3 +454,99 @@ fn codex_contradictory_handshake_is_recorded_without_a_work_turn() {
     assert_eq!(row["session"]["model"], "unexpected");
     assert!(row["mcp_protocol"].is_null());
 }
+
+#[tokio::test]
+async fn direct_message_waits_for_resident_turn_then_releases_the_next_work_prompt() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (p, _daemon, c) = role_project().await;
+    let folder = p.ws.root.join("stub-bin");
+    let gate = tokio::net::UnixListener::bind(folder.join("gate")).unwrap();
+    let script = fs::read_to_string(folder.join("codex")).unwrap().replace(
+        r#"        emit(method="turn/started",params=msg)"#,
+        r#"        emit(method="turn/started",params=msg)
+        import socket
+        private=os.environ.get("MPA_PROJECT_ROLE")=="meeting"
+        if private: assert call("whoami")["agent_id"]=="91"
+        with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as gate:
+            gate.settimeout(20)
+            gate.connect(str(Path(__file__).with_name("gate")))
+            gate.sendall(b"D" if private else b"R")
+            assert gate.recv(1)==b"1"
+        if private:
+            result=dict(action="reply",text="available now")"#,
+    );
+    fs::write(folder.join("codex"), script).unwrap();
+    let next = async |expected: u8| {
+        let (mut host, _) = tokio::time::timeout(Duration::from_secs(18), gate.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(host.read_u8().await.unwrap(), expected);
+        host
+    };
+    c.spawn_orchestrator_agent("91", "lead").await.unwrap();
+    p.cli(
+        MPA_AGENT_BIN,
+        &[
+            "--json",
+            "hire",
+            "--harness",
+            "codex",
+            "--id",
+            "91",
+            "--project",
+            "team",
+            "--leader",
+            "--model",
+            "bench",
+        ],
+    );
+    let mut resident = next(b'R').await;
+    let people = c.contacts(json!({"id":"91"})).await.unwrap();
+    let to = &people["contacts"][0]["address"];
+    let from = &people["me"]["address"];
+    let scope = json!({"action":"policy.preview","project":"team","to":to,"from":from});
+    let seen = c.direct_messages(scope.clone()).await.unwrap();
+    c.direct_messages(
+        json!({"action":"policy.set","project":"team","to":to,"from":from,"version":seen["version"],
+        "scope":seen["scope"],"budget":1,"seconds":180,"request_id":"allow"}),
+    )
+    .await
+    .unwrap();
+    c.direct_messages(json!({"action":"send","to":[to],"text":"question","request_id":"pending"}))
+        .await
+        .unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(220), gate.accept())
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        c.direct_messages(scope.clone()).await.unwrap()["current"]["remaining"],
+        1
+    );
+    resident.write_all(b"1").await.unwrap();
+    let mut private = next(b'D').await;
+    assert_eq!(
+        c.direct_messages(scope).await.unwrap()["current"]["remaining"],
+        0
+    );
+    let board = c.work("team", json!({"action":"list"})).await.unwrap();
+    c.work(
+        "team",
+        json!({"action":"create","scope":"docs","outcome":"work","acceptance":"read",
+           "request_id":"next","version":board["version"]}),
+    )
+    .await
+    .unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(220), gate.accept())
+            .await
+            .is_err()
+    );
+    private.write_all(b"1").await.unwrap();
+    let mut after = next(b'R').await;
+    after.write_all(b"1").await.unwrap();
+    let messages = c.direct_messages(json!({"action":"list"})).await.unwrap();
+    assert_eq!(messages["items"][1]["text"], "available now");
+}

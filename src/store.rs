@@ -617,6 +617,7 @@ pub enum Wake {
     Mail,
     Exchange,
     Complete,
+    Direct,
 }
 
 pub type Outcome = (Value, Option<(Wake, Vec<String>)>);
@@ -978,6 +979,13 @@ impl Store {
             [database::REVIEW_WRITER],
         )?;
         plan::delivery::initialize(&mut db)?;
+        work::direct::initialize(&mut db)?;
+        work::direct::dialogue::initialize(&mut db)?;
+        work::interaction::initialize(&mut db)?;
+        work::continuation::initialize(&mut db)?;
+        work::initialize_briefing(&mut db)?;
+        work::initialize_presence(&mut db)?;
+        work::initialize_manager_reviews(&mut db)?;
         Ok(Self {
             db,
             capacity,
@@ -1039,7 +1047,21 @@ impl Store {
     }
 
     pub fn execute_with_events(&mut self, agent: &str, req: &Value) -> Result<EventOutcome> {
+        let mut out = self.channel_action(agent, req)?;
+        if matches!(
+            req["op"].as_str(),
+            Some(
+                "whoami" | "project_plan" | "project_info" | "project_peers" | "receive" | "inbox"
+            )
+        ) {
+            work::direct::remind(&self.db, agent, &mut out.0)?;
+        }
+        Ok(out)
+    }
+
+    fn channel_action(&mut self, agent: &str, req: &Value) -> Result<EventOutcome> {
         match req["op"].as_str() {
+            Some("whoami") => Ok((json!({"agent_id":agent}), None, Vec::new())),
             Some("send")
                 if req["payload"]["kind"] == "project_assignment"
                     && matches!(
@@ -1054,6 +1076,10 @@ impl Store {
                 None,
                 Vec::new(),
             )),
+            Some("direct") => {
+                let result = self.direct_messages(agent, &req["request"])?;
+                Ok((result.value, result.wake, result.events))
+            }
             Some("send") => self.send(agent, req),
             Some("receive") => Ok((self.receive(agent, req)?, None, Vec::new())),
             Some("inbox") => {

@@ -23,6 +23,7 @@ pub(super) fn initialize(db: &mut Connection) -> rusqlite::Result<()> {
 
 const PERMISSIONS: &[&str] = &[
     "read",
+    "briefing_read",
     "chat",
     "model",
     "create",
@@ -209,6 +210,7 @@ impl Device {
         match field(req, "action")? {
             "capabilities" | "messages" | "matters" | "receipt" | "subscriptions" | "context"
             | "stream_delta" => {}
+            "briefing.get" => self.require("briefing_read")?,
             "meeting.list" | "meeting.get" | "meeting.events" | "meeting.minutes" => {
                 self.require("meeting_read")?
             }
@@ -324,9 +326,9 @@ fn check_cursor(tx: &Transaction<'_>, req: &Value, uid: Option<&str>) -> Result<
     }
     let valid: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM secretary_messages m
-        WHERE seq=?1 AND (?2 IS NULL OR uid=?2) AND (?3 OR kind!='delivery') AND (?4 OR kind!='meeting') AND NOT EXISTS(
+        WHERE seq=?1 AND (?2 IS NULL OR uid=?2) AND (?3 OR kind!='delivery') AND (?4 OR kind!='meeting') AND (?5 OR coalesce(m.matter,'') NOT GLOB 'IQ-*') AND NOT EXISTS(
         SELECT 1 FROM conversation_private p WHERE p.op=m.op))",
-        params![req["after"].as_i64(), uid, req["_delivery_read"] == true,req["_meeting_read"]==true],
+        params![req["after"].as_i64(), uid, req["_delivery_read"] == true,req["_meeting_read"]==true,req["_device"].is_null()],
         |r| r.get(0),
     )?;
     if !valid {
@@ -341,7 +343,7 @@ fn check_reference(tx: &Transaction<'_>, req: &Value, uid: Option<&str>) -> Resu
     }
     let visible: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM secretary_messages m
-        WHERE seq=?1 AND uid IS ?2 AND project IS ?3 AND kind NOT IN ('delivery','meeting')
+        WHERE seq=?1 AND uid IS ?2 AND project IS ?3 AND coalesce(m.matter,'') NOT GLOB 'IQ-*' AND kind NOT IN ('delivery','meeting')
         AND NOT EXISTS(SELECT 1 FROM conversation_private x WHERE x.op=m.op))",
         params![req["reply_to"].as_i64(), uid, req["project"].as_str()],
         |r| r.get(0),
@@ -372,6 +374,11 @@ impl Store {
         token: Option<&str>,
     ) -> Result<ControlOutcome> {
         let tx = self.db.transaction()?;
+        if req["action"] == "recover_dialogue"
+            && (token.is_some() || !req["expected_instance"].is_string())
+        {
+            return deny();
+        }
         let project = req["project"].as_str().map(str::to_owned);
         let device = token
             .map(|d| Device::load(&tx, d, project.as_deref()))
@@ -442,6 +449,14 @@ impl Store {
             Some(p) => Some(resolve(&tx, p)?),
             None => None,
         };
+        if action == "briefing.get" {
+            let Some(scope) = uid.as_deref().filter(|_| device.is_some()) else {
+                return deny();
+            };
+            let result = briefing::presence::view(&tx, &req, Some(scope))?;
+            tx.commit()?;
+            return Ok(ControlOutcome::plain(result));
+        }
         if matches!(action.as_str(), "delivery_preview" | "delivery_decide") {
             let scope = uid
                 .as_deref()
@@ -457,6 +472,12 @@ impl Store {
             req["_meeting_read"] = json!(meeting_read);
         }
         if let Some(matter) = req["matter_id"].as_str() {
+            if matter.starts_with("IQ-")
+                && (device.is_some()
+                    || !matches!(action.as_str(), "messages" | "matters" | "cancel"))
+            {
+                return deny();
+            }
             if matter.starts_with("RM-")
                 && (!meeting_read || !matches!(action.as_str(), "messages" | "matters"))
             {
@@ -503,6 +524,12 @@ impl Store {
                     "secretary.continuity.v1",
                     "secretary.followups.v1",
                 ];
+                if device
+                    .as_ref()
+                    .is_some_and(|d| d.permissions.contains("briefing_read"))
+                {
+                    names.push("briefing.read.v1");
+                }
                 if meeting_read && tx.query_row(
                     "SELECT EXISTS(SELECT 1 FROM work_boards WHERE project=? AND json_extract(body,'$.enabled')=1)",
                     [project.as_deref()], |r| r.get::<_,bool>(0),
@@ -573,9 +600,31 @@ impl Store {
                 check_cursor(&tx, &req, uid.as_deref())?;
                 Self::secretary_tx(&tx, &req)?
             }
-            "interrupt" | "receipt" => {
-                let (input, plan) = lookup(&tx, field(&req, "request_id")?)?
-                    .ok_or_else(|| Error::NotFound("unknown_secretary_request".into()))?;
+            "interrupt" | "receipt" | "recover_dialogue" => {
+                let key = field(&req, "request_id")?;
+                let Some((input, plan)) = lookup(&tx, key)? else {
+                    if action != "recover_dialogue" {
+                        return not_found("unknown_secretary_request");
+                    }
+                    // Fence the old key in the same transaction that observed
+                    // its absence. A delayed POST cannot start a paid turn.
+                    validate_request_id(key)?;
+                    let id = mint_random_hex(16)?;
+                    let plan = json!({"operation_id":id,"request_id":key,"project":project,
+                        "instance":uid,"status":"interrupted","reason":"dialogue_not_reserved"});
+                    let marker = json!({"action":"chat","_shared":true,"_retired":true});
+                    tx.execute(
+                        "INSERT INTO secretary_requests VALUES(?,?,?,?,?)",
+                        params![id, key, marker.to_string(), plan.to_string(), now_ms()],
+                    )?;
+                    tx.commit()?;
+                    return Ok(ControlOutcome::plain(plan));
+                };
+                if action == "recover_dialogue"
+                    && (input["action"] != "chat" || input["_device"].is_string())
+                {
+                    return deny();
+                }
                 if uid.is_some() && plan["instance"].as_str() != uid.as_deref()
                     || input["_device"] != req["_device"] && device.is_some()
                     || input["action"] == "remember"

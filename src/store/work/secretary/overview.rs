@@ -131,6 +131,70 @@ pub(in crate::store::work) fn people(db: &Connection) -> Result<People> {
     Ok(people)
 }
 
+// Fetch each board and its activity once for the whole page. The caller has
+// already checked the secretary grant for each project instance in this read.
+pub(super) fn briefing_cards(
+    db: &Connection,
+    name: &str,
+    uid: &str,
+    ids: &BTreeSet<String>,
+    profiles: &People,
+) -> Result<BTreeMap<String, Value>> {
+    let Some(p) = Store::query_project(db, name)? else {
+        return Ok(BTreeMap::new());
+    };
+    if knowledge::uid(db, name)? != uid {
+        return Ok(BTreeMap::new());
+    }
+    let board = Board::load(db, &p)?;
+    current_cards(db, &p, &board, ids, profiles)
+}
+
+// The caller authorizes the project for its own role. Reuse the same rules
+// for deciding who is expected to act, independently of the delivery channel.
+pub(in crate::store::work) fn current_cards(
+    db: &Connection,
+    p: &ProjectRecord,
+    board: &Board,
+    ids: &BTreeSet<String>,
+    profiles: &People,
+) -> Result<BTreeMap<String, Value>> {
+    let mut result = BTreeMap::new();
+    let activity = Activity::load(db, &p.name, board)?;
+    let project = stages::Project {
+        board,
+        activity: &activity,
+        profiles,
+        status: &p.status,
+        updated: p.updated_ms,
+    };
+    let progress = Progress::new(board);
+    for order in board.orders.iter().filter(|o| ids.contains(&o.id)) {
+        let mut card = project.card(order, &progress, false);
+        if p.status == "aborted" {
+            card["phase"] = json!("cancelled");
+            card["decision"] = json!(false);
+            card["actor"] = json!("");
+            card["next"] = json!("none");
+        } else if order.state == "WAITING" && order.scope_request["status"] == "pending" {
+            let user = order.scope_request["requires_user"] == true;
+            card["actor"] = json!(if user { "user" } else { "leader" });
+            card["decision"] = json!(user);
+            card["next"] = json!("scope_review");
+        }
+        let actor = match card["actor"].as_str() {
+            Some("leader") => board.leader.as_deref(),
+            Some(id) if board.seats.contains_key(id) => Some(id),
+            _ => None,
+        };
+        if let Some((name, _)) = actor.and_then(|id| profiles.get(id)) {
+            card["actor_name"] = json!(name);
+        }
+        result.insert(order.id.clone(), card);
+    }
+    Ok(result)
+}
+
 pub(super) fn read(db: &Connection, req: &Value) -> Result<Value> {
     let mut page = Page::new(req)?;
     let view = field(req, "view")?;

@@ -1,0 +1,329 @@
+//! Commit only the one move derived by the scheduler from the current
+//! conflict. All observations used for execution stay on the mailbox actor.
+use super::*;
+
+fn digest(v: &Value) -> String {
+    sha256_hex(&v.to_string())
+}
+
+fn budget(db: &Connection, p: &ProjectRecord, uid: &str, b: &Board) -> Result<Value> {
+    let delegation = db
+        .query_row(
+            "SELECT body,expires_ms FROM staffing_delegations WHERE uid=? AND state='active'",
+            [uid],
+            |row| Ok((stored_json(row.get(0)?)?, row.get::<_, i64>(1)?)),
+        )
+        .optional()?;
+    let pool = delegation.map(|(body, expiry)| {
+        json!({"term":digest(&body),"active":expiry>now_ms(),
+        "used":body["calls_used"],"limit":body["max_calls"],"people":body["people_used"]})
+    });
+    Ok(
+        json!({"automatic":b.automatic,"goal":grants::Gate::load(db,&p.name,b)?.summary(),"staffing":pool}),
+    )
+}
+
+fn stamp(db: &Connection, m: &Value, row: &Value, checked: &Value) -> Result<Value> {
+    let names: Vec<_> = checked["installed"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    let installed = checked["installed"].is_array().then_some(names.as_slice());
+    let mut evidence = availability::Evidence::load(db, installed)?;
+    // Starting this review writes a fresh runtime observation for the
+    // Manager. Pin the appointment, identity and configured service seat;
+    // that expected observation is not a change to a worker's availability.
+    let identity = address::person(db, field(m, "agent")?)?.address.identity;
+    let (manager, ready) = match roles::service_seat(db, "manager") {
+        Ok((version, seat)) => (
+            json!([identity, version, digest(&json!(seat))]),
+            evidence.error(&seat, false).is_none(),
+        ),
+        Err(Error::Conflict(_) | Error::Request(_) | Error::NotFound(_)) => (Value::Null, false),
+        Err(e) => return Err(e),
+    };
+    let candidate = &row["options"]["move"]["candidate"];
+    let mut state = json!({"manager":manager,"epoch":m["epoch"],"authority":digest(m),
+        "available":ready,"boards":{},"leaders":{},"people":{},"budgets":{},"candidate":candidate});
+    let mut relevant = BTreeSet::from([field(row, "agent")?.to_owned()]);
+    if let Some(owner) = candidate["owner"].as_str() {
+        relevant.insert(owner.to_owned());
+    }
+    for item in row["requests"].as_array().into_iter().flatten() {
+        let name = field(item, "project")?;
+        if state["boards"][name].is_object() {
+            continue;
+        }
+        let p = Store::query_project(db, name)?
+            .ok_or_else(|| Error::Conflict("project_changed".into()))?;
+        check_scope(db, &m["policy"], &p)?;
+        let uid = knowledge::uid(db, name)?;
+        if item["instance"] != uid {
+            return conflict("project_changed");
+        }
+        let b = Board::load(db, &p)?;
+        state["boards"][name] = json!({"instance":uid,"version":b.version});
+        let leader = b
+            .leader
+            .as_ref()
+            .ok_or_else(|| Error::Conflict("missing_leader".into()))?;
+        relevant.insert(leader.clone());
+        state["leaders"][name] = json!([leader, b.appointments.get(leader)]);
+        state["budgets"][name] = budget(db, &p, &uid, &b)?;
+        for id in [
+            Some(field(row, "agent")?),
+            Some(leader),
+            candidate["owner"]
+                .as_str()
+                .filter(|_| candidate["project"] == name),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if b.seats
+                .get(id)
+                .is_none_or(|s| evidence.error(s, p.snapshot_id.is_some()).is_some())
+            {
+                state["available"] = json!(false);
+            }
+        }
+    }
+    // Reuse the personnel review fingerprint, including changes to other
+    // assignments. Neither other projects nor their workloads go to the model.
+    let people = availability::snapshot(db, &json!({}), installed)?;
+    for entry in people["people"].as_array().into_iter().flatten() {
+        let id = field(entry, "id")?;
+        if relevant.remove(id) {
+            state["people"][id] = entry["review"]["observation"].clone();
+        }
+    }
+    if !relevant.is_empty() {
+        state["available"] = json!(false)
+    }
+    Ok(state)
+}
+
+pub(super) fn reserve(
+    db: &Connection,
+    m: &Value,
+    row: &Value,
+    checked: &Value,
+    body: &mut Value,
+) -> Result<()> {
+    if row["options"]["move"]["candidate"].is_object() {
+        body["checks"] = stamp(db, m, row, checked)?;
+    }
+    Ok(())
+}
+
+fn proposal(m: &Value, state: &Value) -> Result<Value> {
+    let now = now_ms();
+    let expiry = m["policy"]["expires_ms"]
+        .as_i64()
+        .unwrap_or_default()
+        .min(now + 900_000);
+    if expiry <= now {
+        return conflict("appointment_changed");
+    }
+    Ok(
+        json!({"status":"pending","choice":"move","proposal_id":mint_random_hex(16)?,"next":"user",
+        "candidate":state["candidate"],"boards":state["boards"],"epoch":m["epoch"],"agent":m["agent"],
+        "expires_ms":expiry,"reviewed_ms":now}),
+    )
+}
+
+fn differences(before: &Value, after: &Value) -> Vec<&'static str> {
+    [
+        "epoch",
+        "authority",
+        "manager",
+        "available",
+        "boards",
+        "leaders",
+        "people",
+        "budgets",
+        "candidate",
+    ]
+    .into_iter()
+    .filter(|k| before[*k] != after[*k])
+    .collect()
+}
+
+fn stale(changes: Vec<&str>) -> Value {
+    json!({"status":"stale","changed":changes,"next":"user_or_leader"})
+}
+
+fn move_order(tx: &Transaction<'_>, m: &Value, plan: &Value, auto: bool) -> Result<ControlOutcome> {
+    let c = &plan["candidate"];
+    let name = field(c, "project")?;
+    let p =
+        Store::query_project(tx, name)?.ok_or_else(|| Error::Conflict("project_changed".into()))?;
+    check_scope(tx, &m["policy"], &p)?;
+    let mut b = Board::load(tx, &p)?;
+    if plan["expires_ms"].as_i64().unwrap_or(0) <= now_ms()
+        || m["epoch"] != plan["epoch"]
+        || m["agent"] != plan["agent"]
+        || m["policy"]["level"] == 0
+        || (auto && m["policy"]["level"] != 2)
+        || plan["boards"][name]["instance"] != knowledge::uid(tx, name)?
+        || plan["boards"][name]["version"] != b.version
+        || p.status != "active"
+        || !b.enabled
+    {
+        return conflict("coordination_changed");
+    }
+    let op = json!({"action":"move","id":c["order"],"position":c["position"]});
+    let o = &b.orders[b.index(field(c, "order")?)?];
+    let gate = grants::Gate::load(tx, name, &b)?;
+    if !can_delegate(&b, &p, &op)
+        || o.owner != field(c, "owner")?
+        || c["version"] != o.version
+        || !gate.order(&b, o)
+        || migration_pending(tx, name)?
+    {
+        return conflict("outside_delegation");
+    }
+    let before = b.resident_targets(&p);
+    let actor = if auto { field(m, "agent")? } else { "0" };
+    b.apply(&p, "0", &op)?;
+    b.after_action(tx, &p, "0", &op)?;
+    b.version += 1;
+    b.save(tx, name)?;
+    let id = field(plan, "proposal_id")?;
+    let local =
+        json!({"status":"applied","id":c["order"],"version":b.version,"position":c["position"]});
+    log(
+        tx,
+        name,
+        actor,
+        &format!("internal:coordination-{id}"),
+        &op,
+        &local,
+    )?;
+    let receipt = json!({"status":"applied","choice":"move","proposal_id":id,"candidate":c,"mode":if auto{"automatic"}else{"confirmed"},
+        "epoch":m["epoch"],"actor":actor,"version":b.version,"applied_ms":now_ms(),"next":"leader"});
+    Ok(b.notify(&p, before, receipt))
+}
+
+pub(super) fn recommend(
+    tx: &Transaction<'_>,
+    m: &Value,
+    row: &Value,
+    checked: &Value,
+    body: &mut Value,
+    out: &mut ControlOutcome,
+) -> Result<Value> {
+    let state = stamp(tx, m, row, checked)?;
+    if state["available"] != true {
+        return Ok(
+            json!({"status":"unavailable","reason":"model_or_member_unavailable","next":"user_or_leader"}),
+        );
+    }
+    let changes = differences(&body["checks"], &state);
+    if !changes.is_empty() {
+        return Ok(stale(changes));
+    }
+    let plan = proposal(m, &state)?;
+    // A manager asking for information has not finished confirming the facts.
+    if m["policy"]["level"] == 2 && !body["contact"].is_object() {
+        let mut applied = move_order(tx, m, &plan, true)?;
+        out.events.append(&mut applied.events);
+        return Ok(applied.value);
+    }
+    Ok(plan)
+}
+
+pub(super) fn decide(
+    tx: &Transaction<'_>,
+    m: &Value,
+    view: &Value,
+    r: &Value,
+    checked: &Value,
+) -> Result<ControlOutcome> {
+    let key = field(r, "problem")?;
+    let id = field(r, "proposal_id")?;
+    let approve = r["approve"]
+        .as_bool()
+        .ok_or_else(|| Error::Request("approve_required".into()))?;
+    let Some(mut body) = load(tx, key)? else {
+        return conflict("unknown_manager_proposal");
+    };
+    let old = &body["result"];
+    if body["epoch"] != r["epoch"] || old["proposal_id"] != id {
+        return conflict("stale_manager_proposal");
+    }
+    if old["status"] != "pending" {
+        if (old["status"] == "applied" && old["mode"] == "confirmed" && approve)
+            || (old["status"] == "withdrawn" && !approve)
+        {
+            return Ok(ControlOutcome::plain(public(&body)));
+        }
+        return conflict("stale_manager_proposal");
+    }
+    let mut rows = view["conflicts"].as_array().into_iter().flatten();
+    let current = rows.clone().find(|row| row["problem"] == key);
+    let mut result = ControlOutcome::plain(Value::Null);
+    let mut replacement = None;
+    let decision = if !approve {
+        json!({"status":"withdrawn","proposal_id":id,"next":"user_or_leader"})
+    } else if m["epoch"] != r["epoch"] || view["status"] != "active" {
+        stale(vec!["epoch", "authority"])
+    } else if old["expires_ms"].as_i64().unwrap_or_default() <= now_ms() {
+        stale(vec!["expired"])
+    } else if let Some(row) = current {
+        let state = stamp(tx, m, row, checked)?;
+        let changes = differences(&body["checks"], &state);
+        if !changes.is_empty() || state["available"] != true {
+            if state["candidate"].is_object() && state["available"] == true {
+                replacement = Some((proposal(m, &state)?, state));
+            }
+            stale(changes)
+        } else {
+            result = move_order(tx, m, old, false)?;
+            result.value.clone()
+        }
+    } else {
+        let mut changed = vec!["demand"];
+        for (name, board) in body["checks"]["boards"].as_object().into_iter().flatten() {
+            let current = view["projects"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|p| p["project"] == *name);
+            if current.is_none_or(|p| p["instance"] != board["instance"]) {
+                changed.push("instance");
+                break;
+            }
+            if current.is_some_and(|p| p["leader"] != body["checks"]["leaders"][name][0]) {
+                changed.push("leaders");
+                break;
+            }
+        }
+        stale(changed)
+    };
+    let mut response = decision.clone();
+    if let Some((mut plan, state)) = replacement {
+        plan["changed"] = decision["changed"].clone();
+        response["replacement"] = plan.clone();
+        body["checks"] = state;
+        body["result"] = plan;
+    } else {
+        body["result"] = decision;
+        if response["status"] == "stale" {
+            if let Some(row) =
+                rows.find(|v| v["identity"] == body["source"]["conflict"]["identity"])
+            {
+                response["review_again"] = json!({"problem":row["problem"],"epoch":view["epoch"],"options":row["options"]});
+            }
+        }
+    }
+    save(tx, key, &body)?;
+    result.value = if response["status"] == "stale" {
+        response
+    } else {
+        public(&body)
+    };
+    Ok(result)
+}

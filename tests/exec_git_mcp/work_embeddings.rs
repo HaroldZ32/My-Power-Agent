@@ -42,6 +42,8 @@ impl Fixture {
             .join("work/snap")
             .join(key)
             .join("61/memory.sqlite3");
+        project
+            .until(|_| project.work(json!({"action":"run.capture","run":run}))["state"] == "saved");
         assert!(database.is_file());
         let client = AdminClient::connect_unix(project.ws.state_dir().join("admin.sock"));
         let (tx, requests) = mpsc::unbounded_channel();
@@ -489,4 +491,59 @@ async fn work_embeddings_require_one_preview_per_page_and_recheck_the_configurat
     );
     assert_eq!(f.count(), 2);
     assert_eq!(f.requests.len(), 2);
+}
+
+#[test]
+fn unavailable_work_memory_never_blocks_the_next_run_and_replays_the_final_result_once() {
+    let p = TestProject::new();
+    p.assignment(
+        r#"
+    return dict(action="submit",evidence="tested while offline")
+"#,
+    );
+    let mut daemon = p.start();
+    p.setup("one");
+    let dir = p.ws.memory_dir().join("work/snap");
+    fs::create_dir_all(dir.parent().unwrap()).unwrap();
+    fs::write(&dir, "temporarily unavailable").unwrap();
+    p.write(json!({"action":"automatic","on":true}));
+    let first = p.until(|b| b["orders"][0]["state"] == "SUBMITTED");
+    let capture = |run: &Value| p.work(json!({"action":"run.capture","run":run}));
+    let first_run = &first["orders"][0]["delivery_run"];
+    p.until(|_| capture(first_run)["reason"] == "memory_unavailable");
+    p.write(json!({"action":"create","outcome":"second","scope":"more","acceptance":"verify"}));
+    let second = p.until(|b| b["orders"][1]["state"] == "SUBMITTED");
+    let second_run = &second["orders"][1]["delivery_run"];
+    p.until(|_| capture(second_run)["reason"] == "memory_unavailable");
+    daemon.stop();
+    fs::rename(&dir, dir.with_extension("fixture")).unwrap();
+    let _daemon = p.start();
+    p.until(|_| capture(first_run)["state"] == "saved" && capture(second_run)["state"] == "saved");
+    let key: String = p
+        .db()
+        .query_row(
+            "SELECT memory_key FROM project_instances WHERE project='snap'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let db = Connection::open(dir.join(key).join("61/memory.sqlite3")).unwrap();
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM memories", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        2
+    );
+    for run in [first_run, second_run] {
+        let row: String = db
+            .query_row(
+                "SELECT content FROM memories WHERE session_id=?",
+                [run.as_str()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let body: Value = serde_json::from_str(&row).unwrap();
+        assert_eq!(body["final"]["state"], "SUBMITTED");
+        assert_eq!(body["evidence"], "tested while offline");
+        assert!(capture(run)["attempts"].as_i64().unwrap() >= 2);
+    }
 }
