@@ -57,7 +57,13 @@ impl App {
             Action::Track => tr("Track a shared matter", "共享待办"),
             _ => tr("Secretary · review before sending", "秘书 · 发送前核对"),
         };
-        let focused = if self.nav.focus.is_object() {
+        let focused = if self.direct.open() {
+            Some(format!(
+                "{} · {}",
+                self.direct.caption(),
+                tr("Only this person", "仅此人")
+            ))
+        } else if self.nav.focus.is_object() {
             let focus = &self.nav.focus;
             let key = ["order_id", "agent_id", "group_id", "meeting_id", "project"]
                 .into_iter()
@@ -73,7 +79,9 @@ impl App {
         let top = (y + 1).saturating_sub(inside.height as usize);
         if draft.editor.text.is_empty() {
             f.render_widget(
-                Line::from(if self.nav.focus.is_object() {
+                Line::from(if self.direct.open() {
+                    tr("Private · review before sending", "私人消息 · 发送前核对")
+                } else if self.nav.focus.is_object() {
                     tr("Try progress or blockers", "试试「进度」或「为什么卡住了」")
                 } else {
                     tr("Try “status” or /help", "试试「进度怎么样？」或 /help")
@@ -106,7 +114,12 @@ impl App {
             ""
         };
         f.render_widget(Line::from(status).fg(GOLD), hint);
-        let keys = if self.nav.focus.is_object() {
+        let keys = if self.direct.open() {
+            tr(
+                "^D Switch  ^A Read  ^W Idle replies  ^X Revoke  Esc Back",
+                "^D 切换  ^A 已读  ^W 允许空闲回复  ^X 撤销  Esc 返回",
+            )
+        } else if self.nav.focus.is_object() {
             tr(
                 "Enter Ask  ^O Open  Esc Return",
                 "Enter 追问 ^O 打开 Esc 返回",
@@ -127,7 +140,13 @@ impl App {
             let h = (body.height + 1).min(12);
             let popup = Rect::new(body.x, body.bottom() - h.min(body.height), body.width, h);
             f.render_widget(Clear, popup);
-            let sign = if menu.mention { '@' } else { '/' };
+            let sign = if menu.contacts {
+                tr("Contact ", "联系人 ")
+            } else if menu.mention {
+                "@"
+            } else {
+                "/"
+            };
             let title = format!(
                 "{sign}{}  ·  {}",
                 menu.query,
@@ -159,6 +178,45 @@ impl App {
 
     fn timeline(&self, f: &mut Frame, rect: Rect) {
         let mut lines = Vec::new();
+        if self.direct.open() {
+            if self.direct.messages.is_empty() {
+                lines.push(Line::from(tr("No private messages yet.", "还没有私信。")).fg(MUTED));
+            }
+            for mail in &self.direct.messages {
+                let sender = if mail["recipient"] == true {
+                    self.direct.caption()
+                } else {
+                    tr("You", "你").to_owned()
+                };
+                let read = if mail["recipient"] == true {
+                    mail["read_ms"].is_number()
+                } else {
+                    mail["to"][0]["read_ms"].is_number()
+                };
+                let receipt = if read {
+                    tr("Read", "已读")
+                } else if mail["recipient"] == true {
+                    tr("Unread", "未读")
+                } else {
+                    tr("Delivered", "已投递")
+                };
+                lines.push(
+                    Line::from(format!(
+                        "{sender} · {} · {receipt}",
+                        conversation::time_label(mail["created_ms"].as_i64().unwrap_or_default())
+                    ))
+                    .fg(ACCENT),
+                );
+                lines.extend(Text::from(visible(text(&mail["text"]))).lines);
+            }
+            let history = Paragraph::new(lines).wrap(Wrap { trim: false });
+            let scroll = history
+                .line_count(rect.width)
+                .saturating_sub(rect.height as usize + self.direct.scroll as usize)
+                .min(u16::MAX as usize) as u16;
+            f.render_widget(history.scroll((scroll, 0)), rect);
+            return;
+        }
         if self.room.messages.is_empty() && !self.nav.focus.is_object() {
             let welcome = if self.projects.is_empty() {
                 tr("/new Open a local project", "/new 打开本机项目")

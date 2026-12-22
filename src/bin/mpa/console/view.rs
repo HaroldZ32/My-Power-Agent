@@ -913,16 +913,16 @@ impl App {
                     _ if self.data["board"]["automatic"]==true => cost(),
                     _ => tr("Check the workspace before retrying.","重试前请检查工作区。"),
                 };
-                let row = &self.rows[self.selected];
                 let preview = if matches!(
                     op,
                     Op::Approve | Op::Reject | Op::ApproveOrder | Op::ReleaseOrder
                 ) {
-                    &row.detail
+                    &self.rows[self.selected].detail
                 } else {
                     value
                 };
-                let preview = if matches!(op, Op::ApplyProposal | Op::Interpret(_)) {
+                let preview = if matches!(op, Op::ApplyProposal | Op::Interpret(_) | Op::Direct(_))
+                {
                     value.clone()
                 } else if let Op::Talk(a) = op {
                     format!("{warning}\n\n{}", self.review_text(*a, value))
@@ -956,10 +956,13 @@ impl App {
                     format!(
                         "{warning}{auto}\n\n{} {value:?}\n\n{}",
                         tr("Review note", "验收意见"),
-                        row.detail
+                        self.rows[self.selected].detail
                     )
                 } else {
-                    format!("{}  {}\n\n{warning}\n\n{preview}", self.project, row.id)
+                    format!(
+                        "{}  {}\n\n{warning}\n\n{preview}",
+                        self.project, self.rows[self.selected].id
+                    )
                 };
                 let long = message(f, preview);
                 if long {
