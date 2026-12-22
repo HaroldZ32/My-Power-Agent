@@ -395,3 +395,22 @@ fn briefing_device_needs_a_separate_grant_and_only_sees_its_project_orders() {
         }))
         .is_err());
 }
+
+#[test]
+fn paging_does_not_shrink_the_change_count_of_a_later_briefing_item() {
+    let (_f, mut s) = setup();
+    let first = write(&mut s, "demo", goal());
+    let second = write(&mut s, "demo", goal());
+    write(&mut s, "demo", json!({"action":"hold","id":first["id"]}));
+    let full = events(&mut s);
+    let left = call(&mut s, json!({"action":"briefing.sources","limit":1}));
+    assert_eq!(left["items"][0]["object"], second["id"]);
+    let right = call(
+        &mut s,
+        json!({"action":"briefing.sources","limit":1,
+        "through":left["through"],"after":left["next"]}),
+    );
+    assert_eq!(right["items"][0]["object"], first["id"]);
+    assert_eq!(full["items"][1]["changes"], 2);
+    assert_eq!(right["items"][0], full["items"][1]);
+}

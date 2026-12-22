@@ -72,6 +72,7 @@ impl ControlPlaneHandle {
         &self,
         job: &Value,
         host: &mut Option<Arc<dyn HarnessHost>>,
+        unconfirmed: &mut bool,
         prior: Result<Value, String>,
     ) -> Result<Value, String> {
         let run = job["run"].as_str().ok_or("invalid_run")?;
@@ -84,10 +85,9 @@ impl ControlPlaneHandle {
         }
         let result = choice["result"].take();
         if choice["confirmed"] == true && !job["snapshot"].is_object() {
-            if let Some(writer) = host.take() {
-                if !stop_writer(&writer).await {
-                    return Err("run_shutdown_not_confirmed".into());
-                }
+            if !stop_owned_writer(host).await {
+                *unconfirmed = true;
+                return Err("run_shutdown_not_confirmed".into());
             }
             if job["leader"] == false && result["commit"].is_string() {
                 let base = &choice["workspace_commit"];
