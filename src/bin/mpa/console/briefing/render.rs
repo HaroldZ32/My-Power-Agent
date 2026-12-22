@@ -72,6 +72,15 @@ pub(super) fn page(b: &mut Value) -> String {
         )
         .into(),
     ];
+    if b["next"].is_number() {
+        lines.push(
+            tr(
+                "Esc then Ctrl+B for the next page.",
+                "按 Esc 返回，再按 Ctrl+B 查看下一页。",
+            )
+            .into(),
+        );
+    }
     let headings = [
         tr("Your decisions", "等你决定"),
         tr("Completed", "已完成"),

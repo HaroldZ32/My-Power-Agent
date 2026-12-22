@@ -1,6 +1,23 @@
 //! Memory collection is not a work Run and never owns a scheduler seat.
 use super::*;
 
+// Reconstruct only the authorized excerpt. Inspection receipts belong to
+// the Leader and must not become input to the helper.
+fn excerpt(request: &Value, view: &Value) -> Result<Value, String> {
+    if request["action"] == "evidence" {
+        if !request["order_id"].is_string()
+            || (!view["evidence"].is_string() && !view["verification"].is_object())
+        {
+            return Err("missing_candidate_evidence".into());
+        }
+        return Ok(
+            json!({"order":view["order"],"version":view["version"],"candidate":view["candidate"],
+            "evidence":view["evidence"],"verification":view["verification"]}),
+        );
+    }
+    Ok(view["data"].clone())
+}
+
 impl ControlPlaneHandle {
     pub(super) async fn capture_loop(&self, mut stop: watch::Receiver<bool>) {
         let mut drain = self.memory().maintenance();
@@ -88,18 +105,20 @@ impl ControlPlaneHandle {
                     return Err("assistant_not_authorized".into());
                 }
                 let source = self.inspect_candidate(job, &r["source"]).await?;
-                if source.to_string().len() > 65536 {
+                let selected = excerpt(&r["source"], &source)?;
+                if selected.to_string().len() > 65536 {
                     return Err("assistant_page_too_large".into());
                 }
                 let digest = crate::store::sha256_hex(
-                    &json!([action, question, r["source"], source["data"]]).to_string(),
+                    &json!([action, question, r["source"], source["version"], selected])
+                        .to_string(),
                 );
                 let mut reserve = json!({"action":"assistant.reserve","role":action,"request_id":r["request_id"],"digest":digest});
                 let turn = self.interact(job, &reserve).await?;
                 if turn["status"] != "reserved" {
                     return Ok(turn);
                 }
-                let input = json!({"question":question,"source":source["data"]});
+                let input = json!({"question":question,"source":selected});
                 let answer = self
                     .assist(job, &turn, SubagentRole::parse(action)?, input)
                     .await;
@@ -111,7 +130,8 @@ impl ControlPlaneHandle {
                         .inspect_candidate(job, &r["source"])
                         .await
                         .is_ok_and(|fresh| {
-                            fresh["data"] == source["data"] && fresh["version"] == source["version"]
+                            fresh["version"] == source["version"]
+                                && excerpt(&r["source"], &fresh).is_ok_and(|v| v == selected)
                         })
                     {
                         reserve["answer"] = json!(text);
