@@ -324,25 +324,24 @@ impl App {
         Ok(())
     }
 
+    pub(super) fn pending_dialogue(&self, raw: &str) -> Option<&Value> {
+        self.composer.consent.in_flight.iter().find(|v| {
+            v["text"] == raw
+                && v["project"] == self.project
+                && v["expected_instance"].is_string()
+                && v["expected_instance"] == self.data["board"]["instance"]
+        })
+    }
+
     pub(super) async fn dialogue_turn(
         &mut self,
         client: &AdminClient,
         raw: String,
         terminal: &mut ConsoleTerminal,
     ) -> Result<()> {
-        if !self.dialogue_permitted() {
-            return Err("project_dialogue_expired".into());
-        }
-        // A preview can overwrite the generic retry key. Recover a paid turn by
-        // its own key before allowing another submission of this same text.
-        if let Some(key) = self
-            .composer
-            .consent
-            .in_flight
-            .iter()
-            .find(|v| v["text"] == raw && v["expected_instance"] == self.data["board"]["instance"])
-            .cloned()
-        {
+        // A paid turn may have used the last allowed call. A receipt lookup
+        // authorizes no new model use, even after expiry or local revocation.
+        if let Some(key) = self.pending_dialogue(&raw).cloned() {
             let receipt = client
                 .conversation(
                     json!({"action":"recover_dialogue","request_id":key["request_id"],
@@ -375,6 +374,9 @@ impl App {
                 "正在核对回执，未再次发送。",
             )
             .into());
+        }
+        if !self.dialogue_permitted() {
+            return Err("project_dialogue_expired".into());
         }
         self.talk_action(client, Action::ModelChat, raw, terminal, true)
             .await
@@ -633,6 +635,34 @@ mod dialogue_tests {
         app.scope_changed("demo", "v2");
         assert!(!app.dialogue_permitted());
         assert!(app.composer.consent.project.is_none());
+    }
+
+    #[test]
+    fn exhausted_or_expired_dialogue_can_recover_only_its_existing_request() {
+        for calls in [1, 20] {
+            let mut app = configured();
+            app.approve_dialogue(&app.dialogue_consent()).unwrap();
+            for n in 1..=calls {
+                app.reserve_dialogue(&json!({"request_id":n,"text":format!("turn {n}"),
+                    "project":"demo","expected_instance":"v"}))
+                    .unwrap();
+            }
+            let text = format!("turn {calls}");
+            if calls == 1 {
+                app.composer.consent.project.as_mut().unwrap().0 -= Duration::from_secs(901);
+            }
+            assert!(!app.dialogue_permitted());
+            assert_eq!(app.pending_dialogue(&text).unwrap()["request_id"], calls);
+            assert!(app.pending_dialogue("different").is_none());
+            assert!(app.reserve_dialogue(&json!({})).is_err());
+            app.local_only();
+            assert!(app.pending_dialogue(&text).is_some());
+            app.data["board"]["instance"] = json!("other");
+            assert!(app.pending_dialogue(&text).is_none());
+            app.data["board"]["instance"] = json!("v");
+            app.remember_suggestions(&json!({"request_id":calls}));
+            assert!(app.pending_dialogue(&text).is_none());
+        }
     }
 
     #[test]
