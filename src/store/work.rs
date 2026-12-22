@@ -710,7 +710,10 @@ impl Board {
         if require_independent && (parent.is_some() || !self.enabled) {
             return invalid("independent_check_requires_managed_goal");
         }
-        let meeting_first = actor == "0" && (flag(r, "meeting_first")? || meetings::requested(r));
+        let meeting_first = actor == "0" && meetings::requested(r)?;
+        if meeting_first && !self.enabled {
+            return invalid("meeting_requires_on_demand");
+        }
         self.orders.push(Order {
             meeting_waits: BTreeSet::new(),
             staffing_waits: BTreeSet::new(),
@@ -792,6 +795,14 @@ impl Board {
         }
         let target = &mut self.orders[index];
         let prior = meetings::requirement(target);
+        if target.parent.is_none()
+            && (r.get("meeting_first").is_some() || r["outcome"] != target.outcome)
+        {
+            target.meeting_first = meetings::requested(r)?;
+            if target.meeting_first && !self.enabled {
+                return invalid("meeting_requires_on_demand");
+            }
+        }
         target.outcome = field(r, "outcome")?.into();
         target.acceptance = field(r, "acceptance")?.into();
         if r.get("input_baseline").is_some() {
@@ -800,8 +811,6 @@ impl Board {
         if prior != meetings::requirement(target) {
             target.decisions.clear();
             target.technical_meeting = target.parent.is_none() && flag(r, "technical_meeting")?;
-            target.meeting_first |=
-                target.parent.is_none() && (flag(r, "meeting_first")? || meetings::requested(r));
         }
         for o in &mut self.orders {
             if affected.contains(&o.id) {

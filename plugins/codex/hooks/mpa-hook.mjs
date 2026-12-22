@@ -104,6 +104,7 @@ const CHANNEL_MCP_TOOLS = new Set([
   "ack",
   "whoami",
   "secretary_context",
+  "secretary_team",
   "secretary_step",
   "roster",
   "meeting_create",
