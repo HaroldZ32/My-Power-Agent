@@ -239,7 +239,18 @@ fn git_verifier_gets_a_clean_read_only_copy_and_cannot_publish_a_commit() {
         check=children[1]
         if check["state"]!="SUBMITTED":return wait()
         assert check["git_check"]["passed"] and check["git_check"]["independent"]
-        return dict(action="submit",actions=[dict(action="accept",id=check["id"],note="reviewed tests")],commit=src["commit"],evidence="verified")
+        assert not check.get("commit")
+        def inspect(action,**args):
+            result=call("project_candidate",action=action,order_id=check["id"],version=check["version"],**args)
+            assert result["ok"] and result["candidate"]==src["commit"]==result["baseline"],result
+            assert result["evidence"]=="peer test"
+            return result
+        proof=inspect("tree",path="src")
+        paths=[f["path"] for f in proof["data"]["items"]]
+        assert "src/test" in paths and "src/private" not in paths,paths
+        assert inspect("file",path="src/test")["data"]["items"][0]["text"]=="pass"
+        assert inspect("diff")["data"]["items"]==[]
+        return dict(action="submit",actions=[dict(action="accept",id=check["id"],note="reviewed tests",review_ref=proof["review_ref"])],commit=src["commit"],evidence="verified")
     if job["owner"]=="62":
         Path("src").mkdir(exist_ok=True)
         Path("src/test").write_text("pass")
