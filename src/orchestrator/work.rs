@@ -118,8 +118,10 @@ fn parse_work_result(output: &str) -> Result<Value, String> {
 impl ControlPlaneHandle {
     async fn scheduled_job(
         &self,
-    ) -> Result<(Value, Option<tokio::sync::OwnedMutexGuard<()>>), crate::control_plane::ControlError>
-    {
+    ) -> Result<
+        (Value, Option<tokio::sync::OwnedRwLockWriteGuard<()>>),
+        crate::control_plane::ControlError,
+    > {
         let mut deferred = Vec::new();
         let mut reserved = None;
         let mut guard = None;
@@ -140,7 +142,7 @@ impl ControlPlaneHandle {
             // Prevent a new dispatch between the idle check and host exit.
             drop(guard.take());
             let hooks = self.orchestrator().hooks();
-            let lock = self.event_bus().dispatch_gate(owner).try_lock_owned().ok();
+            let lock = self.event_bus().dispatch_gate(owner).try_write_owned().ok();
             if lock.is_none()
                 || hooks.captain_turn_active(owner)
                 || hooks.captain_wakeup_queue_len(owner) > 0
