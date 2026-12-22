@@ -49,6 +49,7 @@ enum Tab {
 #[derive(Clone, Copy, PartialEq)]
 enum Op {
     Briefing,
+    BriefingApply,
     ScopeMenu,
     Scope(usize, bool),
     Direct(direct::Operation),
@@ -105,6 +106,7 @@ impl Op {
             Self::ScopeMenu => tr("Review write requests", "核对写入申请"),
             Self::Scope(_, true) => tr("Approve write scope", "批准写入范围"),
             Self::Scope(_, false) => tr("Decline write scope", "拒绝写入范围"),
+            Self::BriefingApply => tr("Confirm briefing action", "确认简报操作"),
             Self::Briefing => tr("Briefing", "上线简报"),
             Self::Direct(_) => tr("Private messages", "私信"),
             Self::Work => tr("Work", "工作看板"),
@@ -775,9 +777,9 @@ impl App {
         value: String,
         terminal: &mut ConsoleTerminal,
     ) -> Result<()> {
-        if op == Op::Briefing {
+        if matches!(op, Op::Briefing | Op::BriefingApply) {
             return self
-                .open_briefing(&options()?.connect_client().await?)
+                .briefing_action(&options()?.connect_client().await?, op, &value)
                 .await;
         }
         if let Op::Direct(operation) = op {

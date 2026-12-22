@@ -373,6 +373,9 @@ impl App {
                 }
                 let action = draft.action();
                 if action == Action::Write {
+                    if self.briefing_command(&value) {
+                        return Some((Op::Briefing, value));
+                    }
                     if let Some(control) = self.dialogue_control(&value) {
                         return control;
                     }

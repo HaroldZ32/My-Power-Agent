@@ -18,7 +18,7 @@ pub(super) struct Room {
     pub(super) status: Value,
     devices: Vec<Value>,
     pub(super) messages: Vec<Value>,
-    matters: Vec<Value>,
+    pub(super) matters: Vec<Value>,
     cursor: u64,
     pub(super) stream: Option<ProjectEventStream>,
     pub(super) sections: Vec<(Section, usize)>,

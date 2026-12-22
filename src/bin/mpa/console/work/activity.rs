@@ -123,6 +123,20 @@ impl App {
             "activity" => {
                 let id = link["id"].as_str().ok_or_else(stale)?;
                 Self::focus_decision(client, name, &mut next.data, text(&link["kind"]), id).await?;
+                if link["kind"] == "matter"
+                    && !next.room.matters.iter().any(|m| m["matter_id"] == id)
+                {
+                    let page=client.conversation(json!({"action":"matters","project":name,"expected_instance":uid,"matter_id":id})).await?;
+                    let matter = items(&page["matters"])
+                        .iter()
+                        .find(|m| {
+                            m["instance"] == uid
+                                && m["matter_id"] == id
+                                && !matches!(m["state"].as_str(), Some("cancelled" | "done"))
+                        })
+                        .ok_or_else(stale)?;
+                    next.room.matters.push(matter.clone());
+                }
                 next.reset();
                 let row_id = match text(&link["kind"]) {
                     "delivery" => {
@@ -145,6 +159,7 @@ impl App {
                             .ok_or_else(stale)?;
                         format!("message:{}", m["message_id"])
                     }
+                    "matter" => format!("matter:{id}"),
                     "question" | "proposal" | "order" => id.into(),
                     _ => return Err(stale()),
                 };

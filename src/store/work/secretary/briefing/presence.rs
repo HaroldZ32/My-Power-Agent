@@ -195,6 +195,15 @@ pub(in crate::store::work::secretary) fn view(
             None => return Ok(json!({"items":[]})),
         },
     };
+    let event = match r.get("event_id") {
+        None => None,
+        Some(v) if scope.is_none() && r["briefing_id"].is_string() && offset == 0 => Some(
+            v.as_i64()
+                .filter(|n| *n > 0)
+                .ok_or_else(|| Error::Request("invalid_event_id".into()))?,
+        ),
+        _ => return invalid("invalid_event_id"),
+    };
     let missing = || Error::NotFound("briefing_not_found".into());
     let mut b = db
         .query_row(
@@ -216,9 +225,9 @@ pub(in crate::store::work::secretary) fn view(
         LEFT JOIN project_instances i ON i.uid=s.uid LEFT JOIN briefing_settings g ON g.uid=s.uid
         WHERE e.briefing=?1 AND (?2 IS NULL OR (s.uid=?2 AND s.kind='order')) AND s.created_ms>=?3
         AND (g.enabled OR (s.uid IS NULL AND EXISTS(SELECT 1 FROM briefing_settings WHERE enabled)))
-        ORDER BY s.seq DESC LIMIT -1 OFFSET ?4",
+        AND (?5 IS NULL OR e.seq=?5) ORDER BY s.seq DESC LIMIT -1 OFFSET ?4",
     )?;
-    let mut rows = stmt.query(params![id, scope, now_ms() - RETAIN_MS, offset])?;
+    let mut rows = stmt.query(params![id, scope, now_ms() - RETAIN_MS, offset, event])?;
     let mut items = Vec::new();
     let mut next = None;
     let mut scanned = offset;
@@ -270,6 +279,8 @@ pub(in crate::store::work::secretary) fn view(
     if scope.is_some() {
         // No acknowledgement metadata or offline times on paired devices.
         b = json!({"id":id});
+    } else {
+        facts::annotate(db, &mut items)?;
     }
     b["next"] = json!(next);
     b["items"] = json!(items);
@@ -285,7 +296,7 @@ pub(in crate::store::work::secretary) fn request(
     let allowed: &[&str] = match op {
         "presence.open" => &["session", "client"],
         "presence.close" | "presence.pulse" => &["session"],
-        "briefing.get" => &["briefing_id", "limit", "offset"],
+        "briefing.get" => &["briefing_id", "limit", "offset", "event_id"],
         "briefing.received" | "briefing.read" => &["session", "briefing_id"],
         _ => return invalid("invalid_presence_action"),
     };
