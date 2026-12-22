@@ -24,6 +24,11 @@ pub(in crate::store) fn initialize_versions(db: &mut Connection) -> rusqlite::Re
 pub(super) fn delegate(b: &mut Board, row: &Value, output: &str) -> Result<String> {
     let plan = &row["plan"];
     let id = field(row, "id")?;
+    let verifier = field(plan, "verifier")?;
+    let independent = inspection::independent(plan, verifier);
+    if plan["require_independent"] == true && !independent {
+        return conflict("independent_verification_required");
+    }
     let order = b.create(
         field(plan, "leader")?,
         &json!({
@@ -35,7 +40,8 @@ pub(super) fn delegate(b: &mut Board, row: &Value, output: &str) -> Result<Strin
     let i = b.index(&order)?;
     b.orders[i].snapshot_base = Some(output.into());
     b.orders[i].integration_check = Some(json!({"target":plan["target"],"composition":id,
-        "snapshot_id":output,"revision":plan["revision"]}));
+        "snapshot_id":output,"revision":plan["revision"],"verifier":verifier,
+        "independent":independent,"authors":inspection::authors(plan)}));
     Ok(order)
 }
 
@@ -55,6 +61,9 @@ pub(super) fn verify(
     let input = field(group, "snapshot_id")?;
     let ctx = check.integration_check.as_ref().ok_or_else(missing)?;
     if ctx["passed"] != true
+        || (o.require_independent && ctx["independent"] != true)
+        || ctx.get("verifier").is_some_and(|v| v != &check.owner)
+        || !check.owner_verified
         || ctx["snapshot_id"] != input
         || ctx["composition"] != group["id"]
         || ctx["target"] != o.id
@@ -71,11 +80,12 @@ pub(super) fn verify(
     // A user may also accept a check while the Leader is running. The
     // Leader must still have seen the exact evidence on this invocation.
     let seen = &leader_run["claim"]["reviews"][id];
-    if seen["run"] != run
+    if (seen["run"] != run
         || seen["snapshot_id"] != member["snapshot_id"]
         || seen["version"]
             .as_u64()
-            .is_none_or(|v| v != check.version && v.checked_add(1) != Some(check.version))
+            .is_none_or(|v| v != check.version && v.checked_add(1) != Some(check.version)))
+        && !inspection::reopened(db, field(leader_run, "run")?, check)?
     {
         return conflict("stale_child_review");
     }
@@ -102,11 +112,16 @@ pub(super) fn verify(
     {
         return Err(missing());
     }
-    Ok(
-        json!({"order_id":id,"version":check.version,"owner":check.owner,"run":run,
+    let mut proof = json!({"order_id":id,"version":check.version,"owner":check.owner,"run":run,
         "snapshot_id":input,"root":candidate.root,"checks":check.acceptance,"passed":true,
-        "evidence":check.result,"artifact_id":check.artifact_id}),
-    )
+        "evidence":check.result,"artifact_id":check.artifact_id});
+    // Old pending approvals retain exactly their old proof and no new authority.
+    if ctx["independent"].is_boolean() {
+        proof["independent"] = ctx["independent"].clone();
+        proof["authors"] = ctx["authors"].clone();
+        proof["verifier_identity"] = json!(b.owner_identity(check));
+    }
+    Ok(proof)
 }
 
 pub(super) fn head(db: &Connection, uid: &str) -> Result<Value> {

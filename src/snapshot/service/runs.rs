@@ -238,8 +238,12 @@ impl ControlPlaneHandle {
             .await
             .map_err(|_| Error::Conflict("snapshot_input_unavailable".into()))?;
         let dir = store.dir.clone();
+        let review = job["order"]["integration_check"].is_object();
         let (path, id) = blocking(move || {
             input.restore(&path, &dir)?;
+            if review {
+                input.review_permissions(&path, true)?;
+            }
             let id = identity(&path)?;
             Ok((path, id))
         })
@@ -350,7 +354,9 @@ impl ControlPlaneHandle {
                 tree::install_new(&path, &trash)?;
             }
             if exists(&trash)? {
-                Files::scan(&trash, &dir, &expected)?.verify(&row["seal"])?;
+                let files = Files::scan(&trash, &dir, &expected)?;
+                files.verify(&row["seal"])?;
+                files.contents.review_permissions(&trash, false)?;
                 fs::remove_dir_all(&trash)?;
                 fs::File::open(trash.parent().unwrap())?.sync_all()?;
             }
@@ -365,6 +371,11 @@ impl ControlPlaneHandle {
 impl ControlPlaneHandle {
     /// Only the frozen briefing authorizes inspection. No ambient project ID,
     /// source path, unfiltered evidence, private handoff or mutable branch.
+    pub(crate) async fn read_candidate_archive(&self, job: &Value, id: &str) -> Result<Archive> {
+        let _reader = self.snapshot_lock.read().await;
+        SnapshotStore::for_job(self, job).await?.read(id).await
+    }
+
     pub(crate) async fn snapshot_run_query(&self, job: &Value, req: &Value) -> Result<Value> {
         let _reader = self.snapshot_lock.read().await;
         let store = SnapshotStore::for_job(self, job).await?;

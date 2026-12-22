@@ -1,0 +1,292 @@
+//! Resolve visibility on the mailbox actor, read immutable bytes elsewhere,
+//! then validate the same observation again before returning it to the caller.
+use super::*;
+
+fn reference(run: &str, o: &Order) -> (String, Value) {
+    let input = json!({"action":"candidate.open","run":run,"id":o.id,
+        "delivery":composition::reviewed(o)});
+    (
+        format!("inspection-{}", sha256_hex(&input.to_string())),
+        input,
+    )
+}
+
+fn receipt(db: &Connection, project: &str, run: &str, o: &Order) -> Result<Option<Value>> {
+    let (key, input) = reference(run, o);
+    // The actor namespace is internal. A user or resident request with a
+    // matching id cannot create an inspection on behalf of a running Leader.
+    Ok(db
+        .query_row(
+            "SELECT response FROM work_log WHERE project=? AND actor='inspection'
+         AND request_id=? AND request=?",
+            params![project, key, input.to_string()],
+            |r| stored_json(r.get(0)?),
+        )
+        .optional()?)
+}
+
+pub(super) fn validate(
+    db: &Connection,
+    p: &ProjectRecord,
+    run: &str,
+    o: &Order,
+    supplied: &Value,
+) -> Result<()> {
+    if !supplied.is_string()
+        || receipt(db, &p.name, run, o)?.is_none_or(|r| r["review_ref"] != *supplied)
+    {
+        return conflict("stale_child_review");
+    }
+    Ok(())
+}
+
+pub(super) fn inspect(
+    db: &mut Connection,
+    run: &str,
+    actor: &str,
+    order: Option<&str>,
+    opened: Option<&Value>,
+) -> Result<ControlOutcome> {
+    let tx = db.transaction()?;
+    let (project, root, claim, head): (String, String, Value, Option<String>) = tx
+        .query_row(
+            "SELECT w.project,w.order_id,e.claim,e.host->>'workspace_commit'
+         FROM work_runs w JOIN run_environments e ON e.run=w.id
+         JOIN project_instances i ON i.project=w.project AND i.uid=e.claim->>'instance'
+         JOIN person_profiles x ON x.agent=w.owner AND x.identity=e.claim->>'owner_identity'
+         WHERE w.id=? AND w.owner=? AND w.result IS NULL AND w.ended_ms IS NULL
+         AND e.claim->>'meeting' IS NULL",
+            params![run, actor],
+            |r| Ok((r.get(0)?, r.get(1)?, stored_json(r.get(2)?)?, r.get(3)?)),
+        )
+        .optional()?
+        .ok_or_else(|| Error::Conflict("stale_run".into()))?;
+    let p =
+        Store::query_project(&tx, &project)?.ok_or_else(|| Error::Conflict("stale_run".into()))?;
+    let b = Board::load(&tx, &p)?;
+    let current = &b.orders[b.index(&root)?];
+    if !b.enabled
+        || !matches!(p.status.as_str(), "active" | "paused")
+        || !b.seats.contains_key(actor)
+        || !current.owned_by(actor)
+        || current.state != "RUNNING"
+        || current.run.as_deref() != Some(run)
+    {
+        return conflict("stale_run");
+    }
+    let snapshot = p.snapshot_id.is_some();
+    let mut view = json!({"instance":claim["instance"],"mode":if snapshot{"snapshot"}else{"git"}});
+    let child = match order {
+        None => {
+            view["order"] = json!(root);
+            view["version"] = claim["order_version"].clone();
+            view["candidate"] = if snapshot {
+                claim["input"].clone()
+            } else {
+                json!(head)
+            };
+            view["baseline"] = if snapshot {
+                claim["baseline"].clone()
+            } else {
+                json!(head)
+            };
+            None
+        }
+        Some(id) => {
+            let child = b
+                .orders
+                .iter()
+                .find(|c| {
+                    c.id == id
+                        && c.parent.as_deref() == Some(&root)
+                        && b.leader(actor)
+                        && current.parent.is_none()
+                        && matches!(c.state.as_str(), "SUBMITTED" | "ACCEPTED")
+                        && c.owner != actor
+                        && c.owner_verified
+                })
+                .ok_or_else(|| Error::Request("candidate_not_in_run".into()))?;
+            let source = child
+                .delivery_run
+                .as_ref()
+                .ok_or_else(|| Error::Conflict("missing_delivery_proof".into()))?;
+            let baseline: Option<String> = tx.query_row(
+                "SELECT CASE WHEN s.uid IS NOT NULL THEN s.claim->>'base' ELSE e.host->>'workspace_commit' END
+                 FROM work_runs w JOIN run_environments e ON e.run=w.id
+                 JOIN project_instances i ON i.project=w.project AND i.uid=e.claim->>'instance'
+                 JOIN person_profiles x ON x.agent=w.owner AND x.identity=e.claim->>'owner_identity'
+                 LEFT JOIN snapshot_runs s ON s.run=w.id AND s.uid=i.uid
+                 WHERE w.id=? AND w.project=? AND w.order_id=? AND w.owner=? AND w.ended_ms IS NOT NULL
+                 AND w.result->>'action'='submit' AND ((? AND s.output=? AND s.phase IN ('finished','cleaned'))
+                 OR (NOT ? AND w.result->>'commit' IS ?))",
+                params![source,project,id,child.owner,snapshot,child.snapshot_id,snapshot,child.commit],
+                |r| r.get(0)
+            ).optional()?.ok_or_else(||Error::Conflict("missing_delivery_proof".into()))?;
+            view["order"] = json!(id);
+            view["version"] = json!(child.version);
+            view["delivery"] = composition::reviewed(child);
+            view["evidence"] = json!(child.result);
+            view["baseline"] = json!(baseline);
+            view["candidate"] = if snapshot {
+                json!(child.snapshot_id)
+            } else {
+                json!(child.commit)
+            };
+            view["verification"] = json!(child
+                .integration_check
+                .as_ref()
+                .or(child.git_check.as_ref()));
+            Some(child)
+        }
+    };
+    if let Some(prior) = opened {
+        if prior != &view {
+            return conflict("stale_child_review");
+        }
+        if let Some(o) = child {
+            let receipt = match receipt(&tx, &project, run, o)? {
+                Some(v) => v,
+                None => {
+                    let (key, input) = reference(run, o);
+                    let v = json!({"review_ref":mint_random_hex(16)?,"observed_ms":now_ms()});
+                    log(&tx, &project, "inspection", &key, &input, &v)?;
+                    v
+                }
+            };
+            view["review_ref"] = receipt["review_ref"].clone();
+            view["observed_ms"] = receipt["observed_ms"].clone();
+        }
+    }
+    tx.commit()?;
+    Ok(ControlOutcome::plain(view))
+}
+
+pub(super) fn authors(plan: &Value) -> BTreeSet<&str> {
+    ["members", "inherited"]
+        .into_iter()
+        .flat_map(|k| plan[k].as_array().into_iter().flatten())
+        .flat_map(|m| {
+            m["owner"].as_str().into_iter().chain(
+                m["prior_authors"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str),
+            )
+        })
+        .chain(plan["resolver"].as_str())
+        .collect()
+}
+
+pub(super) fn independent(plan: &Value, verifier: &str) -> bool {
+    let authors = authors(plan);
+    !authors.is_empty()
+        && !authors.contains(verifier)
+        && plan["members"].as_array().is_some_and(|m| {
+            m.iter()
+                .all(|v| v["owner"].is_string() || v["external"].is_object())
+        })
+}
+
+impl Board {
+    pub(super) fn git_check(
+        &self,
+        r: &Value,
+        verifier: &str,
+        parent: Option<&str>,
+        paths: &[String],
+    ) -> Result<Option<Value>> {
+        if r.get("verify_order").is_none() {
+            return Ok(None);
+        }
+        let source = &self.orders[self.index(field(r, "verify_order")?)?];
+        if !self.enabled
+            || parent.is_none()
+            || source.parent.as_deref() != parent
+            || source.state != "ACCEPTED"
+            || source.snapshot_id.is_some()
+            || source.commit.is_none()
+            || source.delivery_run.is_none()
+            || r["verify_run"] != json!(source.delivery_run)
+            || !source.owner_verified
+            || !paths.is_empty()
+        {
+            return conflict("invalid_verification_source");
+        }
+        let independent = verifier != source.owner && !source.prior_authors.contains(verifier);
+        if !independent
+            && (flag(r, "independent")?
+                || self.orders[self.index(parent.unwrap_or_default())?].require_independent)
+        {
+            return conflict("independent_verification_required");
+        }
+        Ok(Some(
+            json!({"target":source.id,"version":source.version,"author":source.owner,
+            "author_identity":self.owner_identity(source),"run":source.delivery_run,"commit":source.commit,
+            "verifier":verifier,"independent":independent,"prior_authors":source.prior_authors}),
+        ))
+    }
+
+    pub(super) fn has_git_check(&self, root: &str, reply: &Value) -> bool {
+        let Some(sha) = reply["commit"].as_str() else {
+            return false;
+        };
+        self.orders.iter().any(|check| {
+            let Some(proof) = check.git_check.as_ref() else {
+                return false;
+            };
+            check.parent.as_deref() == Some(root)
+                && check.state == "ACCEPTED"
+                && check.owner_verified
+                && check.delivery_run.is_some()
+                && proof["verifier"] == check.owner
+                && proof["passed"] == true
+                && proof["independent"] == true
+                && proof["commit"] == sha
+                && self.orders.iter().any(|source| {
+                    source.parent.as_deref() == Some(root)
+                        && source.state == "ACCEPTED"
+                        && source.owner_verified
+                        && source.owner != check.owner
+                        && !source.prior_authors.contains(&check.owner)
+                        && proof["target"] == source.id
+                        && proof["version"] == source.version
+                        && proof["run"] == json!(source.delivery_run)
+                        && source.commit.as_deref() == Some(sha)
+                })
+        })
+    }
+}
+
+// Revalidate a refreshed review when promoting a goal, including when the
+// Leader accepted the check in the same reply and incremented its version.
+pub(super) fn reopened(db: &Connection, run: &str, check: &Order) -> Result<bool> {
+    let Some((project, reply)) = db
+        .query_row(
+            "SELECT project,result FROM work_runs WHERE id=? AND result IS NOT NULL",
+            [run],
+            |r| Ok((r.get::<_, String>(0)?, stored_json(r.get(1)?)?)),
+        )
+        .optional()?
+    else {
+        return Ok(false);
+    };
+    let accepted = reply["actions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|a| a["action"] == "accept" && a["id"] == check.id);
+    let Some(supplied) = accepted
+        .and_then(|a| a.get("review_ref"))
+        .or_else(|| reply["review_refs"].get(&check.id))
+    else {
+        return Ok(false);
+    };
+    let mut observed = check.clone();
+    if accepted.is_some() {
+        observed.state = "SUBMITTED".into();
+        observed.version = observed.version.saturating_sub(1);
+    }
+    Ok(supplied.is_string()
+        && receipt(db, &project, run, &observed)?.is_some_and(|v| v["review_ref"] == *supplied))
+}

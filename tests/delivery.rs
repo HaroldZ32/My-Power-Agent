@@ -611,3 +611,32 @@ fn goal_grant_allows_verified_local_composition_without_claiming_a_queued_export
     assert!(!dest.exists());
     assert_eq!(p.work(request(&order, "get"))["state"], "QUEUED");
 }
+
+#[test]
+fn independent_snapshot_check_refuses_authors_and_records_the_verified_identity() {
+    let rejected = TestProject::new();
+    rejected.assignment(&VERIFY.replace("verifier=\"63\"", "verifier=\"62\",independent=True"));
+    let _daemon = rejected.start();
+    rejected.init("a");
+    let b = rejected.until(|b| b["orders"][0]["state"] == "FAILED");
+    assert!(
+        b["orders"][0]["note"]
+            .as_str()
+            .unwrap()
+            .contains("independent_verification_required"),
+        "{b}"
+    );
+    assert_eq!(b["orders"].as_array().unwrap().len(), 2);
+    assert!(b["orders"][0]["integration"].is_null());
+
+    let (p, _daemon, _) = verified_with(
+        |_| {},
+        &VERIFY.replace("verifier=\"63\"", "verifier=\"63\",independent=True"),
+    );
+    let b = p.board();
+    let proof = &b["orders"][0]["integration"]["verification"];
+    assert_eq!(proof["authors"], json!(["62"]));
+    assert_eq!(proof["owner"], "63");
+    assert!(proof["verifier_identity"].is_string());
+    assert_eq!(proof["independent"], true);
+}
