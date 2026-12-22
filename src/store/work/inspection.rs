@@ -129,6 +129,14 @@ pub(super) fn inspect(
             view["baseline"] = json!(baseline);
             view["candidate"] = if snapshot {
                 json!(child.snapshot_id)
+            } else if let Some(check) = &child.git_check {
+                // The verifier cannot publish a commit. Inspect exactly the
+                // read-only input recorded at the start of that delivery.
+                let sha = field(check, "commit")?;
+                if baseline.as_deref() != Some(sha) {
+                    return conflict("missing_delivery_proof");
+                }
+                json!(sha)
             } else {
                 json!(child.commit)
             };
