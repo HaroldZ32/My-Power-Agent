@@ -218,7 +218,11 @@ impl App {
             return Ok(());
         }
         let action = if value.is_empty() {
-            Command::Read
+            if self.briefing.page["next"].is_number() {
+                Command::Next
+            } else {
+                Command::Read
+            }
         } else {
             command(value).ok_or_else(stale)?
         };
@@ -271,9 +275,19 @@ impl App {
                     req["briefing_id"] = last["id"].clone();
                     req["offset"] = last["next"].clone();
                 }
-                let mut page = client.secretary(req).await?;
+                let mut page = match client.secretary(req).await {
+                    Ok(page) => page,
+                    Err(e) => {
+                        self.briefing.page = Value::Null;
+                        self.briefing.focus = None;
+                        return Err(e);
+                    }
+                };
+                self.briefing.read = None;
                 let message = if let Some(id) = page["id"].as_str() {
-                    self.briefing.read = Some(id.to_owned());
+                    if page["next"].is_null() {
+                        self.briefing.read = Some(id.to_owned());
+                    }
                     render::page(&mut page)
                 } else {
                     tr("No recent briefing", "暂无上线简报").into()

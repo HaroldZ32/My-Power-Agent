@@ -192,14 +192,14 @@ fn sources(db: &Connection, service: &Service, r: &Value) -> Result<Value> {
     let mut stmt = db.prepare(
         "WITH latest AS (
         SELECT max(seq) AS seq, count(*) AS changes FROM briefing_sources
-        WHERE seq>? AND seq<=? AND created_ms>=? GROUP BY uid,kind,object)
+        WHERE seq<=? AND created_ms>=? GROUP BY uid,kind,object)
         SELECT s.seq,s.uid,i.project,s.kind,s.object,s.version,s.source_ref,s.created_ms,l.changes
         FROM latest l JOIN briefing_sources s ON s.seq=l.seq
         LEFT JOIN briefing_settings g ON g.uid=s.uid LEFT JOIN project_instances i ON i.uid=s.uid
-        WHERE g.enabled OR (s.uid IS NULL AND EXISTS(SELECT 1 FROM briefing_settings WHERE enabled))
+        WHERE s.seq>? AND (g.enabled OR (s.uid IS NULL AND EXISTS(SELECT 1 FROM briefing_settings WHERE enabled)))
         ORDER BY s.seq LIMIT ?",
     )?;
-    let mut rows = stmt.query(params![after, through, now_ms() - RETAIN_MS, limit + 1])?;
+    let mut rows = stmt.query(params![through, now_ms() - RETAIN_MS, after, limit + 1])?;
     let mut items = Vec::new();
     let mut next = None;
     while let Some(row) = rows.next()? {
