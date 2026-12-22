@@ -1529,3 +1529,6 @@ fn git_verification_cannot_be_independent_of_its_transitive_author() {
 mod interactive;
 #[path = "work_queue/scope.rs"]
 mod scope;
+
+#[path = "work_queue/continuation.rs"]
+mod continuation;

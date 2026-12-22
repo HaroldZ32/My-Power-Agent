@@ -77,7 +77,8 @@ pub(crate) const PLAN_DELIVERY_WRITER: i64 = 40;
 pub(crate) const DIRECT_WRITER: i64 = 41;
 pub(crate) const DIALOGUE_WRITER: i64 = 42;
 pub(crate) const INTERACTION_WRITER: i64 = 43;
-pub(crate) const MAILBOX_WRITER: i64 = INTERACTION_WRITER;
+pub(crate) const CAPTURE_WRITER: i64 = 44;
+pub(crate) const MAILBOX_WRITER: i64 = CAPTURE_WRITER;
 // Applies to per-agent stores (including work orders) and the shared KB.
 // An older writer could replace a vector but leave its origin untouched.
 const VECTOR_WRITER: i64 = 2;
@@ -297,6 +298,7 @@ impl Database {
                 (DIALOGUE_WRITER,"direct_permissions","identity,agent,version,body,budget,deadline,through_seq"),
                 (DIALOGUE_WRITER,"direct_turns","id,identity,seq,version,status,body,created_ms"),
                 (INTERACTION_WRITER,"work_interactions","run,request_id,ticket,kind,digest,body,receipt,created_ms"),
+                (CAPTURE_WRITER,"work_captures","run,state,attempts,retry_ms,reason,final,updated_ms"),
                 (GROUPS_WRITER,"work_groups","uid,group_id,name,version,contact,archived,created_ms,updated_ms"),
                 (GROUPS_WRITER,"work_group_members","seq,uid,group_id,agent,identity,appointment,mode,display_name,joined_ms,ended_ms"),
                 (GROUPS_WRITER,"work_group_orders","seq,uid,order_id,group_id,collaborators,assigned_ms,ended_ms"),
@@ -333,6 +335,17 @@ impl Database {
                 {
                     return Err(incompatible(&format!("invalid {table} ledger")));
                 }
+            }
+            if min_writer >= CAPTURE_WRITER
+                && !db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM pragma_index_list('work_captures')
+                WHERE name='work_capture_due') AND NOT EXISTS(SELECT 1 FROM sqlite_schema
+                WHERE type='trigger' AND tbl_name='work_captures')",
+                    [],
+                    |r| r.get::<_, bool>(0),
+                )?
+            {
+                return Err(incompatible("invalid final capture queue"));
             }
             if min_writer>=INTERACTION_WRITER && !db.query_row(
                 "SELECT EXISTS(SELECT 1 FROM pragma_index_list('work_interactions')

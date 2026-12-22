@@ -1,6 +1,7 @@
 //! A short-lived captain per claimed work order. These hosts never enter
 //! the resident watchdog registry, so an expected stop cannot respawn one.
 mod candidate;
+mod continuation;
 mod interaction;
 mod meeting;
 mod scope;
@@ -180,10 +181,7 @@ impl ControlPlaneHandle {
         }
     }
 
-    pub async fn run_work_scheduler(&self, mut stop: watch::Receiver<bool>) {
-        let mut drain = self.memory().maintenance();
-        let mut rx = self.subscribe_events();
-        let mut direct = self.event_bus().subscribe_direct();
+    pub async fn run_work_scheduler(&self, stop: watch::Receiver<bool>) {
         let mut jobs = tokio::task::JoinSet::new();
         match self.work(W::Recover).await {
             Ok(items) => {
@@ -209,6 +207,20 @@ impl ControlPlaneHandle {
                 return;
             }
         }
+        tokio::join!(
+            self.capture_loop(stop.clone()),
+            self.schedule_work(stop, jobs)
+        );
+    }
+
+    async fn schedule_work(
+        &self,
+        mut stop: watch::Receiver<bool>,
+        mut jobs: tokio::task::JoinSet<()>,
+    ) {
+        let mut drain = self.memory().maintenance();
+        let mut rx = self.subscribe_events();
+        let mut direct = self.event_bus().subscribe_direct();
         let capacity = if is_host_mode_off_env() {
             0
         } else {
@@ -368,35 +380,16 @@ impl ControlPlaneHandle {
 
     async fn close_work(&self, job: &Value, reply: &Value, mut host: Option<Arc<dyn HarnessHost>>) {
         let run = job["run"].as_str().unwrap().to_owned();
-        let collected;
-        let reply = if job["snapshot"].is_object() {
+        if job["snapshot"].is_object() {
             let stopped = match host.take() {
                 Some(writer) => stop_writer(&writer).await,
                 None => false,
             };
             match self.collect_snapshot_run(job, reply, stopped).await {
-                Ok(saved) => {
-                    collected = saved;
-                    &collected
-                }
+                Ok(_) => {}
                 Err(e) => {
                     eprintln!("snapshot run {run} pending recovery: {e}");
                     return;
-                }
-            }
-        } else {
-            reply
-        };
-        let mut saved = false;
-        for attempt in 0..3 {
-            match self.work_memory(job, Some(reply)).await {
-                Ok(_) => {
-                    saved = true;
-                    break;
-                }
-                Err(e) => {
-                    eprintln!("work memory {run}: {e}");
-                    tokio::time::sleep(Duration::from_millis(100 << attempt)).await;
                 }
             }
         }
@@ -409,11 +402,8 @@ impl ControlPlaneHandle {
                 return;
             }
         }
-        if !saved {
-            eprintln!("work pending memory recovery: {run}");
-            return;
-        }
-        if let Err(e) = self.work(W::Finish { run }).await {
+        let capture = self.memory().get_config().await.consolidation.auto_capture;
+        if let Err(e) = self.work(W::FinalizeWork { run, capture }).await {
             eprintln!("close work: {e}");
         } else if job["snapshot"].is_object() {
             if let Err(e) = self.cleanup_snapshot_run(job).await {
@@ -563,6 +553,7 @@ impl ControlPlaneHandle {
             admin_token: None,
             mcp_bin: resolve_agent_channel_binary(),
             exec_socket: None,
+            excerpt_only: false,
             channel_env: BTreeMap::from([
                 (
                     "MPA_PROJECT_ROLE".into(),
@@ -794,12 +785,19 @@ impl ControlPlaneHandle {
                     Err(e) => json!({"ok":false,"error":e.code()}),
                 }
             }
+            Some("project_context") => self
+                .context_tool(job, r)
+                .await
+                .unwrap_or_else(|e| json!({"ok":false,"error":e})),
             Some("project_work") => {
                 let mut request = r.clone();
                 for field in ["op", "token", "agent_id"] {
                     request.as_object_mut()?.remove(field);
                 }
-                if request["action"] == "writable" {
+                if !matches!(
+                    request["action"].as_str(),
+                    Some("read" | "receipt" | "preview" | "confirm" | "progress")
+                ) {
                     return Some(json!({"ok":false,"error":"invalid_work_tool_action"}));
                 }
                 self.interact(job, &request)

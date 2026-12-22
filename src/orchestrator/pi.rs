@@ -1120,7 +1120,9 @@ impl PiHost {
             args.push("--append-system-prompt".into());
             args.push(system_prompt.to_owned());
         }
-        if cfg.source_read_only() && cfg.native_member() {
+        if cfg.excerpt_only() {
+            args.push("--no-builtin-tools".into());
+        } else if cfg.source_read_only() && cfg.native_member() {
             args.extend([
                 "--exclude-tools".to_owned(),
                 MEMBER_READ_ONLY_EXCLUDE.to_owned(),
@@ -1170,6 +1172,9 @@ impl PiHost {
             cmd.env(k, v);
         }
 
+        if cfg.excerpt_only() {
+            cfg.restrict_service_env(&mut cmd);
+        }
         let mut child = cmd
             .spawn()
             .map_err(|e| HostError::SpawnFailed(format!("pi --mode rpc spawn failed: {e}")))?;
@@ -1569,7 +1574,9 @@ impl PiHost {
             args.push("--append-system-prompt".into());
             args.push(system_prompt.to_owned());
         }
-        if cfg.source_read_only() && cfg.native_member() {
+        if cfg.excerpt_only() {
+            args.push("--no-builtin-tools".into());
+        } else if cfg.source_read_only() && cfg.native_member() {
             args.extend([
                 "--exclude-tools".to_owned(),
                 MEMBER_READ_ONLY_EXCLUDE.to_owned(),

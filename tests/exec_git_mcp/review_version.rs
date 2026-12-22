@@ -452,3 +452,92 @@ fn interactive_tools_commit_the_confirmed_result_only_after_shutdown_and_recheck
         }
     }
 }
+
+#[test]
+fn excerpt_helper_has_no_channel_admin_or_exec_credentials_and_cannot_choose_another_source() {
+    let p = TestProject::new();
+    p.assignment(r#"
+    if job["outcome"]!="probe":return dict(action="submit",evidence="setup")
+    req=dict(action="reviewer",request_id="one",source=dict(action="file",path="src/data"),question="read test")
+    assert not call("project_work",action="assistant.reserve",role="reviewer",digest="chosen",request_id="bypass")["ok"]
+    assert not call("project_context",**dict(req,source=dict(action="file",path="../other")))["ok"]
+    result=call("project_context",**req)
+    assert result.get("status")=="completed" and "excerpt checked" in result["answer"],result
+    assert call("project_context",**req)==result and "seat" not in result
+    assert call("project_context",**dict(req, request_id="twice"))["error"]=="assistant_budget_exhausted"
+    return dict(action="submit",evidence="one isolated review")
+"#);
+    let host = p.ws.root.join("stub-bin/codex");
+    let script=fs::read_to_string(&host).unwrap().replace("def assignment():",r#"def assignment():
+    if os.environ.get("MPA_EXCERPT_ONLY")=="1":
+        assert os.environ["MPA_ROLE"]=="subagent"
+        for k in ["AGENT_CHANNEL_ID","AGENT_CHANNEL_TOKEN","AGENT_CHANNEL_CREDENTIALS_FILE","MPA_ADMIN_TOKEN",
+                 "MPA_ADMIN_SOCKET","MPA_EXEC_SOCKET","MPA_SESSION_NONCE","MPA_WORK_RUN","MPA_SNAPSHOT_RUN"]:
+            assert not os.environ.get(k),k
+        assert not Path("src").exists()
+        return dict(note="excerpt checked")"#);
+    fs::write(&host, script).unwrap();
+    let _daemon = p.start();
+    p.setup("one");
+    p.write(json!({"action":"create","outcome":"probe","scope":"reader","assistant_limit":1,"acceptance":"identity"}));
+    p.write(json!({"action":"automatic","on":true}));
+    let board = p.until(|b| {
+        matches!(
+            b["orders"][1]["state"].as_str(),
+            Some("SUBMITTED" | "FAILED")
+        )
+    });
+    assert_eq!(
+        board["orders"][1]["result"], "one isolated review",
+        "{board}"
+    );
+    let count: i64 = p
+        .db()
+        .query_row(
+            "SELECT count(*) FROM work_interactions WHERE kind='assistant'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(count, 1);
+}
+
+#[test]
+fn reviewer_receives_the_selected_child_evidence_without_a_review_capability() {
+    let p = TestProject::new();
+    p.assignment(r#"
+    if not info["is_leader"]:return dict(action="submit", evidence="observed value 731")
+    if job["outcome"]!="check evidence":return dict(action="submit",evidence="setup")
+    children=[o for o in call("project_plan",action="queue")["orders"] if o["parent"]==job["id"]]
+    if not children:return wait(create("measure"))
+    c=children[0]
+    if c["state"]!="SUBMITTED":return wait()
+    req=dict(action="reviewer",request_id="evidence-1",source=dict(action="evidence",order_id=c["id"]),question="report the observation")
+    result=call("project_context",**req)
+    assert "saw the measurement" in result.get("answer",""),result
+    assert call("project_context",**req)==result
+    return dict(action="submit",evidence="reviewed",actions=[dict(action="accept",id=c["id"],note="checked")])
+"#);
+    let host = p.ws.root.join("stub-bin/codex");
+    let script = fs::read_to_string(&host).unwrap().replace(
+        "def assignment():",
+        r#"def assignment():
+    if os.environ.get("MPA_EXCERPT_ONLY")=="1":
+        msg=str(r["params"])
+        assert "observed value 731" in msg and "verification" in msg
+        assert "review_ref" not in msg and "observed_ms" not in msg
+        return dict(note="saw the measurement")"#,
+    );
+    fs::write(&host, script).unwrap();
+    let _daemon = p.start();
+    p.setup("setup");
+    p.write(json!({"action":"create","outcome":"check evidence","scope":"validate","assistant_limit":1,"acceptance":"read the measurement"}));
+    p.write(json!({"action":"automatic","on":true}));
+    let b = p.until(|b| {
+        matches!(
+            b["orders"][1]["state"].as_str(),
+            Some("SUBMITTED" | "FAILED")
+        ) || b["orders"][2]["state"] == "FAILED"
+    });
+    assert_eq!(b["orders"][1]["result"], "reviewed", "{b}");
+}

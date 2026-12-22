@@ -23,7 +23,10 @@ class RunTools(Model):
             assert api.posts < 48
             reply = self.route(api, req)
         except (AssertionError, ValueError, KeyError, StopIteration) as e:
-            api.error = type(e).__name__ + " at line " + str(e.__traceback__.tb_lineno)
+            trace = e.__traceback__
+            while trace.tb_next:
+                trace = trace.tb_next
+            api.error = f"{type(e).__name__} at {trace.tb_frame.f_code.co_name} line {trace.tb_lineno}"
             self.send_error(400)
             return
         self.send_response(200)
@@ -36,11 +39,16 @@ class RunTools(Model):
     def route(api, req):
         kind = api.kind
         tools = req.get("tools", [])
+        assistant = api.required == "project_context" and "unique-helper-turn" in str(req) and "Isolated a" in str(req) and "Read-only reader" in str(req)
+        if assistant:
+            assert not any(tool in str(tools) for tool in ["agent_channel__", "agent_channel_exec", "project_work", "whoami"])
+            api.helper_turns += 1
+            tools = []
         if kind == "codex":
             for item in req.get("input", []):
                 if item.get("type") == "tool_search_output":
                     tools.extend(item.get("tools", []))
-            if api.required not in str(tools) and any(t.get("type") == "tool_search" for t in tools):
+            if not assistant and api.required not in str(tools) and any(t.get("type") == "tool_search" for t in tools):
                 return codex_events("tool_search", "").replace("whoami", api.required + " whoami")
             turns = [i["output"] for i in req.get("input", []) if i.get("type") == "function_call_output"]
         elif kind == "dsh":
@@ -52,7 +60,9 @@ class RunTools(Model):
             turns = [p["functionResponse"] for m in req["contents"] for p in m["parts"]
                      if "functionResponse" in p]
         tool, args, text = None, {}, "Fixture"
-        if tools:
+        if assistant:
+            text = "isolated-helper-finding"
+        elif tools:
             advertised = str(req) if kind == "agy" else str(tools)
             assert "whoami" in advertised and api.required in advertised, "missing tool"
             if not turns:
@@ -89,7 +99,7 @@ class RunTools(Model):
         return body
 
 
-def exercise(home, kind, required="project_candidate", script=None):
+def exercise(home, kind, required="project_candidate", script=None, assistant_limit=None):
     lab = Lab(home)
     cli = shutil.which(kind)
     assert cli, kind
@@ -113,10 +123,14 @@ def exercise(home, kind, required="project_candidate", script=None):
         lab.spawn("8161")
         lab.write(action="join", agent="8161", harness=kind)
         lab.write(action="leader", agent="8161")
-        lab.profile("reader")
+        # DSH's excerpt-only ACP session advertises the native V4 ID.
+        selection = "deepseek-official/deepseek-v4-flash" if assistant_limit and kind == "dsh" else None
+        lab.profile("reader", model=selection)
         lab.batch([dict(agent="8161", profile_id="reader", revision=1)])
         api.script, api.required, api.owner = script or candidate, required, "8161"
-        lab.write(action="create", scope="read", outcome="Inspect assigned source", acceptance="read")
+        api.helper_turns = 0
+        extra = {} if assistant_limit is None else {"assistant_limit": assistant_limit}
+        lab.write(action="create", scope="read", outcome="Inspect assigned source", acceptance="read", **extra)
         lab.write(action="automatic", on=True)
         board = lab.until(lab.board, lambda b: api.error or b["orders"][0]["state"] in
                            ("SUBMITTED", "FAILED", "WAITING"))
@@ -125,6 +139,8 @@ def exercise(home, kind, required="project_candidate", script=None):
         if required == "project_work":
             assert api.sealed and board["orders"][0]["result"] == "interactive-only"
         assert api.checked >= 3, api.checked
+        if assistant_limit is not None:
+            assert api.helper_turns == assistant_limit, api.helper_turns
         print(kind, "authenticated whoami,", required, "permitted and denied", flush=True)
 
 

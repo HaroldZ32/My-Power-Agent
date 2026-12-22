@@ -150,6 +150,7 @@ const CHANNEL_MCP_TOOLS = new Set([
   "project_kb_search",
   "project_kb_get",
   "project_kb_history",
+  "project_context",
   "project_work",
   "project_candidate",
   "project_snapshot",
@@ -1085,6 +1086,9 @@ export async function handleHookInput(input = {}, options = {}) {
   }
 
   if (hookEventName === "PreToolUse") {
+    if ((options.env ?? process.env).MPA_EXCERPT_ONLY === "1") {
+      return buildPreToolUseDeny("Read only the supplied work excerpt.");
+    }
     if (ctx.mode === "invalid_nonce") {
       return buildPreToolUseDeny(
         `MPA session nonce verification failed: ${ctx.error ?? "invalid nonce"}`,

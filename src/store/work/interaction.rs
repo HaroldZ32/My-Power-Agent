@@ -34,7 +34,7 @@ pub(super) fn decision(db: &Connection, run: &str) -> Result<Value> {
         return Ok(a);
     }
     let started: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM work_interactions WHERE run=?)",
+        "SELECT EXISTS(SELECT 1 FROM work_interactions WHERE run=? AND kind='progress')",
         [run],
         |r| r.get(0),
     )?;
@@ -199,6 +199,13 @@ pub(super) fn handle(
     }
     let action = field(r, "action")?;
     match action {
+        "assistant.reserve" | "assistant.finish" => {
+            let result = continuation::assistant(&tx, &p, &b, o, run, r, &claim)?;
+            tx.commit()?;
+            return Ok(ControlOutcome::plain(result));
+        }
+        "continuation" => return continuation::context(&tx, &p, &b, o).map(ControlOutcome::plain),
+        "skills" => return continuation::skills(&tx, actor, r).map(ControlOutcome::plain),
         "read" => {
             let mut view = b.view(&p, actor);
             view["instance"] = claim["instance"].clone();
