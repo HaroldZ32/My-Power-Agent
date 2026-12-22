@@ -4160,6 +4160,7 @@ async fn mark_captain_idle_if_active_inner(
         if !is_quiesced() {
             return;
         }
+        cp_handle.event_bus().direct_changed(&[]);
         if let Ok(rec) = cp_handle.get_agent(agent_id).await {
             if matches!(rec.lifecycle_status.as_str(), "running" | "starting") && is_quiesced() {
                 let _ = cp_handle
