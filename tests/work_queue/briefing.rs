@@ -552,3 +552,67 @@ fn paging_does_not_shrink_the_change_count_of_a_later_briefing_item() {
     assert_eq!(full["items"][1]["changes"], 2);
     assert_eq!(right["items"][0], full["items"][1]);
 }
+
+#[test]
+fn briefing_pagination_after_revocation_keeps_every_other_projects_unseen_order() {
+    let (f, mut s) = setup();
+    s.execute_control(ControlCommand::CreateProject {
+        name: "other".into(),
+        location: "/other".into(),
+        hub_git_path: "/unused".into(),
+    })
+    .unwrap();
+    call(
+        &mut s,
+        json!({"action":"configure","version":1,"policy":{"roots":{"demo":"/unused","other":"/other"},"allow":["create"]}}),
+    );
+    let settings = call(
+        &mut s,
+        json!({"action":"briefing.settings","project":"other"}),
+    );
+    call(
+        &mut s,
+        json!({"action":"briefing.set","project":"other","expected_instance":settings["instance"],
+        "policy_version":settings["policy_version"],"version":settings["version"],"enabled":true,"request_id":"enable-other"}),
+    );
+
+    depart(&f, &mut s);
+    let oldest = write(&mut s, "demo", goal());
+    let newest = write(&mut s, "demo", goal());
+    call(
+        &mut s,
+        json!({"action":"track","project":"other","request_id":"follow-other","text":"withdraw this project"}),
+    );
+    let id = enter(&mut s, &mint_random_hex(32).unwrap())["issued"].clone();
+    let first = call(&mut s, json!({"action":"briefing.get","limit":1}));
+    assert_eq!(first["items"][0]["project"], "other");
+    assert!(first["next"].is_number());
+    let resume = json!({"action":"briefing.get","briefing_id":id,"offset":first["next"],"limit":1});
+    let expected = call(&mut s, resume.clone());
+    assert_eq!(expected["items"][0]["object"], newest["id"]);
+
+    // Another terminal withdraws the project on the first page. Its events
+    // must disappear without shifting the unread page of the remaining one.
+    call(
+        &mut s,
+        json!({"action":"configure","version":2,"policy":{"roots":{"demo":"/unused"},"allow":["create"]}}),
+    );
+    drop(s);
+    let mut s = f.open();
+    let second = call(&mut s, resume);
+    assert_eq!(second["items"][0]["object"], newest["id"]);
+    assert_eq!(second, expected);
+    assert!(second["next"].is_number());
+    let last = call(
+        &mut s,
+        json!({"action":"briefing.get","briefing_id":id,"offset":second["next"]}),
+    );
+    assert_eq!(last["items"][0]["object"], oldest["id"]);
+    assert!(last["next"].is_null());
+    assert!(last["read_ms"].is_null());
+    let remaining = call(&mut s, json!({"action":"briefing.get","briefing_id":id}));
+    assert_eq!(
+        remaining["items"],
+        json!([second["items"][0], last["items"][0]])
+    );
+}
