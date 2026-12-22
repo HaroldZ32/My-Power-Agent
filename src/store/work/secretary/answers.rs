@@ -159,6 +159,7 @@ impl Query {
                     | "groups"
                     | "team_count"
                     | "team_names"
+                    | "team_leader"
                     | "team_load"
                     | "team_members"
                     | "team_unchanged"
@@ -368,6 +369,9 @@ pub(super) fn team(db: &Connection, scope: &Value, topic: &str) -> Result<Value>
             if !row["display_name"].is_string() || !row["role"].is_string() {
                 return conflict("work_identity_changed");
             }
+            if topic == "team_leader" && row["role"] != "leader" {
+                continue;
+            }
             if row["role"] == "leader" {
                 if topic == "team_members" {
                     continue;
@@ -387,7 +391,7 @@ pub(super) fn team(db: &Connection, scope: &Value, topic: &str) -> Result<Value>
     }
     let mut result = json!({"status":"answer","reason":"work","topic":topic,"project":scope["project"],"instance":scope["instance"],
         "observed_ms":now_ms(),"version":version,"total":people.len(),"leaders":leaders,"links":[link(scope,"team")]});
-    if matches!(topic, "team_names" | "team_load") {
+    if matches!(topic, "team_names" | "team_load" | "team_leader") {
         result["people"] = Value::Array(people);
     }
     Ok(result)
@@ -415,6 +419,24 @@ pub(super) fn tool_team(tx: &Transaction<'_>, req: &Value) -> Result<Value> {
         }
     }
     let topic = match field(req, "view")? {
+        topic @ ("progress" | "attention" | "decisions") => {
+            if input["_project_read"] != true || !req["cursor"].is_null() {
+                return invalid("service_operation_denied");
+            }
+            let view = read(
+                tx,
+                &json!({"action":"work.answer","topic":topic,"project":plan["project"],"instance":plan["instance"]}),
+            )?;
+            let version = Board::load(
+                tx,
+                &Store::query_project(tx, field(&plan, "project")?)?
+                    .ok_or_else(|| Error::Conflict("secretary_project_changed".into()))?,
+            )?
+            .version;
+            return Ok(
+                json!({"topic":topic,"version":version,"observed_ms":view["observed_ms"],"lines":view["lines"]}),
+            );
+        }
         "count" => "team_count",
         "members" => "team_members",
         "roster" => "team_names",

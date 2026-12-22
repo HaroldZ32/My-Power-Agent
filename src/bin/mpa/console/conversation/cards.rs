@@ -215,6 +215,7 @@ impl App {
         &mut self,
         client: &AdminClient,
         value: String,
+        terminal: &mut ConsoleTerminal,
     ) -> Result<()> {
         let literal = value.trim_end_matches(['？', '?', '。']).trim();
         if let Some(name) = literal
@@ -307,6 +308,14 @@ impl App {
                 self.dialog = Some(Dialog::Notice(note));
             }
             "clarify" if view["reason"] == "not_understood" => {
+                if self.dialogue_permitted()
+                    && agent_channel::secretary::proposal::interpret::eligible(
+                        &value,
+                        self.proposal_active(),
+                    )
+                {
+                    return self.dialogue_turn(client, value, terminal).await;
+                }
                 self.room.retry = None;
                 return self.offer_interpretation(client, &value).await;
             }

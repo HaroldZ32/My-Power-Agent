@@ -20,7 +20,7 @@ class Services(Model):
             req = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             assert api.secret in str(self.headers) or api.secret in self.path
             api.posts += 1
-            assert api.posts < 28
+            assert api.posts < 55
             reply = self.route(api, req)
         except (AssertionError, ValueError, KeyError, StopIteration) as e:
             api.error = type(e).__name__ + " at line " + str(e.__traceback__.tb_lineno)
@@ -61,11 +61,14 @@ class Services(Model):
             elif "agent_id" in str(turns[-1]) and api.owner in str(turns[-1]):
                 assert "secretary" in str(turns[-1])
                 api.calls += 1
-                tool, args = "secretary_team", {"view": "roster"}
+                tool, args = "secretary_team", {"view": api.query}
             else:
                 proof = str(turns[-1])
                 if api.permit:
-                    assert "Seat8161" in proof and "leader" in proof and "identity" not in proof
+                    if api.query == "roster":
+                        assert "Seat8161" in proof and "leader" in proof and "identity" not in proof
+                    else:
+                        assert api.query in proof and "observed_ms" in proof and "lines" in proof and "identity" not in proof
                     api.checked += 1
                 else:
                     assert "service_operation_denied" in proof and "Seat8161" not in proof
@@ -122,16 +125,19 @@ def exercise(home, kind):
         status = lab.api("secretary", action="status")
         api.owner = status["agent_id"]
         before = lab.board()
-        for allowed in (False, True):
-            api.permit = allowed
+        for scope, api.query, api.permit in (("none", "roster", False), ("team", "roster", True),
+                                           ("team", "progress", False), ("project", "progress", True)):
+            permission = {"team_read": True} if scope != "none" else {}
+            if scope == "project":
+                permission["project_read"] = True
             reply = lab.api("conversation", action="chat", text="Check today's roll call.", project="a",
                             expected_instance=before["instance"], expected_policy_version=status["version"],
-                            use_host=True, request_id=nonce(), **({"team_read": True} if allowed else {}))
+                            use_host=True, request_id=nonce(), **permission)
             assert not api.error, api.error
             assert reply["status"] == "done" and "Acknowledged" in reply["summary"], reply.get("reason")
-        assert (api.calls, api.checked, api.denied) == (2, 1, 1), (api.calls, api.checked, api.denied)
+        assert (api.calls, api.checked, api.denied) == (4, 2, 2), (api.calls, api.checked, api.denied)
         assert before == lab.board()
-        print(kind, "whoami twice, secretary_team denied then permitted, board unchanged", flush=True)
+        print(kind, "whoami x4, team and project reads separately denied and permitted, board unchanged", flush=True)
 
 
 if __name__ == "__main__":

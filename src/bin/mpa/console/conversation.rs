@@ -612,6 +612,9 @@ impl App {
     }
 
     fn make_request(&mut self, action: Action, value: &str) -> Result<Value> {
+        self.scoped_request(action, value, false)
+    }
+    fn scoped_request(&mut self, action: Action, value: &str, dialogue: bool) -> Result<Value> {
         use Action::*;
         let selected = self.selected_source();
         let mut req = match action {
@@ -692,6 +695,15 @@ impl App {
         {
             req["team_read"] = json!(true);
         }
+        if dialogue {
+            if action != ModelChat
+                || req["team_read"] != true
+                || !self.capability("secretary.dialogue.v1")
+            {
+                return Err("project_dialogue_unavailable".into());
+            }
+            req["project_read"] = json!(true);
+        }
         if !matches!(action, Decide(_) | Pair(_) | Revoke) {
             if !matches!(&self.room.retry,Some((prior,_)) if *prior==req) {
                 self.room.retry =
@@ -736,6 +748,7 @@ impl App {
         action: Action,
         value: String,
         terminal: &mut ConsoleTerminal,
+        dialogue: bool,
     ) -> Result<()> {
         use Action::*;
         let mut notice = format!("✓  {}", action.label());
@@ -752,7 +765,7 @@ impl App {
                 self.update_service(client, action, &value).await?;
             }
             _ => {
-                let mut request = self.make_request(action, &value)?;
+                let mut request = self.scoped_request(action, &value, dialogue)?;
                 if action == Write {
                     if self.data["cards_supported"] != true {
                         return Err("missing_action_review".into());
@@ -771,6 +784,9 @@ impl App {
                         return Err("action_review_changed".into());
                     }
                     request["review_id"] = card["review_id"].clone();
+                }
+                if dialogue {
+                    self.reserve_dialogue(&request)?;
                 }
                 let response = if action.hosted() {
                     self.notice = tr("Generating…  Esc interrupt", "正在生成…  Esc 中断").into();
@@ -801,7 +817,12 @@ impl App {
                     }
                 };
                 self.room.retry = None;
-                self.composer.draft.sent(action, &value);
+                if dialogue {
+                    self.remember_suggestions(&response);
+                    self.composer.draft.sent(Action::Write, &value);
+                } else {
+                    self.composer.draft.sent(action, &value);
+                }
                 if let Some(token) = response["token"].as_str() {
                     secret = Some(format!(
                         "{} · {value}\n{}\n\n{token}",
