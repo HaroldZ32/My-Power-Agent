@@ -4917,6 +4917,39 @@ mod tests {
     }
 
     #[test]
+    fn initial_session_commit_cannot_reactivate_an_already_completed_turn() {
+        let base = std::env::temp_dir().join("mpa-host-unit-unused");
+        let logs = Arc::new(AgentLogStore::new(ManagedPaths::resolve(
+            &base.join("state"),
+            Some(&base.join("data")),
+        )));
+        let registry = HostRegistry::new(Arc::new(DefaultHostFactory::new()), logs.clone());
+        let handle = make_test_handle(&logs, 101, true);
+        registry.insert_slot(
+            "1",
+            handle.clone(),
+            make_test_handle(&logs, 201, true),
+            make_test_slot_state(),
+        );
+
+        // An immediate Completed arrives between the initial state sample
+        // and recording the returned session identifiers.
+        let sampled = registry.slot_state("1").unwrap().captain_turn_active;
+        assert!(sampled);
+        assert!(registry.pop_next_captain_wakeup_or_idle("1").is_none());
+        handle.record_external_session("cap-1-init", Some("thread".into()));
+        registry.set_captain_session(
+            "1",
+            Some("cap-1-init".into()),
+            Some("thread".into()),
+            sampled,
+        );
+        let state = registry.slot_state("1").unwrap();
+        assert!(!state.captain_turn_active);
+        assert_eq!(state.captain_external_session_id.as_deref(), Some("thread"));
+    }
+
+    #[test]
     fn requeue_or_handoff_db_inactive_does_not_clear_rescued_handle_turn() {
         let base = std::env::temp_dir().join("mpa-host-unit-unused");
         let logs = Arc::new(AgentLogStore::new(ManagedPaths::resolve(
