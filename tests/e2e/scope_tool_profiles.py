@@ -63,6 +63,14 @@ def scope(api, req, turns):
         return dict(action="wait", note="checking result", actions=[act])
     child = orders[1]
     assert child["id"] in str(turns[1])
+    if api.kind == "pi":
+        names = {t.get("name") or t.get("function", {}).get("name", "") for t in req["tools"]}
+        assert "read" in names
+        if child.get("write_paths"):
+            assert {"write", "edit", "bash"} <= names
+        else:
+            assert names.isdisjoint({"write", "edit", "bash", "powershell", "codemode"})
+            assert not any(n.startswith(("mcp__agent_channel_exec__", "mcp__agent-channel-exec__")) for n in names)
     if not child.get("scope_request"):
         assert not child.get("write_paths")
         api.original = child["id"]
