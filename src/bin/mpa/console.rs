@@ -4,6 +4,7 @@ mod answers;
 mod appearance;
 mod composer;
 mod conversation;
+mod direct;
 mod grants;
 mod intake;
 mod models;
@@ -45,7 +46,9 @@ enum Tab {
 
 #[derive(Clone, Copy, PartialEq)]
 enum Op {
+    Direct(direct::Operation),
     WorkQuestion,
+    Inquiry(bool),
     OpenLink(usize),
     Work,
     People,
@@ -60,6 +63,7 @@ enum Op {
     Proposal,
     ApplyProposal,
     Interpret(bool),
+    Dialogue,
     Local,
     Add,
     Open(usize),
@@ -93,7 +97,9 @@ enum Op {
 impl Op {
     fn label(self) -> &'static str {
         match self {
+            Self::Direct(_) => tr("Private messages", "私信"),
             Self::Work => tr("Work", "工作看板"),
+            Self::Inquiry(_) => tr("Ask the leader", "向负责人查证"),
             Self::WorkQuestion | Self::OpenLink(_) => tr("Related work", "关联工作"),
             Self::People => tr("People", "人员"),
             Self::Talk(action) => action.label(),
@@ -107,6 +113,10 @@ impl Op {
             Self::Local => tr(
                 "Keep local · revoke permission",
                 "仅本机处理 · 撤销会话授权",
+            ),
+            Self::Dialogue => tr(
+                "Chat with project access · 15 min",
+                "与秘书对话并查项目 · 15 分钟",
             ),
             Self::Interpret(false) => tr("Secretary model · once", "秘书模型 · 仅本次"),
             Self::Interpret(true) => tr(
@@ -250,6 +260,8 @@ struct App {
     room: Room,
     conference: Option<conversation::Conference>,
     composer: composer::Composer,
+    direct: direct::Mailbox,
+    inquiry: Option<(String, Value)>,
     models: Option<models::Panel>,
     grant: Option<grants::Panel>,
     staffing: Option<staffing::Panel>,
@@ -395,6 +407,7 @@ impl App {
             }
             Op::OpenLink(i) => return self.follow_link(i),
             Op::Local => self.local_only(),
+            Op::Dialogue => self.dialog = Some(Dialog::Confirm(op, self.dialogue_consent())),
             Op::Interpret(session) => {
                 self.dialog = Some(Dialog::Confirm(op, self.consent_text(session)))
             }
@@ -467,7 +480,8 @@ impl App {
                 self.reset();
             }
             Op::Help => self.scroll = 0,
-            Op::Work
+            Op::Direct(_)
+            | Op::Work
             | Op::People
             | Op::Open(_)
             | Op::More
@@ -625,6 +639,9 @@ impl App {
             self.dialog = Some(dialog);
             return None;
         }
+        if self.direct.open() {
+            return self.direct_key(key);
+        }
         if self.conference.is_some() {
             return self.conference_key(key.code);
         }
@@ -729,6 +746,10 @@ impl App {
         value: String,
         terminal: &mut ConsoleTerminal,
     ) -> Result<()> {
+        if let Op::Direct(operation) = op {
+            let client = options()?.connect_client().await?;
+            return self.direct_action(&client, operation, &value).await;
+        }
         if op == Op::Refresh {
             self.refresh().await?;
             if self.conference.is_none() && self.notice.is_empty() {
@@ -752,6 +773,7 @@ impl App {
         // A failed reload must never pair a newer version with stale UI data.
         let board = &mut self.data["board"].clone();
         match op {
+            Op::Inquiry(send) => return self.inquiry_action(&client, &value, send).await,
             Op::WorkQuestion => {
                 let raw = self.composer.draft.editor.text.trim().to_owned();
                 self.query_work(&client, &value).await?;
@@ -772,8 +794,16 @@ impl App {
                 self.local_only();
                 return Ok(());
             }
-            Op::Preview => return self.preview_message(&client, value).await,
-            Op::Talk(action) => return self.talk_action(&client, action, value, terminal).await,
+            Op::Dialogue => {
+                let raw = self.approve_dialogue(&value)?;
+                return self.dialogue_turn(&client, raw, terminal).await;
+            }
+            Op::Preview => return self.preview_message(&client, value, terminal).await,
+            Op::Talk(action) => {
+                return self
+                    .talk_action(&client, action, value, terminal, false)
+                    .await
+            }
             Op::Open(i) => {
                 return self
                     .load_project(&client, self.projects[i].name.clone(), false)
@@ -951,7 +981,9 @@ async fn read_input(app: &mut App) -> io::Result<Input> {
     {
         return event::read().map(Input::Terminal);
     }
-    let source = if overview {
+    let source = if app.direct.open() {
+        &mut app.direct.stream
+    } else if overview {
         &mut app.nav.stream
     } else {
         &mut app.room.stream
@@ -1005,8 +1037,12 @@ async fn session(app: &mut App) -> io::Result<()> {
             Input::Update if app.staffing.is_some() => {
                 app.staffing.as_mut().and_then(staffing::Panel::recheck)
             }
+            Input::Update if app.direct.open() => {
+                Some((Op::Direct(direct::Operation::Update), String::new()))
+            }
             Input::Update => Some((Op::Refresh, String::new())),
             Input::Disconnected => {
+                app.direct.stream = None;
                 app.nav.stream = None;
                 app.room.stream = None;
                 if let Some(panel) = &mut app.staffing {
@@ -1034,7 +1070,8 @@ async fn session(app: &mut App) -> io::Result<()> {
             }
             let model = matches!(op, Op::Talk(a) if a.hosted())
                 || matches!(op, Op::Interpret(_))
-                || op == Op::Preview && app.session_permission();
+                || op == Op::Dialogue
+                || op == Op::Preview && (app.session_permission() || app.dialogue_permitted());
             app.notice = if model {
                 tr("Generating…  Esc interrupt", "正在生成…  Esc 中断")
             } else {
@@ -1043,7 +1080,7 @@ async fn session(app: &mut App) -> io::Result<()> {
             .into();
             terminal.draw(|f| app.draw(f))?;
             app.notice.clear();
-            let typing = matches!(op, Op::Work | Op::WorkQuestion)
+            let typing = matches!(op, Op::Work | Op::WorkQuestion | Op::Direct(_))
                 || (op == Op::People && value.is_empty())
                 || (matches!(op, Op::Refresh | Op::Proposal)
                     && (app.editing()

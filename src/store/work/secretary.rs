@@ -8,6 +8,7 @@ pub(in crate::store::work) use continuity::message as meeting_message;
 pub(in crate::store::work) use continuity::message as staffing_message;
 mod answers;
 mod cards;
+pub(super) mod inquiries;
 mod overview;
 pub(in crate::store::work) use overview::{
     order_activity, people as overview_people, People as OverviewPeople,
@@ -115,7 +116,7 @@ impl Service {
     fn status(&self) -> Value {
         json!({"agent_id":self.id,"version":self.version,"policy":self.policy,
                "bound_instances":self.bindings["instances"],
-               "capabilities":["secretary.v1","director.proposals","secretary.continuity.v1","secretary.settings.v1","secretary.snapshots.v1","secretary.intake.v1","secretary.staffing.v1","secretary.drafts.v1","secretary.interpret.v1","secretary.drafts.read.v1","secretary.drafts.preview.v1","secretary.drafts.apply.v1","staffing.recommend.v1","staffing.delegation.v1","staffing.requests.v1","secretary.followups.v1","delivery.plan.v1","work.overview.v1","work.overview.events.v1","work.links.v1","secretary.team.v1","people.workspace.v1","work.groups.v1"]})
+               "capabilities":["secretary.v1","director.proposals","secretary.continuity.v1","secretary.settings.v1","secretary.snapshots.v1","secretary.intake.v1","secretary.staffing.v1","secretary.drafts.v1","secretary.interpret.v1","secretary.drafts.read.v1","secretary.drafts.preview.v1","secretary.drafts.apply.v1","staffing.recommend.v1","staffing.delegation.v1","staffing.requests.v1","secretary.followups.v1","delivery.plan.v1","work.overview.v1","work.overview.events.v1","work.links.v1","secretary.team.v1","secretary.dialogue.v1","secretary.inquiries.v1","people.workspace.v1","work.groups.v1"]})
     }
 
     fn configure(&mut self, tx: &Transaction<'_>, r: &Value) -> Result<Value> {
@@ -741,7 +742,14 @@ impl Service {
 impl Store {
     pub(super) fn secretary(&mut self, req: &Value) -> Result<ControlOutcome> {
         let tx = self.db.transaction()?;
-        let outcome = Self::secretary_tx(&tx, req)?;
+        let outcome = if matches!(
+            req["action"].as_str(),
+            Some("inquiry.preview" | "inquiry.send")
+        ) {
+            inquiries::handle(&tx, req, self.capacity)?
+        } else {
+            Self::secretary_tx(&tx, req)?
+        };
         tx.commit()?;
         if req["action"] == "staffing" && req["phase"] == "issue" {
             if let Some(id) = outcome.value["id"].as_str() {
