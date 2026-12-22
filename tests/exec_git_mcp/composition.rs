@@ -386,3 +386,60 @@ fn snapshot_composition_preserves_working_changes_when_a_dependent_order_changes
         1
     );
 }
+
+#[test]
+fn snapshot_leader_previews_integration_before_the_review_run_is_captured() {
+    for verify in [false, true] {
+        let p = TestProject::new();
+        let script = r#"    if job.get("integration_check"):
+        assert Path("src/data").read_text()=="new"
+        return dict(action="submit",passed=True,evidence="independently checked")
+    if not info["is_leader"]:
+        Path("src/data").write_text("new")
+        return dict(action="submit",evidence="changed")
+    def children():
+        return [o for o in call("project_plan",action="queue")["orders"] if o["parent"]==job["id"]]
+    items=children()
+    if not items:return wait(create("source-change",write_paths=["src/data"]))
+    reviews=[dict(action="accept",id=o["id"],note="reviewed") for o in items if o["state"]=="SUBMITTED"]
+    if not job.get("integration"):
+        integrate=dict(orders=[items[0]["id"]])
+        if VERIFY:integrate.update(verifier="63",independent=True,checks="read data")
+        return dict(wait(*reviews),integrate=integrate)
+    assert job["integration"]["snapshot_id"]==snap["input"]
+    result=dict(action="submit",actions=reviews,integration_id=job["integration"]["id"],evidence="verified")
+    bad=call("project_work",action="preview",result=dict(result,integration_id="stale"))
+    assert bad["error"]=="integration_not_selected",bad
+    preview=call("project_work",action="preview",result=result)
+    if preview.get("status")!="preflight":return dict(action="wait",note="preview failed "+str(preview))
+    assert items==children()
+    receipt=call("project_work",action="confirm",result=result,review_id=preview["review_id"],request_id="final")
+    assert receipt["status"]=="accepted",receipt
+    return dict(action="wait",note="legacy reply")"#.replace("VERIFY", if verify {"True"} else {"False"});
+        p.assignment(&script);
+        let _daemon = p.start();
+        begin(&p);
+        let b = p.until(|b| {
+            let goal = &b["orders"][0];
+            goal["state"] == "SUBMITTED"
+                || goal["note"]
+                    .as_str()
+                    .is_some_and(|n| n.starts_with("preview failed"))
+                || b["orders"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|o| o["state"] == "FAILED")
+        });
+        let goal = &b["orders"][0];
+        assert_eq!(goal["state"], "SUBMITTED", "{}", goal["note"]);
+        assert_eq!(goal["result"], "verified");
+        let run = p.work(json!({"action":"snapshot.run","run":goal["delivery_run"]}));
+        assert_eq!(run["output"], goal["snapshot_id"]);
+        assert_eq!(run["claim"]["input"], goal["integration"]["snapshot_id"]);
+        if verify {
+            assert_eq!(goal["integration"]["verification"]["independent"], true);
+            assert_eq!(b["orders"][2]["state"], "ACCEPTED");
+        }
+    }
+}

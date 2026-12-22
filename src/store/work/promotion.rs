@@ -55,6 +55,7 @@ pub(super) fn verify(
     b: &Board,
     o: &Order,
     leader_run: &Value,
+    preflight: Option<&Value>,
 ) -> Result<Value> {
     let missing = || Error::Conflict("integration_verification_required".into());
     let group = o.integration.as_ref().ok_or_else(missing)?;
@@ -87,7 +88,7 @@ pub(super) fn verify(
         || seen["version"]
             .as_u64()
             .is_none_or(|v| v != check.version && v.checked_add(1) != Some(check.version)))
-        && !inspection::reopened(db, field(leader_run, "run")?, check)?
+        && !inspection::reopened(db, field(leader_run, "run")?, check, preflight)?
     {
         return conflict("stale_child_review");
     }
@@ -229,7 +230,7 @@ fn approval(db: &Connection, uid: &str, p: &ProjectRecord, b: &Board, r: &Value)
         .as_deref()
         .ok_or_else(|| Error::Conflict("missing_goal_run".into()))?;
     let delivery = runs::inspect(db, uid, run)?;
-    let proof = verify(db, uid, b, o, &delivery)?;
+    let proof = verify(db, uid, b, o, &delivery, None)?;
     if g["kind"] != "goal"
         || g["submission_version"] != o.version
         || g["id"] != field(r, "integration_id")?
