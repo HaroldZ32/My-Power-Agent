@@ -460,3 +460,42 @@ fn work_links_do_not_label_a_pending_review_as_an_issue() {
     assert_eq!(links.len(), 1);
     assert_eq!(links[0]["relation"], "decision");
 }
+
+#[test]
+fn team_questions_share_a_single_current_roster_without_writes() {
+    let f = Fixture::new();
+    let mut s = f.open();
+    let board = user(&mut s, "demo", json!({"action":"list"}));
+    let ask = |s: &mut Store, topic: &str| {
+        answer(
+            s,
+            json!({"topic":topic,"project":"demo","instance":board["instance"]}),
+        )
+    };
+    let count = ask(&mut s, "team_count");
+    assert_eq!(count["total"], 3);
+    assert_eq!(count["leaders"], 1);
+    assert_eq!(count["version"], board["version"]);
+    assert!(count["observed_ms"].is_number());
+    assert!(count["people"].is_null());
+    let names = ask(&mut s, "team_names");
+    assert_eq!(names["people"].as_array().unwrap().len(), 3);
+    assert_eq!(names["people"][0]["role"], "leader");
+    assert!(names["people"][0]["work"].is_null());
+    assert_eq!(ask(&mut s, "team_members")["total"], 2);
+    let load = ask(&mut s, "team_load");
+    assert_eq!(load["people"][1]["work"], 0);
+    assert!(!load["people"].to_string().contains("identity"));
+    assert_eq!(user(&mut s, "demo", json!({"action":"list"})), board);
+    for query in [
+        json!({"topic":"team_count"}),
+        json!({"topic":"team_names","project":"demo","instance":"former"}),
+        json!({"topic":"team_load","project":"demo","instance":board["instance"],"agent_id":"2","identity":"any"}),
+    ] {
+        let mut q = query;
+        q["action"] = json!("work.answer");
+        assert!(s
+            .execute_control(ControlCommand::Work(delegation(q)))
+            .is_err());
+    }
+}
