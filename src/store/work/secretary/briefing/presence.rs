@@ -205,19 +205,28 @@ pub(in crate::store::work::secretary) fn view(
         _ => return invalid("invalid_event_id"),
     };
     let missing = || Error::NotFound("briefing_not_found".into());
-    let mut b = db
+    let (mut b, through) = db
         .query_row(
-            "SELECT since_ms,returned_ms,delivered_ms,read_ms FROM briefings
+            "SELECT since_ms,returned_ms,delivered_ms,read_ms,through_seq FROM briefings
         WHERE id=? AND returned_ms>=?",
             params![id, now_ms() - RETAIN_MS],
             |r| {
-                Ok(json!({
-            "id":id,"since_ms":r.get::<_,i64>(0)?,"returned_ms":r.get::<_,i64>(1)?,
-            "delivered_ms":r.get::<_,Option<i64>>(2)?,"read_ms":r.get::<_,Option<i64>>(3)?}))
+                let meta = json!({
+                    "id":id,"since_ms":r.get::<_,i64>(0)?,"returned_ms":r.get::<_,i64>(1)?,
+                    "delivered_ms":r.get::<_,Option<i64>>(2)?,"read_ms":r.get::<_,Option<i64>>(3)?});
+                Ok((meta, r.get::<_, i64>(4)?))
             },
         )
         .optional()?
         .ok_or_else(missing)?;
+    // Withdrawing a project deletes its entries, even on pages already read.
+    // Resume local readers by distance from the original event ceiling. Devices
+    // see only one project's orders and must not learn gaps in the global log.
+    let (ceiling, skip) = if scope.is_some() {
+        (through, offset)
+    } else {
+        (through.saturating_sub(offset), 0)
+    };
     let service = Service::load(db)?;
     let mut stmt = db.prepare(
         "SELECT s.seq,s.kind,s.object,s.version,s.source_ref,s.created_ms,
@@ -225,12 +234,19 @@ pub(in crate::store::work::secretary) fn view(
         LEFT JOIN project_instances i ON i.uid=s.uid LEFT JOIN briefing_settings g ON g.uid=s.uid
         WHERE e.briefing=?1 AND (?2 IS NULL OR (s.uid=?2 AND s.kind='order')) AND s.created_ms>=?3
         AND (g.enabled OR (s.uid IS NULL AND EXISTS(SELECT 1 FROM briefing_settings WHERE enabled)))
-        AND (?5 IS NULL OR e.seq=?5) ORDER BY s.seq DESC LIMIT -1 OFFSET ?4",
+        AND (?5 IS NULL OR e.seq=?5) AND e.seq<=?6 ORDER BY e.seq DESC LIMIT -1 OFFSET ?4",
     )?;
-    let mut rows = stmt.query(params![id, scope, now_ms() - RETAIN_MS, offset, event])?;
+    let mut rows = stmt.query(params![
+        id,
+        scope,
+        now_ms() - RETAIN_MS,
+        skip,
+        event,
+        ceiling
+    ])?;
     let mut items = Vec::new();
     let mut next = None;
-    let mut scanned = offset;
+    let mut scanned = skip;
     while let Some(row) = rows.next()? {
         scanned += 1;
         let project: Option<String> = row.get(6)?;
@@ -264,7 +280,11 @@ pub(in crate::store::work::secretary) fn view(
             item["source"] = stored_json(row.get(4)?)?;
         }
         if items.len() == limit {
-            next = Some(scanned - 1);
+            next = Some(if scope.is_some() {
+                scanned - 1
+            } else {
+                through - row.get::<_, i64>(0)?
+            });
             break;
         }
         items.push(item);
