@@ -82,7 +82,7 @@ def run(lab):
         before = lab.board()
         policy = lab.api("secretary", action="status")
         with tty.open("zh", 104, 31):
-            tty.keys("C-p", "Enter")
+            tty.keys("C-p", "Down", "Enter")
             tty.wait("试试")
             question("咱项目里有几个人？", "3 人，含 1 位负责人")
             question("谁有空？", "Seat8101", "Seat8102", "Seat8103", "未结")
@@ -94,7 +94,7 @@ def run(lab):
             tty.keys("Enter")
             tty.wait("可能产生费用")
             tty.keys("Y")
-            tty.wait("three-current-appointments", timeout=45)
+            tty.wait("three-current-appointments", timeout=45, also=("试试",))
             assert api.checked == 1 and api.calls == 2
             print("Pi chose secretary_team on loopback and read only the current project.")
             lab.write(action="leader", agent="8102")

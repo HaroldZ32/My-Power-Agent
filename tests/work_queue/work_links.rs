@@ -499,3 +499,69 @@ fn team_questions_share_a_single_current_roster_without_writes() {
             .is_err());
     }
 }
+
+#[test]
+fn team_questions_cover_empty_and_paged_seats_and_recheck_current_appointments() {
+    let f = Fixture::new();
+    let mut s = f.open();
+    s.execute_control(ControlCommand::CreateProject {
+        name: "other".into(),
+        location: "/unused".into(),
+        hub_git_path: "/unused".into(),
+    })
+    .unwrap();
+    write(&mut s, "other", json!({"action":"enable"}));
+    let uid = user(&mut s, "other", json!({"action":"list"}))["instance"].clone();
+    let names = |s: &mut Store| {
+        answer(
+            s,
+            json!({"project":"other","instance":uid,"topic":"team_names"}),
+        )
+    };
+    assert_eq!(names(&mut s)["total"], 0);
+    for n in 100..167 {
+        let id = n.to_string();
+        s.execute_control(ControlCommand::SpawnAgent {
+            id: id.clone(),
+            name: format!("Seat {id}"),
+            token_hash: sha256_hex(&id),
+            credentials_path: "/unused".into(),
+        })
+        .unwrap();
+        write(
+            &mut s,
+            "other",
+            json!({"action":"join","agent":id,"harness":"pi"}),
+        );
+    }
+    write(&mut s, "other", json!({"action":"leader","agent":"100"}));
+    // Deliberately identical names on either side of the page boundary.
+    f.db()
+        .execute(
+            "UPDATE person_profiles SET display_name='Alex' WHERE agent IN ('100','165')",
+            [],
+        )
+        .unwrap();
+    let roster = names(&mut s);
+    assert_eq!(roster["total"], 67);
+    assert_eq!(
+        roster["people"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|p| p["display_name"] == "Alex")
+            .count(),
+        2
+    );
+    assert_eq!(roster["people"][65]["role"], "member");
+    write(&mut s, "other", json!({"action":"leader","agent":"165"}));
+    write(&mut s, "other", json!({"action":"leave","agent":"100"}));
+    let updated = names(&mut s);
+    assert_eq!(updated["total"], 66);
+    assert_eq!(updated["people"][64]["role"], "leader");
+    assert!(updated["people"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|p| p["agent_id"] != "100"));
+}

@@ -590,6 +590,7 @@ pub fn evaluate_tool_approval(
         tool.as_str(),
         "whoami"
             | "secretary_context"
+            | "secretary_team"
             | "secretary_step"
             | "send"
             | "receive"
