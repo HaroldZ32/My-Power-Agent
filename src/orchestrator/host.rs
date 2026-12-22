@@ -590,6 +590,7 @@ pub fn evaluate_tool_approval(
         tool.as_str(),
         "whoami"
             | "secretary_context"
+            | "secretary_team"
             | "secretary_step"
             | "send"
             | "receive"
@@ -2525,9 +2526,18 @@ impl CaptainWakeupDispatcher {
             })
             .await;
         match state {
-            Ok(v) if v["work"] == true => Some(format!(
+            Ok(v) if v["plan"] == true || v["work"] == true => {
+                let mut hints = Vec::new();
+                if v["plan"] == true {
+                    hints.push("Check project_plan action=queue. A member may submit their current PLAN assignment, and only a Leader may accept an observed delivery.".to_owned());
+                }
+                if v["work"] == true {
+                    hints.push(format!(
                 r#"Outstanding work in project '{project}'. Inspect project_plan {{"action":"work","request":{{"action":"list"}}}}. Resume your own RUNNING orders without a new start. Start only your own unblocked READY orders. Leader: inspect children needing your answer or review. Refresh the board and use the current version and a fresh request_id for every change. Do not duplicate orders via project_assign."#
-            )),
+            ));
+                }
+                Some(hints.join("\n"))
+            }
             Ok(_) => None,
             Err(_) => {
                 self.logs
@@ -2555,6 +2565,11 @@ impl CaptainWakeupDispatcher {
     pub async fn handle_project_event(&self, ev: ProjectEvent) {
         let mut dispatches: Vec<(String, String)> = Vec::new();
         match ev.kind.as_str() {
+            "work_inbox" if ev.payload["plan"] == true => {
+                if let Some(id) = &ev.agent_id {
+                    dispatches.push((id.clone(),"Check project_plan action=queue. Members submit evidence for their assignment with revision, task_id, submission_id and request_id. Leader: independently check the member delivery and cite its delivery_id on accept.".into()));
+                }
+            }
             "leader_changed" => {
                 if let Some(id) = &ev.agent_id {
                     if let Some(prompt) = self.resident_hint(id, &ev.project_name).await {

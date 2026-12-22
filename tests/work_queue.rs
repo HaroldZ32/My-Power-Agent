@@ -116,7 +116,8 @@ fn legacy_plan_backfill_reopens_and_hands_off_without_redelivery() {
     assert_eq!(snapshot["revision"], 7);
     assert_eq!(rows[0]["status"], "ACCEPTED");
     assert_eq!(rows[0]["evidence"], "verified base");
-    assert_eq!(rows[1]["status"], "NEEDS_REVIEW");
+    assert_eq!(rows[1]["status"], "LOCKED");
+    assert_eq!(rows[1]["blockers"], json!(["confirm_assignment"]));
     assert_eq!(rows[1]["assigned_by"], "1");
     assert_eq!(rows[2]["status"], "LOCKED");
     assert_eq!(rows[2]["pending_dependencies"], json!(["api"]));
@@ -164,7 +165,30 @@ fn legacy_plan_backfill_reopens_and_hands_off_without_redelivery() {
         )
         .unwrap();
     assert_eq!(pending, 1);
-    store.execute("3",&json!({"op":"project_plan","action":"accept","task_id":"api","revision":7,"evidence":"api checked"})).unwrap();
+    let submit = json!({"op":"project_plan","action":"submit","task_id":"api","revision":7,
+        "submission_id":rows[1]["submission_id"],"request_id":"resubmit","evidence":"api checks"});
+    assert_eq!(
+        store.execute("2", &submit).unwrap_err().code(),
+        "confirm_plan_assignment"
+    );
+    let mut confirm = retry.clone();
+    confirm["confirm_owner"] = json!("2");
+    let (again, _, events) = store.execute_with_events("3", &confirm).unwrap();
+    assert_eq!(again, result);
+    assert_eq!(events.len(), 1);
+    assert!(store
+        .execute_with_events("3", &confirm)
+        .unwrap()
+        .2
+        .is_empty());
+    let proof = store.execute("2", &submit).unwrap().0;
+    store
+        .execute(
+            "3",
+            &json!({"op":"project_plan","action":"accept","task_id":"api","revision":7,
+        "delivery_id":proof["delivery_id"],"evidence":"api checked"}),
+        )
+        .unwrap();
     drop(store);
     let updated = queue(&mut fixture.open());
     assert_eq!(updated["orders"][1]["assigned_by"], "1");
@@ -561,18 +585,137 @@ fn human_retains_authority_over_independent_adviser_and_devices() {
 }
 
 #[test]
+fn resident_plan_dispatch_alone_cannot_pass_review_and_unlock_dependents() {
+    let f = Fixture::new();
+    let mut s = f.open();
+    let save = json!({"op":"project_plan","action":"save","revision":0,"tasks":tasks()});
+    s.execute("1", &save).unwrap();
+    let dispatch = json!({"op":"project_assign","task_id":"base","revision":1});
+    let sent = s.execute("1", &dispatch).unwrap().0;
+    let pending = |s: &mut Store, id: &str| {
+        internal(
+            s,
+            W::ResidentPending {
+                agent: id.into(),
+                project: "demo".into(),
+            },
+        )["plan"]
+            .clone()
+    };
+    assert_eq!(pending(&mut s, "2"), true);
+    assert_eq!(pending(&mut s, "1"), false);
+    let mut review = json!({"op":"project_plan","action":"accept","task_id":"base","revision":1,"evidence":"leader only"});
+    assert_eq!(
+        s.execute("1", &review).unwrap_err().code(),
+        "task_delivery_required"
+    );
+    assert_eq!(queue(&mut s)["orders"][1]["status"], "LOCKED");
+    let mut submit = json!({"op":"project_plan","action":"submit","task_id":"base","revision":1,
+        "request_id":"submit-base","evidence":"checked empty input","submission_id":sent["thread_id"]});
+    assert!(s.execute("3", &submit).is_err());
+    assert!(s.execute("1", &submit).is_err());
+    submit["submission_id"] = json!(0);
+    assert!(s.execute("2", &submit).is_err());
+    submit["submission_id"] = sent["thread_id"].clone();
+    let (delivered, _, events) = s.execute_with_events("2", &submit).unwrap();
+    assert!(events
+        .iter()
+        .any(|e| e.kind == "work_inbox" && e.agent_id.as_deref() == Some("1")));
+    drop(s);
+    let mut s = f.open();
+    assert_eq!(pending(&mut s, "2"), false);
+    assert_eq!(pending(&mut s, "1"), true);
+    let (retry, _, events) = s.execute_with_events("2", &submit).unwrap();
+    assert_eq!(delivered, retry);
+    assert!(events.is_empty());
+    submit["evidence"] = json!("changed");
+    assert_eq!(
+        s.execute("2", &submit).unwrap_err().code(),
+        "request_id_conflict"
+    );
+    let rows = queue(&mut s);
+    assert_eq!(rows["orders"][0]["status"], "NEEDS_REVIEW");
+    assert_eq!(
+        rows["orders"][0]["delivery"]["evidence"],
+        "checked empty input"
+    );
+    assert_eq!(rows["orders"][1]["status"], "LOCKED");
+    assert_eq!(s.execute("1", &dispatch).unwrap().0, sent);
+    assert_eq!(
+        s.execute("1", &review).unwrap_err().code(),
+        "review_delivery_required"
+    );
+    review["delivery_id"] = json!("unseen");
+    assert!(s.execute("1", &review).is_err());
+    review["delivery_id"] = delivered["delivery_id"].clone();
+    s.execute("1", &review).unwrap();
+    assert_eq!(queue(&mut s)["orders"][1]["status"], "READY");
+}
+
+#[test]
+fn resident_plan_submission_is_scoped_to_membership_and_revision() {
+    let f = Fixture::new();
+    let mut s = f.open();
+    let mut save = json!({"op":"project_plan","action":"save","revision":0,"tasks":tasks()});
+    s.execute("1", &save).unwrap();
+    let dispatch = json!({"op":"project_assign","task_id":"base","revision":1});
+    let sent = s.execute("1", &dispatch).unwrap().0;
+    let mut submit = json!({"op":"project_plan","action":"submit","task_id":"base","revision":1,
+        "request_id":"old","evidence":"tested","submission_id":sent["thread_id"]});
+    f.db()
+        .execute(
+            "UPDATE project_members SET hired_ms=hired_ms+1 WHERE agent_id='2'",
+            [],
+        )
+        .unwrap();
+    assert_eq!(
+        s.execute("2", &submit).unwrap_err().code(),
+        "stale_plan_assignment"
+    );
+    assert_eq!(
+        queue(&mut s)["orders"][0]["blockers"],
+        json!(["revise_assignment"])
+    );
+    save["revision"] = json!(1);
+    s.execute("1", &save).unwrap();
+    assert_eq!(
+        s.execute("2", &submit).unwrap_err().code(),
+        "stale_plan_revision"
+    );
+    submit["revision"] = json!(2);
+    assert!(s.execute("2", &submit).is_err());
+}
+
+#[test]
 fn plan_acceptance_survives_reordering_but_not_changed_prerequisites() {
     let f = Fixture::new();
     let mut s = f.open();
     let save = |revision, tasks: Value| json!({"op":"project_plan","action":"save","revision":revision,"tasks":tasks});
     s.execute("1", &save(0, tasks())).unwrap();
     for id in ["base", "api", "test", "docs"] {
+        let dispatch = s
+            .execute(
+                "1",
+                &json!({"op":"project_assign","revision":1,"task_id":id}),
+            )
+            .unwrap()
+            .0;
+        let owner = if id == "docs" { "3" } else { "2" };
+        let proof = s
+            .execute(
+                owner,
+                &json!({"op":"project_plan","action":"submit","revision":1,
+            "task_id":id,"submission_id":dispatch["thread_id"],"request_id":format!("proof-{id}"),
+            "evidence":format!("verified {id}")}),
+            )
+            .unwrap()
+            .0;
         s.execute(
             "1",
-            &json!({"op":"project_assign","revision":1,"task_id":id}),
+            &json!({"op":"project_plan","action":"accept","revision":1,"task_id":id,
+            "delivery_id":proof["delivery_id"],"evidence":format!("reviewed {id}")}),
         )
         .unwrap();
-        s.execute("1",&json!({"op":"project_plan","action":"accept","revision":1,"task_id":id,"evidence":format!("reviewed {id}")})).unwrap();
     }
     let mut revised = tasks();
     revised.as_array_mut().unwrap().rotate_right(1);

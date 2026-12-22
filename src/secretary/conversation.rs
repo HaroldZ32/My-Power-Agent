@@ -176,6 +176,7 @@ impl ControlPlaneHandle {
         if input.to_string().len() > 65536 {
             return Err(invalid("request_too_large"));
         }
+        let team_read = input.as_object_mut().and_then(|v| v.remove("team_read"));
         let policy = input
             .as_object_mut()
             .and_then(|v| v.remove("expected_policy_version"));
@@ -188,6 +189,19 @@ impl ControlPlaneHandle {
             None
         };
         let mut req = normalize(input)?;
+        if let Some(permit) = team_read {
+            if permit != true
+                || device.is_some()
+                || req["action"] != "chat"
+                || req["use_host"] != true
+                || !req["project"].is_string()
+                || expected.is_none()
+                || policy.is_none()
+            {
+                return Err(invalid("invalid_team_permission"));
+            }
+            req["_team_read"] = json!(true);
+        }
         if let Some(review) = review {
             if !review.is_string() || req["use_host"] == true || req["reply_to"].is_number() {
                 return Err(invalid("invalid_action_review"));

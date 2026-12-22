@@ -1728,6 +1728,27 @@ fn staffing_authority_and_its_audit_are_one_writer_upgrade() {
 }
 
 #[test]
+fn plan_delivery_upgrade_is_atomic_and_does_not_recreate_lost_appointment_guards() {
+    let f = Fixture::new();
+    f.report("storage-migrate");
+    let db = Connection::open(&f.mailbox).unwrap();
+    previous_writer(&db, 39);
+    db.execute_batch("CREATE TRIGGER stop BEFORE UPDATE OF min_writer ON mpa_format WHEN new.min_writer=40 BEGIN SELECT RAISE(ABORT,'stop'); END;").unwrap();
+    drop(db);
+    assert!(!f.run("storage-migrate").status.success());
+    let db = Connection::open(&f.mailbox).unwrap();
+    assert!(db.prepare("SELECT * FROM plan_deliveries").is_err());
+    db.execute("DROP TRIGGER stop", []).unwrap();
+    drop(db);
+    assert_eq!(f.report("storage-migrate"), f.report("storage-migrate"));
+    Connection::open(&f.mailbox)
+        .unwrap()
+        .execute("DROP TRIGGER plan_member_left", [])
+        .unwrap();
+    assert!(!f.run("storage-migrate").status.success());
+}
+
+#[test]
 fn local_proposals_and_replay_ledger_upgrade_together() {
     let f = Fixture::new();
     f.report("storage-migrate");
