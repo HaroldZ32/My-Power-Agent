@@ -501,3 +501,43 @@ fn excerpt_helper_has_no_channel_admin_or_exec_credentials_and_cannot_choose_ano
         .unwrap();
     assert_eq!(count, 1);
 }
+
+#[test]
+fn reviewer_receives_the_selected_child_evidence_without_a_review_capability() {
+    let p = TestProject::new();
+    p.assignment(r#"
+    if not info["is_leader"]:return dict(action="submit", evidence="observed value 731")
+    if job["outcome"]!="check evidence":return dict(action="submit",evidence="setup")
+    children=[o for o in call("project_plan",action="queue")["orders"] if o["parent"]==job["id"]]
+    if not children:return wait(create("measure"))
+    c=children[0]
+    if c["state"]!="SUBMITTED":return wait()
+    req=dict(action="reviewer",request_id="evidence-1",source=dict(action="evidence",order_id=c["id"]),question="report the observation")
+    result=call("project_context",**req)
+    assert "saw the measurement" in result.get("answer",""),result
+    assert call("project_context",**req)==result
+    return dict(action="submit",evidence="reviewed",actions=[dict(action="accept",id=c["id"],note="checked")])
+"#);
+    let host = p.ws.root.join("stub-bin/codex");
+    let script = fs::read_to_string(&host).unwrap().replace(
+        "def assignment():",
+        r#"def assignment():
+    if os.environ.get("MPA_EXCERPT_ONLY")=="1":
+        msg=str(r["params"])
+        assert "observed value 731" in msg and "verification" in msg
+        assert "review_ref" not in msg and "observed_ms" not in msg
+        return dict(note="saw the measurement")"#,
+    );
+    fs::write(&host, script).unwrap();
+    let _daemon = p.start();
+    p.setup("setup");
+    p.write(json!({"action":"create","outcome":"check evidence","scope":"validate","assistant_limit":1,"acceptance":"read the measurement"}));
+    p.write(json!({"action":"automatic","on":true}));
+    let b = p.until(|b| {
+        matches!(
+            b["orders"][1]["state"].as_str(),
+            Some("SUBMITTED" | "FAILED")
+        ) || b["orders"][2]["state"] == "FAILED"
+    });
+    assert_eq!(b["orders"][1]["result"], "reviewed", "{b}");
+}
