@@ -199,6 +199,8 @@ mpa_project apply --name demo --operation-id "$op" --status
 | `automatic`、`priority` | `on:false` 停止新领取。项目 `priority` 从 0 到 100，值大优先，同级按最近领取记录轮转 |
 | `join`、`leader`、`leave` | `agent` 为正整数字符串。加入或更新任职需 `harness`，可带 `model`。交接前先停止新领取并等活动 Run 结束，卸任后才能离开 |
 
+改派时核对 `handover` 中的交付 Run、版本、证据及提交或快照。新交付未附共享交接说明时，系统会从本次公开证据生成交接，未说明的剩余工作和复验方法标为未知。上一份说明以 `previous.historical=true` 标记，仅供查阅。个人记忆中的停点不会转交给接手人。
+
 例如，用户验收已提交的目标工单时，用实际 ID 和最新版本替换示例值。
 
 ```bash
