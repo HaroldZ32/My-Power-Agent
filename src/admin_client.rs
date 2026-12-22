@@ -994,6 +994,10 @@ impl AdminClient {
             .await
     }
 
+    pub async fn contacts(&self, request: Value) -> Result<Value, String> {
+        self.request_json(Method::POST, "/api/v1/contacts", Some(request))
+            .await
+    }
     pub async fn director(&self, request: Value) -> Result<Value, String> {
         self.request_json(Method::POST, "/api/v1/director", Some(request))
             .await

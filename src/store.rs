@@ -956,6 +956,15 @@ impl Store {
         work::roles::initialize_roles(&mut db)?;
         work::initialize_meetings(&mut db)?;
         people::initialize(&mut db)?;
+        // The roster file, unlike the managed catalogue, is supplied anew on
+        // each launch. Do not persist removed contacts or invent agent rows.
+        db.execute_batch(
+            "CREATE TEMP TABLE roster_contacts(
+                agent TEXT PRIMARY KEY,identity TEXT NOT NULL,display_name TEXT NOT NULL);
+             CREATE TEMP VIEW contact_directory AS
+                SELECT agent,identity,display_name FROM main.person_profiles
+                UNION ALL SELECT agent,identity,display_name FROM roster_contacts;",
+        )?;
         work::initialize_drafts(&mut db)?;
         work::initialize_staffing(&mut db)?;
         work::shortages::initialize(&mut db)?;
@@ -974,6 +983,32 @@ impl Store {
             capacity,
             roster,
         })
+    }
+
+    pub fn bind_static_contacts(&mut self, roster: &BTreeMap<String, [u8; 32]>) -> Result<()> {
+        let managed = self.load_agent_auth()?;
+        let tx = self.db.transaction()?;
+        let service = work::secretary_id(&tx)?;
+        for (id, digest) in roster {
+            if let Some(existing) = managed.get(id) {
+                if existing != digest {
+                    return conflict("roster_identity_collision");
+                }
+                continue;
+            }
+            // Scope this public identifier to one installation, ID and
+            // credential binding. Never expose the login token or its digest.
+            let alias = sha256_hex(&format!(
+                "mpa/contact/v1/{service}/{id}/{}",
+                hex::encode(digest)
+            ));
+            tx.execute(
+                "INSERT INTO roster_contacts VALUES(?,?,?)",
+                params![id, format!("roster-{alias}"), format!("Agent #{id}")],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     pub fn load_agent_auth(&self) -> rusqlite::Result<BTreeMap<String, [u8; 32]>> {
@@ -1014,6 +1049,11 @@ impl Store {
             {
                 invalid("use_project_assign")
             }
+            Some("contacts") => Ok((
+                work::address::directory(&self.db, agent, &req["request"])?,
+                None,
+                Vec::new(),
+            )),
             Some("send") => self.send(agent, req),
             Some("receive") => Ok((self.receive(agent, req)?, None, Vec::new())),
             Some("inbox") => {
@@ -2323,7 +2363,8 @@ impl Store {
         }
 
         let exists: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM agents WHERE id = ?1)",
+            "SELECT EXISTS(SELECT 1 FROM agents WHERE id = ?1)
+             OR EXISTS(SELECT 1 FROM roster_contacts WHERE agent = ?1)",
             [id],
             |r| r.get(0),
         )?;
@@ -2711,7 +2752,7 @@ impl Store {
                     params![project_name, agent_id],
                 )?;
                 tx.execute(
-                    "UPDATE projects SET leader_id = ?1, updated_ms = ?2 WHERE name = ?3",
+                    "UPDATE projects SET leader_id = ?1, updated_ms = MAX(updated_ms + 1, ?2) WHERE name = ?3",
                     params![agent_id, now, project_name],
                 )?;
                 let updated = Self::query_project(&tx, &project_name)?

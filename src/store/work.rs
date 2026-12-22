@@ -1,6 +1,7 @@
 //! Durable, opt-in work orders. All decisions run on the mailbox actor.
 //! The caller identity is supplied by the transport, never taken from JSON.
 use super::*;
+pub(super) mod address;
 pub(super) mod availability;
 mod composition;
 mod delivery;
@@ -43,6 +44,9 @@ pub(super) use snapshots::{
 
 #[derive(Debug, Clone)]
 pub enum WorkCommand {
+    Contacts {
+        request: Value,
+    },
     RoleModels {
         request: Value,
         installed: Vec<&'static str>,
@@ -1955,6 +1959,9 @@ impl Store {
                 installed,
             } => self.checked_work_request(&project, "0", &request, Some(&installed)),
             WorkCommand::Snapshot(cmd) => self.snapshot_command(*cmd),
+            WorkCommand::Contacts { request } => Ok(ControlOutcome::plain(address::directory(
+                &self.db, "0", &request,
+            )?)),
             WorkCommand::Secretary { request } => self.secretary(&request),
             WorkCommand::Conversation { request, device } => {
                 self.conversation(request, device.as_deref())

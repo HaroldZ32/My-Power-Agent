@@ -533,12 +533,13 @@ async fn serve(
     }
 
     let static_ids: BTreeSet<String> = static_roster.keys().cloned().collect();
-    let store = Store::open(&directory.join("mailbox.sqlite3"), capacity, static_ids)?;
+    let mut store = Store::open(&directory.join("mailbox.sqlite3"), capacity, static_ids)?;
 
     let mut auth_map: BTreeMap<String, TokenDigest> = BTreeMap::new();
     for (id, token) in static_roster {
         auth_map.insert(id, sha256_bytes(&token));
     }
+    store.bind_static_contacts(&auth_map)?;
     for (id, digest) in store.load_agent_auth()? {
         agent_channel::control_plane::finish_credential(directory, &id, &digest)?;
         auth_map.entry(id).or_insert(digest);

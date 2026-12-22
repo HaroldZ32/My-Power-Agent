@@ -1394,6 +1394,8 @@ fn snapshot_missing_accepted_input_blocks_only_that_order() {
     );
 }
 
+#[path = "work_queue/contacts.rs"]
+mod contacts;
 #[path = "work_queue/environment.rs"]
 mod environment;
 #[path = "work_queue/meetings.rs"]
