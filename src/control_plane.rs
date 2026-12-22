@@ -91,7 +91,7 @@ pub struct ProjectEvent {
 
 #[derive(Default)]
 struct DispatchGates(
-    std::sync::Mutex<std::collections::HashMap<String, std::sync::Weak<tokio::sync::Mutex<()>>>>,
+    std::sync::Mutex<std::collections::HashMap<String, std::sync::Weak<tokio::sync::RwLock<()>>>>,
 );
 
 #[derive(Clone)]
@@ -135,13 +135,13 @@ impl EventBus {
         ev
     }
 
-    pub(crate) fn dispatch_gate(&self, actor: &str) -> Arc<tokio::sync::Mutex<()>> {
+    pub(crate) fn dispatch_gate(&self, actor: &str) -> Arc<tokio::sync::RwLock<()>> {
         let mut locks = self.dispatch.0.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(lock) = locks.get(actor).and_then(|l| l.upgrade()) {
             return lock;
         }
         locks.retain(|_, l| l.strong_count() != 0);
-        let lock = Arc::new(tokio::sync::Mutex::new(()));
+        let lock = Arc::new(tokio::sync::RwLock::new(()));
         locks.insert(actor.into(), Arc::downgrade(&lock));
         lock
     }
