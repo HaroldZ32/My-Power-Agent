@@ -96,7 +96,7 @@
 ### 安装
 
 > [!IMPORTANT]
-> **升级到 0.4.0 前请先停写并核验备份。** 从 0.3.0 升级时，状态库最低写入版本从 35 升至 38，个人和工作记忆保持 3，共享知识库保持 2。请保留兼容副本并按[升级步骤](docs/releases/v0.4.0.md#从-030-升级)操作。
+> **升级到 0.5.0 前请先停写并核验备份。** 从 0.4.0 升级时，状态库最低写入版本从 38 升至 47，个人和工作记忆保持 3，共享知识库保持 2。请保留兼容副本，在独立目录[预检和试恢复](docs/storage-preflight.zh-CN.md)。
 
 - **Linux x86_64 完整包**已在 Debian 12 slim 和 Ubuntu 24.04 空容器验证，内置本地 Git 和 Node，普通用户即可安装，无需 Rust、Python 或预装 AI 客户端。
 - **macOS 包**需自行准备 Git 和相应运行环境。安装和试用本地示例无需 AI 客户端或账号。
@@ -234,6 +234,9 @@ mpa init --snapshot-store my-app ~/projects/my-app
 | ↑ ↓ / @ | 找回当前项目实例的已发输入 / 按编号选人 |
 | / 或 Ctrl+K | 搜索命令，可选 /chat、/ask、/tasks、/settings 等 |
 | Ctrl+P / Tab | 选择或添加项目 / 切页并保留草稿 |
+| Ctrl+D / `/dm` | 核对联系人，打开[单人私信](docs/direct-messages.zh-CN.md)。Ctrl+A 确认阅读，Ctrl+X 撤回空闲回复许可 |
+| Ctrl+B / `/briefing` | 查看[上线简报](docs/briefings.zh-CN.md)。按 Esc 返回后可追问或单独办理 |
+| `/scope` / `/coordinate` | 核对[写入申请](docs/work-scope.zh-CN.md)或查看总经理受托范围内的[跨项目协调](docs/manager-coordination.zh-CN.md) |
 | Ctrl+Y / Y | 查看增员或配置草案 / 确认已核对的这一步 |
 | Ctrl+G / `/theme` | 展开目标进度 / 预览终端主题 |
 | Ctrl+O / A | 从秘书回答打开关联页面 / 追问当前工单、已打开的小组或限定工程的成员 |
@@ -243,6 +246,10 @@ mpa init --snapshot-store my-app ~/projects/my-app
 | 浏览时 ↑ ↓ / Enter | 移动选择、查看详情并选择操作 |
 | PgUp / PgDn | 滚动长详情和回执 |
 | Ctrl+R / Ctrl+C | 刷新或重连 / 退出。浏览时也可按 R 刷新、L 切换语言、Q 退出 |
+
+在选定工程依次问「这个工程一共有几个人」「分别是谁」「不算带队的呢」。本机按当前任职回答，不消耗模型额度。选「与秘书对话并查项目」会把共享记录、原话和获准的项目资料发给模型，授权限同一工程、同一配置，最多 15 分钟、20 轮。输入「关闭会话授权」可提前结束。转问负责人、增员和派单都要另行确认。希望空闲的负责人即时答复时，发送前按 Ctrl+D 选人，再按 Ctrl+F 核对[一次回复许可](docs/secretary.zh-CN.md#向负责人查证)。这会替换原来的空闲回复许可，可能计费。
+
+要跟进离线期间的工作，先授权秘书访问工程，再输入「开启上线简报」并确认。回来后问「我不在的时候发生了什么」，接着问「简报第1条」。读完后仍需决定的事项，可通过「办理第1条」打开原单。私信只提示未读数。
 
 打开即可输入，普通字母直接写进草稿。选 `/private` 在本机记录，`/chat` 共享原话，`/ask` 请模型回答。以后若单独授权私聊使用模型，输入上下文可包含本机笔记和召回的记忆。输入「登录做到哪了？」查看[进度和行动预览](docs/secretary.zh-CN.md)。先核对范围，再按 Y 确认。未提交的输入与输入历史仅在本次终端会话中保留。
 
@@ -468,7 +475,8 @@ target/release/agent-channel call '{"op":"meeting_summaries","meeting_id":"revie
 | **宿主插件与常驻团队** | [DSH、Codex、AGY 与 Pi 插件指南](docs/harnesses.md) |
 | **MemOS 记忆系统** | [MemOS 通用管理接口文档（`/api/v1`）](docs/memory-api.md) |
 | **升级、备份与换机** | [离线检查和升级旧库](docs/storage-preflight.zh-CN.md) · [本机停写、备份、核验、隔离还原与换机交接](docs/recovery.zh-CN.md) |
-| **近期 M43–M49（拟实施）** | [单机 Agent 团队协作路线图](docs/roadmap-m43-m49.zh-CN.md) · [实施计划与验收矩阵](docs/plan-m43-m49.zh-CN.md) · [首批 PR](docs/plan-m43-m49.zh-CN.md#start) |
+| **M43–M49** | [单机 Agent 团队协作路线图](docs/roadmap-m43-m49.zh-CN.md) · [实施计划与验收矩阵](docs/plan-m43-m49.zh-CN.md) · [联合验收记录](docs/acceptance-m43-m49.zh-CN.md) |
+| **工单协作** | [写入与增权](docs/work-scope.zh-CN.md) · [候选与独立复验](docs/candidate-inspection.zh-CN.md) · [提交回执与接续](docs/work-interactive.zh-CN.md) · [本地执行与恢复](docs/local-execution.zh-CN.md) |
 | **远期方向** | [通用项目、非代码成果与分布式执行节点](docs/roadmap-long-term.zh-CN.md) |
 | **M36–M42** | [秘书拟办、模型配置与分层工作看板路线图](docs/roadmap-m36-m42.zh-CN.md) · [实施计划](docs/plan-m36-m42.zh-CN.md) · [联合验收记录](docs/acceptance-m36-m42.zh-CN.md) |
 | **M29–M35** | [模型选择、秘书工作台与团队调度路线图](docs/roadmap-m29-m35.zh-CN.md) · [实施计划与验收矩阵](docs/plan-m29-m35.zh-CN.md) · [联合验收](docs/acceptance-m29-m35.zh-CN.md) |
