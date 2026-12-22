@@ -122,7 +122,11 @@ impl App {
                     &label,
                     detail,
                     format!("matter:{}", text(&m["matter_id"])),
-                    vec![Revise, Finish, Cancel],
+                    if text(&m["matter_id"]).starts_with("IQ-") {
+                        vec![Cancel]
+                    } else {
+                        vec![Revise, Finish, Cancel]
+                    },
                 )
             })
             .collect::<Vec<_>>();
@@ -213,6 +217,8 @@ impl App {
             }
             let b = &m["body"];
             let label = match kind {
+                "inquiry" => tr("Your question", "代问"),
+                "inquiry_answer" => tr("Leader's reply", "负责人答复"),
                 "user" => tr("You", "你的消息"),
                 "reply" => tr("Secretary", "秘书回复"),
                 "confirmation" => tr("Review", "等待确认"),
@@ -282,7 +288,10 @@ impl App {
             if can_decide {
                 ops.extend([Action::Decide(true), Action::Decide(false)]);
             }
-            ops.extend([Action::Follow, Action::AskFollow, Action::Inspect]);
+            if !text(&m["matter_id"]).starts_with("IQ-") {
+                ops.extend([Action::Follow, Action::AskFollow]);
+            }
+            ops.push(Action::Inspect);
             let row = shared(
                 &short(title),
                 &format!("{label} · {project} #{}", m["message_id"]),

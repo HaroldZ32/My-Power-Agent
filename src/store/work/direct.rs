@@ -1,4 +1,5 @@
-//! Private mail never enters submissions, project events, or secretary feeds.
+//! Private mail never enters project feeds. Only an explicit reply to a
+//! delegated inquiry can complete that specific private matter.
 //! Access is indexed by the immutable person identity, including for the human.
 use super::*;
 use address::{Address, Contact};
@@ -269,5 +270,16 @@ fn send(db: &Connection, me: &Contact, capacity: i64, r: &Value) -> Result<Contr
         Wake::Direct,
         contacts.into_iter().map(|c| c.address.id).collect(),
     ));
+    if let Some(key) = reply {
+        if secretary::inquiries::respond(db, key, &body, &outcome.value)? {
+            ack(db, field(&body["to"][0]["address"], "identity")?, &id)?;
+            outcome.events.push(StoreEvent {
+                kind: "secretary_changed".into(),
+                project_name: String::new(),
+                agent_id: None,
+                payload: json!({}),
+            });
+        }
+    }
     Ok(outcome)
 }
