@@ -38,6 +38,7 @@ def exercise(home):
 
         tty = Terminal(lab)
         with tty.open("zh", 108, 33):
+            tty.project_view()
             tty.keys("C-d")
             tty.wait("联系人")
             tty.type(api.owner)

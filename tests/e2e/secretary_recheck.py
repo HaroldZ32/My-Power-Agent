@@ -85,6 +85,7 @@ def exercise(lab, stack):
         # From All projects the first Enter chooses a destination. It must
         # not create any business operation or clear the pre-existing draft.
         with Terminal(lab).open("en", 104, 36) as tty:
+            tty.desk()
             tty.wait("All projects")
             tty.paste("refresh")
             tty.keys("Enter")

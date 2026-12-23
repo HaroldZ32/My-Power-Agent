@@ -69,6 +69,7 @@ def choose_members(tty):
 def group_review(lab, targets, effort):
     before = lab.board()
     with Terminal(lab).open("en", 126, 40) as tty:
+        tty.project_view()
         choose_members(tty)
         tty.paste("Change effort" if effort else "Change model")
         tty.keys("Enter")
@@ -118,6 +119,7 @@ def switch_host(lab, targets):
     before = lab.board()
     for confirm in (False, True):
         with Terminal(lab).open("en", 126, 40) as tty:
+            tty.project_view()
             choose_members(tty)
             tty.paste("Switch harness")
             tty.keys("Enter")

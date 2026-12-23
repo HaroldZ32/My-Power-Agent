@@ -105,12 +105,13 @@ def exercise(lab):
         assert initial["projects"][1]["counts"]["normal_wait"] == 1
         assert not manager.calls
         with Terminal(lab).open("zh", 122, 45) as tty:
+            tty.desk()
             tty.type("跨项目协调")
             tty.keys("Enter")
             tty.wait("跨项目争用", also=["等待", "调序", "补员", "正常等待", alternate])
             tty.keys("Enter")
             lab.until(lambda: dict(frame=tty.run("capture-pane", "-p")),
-                      lambda v: "跨项目争用" not in v["frame"] and "发送前核对" in v["frame"], timeout=5)
+                      lambda v: "跨项目争用" not in v["frame"] and "本机工作台" in v["frame"], timeout=5)
             tty.paste("请总经理核对第1项")
             tty.wait("请总经理核对第1项")
             tty.keys("Enter")

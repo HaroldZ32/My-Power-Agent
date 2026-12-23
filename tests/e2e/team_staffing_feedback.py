@@ -49,6 +49,7 @@ def check_receipt(lab, external):
     before = lab.board("studio")
     assert before["version"] == 3
     with Terminal(lab).open(lang, 110, 36) as tty:
+        tty.project_view()
         tty.type("/staff")
         tty.keys("Enter")
         tty.wait("Project team · studio" if external else "项目组队 · studio")
@@ -82,6 +83,7 @@ def check_receipt(lab, external):
 def check_paging(lab):
     before = lab.board("studio")
     with Terminal(lab).open("en", 32, 12) as tty:
+        tty.project_view()
         tty.type("/staff")
         tty.keys("Enter")
         page = tty.wait("Project team · studio", also=("Ready for a goal", "@8914", "PgUp/PgDn"))

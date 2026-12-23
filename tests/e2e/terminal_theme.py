@@ -67,6 +67,7 @@ def check_styles(tty, theme, **labels):
 
 def pages(tty, theme, pane_env=()):
     with tty.open(width=110, height=29, pane_env=pane_env):
+        tty.project_view()
         tty.type("/staff")
         tty.keys("Enter")
         check_styles(tty, theme, selected="› @8793", body="@8794")
@@ -154,7 +155,7 @@ def check(lab):
             tty.keys("Escape")
             # Wait for the input box before sending text. An adjacent Escape
             # and character can be interpreted as one Alt-modified key.
-            tty.wait("试试", absent=("Ctrl+N", "提示"))
+            tty.wait("发消息给秘书", absent=("Ctrl+N", "提示"))
             tty.type("中文?")
             tty.wait("中文?", absent=("提示",))
             tty.keys("C-k")
@@ -171,6 +172,7 @@ def check(lab):
             lab.env["COLORFGBG"] = "0;15" if n % 2 else "15;0"
             theme = "light" if value == "auto" else value
             with tty.open(width=80 if n % 2 else 120, height=26):
+                tty.project_view()
                 tty.type("/theme")
                 tty.keys("Enter")
                 tty.wait("Theme preview")
@@ -187,10 +189,12 @@ def check(lab):
         # seen by mpa itself to test an ordinary indexed-color terminal.
         limited = ("-u", "COLORTERM", "TERM=xterm-256color")
         with tty.open(pane_env=limited):
+            tty.project_view()
             menus(tty, None)
         pages(tty, None, limited)
         lab.env.update(COLORTERM="truecolor", NO_COLOR="1")
         with tty.open():
+            tty.project_view()
             menus(tty, None)
         pages(tty, None)
         assert lab.board() == before and lab.request("config")["config"] == settings

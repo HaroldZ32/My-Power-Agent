@@ -209,7 +209,8 @@ def named_questions(lab, scope, other, waiting, pending):
         assert missing["reason"] == "unknown_member" and not missing["people"] and not missing["cards"]
 
     with Terminal(lab).open("en", 126, 36) as tty:
-        tty.keys("C-p")
+        tty.type("/project")
+        tty.keys("Enter")
         tty.wait("Choose action")
         tty.paste("a  ·")
         tty.wait("/ a  ·")
@@ -235,6 +236,7 @@ def named_questions(lab, scope, other, waiting, pending):
 def follow_up(lab, waiting, pending):
     draft, nested = "Keep the original draft?", "Pick up here?"
     with Terminal(lab).open("en", 126, 36) as tty:
+        tty.desk()
         tty.paste("Which projects are blocked?")
         tty.keys("Enter")
         tty.wait("a · Issues 2")

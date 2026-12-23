@@ -52,6 +52,7 @@ def exercise(home, kind):
         if kind == "pi":
             tty = Terminal(lab)
             with tty.open("zh", 106, 33):
+                tty.project_view()
                 tty.type("secretary-draft")
                 tty.keys("C-d")
                 tty.wait("联系人")

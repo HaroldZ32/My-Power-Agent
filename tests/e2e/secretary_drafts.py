@@ -45,6 +45,7 @@ def exercise(lab):
         lab.request("secretary", {**scope, "step": "current"}, token=token, code=401)
         tty = Terminal(lab)
         with tty.open("zh", 88, 25):
+            tty.project_view()
             tty.paste("给这个工程加个用 Codex 的工程成员，模型用 X。")
             tty.keys("Enter")
             tty.wait("Ctrl+Y 核对")
@@ -61,6 +62,7 @@ def exercise(lab):
             tty.wait("Ctrl+Y 核对")
             assert lab.board()["seats"] == before["seats"]
         with tty.open("zh", 80, 24):
+            tty.project_view()
             tty.wait("Ctrl+Y 核对")
             tty.keys("C-y")
             tty.wait("Y 确认")

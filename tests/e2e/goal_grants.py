@@ -51,6 +51,7 @@ def live(lab):
             b = setup(lab, True)
             uid = b["instance"]
             with Terminal(lab).open("en", 98, 32) as tty:
+                tty.project_view()
                 tty.type("/run")
                 tty.keys("Enter")
                 tty.wait("Run one goal")
@@ -103,6 +104,7 @@ def paused(lab):
         uid = board["instance"]
         lab.write(action="automatic", on=True)
         with Terminal(lab).open("zh", 32, 12) as tty:
+            tty.project_view()
             tty.paste("只运行这个目标")
             tty.keys("Enter")
             tty.wait("单目标执行")

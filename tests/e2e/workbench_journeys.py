@@ -36,6 +36,7 @@ def primary(lab, stack):
             return lab.until(draft, matches, timeout=30)
 
         with Terminal(lab).open("en", 104, 32) as tty:
+            tty.project_view()
             tty.paste("Add one Codex agent, model gpt-5.5, effort high")
             tty.keys("Enter")
             english = view("profile")
@@ -47,6 +48,7 @@ def primary(lab, stack):
             lab.until(draft, lambda d: d["status"] == "cancelled", timeout=15)
         assert lab.board()["seats"] == base["seats"] and not lab.api("models", action="list")["profiles"]
         with Terminal(lab).open("zh", 104, 32) as tty:
+            tty.project_view()
             tty.paste("给这个工程加个用 Codex 的工程成员，模型用 gpt-5.5，effort 选 high。")
             tty.keys("Enter")
             proposed = view("profile")
@@ -83,6 +85,7 @@ def primary(lab, stack):
             tty.wait("未入组")
             assert generated not in lab.board()["seats"]
         with Terminal(lab).open("zh", 90, 30) as tty:
+            tty.project_view()
             tty.wait("未入组")
             tty.keys("C-y")
             assert view("team")["preview"]["added"] == [generated]
@@ -131,6 +134,7 @@ def appointment(lab, stack):
                 effort="high", version=lab.api("models", action="list")["version"], request_id=nonce())
         # The staffing picker returns a staged selection to the team form.
         with Terminal(lab).open("en", 110, 32) as tty:
+            tty.project_view()
             tty.type("/staff")
             tty.keys("Enter")
             tty.wait("Project team")
@@ -188,6 +192,7 @@ def appointment(lab, stack):
             tty.wait("Change model")
 
         with Terminal(lab).open("en", 112, 32) as tty:
+            tty.project_view()
             select_appointment(tty)
             tty.keys("Enter")
             tty.wait("Ctrl+E Manual", timeout=35)
@@ -242,6 +247,7 @@ def appointment(lab, stack):
         def switch(remembered, confirm):
             before = lab.board()
             with Terminal(lab).open("en", 112, 32) as tty:
+                tty.project_view()
                 select_appointment(tty)
                 tty.paste("Switch harness")
                 tty.keys("Enter")

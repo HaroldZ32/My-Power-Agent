@@ -444,6 +444,7 @@ mod tests {
         };
         app.room.status = json!({"capabilities":["secretary.intake.v1","secretary.staffing.v1","staffing.recommend.v1"]});
         let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        app.composer.workspace = true;
         app.paste("帮我把 ~/projects/my-app 加进来。");
         let (op, raw) = app.key(enter).unwrap();
         assert!(op == Op::Intake);

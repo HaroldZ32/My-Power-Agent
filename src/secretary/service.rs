@@ -122,6 +122,18 @@ impl Services {
         });
         before != sessions.len()
     }
+    pub(super) fn interrupt_personal(&self, id: &str) {
+        if let Ok(mut sessions) = self.0.lock() {
+            sessions.retain(|_, s| {
+                if s.context["personal_turn"] == id {
+                    s.stop.send_replace(true);
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+    }
     pub(super) fn interrupt_interpretation(&self, input: &Value) {
         if let Ok(mut sessions) = self.0.lock() {
             sessions.retain(|_, s| {
@@ -240,6 +252,9 @@ impl ControlPlaneHandle {
         let scope = self.services.lookup(token)?;
         let denied = || json!({"ok":false,"error":"service_operation_denied"});
         if scope.agent != agent || scope.nonce.is_some() || Instant::now() >= scope.expires {
+            return Some(denied());
+        }
+        if scope.context["personal_turn"].is_string() && req["op"] != "whoami" {
             return Some(denied());
         }
         if req["op"] == "secretary_team" {
@@ -486,6 +501,7 @@ impl ControlPlaneHandle {
         };
         let (stop, mut interrupted) = tokio::sync::watch::channel(false);
         let stream = context["stream"].clone();
+        let personal = context["personal_turn"].clone();
         let staffing = (role == ServiceRole::Manager && context["context"]["staffing"] == true)
             .then(|| context["context"].clone());
         {
@@ -529,6 +545,10 @@ impl ControlPlaneHandle {
             }
             // A queued turn can outlive its device, matter or authority.
             // Validate before sending the first prompt as well as on output.
+            if personal.is_string() {
+                self.secretary_store(json!({"action":"personal.live","request_id":personal}))
+                    .await?;
+            }
             if stream.is_object() {
                 let active = self
                     .conversation_store(
@@ -579,6 +599,12 @@ impl ControlPlaneHandle {
             opened.map_err(|_| unavailable())?;
             loop {
                 match rx.recv().await.map_err(|_| unavailable())? {
+                    HostEvent::Delta { session_id, text }
+                        if session_id == sid && personal.is_string() && !text.is_empty() =>
+                    {
+                        self.event_bus()
+                            .personal_event(json!({"request_id":personal,"text":text}));
+                    }
                     HostEvent::Delta { session_id, text }
                         if session_id == sid && stream.is_object() && !text.is_empty() =>
                     {

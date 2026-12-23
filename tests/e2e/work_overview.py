@@ -80,6 +80,7 @@ def exercise(lab):
         assert check["dependencies"] == [pending] and check["actor"] == "8121"
         before = lab.board()
         with tty.open("en", 106, 30):
+            tty.desk()
             tty.type("?")
             tty.wait("History")
             tty.keys("Escape")
@@ -264,6 +265,7 @@ def earlier_daemon(lab, bins):
         assert set(before["seats"]) == {"8131"} and not before["orders"] and not before["automatic"]
         request = "给这个工程加个用 Codex 的工程成员，模型用 X，effort 选 high。"
         with tty.open("zh", 128, 32):
+            tty.project_view()
             tty.paste(request)
             tty.keys("Enter")
             tty.wait("项目组队 · a", also=("@8131", "@8132"))

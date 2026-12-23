@@ -446,6 +446,16 @@ impl App {
                     f.render_widget(Line::from(format!(" {label}  {time}")).fg(MUTED), context);
                 }
             }
+        } else if self.personal_home() && self.editing() {
+            title.push(
+                if self.personal.stream.is_some() && !self.composer.disconnected {
+                    " ● ".fg(ACCENT)
+                } else {
+                    " ○ ".fg(GOLD)
+                },
+            );
+            title.push(self.personal.caption().bold());
+            title.push(tr(" ▾  One-to-one", " ▾  一对一").fg(ACCENT));
         } else if followup {
             // A local follow-up has an instance and an answer, without a
             // queue snapshot or a conversation stream.
@@ -517,6 +527,11 @@ impl App {
                     tr(
                         "   ↑↓ Choose   PgUp/PgDn Read",
                         "   ↑↓ 选择   PgUp/PgDn 阅读",
+                    )
+                } else if self.personal_home() && self.editing() {
+                    tr(
+                        "   Ctrl+D Switch    / Commands",
+                        "   Ctrl+D 切换对话    / 命令",
                     )
                 } else if self.editing() {
                     tr(

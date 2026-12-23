@@ -26,6 +26,7 @@ def exercise(lab):
             lab.write(action="leader", agent="8521")
             before = lab.board()
             with Terminal(lab).open("en", 104, 30) as tty:
+                tty.project_view()
                 tty.keys("BTab", "Down", "Down", "Down", "Enter")
                 tty.wait("On demand")
                 tty.keys("Enter")
@@ -62,6 +63,7 @@ def exercise(lab):
             assert lab.board()["seats"] == after["seats"]
             lab.spawn("8523")
             with Terminal(lab).open("en", 104, 30) as tty:
+                tty.project_view()
                 tty.type("/staff")
                 tty.keys("Enter")
                 tty.wait("Project team")

@@ -72,6 +72,7 @@ def exercise(lab):
             tty.keys("Enter")
 
         with tty.open("zh", 112, 36):
+            tty.project_view()
             say("最近登录老出错，先看看谁在管")
             tty.wait("现任负责人", also=("Seat8211",))
             assert api.calls == 0

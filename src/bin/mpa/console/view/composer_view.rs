@@ -63,7 +63,10 @@ impl App {
                 "Interpret text only · /local to revoke",
                 "仅解释原话 · /local 撤销",
             ),
-            _ => tr("Secretary · review before sending", "秘书 · 发送前核对"),
+            _ => tr(
+                "Local workbench · /home for private chat",
+                "本机工作台 · /home 返回私聊",
+            ),
         };
         let focused = if self.direct.open() {
             Some(format!(
@@ -71,6 +74,18 @@ impl App {
                 self.direct.caption(),
                 tr("Only this person", "仅此人")
             ))
+        } else if self.personal_home() && draft.action() == Action::Write {
+            let m = &self.personal.model;
+            Some(if m.is_object() {
+                format!(
+                    "{} · {} · {}",
+                    text(&m["harness"]),
+                    m["model"].as_str().unwrap_or(tr("default", "默认")),
+                    tr("One turn · charges may apply", "每条一轮 · 可能计费")
+                )
+            } else {
+                tr("Private · model unavailable", "一对一 · 模型不可用").into()
+            })
         } else if self.nav.focus.is_object() {
             let focus = &self.nav.focus;
             let key = ["order_id", "agent_id", "group_id", "meeting_id", "project"]
@@ -89,6 +104,8 @@ impl App {
             f.render_widget(
                 Line::from(if self.direct.open() {
                     tr("Private · review before sending", "私人消息 · 发送前核对")
+                } else if self.personal_home() && draft.action() == Action::Write {
+                    tr("Message the secretary…", "发消息给秘书…")
                 } else if self.nav.focus.is_object() {
                     tr("Try progress or blockers", "试试「进度」或「为什么卡住了」")
                 } else {
@@ -132,6 +149,18 @@ impl App {
                 "Enter Ask  ^O Open  Esc Return",
                 "Enter 追问 ^O 打开 Esc 返回",
             )
+        } else if self.personal_home() {
+            if narrow {
+                tr(
+                    "Enter Send  ^D Switch  ^L Clear",
+                    "回车发送 ^D 切换 ^L 清屏 / 更多",
+                )
+            } else {
+                tr(
+                    " Enter Send   Ctrl+D Switch   Ctrl+L Clear   / More   ? Help",
+                    " Enter 发送   Ctrl+D 切换对话   Ctrl+L 清屏   / 更多   ? 帮助",
+                )
+            }
         } else if narrow {
             tr(
                 "Enter Send  / Menu  ? Help  ^C",
@@ -221,6 +250,49 @@ impl App {
             let scroll = history
                 .line_count(rect.width)
                 .saturating_sub(rect.height as usize + self.direct.scroll as usize)
+                .min(u16::MAX as usize) as u16;
+            f.render_widget(history.scroll((scroll, 0)), rect);
+            return;
+        }
+        if self.personal_home() {
+            for turn in self.personal.visible() {
+                lines.push(Line::from(tr("You", "你")).fg(ACCENT).bold());
+                lines.extend(Text::from(visible(text(&turn["text"]))).lines);
+                let label = match text(&turn["status"]) {
+                    "queued" => tr(
+                        "Received · queued · Esc to interrupt",
+                        "已收到 · 排队中 · Esc 中断",
+                    ),
+                    "generating" => tr("Responding · Esc to interrupt", "正在回复 · Esc 中断"),
+                    "interrupted" => tr("Interrupted", "已中断"),
+                    _ => tr("Secretary", "秘书"),
+                };
+                lines.push(Line::from(label).fg(ACCENT).bold());
+                let value = turn["answer"]
+                    .as_str()
+                    .or_else(|| turn["reason"].as_str())
+                    .unwrap_or(if turn["status"] == "generating" {
+                        &self.personal.live
+                    } else {
+                        ""
+                    });
+                lines.extend(Text::from(visible(value)).lines);
+            }
+            if lines.is_empty() {
+                let welcome = if self.personal.model.is_object() {
+                    tr("What would you like to discuss?", "今天想聊什么？")
+                } else {
+                    tr(
+                        "Choose a secretary model in Settings",
+                        "请在配置中选择秘书模型",
+                    )
+                };
+                lines.push(Line::from(welcome).fg(MUTED));
+            }
+            let history = Paragraph::new(lines).wrap(Wrap { trim: false });
+            let scroll = history
+                .line_count(rect.width)
+                .saturating_sub(rect.height as usize + self.personal.scroll as usize)
                 .min(u16::MAX as usize) as u16;
             f.render_widget(history.scroll((scroll, 0)), rect);
             return;

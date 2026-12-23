@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# M43–M49. All model requests in this matrix use disposable loopback fixtures.
+# M43–M56. All model requests in this matrix use disposable loopback fixtures.
 # The separate live_team.py exercise requires explicit login and quota consent.
 set -euo pipefail
 unset PYTHONOPTIMIZE MPA_TEST_FIXTURE
@@ -8,13 +8,13 @@ export MPA_E2E_TMPDIR="${MPA_E2E_TMPDIR:-${TMPDIR:-/tmp}}"
 export AGENT_CHANNEL_BIN="$MPA_E2E_BIN_DIR/agent-channel"
 
 usage() {
-  echo "Run from the repository root with bash tests/e2e/team_matrix.sh [all|journeys|hosts|upgrades]"
+  echo "Run from the repository root with bash tests/e2e/team_matrix.sh [all|journeys|hosts|upgrades|dialogue]"
   echo "See docs/acceptance-m43-m49.zh-CN.md for the Linux clients and old releases."
 }
 
 suite="${1:-all}"
 case "$suite" in
-  all|journeys|hosts|upgrades) ;;
+  all|journeys|hosts|upgrades|dialogue) ;;
   --help|-h) usage; exit 0 ;;
   *) usage >&2; exit 2 ;;
 esac
@@ -38,6 +38,10 @@ run_fixture() {
   python3 -B "tests/e2e/$name.py" "$@"
   passed=$((passed+1))
 }
+
+if [[ "$suite" == dialogue || "$suite" == all ]]; then
+  run_fixture home_chat
+fi
 
 if [[ "$suite" == journeys || "$suite" == all ]]; then
   for scenario in first_project repair_recovery secretary_composer secretary_paraphrases \
