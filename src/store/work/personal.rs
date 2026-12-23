@@ -178,6 +178,12 @@ fn list(db: &Connection, req: &Value) -> Result<Value> {
 // A source path stays on the local side of the provider boundary. A model
 // can refer to the attachment, never supply a path in its place.
 fn prompt_text(raw: &str) -> Result<String> {
+    local_sources(raw).map(|r| r.0)
+}
+
+// Only the placeholder string is model input. Source selection is re-derived from
+// the immutable user message at review time. Never accept a path from a tool.
+fn local_sources(raw: &str) -> Result<(String, Vec<String>)> {
     let lower = raw.to_ascii_lowercase();
     if [
         "-----begin private key",
@@ -196,6 +202,13 @@ fn prompt_text(raw: &str) -> Result<String> {
     {
         return invalid("remove_private_credentials");
     }
+    // A bare, pasted directory may contain spaces. Treat the whole line
+    // as one private source, including any spaces or punctuation.
+    let stripped = raw.trim();
+    if (stripped.starts_with('/') || stripped.starts_with("~/")) && !stripped.contains('\n') {
+        return Ok(("[local source]".to_string(), vec![stripped.to_owned()]));
+    }
+    let mut paths = Vec::new();
     let mut prompt = String::new();
     let mut start = 0;
     for (i, c) in raw.char_indices() {
@@ -236,11 +249,12 @@ fn prompt_text(raw: &str) -> Result<String> {
             continue; // A standalone slash can separate alternatives or mark division.
         }
         prompt.push_str(&raw[start..path_start]);
+        paths.push(raw[path_start..end].to_owned());
         prompt.push_str("[local source]");
         start = end;
     }
     prompt.push_str(&raw[start..]);
-    Ok(prompt)
+    Ok((prompt, paths))
 }
 
 fn begin(db: &Connection, req: &Value) -> Result<Value> {
@@ -421,7 +435,14 @@ pub(super) fn handle(tx: &Transaction<'_>, req: &Value) -> Result<Value> {
         "personal.tool" => requests::tool(tx, req),
         "personal.pause" => requests::plans::pause(tx, req),
         "personal.request" => requests::inspect(tx, req),
-        "personal.decide" => requests::decide(tx, req),
+        "personal.decide" => {
+            if req["decision"] == "cancel" {
+                if let Some(result) = requests::plans::cancel_pending(tx, req)? {
+                    return Ok(result);
+                }
+            }
+            requests::decide(tx, req)
+        }
         "personal.revoke" => requests::revoke(tx, req),
         "personal.contacts" => contacts(tx, req),
         "personal.profiles" => profile::options(tx, req),
@@ -854,6 +875,108 @@ mod tests {
     }
 
     #[test]
+    fn edited_sources_survive_a_choice_and_rename_without_crossing_turns() {
+        let store = store();
+        let db = &store.db;
+        let mut user = message(db, "edit-import");
+        user["text"] = json!("接入 “/tmp/first”");
+        begin(db, &user).unwrap();
+        launch(db, "edit-import").unwrap();
+        let mut request = json!({"request_id":"edit-import","actor":secretary_id(db).unwrap(),
+            "tool":"chat_import","args":{"project":"portal"}});
+        let plan = |req: &Value, path: &str| {
+            let local = requests::tool(db, req).unwrap()["local_inspection"].clone();
+            assert_eq!(local["location"], path);
+            let mut inspected = req.clone();
+            inspected["platform"] = json!({"inspection":{"request":local,"source":{
+                "kind":"directory","digest":"fixture","location":path}}});
+            requests::tool(db, &inspected).unwrap()
+        };
+        let resume = |pending: Value, mut answer: Value| {
+            assert_eq!(pending["state"], "waiting");
+            let stopped = finish(
+                db,
+                &json!({"request_id":"edit-import","reason":"service_interrupted"}),
+            )
+            .unwrap();
+            assert_eq!(stopped["status"], "waiting");
+            answer["id"] = pending["request"].clone();
+            answer["revision"] = pending["revision"].clone();
+            requests::decide(db, &answer).unwrap();
+            let launch = launch(db, "edit-import").unwrap();
+            assert!(!launch["continuation"].to_string().contains("/tmp/"));
+        };
+        resume(
+            plan(&request, "/tmp/first"),
+            json!({"decision":"edit","text":"改用 “/tmp/second” 或 “/tmp/third”"}),
+        );
+        let choose = requests::tool(db, &request).unwrap();
+        resume(choose, json!({"decision":"answer","choices":[2]}));
+        request["args"]["source"] = json!(2);
+        resume(
+            plan(&request, "/tmp/third"),
+            json!({"decision":"edit","text":"只改项目名"}),
+        );
+        request["args"]["project"] = json!("portal2");
+        let last = plan(&request, "/tmp/third");
+        assert_eq!(last["revision"], 4);
+        finish(
+            db,
+            &json!({"request_id":"edit-import","reason":"service_interrupted"}),
+        )
+        .unwrap();
+        requests::decide(
+            db,
+            &json!({"id":last["request"],"revision":4,"decision":"deny"}),
+        )
+        .unwrap();
+        let mut next = message(db, "other-import");
+        next["text"] = json!("接入 “/tmp/fourth”");
+        begin(db, &next).unwrap();
+        launch(db, "other-import").unwrap();
+        request["request_id"] = json!("other-import");
+        request["args"] = json!({});
+        assert_eq!(
+            requests::tool(db, &request).unwrap()["local_inspection"]["location"],
+            "/tmp/fourth"
+        );
+    }
+
+    #[test]
+    fn only_a_user_supplied_source_can_be_previewed_and_no_draft_is_saved() {
+        let store = store();
+        let db = &store.db;
+        let mut user = message(db, "intake");
+        user["text"] = json!("接入 “/tmp/sample project”");
+        begin(db, &user).unwrap();
+        let turn = launch(db, "intake").unwrap();
+        assert_eq!(turn["prompt"], "接入 “[local source]”");
+        let mut request = json!({"request_id":"intake","actor":secretary_id(db).unwrap(),"tool":"chat_import",
+            "args":{"location":"/arbitrary"}});
+        assert!(requests::tool(db, &request).is_err());
+        request["args"] = json!({"source":2});
+        assert!(requests::tool(db, &request).is_err());
+        request["args"] = json!({});
+        let local = requests::tool(db, &request).unwrap()["local_inspection"].clone();
+        assert_eq!(local["location"], "/tmp/sample project");
+        assert_eq!(local["project"], "sample-project");
+        request["platform"] = json!({"inspection":{"request":local,"source":{"kind":"empty",
+            "location":local["location"],"digest":"test"}}});
+        let waiting = requests::tool(db, &request).unwrap();
+        assert_eq!(waiting["state"], "waiting");
+        assert!(!waiting.to_string().contains("sample"));
+        assert!(Store::query_project(db, "sample-project")
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM intake_drafts", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+    }
+
+    #[test]
     fn local_paths_and_credentials_are_not_model_inputs() {
         assert_eq!(
             prompt_text("接入 ~/secret/app，再加一个开发").unwrap(),
@@ -882,6 +1005,13 @@ mod tests {
         assert_eq!(
             prompt_text("Compare '/a path' with ../second, then summarize").unwrap(),
             "Compare '[local source]' with [local source], then summarize"
+        );
+        assert_eq!(
+            local_sources("/private/my project, 1").unwrap(),
+            (
+                "[local source]".into(),
+                vec!["/private/my project, 1".into()]
+            )
         );
         assert!(prompt_text("Authorization: Bearer fixture-only").is_err());
     }

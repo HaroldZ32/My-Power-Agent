@@ -2,6 +2,7 @@
 //! project search, the shared conversation or a model prompt.
 use super::*;
 mod view;
+pub(super) use view::describe;
 
 fn local_path(input: &str) -> Option<std::path::PathBuf> {
     if let Some(rest) = input.strip_prefix("~/") {
@@ -57,7 +58,7 @@ pub(super) fn explicit(raw: &str) -> bool {
     !raw.ends_with(['?', '？']) && subject(raw).is_some()
 }
 
-fn initial(text: &str) -> Value {
+fn initial(text: &str, projects: &[ProjectRecord]) -> Value {
     let mut r = json!({"action":"intake","step":"start"});
     if text.is_empty() {
         return r;
@@ -65,13 +66,7 @@ fn initial(text: &str) -> Value {
     r["text"] = json!(text);
     if let Some(item) = import_phrase(text) {
         if let Some(path) = local_path(item) {
-            if let Some(name) = path
-                .file_name()
-                .and_then(|v| v.to_str())
-                .filter(|n| agent_channel::store::validate_project_name(n).is_ok())
-            {
-                r["project"] = json!(name);
-            }
+            r["project"] = json!(project_name(&path, projects));
             r["location"] = json!(path);
         }
         return r;
@@ -88,6 +83,7 @@ fn initial(text: &str) -> Value {
     }
     if !item.is_empty() {
         if let Some(path) = local_path(item) {
+            r["project"] = json!(project_name(&path, projects));
             r["location"] = json!(path);
         } else if let Some((name, path)) = item.split_once(" /") {
             r["project"] = json!(name.trim());
@@ -326,7 +322,7 @@ impl App {
             original: raw.into(),
             ..Panel::default()
         });
-        panel.dispatch(initial(raw))
+        panel.dispatch(initial(raw, &self.projects))
     }
     pub(super) fn resume_intake(&mut self) -> Option<(Op, String)> {
         self.intake
@@ -423,7 +419,7 @@ mod tests {
     }
     #[test]
     fn parse_local_intent_before_the_current_project_and_only_from_the_author() {
-        let r = initial("接管新项目 app /tmp/space here，目标：补登录");
+        let r = initial("接管新项目 app /tmp/space here，目标：补登录", &[]);
         assert_eq!(r["project"], "app");
         assert_eq!(r["location"], "/tmp/space here");
         assert_eq!(r["goal"], "补登录");
@@ -518,14 +514,14 @@ mod tests {
         assert!(!explicit("转发：帮我把 ~/projects/my-app 加进来。"));
         assert!(!explicit("帮我把 ~/projects/my-app 加进来？"));
         assert_eq!(
-            initial("帮我把 /tmp/one two 加进来。")["location"],
+            initial("帮我把 /tmp/one two 加进来。", &[])["location"],
             "/tmp/one two"
         );
-        let literal = initial("接入 ~/projects/$MY_FOLDER");
+        let literal = initial("接入 ~/projects/$MY_FOLDER", &[]);
         assert!(literal["location"]
             .as_str()
             .unwrap()
             .ends_with("/projects/$MY_FOLDER"));
-        assert!(initial("接入 ~someone/private")["location"].is_null());
+        assert!(initial("接入 ~someone/private", &[])["location"].is_null());
     }
 }

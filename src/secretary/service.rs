@@ -260,7 +260,7 @@ impl ControlPlaneHandle {
         {
             let planning = matches!(
                 req["op"].as_str(),
-                Some("chat_assignment" | "chat_staffing" | "chat_follow")
+                Some("chat_assignment" | "chat_import" | "chat_staffing" | "chat_follow")
             ) && scope.role == ServiceRole::Secretary
                 && personal::enabled("MPA_CHAT_PLANS");
             if !planning && !matches!(req["op"].as_str(), Some("chat_lookup" | "chat_question"))
@@ -277,7 +277,7 @@ impl ControlPlaneHandle {
             } else {
                 Value::Null
             };
-            let result=self.secretary_store(json!({"action":"personal.tool","request_id":key,"actor":agent,"tool":req["op"],"args":args,"platform":platform})).await;
+            let result=self.personal_tool_call(token,json!({"action":"personal.tool","request_id":key,"actor":agent,"tool":req["op"],"args":args,"platform":platform})).await;
             if !self.services.live(token) {
                 return Some(denied());
             }

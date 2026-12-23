@@ -2,6 +2,7 @@
 //! revision. Only internal control-plane messages can advance approved steps.
 use super::*;
 mod assignment;
+mod intake;
 mod staffing;
 
 pub(super) fn initialize(db: &mut Connection) -> rusqlite::Result<()> {
@@ -59,6 +60,7 @@ fn summary(db: &Connection, id: &str) -> Result<Vec<Value>> {
 
 enum Preview {
     Plan(Value),
+    Inspect(Value),
     Clarify(Value),
     Unavailable(&'static str),
 }
@@ -78,6 +80,7 @@ fn preview(call: &Call<'_>, env: &Value, previous: &Value) -> Result<Preview> {
     }
     match call.tool {
         "chat_assignment" => assignment::preview(call, env),
+        "chat_import" => intake::preview(call, env),
         "chat_staffing" => staffing::preview(call, env, previous),
         _ => invalid("unsupported_plan"),
     }
@@ -119,6 +122,7 @@ pub(super) fn propose(call: &Call<'_>, env: &Value) -> Result<Value> {
     };
     match preview(call, env, &prior)? {
         Preview::Plan(effect) => present(call, effect, &prior),
+        Preview::Inspect(request) => Ok(json!({"local_inspection":request})),
         Preview::Clarify(mut question) => {
             question["input"] = call.args.clone();
             call.ask("question", &json!({"kind":"plan_details"}), question)
@@ -177,6 +181,49 @@ pub(super) fn follow(call: &Call<'_>) -> Result<Value> {
     }
 }
 
+pub(in crate::store::work::personal) fn cancel_pending(
+    tx: &Transaction<'_>,
+    req: &Value,
+) -> Result<Option<Value>> {
+    models::check_fields(req, &["action", "id", "revision", "decision"])?;
+    let id = field(req, "id")?;
+    let r = get(tx, id)?;
+    if r["state"] != "executing"
+        || r["revision"] != req["revision"]
+        || !r["import_approval"].is_object()
+    {
+        return Ok(None);
+    }
+    let draft = &r["import_approval"]["draft_id"];
+    let current = Store::secretary_tx(
+        tx,
+        &json!({"action":"intake","input":{"step":"get","draft_id":draft}}),
+    )?;
+    let d = &current.value["reply"];
+    if d["status"] == "imported" {
+        let mut result = intake::finish(tx, &r, &json!({"imported":draft}))?;
+        complete(tx, &r, &mut result, false)?;
+        return Ok(Some(result.value));
+    }
+    if d["status"] == "importing" {
+        Store::secretary_tx(
+            tx,
+            &json!({"action":"intake","input":{"step":"cancel","draft_id":draft,
+            "request_id":format!("chat-{id}-cancel"),"revision":d["revision"]}}),
+        )?;
+        if d["created_directory"] == true {
+            register(
+                tx,
+                id,
+                "directory",
+                &json!({"kind":"directory","project":d["project"]}),
+            )?;
+            publish(tx, &r, json!({"state":"executing"}))?;
+        }
+    }
+    Ok(None)
+}
+
 pub(super) fn authorize(db: &Connection, r: &Value, req: &Value) -> Result<Value> {
     let id = field(r, "id")?;
     let turn = receipt(db, field(r, "turn")?)?;
@@ -228,9 +275,19 @@ fn complete(db: &Connection, r: &Value, outcome: &mut ControlOutcome, resume: bo
     // raw directory entry or unreviewed project fields enter the prompt.
     let continuation =
         json!({"state":"done","tool":r["tool"],"request":r["id"],"result":result["result"]});
+    // Retain a local project reference without adding its internal keys to
+    // the model receipt. A later "this one" still requires a scoped read.
+    let mut recorded = continuation.clone();
+    if let Some(binding) = entries(&result["completed"])
+        .iter()
+        .chain(std::iter::once(&r["effect"]["target"]))
+        .find(|v| v["project"].is_string() && v["instance"].is_string())
+    {
+        recorded["source"] = json!({"project":binding["project"],"instance":binding["instance"]});
+    }
     db.execute(
         "UPDATE chat_calls SET result=? WHERE id=? AND turn=?",
-        params![continuation.to_string(), field(r, "call_id")?, turn],
+        params![recorded.to_string(), field(r, "call_id")?, turn],
     )?;
     db.execute("UPDATE personal_turns SET status=?,body=json_set(json_remove(body,'$.waiting'),'$.decision_id',?,
         '$.continuation',json(?),'$.round',coalesce(body->>'round',0)+1) WHERE request_id=?",
@@ -270,8 +327,18 @@ pub(in crate::store::work) fn perform(tx: &Transaction<'_>, req: &Value) -> Resu
     if r["review_id"] != review_id(&call, &r["effect"]) {
         return conflict("invalid_review");
     }
+    if r["tool"] == "chat_import" && r["import_approval"].is_object() {
+        let mut result = intake::finish(tx, &r, req)?;
+        if result.value["import_approval"].is_null() {
+            complete(tx, &r, &mut result, req["resume"] == true)?;
+        }
+        return Ok(result);
+    }
     let effect = match preview(&call, &req["platform"], &r)? {
         Preview::Plan(e) => e,
+        Preview::Inspect(request) => {
+            return Ok(ControlOutcome::plain(json!({"local_inspection":request})))
+        }
         _ => return conflict("plan_conditions_changed"),
     };
     if effect != r["effect"] {
@@ -298,13 +365,17 @@ pub(in crate::store::work) fn perform(tx: &Transaction<'_>, req: &Value) -> Resu
     }
     let mut result = match call.tool {
         "chat_assignment" => assignment::apply(tx, &r, req)?,
+        "chat_import" => intake::apply(tx, &r, req)?,
         "chat_staffing" => staffing::apply(tx, &r, req)?,
         _ => return invalid("unsupported_plan"),
     };
     if issuing {
         return Ok(result);
     }
-    if result.value["issue"].is_object() || result.value["confirm"].is_string() {
+    if result.value["issue"].is_object()
+        || result.value["confirm"].is_string()
+        || result.value["import_approval"].is_object()
+    {
         return Ok(result);
     }
     complete(tx, &r, &mut result, req["resume"] == true)?;

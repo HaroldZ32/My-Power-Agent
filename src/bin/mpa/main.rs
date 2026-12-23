@@ -17,7 +17,7 @@ use agent_channel::{
     orchestrator::{
         ensure_harness_binary_available, inspect_git_workspace, is_host_mode_off_env, HarnessKind,
     },
-    store::{mint_random_hex, sha256_hex, ProjectRecord},
+    store::{mint_random_hex, project_name, sha256_hex, ProjectRecord},
 };
 use serde_json::{json, Value};
 use std::{
@@ -310,32 +310,6 @@ fn doctor(opts: &GlobalCliOptions) -> Result<()> {
     repo?;
     println!("{}", tr("New project? Choose an mpa init command above. For an existing project run mpa status.", "下一步  新项目请选一个工具执行上面的 mpa init 命令。已有项目请运行 mpa status。"));
     Ok(())
-}
-
-fn project_name(root: &Path, projects: &[ProjectRecord]) -> String {
-    let slug: String = root
-        .file_name()
-        .unwrap_or_default()
-        .to_string_lossy()
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '_' {
-                c
-            } else {
-                '-'
-            }
-        })
-        .take(50)
-        .collect();
-    let slug = slug.trim_matches('-');
-    if !slug.is_empty() && !projects.iter().any(|p| p.name == slug) {
-        return slug.into();
-    }
-    format!(
-        "{}-{}",
-        if slug.is_empty() { "project" } else { slug },
-        &sha256_hex(&root.to_string_lossy())[..10]
-    )
 }
 
 async fn read_board(client: &AdminClient, name: &str) -> Result<Value> {

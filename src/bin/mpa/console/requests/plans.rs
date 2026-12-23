@@ -149,6 +149,23 @@ fn staffing(e: &Value, lines: &mut Vec<String>) {
 fn effects(e: &Value, lines: &mut Vec<String>) {
     match text(&e["kind"]) {
         "assignment" => assignment::review(e, lines),
+        "intake" => {
+            lines.push(
+                tr(
+                    "Local import · no checkout writes or paid execution",
+                    "本机接入 · 不写源目录，不启动付费执行",
+                )
+                .into(),
+            );
+            lines.push(
+                tr(
+                    "Share project name after approval · file list stays local",
+                    "批准后仅向秘书提供项目名，文件清单留在本机",
+                )
+                .into(),
+            );
+            lines.push(view::visible(&intake::describe(e)));
+        }
         _ => staffing(e, lines),
     }
 }
@@ -165,7 +182,6 @@ pub(super) fn review(r: &Value) -> String {
     if r["receipt"].is_object() {
         lines.push(receipt(&r["receipt"]))
     }
-    effects(&r["effect"], &mut lines);
     lines.push(
         tr(
             "Return result to secretary · up to 1 follow-up turn · price unknown",
@@ -178,6 +194,7 @@ pub(super) fn review(r: &Value) -> String {
         tr("Review", "核对编号"),
         label(&r["review_id"])
     ));
+    effects(&r["effect"], &mut lines);
     if r["previous_effect"].is_object() {
         lines.push(tr("Previous effects", "变更前").into());
         effects(&r["previous_effect"], &mut lines);
@@ -196,6 +213,18 @@ pub(in crate::console) fn receipt(b: &Value) -> String {
     for item in items(&b["completed"]) {
         match text(&item["kind"]) {
             "assignment" => lines.push(assignment::receipt(item)),
+            "directory" => lines.push(format!(
+                "{} {}",
+                tr("Directory created", "已创建目录"),
+                label(&item["project"])
+            )),
+            "imported" => lines.push(format!(
+                "{} {} · {} {}",
+                tr("Imported", "已接入"),
+                label(&item["project"]),
+                tr("Snapshot", "快照"),
+                label(&item["snapshot_id"])
+            )),
             "created" => lines.push(format!(
                 "{} {} #{}",
                 tr("Created", "已创建"),

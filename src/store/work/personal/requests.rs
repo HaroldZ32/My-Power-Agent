@@ -324,7 +324,7 @@ impl Call<'_> {
         match self.tool {
             "chat_question" => self.question(),
             "chat_lookup" => self.lookup(None),
-            "chat_assignment" | "chat_staffing" => plans::propose(self, platform),
+            "chat_assignment" | "chat_import" | "chat_staffing" => plans::propose(self, platform),
             "chat_follow" => plans::follow(self),
             _ => invalid("tool_not_available"),
         }
@@ -499,6 +499,11 @@ pub(super) fn decide(db: &Connection, req: &Value) -> Result<Value> {
                 }
                 ("question", "answer") => {
                     let mut reply = answer(&request, req)?;
+                    if request["tool"] == "chat_import" && request["allow_text"] == false {
+                        // Source choices are local file paths, not model data.
+                        reply["choices"] = req["choices"].clone();
+                        reply["source_index"] = req["choices"][0].clone();
+                    }
                     if request["input"].is_object() {
                         reply["prior_input"] = request["input"].clone()
                     }
@@ -599,7 +604,7 @@ pub(super) fn earlier_answers(db: &Connection, turn: &Value) -> Result<Vec<Value
 }
 
 pub(super) fn references(db: &Connection, turn: &Value) -> Result<bool> {
-    let exists:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM chat_calls WHERE session=? AND result->>'state'='verified' AND json_type(result,'$.source.project')='text')",
+    let exists:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM chat_calls WHERE session=? AND result->>'state' IN ('verified','done') AND json_type(result,'$.source.project')='text')",
         [field(turn,"session")?],|r|r.get(0))?;
     Ok(exists)
 }
@@ -620,6 +625,22 @@ pub(super) fn check_continuation(db: &Connection, turn: &Value) -> Result<()> {
         || r["expires_ms"].as_i64().unwrap_or_default() <= now_ms()
     {
         return conflict("stale_chat_decision");
+    }
+    if r["state"] == "done" {
+        let source: Option<String> = db.query_row(
+            "SELECT result->'source' FROM chat_calls WHERE id=? AND turn=?",
+            params![field(&r, "call_id")?, field(turn, "request_id")?],
+            |row| row.get(0),
+        )?;
+        if let Some(source) = source {
+            let binding: Value = serde_json::from_str(&source)
+                .map_err(|_| Error::Conflict("invalid_project_reference".into()))?;
+            lookup::project_ref(
+                db,
+                field(&binding, "project")?,
+                field(&binding, "instance")?,
+            )?
+        }
     }
     if turn["continuation"]["source"]["kind"] == "selected_project" {
         let c = &turn["continuation"];
