@@ -73,11 +73,29 @@ def local(lab, api, tty):
 
     api.script = proposed
     hidden = lab.home / "release-withheld"
-    send(api, tty, "只登记 my-app 的交付，输出目录 " + str(hidden), project=PROJECT, action="prepare", method="directory")
+    original = lab.home / "first-output"
+    send(api, tty, "把 my-app 的验收版交到 " + str(original), project=PROJECT, action="publish", method="directory")
     req = pending(lab, tty)
+    tty.wait(original.name, also=("立即交付",))
+    for revision, action, text in (
+        (2, "publish", "换个位置，放在 " + str(hidden)),
+        (3, "prepare", "先只登记，别写入。"),
+    ):
+        api.params = dict(project=PROJECT, method="directory", action=action)
+        tty.keys("2", "Enter")
+        tty.paste(text)
+        tty.keys("Enter")
+        tty.wait("旧版已失效", also=(f"v{revision}",), timeout=30)
+        assert lab.api("secretary", action="personal.request", id=req["id"])["state"] == "superseded"
+        req = pending(lab, tty)
+        assert req["revision"] == revision
+        assert req["effect"]["order"]["destination"] == str(hidden), "delivery reverted after revision " + str(revision)
+        assert not original.exists() and not hidden.exists() and orders(lab) == [order]
     tty.wait(hidden.name, also=("仅登记交付单",))
     pending_order = approve(lab, api, tty, req)["result"]
-    assert pending_order["status"] == "WAITING_APPROVAL" and not hidden.exists()
+    assert pending_order["status"] == "WAITING_APPROVAL" and not original.exists() and not hidden.exists()
+    stored = orders(lab)[1]
+    assert stored["id"] == pending_order["delivery"] and stored["destination"] == str(hidden)
     revised = lab.home / "replacement"
     send(api, tty, "把这单换到 " + str(revised), action="revise", method="directory", delivery=pending_order["delivery"])
     req = pending(lab, tty)
@@ -97,7 +115,7 @@ def local(lab, api, tty):
     assert approve(lab, api, tty, req)["result"]["status"] == "SUCCEEDED"
     assert (output / "login.py").read_text() == expected and archive.stat().st_ino == inode
     assert not turns(lab)["pending"]
-    assert not any(str(p) in str(api.prompts) for p in (archive, target, hidden, revised, output))
+    assert not any(str(p) in str(api.prompts) for p in (archive, target, original, hidden, revised, output))
     print("V9 accepted v2 · decline, target occupied, tar, replay, lookup, prepare, cancel, directory", api.posts, "Pi posts including goal")
 
 
