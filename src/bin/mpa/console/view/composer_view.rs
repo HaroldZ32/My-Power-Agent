@@ -138,10 +138,25 @@ impl App {
             f.set_cursor_position((inside.x + x as u16, inside.y + (y - top) as u16));
         }
         let narrow = body.width < 60;
+        let other;
         let status = if !self.notice.is_empty() {
             self.notice.as_str()
         } else if self.personal_home() && !self.personal.pending.is_empty() {
             tr("Ctrl+O · Pending request", "Ctrl+O · 待处理请求")
+        } else if self.personal_home() && !self.personal.other_pending.is_empty() {
+            let sender = &self.personal.other_pending[0]["peer"];
+            other = format!(
+                "Ctrl+O · {} {} · {} #{}",
+                self.personal
+                    .other_pending
+                    .iter()
+                    .filter_map(|p| p["count"].as_u64())
+                    .sum::<u64>(),
+                tr("pending", "待办"),
+                view::visible(text(&sender["name"])),
+                text(&sender["address"]["id"])
+            );
+            &other
         } else if self.composer.disconnected {
             tr("Offline · Ctrl+R reconnect", "已断线 · Ctrl+R 重连")
         } else {
@@ -198,7 +213,17 @@ impl App {
             let h = (body.height + 1).min(12);
             let popup = Rect::new(body.x, body.bottom() - h.min(body.height), body.width, h);
             f.render_widget(Clear, popup);
-            let sign = if menu.contacts {
+            let sign = if menu.options.first().is_some_and(|(_, choice)| {
+                matches!(
+                    choice,
+                    composer::Choice::Personal(
+                        personal::Operation::Decisions | personal::Operation::Inspect,
+                        _
+                    )
+                )
+            }) {
+                tr("Pending ", "待办 ")
+            } else if menu.contacts {
                 tr("Contact ", "联系人 ")
             } else if menu.mention {
                 "@"

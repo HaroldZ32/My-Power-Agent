@@ -153,10 +153,18 @@ impl Project<'_> {
                 next = "add_member";
             }
         }
+        if phase == "waiting" && o.scope_request["status"] == "pending" {
+            actor = if o.scope_request["requires_user"] == true {
+                "user"
+            } else {
+                "leader"
+            };
+            next = "scope_review";
+        }
         let decision = phase == "user_review"
             || next == "add_member"
             || (o.approval && phase == "queued")
-            || (phase == "waiting" && actor == "user" && next == "answer");
+            || (phase == "waiting" && actor == "user" && matches!(next, "answer" | "scope_review"));
         let attention = matches!(phase, "failed" | "waiting" | "unverified")
             || blockers
                 .iter()

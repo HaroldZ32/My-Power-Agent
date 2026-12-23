@@ -214,7 +214,7 @@ fn tools() -> Vec<Value> {
             json!({}), true),
         tool("project_peers", "List peer AI members in this agent's current managed project (excluding human ID 0).", &[],
             json!({}), true),
-        tool("ask_human", "Send a structured question or approval request to the human user (ID 0). Only the project Leader may call this.", &["prompt"],
+        tool("ask_human", "Send a structured question or approval request to the human user (ID 0). Only the project Leader may call this. Provide distinct short strings in options. Use metadata.recommended for a 1-based recommendation and metadata.multiple for several selections. A reply grants no Git authority.", &["prompt"],
             json!({
                 "prompt": {"type":"string","minLength":1,"maxLength":16384},
                 "kind": {"type":"string","enum":["clarification","decision","git_merge","git_push","alert"]},
@@ -778,6 +778,11 @@ pub async fn serve(directory: &Path) -> MainResult<()> {
           "query":{"type":"string","maxLength":512},"offset":{"type":"integer","minimum":0,"maximum":10000},
           "question":{"type":"string","minLength":1,"maxLength":1024},"request_id":id,
           "source":{"type":"object","additionalProperties":true}}),false));
+        available.push(tool("project_question","Pause this assignment with a question for your leader, or for the user if you lead it. Preview first and confirm the same question with review_id and a unique request_id. Stop after acceptance. Never grants authority or chooses a recipient.", &["action","question"],json!({
+            "action":{"enum":["preview","confirm"]},"request_id":id,"review_id":id,
+            "question":{"type":"string","minLength":1,"maxLength":1024},
+            "choices":{"type":"array","items":{"type":"string","minLength":1,"maxLength":160},"maxItems":8},
+            "multiple":{"type":"boolean"},"recommended":{"type":"integer","minimum":1,"maximum":8}}),false));
         available.push(tool("project_work","Live board (read); record public text (progress). Preview a complete wait or submit result object with any child actions. Correct errors, then confirm the same result with review_id and a unique request_id. Stop after acceptance; query the ticket with receipt in a later session. Do not combine with a final JSON write.",&["action"],json!({
           "action":{"enum":["read","progress","preview","confirm","receipt"]},"ticket":id,"request_id":id,"review_id":id,
           "text":{"type":"string","minLength":1,"maxLength":2048},"result":{"type":"object","additionalProperties":true}}),false));

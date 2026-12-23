@@ -2,7 +2,51 @@
 //! The caller cannot author the source observation or select another order.
 use super::*;
 
-pub(super) const INSTRUCTIONS: &str = r#"Use project_context to recover continuation, skills or authorized recall. Use project_kb_search for project knowledge. Checkpoints, remaining and handoff are private to your work identity. Use project_handoff only for explicit public coordination. Only when the goal assistant_limit is positive, you may request a read-only reader or reviewer for one authorized source page. The helper cannot verify independently or act. Prefer project_work for interactive work. Use action read for the current board. The source input remains fixed. Progress is visible to your team: action progress with request_id and text, no private material. To submit or ask for help use action preview with result set to the complete work-result object described above (including any Leader actions as an atomic batch). Correct any errors now. A preview has no effect. Then action confirm with a fresh request_id, the exact same result and review_id from preview. After an accepted response, give only the ticket and stop. The service will verify the work after shutdown. Do not edit, call other tools or send a second result. Check receipts in a later session with action receipt and the ticket. Recording progress commits this run to the tool protocol. The legacy alternative is available only if you have neither recorded progress nor confirmed. In that case the final message must be the result object alone, without commentary or Markdown fences. Plain prose cannot submit or approve."#;
+pub(super) const INSTRUCTIONS: &str = r#"Use project_context to recover continuation, skills or authorized recall. Use project_kb_search for project knowledge. Checkpoints, remaining and handoff are private to your work identity. Use project_handoff only for explicit public coordination. Only when the goal assistant_limit is positive, you may request a read-only reader or reviewer for one authorized source page. The helper cannot verify independently or act. To pause for an answer, use project_question with a question, optional choices, a 1-based recommended index and multiple if needed. Preview and then confirm as below. Members ask the responsible leader. For other interactive work use project_work. Use action read for the current board. The source input remains fixed. Progress is visible to your team: action progress with request_id and text, no private material. To submit or ask for help use action preview with result set to the complete work-result object described above (including any Leader actions as an atomic batch). Correct any errors now. A preview has no effect. Then action confirm with a fresh request_id, the exact same result and review_id from preview. After an accepted response, give only the ticket and stop. The service will verify the work after shutdown. Do not edit, call other tools or send a second result. Check receipts in a later session with action receipt and the ticket. Recording progress commits this run to the tool protocol. The legacy alternative is available only if you have neither recorded progress nor confirmed. In that case the final message must be the result object alone, without commentary or Markdown fences. Plain prose cannot submit or approve."#;
+
+/// A question is a typed pause of this Run. Use the normal preview and
+/// confirmation machinery so it cannot race a second work submission.
+pub(super) fn question(req: &Value) -> Result<Value, &'static str> {
+    let Some(fields) = req.as_object() else {
+        return Err("invalid_work_question");
+    };
+    if fields.keys().any(|k| {
+        !matches!(
+            k.as_str(),
+            "op" | "agent_id"
+                | "token"
+                | "action"
+                | "question"
+                | "choices"
+                | "recommended"
+                | "multiple"
+                | "request_id"
+                | "review_id"
+        )
+    }) || !matches!(req["action"].as_str(), Some("preview" | "confirm"))
+        || req["question"]
+            .as_str()
+            .is_none_or(|s| s.trim().is_empty() || s.chars().count() > 1024)
+        || req
+            .get("choices")
+            .is_some_and(|v| v.as_array().is_none_or(|a| a.len() > 8))
+    {
+        return Err("invalid_work_question");
+    }
+    let mut r = json!({"action":req["action"],"result":{"action":"wait","note":req["question"],
+        "options":req.get("choices").cloned().unwrap_or_else(||json!([]))}});
+    for key in ["recommended", "multiple"] {
+        if let Some(v) = req.get(key) {
+            r["result"][key] = v.clone()
+        }
+    }
+    for key in ["request_id", "review_id"] {
+        if let Some(v) = req.get(key) {
+            r[key] = v.clone()
+        }
+    }
+    Ok(r)
+}
 
 impl ControlPlaneHandle {
     pub(super) async fn interact(&self, job: &Value, r: &Value) -> Result<Value, String> {

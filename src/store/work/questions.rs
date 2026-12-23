@@ -1,4 +1,109 @@
 use super::*;
+use std::collections::BTreeSet;
+
+/// Only present choices validated by the server. Older human questions may
+/// contain arbitrary JSON as options. Leave those on the text-only route.
+pub(super) fn options(raw: &Value, meta: &Value) -> Result<Value> {
+    let Some(items) = raw.as_array() else {
+        return invalid("invalid_question_choices");
+    };
+    let mut seen = BTreeSet::new();
+    if items.len() > 32
+        || items.iter().any(|v| {
+            v.as_str().is_none_or(|s| {
+                s.trim().is_empty()
+                    || s.chars().count() > 160
+                    || s.chars().any(people::unsafe_char)
+                    || !seen.insert(people::fold(s))
+            })
+        })
+    {
+        return invalid("invalid_question_choices");
+    }
+    if let Some(index) = meta.get("recommended").filter(|i| !i.is_null()) {
+        integer(Some(index), 1, items.len() as i64, "invalid_recommendation")?;
+    }
+    if meta.get("multiple").is_some_and(|v| !v.is_boolean()) {
+        return invalid("invalid_question_choices");
+    }
+    Ok(json!({"choices":items,"recommended":meta["recommended"],"multiple":meta["multiple"]==true}))
+}
+
+fn response(options: &Value, req: &Value) -> Result<String> {
+    let mut selected = Vec::new();
+    let indices = req["choices"]
+        .as_array()
+        .ok_or_else(|| Error::Request("invalid_choice".into()))?;
+    let choices = options["choices"]
+        .as_array()
+        .ok_or_else(|| Error::Request("invalid_question_choices".into()))?;
+    for index in indices {
+        let n = integer(Some(index), 1, choices.len() as i64, "invalid_choice")? as usize;
+        let s = choices[n - 1]
+            .as_str()
+            .ok_or_else(|| Error::Request("invalid_choice".into()))?;
+        if selected.contains(&s) {
+            return invalid("duplicate_choice");
+        }
+        selected.push(s);
+    }
+    if req.get("text").is_some() {
+        selected.push(field(req, "text")?);
+    }
+    if selected.is_empty() || selected.len() > 1 && options["multiple"] != true {
+        return invalid("invalid_number_of_choices");
+    }
+    let answer = selected.join("\n");
+    if answer.len() > 16384 {
+        return invalid("invalid_answer");
+    }
+    Ok(answer)
+}
+
+pub(super) fn respond(db: &Connection, p: &ProjectRecord, req: &Value) -> Result<ControlOutcome> {
+    models::check_fields(
+        req,
+        &[
+            "action",
+            "project",
+            "expected_instance",
+            "question_id",
+            "revision",
+            "choices",
+            "text",
+        ],
+    )?;
+    let id = field(req, "question_id")?;
+    let uid = field(req, "expected_instance")?;
+    let q = Store::query_question(db, &p.name, id)?
+        .ok_or_else(|| Error::NotFound("question_not_found".into()))?;
+    let serial = q
+        .submission_id
+        .ok_or_else(|| Error::Conflict("stale_question".into()))?;
+    if req["revision"]!=serial || p.leader_id.as_ref()!=Some(&q.asked_by) ||
+        !db.query_row("SELECT EXISTS(SELECT 1 FROM person_signatures s JOIN person_profiles n ON n.agent=s.agent
+            WHERE s.kind='work-report:' || n.identity || ':' || ?1 AND s.seq=?2 AND s.agent=?3)",
+            params![uid,serial,q.asked_by],|r|r.get::<_,bool>(0))? {
+        return conflict("stale_question");
+    }
+    let opts = options(
+        &q.options.unwrap_or_default(),
+        &q.metadata.unwrap_or_default(),
+    )?;
+    let text = response(&opts, req)?;
+    // Preserve the original decision with the project log, within the same
+    // transaction as the answer and its single recipient notification.
+    let key = format!("internal:question-{serial}");
+    let decision = json!({"action":"question.respond","digest":sha256_hex(&req.to_string())});
+    if let Some(prior) = replay(db, &p.name, "0", &key, &decision)? {
+        return Ok(ControlOutcome::plain(prior));
+    }
+    let mut result = Store::answer_question_tx(db, p.name.clone(), id.into(), text, None, None)?;
+    result.value = json!({"question_id":id,"revision":serial,"status":"answered",
+        "delivered_to":q.asked_by,"submission_id":result.value["submission_id"]});
+    log(db, &p.name, "0", &key, &decision, &result.value)?;
+    Ok(result)
+}
 
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct Question {
@@ -7,6 +112,8 @@ pub(super) struct Question {
     asked_by: String,
     asked_ms: Option<i64>,
     question: String,
+    #[serde(default, skip_serializing_if = "Value::is_null")]
+    options: Value,
     answer: Option<String>,
     answered_by: Option<String>,
     answered_ms: Option<i64>,
@@ -34,6 +141,7 @@ impl Order {
             asked_by: self.owner.clone(),
             asked_ms: (!legacy).then(now_ms),
             question: self.note.clone(),
+            options: Value::Null,
             answer: None,
             answered_by: None,
             answered_ms: None,
@@ -44,6 +152,24 @@ impl Order {
         if self.questions.len() > 16 {
             self.questions.remove(0);
         }
+    }
+
+    pub(super) fn attach_options(&mut self, req: &Value) -> Result<()> {
+        if let Some(raw) = req.get("options") {
+            let choices = options(raw, req)?;
+            if self.state == "WAITING" {
+                self.reconcile_question(false);
+                let q = self
+                    .questions
+                    .last_mut()
+                    .filter(|q| {
+                        self.question_id.as_ref() == Some(&q.id) && q.version == self.version
+                    })
+                    .ok_or_else(|| Error::Conflict("stale_child_question".into()))?;
+                q.options = choices;
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn answer_question(&mut self, actor: &str, r: &Value) -> Result<()> {
@@ -57,7 +183,14 @@ impl Order {
         {
             return conflict("stale_child_question");
         }
-        self.note = field(r, "note")?.into();
+        self.note = if r.get("choices").is_some() {
+            if r["question_id"] != q.id || r.get("note").is_some() {
+                return conflict("stale_child_question");
+            }
+            response(&q.options, r)?
+        } else {
+            field(r, "note")?.into()
+        };
         q.answer = Some(self.note.clone());
         q.answered_by = Some(actor.into());
         q.answered_ms = Some(now_ms());

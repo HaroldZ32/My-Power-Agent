@@ -1263,6 +1263,9 @@ impl Board {
             _ => return invalid("forbidden_or_invalid_transition"),
         }
         o.version += 1;
+        if op == "wait" {
+            o.attach_options(r)?;
+        }
         if let Some(parent) = wake {
             self.wake_parent(&parent);
         }

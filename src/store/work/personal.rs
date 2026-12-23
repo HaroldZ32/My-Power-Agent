@@ -88,10 +88,30 @@ fn contacts(db: &Connection, req: &Value) -> Result<Value> {
         .flatten()
         .filter(|c| c["address"]["id"] != "0" && c["address"]["id"] != secretary.address.id);
     contacts.extend(people.cloned());
-    let mut counts=db.prepare("SELECT count(*) FROM personal_turns WHERE identity=? AND seen_ms IS NULL AND status IN ('done','interrupted')")?;
+    let mut counts=db.prepare("SELECT count(*) FILTER (WHERE seen_ms IS NULL AND status IN ('done','interrupted')),
+         count(*) FILTER (WHERE status='waiting'),count(*) FILTER (WHERE status IN ('queued','generating'))
+         FROM personal_turns WHERE identity=?")?;
+    let mut active =
+        db.prepare("SELECT EXISTS(SELECT 1 FROM work_runs WHERE owner=? AND ended_ms IS NULL)")?;
     for c in &mut contacts {
-        c["unread"] =
-            json!(counts.query_row([field(&c["address"], "identity")?], |r| r.get::<_, i64>(0))?);
+        let (unread, pending, talking) =
+            counts.query_row([field(&c["address"], "identity")?], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                ))
+            })?;
+        let busy = active.query_row([field(&c["address"], "id")?], |r| r.get::<_, bool>(0))?;
+        c["unread"] = json!(unread);
+        c["pending"] = json!(pending);
+        c["activity"] = json!(if busy {
+            "working"
+        } else if talking > 0 {
+            "replying"
+        } else {
+            "idle"
+        });
     }
     Ok(json!({"contacts":contacts,"next":page["next"]}))
 }

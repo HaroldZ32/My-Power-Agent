@@ -61,6 +61,7 @@ enum Op {
     Direct(direct::Operation),
     Personal(personal::Operation),
     WorkQuestion,
+    Respond(requests::Subject),
     Inquiry(bool),
     OpenLink(usize),
     Work,
@@ -132,6 +133,7 @@ impl Op {
                 tr("Revoke session access", "撤销本会话许可")
             }
             Self::Personal(personal::Operation::Pending) => tr("Pending decisions", "待处理请求"),
+            Self::Personal(personal::Operation::Decisions) => tr("Project decisions", "项目待办"),
             Self::Personal(personal::Operation::Bind) => tr("Change chat model", "更换对话模型"),
             Self::Personal(_) => tr("One-to-one chat", "一对一对话"),
             Self::Work => tr("Work", "工作看板"),
@@ -180,6 +182,7 @@ impl Op {
             Self::ApproveOrder => tr("Approve task", "批准工单"),
             Self::ReleaseOrder => tr("Release hold", "解除暂停"),
             Self::Retry => tr("Retry task", "重试任务"),
+            Self::Respond(_) => tr("Answer question", "答复问题"),
             Self::Reply => tr("Reply to leader", "回复负责人"),
             Self::Approve => tr("Approve proposal", "批准提案"),
             Self::Reject => tr("Reject proposal", "拒绝提案"),
@@ -445,6 +448,7 @@ impl App {
             Op::Talk(Action::Meeting(m)) if m.read_only() && m.prompt().is_none() => {
                 return Some((op, String::new()))
             }
+            Op::Reply | Op::Answer if self.open_question(op) => return None,
             Op::OpenLink(i) => return self.follow_link(i),
             Op::Local if self.personal_home() => {
                 return self.begin(Op::Personal(personal::Operation::Workspace))
@@ -855,6 +859,7 @@ impl App {
         // A failed reload must never pair a newer version with stale UI data.
         let board = &mut self.data["board"].clone();
         match op {
+            Op::Respond(subject) => return self.respond(&client, subject, &value).await,
             Op::Inquiry(send) => return self.inquiry_action(&client, &value, send).await,
             Op::WorkQuestion => {
                 let raw = self.composer.draft.editor.text.trim().to_owned();

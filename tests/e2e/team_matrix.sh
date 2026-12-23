@@ -44,6 +44,7 @@ if [[ "$suite" == dialogue || "$suite" == all ]]; then
   run_fixture personal_chat
   run_fixture personal_tools
   run_fixture personal_pointer
+  run_fixture work_overview --questions
   run_fixture hiring_chat
 fi
 
@@ -71,7 +72,7 @@ if [[ "$suite" == hosts || "$suite" == all ]]; then
     for mode in --legacy --meeting --roles; do
       run_fixture harness_profiles "$host" --effort "$mode"
     done
-    for tool in team direct run scope interactive context; do
+    for tool in team direct run scope interactive question context; do
       run_fixture "${tool}_tool_profiles" "$host"
     done
     echo "Running real_subagent_effort with $host"

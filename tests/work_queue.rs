@@ -1540,3 +1540,105 @@ mod briefing;
 
 #[path = "work_queue/coordination.rs"]
 mod coordination;
+
+#[test]
+fn resident_choice_is_scoped_replayable_and_cannot_grant_git() {
+    let fixture = Fixture::new();
+    let mut s = fixture.open();
+    let q = s
+        .execute(
+            "1",
+            &json!({"op":"ask_human","kind":"git_push","question_id":"choice-a",
+        "prompt":"Where should we review?","options":["alpha","beta"],
+        "metadata":{"recommended":1,"private":"do not show"}}),
+        )
+        .unwrap()
+        .0;
+    let inbox = internal(&mut s, direct(json!({"action":"inbox","project":"demo"})));
+    let item = &inbox["questions"][0];
+    assert!(!item.to_string().contains("do not show"));
+    assert_eq!(item["options"]["recommended"], 1);
+    let mut reply = json!({"action":"question.respond","project":"demo","expected_instance":inbox["board"]["instance"],
+        "question_id":q["question_id"],"revision":item["revision"],"choices":[2]});
+    let answer = |s: &mut Store, r: Value| s.execute_control(ControlCommand::Work(direct(r)));
+    for (key, value) in [
+        ("revision", json!(1000)),
+        ("choices", json!([0])),
+        ("choices", json!([1, 2])),
+        ("grant_git_once", json!(true)),
+        ("expected_instance", json!("retired")),
+    ] {
+        let mut changed = reply.clone();
+        changed[key] = value;
+        assert!(answer(&mut s, changed).is_err());
+    }
+    let accepted = answer(&mut s, reply.clone()).unwrap();
+    assert!(accepted.wake.is_some());
+    drop(s);
+    let mut s = fixture.open();
+    let twice = answer(&mut s, reply.clone()).unwrap();
+    assert!(twice.wake.is_none());
+    assert_eq!(twice.value, accepted.value);
+    reply["choices"] = json!([1]);
+    assert!(answer(&mut s, reply).is_err());
+    let db = fixture.db();
+    let (count, body): (i64, String) = db
+        .query_row(
+            "SELECT count(*),payload FROM submissions WHERE destination='1' AND sender='0'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(count, 1);
+    let payload: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(payload["answer"], "beta");
+    assert!(payload["git_grant"].is_null());
+}
+
+#[test]
+fn a_structured_member_wait_is_bound_to_the_current_claim() {
+    let f = Fixture::new();
+    f.db().execute("DELETE FROM project_members", []).unwrap();
+    let mut s = f.open();
+    automatic(&mut s, "a");
+    write(&mut s, "a", goal());
+    let lead = internal(&mut s, W::Next);
+    complete(
+        &mut s,
+        &lead,
+        json!({"action":"wait","note":"review","actions":[
+        {"action":"create","owner":"2","outcome":"export","scope":"format","acceptance":"test"}]}),
+    );
+    let first = internal(&mut s, W::Next);
+    complete(
+        &mut s,
+        &first,
+        json!({"action":"wait","note":"Which formats?","options":["CSV","TXT","JSON"],"multiple":true}),
+    );
+    let b = user(&mut s, "a", json!({"action":"list"}));
+    let child = &b["orders"][1];
+    let answer = json!({"action":"answer","id":child["id"],"question_id":child["question_id"],"choices":[1,3]});
+    for bad in [json!([0]), json!([3, 3]), json!([4]), json!([])] {
+        let mut wrong = answer.clone();
+        wrong["choices"] = bad;
+        wrong["version"] = b["version"].clone();
+        wrong["request_id"] = json!("invalid");
+        assert!(s
+            .execute_control(ControlCommand::Work(W::User {
+                project: "a".into(),
+                request: wrong
+            }))
+            .is_err());
+    }
+    let fresh = internal(&mut s, W::Next);
+    assert_eq!(fresh["owner"], "1");
+    complete(
+        &mut s,
+        &fresh,
+        json!({"action":"wait","note":"assigned","actions":[answer]}),
+    );
+    let resumed = internal(&mut f.open(), W::Next);
+    assert_eq!(resumed["order"]["id"], first["order_id"]);
+    assert_eq!(resumed["order"]["questions"][0]["answer"], "CSV\nJSON");
+    assert_eq!(resumed["order"]["questions"][0]["answered_by"], "1");
+}

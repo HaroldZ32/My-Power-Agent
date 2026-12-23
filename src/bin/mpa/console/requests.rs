@@ -2,6 +2,7 @@
 //! pasted input and pointer activation have separate paths.
 use super::*;
 mod plans;
+mod workplace;
 use agent_channel::theme::{ACCENT, GOLD, INK, MUTED};
 pub(super) use plans::receipt;
 use ratatui::{
@@ -12,8 +13,10 @@ use ratatui::{
     Frame,
 };
 use std::collections::BTreeSet;
+pub(super) use workplace::Subject;
 
 pub(super) struct Panel {
+    subject: Option<Subject>,
     pub request: Value,
     pub selection: Option<usize>,
     pub picked: BTreeSet<usize>,
@@ -73,6 +76,7 @@ impl Panel {
     pub fn new(request: Value) -> Self {
         Self {
             request,
+            subject: None,
             selection: None,
             picked: BTreeSet::new(),
             custom: None,
@@ -149,6 +153,9 @@ impl Panel {
             if let Some(editor) = &self.custom {
                 req["text"] = json!(editor.text.trim())
             }
+        }
+        if let Some(subject) = self.subject {
+            return (Op::Respond(subject), req.to_string());
         }
         (Op::Personal(personal::Operation::Decide), req.to_string())
     }
@@ -247,7 +254,7 @@ impl Panel {
         let len = options.len();
         match key.code {
             Esc => return Some(self.send("defer")),
-            Char('x' | 'X') => return Some(self.send("cancel")),
+            Char('x' | 'X') if self.subject.is_none() => return Some(self.send("cancel")),
             Char('n' | 'N') if self.permission() || self.plan() && !self.executing() => {
                 return Some(self.send("deny"))
             }
@@ -340,7 +347,13 @@ impl Panel {
             "Reply resumes one model turn · charges may apply",
             "提交后续办一轮模型对话，可能计费",
         );
-        let body = if self.plan() {
+        let body = if let Some(subject) = self.subject {
+            format!(
+                "{}\n{}",
+                view::visible(text(&r["question"])),
+                subject.impact()
+            )
+        } else if self.plan() {
             plans::review(r)
         } else if self.permission() {
             format!("{}  {}\n{} · {} · {}\n{}\n{cost}",
@@ -437,6 +450,7 @@ impl Panel {
                 tr("X Cancel", "X 取消"),
             )
         };
+        let cancel = if self.subject.is_some() { "" } else { cancel };
         let label = format!("{confirm}   {later}   {cancel}");
         pointer.button(footer, &label, confirm, pointer::Target::Submit);
         pointer.button(footer, &label, later, pointer::Target::Later);
