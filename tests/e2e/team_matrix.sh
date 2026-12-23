@@ -47,6 +47,7 @@ if [[ "$suite" == dialogue || "$suite" == all ]]; then
   run_fixture work_overview --questions
   run_fixture hiring_chat
   run_fixture assignment_chat
+  run_fixture intake_chat
 fi
 
 if [[ "$suite" == journeys || "$suite" == all ]]; then

@@ -214,6 +214,7 @@ const CHANNEL_MCP_TOOLS = new Set([
   "chat_lookup",
   "chat_question",
   "chat_assignment",
+  "chat_import",
   "chat_staffing",
   "chat_follow",
   "secretary_context",
@@ -1140,7 +1141,20 @@ export function createMpaExtensionFactory(options = {}) {
         );
       }
 
-      const policy = captainToolPolicy(options.channelEnv ?? env);
+      const channel = options.channelEnv ?? env;
+      // Pi includes its working directory even with a custom system prompt.
+      // Private chat only needs the opaque source references in the turn.
+      if (["personal", "personal_secretary"].includes(channel.MPA_PROJECT_ROLE)
+          && typeof pi?.on === "function" && options.defaultCwd) {
+        pi.on("before_agent_start", async (event) => {
+          if (typeof event.systemPrompt === "string") {
+            return {
+              systemPrompt: event.systemPrompt.replaceAll(options.defaultCwd, "[private session]"),
+            };
+          }
+        });
+      }
+      const policy = captainToolPolicy(channel);
       if (policy !== "member") {
         installPolicyGuards(pi, policy, null);
       }

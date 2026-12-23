@@ -20,7 +20,7 @@ impl Call<'_> {
     pub(super) fn targets(&self) -> Result<Vec<Value>> {
         let project = self.args["project"].as_str().unwrap_or("").trim();
         if project.is_empty() {
-            let prior=self.db.query_row("SELECT result->'source' FROM chat_calls WHERE session=? AND result->>'state'='verified'
+            let prior=self.db.query_row("SELECT result->'source' FROM chat_calls WHERE session=? AND result->>'state' IN ('verified','done')
                 AND json_type(result,'$.source.project')='text' ORDER BY seq DESC LIMIT 1",[self.session()],|r|stored_json(r.get(0)?)).optional()?;
             return match prior {
                 Some(p) => {

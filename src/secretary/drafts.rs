@@ -92,7 +92,7 @@ fn parent_of(path: &Path) -> Result<Repo> {
 }
 
 impl ControlPlaneHandle {
-    async fn intake_source(&self, draft: &Value) -> Result<Value> {
+    pub(super) async fn intake_source(&self, draft: &Value) -> Result<Value> {
         let project = value(draft, "project")?;
         let path = Path::new(value(draft, "location")?);
         match path.symlink_metadata() {
@@ -157,13 +157,15 @@ impl ControlPlaneHandle {
         let cp = self.clone();
         // A disconnect must not drop the lock between publishing the
         // baseline and recording the step receipt.
-        tokio::spawn(async move { cp.intake_locked(input).await })
-            .await
-            .map_err(|_| conflict("intake_interrupted"))?
+        tokio::spawn(async move {
+            let _guard = cp.lifecycle_lock.lock().await;
+            cp.intake_locked(input).await
+        })
+        .await
+        .map_err(|_| conflict("intake_interrupted"))?
     }
 
-    async fn intake_locked(&self, input: Value) -> Result<Value> {
-        let _guard = self.lifecycle_lock.lock().await;
+    pub(super) async fn intake_locked(&self, input: Value) -> Result<Value> {
         if input["step"] == "preview" {
             let source = self.intake_source(&input).await?;
             return Ok(
