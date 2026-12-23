@@ -3,11 +3,13 @@
 use super::*;
 use agent_channel::admin_client::ProjectEventStream;
 use composer::{Choice, Draft, Search};
+mod pending;
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Operation {
     Pending,
+    Decisions,
     Inspect,
     Decide,
     Revoke,
@@ -37,6 +39,7 @@ pub(super) struct Thread {
     pub scroll: u16,
     pub next: Option<i64>,
     pub pending: Vec<Value>,
+    pub other_pending: Vec<Value>,
     pub panel: Option<requests::Panel>,
     session: Value,
     shown: BTreeSet<String>,
@@ -140,6 +143,7 @@ impl Thread {
         self.model = page["model"].clone();
         self.unavailable = text(&page["unavailable"]).into();
         self.pending = items(&page["pending"]).to_vec();
+        self.other_pending = items(&page["other_pending"]).to_vec();
         self.session = page["session"].clone();
     }
 
@@ -242,7 +246,15 @@ impl App {
         loop {
             let page = client.secretary(query.clone()).await?;
             for c in items(&page["contacts"]) {
-                let mut label = Thread::label(c);
+                let state = match text(&c["activity"]) {
+                    "working" => tr("Working", "工作中"),
+                    "replying" => tr("Replying", "回复中"),
+                    _ => tr("Idle", "空闲"),
+                };
+                let mut label = format!("{} · {state}", Thread::label(c));
+                if let Some(n) = c["pending"].as_u64().filter(|n| *n > 0) {
+                    label.push_str(&format!(" · {n} {}", tr("pending", "待办")));
+                }
                 if let Some(unread) = c["unread"].as_u64().filter(|n| *n > 0) {
                     label = format!("● {unread} {label}");
                 }
@@ -368,12 +380,41 @@ impl App {
         };
         match op {
             Operation::Workspace | Operation::Clear | Operation::Restore => unreachable!(),
+            Operation::Decisions => return self.project_decisions(&client, value).await,
             Operation::Pending => {
                 self.load_personal(&client, false).await?;
                 if self.personal.panel.is_some() {
                     return Ok(());
                 }
+                if self.personal.pending.is_empty() && !self.personal.other_pending.is_empty() {
+                    self.composer.menu = Some(Search {
+                        contacts: true,
+                        mention: false,
+                        selected: 0,
+                        query: String::new(),
+                        options: self
+                            .personal
+                            .other_pending
+                            .iter()
+                            .map(|v| {
+                                (
+                                    format!(
+                                        "{} · {} {}",
+                                        Thread::label(&v["peer"]),
+                                        v["count"],
+                                        tr("pending", "待办")
+                                    ),
+                                    Choice::Personal(Operation::Open, v["peer"]["address"].clone()),
+                                )
+                            })
+                            .collect(),
+                    });
+                    return Ok(());
+                }
                 match self.personal.pending.as_slice() {
+                    [] if self.capability("work.overview.v1") => {
+                        return self.project_decisions(&client, "").await
+                    }
                     [] => self.notice = tr("No pending requests", "暂无待处理请求").into(),
                     [one] => self.personal.panel = Some(requests::Panel::new(one.clone())),
                     many => {

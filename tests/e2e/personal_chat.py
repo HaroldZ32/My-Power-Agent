@@ -95,6 +95,8 @@ def exercise(lab):
             tty.type("/history")
             tty.keys("Enter")
             tty.wait("LATE-8541", also=("FOLLOWED-8541",))
+            tty.keys("Escape")
+            tty.wait("SECRETARY-DRAFT", absent=("FOLLOWED-8541",))
             assert len(calls) == 2 and account.checked == 2
             print("V2/V3 Pi whoami twice, rename, disjoint drafts, delayed reply, clear, history, no legacy wake")
 

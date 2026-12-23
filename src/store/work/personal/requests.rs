@@ -156,6 +156,25 @@ pub(super) fn page(db: &Connection, view: &mut Value) -> Result<()> {
         .query_map([&identity], read)?
         .collect::<rusqlite::Result<Vec<Value>>>()?;
     view["pending"] = json!(pending);
+    // Only local navigation data crosses thread boundaries. Do not project
+    // prompts, arguments, decisions or previous model inputs here.
+    let mut others = db.prepare_cached(
+        "SELECT t.body->'to',COUNT(*),max(q.seq) FROM chat_requests q
+        JOIN personal_turns t ON t.request_id=q.turn
+        JOIN person_profiles p ON p.identity=q.identity
+        WHERE q.identity<>? AND q.state IN ('pending','deferred','executing') AND t.status='waiting'
+        GROUP BY q.identity ORDER BY max(q.seq) DESC LIMIT 32",
+    )?;
+    let mut summaries = Vec::new();
+    for row in others.query_map([&identity], |r| {
+        Ok((stored_json(r.get(0)?)?, r.get::<_, i64>(1)?))
+    })? {
+        let (to, count) = row?;
+        if let Ok(contact) = peer(db, &json!({"to":to})) {
+            summaries.push(json!({"peer":contact,"count":count}))
+        }
+    }
+    view["other_pending"] = json!(summaries);
     Ok(())
 }
 

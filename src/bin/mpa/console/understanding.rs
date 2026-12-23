@@ -567,13 +567,7 @@ impl App {
                 self.choose_project();
             }
             "那给他加个测试" | "给他加个测试" | "加一个测试" => {
-                self.dialog = Some(Dialog::Notice(
-                    tr(
-                        "Add a test case or a tester?",
-                        "要加一个测试用例，还是加一名测试人员？",
-                    )
-                    .into(),
-                ));
+                self.clarify_test();
                 self.composer.draft.sent(Action::Write, raw);
             }
             "只在本机" | "撤销会话授权" | "关闭会话授权" => {

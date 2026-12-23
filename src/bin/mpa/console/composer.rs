@@ -204,6 +204,9 @@ impl App {
             if self.personal_home() {
                 if self.capability("personal.requests.v1") {
                     add("pending", Op::Personal(personal::Operation::Pending));
+                    if self.capability("work.overview.v1") {
+                        add("decisions", Op::Personal(personal::Operation::Decisions));
+                    }
                     add("revoke", Op::Personal(personal::Operation::Revoke));
                 }
                 if self.capability("personal.contacts.v1") {
@@ -353,6 +356,9 @@ impl App {
                 }
             }
             PageDown if home => self.personal.scroll = self.personal.scroll.saturating_sub(6),
+            Esc if home && !self.personal.secretary() => {
+                return Some((Op::Personal(personal::Operation::Open), "null".into()))
+            }
             Esc => {
                 self.composer.browsing = true;
             }
@@ -365,7 +371,7 @@ impl App {
                 draft.editor.multiline("\n")
             }
             Char('?') if !ctrl && draft.editor.text.is_empty() => self.page_help(),
-            Char('o') if ctrl && home && !self.personal.pending.is_empty() => {
+            Char('o') if ctrl && home => {
                 return self.begin(Op::Personal(personal::Operation::Pending))
             }
             Char('o') if ctrl => self.show_links(),

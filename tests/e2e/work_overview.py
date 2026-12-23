@@ -23,7 +23,7 @@ def exercise(lab):
             tty.keys("Tab")
             tty.wait("暂无记录")
             tty.keys("Escape")
-            tty.wait("试试")
+            tty.wait("发消息给秘书")
         for project in ["a", "b"]:
             lab.new_project(project)
         for agent in ["8121", "8122"]:
@@ -196,6 +196,8 @@ def question_links(lab):
         for n in reversed(range(105)):
             req = dict(**creds, op="ask_human", kind="decision", question_id=f"q-{n:03d}",
                        prompt=f"Decision fixture {n:03d}")
+            if n == 1:
+                req.update(options=["red", "blue", "yellow"], metadata=dict(recommended=2, multiple=True))
             with socket.socket(socket.AF_UNIX) as sock:
                 sock.settimeout(5)
                 sock.connect(str(lab.home / "state/channel.sock"))
@@ -223,6 +225,26 @@ def question_links(lab):
                                   lambda q: q["questions"], timeout=8)["questions"]
             assert len(questions) == 1 and questions[0]["id"] == "q-000"
         print("Reviewed only the selected question beyond the first 100, stale reply rejected")
+        with Terminal(lab).open("en", 102, 30) as tty:
+            tty.type("UNSENT-PERSONAL")
+            tty.keys("C-o")
+            tty.wait("104 pending")
+            tty.keys("Enter")
+            tty.wait("Decision fixture 001")
+            tty.keys("Enter")
+            tty.wait("Decision fixture 001", also=("blue", "yellow", "several"))
+            tty.keys("Escape")
+            tty.wait("No answer sent")
+            tty.keys("Enter")
+            tty.wait("blue")
+            tty.keys("1", "3", "Enter")
+            tty.wait("Answer recorded", absent=("UNSENT-PERSONAL",))
+            tty.keys("Escape")
+            tty.wait("UNSENT-PERSONAL", absent=("Decision fixture",))
+            answered = lab.request("projects/a/questions?status=answered")["questions"]
+            assert next(q for q in answered if q["id"] == "q-001")["answer_text"] == "red\nyellow"
+            assert len(answered) == 2
+            print("V5 resident options, defer, two selections, one stored answer")
 
         lab.new_project("b")
         for agent in ["8115", "8116"]:
@@ -281,11 +303,14 @@ def earlier_daemon(lab, bins):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--legacy-bin-dir", type=Path)
-    legacy = parser.parse_args().legacy_bin_dir
+    parser.add_argument("--questions", action="store_true")
+    options = parser.parse_args()
+    legacy = options.legacy_bin_dir
     if legacy:
         with tempfile.TemporaryDirectory(prefix="mpa-work-old-") as tmp:
             earlier_daemon(Lab(Path(tmp)), legacy.resolve())
-    with tempfile.TemporaryDirectory(prefix="mpa-work-") as tmp:
-        exercise(Lab(Path(tmp)))
+    if not options.questions:
+        with tempfile.TemporaryDirectory(prefix="mpa-work-") as tmp:
+            exercise(Lab(Path(tmp)))
     with tempfile.TemporaryDirectory(prefix="mpa-q-") as tmp:
         question_links(Lab(Path(tmp)))
