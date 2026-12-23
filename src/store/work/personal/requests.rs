@@ -583,6 +583,26 @@ pub(super) fn recover(db: &Connection) -> Result<()> {
     expire(db)
 }
 
+// Each answer resumes in a fresh host. Reconstruct earlier clarifications
+// from the same turn, never from a previous chat or a read-permission body.
+pub(super) fn earlier_answers(db: &Connection, turn: &Value) -> Result<Vec<Value>> {
+    let Some(latest) = turn["decision_id"].as_str() else {
+        return Ok(vec![]);
+    };
+    let mut stmt = db.prepare(
+        "SELECT c.result FROM chat_requests r
+        JOIN chat_calls c ON c.id=r.call_id AND c.turn=r.turn AND c.session=r.session
+        WHERE r.turn=? AND r.session=? AND r.kind='question' AND r.state='answered'
+        AND r.id!=? AND r.expires_ms>? AND json_type(c.result,'$.question')='text'
+        ORDER BY r.seq LIMIT 8",
+    )?;
+    let rows=stmt.query_map(params![field(turn,"request_id")?,field(turn,"session")?,latest,now_ms()],|r|{
+        let value=stored_json(r.get(0)?)?;
+        Ok(json!({"question":value["question"],"choices":value["choices"],"text":value["text"]}))
+    })?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
 pub(super) fn references(db: &Connection, turn: &Value) -> Result<bool> {
     let exists:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM chat_calls WHERE session=? AND result->>'state' IN ('verified','done') AND json_type(result,'$.source.project')='text')",
         [field(turn,"session")?],|r|r.get(0))?;

@@ -62,6 +62,13 @@ def turns(lab):
 def workflow(api, messages, names):
     serialized = str(messages)
     assert "NEVER-FORWARD" not in serialized
+    if api.case == "successive":
+        if "PICK-HOUR" in serialized:
+            assert "PICK-ZONE" in serialized and "TWILIGHT" in serialized and "07:45" in serialized
+            return "BOTH-ANSWERS"
+        if "PICK-ZONE" in serialized:
+            return "chat_question", dict(question="PICK-HOUR", choices=["07:45", "19:45"])
+        return "chat_question", dict(question="PICK-ZONE", choices=["DAWN", "TWILIGHT"])
     if api.case in ("ask", "multi", "custom"):
         if "answered" in serialized and "TEST-PREFERENCE" in serialized:
             for expected in api.expected:
@@ -176,6 +183,13 @@ def run(lab):
                     tty.keys(*keys)
                 tty.wait("CLARIFIED-" + case, timeout=35, absent=("正在回复",))
             assert not turns(lab)["pending"] and not lab.board("login")["orders"]
+            api.case = "successive"
+            say(tty, "再确认两个偏好")
+            tty.wait("PICK-ZONE", timeout=35)
+            tty.keys("2", "Enter")
+            tty.wait("PICK-HOUR", timeout=35)
+            tty.keys("1", "Enter")
+            tty.wait("BOTH-ANSWERS", timeout=35, absent=("正在回复",))
             print("V5 choose one, select several, defer/clear/restore, custom answer and original-turn resumption",
                   api.posts, "scripted Pi requests")
 
