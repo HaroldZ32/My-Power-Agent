@@ -35,7 +35,13 @@ impl ControlPlaneHandle {
         binding: &Binding,
         session: &str,
     ) {
-        while let Ok(ev) = events.recv().await {
+        use tokio::sync::broadcast::error::RecvError;
+        loop {
+            let ev = match events.recv().await {
+                Ok(ev) => ev,
+                Err(RecvError::Lagged(_)) => continue,
+                Err(RecvError::Closed) => break,
+            };
             let HostEvent::Interaction {
                 session_id,
                 request_id,

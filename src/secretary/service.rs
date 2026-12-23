@@ -713,6 +713,14 @@ impl ControlPlaneHandle {
                         }
                         return Ok(output);
                     }
+                    HostEvent::Failed {
+                        session_id, error, ..
+                    } if session_id == sid
+                        && binding.is_some()
+                        && error == "native_input_cancelled" =>
+                    {
+                        return Err(invalid("native_input_cancelled"))
+                    }
                     HostEvent::HostExited { .. } | HostEvent::Failed { .. } => {
                         return Err(unavailable())
                     }

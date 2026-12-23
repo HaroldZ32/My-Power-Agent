@@ -186,6 +186,20 @@ impl Interactions {
         })
     }
 
+    /// End this live turn without sending a synthetic answer. The owner
+    /// interrupts the waiting host before it tears the session down.
+    pub(crate) fn unanswered(&self, session: &str) {
+        if let Ok(mut map) = self.0.lock() {
+            if let Some(live) = map.remove(session) {
+                let _ = live.events.send(HostEvent::Failed {
+                    session_id: session.into(),
+                    error: "native_input_cancelled".into(),
+                    recoverable: true,
+                });
+            }
+        }
+    }
+
     pub fn close(&self, session: &str) {
         if let Ok(mut map) = self.0.lock() {
             map.remove(session);
@@ -210,6 +224,10 @@ impl Interactions {
                 }
             }
         }
+    }
+
+    pub(crate) fn bound(&self) -> bool {
+        self.0.lock().is_ok_and(|map| !map.is_empty())
     }
 
     pub fn active(&self, session: &str) -> bool {
