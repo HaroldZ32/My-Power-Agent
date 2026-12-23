@@ -18,7 +18,8 @@ from personal_tools import Chat, say, setup, turns
 from plan_lab import approve, pending, proposed, send
 from roadmap_lab import BINS, nonce
 from terminal_lab import Terminal
-from workbench_upgrade import UpgradeLab, writer
+from model_handover import doctor
+from workbench_upgrade import UpgradeLab, readonly, writer
 
 BASE = """revision = 'original'
 def attempt(account, device, now, success=False):
@@ -266,6 +267,46 @@ def deliver(lab, api, tty, source, pending_id):
     assert order["state"] == "SUCCEEDED" and order["attempt"] == 1 and order["source"]["revision"] == 2
 
 
+def restore_chat(lab, process, pending_id):
+    # Check the upgraded writer's own backup while a human decision is
+    # outstanding. The copy stays isolated. Only the source can continue.
+    pause = doctor(lab, "--pause")["maintenance"]
+    assert process.wait(22) == 0 and pause["phase"] == "paused"
+    original = lab.root
+    bundle = lab.home / "private-backup"
+    image = doctor(lab, "--backup", bundle)
+    digest = image["sha256"]
+    assert doctor(lab, "--verify-backup", bundle, "--digest", digest) == image
+    dest = lab.home / "private-restore"
+    lab.roots(lab.home / "verify")
+    args = ("--restore", bundle, "--into", dest, "--digest", digest)
+    result = doctor(lab, *args)
+    assert result["phase"] == "isolated" and doctor(lab, *args) == result
+    lab.roots(dest / "copy")
+    state = lab.root / "state"
+    assert not any((state / "credentials").glob("agent-*.json"))
+    assert not any((state / "model-sources").glob("*"))
+    box = state / "mailbox.sqlite3"
+    assert writer(box) == 52
+    with readonly(original / "state/mailbox.sqlite3") as source, readonly(box) as copy:
+        assert copy.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+        for table in ["personal_turns", "chat_profiles", "chat_sessions", "chat_calls",
+                      "chat_requests", "chat_plan_steps", "chat_inquiries"]:
+            query = f"SELECT * FROM {table} ORDER BY rowid"
+            assert source.execute(query).fetchall() == copy.execute(query).fetchall(), table
+        pending = copy.execute("SELECT state,decision,receipt FROM chat_requests WHERE id=?", (pending_id,))
+        assert pending.fetchone() == ("deferred", None, None)
+        assert copy.execute("SELECT count(*) FROM chat_requests WHERE state='done'").fetchone()[0] >= 7
+        assert copy.execute("SELECT count(*) FROM chat_plan_steps").fetchone()[0] >= 3
+        assert copy.execute("SELECT count(DISTINCT identity) FROM personal_turns").fetchone() == (2,)
+        assert copy.execute("SELECT count(*) FROM personal_turns WHERE instr(body,?)>0", (ONLY,)).fetchone() == (1,)
+        assert copy.execute("SELECT count(*) FROM submissions WHERE instr(payload,?)>0", (ONLY,)).fetchone() == (0,)
+    assert b"maintenance_active" in lab.invoke("agent-channel", "serve", fail=True, timeout=10)
+    lab.roots(original)
+    doctor(lab, "--resume", pause["id"])
+    print("V12 writer 52 backup restored in isolation, private turns, steps and deferred question preserved")
+
+
 def journey(lab, old=None):
     box = lab.root / "state/mailbox.sqlite3"
     if old:
@@ -301,8 +342,11 @@ def journey(lab, old=None):
             ask_tester(lab, api, tty, engine)
             repair(lab, api, tty, engine, lead["id"], dev["id"], qa["id"])
             pending_id = other_project(lab, api, tty)
-        api.process.terminate()
-        api.process.wait(15)
+        if old:
+            restore_chat(lab, api.process, pending_id)
+        else:
+            api.process.terminate()
+            api.process.wait(15)
         stack.enter_context(lab.serve())
         with Terminal(lab).open("zh", 148, 56) as tty:
             deliver(lab, api, tty, source, pending_id)
