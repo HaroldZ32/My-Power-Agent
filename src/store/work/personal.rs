@@ -176,18 +176,38 @@ fn prompt_text(raw: &str) -> Result<String> {
             continue;
         }
         let prior = raw[..i].chars().next_back();
-        if prior.is_some_and(|p| p.is_ascii_alphanumeric() || matches!(p, '-' | '_')) {
+        let prefix = &raw[..i];
+        let head = prefix.split_whitespace().next_back().unwrap_or_default();
+        if (head.contains("://") && !head.contains("file://"))
+            || prefix.ends_with(':') && raw[i..].starts_with("//") && !prefix.ends_with("file:")
+            || prefix.ends_with(":/")
+            || prior.is_some_and(|p| p.is_ascii_alphanumeric() || matches!(p, '-' | '_'))
+        {
             continue;
         }
         let mut path_start = i;
-        if raw[..i].ends_with("..") {
+        if prefix.ends_with("..") {
             path_start -= 2;
         } else if matches!(prior, Some('~' | '.')) {
             path_start -= 1;
         }
+        let close = match raw[..path_start].chars().next_back() {
+            Some('“') => Some('”'),
+            Some(c @ ('"' | '\'' | '\x60')) => Some(c),
+            _ => None,
+        };
         let end = raw[i..]
-            .find(['，', '。', '；', '\n', '"', '”', '\'', '`', ',', ';'])
+            .find(|ch: char| {
+                ch == '\n'
+                    || close.map_or_else(
+                        || ch.is_whitespace() || "，。；！？、）)]}\"”'\x60,;".contains(ch),
+                        |quote| ch == quote,
+                    )
+            })
             .map_or(raw.len(), |n| i + n);
+        if end == i + 1 && path_start == i {
+            continue; // A standalone slash can separate alternatives or mark division.
+        }
         prompt.push_str(&raw[start..path_start]);
         prompt.push_str("[local source]");
         start = end;
@@ -491,6 +511,22 @@ mod tests {
         assert_eq!(
             prompt_text("模型 fixture/bench").unwrap(),
             "模型 fixture/bench"
+        );
+        for raw in [
+            "Explain https://example.com and compare it to the other option",
+            "Read https://example.org/path?to=/docs then summarize",
+            "Which of these / those should I choose?",
+            "A / B or C/D",
+        ] {
+            assert_eq!(prompt_text(raw).unwrap(), raw);
+        }
+        assert_eq!(
+            prompt_text("Review /tmp/app and explain what to do next").unwrap(),
+            "Review [local source] and explain what to do next"
+        );
+        assert_eq!(
+            prompt_text("Compare '/a path' with ../second, then summarize").unwrap(),
+            "Compare '[local source]' with [local source], then summarize"
         );
         assert!(prompt_text("Authorization: Bearer fixture-only").is_err());
     }
