@@ -23,6 +23,8 @@
 * **Git**　先验收修改，再创建同一目标下的无写入范围子单。用 `verify_order` 和 `verify_run` 指向该子单及它的 `delivery_run`，将 `independent` 设为 `true`。验证者得到该提交的干净副本，没有作者工作区内的其他文件、Git 仓库或推送工具。负责人最终提交的提交号必须与通过复验的版本一致。
 * **快照**　在 `integrate` 里给出 `orders`、`verifier`、`checks` 和 `independent: true`。系统对集成后的快照派发复验，核对作者、冲突处理人、验证者和交付依据。返工后重新验收并复验。
 
+复验人和候选版本在派单时绑定。对 Git 或快照复验单直接执行 `reassign` 会返回 `reissue_verification_required`，原单保留。需要换人时，先等本轮执行结束，取消未结复验单。Git 工程重新指定已验收子单及其交付运行，快照工程重新发起 `integrate`。选择新的复验人，核对新单、作者和候选版本，再审核这次的测试证据。
+
 验证者在只读源码副本中运行检查，构建输出放在 `target/`。Git 复验和快照运行各自使用独立的临时目录。默认关闭 Python 字节码写入，Python、pip、npm 和 Node 的缓存路径都在候选之外。直接在 Git 复验的源码树内创建 `__pycache__/` 等目录仍会导致 `verification_tree_changed`。
 
 返回实际命令和结果，例如 `{"action":"submit","passed":true,"evidence":"python3 -B -m unittest，8 项通过"}`。无法执行时说明阻塞原因。系统在宿主停止后再次比较文件树。复验仍需负责人审核，正式版本仍由 0 号决定。文件权限和结果核对不能代替宿主对命令与网络的隔离。

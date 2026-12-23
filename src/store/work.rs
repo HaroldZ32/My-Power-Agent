@@ -330,6 +330,10 @@ struct Order {
 }
 
 impl Order {
+    fn has_bound_verifier(&self) -> bool {
+        self.git_check.is_some() || self.integration_check.is_some()
+    }
+
     fn owned_by(&self, actor: &str) -> bool {
         self.owner_verified && self.owner == actor
     }
@@ -1090,14 +1094,16 @@ impl Board {
         {
             return conflict("scope_decision_required");
         }
-        if op == "reassign" && o.git_check.is_some() {
+        // The Git proof and snapshot composition both bind the verifier.
+        // A new owner needs a fresh check against the selected authors.
+        if op == "reassign" && o.has_bound_verifier() {
             return conflict("reissue_verification_required");
         }
         if op == "accept" && o.integration.as_ref().is_some_and(|g| g["kind"] == "goal") {
             return conflict("integration_verification_required");
         }
         if op == "revise" && manager {
-            if o.resolution.is_some() || o.integration_check.is_some() || o.git_check.is_some() {
+            if o.resolution.is_some() || o.has_bound_verifier() {
                 return conflict("revise_integration_source");
             }
             return self.revise(i, r);
