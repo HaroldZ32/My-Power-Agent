@@ -201,6 +201,17 @@ impl App {
         }
         let page = client.secretary(req).await?;
         self.personal.set_page(&page, older);
+        if self.personal.panel.as_ref().is_some_and(|panel| {
+            panel.request["native"] == true
+                && !self
+                    .personal
+                    .pending
+                    .iter()
+                    .any(|item| item["id"] == panel.request["id"])
+        }) {
+            self.personal.panel = None;
+            self.notice = tr("Host request closed", "宿主请求已结束").into();
+        }
         if self.personal_home() && self.editing() {
             self.mark_personal_seen(client).await?;
         }

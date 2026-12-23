@@ -1,5 +1,6 @@
 //! A fresh restricted host per management turn. Its bearer and startup nonce
 //! live only until the turn ends, including cancellation of the caller.
+mod native;
 use super::*;
 use crate::control_plane::TokenDigest;
 use crate::memory::config::ensure_private_dir;
@@ -15,6 +16,7 @@ use std::{
 
 #[derive(Clone)]
 struct Scope {
+    native: Option<crate::orchestrator::host::native::Interactions>,
     agent: String,
     role: ServiceRole,
     harness: HarnessKind,
@@ -76,6 +78,7 @@ impl Services {
         sessions.insert(
             key,
             Scope {
+                native: None,
                 agent: agent.into(),
                 role: ServiceRole::Meeting,
                 harness,
@@ -577,6 +580,16 @@ impl ControlPlaneHandle {
             initial_prompt:context.to_string(),working_dir,resume_from:None,
         };
         let (stop, mut interrupted) = tokio::sync::watch::channel(false);
+        let host = DefaultHostFactory::new().create(harness, HostRole::Captain);
+        let binding = if turn_key.is_string()
+            && personal::enabled("MPA_NATIVE_REQUESTS")
+            && personal::enabled("MPA_CHAT_TOOLS")
+            && personal::enabled("MPA_CHAT_RESUME")
+        {
+            host.bind_native(&sid)
+        } else {
+            None
+        };
         let stream = context["stream"].clone();
         let personal = context["personal_turn"].clone();
         let staffing = (role == ServiceRole::Manager && context["context"]["staffing"] == true)
@@ -593,6 +606,7 @@ impl ControlPlaneHandle {
             sessions.insert(
                 key,
                 Scope {
+                    native: native::registry(&binding),
                     agent,
                     role,
                     harness,
@@ -611,7 +625,6 @@ impl ControlPlaneHandle {
             services: self.services.clone(),
             key,
         };
-        let host = DefaultHostFactory::new().create(harness, HostRole::Captain);
         let mut rx = host.subscribe_events();
         let unavailable =
             || ControlError::Conflict(format!("{name}_{}_host_unavailable", harness.as_str()));
@@ -710,8 +723,15 @@ impl ControlPlaneHandle {
         let outcome = tokio::select! {
             biased;
             _=interrupted.changed()=>Err(ControlError::Conflict("service_interrupted".into())),
+            _=async {
+                if let Some(owner)=&binding{
+                    self.native_events(host.subscribe_events(),&lease,owner,&sid).await;
+                }
+                std::future::pending::<()>().await
+            }=>Err(unavailable()),
             response=tokio::time::timeout(Duration::from_secs(120),turn)=>response.unwrap_or_else(|_|Err(ControlError::Conflict("service_timeout".into()))),
         };
+        drop(binding);
         drop(lease);
         if outcome.is_err() {
             let _ = tokio::time::timeout(Duration::from_secs(3), host.cancel_session(&sid)).await;

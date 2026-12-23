@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
 import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
@@ -253,12 +254,65 @@ let modelRuntime = null;
 let initState = null;
 let shuttingDown = false;
 
-function buildNonInteractiveUiContext() {
+// SDK UI runs only for a live, explicitly bound personal turn. Its
+// prompts and results never enter the model-event stream or session file.
+function closeUi(entry) {
+  for (const pending of entry.ui.values()) pending.cancel();
+  entry.calls.clear();
+}
+
+function askUi(entry, method, title, choices, options) {
+  if (!entry.interactive || !entry.turnActive || sessions.get(entry.sessionId) !== entry) {
+    throw new Error("pi_ui_unavailable");
+  }
+  if (entry.calls.size > 1 || entry.ui.size >= 8 || typeof title !== "string" ||
+      !title.trim() || title.length > 1024 || !Array.isArray(choices) ||
+      choices.length > 8 || choices.some(x => typeof x !== "string" || !x.trim() || x.length > 240) ||
+      new Set(choices).size !== choices.length || (method === "select" && !choices.length)) {
+    throw new Error("pi_ui_invalid_prompt");
+  }
+  const id = randomUUID();
+  const signal = options?.signal;
+  if (signal?.aborted) throw new Error("pi_ui_cancelled");
+  return new Promise((resolve, reject) => {
+    const cancel = () => {
+      writeJsonLine({type: "ui_cancel", session_id: entry.sessionId, id});
+      finish(null);
+    };
+    const finish = (value) => {
+      if (!entry.ui.delete(id)) return;
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", cancel);
+      if (entry.turnActive && sessions.get(entry.sessionId) === entry) {
+        if (method === "input" && typeof value?.text === "string" && value.text.trim()) {
+          resolve(value.text);
+          return;
+        }
+        const index = value?.choice;
+        if (Number.isSafeInteger(index) && index >= 0 && index < choices.length) {
+          resolve(method === "confirm" ? index === 0 : choices[index]);
+          return;
+        }
+      }
+      reject(new Error("pi_ui_cancelled"));
+    };
+    const timeout = Number.isFinite(options?.timeout) && options.timeout > 0
+      ? Math.min(options.timeout, 76000) : 76000;
+    const timer = setTimeout(cancel, timeout);
+    entry.ui.set(id, {finish, cancel});
+    signal?.addEventListener("abort", cancel, {once: true});
+    writeJsonLine({type: "ui_request", session_id: entry.sessionId, id,
+      call_id: entry.calls.values().next().value ?? id, method, question: title, choices});
+  });
+}
+
+function buildUiContext(entry) {
   const noop = () => {};
   return {
-    select: async () => undefined,
-    confirm: async () => false,
-    input: async () => undefined,
+    select: async (title, options, opts) => askUi(entry, "select", title, options, opts),
+    confirm: async (title, message, opts) => askUi(entry, "confirm",
+      [title, message].filter(Boolean).join("\n"), ["Yes · 确认", "No · 否"], opts),
+    input: async (title, _placeholder, opts) => askUi(entry, "input", title, [], opts),
     notify: noop,
     onTerminalInput: () => noop,
     setStatus: noop,
@@ -464,6 +518,7 @@ function openSessionManager({ cwd, sessionDir, resumeFrom }) {
 }
 
 async function createAndBindSession({
+  interactive = false,
   sessionId,
   role,
   subagentRole,
@@ -479,6 +534,7 @@ async function createAndBindSession({
   if (sessions.has(sessionId)) {
     const existing = sessions.get(sessionId);
     try {
+      closeUi(existing);
       await existing.session.abort();
       if (existing.session.extensionRunner?.hasHandlers?.("session_shutdown")) {
         await existing.session.extensionRunner.emit({
@@ -607,6 +663,10 @@ async function createAndBindSession({
   }
 
   const entry = {
+    interactive: interactive === true && effectiveRole === "captain" &&
+      ["personal", "personal_secretary"].includes(initState.channelEnv.MPA_PROJECT_ROLE),
+    calls: new Set(),
+    ui: new Map(),
     sessionId,
     thinkingLevel,
     role: effectiveRole,
@@ -656,6 +716,7 @@ async function createAndBindSession({
       return;
     }
     if (ev.type === "tool_execution_start") {
+      if (ev.toolCallId) entry.calls.add(ev.toolCallId);
       emitHeartbeat(true);
       writeJsonLine({
         type: "event",
@@ -669,6 +730,7 @@ async function createAndBindSession({
     if (ev.type === "tool_execution_update" || ev.type === "tool_execution_end") {
       emitHeartbeat(true);
       if (ev.type === "tool_execution_end") {
+        entry.calls.delete(ev.toolCallId);
         const content = ev.result?.content;
         const text = Array.isArray(content)
           ? content.find((part) => part?.type === "text")?.text
@@ -688,6 +750,7 @@ async function createAndBindSession({
     if (ev.type === "agent_settled") {
       if (!entry.turnActive) return;
       entry.turnActive = false;
+      closeUi(entry);
       const summary = extractLastAssistantSummary(session, entry.turnBuffer);
       entry.turnBuffer = "";
       const extId =
@@ -733,7 +796,7 @@ async function createAndBindSession({
 
   await session.bindExtensions({
     mode: "rpc",
-    uiContext: buildNonInteractiveUiContext(),
+    uiContext: buildUiContext(entry),
     commandContextActions: {
       waitForIdle: () => session.waitForIdle(),
       newSession: async () => ({ cancelled: true }),
@@ -795,6 +858,7 @@ function dispatchPromptAsync(entry, promptText) {
     .catch((err) => {
       if (!entry.turnActive) return;
       entry.turnActive = false;
+      closeUi(entry);
       writeJsonLine({
         type: "event",
         event: "failed",
@@ -871,6 +935,7 @@ async function shutdownHost(exitCode = 0) {
   for (const [, entry] of sessions.entries()) {
     try {
       entry.turnActive = false;
+      closeUi(entry);
       await entry.session.abort();
     } catch {
       // Ignore abort error.
@@ -953,11 +1018,17 @@ async function handleMessage(msg) {
       replyOk(info);
       return;
     }
+    if (cmd === "ui_reply") {
+      const entry = sessions.get(msg.session_id);
+      entry?.ui.get(msg.request_id)?.finish(msg.answer);
+      return;
+    }
     if (cmd === "start_session") {
       const sessionId = String(msg.session_id ?? "");
       if (!sessionId) throw new Error("missing session_id");
       const { entry, externalSessionId } = await createAndBindSession({
         sessionId,
+        interactive: msg.interactive,
         role: msg.role,
         subagentRole: msg.subagent_role,
         modelSpec: msg.model,
@@ -1036,6 +1107,7 @@ async function handleMessage(msg) {
       const entry = sessions.get(sessionId);
       if (entry) {
         entry.turnActive = false;
+        closeUi(entry);
         await entry.session.abort();
       }
       replyOk({ session_id: sessionId });

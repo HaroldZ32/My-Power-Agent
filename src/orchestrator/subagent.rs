@@ -510,7 +510,7 @@ impl SubagentManager {
                                     }
                                 }
                             }
-                            HostEvent::ToolUpdate { .. } => {}
+                            HostEvent::Interaction { .. } | HostEvent::ToolUpdate { .. } => {}
                             HostEvent::ToolCall {
                                 session_id,
                                 tool_name,

@@ -1,3 +1,4 @@
+mod native;
 use crate::memory::config::ensure_private_dir;
 use crate::orchestrator::host::{
     apply_subagent_env_isolation_with_cwd, now_ms, resolve_agent_channel_binary, HarnessHost,
@@ -74,6 +75,7 @@ struct RpcSessionHandle {
 }
 
 pub struct PiHost {
+    interactions: super::host::native::Interactions,
     role: HostRole,
     events: broadcast::Sender<HostEvent>,
     alive: Arc<AtomicBool>,
@@ -139,6 +141,7 @@ impl PiHost {
         Self {
             role,
             events: events.clone(),
+            interactions: Default::default(),
             alive: Arc::new(AtomicBool::new(false)),
             intentional_stop: Arc::new(AtomicBool::new(false)),
             pid: Arc::new(StdRwLock::new(None)),
@@ -727,6 +730,8 @@ impl PiHost {
         let events = self.events.clone();
         let pending_reader = pending.clone();
         let sessions_ref = self.sessions.clone();
+        let interactions = self.interactions.clone();
+        let ui_tx = stdin_tx.clone();
         let agent_dir_buf = agent_dir.to_path_buf();
         let reader_task = tokio::spawn(async move {
             while let Ok(Some(line)) = out_lines.next_line().await {
@@ -738,6 +743,9 @@ impl PiHost {
                     continue;
                 };
                 match val["type"].as_str() {
+                    Some("ui_request" | "ui_cancel") => {
+                        native::route(&interactions, &val, &ui_tx);
+                    }
                     Some("response") => {
                         if let Some(id) = val["id"].as_str() {
                             if let Some(tx) = pending_reader.lock().await.remove(id) {
@@ -781,6 +789,7 @@ impl PiHost {
                                 });
                             }
                             "completed" => {
+                                interactions.close(&sid);
                                 let output = val["output"].as_str().unwrap_or("").to_owned();
                                 let external_session_id =
                                     val["external_session_id"].as_str().map(str::to_owned);
@@ -797,6 +806,7 @@ impl PiHost {
                                 });
                             }
                             "failed" => {
+                                interactions.close(&sid);
                                 let error = val["error"]
                                     .as_str()
                                     .unwrap_or("pi session failed")
@@ -1250,6 +1260,14 @@ impl PiHost {
                     let Ok(val) = serde_json::from_str::<Value>(line.trim()) else {
                         continue;
                     };
+                    if let Some(cancel) = native::cli_cancel(&val) {
+                        let _ = tokio::time::timeout_at(
+                            probe_deadline,
+                            stdin.write_all(cancel.as_bytes()),
+                        )
+                        .await;
+                        continue;
+                    }
                     if val["type"].as_str() == Some("response")
                         && val["id"].as_str() == Some(get_state_id.as_str())
                     {
@@ -1311,6 +1329,7 @@ impl PiHost {
         let events = self.events.clone();
         let sid = session_id.to_owned();
         let pending_reader = pending.clone();
+        let cli_reply = stdin_tx.clone();
         let ext_for_reader = ext_session_id.clone();
         let sessions_ref = self.sessions.clone();
         let agent_dir_buf = agent_dir.to_path_buf();
@@ -1333,6 +1352,18 @@ impl PiHost {
                             if let Some(tx) = pending_reader.lock().await.remove(id) {
                                 let _ = tx.send(val);
                             }
+                        }
+                    }
+                    Some("extension_ui_request") => {
+                        if let Some(cancel) = native::cli_cancel(&val) {
+                            let _ = cli_reply.try_send(cancel.trim_end().to_owned());
+                            let _ = events.send(HostEvent::ToolUpdate {
+                                session_id: sid.clone(),
+                                tool_name: "pi_ui".into(),
+                                call_id: None,
+                                status: "cancelled".into(),
+                                observation: "pi_cli_ui_unavailable".into(),
+                            });
                         }
                     }
                     Some("agent_start") | Some("turn_start") | Some("turn_end") => {
@@ -1725,6 +1756,7 @@ impl HarnessHost for PiHost {
                 let payload = json!({
                     "id": self.next_req_id(),
                     "type": "start_session",
+                    "interactive":self.interactions.active(&spec.session_id),
                     "session_id": spec.session_id,
                     "role": spec.role.as_str(),
                     "subagent_role": spec.subagent_role.map(|r| r.as_str()),
@@ -2089,6 +2121,7 @@ impl HarnessHost for PiHost {
 
     fn cancel_session<'a>(&'a self, session_id: &'a str) -> HostFuture<'a, ()> {
         Box::pin(async move {
+            self.interactions.close(session_id);
             let mode = self.mode.read().ok().and_then(|g| *g);
             if mode == Some(HostExecutionMode::Multiplexed) {
                 let maybe_mx = {
@@ -2170,6 +2203,10 @@ impl HarnessHost for PiHost {
             }
             Ok(())
         })
+    }
+
+    fn bind_native(&self, session: &str) -> Option<super::host::native::Binding> {
+        self.interactions.bind(session, self.events.clone())
     }
 
     fn subscribe_events(&self) -> broadcast::Receiver<HostEvent> {

@@ -1094,7 +1094,9 @@ async fn read_input(app: &mut App) -> io::Result<Input> {
     }
     let overview = matches!(app.tab, Tab::Work | Tab::People);
     if app.dialog.is_some()
-        || app.personal.panel.is_some()
+        // A native request can expire while its host is running. Keep
+        // listening for closure without replacing an active selection.
+        || app.personal.panel.as_ref().is_some_and(|p|p.request["native"]!=true)
         || app.appearance.showing()
         || app.grant.is_some()
         || app.staffing.as_ref().is_some_and(|s| !s.waiting())
@@ -1268,6 +1270,11 @@ async fn session(app: &mut App, listener: &mut briefing::Listener) -> io::Result
                         || app.conference.is_some()
                         || matches!(app.tab, Tab::Work | Tab::People)));
             let focus = app.focus();
+            let closing_native = app
+                .personal
+                .panel
+                .as_ref()
+                .is_some_and(|p| p.request["native"] == true);
             let interrupt = app.pointer.interrupt.clone();
             let result = {
                 let long = model
@@ -1312,7 +1319,9 @@ async fn session(app: &mut App, listener: &mut briefing::Listener) -> io::Result
             // Events already buffered by the terminal predate any newly
             // displayed request. They must not confirm a different revision.
             if focus != app.focus()
-                && (app.personal.panel.is_some() || matches!(app.dialog, Some(Dialog::Confirm(..))))
+                && (closing_native
+                    || app.personal.panel.is_some()
+                    || matches!(app.dialog, Some(Dialog::Confirm(..))))
             {
                 app.pointer.reset();
                 for _ in 0..128 {
