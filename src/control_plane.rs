@@ -182,6 +182,15 @@ impl EventBus {
         self.direct.subscribe()
     }
 
+    pub fn dispatch_store_event(&self, ev: StoreEvent) {
+        if ev.kind == "personal_changed" {
+            // Keep the private stream separate from public project events.
+            self.personal_event(json!({}));
+        } else {
+            self.publish_store_event(ev);
+        }
+    }
+
     pub fn publish_store_event(&self, ev: StoreEvent) -> ProjectEvent {
         self.publish(ev.project_name, ev.kind, ev.agent_id, ev.payload)
     }

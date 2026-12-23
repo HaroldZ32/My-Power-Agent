@@ -250,18 +250,7 @@ pub(super) fn read(db: &Connection, req: &Value) -> Result<Value> {
             // Execution failures can contain provider diagnostics. Only
             // project-authored notes and known failure categories are public.
             if order.state == "FAILED" {
-                card["failure"] = json!(match order.note.as_str() {
-                    "run timed out" => "run_timeout",
-                    "interrupted; inspect workspace before retry" => "run_interrupted",
-                    "host exited before delivery" => "host_exited",
-                    "result too long" | "snapshot_result_contains_reserved_fields" =>
-                        "invalid_result",
-                    "invalid commit" | "commit not found on assigned hub branch" =>
-                        "invalid_commit",
-                    "missing_work_host_probe" | "incompatible_work_host_protocol" =>
-                        "incompatible_host",
-                    _ => "run_failed",
-                });
+                card["failure"] = json!(failure_category(&order.note));
             } else if !records::host_diagnostic(db, name, order)? {
                 card["note"] = json!(order.note);
             }

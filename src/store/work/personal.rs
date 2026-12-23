@@ -4,7 +4,7 @@ use super::*;
 use rusqlite::Transaction;
 pub(super) mod profile;
 mod requests;
-pub(super) use requests::plans::perform;
+pub(super) use requests::plans::{inquiry, perform};
 
 pub(in crate::store) fn initialize(db: &mut Connection) -> rusqlite::Result<()> {
     if database::has_table(db, "personal_turns")? {
@@ -629,6 +629,97 @@ mod tests {
             Store::work_tx(&tx, project, "0", &r, None).unwrap();
         }
         tx.commit().unwrap();
+    }
+
+    #[test]
+    fn inquiry_needs_a_current_read_and_cannot_spend_the_standing_mail_budget() {
+        for immediate in [false, true] {
+            let mut store = store();
+            team(&mut store, "delta");
+            let uid = knowledge::uid(&store.db, "delta").unwrap();
+            let v = store.secretary(&json!({"action":"status"})).unwrap().value["version"].clone();
+            store.secretary(&json!({"action":"access","version":v,"project":"delta","instance":uid,"enabled":true})).unwrap();
+            let from = address::role(&store.db, "0", "secretary", None)
+                .unwrap()
+                .address;
+            let to = address::person(&store.db, "8381").unwrap().address;
+            let pre = store
+                .direct_messages(
+                    "0",
+                    &json!({"action":"policy.preview","to":to,"from":from,"project":"delta"}),
+                )
+                .unwrap()
+                .value;
+            store.direct_messages("0",&json!({"action":"policy.set","scope":pre["scope"],"version":pre["version"],
+                "to":to,"from":from,"project":"delta","budget":1,"seconds":300,"request_id":"mail-policy"})).unwrap();
+            let db = &store.db;
+            let key = "investigate";
+            begin(db, &message(db, key)).unwrap();
+            launch(db, key).unwrap();
+            let ask = json!({"request_id":key,"actor":from.id,"tool":"chat_inquiry",
+                "args":{"project":"delta","question":"What happened?","immediate":immediate}});
+            assert_eq!(
+                requests::tool(db, &ask).unwrap()["reason"],
+                "verify_attention_or_progress_first"
+            );
+            let lookup = requests::tool(
+                db,
+                &json!({"request_id":key,"actor":from.id,"tool":"chat_lookup",
+                "args":{"project":"delta","view":"attention"}}),
+            )
+            .unwrap();
+            finish(
+                db,
+                &json!({"request_id":key,"reason":"service_interrupted"}),
+            )
+            .unwrap();
+            requests::decide(
+                db,
+                &json!({"id":lookup["request"],"revision":1,"decision":"once"}),
+            )
+            .unwrap();
+            launch(db, key).unwrap();
+            let question = requests::tool(db, &ask).unwrap();
+            finish(
+                db,
+                &json!({"request_id":key,"reason":"service_interrupted"}),
+            )
+            .unwrap();
+            let id = &question["request"];
+            assert!(id.is_string(), "{question}");
+            store
+                .secretary(
+                    &json!({"action":"personal.decide","id":id,"revision":2,"decision":"approve"}),
+                )
+                .unwrap();
+            let perform = json!({"action":"personal.perform","id":id});
+            let sent = store.secretary(&perform).unwrap().value;
+            assert_eq!(store.secretary(&perform).unwrap().value, sent);
+            let db = &store.db;
+            assert_eq!(
+                db.query_row("SELECT count(*) FROM direct_envelopes", [], |r| r
+                    .get::<_, i64>(0))
+                    .unwrap(),
+                1
+            );
+            let run = direct::dialogue::next(db, None).unwrap();
+            assert_eq!(run.is_object(), immediate);
+            if immediate {
+                let run = field(&run, "run").unwrap();
+                assert!(direct::dialogue::active(db, run).unwrap().is_some());
+                db.execute("UPDATE chat_inquiries SET deadline=0", [])
+                    .unwrap();
+                assert!(direct::dialogue::active(db, run).unwrap().is_none());
+                direct::dialogue::interrupt(db).unwrap();
+                assert!(direct::dialogue::next(db, None).unwrap().is_null());
+            }
+            assert_eq!(
+                db.query_row("SELECT budget FROM direct_permissions", [], |r| r
+                    .get::<_, i64>(0))
+                    .unwrap(),
+                1
+            );
+        }
     }
 
     #[test]

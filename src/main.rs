@@ -72,7 +72,7 @@ fn worker(
                             wake_targets(&events, &event_bus, kind, &targets);
                         }
                         for ev in store_events {
-                            event_bus.publish_store_event(ev);
+                            event_bus.dispatch_store_event(ev);
                         }
                         WorkerReply::Channel(success(result))
                     }
@@ -93,7 +93,7 @@ fn worker(
                         wake_targets(&events, &event_bus, kind, &targets);
                     }
                     for ev in outcome.events {
-                        event_bus.publish_store_event(ev);
+                        event_bus.dispatch_store_event(ev);
                     }
                     WorkerReply::Control(Ok(outcome.value))
                 }

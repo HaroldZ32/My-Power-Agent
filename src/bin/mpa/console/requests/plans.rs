@@ -3,6 +3,7 @@
 use super::*;
 mod assignment;
 mod goal;
+mod inquiry;
 
 fn label(value: &Value) -> String {
     view::visible(text(value)).replace('\n', " ")
@@ -149,6 +150,7 @@ fn staffing(e: &Value, lines: &mut Vec<String>) {
 
 fn effects(e: &Value, lines: &mut Vec<String>) {
     match text(&e["kind"]) {
+        "inquiry" => inquiry::review(e, lines),
         "goal" => goal::review(e, lines),
         "assignment" => assignment::review(e, lines),
         "intake" => {
@@ -215,6 +217,7 @@ pub(in crate::console) fn receipt(b: &Value) -> String {
     for item in items(&b["completed"]) {
         match text(&item["kind"]) {
             "goal" => lines.push(goal::receipt(item)),
+            "inquiry" => lines.push(inquiry::receipt(item)),
             "assignment" => lines.push(assignment::receipt(item)),
             "directory" => lines.push(format!(
                 "{} {}",

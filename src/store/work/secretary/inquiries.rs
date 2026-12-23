@@ -7,6 +7,16 @@ fn source(db: &Connection, project: &str) -> Result<Value> {
     let service = Service::load(db)?;
     let instance = knowledge::uid(db, project)?;
     service.authorize(&json!({"project":project,"instance":instance,"version":service.version}))?;
+    observed(db, project, service, instance)
+}
+
+pub(in crate::store::work) fn chat_source(db: &Connection, project: &str) -> Result<Value> {
+    let service = Service::load(db)?;
+    let instance = knowledge::uid(db, project)?;
+    observed(db, project, service, instance)
+}
+
+fn observed(db: &Connection, project: &str, service: Service, instance: String) -> Result<Value> {
     let p = Store::query_project(db, project)?
         .filter(|p| p.status == "active")
         .ok_or_else(|| Error::NotFound("project_not_active".into()))?;
@@ -24,6 +34,19 @@ fn source(db: &Connection, project: &str) -> Result<Value> {
                    "agent":id,"recipient":recipient.address.identity,"sender":sender.address.identity,
                    "instance":instance,"authority":service.version}}),
     )
+}
+
+pub(in crate::store::work) fn question(
+    project: &str,
+    version: &Value,
+    text: &str,
+) -> Result<String> {
+    if text.len() > 2048 || text.chars().any(char::is_control) {
+        return invalid("invalid_inquiry");
+    }
+    Ok(format!(
+        "0 号委托查证 · {project} · 看板 v{version}\n{text}\n直接回复此消息会将答复转交 0 号。"
+    ))
 }
 
 pub(super) fn handle(tx: &Transaction<'_>, r: &Value, capacity: i64) -> Result<ControlOutcome> {
@@ -52,17 +75,11 @@ pub(super) fn handle(tx: &Transaction<'_>, r: &Value, capacity: i64) -> Result<C
     }
     let project = field(r, "project")?;
     let text = field(r, "text")?;
-    if text.len() > 2048 || text.chars().any(char::is_control) {
-        return invalid("invalid_inquiry");
-    }
     let observed = source(tx, project)?;
     if observed["instance"] != r["expected_instance"] {
         return conflict("secretary_project_changed");
     }
-    let version = &observed["version"];
-    let question = format!(
-        "0 号委托查证 · {project} · 看板 v{version}\n{text}\n直接回复此消息会将答复转交 0 号。"
-    );
+    let question = question(project, &observed["version"], text)?;
     let review = sha256_hex(&json!([key, observed, question]).to_string());
     if preview {
         return Ok(ControlOutcome::plain(

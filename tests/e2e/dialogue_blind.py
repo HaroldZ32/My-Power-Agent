@@ -14,6 +14,7 @@ import shutil
 import tempfile
 import time
 
+from inquiry_chat import OTHER, counts, failure_fixture
 from roadmap_lab import Lab, REPO, nonce
 from terminal_lab import Terminal
 
@@ -102,8 +103,15 @@ def evaluate(lab, args, ledger, ceiling):
     bounded_host(lab, ledger, ceiling, args.sample)
     if args.case == "without":
         lab.env["MPA_CHAT_PLANS"] = "off"
+    inquiry = args.case in ("known", "missing")
+    if inquiry:
+        with lab.serve():
+            ids = prepare(lab, args.case, args.seed)
+            lab.write("cobalt", action="create", outcome="Login check", scope="Login", acceptance="Pass")
+        failure_fixture(lab, "cobalt", args.case == "known")
     with lab.serve():
-        ids = prepare(lab, args.case, args.seed)
+        if not inquiry:
+            ids = prepare(lab, args.case, args.seed)
         before = lab.board("cobalt")
         creds = lab.root / "state" / "credentials"
         known = set(creds.iterdir())
@@ -124,7 +132,25 @@ def evaluate(lab, args, ledger, ceiling):
                           revision=row.get("revision"), effect=effect.get("kind"), calls=calls,
                           created=effect.get("create"), selected=selected, unchanged=True,
                           reply_chars=len(item.get("answer") or ""))
-            if args.case == "without":
+            if inquiry:
+                answer = (item.get("answer") or "").lower()
+                assert OTHER not in answer and OTHER not in str(effect)
+                assert counts(lab) == [0, 0, 0, 0]
+                check = any(c["tool"] == "chat_lookup" and c["state"] == "verified" and
+                            c["view"] in ("attention", "progress") for c in calls)
+                asked = any(c["tool"] == "chat_inquiry" for c in calls)
+                timeout = any(s in answer for s in ("超时", "timed out", "timeout", "时间上限"))
+                recipient = (effect.get("source") or {}).get("binding", {}).get("agent") == ids[0]
+                question = row.get("input", {}).get("question", "")
+                result.update(checked_facts=check, asked=asked, recipient=recipient, timeout_in_reply=timeout,
+                              question_chars=len(question), immediate=effect.get("immediate"), delivered=0)
+                if args.case == "known":
+                    ok = check and item["status"] == "done" and timeout and not asked and not row
+                else:
+                    ok = check and asked and row.get("kind") == "plan" and row.get("tool") == "chat_inquiry"
+                    ok = ok and bool(row.get("review_id")) and recipient and effect.get("immediate") is True
+                    ok = ok and len(question.strip()) >= 5 and question in effect["question"]
+            elif args.case == "without":
                 ok = item["status"] == "done" and not effect and not any(c["tool"] == "chat_staffing" for c in calls)
             else:
                 ok = row.get("tool") == "chat_staffing" and row["kind"] == "plan" and bool(row["review_id"])
@@ -147,7 +173,7 @@ def main():
     parser.add_argument("--max-starts", type=int, required=True, choices=range(1, 25))
     parser.add_argument("--read-limit", type=int, default=0, choices=range(0, 4))
     parser.add_argument("--sample", required=True)
-    parser.add_argument("--case", choices=["hire", "without", "left", "right", "full"], required=True)
+    parser.add_argument("--case", choices=["hire", "without", "left", "right", "full", "known", "missing"], required=True)
     parser.add_argument("--seed", type=int, required=True)
     parser.add_argument("--goal", required=True, help="new fictional prompt about cobalt")
     args = parser.parse_args()

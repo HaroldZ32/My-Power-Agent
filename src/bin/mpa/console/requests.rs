@@ -37,7 +37,10 @@ pub(super) fn topic(s: &str) -> &str {
         "team_count" => tr("Team size", "团队人数"),
         "team_load" => tr("Names, roles and workload", "姓名、职位和工作负载"),
         "progress" => tr("Progress and task summaries", "项目进度和工单摘要"),
-        "attention" => tr("Blockers and task summaries", "阻塞情况和工单摘要"),
+        "attention" => tr(
+            "Blockers, failure receipts and tasks",
+            "阻塞、故障回执和工单摘要",
+        ),
         "decisions" => tr("Pending decisions", "待决事项"),
         "groups" => tr("Groups and task counts", "小组和任务数"),
         "projects" => tr("Project names and status", "项目名称和状态"),

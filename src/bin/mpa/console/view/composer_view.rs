@@ -344,6 +344,20 @@ impl App {
                 if turn["business"].is_object() {
                     lines.extend(Text::from(requests::receipt(&turn["business"])).lines);
                 }
+                for item in items(&turn["inquiry_answers"]) {
+                    lines.push(
+                        Line::from(format!(
+                            "{} · {} · {} #{} · {}",
+                            tr("Leader reply", "负责人答复"),
+                            visible(text(&item["project"])),
+                            visible(text(&item["name"])),
+                            text(&item["id"]),
+                            item["observed_ms"]
+                        ))
+                        .fg(ACCENT),
+                    );
+                    lines.extend(Text::from(visible(text(&item["text"]))).lines);
+                }
                 let label = match text(&turn["status"]) {
                     "waiting" => tr("Waiting · Ctrl+O", "待决定 · Ctrl+O"),
                     "queued" => tr(

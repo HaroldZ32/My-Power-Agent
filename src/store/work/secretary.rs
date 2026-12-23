@@ -32,6 +32,18 @@ pub(in crate::store::work) use cards::Activity;
 pub(super) use events::board_changes;
 pub(in crate::store) use intake::initialize_secretary_goals;
 
+pub(in crate::store::work) fn failure_category(note: &str) -> &'static str {
+    match note {
+        "run timed out" => "run_timeout",
+        "interrupted; inspect workspace before retry" => "run_interrupted",
+        "host exited before delivery" => "host_exited",
+        "result too long" | "snapshot_result_contains_reserved_fields" => "invalid_result",
+        "invalid commit" | "commit not found on assigned hub branch" => "invalid_commit",
+        "missing_work_host_probe" | "incompatible_work_host_protocol" => "incompatible_host",
+        _ => "run_failed",
+    }
+}
+
 pub(in crate::store) fn secretary_id(db: &Connection) -> rusqlite::Result<String> {
     db.query_row(
         "SELECT agent FROM secretary_service WHERE slot=1",
@@ -749,6 +761,8 @@ impl Store {
             Some("inquiry.preview" | "inquiry.send")
         ) {
             inquiries::handle(&tx, req, self.capacity)?
+        } else if req["action"] == "personal.perform" {
+            personal::perform(&tx, req, self.capacity)?
         } else {
             Self::secretary_tx(&tx, req)?
         };
@@ -786,9 +800,6 @@ impl Store {
         }
         if action.starts_with("briefing.") {
             return briefing::request(tx, req);
-        }
-        if action == "personal.perform" {
-            return personal::perform(tx, req);
         }
         if action.starts_with("personal.") {
             return personal::handle(tx, req).map(ControlOutcome::plain);

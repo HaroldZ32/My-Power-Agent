@@ -461,6 +461,10 @@ impl App {
                     "deferred" => tr("Deferred · Ctrl+O to return", "已暂缓 · Ctrl+O 找回"),
                     "denied" => tr("Declined · no action", "已拒绝 · 未执行"),
                     "done" => tr("Completed · receipt saved", "已办妥 · 回执已保存"),
+                    "obsolete" => tr(
+                        "Project changed · nothing sent · verify again",
+                        "项目已变化 · 未投递，请重新核实",
+                    ),
                     "replaced" => tr("Review changed details", "前提已变 · 请核对新版"),
                     "executing" => tr("Paused · Ctrl+O for steps", "办理暂停 · Ctrl+O 查看步骤"),
                     "cancelled" => tr("Cancelled", "已取消"),

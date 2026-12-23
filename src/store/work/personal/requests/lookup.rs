@@ -225,6 +225,15 @@ impl Call<'_> {
                 result[k] = v.clone()
             }
         }
+        if matches!(topic, "attention" | "progress") && self.secretary() {
+            for line in result["lines"].as_array_mut().into_iter().flatten() {
+                if line["kind"] == "order" && line["phase"] == "failed" {
+                    let o = &board.orders[board.index(field(line, "order_id")?)?];
+                    line["failure_receipt"] =
+                        failure(self.db, project, field(resource, "instance")?, o)?;
+                }
+            }
+        }
         if result["people"].is_array() {
             paginate(&mut result, "people", &self.args["cursor"])?;
         } else if !self.args["cursor"].is_null() {
@@ -232,6 +241,45 @@ impl Call<'_> {
         }
         Ok(result)
     }
+}
+
+// Only a matching final daemon receipt for the latest attempt can explain
+// a failure. Never project arbitrary diagnostic text, notes, or older runs.
+fn failure(db: &Connection, project: &str, uid: &str, o: &Order) -> Result<Value> {
+    if o.state != "FAILED" || !o.owner_verified {
+        return Ok(Value::Null);
+    }
+    let row=db.query_row(
+       "SELECT w.id,w.ended_ms,w.owner,w.result->>'error',l.response->>'state',l.response->>'id',
+        e.claim->>'instance',e.claim->>'owner_identity'
+        FROM work_runs w LEFT JOIN work_log l ON l.project=w.project AND l.actor=w.owner
+           AND l.request_id='internal:finish-'||w.id
+        LEFT JOIN run_environments e ON e.run=w.id WHERE w.project=? AND w.order_id=?
+        ORDER BY w.rowid DESC LIMIT 1",params![project,o.id],|r|
+            Ok(json!({"id":r.get::<_,String>(0)?,"ended_ms":r.get::<_,Option<i64>>(1)?,
+                "owner":r.get::<_,String>(2)?,"code":r.get::<_,Option<String>>(3)?,
+                "state":r.get::<_,Option<String>>(4)?,"order":r.get::<_,Option<String>>(5)?,
+                "instance":r.get::<_,Option<String>>(6)?,"identity":r.get::<_,Option<String>>(7)?}))).optional()?;
+    let Some(row) = row else {
+        return Ok(Value::Null);
+    };
+    if row["owner"] != o.owner
+        || row["instance"] != uid
+        || row["order"] != o.id
+        || row["state"] != "FAILED"
+        || row["ended_ms"].is_null()
+        || row["code"] != o.note
+        || row["identity"] != address::person(db, &o.owner)?.address.identity
+    {
+        return Ok(Value::Null);
+    }
+    let reason = secretary::failure_category(&o.note);
+    if reason == "run_failed" {
+        return Ok(Value::Null);
+    }
+    Ok(
+        json!({"source":"work_run_receipt","run":row["id"],"ended_ms":row["ended_ms"],"cause":reason}),
+    )
 }
 
 fn paginate(result: &mut Value, key: &str, cursor: &Value) -> Result<()> {
