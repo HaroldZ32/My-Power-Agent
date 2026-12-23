@@ -704,6 +704,7 @@ pub async fn serve(directory: &Path) -> MainResult<()> {
                         "meetings",
                         "briefing",
                         "coordination",
+                        "deliveries",
                     ]);
                     if std::env::var("MPA_CHAT_PLANS").as_deref() != Ok("off") {
                         available.push(tool("chat_staffing",
@@ -734,12 +735,15 @@ pub async fn serve(directory: &Path) -> MainResult<()> {
                         available.push(tool("chat_coordination",
                             "Propose a human decision about a current conflict for a shared worker. Match by worker name and/or project if ambiguous. wait keeps the current queue, move advances one verified ready order for another owner within the specified project with no priority or authorization change, staff adds one available or new member to an explicitly selected project after a complete staffing review. For staff, use profile to select an account the human chose. For other staffing constraints use chat_staffing. A manager is optional. No decision is applied until approved.",
                             &["action"],json!({"action":{"type":"string","enum":["wait","move","staff"]},"person":{"type":"string"},"project":{"type":"string"},"profile":{"type":"string"}}),false));
+                        available.push(tool("chat_delivery",
+                            "Propose delivery of a verified, accepted version. publish proposes an archive or directory (output = 1-based user path) or a git/github branch from an approved mapping. Git destinations first require user approval for registration and inspection, then publication. prepare registers only. revise replaces a specified delivery. cancel only unissued work. reconcile checks a missing receipt without publishing. Never merge or deploy. Select existing orders by delivery. No credentials, paths, remote URLs, commits or approval flags.",
+                            &["action"],json!({"action":{"type":"string","enum":["prepare","publish","cancel","revise","reconcile"]},"project":{"type":"string"},"method":{"type":"string","enum":["archive","directory","git","github"]},"goal":{"type":"string"},"delivery":{"type":"string"},"output":{"type":"integer","minimum":1,"maximum":32},"source":{"type":"integer","minimum":1,"maximum":8},"base":{"type":"string"},"branch":{"type":"string"},"pull_request":{"type":"boolean"},"title":{"type":"string"}}),false));
                         available.push(tool("chat_follow","Check a plan receipt in this conversation, or bring its original decision back for the human to withdraw or continue. Omit request for latest. Cannot approve anything.",
                             &["action"],json!({"action":{"type":"string","enum":["status","withdraw","continue"]},"request":{"type":"string"}}),false));
                     }
                 }
                 available.push(tool("chat_lookup",
-                    "Verify current facts. Supply a project name from the user or omit it to recheck the last verified project. Organization views (projects, people, models, coordination) take no project. Use coordination for competing demands on shared workers. For work blockers and fault diagnosis use attention, including prior failure receipts. A verified failure_receipt with a cause is authoritative for that attempt. A missing reason is unknown. Use meetings to see current project questions and options and briefing for project updates during the latest absence. Project candidates lists eligible people outside that project, ordered by availability. Follow returned cursors. The platform asks for any missing permission before reading data. A waiting request pauses this conversation.",
+                    "Verify current facts. Supply a project name from the user or omit it to recheck the last verified project. Organization views (projects, people, models, coordination) take no project. Use coordination for competing demands on shared workers. For work blockers and fault diagnosis use attention, including prior failure receipts. A verified failure_receipt with a cause is authoritative for that attempt. A missing reason is unknown. Use meetings to see current project questions and options, briefing for updates during the latest absence, and deliveries to verify the state and revision of existing orders. Project candidates lists eligible people outside that project, ordered by availability. Follow returned cursors. The platform asks for any missing permission before reading data. A waiting request pauses this conversation.",
                     &["view"],json!({"view":{"type":"string","enum":views},"project":{"type":"string","maxLength":256},
                     "cursor":{"type":"object","additionalProperties":false,"properties":{"revision":{"type":"string"},"offset":{"type":"integer"},"after":{"type":"string"}},"required":["revision"]}}),true));
                 available.push(tool("chat_question",

@@ -119,19 +119,31 @@ impl ControlPlaneHandle {
     }
 
     async fn perform_plan(&self, id: &Value) -> Result<Value, ControlError> {
-        let _guard = self.lifecycle_lock.lock().await;
         let mut confirmed = BTreeSet::new();
         let mut inspection = Value::Null;
         let mut imported = Value::Null;
         // Two passes per new contact (issue, verify) plus one transaction
         // to join the complete team. No network calls under the lock.
+        let mut dispatched = false;
         for _ in 0..=16 {
+            let guard = self.lifecycle_lock.lock().await;
             let mut request = json!({"action":"personal.perform","id":id,"platform":self.plan_platform().await,
                 "confirmed":confirmed,"resume":enabled("MPA_CHAT_RESUME") && enabled("MPA_PERSONAL_CHAT") && !is_host_mode_off_env()});
             request["platform"]["inspection"] = inspection.take();
             request["imported"] = imported.take();
+            request["dispatched"] = json!(dispatched);
             let result = self.secretary_store(request.clone()).await?;
-            if result["promote"].is_object() {
+            if result["delivery_job"].is_object() {
+                drop(guard);
+                let job = &result["delivery_job"];
+                let project = job["project"]
+                    .as_str()
+                    .ok_or_else(|| invalid("invalid_project"))?;
+                // The durable order, including an uncertain outcome, is
+                // authoritative even when the network response is lost.
+                let _ = self.delivery_request(project, &job["request"]).await;
+                dispatched = true;
+            } else if result["promote"].is_object() {
                 let proposal = &result["promote"];
                 self.update_version(
                     proposal["project"]
@@ -141,6 +153,9 @@ impl ControlPlaneHandle {
                 )
                 .await?;
             } else if result["local_inspection"].is_object() {
+                if result["local_inspection"]["operation"] == "delivery_review" {
+                    drop(guard);
+                }
                 inspection = self.local_inspection(&result["local_inspection"]).await?;
             } else if result["import_approval"].is_object() {
                 let draft = self
@@ -266,6 +281,9 @@ impl ControlPlaneHandle {
             Some("intake") => {
                 Ok(json!({"request":request,"source":self.intake_source(request).await?}))
             }
+            Some("delivery_mapping" | "delivery_local" | "delivery_review") => {
+                self.chat_delivery_inspection(request).await
+            }
             _ => Err(invalid("unknown_local_inspection")),
         }
     }
@@ -279,7 +297,11 @@ impl ControlPlaneHandle {
     ) -> Result<Value, ControlError> {
         let mut answer = self.secretary_store(request.clone()).await?;
         if let Some(local) = answer.get("local_inspection") {
-            let _guard = self.lifecycle_lock.lock().await;
+            let _guard = if local["operation"] == "delivery_review" {
+                None
+            } else {
+                Some(self.lifecycle_lock.lock().await)
+            };
             request["platform"]["inspection"] = self
                 .local_inspection(local)
                 .await

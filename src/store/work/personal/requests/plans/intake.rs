@@ -2,10 +2,10 @@
 //! cannot pick filesystem paths. The control plane owns all filesystem work.
 use super::*;
 
-fn sources(call: &Call<'_>) -> Result<Vec<String>> {
+pub(super) fn sources(call: &Call<'_>) -> Result<Vec<String>> {
     if let Some(id) = call.turn["decision_id"].as_str() {
         let prior = get(call.db, id)?;
-        if prior["turn"] == call.key() && prior["tool"] == "chat_import" {
+        if prior["turn"] == call.key() && prior["tool"] == call.tool {
             if let Some(text) = prior["decision"]["text"].as_str() {
                 let (_, paths) = local_sources(text)?;
                 if !paths.is_empty() {

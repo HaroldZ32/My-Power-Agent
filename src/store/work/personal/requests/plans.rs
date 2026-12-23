@@ -4,6 +4,7 @@ use super::*;
 mod assignment;
 mod coordination;
 mod goal;
+mod handover;
 pub(in crate::store::work) mod inquiry;
 mod intake;
 mod meeting;
@@ -90,6 +91,7 @@ fn preview(call: &Call<'_>, env: &Value, previous: &Value) -> Result<Preview> {
         "chat_inquiry" => inquiry::preview(call, env),
         "chat_meeting" => meeting::preview(call, env),
         "chat_coordination" => coordination::preview(call, env, previous),
+        "chat_delivery" => handover::preview(call, env, previous),
         "chat_staffing" => staffing::preview(call, env, previous),
         _ => invalid("unsupported_plan"),
     }
@@ -199,6 +201,9 @@ pub(in crate::store::work::personal) fn cancel_pending(
     let r = get(tx, id)?;
     if r["state"] != "executing" || r["revision"] != req["revision"] {
         return Ok(None);
+    }
+    if let Some(out) = handover::resume(tx, &r, req, true)? {
+        return Ok(Some(out.value));
     }
     if let Some(mut done) = goal::promoted(tx, &r)? {
         complete(tx, &r, &mut done, false)?;
@@ -329,6 +334,11 @@ pub(in crate::store::work) fn perform(
         }
         return conflict("inactive_plan");
     }
+    if !issuing {
+        if let Some(out) = handover::resume(tx, &r, req, false)? {
+            return Ok(out);
+        }
+    }
     if r["expires_ms"].as_i64().unwrap_or(0) <= now_ms() {
         return conflict("plan_expired");
     }
@@ -368,6 +378,14 @@ pub(in crate::store::work) fn perform(
         Preview::Inspect(request) => {
             return Ok(ControlOutcome::plain(json!({"local_inspection":request})))
         }
+        Preview::Unavailable(reason) if call.tool == "chat_delivery" && !issuing => {
+            let mut out = ControlOutcome::plain(
+                json!({"kind":"delivery","status":"NOT_ISSUED","reason":reason}),
+            );
+            register(tx, id, "delivery", &out.value)?;
+            complete(tx, &r, &mut out, req["resume"] == true)?;
+            return Ok(out);
+        }
         _ => return conflict("plan_conditions_changed"),
     };
     if effect != r["effect"] {
@@ -399,13 +417,16 @@ pub(in crate::store::work) fn perform(
         "chat_inquiry" => inquiry::apply(tx, &r, req, capacity)?,
         "chat_meeting" => meeting::apply(tx, &r, req)?,
         "chat_coordination" => coordination::apply(tx, &r, req)?,
+        "chat_delivery" => handover::apply(tx, &r, req)?,
         "chat_staffing" => staffing::apply(tx, &r, req)?,
         _ => return invalid("unsupported_plan"),
     };
     if issuing {
         return Ok(result);
     }
-    if result.value["promote"].is_object()
+    if result.value["delivery_job"].is_object()
+        || result.value["local_inspection"].is_object()
+        || result.value["promote"].is_object()
         || result.value["issue"].is_object()
         || result.value["confirm"].is_string()
         || result.value["import_approval"].is_object()

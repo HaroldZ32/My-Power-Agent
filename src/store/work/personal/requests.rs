@@ -325,7 +325,9 @@ impl Call<'_> {
             "chat_question" => self.question(),
             "chat_lookup" => self.lookup(None),
             "chat_assignment" | "chat_import" | "chat_goal" | "chat_inquiry" | "chat_meeting"
-            | "chat_coordination" | "chat_staffing" => plans::propose(self, platform),
+            | "chat_coordination" | "chat_delivery" | "chat_staffing" => {
+                plans::propose(self, platform)
+            }
             "chat_follow" => plans::follow(self),
             _ => invalid("tool_not_available"),
         }
@@ -500,7 +502,9 @@ pub(super) fn decide(db: &Connection, req: &Value) -> Result<Value> {
                 }
                 ("question", "answer") => {
                     let mut reply = answer(&request, req)?;
-                    if request["tool"] == "chat_import" && request["allow_text"] == false {
+                    if (request["tool"] == "chat_import" || request["local_choices"] == true)
+                        && request["allow_text"] == false
+                    {
                         // Source choices are local file paths, not model data.
                         reply["choices"] = req["choices"].clone();
                         reply["source_index"] = req["choices"][0].clone();

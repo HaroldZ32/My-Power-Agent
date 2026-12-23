@@ -1,0 +1,186 @@
+use super::*;
+
+fn outcome(o: &Value, action: &Value) -> Value {
+    json!({"kind":"delivery","project":o["project"],"delivery":o["id"],"action":action,
+        "revision":o["source"]["revision"],"method":o["method"],"status":o["state"],"step":o["step"],
+        "pushed":o["pushed"].is_object() || (o["method"]=="github" && o["state"]=="SUCCEEDED"),"pr_opened":o["receipt"]["pull_request"].is_object()})
+}
+
+fn recorded(db: &Connection, r: &Value, o: &Value, mut result: Value) -> Result<Value> {
+    let mut item = outcome(o, &r["effect"]["action"]);
+    item["instance"] = o["uid"].clone();
+    item["destination"] = o["destination"].clone();
+    item["operation_id"] = o["operation_id"].clone();
+    item["serial"] = o["serial"].clone();
+    item["reason"] = result.get("reason").unwrap_or(&o["reason"]).clone();
+    item["pull_request"] = o["receipt"]["pull_request"].clone();
+    item["commit"] = o["receipt"]["commit"].clone();
+    register(db, field(r, "id")?, "delivery", &item)?;
+    result["status"] = o["state"].clone();
+    Ok(result)
+}
+
+fn next(target: &Value, o: &Value, op: &str) -> Value {
+    if op == "inspect" {
+        json!({"local_inspection":inspection(target,o)})
+    } else {
+        let action = if op == "reconcile" {
+            "delivery.reconcile"
+        } else {
+            "delivery.execute"
+        };
+        json!({"delivery_job":{"project":target["project"],"request":reference(o,action)}})
+    }
+}
+
+pub(in super::super) fn apply(
+    tx: &Transaction<'_>,
+    r: &Value,
+    req: &Value,
+) -> Result<ControlOutcome> {
+    if req["phase"] == "issue" {
+        return conflict("unexpected_issuance");
+    }
+    let e = &r["effect"];
+    let id = field(r, "id")?;
+    let op = field(e, "action")?;
+    let target = &e["target"];
+    let project = field(target, "project")?;
+    let mut input = e["input"].clone();
+    let mut out = if input.is_object() && op != "reconcile" {
+        input["version"] = target["version"].clone();
+        input["request_id"] = json!(format!("chat-{id}-register"));
+        Store::work_tx(tx, project, "0", &input, None)?
+    } else {
+        ControlOutcome::plain(delivery::read(
+            tx,
+            field(target, "instance")?,
+            &json!({"action":"delivery.get","id":e["order"]["id"]}),
+        )?)
+    };
+    if matches!(op, "prepare" | "cancel" | "revise") {
+        out.value = recorded(tx, r, &out.value, outcome(&out.value, &e["action"]))?;
+        return Ok(out);
+    }
+    if op == "publish" {
+        out = delivery::authorize_review(
+            tx,
+            &out.value,
+            &e["review"],
+            &format!("chat-{id}-authorize"),
+        )?;
+        out.value = out.value["authorized"].take();
+    }
+    let o = &out.value;
+    register(
+        tx,
+        id,
+        "publication",
+        &json!({"kind":"delivery_pending","project":project,"instance":o["uid"],
+        "delivery":field(o,"id")?,"serial":o["serial"],"operation_id":o["operation_id"],"authorization":o["authorization"]["id"],
+        "action":op,"status":o["state"]}),
+    )?;
+    publish(tx, r, json!({"state":"executing"}))?;
+    out.value = next(target, o, op);
+    Ok(out)
+}
+
+// A disconnected client may find an authorized order still queued, a
+// confirmed receipt or an unresolved issue. Only a queued, identical grant
+// may be claimed. Reconciliation is always observational.
+pub(in super::super) fn resume(
+    tx: &Transaction<'_>,
+    r: &Value,
+    req: &Value,
+    cancel: bool,
+) -> Result<Option<ControlOutcome>> {
+    if r["tool"] != "chat_delivery" {
+        return Ok(None);
+    }
+    let id = field(r, "id")?;
+    let Some(saved) = step(tx, id, "publication")? else {
+        return Ok(None);
+    };
+    let target = &r["effect"]["target"];
+    let project = field(&saved, "project")?;
+    let uid = field(&saved, "instance")?;
+    lookup::project_ref(tx, project, uid)?;
+    let o = delivery::read(
+        tx,
+        uid,
+        &json!({"action":"delivery.get","id":saved["delivery"]}),
+    )?;
+    if o["operation_id"] != saved["operation_id"] {
+        return conflict("delivery_changed");
+    }
+    let op = field(&saved, "action")?;
+    let mut result = outcome(&o, &saved["action"]);
+    let active = !cancel && r["expires_ms"].as_i64().unwrap_or(0) > now_ms();
+    let turn = receipt(tx, field(r, "turn")?)?;
+    if active {
+        current(tx, &turn)?;
+        if turn["session"] != r["session"] || turn["waiting"] != id || turn["status"] != "waiting" {
+            return conflict("stale_review");
+        }
+    }
+    if active && op == "inspect" && saved["serial"] == o["serial"] {
+        let inspected = &req["platform"]["inspection"];
+        let request = inspection(target, &o);
+        if !inspected.is_object() {
+            return Ok(Some(ControlOutcome::plain(
+                json!({"local_inspection":request}),
+            )));
+        }
+        if inspected["request"] != request {
+            return conflict("delivery_changed");
+        }
+        let review = &inspected["result"]["review"];
+        if review.is_object()
+            && review["id"] == o["id"]
+            && review["serial"] == o["serial"]
+            && review["operation_id"] == o["operation_id"]
+        {
+            let mut current = target.clone();
+            current["version"] = review["version"].clone();
+            let p = Store::query_project(tx, project)?
+                .ok_or_else(|| Error::NotFound("project_not_found".into()))?;
+            current["automatic"] = json!(Board::load(tx, &p)?.automatic);
+            let args = json!({"action":"publish","project":project,"delivery":o["id"]});
+            let fresh = Call {
+                db: tx,
+                turn: &turn,
+                args: &args,
+                tool: "chat_delivery",
+                id: mint_random_hex(16)?,
+            };
+            let decision = present(
+                &fresh,
+                json!({"kind":"delivery","action":"publish","target":current,
+                    "order":details(&o),"review":review}),
+                &Value::Null,
+            )?;
+            let record = recorded(tx, r, &o, result)?;
+            let reply = publish(
+                tx,
+                r,
+                json!({"state":"done","result":record,"next_review":decision["request"]}),
+            )?;
+            return Ok(Some(ControlOutcome::plain(reply)));
+        }
+        result["reason"] = inspected["result"]["unavailable"].clone();
+    } else if active
+        && req["dispatched"] != true
+        && ((op == "publish"
+            && o["state"] == "QUEUED"
+            && o["authorization"]["id"] == saved["authorization"]
+            && saved["serial"] == o["serial"])
+            || (op == "reconcile"
+                && matches!(o["state"].as_str(), Some("ISSUED" | "UNCERTAIN"))
+                && saved["serial"] == o["serial"]))
+    {
+        return Ok(Some(ControlOutcome::plain(next(target, &o, op))));
+    }
+    let mut out = ControlOutcome::plain(recorded(tx, r, &o, result)?);
+    complete(tx, r, &mut out, active && req["resume"] == true)?;
+    Ok(Some(out))
+}

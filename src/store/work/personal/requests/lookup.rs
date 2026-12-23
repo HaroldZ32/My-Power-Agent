@@ -79,7 +79,7 @@ impl Call<'_> {
         let global = matches!(topic, "people" | "models" | "projects" | "coordination");
         if matches!(
             topic,
-            "candidates" | "briefing" | "meetings" | "coordination"
+            "candidates" | "briefing" | "meetings" | "coordination" | "deliveries"
         ) && !self.secretary()
         {
             return invalid("outside_appointment");
@@ -96,6 +96,7 @@ impl Call<'_> {
                     | "progress"
                     | "attention"
                     | "meetings"
+                    | "deliveries"
                     | "briefing"
                     | "decisions"
                     | "groups"
@@ -210,6 +211,23 @@ impl Call<'_> {
         let p = Store::query_project(self.db, project)?
             .ok_or_else(|| Error::NotFound("project_not_found".into()))?;
         let board = Board::load(self.db, &p)?;
+        if topic == "deliveries" {
+            let mut s = self
+                .db
+                .prepare("SELECT body FROM delivery_orders WHERE uid=? ORDER BY rowid DESC")?;
+            let rows = s.query_map([field(resource, "instance")?], |row| {
+                stored_json(row.get(0)?)
+            })?;
+            let mut items = Vec::new();
+            for order in rows {
+                let o = order?;
+                items.push(json!({"delivery":o["id"],"method":o["method"],"status":o["state"],
+                    "revision":o["source"]["revision"],"step":o["step"],"serial":o["serial"],"updated_ms":o["updated_ms"]}));
+            }
+            let mut result = json!({"items":items,"version":board.version});
+            paginate(&mut result, "items", &self.args["cursor"])?;
+            return Ok(result);
+        }
         if topic == "meetings" {
             let mut items =
                 meetings::chat::active_questions(self.db, field(resource, "instance")?)?;
