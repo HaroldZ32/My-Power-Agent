@@ -1,6 +1,7 @@
 //! External adapters have no ambient authority. Only the control plane can
 //! send an issue fence with a staged artifact to the mailbox ledger.
 mod archive;
+mod chat;
 mod git;
 mod local;
 pub(crate) use git::GitLocks;

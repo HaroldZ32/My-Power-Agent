@@ -96,7 +96,7 @@ def chat(lab, combined):
                   engine.checked, "individually capped runs, other goal untouched")
 
 
-def integrated(lab):
+def integrated(lab, after_accept=None):
     with ExitStack() as stack:
         engine = lab.account(stack, "engineering", LEAD, "pi")
         api = setup(lab, stack, proposed)
@@ -135,6 +135,8 @@ def integrated(lab):
             assert lab.work(PROJECT, action="version.get", revision=2)["approved_revision"] == 2
             assert (lab.home / ("input-" + PROJECT) / "login.py").read_text() == "# stub"
             print("V9 integrated snapshot · five runs, independent verification, revision 2 once", api.posts, "Pi posts")
+            if after_accept:
+                after_accept(lab, api, tty)
 
 
 if __name__ == "__main__":

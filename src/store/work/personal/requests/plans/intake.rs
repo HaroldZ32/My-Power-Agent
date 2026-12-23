@@ -2,7 +2,7 @@
 //! cannot pick filesystem paths. The control plane owns all filesystem work.
 use super::*;
 
-fn sources(call: &Call<'_>) -> Result<Vec<String>> {
+pub(super) fn sources(call: &Call<'_>) -> Result<Vec<String>> {
     // The newest decision can be a rename, a choice, or a fresh review
     // after source drift. Look back through this turn's own request IDs
     // (at most eight) for the last user edit that supplied local paths.

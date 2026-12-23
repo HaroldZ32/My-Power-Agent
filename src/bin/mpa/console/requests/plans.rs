@@ -2,6 +2,7 @@
 //! an operation from labels, user edits or the provider's response.
 use super::*;
 mod assignment;
+mod delivery;
 mod goal;
 mod inquiry;
 mod meeting;
@@ -154,6 +155,7 @@ fn effects(e: &Value, lines: &mut Vec<String>) {
         "inquiry" => inquiry::review(e, lines),
         "meeting" => meeting::review(e, lines),
         "coordination" => lines.extend(coordination::impact(&e["review"], text(&e["action"]))),
+        "delivery" => delivery::review(e, lines),
         "goal" => goal::review(e, lines),
         "assignment" => assignment::review(e, lines),
         "intake" => {
@@ -224,6 +226,7 @@ pub(in crate::console) fn receipt(b: &Value) -> String {
     )];
     for item in items(&b["completed"]) {
         match text(&item["kind"]) {
+            "delivery" | "delivery_pending" => lines.push(delivery::receipt(item)),
             "goal" => lines.push(goal::receipt(item)),
             "inquiry" => lines.push(inquiry::receipt(item)),
             "meeting" => lines.push(meeting::receipt(item)),

@@ -460,6 +460,14 @@ impl App {
                 self.notice = match text(&reply["state"]) {
                     "deferred" => tr("Deferred · Ctrl+O to return", "已暂缓 · Ctrl+O 找回"),
                     "denied" => tr("Declined · no action", "已拒绝 · 未执行"),
+                    "done" if reply["next_review"].is_string() => tr(
+                        "Target verified · review publication",
+                        "已核实目标 · 请核对发布",
+                    ),
+                    "done" if reply["result"]["kind"] == "delivery" => tr(
+                        "Delivery receipt saved · check status",
+                        "交付回执已保存 · 请核对状态",
+                    ),
                     "done" => tr("Completed · receipt saved", "已办妥 · 回执已保存"),
                     "obsolete" => tr(
                         "Project changed · nothing sent · verify again",
