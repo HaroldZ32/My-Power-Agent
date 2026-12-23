@@ -846,7 +846,20 @@ impl App {
         hints.extend(key_hint("Q", tr("Quit", "退出")));
         if matches!(self.tab, Tab::Work | Tab::People) {
             let keys = if self.tab == Tab::Work {
-                self.work_hints(area.width < 44)
+                let mut keys = self.work_hints(area.width < 44);
+                if self.work.search.is_none()
+                    && self.work.snapshot["historical"] != true
+                    && self.work.snapshot["view"].is_string()
+                {
+                    let action = tr("C Schedule", "C 协调");
+                    let extended = format!("{keys}  {action}");
+                    if Line::from(extended.as_str()).width() <= usize::from(footer.width) {
+                        keys = extended;
+                        self.pointer
+                            .button(footer, &keys, action, pointer::Target::Conflicts);
+                    }
+                }
+                keys
             } else {
                 self.people_hints(footer.width)
             };
@@ -919,6 +932,7 @@ impl App {
             Dialog::Targets(_) => tr("Set destinations", "补充交付目标"),
             Dialog::Pick(..) => tr("Choose action", "选择操作"),
             Dialog::Briefing(_) => Op::Briefing.label(),
+            Dialog::Coordination(_) => Op::Coordination.label(),
             Dialog::Notice(_) => tr("Notice", "提示"),
         };
         self.pointer.frame();
@@ -1147,7 +1161,7 @@ impl App {
                     tr("Y Confirm   N / Esc Cancel", "Y 确认   N / Esc 取消")
                 }
             }
-            Dialog::Briefing(body) => {
+            Dialog::Briefing(body) | Dialog::Coordination(body) => {
                 message(f, body.clone());
                 tr(
                     "Enter Actions  ↑↓ Read  Esc Later",
@@ -1170,7 +1184,9 @@ impl App {
                     tr("Enter Next ↑ Back Esc", "Enter 继续 ↑ 返回 Esc")
                 }
                 Dialog::Write(..) => tr("Enter Next  Esc Cancel", "Enter 下一步 Esc 取消"),
-                Dialog::Briefing(..) => tr("Enter Act ↑↓ Esc Later", "Enter 办理 ↑↓ Esc 稍后"),
+                Dialog::Briefing(..) | Dialog::Coordination(..) => {
+                    tr("Enter Act ↑↓ Esc Later", "Enter 办理 ↑↓ Esc 稍后")
+                }
                 Dialog::Notice(..) => tr("↑↓ Read  Esc Close", "↑↓ 阅读 Esc 关闭"),
             }
         } else {

@@ -30,6 +30,10 @@ pub(super) struct Panel {
 
 pub(super) fn topic(s: &str) -> &str {
     match s {
+        "coordination" => tr(
+            "Competing projects, names, priorities and order states",
+            "跨项目争用人、项目、优先级与工单状态",
+        ),
         "candidates" => tr("Available people and current load", "可调入人选和当前负载"),
         "team_names" => tr("Names and roles", "成员姓名和职位"),
         "team_leader" => tr("Leader name and role", "负责人姓名和职位"),
@@ -376,7 +380,10 @@ impl Panel {
                 r["model"]["model"]
                     .as_str()
                     .unwrap_or(tr("default", "默认")),
-                if r["max_items"] == 3 {
+                if r["resource"]["view"] == "coordination" {
+                    tr("This read only · up to 24 orders across projects. No writes, contact or runs.",
+                   "仅本次 · 跨项目读取最多 24 项，不写入、不联系成员、不开工。")
+                } else if r["max_items"] == 3 {
                     tr("For this question only. Up to 3 meetings per read. No writes or runs. /revoke ends session access.",
                 "供回答当前问题，每次最多 3 场。无写入或工程运行。/revoke 撤销会话许可。")
                 } else {

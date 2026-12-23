@@ -410,3 +410,45 @@ fn stale_delegation_assignment_model_budget_and_expiry_fall_back_to_the_user() {
         }
     }
 }
+
+#[test]
+fn local_owner_can_move_one_current_candidate_without_a_manager_or_remote_delegate() {
+    let f = Fixture::new();
+    let mut s = conflict_fixture(&f);
+    let local = json!({"action":"coordination.owner"});
+    let snapshot = internal(&mut s, direct(local.clone()));
+    let row = &snapshot["conflicts"][0];
+    assert_eq!(row["manager_in_scope"], false);
+    assert_eq!(view(&mut s)["conflicts"], json!([]));
+    let raw = json!({"action":"coordination.preview","problem":row["problem"]});
+    let pre = internal(&mut s, direct(raw.clone()));
+    assert_eq!(pre["runnable"], true, "{pre}");
+    let mut op = json!({"action":"coordination.move","problem":row["problem"],"review_id":"stale","request_id":"one-move"});
+    let before = board(&mut s);
+    let other = user(&mut s, "a", json!({"action":"list"}));
+    assert!(s
+        .execute_control(ControlCommand::Work(direct(op.clone())))
+        .is_err());
+    let unavailable = internal(&mut s, model(&raw, json!({"installed":[]})));
+    assert_eq!(unavailable["runnable"], false);
+    op["review_id"] = pre["review_id"].clone();
+    for request in [local, raw, op.clone()] {
+        assert!(s
+            .execute_control(ControlCommand::Work(W::Director {
+                request,
+                device: Some("paired".into()),
+                generated: None
+            }))
+            .is_err());
+    }
+    assert_eq!(board(&mut s), before);
+    let receipt = internal(&mut s, direct(op.clone()));
+    assert_eq!(receipt["actor"], "0");
+    assert_eq!(receipt["candidate"]["order"], before["orders"][2]["id"]);
+    let after = board(&mut s);
+    assert_eq!(after["orders"][1]["id"], before["orders"][2]["id"]);
+    assert_eq!(after["priority"], before["priority"]);
+    assert_eq!(user(&mut s, "a", json!({"action":"list"})), other);
+    assert!(s.execute_control(ControlCommand::Work(direct(op))).is_err());
+    assert_eq!(board(&mut s), after);
+}

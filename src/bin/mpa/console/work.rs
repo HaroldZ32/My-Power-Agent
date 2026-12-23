@@ -117,6 +117,7 @@ impl App {
                 ))
             }
             Char(c) if snap["historical"] == true && !matches!(c, 'n' | 'N') => return None,
+            Char('c' | 'C') if !self.work.view().is_empty() => return self.begin(Op::Coordination),
             Char('/')
                 if matches!(
                     self.work.view(),
@@ -480,8 +481,8 @@ impl Panel {
                 "PgUp/PgDn 查看详情 · Home/End 首尾",
             ),
             tr(
-                "Add someone in Conversation with /staff.",
-                "增员请到秘书对话输入 /staff。",
+                "C Schedule · wait, reorder or add staff. A manager is optional.",
+                "C 协调 · 等待、调序或补员，无总经理也可由你办理。",
             ),
             tr(
                 "B Blockers and failures · D Your decisions",

@@ -76,8 +76,12 @@ impl Call<'_> {
     pub(super) fn lookup(&self, granted: Option<&Value>) -> Result<Value> {
         models::check_fields(self.args, &["view", "project", "cursor"])?;
         let topic = field(self.args, "view")?;
-        let global = matches!(topic, "people" | "models" | "projects");
-        if matches!(topic, "candidates" | "briefing" | "meetings") && !self.secretary() {
+        let global = matches!(topic, "people" | "models" | "projects" | "coordination");
+        if matches!(
+            topic,
+            "candidates" | "briefing" | "meetings" | "coordination"
+        ) && !self.secretary()
+        {
             return invalid("outside_appointment");
         }
         if !global
@@ -140,7 +144,7 @@ impl Call<'_> {
             match self.allowed(&resource)?{
                 Some(true)=>{},
                 Some(false)=>return self.record(&json!({"view":topic}),json!({"state":"denied","reason":"user_denied_scope"})),
-                None=>return self.ask("permission",&resource,json!({"session_allowed":true,"minutes":15,
+                None=>return self.ask("permission",&resource,json!({"session_allowed":topic!="coordination","minutes":15,
                     "purpose":"answer_current_question","operation":"read","max_items":if topic=="meetings" {3} else {24},"runs":0}))
             }
         }
@@ -155,6 +159,20 @@ impl Call<'_> {
 
     fn directory(&self, topic: &str) -> Result<Value> {
         let items=match topic{
+            "coordination"=> {
+                let snap=director::coordination::owner::snapshot(self.db)?;
+                let mut demand=Vec::new();
+                for c in snap["conflicts"].as_array().into_iter().flatten(){
+                    for r in c["requests"].as_array().into_iter().flatten(){
+                        let alt=&c["options"]["move"]["candidate"];
+                        demand.push(json!({"agent":c["agent"],"name":c["name"],"project":r["project"],"order":r["order"],
+                            "version":r["version"],"priority":r["priority"],"phase":r["phase"],"can_advance":alt["project"]==r["project"] && alt["before"]==r["order"]}));
+                    }
+                }
+                let mut page=json!({"version":sha256_hex(&snap["conflicts"].to_string()),"items":demand,"total":demand.len()});
+                paginate(&mut page,"items",&self.args["cursor"])?;
+                return Ok(page);
+            }
             "projects"=>{
                 let mut names=self.db.prepare("SELECT project,status FROM project_instances JOIN projects ON name=project ORDER BY project")?;
                 let rows=names.query_map([],|r|Ok(json!({"project":r.get::<_,String>(0)?,"status":r.get::<_,String>(1)?})))?;

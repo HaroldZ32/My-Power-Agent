@@ -53,11 +53,8 @@ def check(lab, case):
                 tty.keys("Enter")
                 tty.wait("等待你确认", also=[alternate])
                 tty.keys("Enter")
-                lab.until(lambda: dict(frame=tty.run("capture-pane", "-p")),
-                          lambda v: "跨项目争用" not in v["frame"] and "本机工作台" in v["frame"], timeout=5)
-                tty.paste("确认调序第1项")
-                tty.wait("确认调序第1项")
-                tty.keys("Enter")
+                tty.wait("协调选项", also=["核对经理提案", "撤回", "补员"])
+                tty.keys("Down", "Enter")
                 tty.wait("确认提前一项就绪工单", also=[old[1], alternate, LEAD])
                 task(lab, "a", "An intervening board update", hold=True)
                 tty.keys("y")

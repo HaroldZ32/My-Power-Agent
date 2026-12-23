@@ -325,7 +325,7 @@ impl Call<'_> {
             "chat_question" => self.question(),
             "chat_lookup" => self.lookup(None),
             "chat_assignment" | "chat_import" | "chat_goal" | "chat_inquiry" | "chat_meeting"
-            | "chat_staffing" => plans::propose(self, platform),
+            | "chat_coordination" | "chat_staffing" => plans::propose(self, platform),
             "chat_follow" => plans::follow(self),
             _ => invalid("tool_not_available"),
         }
@@ -657,6 +657,12 @@ pub(super) fn check_continuation(db: &Connection, turn: &Value) -> Result<()> {
         };
         call.can_read(&r["resource"])?;
         secretary::briefing::verify_chat_scope(db, &turn["continuation"])?;
+        if r["resource"]["view"] == "coordination" {
+            let current = director::coordination::owner::snapshot(db)?;
+            if turn["continuation"]["version"] != sha256_hex(&current["conflicts"].to_string()) {
+                return conflict("coordination_changed");
+            }
+        }
         if let Some(name) = r["resource"]["project"].as_str() {
             let project = Store::query_project(db, name)?
                 .ok_or_else(|| Error::NotFound("project_not_found".into()))?;

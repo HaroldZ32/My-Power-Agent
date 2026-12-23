@@ -13,6 +13,7 @@ pub(super) enum Target {
     Tab(Tab),
     Contact,
     Pending,
+    Conflicts,
     Clear,
     History,
     Send,
@@ -208,7 +209,10 @@ impl App {
         if let Some(dialog) = &self.dialog {
             let code = match dialog {
                 Dialog::Pick(..) => line,
-                Dialog::Confirm(..) | Dialog::Briefing(_) | Dialog::Notice(..) => page,
+                Dialog::Confirm(..)
+                | Dialog::Briefing(_)
+                | Dialog::Coordination(_)
+                | Dialog::Notice(..) => page,
                 _ => return None,
             };
             return self.key(KeyEvent::from(code));
@@ -302,6 +306,7 @@ impl App {
                     Dialog::Write(..)
                     | Dialog::Targets(..)
                     | Dialog::Briefing(..)
+                    | Dialog::Coordination(..)
                     | Dialog::Meeting(..)
                     | Dialog::Pick(..),
                     Next,
@@ -322,6 +327,7 @@ impl App {
             Contact => return self.begin(Op::Personal(Operation::Contacts)),
             Clear => return Some((Op::Personal(Operation::Clear), String::new())),
             History => return Some((Op::Personal(Operation::Restore), String::new())),
+            Conflicts if self.tab == super::Tab::Work => return self.begin(Op::Coordination),
             Pending => return self.begin(Op::Personal(Operation::Pending)),
             Send if self.editing() => return self.compose_key(KeyEvent::from(KeyCode::Enter)),
             Edit(top) if self.editing() => {

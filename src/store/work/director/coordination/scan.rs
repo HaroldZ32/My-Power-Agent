@@ -154,16 +154,53 @@ pub(super) fn snapshot(db: &Connection, m: &Value) -> Result<Value> {
             json!({"status":"user","epoch":m["epoch"],"projects":[],"loads":[],"conflicts":[],"issues":[],"next":"user_or_leader"}),
         );
     }
+    collect(db, m, &policy["projects"])
+}
+
+// Called only for an explicit operator read or an owner decision. This list
+// is never used to broaden an appointed manager's scope or contact policy.
+pub(super) fn owner(db: &Connection, m: &Value) -> Result<Value> {
+    let mut projects = json!({});
+    for p in Store::query_all_projects(db)? {
+        if p.status != "aborted" {
+            projects[&p.name] = json!(knowledge::uid(db, &p.name)?);
+        }
+    }
+    let mut page = collect(db, m, &projects)?;
+    let manager =
+        m["agent"].is_string() && m["policy"]["expires_ms"].as_i64().unwrap_or_default() > now_ms();
+    if !manager {
+        page["status"] = json!("user");
+        page["author"] = Value::Null;
+        page["contact"] = json!(false);
+    }
+    for item in page["conflicts"].as_array_mut().into_iter().flatten() {
+        let covered = manager
+            && item["requests"].as_array().into_iter().flatten().all(|r| {
+                r["project"]
+                    .as_str()
+                    .is_some_and(|name| m["policy"]["projects"][name] == r["instance"])
+            });
+        item["manager_in_scope"] = json!(covered);
+        if !covered {
+            item["review"] = Value::Null;
+        }
+    }
+    Ok(page)
+}
+
+fn collect(db: &Connection, m: &Value, projects: &Value) -> Result<Value> {
+    let policy = &m["policy"];
     let mut scan = Scan::default();
     let profiles = secretary::overview_people(db)?;
-    for (project, uid) in policy["projects"].as_object().into_iter().flatten() {
+    for (project, uid) in projects.as_object().into_iter().flatten() {
         let Some(p) = Store::query_project(db, project)? else {
             continue;
         };
         if p.status == "aborted" || knowledge::uid(db, project)? != *uid {
             continue;
         }
-        scan.project(db, &p, field(&policy["projects"], project)?, &profiles)?;
+        scan.project(db, &p, field(projects, project)?, &profiles)?;
     }
     let mut conflicts = vec![];
     for (agent, demands) in &scan.demand {

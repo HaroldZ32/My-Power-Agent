@@ -53,6 +53,7 @@ enum Tab {
 #[derive(Clone, Copy, PartialEq)]
 enum Op {
     Coordination,
+    Conflict(coordination::Pick),
     Coordinate,
     Briefing,
     BriefingPick(briefing::Pick),
@@ -115,8 +116,8 @@ impl Op {
             Self::ScopeMenu => tr("Review write requests", "核对写入申请"),
             Self::Scope(_, true) => tr("Approve write scope", "批准写入范围"),
             Self::Scope(_, false) => tr("Decline write scope", "拒绝写入范围"),
-            Self::Coordination => tr("Cross-project scheduling", "跨项目协调"),
-            Self::Coordinate => tr("Review scheduling", "请总经理核对排期"),
+            Self::Coordination | Self::Conflict(_) => tr("Cross-project scheduling", "跨项目协调"),
+            Self::Coordinate => tr("Review scheduling", "核对排期决定"),
             Self::BriefingApply => tr("Confirm briefing action", "确认简报操作"),
             Self::Briefing | Self::BriefingPick(_) => tr("Briefing", "上线简报"),
             Self::Direct(_) => tr("Private messages", "私信"),
@@ -270,6 +271,7 @@ enum Dialog {
     Confirm(Op, String),
     Notice(String),
     Briefing(String),
+    Coordination(String),
 }
 
 struct Row {
@@ -532,6 +534,7 @@ impl App {
             }
             Op::Help => self.scroll = 0,
             Op::Coordination
+            | Op::Conflict(_)
             | Op::Briefing
             | Op::BriefingPick(_)
             | Op::Direct(_)
@@ -600,6 +603,10 @@ impl App {
         }
         if let Some(mut dialog) = self.dialog.take() {
             match (&mut dialog, key.code) {
+                (Dialog::Coordination(_), Enter) => {
+                    self.conflict_menu();
+                    return None;
+                }
                 (Dialog::Briefing(_), Enter) => {
                     self.briefing_menu();
                     return None;
@@ -610,12 +617,19 @@ impl App {
                     return None;
                 }
                 (
-                    Dialog::Notice(_) | Dialog::Briefing(_) | Dialog::Confirm(..),
+                    Dialog::Notice(_)
+                    | Dialog::Briefing(_)
+                    | Dialog::Coordination(_)
+                    | Dialog::Confirm(..),
                     PageDown | Down,
                 ) => self.popup_scroll = self.popup_scroll.saturating_add(3),
-                (Dialog::Notice(_) | Dialog::Briefing(_) | Dialog::Confirm(..), PageUp | Up) => {
-                    self.popup_scroll = self.popup_scroll.saturating_sub(3)
-                }
+                (
+                    Dialog::Notice(_)
+                    | Dialog::Briefing(_)
+                    | Dialog::Coordination(_)
+                    | Dialog::Confirm(..),
+                    PageUp | Up,
+                ) => self.popup_scroll = self.popup_scroll.saturating_sub(3),
                 (Dialog::Pick(_, i), Up | Left) => *i = i.saturating_sub(1),
                 (Dialog::Pick(ops, i), Down | Right | Tab) => {
                     *i = (*i + 1) % self.choices(ops).len().max(1)
@@ -827,7 +841,7 @@ impl App {
         value: String,
         terminal: &mut ConsoleTerminal,
     ) -> Result<()> {
-        if matches!(op, Op::Coordination | Op::Coordinate) {
+        if matches!(op, Op::Coordination | Op::Coordinate | Op::Conflict(_)) {
             return self
                 .coordination_action(&options()?.connect_client().await?, op, &value)
                 .await;

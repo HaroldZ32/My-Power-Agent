@@ -266,6 +266,7 @@ impl ControlPlaneHandle {
                         | "chat_goal"
                         | "chat_inquiry"
                         | "chat_meeting"
+                        | "chat_coordination"
                         | "chat_staffing"
                         | "chat_follow"
                 )
