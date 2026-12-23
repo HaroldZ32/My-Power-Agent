@@ -21,9 +21,9 @@ impl Services {
         let Some((session, id)) = delivery["session"].as_str().zip(delivery["id"].as_str()) else {
             return false;
         };
-        s.native
-            .as_ref()
-            .is_some_and(|live| live.respond(session, id, &delivery["reply"]))
+        s.native.as_ref().is_some_and(|(sid, live)| {
+            sid == session && live.respond(session, id, &delivery["reply"])
+        })
     }
 }
 
@@ -72,8 +72,16 @@ impl ControlPlaneHandle {
                 request["actor"] = json!(scope.agent);
                 request["harness"] = json!(scope.harness.as_str());
             }
-            if self.secretary_store(request).await.is_ok() {
-                self.event_bus().personal_event(json!({"request_id":turn}));
+            if let Ok(reply) = self.secretary_store(request).await {
+                if let Some(allowed) = reply["reuse"].as_bool() {
+                    binding.owner.respond(
+                        session,
+                        &request_id,
+                        &json!({"decision":if allowed{"once"}else{"deny"},"reuse":true}),
+                    );
+                } else {
+                    self.event_bus().personal_event(json!({"request_id":turn}));
+                }
             } else if pending {
                 binding
                     .owner
@@ -83,6 +91,8 @@ impl ControlPlaneHandle {
     }
 }
 
-pub(super) fn registry(binding: &Option<Binding>) -> Option<Interactions> {
-    binding.as_ref().map(|v| v.owner.clone())
+pub(super) fn registry(binding: &Option<Binding>) -> Option<(String, Interactions)> {
+    binding
+        .as_ref()
+        .map(|v| (v.session.clone(), v.owner.clone()))
 }

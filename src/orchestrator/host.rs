@@ -1,3 +1,4 @@
+pub(crate) mod acp;
 pub mod native;
 use crate::control_plane::{ControlPlaneHandle, ProjectEvent};
 use crate::memory::config::{ensure_private_dir, validate_ai_agent_id};

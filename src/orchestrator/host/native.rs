@@ -32,6 +32,9 @@ pub enum Prompt {
         choices: Vec<String>,
         allow_text: bool,
     },
+    Directory {
+        view: String,
+    },
     Permission {
         description: String,
     },
@@ -60,6 +63,19 @@ impl Prompt {
                     json!({"kind":"question","question":question,"choices":choices,"allow_text":allow_text}),
                 )
             }
+            Self::Directory { view } => {
+                let what = match view.as_str() {
+                    "people" => "人员与空闲情况 · people and workload",
+                    "models" => "可用模型配置 · model profiles",
+                    "projects" => "项目列表 · project directory",
+                    "coordination" => "资源冲突 · resource conflicts",
+                    _ => return None,
+                };
+                let question=format!("chat_lookup · {what}\n为回答当前问题，只读本页，最多 24 项，不启动工单。继续对话可能计费。\nRead this page for the current answer (up to 24 entries). No work runs. Model fees may apply.");
+                Some(
+                    json!({"kind":"permission","question":question,"directory":view,"session_allowed":false}),
+                )
+            }
             Self::Permission { description } if safe(description, 512) => {
                 Some(json!({"kind":"permission","question":description,"session_allowed":false}))
             }
@@ -69,8 +85,8 @@ impl Prompt {
     fn answer(&self, reply: &Value) -> Option<Answer> {
         match (self, reply["decision"].as_str()?) {
             (_, "cancel") => Some(Answer::Cancel),
-            (Self::Permission { .. }, "once") => Some(Answer::AllowOnce),
-            (Self::Permission { .. }, "deny") => Some(Answer::Deny),
+            (Self::Directory { .. } | Self::Permission { .. }, "once") => Some(Answer::AllowOnce),
+            (Self::Directory { .. } | Self::Permission { .. }, "deny") => Some(Answer::Deny),
             (
                 Self::Question {
                     choices,
@@ -101,6 +117,13 @@ struct Live {
     events: broadcast::Sender<HostEvent>,
     seen: HashSet<String>,
     requests: HashMap<String, Pending>,
+    permits: HashMap<String, Permit>,
+}
+
+struct Permit {
+    request: String,
+    call: String,
+    due: Instant,
 }
 
 struct Pending {
@@ -113,7 +136,7 @@ struct Pending {
 
 pub struct Binding {
     pub(crate) owner: Interactions,
-    session: String,
+    pub(crate) session: String,
 }
 
 impl Drop for Binding {
@@ -178,6 +201,7 @@ impl Interactions {
                 events,
                 seen: HashSet::new(),
                 requests: HashMap::new(),
+                permits: HashMap::new(),
             },
         );
         Some(Binding {
@@ -230,6 +254,36 @@ impl Interactions {
         self.0.lock().is_ok_and(|map| !map.is_empty())
     }
 
+    pub(crate) fn finish_call(&self, session: &str, call: &str) {
+        let digest = sha256_hex(&json!([session, call]).to_string());
+        if let Ok(mut map) = self.0.lock() {
+            if let Some(live) = map.get_mut(session) {
+                live.permits.retain(|_, permit| permit.call != digest);
+                live.requests.retain(|id, request| {
+                    if request.call == digest {
+                        let _ = live.events.send(HostEvent::Interaction {
+                            session_id: session.into(),
+                            request_id: id.clone(),
+                            pending: false,
+                        });
+                        false
+                    } else {
+                        true
+                    }
+                })
+            }
+        }
+    }
+
+    // The MCP request arrives on the authenticated service connection.
+    // Consume only the one-shot decision for that host and exact arguments.
+    pub(crate) fn take_lookup(&self, session: &str, args: &Value) -> Option<String> {
+        let view = super::acp::directory(args)?;
+        let mut map = self.0.lock().ok()?;
+        let permit = map.get_mut(session)?.permits.remove(view)?;
+        (permit.due > Instant::now()).then_some(permit.request)
+    }
+
     pub fn active(&self, session: &str) -> bool {
         self.0.lock().is_ok_and(|map| map.contains_key(session))
     }
@@ -261,6 +315,16 @@ impl Interactions {
         let origin = sha256_hex(&json!([session, wire]).to_string());
         if live.seen.contains(&origin) {
             return Start::Duplicate;
+        }
+        if let Prompt::Directory { view } = &prompt {
+            if live.permits.contains_key(view)
+                || live
+                    .requests
+                    .values()
+                    .any(|r| matches!(&r.prompt,Prompt::Directory{view:v} if v==view))
+            {
+                return Start::Refused;
+            }
         }
         if live.seen.len() >= LIMIT {
             return Start::Refused;
@@ -330,9 +394,26 @@ impl Interactions {
         let Some(answer) = item.prompt.answer(reply) else {
             return false;
         };
-        live.requests
-            .remove(id)
-            .is_some_and(|request| request.send.send(answer).is_ok())
+        let Some(request) = live.requests.remove(id) else {
+            return false;
+        };
+        let allow = answer == Answer::AllowOnce && reply["reuse"] != true;
+        if request.send.send(answer).is_err() {
+            return false;
+        }
+        if let Prompt::Directory { view } = request.prompt {
+            if allow {
+                live.permits.insert(
+                    view,
+                    Permit {
+                        request: id.into(),
+                        call: request.call,
+                        due: request.due,
+                    },
+                );
+            }
+        }
+        true
     }
 }
 

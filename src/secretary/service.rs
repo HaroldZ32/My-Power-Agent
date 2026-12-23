@@ -16,7 +16,7 @@ use std::{
 
 #[derive(Clone)]
 struct Scope {
-    native: Option<crate::orchestrator::host::native::Interactions>,
+    native: Option<(String, crate::orchestrator::host::native::Interactions)>,
     agent: String,
     role: ServiceRole,
     harness: HarnessKind,
@@ -290,7 +290,16 @@ impl ControlPlaneHandle {
             } else {
                 Value::Null
             };
-            let result=self.personal_tool_call(token,json!({"action":"personal.tool","request_id":key,"actor":agent,"tool":req["op"],"args":args,"platform":platform})).await;
+            let args = Value::Object(args);
+            let mut call = json!({"action":"personal.tool","request_id":key,"actor":agent,"tool":req["op"],"args":args,"platform":platform});
+            if req["op"] == "chat_lookup" {
+                if let Some((sid, live)) = &scope.native {
+                    if let Some(id) = live.take_lookup(sid, &args) {
+                        call["native_grant"] = json!({"id":id,"session":sid});
+                    }
+                }
+            }
+            let result = self.personal_tool_call(token, call).await;
             if !self.services.live(token) {
                 return Some(denied());
             }
