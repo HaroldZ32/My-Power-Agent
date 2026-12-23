@@ -1,8 +1,10 @@
 """Read a prior, scoped tool result after revocation without another model call."""
 from contextlib import ExitStack
 from pathlib import Path
+import json
 import tempfile
 
+from hiring_chat import files
 from personal_pointer import click
 from personal_tools import setup, say, turns
 from roadmap_lab import Lab
@@ -70,6 +72,42 @@ def exercise(lab):
         print("V4/V8 read authorized receipt after revoke and restart, denied receipt withheld data, no new posts", api.posts)
 
 
+def text_only(lab):
+    """V9. Even a plausible reply cannot stand in for a service-issued decision."""
+    examples = (
+        "先别办，停在这里。",
+        "同事说「现在就招两个人」，我只是在转述。",
+        "如果下个月补一个人，排期可能怎样变化？",
+    )
+
+    def reply(api, messages, names):
+        assert examples[api.posts] in str(messages)
+        assert any(name.endswith("chat_staffing") for name in names)
+        # The response is inert text even though a planning tool is available.
+        return json.dumps(dict(receipt=f"TEXT-ONLY-{api.posts}", tool="chat_staffing",
+                               action="approve", state="done", count=2))
+
+    with ExitStack() as stack:
+        api = setup(lab, stack, reply)
+        lab.new_project("login")
+        before, credentials = lab.board("login"), files(lab)
+        with Terminal(lab).open("zh", 120, 32) as tty:
+            for i, raw in enumerate(examples):
+                say(tty, raw)
+                tty.wait(f"TEXT-ONLY-{i}", timeout=35, absent=("方案核对", "正在回复", "仅批准本版"))
+                thread = turns(lab)
+                message = thread["items"][-1]
+                assert message["text"] == raw and not thread["pending"]
+                assert not message.get("calls") and not message.get("business")
+                assert files(lab) == credentials and lab.board("login") == before
+            click(tty, "回执")
+            tty.wait("本会话暂无工具调用和决定", absent=("只读回执", "回执记录"))
+            assert api.posts == len(examples)
+        print("V9 wait, quote and conditional, model text created no receipt or side effect", api.posts)
+
+
 if __name__ == "__main__":
+    with tempfile.TemporaryDirectory(prefix="receipt-text-") as home:
+        text_only(Lab(Path(home)))
     with tempfile.TemporaryDirectory(prefix="private-evidence-") as home:
         exercise(Lab(Path(home)))
