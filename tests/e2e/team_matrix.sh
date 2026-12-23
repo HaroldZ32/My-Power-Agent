@@ -41,6 +41,7 @@ run_fixture() {
 
 if [[ "$suite" == dialogue || "$suite" == all ]]; then
   run_fixture home_chat
+  run_fixture personal_chat
 fi
 
 if [[ "$suite" == journeys || "$suite" == all ]]; then

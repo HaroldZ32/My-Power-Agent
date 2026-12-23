@@ -105,7 +105,11 @@ impl App {
                 Line::from(if self.direct.open() {
                     tr("Private · review before sending", "私人消息 · 发送前核对")
                 } else if self.personal_home() && draft.action() == Action::Write {
-                    tr("Message the secretary…", "发消息给秘书…")
+                    if self.personal.secretary() {
+                        tr("Message the secretary…", "发消息给秘书…")
+                    } else {
+                        tr("Private message…", "一对一消息…")
+                    }
                 } else if self.nav.focus.is_object() {
                     tr("Try progress or blockers", "试试「进度」或「为什么卡住了」")
                 } else {
@@ -263,9 +267,13 @@ impl App {
                         "Received · queued · Esc to interrupt",
                         "已收到 · 排队中 · Esc 中断",
                     ),
-                    "generating" => tr("Responding · Esc to interrupt", "正在回复 · Esc 中断"),
+                    "generating" => tr(
+                        "Read · Responding · Esc to interrupt",
+                        "已读 · 正在回复 · Esc 中断",
+                    ),
                     "interrupted" => tr("Interrupted", "已中断"),
-                    _ => tr("Secretary", "秘书"),
+                    _ if self.personal.secretary() => tr("Secretary", "秘书"),
+                    _ => tr("Reply", "回复"),
                 };
                 lines.push(Line::from(label).fg(ACCENT).bold());
                 let value = turn["answer"]
@@ -281,6 +289,8 @@ impl App {
             if lines.is_empty() {
                 let welcome = if self.personal.model.is_object() {
                     tr("What would you like to discuss?", "今天想聊什么？")
+                } else if !self.personal.secretary() {
+                    tr("/profile Choose a chat model", "/profile 选择个人对话模型")
                 } else {
                     tr(
                         "Choose a secretary model in Settings",

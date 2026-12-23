@@ -2,10 +2,17 @@
 //! shared timeline are explicit destinations with separate drafts.
 use super::*;
 use agent_channel::admin_client::ProjectEventStream;
-use std::collections::BTreeMap;
+use composer::{Choice, Draft, Search};
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Operation {
+    Contacts,
+    Open,
+    Profiles,
+    Defaults,
+    Review,
+    Bind,
     Workspace,
     Send,
     Update,
@@ -25,6 +32,9 @@ pub(super) struct Thread {
     pub live: String,
     pub scroll: u16,
     pub next: Option<i64>,
+    drafts: BTreeMap<String, Draft>,
+    guided: BTreeSet<String>,
+    binding: Option<Value>,
     hidden: BTreeMap<String, i64>,
     retry: BTreeMap<String, Value>,
 }
@@ -35,8 +45,43 @@ impl Thread {
     }
 
     pub fn caption(&self) -> String {
-        let name = view::visible(text(&self.peer["name"]));
-        format!("{} · {name}", tr("Secretary", "秘书"))
+        Self::label(&self.peer)
+    }
+
+    pub fn secretary(&self) -> bool {
+        matches!(
+            self.peer["address"]["role"].as_str(),
+            None | Some("secretary")
+        )
+    }
+
+    fn label(c: &Value) -> String {
+        let addr = &c["address"];
+        let name = view::visible(text(&c["name"]));
+        let role = match text(&addr["role"]) {
+            "leader" => format!(
+                "{} {}",
+                view::visible(text(&addr["project"])),
+                tr("Leader", "负责人")
+            ),
+            "manager" => tr("Manager", "总经理").to_owned(),
+            "person" => tr("Person", "本人").to_owned(),
+            _ => tr("Secretary", "秘书").to_owned(),
+        };
+        format!("{role} · {name} #{}", text(&addr["id"]))
+    }
+
+    fn switch(&mut self, page: &Value, draft: &mut Draft) {
+        let next = text(&page["peer"]["address"]["identity"]);
+        if next != self.identity() {
+            self.drafts
+                .insert(self.identity().to_owned(), std::mem::take(draft));
+            *draft = self.drafts.remove(next).unwrap_or_default();
+        }
+        self.live.clear();
+        self.scroll = 0;
+        self.binding = None;
+        self.set_page(page, false);
     }
 
     pub fn active(&self) -> Option<&str> {
@@ -131,7 +176,129 @@ impl App {
         }
         let page = client.secretary(req).await?;
         self.personal.set_page(&page, older);
+        if self.personal_home() && self.editing() {
+            self.mark_personal_seen(client).await?;
+        }
         self.composer.disconnected = false;
+        Ok(())
+    }
+
+    async fn mark_personal_seen(&self, client: &AdminClient) -> Result<()> {
+        if let Some(t) = self
+            .personal
+            .visible()
+            .filter(|v| {
+                v["seen_ms"].is_null()
+                    && matches!(v["status"].as_str(), Some("done" | "interrupted"))
+            })
+            .last()
+        {
+            client.secretary(json!({"action":"personal.seen","to":self.personal.peer["address"],"through":t["seq"]})).await?;
+        }
+        Ok(())
+    }
+
+    async fn personal_contacts(&mut self, client: &AdminClient) -> Result<()> {
+        let mut options = Vec::new();
+        let mut query = json!({"action":"personal.contacts"});
+        loop {
+            let page = client.secretary(query.clone()).await?;
+            for c in items(&page["contacts"]) {
+                let mut label = Thread::label(c);
+                if let Some(unread) = c["unread"].as_u64().filter(|n| *n > 0) {
+                    label = format!("● {unread} {label}");
+                }
+                options.push((
+                    label,
+                    Choice::Personal(Operation::Open, c["address"].clone()),
+                ));
+            }
+            let Some(cursor) = page["next"].as_str() else {
+                break;
+            };
+            query["cursor"] = json!(cursor);
+        }
+        self.composer.menu = Some(Search {
+            contacts: true,
+            mention: false,
+            selected: 0,
+            query: String::new(),
+            options,
+        });
+        Ok(())
+    }
+
+    async fn personal_profiles(&mut self, client: &AdminClient, default: bool) -> Result<()> {
+        let page = client
+            .secretary(json!({"action":"personal.profiles","to":self.personal.peer["address"]}))
+            .await?;
+        if !default && page["secretary"] == true {
+            return self.model_action(client, "secretary").await;
+        }
+        let (scope, title) = if default {
+            (
+                "default",
+                tr(
+                    "All without a personal model · excludes secretary",
+                    "未单独配置的所有人 · 不含秘书",
+                )
+                .to_owned(),
+            )
+        } else {
+            ("person", self.personal.caption())
+        };
+        let key = mint_random_hex(16).map_err(|e| e.to_string())?;
+        let mut options = Vec::new();
+        let mut add = |label: String, binding: Value| {
+            let req = json!({"action":"personal.bind","scope":scope,"to":page["peer"]["address"],"request_id":key,
+                "version":page[scope]["version"],"binding":binding,"label":format!("{title}\n{label}")});
+            options.push((label, Choice::Personal(Operation::Review, req)));
+        };
+        let catalog = client.models(json!({"action":"list"})).await?;
+        for profile in items(&page["profiles"])
+            .iter()
+            .filter(|p| p["disabled"] != true)
+        {
+            let label = format!(
+                "{} · {} {} {} · {} @{}",
+                view::visible(text(&profile["name"])),
+                text(&profile["harness"]),
+                profile["model"].as_str().unwrap_or(tr("default", "默认")),
+                text(&profile["effort"]),
+                models::describe_source(&catalog, &profile["source_ref"]),
+                profile["revision"]
+            );
+            add(
+                label,
+                json!({"profile_id":profile["profile_id"],"revision":profile["revision"]}),
+            );
+        }
+        if page[scope]["binding"].is_object() {
+            add(
+                if default {
+                    tr("Remove organization default", "清除组织默认")
+                } else {
+                    tr("Follow organization default", "跟随组织默认")
+                }
+                .into(),
+                Value::Null,
+            );
+        }
+        if options.is_empty() {
+            self.notice = tr(
+                "Create a profile in Settings · draft kept",
+                "请在配置中新建模型实例 · 原稿已保留",
+            )
+            .into();
+        } else {
+            self.composer.menu = Some(Search {
+                contacts: true,
+                mention: false,
+                selected: 0,
+                query: String::new(),
+                options,
+            });
+        }
         Ok(())
     }
 
@@ -163,6 +330,58 @@ impl App {
         };
         match op {
             Operation::Workspace | Operation::Clear | Operation::Restore => unreachable!(),
+            Operation::Contacts => return self.personal_contacts(&client).await,
+            Operation::Open => {
+                let to: Value = serde_json::from_str(value).map_err(|e| e.to_string())?;
+                let page = client
+                    .secretary(json!({"action":"personal.list","to":to}))
+                    .await?;
+                self.personal.switch(&page, &mut self.composer.draft);
+                self.mark_personal_seen(&client).await?;
+                self.composer.disconnected = false;
+                self.notice.clear();
+                return Ok(());
+            }
+            Operation::Profiles | Operation::Defaults => {
+                return self
+                    .personal_profiles(&client, op == Operation::Defaults)
+                    .await
+            }
+            Operation::Review => {
+                let mut selection: Value =
+                    serde_json::from_str(value).map_err(|e| e.to_string())?;
+                let title = selection["label"].take();
+                selection
+                    .as_object_mut()
+                    .ok_or("invalid_profile")?
+                    .remove("label");
+                self.personal.binding = Some(selection);
+                self.dialog = Some(Dialog::Confirm(
+                    Op::Personal(Operation::Bind),
+                    format!(
+                        "{}\n{}",
+                        text(&title),
+                        tr(
+                            "New messages only. One paid turn per send. No project or run changes.",
+                            "仅新消息生效，每条一轮，可能计费。任职及工程运行不变。"
+                        )
+                    ),
+                ));
+                return Ok(());
+            }
+            Operation::Bind => {
+                let choice = self.personal.binding.clone().ok_or("invalid_profile")?;
+                if choice["to"] != self.personal.peer["address"] {
+                    return Err("personal_recipient_changed".into());
+                }
+                client.secretary(choice).await?;
+                self.personal.binding = None;
+                self.notice = tr(
+                    "Chat model saved · draft kept",
+                    "已保存对话模型 · 原稿已保留",
+                )
+                .into();
+            }
             Operation::Update | Operation::Older => {}
             Operation::Interrupt => {
                 if self.personal.active() != Some(value) {
@@ -217,6 +436,14 @@ impl App {
             )
             .into();
         } else if !self.personal.model.is_object() {
+            if self.personal.unavailable == "chat_profile_not_configured"
+                && self
+                    .personal
+                    .guided
+                    .insert(self.personal.identity().to_owned())
+            {
+                return Some((Op::Personal(Operation::Profiles), String::new()));
+            }
             self.notice = if self.personal.unavailable == "service_host_not_configured" {
                 tr(
                     "Choose a secretary model in Settings · draft kept",

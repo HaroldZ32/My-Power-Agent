@@ -131,6 +131,7 @@ pub struct HostConfig {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ServiceRole {
     Secretary,
+    Personal,
     Manager,
     Meeting,
 }
@@ -139,6 +140,7 @@ impl ServiceRole {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Secretary => "secretary",
+            Self::Personal => "personal",
             Self::Manager => "manager",
             Self::Meeting => "meeting",
         }
@@ -149,6 +151,7 @@ impl HostConfig {
     pub fn service_role(&self) -> Option<ServiceRole> {
         match self.channel_env.get("MPA_PROJECT_ROLE").map(String::as_str) {
             Some("secretary") => Some(ServiceRole::Secretary),
+            Some("personal") => Some(ServiceRole::Personal),
             Some("manager") => Some(ServiceRole::Manager),
             Some("meeting") => Some(ServiceRole::Meeting),
             _ => None,

@@ -64,7 +64,12 @@ pub(super) fn person(db: &Connection, id: &str) -> Result<Contact> {
     .ok_or_else(|| Error::NotFound("contact_not_found".into()))
 }
 
-fn role(db: &Connection, actor: &str, name: &str, project: Option<&str>) -> Result<Contact> {
+pub(super) fn role(
+    db: &Connection,
+    actor: &str,
+    name: &str,
+    project: Option<&str>,
+) -> Result<Contact> {
     let mut contact = match name {
         "human" if project.is_none() => return Ok(human()),
         "secretary" if project.is_none() => {

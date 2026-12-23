@@ -428,12 +428,19 @@ impl ControlPlaneHandle {
             return Err(invalid("host_mode_off"));
         }
         let version = status["version"].as_i64();
-        let resolve_role = || {
-            self.work(WorkCommand::RoleLaunch {
-                project: None,
-                owner: name.into(),
-                version,
-            })
+        let turn_key = context["personal_turn"].clone();
+        let resolve_role = || async {
+            if role == ServiceRole::Personal {
+                self.secretary_store(json!({"action":"personal.live","request_id":turn_key}))
+                    .await
+            } else {
+                self.work(WorkCommand::RoleLaunch {
+                    project: None,
+                    owner: name.into(),
+                    version,
+                })
+                .await
+            }
         };
         let selected = resolve_role().await?;
         let harness = HarnessKind::parse(&profile.harness).map_err(ControlError::Invalid)?;
@@ -441,7 +448,7 @@ impl ControlPlaneHandle {
             return Err(invalid("secretary_policy_changed"));
         }
         let agent = match role {
-            ServiceRole::Secretary => field(status, "agent_id")?,
+            ServiceRole::Secretary | ServiceRole::Personal => field(status, "agent_id")?,
             ServiceRole::Manager => field(&context["context"], "author")?,
             ServiceRole::Meeting => return Err(invalid("requires_meeting_run")),
         }
@@ -584,7 +591,9 @@ impl ControlPlaneHandle {
             }
             let opened = host.start_session(&spec).await;
             let probe = host.runtime_probe();
-            if opened.is_ok() || probe.is_some_and(|p| p.observed()) {
+            if role != ServiceRole::Personal
+                && (opened.is_ok() || probe.is_some_and(|p| p.observed()))
+            {
                 let _ = self
                     .work(crate::store::WorkCommand::RoleObserved {
                         project: None,

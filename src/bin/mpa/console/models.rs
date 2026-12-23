@@ -56,7 +56,7 @@ fn unavailable(catalog: &Value, profile: &Value) -> bool {
     binding.is_object() && source_info(catalog, binding).is_none_or(|s| s["available"] != true)
 }
 
-fn describe_source(catalog: &Value, binding: &Value) -> String {
+pub(super) fn describe_source(catalog: &Value, binding: &Value) -> String {
     if binding.is_null() {
         return tr("Host login", "原宿主登录").into();
     }

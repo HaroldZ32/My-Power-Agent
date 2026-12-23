@@ -307,6 +307,7 @@ impl Report {
             ("presence_state","presence_state","SELECT count(*) FROM presence_state"),
             ("briefings","briefings","SELECT count(*) FROM briefings"),
             ("briefing_entries","briefing_entries","SELECT count(*) FROM briefing_entries"),
+            ("chat_profiles","chat_profiles","SELECT count(*) FROM chat_profiles"),
             ("personal_turns","personal_turns","SELECT count(*) FROM personal_turns"),
             ("manager_reviews","manager_reviews","SELECT count(*) FROM manager_reviews"),
             ("work_group_receipts","work_group_receipts","SELECT count(*) FROM work_group_receipts"),

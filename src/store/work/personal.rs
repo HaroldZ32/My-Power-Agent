@@ -2,10 +2,11 @@
 //! secretary timeline, a shared project, or a legacy DM is model context.
 use super::*;
 use rusqlite::Transaction;
+pub(super) mod profile;
 
 pub(in crate::store) fn initialize(db: &mut Connection) -> rusqlite::Result<()> {
     if database::has_table(db, "personal_turns")? {
-        return Ok(());
+        return profile::initialize(db);
     }
     let tx = db.transaction()?;
     tx.execute_batch(
@@ -24,7 +25,8 @@ pub(in crate::store) fn initialize(db: &mut Connection) -> rusqlite::Result<()> 
         "UPDATE mpa_format SET min_writer=?1 WHERE slot=1 AND min_writer<?1",
         [database::PERSONAL_WRITER],
     )?;
-    tx.commit()
+    tx.commit()?;
+    profile::initialize(db)
 }
 
 pub(super) fn recover(db: &Connection) -> Result<()> {
@@ -40,24 +42,62 @@ pub(super) fn recover(db: &Connection) -> Result<()> {
 }
 
 fn peer(db: &Connection, req: &Value) -> Result<address::Contact> {
-    let contact = address::person(db, &secretary_id(db)?)?;
     if let Some(to) = req.get("to").filter(|v| !v.is_null()) {
-        let target = serde_json::from_value(to.clone())
+        let target: address::Address = serde_json::from_value(to.clone())
             .map_err(|_| Error::Request("invalid_address".into()))?;
-        if address::check(db, "0", &target)?.address.identity != contact.address.identity {
-            return conflict("contact_changed");
+        if target.id == "0" {
+            return invalid("invalid_personal_recipient");
+        }
+        let contact = address::check(db, "0", &target)?;
+        if contact.address.id != secretary_id(db)? {
+            return Ok(contact);
         }
     }
-    Ok(contact)
+    address::role(db, "0", "secretary", None)
 }
 
-fn model(db: &Connection) -> Result<Value> {
-    let (version, seat) = roles::service_seat(db, "secretary")?;
-    Ok(
-        json!({"harness":seat.harness,"model":seat.model,"effort":seat.effort,
-        "source":seat.source_ref.as_ref().map(|s| &s.source_id),
-        "fingerprint":sha256_hex(&json!([version,seat]).to_string()), "version":version}),
-    )
+fn contacts(db: &Connection, req: &Value) -> Result<Value> {
+    models::check_fields(req, &["action", "cursor"])?;
+    let mut query = json!({"limit":50});
+    if let Some(cursor) = req.get("cursor") {
+        query["cursor"] = cursor.clone()
+    }
+    let page = address::directory(db, "0", &query)?;
+    let secretary = address::role(db, "0", "secretary", None)?;
+    let mut contacts = Vec::new();
+    if req.get("cursor").is_none() {
+        contacts.push(json!(secretary));
+        if let Ok(manager) = address::role(db, "0", "manager", None) {
+            contacts.push(json!(manager))
+        }
+        let mut names = db.prepare("SELECT project FROM project_instances ORDER BY project")?;
+        for name in names.query_map([], |r| r.get::<_, String>(0))? {
+            if let Ok(leader) = address::role(db, "0", "leader", Some(&name?)) {
+                contacts.push(json!(leader))
+            }
+        }
+    }
+    let people = page["contacts"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|c| c["address"]["id"] != "0" && c["address"]["id"] != secretary.address.id);
+    contacts.extend(people.cloned());
+    let mut counts=db.prepare("SELECT count(*) FROM personal_turns WHERE identity=? AND seen_ms IS NULL AND status IN ('done','interrupted')")?;
+    for c in &mut contacts {
+        c["unread"] =
+            json!(counts.query_row([field(&c["address"], "identity")?], |r| r.get::<_, i64>(0))?);
+    }
+    Ok(json!({"contacts":contacts,"next":page["next"]}))
+}
+
+fn seen(db: &Connection, req: &Value) -> Result<Value> {
+    models::check_fields(req, &["action", "to", "through"])?;
+    let who = peer(db, req)?;
+    let through = integer(req.get("through"), 1, i64::MAX, "invalid_cursor")?;
+    let n=db.execute("UPDATE personal_turns SET seen_ms=? WHERE identity=? AND seq<=? AND seen_ms IS NULL AND status IN ('done','interrupted')",
+        params![now_ms(),who.address.identity,through])?;
+    Ok(json!({"seen":n}))
 }
 
 fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
@@ -101,8 +141,8 @@ fn list(db: &Connection, req: &Value) -> Result<Value> {
     };
     turns.reverse();
     let mut view = json!({"peer":contact, "items":turns, "next":next});
-    match model(db) {
-        Ok(m) => view["model"] = m,
+    match profile::selected(db, &contact.address) {
+        Ok((m, _)) => view["model"] = m,
         Err(e) => view["unavailable"] = json!(e.code()),
     }
     Ok(view)
@@ -174,7 +214,7 @@ fn begin(db: &Connection, req: &Value) -> Result<Value> {
     let contact = peer(db, req)?;
     let text = field(req, "text")?;
     let prompt = prompt_text(text)?;
-    let selected = model(db)?;
+    let (selected, _) = profile::selected(db, &contact.address)?;
     if field(req, "fingerprint")? != selected["fingerprint"] {
         return conflict("personal_model_changed");
     }
@@ -182,7 +222,8 @@ fn begin(db: &Connection, req: &Value) -> Result<Value> {
     if pending >= 4 {
         return conflict("personal_queue_full");
     }
-    let body = json!({"to":contact.address, "name":contact.name,"model":selected,"text":text,"prompt":prompt});
+    let manager = director::appointment(db)?["agent"] == contact.address.id;
+    let body = json!({"manager":manager,"to":contact.address, "name":contact.name,"model":selected,"text":text,"prompt":prompt});
     let time = now_ms();
     if db.execute(
         "INSERT INTO personal_turns(identity,request_id,digest,status,body,created_ms,updated_ms)
@@ -203,8 +244,8 @@ fn begin(db: &Connection, req: &Value) -> Result<Value> {
 }
 
 fn current(db: &Connection, turn: &Value) -> Result<()> {
-    peer(db, turn)?;
-    if model(db)? != turn["model"] {
+    let contact = peer(db, turn)?;
+    if profile::selected(db, &contact.address)?.0 != turn["model"] {
         return conflict("personal_model_changed");
     }
     Ok(())
@@ -217,8 +258,13 @@ fn ready(db: &Connection, key: &str) -> Result<bool> {
     }
     db.query_row(
         "SELECT NOT EXISTS(SELECT 1 FROM personal_turns
-        WHERE identity=? AND seq<? AND status IN ('queued','generating'))",
-        params![turn["to"]["identity"].as_str(), turn["seq"].as_i64()],
+        WHERE identity=?1 AND seq<?2 AND status IN ('queued','generating'))
+        AND NOT EXISTS(SELECT 1 FROM work_runs WHERE owner=?3 AND ended_ms IS NULL)
+        AND NOT EXISTS(SELECT 1 FROM direct_turns WHERE status='running' AND body->>'owner'=?3)
+        AND NOT EXISTS(SELECT 1 FROM project_members m JOIN work_boards b ON b.project=m.project_name
+            JOIN json_each(b.body,'$.orders') o
+            WHERE m.agent_id=?3 AND o.value->>'owner'=?3 AND o.value->>'state'='RUNNING')",
+        params![turn["to"]["identity"].as_str(), turn["seq"].as_i64(),turn["to"]["id"].as_str()],
         |r| r.get(0),
     )
     .map_err(Into::into)
@@ -230,7 +276,7 @@ fn launch(db: &Connection, key: &str) -> Result<Value> {
     }
     let mut turn = receipt(db, key)?;
     current(db, &turn)?;
-    if db.execute("UPDATE personal_turns SET status='generating',updated_ms=? WHERE request_id=? AND status='queued'",
+    if db.execute("UPDATE personal_turns SET status='generating',body=json_set(body,'$.read_ms',?1),updated_ms=?1 WHERE request_id=?2 AND status='queued'",
         params![now_ms(),key])?!=1{
         return conflict("personal_turn_inactive");
     }
@@ -267,7 +313,12 @@ fn finish(db: &Connection, req: &Value) -> Result<Value> {
         return Ok(turn);
     }
     let mut reason = req["reason"].clone();
-    if req["action"] == "personal.interrupt" {
+    if req["action"] == "personal.interrupt" && turn["status"] == "generating" {
+        // The reservation stays held until host teardown has completed.
+        db.execute("UPDATE personal_turns SET body=json_set(body,'$.cancelling',json('true')) WHERE request_id=?",[key])?;
+        return receipt(db, key);
+    }
+    if req["action"] == "personal.interrupt" || turn["cancelling"] == true {
         reason = json!("service_interrupted");
     } else if reason.is_null() {
         if let Err(e) = current(db, &turn) {
@@ -293,17 +344,32 @@ fn finish(db: &Connection, req: &Value) -> Result<Value> {
 
 pub(super) fn handle(tx: &Transaction<'_>, req: &Value) -> Result<Value> {
     match field(req, "action")? {
+        "personal.contacts" => contacts(tx, req),
+        "personal.profiles" => profile::options(tx, req),
+        "personal.bind" => profile::bind(tx, req),
+        "personal.seen" => seen(tx, req),
         "personal.list" => list(tx, req),
         "personal.send" => begin(tx, req),
         "personal.ready" => ready(tx, field(req, "request_id")?).map(Value::Bool),
-        "personal.launch" => launch(tx, field(req, "request_id")?),
+        "personal.acquire" => {
+            let key = field(req, "request_id")?;
+            if ready(tx, key)? {
+                launch(tx, key)
+            } else {
+                Ok(Value::Null)
+            }
+        }
         "personal.live" => {
             let turn = receipt(tx, field(req, "request_id")?)?;
             current(tx, &turn)?;
-            if turn["status"] != "generating" {
+            if turn["status"] != "generating" || turn["cancelling"] == true {
                 return conflict("personal_turn_inactive");
             }
-            Ok(json!({}))
+            let contact = peer(tx, &turn)?;
+            let mut launch = json!(profile::selected(tx, &contact.address)?.1);
+            launch["appointment"] = json!({"person_id":contact.address.id,"identity":contact.address.identity,
+                "fingerprint":turn["model"]["fingerprint"]});
+            Ok(launch)
         }
         "personal.interrupt" => {
             models::check_fields(req, &["action", "request_id"])?;
@@ -334,6 +400,82 @@ mod tests {
         let page = list(db, &json!({})).unwrap();
         json!({"action":"personal.send","text":"first","request_id":id,
             "to":page["peer"]["address"],"fingerprint":page["model"]["fingerprint"]})
+    }
+
+    #[test]
+    fn profiles_are_explicit_revisioned_and_bound_to_one_identity() {
+        let store = store();
+        let db = &store.db;
+        for (id, model) in [("local", "fixture/chat"), ("work", "fixture/costly")] {
+            models::write_model(db,&json!({"action":"create","request_id":id,"profile_id":id,"name":id,"version":models::version(db).unwrap(),"harness":"pi","model":model})).unwrap();
+        }
+        people::insert(db, "8131", "Alex").unwrap();
+        people::insert(db, "8132", "Alex").unwrap();
+        let alice = json!(address::person(db, "8131").unwrap().address);
+        let bob = json!(address::person(db, "8132").unwrap().address);
+        let query = json!({"to":alice});
+        assert_eq!(
+            list(db, &query).unwrap()["unavailable"],
+            "chat_profile_not_configured"
+        );
+        let org = json!({"action":"personal.bind","request_id":"org","scope":"default","version":0,"binding":{"profile_id":"local","revision":1}});
+        let applied = profile::bind(db, &org).unwrap();
+        assert_eq!(profile::bind(db, &org).unwrap(), applied);
+        let mut other = org.clone();
+        other["binding"]["profile_id"] = json!("work");
+        assert_eq!(
+            profile::bind(db, &other).unwrap_err().code(),
+            "request_id_conflict"
+        );
+        other["request_id"] = json!("other");
+        assert_eq!(
+            profile::bind(db, &other).unwrap_err().code(),
+            "chat_profile_changed"
+        );
+        let default = list(db, &query).unwrap();
+        assert_eq!(default["model"]["model"], "fixture/chat");
+        assert_eq!(
+            list(db, &json!({})).unwrap()["model"]["origin"],
+            "secretary"
+        );
+        let mut req = message(db, "hello");
+        req["to"] = alice.clone();
+        req["fingerprint"] = default["model"]["fingerprint"].clone();
+        begin(db, &req).unwrap();
+        other["scope"] = json!("person");
+        other["to"] = alice.clone();
+        profile::bind(db, &other).unwrap();
+        assert_eq!(
+            launch(db, "hello").unwrap_err().code(),
+            "personal_model_changed"
+        );
+        finish(
+            db,
+            &json!({"request_id":"hello","reason":"personal_model_changed"}),
+        )
+        .unwrap();
+        let own = list(db, &query).unwrap();
+        assert_eq!(own["model"]["model"], "fixture/costly");
+        assert_eq!(
+            list(db, &json!({"to":bob})).unwrap()["model"]["model"],
+            "fixture/chat"
+        );
+        let directory = contacts(db, &json!({})).unwrap();
+        assert_eq!(directory["contacts"][0]["address"]["role"], "secretary");
+        assert_eq!(directory["contacts"].as_array().unwrap().len(), 3);
+        let visible = seen(db, &json!({"to":alice,"through":own["items"][0]["seq"]})).unwrap();
+        assert_eq!(visible["seen"], 1);
+        db.execute("DELETE FROM person_profiles WHERE agent='8131'", [])
+            .unwrap();
+        people::insert(db, "8131", "Alex").unwrap();
+        assert!(list(db, &query).is_err());
+        let fresh = list(
+            db,
+            &json!({"to":address::person(db,"8131").unwrap().address}),
+        )
+        .unwrap();
+        assert_eq!(fresh["model"]["origin"], "default");
+        assert_eq!(fresh["items"], json!([]));
     }
 
     #[test]
