@@ -110,12 +110,14 @@ def exercise(lab):
             tty.keys("Enter")
             tty.wait("跨项目争用", also=["等待", "调序", "补员", "正常等待", alternate])
             tty.keys("Enter")
+            tty.wait("协调选项", also=["等待", "调序", "补员", "请总经理核对"])
+            tty.keys("Escape")
             lab.until(lambda: dict(frame=tty.run("capture-pane", "-p")),
                       lambda v: "跨项目争用" not in v["frame"] and "本机工作台" in v["frame"], timeout=5)
             tty.paste("请总经理核对第1项")
             tty.wait("请总经理核对第1项")
             tty.keys("Enter")
-            tty.wait("请总经理核对排期")
+            tty.wait("核对排期决定")
             tty.wait("可能消耗额度", also=["排期询问"])
             assert not manager.calls
             tty.keys("y")

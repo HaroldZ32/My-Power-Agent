@@ -97,8 +97,8 @@ fn describe(row: &Value) -> String {
     });
     lines.push(
         tr(
-            "Staff · Request another seat. Requires separate permission and budget.",
-            "补员 · 可向负责人提出增援，另核对委托池和额度。",
+            "Staff · Review a new seat and cost. No automatic reassignment.",
+            "补员 · 核对增援人选与费用，不自动转交任务。",
         )
         .into(),
     );
@@ -148,49 +148,29 @@ fn describe(row: &Value) -> String {
 }
 
 fn render(v: &Value) -> String {
-    if v["status"] != "active" {
-        return tr(
-            "No current manager. Open Work to decide or ask the project leader.",
-            "当前没有有效的总经理任命。可在工作台处理工单，或直接联系项目负责人。",
+    let mut lines = if v["status"] != "active" {
+        vec![tr(
+            "No current manager. You can decide here.",
+            "无有效总经理任命，你可以在此决定。",
         )
-        .into();
-    }
-    let mut lines = vec![format!(
-        "{} #{} · {} {} · {} {}",
-        tr("Manager", "总经理"),
-        text(&v["author"]),
-        tr("term", "任期"),
-        v["epoch"],
-        tr("level", "授权级别"),
-        v["level"]
-    )];
+        .into()]
+    } else {
+        vec![format!(
+            "{} #{} · {} {} · {} {}",
+            tr("Manager", "总经理"),
+            text(&v["author"]),
+            tr("term", "任期"),
+            v["epoch"],
+            tr("level", "授权级别"),
+            v["level"]
+        )]
+    };
     let conflicts = items(&v["conflicts"]);
     if conflicts.is_empty() {
-        lines.push(
-            tr(
-                "No competing demand in scope.",
-                "委托范围内暂无跨项目争用。",
-            )
-            .into(),
-        )
+        lines.push(tr("No competing demand.", "暂无跨项目争用。").into())
     }
     for (i, row) in conflicts.iter().enumerate() {
         lines.push(format!("{}. {}", i + 1, describe(row)));
-        if row["review"]["status"] == "pending" {
-            let n = i + 1;
-            lines.push(if tr("en", "zh") == "zh" {
-                format!("Esc 返回，输入「确认调序第{n}项」或「撤回调序第{n}项」核对。")
-            } else {
-                format!("Esc · Type “apply reorder {n}” or “withdraw reorder {n}” to review.")
-            });
-        }
-        if row["review"].is_null() {
-            lines.push(if tr("en", "zh") == "zh" {
-                format!("Esc 返回，输入「请总经理核对第{}项」预览。", i + 1)
-            } else {
-                format!("Esc · Type “review conflict {}” for a preview.", i + 1)
-            });
-        }
     }
     for p in items(&v["projects"]) {
         let counts = &p["counts"];
@@ -309,7 +289,236 @@ fn receipt(v: &Value) -> String {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Pick {
+    Wait(usize),
+    Move(usize),
+    Add(usize, usize),
+    Ask(usize),
+    Decide(usize, bool),
+}
+
+pub(super) fn impact(summary: &Value, action: &str) -> Vec<String> {
+    let mut lines = vec![format!(
+        "{} #{} · {}",
+        view::visible(text(&summary["name"])),
+        text(&summary["agent"]),
+        tr("Cross-project scheduling", "跨项目协调")
+    )];
+    for req in items(&summary["requests"]) {
+        lines.push(format!(
+            "{} · {} v{} · {} {} · {}",
+            view::visible(text(&req["project"])),
+            text(&req["order"]),
+            req["version"],
+            tr("priority", "优先级"),
+            req["priority"],
+            if req["phase"] == "running" {
+                tr("running", "执行中")
+            } else {
+                tr("ready", "已就绪")
+            }
+        ));
+    }
+    match action {
+        "move" => {
+            let c = &summary["candidate"];
+            let project = text(&c["project"]);
+            lines.push(format!(
+                "{} {} v{} · {} → {}",
+                tr("Reorder", "调序"),
+                view::visible(project),
+                summary["boards"][project]["version"],
+                c["from"],
+                c["position"]
+            ));
+            lines.push(format!(
+                "{} #{} · {} {}",
+                view::visible(text(&summary["owner_name"])),
+                text(&c["owner"]),
+                view::visible(text(&summary["outcome"])),
+                text(&c["order"])
+            ));
+            lines.push(format!(
+                "{} {} {}",
+                tr("before", "排到以下工单之前"),
+                view::visible(text(&summary["before_outcome"])),
+                text(&c["before"])
+            ));
+            lines.push(format!(
+                "{} · {} · {}",
+                text(&summary["runtime"]["harness"]),
+                summary["runtime"]["model"]
+                    .as_str()
+                    .map(view::visible)
+                    .unwrap_or_else(|| tr("default model", "默认模型").into()),
+                summary["account"]
+                    .as_str()
+                    .map(view::visible)
+                    .unwrap_or_else(|| tr("current account", "当前账号").into())
+            ));
+            lines.push(tr("Keep priority and active runs. Existing authorization may incur charges. Price unknown.",
+                "项目优先级和在途任务不变。已有授权可能触发付费运行，金额未知。").into());
+        }
+        "wait" => lines.push(
+            tr(
+                "Wait by priority and last turn. Leaves all queues and run limits unchanged.",
+                "等待 · 按优先级与上次轮转排队，不更改队列或运行额度。",
+            )
+            .into(),
+        ),
+        _ => lines.push(
+            tr(
+                "Add one member. No reassignment or priority change.",
+                "增援一人，不转交原任务，不改优先级。",
+            )
+            .into(),
+        ),
+    }
+    lines
+}
+
+pub(super) fn result(item: &Value) -> String {
+    if item["action"] == "move" {
+        format!(
+            "{} {} · {} → {} · v{}",
+            tr("Reordered", "已确认调序"),
+            view::visible(text(&item["project"])),
+            text(&item["order"]),
+            text(&item["before"]),
+            item["version"]
+        )
+    } else {
+        format!(
+            "{} #{} · {}",
+            view::visible(text(&item["name"])),
+            text(&item["agent"]),
+            tr("Waiting · schedule unchanged", "等待 · 排期未变")
+        )
+    }
+}
+
 impl App {
+    pub(super) fn conflict_menu(&mut self) {
+        let mut options = vec![];
+        for (i, row) in items(&self.coordination.view["conflicts"])
+            .iter()
+            .enumerate()
+        {
+            let mut add = |title: String, pick: Pick| {
+                options.push((
+                    format!(
+                        "{}  {title} · {} #{}",
+                        i + 1,
+                        view::visible(text(&row["name"])),
+                        text(&row["agent"])
+                    ),
+                    composer::Choice::Perform(Op::Conflict(pick)),
+                ))
+            };
+            add(
+                tr("Wait · keep current queue", "等待 · 维持原排期").into(),
+                Pick::Wait(i),
+            );
+            let c = &row["options"]["move"]["candidate"];
+            if row["review"]["status"] == "pending" && row["manager_in_scope"] == true {
+                add(
+                    tr("Reorder · review proposal", "调序 · 核对经理提案").into(),
+                    Pick::Decide(i, true),
+                );
+                add(
+                    tr("Withdraw · no reorder", "撤回 · 不执行调序").into(),
+                    Pick::Decide(i, false),
+                );
+            } else if c.is_object() {
+                add(
+                    format!(
+                        "{} {} · #{} {}",
+                        tr("Reorder", "调序"),
+                        view::visible(text(&c["project"])),
+                        text(&c["owner"]),
+                        text(&c["order"])
+                    ),
+                    Pick::Move(i),
+                );
+            }
+            for (j, name) in items(&row["options"]["staff"]["projects"])
+                .iter()
+                .enumerate()
+            {
+                add(
+                    format!(
+                        "{} {} · {}",
+                        tr("Staff", "补员"),
+                        view::visible(text(name)),
+                        tr("review seats first", "先核对人选")
+                    ),
+                    Pick::Add(i, j),
+                );
+            }
+            if row["manager_in_scope"] == true && row["review"].is_null() {
+                add(
+                    tr("Ask manager · may cost credits", "请总经理核对 · 可能计费").into(),
+                    Pick::Ask(i),
+                );
+            }
+        }
+        self.composer.menu = Some(composer::Search {
+            contacts: true,
+            mention: false,
+            query: String::new(),
+            selected: 0,
+            options,
+        });
+    }
+
+    async fn conflict_pick(&mut self, client: &AdminClient, pick: Pick) -> Result<()> {
+        let stale = || {
+            tr(
+                "Scheduling changed. Review it again.",
+                "排期已变，请重新核对。",
+            )
+            .to_string()
+        };
+        let idx = match pick {
+            Pick::Wait(n) | Pick::Move(n) | Pick::Add(n, _) => n,
+            _ => return Err(stale()),
+        };
+        let row = &self.coordination.view["conflicts"][idx];
+        let summary = client
+            .director(json!({"action":"coordination.preview","problem":row["problem"]}))
+            .await?;
+        if summary["problem"] != row["problem"] {
+            return Err(stale());
+        }
+        match pick {
+            Pick::Wait(_) => {
+                self.dialog = Some(Dialog::Notice(impact(&summary, "wait").join("\n")));
+            }
+            Pick::Move(_) => {
+                if summary["candidate"] != row["options"]["move"]["candidate"]
+                    || summary["runnable"] != true
+                {
+                    return Err(stale());
+                }
+                let preview = impact(&summary, "move").join("\n");
+                let req = json!({"action":"coordination.move","problem":row["problem"],"review_id":summary["review_id"],
+                    "request_id":mint_random_hex(16).map_err(|e|e.to_string())?});
+                self.coordination.pending = Some((preview.clone(), req));
+                self.dialog = Some(Dialog::Confirm(Op::Coordinate, preview));
+            }
+            Pick::Add(_, which) => {
+                let name = row["options"]["staff"]["projects"][which]
+                    .as_str()
+                    .ok_or_else(stale)?;
+                let link = json!({"view":"staff","project":name,"instance":summary["boards"][name]["instance"]});
+                self.open_activity(client, &link).await?;
+            }
+            _ => return Err(stale()),
+        }
+        Ok(())
+    }
+
     pub(super) async fn coordination_action(
         &mut self,
         client: &AdminClient,
@@ -318,6 +527,17 @@ impl App {
     ) -> Result<()> {
         let stale = || tr("Open coordination again.", "请重新查看跨项目协调。").to_owned();
         let mut status = String::new();
+        let approve = match op {
+            Op::Conflict(Pick::Decide(i, approved)) => Some((i, approved)),
+            _ => decision(value),
+        };
+        let ask = match op {
+            Op::Conflict(Pick::Ask(i)) => Some(i),
+            _ => index(value),
+        };
+        if let Op::Conflict(pick @ (Pick::Wait(_) | Pick::Add(..) | Pick::Move(_))) = op {
+            return self.conflict_pick(client, pick).await;
+        }
         if op == Op::Coordinate {
             let (preview, request) = self.coordination.pending.take().ok_or_else(stale)?;
             if preview != value {
@@ -325,7 +545,7 @@ impl App {
             }
             let result = client.director(request).await?;
             status = receipt(&result);
-        } else if let Some((idx, approve)) = decision(value) {
+        } else if let Some((idx, approve)) = approve {
             let v = &self.coordination.view;
             let row = &v["conflicts"][idx];
             let plan = &row["review"];
@@ -366,12 +586,17 @@ impl App {
                 "proposal_id":plan["proposal_id"],"approve":approve});
             self.coordination.pending = Some((preview.clone(), req));
             self.dialog = Some(Dialog::Confirm(Op::Coordinate, preview));
-            self.composer.draft.sent(Action::Write, value);
+            if !value.is_empty() {
+                self.composer.draft.sent(Action::Write, value);
+            }
             return Ok(());
-        } else if let Some(index) = index(value) {
+        } else if let Some(index) = ask {
             let v = &self.coordination.view;
             let row = &v["conflicts"][index];
-            if !row["problem"].is_string() || !row["review"].is_null() {
+            if row["manager_in_scope"] != true
+                || !row["problem"].is_string()
+                || !row["review"].is_null()
+            {
                 return Err(stale());
             }
             let contact = if v["contact"] == true {
@@ -403,13 +628,20 @@ impl App {
                 json!({"action":"coordination.review","problem":row["problem"],"epoch":v["epoch"]});
             self.coordination.pending = Some((preview.clone(), req));
             self.dialog = Some(Dialog::Confirm(Op::Coordinate, preview));
-            self.composer.draft.sent(Action::Write, value);
+            if !value.is_empty() {
+                self.composer.draft.sent(Action::Write, value);
+            }
             return Ok(());
         }
         let v = client
-            .director(json!({"action":"coordination.list"}))
+            .director(json!({"action":"coordination.owner"}))
             .await?;
-        self.dialog = Some(Dialog::Notice(format!("{status}{}", render(&v))));
+        let page = format!("{status}{}", render(&v));
+        self.dialog = Some(if items(&v["conflicts"]).is_empty() {
+            Dialog::Notice(page)
+        } else {
+            Dialog::Coordination(page)
+        });
         self.coordination.view = v;
         if op == Op::Coordination && !value.is_empty() {
             self.composer.draft.sent(Action::Write, value)

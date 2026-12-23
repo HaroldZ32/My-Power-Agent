@@ -4,6 +4,7 @@ use super::*;
 use rusqlite::Transaction;
 
 mod actions;
+pub(in crate::store::work) mod owner;
 mod scan;
 
 pub(in crate::store) fn initialize(db: &mut Connection) -> rusqlite::Result<()> {
@@ -161,6 +162,12 @@ pub(super) fn handle(
     generated: Option<&Value>,
     capacity: i64,
 ) -> Result<ControlOutcome> {
+    if matches!(
+        r["action"].as_str(),
+        Some("coordination.owner" | "coordination.preview" | "coordination.move")
+    ) {
+        return owner::handle(tx, m, r, generated.unwrap_or(&Value::Null));
+    }
     let snapshot = scan::snapshot(tx, m)?;
     if r["action"] == "coordination.list" {
         return Ok(ControlOutcome::plain(snapshot));

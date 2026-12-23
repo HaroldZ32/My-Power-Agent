@@ -1,0 +1,107 @@
+"""V9. Owner choice under a real running claim, with no manager appointed."""
+from contextlib import ExitStack
+from pathlib import Path
+import tempfile
+
+from manager_coordination import BUSY, LEAD, competing, task, view
+from personal_pointer import click
+from personal_tools import Chat, say, turns
+from plan_lab import approve, pending, proposed, send
+from roadmap_lab import Lab, nonce
+from terminal_lab import Terminal
+
+
+def lookup(api, messages, names):
+    prompt = str(messages)
+    assert not any(word in prompt for word in ["Confidential", "do not forward", "Independent B"])
+    if "can_advance" in prompt:
+        assert "running" in prompt and "ready" in prompt and BUSY in prompt
+        return "TWO-REQUESTS"
+    return "chat_lookup", dict(view="coordination")
+
+
+def exercise(lab):
+    def reject(*_):
+        raise AssertionError("no manager call expected")
+
+    with ExitStack() as stack:
+        api = lab.account(stack, "desk", "0", "pi")
+        api.RequestHandlerClass = Chat
+        api.prompts, api.script = [], lookup
+        manager, alternate, resume = stack.enter_context(competing(lab, reject))
+        lab.service("secretary", "desk")
+        api.owner = lab.api("secretary", action="status")["agent_id"]
+        api.tool = "chat_coordination"
+        assert view(lab)["status"] == "user" and not view(lab)["conflicts"]
+        full = lab.api("director", action="coordination.owner")
+        row, = full["conflicts"]
+        assert not row["manager_in_scope"] and row["agent"] == BUSY
+        before = lab.board("b")
+        with Terminal(lab).open("zh", 126, 42) as tty:
+            say(tty, "两个项目里谁被同时占用了？")
+            tty.wait("跨项目争用人", also=("允许一次", "仅本次"), absent=("15 分钟",), timeout=30)
+            tty.keys("1", "Enter")
+            tty.wait("TWO-REQUESTS", absent=("正在回复",), timeout=30)
+            api.script = proposed
+            send(api, tty, "先让他忙完，排期保持不变。", action="wait")
+            req = pending(lab, tty)
+            tty.wait("按优先级", also=(BUSY, "执行中"))
+            assert approve(lab, api, tty, req)["result"]["status"] == "waiting"
+            send(api, tty, "看看能不能把 b 里不用等他的工作提到前面。", project="b", action="move")
+            req = pending(lab, tty)
+            tty.wait("Independent B", also=("Check B", "调序", LEAD))
+            assert lab.board("b") == before and not manager.calls
+            tty.keys("n")
+            tty.wait("已拒绝")
+            assert lab.board("b") == before
+            tty.keys("C-k")
+            tty.type("work")
+            tty.keys("Enter")
+            tty.wait("C 协调")
+            click(tty, "C 协调")
+            tty.wait("无有效总经理", also=("跨项目争用", "Enter 办理"))
+            click(tty, "Enter 办理")
+            tty.wait("协调选项", also=("等待", "调序", "补员"), absent=("请总经理核对",))
+            click(tty, "调序 b")
+            tty.wait("在途任务不变", also=("Independent B", "Check B"))
+            tty.keys("n")
+            tty.wait("C 协调", absent=("在途任务不变",))
+            assert lab.board("b") == before
+            tty.keys("Escape")
+            tty.wait("TWO-REQUESTS", also=("一对一",), absent=("C 协调",))
+            send(api, tty, "按 member 账号帮 b 补个人分担，优先用闲人。", project="b", action="staff", profile="member")
+            staff = pending(lab, tty)
+            tty.wait("增援一人", also=("不改优先级", "member"))
+            addition, = staff["effect"]["people"]
+            assert addition["id"] not in [BUSY, LEAD]
+            assert approve(lab, api, tty, staff)["result"]["joined"] == 1
+            assert addition["id"] in lab.board("b")["seats"]
+            assert lab.board("b")["orders"][1]["owner"] == BUSY
+            send(api, tty, "现在让 b 里另一个人先做能做的。", project="b", action="move")
+            req = pending(lab, tty)
+            old = req["effect"]["review"]
+            task(lab, "b", "Unrelated hold", hold=True)
+            lab.request("director", dict(action="coordination.move", request_id=nonce(),
+                                          problem=row["problem"], review_id=old["review_id"]), code=409)
+            tty.keys("1", "Enter")
+            tty.wait("旧版已失效", timeout=20)
+            replacement, = turns(lab)["pending"]
+            assert replacement["id"] != req["id"] and replacement["replaces"] == req["id"]
+            assert lab.board("b")["orders"][1]["owner"] == BUSY
+            receipt = approve(lab, api, tty, replacement)
+            assert receipt["result"]["order"] == alternate and receipt["result"]["status"] == "applied"
+            assert receipt["result"]["priority_changed"] is False
+            assert receipt["completed"][0]["review_id"] == replacement["effect"]["review"]["review_id"]
+            result = lab.board("b")
+            assert result["orders"][1]["id"] == alternate and result["priority"] == before["priority"]
+            assert not manager.calls and lab.board()["orders"][0]["state"] == "RUNNING"
+            assert not turns(lab)["pending"]
+            lab.write("b", action="automatic", on=False)
+            resume.set()
+            lab.until(lab.board, lambda b: b["orders"][0]["state"] == "SUBMITTED")
+            print("V9 contention without manager, permission, wait, refuse, pointer, one extra seat, stale approval, move", api.posts)
+
+
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory(prefix="mpa-co-") as folder:
+        exercise(Lab(Path(folder)))

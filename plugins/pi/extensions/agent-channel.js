@@ -218,6 +218,7 @@ const CHANNEL_MCP_TOOLS = new Set([
   "chat_goal",
   "chat_inquiry",
   "chat_meeting",
+  "chat_coordination",
   "chat_staffing",
   "chat_follow",
   "secretary_context",

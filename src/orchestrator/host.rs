@@ -629,6 +629,7 @@ pub fn evaluate_tool_approval(
             | "chat_goal"
             | "chat_inquiry"
             | "chat_meeting"
+            | "chat_coordination"
             | "chat_staffing"
             | "chat_follow"
             | "secretary_context"

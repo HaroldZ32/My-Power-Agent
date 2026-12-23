@@ -231,6 +231,10 @@ impl App {
                 matches!(choice, composer::Choice::Perform(Op::BriefingPick(_)))
             }) {
                 tr("Briefing ", "简报事项 ")
+            } else if menu.options.first().is_some_and(|(_, choice)| {
+                matches!(choice, composer::Choice::Perform(Op::Conflict(_)))
+            }) {
+                tr("Schedule ", "协调选项 ")
             } else if menu.contacts {
                 tr("Contact ", "联系人 ")
             } else if menu.mention {

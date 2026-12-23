@@ -28,7 +28,16 @@ impl ControlPlaneHandle {
         request: Value,
         device: Option<String>,
     ) -> Result<Value, ControlError> {
-        if request["action"] == "coordination.decide" && device.is_none() {
+        if matches!(
+            request["action"].as_str(),
+            Some(
+                "coordination.decide"
+                    | "coordination.owner"
+                    | "coordination.preview"
+                    | "coordination.move"
+            )
+        ) && device.is_none()
+        {
             let installed = Self::installed_harnesses();
             return self
                 .director_call(request, Some(json!({"installed":installed})), None)

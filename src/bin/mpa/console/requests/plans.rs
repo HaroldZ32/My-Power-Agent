@@ -153,6 +153,7 @@ fn effects(e: &Value, lines: &mut Vec<String>) {
     match text(&e["kind"]) {
         "inquiry" => inquiry::review(e, lines),
         "meeting" => meeting::review(e, lines),
+        "coordination" => lines.extend(coordination::impact(&e["review"], text(&e["action"]))),
         "goal" => goal::review(e, lines),
         "assignment" => assignment::review(e, lines),
         "intake" => {
@@ -172,7 +173,12 @@ fn effects(e: &Value, lines: &mut Vec<String>) {
             );
             lines.push(view::visible(&intake::describe(e)));
         }
-        _ => staffing(e, lines),
+        _ => {
+            if e["coordination"].is_object() {
+                lines.extend(coordination::impact(&e["coordination"], "staff"));
+            }
+            staffing(e, lines)
+        }
     }
 }
 
@@ -221,6 +227,7 @@ pub(in crate::console) fn receipt(b: &Value) -> String {
             "goal" => lines.push(goal::receipt(item)),
             "inquiry" => lines.push(inquiry::receipt(item)),
             "meeting" => lines.push(meeting::receipt(item)),
+            "coordination" => lines.push(coordination::result(item)),
             "assignment" => lines.push(assignment::receipt(item)),
             "directory" => lines.push(format!(
                 "{} {}",

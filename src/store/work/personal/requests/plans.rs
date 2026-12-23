@@ -2,6 +2,7 @@
 //! revision. Only internal control-plane messages can advance approved steps.
 use super::*;
 mod assignment;
+mod coordination;
 mod goal;
 pub(in crate::store::work) mod inquiry;
 mod intake;
@@ -88,6 +89,7 @@ fn preview(call: &Call<'_>, env: &Value, previous: &Value) -> Result<Preview> {
         "chat_goal" => goal::preview(call, env),
         "chat_inquiry" => inquiry::preview(call, env),
         "chat_meeting" => meeting::preview(call, env),
+        "chat_coordination" => coordination::preview(call, env, previous),
         "chat_staffing" => staffing::preview(call, env, previous),
         _ => invalid("unsupported_plan"),
     }
@@ -396,6 +398,7 @@ pub(in crate::store::work) fn perform(
         "chat_goal" => goal::apply(tx, &r, req)?,
         "chat_inquiry" => inquiry::apply(tx, &r, req, capacity)?,
         "chat_meeting" => meeting::apply(tx, &r, req)?,
+        "chat_coordination" => coordination::apply(tx, &r, req)?,
         "chat_staffing" => staffing::apply(tx, &r, req)?,
         _ => return invalid("unsupported_plan"),
     };

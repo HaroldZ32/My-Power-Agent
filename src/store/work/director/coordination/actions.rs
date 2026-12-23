@@ -24,6 +24,15 @@ fn budget(db: &Connection, p: &ProjectRecord, uid: &str, b: &Board) -> Result<Va
 }
 
 fn stamp(db: &Connection, m: &Value, row: &Value, checked: &Value) -> Result<Value> {
+    observation(db, Some(m), row, checked)
+}
+
+pub(super) fn observation(
+    db: &Connection,
+    manager_scope: Option<&Value>,
+    row: &Value,
+    checked: &Value,
+) -> Result<Value> {
     let names: Vec<_> = checked["installed"]
         .as_array()
         .into_iter()
@@ -35,15 +44,22 @@ fn stamp(db: &Connection, m: &Value, row: &Value, checked: &Value) -> Result<Val
     // Starting this review writes a fresh runtime observation for the
     // Manager. Pin the appointment, identity and configured service seat;
     // that expected observation is not a change to a worker's availability.
-    let identity = address::person(db, field(m, "agent")?)?.address.identity;
-    let (manager, ready) = match roles::service_seat(db, "manager") {
-        Ok((version, seat)) => (
-            json!([identity, version, digest(&json!(seat))]),
-            evidence.error(&seat, false).is_none(),
-        ),
-        Err(Error::Conflict(_) | Error::Request(_) | Error::NotFound(_)) => (Value::Null, false),
-        Err(e) => return Err(e),
+    let (manager, ready) = if let Some(m) = manager_scope {
+        let identity = address::person(db, field(m, "agent")?)?.address.identity;
+        match roles::service_seat(db, "manager") {
+            Ok((version, seat)) => (
+                json!([identity, version, digest(&json!(seat))]),
+                evidence.error(&seat, false).is_none(),
+            ),
+            Err(Error::Conflict(_) | Error::Request(_) | Error::NotFound(_)) => {
+                (Value::Null, false)
+            }
+            Err(e) => return Err(e),
+        }
+    } else {
+        (Value::Null, true)
     };
+    let m = manager_scope.unwrap_or(&Value::Null);
     let candidate = &row["options"]["move"]["candidate"];
     let mut state = json!({"manager":manager,"epoch":m["epoch"],"authority":digest(m),
         "available":ready,"boards":{},"leaders":{},"people":{},"budgets":{},"candidate":candidate});
@@ -58,7 +74,9 @@ fn stamp(db: &Connection, m: &Value, row: &Value, checked: &Value) -> Result<Val
         }
         let p = Store::query_project(db, name)?
             .ok_or_else(|| Error::Conflict("project_changed".into()))?;
-        check_scope(db, &m["policy"], &p)?;
+        if let Some(m) = manager_scope {
+            check_scope(db, &m["policy"], &p)?;
+        }
         let uid = knowledge::uid(db, name)?;
         if item["instance"] != uid {
             return conflict("project_changed");
