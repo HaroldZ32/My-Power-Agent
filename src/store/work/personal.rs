@@ -1050,6 +1050,84 @@ mod tests {
     }
 
     #[test]
+    fn native_directory_refusal_blocks_repeated_host_and_platform_prompts_in_one_session() {
+        let s = store();
+        let db = &s.db;
+        let key = "deny-directory";
+        begin(db, &message(db, key)).unwrap();
+        let turn = launch(db, key).unwrap();
+        let actor = secretary_id(db).unwrap();
+        let id = mint_random_hex(16).unwrap();
+        let mut open = json!({"action":"personal.native.open","request_id":key,"actor":actor,"id":id,"harness":"pi","host_session":"one",
+            "details":{"ttl_ms":70000,"origin":"wire","call":"lookup","prompt":{"kind":"permission","question":"Directory?","directory":"people"}}});
+        requests::native::handle(db, &open).unwrap();
+        requests::decide(db, &json!({"id":id,"revision":1,"decision":"deny"})).unwrap();
+        open["id"] = json!(mint_random_hex(16).unwrap());
+        open["details"]["origin"] = json!("second");
+        open["details"]["call"] = json!("other");
+        assert_eq!(requests::native::handle(db, &open).unwrap()["reuse"], false);
+        requests::native::handle(
+            db,
+            &json!({"action":"personal.native.sent","sent":true,"id":id,"host_session":"one"}),
+        )
+        .unwrap();
+        let args =
+            json!({"request_id":key,"actor":actor,"tool":"chat_lookup","args":{"view":"people"}});
+        assert_eq!(requests::tool(db, &args).unwrap()["state"], "denied");
+        assert_eq!(list(db, &json!({})).unwrap()["pending"], json!([]));
+        open["details"]["prompt"]["directory"] = json!("models");
+        assert_eq!(
+            requests::native::handle(db, &open).unwrap()["id"],
+            open["id"]
+        );
+        finish(db, &json!({"request_id":key,"answer":"Stopped."})).unwrap();
+        requests::revoke(
+            db,
+            &json!({"action":"personal.revoke","session":turn["session"],"to":turn["to"]}),
+        )
+        .unwrap();
+        let lookup = tool_request(db, "after-revoke", "chat_lookup", &json!({"view":"people"}));
+        assert_eq!(lookup["state"], "waiting");
+    }
+
+    #[test]
+    fn pending_directory_question_holds_off_duplicate_native_and_platform_prompts() {
+        let s = store();
+        let db = &s.db;
+        let key = "concurrent-directory";
+        begin(db, &message(db, key)).unwrap();
+        launch(db, key).unwrap();
+        let actor = secretary_id(db).unwrap();
+        let id = mint_random_hex(16).unwrap();
+        let mut open = json!({"action":"personal.native.open","request_id":key,"actor":actor,"id":id,"harness":"pi","host_session":"owner",
+            "details":{"ttl_ms":70000,"origin":"wire","call":"lookup","prompt":{"kind":"permission","question":"Directory?","directory":"people"}}});
+        requests::native::handle(db, &open).unwrap();
+        let read =
+            json!({"request_id":key,"actor":actor,"tool":"chat_lookup","args":{"view":"people"}});
+        open["id"] = json!(mint_random_hex(16).unwrap());
+        open["details"]["origin"] = json!("second");
+        open["details"]["call"] = json!("other");
+        for deferred in [false, true] {
+            if deferred {
+                requests::decide(db, &json!({"id":id,"revision":1,"decision":"defer"})).unwrap();
+            }
+            assert_eq!(
+                requests::native::handle(db, &open).unwrap_err().code(),
+                "permission_already_pending"
+            );
+            assert_eq!(
+                requests::tool(db, &read).unwrap_err().code(),
+                "permission_already_pending"
+            );
+            let pending = list(db, &json!({})).unwrap()["pending"].clone();
+            assert_eq!(pending.as_array().unwrap().len(), 1);
+            assert_eq!(pending[0]["id"], id);
+        }
+        requests::decide(db, &json!({"id":id,"revision":1,"decision":"cancel"})).unwrap();
+        assert_eq!(requests::tool(db, &read).unwrap()["state"], "waiting");
+    }
+
+    #[test]
     fn native_directory_permission_cannot_cross_calls_or_replace_a_platform_grant() {
         let s = store();
         let db = &s.db;

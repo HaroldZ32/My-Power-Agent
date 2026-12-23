@@ -112,8 +112,8 @@ def exercise(lab, kind, native):
                 print(kind, "platform-only read and continuation", api.posts, "posts")
                 return
             for api.case, action, state in [("once", ("1", "Enter"), "allowed_once"),
-                                             ("deny", ("n",), "denied"),
-                                             ("cancel", ("x",), "cancelled")]:
+                                             ("cancel", ("x",), "cancelled"),
+                                             ("deny", ("n",), "denied")]:
                 say(tty, "Check directory " + api.case)
                 tty.wait("宿主许可", also=("允许一次", "拒绝", "chat_lookup", "people"),
                          absent=("本会话同范围允许",), timeout=30)
@@ -140,7 +140,18 @@ def exercise(lab, kind, native):
                     assert ("verified" in api.outcomes[-1]) == (api.case == "once")
                 assert bool(receipt.get("used_by")) == (api.case == "once")
             assert api.identities == 3
-            print(kind, "ACP only one prompt per read, one verified receipt, deny, cancel",
+            api.case = "again"
+            say(tty, "Check directory again")
+            page = lab.until(lambda: turns(lab), lambda p: len(p["items"]) == 4 and
+                             p["items"][-1]["status"] in ("done", "interrupted"), timeout=35)
+            assert not page["pending"] and api.identities == 4
+            assert sum("verified" in result for result in api.outcomes) == 1
+            if kind == "dsh":
+                assert page["items"][-1]["answer"] == "ACP-RESULT-again"
+                assert len(api.outcomes) == 4
+            else:
+                assert page["items"][-1]["reason"] == "empty_service_reply" and len(api.outcomes) == 1
+            print(kind, "ACP one prompt per read, one verified receipt, cancel, deny, no repeat prompt",
                   api.posts, "posts", api.identities, "identities")
 
 
