@@ -276,6 +276,14 @@ fn send(db: &Connection, me: &Contact, capacity: i64, r: &Value) -> Result<Contr
     if let Some(key) = reply {
         if director::coordination::respond(db, key, &body, &outcome.value)? {
             ack(db, field(&body["to"][0]["address"], "identity")?, &id)?;
+        } else if personal::inquiry::respond(db, key, &body, &outcome.value)? {
+            ack(db, field(&body["to"][0]["address"], "identity")?, &id)?;
+            outcome.events.push(StoreEvent {
+                kind: "personal_changed".into(),
+                project_name: String::new(),
+                agent_id: None,
+                payload: json!({}),
+            });
         } else if secretary::inquiries::respond(db, key, &body, &outcome.value)? {
             ack(db, field(&body["to"][0]["address"], "identity")?, &id)?;
             outcome.events.push(StoreEvent {

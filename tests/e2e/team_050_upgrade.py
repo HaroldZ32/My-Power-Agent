@@ -213,7 +213,7 @@ def exercise(lab, old, stack):
     for _ in range(2):
         assert lab.cli("agent-channel", "storage-migrate")["writable"]
     current = writer(primary / "state/mailbox.sqlite3")
-    assert current == 51 and not lab.cli("agent-channel", "storage-check", bins=old)["writable"]
+    assert current == 52 and not lab.cli("agent-channel", "storage-check", bins=old)["writable"]
     for cmd in ("storage-migrate", "serve"):
         lab.invoke("agent-channel", cmd, bins=old, fail=True, timeout=12)
     with lab.serve():

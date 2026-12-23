@@ -324,7 +324,7 @@ impl Call<'_> {
         match self.tool {
             "chat_question" => self.question(),
             "chat_lookup" => self.lookup(None),
-            "chat_assignment" | "chat_import" | "chat_goal" | "chat_staffing" => {
+            "chat_assignment" | "chat_import" | "chat_goal" | "chat_inquiry" | "chat_staffing" => {
                 plans::propose(self, platform)
             }
             "chat_follow" => plans::follow(self),

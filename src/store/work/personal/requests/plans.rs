@@ -3,12 +3,13 @@
 use super::*;
 mod assignment;
 mod goal;
+pub(in crate::store::work) mod inquiry;
 mod intake;
 mod staffing;
 
 pub(super) fn initialize(db: &mut Connection) -> rusqlite::Result<()> {
     if database::has_table(db, "chat_plan_steps")? {
-        return Ok(());
+        return inquiry::initialize(db);
     }
     let tx = db.transaction()?;
     tx.execute_batch(
@@ -20,7 +21,8 @@ pub(super) fn initialize(db: &mut Connection) -> rusqlite::Result<()> {
         "UPDATE mpa_format SET min_writer=?1 WHERE slot=1 AND min_writer<?1",
         [database::CHAT_PLAN_WRITER],
     )?;
-    tx.commit()
+    tx.commit()?;
+    inquiry::initialize(db)
 }
 
 // Reuse the same validators as the advanced forms without saving a preview.
@@ -83,6 +85,7 @@ fn preview(call: &Call<'_>, env: &Value, previous: &Value) -> Result<Preview> {
         "chat_assignment" => assignment::preview(call, env),
         "chat_import" => intake::preview(call, env),
         "chat_goal" => goal::preview(call, env),
+        "chat_inquiry" => inquiry::preview(call, env),
         "chat_staffing" => staffing::preview(call, env, previous),
         _ => invalid("unsupported_plan"),
     }
@@ -240,6 +243,9 @@ pub(super) fn authorize(db: &Connection, r: &Value, req: &Value) -> Result<Value
     {
         return conflict("stale_review");
     }
+    if let Some(out) = inquiry::invalidate(db, r)? {
+        return Ok(out);
+    }
     current(db, &turn)?;
     let result = json!({"state":"executing","id":id,"turn":r["turn"],"revision":r["revision"],"review_id":r["review_id"]});
     db.execute(
@@ -305,7 +311,11 @@ fn complete(db: &Connection, r: &Value, outcome: &mut ControlOutcome, resume: bo
     Ok(())
 }
 
-pub(in crate::store::work) fn perform(tx: &Transaction<'_>, req: &Value) -> Result<ControlOutcome> {
+pub(in crate::store::work) fn perform(
+    tx: &Transaction<'_>,
+    req: &Value,
+    capacity: i64,
+) -> Result<ControlOutcome> {
     let id = field(req, "id")?;
     let r = get(tx, id)?;
     let issuing = req["phase"] == "issue";
@@ -319,6 +329,9 @@ pub(in crate::store::work) fn perform(tx: &Transaction<'_>, req: &Value) -> Resu
         return conflict("plan_expired");
     }
     let turn = receipt(tx, field(&r, "turn")?)?;
+    if let Some(out) = inquiry::invalidate(tx, &r)? {
+        return Ok(ControlOutcome::plain(out));
+    }
     current(tx, &turn)?;
     if turn["session"] != r["session"] || turn["waiting"] != id || turn["status"] != "waiting" {
         return conflict("stale_review");
@@ -379,6 +392,7 @@ pub(in crate::store::work) fn perform(tx: &Transaction<'_>, req: &Value) -> Resu
         "chat_assignment" => assignment::apply(tx, &r, req)?,
         "chat_import" => intake::apply(tx, &r, req)?,
         "chat_goal" => goal::apply(tx, &r, req)?,
+        "chat_inquiry" => inquiry::apply(tx, &r, req, capacity)?,
         "chat_staffing" => staffing::apply(tx, &r, req)?,
         _ => return invalid("unsupported_plan"),
     };
