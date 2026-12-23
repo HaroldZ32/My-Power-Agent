@@ -90,41 +90,76 @@ fn same(p: &Value, b: &Value) -> bool {
 }
 
 impl Profiles<'_> {
+    // The profile catalogue contains only heads. Resolve a configured
+    // revision through the same head, source and availability checks as
+    // a live appointment, including older revisions that are still valid.
+    fn resolve(&self, binding: &Value) -> Result<Option<Seat>> {
+        if !binding.is_object() {
+            return Ok(None);
+        }
+        match models::Binding::from_request(binding)?.resolve(self.db) {
+            Ok(seat)
+                if self.installed.contains(&seat.harness.as_str())
+                    && alias(self.env, &json!(seat)).is_some() =>
+            {
+                Ok(Some(seat))
+            }
+            Err(e @ Error::Storage(_)) => Err(e),
+            _ => Ok(None),
+        }
+    }
+
     fn find(&self, role: &str, person: &Value) -> Result<std::result::Result<Value, Preview>> {
         let x = self.input;
         let db = self.db;
         let mut evidence = availability::Evidence::load(db, Some(&self.installed))?;
-        let mut candidates = Vec::new();
-        for p in entries(&self.directory["profiles"]) {
-            if p["disabled"] == true
-                || x.harness.as_deref().is_some_and(|s| p["harness"] != s)
-                || x.profile.as_deref().is_some_and(|s| p["profile_id"] != s)
-                || x.model.as_deref().is_some_and(|s| p["model"] != s)
-                || x.effort.as_deref().is_some_and(|s| p["effort"] != s)
-            {
-                continue;
-            }
-            if alias(self.env, p).is_none() {
-                continue;
-            }
-            let seat = match models::Binding::from_request(p)?.resolve(db) {
-                Ok(v) => v,
-                Err(e @ Error::Storage(_)) => return Err(e),
-                Err(_) => continue,
-            };
-            if evidence.error(&seat, self.snapshot).is_none() {
-                candidates.push(p)
-            }
-        }
-        if candidates.is_empty() {
-            return Ok(Err(Preview::Unavailable("no_compatible_profile")));
-        }
         let defaults = entries(&self.directory["defaults"]);
         let person = if let Some(identity) = person["identity"].as_str() {
             profile::record(db, identity)?["binding"].clone()
         } else {
             Value::Null
         };
+        let mut bindings = entries(&self.directory["profiles"])
+            .iter()
+            .filter(|p| {
+                p["disabled"] != true && x.profile.as_deref().is_none_or(|id| p["profile_id"] == id)
+            })
+            .collect::<Vec<_>>();
+        if x.profile.is_none() {
+            for b in defaults
+                .iter()
+                .filter(|b| {
+                    b["instance"] == ""
+                        || (!self.uid.is_empty() && b["instance"] == self.uid && b["role"] == role)
+                })
+                .chain(std::iter::once(&person))
+            {
+                if b.is_object() && !bindings.iter().any(|p| same(p, b)) {
+                    bindings.push(b);
+                }
+            }
+        }
+        let mut candidates = Vec::new();
+        for b in bindings {
+            let Some(seat) = self.resolve(b)? else {
+                continue;
+            };
+            if x.harness.as_ref().is_some_and(|s| seat.harness != *s)
+                || x.model
+                    .as_ref()
+                    .is_some_and(|s| seat.model.as_ref() != Some(s))
+                || x.effort
+                    .as_ref()
+                    .is_some_and(|s| seat.effort.as_ref() != Some(s))
+                || evidence.error(&seat, self.snapshot).is_some()
+            {
+                continue;
+            }
+            candidates.push(json!(seat));
+        }
+        if candidates.is_empty() {
+            return Ok(Err(Preview::Unavailable("no_compatible_profile")));
+        }
         let preferred = |p: &Value| {
             if x.profile.is_some() {
                 return (0, "explicit");
@@ -143,7 +178,7 @@ impl Profiles<'_> {
             (4, "recommendation")
         };
         candidates.sort_by_key(|p| preferred(p).0);
-        let p = candidates[0];
+        let p = &candidates[0];
         let (rank, origin) = preferred(p);
         let options: Vec<_> = candidates
             .iter()
@@ -179,17 +214,10 @@ impl Profiles<'_> {
     fn chat(&self, runtime: &Value) -> Result<Value> {
         let org = profile::record(self.db, "organization")?;
         let b = &org["binding"];
-        if let Some(p) = entries(&self.directory["profiles"]).iter().find(|p| {
-            same(p, b)
-                && p["disabled"] != true
-                && self
-                    .installed
-                    .contains(&p["harness"].as_str().unwrap_or_default())
-                && alias(self.env, p).is_some()
-        }) {
-            models::Binding::from_request(b)?.resolve(self.db)?;
+        if let Some(seat) = self.resolve(b)? {
+            let p = json!(seat);
             return Ok(
-                json!({"binding":b,"origin":"organization","account":alias(self.env,p),"harness":p["harness"],
+                json!({"binding":b,"origin":"organization","account":alias(self.env,&p),"harness":p["harness"],
                 "model":p["model"],"effort":p["effort"],"source":p["source_ref"]}),
             );
         }
@@ -601,7 +629,7 @@ fn issue(db: &Connection, r: &Value, req: &Value, p: &Value) -> Result<ControlOu
     }
     let request = field(r, "id")?;
     if p["chat"]["origin"] == "person" {
-        profile::bind(
+        profile::inherit(
             db,
             &json!({"action":"personal.bind","to":contact.address,"scope":"person",
             "version":0,"binding":p["chat"]["binding"],"request_id":format!("chat-{request}-{id}")}),
@@ -737,4 +765,102 @@ pub(super) fn apply(tx: &Transaction<'_>, r: &Value, req: &Value) -> Result<Cont
     }
     outcome.value = result;
     Ok(outcome)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn revised() -> Store {
+        let store = Store::open(Path::new(":memory:"), 16, Default::default()).unwrap();
+        let db = &store.db;
+        for mut change in [
+            json!({"action":"create","name":"Engineering","harness":"pi","model":"fixture/original"}),
+            json!({"action":"default.set","harness":"pi","revision":1}),
+            json!({"action":"edit","name":"Engineering","harness":"pi","model":"fixture/edited","revision":1}),
+        ] {
+            change["profile_id"] = json!("work");
+            change["request_id"] = change["action"].clone();
+            change["version"] = json!(models::version(db).unwrap());
+            if change["action"] == "edit" {
+                let pin = json!({"profile_id":"work","revision":1});
+                people::insert(db, "8101", "Test One").unwrap();
+                let person = address::person(db, "8101").unwrap().address;
+                profile::bind(db,&json!({"action":"personal.bind","to":person,"scope":"person","version":0,"binding":pin,"request_id":"person"})).unwrap();
+                profile::bind(db,&json!({"action":"personal.bind","scope":"default","version":0,"binding":pin,"request_id":"org"})).unwrap();
+            }
+            models::write_model(db, &change).unwrap();
+        }
+        store
+    }
+
+    fn profiles<'a>(db: &'a Connection, input: &'a Input) -> Profiles<'a> {
+        Profiles {
+            db,
+            env: &Value::Null,
+            input,
+            uid: "project-a",
+            directory: models::list(db, models::version(db).unwrap()).unwrap(),
+            installed: vec!["pi"],
+            snapshot: false,
+        }
+    }
+
+    fn seat(profiles: &Profiles<'_>, person: &Value) -> Value {
+        let Ok(found) = profiles.find("member", person).unwrap() else {
+            panic!("expected one usable seat")
+        };
+        found
+    }
+
+    #[test]
+    fn pinned_staffing_defaults_survive_a_new_catalog_revision() {
+        let s = revised();
+        let db = &s.db;
+        let standard = Input::default();
+        let p = profiles(db, &standard);
+        assert_eq!(p.directory["profiles"][0]["revision"], 2);
+        let global = seat(&p, &Value::Null);
+        assert_eq!(global["model"], "fixture/original");
+        assert_eq!(global["origin"], "global_default");
+        let mut project = profiles(db, &standard);
+        project.directory["defaults"][0]["instance"] = json!("project-a");
+        project.directory["defaults"][0]["role"] = json!("member");
+        let assigned = seat(&project, &Value::Null);
+        assert_eq!(assigned["binding"]["revision"], 1);
+        assert_eq!(assigned["origin"], "project_default");
+        let latest = Input {
+            profile: Some("work".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            seat(&profiles(db, &latest), &Value::Null)["model"],
+            "fixture/edited"
+        );
+        models::write_model(db,&json!({"action":"disable","profile_id":"work","revision":2,"request_id":"disable","version":models::version(db).unwrap()})).unwrap();
+        assert!(profiles(db, &standard)
+            .find("member", &Value::Null)
+            .unwrap()
+            .is_err());
+    }
+
+    #[test]
+    fn pinned_staffing_person_and_organization_are_independent_of_the_latest_revision() {
+        let s = revised();
+        let db = &s.db;
+        let pin = json!({"profile_id":"work","revision":1});
+        let person = address::person(db, "8101").unwrap().address;
+        let ordinary = Input::default();
+        let mut p = profiles(db, &ordinary);
+        p.directory["defaults"] = json!([]);
+        let runtime = seat(&p, &json!({"identity":person.identity}));
+        assert_eq!(runtime["origin"], "person");
+        assert_eq!(runtime["binding"], pin);
+        let fallback = seat(&p, &Value::Null);
+        assert_eq!(fallback["binding"]["revision"], 2);
+        let chat = p.chat(&fallback).unwrap();
+        assert_eq!(chat["origin"], "organization");
+        assert_eq!(chat["binding"], pin);
+        assert_eq!(chat["model"], "fixture/original");
+    }
 }
