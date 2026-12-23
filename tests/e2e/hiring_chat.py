@@ -159,14 +159,19 @@ def variations(lab, case):
         api = configure(lab, stack, False)
         if case in ("transfer", "group"):
             project(lab)
-        if case == "leader":
+        if case in ("leader", "mixed"):
             lab.new_project("login")
+        if case == "mixed":
+            for agent in (LEAD, AVAILABLE, "8913"):
+                lab.spawn(agent)
         if case == "sources":
             account(lab, stack, "account-b")
         api.plan = {
             "person": dict(mode="hire", names=["New Colleague"], harness="codex"),
             "transfer": dict(mode="transfer", project="login", harness="codex"),
             "leader": dict(mode="hire", project="login", harness="codex"),
+            "mixed": dict(mode="mixed", project="login", people=[AVAILABLE], count=3, leader="first_hire",
+                          positions=["测试", "负责人", "开发"], harness="codex"),
             "group": dict(mode="fill", project="login", count=2, group="Bridge", harness="codex"),
             "sources": dict(mode="hire", harness="codex"),
         }[case]
@@ -175,6 +180,7 @@ def variations(lab, case):
             goal = {"person": "给我加个新 agent，命名为 New Colleague，用 Codex",
                     "transfer": "把现有空闲同事调一个过来，用 Codex，放到 login",
                     "leader": "给 login 新建一个 Agent，用 Codex",
+                    "mixed": "让 8912 来做测试，再新招一位带队和一位开发，都用 Codex，加入 login",
                     "group": "login 补两个人，用 Codex，组建 Bridge 小组",
                     "sources": "招个新员工，用 Codex"}[case]
             if case in ("leader", "sources"):
@@ -187,14 +193,26 @@ def variations(lab, case):
                 draft = turns(lab)["pending"][0]
             else:
                 draft = plan(lab, tty, goal)
-            new = 0 if case == "transfer" else 1
+            new = {"transfer": 0, "mixed": 2}.get(case, 1)
+            if case == "mixed":
+                people = draft["effect"]["people"]
+                assert [p["position"] for p in people] == ["测试", "负责人", "开发"]
+                assert [p["create"] for p in people] == [False, True, True]
+                assert people[0]["id"] == AVAILABLE and not lab.board("login")["seats"]
+                assert draft["effect"]["target"]["leader"] == people[1]["id"]
+                tty.wait("新建 2", also=("测试", "负责人", "开发"))
             assert draft["effect"]["create"] == new
             if case == "sources":
                 tty.wait("account-b")
             if case == "person":
                 tty.wait("New Colleague", also=("无项目",))
-            approve(lab, tty, draft, new)
+            receipt = approve(lab, tty, draft, new)["receipt"]["result"]
             assert len(files(lab)) == len(before) + new
+            if case == "mixed":
+                assert [p["position"] for p in receipt["people"]] == ["测试", "负责人", "开发"]
+                b = lab.board("login")
+                assert set(b["seats"]) == {p["id"] for p in people} and b["leader"] == people[1]["id"]
+                assert api.posts == 2 and not turns(lab)["pending"]
             if case == "leader":
                 assert lab.board("login")["leader"] == draft["effect"]["people"][0]["id"]
             if case in ("transfer", "group"):
@@ -286,7 +304,7 @@ if __name__ == "__main__":
     for scenario in ("reject", "edit", "approve", "change", "pinned-org", "pinned-person"):
         with tempfile.TemporaryDirectory(prefix="mpa-hire-") as root:
             exercise(Lab(Path(root)), scenario)
-    for scenario in ("person", "transfer", "leader", "group", "sources"):
+    for scenario in ("person", "transfer", "leader", "group", "sources", "mixed"):
         with tempfile.TemporaryDirectory(prefix="mpa-hire-") as root:
             variations(Lab(Path(root)), scenario)
     with tempfile.TemporaryDirectory(prefix="mpa-hire-") as root:
