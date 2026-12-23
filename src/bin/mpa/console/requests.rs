@@ -159,6 +159,76 @@ impl Panel {
         }
     }
 
+    pub fn activate(&mut self, target: pointer::Target) -> Option<(Op, String)> {
+        use pointer::Target;
+        match target {
+            Target::Choice(index) if self.custom.is_none() && index < self.options().len() => {
+                self.selection = Some(index);
+                if self.multiple() {
+                    self.toggle()
+                }
+                if self.plan() && !self.executing() && index == 1
+                    || !self.plan()
+                        && self.custom_allowed()
+                        && index == items(&self.request["choices"]).len()
+                {
+                    self.custom = Some(Editor::default())
+                }
+                None
+            }
+            Target::Submit => self.commit_choice(),
+            Target::Later if self.custom.is_some() => {
+                self.custom = None;
+                None
+            }
+            Target::Later => Some(self.send("defer")),
+            Target::Cancel => Some(self.send("cancel")),
+            _ => None,
+        }
+    }
+
+    fn commit_choice(&mut self) -> Option<(Op, String)> {
+        if let Some(e) = &self.custom {
+            return (!e.text.trim().is_empty())
+                .then(|| self.send(if self.plan() { "edit" } else { "answer" }));
+        }
+        let index = self.selection?;
+        let len = self.options().len();
+        if self.plan() {
+            if index == 0 {
+                return Some(self.send("approve"));
+            }
+            if self.executing() {
+                return Some(self.send("cancel"));
+            }
+            if index == 1 {
+                self.custom = Some(Editor::default());
+                return None;
+            }
+            return Some(self.send("deny"));
+        }
+        if self.permission() {
+            return Some(self.send(if index == 0 {
+                "once"
+            } else if index + 1 == len {
+                "deny"
+            } else {
+                "session"
+            }));
+        }
+        if self.custom_allowed() && index + 1 == len {
+            self.custom = Some(Editor::default());
+            return None;
+        }
+        if self.picked.is_empty() {
+            if self.multiple() {
+                return None;
+            }
+            self.picked.insert(index);
+        }
+        Some(self.send("answer"))
+    }
+
     pub fn key(&mut self, key: KeyEvent) -> Option<(Op, String)> {
         use KeyCode::*;
         if key.kind != KeyEventKind::Press {
@@ -167,9 +237,7 @@ impl Panel {
         if let Some(e) = &mut self.custom {
             match key.code {
                 Esc => self.custom = None,
-                Enter if !e.text.trim().is_empty() => {
-                    return Some(self.send(if self.plan() { "edit" } else { "answer" }))
-                }
+                Enter => return self.commit_choice(),
                 code if !key.modifiers.contains(KeyModifiers::CONTROL) => e.edit(code),
                 _ => {}
             }
@@ -197,40 +265,7 @@ impl Panel {
                 }
             }
             Char(' ') if self.multiple() => self.toggle(),
-            Enter => {
-                let index = self.selection?;
-                if self.plan() {
-                    if index == 0 {
-                        return Some(self.send("approve"));
-                    }
-                    if self.executing() {
-                        return Some(self.send("cancel"));
-                    }
-                    if index == 1 {
-                        self.custom = Some(Editor::default());
-                        return None;
-                    }
-                    return Some(self.send("deny"));
-                }
-                if self.permission() {
-                    let choice = if index == 0 {
-                        "once"
-                    } else if index + 1 == len {
-                        "deny"
-                    } else {
-                        "session"
-                    };
-                    return Some(self.send(choice));
-                }
-                if self.custom_allowed() && index + 1 == len {
-                    self.custom = Some(Editor::default());
-                } else {
-                    if self.picked.is_empty() {
-                        self.picked.insert(index);
-                    }
-                    return Some(self.send("answer"));
-                }
-            }
+            Enter => return self.commit_choice(),
             _ => {}
         }
         None
@@ -247,7 +282,7 @@ impl Panel {
         }
     }
 
-    pub fn draw(&mut self, f: &mut Frame) {
+    pub fn draw(&mut self, f: &mut Frame, pointer: &pointer::Pointer) {
         let screen = f.area();
         if screen.width < 32 || screen.height < 12 {
             return;
@@ -298,6 +333,7 @@ impl Panel {
             Constraint::Length(1),
         ])
         .areas(inner);
+        pointer.add(self.area, pointer::Target::Question);
         self.choices = options;
         self.footer = footer;
         let cost = tr(
@@ -349,6 +385,8 @@ impl Panel {
                     } else {
                         "[ ] "
                     }
+                } else if self.selection == Some(i) {
+                    "✓ "
                 } else {
                     ""
                 };
@@ -366,6 +404,15 @@ impl Panel {
                 &mut state,
             );
             self.offset = state.offset();
+            for (pos, index) in (state.offset()..choices.len())
+                .take(options.height as usize)
+                .enumerate()
+            {
+                pointer.add(
+                    Rect::new(options.x, options.y + pos as u16, options.width, 1),
+                    pointer::Target::Choice(index),
+                );
+            }
         }
         let tip = if max > 0 {
             tr("PgUp/PgDn · Scroll", "PgUp/PgDn 滚动详情")
@@ -375,17 +422,27 @@ impl Panel {
             tr("↑↓ / number · Select", "方向键或数字选择")
         };
         f.render_widget(Line::from(tip).fg(MUTED), hint);
-        f.render_widget(
-            Line::from(if self.custom.is_some() {
-                tr("Enter Send   Esc Back", "Enter 提交   Esc 返回")
-            } else {
-                tr(
-                    "Enter OK   Esc Later   X Cancel",
-                    "Enter 确定  Esc 稍后  X 取消",
-                )
-            })
-            .fg(GOLD),
-            footer,
-        );
+        let (confirm, later, cancel) = if self.custom.is_some() {
+            (
+                tr("Enter Send", "Enter 提交"),
+                tr("Esc Back", "Esc 返回"),
+                "",
+            )
+        } else if footer.width < 34 {
+            (tr("OK", "确定"), tr("Later", "稍后"), tr("Cancel", "取消"))
+        } else {
+            (
+                tr("Enter OK", "Enter 确定"),
+                tr("Esc Later", "Esc 稍后"),
+                tr("X Cancel", "X 取消"),
+            )
+        };
+        let label = format!("{confirm}   {later}   {cancel}");
+        pointer.button(footer, &label, confirm, pointer::Target::Submit);
+        pointer.button(footer, &label, later, pointer::Target::Later);
+        if !cancel.is_empty() {
+            pointer.button(footer, &label, cancel, pointer::Target::Cancel)
+        }
+        f.render_widget(Line::from(label).fg(GOLD), footer);
     }
 }

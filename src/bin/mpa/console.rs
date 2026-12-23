@@ -13,6 +13,7 @@ mod models;
 mod navigation;
 mod people;
 mod personal;
+mod pointer;
 mod promotion;
 mod proposals;
 mod requests;
@@ -27,8 +28,8 @@ use super::*;
 use crossterm::{
     cursor::Show,
     event::{
-        self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEvent, KeyEventKind,
-        KeyModifiers,
+        self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+        Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers,
     },
     execute,
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
@@ -288,6 +289,7 @@ impl Row {
 
 #[derive(Default)]
 struct App {
+    pointer: pointer::Pointer,
     appearance: appearance::Appearance,
     briefing: briefing::Panel,
     coordination: coordination::Panel,
@@ -1023,6 +1025,7 @@ impl Drop for Screen {
     fn drop(&mut self) {
         let _ = execute!(
             io::stdout(),
+            DisableMouseCapture,
             DisableBracketedPaste,
             LeaveAlternateScreen,
             Show
@@ -1115,19 +1118,49 @@ async fn session(app: &mut App, listener: &mut briefing::Listener) -> io::Result
     enable_raw_mode()?;
     let _screen = Screen;
     execute!(io::stdout(), EnterAlternateScreen, EnableBracketedPaste)?;
+    if app.pointer.enabled {
+        execute!(io::stdout(), EnableMouseCapture)?
+    }
     let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
     let mut pending = std::collections::VecDeque::new();
     while !app.quit {
+        if std::mem::take(&mut app.pointer.toggle) {
+            app.pointer.enabled = !app.pointer.enabled;
+            app.pointer.reset();
+            if app.pointer.enabled {
+                execute!(io::stdout(), EnableMouseCapture)?
+            } else {
+                execute!(io::stdout(), DisableMouseCapture)?
+            }
+            app.notice = if app.pointer.enabled {
+                tr("Mouse on · F8 to select text", "已启用鼠标 · F8 切换复制")
+            } else {
+                tr(
+                    "Use terminal selection · F8 for mouse",
+                    "使用终端选择复制 · F8 恢复鼠标",
+                )
+            }
+            .into()
+        }
         listener.prepare(app);
         terminal.draw(|f| app.draw(f))?;
         listener.drawn(app).await;
         let next = match pending.pop_front() {
-            Some(event) => Input::Terminal(event),
+            Some((focus, event)) if focus == app.focus() || matches!(event, Event::Resize(..)) => {
+                Input::Terminal(event)
+            }
+            Some(_) => continue,
             None => tokio::select! {
                 input=read_input(app)=>input?,
                 _=listener.changed()=>Input::Redraw
             },
         };
+        if matches!(
+            &next,
+            Input::Terminal(Event::Resize(..) | Event::Key(_) | Event::Paste(_))
+        ) {
+            app.pointer.release()
+        }
         let size = terminal.size()?;
         let (width, height) = if app.modern() { (32, 12) } else { (44, 14) };
         if (size.width < width || size.height < height)
@@ -1167,6 +1200,13 @@ async fn session(app: &mut App, listener: &mut briefing::Listener) -> io::Result
                 .into();
                 None
             }
+            Input::Terminal(Event::Key(k))
+                if k.kind == KeyEventKind::Press && k.code == KeyCode::F(8) =>
+            {
+                app.pointer.toggle = true;
+                None
+            }
+            Input::Terminal(Event::Mouse(m)) => app.mouse(m),
             Input::Terminal(Event::Key(k)) if k.kind != KeyEventKind::Release => app.key(k),
             Input::Terminal(Event::Paste(s)) => {
                 app.paste(&s);
@@ -1200,6 +1240,8 @@ async fn session(app: &mut App, listener: &mut briefing::Listener) -> io::Result
                     && (app.editing()
                         || app.conference.is_some()
                         || matches!(app.tab, Tab::Work | Tab::People)));
+            let focus = app.focus();
+            let interrupt = app.pointer.interrupt.clone();
             let result = {
                 let long = model
                     || matches!(
@@ -1219,18 +1261,44 @@ async fn session(app: &mut App, listener: &mut briefing::Listener) -> io::Result
                 loop {
                     tokio::select! {
                         outcome = &mut result => break outcome,
-                        _ = tokio::time::sleep(Duration::from_millis(100)), if !model => {
-                            if event::poll(Duration::ZERO)? {
-                                let event = event::read()?;
-                                if matches!(event, Event::Key(k) if k.modifiers.contains(KeyModifiers::CONTROL) && k.code == KeyCode::Char('c')) {
-                                    return Err(io::Error::new(io::ErrorKind::Interrupted, tr("Exited. Check task status before retrying.", "已退出，请在重试前核对任务状态。")));
+                        _ = tokio::time::sleep(Duration::from_millis(50)) => {
+                            for _ in 0..64{
+                                if !event::poll(Duration::ZERO)?{break}
+                                let event=event::read()?;
+                                let ctrl_c=matches!(event,Event::Key(k) if k.kind!=KeyEventKind::Release && k.modifiers.contains(KeyModifiers::CONTROL) && k.code==KeyCode::Char('c'));
+                                if model && (ctrl_c || matches!(event,Event::Key(k) if k.kind==KeyEventKind::Press && k.code==KeyCode::Esc)){
+                                    interrupt.send_modify(|n|*n=n.wrapping_add(1));
+                                    continue
                                 }
-                                if typing { pending.push_back(event); }
+                                if ctrl_c{
+                                    return Err(io::Error::new(io::ErrorKind::Interrupted,tr("Exited. Check task status before retrying.", "已退出，请在重试前核对任务状态。")));
+                                }
+                                if (typing || model || matches!(event,Event::Resize(..))) && pending.len()<2048 &&
+                                    !matches!(event,Event::Mouse(m) if m.kind==event::MouseEventKind::Moved){
+                                    pending.push_back((focus.clone(),event));
+                                }
                             }
                         }
                     }
                 }
             };
+            // Events already buffered by the terminal predate any newly
+            // displayed request. They must not confirm a different revision.
+            if focus != app.focus()
+                && (app.personal.panel.is_some() || matches!(app.dialog, Some(Dialog::Confirm(..))))
+            {
+                app.pointer.reset();
+                for _ in 0..128 {
+                    if !event::poll(Duration::ZERO)? {
+                        break;
+                    }
+                    let event = event::read()?;
+                    if matches!(event,Event::Key(k) if k.modifiers.contains(KeyModifiers::CONTROL) && k.code==KeyCode::Char('c'))
+                    {
+                        app.quit = true
+                    }
+                }
+            }
             app.composer.live.clear();
             if let Err(e) = result.unwrap_or_else(|_| {
                 Err(tr(

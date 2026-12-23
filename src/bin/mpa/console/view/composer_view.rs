@@ -100,6 +100,8 @@ impl App {
         let inside = border.inner(input);
         f.render_widget(border, input);
         let top = (y + 1).saturating_sub(inside.height as usize);
+        self.pointer.add(inside, pointer::Target::Edit(top));
+        self.pointer.add(activity, pointer::Target::Read);
         if draft.editor.text.is_empty() {
             f.render_widget(
                 Line::from(if self.direct.open() {
@@ -179,6 +181,18 @@ impl App {
                 " Enter 发送   / 命令   Ctrl+P 项目   ? 帮助",
             )
         };
+        if self.personal_home() {
+            for (button, target) in [
+                ("Ctrl+D", pointer::Target::Contact),
+                ("^D", pointer::Target::Contact),
+                ("Ctrl+L", pointer::Target::Clear),
+                ("^L", pointer::Target::Clear),
+                ("Enter", pointer::Target::Send),
+                ("回车", pointer::Target::Send),
+            ] {
+                self.pointer.button(footer, keys, button, target);
+            }
+        }
         f.render_widget(Line::from(keys).fg(ACCENT), footer);
         if let Some(menu) = &self.composer.menu {
             let h = (body.height + 1).min(12);
@@ -199,6 +213,12 @@ impl App {
             // Clear resets both colors, including the foreground inherited
             // from the page. Paint ordinary rows and the empty state too.
             let border = panel(&title, ACCENT).bg(INK).fg(Color::Rgb(235, 241, 248));
+            self.pointer.frame();
+            let area = border.inner(popup);
+            self.pointer.add(
+                Rect::new(popup.x, popup.y, popup.width, 1),
+                pointer::Target::Close,
+            );
             let hits = menu.matches();
             if hits.is_empty() {
                 f.render_widget(
@@ -207,6 +227,7 @@ impl App {
                     popup,
                 );
             } else {
+                let mut state = ListState::default().with_selected(Some(menu.selected));
                 let rows = hits.iter().map(|(title, _)| ListItem::new(title.as_str()));
                 f.render_stateful_widget(
                     List::new(rows)
@@ -214,8 +235,19 @@ impl App {
                         .highlight_symbol("› ")
                         .highlight_style(Style::new().fg(INK).bg(ACCENT).bold()),
                     popup,
-                    &mut ListState::default().with_selected(Some(menu.selected)),
+                    &mut state,
                 );
+                for (i, (name, _)) in hits
+                    .iter()
+                    .enumerate()
+                    .skip(state.offset())
+                    .take(area.height as usize)
+                {
+                    self.pointer.add(
+                        Rect::new(area.x, area.y + (i - state.offset()) as u16, area.width, 1),
+                        pointer::Target::Menu(i, name.clone()),
+                    )
+                }
             }
         }
     }

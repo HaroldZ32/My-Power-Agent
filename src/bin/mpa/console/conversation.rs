@@ -811,7 +811,8 @@ impl App {
                     } else {
                         0
                     };
-                    model_reply(client, request, cursor, |chunk| {
+                    let interrupt = self.pointer.interrupt.subscribe();
+                    model_reply(client, request, cursor, interrupt, |chunk| {
                         if self.composer.live.len().saturating_add(chunk.len()) <= 32768 {
                             self.composer.live.push_str(chunk);
                         }
@@ -916,6 +917,7 @@ async fn model_reply(
     client: &AdminClient,
     req: Value,
     cursor: u64,
+    mut cancel: tokio::sync::watch::Receiver<u64>,
     mut display: impl FnMut(&str) -> Result<()>,
 ) -> Result<Value> {
     // Meeting streams can omit transient conversation deltas. Use a separate
@@ -940,7 +942,6 @@ async fn model_reply(
     let turn = client.conversation(req);
     let lookup = lookup_turn(|| client.conversation(receipt.clone()));
     tokio::pin!(turn, lookup);
-    let mut input = tokio::time::interval(Duration::from_millis(80));
     loop {
         tokio::select! {
             result=&mut turn=>return result,
@@ -971,15 +972,9 @@ async fn model_reply(
                     display(chunk)?;
                 }
             }
-            _=input.tick()=>{
-                if event::poll(Duration::ZERO).map_err(|e|e.to_string())? {
-                    if let Event::Key(k)=event::read().map_err(|e|e.to_string())?{
-                        if k.kind!=KeyEventKind::Release && (k.code==KeyCode::Esc ||
-                           k.code==KeyCode::Char('c') && k.modifiers.contains(KeyModifiers::CONTROL)){
-                            client.conversation(interrupt.clone()).await?;
-                        }
-                    }
-                }
+            changed=cancel.changed()=>{
+                changed.map_err(|_|"terminal_closed".to_owned())?;
+                client.conversation(interrupt.clone()).await?;
             }
         }
     }

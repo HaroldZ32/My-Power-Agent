@@ -217,23 +217,15 @@ impl App {
         self.composer.consent.unknown.push(request.clone());
         let call = client.secretary(request.clone());
         tokio::pin!(call);
-        let mut tick = tokio::time::interval(Duration::from_millis(80));
-        let answer = loop {
-            tokio::select! {
-                r=&mut call=>break r?,
-                _=tick.tick()=>{
-                    if event::poll(Duration::ZERO).map_err(|e|e.to_string())? {
-                        if let Event::Key(k)=event::read().map_err(|e|e.to_string())? {
-                            if k.kind!=KeyEventKind::Release && (k.code==KeyCode::Esc ||
-                                k.code==KeyCode::Char('c') && k.modifiers.contains(KeyModifiers::CONTROL)) {
-                                self.composer.consent.permitted=None;
-                                break client.secretary(json!({"action":"draft","step":"interrupt","project":request["project"],
-                                    "expected_instance":request["expected_instance"],"request_id":request["request_id"]})).await?
-                            }
-                        }
-                    }
+        let mut interrupt = self.pointer.interrupt.subscribe();
+        let answer = tokio::select! {
+                r=&mut call=>r?,
+                changed=interrupt.changed()=>{
+                    changed.map_err(|_|"terminal_closed".to_owned())?;
+                    self.composer.consent.permitted=None;
+                    client.secretary(json!({"action":"draft","step":"interrupt","project":request["project"],
+                        "expected_instance":request["expected_instance"],"request_id":request["request_id"]})).await?
                 }
-            }
         };
         self.interpreted(client, request, answer).await
     }
