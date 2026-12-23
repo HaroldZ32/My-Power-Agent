@@ -72,6 +72,16 @@ pub(super) fn options(db: &Connection, req: &Value) -> Result<Value> {
 }
 
 pub(super) fn bind(db: &Connection, req: &Value) -> Result<Value> {
+    save_binding(db, req, true)
+}
+
+// A new contact may inherit a pinned default. The plan was rechecked
+// in this transaction. Interactive profile edits still require the head.
+pub(super) fn inherit(db: &Connection, req: &Value) -> Result<Value> {
+    save_binding(db, req, false)
+}
+
+fn save_binding(db: &Connection, req: &Value, require_latest: bool) -> Result<Value> {
     models::check_fields(
         req,
         &["action", "to", "scope", "version", "binding", "request_id"],
@@ -111,7 +121,7 @@ pub(super) fn bind(db: &Connection, req: &Value) -> Result<Value> {
         Some(v) => {
             models::check_fields(v, &["profile_id", "revision"])?;
             let binding = models::Binding::from_request(v)?;
-            if binding.latest(db)? != binding.revision {
+            if require_latest && binding.latest(db)? != binding.revision {
                 return conflict("stale_model_revision");
             }
             binding.resolve(db)?;
