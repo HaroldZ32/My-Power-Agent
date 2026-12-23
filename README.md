@@ -401,6 +401,7 @@ See the [full static channel & Meeting protocol specification](README.zh-CN.md#�
 | **Harnesses & Plugins** | [DSH, Codex, AGY & Pi plugins and resident teams](docs/harnesses.md) |
 | **MemOS Memory Engine** | [MemOS Universal Management API (`/api/v1`)](docs/memory-api.md) |
 | **Upgrades, Backups & Handover** | [Offline storage preflight & upgrade](docs/storage-preflight.zh-CN.md) · [Offline backup, restore & handover](docs/recovery.zh-CN.md) |
+| **M50–M56 (planned)** | [Direct conversations, permissions and delegated work](docs/roadmap-m50-m56.zh-CN.md) · [Implementation plan](docs/plan-m50-m56.zh-CN.md) · [Tests of agent autonomy](docs/plan-m50-m56.zh-CN.md#blind) |
 | **M43–M49** | [Single-machine agent collaboration roadmap](docs/roadmap-m43-m49.zh-CN.md) · [Implementation plan and acceptance criteria](docs/plan-m43-m49.zh-CN.md) · [Joint acceptance](docs/acceptance-m43-m49.zh-CN.md) |
 | **Working together** | [Write access](docs/work-scope.zh-CN.md) · [Candidate inspection and independent checks](docs/candidate-inspection.zh-CN.md) · [Submission receipts and continuation](docs/work-interactive.zh-CN.md) · [Local execution and recovery](docs/local-execution.zh-CN.md) |
 | **Long-term direction** | [General-purpose projects, non-code deliverables and distributed execution](docs/roadmap-long-term.zh-CN.md) |
