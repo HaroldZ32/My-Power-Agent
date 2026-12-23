@@ -41,6 +41,12 @@
 
 收到 #180 的审核意见后，用[三人 Git 工程](../tests/e2e/git_verification_runtime.py)复现了普通 Python 导入造成的误判。Pi 中的复验人已经看到 `python3 check.py` 通过，收尾却因新建的 `__pycache__/` 报 `verification_tree_changed`。`2171ff9` 的 [Rust 用例](../tests/exec_git_mcp/review_version.rs)同样失败。`4fc2b18` 为 Git 复验提供独立的临时目录。普通导入和 `-B` 都通过，手工写入候选中的缓存文件仍被拒绝。Pi 完整走了两次创建子单、提交代码、他人复验和负责人验收，每次三方记录指向同一提交。
 
+### 复验人改派
+
+按[发布审查意见](https://github.com/HaroldZ32/My-Power-Agent/pull/183#discussion_r5024253532)在 `6cba647` 核对两种工程。用仅覆盖现有子单的授权，让快照整合完成并停在复验领取前。将复验人从 63 换成 64，原服务返回成功，但旧单变成 `CANCELLED`，经办人是 64，复验记录仍为 63。Git 工程原本就拒绝了直接改派。
+
+修复后，[快照演练](../tests/delivery.rs)把原单分别指派给另一名合格成员和原作者，两次都返回 `reissue_verification_required`。看板、复验人和原整合不变，6 次额度只用了作者与负责人各一次。取消旧复验单后，重新整合并指定 64，晋升回执指向新单和新复验人。[Git 对照](../tests/work_queue/projects.rs)验证原复验人能继续交付，带有非法转派的换届请求整批回滚。只换届后，预览、看板和[终端](../src/bin/mpa/console/work/tests.rs)均引导重新发起复验。
+
 ### 离线安装预演
 
 另用 `185d2ce` 的 Linux 静态程序和 v0.4.0 包内同版运行时预演安装。临时 HOME 下的五个程序逐一核对摘要。只把安装目录放进 PATH 时，包内 Git 2.39.5 能建库、提交和读回文件，Node 24.22.3 能运行脚本。再接入本机客户端，验证首个工程独立交付、双端简报与追问、从 v0.4.0 托管升级及两个版本各自恢复备份。预演使用开发构建，正式发行包由发布流程另行验证。

@@ -1,5 +1,15 @@
 use super::*;
 
+impl Order {
+    pub(super) fn transfer_action(&self) -> &'static str {
+        if self.has_bound_verifier() {
+            "reissue_verification"
+        } else {
+            "reassign"
+        }
+    }
+}
+
 impl Board {
     fn promoted_child(o: &Order, leader: &str) -> bool {
         o.parent.is_some()
@@ -11,7 +21,7 @@ impl Board {
         let (actor, action) = if o.state == "SUBMITTED" {
             ("0", "user_review")
         } else if self.seats.keys().any(|id| id != leader) {
-            (leader, "reassign")
+            (leader, o.transfer_action())
         } else {
             ("0", "add_member")
         };

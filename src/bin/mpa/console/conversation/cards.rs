@@ -25,6 +25,10 @@ pub(in crate::console) fn label(code: &str) -> &str {
         "missing_leader" => tr("Choose a leader", "待选负责人"),
         "model_source_unavailable" => tr("Check model source", "核对模型来源"),
         "claim" => tr("Waiting for a claim", "等待领取"),
+        "needs_reassignment" => tr("Handover needed", "待交接"),
+        "add_member" => tr("Add a member", "增补成员"),
+        "reassign" => tr("Reassign task", "改派工单"),
+        "reissue_verification" => tr("Issue a new verification task", "重新发起复验"),
         "resolve_blockers" => tr("Check blockers", "核对阻塞项"),
         "leader_decides" => tr("Leader checks evidence", "负责人核对证据"),
         "review_evidence" => tr(

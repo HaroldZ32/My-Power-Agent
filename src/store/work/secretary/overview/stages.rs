@@ -147,7 +147,7 @@ impl Project<'_> {
         if self.board.needs_transfer(o) && o.state != "SUBMITTED" {
             if self.board.seats.len() > 1 {
                 actor = "leader";
-                next = "reassign";
+                next = o.transfer_action();
             } else {
                 actor = "user";
                 next = "add_member";
