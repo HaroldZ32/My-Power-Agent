@@ -1190,6 +1190,140 @@ mod tests {
     }
 
     #[test]
+    fn member_approval_does_not_survive_reappointment_under_the_same_number() {
+        let mut store = store();
+        team(&mut store, "delta");
+        let db = &store.db;
+        models::write_model(
+            db,
+            &json!({"action":"create","request_id":"source","profile_id":"team","name":"team",
+            "version":models::version(db).unwrap(),"harness":"pi","model":"fixture/chat"}),
+        )
+        .unwrap();
+        profile::bind(
+            db,
+            &json!({"action":"personal.bind","scope":"default","request_id":"choose","version":0,
+            "binding":{"profile_id":"team","revision":1}}),
+        )
+        .unwrap();
+        let to = json!(address::person(db, "8382").unwrap().address);
+        let info = list(db, &json!({"to":to})).unwrap();
+        let message = json!({"action":"personal.send","to":to,"request_id":"history","text":"What did you check?",
+            "fingerprint":info["model"]["fingerprint"]});
+        begin(db, &message).unwrap();
+        launch(db, "history").unwrap();
+        let r = requests::tool(
+            db,
+            &json!({"request_id":"history","actor":"8382","tool":"chat_lookup",
+            "args":{"project":"delta","view":"reports"}}),
+        )
+        .unwrap();
+        finish(
+            db,
+            &json!({"request_id":"history","reason":"service_interrupted"}),
+        )
+        .unwrap();
+        let p = Store::query_project(db, "delta").unwrap().unwrap();
+        let mut b = Board::load(db, &p).unwrap();
+        b.appointments.insert("8382".into(), "later".into());
+        b.version += 1;
+        b.save(db, "delta").unwrap();
+        let result = requests::decide(
+            db,
+            &json!({"id":r["request"],"revision":1,"decision":"once"}),
+        );
+        assert_eq!(result.unwrap_err().code(), "stale_appointment");
+    }
+
+    #[test]
+    fn reports_require_single_use_consent_and_a_matching_delivery_receipt() {
+        let mut store = store();
+        team(&mut store, "delta");
+        let p = Store::query_project(&store.db, "delta").unwrap().unwrap();
+        let uid = knowledge::uid(&store.db, "delta").unwrap();
+        let owner = address::person(&store.db, "8381").unwrap().address.identity;
+        let tx = store.db.transaction().unwrap();
+        for i in 0..8 {
+            let v = Board::load(&tx, &p).unwrap().version;
+            let r = json!({"action":"create","request_id":format!("task-{i}"),"version":v,
+                "scope":"check","outcome":format!("Report {i}"),"acceptance":"compare"});
+            Store::work_tx(&tx, "delta", "0", &r, None).unwrap();
+        }
+        let mut board = Board::load(&tx, &p).unwrap();
+        for (i, o) in board.orders.iter_mut().enumerate() {
+            let run = format!("report-{i}");
+            let text = match i {
+                0 => "password=NEVER",
+                1 => "local /tmp/NEVER",
+                _ => "OK",
+            };
+            o.delivery_run = Some(run.clone());
+            o.state = "SUBMITTED".to_owned();
+            o.result = Some(text.to_owned());
+            let mut claim = json!({"owner_identity":owner,"instance":uid,"appointment":board.appointments.get(&o.owner)});
+            if i == 4 {
+                claim["instance"] = json!("old");
+            }
+            if i == 5 {
+                claim["owner_identity"] = json!("other");
+            }
+            let reply =
+                json!({"action":"submit","evidence":if i==6{"NEVER"}else{text},"handoff":"NEVER"});
+            tx.execute("INSERT INTO work_runs(id,project,owner,order_id,started_ms,result,ended_ms) VALUES(?,'delta',?,?,0,?,?)",
+                params![run,o.owner,o.id,reply.to_string(),i as i64+1]).unwrap();
+            tx.execute(
+                "INSERT INTO run_environments(run,claim) VALUES(?,?)",
+                params![run, claim.to_string()],
+            )
+            .unwrap();
+            if i != 7 {
+                log(
+                    &tx,
+                    "delta",
+                    &o.owner,
+                    &format!("internal:finish-{run}"),
+                    &reply,
+                    &json!({"state":"SUBMITTED","id":o.id}),
+                )
+                .unwrap();
+            }
+        }
+        board.save(&tx, "delta").unwrap();
+        tx.commit().unwrap();
+        let db = &store.db;
+        let mut input = json!({"view":"reports","project":"delta"});
+        for i in 0..2 {
+            let key = format!("lookup-{i}");
+            let r = tool_request(db, &key, "chat_lookup", &input);
+            assert_eq!(r["state"], "waiting");
+            assert!(!r.to_string().contains("submitted_evidence"));
+            let mut decision = json!({"id":r["request"],"revision":1,"decision":"session"});
+            assert!(requests::decide(db, &decision).is_err());
+            decision["decision"] = json!("once");
+            let res = requests::decide(db, &decision).unwrap();
+            let report = &res["resume"]["continuation"];
+            assert_eq!(report["total"], 4);
+            assert_eq!(
+                report["items"].as_array().unwrap().len(),
+                if i == 0 { 3 } else { 1 }
+            );
+            assert_eq!(
+                report["items"][0]["run"],
+                if i == 0 { "report-3" } else { "report-0" }
+            );
+            assert!(!report.to_string().contains("NEVER"));
+            if i == 0 {
+                input["cursor"] = report["cursor"].clone();
+                assert!(input["cursor"].is_object());
+            } else {
+                assert!(report["cursor"].is_null());
+            }
+            launch(db, &key).unwrap();
+            finish(db, &json!({"request_id":key,"answer":"check complete"})).unwrap();
+        }
+    }
+
+    #[test]
     fn review_decisions_project_only_the_pending_records_after_permission() {
         let mut store = store();
         store

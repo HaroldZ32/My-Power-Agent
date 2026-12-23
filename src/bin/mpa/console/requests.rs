@@ -42,6 +42,7 @@ pub(super) fn topic(s: &str) -> &str {
         "team_count" => tr("Team size", "团队人数"),
         "team_load" => tr("Names, roles and workload", "姓名、职位和工作负载"),
         "progress" => tr("Progress and task summaries", "项目进度和工单摘要"),
+        "reports" => tr("Submitted work reports and authors", "已提交工作报告和作者"),
         "attention" => tr(
             "Blockers, failure receipts and tasks",
             "阻塞、故障回执和工单摘要",
@@ -407,6 +408,9 @@ impl Panel {
                 if r["resource"]["view"] == "coordination" {
                     tr("This read only · up to 24 orders across projects. No writes, contact or runs.",
                    "仅本次 · 跨项目读取最多 24 项，不写入、不联系成员、不开工。")
+                } else if r["resource"]["view"] == "reports" {
+                    tr("This read only. Up to 3 shared reports, 768 characters each. Excludes private chats. No writes or runs.",
+                       "仅本次 · 最多 3 份共享工单报告，每份最多 768 字。私聊不在范围内，不写入、不开工。")
                 } else if r["max_items"] == 3 {
                     tr("For this question only. Up to 3 meetings per read. No writes or runs. /revoke ends session access.",
                 "供回答当前问题，每次最多 3 场。无写入或工程运行。/revoke 撤销会话许可。")

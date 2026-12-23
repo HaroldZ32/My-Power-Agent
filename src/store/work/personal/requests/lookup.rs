@@ -56,16 +56,29 @@ impl Call<'_> {
         Ok(options)
     }
 
+    fn membership(&self, project: &str) -> Result<String> {
+        let id = field(&self.turn["to"], "id")?;
+        let p = Store::query_project(self.db, project)?
+            .ok_or_else(|| Error::NotFound("project_not_found".into()))?;
+        let board = Board::load(self.db, &p)?;
+        if !board.seats.contains_key(id) {
+            return invalid("outside_appointment");
+        }
+        let hired = p
+            .members
+            .iter()
+            .find(|m| m.agent_id == id)
+            .map(|m| m.hired_ms);
+        Ok(sha256_hex(
+            &json!([board.appointments.get(id), hired, board.leader(id)]).to_string(),
+        ))
+    }
+
     pub(super) fn can_read(&self, resource: &Value) -> Result<()> {
         if let Some(name) = resource["project"].as_str() {
             project_ref(self.db, name, field(resource, "instance")?)?;
-            if !self.secretary() {
-                let id = field(&self.turn["to"], "id")?;
-                let p = Store::query_project(self.db, name)?
-                    .ok_or_else(|| Error::NotFound("project_not_found".into()))?;
-                if !Board::load(self.db, &p)?.seats.contains_key(id) {
-                    return invalid("outside_appointment");
-                }
+            if !self.secretary() && resource["membership"] != self.membership(name)? {
+                return conflict("stale_appointment");
             }
         } else if !self.secretary() {
             return invalid("outside_appointment");
@@ -95,6 +108,7 @@ impl Call<'_> {
                     | "team_members"
                     | "progress"
                     | "attention"
+                    | "reports"
                     | "meetings"
                     | "deliveries"
                     | "briefing"
@@ -120,7 +134,18 @@ impl Call<'_> {
         } else {
             let mut targets = self.targets()?;
             if !self.secretary() {
-                targets.retain(|v| self.can_read(v).is_ok());
+                let mut visible = Vec::new();
+                for mut target in targets {
+                    match self.membership(field(&target, "project")?) {
+                        Ok(current) => {
+                            target["membership"] = json!(current);
+                            visible.push(target);
+                        }
+                        Err(e) if e.code() == "outside_appointment" => {}
+                        Err(e) => return Err(e),
+                    }
+                }
+                targets = visible;
             }
             if targets.is_empty() {
                 return self.record(
@@ -145,8 +170,8 @@ impl Call<'_> {
             match self.allowed(&resource)?{
                 Some(true)=>{},
                 Some(false)=>return self.record(&json!({"view":topic}),json!({"state":"denied","reason":"user_denied_scope"})),
-                None=>return self.ask("permission",&resource,json!({"session_allowed":topic!="coordination","minutes":15,
-                    "purpose":"answer_current_question","operation":"read","max_items":if topic=="meetings" {3} else {24},"runs":0}))
+                None=>return self.ask("permission",&resource,json!({"session_allowed":!matches!(topic,"coordination"|"reports"),"minutes":15,
+                    "purpose":"answer_current_question","operation":"read","max_items":if matches!(topic,"meetings"|"reports") {3} else {24},"runs":0}))
             }
         }
         let mut result = if global {
@@ -156,6 +181,71 @@ impl Call<'_> {
         };
         result["state"] = json!("verified");
         self.record(&resource, result)
+    }
+
+    /// Project evidence comes from an actual submission, never the personal
+    /// mailbox, handoff, reasoning or work memory. A team member can cite
+    /// only their own work from their current appointment.
+    fn reports(&self, resource: &Value, board: &Board) -> Result<Value> {
+        let project = field(resource, "project")?;
+        let instance = field(resource, "instance")?;
+        let actor = field(&self.turn["to"], "id")?;
+        let secretary = self.secretary();
+        let candidates: Vec<_> = board
+            .orders
+            .iter()
+            .enumerate()
+            .filter_map(|(index, o)| {
+                if !matches!(o.state.as_str(), "SUBMITTED" | "ACCEPTED")
+                    || !o.owner_verified
+                    || o.result.is_none()
+                    || (!secretary && !o.owned_by(actor))
+                {
+                    return None;
+                }
+                let run = o.delivery_run.as_deref()?;
+                Some(json!({"index":index,"run":run,"order":o.id,"owner":o.owner}))
+            })
+            .collect();
+        let mut query=self.db.prepare_cached(
+            "SELECT c.value->>'index',p.display_name,w.ended_ms,w.result->>'evidence'
+             FROM json_each(?1) c CROSS JOIN work_runs w ON w.id=c.value->>'run'
+             JOIN run_environments e ON e.run=w.id
+             JOIN person_profiles p ON p.agent=w.owner AND p.identity=e.claim->>'owner_identity'
+             JOIN work_log l ON l.project=w.project AND l.actor=w.owner AND l.request_id='internal:finish-'||w.id
+             WHERE w.project=?2 AND e.claim->>'instance'=?3 AND w.owner=c.value->>'owner'
+               AND w.order_id=c.value->>'order' AND w.ended_ms IS NOT NULL AND w.result->>'action'='submit'
+               AND l.response->>'state'='SUBMITTED' AND l.response->>'id'=w.order_id
+               AND (?4 OR e.claim->>'appointment'=?5)
+             ORDER BY w.ended_ms DESC,w.rowid DESC")?;
+        let mut rows = query.query(params![
+            json!(candidates).to_string(),
+            project,
+            instance,
+            secretary,
+            board.appointments.get(actor)
+        ])?;
+        let mut items = Vec::new();
+        while let Some(row) = rows.next()? {
+            let o = &board.orders[row.get::<_, i64>(0)? as usize];
+            let evidence: String = row.get(3)?;
+            if o.result.as_deref() != Some(evidence.as_str()) {
+                continue;
+            }
+            let safe = |text: &str, n| {
+                prompt_text(text)
+                    .unwrap_or_else(|_| "[withheld]".into())
+                    .chars()
+                    .take(n)
+                    .collect::<String>()
+            };
+            items.push(json!({"source":"submitted_evidence","order_id":o.id,"version":o.version,"state":o.state,
+                "run":o.delivery_run,"ended_ms":row.get::<_,i64>(2)?,"owner":o.owner,"name":safe(&row.get::<_,String>(1)?,128),
+                "title":safe(&o.outcome,128),"evidence":safe(&evidence,768),"truncated":evidence.chars().count()>768}));
+        }
+        let mut result = json!({"project":project,"version":board.version,"topic":"reports","items":items,"total":items.len()});
+        page_size(&mut result, "items", &self.args["cursor"], 3)?;
+        Ok(result)
     }
 
     fn directory(&self, topic: &str) -> Result<Value> {
@@ -211,6 +301,9 @@ impl Call<'_> {
         let p = Store::query_project(self.db, project)?
             .ok_or_else(|| Error::NotFound("project_not_found".into()))?;
         let board = Board::load(self.db, &p)?;
+        if topic == "reports" {
+            return self.reports(resource, &board);
+        }
         if topic == "deliveries" {
             let mut s = self
                 .db
