@@ -287,13 +287,15 @@ def restore_chat(lab, process, pending_id):
     assert not any((state / "credentials").glob("agent-*.json"))
     assert not any((state / "model-sources").glob("*"))
     box = state / "mailbox.sqlite3"
-    assert writer(box) == 52
+    assert writer(box) == 53
     with readonly(original / "state/mailbox.sqlite3") as source, readonly(box) as copy:
         assert copy.execute("PRAGMA integrity_check").fetchone() == ("ok",)
         for table in ["personal_turns", "chat_profiles", "chat_sessions", "chat_calls",
-                      "chat_requests", "chat_plan_steps", "chat_inquiries"]:
+                      "chat_requests", "chat_plan_steps", "chat_inquiries", "chat_budgets"]:
             query = f"SELECT * FROM {table} ORDER BY rowid"
             assert source.execute(query).fetchall() == copy.execute(query).fetchall(), table
+        cap, started = copy.execute("SELECT turns,started FROM chat_budgets").fetchone()
+        assert cap == 50 and 0 < started < cap
         pending = copy.execute("SELECT state,decision,receipt FROM chat_requests WHERE id=?", (pending_id,))
         assert pending.fetchone() == ("deferred", None, None)
         assert copy.execute("SELECT count(*) FROM chat_requests WHERE state='done'").fetchone()[0] >= 7
@@ -304,7 +306,7 @@ def restore_chat(lab, process, pending_id):
     assert b"maintenance_active" in lab.invoke("agent-channel", "serve", fail=True, timeout=10)
     lab.roots(original)
     doctor(lab, "--resume", pause["id"])
-    print("V12 writer 52 backup restored in isolation, private turns, steps and deferred question preserved")
+    print("V12 writer 53 backup restored in isolation, private turns, steps and deferred question preserved")
 
 
 def journey(lab, old=None):
@@ -317,7 +319,7 @@ def journey(lab, old=None):
         assert writer(box) == 47
     lab.select(BINS)
     if old:
-        assert lab.cli("agent-channel", "storage-migrate")["writable"] and writer(box) == 52
+        assert lab.cli("agent-channel", "storage-migrate")["writable"] and writer(box) == 53
         lab.invoke("agent-channel", "storage-migrate", bins=old, fail=True)
     with ExitStack() as stack:
         source = lab.home / ("input-" + PROJECT)
@@ -337,6 +339,17 @@ def journey(lab, old=None):
         lab.api("models", action="default.set", harness="pi", profile_id="engineering", revision=1,
                 version=lab.api("models", action="list")["version"], request_id=nonce())
         with Terminal(lab).open("zh", 148, 56) as tty:
+            if old:
+                # Preflight only. A cap cannot grant a read or approve a plan.
+                say(tty, "/budget")
+                tty.wait("接下来最多 50 轮")
+                tty.type("50")
+                tty.wait("接下来最多 50 轮", absent=("接下来最多 1 轮",))
+                tty.keys("Enter")
+                tty.wait("替换此人的上限", also=("50 轮",))
+                tty.keys("Y")
+                tty.wait("对话上限已保存", also=("剩余轮次 50",))
+                assert api.posts == 0
             qa, lead, dev = onboarding(lab, api, tty, source)
             investigate(lab, api, tty, engine, lead["id"], qa["id"])
             ask_tester(lab, api, tty, engine)

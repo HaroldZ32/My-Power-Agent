@@ -291,7 +291,15 @@ pub(in crate::store::work::personal) fn pause(db: &Connection, req: &Value) -> R
 
 fn complete(db: &Connection, r: &Value, outcome: &mut ControlOutcome, resume: bool) -> Result<()> {
     let turn = field(r, "turn")?;
-    let mut result = publish(db, r, json!({"state":"done","result":outcome.value}))?;
+    // Finishing approved work must never depend on a further paid turn.
+    let mut report = json!({"state":"done","result":outcome.value});
+    let resume = if resume && !budget::available(db, field(&r["requester"], "identity")?)? {
+        report["resume_skipped"] = json!("chat_budget_exhausted");
+        false
+    } else {
+        resume
+    };
+    let mut result = publish(db, r, report)?;
     // The reviewed audience receives the minimal result. No credential,
     // raw directory entry or unreviewed project fields enter the prompt.
     let continuation =

@@ -98,7 +98,7 @@ impl ControlPlaneHandle {
                     .personal_event(json!({"request_id":reply["turn"]}));
                 Ok(reply)
             }
-            Some("personal.bind") => {
+            Some("personal.bind" | "personal.budget") => {
                 let changed = self.secretary_store(req).await?;
                 self.event_bus().personal_event(json!({"settings":true}));
                 Ok(changed)

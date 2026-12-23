@@ -2,6 +2,7 @@
 //! secretary timeline, a shared project, or a legacy DM is model context.
 use super::*;
 use rusqlite::Transaction;
+mod budget;
 pub(super) mod profile;
 mod requests;
 pub(super) use requests::plans::{inquiry, perform};
@@ -9,7 +10,8 @@ pub(super) use requests::plans::{inquiry, perform};
 pub(in crate::store) fn initialize(db: &mut Connection) -> rusqlite::Result<()> {
     if database::has_table(db, "personal_turns")? {
         profile::initialize(db)?;
-        return requests::initialize(db);
+        requests::initialize(db)?;
+        return budget::initialize(db);
     }
     let tx = db.transaction()?;
     tx.execute_batch(
@@ -30,7 +32,8 @@ pub(in crate::store) fn initialize(db: &mut Connection) -> rusqlite::Result<()> 
     )?;
     tx.commit()?;
     profile::initialize(db)?;
-    requests::initialize(db)
+    requests::initialize(db)?;
+    budget::initialize(db)
 }
 
 pub(super) fn recover(db: &Connection) -> Result<()> {
@@ -171,6 +174,7 @@ fn list(db: &Connection, req: &Value) -> Result<Value> {
         Ok((m, _)) => view["model"] = m,
         Err(e) => view["unavailable"] = json!(e.code()),
     }
+    view["budget"] = budget::view(db, &contact.address.identity)?;
     requests::page(db, &mut view)?;
     Ok(view)
 }
@@ -279,6 +283,7 @@ fn begin(db: &Connection, req: &Value) -> Result<Value> {
     if field(req, "fingerprint")? != selected["fingerprint"] {
         return conflict("personal_model_changed");
     }
+    budget::require(db, &contact.address.identity)?;
     let pending:i64=db.query_row("SELECT count(*) FROM personal_turns WHERE identity=? AND status IN ('queued','generating')", [&contact.address.identity], |r|r.get(0))?;
     if pending >= 4 {
         return conflict("personal_queue_full");
@@ -343,7 +348,8 @@ fn launch(db: &Connection, key: &str) -> Result<Value> {
     }
     let mut turn = receipt(db, key)?;
     current(db, &turn)?;
-    if db.execute("UPDATE personal_turns SET status='generating',body=json_set(body,'$.read_ms',?1),updated_ms=?1 WHERE request_id=?2 AND status='queued'",
+    budget::acquire(db, field(&turn["to"], "identity")?)?;
+    if db.execute("UPDATE personal_turns SET status='generating',body=json_set(body,'$.read_ms',?1,'$.starts',coalesce(body->>'starts',0)+1),updated_ms=?1 WHERE request_id=?2 AND status='queued'",
         params![now_ms(),key])?!=1{
         return conflict("personal_turn_inactive");
     }
@@ -451,6 +457,7 @@ pub(super) fn handle(tx: &Transaction<'_>, req: &Value) -> Result<Value> {
         "personal.contacts" => contacts(tx, req),
         "personal.profiles" => profile::options(tx, req),
         "personal.bind" => profile::bind(tx, req),
+        "personal.budget" => budget::set(tx, req),
         "personal.seen" => seen(tx, req),
         "personal.list" => list(tx, req),
         "personal.send" => begin(tx, req),
@@ -504,6 +511,124 @@ mod tests {
         let page = list(db, &json!({})).unwrap();
         json!({"action":"personal.send","text":"first","request_id":id,
             "to":page["peer"]["address"],"fingerprint":page["model"]["fingerprint"]})
+    }
+
+    fn set_turn_limit(store: &mut Store, id: &str, limit: Value) -> Value {
+        let page = list(&store.db, &json!({})).unwrap();
+        let request = json!({"action":"personal.budget","request_id":id,"to":page["peer"]["address"],
+            "expected":page["budget"],"turns":limit});
+        store.secretary(&request).unwrap();
+        request
+    }
+
+    #[test]
+    fn chat_budget_is_durable_and_counts_each_actual_start_at_most_once() {
+        let mut s = store();
+        let limit = set_turn_limit(&mut s, "limit", json!(1));
+        let req = message(&s.db, "first");
+        let first = begin(&s.db, &req).unwrap();
+        assert_eq!(begin(&s.db, &req).unwrap()["replay"], true);
+        let budget = || list(&s.db, &json!({})).unwrap()["budget"].clone();
+        assert_eq!(budget()["remaining"], 0);
+        assert_eq!(budget()["started"], 0);
+        assert_eq!(
+            begin(&s.db, &message(&s.db, "another")).unwrap_err().code(),
+            "chat_budget_exhausted"
+        );
+        finish(
+            &s.db,
+            &json!({"action":"personal.interrupt","request_id":"first"}),
+        )
+        .unwrap();
+        assert_eq!(budget()["remaining"], 1);
+        let second = message(&s.db, "second");
+        begin(&s.db, &second).unwrap();
+        launch(&s.db, "second").unwrap();
+        assert!(launch(&s.db, "second").is_err());
+        assert_eq!(budget()["started"], 1);
+        recover(&s.db).unwrap();
+        assert_eq!(budget()["remaining"], 0);
+        assert_eq!(receipt(&s.db, "second").unwrap()["status"], "interrupted");
+        requests::revoke(
+            &s.db,
+            &json!({"action":"personal.revoke","session":first["session"],"to":first["to"]}),
+        )
+        .unwrap();
+        s.secretary(&limit).unwrap();
+        assert_eq!(
+            begin(&s.db, &message(&s.db, "after")).unwrap_err().code(),
+            "chat_budget_exhausted"
+        );
+        let mut stale = limit.clone();
+        stale["request_id"] = json!("another");
+        assert!(s.secretary(&stale).is_err());
+        stale["request_id"] = limit["request_id"].clone();
+        stale["turns"] = json!(20);
+        assert!(s.secretary(&stale).is_err());
+        people::insert(&s.db, "8141", "Alex").unwrap();
+        let page = list(
+            &s.db,
+            &json!({"to":address::person(&s.db,"8141").unwrap().address}),
+        )
+        .unwrap();
+        assert!(page["budget"]["turns"].is_null());
+        set_turn_limit(&mut s, "reset", Value::Null);
+        assert!(begin(&s.db, &message(&s.db, "after")).is_ok());
+    }
+
+    #[test]
+    fn chat_budget_holds_the_original_read_without_granting_or_losing_it() {
+        let mut s = store();
+        set_turn_limit(&mut s, "one", json!(1));
+        let waiting = tool_request(
+            &s.db,
+            "lookup-budget",
+            "chat_lookup",
+            &json!({"view":"people"}),
+        );
+        let req = json!({"action":"personal.decide","id":waiting["request"],"revision":1,"decision":"session"});
+        assert_eq!(
+            requests::decide(&s.db, &req).unwrap_err().code(),
+            "chat_budget_exhausted"
+        );
+        let page = list(&s.db, &json!({})).unwrap();
+        assert_eq!(page["pending"][0]["id"], waiting["request"]);
+        assert_eq!(page["pending"][0]["state"], "pending");
+        assert!(page["pending"][0]["decision"].is_null());
+        set_turn_limit(&mut s, "another", json!(1));
+        let resumed = requests::decide(&s.db, &req).unwrap();
+        assert_eq!(resumed["state"], "allowed_session");
+        assert_eq!(requests::decide(&s.db, &req).unwrap()["replay"], true);
+        launch(&s.db, "lookup-budget").unwrap();
+        let budget = &list(&s.db, &json!({})).unwrap()["budget"];
+        assert_eq!(budget["remaining"], 0);
+        assert_eq!(budget["started"], 1);
+    }
+
+    #[test]
+    fn chat_budget_keeps_a_business_receipt_without_an_unfunded_followup() {
+        let mut s = store();
+        set_turn_limit(&mut s, "one", json!(1));
+        people::insert(&s.db, "8141", "Alex").unwrap();
+        director::replace_appointment(&s.db, Some("8141"), &json!({"level":1})).unwrap();
+        let r = tool_request(
+            &s.db,
+            "last",
+            "chat_assignment",
+            &json!({"action":"dismiss"}),
+        );
+        let id = &r["request"];
+        s.secretary(&json!({"action":"personal.decide","id":id,"revision":1,"decision":"approve"}))
+            .unwrap();
+        let run = json!({"action":"personal.perform","id":id,"resume":true});
+        let done = s.secretary(&run).unwrap().value;
+        assert_eq!(done["state"], "done");
+        assert_eq!(done["resume_skipped"], "chat_budget_exhausted");
+        assert!(done["resume"].is_null());
+        assert_eq!(s.secretary(&run).unwrap().value, done);
+        let turn = receipt(&s.db, "last").unwrap();
+        assert_eq!(turn["business"], done);
+        assert_eq!(turn["status"], "done");
     }
 
     #[test]

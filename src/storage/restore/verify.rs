@@ -174,6 +174,7 @@ fn compare(manifest: &Manifest, current: &Facts, report: &Report) -> Result<()> 
         .chain(manifest.source.get("migration_counts_v50"))
         .chain(manifest.source.get("migration_counts_v51"))
         .chain(manifest.source.get("migration_counts_v52"))
+        .chain(manifest.source.get("migration_counts_v53"))
     {
         let before: BTreeMap<String, i64> = serde_json::from_value(values.clone())?;
         for (key, n) in before {
