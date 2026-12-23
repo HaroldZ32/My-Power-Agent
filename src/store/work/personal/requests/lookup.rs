@@ -77,7 +77,7 @@ impl Call<'_> {
         models::check_fields(self.args, &["view", "project", "cursor"])?;
         let topic = field(self.args, "view")?;
         let global = matches!(topic, "people" | "models" | "projects");
-        if topic == "candidates" && !self.secretary() {
+        if matches!(topic, "candidates" | "briefing" | "meetings") && !self.secretary() {
             return invalid("outside_appointment");
         }
         if !global
@@ -91,6 +91,8 @@ impl Call<'_> {
                     | "team_members"
                     | "progress"
                     | "attention"
+                    | "meetings"
+                    | "briefing"
                     | "decisions"
                     | "groups"
             )
@@ -139,7 +141,7 @@ impl Call<'_> {
                 Some(true)=>{},
                 Some(false)=>return self.record(&json!({"view":topic}),json!({"state":"denied","reason":"user_denied_scope"})),
                 None=>return self.ask("permission",&resource,json!({"session_allowed":true,"minutes":15,
-                    "purpose":"answer_current_question","operation":"read","max_items":24,"runs":0}))
+                    "purpose":"answer_current_question","operation":"read","max_items":if topic=="meetings" {3} else {24},"runs":0}))
             }
         }
         let mut result = if global {
@@ -190,6 +192,40 @@ impl Call<'_> {
         let p = Store::query_project(self.db, project)?
             .ok_or_else(|| Error::NotFound("project_not_found".into()))?;
         let board = Board::load(self.db, &p)?;
+        if topic == "meetings" {
+            let mut items =
+                meetings::chat::active_questions(self.db, field(resource, "instance")?)?;
+            for row in &mut items {
+                let q = &row["question"];
+                let safe = |s: &Value, n: usize| {
+                    prompt_text(s.as_str().unwrap_or_default())
+                        .unwrap_or_else(|_| "[withheld]".into())
+                        .chars()
+                        .take(n)
+                        .collect::<String>()
+                };
+                *row = json!({"id":row["id"],"title":safe(&row["topic"],96),"phase":row["phase"],"goal":row["goal"],
+                    "question":safe(&q["text"],256),"revision":q["revision"],"impact":safe(&q["impact"],160),
+                    "options":q["options"].as_array().into_iter().flatten().map(|o|safe(o,96)).collect::<Vec<_>>(),
+                    "awaiting_answer":q["invitation"].is_number() && q["decision"].is_null()});
+            }
+            let mut result = json!({"project":project,"version":board.version,"items":items,"total":items.len()});
+            page_size(&mut result, "items", &self.args["cursor"], 3)?;
+            return Ok(result);
+        }
+        if topic == "briefing" {
+            let mut page =
+                secretary::briefing::chat(self.db, resource, &self.args["cursor"], board.version)?;
+            for item in page["items"].as_array_mut().into_iter().flatten() {
+                item["title"] = json!(prompt_text(item["title"].as_str().unwrap_or_default())
+                    .unwrap_or_else(|_| "[withheld]".into())
+                    .chars()
+                    .take(128)
+                    .collect::<String>());
+            }
+            page["topic"] = json!("briefing");
+            return Ok(page);
+        }
         if topic == "candidates" {
             let availability = availability::snapshot(
                 self.db,
@@ -283,6 +319,10 @@ fn failure(db: &Connection, project: &str, uid: &str, o: &Order) -> Result<Value
 }
 
 fn paginate(result: &mut Value, key: &str, cursor: &Value) -> Result<()> {
+    page_size(result, key, cursor, 24)
+}
+
+fn page_size(result: &mut Value, key: &str, cursor: &Value, limit: usize) -> Result<()> {
     let revision = sha256_hex(&result.to_string());
     let Some(values) = result[key].as_array() else {
         return Ok(());
@@ -301,7 +341,7 @@ fn paginate(result: &mut Value, key: &str, cursor: &Value) -> Result<()> {
             "invalid_cursor",
         )? as usize
     };
-    let end = (offset + 24).min(values.len());
+    let end = (offset + limit).min(values.len());
     let more = end < values.len();
     result[key] = json!(&values[offset..end]);
     if more {

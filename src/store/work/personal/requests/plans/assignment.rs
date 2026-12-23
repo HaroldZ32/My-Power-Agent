@@ -4,7 +4,7 @@
 use super::*;
 mod runtime;
 
-fn roster(db: &Connection, board: Option<&Board>) -> Result<Vec<Value>> {
+pub(super) fn roster(db: &Connection, board: Option<&Board>) -> Result<Vec<Value>> {
     let mut people = Vec::new();
     let secret = secretary_id(db)?;
     let manager = director::appointment(db)?;
@@ -35,7 +35,7 @@ fn named(p: &Value, s: &str) -> bool {
             .is_some_and(|name| people::fold(name) == people::fold(s))
 }
 
-fn select(rows: &[Value], name: &str) -> Result<std::result::Result<Value, Preview>> {
+pub(super) fn select(rows: &[Value], name: &str) -> Result<std::result::Result<Value, Preview>> {
     let found = rows.iter().filter(|p| named(p, name)).collect::<Vec<_>>();
     match found.as_slice() {
         [p] => Ok(Ok((*p).clone())),

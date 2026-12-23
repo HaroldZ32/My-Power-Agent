@@ -4,6 +4,7 @@
 use super::*;
 use rusqlite::Transaction;
 mod archive;
+pub(super) mod chat;
 mod execution;
 mod questions;
 mod receipt;

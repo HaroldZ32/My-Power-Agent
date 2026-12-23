@@ -5,6 +5,7 @@ mod assignment;
 mod goal;
 pub(in crate::store::work) mod inquiry;
 mod intake;
+mod meeting;
 mod staffing;
 
 pub(super) fn initialize(db: &mut Connection) -> rusqlite::Result<()> {
@@ -86,6 +87,7 @@ fn preview(call: &Call<'_>, env: &Value, previous: &Value) -> Result<Preview> {
         "chat_import" => intake::preview(call, env),
         "chat_goal" => goal::preview(call, env),
         "chat_inquiry" => inquiry::preview(call, env),
+        "chat_meeting" => meeting::preview(call, env),
         "chat_staffing" => staffing::preview(call, env, previous),
         _ => invalid("unsupported_plan"),
     }
@@ -393,6 +395,7 @@ pub(in crate::store::work) fn perform(
         "chat_import" => intake::apply(tx, &r, req)?,
         "chat_goal" => goal::apply(tx, &r, req)?,
         "chat_inquiry" => inquiry::apply(tx, &r, req, capacity)?,
+        "chat_meeting" => meeting::apply(tx, &r, req)?,
         "chat_staffing" => staffing::apply(tx, &r, req)?,
         _ => return invalid("unsupported_plan"),
     };
