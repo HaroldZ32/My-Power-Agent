@@ -24,6 +24,7 @@ if [[ "$suite" == upgrades || "$suite" == all ]]; then
   : "${OLD022:?set OLD022 to the extracted v0.2.2 directory}"
   : "${OLD030:?set OLD030 to the extracted v0.3.0 directory}"
   : "${OLD040:?set OLD040 to the extracted v0.4.0 directory}"
+  : "${OLD050:?set OLD050 to the extracted v0.5.0 directory}"
 fi
 if [[ ! -x "$AGENT_CHANNEL_BIN" ]]; then
   echo "Build the release binaries first with cargo build --locked --release --bins" >&2
@@ -100,6 +101,8 @@ fi
 
 if [[ "$suite" == upgrades || "$suite" == all ]]; then
   run_fixture team_050_upgrade --legacy-bin-dir "$OLD040"
+  run_fixture team_050_upgrade --legacy-bin-dir "$OLD050" --version 0.5.0
+  run_fixture dialogue_journey --legacy-bin-dir "$OLD050"
   run_fixture workbench_040_upgrade --legacy-bin-dir "$OLD030"
   run_fixture workbench_upgrade --legacy-bin-dir "$OLD022"
   run_fixture first_project --legacy-bin-dir "$OLD022"
