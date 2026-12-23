@@ -229,6 +229,10 @@ impl Call<'_> {
         result["observed_ms"] = json!(now);
         result["input_version"] = json!(self.turn["round"].as_u64().unwrap_or_default() + 1);
         result["source"] = resource.clone();
+        if let Some(source) = result["source"].as_object_mut() {
+            // An appointment is part of the local permission, not a model input.
+            source.remove("membership");
+        }
         if result.to_string().len() > 24576 {
             return invalid("tool_result_too_large");
         }
@@ -538,11 +542,7 @@ pub(super) fn decide(db: &Connection, req: &Value) -> Result<Value> {
                         let selected = options
                             .get(index - 1)
                             .ok_or_else(|| Error::Request("invalid_choice".into()))?;
-                        lookup::project_ref(
-                            db,
-                            field(selected, "project")?,
-                            field(selected, "instance")?,
-                        )?;
+                        call.can_read(selected)?;
                         call.record(&json!({"kind":"selected_project"}),json!({"state":"answered","project":selected["project"],"instance":selected["instance"]}))?
                     } else {
                         call.record(&request["resource"], reply)?
@@ -669,18 +669,27 @@ pub(super) fn check_continuation(db: &Connection, turn: &Value) -> Result<()> {
             )?
         }
     }
-    if turn["continuation"]["source"]["kind"] == "selected_project" {
-        let c = &turn["continuation"];
-        lookup::project_ref(db, field(c, "project")?, field(c, "instance")?)?;
-    }
-    if r["kind"] == "permission" {
-        let call = Call {
+    let call = || -> Result<Call<'_>> {
+        Ok(Call {
             db,
             turn,
             args: &Value::Null,
             tool: field(&r, "tool")?,
             id: field(&r, "call_id")?.to_owned(),
-        };
+        })
+    };
+    if turn["continuation"]["source"]["kind"] == "selected_project" {
+        let c = &turn["continuation"];
+        let selected = r["objects"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|o| o["project"] == c["project"] && o["instance"] == c["instance"])
+            .ok_or_else(|| Error::Conflict("stale_project_instance".into()))?;
+        call()?.can_read(selected)?;
+    }
+    if r["kind"] == "permission" {
+        let call = call()?;
         call.can_read(&r["resource"])?;
         secretary::briefing::verify_chat_scope(db, &turn["continuation"])?;
         if r["resource"]["view"] == "coordination" {

@@ -58,6 +58,7 @@ if [[ "$suite" == dialogue || "$suite" == all ]]; then
   run_fixture native_codex
   run_fixture native_acp dsh
   run_fixture native_acp agy
+  run_fixture dialogue_journey
 fi
 
 if [[ "$suite" == journeys || "$suite" == all ]]; then
