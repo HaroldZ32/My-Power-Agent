@@ -211,6 +211,8 @@ const CHANNEL_MCP_TOOLS = new Set([
   "whoami",
   "contacts",
   "direct",
+  "chat_lookup",
+  "chat_question",
   "secretary_context",
   "secretary_team",
   "secretary_step",

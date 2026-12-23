@@ -681,7 +681,35 @@ pub async fn serve(directory: &Path) -> MainResult<()> {
     });
     let mut available = tools();
     if let Ok(role) = std::env::var("MPA_PROJECT_ROLE") {
-        if matches!(role.as_str(), "meeting" | "personal") {
+        if matches!(role.as_str(), "personal" | "personal_secretary") {
+            available.retain(|t| t["name"] == "whoami");
+            if std::env::var("MPA_CHAT_TOOLS").as_deref() != Ok("off") {
+                let mut views = vec![
+                    "team_names",
+                    "team_leader",
+                    "team_load",
+                    "team_count",
+                    "team_members",
+                    "progress",
+                    "attention",
+                    "decisions",
+                    "groups",
+                ];
+                if role == "personal_secretary" {
+                    views.extend(["projects", "people", "models"])
+                }
+                available.push(tool("chat_lookup",
+                    "Verify current facts. Supply a project name from the user or omit it to recheck the last verified project. Organization views (projects, people, models) take no project. For work blockers use attention. Follow returned cursors. The platform asks for any missing permission before reading data. A waiting request pauses this conversation.",
+                    &["view"],json!({"view":{"type":"string","enum":views},"project":{"type":"string","maxLength":256},
+                    "cursor":{"type":"object","additionalProperties":false,"properties":{"revision":{"type":"string"},"offset":{"type":"integer"}},"required":["revision","offset"]}}),true));
+                available.push(tool("chat_question",
+                    "Ask the human for a missing fact or preference. Use only if the difference matters. Never ask for a credential, permission, or approval here. Index recommendations from 1. An empty list allows a custom answer. The platform resumes with a structured answer.",
+                    &["question","choices"],json!({"question":{"type":"string","maxLength":500},"choices":{"type":"array","maxItems":8,"items":{"type":"string","maxLength":160}},
+                        "recommended":{"type":"integer","minimum":1,"maximum":8},"multiple":{"type":"boolean"},"allow_text":{"type":"boolean"}}),false));
+            }
+            return serve_rpc_stdio("agent-channel", available, McpBackend::Channel(client)).await;
+        }
+        if role == "meeting" {
             available.retain(|t| t["name"] == "whoami");
             return serve_rpc_stdio("agent-channel", available, McpBackend::Channel(client)).await;
         }

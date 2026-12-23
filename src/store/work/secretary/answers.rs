@@ -338,7 +338,7 @@ impl Query {
     }
 }
 
-pub(super) fn read(db: &Connection, req: &Value) -> Result<Value> {
+pub(in crate::store::work) fn read(db: &Connection, req: &Value) -> Result<Value> {
     let q = Query::parse(req)?;
     if q.topic.starts_with("team_") {
         return team(db, req, &q.topic);

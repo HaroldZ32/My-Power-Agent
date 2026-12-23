@@ -84,7 +84,8 @@ pub(crate) const MANAGER_REVIEW_WRITER: i64 = 47;
 // Personal turns have their own audience and must never be replayed by old writers.
 pub(crate) const PERSONAL_WRITER: i64 = 48;
 pub(crate) const CHAT_PROFILE_WRITER: i64 = 49;
-pub(crate) const MAILBOX_WRITER: i64 = CHAT_PROFILE_WRITER;
+pub(crate) const CHAT_REQUEST_WRITER: i64 = 50;
+pub(crate) const MAILBOX_WRITER: i64 = CHAT_REQUEST_WRITER;
 // Applies to per-agent stores (including work orders) and the shared KB.
 // An older writer could replace a vector but leave its origin untouched.
 const VECTOR_WRITER: i64 = 2;
@@ -311,6 +312,9 @@ impl Database {
                 (PRESENCE_WRITER,"presence_state","slot,epoch,left_ms,after_seq"),
                 (PRESENCE_WRITER,"briefings","id,epoch,since_ms,returned_ms,after_seq,through_seq,delivered_ms,read_ms"),
                 (PRESENCE_WRITER,"briefing_entries","briefing,seq,changes"),
+                (CHAT_REQUEST_WRITER,"chat_requests","seq,id,identity,session,turn,call_id,kind,revision,scope,state,created_ms,expires_ms,body,decision,receipt"),
+                (CHAT_REQUEST_WRITER,"chat_calls","seq,id,session,turn,tool,scope,args,result,created_ms"),
+                (CHAT_REQUEST_WRITER,"chat_sessions","identity,session,fingerprint"),
                 (CHAT_PROFILE_WRITER,"chat_profiles","seq,scope,request_id,digest,body,created_ms"),
                 (PERSONAL_WRITER,"personal_turns","seq,identity,request_id,digest,status,body,created_ms,updated_ms,seen_ms"),
                 (MANAGER_REVIEW_WRITER,"manager_reviews","problem,epoch,body,created_ms"),
@@ -350,6 +354,13 @@ impl Database {
                 {
                     return Err(incompatible(&format!("invalid {table} ledger")));
                 }
+            }
+            if min_writer >= CHAT_REQUEST_WRITER && !db.query_row(
+                "SELECT (SELECT count(*) FROM pragma_index_list('chat_requests') WHERE name IN ('chat_pending','chat_permits','chat_one_request'))=3
+                 AND (SELECT count(*) FROM pragma_index_list('chat_calls') WHERE name IN ('chat_call_history','chat_call_turn'))=2
+                 AND NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='trigger' AND tbl_name IN ('chat_requests','chat_calls','chat_sessions'))",
+                [],|r|r.get::<_,bool>(0))? {
+                return Err(incompatible("invalid chat request indexes or triggers"));
             }
             if min_writer >= CHAT_PROFILE_WRITER && !db.query_row(
                 "SELECT EXISTS(SELECT 1 FROM pragma_index_list('chat_profiles') WHERE name='chat_profile_scope')

@@ -79,6 +79,10 @@ const MIGRATION_SECTIONS: &[(&str, &[&str])] = &[
     // Older restore tools check every projection they recognize, including v47.
     ("migration_counts_v48", &["personal_turns"]),
     ("migration_counts_v49", &["chat_profiles"]),
+    (
+        "migration_counts_v50",
+        &["chat_requests", "chat_calls", "chat_sessions"],
+    ),
 ];
 
 impl Facts {

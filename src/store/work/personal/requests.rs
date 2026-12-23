@@ -1,0 +1,568 @@
+//! Decisions belong to the local human and the authenticated turn. Model
+//! output and mailbox text are never interpreted as decisions.
+use super::*;
+
+mod lookup;
+
+const WAIT_MS: i64 = 24 * 60 * 60 * 1000;
+const ALLOW_MS: i64 = 15 * 60 * 1000;
+
+pub(super) fn initialize(db: &mut Connection) -> rusqlite::Result<()> {
+    if database::has_table(db, "chat_requests")? {
+        return Ok(());
+    }
+    let tx = db.transaction()?;
+    tx.execute_batch("CREATE TABLE chat_sessions(identity TEXT PRIMARY KEY,session TEXT NOT NULL UNIQUE,fingerprint TEXT NOT NULL);
+        CREATE TABLE chat_calls(
+            seq INTEGER PRIMARY KEY AUTOINCREMENT,id TEXT NOT NULL UNIQUE,
+            session TEXT NOT NULL,turn TEXT NOT NULL,tool TEXT NOT NULL,scope TEXT NOT NULL,
+            args TEXT NOT NULL,result TEXT NOT NULL,created_ms INTEGER NOT NULL);
+        CREATE INDEX chat_call_history ON chat_calls(session,seq);
+        CREATE INDEX chat_call_turn ON chat_calls(turn,seq);
+        CREATE TABLE chat_requests(
+            seq INTEGER PRIMARY KEY AUTOINCREMENT,id TEXT NOT NULL UNIQUE,identity TEXT NOT NULL,
+            session TEXT NOT NULL,turn TEXT NOT NULL,call_id TEXT NOT NULL,kind TEXT NOT NULL,
+            revision INTEGER NOT NULL,scope TEXT NOT NULL,state TEXT NOT NULL,created_ms INTEGER NOT NULL,
+            expires_ms INTEGER NOT NULL,body TEXT NOT NULL,decision TEXT,receipt TEXT);
+        CREATE INDEX chat_pending ON chat_requests(identity,state,seq);
+        CREATE INDEX chat_permits ON chat_requests(session,scope,state);
+        CREATE UNIQUE INDEX chat_one_request ON chat_requests(turn) WHERE state IN ('pending','deferred');")?;
+    tx.execute(
+        "UPDATE mpa_format SET min_writer=?1 WHERE slot=1 AND min_writer<?1",
+        [database::CHAT_REQUEST_WRITER],
+    )?;
+    tx.commit()
+}
+
+pub(super) fn session(db: &Connection, identity: &str, model: &Value) -> Result<String> {
+    let fp = field(model, "fingerprint")?;
+    if let Some(id) = db
+        .query_row(
+            "SELECT session FROM chat_sessions WHERE identity=? AND fingerprint=?",
+            params![identity, fp],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?
+    {
+        return Ok(id);
+    }
+    revoke_identity(db, identity)?;
+    let id = mint_random_hex(16)?;
+    db.execute(
+        "INSERT INTO chat_sessions VALUES(?,?,?)",
+        params![identity, id, fp],
+    )?;
+    Ok(id)
+}
+
+pub(super) fn check_session(db: &Connection, turn: &Value) -> Result<()> {
+    let valid:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM chat_sessions WHERE identity=? AND session=? AND fingerprint=?)",
+        params![field(&turn["to"],"identity")?,field(turn,"session")?,field(&turn["model"],"fingerprint")?],|r|r.get(0))?;
+    if !valid {
+        return conflict("chat_session_revoked");
+    }
+    Ok(())
+}
+
+fn revoke_identity(db: &Connection, identity: &str) -> Result<()> {
+    db.execute("DELETE FROM chat_sessions WHERE identity=?", [identity])?;
+    db.execute("UPDATE chat_requests SET state='revoked' WHERE identity=? AND state IN ('pending','deferred','allowed_session')",[identity])?;
+    db.execute("UPDATE personal_turns SET status='interrupted',updated_ms=?,body=json_set(body,'$.reason','chat_session_revoked') WHERE identity=? AND status IN ('waiting','queued')",params![now_ms(),identity])?;
+    Ok(())
+}
+
+pub(super) fn revoke(db: &Connection, req: &Value) -> Result<Value> {
+    models::check_fields(req, &["action", "to", "session"])?;
+    let contact = peer(db, req)?;
+    let identity = contact.address.identity;
+    let session = field(req, "session")?;
+    let current: Option<String> = db
+        .query_row(
+            "SELECT session FROM chat_sessions WHERE identity=?",
+            [&identity],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if current.as_deref() != Some(session) {
+        return conflict("chat_session_changed");
+    }
+    let active = db
+        .query_row(
+            "SELECT request_id FROM personal_turns WHERE identity=? AND status='generating'",
+            [&identity],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?;
+    revoke_identity(db, &identity)?;
+    Ok(json!({"revoked":true,"interrupt":active}))
+}
+
+pub(super) fn expire(db: &Connection) -> Result<()> {
+    let now = now_ms();
+    db.execute("UPDATE personal_turns SET status='interrupted',updated_ms=?1,body=json_set(body,'$.reason','request_expired')
+        WHERE status='waiting' AND request_id IN (SELECT turn FROM chat_requests WHERE state IN ('pending','deferred') AND expires_ms<=?1)",[now])?;
+    db.execute("UPDATE chat_requests SET state='expired' WHERE state IN ('pending','deferred','allowed_session') AND expires_ms<=?",[now])?;
+    Ok(())
+}
+
+const REQUEST:&str="SELECT id,kind,revision,state,created_ms,expires_ms,turn,call_id,body,decision,receipt,session,scope FROM chat_requests";
+
+fn read(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
+    let mut body = stored_json(r.get(8)?)?;
+    for (i, k) in [
+        (0, "id"),
+        (1, "kind"),
+        (3, "state"),
+        (6, "turn"),
+        (7, "call_id"),
+        (11, "session"),
+        (12, "scope"),
+    ] {
+        body[k] = json!(r.get::<_, String>(i)?);
+    }
+    for (i, k) in [(2, "revision"), (4, "created_ms"), (5, "expires_ms")] {
+        body[k] = json!(r.get::<_, i64>(i)?);
+    }
+    for (i, k) in [(9, "decision"), (10, "receipt")] {
+        if let Some(v) = r.get::<_, Option<String>>(i)? {
+            body[k] = stored_json(v)?;
+        }
+    }
+    Ok(body)
+}
+
+fn get(db: &Connection, id: &str) -> Result<Value> {
+    db.query_row(&format!("{REQUEST} WHERE id=?"), [id], read)
+        .optional()?
+        .ok_or_else(|| Error::NotFound("unknown_chat_request".into()))
+}
+
+pub(super) fn page(db: &Connection, view: &mut Value) -> Result<()> {
+    let identity = field(&view["peer"]["address"], "identity")?.to_owned();
+    let session = db
+        .query_row(
+            "SELECT session FROM chat_sessions WHERE identity=?",
+            [&identity],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?;
+    view["session"] = json!(session);
+    let mut stmt = db.prepare(&format!(
+        "{REQUEST} WHERE identity=? AND state IN ('pending','deferred') AND EXISTS(SELECT 1 FROM personal_turns t WHERE t.request_id=chat_requests.turn AND t.status='waiting') ORDER BY seq LIMIT 50"
+    ))?;
+    let pending = stmt
+        .query_map([&identity], read)?
+        .collect::<rusqlite::Result<Vec<Value>>>()?;
+    view["pending"] = json!(pending);
+    Ok(())
+}
+
+// The immutable host context supplies turn and actor. Never persist the
+// channel envelope, token or raw transport headers in the ledger.
+pub(super) struct Call<'a> {
+    db: &'a Connection,
+    turn: &'a Value,
+    args: &'a Value,
+    tool: &'a str,
+    id: String,
+}
+
+impl Call<'_> {
+    fn secretary(&self) -> bool {
+        self.turn["model"]["origin"] == "secretary"
+    }
+    fn key(&self) -> &str {
+        self.turn["request_id"].as_str().unwrap_or_default()
+    }
+    fn session(&self) -> &str {
+        self.turn["session"].as_str().unwrap_or_default()
+    }
+    fn scope(&self, resource: &Value) -> String {
+        sha256_hex(
+            &json!([
+                self.tool,
+                self.turn["to"],
+                self.turn["model"]["fingerprint"],
+                resource
+            ])
+            .to_string(),
+        )
+    }
+
+    fn record(&self, resource: &Value, mut result: Value) -> Result<Value> {
+        let now = now_ms();
+        result["tool"] = json!(self.tool);
+        result["call_id"] = json!(self.id);
+        result["observed_ms"] = json!(now);
+        result["input_version"] = json!(self.turn["round"].as_u64().unwrap_or_default() + 1);
+        result["source"] = resource.clone();
+        if result.to_string().len() > 24576 {
+            return invalid("tool_result_too_large");
+        }
+        self.db.execute("INSERT INTO chat_calls(id,session,turn,tool,scope,args,result,created_ms) VALUES(?,?,?,?,?,?,?,?)
+            ON CONFLICT(id) DO UPDATE SET result=excluded.result WHERE chat_calls.turn=excluded.turn AND chat_calls.session=excluded.session AND chat_calls.result->>'state'='waiting'",
+            params![self.id,self.session(),self.key(),self.tool,self.scope(resource),self.args.to_string(),result.to_string(),now])?;
+        let event = json!({"tool":self.tool,"call_id":self.id,"observed_ms":now,"source":resource,"state":result["state"],"request":result["request"],"input_version":result["input_version"]});
+        self.db.execute("UPDATE personal_turns SET body=json_insert(json_set(body,'$.restricted',json('true'),'$.calls',coalesce(body->'calls',json('[]'))->'$'),'$.calls[#]',json(?)) WHERE request_id=?",
+            params![event.to_string(),self.key()])?;
+        Ok(result)
+    }
+
+    fn ask(&self, kind: &str, resource: &Value, mut details: Value) -> Result<Value> {
+        let id = mint_random_hex(16)?;
+        let now = now_ms();
+        let duration = if kind == "permission" {
+            ALLOW_MS
+        } else {
+            WAIT_MS
+        };
+        details["requester"] = self.turn["to"].clone();
+        details["name"] = self.turn["name"].clone();
+        details["audience"] = json!("human:0");
+        details["resource"] = resource.clone();
+        details["model"] = self.turn["model"].clone();
+        details["tool"] = json!(self.tool);
+        let version = self.db.query_row(
+            "SELECT count(*)+1 FROM chat_requests WHERE turn=?",
+            [self.key()],
+            |r| r.get::<_, i64>(0),
+        )?;
+        if version > 8 {
+            return conflict("chat_decision_limit");
+        }
+        self.db.execute("INSERT INTO chat_requests(id,identity,session,turn,call_id,kind,revision,scope,state,created_ms,expires_ms,body)
+            VALUES(?,?,?,?,?,?,?,?,'pending',?,?,?)",params![id,field(&self.turn["to"],"identity")?,self.session(),self.key(),self.id,kind,version,self.scope(resource),now,now+duration,details.to_string()])?;
+        self.db.execute(
+            "UPDATE personal_turns SET body=json_set(body,'$.waiting',?) WHERE request_id=?",
+            params![id, self.key()],
+        )?;
+        // The options are private until the operator has answered.
+        self.record(
+            &json!({"kind":kind}),
+            json!({"state":"waiting","request":id,"revision":version}),
+        )
+    }
+
+    fn question(&self) -> Result<Value> {
+        models::check_fields(
+            self.args,
+            &[
+                "question",
+                "choices",
+                "recommended",
+                "multiple",
+                "allow_text",
+            ],
+        )?;
+        let question = field(self.args, "question")?;
+        if question.chars().count() > 500 || question.chars().any(people::unsafe_char) {
+            return invalid("invalid_chat_question");
+        }
+        let choices = self.args["choices"]
+            .as_array()
+            .ok_or_else(|| Error::Request("missing_question_choices".into()))?;
+        if choices.len() > 8
+            || choices.iter().any(|s| {
+                s.as_str().is_none_or(|s| {
+                    s.trim().is_empty()
+                        || s.chars().count() > 160
+                        || s.chars().any(people::unsafe_char)
+                })
+            })
+            || choices
+                .iter()
+                .map(|s| people::fold(s.as_str().unwrap_or_default()))
+                .collect::<BTreeSet<_>>()
+                .len()
+                != choices.len()
+            || choices.is_empty() && self.args["allow_text"] == false
+            || ["multiple", "allow_text"]
+                .iter()
+                .any(|k| self.args.get(k).is_some_and(|v| !v.is_boolean()))
+        {
+            return invalid("invalid_question_choices");
+        }
+        if let Some(v) = self.args.get("recommended").filter(|v| !v.is_null()) {
+            integer(Some(v), 1, choices.len() as i64, "invalid_recommendation")?;
+        }
+        self.ask(
+            "question",
+            &json!({"kind":"clarification"}),
+            self.args.clone(),
+        )
+    }
+
+    fn allowed(&self, resource: &Value) -> Result<Option<bool>> {
+        let permission=self.db.query_row("SELECT state FROM chat_requests WHERE session=? AND scope=? AND kind='permission'
+            AND (state='denied' OR (state='allowed_session' AND expires_ms>?)) ORDER BY seq DESC LIMIT 1",
+            params![self.session(),self.scope(resource),now_ms()],|r|r.get::<_,String>(0)).optional()?;
+        Ok(permission.map(|s| s == "allowed_session"))
+    }
+
+    fn run(&self) -> Result<Value> {
+        match self.tool {
+            "chat_question" => self.question(),
+            "chat_lookup" => self.lookup(None),
+            _ => invalid("tool_not_available"),
+        }
+    }
+}
+
+pub(super) fn tool(db: &Connection, req: &Value) -> Result<Value> {
+    let turn = receipt(db, field(req, "request_id")?)?;
+    current(db, &turn)?;
+    if turn["status"] != "generating"
+        || turn["to"]["id"] != req["actor"]
+        || turn["cancelling"] == true
+        || turn["waiting"].is_string()
+    {
+        return conflict("personal_turn_inactive");
+    }
+    let tool = field(req, "tool")?;
+    let args = &req["args"];
+    if !args.is_object() || args.to_string().len() > 8192 {
+        return invalid("invalid_tool_arguments");
+    }
+    let count: i64 = db.query_row(
+        "SELECT count(*) FROM chat_calls WHERE turn=?",
+        [field(&turn, "request_id")?],
+        |r| r.get(0),
+    )?;
+    if count >= 24 {
+        return conflict("chat_tool_limit");
+    }
+    let call = Call {
+        db,
+        turn: &turn,
+        args,
+        tool,
+        id: mint_random_hex(16)?,
+    };
+    call.run()
+}
+
+pub(super) fn inspect(db: &Connection, req: &Value) -> Result<Value> {
+    models::check_fields(req, &["action", "id"])?;
+    expire(db)?;
+    get(db, field(req, "id")?)
+}
+
+fn answer(body: &Value, req: &Value) -> Result<Value> {
+    let choices = body["choices"]
+        .as_array()
+        .ok_or_else(|| Error::Request("invalid_question_choices".into()))?;
+    let mut picked = Vec::new();
+    if let Some(input) = req.get("choices") {
+        for index in input
+            .as_array()
+            .ok_or_else(|| Error::Request("invalid_choice".into()))?
+        {
+            let n = integer(Some(index), 1, choices.len() as i64, "invalid_choice")? as usize;
+            if picked.contains(&choices[n - 1]) {
+                return invalid("duplicate_choice");
+            }
+            picked.push(choices[n - 1].clone());
+        }
+    }
+    let free = if req.get("text").is_some() {
+        if body["allow_text"] == false {
+            return invalid("invalid_question_text");
+        }
+        let v = field(req, "text")?;
+        if v.len() > 2048 {
+            return invalid("invalid_question_text");
+        }
+        Some(prompt_text(v)?)
+    } else {
+        None
+    };
+    if picked.is_empty() && free.is_none()
+        || (picked.len() + usize::from(free.is_some()) > 1 && body["multiple"] != true)
+    {
+        return invalid("invalid_number_of_choices");
+    }
+    Ok(json!({"state":"answered","question":body["question"],"choices":picked,"text":free}))
+}
+
+pub(super) fn decide(db: &Connection, req: &Value) -> Result<Value> {
+    let id = field(req, "id")?;
+    let action = field(req, "decision")?;
+    if action == "answer" {
+        models::check_fields(
+            req,
+            &["action", "id", "revision", "decision", "choices", "text"],
+        )?;
+    } else {
+        models::check_fields(req, &["action", "id", "revision", "decision"])?;
+    }
+    let request = get(db, id)?;
+    if request["revision"] != req["revision"] {
+        return conflict("stale_chat_request");
+    }
+    if request["decision"].is_object() {
+        check_request_match(&request["decision"], req)?;
+        let mut receipt = request["receipt"].clone();
+        receipt["replay"] = json!(true);
+        return Ok(receipt);
+    }
+    if !matches!(request["state"].as_str(), Some("pending" | "deferred")) {
+        return conflict("inactive_chat_request");
+    }
+    let key = field(&request, "turn")?;
+    let turn = receipt(db, key)?;
+    if turn["waiting"] != id || turn["status"] != "waiting" {
+        return conflict("chat_request_not_ready");
+    }
+    let expired = request["expires_ms"].as_i64().unwrap_or(0) <= now_ms();
+    let mut result = json!({"id":id,"revision":request["revision"],"turn":key});
+    if action == "defer" && !expired {
+        db.execute("UPDATE chat_requests SET state='deferred' WHERE id=?", [id])?;
+        result["state"] = json!("deferred");
+        return Ok(result);
+    }
+    let reply = match (field(&request, "kind")?, action) {
+        _ if expired => json!({"state":"expired"}),
+        (_, "cancel") => json!({"state":"cancelled"}),
+        ("permission", "deny") => json!({"state":"denied"}),
+        (kind, choice) => {
+            current(db, &turn)?;
+            if turn["session"] != request["session"] {
+                return conflict("chat_session_revoked");
+            }
+            let call_id = field(&request, "call_id")?;
+            let args = db.query_row(
+                "SELECT args FROM chat_calls WHERE id=? AND turn=?",
+                params![call_id, key],
+                |r| stored_json(r.get(0)?),
+            )?;
+            let call = Call {
+                db,
+                turn: &turn,
+                args: &args,
+                tool: field(&request, "tool")?,
+                id: call_id.to_owned(),
+            };
+            match (kind, choice) {
+                ("question", "answer") => {
+                    let reply = answer(&request, req)?;
+                    if let Some(options) = request["objects"].as_array() {
+                        let index = req["choices"][0]
+                            .as_u64()
+                            .ok_or_else(|| Error::Request("select_an_object".into()))?
+                            as usize;
+                        let selected = options
+                            .get(index - 1)
+                            .ok_or_else(|| Error::Request("invalid_choice".into()))?;
+                        lookup::project_ref(
+                            db,
+                            field(selected, "project")?,
+                            field(selected, "instance")?,
+                        )?;
+                        call.record(&json!({"kind":"selected_project"}),json!({"state":"answered","project":selected["project"],"instance":selected["instance"]}))?
+                    } else {
+                        call.record(&request["resource"], reply)?
+                    }
+                }
+                ("permission", "once" | "session")
+                    if choice == "once" || request["session_allowed"] == true =>
+                {
+                    if call.scope(&request["resource"]) != request["scope"] {
+                        return conflict("permission_scope_changed");
+                    }
+                    call.lookup(Some(&request["resource"]))?
+                }
+                _ => return invalid("invalid_chat_decision"),
+            }
+        }
+    };
+    let resume = matches!(reply["state"].as_str(), Some("answered" | "verified"));
+    let state = match (action, resume) {
+        ("once", true) => "allowed_once",
+        ("session", true) => "allowed_session",
+        _ => field(&reply, "state")?,
+    };
+    result["state"] = json!(state);
+    let expires = if state == "allowed_session" {
+        now_ms() + ALLOW_MS
+    } else {
+        request["expires_ms"].as_i64().unwrap_or_default()
+    };
+    db.execute(
+        "UPDATE chat_requests SET state=?,decision=?,receipt=?,expires_ms=? WHERE id=?",
+        params![state, req.to_string(), result.to_string(), expires, id],
+    )?;
+    let mut body = receipt(db, key)?;
+    if resume {
+        body["continuation"] = reply;
+        body["decision_id"] = json!(id);
+        body["round"] = json!(body["round"].as_u64().unwrap_or_default() + 1);
+    } else {
+        body["reason"] = json!(state);
+    }
+    let next = if resume { "queued" } else { "interrupted" };
+    db.execute("UPDATE personal_turns SET body=json_remove(?1,'$.waiting','$.seq','$.status','$.request_id','$.created_ms','$.updated_ms','$.seen_ms'),status=?2,updated_ms=?3,seen_ms=NULL WHERE request_id=?4",
+        params![body.to_string(),next,now_ms(),key])?;
+    if resume {
+        result["resume"] = receipt(db, key)?;
+    }
+    Ok(result)
+}
+
+pub(super) fn recover(db: &Connection) -> Result<()> {
+    // Model processes may die between creating a decision and closing
+    // the host. Recover the business question, never the old invocation.
+    db.execute("UPDATE personal_turns SET status='waiting' WHERE status='generating' AND
+        EXISTS(SELECT 1 FROM chat_requests r WHERE r.id=personal_turns.body->>'waiting' AND r.turn=personal_turns.request_id AND r.state IN ('pending','deferred'))",[])?;
+    db.execute(
+        "UPDATE chat_requests SET state='expired' WHERE state='allowed_session'",
+        [],
+    )?;
+    expire(db)
+}
+
+pub(super) fn references(db: &Connection, turn: &Value) -> Result<bool> {
+    let exists:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM chat_calls WHERE session=? AND result->>'state'='verified' AND json_type(result,'$.source.project')='text')",
+        [field(turn,"session")?],|r|r.get(0))?;
+    Ok(exists)
+}
+
+/// A decision can wait behind an active project run. Validate it again at
+/// launch and before giving an initialized host the reserved prompt.
+pub(super) fn check_continuation(db: &Connection, turn: &Value) -> Result<()> {
+    let Some(id) = turn["decision_id"].as_str() else {
+        return Ok(());
+    };
+    let r = get(db, id)?;
+    if r["turn"] != turn["request_id"]
+        || r["session"] != turn["session"]
+        || !matches!(
+            r["state"].as_str(),
+            Some("answered" | "allowed_once" | "allowed_session")
+        )
+        || r["expires_ms"].as_i64().unwrap_or_default() <= now_ms()
+    {
+        return conflict("stale_chat_decision");
+    }
+    if turn["continuation"]["source"]["kind"] == "selected_project" {
+        let c = &turn["continuation"];
+        lookup::project_ref(db, field(c, "project")?, field(c, "instance")?)?;
+    }
+    if r["kind"] == "permission" {
+        let call = Call {
+            db,
+            turn,
+            args: &Value::Null,
+            tool: field(&r, "tool")?,
+            id: field(&r, "call_id")?.to_owned(),
+        };
+        call.can_read(&r["resource"])?;
+        if let Some(name) = r["resource"]["project"].as_str() {
+            let project = Store::query_project(db, name)?
+                .ok_or_else(|| Error::NotFound("project_not_found".into()))?;
+            if turn["continuation"]["version"] != Board::load(db, &project)?.version {
+                return conflict("project_facts_changed");
+            }
+        }
+    }
+    Ok(())
+}

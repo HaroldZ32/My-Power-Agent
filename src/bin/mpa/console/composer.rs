@@ -202,6 +202,10 @@ impl App {
             }
             add("project", Op::Talk(Action::Projects));
             if self.personal_home() {
+                if self.capability("personal.requests.v1") {
+                    add("pending", Op::Personal(personal::Operation::Pending));
+                    add("revoke", Op::Personal(personal::Operation::Revoke));
+                }
                 if self.capability("personal.contacts.v1") {
                     add("switch", Op::Personal(personal::Operation::Contacts));
                     add("profile", Op::Personal(personal::Operation::Profiles));
@@ -361,6 +365,9 @@ impl App {
                 draft.editor.multiline("\n")
             }
             Char('?') if !ctrl && draft.editor.text.is_empty() => self.page_help(),
+            Char('o') if ctrl && home && !self.personal.pending.is_empty() => {
+                return self.begin(Op::Personal(personal::Operation::Pending))
+            }
             Char('o') if ctrl => self.show_links(),
             Char('g') if ctrl => {
                 let goals = items(&self.data["progress"]["cards"])
@@ -476,6 +483,10 @@ impl App {
     }
 
     pub(super) fn paste(&mut self, value: &str) {
+        if let Some(panel) = &mut self.personal.panel {
+            panel.paste(value);
+            return;
+        }
         if self.appearance.showing() {
             return;
         }

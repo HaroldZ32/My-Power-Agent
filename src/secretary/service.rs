@@ -254,8 +254,32 @@ impl ControlPlaneHandle {
         if scope.agent != agent || scope.nonce.is_some() || Instant::now() >= scope.expires {
             return Some(denied());
         }
-        if scope.context["personal_turn"].is_string() && req["op"] != "whoami" {
-            return Some(denied());
+        if let Some(key) = scope.context["personal_turn"]
+            .as_str()
+            .filter(|_| req["op"] != "whoami")
+        {
+            if !matches!(req["op"].as_str(), Some("chat_lookup" | "chat_question"))
+                || !personal::enabled("MPA_CHAT_TOOLS")
+            {
+                return Some(denied());
+            }
+            let mut args = req.as_object()?.clone();
+            for name in ["op", "token", "agent_id"] {
+                args.remove(name);
+            }
+            let result=self.secretary_store(json!({"action":"personal.tool","request_id":key,"actor":agent,"tool":req["op"],"args":args})).await;
+            if !self.services.live(token) {
+                return Some(denied());
+            }
+            let output = result.unwrap_or_else(|e| json!({"ok":false,"error":e.code()}));
+            if output["state"] == "waiting" {
+                // Business decisions outlive the bounded provider session.
+                // Keep processing other conversations while the human decides.
+                scope.stop.send_replace(true);
+            } else {
+                self.event_bus().personal_event(json!({"request_id":key}));
+            }
+            return Some(output);
         }
         if req["op"] == "secretary_team" {
             if scope.role != ServiceRole::Secretary
@@ -491,7 +515,24 @@ impl ControlPlaneHandle {
             exec_socket: None,
             excerpt_only: false,
             channel_env: BTreeMap::from([
-                ("MPA_PROJECT_ROLE".into(), name.into()),
+                (
+                    "MPA_PROJECT_ROLE".into(),
+                    if turn_key.is_string() && role == ServiceRole::Secretary {
+                        "personal_secretary"
+                    } else {
+                        name
+                    }
+                    .into(),
+                ),
+                (
+                    "MPA_CHAT_TOOLS".into(),
+                    if personal::enabled("MPA_CHAT_TOOLS") {
+                        "on"
+                    } else {
+                        "off"
+                    }
+                    .into(),
+                ),
                 ("MPA_MANAGED_SUBAGENTS".into(), "0".into()),
                 ("AGENT_CHANNEL_ID".into(), agent.clone()),
                 ("AGENT_CHANNEL_TOKEN".into(), token),
