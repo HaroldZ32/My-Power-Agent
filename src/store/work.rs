@@ -13,6 +13,7 @@ pub(super) mod groups;
 pub(super) mod interaction;
 mod meetings;
 mod models;
+pub(super) mod personal;
 mod workspace;
 pub(super) use meetings::{initialize as initialize_meetings, prepare_meeting_deletion};
 pub(super) mod roles;

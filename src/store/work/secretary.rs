@@ -117,7 +117,7 @@ impl Service {
     fn status(&self) -> Value {
         json!({"agent_id":self.id,"version":self.version,"policy":self.policy,
                "bound_instances":self.bindings["instances"],
-               "capabilities":["secretary.v1","director.proposals","manager.coordination.v1","manager.decisions.v1","secretary.continuity.v1","secretary.settings.v1","secretary.snapshots.v1","secretary.intake.v1","secretary.staffing.v1","secretary.drafts.v1","secretary.interpret.v1","secretary.drafts.read.v1","secretary.drafts.preview.v1","secretary.drafts.apply.v1","staffing.recommend.v1","staffing.delegation.v1","staffing.requests.v1","secretary.followups.v1","delivery.plan.v1","work.overview.v1","work.overview.events.v1","work.links.v1","secretary.team.v1","secretary.dialogue.v1","secretary.inquiries.v1","briefing.sources.v1","briefing.presence.v1","briefing.followups.v1","people.workspace.v1","work.groups.v1"]})
+               "capabilities":["secretary.v1","personal.chat.v1","director.proposals","manager.coordination.v1","manager.decisions.v1","secretary.continuity.v1","secretary.settings.v1","secretary.snapshots.v1","secretary.intake.v1","secretary.staffing.v1","secretary.drafts.v1","secretary.interpret.v1","secretary.drafts.read.v1","secretary.drafts.preview.v1","secretary.drafts.apply.v1","staffing.recommend.v1","staffing.delegation.v1","staffing.requests.v1","secretary.followups.v1","delivery.plan.v1","work.overview.v1","work.overview.events.v1","work.links.v1","secretary.team.v1","secretary.dialogue.v1","secretary.inquiries.v1","briefing.sources.v1","briefing.presence.v1","briefing.followups.v1","people.workspace.v1","work.groups.v1"]})
     }
 
     fn configure(&mut self, tx: &Transaction<'_>, r: &Value) -> Result<Value> {
@@ -783,6 +783,9 @@ impl Store {
         if action.starts_with("briefing.") {
             return briefing::request(tx, req);
         }
+        if action.starts_with("personal.") {
+            return personal::handle(tx, req).map(ControlOutcome::plain);
+        }
         if action == "tool.team" {
             return answers::tool_team(tx, req).map(ControlOutcome::plain);
         }
@@ -824,7 +827,10 @@ impl Store {
                 continuity::request(tx, req, &service.id)?
             }
             "finish_turn" => continuity::finish_turn(tx, req)?,
-            "recover_turns" => continuity::recover_turns(tx)?,
+            "recover_turns" => {
+                personal::recover(tx)?;
+                continuity::recover_turns(tx)?
+            }
             "context" => continuity::context(tx, req)?,
             "matters" => continuity::matters(tx, req)?,
             "messages" => continuity::messages(tx, req)?,

@@ -45,6 +45,7 @@ def internal(lab, server):
 
 
 def onboard(lab, tty, create_people):
+    tty.desk()
     tty.paste(IMPORT)
     tty.keys("Enter")
     assert "my-app" in tty.wait("Y Import")

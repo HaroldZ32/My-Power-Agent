@@ -28,6 +28,7 @@ def exercise(lab):
             assert preview["evidence"]["price"] is None
             assert not lab.board()["seats"]
             with Terminal(lab).open("zh", 32, 12) as tty:
+                tty.project_view()
                 tty.paste("看看谁有空，给我安排一个负责人和两名工程成员。")
                 tty.keys("Enter")
                 tty.wait("Ctrl+Y 核对")
@@ -53,6 +54,7 @@ def exercise(lab):
                 tty.keys("Escape")
                 tty.wait("项目组队")
             with Terminal(lab).open("en", 100, 32) as tty:
+                tty.project_view()
                 tty.paste("Recommend a team")
                 tty.keys("Enter")
                 assert "alpha@1" in tty.wait("Ready to review")

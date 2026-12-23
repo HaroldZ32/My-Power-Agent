@@ -12,6 +12,7 @@ mod intake;
 mod models;
 mod navigation;
 mod people;
+mod personal;
 mod promotion;
 mod proposals;
 mod scope;
@@ -56,6 +57,7 @@ enum Op {
     ScopeMenu,
     Scope(usize, bool),
     Direct(direct::Operation),
+    Personal(personal::Operation),
     WorkQuestion,
     Inquiry(bool),
     OpenLink(usize),
@@ -114,6 +116,10 @@ impl Op {
             Self::BriefingApply => tr("Confirm briefing action", "确认简报操作"),
             Self::Briefing => tr("Briefing", "上线简报"),
             Self::Direct(_) => tr("Private messages", "私信"),
+            Self::Personal(personal::Operation::Workspace) => tr("Local workbench", "本机工作台"),
+            Self::Personal(personal::Operation::Clear) => tr("Hide history here", "收起本会话历史"),
+            Self::Personal(personal::Operation::Restore) => tr("Restore history", "恢复会话历史"),
+            Self::Personal(_) => tr("One-to-one chat", "一对一对话"),
             Self::Work => tr("Work", "工作看板"),
             Self::Inquiry(_) => tr("Ask the leader", "向负责人查证"),
             Self::WorkQuestion | Self::OpenLink(_) => tr("Related work", "关联工作"),
@@ -279,6 +285,7 @@ struct App {
     conference: Option<conversation::Conference>,
     composer: composer::Composer,
     direct: direct::Mailbox,
+    personal: personal::Thread,
     inquiry: Option<(String, Value)>,
     models: Option<models::Panel>,
     grant: Option<grants::Panel>,
@@ -424,6 +431,9 @@ impl App {
                 return Some((op, String::new()))
             }
             Op::OpenLink(i) => return self.follow_link(i),
+            Op::Local if self.personal_home() => {
+                return self.begin(Op::Personal(personal::Operation::Workspace))
+            }
             Op::Local => self.local_only(),
             Op::Dialogue => self.dialog = Some(Dialog::Confirm(op, self.dialogue_consent())),
             Op::Interpret(session) => {
@@ -503,6 +513,7 @@ impl App {
             Op::Coordination
             | Op::Briefing
             | Op::Direct(_)
+            | Op::Personal(_)
             | Op::Work
             | Op::People
             | Op::Open(_)
@@ -794,6 +805,9 @@ impl App {
                 .briefing_action(&options()?.connect_client().await?, op, &value)
                 .await;
         }
+        if let Op::Personal(operation) = op {
+            return self.personal_action(operation, &value).await;
+        }
         if let Op::Direct(operation) = op {
             let client = options()?.connect_client().await?;
             return self.direct_action(&client, operation, &value).await;
@@ -1001,6 +1015,7 @@ impl Drop for Screen {
 
 enum Input {
     Redraw,
+    Personal(Value),
     Terminal(Event),
     Update,
     Disconnected,
@@ -1042,7 +1057,10 @@ async fn read_input(app: &mut App) -> io::Result<Input> {
     {
         return terminal_input().await;
     }
-    let source = if app.direct.open() {
+    let personal = app.personal_home() && app.editing() && app.personal.stream.is_some();
+    let source = if personal {
+        &mut app.personal.stream
+    } else if app.direct.open() {
         &mut app.direct.stream
     } else if overview {
         &mut app.nav.stream
@@ -1059,6 +1077,7 @@ async fn read_input(app: &mut App) -> io::Result<Input> {
         tokio::select! {
             _=tokio::time::sleep(Duration::from_millis(70))=>{},
             next=stream.next_event()=>match next{
+                Ok(Some(e)) if personal=>return Ok(Input::Personal(e.payload)),
                 Ok(Some(e)) if overview=>{
                     if !navigation::accept_event(&mut app.nav.seq, e.seq) {continue;}
                     return Ok(Input::Update);
@@ -1100,6 +1119,11 @@ async fn session(app: &mut App, listener: &mut briefing::Listener) -> io::Result
         }
         let action = match next {
             Input::Redraw => None,
+            Input::Personal(event) if event["text"].is_string() => {
+                app.personal.delta(&event);
+                None
+            }
+            Input::Personal(_) => Some((Op::Personal(personal::Operation::Update), String::new())),
             Input::Update if app.staffing.is_some() => {
                 app.staffing.as_mut().and_then(staffing::Panel::recheck)
             }
@@ -1108,6 +1132,7 @@ async fn session(app: &mut App, listener: &mut briefing::Listener) -> io::Result
             }
             Input::Update => Some((Op::Refresh, String::new())),
             Input::Disconnected => {
+                app.personal.stream = None;
                 app.direct.stream = None;
                 app.nav.stream = None;
                 app.room.stream = None;
@@ -1146,8 +1171,10 @@ async fn session(app: &mut App, listener: &mut briefing::Listener) -> io::Result
             .into();
             terminal.draw(|f| app.draw(f))?;
             app.notice.clear();
-            let typing = matches!(op, Op::Work | Op::WorkQuestion | Op::Direct(_))
-                || (op == Op::People && value.is_empty())
+            let typing = matches!(
+                op,
+                Op::Work | Op::WorkQuestion | Op::Direct(_) | Op::Personal(_)
+            ) || (op == Op::People && value.is_empty())
                 || (matches!(op, Op::Refresh | Op::Proposal)
                     && (app.editing()
                         || app.conference.is_some()

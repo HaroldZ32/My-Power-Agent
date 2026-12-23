@@ -28,6 +28,16 @@ class Terminal:
         finally:
             self.run("kill-server", check=False)
 
+    def desk(self):
+        """Explicit local workbench for legacy project and form scenarios."""
+        self.type("/desk")
+        self.keys("Enter")
+
+    def project_view(self, index=0):
+        """Choose the explicit compatibility view before a project-specific exercise."""
+        self.type("/project")
+        self.keys("Enter", *(["Down"] * (index + 1)), "Enter")
+
     def keys(self, *keys):
         self.run("send-keys", *keys)
 

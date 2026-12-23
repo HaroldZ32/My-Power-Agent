@@ -6,6 +6,8 @@ use std::collections::{BTreeMap, VecDeque};
 #[derive(Default)]
 pub(super) struct Composer {
     pub draft: Draft,
+    pub workspace: bool,
+    pub workspace_draft: Draft,
     saved: BTreeMap<(String, String), Draft>,
     pub browsing: bool,
     pub live: String,
@@ -198,13 +200,20 @@ impl App {
                 add("meeting", Op::Talk(Action::Jump(Section::Meetings)));
             }
             add("project", Op::Talk(Action::Projects));
+            if self.personal_home() {
+                add("desk", Op::Personal(personal::Operation::Workspace));
+                add("clear", Op::Personal(personal::Operation::Clear));
+                add("history", Op::Personal(personal::Operation::Restore));
+            } else {
+                add("home", Op::Talk(Action::All));
+            }
             if self.intake_supported() {
                 add("new", Op::Intake);
                 add("drafts", Op::Drafts);
             } else {
                 add("new", Op::Add);
             }
-            if self.data["cards_supported"] == true {
+            if self.data["cards_supported"] == true || self.personal_home() {
                 add("private", Op::Talk(Action::Private));
                 add("status", Op::Preview);
             } else {
@@ -313,8 +322,25 @@ impl App {
     pub(super) fn compose_key(&mut self, key: KeyEvent) -> Option<(Op, String)> {
         use KeyCode::*;
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let home = self.personal_home();
         let draft = &mut self.composer.draft;
         match key.code {
+            Esc if home && self.personal.active().is_some() => {
+                return Some((
+                    Op::Personal(personal::Operation::Interrupt),
+                    self.personal.active()?.to_owned(),
+                ))
+            }
+            Char('l') if ctrl && home => {
+                return Some((Op::Personal(personal::Operation::Clear), String::new()))
+            }
+            PageUp if home => {
+                self.personal.scroll = self.personal.scroll.saturating_add(6);
+                if self.personal.next.is_some() {
+                    return Some((Op::Personal(personal::Operation::Older), String::new()));
+                }
+            }
+            PageDown if home => self.personal.scroll = self.personal.scroll.saturating_sub(6),
             Esc => {
                 self.composer.browsing = true;
             }
@@ -349,7 +375,7 @@ impl App {
             Char('y') if ctrl => return self.review_proposal(),
             Char('k') if ctrl => self.search(false),
             Char('d') if ctrl => return self.begin(Op::Direct(direct::Operation::Contacts)),
-            Char('p') if ctrl => self.choose_project(),
+            Char('p') if ctrl && !home => self.choose_project(),
             Char('r') if ctrl => return Some((Op::Refresh, String::new())),
             Char(_) if ctrl => {}
             Char('@')
@@ -373,6 +399,9 @@ impl App {
                     return None;
                 }
                 let action = draft.action();
+                if home && action == Action::Write {
+                    return self.send_personal(value);
+                }
                 if action == Action::Write {
                     if coordination::command(&value) {
                         return Some((Op::Coordination, value));
@@ -685,12 +714,50 @@ mod tests {
     }
 
     #[test]
-    fn unscoped_enter_requires_an_explicit_destination_without_sending() {
+    fn home_sends_verbatim_only_to_a_capable_private_service() {
+        for value in [
+            "给登录项目招两个开发",
+            "你好，秘书",
+            "先别动",
+            "/start",
+            "他说‘开工’",
+            "谁有空？",
+            "确认调序第 1 项",
+        ] {
+            let mut app = App {
+                tab: Tab::Conversation,
+                ..Default::default()
+            };
+            app.paste(value);
+            press(&mut app, Enter);
+            assert!(app.dialog.is_none() && !app.notice.is_empty());
+            app.room.status = json!({"capabilities":["conversation.v1"]});
+            press(&mut app, Enter);
+            assert!(app.dialog.is_none() && !app.notice.is_empty());
+            app.room.status = json!({"capabilities":["personal.chat.v1"]});
+            press(&mut app, Enter);
+            assert_eq!(app.composer.draft.editor.text, value);
+            assert!(app.dialog.is_none() && !app.notice.is_empty());
+            app.personal.model = json!({"harness":"pi","model":"fixture"});
+            assert!(
+                matches!(app.key(KeyEvent::from(Enter)), Some((Op::Personal(personal::Operation::Send),raw)) if raw==value)
+            );
+            assert!(app.dialog.is_none());
+            assert!(app
+                .key(KeyEvent::new(Char('p'), KeyModifiers::CONTROL))
+                .is_none());
+            assert!(app.dialog.is_none());
+        }
+    }
+
+    #[test]
+    fn explicit_shared_chat_requires_a_destination_without_sending() {
         let mut app = App {
             tab: Tab::Conversation,
             ..App::default()
         };
         app.reset();
+        app.composer.draft.mode = Some(Action::Chat);
         app.paste("design the new flow");
         press(&mut app, Enter);
         assert!(matches!(app.dialog, Some(Dialog::Write(Op::Add, _))));

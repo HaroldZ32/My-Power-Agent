@@ -1967,3 +1967,26 @@ fn manager_review_migration_and_epoch_index_are_checked() {
         .unwrap();
     assert!(!f.run("storage-migrate").status.success());
 }
+
+#[test]
+fn personal_chat_writer_upgrade_is_atomic_and_checks_active_index() {
+    let f = Fixture::new();
+    f.report("storage-migrate");
+    let db = Connection::open(&f.mailbox).unwrap();
+    previous_writer(&db, 47);
+    db.execute_batch("CREATE TRIGGER stop BEFORE UPDATE OF min_writer ON mpa_format WHEN new.min_writer=48 BEGIN SELECT RAISE(ABORT,'stop'); END;").unwrap();
+    drop(db);
+    assert!(!f.run("storage-migrate").status.success());
+    let db = Connection::open(&f.mailbox).unwrap();
+    assert!(db.prepare("SELECT * FROM personal_turns").is_err());
+    db.execute("DROP TRIGGER stop", []).unwrap();
+    drop(db);
+    let report = f.report("storage-migrate");
+    assert_eq!(report, f.report("storage-migrate"));
+    assert_eq!(report["counts"]["personal_turns"], 0);
+    Connection::open(&f.mailbox)
+        .unwrap()
+        .execute("DROP INDEX personal_active", [])
+        .unwrap();
+    assert!(!f.run("storage-migrate").status.success());
+}

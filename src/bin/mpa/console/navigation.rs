@@ -241,6 +241,9 @@ impl App {
         } else if !self.editing() {
             tr("↑↓ Select · Enter Actions · PgUp/PgDn Read\nI Write · P Projects · / Jump · R Refresh · L Language · Q Quit",
                 "↑↓ 选择 · 回车查看操作 · PgUp/PgDn 阅读\nI 输入 · P 项目 · / 跳转 · R 刷新 · L 语言 · Q 退出")
+        } else if self.personal_home() {
+            tr("Enter Send · Ctrl+N New line · ↑↓ History\nCtrl+D Switch · Ctrl+L Clear · /history Restore\n/ Commands · /project Shared view · /work Overview\nEsc Interrupt or browse · Ctrl+R Reconnect\nTab / Shift+Tab Pages · Ctrl+C Quit",
+                "Enter 发送 · Ctrl+N 换行 · ↑↓ 历史\nCtrl+D 切换对话 · Ctrl+L 清屏 · /history 恢复\n/ 命令 · /project 共享视图 · /work 工作看板\nEsc 中断或浏览 · Ctrl+R 重连\nTab / Shift+Tab 切页 · Ctrl+C 退出")
         } else {
             tr("Enter Send · Ctrl+N New line · ↑↓ History\n/staff Add people · / Commands · @ Mention · Ctrl+P Projects\nCtrl+G Goals · Ctrl+O Related work · /theme Colors · /work Overview\nEsc Browse · I Write · Ctrl+R Refresh\nTab / Shift+Tab Pages · Ctrl+C Quit\nIn browse mode use ↑↓ and Enter, PgUp/PgDn to read, L for 中文.\nOpen a project for tasks and team. /ask requests separate permission for a model call.",
                "Enter 发送 · Ctrl+N 换行 · ↑↓ 历史\n/staff 增员 · / 命令 · @ 选人 · Ctrl+P 项目\nCtrl+G 目标 · Ctrl+O 关联工作 · /theme 主题 · /work 工作看板\nEsc 浏览 · I 输入 · Ctrl+R 刷新\nTab / Shift+Tab 切页 · Ctrl+C 退出\n浏览时 ↑↓ 选择，Enter 打开，PgUp/PgDn 读详情，L English。\n工单和团队需要先选项目。/ask 调用模型前单独确认。")

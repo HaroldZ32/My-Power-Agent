@@ -131,7 +131,7 @@ impl Action {
                 tr("View, speak and decide in meetings", "查看会议、发言和决定")
             }
             Projects => tr("Switch project", "切换项目"),
-            All => tr("All projects", "全部项目"),
+            All => tr("Private chat", "一对一对话"),
             Jump(Section::Messages) => tr("Messages", "近期消息"),
             Jump(Section::Deliveries) => tr("Deliveries and receipts", "交付与回执"),
             Jump(Section::Matters) => tr("Open matters", "跟踪事项"),
@@ -340,13 +340,10 @@ impl App {
     pub(super) async fn load_room(
         &mut self,
         client: &AdminClient,
-        mut name: String,
+        name: String,
         more: bool,
     ) -> Result<()> {
         let projects = client.list_projects().await?;
-        if self.room.status.is_null() && name.is_empty() && projects.len() == 1 {
-            name = projects[0].name.clone();
-        }
         let same = self.project == name;
         let project = (!name.is_empty()).then_some(name.as_str());
         let status = client.secretary(json!({"action":"status"})).await?;
@@ -360,6 +357,13 @@ impl App {
                 "当前服务请使用 mpa --legacy。",
             )
             .into());
+        }
+        if project.is_none()
+            && items(&status["capabilities"])
+                .iter()
+                .any(|v| v == "personal.chat.v1")
+        {
+            self.load_personal(client, false).await?;
         }
         let mut devices = Vec::new();
         let mut data = Value::Null;
@@ -760,7 +764,14 @@ impl App {
         let mut secret = None;
         match action {
             Meeting(m) => return self.handle_meeting(client, m, &value).await,
-            All => return self.load_room(client, String::new(), false).await,
+            All => {
+                self.load_room(client, String::new(), false).await?;
+                if std::mem::take(&mut self.composer.workspace) {
+                    std::mem::swap(&mut self.composer.draft, &mut self.composer.workspace_draft);
+                }
+                self.composer.browsing = false;
+                return Ok(());
+            }
             CheckTargets => return self.review_targets(client).await,
             SaveTargets => return self.save_targets(client).await,
             ReviewDelivery(_) | DecideDelivery(_) => {

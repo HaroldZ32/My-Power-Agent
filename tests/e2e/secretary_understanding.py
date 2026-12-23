@@ -33,6 +33,7 @@ def slow_reply(lab, api, raw, before, scope):
     api.workflow = hold
     try:
         with Terminal(lab).open("zh", 95, 27) as tty:
+            tty.project_view()
             tty.type(raw)
             tty.keys("Enter")
             tty.wait("选择操作", also=("仅本次", "本工程本次会话允许"))
@@ -98,6 +99,7 @@ def check(lab, stack, stall):
         assert api.calls == 0
         tty = Terminal(lab)
         with tty.open("zh", 90, 26):
+            tty.project_view()
             tty.type(raw)
             tty.keys("Enter")
             tty.wait("选择操作", also=("仅本次", "本工程本次会话允许"))

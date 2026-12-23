@@ -46,6 +46,8 @@ def run(lab):
         stack.callback(api.release.set)
         with lab.serve() as daemon:
             with tty.open("zh", 32, 12):
+                tty.wait("一对一")
+                tty.desk()
                 tty.wait("/new")
                 tty.type("qPriL9中文")
                 tty.wait("qPriL9中文")
@@ -64,6 +66,7 @@ def run(lab):
                 return lab.api("conversation", project="a", action="messages")["messages"]
 
             with tty.open():
+                tty.project_view()
                 tty.type("/chat")
                 tty.keys("Enter")
                 tty.wait("Shared message")
@@ -108,6 +111,7 @@ def run(lab):
                 print("Narrow CJK, multiline paste, timeline and history, Pi whoami, live delta and interrupt OK")
             lab.new_project("b")
             with tty.open():
+                tty.desk()
                 tty.wait("All projects")
                 tty.type("local draft")
                 tty.keys("Enter")

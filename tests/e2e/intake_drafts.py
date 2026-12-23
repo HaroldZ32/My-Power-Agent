@@ -17,6 +17,7 @@ def exercise(lab):
     with lab.serve():
         lab.new_project("a")
         with Terminal(lab).open("zh", 104, 30) as tty:
+            tty.project_view()
             tty.paste(f"接入 {source}，补登录")
             tty.keys("Enter")
             tty.wait("项目名")

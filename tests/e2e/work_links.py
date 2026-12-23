@@ -75,6 +75,7 @@ def exercise(lab):
         header = "Release · " + group[:8] + " · a"
         draft = "preserved question?"
         with Terminal(lab).open("en", 110, 32) as tty:
+            tty.project_view()
             ask("group progress", "Release · Tasks 1")
             tty.paste(draft)
             choose("Groups Release")
@@ -95,6 +96,7 @@ def exercise(lab):
             back("Local question", "Task details", "Local question", header, draft)
             print("Secretary → group → local question → task → upstream → original draft")
         with Terminal(lab).open("en", 110, 32) as tty:
+            tty.project_view()
             ask("Seat7411 #７４１２ 在做什么？", "No match")
             tty.keys("C-o")
             tty.wait("No linked work")
@@ -104,6 +106,7 @@ def exercise(lab):
             back("Tasks needing attention")
             print("Named blocker questions jump directly to a matching task")
         with Terminal(lab).open("en", 110, 32) as tty:
+            tty.project_view()
             ask("Seat7411 在做什么？", "Latest work")
             tty.paste(draft)
             choose("View person")
@@ -122,6 +125,7 @@ def exercise(lab):
             back("Meeting room", "Local question", "Task details", "Local question", "#7411 · a", draft)
             print("Named progress → verified person → task → meeting → scoped question and back")
         with Terminal(lab).open("en", 32, 12) as tty:
+            tty.project_view()
             ask("Seat7411 卡在哪？", "Ctrl+O")
             tty.keys("C-o")
             tty.wait("Choose action")
@@ -132,6 +136,7 @@ def exercise(lab):
             tty.wait("Task details")
             print("Filtering a narrow link picker retains the full task ID and destination")
         with Terminal(lab).open("zh", 38, 13) as tty:
+            tty.project_view()
             ask("哪些工程卡住了？", "Ctrl+O")
             tty.paste("原稿?")
             choose("查看工程")
@@ -153,6 +158,7 @@ def stale_link(lab):
             lab.new_project(project)
         old = lab.board()["instance"]
         with Terminal(lab).open("en", 105, 30) as tty:
+            tty.desk()
             tty.paste("all projects")
             tty.keys("Enter")
             tty.wait("Ctrl+O Open related work")
@@ -212,6 +218,7 @@ def runtime_receipts(lab):
             tty.wait(heading, also=["Enter Send"])
 
         with Terminal(lab).open("en", 110, 32) as tty:
+            tty.project_view()
             visit_member("Ctrl+Y Review")
             assert lab.board() == before
             fields = dict(draft_id=draft["draft_id"], revision=draft["revision"],

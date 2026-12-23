@@ -28,6 +28,8 @@ def exercise(lab, language, dimensions):
 
         try:
             expect("Conversation", "对话")
+            child.send("/project\r\x1b[B\r")
+            expect("Try", "试")
             child.send("\x1b[Z")
             child.send("\x1b[B" * 3 + "\r")
             expect("On demand", "按需席位")
