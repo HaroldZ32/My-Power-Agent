@@ -18,7 +18,7 @@ def git(lab, repo, *args):
 def import_or_team(api, messages, names):
     wire = str(messages)
     assert "chat_import" in str(names) and "[local source]" in wire
-    for marker in [api.home, api.private, "NEVER-SEND.txt", "TRACKED.md", "ignored-only", "my files"]:
+    for marker in [api.home, api.private, "NEVER-SEND.txt", "TRACKED.md", "ignored-only", "my files", "replacement private"]:
         at = wire.find(marker)
         assert at == -1, "local source disclosed"
     if '"source_index"' in wire and '"imported"' not in wire:
@@ -28,6 +28,41 @@ def import_or_team(api, messages, names):
         assert "joined" not in wire
         return "chat_staffing", dict(mode="hire", project="portal", harness="pi", count=2, leader="first")
     return proposed(api, messages, names)
+
+
+def revise_source(lab, api, tty, req):
+    replacement = lab.home / "replacement private"
+    replacement.mkdir()
+    (replacement / "TRACKED.md").write_text("Replacement\n")
+    for revision, text, name in [
+        (2, f"改用 “{replacement}”，叫 portal。", "portal"),
+        (3, "只把项目名改为 gateway，其他不动。", "gateway"),
+    ]:
+        api.params = dict(project=name)
+        tty.keys("2", "Enter")
+        tty.paste(text)
+        tty.keys("Enter")
+        tty.wait("旧版已失效", also=(name, f"v{revision}"), timeout=35)
+        assert lab.api("secretary", action="personal.request", id=req["id"])["state"] == "superseded"
+        req = pending(lab, tty)
+        assert req["revision"] == revision and req["effect"]["project"] == name
+        assert req["effect"]["location"] == str(replacement), "source reverted after revision " + str(revision)
+        tty.wait("本机接入", also=(str(replacement), name))
+        assert not lab.api("secretary", action="intake", step="list")["drafts"]
+    # A concurrent change forces a fresh review and clears decision_id.
+    (replacement / "TRACKED.md").write_text("Changed before approval\n")
+    tty.keys("1", "Enter")
+    tty.wait("旧版已失效", also=(str(replacement), "gateway", "v4"), timeout=20)
+    fresh = pending(lab, tty)
+    assert fresh["revision"] == 4 and fresh["effect"]["location"] == str(replacement)
+    assert fresh["effect"]["source"]["digest"] != req["effect"]["source"]["digest"]
+    receipt = approve(lab, api, tty, fresh)
+    assert receipt["result"]["project"] == "gateway"
+    draft, = lab.api("secretary", action="intake", step="list")["drafts"]
+    saved = lab.api("secretary", action="intake", step="get", draft_id=draft["draft_id"])
+    assert saved["location"] == str(replacement) and saved["status"] == "imported"
+    assert saved["instance"] == lab.board("gateway")["instance"]
+    print("V9 change source, then name, imported only the revised directory", api.posts, "Pi posts")
 
 
 def exercise(lab, case):
@@ -70,6 +105,8 @@ def exercise(lab, case):
             effect = req["effect"]
             assert effect["write_paths"] == [] and effect["project"] == ("portal" if api.team else "my-files")
             s = effect["source"]
+            if case == "edit":
+                return revise_source(lab, api, tty, req)
             if case == "git":
                 assert s["commit"] == baseline and "TRACKED.md" in str(s["working_changes"])
                 assert "NEVER-SEND.txt" not in str(s["paths"])
@@ -112,6 +149,6 @@ def exercise(lab, case):
 
 
 if __name__ == "__main__":
-    for scenario in ("directory", "drift", "new", "choose", "git"):
+    for scenario in ("directory", "drift", "new", "choose", "edit", "git"):
         with tempfile.TemporaryDirectory(prefix="mpa-intake-") as root:
             exercise(Lab(Path(root)), scenario)
