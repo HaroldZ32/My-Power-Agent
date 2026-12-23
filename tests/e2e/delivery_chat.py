@@ -1,6 +1,8 @@
 """E5. Real claims and verification precede each chat delivery.
 The user types no order ID, revision, baseline or source path.
 """
+from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 from pathlib import Path
 import json
 import subprocess
@@ -197,7 +199,7 @@ class RemoteSource(BareSource):
     baseline = "develop"
 
 
-def github(lab, api, tty):
+def github(lab, api, tty, *, pause=None):
     remote = lab.home / "web.git"
     git(lab, lab.home, "clone", "--bare", "--quiet", str(lab.repo), str(remote))
     with subprocess.Popen(["python3", "tests/fixtures/github.py", str(remote)], env=lab.env,
@@ -208,12 +210,51 @@ def github(lab, api, tty):
                 profile.chmod(0o600)
                 json.dump([dict(repository="fixture/example", id=481, test_port=int(service.stdout.readline()),
                                 token="mpa-loopback-fixture")], config)
-            exercise_github(lab, api, tty)
+            exercise_github(lab, api, tty, pause)
         finally:
             service.terminate()
 
 
-def exercise_github(lab, api, tty):
+def stop_publication(lab, api, publication, scenario, actions, pause):
+    # Approve in one client, then stop from another while the loopback
+    # endpoint holds a response. A completed push must never be replayed.
+    request = dict(action="personal.decide", id=publication["id"], revision=publication["revision"])
+    barrier = "push" if pause == "pause-push" else "list"
+    before = actions().count(barrier)
+    posts = api.posts
+    scenario.write_text(pause)
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        approval = worker.submit(lab.api, "secretary", decision="approve", **request)
+        try:
+            lab.until(lambda: dict(hit=actions().count(barrier) > before), lambda r: r["hit"], timeout=12)
+            active, = orders(lab)
+            assert (active["step"], active["state"]) == (
+                ("push", "ISSUED") if pause == "pause-push" else ("open_pr", "PREPARING"))
+            stopped = lab.api("secretary", decision="cancel", **request)
+            fenced, = orders(lab)
+        finally:
+            scenario.write_text("")
+        approval.result(timeout=20)
+    final, = orders(lab)
+    assert actions().count("push") == 1 and "open_pr" not in actions(), (pause, actions(), final["state"])
+    assert final["state"] == "CANCELLED" and final["step"] == "open_pr"
+    assert final["pushed"]["commit"] == git(lab, lab.home / "web.git", "rev-parse", "refs/heads/delivery/login")
+    assert final["operation_id"] == active["operation_id"]
+    steps = lab.work(PROJECT, action="delivery.steps", id=final["id"])["items"]
+    assert {s["action"]: s["state"] for s in steps} == {"push": "SUCCEEDED", "open_pr": "CANCELLED"}
+    if pause == "pause-push":
+        assert fenced["state"] == "ISSUED" and fenced["cancel_requested"]
+    else:
+        assert fenced["state"] == "CANCELLED" and fenced["pushed"] == active["pushed"]
+        item, = [v for v in stopped["completed"] if v["kind"] == "delivery"]
+        assert item["commit"] == final["pushed"]["commit"]
+    assert stopped["state"] == "cancelled" and stopped["result"]["status"] == fenced["state"]
+    assert lab.api("secretary", decision="cancel", **request) == stopped
+    assert api.posts == posts and not turns(lab)["pending"]
+    print("V9 stop during", active["state"], "one confirmed push, no PR, no follow-up", api.posts, "Pi posts")
+
+
+def exercise_github(lab, api, tty, pause):
     api.tool = "chat_delivery"
     scenario, calls = lab.home / "scenario", lab.home / "calls"
 
@@ -235,6 +276,8 @@ def exercise_github(lab, api, tty):
     publication = inspect()
     assert publication["effect"]["review"]["actions"] == ["create_branch", "push", "open_pr"]
     assert not actions().count("push") and not actions().count("open_pr")
+    if pause:
+        return stop_publication(lab, api, publication, scenario, actions, pause)
     scenario.write_text("denied")
     result = approve(lab, api, tty, publication)["result"]
     assert result["status"] == "FAILED" and result["step"] == "open_pr" and result["pushed"], result
@@ -270,3 +313,6 @@ if __name__ == "__main__":
         integrated(BareSource(Path(folder)), branch)
     with tempfile.TemporaryDirectory(prefix="mpa-remote-") as folder:
         integrated(RemoteSource(Path(folder)), github)
+    for stage in ("pause-push", "pause"):
+        with tempfile.TemporaryDirectory(prefix="mpa-stop-") as folder:
+            integrated(RemoteSource(Path(folder)), partial(github, pause=stage))

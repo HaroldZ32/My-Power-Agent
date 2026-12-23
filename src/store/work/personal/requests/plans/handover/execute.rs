@@ -14,7 +14,10 @@ fn recorded(db: &Connection, r: &Value, o: &Value, mut result: Value) -> Result<
     item["serial"] = o["serial"].clone();
     item["reason"] = result.get("reason").unwrap_or(&o["reason"]).clone();
     item["pull_request"] = o["receipt"]["pull_request"].clone();
-    item["commit"] = o["receipt"]["commit"].clone();
+    item["commit"] = o["receipt"]
+        .get("commit")
+        .unwrap_or(&o["pushed"]["commit"])
+        .clone();
     register(db, field(r, "id")?, "delivery", &item)?;
     result["status"] = o["state"].clone();
     Ok(result)
@@ -85,6 +88,20 @@ pub(in super::super) fn apply(
     Ok(out)
 }
 
+// The worker advances the serial between push and PR. Bind the stop to
+// this approval, then use the current serial under the same transaction as
+// the chat receipt. A later approval may reuse the operation ID.
+fn can_stop(saved: &Value, order: &Value) -> bool {
+    saved["action"] == "publish"
+        && saved["authorization"].is_string()
+        && saved["authorization"] == order["authorization"]["id"]
+        && order["cancel_requested"] != true
+        && matches!(
+            order["state"].as_str(),
+            Some("QUEUED" | "PREPARING" | "ISSUED" | "UNCERTAIN" | "FAILED")
+        )
+}
+
 // A disconnected client may find an authorized order still queued, a
 // confirmed receipt or an unresolved issue. Only a queued, identical grant
 // may be claimed. Reconciliation is always observational.
@@ -114,6 +131,19 @@ pub(in super::super) fn resume(
         return conflict("delivery_changed");
     }
     let op = field(&saved, "action")?;
+    if cancel && can_stop(&saved, &o) {
+        let p = Store::query_project(tx, project)?
+            .ok_or_else(|| Error::NotFound("project_not_found".into()))?;
+        let mut stop = reference(&o, "delivery.cancel");
+        stop["version"] = json!(Board::load(tx, &p)?.version);
+        stop["request_id"] = json!(format!("chat-{id}-stop-delivery"));
+        let stopped = Store::work_tx(tx, project, "0", &stop, None)?.value;
+        let result = recorded(tx, r, &stopped, outcome(&stopped, &saved["action"]))?;
+        // Let the normal cancellation path close the turn and persist the
+        // replayable decision. An issued write can still return its proof.
+        publish(tx, r, json!({"state":"executing","result":result}))?;
+        return Ok(None);
+    }
     let mut result = outcome(&o, &saved["action"]);
     let active = !cancel && r["expires_ms"].as_i64().unwrap_or(0) > now_ms();
     let turn = receipt(tx, field(r, "turn")?)?;
@@ -183,4 +213,37 @@ pub(in super::super) fn resume(
     let mut out = ControlOutcome::plain(recorded(tx, r, &o, result)?);
     complete(tx, r, &mut out, active && req["resume"] == true)?;
     Ok(Some(out))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stopping_publication_only_revokes_its_own_live_grant() {
+        let mut saved = json!({"authorization":"first","action":"publish","serial":3});
+        let mut order = json!({"authorization":{"id":"first"},"serial":7});
+        for state in ["QUEUED", "PREPARING", "ISSUED", "UNCERTAIN", "FAILED"] {
+            order["state"] = json!(state);
+            assert!(can_stop(&saved, &order));
+        }
+        for state in ["SUCCEEDED", "CANCELLED", "REVOKED", "DRIFTED"] {
+            order["state"] = json!(state);
+            assert!(!can_stop(&saved, &order));
+        }
+        order["state"] = json!("ISSUED");
+        order["cancel_requested"] = json!(true);
+        assert!(!can_stop(&saved, &order));
+        order["cancel_requested"] = Value::Null;
+        for action in ["inspect", "reconcile"] {
+            saved["action"] = json!(action);
+            assert!(!can_stop(&saved, &order));
+        }
+        saved["action"] = json!("publish");
+        order["authorization"]["id"] = json!("second");
+        assert!(!can_stop(&saved, &order));
+        saved["authorization"] = Value::Null;
+        order["authorization"] = Value::Null;
+        assert!(!can_stop(&saved, &order));
+    }
 }
