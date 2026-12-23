@@ -947,6 +947,74 @@ mod tests {
     }
 
     #[test]
+    fn edited_sources_survive_a_choice_and_rename_without_crossing_turns() {
+        let store = store();
+        let db = &store.db;
+        let mut user = message(db, "edit-import");
+        user["text"] = json!("接入 “/tmp/first”");
+        begin(db, &user).unwrap();
+        launch(db, "edit-import").unwrap();
+        let mut request = json!({"request_id":"edit-import","actor":secretary_id(db).unwrap(),
+            "tool":"chat_import","args":{"project":"portal"}});
+        let plan = |req: &Value, path: &str| {
+            let local = requests::tool(db, req).unwrap()["local_inspection"].clone();
+            assert_eq!(local["location"], path);
+            let mut inspected = req.clone();
+            inspected["platform"] = json!({"inspection":{"request":local,"source":{
+                "kind":"directory","digest":"fixture","location":path}}});
+            requests::tool(db, &inspected).unwrap()
+        };
+        let resume = |pending: Value, mut answer: Value| {
+            assert_eq!(pending["state"], "waiting");
+            let stopped = finish(
+                db,
+                &json!({"request_id":"edit-import","reason":"service_interrupted"}),
+            )
+            .unwrap();
+            assert_eq!(stopped["status"], "waiting");
+            answer["id"] = pending["request"].clone();
+            answer["revision"] = pending["revision"].clone();
+            requests::decide(db, &answer).unwrap();
+            let launch = launch(db, "edit-import").unwrap();
+            assert!(!launch["continuation"].to_string().contains("/tmp/"));
+        };
+        resume(
+            plan(&request, "/tmp/first"),
+            json!({"decision":"edit","text":"改用 “/tmp/second” 或 “/tmp/third”"}),
+        );
+        let choose = requests::tool(db, &request).unwrap();
+        resume(choose, json!({"decision":"answer","choices":[2]}));
+        request["args"]["source"] = json!(2);
+        resume(
+            plan(&request, "/tmp/third"),
+            json!({"decision":"edit","text":"只改项目名"}),
+        );
+        request["args"]["project"] = json!("portal2");
+        let last = plan(&request, "/tmp/third");
+        assert_eq!(last["revision"], 4);
+        finish(
+            db,
+            &json!({"request_id":"edit-import","reason":"service_interrupted"}),
+        )
+        .unwrap();
+        requests::decide(
+            db,
+            &json!({"id":last["request"],"revision":4,"decision":"deny"}),
+        )
+        .unwrap();
+        let mut next = message(db, "other-import");
+        next["text"] = json!("接入 “/tmp/fourth”");
+        begin(db, &next).unwrap();
+        launch(db, "other-import").unwrap();
+        request["request_id"] = json!("other-import");
+        request["args"] = json!({});
+        assert_eq!(
+            requests::tool(db, &request).unwrap()["local_inspection"]["location"],
+            "/tmp/fourth"
+        );
+    }
+
+    #[test]
     fn only_a_user_supplied_source_can_be_previewed_and_no_draft_is_saved() {
         let store = store();
         let db = &store.db;
