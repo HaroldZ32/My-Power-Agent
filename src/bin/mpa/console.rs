@@ -55,6 +55,7 @@ enum Op {
     Coordination,
     Coordinate,
     Briefing,
+    BriefingPick(briefing::Pick),
     BriefingApply,
     ScopeMenu,
     Scope(usize, bool),
@@ -117,7 +118,7 @@ impl Op {
             Self::Coordination => tr("Cross-project scheduling", "跨项目协调"),
             Self::Coordinate => tr("Review scheduling", "请总经理核对排期"),
             Self::BriefingApply => tr("Confirm briefing action", "确认简报操作"),
-            Self::Briefing => tr("Briefing", "上线简报"),
+            Self::Briefing | Self::BriefingPick(_) => tr("Briefing", "上线简报"),
             Self::Direct(_) => tr("Private messages", "私信"),
             Self::Personal(personal::Operation::Workspace) => tr("Local workbench", "本机工作台"),
             Self::Personal(personal::Operation::Clear) => tr("Hide history here", "收起本会话历史"),
@@ -268,6 +269,7 @@ enum Dialog {
     Meeting(conversation::MeetingForm),
     Confirm(Op, String),
     Notice(String),
+    Briefing(String),
 }
 
 struct Row {
@@ -531,6 +533,7 @@ impl App {
             Op::Help => self.scroll = 0,
             Op::Coordination
             | Op::Briefing
+            | Op::BriefingPick(_)
             | Op::Direct(_)
             | Op::Personal(_)
             | Op::Work
@@ -597,15 +600,20 @@ impl App {
         }
         if let Some(mut dialog) = self.dialog.take() {
             match (&mut dialog, key.code) {
+                (Dialog::Briefing(_), Enter) => {
+                    self.briefing_menu();
+                    return None;
+                }
                 (_, Esc) | (Dialog::Notice(_), Enter) | (Dialog::Confirm(..), Char('n' | 'N')) => {
                     self.room.forget_review();
                     self.composer.locating = false;
                     return None;
                 }
-                (Dialog::Notice(_) | Dialog::Confirm(..), PageDown | Down) => {
-                    self.popup_scroll = self.popup_scroll.saturating_add(3)
-                }
-                (Dialog::Notice(_) | Dialog::Confirm(..), PageUp | Up) => {
+                (
+                    Dialog::Notice(_) | Dialog::Briefing(_) | Dialog::Confirm(..),
+                    PageDown | Down,
+                ) => self.popup_scroll = self.popup_scroll.saturating_add(3),
+                (Dialog::Notice(_) | Dialog::Briefing(_) | Dialog::Confirm(..), PageUp | Up) => {
                     self.popup_scroll = self.popup_scroll.saturating_sub(3)
                 }
                 (Dialog::Pick(_, i), Up | Left) => *i = i.saturating_sub(1),
@@ -824,7 +832,7 @@ impl App {
                 .coordination_action(&options()?.connect_client().await?, op, &value)
                 .await;
         }
-        if matches!(op, Op::Briefing | Op::BriefingApply) {
+        if matches!(op, Op::Briefing | Op::BriefingPick(_) | Op::BriefingApply) {
             return self
                 .briefing_action(&options()?.connect_client().await?, op, &value)
                 .await;

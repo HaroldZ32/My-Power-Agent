@@ -723,6 +723,70 @@ mod tests {
     }
 
     #[test]
+    fn meeting_preview_rolls_back_and_cannot_answer_the_revised_question() {
+        let mut store = store();
+        team(&mut store, "delta");
+        let p = Store::query_project(&store.db, "delta").unwrap().unwrap();
+        let uid = knowledge::uid(&store.db, "delta").unwrap();
+        let work = |store: &mut Store, mut r: Value| {
+            let tx = store.db.transaction().unwrap();
+            r["request_id"] = json!(mint_random_hex(16).unwrap());
+            r["version"] = json!(Board::load(&tx, &p).unwrap().version);
+            r["expected_instance"] = json!(uid);
+            let answer = Store::work_tx(&tx, "delta", "0", &r, None).unwrap().value;
+            tx.commit().unwrap();
+            answer
+        };
+        let goal = work(
+            &mut store,
+            json!({"action":"create","scope":"client","acceptance":"two trials","outcome":"Choose cache policy"}),
+        );
+        let mut spec = json!({"action":"meeting.preview","topic":"Cache","goal":goal["id"],"impact":"Response time","question":"Days?","options":["One","Two"]});
+        let pre = work(&mut store, spec.clone());
+        spec["preview"] = pre["preview"].clone();
+        spec["action"] = json!("meeting.open");
+        let a = work(&mut store, spec);
+        let read = |db: &Connection| meetings::chat::active_questions(db, &uid).unwrap();
+        let events = |db: &Connection| {
+            db.query_row("SELECT count(*) FROM meeting_events", [], |r| {
+                r.get::<_, i64>(0)
+            })
+            .unwrap()
+        };
+        let before = (read(&store.db), events(&store.db));
+        let request = tool_request(
+            &store.db,
+            "answer",
+            "chat_meeting",
+            &json!({"project":"delta","action":"decide","choice":1}),
+        );
+        assert_eq!(request["state"], "waiting");
+        assert_eq!((read(&store.db), events(&store.db)), before);
+        let id = &request["request"];
+        let approved =
+            json!({"action":"personal.decide","id":id,"revision":1,"decision":"approve"});
+        store.secretary(&approved).unwrap();
+        work(
+            &mut store,
+            json!({"action":"meeting.amend","meeting_id":a["meeting_id"],"question_id":a["question"]["question_id"],"revision":1,
+            "question":"Scope?","impact":"Visibility","options":["Local","Shared"]}),
+        );
+        let changed = (read(&store.db), events(&store.db));
+        assert_eq!(changed.0[0]["question"]["revision"], 2);
+        let run = json!({"action":"personal.perform","id":id});
+        let stale = store.secretary(&run).unwrap().value;
+        assert_eq!(stale["state"], "replaced");
+        assert!(store.secretary(&run).is_err());
+        assert_eq!((read(&store.db), events(&store.db)), changed);
+        let next = store
+            .secretary(&json!({"action":"personal.request","id":stale["replacement"]}))
+            .unwrap()
+            .value;
+        assert_eq!(next["effect"]["review"]["selection"], "Local");
+        assert_eq!(next["previous_effect"]["review"]["selection"], "One");
+    }
+
+    #[test]
     fn goal_and_single_grant_commit_or_roll_back_together() {
         let mut store = store();
         team(&mut store, "delta");

@@ -208,7 +208,7 @@ impl App {
         if let Some(dialog) = &self.dialog {
             let code = match dialog {
                 Dialog::Pick(..) => line,
-                Dialog::Confirm(..) | Dialog::Notice(..) => page,
+                Dialog::Confirm(..) | Dialog::Briefing(_) | Dialog::Notice(..) => page,
                 _ => return None,
             };
             return self.key(KeyEvent::from(code));
@@ -301,6 +301,7 @@ impl App {
                 (
                     Dialog::Write(..)
                     | Dialog::Targets(..)
+                    | Dialog::Briefing(..)
                     | Dialog::Meeting(..)
                     | Dialog::Pick(..),
                     Next,

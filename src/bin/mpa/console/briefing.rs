@@ -4,6 +4,15 @@ mod actions;
 mod render;
 use tokio::{sync::watch, task::JoinHandle, time::timeout};
 
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Pick {
+    Open(usize),
+    Detail(usize),
+    Track(usize),
+    Next,
+    Later,
+}
+
 #[derive(Default)]
 pub(super) struct Panel {
     page: Value,

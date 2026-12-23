@@ -209,6 +209,10 @@ impl App {
             }
         }
         f.render_widget(Line::from(keys).fg(ACCENT), footer);
+        self.draw_choices(f, body);
+    }
+
+    pub(super) fn draw_choices(&self, f: &mut Frame, body: Rect) {
         if let Some(menu) = &self.composer.menu {
             let h = (body.height + 1).min(12);
             let popup = Rect::new(body.x, body.bottom() - h.min(body.height), body.width, h);
@@ -223,6 +227,10 @@ impl App {
                 )
             }) {
                 tr("Pending ", "待办 ")
+            } else if menu.options.first().is_some_and(|(_, choice)| {
+                matches!(choice, composer::Choice::Perform(Op::BriefingPick(_)))
+            }) {
+                tr("Briefing ", "简报事项 ")
             } else if menu.contacts {
                 tr("Contact ", "联系人 ")
             } else if menu.mention {

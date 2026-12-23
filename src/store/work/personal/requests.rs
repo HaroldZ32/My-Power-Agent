@@ -324,9 +324,8 @@ impl Call<'_> {
         match self.tool {
             "chat_question" => self.question(),
             "chat_lookup" => self.lookup(None),
-            "chat_assignment" | "chat_import" | "chat_goal" | "chat_inquiry" | "chat_staffing" => {
-                plans::propose(self, platform)
-            }
+            "chat_assignment" | "chat_import" | "chat_goal" | "chat_inquiry" | "chat_meeting"
+            | "chat_staffing" => plans::propose(self, platform),
             "chat_follow" => plans::follow(self),
             _ => invalid("tool_not_available"),
         }
@@ -657,6 +656,7 @@ pub(super) fn check_continuation(db: &Connection, turn: &Value) -> Result<()> {
             id: field(&r, "call_id")?.to_owned(),
         };
         call.can_read(&r["resource"])?;
+        secretary::briefing::verify_chat_scope(db, &turn["continuation"])?;
         if let Some(name) = r["resource"]["project"].as_str() {
             let project = Store::query_project(db, name)?
                 .ok_or_else(|| Error::NotFound("project_not_found".into()))?;

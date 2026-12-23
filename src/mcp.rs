@@ -696,7 +696,14 @@ pub async fn serve(directory: &Path) -> MainResult<()> {
                     "groups",
                 ];
                 if role == "personal_secretary" {
-                    views.extend(["projects", "people", "models", "candidates"]);
+                    views.extend([
+                        "projects",
+                        "people",
+                        "models",
+                        "candidates",
+                        "meetings",
+                        "briefing",
+                    ]);
                     if std::env::var("MPA_CHAT_PLANS").as_deref() != Ok("off") {
                         available.push(tool("chat_staffing",
                             "Propose one reviewable staffing plan for a direct user request. hire creates new people only. transfer adds existing available people only. fill uses available people first, hiring for any remaining gap. For a choice conditional on availability, verify project candidates first and use the evidence to select the appropriate mode and people. Omit project for standalone hiring. Supply the project as mentioned, total count, exact constraints only. The platform resolves names, defaults, account, workload, availability, leader and group, then asks the human to review. Never ask them to supply arbitrary names or technical IDs. No approval or execution is possible through this tool. After a human edit, propose the revised plan here.",
@@ -720,12 +727,15 @@ pub async fn serve(directory: &Path) -> MainResult<()> {
                         available.push(tool("chat_inquiry",
                             "Propose one specific private message to the current project leader only if the user wants an inquiry and a verified chat_lookup attention or progress result this turn leaves the question unanswered. If a failure receipt explains it, report that instead. Supply a concise standalone question without quoting private context. For an immediate answer request one optional billable reply with immediate=true. No message is sent until the human reviews the exact recipient, text and cost.",
                             &["question"],json!({"project":{"type":"string"},"question":{"type":"string","maxLength":512},"immediate":{"type":"boolean"}}),false));
+                        available.push(tool("chat_meeting",
+                            "Propose a requirement meeting on an existing project goal, revise the question, answer on an explicit user decision, or cancel. Open needs topic, question, impact and useful options. Match a goal or meeting by title or use the sole open match. Omit participants for the whole project. Otherwise use exact names, the leader and applicable manager are always included. Affected subtask titles are optional. Only use technical when the user delegates a technical decision. Amend replaces the question, impact and all options. Decide with one option number (from 1) or the user's answer. No engineering authorization is granted.",
+                            &["action"],json!({"action":{"type":"string","enum":["open","amend","decide","cancel"]},"project":{"type":"string"},"goal":{"type":"string"},"meeting":{"type":"string"},"topic":{"type":"string"},"question":{"type":"string"},"impact":{"type":"string"},"options":{"type":"array","maxItems":12,"items":{"type":"string"}},"participants":{"type":"array","items":{"type":"string"}},"affected":{"type":"array","items":{"type":"string"}},"technical":{"type":"boolean"},"choice":{"type":"integer","minimum":1,"maximum":12},"answer":{"type":"string"}}),false));
                         available.push(tool("chat_follow","Check a plan receipt in this conversation, or bring its original decision back for the human to withdraw or continue. Omit request for latest. Cannot approve anything.",
                             &["action"],json!({"action":{"type":"string","enum":["status","withdraw","continue"]},"request":{"type":"string"}}),false));
                     }
                 }
                 available.push(tool("chat_lookup",
-                    "Verify current facts. Supply a project name from the user or omit it to recheck the last verified project. Organization views (projects, people, models) take no project. For work blockers and fault diagnosis use attention, including prior failure receipts. A verified failure_receipt with a cause is authoritative for that attempt. A missing reason is unknown. Project candidates lists eligible people outside that project, ordered by availability. Follow returned cursors. The platform asks for any missing permission before reading data. A waiting request pauses this conversation.",
+                    "Verify current facts. Supply a project name from the user or omit it to recheck the last verified project. Organization views (projects, people, models) take no project. For work blockers and fault diagnosis use attention, including prior failure receipts. A verified failure_receipt with a cause is authoritative for that attempt. A missing reason is unknown. Use meetings to see current project questions and options and briefing for project updates during the latest absence. Project candidates lists eligible people outside that project, ordered by availability. Follow returned cursors. The platform asks for any missing permission before reading data. A waiting request pauses this conversation.",
                     &["view"],json!({"view":{"type":"string","enum":views},"project":{"type":"string","maxLength":256},
                     "cursor":{"type":"object","additionalProperties":false,"properties":{"revision":{"type":"string"},"offset":{"type":"integer"},"after":{"type":"string"}},"required":["revision"]}}),true));
                 available.push(tool("chat_question",

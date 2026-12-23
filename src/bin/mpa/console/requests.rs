@@ -42,6 +42,14 @@ pub(super) fn topic(s: &str) -> &str {
             "阻塞、故障回执和工单摘要",
         ),
         "decisions" => tr("Pending decisions", "待决事项"),
+        "meetings" => tr(
+            "Current meeting questions and options",
+            "在议会议问题和候选项",
+        ),
+        "briefing" => tr(
+            "Orders in the project's latest briefing",
+            "本项目最近上线简报中的工单",
+        ),
         "groups" => tr("Groups and task counts", "小组和任务数"),
         "projects" => tr("Project names and status", "项目名称和状态"),
         "people" => tr(
@@ -359,11 +367,23 @@ impl Panel {
         } else if self.plan() {
             plans::review(r)
         } else if self.permission() {
-            format!("{}  {}\n{} · {} · {}\n{}\n{cost}",
-                view::visible(text(&r["resource"]["project"])),topic(text(&r["resource"]["view"])),
-                text(&r["tool"]),text(&r["model"]["harness"]),r["model"]["model"].as_str().unwrap_or(tr("default","默认")),
-                tr("For this question only. Up to 24 rows per read. No writes or runs. /revoke ends session access.",
-                "供回答当前问题，每次最多 24 条。无写入或工程运行。/revoke 撤销会话许可。"))
+            format!(
+                "{}  {}\n{} · {} · {}\n{}\n{cost}",
+                view::visible(text(&r["resource"]["project"])),
+                topic(text(&r["resource"]["view"])),
+                text(&r["tool"]),
+                text(&r["model"]["harness"]),
+                r["model"]["model"]
+                    .as_str()
+                    .unwrap_or(tr("default", "默认")),
+                if r["max_items"] == 3 {
+                    tr("For this question only. Up to 3 meetings per read. No writes or runs. /revoke ends session access.",
+                "供回答当前问题，每次最多 3 场。无写入或工程运行。/revoke 撤销会话许可。")
+                } else {
+                    tr("For this question only. Up to 24 rows per read. No writes or runs. /revoke ends session access.",
+                "供回答当前问题，每次最多 24 条。无写入或工程运行。/revoke 撤销会话许可。")
+                }
+            )
         } else {
             format!(
                 "{}\n{cost} · {}",

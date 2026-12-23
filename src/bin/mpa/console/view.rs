@@ -347,7 +347,8 @@ impl App {
             && self.composer.menu.is_none()
         {
             if self.dialog.is_some() {
-                self.briefing.visible = self.briefing.read.is_some();
+                self.briefing.visible = matches!(self.dialog, Some(Dialog::Briefing(_)))
+                    && self.briefing.read.is_some();
             } else if self.briefing.badge && self.notice.is_empty() {
                 let hint = Rect::new(area.x, area.bottom() - 2, area.width, 1);
                 f.render_widget(Block::new().bg(INK), hint);
@@ -866,6 +867,7 @@ impl App {
         } else {
             f.render_widget(Line::from(hints), footer);
         }
+        self.draw_choices(f, body);
         if let Some(dialog) = &self.dialog {
             self.popup_scroll = self.popup(f, dialog);
         }
@@ -916,6 +918,7 @@ impl App {
             Dialog::Meeting(_) => tr("Requirement meeting", "需求会议"),
             Dialog::Targets(_) => tr("Set destinations", "补充交付目标"),
             Dialog::Pick(..) => tr("Choose action", "选择操作"),
+            Dialog::Briefing(_) => Op::Briefing.label(),
             Dialog::Notice(_) => tr("Notice", "提示"),
         };
         self.pointer.frame();
@@ -1144,6 +1147,13 @@ impl App {
                     tr("Y Confirm   N / Esc Cancel", "Y 确认   N / Esc 取消")
                 }
             }
+            Dialog::Briefing(body) => {
+                message(f, body.clone());
+                tr(
+                    "Enter Actions  ↑↓ Read  Esc Later",
+                    "Enter 办理  ↑↓ 阅读  Esc 稍后",
+                )
+            }
             Dialog::Notice(body) => {
                 if message(f, body.clone()) {
                     tr("↑↓ Scroll   Esc Close", "↑↓ 滚动   Esc 关闭")
@@ -1160,6 +1170,7 @@ impl App {
                     tr("Enter Next ↑ Back Esc", "Enter 继续 ↑ 返回 Esc")
                 }
                 Dialog::Write(..) => tr("Enter Next  Esc Cancel", "Enter 下一步 Esc 取消"),
+                Dialog::Briefing(..) => tr("Enter Act ↑↓ Esc Later", "Enter 办理 ↑↓ Esc 稍后"),
                 Dialog::Notice(..) => tr("↑↓ Read  Esc Close", "↑↓ 阅读 Esc 关闭"),
             }
         } else {
