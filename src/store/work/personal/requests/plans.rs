@@ -1,6 +1,7 @@
 //! A plan is a single human decision, scoped to its issuer, session and
 //! revision. Only internal control-plane messages can advance approved steps.
 use super::*;
+mod assignment;
 mod staffing;
 
 pub(super) fn initialize(db: &mut Connection) -> rusqlite::Result<()> {
@@ -18,6 +19,14 @@ pub(super) fn initialize(db: &mut Connection) -> rusqlite::Result<()> {
         [database::CHAT_PLAN_WRITER],
     )?;
     tx.commit()
+}
+
+// Reuse the same validators as the advanced forms without saving a preview.
+fn dry_run<T>(db: &Connection, check: impl FnOnce() -> Result<T>) -> Result<T> {
+    db.execute_batch("SAVEPOINT chat_preview")?;
+    let result = check();
+    db.execute_batch("ROLLBACK TO chat_preview; RELEASE chat_preview")?;
+    result
 }
 
 fn entries(value: &Value) -> &[Value] {
@@ -68,6 +77,7 @@ fn preview(call: &Call<'_>, env: &Value, previous: &Value) -> Result<Preview> {
         return invalid("secretary_required");
     }
     match call.tool {
+        "chat_assignment" => assignment::preview(call, env),
         "chat_staffing" => staffing::preview(call, env, previous),
         _ => invalid("unsupported_plan"),
     }
@@ -287,6 +297,7 @@ pub(in crate::store::work) fn perform(tx: &Transaction<'_>, req: &Value) -> Resu
         .map(ControlOutcome::plain);
     }
     let mut result = match call.tool {
+        "chat_assignment" => assignment::apply(tx, &r, req)?,
         "chat_staffing" => staffing::apply(tx, &r, req)?,
         _ => return invalid("unsupported_plan"),
     };
@@ -298,4 +309,36 @@ pub(in crate::store::work) fn perform(tx: &Transaction<'_>, req: &Value) -> Resu
     }
     complete(tx, &r, &mut result, req["resume"] == true)?;
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn even_partial_runtime_previews_leave_no_model_or_receipt() {
+        let mut store = Store::open(Path::new(":memory:"), 16, Default::default()).unwrap();
+        let tx = store.db.transaction().unwrap();
+        let old = models::version(&tx).unwrap();
+        let spec = json!({"action":"create","request_id":"preview-only","profile_id":"preview",
+            "name":"preview","version":old,"harness":"pi","model":"fixture/chat"});
+        let saved = dry_run(&tx, || models::write_model(&tx, &spec)).unwrap();
+        assert_eq!(saved["version"], old + 1);
+        let conflict = dry_run(&tx, || {
+            models::write_model(&tx, &spec)?;
+            let mut another = spec.clone();
+            another["request_id"] = json!("collision");
+            models::write_model(&tx, &another)
+        });
+        assert!(conflict.is_err());
+        assert_eq!(models::version(&tx).unwrap(), old);
+        assert_eq!(
+            tx.query_row("SELECT count(*) FROM model_receipts", [], |row| row
+                .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+        models::write_model(&tx, &spec).unwrap();
+        assert_eq!(models::version(&tx).unwrap(), old + 1)
+    }
 }

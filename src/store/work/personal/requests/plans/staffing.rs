@@ -61,7 +61,7 @@ impl Input {
     }
 }
 
-fn alias<'a>(env: &'a Value, p: &Value) -> Option<&'a str> {
+pub(super) fn alias<'a>(env: &'a Value, p: &Value) -> Option<&'a str> {
     if p["source_ref"].is_null() {
         return Some("host login");
     }
@@ -81,7 +81,7 @@ struct Profiles<'a> {
     snapshot: bool,
 }
 
-fn binding(p: &Value) -> Value {
+pub(super) fn binding(p: &Value) -> Value {
     json!({"profile_id":p["profile_id"],"revision":p["revision"]})
 }
 

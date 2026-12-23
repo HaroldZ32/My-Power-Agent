@@ -577,6 +577,41 @@ mod tests {
     }
 
     #[test]
+    fn manager_review_cannot_be_used_to_dismiss_a_replacement() {
+        let mut store = store();
+        let db = &store.db;
+        for id in ["8921", "8922"] {
+            people::insert(db, id, "Alex").unwrap();
+        }
+        director::replace_appointment(db, Some("8921"), &json!({"level":1})).unwrap();
+        let r = tool_request(
+            db,
+            "dismiss",
+            "chat_assignment",
+            &json!({"action":"dismiss"}),
+        );
+        assert_eq!(r["state"], "waiting");
+        let id = &r["request"];
+        let decision =
+            json!({"action":"personal.decide","id":id,"revision":1,"decision":"approve"});
+        let execute = json!({"action":"personal.perform","id":id});
+        director::replace_appointment(db, Some("8922"), &json!({"level":1})).unwrap();
+        store.secretary(&decision).unwrap();
+        let replaced = store.secretary(&execute).unwrap().value;
+        assert_eq!(replaced["state"], "replaced");
+        assert!(store.secretary(&execute).is_err());
+        assert_eq!(director::appointment(&store.db).unwrap()["agent"], "8922");
+        let new_id = &replaced["replacement"];
+        let next = store
+            .secretary(&json!({"action":"personal.request","id":new_id}))
+            .unwrap()
+            .value;
+        assert_eq!(next["previous_effect"]["current"]["id"], "8921");
+        assert_eq!(next["effect"]["current"]["id"], "8922");
+        assert_eq!(next["revision"], 2);
+    }
+
+    #[test]
     fn approved_batch_survives_a_lost_response_and_never_reissues_an_identity() {
         let mut store = store();
         let db = &store.db;
