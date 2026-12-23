@@ -136,6 +136,9 @@ impl Op {
             }
             Self::Personal(personal::Operation::Pending) => tr("Pending decisions", "待处理请求"),
             Self::Personal(personal::Operation::Decisions) => tr("Project decisions", "项目待办"),
+            Self::Personal(personal::Operation::Budget | personal::Operation::SetBudget) => {
+                tr("Chat turn limit", "对话轮次上限")
+            }
             Self::Personal(personal::Operation::Bind) => tr("Change chat model", "更换对话模型"),
             Self::Personal(_) => tr("One-to-one chat", "一对一对话"),
             Self::Work => tr("Work", "工作看板"),
@@ -1344,6 +1347,18 @@ async fn session(app: &mut App, listener: &mut briefing::Listener) -> io::Result
                 .into())
             }) {
                 app.composer.locating = false;
+                let e = if matches!(op, Op::Personal(_)) && e.contains("chat_budget_exhausted") {
+                    tr("Turn limit reached. Set a new limit with /budget. Reopen the original request with Ctrl+O.",
+                        "对话轮次已用完。用 /budget 调整上限，Ctrl+O 回到原请求。").to_owned()
+                } else if matches!(op, Op::Personal(_)) && e.contains("chat_budget_changed") {
+                    tr(
+                        "Usage or limit changed. Refresh and review /budget again.",
+                        "用量或上限已变化，请刷新后重新核对 /budget。",
+                    )
+                    .to_owned()
+                } else {
+                    e
+                };
                 if op == Op::Personal(personal::Operation::Update) {
                     // A queued invalidation can outlive an appointment. Do not stack
                     // notices over the contact picker or switch to a replacement.

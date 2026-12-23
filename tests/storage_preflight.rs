@@ -2082,3 +2082,26 @@ fn chat_inquiry_upgrade_is_atomic_and_requires_its_due_index() {
         .unwrap();
     assert!(!f.run("storage-migrate").status.success());
 }
+
+#[test]
+fn chat_budget_upgrade_is_atomic_and_prevents_a_partial_limit_ledger() {
+    let f = Fixture::new();
+    f.report("storage-migrate");
+    let db = Connection::open(&f.mailbox).unwrap();
+    previous_writer(&db, 52);
+    db.execute_batch("CREATE TRIGGER stop BEFORE UPDATE OF min_writer ON mpa_format WHEN new.min_writer=53 BEGIN SELECT RAISE(ABORT,'stop'); END;").unwrap();
+    drop(db);
+    assert!(!f.run("storage-migrate").status.success());
+    let db = Connection::open(&f.mailbox).unwrap();
+    assert!(db.prepare("SELECT * FROM chat_budgets").is_err());
+    db.execute("DROP TRIGGER stop", []).unwrap();
+    drop(db);
+    let report = f.report("storage-migrate");
+    assert_eq!(report, f.report("storage-migrate"));
+    assert_eq!(report["counts"]["chat_budgets"], 0);
+    Connection::open(&f.mailbox)
+        .unwrap()
+        .execute("DROP INDEX chat_budget_owner", [])
+        .unwrap();
+    assert!(!f.run("storage-migrate").status.success());
+}

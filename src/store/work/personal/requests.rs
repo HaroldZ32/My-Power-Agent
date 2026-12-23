@@ -514,6 +514,7 @@ pub(super) fn decide(db: &Connection, req: &Value) -> Result<Value> {
             if turn["session"] != request["session"] {
                 return conflict("chat_session_revoked");
             }
+            budget::require(db, field(&turn["to"], "identity")?)?;
             let call_id = field(&request, "call_id")?;
             let args = db.query_row(
                 "SELECT args FROM chat_calls WHERE id=? AND turn=?",

@@ -78,7 +78,11 @@ impl App {
             let m = &self.personal.model;
             Some(if m.is_object() {
                 format!(
-                    "{} · {} · {}",
+                    "{}{} · {} · {}",
+                    self.personal.budget["remaining"]
+                        .as_u64()
+                        .map(|n| format!("{} {n} · ", tr("Turns left", "剩余轮次")))
+                        .unwrap_or_default(),
                     text(&m["harness"]),
                     m["model"].as_str().unwrap_or(tr("default", "默认")),
                     tr("One turn · charges may apply", "每条一轮 · 可能计费")
@@ -355,6 +359,15 @@ impl App {
                 }
                 if turn["business"].is_object() {
                     lines.extend(Text::from(requests::receipt(&turn["business"])).lines);
+                    if turn["business"]["resume_skipped"] == "chat_budget_exhausted" {
+                        lines.push(
+                            Line::from(tr(
+                                "Receipt saved · no follow-up turn left",
+                                "已保存回执 · 续答轮次已用完",
+                            ))
+                            .fg(GOLD),
+                        );
+                    }
                 }
                 for item in items(&turn["inquiry_answers"]) {
                     lines.push(
@@ -388,6 +401,10 @@ impl App {
                 let value = turn["answer"]
                     .as_str()
                     .or_else(|| match turn["reason"].as_str() {
+                        Some("chat_budget_exhausted") => Some(tr(
+                            "Turn limit reached · /budget",
+                            "对话轮次已用完 · /budget",
+                        )),
                         Some("empty_service_reply") => Some(tr(
                             "The host ended this turn without a reply.",
                             "宿主结束了本轮，未返回答复。",
