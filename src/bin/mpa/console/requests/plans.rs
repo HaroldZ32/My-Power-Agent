@@ -2,6 +2,7 @@
 //! an operation from labels, user edits or the provider's response.
 use super::*;
 mod assignment;
+mod goal;
 
 fn label(value: &Value) -> String {
     view::visible(text(value)).replace('\n', " ")
@@ -148,6 +149,7 @@ fn staffing(e: &Value, lines: &mut Vec<String>) {
 
 fn effects(e: &Value, lines: &mut Vec<String>) {
     match text(&e["kind"]) {
+        "goal" => goal::review(e, lines),
         "assignment" => assignment::review(e, lines),
         "intake" => {
             lines.push(
@@ -212,6 +214,7 @@ pub(in crate::console) fn receipt(b: &Value) -> String {
     )];
     for item in items(&b["completed"]) {
         match text(&item["kind"]) {
+            "goal" => lines.push(goal::receipt(item)),
             "assignment" => lines.push(assignment::receipt(item)),
             "directory" => lines.push(format!(
                 "{} {}",

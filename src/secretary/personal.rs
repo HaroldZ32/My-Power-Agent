@@ -131,7 +131,16 @@ impl ControlPlaneHandle {
             request["platform"]["inspection"] = inspection.take();
             request["imported"] = imported.take();
             let result = self.secretary_store(request.clone()).await?;
-            if result["local_inspection"].is_object() {
+            if result["promote"].is_object() {
+                let proposal = &result["promote"];
+                self.update_version(
+                    proposal["project"]
+                        .as_str()
+                        .ok_or_else(|| invalid("invalid_project"))?,
+                    &proposal["request"],
+                )
+                .await?;
+            } else if result["local_inspection"].is_object() {
                 inspection = self.local_inspection(&result["local_inspection"]).await?;
             } else if result["import_approval"].is_object() {
                 let draft = self

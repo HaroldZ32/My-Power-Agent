@@ -121,7 +121,7 @@ def onboard(lab, tty, create_people):
     return goal["id"], leader, engineer, verifier
 
 
-def deliver(lab, tty, api, goal, leader, engineer, verifier):
+def login_workflow(lab, api, goal, leader, engineer, verifier):
     stages = []
     def read():
         return lab.board(PROJECT)
@@ -174,6 +174,15 @@ def deliver(lab, tty, api, goal, leader, engineer, verifier):
         return dict(action="submit", actions=approvals, integration_id=group["id"], evidence=signature)
 
     api.owner, api.workflow = leader, work
+    return stages, signature
+
+
+def deliver(lab, tty, api, goal, leader, engineer, verifier):
+    stages, signature = login_workflow(lab, api, goal, leader, engineer, verifier)
+
+    def read():
+        return lab.board(PROJECT)
+
     tty.keys("r")
     tty.wait("Run one goal")
     tty.keys("Enter")

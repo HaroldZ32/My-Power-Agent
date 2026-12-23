@@ -15,10 +15,10 @@ def proposed(api, messages, names):
     return api.tool, api.params
 
 
-def send(api, tty, goal, **params):
+def send(api, tty, utterance, **params):
     api.number = getattr(api, "number", 0) + 1
     api.params = params
-    say(tty, goal)
+    say(tty, utterance)
 
 
 def pending(lab, tty):
