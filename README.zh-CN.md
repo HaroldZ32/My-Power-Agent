@@ -475,6 +475,7 @@ target/release/agent-channel call '{"op":"meeting_summaries","meeting_id":"revie
 | **宿主插件与常驻团队** | [DSH、Codex、AGY 与 Pi 插件指南](docs/harnesses.md) |
 | **MemOS 记忆系统** | [MemOS 通用管理接口文档（`/api/v1`）](docs/memory-api.md) |
 | **升级、备份与换机** | [离线检查和升级旧库](docs/storage-preflight.zh-CN.md) · [本机停写、备份、核验、隔离还原与换机交接](docs/recovery.zh-CN.md) |
+| **M50–M56（待实施）** | [与 Agent 直接对话、按需授权和代办](docs/roadmap-m50-m56.zh-CN.md) · [实施计划](docs/plan-m50-m56.zh-CN.md) · [自主性验收](docs/plan-m50-m56.zh-CN.md#blind) |
 | **M43–M49** | [单机 Agent 团队协作路线图](docs/roadmap-m43-m49.zh-CN.md) · [实施计划与验收矩阵](docs/plan-m43-m49.zh-CN.md) · [联合验收记录](docs/acceptance-m43-m49.zh-CN.md) |
 | **工单协作** | [写入与增权](docs/work-scope.zh-CN.md) · [候选与独立复验](docs/candidate-inspection.zh-CN.md) · [提交回执与接续](docs/work-interactive.zh-CN.md) · [本地执行与恢复](docs/local-execution.zh-CN.md) |
 | **远期方向** | [通用项目、非代码成果与分布式执行节点](docs/roadmap-long-term.zh-CN.md) |

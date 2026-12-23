@@ -2,6 +2,8 @@
 
 [本轮联合验收](acceptance-m43-m49.zh-CN.md) · 基线 [v0.4.0](releases/v0.4.0.md) 合回 `develop` 的 `1434f64` · [上一轮联合验收](acceptance-m36-m42.zh-CN.md) · [远期方向](roadmap-long-term.zh-CN.md) · [开工清单](plan-m43-m49.zh-CN.md#start)
 
+**下一轮 M50–M56**　[个人对话与 Agent 自主办理](roadmap-m50-m56.zh-CN.md) · [实施计划和验收](plan-m50-m56.zh-CN.md)。下一轮将分别验证秘书的自主工具选择和已配置团队的工程执行。
+
 本轮聚焦单机上的真实团队。**用户直接说话就能查清情况、交代目标，离开期间团队能继续协作，回来时只需处理确实需要自己决定的事。** 实施情况与支持范围见[26 项任务及联合场景](acceptance-m43-m49.zh-CN.md)。使用现有版本请看[对话指南](conversation.zh-CN.md)和[工作流](workflows.md)。
 
 <a id="scenario"></a>

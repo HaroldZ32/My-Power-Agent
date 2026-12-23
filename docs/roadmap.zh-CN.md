@@ -10,7 +10,9 @@
 
 **M36–M42**　[秘书拟办、模型配置与分层工作看板路线图](roadmap-m36-m42.zh-CN.md) · [实施计划与验收矩阵](plan-m36-m42.zh-CN.md) · [联合验收](acceptance-m36-m42.zh-CN.md)。
 
-**近期 M43–M49（拟实施）**　[单机 Agent 团队协作路线图](roadmap-m43-m49.zh-CN.md) · [实施计划与验收矩阵](plan-m43-m49.zh-CN.md) · [首批 PR](plan-m43-m49.zh-CN.md#start)。
+**M43–M49**　[单机 Agent 团队协作路线图](roadmap-m43-m49.zh-CN.md) · [实施计划与验收矩阵](plan-m43-m49.zh-CN.md) · [联合验收](acceptance-m43-m49.zh-CN.md)。
+
+**近期 M50–M56（待实施）**　[与 Agent 直接对话、按需授权和代办](roadmap-m50-m56.zh-CN.md) · [实施计划与验收矩阵](plan-m50-m56.zh-CN.md) · [首批交付](plan-m50-m56.zh-CN.md#start) · [验收红线](roadmap-m50-m56.zh-CN.md#gates)。
 
 **远期方向**　[通用项目、非代码成果与分布式执行节点](roadmap-long-term.zh-CN.md)。
 
