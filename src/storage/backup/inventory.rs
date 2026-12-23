@@ -83,6 +83,7 @@ const MIGRATION_SECTIONS: &[(&str, &[&str])] = &[
         "migration_counts_v50",
         &["chat_requests", "chat_calls", "chat_sessions"],
     ),
+    ("migration_counts_v51", &["chat_plan_steps"]),
 ];
 
 impl Facts {

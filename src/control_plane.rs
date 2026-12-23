@@ -616,6 +616,33 @@ impl ControlPlaneHandle {
             .map_err(|e| ControlError::Internal(format!("invalid agent record: {e}")))
     }
 
+    pub(crate) fn verify_issued_contact(&self, id: &str) -> Result<(), ControlError> {
+        use std::os::unix::fs::MetadataExt;
+        validate_ai_agent_id(id)?;
+        let pending = || ControlError::Conflict("credential_pending_restart".into());
+        let digest = self
+            .roster
+            .read()
+            .map_err(|_| pending())?
+            .get(id)
+            .copied()
+            .ok_or_else(pending)?;
+        let path = self
+            .state_dir
+            .join("credentials")
+            .join(format!("agent-{id}.json"));
+        let meta = path.symlink_metadata().map_err(|_| pending())?;
+        if !meta.is_file() || meta.mode() & 0o777 != 0o600 || meta.len() > 4096 {
+            return Err(pending());
+        }
+        let body: Value = serde_json::from_slice(&fs::read(path).map_err(|_| pending())?)
+            .map_err(|_| pending())?;
+        if body["agent_id"] != id || body["token"].as_str().map(sha256_bytes) != Some(digest) {
+            return Err(pending());
+        }
+        Ok(())
+    }
+
     pub(crate) fn installed_harnesses() -> Vec<&'static str> {
         use crate::orchestrator::{ensure_harness_binary_available, HarnessKind::*};
         [Codex, Dsh, Agy, Pi]

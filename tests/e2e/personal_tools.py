@@ -43,7 +43,7 @@ def setup(lab, stack, script):
     api = lab.account(stack, "desk", "0", "pi")
     api.RequestHandlerClass = Chat
     api.prompts, api.script = [], script
-    stack.enter_context(lab.serve())
+    api.process = stack.enter_context(lab.serve())
     lab.profile("desk")
     lab.service("secretary", "desk")
     api.owner = lab.api("secretary", action="status")["agent_id"]

@@ -28,7 +28,7 @@ def exercise(home, kind):
         assert "HELLO-USER" in wire
         assert not any(name in wire for name in ("secretary_step", "secretary_context", "secretary_team",
                                                  "mpa_git_sync", "project_snapshot"))
-        api.discovered = [name for name in ("whoami", "chat_lookup", "chat_question") if name in wire]
+        api.discovered = [name for name in ("whoami", "chat_lookup", "chat_question", "chat_staffing", "chat_follow") if name in wire]
         return "IDENTITY-VERIFIED"
 
     with contextlib.ExitStack() as stack:
@@ -50,7 +50,7 @@ def exercise(home, kind):
                              timeout=115)["items"][-1]
             assert turn["status"] == "done", turn.get("reason")
             tty.wait("IDENTITY-VERIFIED")
-            assert api.checked == 1 and len(api.discovered) == 3, (api.checked, api.discovered)
+            assert api.checked == 1 and len(api.discovered) == 5, (api.checked, api.discovered)
             print(kind, "personal tool discovery", api.discovered, "verified secretary whoami", api.posts, "posts")
 
 

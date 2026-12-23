@@ -1,0 +1,220 @@
+//! Render only the service's signed-off effects. The client never constructs
+//! an operation from labels, user edits or the provider's response.
+use super::*;
+
+fn label(value: &Value) -> String {
+    view::visible(text(value)).replace('\n', " ")
+}
+
+fn origin(v: &Value) -> &'static str {
+    match text(v) {
+        "explicit" => tr("specified", "指定"),
+        "project_default" => tr("project default", "项目默认"),
+        "global_default" => tr("global default", "全局默认"),
+        "person" => tr("personal", "个人"),
+        "organization" => tr("organization default", "组织默认"),
+        _ => tr("compatible profile", "兼容推荐"),
+    }
+}
+
+fn runtime(v: &Value) -> String {
+    format!(
+        "{} · {} · {} · {} · {} / {} v{}",
+        label(&v["harness"]),
+        label(&v["account"]),
+        v["model"]
+            .as_str()
+            .map(view::visible)
+            .unwrap_or_else(|| tr("default", "默认模型").into()),
+        v["effort"]
+            .as_str()
+            .map(view::visible)
+            .unwrap_or_else(|| tr("default effort", "默认档位").into()),
+        origin(&v["origin"]),
+        label(&v["binding"]["profile_id"]),
+        v["binding"]["revision"]
+    )
+}
+
+fn staffing(e: &Value, lines: &mut Vec<String>) {
+    let t = &e["target"];
+    let project = t["project"].as_str().map(view::visible).unwrap_or_else(|| {
+        tr(
+            "No project · personal chat only",
+            "无项目 · 仅建立个人档案和对话配置",
+        )
+        .into()
+    });
+    lines.push(format!(
+        "{project}   {} {} · {} {}",
+        tr("Hire", "新建"),
+        e["create"],
+        tr("Transfer", "调入"),
+        e["transfer"]
+    ));
+    if t.is_object() {
+        lines.push(format!(
+            "{} {} #{} · {} v{}",
+            if t["keep"].is_object() {
+                tr("Keep leader", "保留负责人")
+            } else {
+                tr("Appoint leader", "任命负责人")
+            },
+            label(if t["keep"].is_object() {
+                &t["keep"]["name"]
+            } else {
+                &t["appoint"]["name"]
+            }),
+            label(&t["leader"]),
+            tr("Team", "团队"),
+            t["version"]
+        ));
+        if t["group"].is_object() {
+            lines.push(format!(
+                "{} {}",
+                if t["group"]["id"].is_string() {
+                    tr("Add to group", "加入小组")
+                } else {
+                    tr("Create group", "新建小组")
+                },
+                label(&t["group"]["name"])
+            ))
+        }
+        lines.push(if t["automatic"] == true || t["grant"].is_object() {
+            format!(
+                "{} {}",
+                tr(
+                    "Existing scheduling or goal grant may start paid runs immediately.",
+                    "已有调度或单目标授权可能立即触发付费运行。"
+                ),
+                label(&t["grant"]["goal"])
+            )
+        } else {
+            tr(
+                "Effective on approval · no new execution grant · 0 runs",
+                "批准后生效 · 不新增执行授权 · 0 次工程运行",
+            )
+            .into()
+        })
+    }
+    for p in items(&e["people"]) {
+        let mode = if p["create"] == true {
+            tr("New", "新建")
+        } else {
+            tr("Existing", "调入")
+        };
+        let role = if p["role"] == "leader" {
+            tr("Leader", "负责人")
+        } else if p["role"] == "person" {
+            tr("Personal", "个人")
+        } else {
+            tr("Member", "成员")
+        };
+        lines.push(format!(
+            "{mode}  {} #{} · {role} · {}",
+            label(&p["name"]),
+            label(&p["id"]),
+            label(&p["position"])
+        ));
+        if t.is_object() {
+            lines.push(format!("  {}", runtime(&p["runtime"])))
+        }
+        if p["create"] == true {
+            lines.push(format!("  {}  {}", tr("Chat", "对话"), runtime(&p["chat"])));
+        } else {
+            lines.push(format!(
+                "  {} {} · {} {} · {}",
+                tr("Other roles", "现有任职"),
+                p["appointments"],
+                tr("Queued", "排队"),
+                p["queued"],
+                tr("Keep chat settings", "保留个人配置")
+            ));
+        }
+    }
+    if !items(&e["exclude"]).is_empty() {
+        lines.push(format!(
+            "{} {}",
+            tr("Excluded", "排除"),
+            items(&e["exclude"])
+                .iter()
+                .map(label)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ))
+    }
+}
+
+pub(super) fn review(r: &Value) -> String {
+    let mut lines = vec![format!(
+        "{}  {}",
+        tr("Request", "原话"),
+        label(&r["original"])
+    )];
+    if r["previous_effect"].is_object() {
+        lines.push(tr("Revised · prior approval invalid", "新版 · 旧版已失效").into())
+    }
+    if r["receipt"].is_object() {
+        lines.push(receipt(&r["receipt"]))
+    }
+    staffing(&r["effect"], &mut lines);
+    lines.push(
+        tr(
+            "Return result to secretary · up to 1 follow-up turn · price unknown",
+            "结果告知秘书 · 最多续聊一轮 · 金额未知",
+        )
+        .into(),
+    );
+    lines.push(format!(
+        "{} {}",
+        tr("Review", "核对编号"),
+        label(&r["review_id"])
+    ));
+    if r["previous_effect"].is_object() {
+        lines.push(tr("Previous effects", "变更前").into());
+        staffing(&r["previous_effect"], &mut lines);
+    }
+    lines.join("\n")
+}
+
+pub(in crate::console) fn receipt(b: &Value) -> String {
+    let mut lines = vec![format!(
+        "{}  v{} · {} · {}",
+        tr("Service receipt", "平台回执"),
+        b["revision"],
+        label(&b["id"]),
+        label(&b["state"])
+    )];
+    for item in items(&b["completed"]) {
+        match text(&item["kind"]) {
+            "created" => lines.push(format!(
+                "{} {} #{}",
+                tr("Created", "已创建"),
+                label(&item["name"]),
+                label(&item["id"])
+            )),
+            "joined" => lines.push(format!(
+                "{} {} · {} {} · v{}",
+                tr("Joined", "已入组"),
+                label(&item["project"]),
+                items(&item["added"]).len(),
+                tr("people", "人"),
+                item["version"]
+            )),
+            "group" => lines.push(format!(
+                "{} {}",
+                tr("Group", "小组"),
+                label(&item["group_id"])
+            )),
+            _ => {}
+        }
+    }
+    if b["reason"].is_string() {
+        lines.push(format!(
+            "{} {} · Ctrl+O",
+            tr("Paused", "暂停原因"),
+            label(&b["reason"])
+        ))
+    }
+    lines.join("\n")
+}

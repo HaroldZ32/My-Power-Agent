@@ -258,7 +258,10 @@ impl ControlPlaneHandle {
             .as_str()
             .filter(|_| req["op"] != "whoami")
         {
-            if !matches!(req["op"].as_str(), Some("chat_lookup" | "chat_question"))
+            let planning = matches!(req["op"].as_str(), Some("chat_staffing" | "chat_follow"))
+                && scope.role == ServiceRole::Secretary
+                && personal::enabled("MPA_CHAT_PLANS");
+            if !planning && !matches!(req["op"].as_str(), Some("chat_lookup" | "chat_question"))
                 || !personal::enabled("MPA_CHAT_TOOLS")
             {
                 return Some(denied());
@@ -267,7 +270,12 @@ impl ControlPlaneHandle {
             for name in ["op", "token", "agent_id"] {
                 args.remove(name);
             }
-            let result=self.secretary_store(json!({"action":"personal.tool","request_id":key,"actor":agent,"tool":req["op"],"args":args})).await;
+            let platform = if planning {
+                self.plan_platform().await
+            } else {
+                Value::Null
+            };
+            let result=self.secretary_store(json!({"action":"personal.tool","request_id":key,"actor":agent,"tool":req["op"],"args":args,"platform":platform})).await;
             if !self.services.live(token) {
                 return Some(denied());
             }
@@ -527,6 +535,15 @@ impl ControlPlaneHandle {
                 (
                     "MPA_CHAT_TOOLS".into(),
                     if personal::enabled("MPA_CHAT_TOOLS") {
+                        "on"
+                    } else {
+                        "off"
+                    }
+                    .into(),
+                ),
+                (
+                    "MPA_CHAT_PLANS".into(),
+                    if personal::enabled("MPA_CHAT_PLANS") {
                         "on"
                     } else {
                         "off"

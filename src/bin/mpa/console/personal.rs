@@ -403,7 +403,10 @@ impl App {
                     .secretary(json!({"action":"personal.request","id":id}))
                     .await?;
                 if r["requester"]["identity"] != self.personal.identity()
-                    || !matches!(r["state"].as_str(), Some("pending" | "deferred"))
+                    || !matches!(
+                        r["state"].as_str(),
+                        Some("pending" | "deferred" | "executing")
+                    )
                 {
                     return Err("inactive_chat_request".into());
                 }
@@ -415,7 +418,10 @@ impl App {
                 let reply = client.secretary(req).await?;
                 self.notice = match text(&reply["state"]) {
                     "deferred" => tr("Deferred · Ctrl+O to return", "已暂缓 · Ctrl+O 找回"),
-                    "denied" => tr("Denied · nothing shared", "已拒绝 · 未分享资料"),
+                    "denied" => tr("Declined · no action", "已拒绝 · 未执行"),
+                    "done" => tr("Completed · receipt saved", "已办妥 · 回执已保存"),
+                    "replaced" => tr("Review changed details", "前提已变 · 请核对新版"),
+                    "executing" => tr("Paused · Ctrl+O for steps", "办理暂停 · Ctrl+O 查看步骤"),
                     "cancelled" => tr("Cancelled", "已取消"),
                     "expired" => tr("Expired", "已过期"),
                     _ => tr("Recorded · resuming", "已登记 · 正在续办"),

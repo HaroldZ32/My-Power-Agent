@@ -98,7 +98,17 @@ def exercise(lab):
         assert edit("June 在忙什么？")["people"][0]["id"] == agent
         assert edit("取消", edit("用 Pi 加名成员"))["status"] == "cancelled"
         assert after["seats"] == lab.board()["seats"]
-        print("Scoped draft, keyboard review, restart, identity, replay, privacy and cancellation OK")
+        many = edit("新建两名工程成员，用 Codex，模型用 X。")
+        assert many["status"] == "review" and many["preview"]["kind"] == "people", many.get("reason")
+        contacts = many["preview"]["people"]
+        assert len({p["name"] for p in contacts}) == len({p["id"] for p in contacts}) == 2
+        added = approve(many)
+        assert added["status"] == "created"
+        assert {p["id"] for p in added["created_people"]} == {p["id"] for p in contacts}
+        assert after["seats"] == lab.board()["seats"]
+        grouped = approve(edit("继续", added))
+        assert set(grouped["receipt"]["added"]) == {p["id"] for p in contacts}
+        print("Scoped draft, keyboard review, restart, identity, replay, privacy, batch and cancellation OK")
 
 
 if __name__ == "__main__":

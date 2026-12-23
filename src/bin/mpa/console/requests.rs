@@ -1,7 +1,9 @@
 //! Only a server-issued, versioned request can open this dialog. Keyboard,
 //! pasted input and pointer activation have separate paths.
 use super::*;
+mod plans;
 use agent_channel::theme::{ACCENT, GOLD, INK, MUTED};
+pub(super) use plans::receipt;
 use ratatui::{
     layout::{Constraint, Layout, Rect},
     style::{Style, Stylize},
@@ -25,6 +27,7 @@ pub(super) struct Panel {
 
 pub(super) fn topic(s: &str) -> &str {
     match s {
+        "candidates" => tr("Available people and current load", "可调入人选和当前负载"),
         "team_names" => tr("Names and roles", "成员姓名和职位"),
         "team_leader" => tr("Leader name and role", "负责人姓名和职位"),
         "team_members" => tr("Member count", "成员人数"),
@@ -46,6 +49,12 @@ pub(super) fn topic(s: &str) -> &str {
 
 pub(super) fn title(r: &Value) -> String {
     match text(&r["kind"]) {
+        "plan" => format!(
+            "{} · {} · v{}",
+            tr("Review", "方案核对"),
+            view::visible(text(&r["original"])),
+            r["revision"]
+        ),
         "permission" => format!(
             "{} · {} {}",
             tr("Read permission", "读取许可"),
@@ -75,17 +84,36 @@ impl Panel {
         }
     }
 
+    fn plan(&self) -> bool {
+        self.request["kind"] == "plan"
+    }
+    fn executing(&self) -> bool {
+        self.request["state"] == "executing"
+    }
     fn permission(&self) -> bool {
         self.request["kind"] == "permission"
     }
     fn custom_allowed(&self) -> bool {
-        !self.permission() && self.request["allow_text"] != false
+        !self.executing() && !self.permission() && self.request["allow_text"] != false
     }
     fn multiple(&self) -> bool {
         self.request["multiple"] == true
     }
 
     fn options(&self) -> Vec<String> {
+        if self.plan() {
+            if self.executing() {
+                return vec![
+                    tr("Resume remaining steps", "续办未完成部分").into(),
+                    tr("Stop remaining steps", "停止后续步骤").into(),
+                ];
+            }
+            return vec![
+                tr("Approve this revision only", "仅批准本版").into(),
+                tr("Revise", "修改方案").into(),
+                tr("Decline", "拒绝").into(),
+            ];
+        }
         if self.permission() {
             let mut options = vec![tr("Allow once", "允许一次").to_owned()];
             if self.request["session_allowed"] == true {
@@ -113,6 +141,9 @@ impl Panel {
 
     fn send(&self, choice: &str) -> (Op, String) {
         let mut req = json!({"action":"personal.decide","id":self.request["id"],"revision":self.request["revision"],"decision":choice});
+        if choice == "edit" {
+            req["text"] = json!(self.custom.as_ref().map(|e| e.text.trim()))
+        }
         if choice == "answer" {
             req["choices"] = json!(self.picked.iter().map(|i| i + 1).collect::<Vec<_>>());
             if let Some(editor) = &self.custom {
@@ -136,7 +167,9 @@ impl Panel {
         if let Some(e) = &mut self.custom {
             match key.code {
                 Esc => self.custom = None,
-                Enter if !e.text.trim().is_empty() => return Some(self.send("answer")),
+                Enter if !e.text.trim().is_empty() => {
+                    return Some(self.send(if self.plan() { "edit" } else { "answer" }))
+                }
                 code if !key.modifiers.contains(KeyModifiers::CONTROL) => e.edit(code),
                 _ => {}
             }
@@ -147,7 +180,9 @@ impl Panel {
         match key.code {
             Esc => return Some(self.send("defer")),
             Char('x' | 'X') => return Some(self.send("cancel")),
-            Char('n' | 'N') if self.permission() => return Some(self.send("deny")),
+            Char('n' | 'N') if self.permission() || self.plan() && !self.executing() => {
+                return Some(self.send("deny"))
+            }
             PageUp => self.scroll = self.scroll.saturating_sub(2),
             PageDown => self.scroll = self.scroll.saturating_add(2),
             Up | Left => self.selection = Some(self.selection.unwrap_or(len).saturating_sub(1)),
@@ -164,6 +199,19 @@ impl Panel {
             Char(' ') if self.multiple() => self.toggle(),
             Enter => {
                 let index = self.selection?;
+                if self.plan() {
+                    if index == 0 {
+                        return Some(self.send("approve"));
+                    }
+                    if self.executing() {
+                        return Some(self.send("cancel"));
+                    }
+                    if index == 1 {
+                        self.custom = Some(Editor::default());
+                        return None;
+                    }
+                    return Some(self.send("deny"));
+                }
                 if self.permission() {
                     let choice = if index == 0 {
                         "once"
@@ -213,7 +261,9 @@ impl Panel {
             height,
         );
         let r = &self.request;
-        let caption = if self.permission() {
+        let caption = if self.plan() {
+            tr("Review plan", "方案核对")
+        } else if self.permission() {
             tr("Read permission", "读取许可")
         } else {
             tr("Question", "提问")
@@ -254,7 +304,9 @@ impl Panel {
             "Reply resumes one model turn · charges may apply",
             "提交后续办一轮模型对话，可能计费",
         );
-        let body = if self.permission() {
+        let body = if self.plan() {
+            plans::review(r)
+        } else if self.permission() {
             format!("{}  {}\n{} · {} · {}\n{}\n{cost}",
                 view::visible(text(&r["resource"]["project"])),topic(text(&r["resource"]["view"])),
                 text(&r["tool"]),text(&r["model"]["harness"]),r["model"]["model"].as_str().unwrap_or(tr("default","默认")),
@@ -278,7 +330,11 @@ impl Panel {
             f.render_widget(
                 Paragraph::new(format!(
                     "{} › {}",
-                    tr("Answer", "自填"),
+                    if self.plan() {
+                        tr("Change", "修改")
+                    } else {
+                        tr("Answer", "自填")
+                    },
                     view::visible(&editor.text)
                 ))
                 .fg(ACCENT)

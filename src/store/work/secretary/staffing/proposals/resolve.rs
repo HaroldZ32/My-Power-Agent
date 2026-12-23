@@ -526,7 +526,16 @@ impl Review<'_> {
         {
             return conflict("candidate_changed");
         }
-        if d["created"].is_object()
+        if d["created_people"].is_array() {
+            if rows(&d["created_people"]).len() != selected.len()
+                || rows(&d["created_people"])
+                    .iter()
+                    .zip(&selected)
+                    .any(|(old, row)| row["id"] != old["id"] || row["identity"] != old["identity"])
+            {
+                return conflict("identity_already_created");
+            }
+        } else if d["created"].is_object()
             && (selected.len() != 1
                 || selected[0]["id"] != d["created"]["id"]
                 || selected[0]["identity"] != d["created"]["identity"])
@@ -668,13 +677,6 @@ impl Review<'_> {
                 return conflict("leader_already_assigned");
             }
             let plan = if intent.create && d["created"].is_null() {
-                if count != 1 {
-                    return invalid("create_one_person_at_a_time");
-                }
-                let name = intent
-                    .name
-                    .as_deref()
-                    .ok_or_else(|| Error::Request("name_required".into()))?;
                 let rt = choose_runtime(
                     d,
                     &intent,
@@ -692,7 +694,15 @@ impl Review<'_> {
                     }
                 };
                 d["new_id"] = json!(id);
-                json!({"kind":"person","agent":id,"name":name})
+                if let Some(name) = intent.name.as_deref().filter(|_| count == 1) {
+                    json!({"kind":"person","agent":id,"name":name})
+                } else {
+                    let mut plan = json!({"kind":"people","agent":id,"count":count});
+                    if let Some(name) = &intent.name {
+                        plan["name"] = json!(name)
+                    }
+                    plan
+                }
             } else {
                 let pool = rows(&report["people"]);
                 let selected = self.people(d, &intent, pool, count, refresh)?;
