@@ -1,8 +1,32 @@
 // Construct an older schema only in an offline, disposable test database.
-const CURRENT_WRITER: i64 = 38;
+const CURRENT_WRITER: i64 = 47;
 
 fn previous_writer(db: &Connection, version: i64) {
     assert!((1..CURRENT_WRITER).contains(&version));
+    if version < 47 {
+        db.execute_batch("DROP TABLE manager_reviews;").unwrap();
+    }
+    if version < 46 {
+        db.execute_batch("DROP TABLE briefing_entries; DROP TABLE briefings; DROP TABLE presence_state; DROP TABLE presence_sessions;").unwrap();
+    }
+    if version < 45 {
+        db.execute_batch("DROP TRIGGER briefing_report; DROP TRIGGER briefing_matter; DROP TRIGGER briefing_progress; DROP TABLE briefing_sources; DROP TABLE briefing_settings;").unwrap();
+    }
+    if version < 44 {
+        db.execute_batch("DROP TABLE work_captures;").unwrap();
+    }
+    if version < 43 {
+        db.execute_batch("DROP TABLE work_interactions;").unwrap();
+    }
+    if version < 42 {
+        db.execute_batch("DROP TABLE direct_turns; DROP TABLE direct_permissions;").unwrap();
+    }
+    if version < 41 {
+        db.execute_batch("DROP TABLE direct_receipts; DROP TABLE direct_parties; DROP TABLE direct_envelopes;").unwrap();
+    }
+    if version < 40 {
+        db.execute_batch("DROP TRIGGER plan_member_left; DROP TRIGGER plan_member_changed; DROP TABLE plan_deliveries;").unwrap();
+    }
     if version < 38 {
         db.execute_batch("DROP TRIGGER work_group_seat_departure; DROP TRIGGER work_group_resident_departure;
             DROP TABLE work_group_receipts; DROP TABLE work_group_orders;

@@ -91,6 +91,229 @@ fn deny(s: &mut Store, p: &str, mut r: Value) -> String {
     .into()
 }
 
+fn queued_git_verification() -> (Fixture, Store) {
+    let (f, mut s) = setup();
+    seat(&mut s, "a", "3");
+    seat(&mut s, "a", "4");
+    let mut root = goal();
+    root["require_independent"] = json!(true);
+    write(&mut s, "a", root);
+    let lead = next(&mut s, "1");
+    end(
+        &mut s,
+        &lead,
+        json!({"action":"wait","note":"dispatch","actions":[
+        {"action":"create","owner":"2","scope":"source","outcome":"source","acceptance":"tests"}]}),
+    );
+    let author = next(&mut s, "2");
+    let sha = "a".repeat(40);
+    end(
+        &mut s,
+        &author,
+        json!({"action":"submit","evidence":"self test","commit":sha}),
+    );
+    let lead = next(&mut s, "1");
+    end(
+        &mut s,
+        &lead,
+        json!({"action":"wait","note":"verify","actions":[
+        {"action":"accept","id":author["order_id"],"note":"inspected"},
+        {"action":"create","owner":"3","scope":"check","outcome":"verify","acceptance":"test",
+         "verify_order":author["order_id"],"verify_run":author["run"],"independent":true}]}),
+    );
+    (f, s)
+}
+
+#[test]
+fn git_verifier_reassignment_during_leader_handover_requires_reissue() {
+    let (_f, mut s) = queued_git_verification();
+    let before = list(&mut s, "a");
+    let check = &before["orders"][2];
+    let preview = user(
+        &mut s,
+        "a",
+        json!({"action":"leader.preview","agent":"3",
+        "expected_instance":before["instance"]}),
+    );
+    assert_eq!(preview["handover"][0]["action"], "reissue_verification");
+    assert_eq!(
+        deny(
+            &mut s,
+            "a",
+            json!({"action":"leader","agent":"3",
+        "expected_instance":before["instance"],"transfers":[{"id":check["id"],"owner":"4"}]})
+        ),
+        "reissue_verification_required"
+    );
+    assert_eq!(list(&mut s, "a"), before);
+
+    write(&mut s, "a", json!({"action":"leader","agent":"3"}));
+    let moved = list(&mut s, "a");
+    assert_eq!(
+        moved["orders"][2]["assignment_required"]["action"],
+        "reissue_verification"
+    );
+    let detail = super::overview::overview(
+        &mut s,
+        json!({"view":"order","project":"a",
+        "instance":before["instance"],"order_id":check["id"]}),
+    );
+    assert_eq!(detail["order"]["next"], "reissue_verification");
+    assert_eq!(detail["order"]["actor"], "leader");
+}
+
+#[test]
+fn git_verifier_reassignment_keeps_the_original_binding_before_claim() {
+    let (_f, mut s) = queued_git_verification();
+    let before = list(&mut s, "a");
+    let check = &before["orders"][2];
+    assert_eq!(check["state"], "READY");
+    assert_eq!(check["git_check"]["verifier"], "3");
+    let sha = &before["orders"][1]["commit"];
+    for recipient in ["4", "2"] {
+        assert_eq!(
+            deny(
+                &mut s,
+                "a",
+                json!({"action":"reassign","id":check["id"],"owner":recipient})
+            ),
+            "reissue_verification_required"
+        );
+        assert_eq!(list(&mut s, "a"), before);
+    }
+    let job = next(&mut s, "3");
+    assert_eq!(job["order_id"], check["id"]);
+    end(
+        &mut s,
+        &job,
+        json!({"action":"submit","passed":true,"evidence":"independent check"}),
+    );
+    let lead = next(&mut s, "1");
+    end(
+        &mut s,
+        &lead,
+        json!({"action":"submit","commit":sha,"evidence":"verified",
+        "actions":[{"action":"accept","id":check["id"],"note":"checked"}]}),
+    );
+    assert_eq!(list(&mut s, "a")["orders"][0]["state"], "SUBMITTED");
+}
+
+#[test]
+fn latest_handover_repairs_a_legacy_submission_on_reassignment_without_a_run_replay() {
+    let (f, mut s) = setup();
+    seat(&mut s, "a", "3");
+    write(&mut s, "a", goal());
+    let leader = next(&mut s, "1");
+    end(
+        &mut s,
+        &leader,
+        json!({"action":"wait","note":"review","actions":[
+        {"action":"create","owner":"2","scope":"x","acceptance":"verified","outcome":"test"}]}),
+    );
+    let worker = next(&mut s, "2");
+    end(
+        &mut s,
+        &worker,
+        json!({"action":"submit","evidence":"new evidence","commit":"b".repeat(40)}),
+    );
+    let old = json!({"run":"old","author":"2","progress":"old report","commit":"a".repeat(40)});
+    f.db().execute("UPDATE work_boards SET body=json_set(body,'$.orders[1].handover',json(?)) WHERE project='a'",[old.to_string()]).unwrap();
+    write(
+        &mut s,
+        "a",
+        json!({"action":"reassign","owner":"3","id":worker["order_id"]}),
+    );
+    let b = user(&mut s, "a", json!({"action":"list"}));
+    let report = &b["orders"][1]["handover"];
+    assert_eq!(report["commit"], "b".repeat(40));
+    assert_eq!(report["run"], worker["run"]);
+    assert_eq!(report["evidence"], "new evidence");
+    assert_eq!(report["previous"]["progress"], "old report");
+}
+
+#[test]
+fn latest_handover_preserves_the_new_git_evidence_but_not_private_notes() {
+    let (f, mut s) = setup();
+    seat(&mut s, "a", "3");
+    write(&mut s, "a", goal());
+    let leader = next(&mut s, "1");
+    end(
+        &mut s,
+        &leader,
+        json!({"action":"wait","note":"review","actions":[
+        {"action":"create","owner":"2","scope":"payments","acceptance":"repro","outcome":"regression"}]}),
+    );
+    let first = next(&mut s, "2");
+    let id = &first["order_id"];
+    end(
+        &mut s,
+        &first,
+        json!({"action":"submit","evidence":"old","commit":"a".repeat(40),
+        "project_handoff":{"progress":"v1","remaining":"test","verify":"check one"}}),
+    );
+    let leader = next(&mut s, "1");
+    end(
+        &mut s,
+        &leader,
+        json!({"action":"wait","note":"again","actions":[
+        {"action":"rework","id":id,"note":"repeat tests"}]}),
+    );
+    let second = next(&mut s, "2");
+    end(
+        &mut s,
+        &second,
+        json!({"action":"submit","evidence":"new checks","commit":"b".repeat(40),
+        "handoff":"PRIVATE CHECKPOINT"}),
+    );
+    let prior = user(&mut s, "a", json!({"action":"list"}))["orders"][1].clone();
+    drop(s);
+    let mut s = f.open();
+    let leader = next(&mut s, "1");
+    end(
+        &mut s,
+        &leader,
+        json!({"action":"wait","note":"review","actions":[
+        {"action":"reassign","id":id,"owner":"3"}]}),
+    );
+    let job = next(&mut s, "3");
+    let h = &job["order"]["handover"];
+    assert_eq!(h["run"], second["run"]);
+    assert_eq!(h["order_version"], prior["version"]);
+    assert_eq!(h["commit"], "b".repeat(40));
+    assert_eq!(h["evidence"], "new checks");
+    assert_eq!(h["previous"]["run"], first["run"]);
+    assert_eq!(h["previous"]["historical"], true);
+    assert_eq!(h["previous"]["progress"], "v1");
+    assert!(h["remaining"].as_str().unwrap().contains("Unknown"));
+    assert!(!job.to_string().contains("PRIVATE CHECKPOINT"));
+    let mut current = job;
+    for pass in 0..3 {
+        let mut wait = json!({"action":"wait","note":"need detail"});
+        if pass == 2 {
+            wait["project_handoff"] =
+                json!({"progress":"investigated","remaining":"check","verify":"rerun"});
+        }
+        end(&mut s, &current, wait);
+        let leader = next(&mut s, "1");
+        end(
+            &mut s,
+            &leader,
+            json!({"action":"wait","note":"answered","actions":[
+            {"action":"answer","id":id,"note":"continue"}]}),
+        );
+        current = next(&mut s, "3");
+        let h = &current["order"]["handover"];
+        assert_eq!(h["commit"], "b".repeat(40));
+        assert_eq!(h["delivery_run"], second["run"]);
+        assert_eq!(h["evidence"], "new checks");
+        if pass < 2 {
+            assert_eq!(h["run"], second["run"]);
+        } else {
+            assert_eq!(h["progress"], "investigated");
+        }
+    }
+}
+
 #[test]
 fn replacement_leader_reviews_durable_candidate_and_new_member_resumes() {
     let (f, mut s) = setup();
@@ -732,6 +955,74 @@ mod promotion {
     include!("../fixtures/snapshot_project.rs");
 
     include!("../fixtures/verified.rs");
+
+    #[test]
+    fn refreshed_verifier_review_survives_preview_confirmation_and_promotion() {
+        let p = TestProject::new();
+        // Only the test controller can return the verifier's first delivery.
+        // Wait until the running Leader has inspected it before doing so.
+        let script = VERIFY.replace(
+            r#"            return dict(action="submit",actions=actions,integration_id=g["id"],evidence="peer reviewed",
+                project_handoff=dict(progress="tested",remaining="approve",verify="combined suite"))"#,
+            r#"            import time
+            def inspect():
+                return call("project_candidate",action="evidence",order_id=test["id"])["review_ref"]
+            first=inspect()
+            deadline=time.monotonic()+35
+            while not Path(__file__).with_name("redelivered").exists():
+                assert time.monotonic()<deadline
+                time.sleep(.05)
+            assert actions[0]["id"]==test["id"]
+            submit=dict(action="submit",actions=actions,integration_id=g["id"],evidence="peer reviewed")
+            def preview():
+                return call("project_work",action="preview",result=submit)
+            prior=preview()
+            assert prior["error"]=="stale_child_review",prior
+            actions[0]["review_ref"]=first
+            prior=preview()
+            assert prior["error"]=="stale_child_review",prior
+            actions[0]["review_ref"]=inspect()
+            assert first!=actions[0]["review_ref"]
+            ticket=preview()
+            assert ticket.get("status")=="preflight",ticket
+            result=call("project_work",action="confirm",result=submit,review_id=ticket["review_id"],request_id="new-check")
+            assert result["status"]=="accepted",result
+            return dict(action="wait",note="ignored legacy reply")"#,
+        );
+        p.assignment(&script);
+        let _daemon = p.start();
+        p.setup("a");
+        p.join("63");
+        p.write(json!({"action":"automatic","on":true}));
+        let db = p.db();
+        let before = p.until(|_| {
+            db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM work_log WHERE actor='inspection')",
+                [],
+                |row| row.get::<_, bool>(0),
+            )
+            .unwrap()
+        });
+        let check = &before["orders"][2];
+        assert_eq!(check["state"], "SUBMITTED");
+        p.write(json!({"action":"rework","id":check["id"],"note":"repeat on the same input"}));
+        let second = submitted(&p, 2);
+        let latest = &second["orders"][2]["delivery_run"];
+        assert_ne!(*latest, check["delivery_run"]);
+        assert_eq!(second["orders"][0]["run"], before["orders"][0]["run"]);
+        fs::write(p.ws.root.join("stub-bin/redelivered"), "").unwrap();
+        let ready = submitted(&p, 0);
+        assert_eq!(ready["orders"][2]["state"], "ACCEPTED");
+        assert_eq!(
+            ready["orders"][0]["delivery_run"],
+            before["orders"][0]["run"]
+        );
+        let request = approve(&ready, 0);
+        assert_eq!(request["verification_run"], *latest);
+        let receipt = p.work(request.clone());
+        assert_eq!(receipt["verification"]["run"], *latest);
+        assert_eq!(p.work(request), receipt);
+    }
 
     #[test]
     fn status_guides_snapshot_goals_to_integration_review() {

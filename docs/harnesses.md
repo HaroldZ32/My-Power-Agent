@@ -67,8 +67,9 @@ PLAN 由守护进程保存在项目的 SQLite 记录中，成员通过 `project_
 
 1. 只有 Leader 能保存整份计划。每版最多 128 项，整次请求需在 64 KiB 以内。每项都要显式列出依赖，只能引用前面的任务，且不能重复。相同 `scope` 的任务必须有依赖顺序。不同范围的就绪任务可并行。保存递增版本。仅调序保留验收。变更任务后，该任务和受影响的下游重新验收。
 2. Leader 调用 `project_assign`，传入 `{"revision":1,"task_id":"parse-empty"}`。每次只发送一项，收件人和验收条件取自 PLAN。同一版本同一任务重试会复用消息，换任后的 Leader 也可沿用原派单并验收。受管项目保留 `project_assignment` 消息类型，普通 `send` 不能用它派单。没有可用成员时，先通过 `ask_human` 请求增派成员。
-3. 成员核对版本、负责人和范围，用 `send` 回报证据。Leader 独立核验后调用 `project_plan`，传入 `{"action":"accept","revision":1,"task_id":"parse-empty","evidence":"已核对空输入的错误类型和输出"}`。完成后才可派发 `test-empty`。任务过大或范围变化时先重拆并保存新版本。
-4. 由成员集成和推送成果。Leader 使用 `mpa_git_request_merge` 显式指定已审查的成员分支，例如 `mpa/agent-2`，等待人工授权。
+3. 收到派单的成员核对版本和范围，通过 `project_plan` 提交 `{"action":"submit","revision":1,"task_id":"parse-empty","submission_id":25,"request_id":"proof-1","evidence":"运行空输入测试，返回预期错误"}`。用队列里的实际 `submission_id`。本轮一份交付，同参重试取回同一回执。普通消息、已读和派单记录都无法代替提交。
+4. Leader 在 `project_plan` 的 `queue` 中查看 `delivery`，独立核验后传入 `{"action":"accept","revision":1,"task_id":"parse-empty","delivery_id":"PD-替换","evidence":"已核对空输入的错误类型和输出"}`。完成后才可派发 `test-empty`。任务过大、范围变化或需重新提交时先核对并保存新版本。
+5. 由成员集成和推送成果。Leader 使用 `mpa_git_request_merge` 显式指定已审查的成员分支，例如 `mpa/agent-2`，等待人工授权。
 
 守护进程校验结构、身份、依赖、版本及相同范围的写入顺序。自然语言描述是否只含一个目标、两个范围是否实际重叠、证据是否充分，仍需 Leader 和成员审查。
 
@@ -89,8 +90,10 @@ mpa_project --json queue --name demo
 |---|---|
 | `READY` | 具备派单条件，仍需 Leader 调用 `project_assign` |
 | `LOCKED` | 查看 `blockers` 中的项目、负责人或依赖问题，`pending_dependencies` 列出未验收的前置任务 ID |
-| `NEEDS_REVIEW` | 已派未验收，`assigned_by` 与 `submission_id` 指向原派单。仅凭消息无法判断执行进度，需核对交付 |
+| `NEEDS_REVIEW` | 成员已提交，`delivery` 记录交付编号、成员、版本、证据和时间。独立核验后才可验收 |
 | `ACCEPTED` | 已验收，`evidence` 保存验收证据 |
+
+已派单但缺少交付时，队列为 `LOCKED`，`assigned_by` 和 `submission_id` 保留原派单。遇到 `awaiting_delivery` 由原成员执行第 3 步。旧派单出现 `confirm_assignment` 时，Leader 核实当前在任者后在原 `project_assign` 参数里加 `"confirm_owner":"2"`（换成实际成员 ID），再通知成员补交。该操作不重发旧邮件。遇到 `revise_assignment` 说明任职已变更，应保存新版本并重新派单。旧客户端看不到交付编号时要先升级，不能沿用旧版仅填写验收文字的操作。
 
 守护进程升级时自动为现存 PLAN 补建工单记录，不派单、不确认邮件、不启动执行。相同项目中相同 `task_id` 的 `work_order_id` 跨版本保持稳定，全新任务请使用新 ID。历史快照保留各版任务和验收证据。当前版沿用未变化且前置验收仍有效的证据。查询队列不会自动执行任何工单。
 
@@ -161,7 +164,7 @@ export MPA_AGY_GEMINI_KEY_FILE="$HOME/.config/mpa/agy.key"
 
 密钥无效、CLI 没有声明所需方法、认证失败或强制使用打印模式时会停止。撤下设置并重启可恢复原登录流程。未指定文件时，MPA 不主动选择 API 账户。只在启动环境中设置 `GEMINI_API_KEY` 不会启用这套登录流程。
 
-在装有 AGY、Node.js、Git 和 Python 3 的机器上，从仓库根目录运行下面的[独立演练](../tests/e2e/agy_loopback.py)。它使用真实 AGY 1.6.0、临时 HOME、一次性测试值与本地回环模型。检查无 Git 工作区、秘书和工单身份、原生文件操作、快照验收、重启、重放与中断。没有使用服务商账户。
+在装有 AGY、Node.js、Git 和 Python 3 的机器上，从仓库根目录运行下面的[独立演练](../tests/e2e/agy_loopback.py)。它使用真实 AGY 1.6.1、临时 HOME、一次性测试值与本地回环模型。检查无 Git 工作区、秘书和工单身份、原生文件操作、快照验收、重启、重放与中断。没有使用服务商账户。
 
 ```sh
 cargo build --locked --release --bins
@@ -205,6 +208,21 @@ pi mcp list
 | Pi | 当前 host 脚本加载的 SDK 版本和新会话实际选择的模型。旧脚本未返回这些字段时为未知 |
 
 通过 MCP 列工具时，工具服务器使用本次 Run 的受限凭据登记协商版本。旧程序缺少诊断接口时仍可完成工具发现。会话标识、私密环境变量和原始握手内容不进入版本记录。按需任务遇到不兼容的 ACP 协议时停止派发本次提示，查看工单诊断后再决定是否重试。
+
+## 按会话核对工具
+
+四种宿主共用本机服务。命名可以带宿主前缀，先查看本会话实际公布的工具，用 `whoami` 核对身份。可发现的工具仍按当前身份和任职逐次检查权限。
+
+| 使用场景 | 入口与边界 |
+| --- | --- |
+| 与指定的人联系 | 用 [`contacts`](contacts.zh-CN.md) 确认返回的身份或本次任职，原样传给 [`direct`](direct-messages.zh-CN.md)。同名先消歧。原有 `send` 和 `receive` 保留旧语义 |
+| 秘书查询 | [`secretary_team`](secretary.zh-CN.md) 按本轮许可返回在任团队和指定项目事实。仅解释原话时不发送项目资料 |
+| 按需工单 | [`project_candidate`](candidate-inspection.zh-CN.md) 查看固定输入或子单候选。Leader 可以查看文件、差异和证据。要求独立复验时，另派非作者验证整合结果 |
+| 工单会话收尾 | [`project_work`](work-interactive.zh-CN.md) 读取进度、预检、确认、查结果。收到 `accepted` 就停止写入，凭票据查询最终回执。同一轮只选一种提交途径 |
+| 工作接续 | [`project_context`](work-interactive.zh-CN.md) 返回可见的检查点、决定和反馈。只读助手还要有单独限额，只能阅读选中的摘录 |
+| 常驻 PLAN | 成员用 `project_plan` 交付，Leader 核实 `delivery_id` 后验收。旧的派单编号只能表明已经派过 |
+
+本轮验证覆盖四种 CLI 的隔离登录、工具发现、允许和拒绝调用。实模自主项目单列在[联合演练记录](acceptance-m43-m49.zh-CN.md#j5)。使用其他宿主版本时重新核对原生工具、模型参数和实际读写隔离能力。写入范围和交付前的差异检查无法限制宿主进程的网络和文件访问。
 
 ## 跨 harness 验证
 

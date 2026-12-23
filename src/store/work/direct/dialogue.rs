@@ -1,0 +1,371 @@
+//! One permission binds one recipient to one sender, appointment and runtime.
+//! Reserve before launch. Failed or interrupted turns stay unread and are never
+//! retried by a restart, a receipt, or another wake-up.
+use super::*;
+
+pub(in crate::store) fn initialize(db: &mut Connection) -> rusqlite::Result<()> {
+    if database::has_table(db, "direct_permissions")? {
+        return Ok(());
+    }
+    let tx = db.transaction()?;
+    tx.execute_batch(
+        "CREATE TABLE direct_permissions(
+            identity TEXT PRIMARY KEY, agent TEXT NOT NULL, version INTEGER NOT NULL,
+            body TEXT NOT NULL, budget INTEGER NOT NULL CHECK(budget>=0),
+            deadline INTEGER NOT NULL, through_seq INTEGER NOT NULL);
+         CREATE TABLE direct_turns(
+            id TEXT PRIMARY KEY, identity TEXT NOT NULL, seq INTEGER NOT NULL REFERENCES direct_envelopes(seq),
+            version INTEGER NOT NULL, status TEXT NOT NULL, body TEXT NOT NULL, created_ms INTEGER NOT NULL,
+            UNIQUE(identity,seq));
+         CREATE UNIQUE INDEX direct_one_running ON direct_turns(status) WHERE status='running';"
+    )?;
+    tx.execute(
+        "UPDATE mpa_format SET min_writer=?1 WHERE slot=1 AND min_writer<?1",
+        [database::DIALOGUE_WRITER],
+    )?;
+    tx.commit()
+}
+
+fn address_at(db: &Connection, r: &Value, key: &str) -> Result<Address> {
+    let address: Address = serde_json::from_value(r[key].clone())
+        .map_err(|_| Error::Request("invalid_address".into()))?;
+    address::check(db, "0", &address)?;
+    Ok(address)
+}
+
+fn binding(db: &Connection, r: &Value) -> Result<Value> {
+    let to = address_at(db, r, "to")?;
+    let from = address_at(db, r, "from")?;
+    if to.id == "0"
+        || from.id == to.id
+        || !matches!(from.role.as_str(), "human" | "person" | "secretary")
+    {
+        return invalid("invalid_dialogue_parties");
+    }
+    let id = &to.id;
+    if from.role == "secretary"
+        && (to.role != "person" || !secretary::inquiries::is_leader(db, field(r, "project")?, id)?)
+    {
+        return invalid("invalid_inquiry_grant");
+    }
+    let (appointment, seat) = if matches!(to.role.as_str(), "secretary" | "manager") {
+        if r["project"].is_string() {
+            return invalid("unexpected_project");
+        }
+        let (v, s) = roles::service_seat(db, &to.role)?;
+        (json!({"service":v}), s)
+    } else {
+        let name = field(r, "project")?;
+        validate_project_name(name)?;
+        if to.project.as_deref().is_some_and(|p| p != name) {
+            return invalid("invalid_dialogue_project");
+        }
+        let p = Store::query_project(db, name)?
+            .filter(|p| p.status == "active")
+            .ok_or_else(|| Error::NotFound("dialogue_seat_unavailable".into()))?;
+        let board = Board::load(db, &p)?;
+        let seat = board
+            .seats
+            .get(id)
+            .filter(|_| !board.runtime_errors.contains_key(id))
+            .ok_or_else(|| Error::Conflict("dialogue_seat_unavailable".into()))?;
+        let member = p.members.iter().find(|m| &m.agent_id == id);
+        (
+            json!({"instance":knowledge::uid(db,name)?,"appointment":board.appointments.get(id),
+            "hired":member.map(|m|m.hired_ms),"leader":board.leader(id)}),
+            seat.clone(),
+        )
+    };
+    Ok(json!({"to":to,"from":from,"project":r["project"],"appointment":appointment,"seat":seat}))
+}
+
+fn version(db: &Connection, identity: &str) -> Result<i64> {
+    Ok(db
+        .query_row(
+            "SELECT version FROM direct_permissions WHERE identity=?",
+            [identity],
+            |r| r.get(0),
+        )
+        .optional()?
+        .unwrap_or(0))
+}
+
+pub(super) fn preview(db: &Connection, r: &Value) -> Result<Value> {
+    if r["action"] == "policy.get" {
+        fields(r, &["to"])?;
+        let identity = field(&r["to"], "identity")?;
+        return Ok(json!({"version":version(db,identity)?}));
+    }
+    fields(r, &["to", "from", "project"])?;
+    let scope = binding(db, r)?;
+    let identity = field(&scope["to"], "identity")?;
+    let current = db
+        .query_row(
+            "SELECT budget,deadline,body FROM direct_permissions WHERE identity=?",
+            [identity],
+            |row| {
+                Ok(
+                    json!({"remaining":row.get::<_,i64>(0)?,"deadline_ms":row.get::<_,i64>(1)?,
+          "from":stored_json(row.get(2)?)?["from"]}),
+                )
+            },
+        )
+        .optional()?;
+    Ok(
+        json!({"scope":sha256_hex(&scope.to_string()),"version":version(db,identity)?,
+        "harness":scope["seat"]["harness"],"model":scope["seat"]["model"],"current":current}),
+    )
+}
+
+pub(super) fn change(db: &Connection, r: &Value) -> Result<ControlOutcome> {
+    let revoke = r["action"] == "policy.revoke";
+    let to: Address = serde_json::from_value(r["to"].clone())
+        .map_err(|_| Error::Request("invalid_address".into()))?;
+    let prev = version(db, &to.identity)?;
+    if r["version"] != prev {
+        return conflict("stale_dialogue_policy");
+    }
+    let (body, budget, deadline) = if revoke {
+        fields(r, &["to", "version", "request_id"])?;
+        if prev == 0 {
+            return conflict("missing_dialogue_policy");
+        }
+        (Value::Null, 0, 0)
+    } else {
+        fields(
+            r,
+            &[
+                "to",
+                "from",
+                "project",
+                "scope",
+                "budget",
+                "seconds",
+                "version",
+                "request_id",
+            ],
+        )?;
+        let body = binding(db, r)?;
+        if r["scope"] != sha256_hex(&body.to_string()) {
+            return conflict("stale_dialogue_policy");
+        }
+        let budget = integer(
+            r.get("budget"),
+            1,
+            if body["from"]["role"] == "secretary" {
+                1
+            } else {
+                10
+            },
+            "invalid_dialogue_budget",
+        )?;
+        let seconds = integer(r.get("seconds"), 1, 3600, "invalid_dialogue_duration")?;
+        (body, budget, now_ms() + seconds * 1000)
+    };
+    db.execute(
+        "INSERT INTO direct_permissions VALUES(?1,?2,?3,?4,?5,?6,(SELECT coalesce(max(seq),0) FROM direct_envelopes))
+        ON CONFLICT(identity) DO UPDATE SET version=excluded.version, body=excluded.body,
+        budget=excluded.budget,deadline=excluded.deadline,through_seq=excluded.through_seq",
+        params![to.identity,to.id,prev+1,body.to_string(),budget,deadline])?;
+    let mut result = ControlOutcome::plain(json!({"status":if revoke{"revoked"}else{"enabled"},
+        "version":prev+1,"remaining":budget,"deadline_ms":deadline}));
+    result.wake = Some((Wake::Direct, vec![]));
+    Ok(result)
+}
+
+fn still_current(db: &Connection, scope: &Value) -> Result<bool> {
+    match binding(db, scope) {
+        Ok(v) => Ok(v == *scope),
+        Err(e @ Error::Storage(_)) => Err(e),
+        Err(_) => Ok(false),
+    }
+}
+
+pub(in crate::store::work) fn next(
+    db: &Connection,
+    schedule: Option<(&[String], Option<&str>)>,
+) -> Result<Value> {
+    if db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM direct_turns WHERE status='running')",
+        [],
+        |r| r.get::<_, bool>(0),
+    )? {
+        return Ok(Value::Null);
+    }
+    let mut query = db.prepare(
+        "SELECT a.identity,a.version,a.body,a.deadline,d.seq,d.message_id,d.body
+         FROM direct_permissions a JOIN direct_parties p ON p.identity=a.identity
+            AND p.seq>a.through_seq AND p.recipient=1 AND p.read_ms IS NULL
+         JOIN direct_envelopes d ON d.seq=p.seq
+         WHERE a.budget>0 AND a.deadline>? AND json_array_length(d.body,'$.to')=1
+         AND d.body->>'reply_to' IS NULL
+         AND d.body->>'$.from.address.identity'=a.body->>'$.from.identity'
+         AND d.body->'$.to[0].address'=a.body->'to'
+         AND NOT EXISTS(SELECT 1 FROM work_runs WHERE owner=a.agent AND ended_ms IS NULL)
+         AND NOT EXISTS(SELECT 1 FROM project_members m JOIN work_boards b ON b.project=m.project_name
+             JOIN json_each(b.body,'$.orders') o
+             WHERE m.agent_id=a.agent AND o.value->>'owner'=a.agent AND o.value->>'state'='RUNNING')
+         AND NOT EXISTS(SELECT 1 FROM direct_turns t WHERE t.identity=p.identity AND t.seq=p.seq)
+         ORDER BY d.seq",
+    )?;
+    let mut rows = query.query([now_ms()])?;
+    while let Some(row) = rows.next()? {
+        let scope = stored_json(row.get(2)?)?;
+        let id = field(&scope["to"], "id")?;
+        if schedule.is_some_and(|(deferred, _)| deferred.iter().any(|agent| agent == id)) {
+            continue;
+        }
+        if !still_current(db, &scope)? {
+            continue;
+        }
+        // The daemon acquires the same per-agent gate used at resident dispatch
+        // before coming back to recheck all database conditions and debit.
+        if schedule.is_some_and(|(_, reserved)| reserved != Some(id)) {
+            return Ok(json!({"idle_candidate":id}));
+        }
+        let identity: String = row.get(0)?;
+        let version: i64 = row.get(1)?;
+        let deadline: i64 = row.get(3)?;
+        let seq: i64 = row.get(4)?;
+        let message: String = row.get(5)?;
+        if !secretary::inquiries::active(db, &message, &scope)? {
+            continue;
+        }
+        let incoming = stored_json(row.get(6)?)?;
+        let run = format!("DM-{}", mint_random_hex(16)?);
+        let owner = &scope["to"]["id"];
+        let record = json!({"owner":owner,"message_id":message});
+        db.execute(
+            "UPDATE direct_permissions SET budget=budget-1,through_seq=? WHERE identity=?",
+            params![seq, identity],
+        )?;
+        db.execute(
+            "INSERT INTO direct_turns VALUES(?,?,?,?,'running',?,?)",
+            params![run, identity, seq, version, record.to_string(), now_ms()],
+        )?;
+        return Ok(
+            json!({"run":run,"owner":owner,"seat":scope["seat"],"deadline_ms":deadline,
+            "timeout_seconds":90,"service_version":scope["appointment"]["service"],
+            "dialogue":{"role":scope["to"]["role"],"from":scope["from"]["id"],"text":incoming["text"]}}),
+        );
+    }
+    Ok(Value::Null)
+}
+
+pub(in crate::store::work) fn active(db: &Connection, run: &str) -> Result<Option<Value>> {
+    let data=db.query_row(
+        "SELECT a.body,t.body FROM direct_turns t JOIN direct_permissions a USING(identity,version)
+         JOIN direct_parties p USING(identity,seq)
+         WHERE t.id=? AND t.status='running' AND t.body->>'finished' IS NULL AND a.deadline>? AND p.recipient=1 AND p.read_ms IS NULL",
+        params![run,now_ms()],|r|Ok((stored_json(r.get(0)?)?,stored_json(r.get(1)?)?))).optional()?;
+    let Some((scope, mut turn)) = data else {
+        return Ok(None);
+    };
+    if !still_current(db, &scope)?
+        || !secretary::inquiries::active(db, field(&turn, "message_id")?, &scope)?
+    {
+        return Ok(None);
+    }
+    turn["from"] = scope["from"].clone();
+    Ok(Some(turn))
+}
+
+// The running row reserves the owner independently of the message receipt.
+// Only the scheduler observes host process groups, never a tool caller.
+pub(in crate::store::work) fn started(
+    db: &Connection,
+    run: &str,
+    group: u32,
+) -> Result<ControlOutcome> {
+    if group <= 1
+        || group > i32::MAX as u32
+        || db.execute(
+            "UPDATE direct_turns SET body=json_set(body,'$.pgid',?)
+         WHERE id=? AND status='running' AND body->>'pgid' IS NULL AND body->>'finished' IS NULL",
+            params![group, run],
+        )? != 1
+    {
+        return conflict("stale_dialogue");
+    }
+    Ok(ControlOutcome::plain(json!({})))
+}
+
+pub(in crate::store::work) fn stopped(db: &Connection, run: &str) -> Result<ControlOutcome> {
+    if db.execute(
+        "UPDATE direct_turns SET status=body->>'finished'
+         WHERE id=? AND status='running' AND body->>'finished' IS NOT NULL",
+        [run],
+    )? != 1
+    {
+        return conflict("stale_dialogue");
+    }
+    Ok(ControlOutcome::plain(json!({})))
+}
+
+pub(in crate::store::work) fn interrupt(db: &Connection) -> Result<Option<Value>> {
+    // Never replay a paid turn. Keep a staged outcome even if the daemon
+    // stopped before recording host exit. At most one turn can be running.
+    db.execute(
+        "UPDATE direct_turns SET body=json_set(body,'$.finished',COALESCE(body->>'finished','interrupted')),
+         status=CASE WHEN body->>'pgid' IS NULL THEN COALESCE(body->>'finished','interrupted')
+                     ELSE 'running' END WHERE status='running'",
+        [],
+    )?;
+    Ok(db
+        .query_row(
+            "SELECT id, body->>'owner', body->>'pgid' FROM direct_turns WHERE status='running'",
+            [],
+            |row| {
+                Ok(
+                    json!({"run":row.get::<_,String>(0)?,"owner":row.get::<_,String>(1)?,
+                         "dialogue_group":row.get::<_,i32>(2)?}),
+                )
+            },
+        )
+        .optional()?)
+}
+
+impl Store {
+    pub(in crate::store::work) fn finish_dialogue(
+        &mut self,
+        run: &str,
+        result: &Value,
+    ) -> Result<ControlOutcome> {
+        let tx = self.db.transaction()?;
+        let mut outcome = ControlOutcome::plain(json!({}));
+        let mut status = "cancelled";
+        if let Some(turn) = active(&tx, run)? {
+            status = "skipped";
+            if result["action"] == "reply"
+                && field(result, "text").is_ok()
+                && result.as_object().is_some_and(|m| m.len() == 2)
+            {
+                let me = address::person(&tx, field(&turn, "owner")?)?;
+                let send = json!({"action":"send","to":[turn["from"]],"reply_to":turn["message_id"],
+                    "text":result["text"],"request_id":run});
+                match exchange(&tx, &me, self.capacity, &send) {
+                    Ok(delivery) => {
+                        ack(&tx, &me.address.identity, field(&turn, "message_id")?)?;
+                        outcome = delivery;
+                        status = "replied";
+                    }
+                    Err(e @ Error::Storage(_)) => return Err(e),
+                    Err(_) => status = "undelivered",
+                }
+            } else if result["action"] != "skip" {
+                status = "failed";
+            }
+        }
+        if tx.execute(
+            "UPDATE direct_turns SET body=json_set(body,'$.finished',?)
+             WHERE id=? AND status='running' AND body->>'finished' IS NULL",
+            params![status, run],
+        )? != 1
+        {
+            return conflict("stale_dialogue");
+        }
+        tx.commit()?;
+        outcome.value["turn"] = json!(status);
+        Ok(outcome)
+    }
+}

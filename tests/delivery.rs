@@ -611,3 +611,111 @@ fn goal_grant_allows_verified_local_composition_without_claiming_a_queued_export
     assert!(!dest.exists());
     assert_eq!(p.work(request(&order, "get"))["state"], "QUEUED");
 }
+
+#[test]
+fn snapshot_verifier_reassignment_requires_a_new_integration_before_claim() {
+    let p = TestProject::new();
+    let script = VERIFY.replace("verifier=\"63\"", "verifier=\"63\",independent=True");
+    p.assignment(&script);
+    let _daemon = p.start();
+    p.setup("a");
+    p.join("63");
+    p.join("64");
+    let board = p.board();
+    // Each grant covers only existing children. Let the leader split the
+    // work, then run the author and integration without starting the check.
+    let allow = |key: &str, limit: usize| {
+        let mut r = json!({"action":"grant.preview","expected_instance":board["instance"],
+            "goal":board["orders"][0]["id"],"children":"current","meetings":false,
+            "max_calls":limit,"deadline_ms":SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as i64+600_000});
+        let preview = p.work(r.clone());
+        assert_eq!(preview["step"], "authorize");
+        r["action"] = json!("grant.apply");
+        r["request_id"] = json!(key);
+        r["review_id"] = preview["review_id"].clone();
+        p.work(r)
+    };
+    allow("split", 1);
+    p.until(|b| b["orders"][1]["state"] == "READY");
+    let grant = allow("build", 6);
+    let before = p.until(|b| b["orders"][2]["state"] == "READY");
+    let check = &before["orders"][2];
+    assert_eq!(check["integration_check"]["verifier"], "63");
+    let preview = p.work(json!({"action":"leader.preview","agent":"63",
+        "expected_instance":before["instance"]}));
+    assert_eq!(preview["handover"][0]["action"], "reissue_verification");
+    assert!(check["delivery_run"].is_null());
+    for recipient in ["64", "62"] {
+        let request = json!({"action":"reassign","id":check["id"],"owner":recipient,
+            "version":before["version"],"request_id":format!("change-{recipient}")});
+        let out = run_cli(
+            MPA_PROJECT_BIN,
+            &p.ws.state_dir(),
+            &p.ws.memory_dir(),
+            &p.ws.data_dir(),
+            &["work", "--name", "snap", &request.to_string()],
+            Some(&p.path),
+        );
+        assert!(
+            !out.status.success(),
+            "unexpected reassignment: {}",
+            p.board()["orders"][2]
+        );
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("reissue_verification_required"),
+            "{out:?}"
+        );
+        assert_eq!(p.board(), before);
+    }
+    let stopped = p.work(
+        json!({"action":"grant.stop","expected_instance":board["instance"],
+        "grant_id":grant["grant_id"],"request_id":"stop"}),
+    );
+    assert_eq!(stopped["remaining"], 4);
+    assert!(!stopped["claims"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|c| c["target"] == check["id"]));
+
+    // Reissue for a different non-author. Only this verifier may appear in
+    // the new promotion receipt.
+    p.write(json!({"action":"cancel","id":check["id"]}));
+    p.assignment(&script.replace("\"63\"", "\"64\""));
+    p.write(json!({"action":"automatic","on":true}));
+    let ready = submitted(&p, 0);
+    let receipt = p.work(approve(&ready, 0));
+    assert_eq!(ready["orders"][2]["state"], "CANCELLED");
+    assert_ne!(receipt["verification"]["order_id"], check["id"]);
+    assert_eq!(receipt["verification"]["owner"], "64");
+    assert_eq!(receipt["verification"]["independent"], true);
+}
+
+#[test]
+fn independent_snapshot_check_refuses_authors_and_records_the_verified_identity() {
+    let rejected = TestProject::new();
+    rejected.assignment(&VERIFY.replace("verifier=\"63\"", "verifier=\"62\",independent=True"));
+    let _daemon = rejected.start();
+    rejected.init("a");
+    let b = rejected.until(|b| b["orders"][0]["state"] == "FAILED");
+    assert!(
+        b["orders"][0]["note"]
+            .as_str()
+            .unwrap()
+            .contains("independent_verification_required"),
+        "{b}"
+    );
+    assert_eq!(b["orders"].as_array().unwrap().len(), 2);
+    assert!(b["orders"][0]["integration"].is_null());
+
+    let (p, _daemon, _) = verified_with(
+        |_| {},
+        &VERIFY.replace("verifier=\"63\"", "verifier=\"63\",independent=True"),
+    );
+    let b = p.board();
+    let proof = &b["orders"][0]["integration"]["verification"];
+    assert_eq!(proof["authors"], json!(["62"]));
+    assert_eq!(proof["owner"], "63");
+    assert!(proof["verifier_identity"].is_string());
+    assert_eq!(proof["independent"], true);
+}

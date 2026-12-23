@@ -257,6 +257,7 @@ fn snapshot_composition_rejects_an_unseen_resubmission_after_the_leader_stops() 
         second["orders"][1]["snapshot_id"]
     );
     assert_eq!(b["orders"][0]["note"], "stale_child_review");
+    assert_eq!(b["orders"][0]["state"], "READY");
     assert_eq!(
         db.query_row("SELECT count(*) FROM snapshot_compositions", [], |r| r
             .get::<_, i64>(0))
@@ -297,6 +298,47 @@ fn snapshot_composition_retry_uses_the_same_selection_and_private_ref() {
         .unwrap(),
         1
     );
+}
+
+#[test]
+fn latest_handover_restores_exact_resubmitted_snapshot_without_a_private_checkpoint() {
+    let p = TestProject::new();
+    p.assignment(r#"    if info["is_leader"]:
+        children=[o for o in call("project_plan",action="queue")["orders"] if o["parent"]==job["id"]]
+        if not children:
+            return wait(create("code",write_paths=["src/data"]))
+        c=children[0]
+        assert c["state"]=="SUBMITTED"
+        if c["result"]=="first":
+            return wait(dict(action="rework",id=c["id"],note="update"))
+        if c["owner"]=="62":
+            return wait(dict(action="reassign",id=c["id"],owner="63"))
+        return wait(dict(action="accept",id=c["id"],note="verified"))
+    path=Path("src/data")
+    if job["owner"]=="62":
+        if not job.get("delivery_run"):
+            path.write_text("first")
+            return dict(action="submit",evidence="first",project_handoff=dict(progress="old",remaining="test",verify="old check"))
+        path.write_text("second")
+        return dict(action="submit",evidence="second",handoff="private v2")
+    h=job["handover"]
+    assert path.read_text()=="second" and snap["input"]==h["snapshot_id"]
+    assert h["run"]==job["delivery_run"] and h["evidence"]=="second"
+    assert h["previous"]["historical"] and h["previous"]["progress"]=="old"
+    assert "private v2" not in str(info)
+    return dict(action="submit",evidence="verified")"#);
+    let _daemon = p.start();
+    begin(&p);
+    let b = p.until(|b| {
+        b["orders"][1]["state"] == "ACCEPTED"
+            || b["orders"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|o| o["state"] == "FAILED")
+    });
+    assert_eq!(b["orders"][1]["state"], "ACCEPTED", "{b}");
+    assert_eq!(b["orders"][1]["owner"], "63");
 }
 
 #[test]
@@ -343,4 +385,61 @@ fn snapshot_composition_preserves_working_changes_when_a_dependent_order_changes
             .unwrap(),
         1
     );
+}
+
+#[test]
+fn snapshot_leader_previews_integration_before_the_review_run_is_captured() {
+    for verify in [false, true] {
+        let p = TestProject::new();
+        let script = r#"    if job.get("integration_check"):
+        assert Path("src/data").read_text()=="new"
+        return dict(action="submit",passed=True,evidence="independently checked")
+    if not info["is_leader"]:
+        Path("src/data").write_text("new")
+        return dict(action="submit",evidence="changed")
+    def children():
+        return [o for o in call("project_plan",action="queue")["orders"] if o["parent"]==job["id"]]
+    items=children()
+    if not items:return wait(create("source-change",write_paths=["src/data"]))
+    reviews=[dict(action="accept",id=o["id"],note="reviewed") for o in items if o["state"]=="SUBMITTED"]
+    if not job.get("integration"):
+        integrate=dict(orders=[items[0]["id"]])
+        if VERIFY:integrate.update(verifier="63",independent=True,checks="read data")
+        return dict(wait(*reviews),integrate=integrate)
+    assert job["integration"]["snapshot_id"]==snap["input"]
+    result=dict(action="submit",actions=reviews,integration_id=job["integration"]["id"],evidence="verified")
+    bad=call("project_work",action="preview",result=dict(result,integration_id="stale"))
+    assert bad["error"]=="integration_not_selected",bad
+    preview=call("project_work",action="preview",result=result)
+    if preview.get("status")!="preflight":return dict(action="wait",note="preview failed "+str(preview))
+    assert items==children()
+    receipt=call("project_work",action="confirm",result=result,review_id=preview["review_id"],request_id="final")
+    assert receipt["status"]=="accepted",receipt
+    return dict(action="wait",note="legacy reply")"#.replace("VERIFY", if verify {"True"} else {"False"});
+        p.assignment(&script);
+        let _daemon = p.start();
+        begin(&p);
+        let b = p.until(|b| {
+            let goal = &b["orders"][0];
+            goal["state"] == "SUBMITTED"
+                || goal["note"]
+                    .as_str()
+                    .is_some_and(|n| n.starts_with("preview failed"))
+                || b["orders"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|o| o["state"] == "FAILED")
+        });
+        let goal = &b["orders"][0];
+        assert_eq!(goal["state"], "SUBMITTED", "{}", goal["note"]);
+        assert_eq!(goal["result"], "verified");
+        let run = p.work(json!({"action":"snapshot.run","run":goal["delivery_run"]}));
+        assert_eq!(run["output"], goal["snapshot_id"]);
+        assert_eq!(run["claim"]["input"], goal["integration"]["snapshot_id"]);
+        if verify {
+            assert_eq!(goal["integration"]["verification"]["independent"], true);
+            assert_eq!(b["orders"][2]["state"], "ACCEPTED");
+        }
+    }
 }

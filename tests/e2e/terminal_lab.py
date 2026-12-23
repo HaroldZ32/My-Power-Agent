@@ -38,7 +38,7 @@ class Terminal:
         self.run("load-buffer", "-", data=text)
         self.run("paste-buffer", "-p", "-d")
 
-    def wait(self, label, timeout=12, *, also=()):
+    def wait(self, label, timeout=12, *, also=(), absent=()):
         # tmux can capture a partial redraw. Require the title and all review
         # fields in one frame before sending any confirmation keys.
         expected = (label, *also)
@@ -46,7 +46,10 @@ class Terminal:
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             view = self.run("capture-pane", "-p")
-            if all(text in view for text in expected):
+            # A dismissed popup often repeats its underlying draft or title.
+            # Wait for it to leave before entering the next key sequence.
+            if all(text in view for text in expected) and not any(text in view for text in absent):
                 return view
             time.sleep(.05)
-        raise AssertionError(([text for text in expected if text not in view], view[-1400:]))
+        raise AssertionError(([text for text in expected if text not in view],
+                              [text for text in absent if text in view], view[-1400:]))

@@ -71,7 +71,7 @@ pub(super) fn matters(db: &Connection, req: &Value) -> Result<Value> {
         "SELECT id,project,uid,revision,goal,state,waiting_for,next_action,due_ms,
                   timezone,reminded,order_id,op,source_seq,receipt,updated_ms FROM secretary_matters
                   WHERE (?1 IS NULL OR uid=?1) AND (?2 IS NULL OR state=?2)
-                  AND (?3 IS NULL OR id=?3) AND (?5 OR id NOT GLOB 'RM-*')
+                  AND (?3 IS NULL OR id=?3) AND (?6 OR id NOT GLOB 'IQ-*') AND (?5 OR id NOT GLOB 'RM-*')
                   ORDER BY state IN ('done','cancelled'),due_ms IS NULL,due_ms,updated_ms DESC,id
                   LIMIT 50 OFFSET ?4",
     )?;
@@ -82,7 +82,8 @@ pub(super) fn matters(db: &Connection, req: &Value) -> Result<Value> {
                 req["state"].as_str(),
                 req["matter_id"].as_str(),
                 req["offset"].as_i64().unwrap_or_default(),
-                req["_meeting_read"] == true || req["_device"].is_null()
+                req["_meeting_read"] == true || req["_device"].is_null(),
+                req["_device"].is_null()
             ],
             matter_row,
         )?
@@ -101,7 +102,7 @@ pub(super) fn messages(db: &Connection, req: &Value) -> Result<Value> {
          AND s.seq=CASE WHEN m.origin='secretary' THEN m.seq ELSE json_extract(m.body,'$.submission_id') END)
         FROM secretary_messages m WHERE seq>?1 AND (?2 IS NULL OR uid=?2)
         AND (NOT ?5 OR NOT EXISTS(SELECT 1 FROM conversation_private x WHERE x.op=m.op))
-        AND (?6 OR m.kind!='delivery') AND (?7 OR m.kind!='meeting')
+        AND (?8 OR coalesce(m.matter,'') NOT GLOB 'IQ-*') AND (?6 OR m.kind!='delivery') AND (?7 OR m.kind!='meeting')
         AND (?3 IS NULL OR matter=?3) AND (?4 IS NULL OR seq=?4) ORDER BY seq LIMIT 51",
     )?;
     let rows = stmt.query_map(
@@ -112,7 +113,8 @@ pub(super) fn messages(db: &Connection, req: &Value) -> Result<Value> {
             req["message_id"].as_i64(),
             req["_shared"] == true,
             req["_delivery_read"] == true,
-            req["_meeting_read"] == true || req["_device"].is_null()
+            req["_meeting_read"] == true || req["_device"].is_null(),
+            req["_device"].is_null()
         ],
         |r| {
             Ok(
@@ -262,6 +264,12 @@ fn edit(tx: &Transaction<'_>, req: &Value, op: &str, time: i64) -> Result<Value>
     }
     let action = field(req, "action")?;
     let closed = action != "revise";
+    if id.starts_with("IQ-") {
+        if action != "cancel" || req["_device"].is_string() {
+            return invalid("inquiry_requires_new_confirmation");
+        }
+        prior["waiting_for"] = Value::Null;
+    }
     if !closed && project_scope(tx, &prior)?["instance"] != prior["instance"] {
         return conflict("matter_project_changed");
     }
@@ -373,6 +381,9 @@ pub(super) fn request(tx: &Transaction<'_>, req: &Value, service_id: &str) -> Re
             scope["matter_id"] = json!(op);
             scope["revision"] = json!(1);
         } else if let Some(id) = req["matter_id"].as_str() {
+            if id.starts_with("IQ-") {
+                return invalid("inquiry_requires_new_confirmation");
+            }
             let m = recorded(tx, id)?;
             if m["instance"] != scope["instance"] || m["project"] != scope["project"] {
                 return invalid("matter_outside_context");
@@ -480,6 +491,9 @@ pub(super) fn finish_turn(tx: &Transaction<'_>, req: &Value) -> Result<Value> {
         "waiting"
     } else {
         reply["summary"] = req["summary"].clone();
+        if req["suggestions"].is_array() && reply["status"] == "generating" {
+            reply["suggestions"] = req["suggestions"].clone();
+        }
         reply["status"] = json!("done");
         if req["memory_id"].is_number() {
             reply["memory_id"] = req["memory_id"].clone();
@@ -532,7 +546,7 @@ pub(super) fn context(db: &Connection, req: &Value) -> Result<Value> {
         let mut quote = db
             .query_row(
                 "SELECT seq,origin,kind,body FROM secretary_messages m WHERE uid IS ?1
-             AND project IS ?2 AND seq=?3 AND kind NOT IN ('delivery','meeting') AND (NOT ?4 OR NOT EXISTS(
+             AND project IS ?2 AND seq=?3 AND coalesce(m.matter,'') NOT GLOB 'IQ-*' AND kind NOT IN ('delivery','meeting') AND (NOT ?4 OR NOT EXISTS(
                SELECT 1 FROM conversation_private x WHERE x.op=m.op))",
                 params![
                     uid,
@@ -557,7 +571,7 @@ pub(super) fn context(db: &Connection, req: &Value) -> Result<Value> {
     }
     let mut stmt = db.prepare(
         "SELECT id,revision,goal,state,next_action,due_ms,source_seq,order_id
-            FROM secretary_matters WHERE uid IS ?1 AND project IS ?3 AND id NOT GLOB 'RM-*' AND state NOT IN ('done','cancelled')
+            FROM secretary_matters WHERE uid IS ?1 AND project IS ?3 AND id NOT GLOB 'RM-*' AND id NOT GLOB 'IQ-*' AND state NOT IN ('done','cancelled')
             ORDER BY (id IS ?2) DESC,updated_ms DESC,id LIMIT 16",
     )?;
     let tasks = stmt
@@ -578,7 +592,7 @@ pub(super) fn context(db: &Connection, req: &Value) -> Result<Value> {
     }
     let mut stmt=db.prepare("SELECT seq,origin,kind,body FROM secretary_messages m WHERE uid IS ? AND project IS ? AND
         (NOT ? OR NOT EXISTS(SELECT 1 FROM conversation_private x WHERE x.op=m.op)) AND
-        kind!='meeting' AND (origin='user' OR kind IN ('reply','report','blocked','accepted','failed')) ORDER BY seq DESC LIMIT 12")?;
+        coalesce(m.matter,'') NOT GLOB 'IQ-*' AND kind!='meeting' AND (origin='user' OR kind IN ('reply','report','blocked','accepted','failed')) ORDER BY seq DESC LIMIT 12")?;
     let recent = stmt
         .query_map(
             params![uid, req["project"].as_str(), req["_shared"] == true],

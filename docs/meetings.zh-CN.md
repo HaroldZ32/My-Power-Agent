@@ -77,11 +77,15 @@ mpa_project work --name demo '{"action":"meeting.decide","expected_instance":"�
 
 ## 权限与异常
 
+建会预览的 `can_open` 为 false 时，`missing_runtime` 会列出缺少运行配置的参会人、角色和原因。本次未加会议锁。总经理已有任期也需要独立的总经理服务模型。配置完成后重新预览。可选的秘书归纳服务不可用时仍沿用本机整理。
+
+已开会议可用 `meeting.get` 核对 `unavailable`。恢复原参会人的配置后，0 号可带当前 `meeting_revision`、`meeting_id`、`expected_instance` 和新 `request_id` 调用 `meeting.resume` 唤醒原会议。名单、已用次数和截止时间保持不变。已经失败或超时的轮次需要按下方的重试流程办理，或由 0 号通过 `meeting.cancel` 终止，保留待处理事项。
+
 - 默认保留用户决定。只有已任命、在有效期内且明确授权相应项目的总经理，任命参数包含 `meeting_technical=true` 且 `level` 至少为 1，才支持技术范围内的复核。用户在开会时指定 `kind="technical"`，或在目标上明确 `technical_meeting=true` 后由 Leader 选择技术会议。需求变更、超出授权或重大风险仍提交 0 号。
 - 每个参会 Run 使用新建的受限会话，仅开放身份核验 `whoami`，不挂载项目目录。AGY 仍可能列出原生工具，会议权限与钩子会拒绝执行。单个 Agent 在所有项目中最多有一个活动 Run。守护进程环境变量 `MPA_WORK_CONCURRENCY` 可将工单并发设为 1 到 16，默认 16。
 - 用 `meeting.policy.get` 查看新会策略。用 `meeting.policy`、当前看板 `version`、`request_id`、`expected_instance` 及完整的 `policy` 更新。默认启用，最多 3 轮，每轮 1800 秒，每次尝试 120 秒，最多 128 次调用。调用预算按领取的尝试计，报到、发言、模型汇总和复核均计入。将 `enabled` 设为 `false` 可停止新建，保留在途会议的处理入口。
 - 以下本机操作使用 `meeting_id`、`expected_instance`、`request_id` 和会议外层 `revision` 作为 `meeting_revision`。对失败尝试用 `meeting.retry` 并带 `cells[].failed` 中的 `run`。整轮超时可在关闭在途 Run 后重试。已耗尽的调用预算不会自动增加。用 `meeting.takeover` 附 `conclusion`、`basis`、`conditions` 明确接手。用 `meeting.cancel` 取消但保留未解决的等待。用 `meeting.reopen` 和可选新名单建立关联会议。
-- 人员离任、任期失效或实际需求改变会使旧会失效。可组建有效名单时创建关联会议，不能组建则将未决事项交还主持人或用户。目标撤销会结束对应等待。普通收尾、无关子单唤醒不会更改需求修订。
+- 人员离任、任期失效或实际需求改变会使旧会失效。可组建有效名单时创建关联会议，不能组建则将未决事项交还主持人或用户。换机后尚未重绑登录、原总经理任期失效时，旧会显示 `CANCELLED`、`next=reopen_or_resolve`，原等待仍保留。重绑后由 0 号用 `meeting.reopen` 建立关联会议，再按原会的 `redirect` 转入新会。重新配置模型不会恢复总经理委托。目标撤销会结束对应等待。普通收尾、无关子单唤醒不会更改需求修订。
 - 最终归档只向关联工单提供决议摘录。项目暂停、人工锁、依赖、审批、问题锁及其他会议依旧有效。完整讨论不进入自动记忆、共享知识库或默认向量请求。机器迁移请按[恢复指南](recovery.zh-CN.md)保留授权隔离。
 
 ## 本机复测

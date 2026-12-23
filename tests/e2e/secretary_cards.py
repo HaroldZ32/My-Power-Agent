@@ -1,7 +1,6 @@
 """Review a live project in a terminal while another client changes its queue."""
 from pathlib import Path
 import tempfile
-import time
 
 from roadmap_lab import Lab
 from secretary_composer import Terminal
@@ -25,8 +24,8 @@ def exercise(lab):
         with Terminal(lab).open("zh", 94, 28) as tty:
             tty.type("谁有空？")
             tty.keys("Enter")
-            people = tty.wait("当前负载")
-            assert "#8101" in people and "#8102" in people and not messages()
+            people = tty.wait("2 人，含 1 位负责人", also=("#8101", "#8102", "Ctrl+O 打开团队"))
+            assert people.count("未结 0") == 2 and not messages()
 
         with Terminal(lab).open("zh", 94, 28) as tty:
             tty.type("给登录补测试")
@@ -34,7 +33,7 @@ def exercise(lab):
             view = tty.wait("新建目标")
             assert "8101" in view and "验收" in view and not messages()
             tty.keys("Escape")
-            tty.wait("给登录补测试")
+            tty.wait("给登录补测试", absent=("新建目标", "action_review_changed"))
             assert not lab.board()["orders"]
             tty.keys("Enter")
             tty.wait("新建目标")
@@ -44,7 +43,7 @@ def exercise(lab):
             assert "queued  0 → 1" in tty.wait("action_review_changed")
             assert not messages()
             tty.keys("Escape")
-            tty.wait("给登录补测试")
+            tty.wait("给登录补测试", absent=("新建目标", "action_review_changed"))
             tty.keys("Enter")
             tty.wait("1 张就绪")
             tty.keys("Y")
@@ -52,26 +51,24 @@ def exercise(lab):
             # to verify both the original queue and the second client's edit.
             tty.wait("目标 2 · Ctrl+G")
             tty.keys("C-g")
-            details = tty.wait("已排队")
+            details = tty.wait("已排队", also=("Enter / Esc 关闭", "给登录补测试", "并发任务"))
             assert "给登录补测试" in details and "并发任务" in details
             tty.keys("Escape")
             board = lab.until(lab.board, lambda current: len(current["orders"]) == 2, timeout=5)
-            tty.wait("试试")
+            # The placeholder is also visible underneath the goals dialog.
+            # Both dialogs contain the executor status and the same close hint.
+            tty.wait("试试", absent=("Enter / Esc 关闭",))
             assert not board["automatic"]
             assert board["orders"][0]["id"] == other["id"]
             user = [m for m in messages() if m["kind"] == "user"]
             assert len(user) == 1 and user[0]["body"]["text"] == "给登录补测试"
             tty.type("登录做到哪了？")
             tty.keys("Enter")
-            assert "执行器关闭" in tty.wait("Enter / Esc 关闭")
+            tty.wait("Enter / Esc 关闭", also=("执行器关闭", "Ctrl+O 打开关联工作"))
             tty.keys("Escape")
-            deadline = time.monotonic() + 4
-            while "Enter / Esc 关闭" in tty.run("capture-pane", "-p"):
-                assert time.monotonic() < deadline
-                time.sleep(.05)
             # The same progress reply opens the exact task without changing
             # the queue or starting execution on the way back.
-            tty.wait("Ctrl+O 打开关联工作")
+            tty.wait("Ctrl+O 打开关联工作", absent=("Enter / Esc 关闭",))
             tty.keys("C-o")
             tty.wait("打开工单")
             target = board["orders"][1]["id"]
@@ -80,7 +77,7 @@ def exercise(lab):
             tty.keys("Enter")
             assert target in tty.wait("工单详情")
             tty.keys("Escape")
-            tty.wait("Ctrl+O 打开关联工作")
+            tty.wait("Ctrl+O 打开关联工作", absent=("工单详情",))
             assert board == lab.board()
             tty.type("开工")
             tty.wait("开工")

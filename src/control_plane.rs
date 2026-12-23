@@ -1,6 +1,6 @@
 mod git_operations;
 mod project_imports;
-mod roles;
+pub(crate) mod roles;
 use crate::memory::config::ensure_private_dir;
 use crate::memory::service::{FireSummary, HireContextSummary, MemoryService};
 use crate::memory::store::MemoryError;
@@ -33,7 +33,7 @@ use tokio::sync::{broadcast, mpsc, oneshot, watch, Mutex};
 
 pub type TokenDigest = [u8; 32];
 pub type Roster = Arc<StdRwLock<BTreeMap<String, TokenDigest>>>;
-pub type Events = Arc<StdRwLock<BTreeMap<String, [watch::Sender<()>; 3]>>>;
+pub type Events = Arc<StdRwLock<BTreeMap<String, [watch::Sender<()>; 4]>>>;
 
 /// Complete a reviewed issuance interrupted after the database commit.
 /// A leftover pre-commit file cannot replace another incarnation's token.
@@ -89,9 +89,19 @@ pub struct ProjectEvent {
     pub payload: Value,
 }
 
+#[derive(Default)]
+struct DispatchGates(
+    std::sync::Mutex<std::collections::HashMap<String, std::sync::Weak<tokio::sync::RwLock<()>>>>,
+);
+
 #[derive(Clone)]
 pub struct EventBus {
     tx: broadcast::Sender<ProjectEvent>,
+    // Coalesced, content-free wakeups are never forwarded to project clients.
+    direct: tokio::sync::watch::Sender<()>,
+    dispatch: Arc<DispatchGates>,
+    human_mail: tokio::sync::watch::Sender<()>,
+    briefings: tokio::sync::watch::Sender<()>,
     seq: Arc<AtomicU64>,
 }
 
@@ -101,6 +111,10 @@ impl EventBus {
         Self {
             tx,
             seq: Arc::new(AtomicU64::new(1)),
+            direct: tokio::sync::watch::channel(()).0,
+            dispatch: Default::default(),
+            human_mail: tokio::sync::watch::channel(()).0,
+            briefings: tokio::sync::watch::channel(()).0,
         }
     }
 
@@ -121,6 +135,40 @@ impl EventBus {
         };
         let _ = self.tx.send(ev.clone());
         ev
+    }
+
+    pub(crate) fn dispatch_gate(&self, actor: &str) -> Arc<tokio::sync::RwLock<()>> {
+        let mut locks = self.dispatch.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(lock) = locks.get(actor).and_then(|l| l.upgrade()) {
+            return lock;
+        }
+        locks.retain(|_, l| l.strong_count() != 0);
+        let lock = Arc::new(tokio::sync::RwLock::new(()));
+        locks.insert(actor.into(), Arc::downgrade(&lock));
+        lock
+    }
+
+    pub fn direct_changed(&self, targets: &[String]) {
+        if targets.iter().any(|t| t == "0") {
+            self.human_mail.send_replace(());
+        }
+        if targets.is_empty() || targets.iter().any(|t| t != "0") {
+            self.direct.send_replace(());
+        }
+    }
+
+    pub(crate) fn briefing_changed(&self) {
+        self.briefings.send_replace(());
+    }
+    pub(crate) fn subscribe_briefings(&self) -> tokio::sync::watch::Receiver<()> {
+        self.briefings.subscribe()
+    }
+    pub(crate) fn subscribe_human_mail(&self) -> tokio::sync::watch::Receiver<()> {
+        self.human_mail.subscribe()
+    }
+
+    pub(crate) fn subscribe_direct(&self) -> tokio::sync::watch::Receiver<()> {
+        self.direct.subscribe()
     }
 
     pub fn publish_store_event(&self, ev: StoreEvent) -> ProjectEvent {
@@ -276,6 +324,7 @@ pub struct ControlPlaneHandle {
     // the background management services stopped by a maintenance pause.
     pub(crate) meeting_services: crate::secretary::Services,
     pub(crate) manager_lock: Arc<Mutex<()>>,
+    pub(crate) submission_lock: Arc<tokio::sync::Mutex<()>>,
     pub(crate) run_tokens: Arc<tokio::sync::RwLock<BTreeMap<TokenDigest, Value>>>,
     pub(crate) lifecycle_lock: Arc<Mutex<()>>,
     pub(crate) exec_admission: Arc<tokio::sync::RwLock<()>>,
@@ -305,6 +354,7 @@ impl ControlPlaneHandle {
             services: Default::default(),
             meeting_services: Default::default(),
             manager_lock: Default::default(),
+            submission_lock: Default::default(),
             run_tokens: Default::default(),
             lifecycle_lock: Arc::new(Mutex::new(())),
             exec_admission: Default::default(),
@@ -843,7 +893,13 @@ impl ControlPlaneHandle {
             WorkCommand::User { project, request }
                 if matches!(
                     request["action"].as_str(),
-                    Some("runtime.preview" | "runtime.batch" | "meeting.preview" | "meeting.open")
+                    Some(
+                        "runtime.preview"
+                            | "runtime.batch"
+                            | "meeting.preview"
+                            | "meeting.open"
+                            | "meeting.resume"
+                    )
                 ) || (request["action"] == "join" && request.get("person_review").is_some()) =>
             {
                 // Resolve executables outside the SQLite transaction. The store

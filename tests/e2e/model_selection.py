@@ -26,22 +26,25 @@ def exercise(lab):
                      if entry["source_ref"] == lab.refs["right"])
             with Terminal(lab).open("en", 105, 30) as tty:
                 tty.keys("BTab", "Down", "Down", "Down", "Enter")
-                tty.wait("On demand")
+                tty.wait("On demand", also=("Enter Edit",), absent=("Change model",))
                 tty.keys("Enter")
-                tty.wait("Change model")
+                tty.wait("Change model", also=("Change settings", "Enter model ID"))
                 tty.keys("Down", "Enter")
                 tty.wait("Choose login")
                 tty.keys(*(["Down"] * (1 + i)), "Enter")
                 tty.wait("Search")
                 tty.keys("Escape")
-                tty.wait("Change model")
+                tty.wait("Change model", also=("Change settings", "Enter model ID"))
                 assert lab.board()["version"] == before["version"]
                 tty.keys("Enter")
-                view = tty.wait("fixture/bench")
+                view = tty.wait("fixture/bench", also=("Enter Select", "right"))
                 assert "right" in view and lab.apis["right"].secret not in view
                 tty.keys("F5")
                 tty.paste("bench")
-                tty.wait("fixture/bench")
+                # The previous list may still be on screen during refresh.
+                # Only the new frame has both the filter and a selectable model.
+                tty.wait("Search bench_", also=("fixture/bench", "Enter Select", "right"),
+                         absent=("Loading…",))
                 tty.keys("Enter")
                 review = tty.wait("New settings")
                 assert lab.refs["right"]["source_id"] in review
@@ -56,18 +59,18 @@ def exercise(lab):
                 receipt = tty.wait("Applied batch")
                 assert OWNER in receipt and "unverified" in receipt, receipt
                 tty.keys("Enter")
-                tty.wait("On demand")
+                tty.wait("On demand", also=("Enter Edit",), absent=("Change model",))
                 seat = lab.board()["seats"][OWNER]
                 assert seat["source_ref"] == lab.refs["right"]
                 assert seat["profile_id"] != "left" and seat["model"] == "fixture/bench"
                 tty.keys("Enter")
-                tty.wait("Change model")
+                tty.wait("Change model", also=("Change settings", "Enter model ID"))
                 tty.keys("Enter")
-                assert "right" in tty.wait("fixture/bench")
+                tty.wait("fixture/bench", also=("Search", "Enter Select", "right"))
                 tty.keys("Escape")
-                tty.wait("Change model")
+                tty.wait("Change model", also=("Change settings", "Enter model ID"))
                 tty.keys("Escape")
-                tty.wait("On demand")
+                tty.wait("On demand", also=("Enter Edit",), absent=("Change model",))
                 tty.keys("S")
                 tty.wait("#manager")
                 tty.keys("Enter")
@@ -76,7 +79,7 @@ def exercise(lab):
                 tty.wait("Choose login")
                 tty.keys(*(["Down"] * (1 + (1 - i))), "Enter")
                 tty.wait("Search")
-                assert "left" in tty.wait("fixture/bench")
+                tty.wait("fixture/bench", also=("Search", "Enter Select", "left"))
                 tty.keys("Enter")
                 tty.wait("Next service session only")
                 assert not lab.api("models", action="service.list")["seats"]["manager"]
@@ -92,7 +95,7 @@ def exercise(lab):
                 tty.wait("Choose model")
                 tty.keys("Down", "Down", "Down", "Down", "Enter")
                 tty.wait("Search")
-                assert "left" in tty.wait("fixture/bench")
+                tty.wait("fixture/bench", also=("Search", "Enter Select", "left"))
                 tty.keys("Escape")
             assert left.calls == right.calls == 0
             lab.write(action="create", outcome="fixture-0", scope="documentation",

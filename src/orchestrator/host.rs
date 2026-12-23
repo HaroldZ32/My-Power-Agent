@@ -120,6 +120,9 @@ pub struct HostConfig {
     pub admin_token: Option<String>,
     pub mcp_bin: PathBuf,
     pub exec_socket: Option<PathBuf>,
+    /// A work helper may examine the supplied excerpt only. No tool transport.
+    #[serde(default)]
+    pub excerpt_only: bool,
     pub channel_env: BTreeMap<String, String>,
 }
 
@@ -152,8 +155,16 @@ impl HostConfig {
         }
     }
 
+    pub(crate) fn excerpt_only(&self) -> bool {
+        self.role == HostRole::Subagent && self.excerpt_only
+    }
+
     pub(crate) fn restrict_service_env(&self, cmd: &mut Command) {
-        if self.service_role().is_some() {
+        if self.excerpt_only() {
+            cmd.env("MPA_EXCERPT_ONLY", "1")
+                .env_remove("MPA_ADMIN_SOCKET");
+        }
+        if self.service_role().is_some() || self.excerpt_only() {
             for key in [
                 "MPA_ADMIN_TOKEN",
                 "MPA_DAEMON_API_BASE",
@@ -163,6 +174,7 @@ impl HostConfig {
                 "MPA_EXEC_SOCKET",
                 "MPA_WORK_RUN",
                 "MPA_SNAPSHOT_RUN",
+                "MPA_VERIFICATION_RUN",
             ] {
                 cmd.env_remove(key);
             }
@@ -170,6 +182,11 @@ impl HostConfig {
     }
     // Only an explicitly identified project member gets native tools. Missing
     // role metadata (including old runtime state) retains the restricted policy.
+    pub fn source_read_only(&self) -> bool {
+        self.channel_env
+            .get("MPA_SOURCE_READ_ONLY")
+            .is_some_and(|v| v == "1")
+    }
     pub fn native_member(&self) -> bool {
         self.role == HostRole::Captain
             && self
@@ -227,6 +244,17 @@ impl HostConfig {
             }
         } else {
             validate_project_segment(&self.project).map_err(HostError::InvalidConfig)?;
+        }
+        if self.excerpt_only
+            && (self.role != HostRole::Subagent
+                || self.exec_socket.is_some()
+                || self.admin_socket.is_some()
+                || self.admin_token.is_some()
+                || self.daemon_api_base.is_some())
+        {
+            return Err(HostError::InvalidConfig(
+                "invalid work excerpt scope".into(),
+            ));
         }
         if self.role == HostRole::Subagent {
             if !self.channel_env.is_empty() {
@@ -589,7 +617,10 @@ pub fn evaluate_tool_approval(
     let is_channel_mcp = matches!(
         tool.as_str(),
         "whoami"
+            | "contacts"
+            | "direct"
             | "secretary_context"
+            | "secretary_team"
             | "secretary_step"
             | "send"
             | "receive"
@@ -622,6 +653,9 @@ pub fn evaluate_tool_approval(
             | "project_kb_search"
             | "project_kb_get"
             | "project_kb_history"
+            | "project_context"
+            | "project_work"
+            | "project_candidate"
             | "project_snapshot"
             | "project_info"
             | "project_peers"
@@ -879,6 +913,9 @@ impl HeadlessFallback {
             cmd.env(k, v);
         }
 
+        if config.excerpt_only() {
+            config.restrict_service_env(&mut cmd);
+        }
         let spawn_guard = self.spawn_gate.read().await;
         if !self.alive.load(Ordering::SeqCst) {
             return Err(HostError::HostStopped("headless fallback stopped".into()));
@@ -2516,9 +2553,66 @@ impl CaptainWakeupDispatcher {
         .await;
     }
 
+    async fn resident_hint(&self, agent: &str, project: &str) -> Option<String> {
+        let state = self
+            .cp()?
+            .work(crate::store::WorkCommand::ResidentPending {
+                agent: agent.into(),
+                project: project.into(),
+            })
+            .await;
+        match state {
+            Ok(v) if v["plan"] == true || v["work"] == true => {
+                let mut hints = Vec::new();
+                if v["plan"] == true {
+                    hints.push("Check project_plan action=queue. A member may submit their current PLAN assignment, and only a Leader may accept an observed delivery.".to_owned());
+                }
+                if v["work"] == true {
+                    hints.push(format!(
+                r#"Outstanding work in project '{project}'. Inspect project_plan {{"action":"work","request":{{"action":"list"}}}}. Resume your own RUNNING orders without a new start. Start only your own unblocked READY orders. Leader: inspect children needing your answer or review. Refresh the board and use the current version and a fresh request_id for every change. Do not duplicate orders via project_assign."#
+            ));
+                }
+                Some(hints.join("\n"))
+            }
+            Ok(_) => None,
+            Err(_) => {
+                self.logs
+                    .append_line(agent, "[wakeup] could not check pending resident work");
+                None
+            }
+        }
+    }
+
+    async fn replay_work(&self, project: Option<&str>) {
+        for agent in self.registry.active_agent_ids() {
+            let Some(slot) = self.registry.slot_state(&agent) else {
+                continue;
+            };
+            if slot.paused || project.is_some_and(|p| p != slot.project_name) {
+                continue;
+            }
+            if let Some(prompt) = self.resident_hint(&agent, &slot.project_name).await {
+                self.deliver_prompt(&agent, &slot.project_name, prompt)
+                    .await;
+            }
+        }
+    }
+
     pub async fn handle_project_event(&self, ev: ProjectEvent) {
         let mut dispatches: Vec<(String, String)> = Vec::new();
         match ev.kind.as_str() {
+            "work_inbox" if ev.payload["plan"] == true => {
+                if let Some(id) = &ev.agent_id {
+                    dispatches.push((id.clone(),"Check project_plan action=queue. Members submit evidence for their assignment with revision, task_id, submission_id and request_id. Leader: independently check the member delivery and cite its delivery_id on accept.".into()));
+                }
+            }
+            "leader_changed" => {
+                if let Some(id) = &ev.agent_id {
+                    if let Some(prompt) = self.resident_hint(id, &ev.project_name).await {
+                        dispatches.push((id.clone(), prompt));
+                    }
+                }
+            }
             "work_inbox" => {
                 if let Some(id) = &ev.agent_id {
                     dispatches.push((id.clone(),format!(
@@ -2650,6 +2744,7 @@ impl CaptainWakeupDispatcher {
                         if let Some(aid) = self.registry.active_agent_ids().first() {
                             self.logs.append_line(aid, &format!("[wakeup] EventBus lagged by {skipped} events"));
                         }
+                        self.replay_work(None).await;
                     }
                     Err(broadcast::error::RecvError::Closed) => break,
                 }
@@ -2866,6 +2961,7 @@ impl LiveOrchestratorHooks {
             admin_token,
             mcp_bin: mcp_bin.clone(),
             exec_socket: None,
+            excerpt_only: false,
             channel_env,
         };
 
@@ -2888,6 +2984,7 @@ impl LiveOrchestratorHooks {
             admin_token: None,
             mcp_bin,
             exec_socket: Some(state_dir.join(crate::orchestrator::exec::EXEC_SOCK_FILE)),
+            excerpt_only: false,
             channel_env: BTreeMap::new(),
         };
 
@@ -3150,8 +3247,17 @@ impl LiveOrchestratorHooks {
             slot_state,
         );
 
+        // Register the slot before reading the board. Concurrent events
+        // are then queued even while the first turn is being prepared.
+        let next = self
+            .wakeups
+            .resident_hint(&ctx.agent_id, &ctx.project_name)
+            .await
+            .unwrap_or_else(|| {
+                "Then end your turn immediately to await event-driven wakeups.".into()
+            });
         let initial_prompt = format!(
-            "You are hired as '{}' (leader={}) on project '{}'. Work strictly in your assigned workspace '{}' on branch '{}'; never touch `project_info.location` (ZZZ). Inspect project state via `project_info`, `project_peers`, and `inbox` (do not block on `receive(wait_ms>0)`), then end your turn immediately to await event-driven wakeups.",
+            "You are hired as '{}' (leader={}) on project '{}'. Work strictly in your assigned workspace '{}' on branch '{}'; never touch `project_info.location` (ZZZ). Inspect project state via `project_info`, `project_peers`, and `inbox` (do not block on `receive(wait_ms>0)`). {next}",
             ctx.role,
             ctx.is_leader,
             ctx.project_name,
@@ -3214,28 +3320,21 @@ impl LiveOrchestratorHooks {
             }
         };
 
-        let slot_matches = self
-            .registry
-            .captain_host(&ctx.agent_id)
-            .is_some_and(|cur| Arc::ptr_eq(&cur, &captain_handle));
-        if !slot_matches {
-            return Ok(true);
-        }
-        let turn_still_active = self
-            .registry
-            .slot_state(&ctx.agent_id)
-            .is_some_and(|s| s.captain_turn_active);
-
+        // The event loop may already have handled Completed (or begun
+        // the next queued turn). Commit only the session metadata, preserving
+        // the live state under the same slot lock as the handle check.
         captain_handle.record_external_session(
             &started_session.session_id,
             started_session.external_session_id.clone(),
         );
-        self.registry.set_captain_session(
+        let Some(turn_still_active) = self.registry.commit_captain_session_if_matching(
             &ctx.agent_id,
-            Some(started_session.session_id.clone()),
+            &captain_handle,
+            started_session.session_id.clone(),
             started_session.external_session_id.clone(),
-            turn_still_active,
-        );
+        ) else {
+            return Ok(true);
+        };
 
         if let Some(cp) = self.cp() {
             let cap_pid = captain_handle.pid().map(i64::from);
@@ -3924,6 +4023,7 @@ impl OrchestratorHooks for LiveOrchestratorHooks {
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn(async move {
                 wakeups.drain_resumed_project(&proj).await;
+                wakeups.replay_work(Some(&proj)).await;
             });
         }
         Ok(())
@@ -4081,6 +4181,7 @@ async fn mark_captain_idle_if_active_inner(
         if !is_quiesced() {
             return;
         }
+        cp_handle.event_bus().direct_changed(&[]);
         if let Ok(rec) = cp_handle.get_agent(agent_id).await {
             if matches!(rec.lifecycle_status.as_str(), "running" | "starting") && is_quiesced() {
                 let _ = cp_handle
@@ -4881,6 +4982,7 @@ mod tests {
             admin_token: None,
             mcp_bin: PathBuf::from("/bin/true"),
             exec_socket: None,
+            excerpt_only: false,
             channel_env: BTreeMap::new(),
         };
         Arc::new(HostHandle::new(
@@ -4914,6 +5016,51 @@ mod tests {
             paused: false,
             wakeup_queue: VecDeque::new(),
         }
+    }
+
+    #[test]
+    fn initial_session_commit_cannot_reactivate_an_already_completed_turn() {
+        let base = std::env::temp_dir().join("mpa-host-unit-unused");
+        let logs = Arc::new(AgentLogStore::new(ManagedPaths::resolve(
+            &base.join("state"),
+            Some(&base.join("data")),
+        )));
+        let registry = HostRegistry::new(Arc::new(DefaultHostFactory::new()), logs.clone());
+        let handle = make_test_handle(&logs, 101, true);
+        registry.insert_slot(
+            "1",
+            handle.clone(),
+            make_test_handle(&logs, 201, true),
+            make_test_slot_state(),
+        );
+
+        // An immediate Completed arrives between the initial state sample
+        // and recording the returned session identifiers.
+        let sampled = registry.slot_state("1").unwrap().captain_turn_active;
+        assert!(sampled);
+        assert!(registry.pop_next_captain_wakeup_or_idle("1").is_none());
+        handle.record_external_session("cap-1-init", Some("thread".into()));
+        assert_eq!(
+            registry.commit_captain_session_if_matching(
+                "1",
+                &handle,
+                "cap-1-init".into(),
+                Some("thread".into())
+            ),
+            Some(false)
+        );
+        assert_eq!(
+            registry.commit_captain_session_if_matching(
+                "1",
+                &make_test_handle(&logs, 102, true),
+                "other".into(),
+                Some("other".into())
+            ),
+            None
+        );
+        let state = registry.slot_state("1").unwrap();
+        assert!(!state.captain_turn_active);
+        assert_eq!(state.captain_external_session_id.as_deref(), Some("thread"));
     }
 
     #[test]

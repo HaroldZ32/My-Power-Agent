@@ -144,7 +144,17 @@ impl Project<'_> {
                 next = "resolve_blockers";
             }
         }
+        if self.board.needs_transfer(o) && o.state != "SUBMITTED" {
+            if self.board.seats.len() > 1 {
+                actor = "leader";
+                next = o.transfer_action();
+            } else {
+                actor = "user";
+                next = "add_member";
+            }
+        }
         let decision = phase == "user_review"
+            || next == "add_member"
             || (o.approval && phase == "queued")
             || (phase == "waiting" && actor == "user" && next == "answer");
         let attention = matches!(phase, "failed" | "waiting" | "unverified")

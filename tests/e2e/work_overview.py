@@ -83,8 +83,11 @@ def exercise(lab):
             tty.type("?")
             tty.wait("History")
             tty.keys("Escape")
+            lab.until(lambda: dict(frame=tty.run("capture-pane", "-p")),
+                      lambda r: "History" not in r["frame"] and "Enter Send" in r["frame"], timeout=5)
             tty.paste("保留我的草稿\nReview?")
-            tty.wait("Review?")
+            frame = tty.wait("Review?", also=["保留我的草稿"])
+            assert "[200~" not in frame
             tty.keys("Tab")
             tty.wait("Projects  1/2")
             tty.keys("b")
@@ -119,7 +122,10 @@ def exercise(lab):
             tty.type("a")
             tty.wait("/ a")
             tty.keys("Escape")
-            tty.wait("Review?")
+            # The draft is also visible behind the picker. Wait until Esc
+            # has actually closed it before sending another control key.
+            lab.until(lambda: dict(frame=tty.run("capture-pane", "-p")),
+                      lambda r: "Choose action" not in r["frame"] and "Review?" in r["frame"], timeout=5)
             tty.keys("C-k")
             tty.type("team")
             tty.keys("Enter")

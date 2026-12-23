@@ -617,6 +617,7 @@ pub enum Wake {
     Mail,
     Exchange,
     Complete,
+    Direct,
 }
 
 pub type Outcome = (Value, Option<(Wake, Vec<String>)>);
@@ -956,6 +957,15 @@ impl Store {
         work::roles::initialize_roles(&mut db)?;
         work::initialize_meetings(&mut db)?;
         people::initialize(&mut db)?;
+        // The roster file, unlike the managed catalogue, is supplied anew on
+        // each launch. Do not persist removed contacts or invent agent rows.
+        db.execute_batch(
+            "CREATE TEMP TABLE roster_contacts(
+                agent TEXT PRIMARY KEY,identity TEXT NOT NULL,display_name TEXT NOT NULL);
+             CREATE TEMP VIEW contact_directory AS
+                SELECT agent,identity,display_name FROM main.person_profiles
+                UNION ALL SELECT agent,identity,display_name FROM roster_contacts;",
+        )?;
         work::initialize_drafts(&mut db)?;
         work::initialize_staffing(&mut db)?;
         work::shortages::initialize(&mut db)?;
@@ -964,11 +974,49 @@ impl Store {
         work::initialize_proposals(&mut db)?;
         work::roles::initialize_effort(&mut db)?;
         work::groups::initialize_groups(&mut db)?;
+        db.execute(
+            "UPDATE mpa_format SET min_writer=?1 WHERE slot=1 AND min_writer<?1",
+            [database::REVIEW_WRITER],
+        )?;
+        plan::delivery::initialize(&mut db)?;
+        work::direct::initialize(&mut db)?;
+        work::direct::dialogue::initialize(&mut db)?;
+        work::interaction::initialize(&mut db)?;
+        work::continuation::initialize(&mut db)?;
+        work::initialize_briefing(&mut db)?;
+        work::initialize_presence(&mut db)?;
+        work::initialize_manager_reviews(&mut db)?;
         Ok(Self {
             db,
             capacity,
             roster,
         })
+    }
+
+    pub fn bind_static_contacts(&mut self, roster: &BTreeMap<String, [u8; 32]>) -> Result<()> {
+        let managed = self.load_agent_auth()?;
+        let tx = self.db.transaction()?;
+        let service = work::secretary_id(&tx)?;
+        for (id, digest) in roster {
+            if let Some(existing) = managed.get(id) {
+                if existing != digest {
+                    return conflict("roster_identity_collision");
+                }
+                continue;
+            }
+            // Scope this public identifier to one installation, ID and
+            // credential binding. Never expose the login token or its digest.
+            let alias = sha256_hex(&format!(
+                "mpa/contact/v1/{service}/{id}/{}",
+                hex::encode(digest)
+            ));
+            tx.execute(
+                "INSERT INTO roster_contacts VALUES(?,?,?)",
+                params![id, format!("roster-{alias}"), format!("Agent #{id}")],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     pub fn load_agent_auth(&self) -> rusqlite::Result<BTreeMap<String, [u8; 32]>> {
@@ -999,7 +1047,21 @@ impl Store {
     }
 
     pub fn execute_with_events(&mut self, agent: &str, req: &Value) -> Result<EventOutcome> {
+        let mut out = self.channel_action(agent, req)?;
+        if matches!(
+            req["op"].as_str(),
+            Some(
+                "whoami" | "project_plan" | "project_info" | "project_peers" | "receive" | "inbox"
+            )
+        ) {
+            work::direct::remind(&self.db, agent, &mut out.0)?;
+        }
+        Ok(out)
+    }
+
+    fn channel_action(&mut self, agent: &str, req: &Value) -> Result<EventOutcome> {
         match req["op"].as_str() {
+            Some("whoami") => Ok((json!({"agent_id":agent}), None, Vec::new())),
             Some("send")
                 if req["payload"]["kind"] == "project_assignment"
                     && matches!(
@@ -1008,6 +1070,15 @@ impl Store {
                     ) =>
             {
                 invalid("use_project_assign")
+            }
+            Some("contacts") => Ok((
+                work::address::directory(&self.db, agent, &req["request"])?,
+                None,
+                Vec::new(),
+            )),
+            Some("direct") => {
+                let result = self.direct_messages(agent, &req["request"])?;
+                Ok((result.value, result.wake, result.events))
             }
             Some("send") => self.send(agent, req),
             Some("receive") => Ok((self.receive(agent, req)?, None, Vec::new())),
@@ -1230,6 +1301,11 @@ impl Store {
             params![agent, key, destination, content, reply, thread, ts, project_name],
         )?;
         let id = tx.last_insert_rowid();
+        if req["payload"]["kind"] == "project_assignment" {
+            if let Some(project) = &project_name {
+                plan::delivery::bind(&tx, project, id, &req["payload"])?;
+            }
+        }
         if destination == "0" && project_name.is_some() {
             people::sign_work_report(&tx, id)?;
         }
@@ -2313,7 +2389,8 @@ impl Store {
         }
 
         let exists: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM agents WHERE id = ?1)",
+            "SELECT EXISTS(SELECT 1 FROM agents WHERE id = ?1)
+             OR EXISTS(SELECT 1 FROM roster_contacts WHERE agent = ?1)",
             [id],
             |r| r.get(0),
         )?;
@@ -2701,7 +2778,7 @@ impl Store {
                     params![project_name, agent_id],
                 )?;
                 tx.execute(
-                    "UPDATE projects SET leader_id = ?1, updated_ms = ?2 WHERE name = ?3",
+                    "UPDATE projects SET leader_id = ?1, updated_ms = MAX(updated_ms + 1, ?2) WHERE name = ?3",
                     params![agent_id, now, project_name],
                 )?;
                 let updated = Self::query_project(&tx, &project_name)?

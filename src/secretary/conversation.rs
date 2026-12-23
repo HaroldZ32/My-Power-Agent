@@ -5,6 +5,13 @@ use super::*;
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 enum DeviceRequest {
+    #[serde(rename = "briefing.get")]
+    BriefingGet {
+        project: String,
+        briefing_id: Option<String>,
+        offset: Option<u64>,
+        limit: Option<u64>,
+    },
     Capabilities {
         project: Option<String>,
     },
@@ -102,7 +109,7 @@ enum DeviceRequest {
 fn normalize(mut input: Value) -> Result<Value, ControlError> {
     let error = || invalid("invalid_conversation_request");
     let action = input["action"].as_str().ok_or_else(error)?.to_owned();
-    if action.starts_with("meeting.") {
+    if action.starts_with("meeting.") || action == "briefing.get" {
         let typed: DeviceRequest = serde_json::from_value(input).map_err(|_| error())?;
         let mut out = json!(typed);
         out.as_object_mut().unwrap().retain(|_, v| !v.is_null());
@@ -135,9 +142,14 @@ fn normalize(mut input: Value) -> Result<Value, ControlError> {
         }
         input["action"] = json!("chat");
     }
+    // Parse the same key as a receipt. Only the local conversation API
+    // accepts this explicit recovery operation.
+    if action == "recover_dialogue" {
+        input["action"] = json!("receipt");
+    }
     let scoped = matches!(
         action.as_str(),
-        "receipt" | "interrupt" | "confirm" | "cancel" | "revise" | "finish"
+        "receipt" | "recover_dialogue" | "interrupt" | "confirm" | "cancel" | "revise" | "finish"
     );
     let project = if scoped {
         input.as_object_mut().unwrap().remove("project")
@@ -146,6 +158,9 @@ fn normalize(mut input: Value) -> Result<Value, ControlError> {
     };
     let req: Request = serde_json::from_value(input).map_err(|_| error())?;
     let mut out = json!(req);
+    if action == "recover_dialogue" {
+        out["action"] = json!(action);
+    }
     if let Some(p) = project.filter(|p| !p.is_null()) {
         if !p.is_string() {
             return Err(error());
@@ -176,6 +191,8 @@ impl ControlPlaneHandle {
         if input.to_string().len() > 65536 {
             return Err(invalid("request_too_large"));
         }
+        let project_read = input.as_object_mut().and_then(|v| v.remove("project_read"));
+        let team_read = input.as_object_mut().and_then(|v| v.remove("team_read"));
         let policy = input
             .as_object_mut()
             .and_then(|v| v.remove("expected_policy_version"));
@@ -188,6 +205,25 @@ impl ControlPlaneHandle {
             None
         };
         let mut req = normalize(input)?;
+        if let Some(permit) = team_read {
+            if permit != true
+                || device.is_some()
+                || req["action"] != "chat"
+                || req["use_host"] != true
+                || !req["project"].is_string()
+                || expected.is_none()
+                || policy.is_none()
+            {
+                return Err(invalid("invalid_team_permission"));
+            }
+            req["_team_read"] = json!(true);
+        }
+        if let Some(permit) = project_read {
+            if permit != true || req["_team_read"] != true {
+                return Err(invalid("invalid_project_permission"));
+            }
+            req["_project_read"] = json!(true);
+        }
         if let Some(review) = review {
             if !review.is_string() || req["use_host"] == true || req["reply_to"].is_number() {
                 return Err(invalid("invalid_action_review"));

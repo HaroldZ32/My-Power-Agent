@@ -8,11 +8,13 @@ import { pathToFileURL } from "node:url";
 
 import {
   CAPTAIN_BLOCKED_TOOLS,
+  READ_ONLY_MEMBER_BLOCKED_TOOLS,
   SUBAGENT_READER_BLOCKED_TOOLS,
   SUBAGENT_READONLY_TOOLS,
   SUBAGENT_STRIPPED_ENV_VARS,
   SUBAGENT_WORKER_BLOCKED_TOOLS,
   SUBAGENT_WORKER_TOOLS,
+  captainToolPolicy,
   createMpaExtensionFactory,
   normalizeSubagentRole,
   verifySessionNonce,
@@ -549,22 +551,29 @@ async function createAndBindSession({
   });
   await loader.reload();
 
-  const nativeMember = effectiveRole === "captain" && initState.channelEnv.MPA_PROJECT_ROLE === "member";
-  const toolOptions = nativeMember ? {} :
-    effectiveRole === "captain"
-      ? {
-          noTools: "builtin",
-          excludeTools: CAPTAIN_BLOCKED_TOOLS,
-        }
-      : effectiveSubRole === "worker"
-        ? {
-            tools: SUBAGENT_WORKER_TOOLS,
-            excludeTools: SUBAGENT_WORKER_BLOCKED_TOOLS,
-          }
-        : {
-            tools: SUBAGENT_READONLY_TOOLS,
-            excludeTools: SUBAGENT_READER_BLOCKED_TOOLS,
-          };
+  let toolOptions;
+  if (process.env.MPA_EXCERPT_ONLY === "1") {
+    toolOptions = { noTools: "builtin" };
+  } else if (effectiveRole === "captain") {
+    const policy = captainToolPolicy(initState.channelEnv);
+    if (policy === "read-only-member") {
+      toolOptions = { excludeTools: READ_ONLY_MEMBER_BLOCKED_TOOLS };
+    } else if (policy === "member") {
+      toolOptions = {};
+    } else {
+      toolOptions = { noTools: "builtin", excludeTools: CAPTAIN_BLOCKED_TOOLS };
+    }
+  } else if (effectiveSubRole === "worker") {
+    toolOptions = {
+      tools: SUBAGENT_WORKER_TOOLS,
+      excludeTools: SUBAGENT_WORKER_BLOCKED_TOOLS,
+    };
+  } else {
+    toolOptions = {
+      tools: SUBAGENT_READONLY_TOOLS,
+      excludeTools: SUBAGENT_READER_BLOCKED_TOOLS,
+    };
+  }
 
   const { session } = await sdk.createAgentSession({
     cwd,

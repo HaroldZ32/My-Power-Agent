@@ -505,6 +505,12 @@ impl App {
                         }
                     }
                     if book.manage {
+                        if matches!(text(&m["phase"]), "PREPARING" | "EXCHANGE")
+                            && m["stopped"].is_null()
+                            && items(&m["failures"]).is_empty()
+                        {
+                            ops.push(RestoreRuntime);
+                        }
                         ops.extend([Amend, Cancel]);
                     }
                 }

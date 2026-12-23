@@ -130,6 +130,82 @@ fn conclusion(job: &Value) -> Value {
 }
 
 #[test]
+fn meeting_prerequisite_obeys_explicit_choice_and_only_clear_opening_instructions() {
+    let (_f, mut s, _) = setup(2);
+    for (outcome, choice, expected) in [
+        ("不用先开会，直接做", None, false),
+        ("记录里写了先开会", None, false),
+        ("Do not meet first", None, false),
+        ("Meet firstly", None, false),
+        ("先开会吗？", None, false),
+        ("先开会，再做", Some(false), false),
+        ("先开会，再做", None, true),
+        ("test", Some(true), true),
+    ] {
+        let mut r = goal();
+        r["outcome"] = json!(outcome);
+        r["scope"] = json!("先开会");
+        r["acceptance"] = json!("documentation includes meet first");
+        if let Some(choice) = choice {
+            r["meeting_first"] = json!(choice);
+        }
+        write(&mut s, "a", r);
+        let b = board(&mut s);
+        let row = b["orders"].as_array().unwrap().last().unwrap();
+        assert_eq!(row["meeting_first"] == true, expected, "{outcome}");
+    }
+}
+
+#[test]
+fn meeting_prerequisite_can_be_removed_but_an_open_discussion_still_blocks_work() {
+    let (_f, mut s, spec) = setup(2);
+    let mut req = json!({"action":"revise","id":spec["goal"],"outcome":"work","acceptance":"works",
+        "meeting_first":true});
+    write(&mut s, "a", req.clone());
+    assert_eq!(board(&mut s)["orders"][0]["meeting_first"], true);
+    req["meeting_first"] = json!(false);
+    write(&mut s, "a", req.clone());
+    assert_ne!(board(&mut s)["orders"][0]["meeting_first"], true);
+    let m = open(&mut s, &spec);
+    write(&mut s, "a", req);
+    let b = board(&mut s);
+    assert_eq!(b["orders"][0]["state"], "LOCKED");
+    assert!(b["orders"][0]["meeting_waits"]
+        .as_array()
+        .unwrap()
+        .contains(&m["meeting_id"]));
+}
+
+#[test]
+fn meeting_prerequisite_is_rejected_before_resident_creation_and_legacy_holds_can_be_released() {
+    let f = Fixture::new();
+    let mut s = f.open();
+    let mut req = goal();
+    req["meeting_first"] = json!(true);
+    req["version"] = json!(0);
+    req["request_id"] = json!("unsupported");
+    let err = s
+        .execute_control(ControlCommand::Work(W::User {
+            project: "demo".into(),
+            request: req,
+        }))
+        .unwrap_err();
+    assert_eq!(err.code(), "meeting_requires_on_demand");
+    assert_eq!(user(&mut s, "demo", json!({"action":"list"}))["version"], 0);
+    let mut r = goal();
+    r["outcome"] = json!("不用先开会");
+    let g = write(&mut s, "demo", r.clone());
+    f.db().execute("UPDATE work_boards SET body=json_set(body,'$.orders[0].meeting_first',json('true')) WHERE project='demo'", []).unwrap();
+    r["action"] = json!("revise");
+    r["id"] = g["id"].clone();
+    r["meeting_first"] = json!(false);
+    write(&mut s, "demo", r);
+    let b = user(&mut s, "demo", json!({"action":"list"}));
+    assert_ne!(b["orders"][0]["meeting_first"], true);
+    assert_eq!(b["orders"][0]["state"], "READY");
+}
+
+#[test]
 fn leader_meets_first_one_slot_three_people_gated_exchange_and_versioned_minutes() {
     let (f, mut s, spec) = setup(3);
     let mut r = goal();
@@ -654,6 +730,77 @@ fn appoint(s: &mut Store, technical: bool) {
         "expires_ms":4102444800000i64,"meeting_technical":technical}),
         ),
     );
+}
+
+#[test]
+fn meeting_runtime_requires_a_configured_manager_before_locks_and_can_resume_the_same_roster() {
+    let (f, mut s, spec) = setup(2);
+    spawn(&mut s, "5");
+    internal(
+        &mut s,
+        direct(
+            json!({"action":"appoint","agent":"5","projects":["a"],"level":1,
+        "epoch":0,"expires_ms":4102444800000i64}),
+        ),
+    );
+    let p = user(&mut s, "a", spec.clone());
+    let attempted = prepare(&mut s, &spec);
+    rejected(&mut s, attempted);
+    assert_eq!(p["can_open"], false);
+    assert_eq!(p["missing_runtime"][0]["role"], "manager");
+    assert_eq!(p["missing_runtime"][0]["agent"], "5");
+    assert_eq!(
+        p["missing_runtime"][0]["unavailable"],
+        "service_host_not_configured"
+    );
+    assert_eq!(board(&mut s)["orders"][0]["state"], "READY");
+    let job = internal(&mut s, W::Next);
+    let mut spec2 = spec.clone();
+    spec2.as_object_mut().unwrap().remove("expected_instance");
+    spec2["action"] = json!("meeting.open");
+    let bad = complete(&mut s, &job, spec2);
+    assert_eq!(bad["error"], "meeting_participant_unavailable");
+    write(&mut s, "a", json!({"action":"retry","id":spec["goal"]}));
+    service(&mut s, "manager");
+    let m = open(&mut s, &spec);
+    f.db()
+        .execute(
+            "UPDATE secretary_service SET policy=json_remove(policy,'$.manager'),version=version+1",
+            [],
+        )
+        .unwrap();
+    let blocked = get(&mut s, &m);
+    assert_eq!(blocked["unavailable"]["5"], "service_host_not_configured");
+    assert_eq!(
+        blocked["recovery"]["actions"],
+        json!(["meeting.resume", "meeting.cancel"])
+    );
+    rejected(
+        &mut s,
+        command(&blocked, json!({"action":"meeting.resume"})),
+    );
+    drop(s);
+    let mut s = f.open();
+    service(&mut s, "manager");
+    let req = command(&blocked, json!({"action":"meeting.resume"}));
+    assert_eq!(
+        s.execute_control(ControlCommand::Work(W::CheckedRuntime {
+            project: "a".into(),
+            request: req.clone(),
+            installed: vec![],
+        }))
+        .unwrap_err()
+        .code(),
+        "meeting_participant_unavailable"
+    );
+    let resumed = user(&mut s, "a", req.clone());
+    assert_eq!(resumed, user(&mut s, "a", req));
+    assert_eq!(resumed["meeting_id"], m["meeting_id"]);
+    let active = get(&mut s, &resumed);
+    assert_eq!(active["participants"], blocked["participants"]);
+    assert_eq!(active["unavailable"], json!({}));
+    let job = step(&mut s, "ready");
+    assert_eq!(job["meeting"]["meeting_id"], m["meeting_id"]);
 }
 
 #[test]

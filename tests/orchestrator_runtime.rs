@@ -1582,11 +1582,27 @@ async fn watchdog_respects_project_paused_and_abort_cleans_all() {
     // Resume project -> heartbeat refreshed, agent returns to running
     let resumed = h.cp.set_project_status("proj-pa", "active").await.unwrap();
     assert_eq!(resumed.status, "active");
-    tokio::time::sleep(Duration::from_millis(40)).await;
-    assert_eq!(
-        h.cp.get_agent("1").await.unwrap().lifecycle_status,
-        "running"
-    );
+    // The project commit clears paused to idle. A separate watchdog task
+    // then publishes the active host state under the runtime DB lock.
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let status = h.cp.get_agent("1").await.unwrap().lifecycle_status;
+            if status == "running" {
+                assert!(
+                    h.hooks
+                        .registry()
+                        .slot_state("1")
+                        .unwrap()
+                        .captain_turn_active
+                );
+                break;
+            }
+            assert_eq!(status, "idle");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the active captain must resume after the project commit");
 
     // Spawn subagent + start exec_job, then abort project
     let sub =
@@ -1622,6 +1638,130 @@ async fn watchdog_respects_project_paused_and_abort_cleans_all() {
             .await
             .unwrap_err();
     assert_eq!(nonce_err.code(), "invalid_session_nonce");
+}
+
+#[tokio::test]
+async fn resident_work_replays_only_outstanding_actions_for_the_current_identity() {
+    use agent_channel::store::WorkCommand;
+
+    let h = RuntimeTestHarness::start("replay", WatchdogConfig::default(), false).await;
+    let ctrl = MockHostController::new();
+    ctrl.behavior.lock().unwrap().auto_complete_prompts = true;
+    ctrl.behavior.lock().unwrap().auto_complete_initial = true;
+    h.hooks
+        .register_host_override(HarnessKind::Pi, ctrl.builder(HarnessKind::Pi));
+    init_git_repo(&h.ws.repo_dir());
+    h.cp.create_project("replay", &h.ws.repo_dir(), false)
+        .await
+        .unwrap();
+    let last_prompt = || {
+        ctrl.started_sessions
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|s| s.role == HostRole::Captain)
+            .unwrap()
+            .initial_prompt
+            .clone()
+    };
+    for id in ["1", "2", "3"] {
+        h.cp.spawn_agent(id, &format!("Agent{id}")).await.unwrap();
+        h.cp.hire_agent(HireAgentRequest {
+            agent_id: id.into(),
+            project_name: "replay".into(),
+            harness: HarnessKind::Pi,
+            is_leader: id == "1",
+            role: if id == "1" { "leader" } else { "peer" }.into(),
+            model: None,
+            sub_model: None,
+        })
+        .await
+        .unwrap();
+        assert!(!last_prompt().contains("project_plan"));
+        h.hooks.on_agent_fired(id, "replay").await.unwrap();
+    }
+    let user = |request| WorkCommand::User {
+        project: "replay".into(),
+        request,
+    };
+    let goal =
+        h.cp.work(user(json!({"action":"create","version":0,"request_id":"g",
+        "outcome":"do not echo goal","scope":"lib","acceptance":"test"})))
+            .await
+            .unwrap();
+    h.cp.restart_agent("1").await.unwrap();
+    assert!(last_prompt().contains("project_plan"), "{}", last_prompt());
+    assert!(!last_prompt().contains("do not echo"));
+    // Lose a broadcast while a slot is live. Neither the missing event
+    // nor the last event carries a usable work hint.
+    let (tx, rx) = broadcast::channel(1);
+    for seq in [1, 2] {
+        tx.send(ProjectEvent {
+            seq,
+            timestamp_ms: 0,
+            project_name: "replay".into(),
+            kind: "unrelated".into(),
+            agent_id: None,
+            payload: json!({}),
+        })
+        .unwrap();
+    }
+    drop(tx);
+    let (_stop, shutdown) = watch::channel(false);
+    h.hooks.wakeups().clone().run_loop(rx, shutdown).await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if ctrl
+                .sent_prompts
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(_, p)| p.contains("Outstanding work"))
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("lost event did not replay a targeted work hint");
+    let work = |request: Value| json!({"op":"project_plan","action":"work","request":request});
+    let child = h.channel_op("1", work(json!({"action":"create","parent":goal["id"],"owner":"2",
+        "outcome":"do not echo child","scope":"lib","acceptance":"test","version":1,"request_id":"c"}))).await;
+    assert_eq!(child["ok"], true, "{child}");
+    h.cp.restart_agent("3").await.unwrap();
+    assert!(!last_prompt().contains("project_plan"));
+    h.cp.restart_agent("2").await.unwrap();
+    assert!(last_prompt().contains("project_plan"));
+    assert!(!last_prompt().contains("do not echo"));
+    let started = h
+        .channel_op(
+            "2",
+            work(json!({"action":"start","id":child["id"],
+        "version":2,"request_id":"start"})),
+        )
+        .await;
+    assert_eq!(started["ok"], true, "{started}");
+    h.cp.restart_agent("2").await.unwrap();
+    assert!(last_prompt().contains("project_plan"));
+    let submitted = h
+        .channel_op(
+            "2",
+            work(json!({"action":"submit","id":child["id"],
+        "evidence":"tested","version":3,"request_id":"submit"})),
+        )
+        .await;
+    assert_eq!(submitted["ok"], true, "{submitted}");
+    h.cp.restart_agent("2").await.unwrap();
+    assert!(!last_prompt().contains("project_plan"));
+    h.cp.set_leader("replay", "3").await.unwrap();
+    h.cp.restart_agent("3").await.unwrap();
+    assert!(last_prompt().contains("project_plan"));
+    h.cp.restart_agent("1").await.unwrap();
+    assert!(!last_prompt().contains("project_plan"));
+    let board = h.cp.work(user(json!({"action":"list"}))).await.unwrap();
+    assert_eq!(board["orders"][0]["owner"], "3", "{board}");
 }
 
 #[tokio::test]
@@ -2013,6 +2153,7 @@ async fn headless_fallback_and_m4_1_stub_host_contracts() {
         admin_token: None,
         mcp_bin: PathBuf::from("agent-channel"),
         exec_socket: Some(ws.state_dir().join("exec.sock")),
+        excerpt_only: false,
         channel_env: BTreeMap::new(),
     };
     assert!(matches!(

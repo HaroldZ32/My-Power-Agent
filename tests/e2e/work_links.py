@@ -205,9 +205,11 @@ def runtime_receipts(lab):
             tty.paste("#6612")
             tty.wait("/ #6612")
             tty.keys("Enter")
-            tty.wait("#6612 · a")
+            # The link picker already contains the member's name. Only
+            # the member page has these navigation hints.
+            tty.wait("#6612 · a", also=["Enter Open  Esc Back"])
             tty.keys("Escape")
-            tty.wait(heading)
+            tty.wait(heading, also=["Enter Send"])
 
         with Terminal(lab).open("en", 110, 32) as tty:
             visit_member("Ctrl+Y Review")

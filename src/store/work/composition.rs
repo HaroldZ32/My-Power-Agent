@@ -89,10 +89,12 @@ pub(super) fn member(db: &Connection, uid: &str, o: &Order) -> Result<Value> {
         }
         base.clone()
     };
-    Ok(
-        json!({"order_id":o.id,"owner":o.owner,"version":o.version,"run":o.delivery_run,
-        "base":base,"snapshot_id":id,"commit":o.commit}),
-    )
+    let mut proof = json!({"order_id":o.id,"owner":o.owner,"version":o.version,"run":o.delivery_run,
+        "base":base,"snapshot_id":id,"commit":o.commit});
+    if !o.prior_authors.is_empty() {
+        proof["prior_authors"] = json!(o.prior_authors);
+    }
+    Ok(proof)
 }
 
 fn selection(b: &Board, target: &Order, kind: &str, selected: &[String]) -> Result<Vec<usize>> {
@@ -146,7 +148,21 @@ fn selection(b: &Board, target: &Order, kind: &str, selected: &[String]) -> Resu
 }
 
 pub(super) fn reviewed(o: &Order) -> Value {
-    json!({"version":o.version,"run":o.delivery_run,"snapshot_id":o.snapshot_id})
+    json!({"version":o.version,"owner":o.owner,"state":o.state,"run":o.delivery_run,
+        "commit":o.commit,"snapshot_id":o.snapshot_id})
+}
+
+pub(super) fn reviews(b: &Board, root: &Order) -> Value {
+    Value::Object(
+        b.orders
+            .iter()
+            .filter(|child| {
+                child.parent.as_ref() == Some(&root.id)
+                    && matches!(child.state.as_str(), "SUBMITTED" | "ACCEPTED")
+            })
+            .map(|child| (child.id.clone(), reviewed(child)))
+            .collect(),
+    )
 }
 
 // A child may have been reworked and resubmitted while its parent was
@@ -166,19 +182,51 @@ pub(super) fn validate_reviews(
             reviews.insert(b.index(field(a, "id")?)?);
         }
     }
-    if let Some(group) = reply.get("integrate") {
+    // A root submission cites its accepted children even for a report
+    // without a SHA. Other goals and unrelated board edits do not matter.
+    if reply["action"] == "submit" {
+        reviews.extend(b.orders.iter().enumerate().filter_map(|(i, c)| {
+            (c.parent.as_deref() == Some(id) && c.state == "ACCEPTED").then_some(i)
+        }));
+    }
+    if let Some(group) = reply.get("integrate").filter(|_| p.snapshot_id.is_some()) {
         let selected: Vec<String> = serde_json::from_value(group["orders"].clone())
             .map_err(|_| Error::Request("invalid_integration_selection".into()))?;
         reviews.extend(selection(b, &b.orders[b.index(id)?], "goal", &selected)?);
     }
     if !reviews.is_empty() {
-        let row = runs::inspect(db, &knowledge::uid(db, &p.name)?, run)?;
+        // This read and all effects share the completion transaction.
+        // Never reconstruct a missing pre-upgrade claim from today's board.
+        let seen = db
+            .query_row(
+                "SELECT coalesce(e.claim->'reviews','{}') FROM run_environments e
+             JOIN project_instances i ON i.uid=e.claim->>'instance'
+             WHERE e.run=? AND i.project=?",
+                params![run, p.name],
+                |row| stored_json(row.get(0)?),
+            )
+            .optional()?
+            .unwrap_or_default();
         for i in reviews {
             let child = &b.orders[i];
             if child.parent.as_deref() != Some(id) {
                 return invalid("wrong_parent");
             }
-            if row["claim"]["reviews"][&child.id] != reviewed(child) {
+            let mut references = reply["actions"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|a| {
+                    a["id"] == child.id && matches!(a["action"].as_str(), Some("accept" | "rework"))
+                })
+                .filter_map(|a| a.get("review_ref"))
+                .chain(reply.get("review_refs").and_then(|v| v.get(&child.id)))
+                .peekable();
+            if references.peek().is_some() {
+                for reference in references {
+                    inspection::validate(db, p, run, child, reference)?;
+                }
+            } else if seen[&child.id] != reviewed(child) {
                 return conflict("stale_child_review");
             }
         }
@@ -227,7 +275,8 @@ fn enqueue(
     let id = mint_random_hex(16)?;
     let mut plan = json!({"target":target.id,"version":target.version,"owner":target.owner,
         "leader":b.leader,"kind":kind,"baseline":head,"revision":revision,"selected":selected,"members":members,
-        "resolver":options["resolver"],"verifier":options["verifier"],"checks":options["checks"]});
+        "resolver":options["resolver"],"verifier":options["verifier"],"checks":options["checks"],
+        "require_independent":kind=="goal" && (target.require_independent || flag(options,"independent")?)});
     if plan["members"][0]["external"]["resolver"].is_string() {
         plan["resolver"] = plan["members"][0]["external"]["resolver"].clone();
     }
@@ -239,6 +288,12 @@ fn enqueue(
         }
     }
     plan["inherited"] = json!(inherited);
+    if plan["require_independent"] == true {
+        let verifier = field(&plan, "verifier")?;
+        if !inspection::independent(&plan, &inspection::authors(&plan, &Value::Null), verifier) {
+            return conflict("independent_verification_required");
+        }
+    }
     db.execute(
         "INSERT INTO snapshot_compositions VALUES(?,?,?,'queued',0,?,'{}',?)",
         params![id, uid, plan.to_string(), head, now_ms()],
@@ -514,6 +569,7 @@ pub(super) fn complete(
     b: &mut Board,
     actor: &str,
     id: &str,
+    completion: Completion<'_>,
     reply: &Value,
 ) -> Result<()> {
     let i = b.index(id)?;
@@ -528,9 +584,12 @@ pub(super) fn complete(
                 .as_ref()
                 .is_some_and(|g| g["state"] != "ready")
             || req.as_object().is_none_or(|fields| {
-                fields
-                    .keys()
-                    .any(|k| !matches!(k.as_str(), "orders" | "resolver" | "verifier" | "checks"))
+                fields.keys().any(|k| {
+                    !matches!(
+                        k.as_str(),
+                        "orders" | "resolver" | "verifier" | "checks" | "independent"
+                    )
+                })
             })
         {
             return invalid("invalid_integration_request");
@@ -569,21 +628,40 @@ pub(super) fn complete(
         }
         let uid = knowledge::uid(db, &p.name)?;
         check_input(db, &uid, b, o)?;
-        let output = snapshots::record(db, &uid, o.snapshot_id.as_deref().unwrap_or_default())?;
         let input = o.snapshot_base.as_deref().unwrap_or_default();
-        if output.parents != [input] || output.root != snapshots::record(db, &uid, input)?.root {
+        let review = runs::inspect(db, &uid, completion.run())?;
+        if review["claim"]["order_id"] != id
+            || review["claim"]["input"] != input
+            || review["claim"]["base"] != input
+            || review["claim"]["write_paths"] != json!([])
+        {
             return conflict("integration_delivery_mismatch");
+        }
+        match completion {
+            // The service has scanned the read-only input. The Leader's
+            // delivery will only exist after stopping the writer.
+            Completion::Preflight(_) => {
+                if review["phase"] != "prepared" {
+                    return conflict("missing_workspace_preview");
+                }
+            }
+            Completion::Final(run) => {
+                let output =
+                    snapshots::record(db, &uid, o.snapshot_id.as_deref().unwrap_or_default())?;
+                if output.source.run.as_deref() != Some(run)
+                    || output.parents != [input]
+                    || output.root != snapshots::record(db, &uid, input)?.root
+                {
+                    return conflict("integration_delivery_mismatch");
+                }
+            }
         }
         if o.integration
             .as_ref()
             .is_some_and(|g| g["check_id"].is_string())
         {
-            let review_run = output
-                .source
-                .run
-                .as_deref()
-                .ok_or_else(|| Error::Conflict("missing_goal_run".into()))?;
-            let proof = promotion::verify(db, &uid, b, o, &runs::inspect(db, &uid, review_run)?)?;
+            let preflight = matches!(completion, Completion::Preflight(_)).then_some(reply);
+            let proof = promotion::verify(db, &uid, b, o, &review, preflight)?;
             let version = o.version;
             if let Some(g) = &mut b.orders[i].integration {
                 g["verification"] = proof;

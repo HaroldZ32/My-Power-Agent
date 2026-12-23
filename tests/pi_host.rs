@@ -349,6 +349,7 @@ async fn pi_host_capabilities_and_isolated_agent_dir() {
         admin_token: None,
         mcp_bin: PathBuf::from("agent-channel"),
         exec_socket: None,
+        excerpt_only: false,
         channel_env: BTreeMap::new(),
     };
 
@@ -729,6 +730,7 @@ process.stdout.write(JSON.stringify({{ type: "ready", pid: process.pid }}) + "\n
         admin_token: None,
         mcp_bin: PathBuf::from("/usr/local/bin/agent-channel"),
         exec_socket: Some(ws.state_dir().join("exec.sock")),
+        excerpt_only: false,
         channel_env: BTreeMap::new(),
     };
 
@@ -841,6 +843,8 @@ if (args.includes("rpc")) {{
     let mut cap_ev = cap_host.subscribe_events();
     let mut ch_env = BTreeMap::new();
     ch_env.insert("AGENT_CHANNEL_ID".into(), "1".into());
+    ch_env.insert("MPA_VERIFICATION_RUN".into(), "1".into());
+    ch_env.insert("MPA_SNAPSHOT_RUN".into(), "0".into());
     let cap_cfg = HostConfig {
         effort: None,
         sub_effort: None,
@@ -860,6 +864,7 @@ if (args.includes("rpc")) {{
         admin_token: Some("tok-admin-1".into()),
         mcp_bin: PathBuf::from("agent-channel"),
         exec_socket: None,
+        excerpt_only: false,
         channel_env: ch_env,
     };
 
@@ -896,6 +901,10 @@ if (args.includes("rpc")) {{
         }
     }
     assert_eq!(rpc_outputs, vec!["rpc:ping1"]);
+    assert!(
+        cap_host.pid().is_some_and(|pid| pid > 1),
+        "verification needs the RPC process group"
+    );
 
     // Second turn via send_prompt
     cap_host.send_prompt("cap-fb-1", "ping2").await.unwrap();
@@ -910,6 +919,7 @@ if (args.includes("rpc")) {{
     }
     assert_eq!(rpc_outputs, vec!["rpc:ping1", "rpc:ping2"]);
     cap_host.stop_host().await.unwrap();
+    assert_eq!(cap_host.pid(), None);
 
     // 2. Secondary HeadlessFallback: --mode json -p when --mode rpc exits 1
     env_guard.set("MPA_TEST_FAIL_RPC", "1");
@@ -934,6 +944,7 @@ if (args.includes("rpc")) {{
         admin_token: None,
         mcp_bin: PathBuf::from("agent-channel"),
         exec_socket: Some(ws.state_dir().join("exec.sock")),
+        excerpt_only: false,
         channel_env: BTreeMap::new(),
     };
     sub_host.start_host(&sub_cfg).await.unwrap();
@@ -1066,6 +1077,7 @@ process.stdout.write(JSON.stringify({{ type: "ready", pid: process.pid }}) + "\n
         admin_token: None,
         mcp_bin: PathBuf::from("agent-channel"),
         exec_socket: None,
+        excerpt_only: false,
         channel_env: BTreeMap::new(),
     };
 
@@ -1181,6 +1193,30 @@ await mod.createMpaExtensionFactory({{
 assert.equal(member.mcp[0].cfg.env.MPA_PROJECT_ROLE, "member");
 assert.equal(member.excluded.size,0);
 assert.equal(member.handlers.has("tool_call"),false);
+
+// The SDK receives channelEnv directly. The headless CLI reads it from env.
+for (const source of ["channelEnv", "env"]) {{
+  const ro = makeMockPi();
+  await mod.createMpaExtensionFactory({{
+    mode: "captain", preverifiedCaptain: true,
+    [source]: {{MPA_PROJECT_ROLE: "member", MPA_SOURCE_READ_ONLY: "1"}},
+  }})(ro.api);
+  assert.equal(ro.mcp.length, 1);
+  for (const name of ["write", "edit", "bash", "powershell", "codemode",
+                      "mcp__agent_channel_exec__*", "mcp__agent-channel-exec__*"]) {{
+    assert.ok(ro.excluded.has(name), name);
+  }}
+  await ro.emit("before_agent_start", {{}});
+  assert.deepEqual(ro.getActive(), ["read", "mcp__agent_channel__whoami"]);
+  for (const toolName of ["write", "edit", "apply_patch", "bash", "powershell", "codemode",
+                          "mcp__agent_channel_exec__bash_start", "mcp__agent-channel-exec__bash_start"]) {{
+    assert.equal((await ro.emit("tool_call", {{toolName}}))?.block, true, toolName);
+  }}
+  for (const toolName of ["read", "grep", "find", "ls", "mcp__agent_channel__whoami",
+                          "mcp__agent_channel__project_info", "mcp__agent_channel__project_work"]) {{
+    assert.notEqual((await ro.emit("tool_call", {{toolName}}))?.block, true, toolName);
+  }}
+}}
 
 // 2. Captain mode: valid nonce verifies ONCE, blocks native tools, allows agent_channel & mpa_subagent
 await withEnv({{
@@ -1359,6 +1395,7 @@ process.stdout.write(JSON.stringify({ type: "ready", pid: process.pid }) + "\n")
         admin_token: None,
         mcp_bin: PathBuf::from("agent-channel"),
         exec_socket: Some(ws.state_dir().join("exec.sock")),
+        excerpt_only: false,
         channel_env: BTreeMap::new(),
     };
 
@@ -1545,6 +1582,7 @@ export async function createAgentSession() { return { session: { subscribe() { r
         admin_token: None,
         mcp_bin: PathBuf::from(env!("CARGO_BIN_EXE_agent-channel")),
         exec_socket: Some(ws.state_dir().join("exec.sock")),
+        excerpt_only: false,
         channel_env: BTreeMap::new(),
     };
     let start_info = pi_host.start_host(&cfg).await.unwrap();

@@ -25,6 +25,10 @@ pub(in crate::console) fn label(code: &str) -> &str {
         "missing_leader" => tr("Choose a leader", "待选负责人"),
         "model_source_unavailable" => tr("Check model source", "核对模型来源"),
         "claim" => tr("Waiting for a claim", "等待领取"),
+        "needs_reassignment" => tr("Handover needed", "待交接"),
+        "add_member" => tr("Add a member", "增补成员"),
+        "reassign" => tr("Reassign task", "改派工单"),
+        "reissue_verification" => tr("Issue a new verification task", "重新发起复验"),
         "resolve_blockers" => tr("Check blockers", "核对阻塞项"),
         "leader_decides" => tr("Leader checks evidence", "负责人核对证据"),
         "review_evidence" => tr(
@@ -141,13 +145,11 @@ pub(super) fn detail(v: &Value) -> String {
             lines.push(format!("{name}  {value}"))
         }
     }
-    if let Some(paths) = c["write_paths"].as_array() {
-        let paths = paths.iter().map(text).collect::<Vec<_>>().join(", ");
-        lines.push(if paths.is_empty() {
-            tr("Read-only", "只读").into()
-        } else {
-            format!("{}  {paths}", tr("Write paths", "可写路径"))
-        });
+    if c["action"] == "create" {
+        lines.push(scope::description(&c["write_paths"], text(&c["outcome"])));
+        if c["mode"] != "resident" {
+            lines.push(scope::hint().into());
+        }
     }
     for member in items(&c["members"]) {
         let role = if member["leader"] == true {
@@ -215,7 +217,11 @@ impl App {
         &mut self,
         client: &AdminClient,
         value: String,
+        terminal: &mut ConsoleTerminal,
     ) -> Result<()> {
+        if self.pending_dialogue(&value).is_some() {
+            return self.dialogue_turn(client, value, terminal).await;
+        }
         let literal = value.trim_end_matches(['？', '?', '。']).trim();
         if let Some(name) = literal
             .strip_prefix("切到")
@@ -307,6 +313,14 @@ impl App {
                 self.dialog = Some(Dialog::Notice(note));
             }
             "clarify" if view["reason"] == "not_understood" => {
+                if self.dialogue_permitted()
+                    && agent_channel::secretary::proposal::interpret::eligible(
+                        &value,
+                        self.proposal_active(),
+                    )
+                {
+                    return self.dialogue_turn(client, value, terminal).await;
+                }
                 self.room.retry = None;
                 return self.offer_interpretation(client, &value).await;
             }

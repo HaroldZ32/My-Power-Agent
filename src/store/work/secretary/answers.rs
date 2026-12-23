@@ -153,7 +153,16 @@ impl Query {
         if q.action != "work.answer"
             || !matches!(
                 q.topic.as_str(),
-                "progress" | "attention" | "decisions" | "groups"
+                "progress"
+                    | "attention"
+                    | "decisions"
+                    | "groups"
+                    | "team_count"
+                    | "team_names"
+                    | "team_leader"
+                    | "team_load"
+                    | "team_members"
+                    | "team_unchanged"
             )
             || q.project.is_some() != q.instance.is_some()
             || q.agent_id.is_some() != q.identity.is_some()
@@ -171,7 +180,8 @@ impl Query {
             .into_iter()
             .flatten()
             .count();
-        if refs > 1
+        if q.topic.starts_with("team_") && (refs != 0 || q.project.is_none())
+            || refs > 1
             || q.project.is_none() && (refs != 0 || q.topic == "groups")
             || q.topic == "groups" && refs != 0
         {
@@ -330,10 +340,136 @@ impl Query {
 
 pub(super) fn read(db: &Connection, req: &Value) -> Result<Value> {
     let q = Query::parse(req)?;
+    if q.topic.starts_with("team_") {
+        return team(db, req, &q.topic);
+    }
     let mut answer = Answer::default();
     q.resolve(db, &mut answer)?;
     Ok(
         json!({"status":"answer","reason":"work","topic":q.topic,"project":q.project,"instance":q.instance,
         "observed_ms":now_ms(),"lines":answer.lines,"links":answer.links}),
     )
+}
+
+// Resolve every page on the caller's single read transaction. Person records,
+// current order titles and credentials never enter the model projection.
+pub(super) fn team(db: &Connection, scope: &Value, topic: &str) -> Result<Value> {
+    let mut page_req =
+        json!({"view":"team","project":scope["project"],"instance":scope["instance"],"limit":64});
+    let mut people = Vec::new();
+    let mut leaders = 0;
+    let mut version = None;
+    loop {
+        let page = overview::read(db, &page_req)?;
+        if version.as_ref().is_some_and(|v| v != &page["version"]) {
+            return conflict("team_changed");
+        }
+        version = Some(page["version"].clone());
+        for row in rows(&page["items"]) {
+            if !row["display_name"].is_string() || !row["role"].is_string() {
+                return conflict("work_identity_changed");
+            }
+            if topic == "team_leader" && row["role"] != "leader" {
+                continue;
+            }
+            if row["role"] == "leader" {
+                if topic == "team_members" {
+                    continue;
+                }
+                leaders += 1;
+            }
+            let mut person = json!({"agent_id":row["agent_id"],"display_name":brief(&row["display_name"]),"role":row["role"]});
+            if topic == "team_load" {
+                person["work"] = row["work"].clone();
+            }
+            people.push(person);
+        }
+        let Some(cursor) = page.get("cursor") else {
+            break;
+        };
+        page_req["cursor"] = cursor.clone();
+    }
+    let mut result = json!({"status":"answer","reason":"work","topic":topic,"project":scope["project"],"instance":scope["instance"],
+        "observed_ms":now_ms(),"version":version,"total":people.len(),"leaders":leaders,"links":[link(scope,"team")]});
+    if matches!(topic, "team_names" | "team_load" | "team_leader") {
+        result["people"] = Value::Array(people);
+    }
+    Ok(result)
+}
+
+// Only the internal service bearer can arrive here. The client supplies a
+// view, never the identity, policy version, or project controlling the read.
+pub(super) fn tool_team(tx: &Transaction<'_>, req: &Value) -> Result<Value> {
+    let (input, plan) = lookup(tx, field(req, "request_id")?)?
+        .ok_or_else(|| Error::Request("service_operation_denied".into()))?;
+    if plan["status"] != "generating"
+        || input["action"] != "chat"
+        || input["_team_read"] != true
+        || input["use_host"] != true
+        || !input["_device"].is_null()
+        || plan["authority_version"] != Service::load(tx)?.version
+        || plan["operation_id"] != req["operation_id"]
+        || plan["agent_id"] != req["agent"]
+    {
+        return invalid("service_operation_denied");
+    }
+    if let Some(id) = plan["matter_id"].as_str() {
+        if continuity::recorded(tx, id)?["revision"] != plan["revision"] {
+            return conflict("secretary_turn_expired");
+        }
+    }
+    let topic = match field(req, "view")? {
+        topic @ ("progress" | "attention" | "decisions") => {
+            if input["_project_read"] != true || !req["cursor"].is_null() {
+                return invalid("service_operation_denied");
+            }
+            let view = read(
+                tx,
+                &json!({"action":"work.answer","topic":topic,"project":plan["project"],"instance":plan["instance"]}),
+            )?;
+            let version = Board::load(
+                tx,
+                &Store::query_project(tx, field(&plan, "project")?)?
+                    .ok_or_else(|| Error::Conflict("secretary_project_changed".into()))?,
+            )?
+            .version;
+            return Ok(
+                json!({"topic":topic,"version":version,"observed_ms":view["observed_ms"],"lines":view["lines"]}),
+            );
+        }
+        "count" => "team_count",
+        "members" => "team_members",
+        "roster" => "team_names",
+        "load" => "team_load",
+        _ => return invalid("invalid_team_view"),
+    };
+    let mut result = team(tx, &plan, topic)?;
+    for key in ["project", "instance", "links", "reason", "status"] {
+        result.as_object_mut().unwrap().remove(key);
+    }
+    let offset = match req.get("cursor").filter(|c| !c.is_null()) {
+        Some(c) => {
+            if c["revision"]
+                != sha256_hex(&json!([result["version"], topic, result["people"]]).to_string())
+            {
+                return conflict("team_changed");
+            }
+            integer(
+                c.get("offset"),
+                1,
+                result["total"].as_i64().unwrap_or(0),
+                "invalid_cursor",
+            )? as usize
+        }
+        None => 0,
+    };
+    if let Some(people) = result["people"].as_array() {
+        let end = (offset + 32).min(people.len());
+        let part = json!(&people[offset..end]);
+        if end < people.len() {
+            result["cursor"] = json!({"offset":end,"revision":sha256_hex(&json!([result["version"],topic,result["people"]]).to_string())});
+        }
+        result["people"] = part;
+    }
+    Ok(result)
 }

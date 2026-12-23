@@ -39,6 +39,26 @@ fn app() -> App {
 }
 
 #[test]
+fn verifier_reassignment_recommends_a_new_check_in_the_task_view() {
+    let mut app = app();
+    for (next, expected) in [
+        (
+            "reissue_verification",
+            tr("Issue a new verification task", "重新发起复验"),
+        ),
+        ("reassign", tr("Reassign task", "改派工单")),
+        ("add_member", tr("Add a member", "增补成员")),
+    ] {
+        app.work.snapshot["items"][0]["next"] = json!(next);
+        app.work.snapshot["items"][0]["blockers"] = json!(["needs_reassignment"]);
+        app.reset();
+        let detail = &app.rows[0].detail;
+        assert!(detail.contains(expected), "{detail}");
+        assert!(detail.contains(tr("Handover needed", "待交接")), "{detail}");
+    }
+}
+
+#[test]
 fn overview_run_details_distinguish_effort_status_from_reported_values() {
     let mut app = app();
     app.work = panel("runs");

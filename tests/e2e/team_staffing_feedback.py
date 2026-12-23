@@ -84,7 +84,7 @@ def check_paging(lab):
     with Terminal(lab).open("en", 32, 12) as tty:
         tty.type("/staff")
         tty.keys("Enter")
-        page = tty.wait("Project team · studio")
+        page = tty.wait("Project team · studio", also=("Ready for a goal", "@8914", "PgUp/PgDn"))
         assert "Lily" not in page
         for key in ("PgUp/PgDn", "Enter Review", "Esc Back"):
             assert key in page, page

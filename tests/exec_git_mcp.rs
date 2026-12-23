@@ -891,8 +891,9 @@ fn mcp_project_human_and_server_discover_contracts() {
         .as_array()
         .unwrap()
         .clone();
-    assert_eq!(tools.len(), 45);
+    assert_eq!(tools.len(), 47);
     let tool_names: BTreeSet<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
+    assert!(tool_names.contains("direct") && tool_names.contains("contacts"));
     assert!(!tool_names.contains("bash_start"));
     assert!(!tool_names.contains("bash_output"));
 
@@ -998,7 +999,7 @@ fn mcp_project_human_and_server_discover_contracts() {
         tool_sc(&mcp1.call("project_assign", blocked.clone()))["error"],
         "task_dependencies_pending"
     );
-    let accept = json!({"action":"accept","revision":1,"task_id":"a","evidence":"Reviewed empty-input result"});
+    let mut accept = json!({"action":"accept","revision":1,"task_id":"a","evidence":"Reviewed empty-input result"});
     assert_eq!(
         tool_sc(&mcp1.call("project_plan", accept.clone()))["error"],
         "task_not_assigned"
@@ -1007,7 +1008,12 @@ fn mcp_project_human_and_server_discover_contracts() {
     assert_eq!(tool_sc(&first)["messages"][0]["recipient"], "2");
     let member_queue = mcp2.call("project_plan", queue.clone());
     let orders = &tool_sc(&member_queue)["orders"];
-    assert_eq!(orders[0]["status"], "NEEDS_REVIEW");
+    assert_eq!(orders[0]["status"], "LOCKED");
+    assert_eq!(orders[0]["blockers"], json!(["awaiting_delivery"]));
+    assert_eq!(
+        tool_sc(&mcp1.call("project_plan", accept.clone()))["error"],
+        "task_delivery_required"
+    );
     assert_eq!(orders[1]["status"], "LOCKED");
     assert_eq!(orders[1]["pending_dependencies"], json!(["a"]));
     let output = run_cli(
@@ -1033,6 +1039,12 @@ fn mcp_project_human_and_server_discover_contracts() {
     let messages = tool_sc(&mail)["messages"].as_array().unwrap();
     assert_eq!(messages.len(), 1);
     assert_eq!(messages[0]["payload"]["task"]["id"], "a");
+    let delivered = mcp2.call("project_plan",json!({"action":"submit","revision":1,"task_id":"a",
+        "submission_id":orders[0]["submission_id"],"request_id":"proof-a","evidence":"empty input passed"}));
+    let pending = mcp1.call("project_plan", queue.clone());
+    assert_eq!(tool_sc(&pending)["orders"][0]["status"], "NEEDS_REVIEW");
+    accept["delivery_id"] = tool_sc(&delivered)["delivery_id"].clone();
+    assert!(accept["delivery_id"].is_string());
     assert_eq!(tool_sc(&mcp1.call("project_plan", accept))["ok"], true);
     let reviewed = mcp1.call("project_plan", queue);
     let current = &tool_sc(&reviewed)["orders"];
@@ -1935,6 +1947,24 @@ for line in sys.stdin:
     assert_eq!(board["orders"][1]["note"], "verified in menu");
     let inbox = director(json!({"action":"inbox","project":"cold"}));
     assert_eq!(inbox["entries"].as_array().unwrap().len(), 2);
+    // Acceptance can finish before the independent memory worker. Wait for
+    // both delivery receipts before opening the store, including on retries.
+    let capture_started = Instant::now();
+    for order in board["orders"].as_array().unwrap() {
+        let run = order["delivery_run"].as_str().unwrap();
+        loop {
+            let receipt = work(json!({"action":"run.capture","run":run}));
+            if receipt["state"] == "saved" {
+                break;
+            }
+            assert!(
+                matches!(receipt["state"].as_str(), Some("pending" | "collecting"))
+                    && capture_started.elapsed() < Duration::from_secs(15),
+                "memory capture for {run}: {receipt}"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
     let dir = fs::read_dir(ws.memory_dir().join("work/cold"))
         .unwrap()
         .next()

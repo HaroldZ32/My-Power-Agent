@@ -250,6 +250,9 @@ export function evaluateDshToolPolicy(role, toolName) {
 
 export function createGuardFn(options = {}) {
   return function mpaDshGuard(exec) {
+    if ((options.env ?? process.env).MPA_EXCERPT_ONLY === "1") {
+      return "Read only the supplied work excerpt.";
+    }
     const toolName = exec?.name ?? "";
     // DSH 0.3 dropped tool-working-directory and added new native tools.
     // Restrict leaders by namespace even when the profile gains other tools.

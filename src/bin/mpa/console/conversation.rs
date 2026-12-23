@@ -18,12 +18,12 @@ pub(super) struct Room {
     pub(super) status: Value,
     devices: Vec<Value>,
     pub(super) messages: Vec<Value>,
-    matters: Vec<Value>,
+    pub(super) matters: Vec<Value>,
     cursor: u64,
     pub(super) stream: Option<ProjectEventStream>,
     pub(super) sections: Vec<(Section, usize)>,
     retry: Option<(Value, String)>,
-    action_card: Option<Value>,
+    pub(super) action_card: Option<Value>,
     delivery: delivery::Permissions,
     meetings: meetings::Meetings,
     review: Option<delivery::Review>,
@@ -31,6 +31,11 @@ pub(super) struct Room {
 }
 
 impl Room {
+    pub(super) fn forget_request(&mut self, key: &Value) {
+        if self.retry.as_ref().is_some_and(|(_, k)| key == k.as_str()) {
+            self.retry = None;
+        }
+    }
     pub(super) fn forget_review(&mut self) {
         self.action_card = None;
         self.review = None;
@@ -218,7 +223,7 @@ impl Action {
             Private=>tr("Save only on this machine? No model call or shared message.","仅保存到本机？不调用模型，不对外共享。"),
             Chat|Follow=>tr("Share your words with project readers? No model call.","向本项目读者共享原话？不调用模型。"),
             Track =>tr("Shared with this project. No model call.", "本项目共享，不调用模型。"),
-            ModelChat|AskFollow=>tr("Send shared context and your question to the model? Charges may apply.","把共享上下文和问题发送给模型？可能产生费用。"),
+            ModelChat|AskFollow=>tr("Send shared context and your question, and allow the model to read team names, roles and workload this turn? Charges may apply.","发送共享上下文和问题，并允许模型本轮查阅团队姓名、角色和负载？可能产生费用。"),
             Decide(true)=>tr("Approve the reviewed operation? Charges may apply.","同意这项操作？可能产生费用。"),
             Decide(false)=>tr("Decline this operation? This decision is final.","拒绝这项操作？决定后无法反向操作。"),
             SaveTargets=>tr("Queue a read-only task for the Leader? Automatic runs may incur charges. Each delivery still needs approval.","给 Leader 排一张只读准备单？自动执行可能产生费用，每项交付仍需单独授权。"),
@@ -612,6 +617,9 @@ impl App {
     }
 
     fn make_request(&mut self, action: Action, value: &str) -> Result<Value> {
+        self.scoped_request(action, value, false)
+    }
+    fn scoped_request(&mut self, action: Action, value: &str, dialogue: bool) -> Result<Value> {
         use Action::*;
         let selected = self.selected_source();
         let mut req = match action {
@@ -686,6 +694,21 @@ impl App {
             req["project"] = json!(self.project);
             req["expected_instance"] = self.data["board"]["instance"].clone();
         }
+        if action.hosted()
+            && self.capability("secretary.team.v1")
+            && req["expected_instance"].is_string()
+        {
+            req["team_read"] = json!(true);
+        }
+        if dialogue {
+            if action != ModelChat
+                || req["team_read"] != true
+                || !self.capability("secretary.dialogue.v1")
+            {
+                return Err("project_dialogue_unavailable".into());
+            }
+            req["project_read"] = json!(true);
+        }
         if !matches!(action, Decide(_) | Pair(_) | Revoke) {
             if !matches!(&self.room.retry,Some((prior,_)) if *prior==req) {
                 self.room.retry =
@@ -730,6 +753,7 @@ impl App {
         action: Action,
         value: String,
         terminal: &mut ConsoleTerminal,
+        dialogue: bool,
     ) -> Result<()> {
         use Action::*;
         let mut notice = format!("✓  {}", action.label());
@@ -746,7 +770,7 @@ impl App {
                 self.update_service(client, action, &value).await?;
             }
             _ => {
-                let mut request = self.make_request(action, &value)?;
+                let mut request = self.scoped_request(action, &value, dialogue)?;
                 if action == Write {
                     if self.data["cards_supported"] != true {
                         return Err("missing_action_review".into());
@@ -765,6 +789,9 @@ impl App {
                         return Err("action_review_changed".into());
                     }
                     request["review_id"] = card["review_id"].clone();
+                }
+                if dialogue {
+                    self.reserve_dialogue(&request)?;
                 }
                 let response = if action.hosted() {
                     self.notice = tr("Generating…  Esc interrupt", "正在生成…  Esc 中断").into();
@@ -795,7 +822,12 @@ impl App {
                     }
                 };
                 self.room.retry = None;
-                self.composer.draft.sent(action, &value);
+                if dialogue {
+                    self.remember_suggestions(&response);
+                    self.composer.draft.sent(Action::Write, &value);
+                } else {
+                    self.composer.draft.sent(action, &value);
+                }
                 if let Some(token) = response["token"].as_str() {
                     secret = Some(format!(
                         "{} · {value}\n{}\n\n{token}",

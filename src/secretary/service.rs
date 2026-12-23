@@ -204,10 +204,21 @@ impl ControlPlaneHandle {
             let mut live = self.meeting_services.0.lock().ok()?;
             let session = live.get_mut(token)?;
             session.identified = true;
-            return Some(json!({"agent_id":agent,"role":"meeting"}));
+            return Some(
+                json!({"agent_id":agent,"role":if run.starts_with("DM-") {"dialogue"}else{"meeting"}}),
+            );
         }
         if op == "run_protocol" {
             let protocol = req["protocol"].as_str()?;
+            if run.starts_with("DM-") {
+                return Some(
+                    if crate::orchestrator::environment::MCP_VERSIONS.contains(&protocol) {
+                        json!({})
+                    } else {
+                        denied()
+                    },
+                );
+            }
             return Some(
                 self.work(WorkCommand::ObserveRun {
                     run,
@@ -230,6 +241,24 @@ impl ControlPlaneHandle {
         let denied = || json!({"ok":false,"error":"service_operation_denied"});
         if scope.agent != agent || scope.nonce.is_some() || Instant::now() >= scope.expires {
             return Some(denied());
+        }
+        if req["op"] == "secretary_team" {
+            if scope.role != ServiceRole::Secretary
+                || !scope.context["team_query"].is_string()
+                || !req
+                    .as_object()?
+                    .keys()
+                    .all(|k| matches!(k.as_str(), "op" | "agent_id" | "token" | "view" | "cursor"))
+            {
+                return Some(denied());
+            }
+            let data=self.secretary_store(json!({"action":"tool.team","request_id":scope.delegation,
+                "operation_id":scope.context["stream"]["operation_id"],"agent":agent,"view":req["view"],"cursor":req["cursor"]})).await;
+            return Some(if self.services.live(token) {
+                data.unwrap_or_else(|e| json!({"ok":false,"error":e.code()}))
+            } else {
+                denied()
+            });
         }
         if !req
             .as_object()?
@@ -438,6 +467,7 @@ impl ControlPlaneHandle {
             admin_token: None,
             mcp_bin: resolve_agent_channel_binary(),
             exec_socket: None,
+            excerpt_only: false,
             channel_env: BTreeMap::from([
                 ("MPA_PROJECT_ROLE".into(), name.into()),
                 ("MPA_MANAGED_SUBAGENTS".into(), "0".into()),

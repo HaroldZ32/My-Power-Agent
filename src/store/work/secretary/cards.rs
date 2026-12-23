@@ -114,6 +114,7 @@ impl Activity {
             },
             "WAITING" if !order.meeting_waits.is_empty() => ("waiting", "meeting"),
             "WAITING" => ("waiting", "answer"),
+            "SUBMITTED" if board.needs_transfer(order) => ("user_review", "review_evidence"),
             "SUBMITTED" if order.parent.is_some() => ("leader_review", "leader_decides"),
             "SUBMITTED" => ("user_review", "review_evidence"),
             "ACCEPTED" => ("accepted", "check_delivery"),
@@ -196,7 +197,7 @@ pub(super) fn review(tx: &Transaction<'_>, input: &Value, plan: &mut Value) -> R
             "model":seat.model}),
         );
     }
-    if p.snapshot_id.is_some() && card["action"] == "create" && card["write_paths"].is_null() {
+    if card["action"] == "create" && card["write_paths"].is_null() {
         card["write_paths"] = json!([]);
     }
     card["members"] = json!(people);
