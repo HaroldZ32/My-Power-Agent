@@ -801,18 +801,30 @@ impl App {
                     }
                     request["review_id"] = card["review_id"].clone();
                 }
-                if dialogue {
-                    self.reserve_dialogue(&request)?;
-                }
                 let response = if action.hosted() {
+                    self.pointer.check_interrupt()?;
                     self.notice = tr("Generating…  Esc interrupt", "正在生成…  Esc 中断").into();
                     let cursor = if request["project"].as_str() == Some(&self.project) {
                         self.room.cursor
                     } else {
                         0
                     };
-                    let interrupt = self.pointer.interrupt.subscribe();
-                    model_reply(client, request, cursor, interrupt, |chunk| {
+                    // Opening the event stream can also take time. Only reserve a
+                    // paid turn once it is ready and the user still wants to send.
+                    let stream = tokio::time::timeout(
+                        Duration::from_secs(2),
+                        client.subscribe_conversation(request["project"].as_str(), cursor),
+                    )
+                    .await
+                    .ok()
+                    .and_then(std::result::Result::ok);
+                    if dialogue {
+                        self.reserve_dialogue(&request)?;
+                    } else {
+                        self.pointer.check_interrupt()?;
+                    }
+                    let interrupt = self.pointer.interrupt.clone();
+                    model_reply(client, request, stream, interrupt, |chunk| {
                         if self.composer.live.len().saturating_add(chunk.len()) <= 32768 {
                             self.composer.live.push_str(chunk);
                         }
@@ -916,19 +928,12 @@ impl PendingDeltas {
 async fn model_reply(
     client: &AdminClient,
     req: Value,
-    cursor: u64,
-    mut cancel: tokio::sync::watch::Receiver<u64>,
+    mut stream: Option<ProjectEventStream>,
+    mut cancel: tokio::sync::watch::Receiver<bool>,
     mut display: impl FnMut(&str) -> Result<()>,
 ) -> Result<Value> {
     // Meeting streams can omit transient conversation deltas. Use a separate
     // subscription and bind to the operation of this particular user turn.
-    let mut stream = tokio::time::timeout(
-        Duration::from_secs(2),
-        client.subscribe_conversation(req["project"].as_str(), cursor),
-    )
-    .await
-    .ok()
-    .and_then(std::result::Result::ok);
     let mut operation = None;
     let mut pending = PendingDeltas::default();
     let mut finished = false;
