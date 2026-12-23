@@ -54,7 +54,7 @@ pub(super) struct Pointer {
     down: Option<(Zone, Focus)>,
     pub enabled: bool,
     pub toggle: bool,
-    pub interrupt: watch::Sender<u64>,
+    pub interrupt: watch::Receiver<bool>,
 }
 
 impl Default for Pointer {
@@ -67,7 +67,7 @@ impl Default for Pointer {
                 Ok("off" | "false" | "0")
             ),
             toggle: false,
-            interrupt: watch::channel(0).0,
+            interrupt: watch::channel(false).1,
         }
     }
 }
@@ -77,6 +77,25 @@ pub(super) fn contains(rect: Rect, x: u16, y: u16) -> bool {
 }
 
 impl Pointer {
+    // Esc may arrive during a local preview or a connection handshake.
+    // Keep the receiver from before those awaits for this operation only.
+    pub fn begin_operation(&mut self) -> watch::Sender<bool> {
+        let (sender, receiver) = watch::channel(false);
+        self.interrupt = receiver;
+        sender
+    }
+
+    pub fn check_interrupt(&self) -> Result<()> {
+        if *self.interrupt.borrow() {
+            return Err(tr(
+                "Interrupted before sending. Draft kept.",
+                "已在发送前中断，原稿已保留。",
+            )
+            .into());
+        }
+        Ok(())
+    }
+
     pub fn frame(&self) {
         self.layout.borrow_mut().clear()
     }

@@ -85,6 +85,12 @@ def exercise(lab, case):
     with contextlib.ExitStack() as stack:
         api = configure(lab, stack)
         project(lab)
+        pinned = dict(profile_id="engine", revision=1)
+        if case == "pinned-org":
+            lab.api("secretary", action="personal.bind", scope="default",
+                    binding=pinned, version=0, request_id=nonce())
+        if case.startswith("pinned-"):
+            lab.profile("engine", revision=1)
         before = files(lab)
         with Terminal(lab).open("zh", 116, 36) as tty:
             draft = plan(lab, tty)
@@ -125,6 +131,8 @@ def exercise(lab, case):
                 draft = turns(lab)["pending"][0]
                 assert draft["revision"] == 2 and draft["effect"]["people"][0]["id"] == people[0]["id"]
                 people = draft["effect"]["people"]
+            if case.startswith("pinned-"):
+                assert all(p["runtime"]["binding"] == p["chat"]["binding"] == pinned for p in people)
             receipt = approve(lab, tty, draft, len(people))
             board = lab.board("login")
             assert set(board["seats"]) == {LEAD, *(p["id"] for p in people)}
@@ -137,7 +145,10 @@ def exercise(lab, case):
                 assert seat["harness"] == "codex" and p["runtime"]["binding"]["profile_id"] in str(seat)
                 private = lab.api("secretary", action="personal.list",
                                   to=dict(id=p["id"], identity=p["reference"], role="person"))
-                assert private["model"]["origin"] == "person" and not private["items"]
+                expected = "default" if case == "pinned-org" else "person"
+                assert private["model"]["origin"] == expected and not private["items"]
+                if case.startswith("pinned-"):
+                    assert private["model"]["binding"] == pinned and seat["revision"] == 1
             assert not turns(lab)["pending"] and not lab.apis["engine"].posts
             print("V6/V7", case, len(people), "created and joined, idle colleague retained, roles unchanged,",
                   api.posts, "scripted Pi posts")
@@ -272,7 +283,7 @@ def interrupted(lab):
 
 
 if __name__ == "__main__":
-    for scenario in ("reject", "edit", "approve", "change"):
+    for scenario in ("reject", "edit", "approve", "change", "pinned-org", "pinned-person"):
         with tempfile.TemporaryDirectory(prefix="mpa-hire-") as root:
             exercise(Lab(Path(root)), scenario)
     for scenario in ("person", "transfer", "leader", "group", "sources"):
