@@ -2,6 +2,7 @@
 //! revision. Only internal control-plane messages can advance approved steps.
 use super::*;
 mod assignment;
+mod goal;
 mod intake;
 mod staffing;
 
@@ -81,6 +82,7 @@ fn preview(call: &Call<'_>, env: &Value, previous: &Value) -> Result<Preview> {
     match call.tool {
         "chat_assignment" => assignment::preview(call, env),
         "chat_import" => intake::preview(call, env),
+        "chat_goal" => goal::preview(call, env),
         "chat_staffing" => staffing::preview(call, env, previous),
         _ => invalid("unsupported_plan"),
     }
@@ -188,10 +190,14 @@ pub(in crate::store::work::personal) fn cancel_pending(
     models::check_fields(req, &["action", "id", "revision", "decision"])?;
     let id = field(req, "id")?;
     let r = get(tx, id)?;
-    if r["state"] != "executing"
-        || r["revision"] != req["revision"]
-        || !r["import_approval"].is_object()
-    {
+    if r["state"] != "executing" || r["revision"] != req["revision"] {
+        return Ok(None);
+    }
+    if let Some(mut done) = goal::promoted(tx, &r)? {
+        complete(tx, &r, &mut done, false)?;
+        return Ok(Some(done.value));
+    }
+    if !r["import_approval"].is_object() {
         return Ok(None);
     }
     let draft = &r["import_approval"]["draft_id"];
@@ -327,6 +333,12 @@ pub(in crate::store::work) fn perform(tx: &Transaction<'_>, req: &Value) -> Resu
     if r["review_id"] != review_id(&call, &r["effect"]) {
         return conflict("invalid_review");
     }
+    if !issuing {
+        if let Some(mut done) = goal::promoted(tx, &r)? {
+            complete(tx, &r, &mut done, req["resume"] == true)?;
+            return Ok(done);
+        }
+    }
     if r["tool"] == "chat_import" && r["import_approval"].is_object() {
         let mut result = intake::finish(tx, &r, req)?;
         if result.value["import_approval"].is_null() {
@@ -366,13 +378,15 @@ pub(in crate::store::work) fn perform(tx: &Transaction<'_>, req: &Value) -> Resu
     let mut result = match call.tool {
         "chat_assignment" => assignment::apply(tx, &r, req)?,
         "chat_import" => intake::apply(tx, &r, req)?,
+        "chat_goal" => goal::apply(tx, &r, req)?,
         "chat_staffing" => staffing::apply(tx, &r, req)?,
         _ => return invalid("unsupported_plan"),
     };
     if issuing {
         return Ok(result);
     }
-    if result.value["issue"].is_object()
+    if result.value["promote"].is_object()
+        || result.value["issue"].is_object()
         || result.value["confirm"].is_string()
         || result.value["import_approval"].is_object()
     {

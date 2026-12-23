@@ -260,7 +260,13 @@ impl ControlPlaneHandle {
         {
             let planning = matches!(
                 req["op"].as_str(),
-                Some("chat_assignment" | "chat_import" | "chat_staffing" | "chat_follow")
+                Some(
+                    "chat_assignment"
+                        | "chat_import"
+                        | "chat_goal"
+                        | "chat_staffing"
+                        | "chat_follow"
+                )
             ) && scope.role == ServiceRole::Secretary
                 && personal::enabled("MPA_CHAT_PLANS");
             if !planning && !matches!(req["op"].as_str(), Some("chat_lookup" | "chat_question"))

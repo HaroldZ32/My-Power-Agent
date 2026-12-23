@@ -295,7 +295,7 @@ impl Panel {
             return;
         }
         let width = (screen.width - 2).min(88);
-        let height = (screen.height - 2).min(24);
+        let height = (screen.height - 2).min(if self.plan() { 42 } else { 24 });
         self.area = Rect::new(
             (screen.width - width) / 2,
             (screen.height - height) / 2,

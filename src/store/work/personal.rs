@@ -598,6 +598,78 @@ mod tests {
         pending
     }
 
+    fn team(store: &mut Store, project: &str) {
+        store
+            .execute_control(ControlCommand::CreateProject {
+                name: project.into(),
+                location: "/unused".into(),
+                hub_git_path: "/unused".into(),
+            })
+            .unwrap();
+        for id in ["8381", "8382"] {
+            store
+                .execute_control(ControlCommand::SpawnAgent {
+                    id: id.into(),
+                    name: id.into(),
+                    token_hash: sha256_hex(id),
+                    credentials_path: "/unused".into(),
+                })
+                .unwrap();
+        }
+        let tx = store.db.transaction().unwrap();
+        for mut r in [
+            json!({"action":"enable"}),
+            json!({"action":"join","agent":"8381","harness":"codex"}),
+            json!({"action":"join","agent":"8382","harness":"codex"}),
+            json!({"action":"leader","agent":"8381"}),
+        ] {
+            let p = Store::query_project(&tx, project).unwrap().unwrap();
+            r["version"] = json!(Board::load(&tx, &p).unwrap().version);
+            r["request_id"] = json!(mint_random_hex(8).unwrap());
+            Store::work_tx(&tx, project, "0", &r, None).unwrap();
+        }
+        tx.commit().unwrap();
+    }
+
+    #[test]
+    fn goal_and_single_grant_commit_or_roll_back_together() {
+        let mut store = store();
+        team(&mut store, "delta");
+        let args = json!({"project":"delta","action":"create","dispatch":"run","outcome":"Check form",
+            "scope":"login","acceptance":"no regressions","verification":"repeat the old input","max_calls":2});
+        let r = tool_request(&store.db, "register", "chat_goal", &args);
+        let p = Store::query_project(&store.db, "delta").unwrap().unwrap();
+        let run = json!({"action":"personal.perform","id":r["request"]});
+        assert!(store.secretary(&run).is_err());
+        let decision =
+            json!({"action":"personal.decide","id":r["request"],"revision":1,"decision":"approve"});
+        assert_eq!(
+            store.secretary(&decision).unwrap().value["state"],
+            "executing"
+        );
+        store
+            .db
+            .execute_batch(
+                "CREATE TEMP TRIGGER reject_grant BEFORE INSERT ON goal_grants
+            BEGIN SELECT RAISE(ABORT,'grant_unavailable'); END;",
+            )
+            .unwrap();
+        let failure = store.secretary(&run).err().unwrap();
+        assert!(
+            failure.to_string().contains("grant_unavailable"),
+            "{failure}"
+        );
+        assert!(Board::load(&store.db, &p).unwrap().orders.is_empty());
+        store.db.execute_batch("DROP TRIGGER reject_grant").unwrap();
+        let done = store.secretary(&run).unwrap().value;
+        assert_eq!(done["result"]["remaining"], 2);
+        assert_eq!(store.secretary(&run).unwrap().value, done);
+        let b = Board::load(&store.db, &p).unwrap();
+        assert_eq!(b.orders.len(), 1);
+        assert!(b.orders[0].write_paths.is_empty() && !b.automatic);
+        assert_eq!(done["result"]["goal"], b.orders[0].id);
+    }
+
     #[test]
     fn manager_review_cannot_be_used_to_dismiss_a_replacement() {
         let mut store = store();
