@@ -81,6 +81,7 @@ struct AcpHostHandle {
 }
 
 pub struct DshHost {
+    interactions: super::host::native::Interactions,
     role: HostRole,
     events: broadcast::Sender<HostEvent>,
     alive: Arc<AtomicBool>,
@@ -162,6 +163,7 @@ impl DshHost {
         Self {
             role,
             events: events.clone(),
+            interactions: Default::default(),
             alive: AtomicBool::new(false).into(),
             intentional_stop: Arc::new(AtomicBool::new(false)),
             pid: Arc::new(StdRwLock::new(None)),
@@ -1170,6 +1172,7 @@ impl DshHost {
         let intentional_stop = self.intentional_stop.clone();
 
         let task_sid = session_id.clone();
+        let native = self.interactions.clone();
         let jh = tokio::spawn(async move {
             let outcome = match tokio::time::timeout(ACP_PROMPT_TIMEOUT, rx).await {
                 Ok(Ok(res)) => res,
@@ -1184,6 +1187,7 @@ impl DshHost {
                 }
             };
 
+            native.close(&task_sid);
             let (output, cancelled_by_host, meta_to_persist) = {
                 let mut guard = sessions_ref.lock().await;
                 if let Some(st) = guard.get_mut(&task_sid) {
@@ -1398,6 +1402,7 @@ impl DshHost {
         let stdin_reply_tx = stdin_tx.clone();
         let role = config.role;
         let native_member = config.native_member();
+        let native = self.interactions.clone();
         let stopping = self.intentional_stop.clone();
         let work_run = config
             .channel_env
@@ -1447,12 +1452,35 @@ impl DshHost {
                         let allow = if let Some(sid) = sid {
                             let pending = pending_reader.lock().await;
                             let mut sessions = sessions_ref.lock().await;
-                            sessions.get_mut(&sid).is_some_and(|st| {
+                            if let Some(st) = sessions.get_mut(&sid).filter(|st| {
                                 !stopping.load(Ordering::SeqCst)
                                     && st.active_for(external, role)
                                     && pending.contains_key(&st.permissions.request)
-                                    && st.approve(&params["toolCall"], native_member)
-                            })
+                            }) {
+                                if st.permissions.duplicate(req_id) {
+                                    continue;
+                                }
+                                let view = st.permissions.directory(&params["toolCall"]);
+                                let allowed = st.approve(&params["toolCall"], native_member);
+                                if let Some(view) = view.filter(|_| allowed && native.active(&sid))
+                                {
+                                    if super::host::acp::dispatch(
+                                        &native,
+                                        &sid,
+                                        req_id,
+                                        params,
+                                        &view,
+                                        &stdin_reply_tx,
+                                    ) {
+                                        continue;
+                                    }
+                                    false
+                                } else {
+                                    allowed
+                                }
+                            } else {
+                                false
+                            }
                         } else {
                             false
                         };
@@ -1496,7 +1524,11 @@ impl DshHost {
                     if matches!(kind, "tool_call" | "tool_call_update") {
                         if let Some(st) = sessions_ref.lock().await.get_mut(&sid) {
                             if st.active_for(ext_sid, role) {
-                                st.permissions.observe(update);
+                                if st.permissions.observe(update) {
+                                    if let Some(call) = update["toolCallId"].as_str() {
+                                        native.finish_call(&sid, call);
+                                    }
+                                }
                                 // Only post-tool text can be a work delivery.
                                 if work_run && kind == "tool_call" {
                                     st.turn_buffer.clear();
@@ -2655,6 +2687,7 @@ impl HarnessHost for DshHost {
 
     fn cancel_session<'a>(&'a self, session_id: &'a str) -> HostFuture<'a, ()> {
         Box::pin(async move {
+            self.interactions.close(session_id);
             let mode = self.mode.read().ok().and_then(|g| *g);
             if mode == Some(HostExecutionMode::Multiplexed) {
                 let ext_id = {
@@ -2757,6 +2790,10 @@ impl HarnessHost for DshHost {
             }
             Ok(())
         })
+    }
+
+    fn bind_native(&self, session: &str) -> Option<super::host::native::Binding> {
+        self.interactions.bind(session, self.events.clone())
     }
 
     fn subscribe_events(&self) -> broadcast::Receiver<HostEvent> {

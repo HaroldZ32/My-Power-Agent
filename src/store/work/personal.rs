@@ -990,6 +990,61 @@ mod tests {
     }
 
     #[test]
+    fn native_directory_permission_cannot_cross_calls_or_replace_a_platform_grant() {
+        let s = store();
+        let db = &s.db;
+        let key = "directory";
+        begin(db, &message(db, key)).unwrap();
+        launch(db, key).unwrap();
+        let actor = secretary_id(db).unwrap();
+        let id = mint_random_hex(16).unwrap();
+        let mut open = json!({"action":"personal.native.open","request_id":key,"actor":actor,"id":id,"harness":"pi","host_session":"owner",
+            "details":{"ttl_ms":70000,"origin":"wire","call":"lookup","prompt":{"kind":"permission","question":"Directory?","directory":"people"}}});
+        requests::native::handle(db, &open).unwrap();
+        let mut read = json!({"request_id":key,"actor":actor,"tool":"chat_lookup","args":{"view":"people"},
+            "native_grant":{"id":id,"session":"owner"}});
+        assert!(requests::tool(db, &read).is_err());
+        requests::decide(db, &json!({"id":id,"revision":1,"decision":"once"})).unwrap();
+        read["args"]["view"] = json!("models");
+        assert!(requests::tool(db, &read).is_err());
+        read["args"]["view"] = json!("people");
+        read["native_grant"]["session"] = json!("elsewhere");
+        assert!(requests::tool(db, &read).is_err());
+        read["native_grant"]["session"] = json!("owner");
+        let answer = requests::tool(db, &read).unwrap();
+        assert_eq!(answer["state"], "verified");
+        requests::native::handle(
+            db,
+            &json!({"action":"personal.native.sent","sent":true,"id":id,"host_session":"owner"}),
+        )
+        .unwrap();
+        assert!(requests::tool(db, &read).is_err());
+        read.as_object_mut().unwrap().remove("native_grant");
+        let pending = requests::tool(db, &read).unwrap();
+        assert_eq!(pending["state"], "waiting");
+        finish(
+            db,
+            &json!({"request_id":key,"reason":"service_interrupted"}),
+        )
+        .unwrap();
+        requests::decide(
+            db,
+            &json!({"id":pending["request"],"revision":pending["revision"],"decision":"session"}),
+        )
+        .unwrap();
+        launch(db, key).unwrap();
+        open["id"] = json!(mint_random_hex(16).unwrap());
+        open["details"]["origin"] = json!("second");
+        open["host_session"] = json!("new-host");
+        assert_eq!(requests::native::handle(db, &open).unwrap()["reuse"], true);
+        assert_eq!(requests::tool(db, &read).unwrap()["state"], "verified");
+        assert!(list(db, &json!({})).unwrap()["pending"]
+            .as_array()
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
     fn native_decision_is_once_only_never_queues_a_second_turn() {
         let s = store();
         let db = &s.db;

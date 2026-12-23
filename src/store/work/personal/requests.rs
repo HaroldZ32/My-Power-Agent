@@ -376,6 +376,9 @@ pub(super) fn tool(db: &Connection, req: &Value) -> Result<Value> {
         tool,
         id: mint_random_hex(16)?,
     };
+    if tool == "chat_lookup" && req["native_grant"].is_object() {
+        return native::read_once(&call, &req["native_grant"]);
+    }
     call.run(&req["platform"])
 }
 

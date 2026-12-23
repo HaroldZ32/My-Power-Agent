@@ -52,6 +52,28 @@ fn open(db: &Connection, req: &Value) -> Result<Value> {
         "resource":{"view":"native"},"tool":"native","question":field(prompt,"question")?,
         "allow_text":prompt["allow_text"]==true && kind=="question","choices":prompt["choices"],
         "multiple":false,"session_allowed":false});
+    if let Some(view) = prompt["directory"].as_str() {
+        let resource = json!({"view":view});
+        if kind != "permission"
+            || !matches!(view, "people" | "models" | "projects" | "coordination")
+            || turn["waiting"].is_string()
+        {
+            return conflict("native_scope_changed");
+        }
+        let call = Call {
+            db,
+            turn: &turn,
+            tool: "chat_lookup",
+            args: &resource,
+            id: id.into(),
+        };
+        call.can_read(&resource)?;
+        if let Some(allowed) = call.allowed(&resource)? {
+            return Ok(json!({"reuse":allowed}));
+        }
+        body["resource"] = resource;
+        body["tool"] = json!("chat_lookup");
+    }
     // Withhold local paths and possible credentials even from the request
     // history. An operation that cannot be described safely is not offered.
     if prompt_text(field(prompt, "question")?)? != prompt["question"] {
@@ -79,6 +101,32 @@ fn open(db: &Connection, req: &Value) -> Result<Value> {
         params![id,field(&turn["to"],"identity")?,field(&turn,"session")?,key,call,kind,count+1,scope,now,expiry,body.to_string()])?;
     db.execute("UPDATE personal_turns SET body=json_set(body,'$.restricted',json('true')) WHERE request_id=?",[key])?;
     Ok(json!({"id":id}))
+}
+
+pub(super) fn read_once(call: &Call<'_>, grant: &Value) -> Result<Value> {
+    let r = get(call.db, field(grant, "id")?)?;
+    if r["native"] != true
+        || r["tool"] != "chat_lookup"
+        || r["kind"] != "permission"
+        || r["turn"] != call.key()
+        || r["session"] != call.session()
+        || r["requester"] != call.turn["to"]
+        || r["host_session"] != grant["session"]
+        || r["resource"] != *call.args
+        || r["decision"]["decision"] != "once"
+        || r["receipt"]["state"] != "allowed_once"
+        || r["expires_ms"].as_i64().unwrap_or_default() <= now_ms()
+        || !matches!(
+            r["state"].as_str(),
+            Some("allowed_once" | "native_dispatch")
+        )
+        || call.allowed(call.args)? == Some(false)
+    {
+        return conflict("native_scope_changed");
+    }
+    if call.db.execute("UPDATE chat_requests SET body=json_set(body,'$.used_by',?) WHERE id=? AND body->>'used_by' IS NULL",
+        params![call.id,field(&r,"id")?])?!=1{return conflict("native_permission_used");}
+    call.lookup(Some(call.args))
 }
 
 pub(super) fn decide(db: &Connection, request: &Value, req: &Value) -> Result<Value> {

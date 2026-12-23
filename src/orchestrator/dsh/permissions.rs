@@ -1,7 +1,8 @@
 use super::{DshSessionState, HostRole};
+use crate::orchestrator::host::acp;
 use crate::orchestrator::host::evaluate_tool_approval;
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 // One prompt can have several concurrent tools. Retain consumed IDs until
 // that prompt ends so a second update cannot re-open a one-shot decision.
@@ -9,6 +10,8 @@ use std::collections::HashMap;
 pub(super) struct Permissions {
     pub request: String,
     calls: HashMap<String, Option<String>>,
+    directories: HashMap<String, String>,
+    seen: HashSet<String>,
 }
 
 fn field(v: &Value) -> Option<&str> {
@@ -28,15 +31,27 @@ impl Permissions {
     pub fn start(request: String) -> Self {
         Self {
             request,
-            calls: HashMap::new(),
+            ..Default::default()
         }
+    }
+
+    pub fn duplicate(&mut self, wire: &Value) -> bool {
+        self.seen.len() >= 4096 || !self.seen.insert(wire.to_string())
+    }
+
+    // Never infer access from a plain ID or a caller's display title.
+    pub fn directory(&self, call: &Value) -> Option<String> {
+        let id = field(&call["toolCallId"])?;
+        self.calls.get(id)?.as_deref()?;
+        self.directories.get(id).cloned()
     }
 
     // A DSH 0.2.2-rc.5 request only contains toolCallId. Its title
     // arrives in an earlier tool_call notification on this same stream.
-    pub fn observe(&mut self, update: &Value) {
+    // A terminal or conflicting update invalidates outstanding requests.
+    pub fn observe(&mut self, update: &Value) -> bool {
         let Some(id) = field(&update["toolCallId"]) else {
-            return;
+            return false;
         };
         let finished = matches!(
             update["status"].as_str(),
@@ -47,8 +62,14 @@ impl Permissions {
                 || update["sessionUpdate"] == "tool_call"
                 || ((update.get("name").is_some() || update.get("title").is_some())
                     && saved.as_deref() != name(update))
+                || (update.get("rawInput").is_some()
+                    && self.directories.get(id).is_some_and(|view| {
+                        acp::directory(&update["rawInput"]) != Some(view.as_str())
+                    }))
             {
                 *saved = None;
+                self.directories.remove(id);
+                return true;
             }
         } else if self.calls.len() < 4096 {
             let tool = if !finished && update["sessionUpdate"] == "tool_call" {
@@ -56,8 +77,14 @@ impl Permissions {
             } else {
                 None
             };
+            if tool.as_deref() == Some("mcp__agent_channel__chat_lookup") {
+                if let Some(view) = acp::directory(&update["rawInput"]) {
+                    self.directories.insert(id.to_owned(), view.into());
+                }
+            }
             self.calls.insert(id.to_owned(), tool);
         }
+        false
     }
 
     fn consume(&mut self, call: &Value) -> Option<String> {
@@ -67,6 +94,13 @@ impl Permissions {
         let id = field(id)?;
         if let Some(saved) = self.calls.get_mut(id) {
             let tool = saved.take()?;
+            if let Some(view) = self.directories.get(id) {
+                if call.get("rawInput").is_some()
+                    && acp::directory(&call["rawInput"]) != Some(view.as_str())
+                {
+                    return None;
+                }
+            }
             if (call.get("name").is_some() || call.get("title").is_some())
                 && name(call) != Some(&tool)
             {
@@ -101,29 +135,46 @@ impl DshSessionState {
 }
 
 pub(super) fn outcome(params: &Value, allow: bool) -> Value {
-    let kind = if allow { "allow_once" } else { "reject_once" };
-    let id = match params.get("options") {
-        // Older named calls used the fixed DSH pair without sending options.
-        None if name(&params["toolCall"]).is_some() => {
-            Some(if allow { "allow-once" } else { "reject-once" })
-        }
-        Some(Value::Array(choices)) => choices
-            .iter()
-            .find(|c| c["kind"] == kind)
-            .and_then(|c| field(&c["optionId"]))
-            .filter(|id| choices.iter().filter(|c| c["optionId"] == *id).count() == 1)
-            .filter(|id| allow || !matches!(*id, "allow-once" | "allow_once")),
-        _ => None,
-    };
-    match id {
-        Some(id) => json!({"outcome":"selected","optionId":id}),
-        None => json!({"outcome":"cancelled"}),
+    if params.get("options").is_none() && name(&params["toolCall"]).is_some() {
+        // Older named DSH calls documented these two fixed IDs.
+        return json!({"outcome":"selected","optionId":if allow {"allow-once"} else {"reject-once"}});
     }
+    acp::outcome(params, allow)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_dsh_id_only_needs_one_live_notification_and_exact_arguments() {
+        let mut pending = Permissions::start("old".into());
+        let call = json!({"toolCallId":"shared"});
+        let update = json!({"sessionUpdate":"tool_call","toolCallId":"shared","title":"mcp__agent_channel__chat_lookup","rawInput":{"view":"people"}});
+        assert!(pending.directory(&call).is_none());
+        assert!(!pending.observe(&update));
+        assert_eq!(pending.directory(&call).as_deref(), Some("people"));
+        assert!(!pending.duplicate(&json!(37)));
+        assert!(pending.duplicate(&json!(37)));
+        assert_eq!(
+            pending.consume(&call).as_deref(),
+            Some("mcp__agent_channel__chat_lookup")
+        );
+        assert!(pending.consume(&call).is_none() && pending.directory(&call).is_none());
+        assert!(pending.observe(
+            &json!({"sessionUpdate":"tool_call_update","toolCallId":"shared","status":"failed"})
+        ));
+        let mut next = Permissions::start("next".into());
+        assert!(!next.duplicate(&json!(37)));
+        assert!(next.directory(&call).is_none() && next.consume(&call).is_none());
+        assert!(next.observe(&update));
+        assert!(next.directory(&call).is_none());
+        let mut changed = Permissions::start("changed".into());
+        changed.observe(&update);
+        assert!(changed
+            .consume(&json!({"toolCallId":"shared","rawInput":{"view":"models"}}))
+            .is_none());
+    }
 
     #[test]
     fn one_shot_calls_expire_on_finish_conflicts_and_turn_changes() {
