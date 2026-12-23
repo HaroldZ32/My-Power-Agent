@@ -22,7 +22,7 @@ pub(super) fn initialize(db: &mut Connection) -> rusqlite::Result<()> {
     tx.commit()
 }
 
-fn record(db: &Connection, scope: &str) -> Result<Value> {
+pub(super) fn record(db: &Connection, scope: &str) -> Result<Value> {
     let r = db
         .query_row(
             "SELECT seq,body FROM chat_profiles WHERE scope=? ORDER BY seq DESC LIMIT 1",

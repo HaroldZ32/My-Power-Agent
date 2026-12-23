@@ -2036,3 +2036,26 @@ fn chat_request_upgrade_keeps_sessions_and_receipts_together() {
         .unwrap();
     assert!(!f.run("storage-migrate").status.success());
 }
+
+#[test]
+fn chat_plan_upgrade_is_atomic_and_rejects_step_triggers() {
+    let f = Fixture::new();
+    f.report("storage-migrate");
+    let db = Connection::open(&f.mailbox).unwrap();
+    previous_writer(&db, 50);
+    db.execute_batch("CREATE TRIGGER stop BEFORE UPDATE OF min_writer ON mpa_format WHEN new.min_writer=51 BEGIN SELECT RAISE(ABORT,'stop'); END;").unwrap();
+    drop(db);
+    assert!(!f.run("storage-migrate").status.success());
+    let db = Connection::open(&f.mailbox).unwrap();
+    assert!(db.prepare("SELECT * FROM chat_plan_steps").is_err());
+    db.execute("DROP TRIGGER stop", []).unwrap();
+    drop(db);
+    let report = f.report("storage-migrate");
+    assert_eq!(report, f.report("storage-migrate"));
+    assert_eq!(report["counts"]["chat_plan_steps"], 0);
+    Connection::open(&f.mailbox)
+        .unwrap()
+        .execute_batch("CREATE TRIGGER extra AFTER INSERT ON chat_plan_steps BEGIN SELECT 1; END;")
+        .unwrap();
+    assert!(!f.run("storage-migrate").status.success());
+}

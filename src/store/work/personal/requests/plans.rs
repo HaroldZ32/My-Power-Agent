@@ -1,0 +1,301 @@
+//! A plan is a single human decision, scoped to its issuer, session and
+//! revision. Only internal control-plane messages can advance approved steps.
+use super::*;
+mod staffing;
+
+pub(super) fn initialize(db: &mut Connection) -> rusqlite::Result<()> {
+    if database::has_table(db, "chat_plan_steps")? {
+        return Ok(());
+    }
+    let tx = db.transaction()?;
+    tx.execute_batch(
+        "CREATE TABLE chat_plan_steps(
+        request TEXT NOT NULL,step TEXT NOT NULL,body TEXT NOT NULL,created_ms INTEGER NOT NULL,
+        PRIMARY KEY(request,step));",
+    )?;
+    tx.execute(
+        "UPDATE mpa_format SET min_writer=?1 WHERE slot=1 AND min_writer<?1",
+        [database::CHAT_PLAN_WRITER],
+    )?;
+    tx.commit()
+}
+
+fn entries(value: &Value) -> &[Value] {
+    value.as_array().map(Vec::as_slice).unwrap_or_default()
+}
+
+fn step(db: &Connection, id: &str, key: &str) -> Result<Option<Value>> {
+    Ok(db
+        .query_row(
+            "SELECT body FROM chat_plan_steps WHERE request=? AND step=?",
+            params![id, key],
+            |r| stored_json(r.get(0)?),
+        )
+        .optional()?)
+}
+
+fn register(db: &Connection, id: &str, key: &str, body: &Value) -> Result<()> {
+    db.execute(
+        "INSERT INTO chat_plan_steps VALUES(?,?,?,?)",
+        params![id, key, body.to_string(), now_ms()],
+    )?;
+    Ok(())
+}
+
+fn summary(db: &Connection, id: &str) -> Result<Vec<Value>> {
+    let mut stmt = db.prepare("SELECT body FROM chat_plan_steps WHERE request=? ORDER BY rowid")?;
+    let rows = stmt.query_map([id], |r| stored_json(r.get(0)?))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+enum Preview {
+    Plan(Value),
+    Clarify(Value),
+    Unavailable(&'static str),
+}
+
+fn clarify(question: &str, choices: Vec<String>) -> Result<Preview> {
+    if choices.is_empty() || choices.len() > 8 {
+        return invalid("narrow_the_selection");
+    }
+    Ok(Preview::Clarify(
+        json!({"question":question,"choices":choices,"multiple":false,"allow_text":false}),
+    ))
+}
+
+fn preview(call: &Call<'_>, env: &Value, previous: &Value) -> Result<Preview> {
+    if !call.secretary() {
+        return invalid("secretary_required");
+    }
+    match call.tool {
+        "chat_staffing" => staffing::preview(call, env, previous),
+        _ => invalid("unsupported_plan"),
+    }
+}
+
+fn review_id(call: &Call<'_>, effect: &Value) -> String {
+    sha256_hex(
+        &json!([
+            call.key(),
+            call.tool,
+            call.args,
+            call.turn["session"],
+            effect
+        ])
+        .to_string(),
+    )
+}
+
+fn present(call: &Call<'_>, effect: Value, prior: &Value) -> Result<Value> {
+    let digest = review_id(call, &effect);
+    let mut details =
+        json!({"effect":effect,"review_id":digest,"input":call.args,"original":call.turn["text"]});
+    if prior.is_object() {
+        details["replaces"] = prior["id"].clone();
+        details["previous_effect"] = prior["effect"].clone();
+        details["completed"] = json!(summary(call.db, field(prior, "id")?)?);
+    }
+    call.ask(
+        "plan",
+        &json!({"kind":effect["kind"],"review_id":digest}),
+        details,
+    )
+}
+
+pub(super) fn propose(call: &Call<'_>, env: &Value) -> Result<Value> {
+    let prior = match call.turn["decision_id"].as_str() {
+        Some(id) if call.turn["continuation"]["change"].is_string() => get(call.db, id)?,
+        _ => Value::Null,
+    };
+    match preview(call, env, &prior)? {
+        Preview::Plan(effect) => present(call, effect, &prior),
+        Preview::Clarify(mut question) => {
+            question["input"] = call.args.clone();
+            call.ask("question", &json!({"kind":"plan_details"}), question)
+        }
+        Preview::Unavailable(reason) => call.record(
+            &json!({"kind":"plan"}),
+            json!({"state":"unavailable","reason":reason}),
+        ),
+    }
+}
+
+pub(super) fn follow(call: &Call<'_>) -> Result<Value> {
+    models::check_fields(call.args, &["request", "action"])?;
+    if !call.secretary() {
+        return invalid("secretary_required");
+    }
+    let action = field(call.args, "action")?;
+    let id = call
+        .args
+        .get("request")
+        .map(|_| field(call.args, "request"))
+        .transpose()?;
+    let target=call.db.query_row(&format!("{REQUEST} WHERE session=?1 AND kind='plan' AND (?2 IS NULL OR id=?2) ORDER BY seq DESC LIMIT 1"),
+        params![call.session(),id],read).optional()?;
+    let Some(r) = target else {
+        return call.record(
+            &json!({"kind":"plan"}),
+            json!({"state":"unavailable","reason":"no_plan"}),
+        );
+    };
+    match action {
+        "status" => call.record(
+            &json!({"kind":"plan_status"}),
+            json!({"state":"verified","request":r["id"],"revision":r["revision"],
+            "status":r["state"],"completed":summary(call.db,field(&r,"id")?)?.len()}),
+        ),
+        "withdraw" | "continue"
+            if matches!(
+                r["state"].as_str(),
+                Some("pending" | "deferred" | "executing")
+            ) =>
+        {
+            // Route to the original decision. Neither its answer nor any
+            // change of business state comes from the model.
+            let id = field(&r, "id")?;
+            if r["state"] == "deferred" {
+                call.db
+                    .execute("UPDATE chat_requests SET state='pending' WHERE id=?", [id])?;
+            }
+            call.record(
+                &json!({"kind":"plan_status"}),
+                json!({"state":"pending_decision","request":id,"action":action}),
+            )
+        }
+        _ => invalid("inactive_chat_request"),
+    }
+}
+
+pub(super) fn authorize(db: &Connection, r: &Value, req: &Value) -> Result<Value> {
+    let id = field(r, "id")?;
+    let turn = receipt(db, field(r, "turn")?)?;
+    if turn["status"] != "waiting"
+        || turn["waiting"] != id
+        || turn["session"] != r["session"]
+        || turn["model"]["origin"] != "secretary"
+    {
+        return conflict("stale_review");
+    }
+    current(db, &turn)?;
+    let result = json!({"state":"executing","id":id,"turn":r["turn"],"revision":r["revision"],"review_id":r["review_id"]});
+    db.execute(
+        "UPDATE chat_requests SET state='executing',decision=?,receipt=? WHERE id=?",
+        params![req.to_string(), result.to_string(), id],
+    )?;
+    Ok(result)
+}
+
+fn publish(db: &Connection, r: &Value, mut result: Value) -> Result<Value> {
+    let id = field(r, "id")?;
+    result["id"] = json!(id);
+    result["revision"] = r["revision"].clone();
+    result["turn"] = r["turn"].clone();
+    result["review_id"] = r["review_id"].clone();
+    result["completed"] = json!(summary(db, id)?);
+    let value = result.to_string();
+    db.execute(
+        "UPDATE chat_requests SET state=?,receipt=? WHERE id=?",
+        params![field(&result, "state")?, value, id],
+    )?;
+    db.execute("UPDATE personal_turns SET body=json_set(body,'$.business',json(?)),updated_ms=?,seen_ms=NULL WHERE request_id=?",
+        params![value,now_ms(),field(r,"turn")?])?;
+    Ok(result)
+}
+
+pub(in crate::store::work::personal) fn pause(db: &Connection, req: &Value) -> Result<Value> {
+    let r = get(db, field(req, "id")?)?;
+    if r["state"] != "executing" {
+        return Ok(r["receipt"].clone());
+    }
+    publish(db, &r, json!({"state":"executing","reason":req["reason"]}))
+}
+
+fn complete(db: &Connection, r: &Value, outcome: &mut ControlOutcome, resume: bool) -> Result<()> {
+    let turn = field(r, "turn")?;
+    let mut result = publish(db, r, json!({"state":"done","result":outcome.value}))?;
+    // The reviewed audience receives the minimal result. No credential,
+    // raw directory entry or unreviewed project fields enter the prompt.
+    let continuation =
+        json!({"state":"done","tool":r["tool"],"request":r["id"],"result":result["result"]});
+    db.execute(
+        "UPDATE chat_calls SET result=? WHERE id=? AND turn=?",
+        params![continuation.to_string(), field(r, "call_id")?, turn],
+    )?;
+    db.execute("UPDATE personal_turns SET status=?,body=json_set(json_remove(body,'$.waiting'),'$.decision_id',?,
+        '$.continuation',json(?),'$.round',coalesce(body->>'round',0)+1) WHERE request_id=?",
+        params![if resume{"queued"}else{"done"},field(r,"id")?,continuation.to_string(),turn])?;
+    if resume {
+        result["resume"] = receipt(db, turn)?;
+    }
+    outcome.value = result;
+    Ok(())
+}
+
+pub(in crate::store::work) fn perform(tx: &Transaction<'_>, req: &Value) -> Result<ControlOutcome> {
+    let id = field(req, "id")?;
+    let r = get(tx, id)?;
+    let issuing = req["phase"] == "issue";
+    if r["kind"] != "plan" || r["state"] != "executing" || r["decision"]["decision"] != "approve" {
+        if !issuing && r["kind"] == "plan" && r["state"] == "done" {
+            return Ok(ControlOutcome::plain(r["receipt"].clone()));
+        }
+        return conflict("inactive_plan");
+    }
+    if r["expires_ms"].as_i64().unwrap_or(0) <= now_ms() {
+        return conflict("plan_expired");
+    }
+    let turn = receipt(tx, field(&r, "turn")?)?;
+    current(tx, &turn)?;
+    if turn["session"] != r["session"] || turn["waiting"] != id || turn["status"] != "waiting" {
+        return conflict("stale_review");
+    }
+    let call = Call {
+        db: tx,
+        turn: &turn,
+        args: &r["input"],
+        tool: field(&r, "tool")?,
+        id: field(&r, "call_id")?.to_owned(),
+    };
+    if r["review_id"] != review_id(&call, &r["effect"]) {
+        return conflict("invalid_review");
+    }
+    let effect = match preview(&call, &req["platform"], &r)? {
+        Preview::Plan(e) => e,
+        _ => return conflict("plan_conditions_changed"),
+    };
+    if effect != r["effect"] {
+        if issuing {
+            return conflict("plan_conditions_changed");
+        }
+        // A material change invalidates this approval. Display the revised
+        // plan including prior, irreversible steps, without repeating them.
+        let fresh = Call {
+            id: mint_random_hex(16)?,
+            ..call
+        };
+        let replacement = present(&fresh, effect, &r)?;
+        let key = field(&r, "turn")?;
+        tx.execute("INSERT INTO chat_plan_steps SELECT ?,step,body,created_ms FROM chat_plan_steps WHERE request=?",
+            params![field(&replacement,"request")?,id])?;
+        tx.execute("UPDATE personal_turns SET body=json_remove(body,'$.decision_id','$.continuation') WHERE request_id=?",[key])?;
+        return publish(
+            tx,
+            &r,
+            json!({"state":"replaced","replacement":replacement["request"]}),
+        )
+        .map(ControlOutcome::plain);
+    }
+    let mut result = match call.tool {
+        "chat_staffing" => staffing::apply(tx, &r, req)?,
+        _ => return invalid("unsupported_plan"),
+    };
+    if issuing {
+        return Ok(result);
+    }
+    if result.value["issue"].is_object() || result.value["confirm"].is_string() {
+        return Ok(result);
+    }
+    complete(tx, &r, &mut result, req["resume"] == true)?;
+    Ok(result)
+}

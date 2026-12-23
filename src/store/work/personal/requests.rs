@@ -3,13 +3,14 @@
 use super::*;
 
 mod lookup;
+pub(in crate::store::work) mod plans;
 
 const WAIT_MS: i64 = 24 * 60 * 60 * 1000;
 const ALLOW_MS: i64 = 15 * 60 * 1000;
 
 pub(super) fn initialize(db: &mut Connection) -> rusqlite::Result<()> {
     if database::has_table(db, "chat_requests")? {
-        return Ok(());
+        return plans::initialize(db);
     }
     let tx = db.transaction()?;
     tx.execute_batch("CREATE TABLE chat_sessions(identity TEXT PRIMARY KEY,session TEXT NOT NULL UNIQUE,fingerprint TEXT NOT NULL);
@@ -31,7 +32,8 @@ pub(super) fn initialize(db: &mut Connection) -> rusqlite::Result<()> {
         "UPDATE mpa_format SET min_writer=?1 WHERE slot=1 AND min_writer<?1",
         [database::CHAT_REQUEST_WRITER],
     )?;
-    tx.commit()
+    tx.commit()?;
+    plans::initialize(db)
 }
 
 pub(super) fn session(db: &Connection, identity: &str, model: &Value) -> Result<String> {
@@ -66,7 +68,7 @@ pub(super) fn check_session(db: &Connection, turn: &Value) -> Result<()> {
 
 fn revoke_identity(db: &Connection, identity: &str) -> Result<()> {
     db.execute("DELETE FROM chat_sessions WHERE identity=?", [identity])?;
-    db.execute("UPDATE chat_requests SET state='revoked' WHERE identity=? AND state IN ('pending','deferred','allowed_session')",[identity])?;
+    db.execute("UPDATE chat_requests SET state='revoked' WHERE identity=? AND state IN ('pending','deferred','executing','allowed_session')",[identity])?;
     db.execute("UPDATE personal_turns SET status='interrupted',updated_ms=?,body=json_set(body,'$.reason','chat_session_revoked') WHERE identity=? AND status IN ('waiting','queued')",params![now_ms(),identity])?;
     Ok(())
 }
@@ -100,8 +102,8 @@ pub(super) fn revoke(db: &Connection, req: &Value) -> Result<Value> {
 pub(super) fn expire(db: &Connection) -> Result<()> {
     let now = now_ms();
     db.execute("UPDATE personal_turns SET status='interrupted',updated_ms=?1,body=json_set(body,'$.reason','request_expired')
-        WHERE status='waiting' AND request_id IN (SELECT turn FROM chat_requests WHERE state IN ('pending','deferred') AND expires_ms<=?1)",[now])?;
-    db.execute("UPDATE chat_requests SET state='expired' WHERE state IN ('pending','deferred','allowed_session') AND expires_ms<=?",[now])?;
+        WHERE status='waiting' AND request_id IN (SELECT turn FROM chat_requests WHERE state IN ('pending','deferred','executing') AND expires_ms<=?1)",[now])?;
+    db.execute("UPDATE chat_requests SET state='expired' WHERE state IN ('pending','deferred','executing','allowed_session') AND expires_ms<=?",[now])?;
     Ok(())
 }
 
@@ -148,7 +150,7 @@ pub(super) fn page(db: &Connection, view: &mut Value) -> Result<()> {
         .optional()?;
     view["session"] = json!(session);
     let mut stmt = db.prepare(&format!(
-        "{REQUEST} WHERE identity=? AND state IN ('pending','deferred') AND EXISTS(SELECT 1 FROM personal_turns t WHERE t.request_id=chat_requests.turn AND t.status='waiting') ORDER BY seq LIMIT 50"
+        "{REQUEST} WHERE identity=? AND state IN ('pending','deferred','executing') AND EXISTS(SELECT 1 FROM personal_turns t WHERE t.request_id=chat_requests.turn AND t.status='waiting') ORDER BY seq LIMIT 50"
     ))?;
     let pending = stmt
         .query_map([&identity], read)?
@@ -299,10 +301,12 @@ impl Call<'_> {
         Ok(permission.map(|s| s == "allowed_session"))
     }
 
-    fn run(&self) -> Result<Value> {
+    fn run(&self, platform: &Value) -> Result<Value> {
         match self.tool {
             "chat_question" => self.question(),
             "chat_lookup" => self.lookup(None),
+            "chat_staffing" => plans::propose(self, platform),
+            "chat_follow" => plans::follow(self),
             _ => invalid("tool_not_available"),
         }
     }
@@ -338,7 +342,7 @@ pub(super) fn tool(db: &Connection, req: &Value) -> Result<Value> {
         tool,
         id: mint_random_hex(16)?,
     };
-    call.run()
+    call.run(&req["platform"])
 }
 
 pub(super) fn inspect(db: &Connection, req: &Value) -> Result<Value> {
@@ -387,7 +391,9 @@ fn answer(body: &Value, req: &Value) -> Result<Value> {
 pub(super) fn decide(db: &Connection, req: &Value) -> Result<Value> {
     let id = field(req, "id")?;
     let action = field(req, "decision")?;
-    if action == "answer" {
+    if action == "edit" {
+        models::check_fields(req, &["action", "id", "revision", "decision", "text"])?;
+    } else if action == "answer" {
         models::check_fields(
             req,
             &["action", "id", "revision", "decision", "choices", "text"],
@@ -399,7 +405,28 @@ pub(super) fn decide(db: &Connection, req: &Value) -> Result<Value> {
     if request["revision"] != req["revision"] {
         return conflict("stale_chat_request");
     }
+    if request["state"] == "executing" && request["kind"] == "plan" && action == "defer" {
+        return Ok(json!({"state":"deferred","id":id,"turn":request["turn"]}));
+    }
+    if request["state"] == "executing" && request["kind"] == "plan" && action == "cancel" {
+        let mut result = request["receipt"].clone();
+        result["state"] = json!("cancelled");
+        result["cancel"] = req.clone();
+        db.execute(
+            "UPDATE chat_requests SET state='cancelled',receipt=? WHERE id=?",
+            params![result.to_string(), id],
+        )?;
+        db.execute("UPDATE personal_turns SET status='interrupted',updated_ms=?,body=json_set(body,'$.reason','cancelled','$.business',json(?)) WHERE request_id=?",
+            params![now_ms(),result.to_string(),field(&request,"turn")?])?;
+        return Ok(result);
+    }
     if request["decision"].is_object() {
+        if matches!(request["state"].as_str(), Some("revoked" | "expired")) {
+            return conflict("inactive_chat_request");
+        }
+        if request["state"] == "cancelled" && request["receipt"]["cancel"] == *req {
+            return Ok(request["receipt"].clone());
+        }
         check_request_match(&request["decision"], req)?;
         let mut receipt = request["receipt"].clone();
         receipt["replay"] = json!(true);
@@ -423,7 +450,8 @@ pub(super) fn decide(db: &Connection, req: &Value) -> Result<Value> {
     let reply = match (field(&request, "kind")?, action) {
         _ if expired => json!({"state":"expired"}),
         (_, "cancel") => json!({"state":"cancelled"}),
-        ("permission", "deny") => json!({"state":"denied"}),
+        ("permission" | "plan", "deny") => json!({"state":"denied"}),
+        ("plan", "approve") => return plans::authorize(db, &request, req),
         (kind, choice) => {
             current(db, &turn)?;
             if turn["session"] != request["session"] {
@@ -443,8 +471,18 @@ pub(super) fn decide(db: &Connection, req: &Value) -> Result<Value> {
                 id: call_id.to_owned(),
             };
             match (kind, choice) {
+                ("plan", "edit") => {
+                    let text = field(req, "text")?;
+                    if text.len() > 2048 {
+                        return invalid("invalid_revision");
+                    }
+                    call.record(&json!({"kind":"edit"}),json!({"state":"answered","change":prompt_text(text)?,"prior_input":request["input"]}))?
+                }
                 ("question", "answer") => {
-                    let reply = answer(&request, req)?;
+                    let mut reply = answer(&request, req)?;
+                    if request["input"].is_object() {
+                        reply["prior_input"] = request["input"].clone()
+                    }
                     if let Some(options) = request["objects"].as_array() {
                         let index = req["choices"][0]
                             .as_u64()
@@ -477,6 +515,7 @@ pub(super) fn decide(db: &Connection, req: &Value) -> Result<Value> {
     };
     let resume = matches!(reply["state"].as_str(), Some("answered" | "verified"));
     let state = match (action, resume) {
+        ("edit", true) => "superseded",
         ("once", true) => "allowed_once",
         ("session", true) => "allowed_session",
         _ => field(&reply, "state")?,
@@ -537,7 +576,7 @@ pub(super) fn check_continuation(db: &Connection, turn: &Value) -> Result<()> {
         || r["session"] != turn["session"]
         || !matches!(
             r["state"].as_str(),
-            Some("answered" | "allowed_once" | "allowed_session")
+            Some("answered" | "allowed_once" | "allowed_session" | "done" | "superseded")
         )
         || r["expires_ms"].as_i64().unwrap_or_default() <= now_ms()
     {

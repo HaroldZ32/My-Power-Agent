@@ -4,6 +4,7 @@ use super::*;
 use rusqlite::Transaction;
 pub(super) mod profile;
 mod requests;
+pub(super) use requests::plans::perform;
 
 pub(in crate::store) fn initialize(db: &mut Connection) -> rusqlite::Result<()> {
     if database::has_table(db, "personal_turns")? {
@@ -397,6 +398,7 @@ fn finish(db: &Connection, req: &Value) -> Result<Value> {
 pub(super) fn handle(tx: &Transaction<'_>, req: &Value) -> Result<Value> {
     match field(req, "action")? {
         "personal.tool" => requests::tool(tx, req),
+        "personal.pause" => requests::plans::pause(tx, req),
         "personal.request" => requests::inspect(tx, req),
         "personal.decide" => requests::decide(tx, req),
         "personal.revoke" => requests::revoke(tx, req),
@@ -552,6 +554,76 @@ mod tests {
             assert_eq!(stopped["status"], "waiting");
         }
         pending
+    }
+
+    #[test]
+    fn approved_batch_survives_a_lost_response_and_never_reissues_an_identity() {
+        let mut store = store();
+        let db = &store.db;
+        models::write_model(
+            db,
+            &json!({"action":"create","request_id":"sample","profile_id":"sample","name":"sample",
+            "version":models::version(db).unwrap(),"harness":"pi","model":"fixture/chat"}),
+        )
+        .unwrap();
+        let platform = json!({"installed":["pi"],"sources":[]});
+        begin(db, &message(db, "first-batch")).unwrap();
+        launch(db, "first-batch").unwrap();
+        let mut tool = json!({"action":"personal.tool","request_id":"first-batch","actor":secretary_id(db).unwrap(),
+          "platform":platform,"tool":"chat_staffing","args":{"mode":"hire","harness":"pi","count":2,"approve":true}});
+        assert!(requests::tool(db, &tool).is_err());
+        tool["args"].as_object_mut().unwrap().remove("approve");
+        let r = requests::tool(db, &tool).unwrap();
+        assert_eq!(r["state"], "waiting");
+        assert!(r.get("effect").is_none());
+        finish(
+            db,
+            &json!({"request_id":"first-batch","reason":"service_interrupted"}),
+        )
+        .unwrap();
+        let req =
+            json!({"action":"personal.decide","id":r["request"],"revision":1,"decision":"approve"});
+        let mut wrong = req.clone();
+        wrong["revision"] = json!(2);
+        assert!(requests::decide(db, &wrong).is_err());
+        let mut advance = json!({"action":"personal.perform","id":r["request"],"platform":platform,"confirmed":[]});
+        assert!(store.secretary(&advance).is_err());
+        assert_eq!(store.secretary(&req).unwrap().value["state"], "executing");
+        wrong = req.clone();
+        wrong["decision"] = json!("deny");
+        assert!(store.secretary(&wrong).is_err());
+        let mut ids = vec![];
+        for _ in 0..2 {
+            let issue = store.secretary(&advance).unwrap().value;
+            let id = issue["issue"]["id"].clone();
+            assert!(id.is_string() && !ids.contains(&id));
+            let mut staged = advance.clone();
+            staged["phase"] = json!("issue");
+            staged["issue_id"] = id.clone();
+            staged["token_hash"] = json!(sha256_hex(&id.to_string()));
+            staged["credentials_path"] = json!("fixture-path");
+            let p = store.secretary(&staged).unwrap().value;
+            assert_eq!(p["id"], id);
+            assert!(store.secretary(&staged).is_err());
+            recover(&store.db).unwrap();
+            assert_eq!(store.secretary(&req).unwrap().value["replay"], true);
+            assert_eq!(store.secretary(&advance).unwrap().value["confirm"], id);
+            ids.push(id);
+            advance["confirmed"] = json!(ids);
+        }
+        let result = store.secretary(&advance).unwrap().value;
+        assert_eq!(result["state"], "done");
+        assert_eq!(result["completed"].as_array().unwrap().len(), 2);
+        assert_eq!(store.secretary(&advance).unwrap().value, result);
+        assert_eq!(
+            store.secretary(&req).unwrap().value["result"],
+            result["result"]
+        );
+        assert!(!result.to_string().contains("fixture-path"));
+        assert_eq!(
+            receipt(&store.db, "first-batch").unwrap()["business"],
+            result
+        )
     }
 
     #[test]

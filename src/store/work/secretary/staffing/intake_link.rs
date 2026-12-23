@@ -100,6 +100,10 @@ pub(super) fn advance(tx: &Transaction<'_>, input: &Value, v: &Value) -> Result<
             step["agent"] = v["agent"].clone();
             step["epoch"] = v["epoch"].clone();
         }
+        "people" => {
+            step["people"] = v["people"].clone();
+            d["next"] = json!("team");
+        }
         "person" => {
             for key in ["agent", "identity", "name"] {
                 step[key] = v[key].clone();

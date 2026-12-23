@@ -284,6 +284,9 @@ impl App {
                         .fg(MUTED),
                     );
                 }
+                if turn["business"].is_object() {
+                    lines.extend(Text::from(requests::receipt(&turn["business"])).lines);
+                }
                 let label = match text(&turn["status"]) {
                     "waiting" => tr("Waiting · Ctrl+O", "待决定 · Ctrl+O"),
                     "queued" => tr(

@@ -213,6 +213,8 @@ const CHANNEL_MCP_TOOLS = new Set([
   "direct",
   "chat_lookup",
   "chat_question",
+  "chat_staffing",
+  "chat_follow",
   "secretary_context",
   "secretary_team",
   "secretary_step",

@@ -347,7 +347,9 @@ fn apply(
     } else {
         super::handle(tx, service, &req)?
     };
-    if out.value["issue"].is_object() {
+    if out.value["issue"].is_object()
+        || (r["phase"] == "issue" && operation["plan"]["kind"] == "people")
+    {
         return Ok(out);
     }
     let issued = r["phase"] == "issue";
@@ -367,6 +369,11 @@ fn apply(
     d["revision"] = json!(d["revision"].as_u64().unwrap() + 1);
     if reply["kind"] == "profile" {
         d["status"] = json!("created");
+    } else if reply["kind"] == "people" {
+        d["created"] = reply["people"][0].clone();
+        d["created_people"] = reply["people"].clone();
+        d["status"] = json!("created");
+        d["binding"] = reply["people"].clone();
     } else if reply["kind"] == "person" {
         d["created"] =
             json!({"id":reply["agent"],"identity":reply["identity"],"name":reply["name"]});

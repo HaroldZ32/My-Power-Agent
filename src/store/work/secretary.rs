@@ -117,7 +117,7 @@ impl Service {
     fn status(&self) -> Value {
         json!({"agent_id":self.id,"version":self.version,"policy":self.policy,
                "bound_instances":self.bindings["instances"],
-               "capabilities":["secretary.v1","personal.chat.v1","personal.contacts.v1","personal.requests.v1","director.proposals","manager.coordination.v1","manager.decisions.v1","secretary.continuity.v1","secretary.settings.v1","secretary.snapshots.v1","secretary.intake.v1","secretary.staffing.v1","secretary.drafts.v1","secretary.interpret.v1","secretary.drafts.read.v1","secretary.drafts.preview.v1","secretary.drafts.apply.v1","staffing.recommend.v1","staffing.delegation.v1","staffing.requests.v1","secretary.followups.v1","delivery.plan.v1","work.overview.v1","work.overview.events.v1","work.links.v1","secretary.team.v1","secretary.dialogue.v1","secretary.inquiries.v1","briefing.sources.v1","briefing.presence.v1","briefing.followups.v1","people.workspace.v1","work.groups.v1"]})
+               "capabilities":["secretary.v1","personal.chat.v1","personal.contacts.v1","personal.requests.v1","personal.plans.v1","director.proposals","manager.coordination.v1","manager.decisions.v1","secretary.continuity.v1","secretary.settings.v1","secretary.snapshots.v1","secretary.intake.v1","secretary.staffing.v1","secretary.drafts.v1","secretary.interpret.v1","secretary.drafts.read.v1","secretary.drafts.preview.v1","secretary.drafts.apply.v1","staffing.recommend.v1","staffing.delegation.v1","staffing.requests.v1","secretary.followups.v1","delivery.plan.v1","work.overview.v1","work.overview.events.v1","work.links.v1","secretary.team.v1","secretary.dialogue.v1","secretary.inquiries.v1","briefing.sources.v1","briefing.presence.v1","briefing.followups.v1","people.workspace.v1","work.groups.v1"]})
     }
 
     fn configure(&mut self, tx: &Transaction<'_>, r: &Value) -> Result<Value> {
@@ -753,7 +753,11 @@ impl Store {
             Self::secretary_tx(&tx, req)?
         };
         tx.commit()?;
-        if req["action"] == "staffing" && req["phase"] == "issue" {
+        if matches!(
+            req["action"].as_str(),
+            Some("staffing" | "personal.perform")
+        ) && req["phase"] == "issue"
+        {
             if let Some(id) = outcome.value["id"].as_str() {
                 self.roster.insert(id.to_owned());
             }
@@ -782,6 +786,9 @@ impl Store {
         }
         if action.starts_with("briefing.") {
             return briefing::request(tx, req);
+        }
+        if action == "personal.perform" {
+            return personal::perform(tx, req);
         }
         if action.starts_with("personal.") {
             return personal::handle(tx, req).map(ControlOutcome::plain);

@@ -391,7 +391,7 @@ impl Panel {
     fn submit(&mut self) -> Dispatch {
         let (key, editor) = self.editor.take()?;
         let s = editor.text.trim().to_owned();
-        if s.is_empty() && !matches!(key, "filter" | "paths" | "id") {
+        if s.is_empty() && !matches!(key, "filter" | "paths" | "id" | "name") {
             return None;
         }
         match key {
@@ -416,8 +416,23 @@ impl Panel {
                 self.assigning = json!({"kind":"person","agent":s});
                 self.edit("name", String::new());
             }
+            "batch" => {
+                let Ok(n @ 1..=16) = s.parse::<u64>() else {
+                    return self.error(tr("Choose 1–16", "请输入 1 至 16"));
+                };
+                let id = match mint_random_hex(6) {
+                    Ok(id) => (u64::from_str_radix(&id, 16).unwrap() + 1).to_string(),
+                    Err(e) => return self.error(e.to_string()),
+                };
+                return self.preview(json!({"kind":"people","agent":id,"count":n}));
+            }
             "name" => {
-                self.assigning["name"] = json!(s);
+                if s.is_empty() {
+                    self.assigning["kind"] = json!("people");
+                    self.assigning["count"] = json!(1);
+                } else {
+                    self.assigning["name"] = json!(s);
+                }
                 return self.preview(self.assigning.clone());
             }
             "outcome" => self.outcome = s,
@@ -560,6 +575,7 @@ impl Panel {
             }
             Char('v') if self.recommendations => return self.suggest(),
             Char('n') => self.edit("id", String::new()),
+            Char('N') => self.edit("batch", String::new()),
             Char('i') => {
                 self.selection = 0;
                 self.page = Page::History;

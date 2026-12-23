@@ -17,7 +17,7 @@ pub(super) fn project_ref(db: &Connection, name: &str, uid: &str) -> Result<()> 
 }
 
 impl Call<'_> {
-    fn targets(&self) -> Result<Vec<Value>> {
+    pub(super) fn targets(&self) -> Result<Vec<Value>> {
         let project = self.args["project"].as_str().unwrap_or("").trim();
         if project.is_empty() {
             let prior=self.db.query_row("SELECT result->'source' FROM chat_calls WHERE session=? AND result->>'state'='verified'
@@ -77,12 +77,16 @@ impl Call<'_> {
         models::check_fields(self.args, &["view", "project", "cursor"])?;
         let topic = field(self.args, "view")?;
         let global = matches!(topic, "people" | "models" | "projects");
+        if topic == "candidates" && !self.secretary() {
+            return invalid("outside_appointment");
+        }
         if !global
             && !matches!(
                 topic,
                 "team_names"
                     | "team_leader"
                     | "team_load"
+                    | "candidates"
                     | "team_count"
                     | "team_members"
                     | "progress"
@@ -172,6 +176,31 @@ impl Call<'_> {
         let p = Store::query_project(self.db, project)?
             .ok_or_else(|| Error::NotFound("project_not_found".into()))?;
         let board = Board::load(self.db, &p)?;
+        if topic == "candidates" {
+            let availability = availability::snapshot(
+                self.db,
+                &json!({"project":project,"expected_instance":resource["instance"]}),
+                None,
+            )?;
+            let mut candidates = availability["people"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|p| {
+                    p["eligible"] == true
+                        && matches!(p["availability"].as_str(), Some("idle" | "shareable"))
+                })
+                .map(|p| {
+                    json!({"id":p["id"],"name":p["display_name"],
+                    "availability":p["availability"],"active":p["active"],"queued":p["queued"]})
+                })
+                .collect::<Vec<_>>();
+            candidates.sort_by_key(|p| p["availability"] != "idle");
+            let mut result = json!({"project":project,"project_status":p.status,"version":board.version,"topic":topic,
+                "people":candidates,"total":candidates.len()});
+            paginate(&mut result, "people", &self.args["cursor"])?;
+            return Ok(result);
+        }
         let view = secretary::answers::read(
             self.db,
             &json!({"action":"work.answer","project":project,"instance":resource["instance"],"topic":topic}),

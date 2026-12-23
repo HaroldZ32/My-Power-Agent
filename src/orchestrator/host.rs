@@ -624,6 +624,8 @@ pub fn evaluate_tool_approval(
             | "direct"
             | "chat_lookup"
             | "chat_question"
+            | "chat_staffing"
+            | "chat_follow"
             | "secretary_context"
             | "secretary_team"
             | "secretary_step"

@@ -696,10 +696,24 @@ pub async fn serve(directory: &Path) -> MainResult<()> {
                     "groups",
                 ];
                 if role == "personal_secretary" {
-                    views.extend(["projects", "people", "models"])
+                    views.extend(["projects", "people", "models", "candidates"]);
+                    if std::env::var("MPA_CHAT_PLANS").as_deref() != Ok("off") {
+                        available.push(tool("chat_staffing",
+                            "Propose one reviewable staffing plan for a direct user request. hire creates new people only. transfer adds existing available people only. fill uses available people first, hiring for any remaining gap. For a choice conditional on availability, verify project candidates first and use the evidence to select the appropriate mode and people. Omit project for standalone hiring. Supply the project as mentioned, total count, exact constraints only. The platform resolves names, defaults, account, workload, availability, leader and group, then asks the human to review. Never ask them to supply arbitrary names or technical IDs. No approval or execution is possible through this tool. After a human edit, propose the revised plan here.",
+                            &["mode"],json!({"mode":{"type":"string","enum":["hire","transfer","fill"]},
+                                "project":{"type":"string"},"count":{"type":"integer","minimum":1,"maximum":8},
+                                "names":{"type":"array","description":"Explicit names for new people only","items":{"type":"string"}},
+                                "people":{"type":"array","description":"Selected existing names or IDs","items":{"type":"string"}},
+                                "exclude":{"type":"array","items":{"type":"string"}},"position":{"type":"string"},
+                                "harness":{"type":"string","enum":["pi","codex","dsh","agy"]},"profile":{"type":"string"},
+                                "model":{"type":"string"},"effort":{"type":"string"},"group":{"type":"string"},
+                                "leader":{"type":"string","description":"Only if user specified: first for first new addition, or current seat name or ID."}}),false));
+                        available.push(tool("chat_follow","Check a plan receipt in this conversation, or bring its original decision back for the human to withdraw or continue. Omit request for latest. Cannot approve anything.",
+                            &["action"],json!({"action":{"type":"string","enum":["status","withdraw","continue"]},"request":{"type":"string"}}),false));
+                    }
                 }
                 available.push(tool("chat_lookup",
-                    "Verify current facts. Supply a project name from the user or omit it to recheck the last verified project. Organization views (projects, people, models) take no project. For work blockers use attention. Follow returned cursors. The platform asks for any missing permission before reading data. A waiting request pauses this conversation.",
+                    "Verify current facts. Supply a project name from the user or omit it to recheck the last verified project. Organization views (projects, people, models) take no project. For work blockers use attention. Project candidates lists eligible people outside that project, ordered by availability. Follow returned cursors. The platform asks for any missing permission before reading data. A waiting request pauses this conversation.",
                     &["view"],json!({"view":{"type":"string","enum":views},"project":{"type":"string","maxLength":256},
                     "cursor":{"type":"object","additionalProperties":false,"properties":{"revision":{"type":"string"},"offset":{"type":"integer"}},"required":["revision","offset"]}}),true));
                 available.push(tool("chat_question",
