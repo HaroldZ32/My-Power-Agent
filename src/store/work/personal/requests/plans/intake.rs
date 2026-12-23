@@ -3,14 +3,27 @@
 use super::*;
 
 pub(super) fn sources(call: &Call<'_>) -> Result<Vec<String>> {
-    if let Some(id) = call.turn["decision_id"].as_str() {
-        let prior = get(call.db, id)?;
-        if prior["turn"] == call.key() && prior["tool"] == call.tool {
-            if let Some(text) = prior["decision"]["text"].as_str() {
-                let (_, paths) = local_sources(text)?;
-                if !paths.is_empty() {
-                    return Ok(paths);
-                }
+    // The newest decision can be a rename, a choice, or a fresh review
+    // after source drift. Look back through this turn's own request IDs
+    // (at most eight) for the last user edit that supplied local paths.
+    for event in entries(&call.turn["calls"]).iter().rev() {
+        if event["tool"] != call.tool || event["state"] != "waiting" {
+            continue;
+        }
+        let prior = get(call.db, field(event, "request")?)?;
+        if prior["turn"] != call.key()
+            || prior["session"] != call.session()
+            || prior["tool"] != call.tool
+        {
+            return conflict("stale_chat_decision");
+        }
+        if prior["state"] == "done" {
+            break;
+        }
+        if let Some(text) = prior["decision"]["text"].as_str() {
+            let (_, paths) = local_sources(text)?;
+            if !paths.is_empty() {
+                return Ok(paths);
             }
         }
     }

@@ -20,10 +20,16 @@ def exercise(lab):
             tty.project_view()
             tty.paste(f"接入 {source}，补登录")
             tty.keys("Enter")
+            # The directory already gives us a proposed name. Review it,
+            # then replace it locally before accepting the draft.
+            tty.wait("Y 接入", also=("source  ·  v", "补登录"))
+            assert intake("list")["drafts"][0]["project"] == source.name
+            tty.keys("n")
             tty.wait("项目名")
+            tty.keys(*(["BSpace"] * len(source.name)))
             tty.type("plain")
             tty.keys("Enter")
-            view = tty.wait("Y 接入")
+            view = tty.wait("Y 接入", also=("plain  ·  v",), absent=("项目名",))
             assert ".env" in view and "README" in view and "只读" in view
             assert "local-only-content" not in view and not (source / ".git").exists()
             tty.keys("w")
