@@ -185,6 +185,14 @@ fn effects(e: &Value, lines: &mut Vec<String>) {
 }
 
 pub(super) fn review(r: &Value) -> String {
+    describe(r, true)
+}
+
+pub(in crate::console) fn recorded_plan(r: &Value) -> String {
+    describe(r, false)
+}
+
+fn describe(r: &Value, actionable: bool) -> String {
     let mut lines = vec![format!(
         "{}  {}",
         tr("Request", "原话"),
@@ -196,13 +204,15 @@ pub(super) fn review(r: &Value) -> String {
     if r["receipt"].is_object() {
         lines.push(receipt(&r["receipt"]))
     }
-    lines.push(
-        tr(
-            "Return result to secretary · up to 1 follow-up turn · price unknown",
-            "结果告知秘书 · 最多续聊一轮 · 金额未知",
-        )
-        .into(),
-    );
+    if actionable {
+        lines.push(
+            tr(
+                "Return result to secretary · up to 1 follow-up turn · price unknown",
+                "结果告知秘书 · 最多续聊一轮 · 金额未知",
+            )
+            .into(),
+        );
+    }
     lines.push(format!(
         "{} {}",
         tr("Review", "核对编号"),

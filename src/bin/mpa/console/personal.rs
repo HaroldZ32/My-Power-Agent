@@ -3,6 +3,7 @@
 use super::*;
 use agent_channel::admin_client::ProjectEventStream;
 use composer::{Choice, Draft, Search};
+mod evidence;
 mod pending;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -10,6 +11,9 @@ use std::collections::{BTreeMap, BTreeSet};
 pub(super) enum Operation {
     Pending,
     Decisions,
+    Records,
+    MoreRecords,
+    Evidence,
     Inspect,
     Decide,
     Revoke,
@@ -436,6 +440,14 @@ impl App {
         };
         match op {
             Operation::Workspace | Operation::Clear | Operation::Restore => unreachable!(),
+            Operation::Records | Operation::MoreRecords => {
+                if op == Operation::MoreRecords {
+                    self.load_personal(&client, true).await?;
+                }
+                self.receipt_menu();
+                return Ok(());
+            }
+            Operation::Evidence => return self.view_evidence(&client, value).await,
             Operation::Decisions => return self.project_decisions(&client, value).await,
             Operation::Pending => {
                 self.load_personal(&client, false).await?;

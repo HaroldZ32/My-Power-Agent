@@ -239,6 +239,16 @@ impl App {
                 matches!(choice, composer::Choice::Perform(Op::Conflict(_)))
             }) {
                 tr("Schedule ", "协调选项 ")
+            } else if menu.options.first().is_some_and(|(_, choice)| {
+                matches!(
+                    choice,
+                    composer::Choice::Personal(
+                        personal::Operation::Evidence | personal::Operation::MoreRecords,
+                        _
+                    )
+                )
+            }) {
+                tr("Receipts ", "回执记录 ")
             } else if menu.contacts {
                 tr("Contact ", "联系人 ")
             } else if menu.mention {
@@ -352,7 +362,9 @@ impl App {
                             text(&call["tool"]),
                             visible(text(&source["project"])),
                             requests::topic(text(&source["view"])),
-                            call["observed_ms"]
+                            conversation::time_label(
+                                call["observed_ms"].as_i64().unwrap_or_default()
+                            )
                         ))
                         .fg(MUTED),
                     );

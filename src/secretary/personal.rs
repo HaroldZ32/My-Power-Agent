@@ -23,7 +23,7 @@ impl ControlPlaneHandle {
             }
             Some(
                 "personal.request" | "personal.receipt" | "personal.contacts" | "personal.seen"
-                | "personal.profiles",
+                | "personal.profiles" | "personal.evidence",
             ) => self.secretary_store(req).await,
             Some("personal.revoke") => {
                 let reply = self.secretary_store(req).await?;

@@ -399,6 +399,98 @@ pub(super) fn tool(db: &Connection, req: &Value) -> Result<Value> {
     call.run(&req["platform"])
 }
 
+/// Local history is independent of new model access. Resolve the caller's
+/// current contact and then match the immutable identity, turn and call.
+/// Never run a lookup or make a decision while displaying a past receipt.
+pub(super) fn evidence(db: &Connection, req: &Value) -> Result<Value> {
+    models::check_fields(req, &["action", "to", "request_id", "call_id"])?;
+    let recipient = peer(db, req)?;
+    let turn = receipt(db, field(req, "request_id")?)?;
+    if turn["to"]["identity"] != recipient.address.identity {
+        return conflict("receipt_recipient_changed");
+    }
+    let call = field(req, "call_id")?;
+    let key = field(&turn, "request_id")?;
+    let session = field(&turn, "session")?;
+    let find = |items: &Value| {
+        items
+            .as_array()
+            .into_iter()
+            .flatten()
+            .rev()
+            .find(|c| c["call_id"] == call)
+            .cloned()
+    };
+    let mut output = json!({"turn":key,"to":turn["to"],"name":turn["name"],"message":turn["text"],
+        "harness":turn["model"]["harness"],"model":turn["model"]["model"],"starts":turn["starts"]});
+    let decision = if let Some(event) = find(&turn["calls"]) {
+        let result = db.query_row(
+            "SELECT result FROM chat_calls WHERE id=? AND turn=? AND session=?",
+            params![call, key, session],
+            |r| stored_json(r.get(0)?),
+        )?;
+        output["call"] = event;
+        if result["state"] != "waiting" {
+            output["result"] = result;
+        }
+        // A follow-up may name a plan in a different turn. Only a
+        // waiting event owns a decision, even after an approved retry
+        // has appended a second event for this call.
+        turn["calls"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|c| c["call_id"] == call && c["state"] == "waiting")
+            .map(|c| c["request"].clone())
+            .unwrap_or(Value::Null)
+    } else if let Some(event) = find(&turn["host_records"]) {
+        output["call"] = event;
+        json!(call)
+    } else {
+        return invalid("unknown_chat_call");
+    };
+    if let Some(id) = decision.as_str() {
+        let r = get(db, id)?;
+        let native = output["call"]["native"] == true;
+        if r["turn"] != key
+            || r["session"] != session
+            || r["requester"] != turn["to"]
+            || (r["native"] == true) != native
+            || (!native && r["call_id"] != call)
+        {
+            return conflict("receipt_call_changed");
+        }
+        for field in [
+            "id",
+            "revision",
+            "state",
+            "kind",
+            "question",
+            "choices",
+            "decision",
+            "receipt",
+            "effect",
+            "previous_effect",
+            "review_id",
+            "original",
+            "resource",
+            "created_ms",
+            "expires_ms",
+        ] {
+            if let Some(v) = r.get(field) {
+                output["request"][field] = v.clone();
+            }
+        }
+        if let Some(resource) = output["request"]["resource"].as_object_mut() {
+            resource.remove("membership");
+        }
+    }
+    if let Some(source) = output["call"]["source"].as_object_mut() {
+        source.remove("membership");
+    }
+    Ok(output)
+}
+
 pub(super) fn inspect(db: &Connection, req: &Value) -> Result<Value> {
     models::check_fields(req, &["action", "id"])?;
     expire(db)?;

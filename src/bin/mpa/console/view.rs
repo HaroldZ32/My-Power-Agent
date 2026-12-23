@@ -491,6 +491,11 @@ impl App {
                 ),
                 (Target::Send, tr(" Send ", " 发送 "), tr("Send ", "发送 ")),
                 (
+                    Target::Records,
+                    tr(" Receipts ", " 回执 "),
+                    tr("Log ", "回执 "),
+                ),
+                (
                     Target::Toggle,
                     if self.pointer.enabled {
                         tr(" F8 Copy ", " F8 复制 ")
@@ -500,6 +505,9 @@ impl App {
                     "F8",
                 ),
             ] {
+                if target == Target::Records && !self.capability("personal.evidence.v1") {
+                    continue;
+                }
                 let label = if area.width < 62 { short } else { full };
                 let n = Line::from(label).width() as u16;
                 if start + n > context.right() {
@@ -888,20 +896,28 @@ impl App {
 
     fn popup(&self, f: &mut Frame, dialog: &Dialog) -> u16 {
         let area = f.area();
-        let width = area.width.saturating_sub(4).min(76);
+        let width = area
+            .width
+            .saturating_sub(4)
+            .min(if matches!(dialog, Dialog::Receipt(_)) {
+                108
+            } else {
+                76
+            });
         let extended = matches!(
             dialog,
-            Dialog::Confirm(
-                Op::Promote
-                    | Op::Coordinate
-                    | Op::Talk(
-                        Action::Write
-                            | Action::DecideDelivery(_)
-                            | Action::SaveTargets
-                            | Action::Meeting(_)
-                    ),
-                _
-            )
+            Dialog::Receipt(_)
+                | Dialog::Confirm(
+                    Op::Promote
+                        | Op::Coordinate
+                        | Op::Talk(
+                            Action::Write
+                                | Action::DecideDelivery(_)
+                                | Action::SaveTargets
+                                | Action::Meeting(_)
+                        ),
+                    _
+                )
         );
         let related =
             matches!(dialog, Dialog::Pick(ops, _) if matches!(ops.first(), Some(Op::OpenLink(_))));
@@ -910,6 +926,7 @@ impl App {
             Dialog::Pick(ops, _) => (ops.len().min(10) as u16 + 4).max(7),
             Dialog::Write(..) => 8,
             Dialog::Targets(_) | Dialog::Meeting(_) => 10,
+            Dialog::Receipt(_) => 42,
             _ if extended => 30,
             _ => 14,
         }
@@ -933,6 +950,7 @@ impl App {
             Dialog::Pick(..) => tr("Choose action", "选择操作"),
             Dialog::Briefing(_) => Op::Briefing.label(),
             Dialog::Coordination(_) => Op::Coordination.label(),
+            Dialog::Receipt(_) => tr("Read-only receipt", "只读回执"),
             Dialog::Notice(_) => tr("Notice", "提示"),
         };
         self.pointer.frame();
@@ -1168,7 +1186,7 @@ impl App {
                     "Enter 办理  ↑↓ 阅读  Esc 稍后",
                 )
             }
-            Dialog::Notice(body) => {
+            Dialog::Notice(body) | Dialog::Receipt(body) => {
                 if message(f, body.clone()) {
                     tr("↑↓ Scroll   Esc Close", "↑↓ 滚动   Esc 关闭")
                 } else {
@@ -1187,7 +1205,9 @@ impl App {
                 Dialog::Briefing(..) | Dialog::Coordination(..) => {
                     tr("Enter Act ↑↓ Esc Later", "Enter 办理 ↑↓ Esc 稍后")
                 }
-                Dialog::Notice(..) => tr("↑↓ Read  Esc Close", "↑↓ 阅读 Esc 关闭"),
+                Dialog::Notice(..) | Dialog::Receipt(..) => {
+                    tr("↑↓ Read  Esc Close", "↑↓ 阅读 Esc 关闭")
+                }
             }
         } else {
             hint
