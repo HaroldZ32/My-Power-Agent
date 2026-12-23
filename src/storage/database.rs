@@ -83,7 +83,8 @@ pub(crate) const PRESENCE_WRITER: i64 = 46;
 pub(crate) const MANAGER_REVIEW_WRITER: i64 = 47;
 // Personal turns have their own audience and must never be replayed by old writers.
 pub(crate) const PERSONAL_WRITER: i64 = 48;
-pub(crate) const MAILBOX_WRITER: i64 = PERSONAL_WRITER;
+pub(crate) const CHAT_PROFILE_WRITER: i64 = 49;
+pub(crate) const MAILBOX_WRITER: i64 = CHAT_PROFILE_WRITER;
 // Applies to per-agent stores (including work orders) and the shared KB.
 // An older writer could replace a vector but leave its origin untouched.
 const VECTOR_WRITER: i64 = 2;
@@ -310,6 +311,7 @@ impl Database {
                 (PRESENCE_WRITER,"presence_state","slot,epoch,left_ms,after_seq"),
                 (PRESENCE_WRITER,"briefings","id,epoch,since_ms,returned_ms,after_seq,through_seq,delivered_ms,read_ms"),
                 (PRESENCE_WRITER,"briefing_entries","briefing,seq,changes"),
+                (CHAT_PROFILE_WRITER,"chat_profiles","seq,scope,request_id,digest,body,created_ms"),
                 (PERSONAL_WRITER,"personal_turns","seq,identity,request_id,digest,status,body,created_ms,updated_ms,seen_ms"),
                 (MANAGER_REVIEW_WRITER,"manager_reviews","problem,epoch,body,created_ms"),
                 (GROUPS_WRITER,"work_groups","uid,group_id,name,version,contact,archived,created_ms,updated_ms"),
@@ -348,6 +350,13 @@ impl Database {
                 {
                     return Err(incompatible(&format!("invalid {table} ledger")));
                 }
+            }
+            if min_writer >= CHAT_PROFILE_WRITER && !db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_index_list('chat_profiles') WHERE name='chat_profile_scope')
+                 AND (SELECT count(*) FROM pragma_index_list('personal_turns') WHERE name IN ('personal_unread','personal_speaker'))=2
+                 AND NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='trigger' AND tbl_name='chat_profiles')",
+                [],|r|r.get::<_,bool>(0))? {
+                return Err(incompatible("invalid chat profile indexes or triggers"));
             }
             if min_writer >= PERSONAL_WRITER && !db.query_row(
                 "SELECT (SELECT count(*) FROM pragma_index_list('personal_turns') WHERE name IN ('personal_history','personal_active','personal_queue'))=3

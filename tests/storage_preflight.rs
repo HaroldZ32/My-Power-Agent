@@ -1990,3 +1990,26 @@ fn personal_chat_writer_upgrade_is_atomic_and_checks_active_index() {
         .unwrap();
     assert!(!f.run("storage-migrate").status.success());
 }
+
+#[test]
+fn chat_profile_migration_is_atomic_and_checks_the_scope_index() {
+    let f = Fixture::new();
+    f.report("storage-migrate");
+    let db = Connection::open(&f.mailbox).unwrap();
+    previous_writer(&db, 48);
+    db.execute_batch("CREATE TRIGGER stop BEFORE UPDATE OF min_writer ON mpa_format WHEN new.min_writer=49 BEGIN SELECT RAISE(ABORT,'stop'); END;").unwrap();
+    drop(db);
+    assert!(!f.run("storage-migrate").status.success());
+    let db = Connection::open(&f.mailbox).unwrap();
+    assert!(db.prepare("SELECT * FROM chat_profiles").is_err());
+    db.execute("DROP TRIGGER stop", []).unwrap();
+    drop(db);
+    let report = f.report("storage-migrate");
+    assert_eq!(report, f.report("storage-migrate"));
+    assert_eq!(report["counts"]["chat_profiles"], 0);
+    Connection::open(&f.mailbox)
+        .unwrap()
+        .execute("DROP INDEX chat_profile_scope", [])
+        .unwrap();
+    assert!(!f.run("storage-migrate").status.success());
+}

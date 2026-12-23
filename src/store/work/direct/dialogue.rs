@@ -202,6 +202,7 @@ pub(in crate::store::work) fn next(
          AND d.body->>'$.from.address.identity'=a.body->>'$.from.identity'
          AND d.body->'$.to[0].address'=a.body->'to'
          AND NOT EXISTS(SELECT 1 FROM work_runs WHERE owner=a.agent AND ended_ms IS NULL)
+         AND NOT EXISTS(SELECT 1 FROM personal_turns WHERE status='generating' AND body->>'$.to.id'=a.agent)
          AND NOT EXISTS(SELECT 1 FROM project_members m JOIN work_boards b ON b.project=m.project_name
              JOIN json_each(b.body,'$.orders') o
              WHERE m.agent_id=a.agent AND o.value->>'owner'=a.agent AND o.value->>'state'='RUNNING')

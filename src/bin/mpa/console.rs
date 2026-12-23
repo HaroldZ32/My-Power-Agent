@@ -119,6 +119,14 @@ impl Op {
             Self::Personal(personal::Operation::Workspace) => tr("Local workbench", "本机工作台"),
             Self::Personal(personal::Operation::Clear) => tr("Hide history here", "收起本会话历史"),
             Self::Personal(personal::Operation::Restore) => tr("Restore history", "恢复会话历史"),
+            Self::Personal(personal::Operation::Profiles) => {
+                tr("Personal chat model", "个人对话模型")
+            }
+            Self::Personal(personal::Operation::Defaults) => {
+                tr("Organization chat default", "组织对话默认模型")
+            }
+            Self::Personal(personal::Operation::Contacts) => tr("Switch contact", "切换联系人"),
+            Self::Personal(personal::Operation::Bind) => tr("Change chat model", "更换对话模型"),
             Self::Personal(_) => tr("One-to-one chat", "一对一对话"),
             Self::Work => tr("Work", "工作看板"),
             Self::Inquiry(_) => tr("Ask the leader", "向负责人查证"),
@@ -1163,14 +1171,16 @@ async fn session(app: &mut App, listener: &mut briefing::Listener) -> io::Result
                 || matches!(op, Op::Interpret(_))
                 || op == Op::Dialogue
                 || op == Op::Preview && (app.session_permission() || app.dialogue_permitted());
-            app.notice = if model {
-                tr("Generating…  Esc interrupt", "正在生成…  Esc 中断")
-            } else {
-                tr("Working…  Ctrl+C quit", "处理中…  Ctrl+C 退出")
+            if op != Op::Personal(personal::Operation::Update) {
+                app.notice = if model {
+                    tr("Generating…  Esc interrupt", "正在生成…  Esc 中断")
+                } else {
+                    tr("Working…  Ctrl+C quit", "处理中…  Ctrl+C 退出")
+                }
+                .into();
+                terminal.draw(|f| app.draw(f))?;
+                app.notice.clear();
             }
-            .into();
-            terminal.draw(|f| app.draw(f))?;
-            app.notice.clear();
             let typing = matches!(
                 op,
                 Op::Work | Op::WorkQuestion | Op::Direct(_) | Op::Personal(_)
@@ -1219,6 +1229,18 @@ async fn session(app: &mut App, listener: &mut briefing::Listener) -> io::Result
                 .into())
             }) {
                 app.composer.locating = false;
+                if op == Op::Personal(personal::Operation::Update) {
+                    // A queued invalidation can outlive an appointment. Do not stack
+                    // notices over the contact picker or switch to a replacement.
+                    app.notice = format!(
+                        "{} · {e}",
+                        tr(
+                            "Refresh or choose another contact (Ctrl+D)",
+                            "刷新或按 Ctrl+D 重选联系人"
+                        )
+                    );
+                    continue;
+                }
                 if op == Op::Refresh {
                     app.nav.stream = None;
                     app.room.stream = None;

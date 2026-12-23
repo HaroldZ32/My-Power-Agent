@@ -72,6 +72,7 @@ impl Draft {
 #[derive(Clone)]
 pub(super) enum Choice {
     Contact(Value),
+    Personal(personal::Operation, Value),
     Mention(String),
     Perform(Op),
     Settings,
@@ -201,6 +202,11 @@ impl App {
             }
             add("project", Op::Talk(Action::Projects));
             if self.personal_home() {
+                if self.capability("personal.contacts.v1") {
+                    add("switch", Op::Personal(personal::Operation::Contacts));
+                    add("profile", Op::Personal(personal::Operation::Profiles));
+                    add("org-chat", Op::Personal(personal::Operation::Defaults));
+                }
                 add("desk", Op::Personal(personal::Operation::Workspace));
                 add("clear", Op::Personal(personal::Operation::Clear));
                 add("history", Op::Personal(personal::Operation::Restore));
@@ -292,6 +298,7 @@ impl App {
                 }
                 if let Some((_, choice)) = menu.matches().get(menu.selected) {
                     match choice.clone() {
+                        Choice::Personal(op, v) => return Some((Op::Personal(op), v.to_string())),
                         Choice::Contact(peer) => {
                             return Some((Op::Direct(direct::Operation::Open), peer.to_string()))
                         }
@@ -323,6 +330,7 @@ impl App {
         use KeyCode::*;
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let home = self.personal_home();
+        let switch_person = home && self.capability("personal.contacts.v1");
         let draft = &mut self.composer.draft;
         match key.code {
             Esc if home && self.personal.active().is_some() => {
@@ -374,15 +382,19 @@ impl App {
             }
             Char('y') if ctrl => return self.review_proposal(),
             Char('k') if ctrl => self.search(false),
+            Char('d') if ctrl && switch_person => {
+                return self.begin(Op::Personal(personal::Operation::Contacts))
+            }
             Char('d') if ctrl => return self.begin(Op::Direct(direct::Operation::Contacts)),
             Char('p') if ctrl && !home => self.choose_project(),
             Char('r') if ctrl => return Some((Op::Refresh, String::new())),
             Char(_) if ctrl => {}
             Char('@')
-                if draft.editor.text[..draft.editor.cursor]
-                    .chars()
-                    .next_back()
-                    .is_none_or(char::is_whitespace) =>
+                if !home
+                    && draft.editor.text[..draft.editor.cursor]
+                        .chars()
+                        .next_back()
+                        .is_none_or(char::is_whitespace) =>
             {
                 self.search(true)
             }

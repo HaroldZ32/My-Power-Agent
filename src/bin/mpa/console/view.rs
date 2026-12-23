@@ -505,7 +505,11 @@ impl App {
                     if area.width < 43 {
                         tr("Chat", "对话")
                     } else {
-                        tr("Conversation", "秘书对话")
+                        if self.personal_home() && !self.personal.secretary() {
+                            tr("Conversation", "个人对话")
+                        } else {
+                            tr("Conversation", "秘书对话")
+                        }
                     },
                 ),
                 (Tab::Work, tr("Work", "工作看板")),
@@ -988,6 +992,7 @@ impl App {
                         | Op::Interpret(_)
                         | Op::Scope(..)
                         | Op::Direct(_)
+                        | Op::Personal(_)
                         | Op::Dialogue
                         | Op::Inquiry(_)
                 ) {

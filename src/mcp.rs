@@ -681,7 +681,7 @@ pub async fn serve(directory: &Path) -> MainResult<()> {
     });
     let mut available = tools();
     if let Ok(role) = std::env::var("MPA_PROJECT_ROLE") {
-        if role == "meeting" {
+        if matches!(role.as_str(), "meeting" | "personal") {
             available.retain(|t| t["name"] == "whoami");
             return serve_rpc_stdio("agent-channel", available, McpBackend::Channel(client)).await;
         }
