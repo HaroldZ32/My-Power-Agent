@@ -342,6 +342,7 @@ fn launch(db: &Connection, key: &str) -> Result<Value> {
     }
     history.reverse();
     turn["history"] = json!(history);
+    turn["earlier_answers"] = json!(requests::earlier_answers(db, &turn)?);
     turn["has_project_reference"] = json!(requests::references(db, &turn)?);
     Ok(turn)
 }
@@ -552,6 +553,85 @@ mod tests {
             assert_eq!(stopped["status"], "waiting");
         }
         pending
+    }
+
+    #[test]
+    fn review_successive_clarifications_stay_in_this_turn_only() {
+        let store = store();
+        let db = &store.db;
+        let key = "schedule";
+        let first = tool_request(
+            db,
+            key,
+            "chat_question",
+            &json!({"question":"Timezone?","choices":["UTC","Local"]}),
+        );
+        requests::decide(
+            db,
+            &json!({"id":first["request"],"revision":1,"decision":"answer","choices":[1]}),
+        )
+        .unwrap();
+        launch(db, key).unwrap();
+        let second = requests::tool(
+            db,
+            &json!({"request_id":key,"actor":secretary_id(db).unwrap(),
+            "tool":"chat_question","args":{"question":"When?","choices":[]}}),
+        )
+        .unwrap();
+        finish(
+            db,
+            &json!({"request_id":key,"reason":"service_interrupted"}),
+        )
+        .unwrap();
+        requests::decide(
+            db,
+            &json!({"id":second["request"],"revision":2,"decision":"answer","text":"07:45"}),
+        )
+        .unwrap();
+        let turn = launch(db, key).unwrap();
+        assert_eq!(
+            turn["earlier_answers"],
+            json!([{"question":"Timezone?","choices":["UTC"],"text":null}])
+        );
+        assert_eq!(turn["continuation"]["text"], "07:45");
+        finish(db, &json!({"request_id":key,"answer":"scheduled"})).unwrap();
+        begin(db, &message(db, "later")).unwrap();
+        let next = launch(db, "later").unwrap();
+        assert_eq!(next["earlier_answers"], json!([]));
+        assert!(!next.to_string().contains("07:45"));
+    }
+
+    #[test]
+    fn review_decisions_project_only_the_pending_records_after_permission() {
+        let mut store = store();
+        store
+            .execute_control(ControlCommand::CreateProject {
+                name: "delta".into(),
+                location: "/unused".into(),
+                hub_git_path: "/unused".into(),
+            })
+            .unwrap();
+        let db = &store.db;
+        db.execute("INSERT INTO human_questions(id,project_name,asked_by,kind,prompt,metadata_json,created_ms) VALUES('q','delta','8311','decision','Which format?','never-send',1),('a','delta','8311','alert','Alert only',NULL,2)",[]).unwrap();
+        let r = tool_request(
+            db,
+            "check",
+            "chat_lookup",
+            &json!({"view":"decisions","project":"delta"}),
+        );
+        assert_eq!(r["state"], "waiting");
+        assert!(!r.to_string().contains("Which format?"));
+        let out = requests::decide(
+            db,
+            &json!({"id":r["request"],"revision":1,"decision":"once"}),
+        )
+        .unwrap();
+        let value = &out["resume"]["continuation"];
+        assert_eq!(value["state"], "verified");
+        assert_eq!(value["items"][0]["title"], "Which format?");
+        assert_eq!(value["items"][0]["kind"], "question");
+        assert_eq!(value["items"].as_array().unwrap().len(), 1);
+        assert!(!value.to_string().contains("never-send"))
     }
 
     #[test]

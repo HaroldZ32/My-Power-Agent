@@ -168,6 +168,20 @@ impl Call<'_> {
     }
 
     fn project(&self, resource: &Value, topic: &str) -> Result<Value> {
+        if topic == "decisions" && self.secretary() {
+            let mut page =
+                secretary::answers::decision_page(self.db, resource, &self.args["cursor"])?;
+            for row in page["items"].as_array_mut().into_iter().flatten() {
+                let title = row["title"]
+                    .as_str()
+                    .or_else(|| row["outcome"].as_str())
+                    .unwrap_or_default();
+                let safe = prompt_text(title).unwrap_or_else(|_| "[withheld]".into());
+                *row = json!({"kind":row["kind"],"id":row["id"],"title":safe.chars().take(160).collect::<String>(),
+                        "phase":row["phase"],"next":row["next"],"updated_ms":row["updated_ms"]});
+            }
+            return Ok(page);
+        }
         let project = field(resource, "project")?;
         let p = Store::query_project(self.db, project)?
             .ok_or_else(|| Error::NotFound("project_not_found".into()))?;

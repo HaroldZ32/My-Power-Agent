@@ -701,7 +701,7 @@ pub async fn serve(directory: &Path) -> MainResult<()> {
                 available.push(tool("chat_lookup",
                     "Verify current facts. Supply a project name from the user or omit it to recheck the last verified project. Organization views (projects, people, models) take no project. For work blockers use attention. Follow returned cursors. The platform asks for any missing permission before reading data. A waiting request pauses this conversation.",
                     &["view"],json!({"view":{"type":"string","enum":views},"project":{"type":"string","maxLength":256},
-                    "cursor":{"type":"object","additionalProperties":false,"properties":{"revision":{"type":"string"},"offset":{"type":"integer"}},"required":["revision","offset"]}}),true));
+                    "cursor":{"type":"object","additionalProperties":false,"properties":{"revision":{"type":"string"},"offset":{"type":"integer"},"after":{"type":"string"}},"required":["revision"]}}),true));
                 available.push(tool("chat_question",
                     "Ask the human for a missing fact or preference. Use only if the difference matters. Never ask for a credential, permission, or approval here. Index recommendations from 1. An empty list allows a custom answer. The platform resumes with a structured answer.",
                     &["question","choices"],json!({"question":{"type":"string","maxLength":500},"choices":{"type":"array","maxItems":8,"items":{"type":"string","maxLength":160}},
