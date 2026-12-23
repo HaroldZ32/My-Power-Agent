@@ -209,6 +209,9 @@ impl App {
                     }
                     add("revoke", Op::Personal(personal::Operation::Revoke));
                 }
+                if self.capability("personal.evidence.v1") {
+                    add("receipts", Op::Personal(personal::Operation::Records));
+                }
                 if self.capability("personal.budget.v1") {
                     add("budget", Op::Personal(personal::Operation::Budget));
                 }

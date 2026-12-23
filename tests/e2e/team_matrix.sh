@@ -43,6 +43,7 @@ run_fixture() {
 if [[ "$suite" == dialogue || "$suite" == all ]]; then
   run_fixture home_chat
   run_fixture chat_budget
+  run_fixture chat_receipts
   run_fixture personal_chat
   run_fixture personal_tools
   run_fixture personal_pointer

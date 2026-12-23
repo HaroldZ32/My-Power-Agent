@@ -16,6 +16,7 @@ pub(super) enum Target {
     Conflicts,
     Clear,
     History,
+    Records,
     Send,
     Toggle,
     Menu(usize, String),
@@ -212,7 +213,8 @@ impl App {
                 Dialog::Confirm(..)
                 | Dialog::Briefing(_)
                 | Dialog::Coordination(_)
-                | Dialog::Notice(..) => page,
+                | Dialog::Notice(..)
+                | Dialog::Receipt(..) => page,
                 _ => return None,
             };
             return self.key(KeyEvent::from(code));
@@ -304,6 +306,7 @@ impl App {
                 (_, Close) => return self.key(KeyEvent::from(KeyCode::Esc)),
                 (
                     Dialog::Write(..)
+                    | Dialog::Receipt(..)
                     | Dialog::Targets(..)
                     | Dialog::Briefing(..)
                     | Dialog::Coordination(..)
@@ -327,6 +330,7 @@ impl App {
             Contact => return self.begin(Op::Personal(Operation::Contacts)),
             Clear => return Some((Op::Personal(Operation::Clear), String::new())),
             History => return Some((Op::Personal(Operation::Restore), String::new())),
+            Records => return self.begin(Op::Personal(Operation::Records)),
             Conflicts if self.tab == super::Tab::Work => return self.begin(Op::Coordination),
             Pending => return self.begin(Op::Personal(Operation::Pending)),
             Send if self.editing() => return self.compose_key(KeyEvent::from(KeyCode::Enter)),

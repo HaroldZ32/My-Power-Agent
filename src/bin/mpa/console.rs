@@ -134,6 +134,9 @@ impl Op {
             Self::Personal(personal::Operation::Revoke) => {
                 tr("Revoke session access", "撤销本会话许可")
             }
+            Self::Personal(personal::Operation::Records) => {
+                tr("Read-only receipts", "查看原始回执")
+            }
             Self::Personal(personal::Operation::Pending) => tr("Pending decisions", "待处理请求"),
             Self::Personal(personal::Operation::Decisions) => tr("Project decisions", "项目待办"),
             Self::Personal(personal::Operation::Budget | personal::Operation::SetBudget) => {
@@ -273,6 +276,7 @@ enum Dialog {
     Meeting(conversation::MeetingForm),
     Confirm(Op, String),
     Notice(String),
+    Receipt(String),
     Briefing(String),
     Coordination(String),
 }
@@ -614,13 +618,16 @@ impl App {
                     self.briefing_menu();
                     return None;
                 }
-                (_, Esc) | (Dialog::Notice(_), Enter) | (Dialog::Confirm(..), Char('n' | 'N')) => {
+                (_, Esc)
+                | (Dialog::Notice(_) | Dialog::Receipt(_), Enter)
+                | (Dialog::Confirm(..), Char('n' | 'N')) => {
                     self.room.forget_review();
                     self.composer.locating = false;
                     return None;
                 }
                 (
                     Dialog::Notice(_)
+                    | Dialog::Receipt(_)
                     | Dialog::Briefing(_)
                     | Dialog::Coordination(_)
                     | Dialog::Confirm(..),
@@ -628,6 +635,7 @@ impl App {
                 ) => self.popup_scroll = self.popup_scroll.saturating_add(3),
                 (
                     Dialog::Notice(_)
+                    | Dialog::Receipt(_)
                     | Dialog::Briefing(_)
                     | Dialog::Coordination(_)
                     | Dialog::Confirm(..),

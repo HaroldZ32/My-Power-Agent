@@ -4,7 +4,7 @@ use super::*;
 mod plans;
 mod workplace;
 use agent_channel::theme::{ACCENT, GOLD, INK, MUTED};
-pub(super) use plans::receipt;
+pub(super) use plans::{receipt, recorded_plan};
 use ratatui::{
     layout::{Constraint, Layout, Rect},
     style::{Style, Stylize},

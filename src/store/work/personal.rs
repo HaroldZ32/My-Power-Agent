@@ -445,6 +445,7 @@ pub(super) fn handle(tx: &Transaction<'_>, req: &Value) -> Result<Value> {
         "personal.tool" => requests::tool(tx, req),
         "personal.pause" => requests::plans::pause(tx, req),
         "personal.request" => requests::inspect(tx, req),
+        "personal.evidence" => requests::evidence(tx, req),
         "personal.decide" => {
             if req["decision"] == "cancel" {
                 if let Some(result) = requests::plans::cancel_pending(tx, req)? {
@@ -629,6 +630,121 @@ mod tests {
         let turn = receipt(&s.db, "last").unwrap();
         assert_eq!(turn["business"], done);
         assert_eq!(turn["status"], "done");
+    }
+
+    #[test]
+    fn personal_evidence_is_read_only_and_scoped_to_the_original_recipient_and_call() {
+        let mut s = store();
+        people::insert(&s.db, "8141", "ReceiptFixture8141").unwrap();
+        let actor = json!(address::person(&s.db, "8141").unwrap().address);
+        let pending = tool_request(&s.db, "proof", "chat_lookup", &json!({"view":"people"}));
+        let page = list(&s.db, &json!({})).unwrap();
+        let turn = &page["items"][0];
+        let query = json!({"action":"personal.evidence","request_id":"proof","to":turn["to"],"call_id":turn["calls"][0]["call_id"]});
+        let before = s.secretary(&query).unwrap().value;
+        assert_eq!(before["request"]["state"], "pending");
+        assert!(before["result"].is_null() && !before.to_string().contains("ReceiptFixture8141"));
+        let decision = json!({"id":pending["request"],"revision":1,"decision":"once"});
+        requests::decide(&s.db, &decision).unwrap();
+        launch(&s.db, "proof").unwrap();
+        finish(&s.db, &json!({"request_id":"proof","answer":"One record"})).unwrap();
+        let proof = s.secretary(&query).unwrap().value;
+        assert_eq!(proof["request"]["state"], "allowed_once");
+        assert_eq!(proof["result"]["state"], "verified");
+        assert!(proof["result"].to_string().contains("ReceiptFixture8141"));
+        assert!(proof["request"].get("host_session").is_none());
+        assert!(proof["request"].get("scope").is_none());
+        let mut wrong = query.clone();
+        wrong["to"] = actor;
+        assert!(s.secretary(&wrong).is_err());
+        wrong = query.clone();
+        wrong["call_id"] = json!("other");
+        assert!(s.secretary(&wrong).is_err());
+        let other = tool_request(&s.db, "refusal", "chat_lookup", &json!({"view":"people"}));
+        requests::decide(
+            &s.db,
+            &json!({"id":other["request"],"revision":1,"decision":"deny"}),
+        )
+        .unwrap();
+        wrong = query.clone();
+        wrong["request_id"] = json!("refusal");
+        assert!(s.secretary(&wrong).is_err());
+        wrong["call_id"] = receipt(&s.db, "refusal").unwrap()["calls"][0]["call_id"].clone();
+        let denied = s.secretary(&wrong).unwrap().value;
+        assert_eq!(denied["request"]["state"], "denied");
+        assert!(!denied.to_string().contains("ReceiptFixture8141"));
+        requests::revoke(
+            &s.db,
+            &json!({"action":"personal.revoke","session":turn["session"],"to":turn["to"]}),
+        )
+        .unwrap();
+        let old = list(&s.db, &json!({})).unwrap();
+        assert_eq!(s.secretary(&query).unwrap().value, proof);
+        assert_eq!(list(&s.db, &json!({})).unwrap(), old);
+    }
+
+    #[test]
+    fn personal_evidence_separates_a_status_check_from_the_original_plan() {
+        let mut s = store();
+        people::insert(&s.db, "8141", "Fixture8141").unwrap();
+        director::replace_appointment(&s.db, Some("8141"), &json!({"level":1})).unwrap();
+        let plan = tool_request(
+            &s.db,
+            "proposal",
+            "chat_assignment",
+            &json!({"action":"dismiss"}),
+        );
+        let id = &plan["request"];
+        s.secretary(&json!({"action":"personal.decide","id":id,"revision":1,"decision":"approve"}))
+            .unwrap();
+        let run = json!({"action":"personal.perform","id":id});
+        let done = s.secretary(&run).unwrap().value;
+        let original = receipt(&s.db, "proposal").unwrap();
+        let query = json!({"action":"personal.evidence","request_id":"proposal","to":original["to"],"call_id":plan["call_id"]});
+        let evidence = s.secretary(&query).unwrap().value;
+        assert_eq!(evidence["request"]["state"], "done");
+        assert_eq!(evidence["request"]["receipt"], done);
+        assert_eq!(evidence["request"]["kind"], "plan");
+        assert!(evidence["request"]["effect"].is_object());
+        let check = tool_request(
+            &s.db,
+            "status",
+            "chat_follow",
+            &json!({"action":"status","request":id}),
+        );
+        finish(&s.db, &json!({"request_id":"status","answer":"Done"})).unwrap();
+        let followup = json!({"action":"personal.evidence","request_id":"status","to":original["to"],"call_id":check["call_id"]});
+        let report = s.secretary(&followup).unwrap().value;
+        assert_eq!(report["result"], check);
+        assert!(report["request"].is_null());
+        assert_eq!(s.secretary(&query).unwrap().value, evidence);
+    }
+
+    #[test]
+    fn personal_evidence_does_not_reopen_or_redispatch_a_host_question() {
+        let mut s = store();
+        let db = &s.db;
+        let msg = message(db, "native-history");
+        begin(db, &msg).unwrap();
+        let turn = launch(db, "native-history").unwrap();
+        let id = mint_random_hex(16).unwrap();
+        let request = json!({"action":"personal.native.open","request_id":"native-history","id":id,"actor":secretary_id(db).unwrap(),
+            "harness":"pi","host_session":"original-private-session","details":{"origin":"not-an-operator-handle","call":"two","ttl_ms":60000,
+            "prompt":{"kind":"question","question":"How many?","choices":["One","Two"]}}});
+        requests::native::handle(db, &request).unwrap();
+        let reply = json!({"id":id,"revision":1,"decision":"answer","choices":[2]});
+        requests::decide(db, &reply).unwrap();
+        requests::native::handle(db,&json!({"action":"personal.native.sent","id":id,"sent":true,"host_session":"original-private-session"})).unwrap();
+        finish(db, &json!({"request_id":"native-history","answer":"Two"})).unwrap();
+        let query = json!({"action":"personal.evidence","to":turn["to"],"request_id":"native-history","call_id":id});
+        let view = s.secretary(&query).unwrap().value;
+        assert_eq!(view["request"]["state"], "answered");
+        assert_eq!(view["request"]["decision"], reply);
+        assert_eq!(view["request"]["choices"][1], "Two");
+        assert!(!view.to_string().contains("original-private-session"));
+        assert!(!view.to_string().contains("not-an-operator-handle"));
+        assert!(view.get("native_dispatch").is_none());
+        assert_eq!(list(&s.db, &json!({})).unwrap()["pending"], json!([]));
     }
 
     #[test]

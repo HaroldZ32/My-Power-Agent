@@ -103,7 +103,11 @@ fn open(db: &Connection, req: &Value) -> Result<Value> {
     db.execute("INSERT INTO chat_requests(id,identity,session,turn,call_id,kind,revision,scope,state,created_ms,expires_ms,body)
         VALUES(?,?,?,?,?,?,?,?,'native_live',?,?,?)",
         params![id,field(&turn["to"],"identity")?,field(&turn,"session")?,key,call,kind,count+1,scope,now,expiry,body.to_string()])?;
-    db.execute("UPDATE personal_turns SET body=json_set(body,'$.restricted',json('true')) WHERE request_id=?",[key])?;
+    let event =
+        json!({"native":true,"tool":body["tool"],"kind":kind,"observed_ms":now,"call_id":id});
+    db.execute("UPDATE personal_turns SET body=json_insert(json_set(body,'$.restricted',json('true'),
+        '$.host_records',coalesce(body->'host_records',json('[]'))->'$'),'$.host_records[#]',json(?)) WHERE request_id=?",
+        params![event.to_string(),key])?;
     Ok(json!({"id":id}))
 }
 
