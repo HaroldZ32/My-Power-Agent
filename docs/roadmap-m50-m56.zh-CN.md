@@ -1,10 +1,10 @@
 # MPA 路线图 · M50–M56　打开就能和 Agent 说话
 
-**本轮定案，待实施** · 基线 [v0.5.0](releases/v0.5.0.md) 合回 `develop` 的 `224869e` · [实施计划](plan-m50-m56.zh-CN.md) · [首批交付](plan-m50-m56.zh-CN.md#start) · [验收红线](#gates) · [远期方向](roadmap-long-term.zh-CN.md)
+**[本轮实现与验收](acceptance-m50-m56.zh-CN.md)** · [独立实模复验待完成](acceptance-m50-m56.zh-CN.md#v11) · 基线 [v0.5.0](releases/v0.5.0.md) 合回 `develop` 的 `224869e` · [实施计划](plan-m50-m56.zh-CN.md) · [首批交付](plan-m50-m56.zh-CN.md#start) · [验收红线](#gates) · [远期方向](roadmap-long-term.zh-CN.md)
 
 **用户说目标，Agent 自己查证、选择工具、提出方案、办理并跟进。用户只补充真正缺失的信息，决定是否授权、是否接受结果。** 打开 `mpa` 默认和秘书一对一交流。一个项目都没有也能聊。项目是工作对象，只有操作具体项目时才需要确定范围。
 
-上一轮 [M45](roadmap-m43-m49.zh-CN.md#m45) 已提出这个方向。[上一轮验收](acceptance-m43-m49.zh-CN.md)验证了团队查询、项目会话、工单执行等基础能力。0.5.0 的默认输入仍由本机分流，模型聊天只能给建议，建人与入组分别核对。本轮重新定义**日常使用路径的完成条件**。以下描述均为目标行为。已安装版本的用法见[现行对话指南](conversation.zh-CN.md)。
+上一轮 [M45](roadmap-m43-m49.zh-CN.md#m45) 已提出这个方向。[上一轮验收](acceptance-m43-m49.zh-CN.md)验证了团队查询、项目会话、工单执行等基础能力。0.5.0 的默认输入仍由本机分流，模型聊天只能给建议，建人与入组分别核对。本轮重新定义**日常使用路径的完成条件**。以下保留目标行为。已验证的范围见[验收记录](acceptance-m50-m56.zh-CN.md)，操作方法见[现行对话指南](conversation.zh-CN.md)。
 
 <a id="scenario"></a>
 ## 一次从闲聊到交付的演练

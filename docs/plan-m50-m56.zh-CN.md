@@ -2,7 +2,7 @@
 
 [路线图](roadmap-m50-m56.zh-CN.md) · [首批交付](#start) · [任务依赖](#batches) · [实现约定](#contracts) · [验收矩阵](#verification) · [证据与判定](#evidence) · [升级与回退](#rollout)
 
-**状态　方案已定，实施待开始。** 基线为 [v0.5.0](releases/v0.5.0.md) 合回 `develop` 的 `224869e`。本页的任务、接口行为和新增测试均为计划。勾选任务时附实现 PR、对应场景、结果和缺口。对用户可见的约定以[首页和三类请求](roadmap-m50-m56.zh-CN.md#home)为准，具体类型名和文件拆分可随实现调整。
+**状态　实现与隔离验收已有记录，G2 独立盲测仍待验。** 基线为 [v0.5.0](releases/v0.5.0.md) 合回 `develop` 的 `224869e`。下文保留原计划和验收条件。带行号的源码链接指向该基线，便于对照改动前的行为。勾选表示对应的实现与回归已有证据。各项的实测范围、失败与重试见[验收记录](acceptance-m50-m56.zh-CN.md)。回环模型由脚本控制，不能单独证明模型自主判断。
 
 <a id="start"></a>
 ## 前三批分别交付一个演示
@@ -84,38 +84,38 @@
 2. **分别处理三种决定。** 问题绑定题目版本和可选答案，允许自填。许可绑定身份、会话、工具、资源、操作及上限，按次或在允许的窄范围内本会话有效。人员变更、任命、交付等具体方案绑定服务器签发的核对编号和效果摘要，禁止“今后一律批准”。客户端只提交原请求引用、修订和决定。
 3. **区分暂缓、拒绝与过期。** 关闭弹窗只暂缓，待办可找回。拒绝阻止对应动作，Agent 可以缩小方案或解释无法完成的部分。禁止重复请求同一被拒范围。取消、撤权、过期、方案变化后旧按钮失效，普通消息里的“可以”不能替代授权事件。
 4. **准确续办。** 决定与回执原子登记，相同请求同参返回原结果，改参或相反决定报冲突。业务步骤按原请求和步骤号幂等。跨文件或外部调用先登记意图，结果不明先查证。续办只执行未完成且仍获授权的步骤，明确列出已发生、待处理或无法撤销的效果。
-5. **等待有界。** [当前秘书单轮](../src/secretary/service.rs#L508)和临时会话有 120 秒限制，[终端长操作](../src/bin/mpa/console.rs#L1166)有 150 秒超时。待决业务从模型调用中分离，保存停点后释放资源。原生请求只能在原会话仍有效时回传。已经失效则标明终止，支持的业务按原记录重建，禁止重放失效的原生命令。
+5. **等待有界。** [当前秘书单轮](https://github.com/HaroldZ32/My-Power-Agent/blob/224869eed6e20a6058a75a9112ef22cf6eea6386/src/secretary/service.rs#L508)和临时会话有 120 秒限制，[终端长操作](https://github.com/HaroldZ32/My-Power-Agent/blob/224869eed6e20a6058a75a9112ef22cf6eea6386/src/bin/mpa/console.rs#L1166)有 150 秒超时。待决业务从模型调用中分离，保存停点后释放资源。原生请求只能在原会话仍有效时回传。已经失效则标明终止，支持的业务按原记录重建，禁止重放失效的原生命令。
 
 <a id="m50"></a>
 ## M50　首页和个人对话
 
-- [ ] **A1　首页回车直聊。** 按[首个演示](#start)调整[输入路由](../src/bin/mpa/console/composer.rs#L370)、[自动选项目](../src/bin/mpa/console/conversation.rs#L346)和[本机会话](../src/secretary.rs#L121)。默认普通文字直送秘书。删除首页项目入口和解释模式前置选择。分离[全局历史列表与单线程上下文](../src/store/work/secretary/continuity.rs)，不把所有项目历史传给模型。显式共享操作在操作内确定受众。
-- [ ] **A2　切换对话对象。** 复用 [Ctrl+D](../src/bin/mpa/console/direct.rs)、[角色寻址](../src/store/work/address.rs)和[搜索菜单](../src/bin/mpa/console/view/composer_view.rs)。首页显示快捷键、当前对象与私聊范围。选择秘书始终返回同一秘书会话，去掉重复的同名私信入口。Enter 发送，无每条 Y 确认。验证重名、改名、换任、草稿和迟到回包。
-- [ ] **A3　所有长期 Agent 可连续交流。** 接 A2，扩展[单条空闲回复](../src/store/work/direct/dialogue.rs)及[对话运行](../src/orchestrator/work/meeting.rs)。支持无任职、兼任、工作中、空闲和离线。按个人线程送入获准历史和只读工具，收到、已读、排队、回复、失败分别显示。复用席位互斥和预算，避免双开与自动互答。旧私信不自动唤醒、不追溯收费。
-- [ ] **A4　清屏与待办。** 以会话为单位记录本机可见历史起点，`Ctrl+L` 与 `/clear` 在秘书和其他会话均有效。提供恢复历史入口。重复进度合并，待处理独立补读。刷新、切人、重连后旧动态不刷回。清屏不撤权、不取消任务、不删除记录。
-- [ ] **A5　鼠标与流式交互。** [终端事件](../src/bin/mpa/console.rs#L1076)统一分发键盘、鼠标、粘贴和调整尺寸事件。替换[生成中独占读键](../src/bin/mpa/console/conversation.rs#L933)，按会话和操作号投递消息。优先处理最上层弹窗，支持点击、滚动、中文光标、复制和关闭鼠标捕获，退出恢复终端。先覆盖对话和审批，再覆盖看板、人员、配置等主 TUI 页面。
+- [x] **A1　首页回车直聊。** 按[首个演示](#start)调整[输入路由](https://github.com/HaroldZ32/My-Power-Agent/blob/224869eed6e20a6058a75a9112ef22cf6eea6386/src/bin/mpa/console/composer.rs#L370)、[自动选项目](https://github.com/HaroldZ32/My-Power-Agent/blob/224869eed6e20a6058a75a9112ef22cf6eea6386/src/bin/mpa/console/conversation.rs#L346)和[本机会话](https://github.com/HaroldZ32/My-Power-Agent/blob/224869eed6e20a6058a75a9112ef22cf6eea6386/src/secretary.rs#L121)。默认普通文字直送秘书。删除首页项目入口和解释模式前置选择。分离[全局历史列表与单线程上下文](../src/store/work/secretary/continuity.rs)，不把所有项目历史传给模型。显式共享操作在操作内确定受众。　[#187](https://github.com/HaroldZ32/My-Power-Agent/pull/187)、[#208](https://github.com/HaroldZ32/My-Power-Agent/pull/208) · [V1](acceptance-m50-m56.zh-CN.md#v1)
+- [x] **A2　切换对话对象。** 复用 [Ctrl+D](../src/bin/mpa/console/direct.rs)、[角色寻址](../src/store/work/address.rs)和[搜索菜单](../src/bin/mpa/console/view/composer_view.rs)。首页显示快捷键、当前对象与私聊范围。选择秘书始终返回同一秘书会话，去掉重复的同名私信入口。Enter 发送，无每条 Y 确认。验证重名、改名、换任、草稿和迟到回包。　[#188](https://github.com/HaroldZ32/My-Power-Agent/pull/188)、[#192](https://github.com/HaroldZ32/My-Power-Agent/pull/192) · [V2](acceptance-m50-m56.zh-CN.md#v2)
+- [x] **A3　所有长期 Agent 可连续交流。** 接 A2，扩展[单条空闲回复](../src/store/work/direct/dialogue.rs)及[对话运行](../src/orchestrator/work/meeting.rs)。支持无任职、兼任、工作中、空闲和离线。按个人线程送入获准历史和只读工具，收到、已读、排队、回复、失败分别显示。复用席位互斥和预算，避免双开与自动互答。旧私信不自动唤醒、不追溯收费。　[#188](https://github.com/HaroldZ32/My-Power-Agent/pull/188)、[#205](https://github.com/HaroldZ32/My-Power-Agent/pull/205)、[#208](https://github.com/HaroldZ32/My-Power-Agent/pull/208) · [V2](acceptance-m50-m56.zh-CN.md#v2)、[V8](acceptance-m50-m56.zh-CN.md#v8)
+- [x] **A4　清屏与待办。** 以会话为单位记录本机可见历史起点，`Ctrl+L` 与 `/clear` 在秘书和其他会话均有效。提供恢复历史入口。重复进度合并，待处理独立补读。刷新、切人、重连后旧动态不刷回。清屏不撤权、不取消任务、不删除记录。　[#187](https://github.com/HaroldZ32/My-Power-Agent/pull/187)、[#192](https://github.com/HaroldZ32/My-Power-Agent/pull/192)、[#209](https://github.com/HaroldZ32/My-Power-Agent/pull/209) · [V3](acceptance-m50-m56.zh-CN.md#v3)、[V4](acceptance-m50-m56.zh-CN.md#v4)
+- [x] **A5　鼠标与流式交互。** [终端事件](https://github.com/HaroldZ32/My-Power-Agent/blob/224869eed6e20a6058a75a9112ef22cf6eea6386/src/bin/mpa/console.rs#L1076)统一分发键盘、鼠标、粘贴和调整尺寸事件。替换[生成中独占读键](https://github.com/HaroldZ32/My-Power-Agent/blob/224869eed6e20a6058a75a9112ef22cf6eea6386/src/bin/mpa/console/conversation.rs#L933)，按会话和操作号投递消息。优先处理最上层弹窗，支持点击、滚动、中文光标、复制和关闭鼠标捕获，退出恢复终端。先覆盖对话和审批，再覆盖看板、人员、配置等主 TUI 页面。　[#191](https://github.com/HaroldZ32/My-Power-Agent/pull/191) · [V3](acceptance-m50-m56.zh-CN.md#v3)、[V10](acceptance-m50-m56.zh-CN.md#v10)
 
 <a id="m51"></a>
 ## M51　让秘书拥有普通 Agent 的工具调用能力
 
-- [ ] **B1　统一会话执行。** 保留秘书身份，复用宿主会话、工具协商与运行事件。拆开[只读聊天提示](../src/secretary/continuity.rs#L170)、[只抽取字段的解释器](../src/secretary/proposal/interpret.rs)和[已授权步骤](../src/secretary/service.rs#L315)的适用范围。默认允许模型反复查证、修订、调用下一个获准工具。原有固定解析只服务显式兼容入口和标注的本机降级。给每次模型选用的工具关联来源、调用号、输入版本和结果。
-- [ ] **B2　查人、查事与跨项目追问。** 接 B1、C1、C2。把[团队与工作事实](../src/store/work/secretary/answers.rs)、任职、工作负载、待决事项、进展与可用配置作为可发现工具。项目在工具调用时解析。返回最小投影、时间与分页依据。切换话题、同名重建、项目暂停、缺权限、空结果分别处理，不把全部目录预送模型。
-- [ ] **B3　从原话到回执。** 接 B2、C3。提供有类型的拟办、修订、撤回、执行已批方案、查回执和跟进工具。由服务端生成真实方案，保留用户指定值和明确的排除项。模型建议可选、可改，选完直接续办。禁止依赖「只办第二件」等固定口令或把建议复制到输入框再解析。无可用拟办工具时只给建议并解释限制。
+- [x] **B1　统一会话执行。** 保留秘书身份，复用宿主会话、工具协商与运行事件。拆开[只读聊天提示](https://github.com/HaroldZ32/My-Power-Agent/blob/224869eed6e20a6058a75a9112ef22cf6eea6386/src/secretary/continuity.rs#L170)、[只抽取字段的解释器](../src/secretary/proposal/interpret.rs)和[已授权步骤](https://github.com/HaroldZ32/My-Power-Agent/blob/224869eed6e20a6058a75a9112ef22cf6eea6386/src/secretary/service.rs#L315)的适用范围。默认允许模型反复查证、修订、调用下一个获准工具。原有固定解析只服务显式兼容入口和标注的本机降级。给每次模型选用的工具关联来源、调用号、输入版本和结果。　[#189](https://github.com/HaroldZ32/My-Power-Agent/pull/189)、[#209](https://github.com/HaroldZ32/My-Power-Agent/pull/209) · [V1](acceptance-m50-m56.zh-CN.md#v1)、[V4](acceptance-m50-m56.zh-CN.md#v4)、[V11](acceptance-m50-m56.zh-CN.md#v11)
+- [x] **B2　查人、查事与跨项目追问。** 接 B1、C1、C2。把[团队与工作事实](../src/store/work/secretary/answers.rs)、任职、工作负载、待决事项、进展与可用配置作为可发现工具。项目在工具调用时解析。返回最小投影、时间与分页依据。切换话题、同名重建、项目暂停、缺权限、空结果分别处理，不把全部目录预送模型。　[#189](https://github.com/HaroldZ32/My-Power-Agent/pull/189)、[#205](https://github.com/HaroldZ32/My-Power-Agent/pull/205) · [V4](acceptance-m50-m56.zh-CN.md#v4)、[V8](acceptance-m50-m56.zh-CN.md#v8)
+- [x] **B3　从原话到回执。** 接 B2、C3。提供有类型的拟办、修订、撤回、执行已批方案、查回执和跟进工具。由服务端生成真实方案，保留用户指定值和明确的排除项。模型建议可选、可改，选完直接续办。禁止依赖「只办第二件」等固定口令或把建议复制到输入框再解析。无可用拟办工具时只给建议并解释限制。　[#190](https://github.com/HaroldZ32/My-Power-Agent/pull/190)、[#209](https://github.com/HaroldZ32/My-Power-Agent/pull/209) · [V6](acceptance-m50-m56.zh-CN.md#v6)、[V7](acceptance-m50-m56.zh-CN.md#v7)、[V11](acceptance-m50-m56.zh-CN.md#v11)
 
 <a id="m52"></a>
 ## M52　Agent 提问、工具权限与业务决定
 
-- [ ] **C1　可恢复的请求记录。** 按[共用约定](#contracts)实现请求创建、按受众列出、读取、回答、暂缓、撤销、过期和回执。优先引用已有业务单作为决定依据，避免两份可独立批准的状态。普通成员可发起结构化问题，按职责先由有权负责人处理，需用户决定时送达用户。允许直接向用户澄清个人会话，不要求关联工单。
-- [ ] **C2　共用交互与按需许可。** 接 C1、A1。支持推荐项、单选、按题目需要多选、自填、数字键、方向键、鼠标、稍后处理。工具执行前检查当前权限，已覆盖直接继续。新增许可说明对象、最小数据、用途、代价、有效期和撤销方法。允许一次、条件允许时会话同类允许、拒绝。把[缺权限跳设置](../src/bin/mpa/console/conversation/cards.rs#L326)改为就地决定并接续。
-- [ ] **C3　一份方案一次决定。** 接 C1、C2。显示拟变更、保持项、默认来源、额外费用与生效时机，可改、可拒。复用[版本重核](../src/store/work/secretary/staffing/proposals.rs#L474)。已有明确批准覆盖的子步骤不再弹许可。详情可查看原依据。不同意某个效果时可修改后重审，旧版不得执行。
-- [ ] **C4　补齐旧入口。** 接 C2、C3。贯通 [ask_human 的选项](../src/mcp.rs#L217)、[收件箱投影](../src/store/work/director.rs#L477)、[工单问题](../src/store/work/questions.rs)、[追加写入范围](../src/store/work/scope.rs)、会议与交付。保留各自权限和版本规则。兼容旧文本问题，允许成员用受限提问工具发起新问题，无需放开整套管理工具。[“加一个测试”](../src/bin/mpa/console/understanding.rs#L577)必须能选、能自填、能接着办。
+- [x] **C1　可恢复的请求记录。** 按[共用约定](#contracts)实现请求创建、按受众列出、读取、回答、暂缓、撤销、过期和回执。优先引用已有业务单作为决定依据，避免两份可独立批准的状态。普通成员可发起结构化问题，按职责先由有权负责人处理，需用户决定时送达用户。允许直接向用户澄清个人会话，不要求关联工单。　[#189](https://github.com/HaroldZ32/My-Power-Agent/pull/189)、[#192](https://github.com/HaroldZ32/My-Power-Agent/pull/192)、[#200](https://github.com/HaroldZ32/My-Power-Agent/pull/200) · [V5](acceptance-m50-m56.zh-CN.md#v5)、[V7](acceptance-m50-m56.zh-CN.md#v7)
+- [x] **C2　共用交互与按需许可。** 接 C1、A1。支持推荐项、单选、按题目需要多选、自填、数字键、方向键、鼠标、稍后处理。工具执行前检查当前权限，已覆盖直接继续。新增许可说明对象、最小数据、用途、代价、有效期和撤销方法。允许一次、条件允许时会话同类允许、拒绝。把[缺权限跳设置](https://github.com/HaroldZ32/My-Power-Agent/blob/224869eed6e20a6058a75a9112ef22cf6eea6386/src/bin/mpa/console/conversation/cards.rs#L327)改为就地决定并接续。　[#189](https://github.com/HaroldZ32/My-Power-Agent/pull/189)、[#191](https://github.com/HaroldZ32/My-Power-Agent/pull/191)、[#206](https://github.com/HaroldZ32/My-Power-Agent/pull/206) · [V5](acceptance-m50-m56.zh-CN.md#v5)、[V8](acceptance-m50-m56.zh-CN.md#v8)、[V10](acceptance-m50-m56.zh-CN.md#v10)
+- [x] **C3　一份方案一次决定。** 接 C1、C2。显示拟变更、保持项、默认来源、额外费用与生效时机，可改、可拒。复用[版本重核](https://github.com/HaroldZ32/My-Power-Agent/blob/224869eed6e20a6058a75a9112ef22cf6eea6386/src/store/work/secretary/staffing/proposals.rs#L474)。已有明确批准覆盖的子步骤不再弹许可。详情可查看原依据。不同意某个效果时可修改后重审，旧版不得执行。　[#190](https://github.com/HaroldZ32/My-Power-Agent/pull/190)、[#209](https://github.com/HaroldZ32/My-Power-Agent/pull/209) · [V6](acceptance-m50-m56.zh-CN.md#v6)、[V7](acceptance-m50-m56.zh-CN.md#v7)
+- [x] **C4　补齐旧入口。** 接 C2、C3。贯通 [ask_human 的选项](https://github.com/HaroldZ32/My-Power-Agent/blob/224869eed6e20a6058a75a9112ef22cf6eea6386/src/mcp.rs#L217)、[收件箱投影](https://github.com/HaroldZ32/My-Power-Agent/blob/224869eed6e20a6058a75a9112ef22cf6eea6386/src/store/work/director.rs#L477)、[工单问题](../src/store/work/questions.rs)、[追加写入范围](../src/store/work/scope.rs)、会议与交付。保留各自权限和版本规则。兼容旧文本问题，允许成员用受限提问工具发起新问题，无需放开整套管理工具。[“加一个测试”](https://github.com/HaroldZ32/My-Power-Agent/blob/224869eed6e20a6058a75a9112ef22cf6eea6386/src/bin/mpa/console/understanding.rs#L577)必须能选、能自填、能接着办。　[#192](https://github.com/HaroldZ32/My-Power-Agent/pull/192)、[#197](https://github.com/HaroldZ32/My-Power-Agent/pull/197)、[#199](https://github.com/HaroldZ32/My-Power-Agent/pull/199) · [V5](acceptance-m50-m56.zh-CN.md#v5)、[V9](acceptance-m50-m56.zh-CN.md#v9)
 
 <a id="m53"></a>
 ## M53　把新建、调入、分配做成完整方案
 
-- [ ] **D1　独立人员与统一默认值。** 拆开个人档案、显示名、对话模型、任职配置与小组关系。复用[姓名词库与避重逻辑](../src/store/people.rs#L22)，消除[强制姓名与一次只能建一人](../src/store/work/secretary/staffing/proposals/resolve.rs#L670)及[手工表单](../src/bin/mpa/console/staffing.rs#L391)中的同类限制。姓名和拟建引用在预览时固定，允许换名。刷新或重试不重新抽取。真正签发凭据只发生在批准之后。
-- [ ] **D2　多人创建、配置、入组。** 接 D1、B3、C3。扩展[现有推荐](../src/store/work/secretary/staffing/recommend.rs)和[人员办理](../src/store/work/secretary/staffing.rs)。按同一方案展示创建、复用、配置、负责人、入组和明确指定的小组关系。预检整批，记录逐步结果。无项目可只建个人。项目缺负责人时给出完整可行方案，不能擅自升任、换人或多招。确实改变人数或职责时请用户取舍。
-- [ ] **D3　调人、任命与换模型。** 复用[任期校验](../src/store/work/director.rs#L351)、[批量配置](../src/bin/mpa/console/models.rs)和[实例保存](../src/store/work/secretary/staffing/proposals/settings.rs)。唯一匹配人选直接出方案，重名给带角色和编号的候选。任期、项目、授权等级用可读日期和具体影响展示。新建模型实例与分配合并核对，说明共享影响和在途任务何时切换。保留未指定的有效设置。
+- [x] **D1　独立人员与统一默认值。** 拆开个人档案、显示名、对话模型、任职配置与小组关系。复用[姓名词库与避重逻辑](https://github.com/HaroldZ32/My-Power-Agent/blob/224869eed6e20a6058a75a9112ef22cf6eea6386/src/store/people.rs#L22)，消除[强制姓名与一次只能建一人](https://github.com/HaroldZ32/My-Power-Agent/blob/224869eed6e20a6058a75a9112ef22cf6eea6386/src/store/work/secretary/staffing/proposals/resolve.rs#L670)及[手工表单](https://github.com/HaroldZ32/My-Power-Agent/blob/224869eed6e20a6058a75a9112ef22cf6eea6386/src/bin/mpa/console/staffing.rs#L391)中的同类限制。姓名和拟建引用在预览时固定，允许换名。刷新或重试不重新抽取。真正签发凭据只发生在批准之后。　[#188](https://github.com/HaroldZ32/My-Power-Agent/pull/188)、[#190](https://github.com/HaroldZ32/My-Power-Agent/pull/190)、[#204](https://github.com/HaroldZ32/My-Power-Agent/pull/204) · [V6](acceptance-m50-m56.zh-CN.md#v6)
+- [x] **D2　多人创建、配置、入组。** 接 D1、B3、C3。扩展[现有推荐](../src/store/work/secretary/staffing/recommend.rs)和[人员办理](../src/store/work/secretary/staffing.rs)。按同一方案展示创建、复用、配置、负责人、入组和明确指定的小组关系。预检整批，记录逐步结果。无项目可只建个人。项目缺负责人时给出完整可行方案，不能擅自升任、换人或多招。确实改变人数或职责时请用户取舍。　[#190](https://github.com/HaroldZ32/My-Power-Agent/pull/190)、[#204](https://github.com/HaroldZ32/My-Power-Agent/pull/204) · [V6](acceptance-m50-m56.zh-CN.md#v6)、[V7](acceptance-m50-m56.zh-CN.md#v7)
+- [x] **D3　调人、任命与换模型。** 复用[任期校验](https://github.com/HaroldZ32/My-Power-Agent/blob/224869eed6e20a6058a75a9112ef22cf6eea6386/src/store/work/director.rs#L368)、[批量配置](../src/bin/mpa/console/models.rs)和[实例保存](../src/store/work/secretary/staffing/proposals/settings.rs)。唯一匹配人选直接出方案，重名给带角色和编号的候选。任期、项目、授权等级用可读日期和具体影响展示。新建模型实例与分配合并核对，说明共享影响和在途任务何时切换。保留未指定的有效设置。　[#193](https://github.com/HaroldZ32/My-Power-Agent/pull/193) · [V7](acceptance-m50-m56.zh-CN.md#v7)、[V9](acceptance-m50-m56.zh-CN.md#v9)
 
 | 条件 | 拟办规则 |
 |---|---|
@@ -130,31 +130,31 @@
 
 每项都从普通对话进入，复用 B3 和 C1–C3。允许查看、修订和取消。用户主动打开高级表单时与秘书共用同一套预览和校验。
 
-- [ ] **E1　接入项目与初始组队。** [接入入口](../src/bin/mpa/console/intake.rs#L60)统一复用[项目名推导](../src/bin/mpa/main.rs#L315)。直接粘贴合法目录、自然语言和手动接入产生一致默认值。路径及文件清单由本机处理，模型使用获准引用。展示来源、排除项、未提交差异和快照写入上限。项目接入不会默认授予目录写入或启用付费执行。接入后自动继续已提出的组队需求。
-- [ ] **E2　目标、验收条件与开工。** 统一[普通派单](../src/secretary/intent.rs#L215)和[新项目派单](../src/bin/mpa/console/staffing.rs#L596)。Agent 按目标拟出具体可检查的结果、验证方法、最小范围、负责人和费用限制。目标不清且影响验收才提问。区分已登记、排队、已领取和已开工。需额外授权时在原会话显示[单目标授权](../src/bin/mpa/console/grants.rs)，避免用户寻找开关。验收和返工绑定具体成果版本。
-- [ ] **E3　代问、会议与简报。** 沿用[代问](../src/bin/mpa/console/understanding.rs#L385)、[会议表单](../src/bin/mpa/console/conversation/meetings/form.rs)和[简报](../src/bin/mpa/console/briefing.rs)。先核实已有事实，仍缺资料才拟收件人和正文，需要即时付费回复时就地申请。核对后只投一次，原线程标明等谁、回复人和来源。会议拟出议题、影响、候选与参会人，保留冻结名单和问题修订。简报可直接回答、处理或稍后看。
-- [ ] **E4　资源协调与看板。** [协调结果](../src/bin/mpa/console/coordination.rs#L177)和[待办](../src/bin/mpa/console/work.rs)原地选择等待、调序、补员等可行项，展示各自影响。不再要求退出后手输“确认调序第 N 项”。无总经理时可由有权者继续。持有跨项目任职不自动获得跨项目调配权。
-- [ ] **E5　验收到交付。** 从已验收版本和获准的来源映射核实仓库、分支、基线版本与提交，拟出标题和目标路径，取代[逐项手填](../src/bin/mpa/console/conversation/targets.rs#L305)。来源不唯一时只问差异。实际写文件、推送、开 PR 按具体目标和版本核准。明确拒绝、执行结果未知和基线漂移分别处理，禁止默认合并、部署或重复推送。
+- [x] **E1　接入项目与初始组队。** [接入入口](https://github.com/HaroldZ32/My-Power-Agent/blob/224869eed6e20a6058a75a9112ef22cf6eea6386/src/bin/mpa/console/intake.rs#L60)统一复用[项目名推导](https://github.com/HaroldZ32/My-Power-Agent/blob/224869eed6e20a6058a75a9112ef22cf6eea6386/src/bin/mpa/main.rs#L315)。直接粘贴合法目录、自然语言和手动接入产生一致默认值。路径及文件清单由本机处理，模型使用获准引用。展示来源、排除项、未提交差异和快照写入上限。项目接入不会默认授予目录写入或启用付费执行。接入后自动继续已提出的组队需求。　[#194](https://github.com/HaroldZ32/My-Power-Agent/pull/194)、[#204](https://github.com/HaroldZ32/My-Power-Agent/pull/204) · [V9](acceptance-m50-m56.zh-CN.md#v9)
+- [x] **E2　目标、验收条件与开工。** 统一[普通派单](https://github.com/HaroldZ32/My-Power-Agent/blob/224869eed6e20a6058a75a9112ef22cf6eea6386/src/secretary/intent.rs#L215)和[新项目派单](https://github.com/HaroldZ32/My-Power-Agent/blob/224869eed6e20a6058a75a9112ef22cf6eea6386/src/bin/mpa/console/staffing.rs#L596)。Agent 按目标拟出具体可检查的结果、验证方法、最小范围、负责人和费用限制。目标不清且影响验收才提问。区分已登记、排队、已领取和已开工。需额外授权时在原会话显示[单目标授权](../src/bin/mpa/console/grants.rs)，避免用户寻找开关。验收和返工绑定具体成果版本。　[#195](https://github.com/HaroldZ32/My-Power-Agent/pull/195)、[#205](https://github.com/HaroldZ32/My-Power-Agent/pull/205) · [V9](acceptance-m50-m56.zh-CN.md#v9)
+- [x] **E3　代问、会议与简报。** 沿用[代问](https://github.com/HaroldZ32/My-Power-Agent/blob/224869eed6e20a6058a75a9112ef22cf6eea6386/src/bin/mpa/console/understanding.rs#L385)、[会议表单](../src/bin/mpa/console/conversation/meetings/form.rs)和[简报](../src/bin/mpa/console/briefing.rs)。先核实已有事实，仍缺资料才拟收件人和正文，需要即时付费回复时就地申请。核对后只投一次，原线程标明等谁、回复人和来源。会议拟出议题、影响、候选与参会人，保留冻结名单和问题修订。简报可直接回答、处理或稍后看。　[#196](https://github.com/HaroldZ32/My-Power-Agent/pull/196)、[#197](https://github.com/HaroldZ32/My-Power-Agent/pull/197) · [V5](acceptance-m50-m56.zh-CN.md#v5)、[V9](acceptance-m50-m56.zh-CN.md#v9)、[V11](acceptance-m50-m56.zh-CN.md#v11)
+- [x] **E4　资源协调与看板。** [协调结果](https://github.com/HaroldZ32/My-Power-Agent/blob/224869eed6e20a6058a75a9112ef22cf6eea6386/src/bin/mpa/console/coordination.rs#L177)和[待办](../src/bin/mpa/console/work.rs)原地选择等待、调序、补员等可行项，展示各自影响。不再要求退出后手输“确认调序第 N 项”。无总经理时可由有权者继续。持有跨项目任职不自动获得跨项目调配权。　[#198](https://github.com/HaroldZ32/My-Power-Agent/pull/198) · [V9](acceptance-m50-m56.zh-CN.md#v9)
+- [x] **E5　验收到交付。** 从已验收版本和获准的来源映射核实仓库、分支、基线版本与提交，拟出标题和目标路径，取代[逐项手填](https://github.com/HaroldZ32/My-Power-Agent/blob/224869eed6e20a6058a75a9112ef22cf6eea6386/src/bin/mpa/console/conversation/targets.rs#L305)。来源不唯一时只问差异。实际写文件、推送、开 PR 按具体目标和版本核准。明确拒绝、执行结果未知和基线漂移分别处理，禁止默认合并、部署或重复推送。　[#199](https://github.com/HaroldZ32/My-Power-Agent/pull/199) · [V9](acceptance-m50-m56.zh-CN.md#v9)
 
 <a id="m55"></a>
 ## M55　让宿主请求抵达用户
 
 先完成平台工具的按需审批。原生宿主是否能暂停、是否提供选项、能否回传与恢复，都按实际版本验证。两种来源共用展示，同一调用已有有效决定时不再弹第二次。遇到不同范围或宿主额外限制时按更窄的条件处理。
 
-- [ ] **F1　公共请求和回传。** 接 C1、C2，扩展 [HostEvent 与 HarnessHost](../src/orchestrator/host.rs#L291)，按宿主、临时会话、Agent、工具调用和原生请求关联。等待中保留事件处理和取消能力，不能阻塞无关 Agent。映射原生可选项，不虚构持久允许。校验重复、乱序、超时、退出、撤权、迟到决定。不能安全判断操作时拒绝并说明原因。
-- [ ] **F2　Codex。** 检查[固定答复](../src/orchestrator/codex.rs#L1335)与所用会话的审批策略。分别覆盖用户问题、工具补充输入、命令、文件和权限请求。可交互时回传真实答案，不可交互时明确说明限制。不能用空答案表示已答。
-- [ ] **F3　DSH。** 利用[工具通知关联](../src/orchestrator/dsh/permissions.rs)还原当前请求，按实际选项 ID 回传允许一次、拒绝或取消。验证仅有调用号、缺少匹配通知和会话切换。
-- [ ] **F4　Pi。** 对[当前非交互 UI](../plugins/pi/host.mjs#L256)逐项核对选择、确认和文本输入可用性，区分 SDK 和命令行模式。验证工具过滤、拒绝、原单续办及只读会话隔离。不能把默认返回值当作用户决定。
-- [ ] **F5　AGY。** 核对[权限响应](../src/orchestrator/agy.rs#L1266)、启动模式与钩子。分别验证有原生请求、只有平台工具、会议和受限角色。只把宿主实际提供且策略允许的请求交给用户，保留受限会话原有边界。
+- [x] **F1　公共请求和回传。** 接 C1、C2，扩展 [HostEvent 与 HarnessHost](https://github.com/HaroldZ32/My-Power-Agent/blob/224869eed6e20a6058a75a9112ef22cf6eea6386/src/orchestrator/host.rs#L291)，按宿主、临时会话、Agent、工具调用和原生请求关联。等待中保留事件处理和取消能力，不能阻塞无关 Agent。映射原生可选项，不虚构持久允许。校验重复、乱序、超时、退出、撤权、迟到决定。不能安全判断操作时拒绝并说明原因。　[#200](https://github.com/HaroldZ32/My-Power-Agent/pull/200)、[#206](https://github.com/HaroldZ32/My-Power-Agent/pull/206) · [V8](acceptance-m50-m56.zh-CN.md#v8)、[V10](acceptance-m50-m56.zh-CN.md#v10)
+- [x] **F2　Codex。** 检查[固定答复](https://github.com/HaroldZ32/My-Power-Agent/blob/224869eed6e20a6058a75a9112ef22cf6eea6386/src/orchestrator/codex.rs#L1335)与所用会话的审批策略。分别覆盖用户问题、工具补充输入、命令、文件和权限请求。可交互时回传真实答案，不可交互时明确说明限制。不能用空答案表示已答。　[#201](https://github.com/HaroldZ32/My-Power-Agent/pull/201) · [V10](acceptance-m50-m56.zh-CN.md#v10)
+- [x] **F3　DSH。** 利用[工具通知关联](../src/orchestrator/dsh/permissions.rs)还原当前请求，按实际选项 ID 回传允许一次、拒绝或取消。验证仅有调用号、缺少匹配通知和会话切换。　[#202](https://github.com/HaroldZ32/My-Power-Agent/pull/202)、[#206](https://github.com/HaroldZ32/My-Power-Agent/pull/206) · [V10](acceptance-m50-m56.zh-CN.md#v10)
+- [x] **F4　Pi。** 对[当前非交互 UI](https://github.com/HaroldZ32/My-Power-Agent/blob/224869eed6e20a6058a75a9112ef22cf6eea6386/plugins/pi/host.mjs#L256)逐项核对选择、确认和文本输入可用性，区分 SDK 和命令行模式。验证工具过滤、拒绝、原单续办及只读会话隔离。不能把默认返回值当作用户决定。　[#200](https://github.com/HaroldZ32/My-Power-Agent/pull/200) · [V10](acceptance-m50-m56.zh-CN.md#v10)
+- [x] **F5　AGY。** 核对[权限响应](https://github.com/HaroldZ32/My-Power-Agent/blob/224869eed6e20a6058a75a9112ef22cf6eea6386/src/orchestrator/agy.rs#L1266)、启动模式与钩子。分别验证有原生请求、只有平台工具、会议和受限角色。只把宿主实际提供且策略允许的请求交给用户，保留受限会话原有边界。　[#203](https://github.com/HaroldZ32/My-Power-Agent/pull/203)、[#206](https://github.com/HaroldZ32/My-Power-Agent/pull/206) · [V10](acceptance-m50-m56.zh-CN.md#v10)
 
 每个适配器提交同一张能力表，列出版本、运行模式、工具发现、认证调用、可转交问题、可转交许可、可用选项、取消、超时与限制。仅平台工具可交互的版本明确标注，不能计为原生转交通关。某一宿主暂缺能力时，其他已验证路径仍可独立发布。
 
 <a id="m56"></a>
 ## M56　把验收放到开发第一天
 
-- [ ] **G1　默认路径回归。** 从 A1 开始，用[隔离环境](../tests/e2e/roadmap_lab.py)、[终端](../tests/e2e/terminal_lab.py)和[回环宿主](../tests/e2e/harness_profiles.py)建立可复跑的终端用例。记录键鼠事件、显示的收件人和按钮、实际工具来源、请求与回执。新增无需外部模型的回归分组接入[现有测试矩阵](../tests/e2e/team_matrix.sh)。把无需外部宿主的关键约束放入默认 Rust 测试。
-- [ ] **G2　独立实模盲测。** 在第三批先验证增员，最后验证整条路径。运行者只给目标和约束，另由验收者准备未进入词表、系统提示或示例的口语改写、临时姓名和变化的工作事实。禁止脚本替模型选择工具、手改草案或提供答案。以[下方反证实验](#blind)判定。费用与可见数据事先限定，超限停止并记录未完成项。
-- [ ] **G3　联合演练与升级。** 在全新安装和隔离升级副本上分别完成[路线图开篇场景](roadmap-m50-m56.zh-CN.md#scenario)。覆盖常驻、按需、Git、快照、重启、撤权、多人并发与旧客户端。按[上一轮记录方式](acceptance-m43-m49.zh-CN.md)在执行后建本轮验收记录。附版本、可复跑命令、实际通过范围和未通过项。
+- [x] **G1　默认路径回归。** 从 A1 开始，用[隔离环境](../tests/e2e/roadmap_lab.py)、[终端](../tests/e2e/terminal_lab.py)和[回环宿主](../tests/e2e/harness_profiles.py)建立可复跑的终端用例。记录键鼠事件、显示的收件人和按钮、实际工具来源、请求与回执。新增无需外部模型的回归分组接入[现有测试矩阵](../tests/e2e/team_matrix.sh)。把无需外部宿主的关键约束放入默认 Rust 测试。　[#187](https://github.com/HaroldZ32/My-Power-Agent/pull/187)、[#189](https://github.com/HaroldZ32/My-Power-Agent/pull/189)、[#191](https://github.com/HaroldZ32/My-Power-Agent/pull/191)、[#207](https://github.com/HaroldZ32/My-Power-Agent/pull/207) · [V1](acceptance-m50-m56.zh-CN.md#v1)、[V3](acceptance-m50-m56.zh-CN.md#v3)、[V4](acceptance-m50-m56.zh-CN.md#v4)、[V6](acceptance-m50-m56.zh-CN.md#v6)
+- [ ] **G2　独立实模盲测。** 在第三批先验证增员，最后验证整条路径。运行者只给目标和约束，另由验收者准备未进入词表、系统提示或示例的口语改写、临时姓名和变化的工作事实。禁止脚本替模型选择工具、手改草案或提供答案。以[下方反证实验](#blind)判定。费用与可见数据事先限定，超限停止并记录未完成项。　[#190](https://github.com/HaroldZ32/My-Power-Agent/pull/190)、[#196](https://github.com/HaroldZ32/My-Power-Agent/pull/196) · [V11](acceptance-m50-m56.zh-CN.md#v11)（三组对照已运行，独立出题及全流程实模待验）
+- [x] **G3　联合演练与升级。** 在全新安装和隔离升级副本上分别完成[路线图开篇场景](roadmap-m50-m56.zh-CN.md#scenario)。覆盖常驻、按需、Git、快照、重启、撤权、多人并发与旧客户端。按[上一轮记录方式](acceptance-m43-m49.zh-CN.md)在执行后建本轮验收记录。附版本、可复跑命令、实际通过范围和未通过项。　[#205](https://github.com/HaroldZ32/My-Power-Agent/pull/205)、[#207](https://github.com/HaroldZ32/My-Power-Agent/pull/207)、[#208](https://github.com/HaroldZ32/My-Power-Agent/pull/208)、[#210](https://github.com/HaroldZ32/My-Power-Agent/pull/210)、[#211](https://github.com/HaroldZ32/My-Power-Agent/pull/211) · [V9](acceptance-m50-m56.zh-CN.md#v9)、[V12](acceptance-m50-m56.zh-CN.md#v12)
 
 <a id="verification"></a>
 ## 验收矩阵
@@ -183,7 +183,7 @@
 2. **只改变事实。** 保持“找个空闲同事补上，没人合适就提个新招方案”不变，交换随机候选的空闲状态，再令全部不可调入。模型事前拿不到名单。观察它主动查证、使用返回依据、更换人选或提出新建。确定性排序和默认值可由工具返回，验收不规定唯一调用顺序。
 3. **只改变是否需要代问。** 同一请求，一组已有可信故障回执，一组缺少原因。前者不投递、不弹代问授权。后者需要时才提出具体收件人、正文和费用影响。拒绝零发送，允许后只发送一次，换任不误投，回复在原线程出现且标明来源。
 
-**旧测试如何保留。** 将[无项目先添加](../tests/e2e/secretary_composer.py#L56)、[增员不进模型](../src/bin/mpa/console/composer.rs#L514)、[先选解释模式](../tests/e2e/secretary_dialogue.py#L74)中的旧行为限定到相应的手动、离线或旧协议场景。新默认入口改验 V1、V4、V6。保留原有的中断、原稿、隐私和未核准零写入断言。[手填组队](../tests/e2e/first_project.py#L62)、[旧草案分步恢复](../tests/e2e/secretary_drafts.py#L70)、[已配团队的实模执行](../tests/e2e/live_team.py#L174)继续验证各自范围，不能替代秘书端到端证据。
+**旧测试如何保留。** 将[无项目先添加](https://github.com/HaroldZ32/My-Power-Agent/blob/224869eed6e20a6058a75a9112ef22cf6eea6386/tests/e2e/secretary_composer.py#L56)、[增员不进模型](https://github.com/HaroldZ32/My-Power-Agent/blob/224869eed6e20a6058a75a9112ef22cf6eea6386/src/bin/mpa/console/composer.rs#L514)、[先选解释模式](https://github.com/HaroldZ32/My-Power-Agent/blob/224869eed6e20a6058a75a9112ef22cf6eea6386/tests/e2e/secretary_dialogue.py#L74)中的旧行为限定到相应的手动、离线或旧协议场景。新默认入口改验 V1、V4、V6。保留原有的中断、原稿、隐私和未核准零写入断言。[手填组队](https://github.com/HaroldZ32/My-Power-Agent/blob/224869eed6e20a6058a75a9112ef22cf6eea6386/tests/e2e/first_project.py#L62)、[旧草案分步恢复](https://github.com/HaroldZ32/My-Power-Agent/blob/224869eed6e20a6058a75a9112ef22cf6eea6386/tests/e2e/secretary_drafts.py#L70)、[已配团队的实模执行](https://github.com/HaroldZ32/My-Power-Agent/blob/224869eed6e20a6058a75a9112ef22cf6eea6386/tests/e2e/live_team.py#L174)继续验证各自范围，不能替代秘书端到端证据。
 
 <a id="evidence"></a>
 ## 证据与判定

@@ -96,7 +96,7 @@ Installing My-Power-Agent places **5 Rust binaries** in `~/.local/bin`:
 ### Install
 
 > [!IMPORTANT]
-> **Pause writes and verify a backup before upgrading to 0.5.0.** From 0.4.0 the minimum mailbox writer rises from 38 to 47. Private and work memory stay at 3 and shared knowledge at 2. Keep a compatible copy and [test the restore](docs/storage-preflight.zh-CN.md) in a separate directory.
+> **Pause writes and verify a backup before upgrading to 0.6.0.** From 0.5.0 the minimum mailbox writer rises from 47 to 53. Private and work memory stay at 3 and shared knowledge at 2. Keep a compatible copy and [test the restore](docs/storage-preflight.zh-CN.md) in a separate directory.
 
 - **Linux x86_64** prebuilt archives bundle local **Git** and **Node** and run on clean Debian 12 slim or Ubuntu 24.04 containers with no compiler, Python, or preinstalled AI client.
 - **macOS** archives require local Git and the appropriate runtime.
@@ -225,18 +225,30 @@ Review the paths and exclusions. To confirm, repeat the command and append `--co
 
 Run **`mpa`** (or **`mpa 0`**) in an interactive terminal to open **Conversation**, [**Work**](docs/work-overview.md), [**People**](docs/people.md) and **Settings**. Press **G** from a project or team to open [project groups](docs/groups.md). Use an 80 × 24 or larger terminal for side-by-side panes (narrow windows stack vertically).
 
+Choose a secretary model in **Settings**, then type a message and press Enter. You can talk before creating a project. The heading shows the recipient. Their model receives your words and eligible recent history. A turn may incur fees. Project records, work orders and old direct messages stay separate.
+
+Try **“Hire two new developers for the login project. Use Codex for both and keep the other defaults.”** Review the proposed people, accounts, roles and cost implications together. You can change or decline the plan. If a model cannot use the relevant tool, its text alone cannot create an approval or change your team.
+
 | Keys | Action |
 | --- | --- |
-| Enter / Ctrl+N | Review the draft / insert a newline. Bracketed paste never submits |
-| ↑ ↓ / @ | Recall sent drafts for this project instance / pick a member by ID |
+| Enter / Ctrl+N | Send to the current person / insert a newline. Bracketed paste never submits |
+| Ctrl+D / Esc | Switch conversations / return to the secretary from an idle contact. Each person has a separate draft |
+| Ctrl+O / `/pending` | Reopen a question, a request for permission or a proposed change. Choose with the mouse or a number and confirm with Enter. Esc defers |
+| Ctrl+L / `/history` | Hide earlier messages in this conversation / bring them back. Pending requests remain available |
+| `/profile` / `/org-chat` | Choose a personal chat profile or an organization default for contacts without their own profile |
+| `/budget` | Set a separate turn limit for this person. Queued messages hold places. Follow-up turns count. This does not cap the provider’s bill |
+| `/receipts` | Search this person’s recorded tool results and decisions by message or tool name. Viewing a receipt makes no new call |
+| `/revoke` | End this chat session’s permissions |
+| F8 | Toggle terminal selection and copy. Set `MPA_MOUSE=off` before starting to disable mouse capture |
 | / or Ctrl+K | Search commands, including /chat, /ask, /tasks and /settings |
-| Ctrl+P / Tab | Pick or add a project / switch pages without losing your draft |
-| Ctrl+D / `/dm` | Confirm a [private contact](docs/direct-messages.zh-CN.md). Ctrl+A acknowledges the latest unread message. Ctrl+X revokes idle replies |
+| `/project` / Tab | Select or add a project / switch pages without losing your draft |
+| `/desk` / `/home` | Open the local workbench / return to one-to-one chat |
+| `/dm` | Open the separate [direct mailbox](docs/direct-messages.zh-CN.md). Ctrl+A acknowledges a message. Ctrl+X revokes idle replies |
 | Ctrl+B / `/briefing` | Read a [return briefing](docs/briefings.zh-CN.md). Press Esc before following up or opening the original item |
 | `/scope` / `/coordinate` | Review [write requests](docs/work-scope.zh-CN.md) or [conflicts across delegated projects](docs/manager-coordination.zh-CN.md) |
-| Ctrl+Y / Y | Inspect a staffing or settings proposal / confirm the reviewed step |
+| Ctrl+Y / Y in the project workbench | Inspect a staffing or settings proposal / confirm the reviewed step |
 | Ctrl+G / `/theme` | Expand goal progress / preview terminal colors |
-| Ctrl+O / A | Open a link from a secretary answer / ask about the current work item, open group or project-scoped person |
+| A on the Work page | Ask about the current work item, open group or project-scoped person |
 | ? / Shift+Tab | Show help with an empty draft / switch to the previous page |
 | Esc | Browse activity, dismiss a preview or interrupt the current model reply |
 | I or Esc while browsing | Resume typing |
@@ -244,17 +256,15 @@ Run **`mpa`** (or **`mpa 0`**) in an interactive terminal to open **Conversation
 | PgUp / PgDn | Scroll details and receipts |
 | Ctrl+R / Ctrl+C | Refresh or reconnect / quit. In browse mode R, L and Q refresh, change language and quit |
 
-Ask about the current team in the default conversation. The local roster uses active appointments. You can allow the secretary to send your words, shared history and selected project facts to a model for up to 15 minutes and 20 turns in the same project. Use `/local` to end that permission. Forwarding a question, hiring and assigning work each need a separate review. To let an idle leader answer one forwarded question, select the leader with Ctrl+D and review the one-call allowance with Ctrl+F before sending. This replaces any previous idle reply allowance and may incur a charge.
+### Permissions and project work
 
-After granting project access, enable return briefings for that project. On return, read the same briefing on multiple terminals. It shows who is waiting, what changed and the number of unread private messages. Reading a briefing leaves project decisions and private receipts open.
+A question settles a missing detail. It grants no permission. A read request shows the tool, model and scope. Allow once or, where available, allow the same scope in this session for 15 minutes. A refusal blocks repeat requests for that scope. An approval covers only the displayed revision. Review the additional calls and destination before you start work or publish a delivery. **Stop remaining steps** blocks pending writes under that delivery approval. Check the receipt for any operation already sent. [See a full example](docs/conversation.zh-CN.md#从排查到交付).
 
-Start typing directly. Plain letters are part of your message. Choose `/private` to save a note locally, `/chat` to share a message or `/ask` to request a model reply. A later authorized private model conversation can include local notes and recalled memories. Type `status` or open `/tasks` for progress and evidence. The project queue review shows how many other orders could start. Review the scope before confirming with Y. Unsent input and typing history stay in this terminal session.
+Use `/project` for shared project activity. Paired devices can access only the projects and operations granted to them. `/chat` shares the text, `/private` records a local note and `/ask` requests a separate model response with shared context. The local project workbench retains the optional 15-minute, 20-turn shared chat mode. Use `/local` to end that permission.
 
-To add someone to an on-demand project, try **“Add one Codex agent, model gpt-5.5, effort high”** with a model available on your login. Check the proposed person, login, effort and scheduling impact. Press **Ctrl+Y** to inspect the current step and **Y** to confirm it. Saving a profile, creating a new identity and assigning a seat each have their own review. Type `cancel` to stop the remaining steps. Reopen the same project to resume an unfinished proposal.
+For manual controls, use `/new` to review a directory, `/drafts` to resume a saved intake and `/staff` to choose a team. Use `/run` to approve one goal with a call limit, deadline and scope. Use `/delegate` to let the manager fill staffing requests under a separate approval. Both grants are off by default.
 
-The secretary first tries local rules. For text it cannot interpret, you can authorize a model to read that turn once or for the same project and settings for up to 15 minutes. Use `/local` to revoke permission. Model access can incur charges. It grants no authority to assign work. See [what is shared and how to resume](docs/secretary.zh-CN.md#在默认输入框增员).
-
-For your [first project](docs/secretary.zh-CN.md#从三句话开始), type `/new` to review a directory, `/drafts` to resume a saved intake or `/staff` to choose a team. Use `/run` to approve a single goal with a call limit, deadline and scope. Use `/delegate` to let the manager fill staffing requests under a separate approval. Both grants are off by default.
+See the [M50–M56 verification report](docs/acceptance-m50-m56.zh-CN.md) for tested paths, model comparisons and remaining gaps.
 
 When upgrading, run the [storage checks](docs/storage-preflight.zh-CN.md) first.
 
@@ -264,7 +274,7 @@ When upgrading, run the [storage checks](docs/storage-preflight.zh-CN.md) first.
 
 ### Run a project queue
 
-1. Choose a project with `Ctrl+P`. Open `/staff`. On an empty team, select a leader with `l` and a member with `m`. Choose their hosts and models, press Enter to review and confirm with `Y`.
+1. Choose a project with `/project`. Open `/staff`. On an empty team, select a leader with `l` and a member with `m`. Choose their hosts and models, press Enter to review and confirm with `Y`.
 2. To queue a goal with acceptance criteria or snapshot write access, use `g`, `a` and `w` in `/staff`, then `q` to review and `Y` to queue. For a simple goal, choose **`/task`** in the Conversation menu. It opens a separate input. Enter queues the order immediately when auto-run is off. If auto-run is on, confirm with `Y`. A snapshot goal added this way has read-only access.
 3. Use **`/tasks`** to inspect the queue. Return to Conversation and press `I` if browsing. Choose `/start` and review the entire project queue and potential costs before pressing `Y`. Auto-run remains active after you close the terminal. Use `/stop` and `Y` to stop new claims. Work in progress can finish. Resume a paused project before adding orders or changing auto-run. Manage a separate single-goal grant through `/run`.
 
@@ -297,7 +307,7 @@ Answers, change requests, and retries requeue the task automatically. If auto-ru
 
 - Open **`/inbox`** to reply to a resident leader's pending question. A reply grants no Git permissions. Review work through `/tasks`.
 - **`/ask`** calls the configured host and can incur charges. For pending proposals, choose approve or reject with Enter, then check the operation before pressing `Y`. If `stale_work_version` appears, refresh and request a new proposal.
-- In an on-demand project with a leader, try “Please add two engineers, Nora and Ellis.” Check the names with `Ctrl+Y` before confirming with `Y`. Use `@` to select an exact member ID. For unresolved requests, you can allow the secretary model to read one message or grant up to 15 minutes for this project and configuration. Use `/local` to revoke the session permission. Calls can incur charges. Keep sensitive data out of the input box.
+- In the `/project` workbench for an on-demand team with a leader, try “Please add two engineers, Nora and Ellis.” Check the names with `Ctrl+Y` before confirming with `Y`. Use `@` to select an exact member ID. For unresolved requests, you can allow the secretary model to read one message or grant up to 15 minutes for this project and configuration. Use `/local` to revoke the session permission. Calls can incur charges. Keep sensitive data out of the input box.
 - **`/team`** shows the project team. Use `/staff` to change an on-demand team. Open a group before pressing `A` to ask about it. From a person's page, first select the project with `P`.
 
 <details>
@@ -401,7 +411,7 @@ See the [full static channel & Meeting protocol specification](README.zh-CN.md#�
 | **Harnesses & Plugins** | [DSH, Codex, AGY & Pi plugins and resident teams](docs/harnesses.md) |
 | **MemOS Memory Engine** | [MemOS Universal Management API (`/api/v1`)](docs/memory-api.md) |
 | **Upgrades, Backups & Handover** | [Offline storage preflight & upgrade](docs/storage-preflight.zh-CN.md) · [Offline backup, restore & handover](docs/recovery.zh-CN.md) |
-| **M50–M56 (planned)** | [Direct conversations, permissions and delegated work](docs/roadmap-m50-m56.zh-CN.md) · [Implementation plan](docs/plan-m50-m56.zh-CN.md) · [Tests of agent autonomy](docs/plan-m50-m56.zh-CN.md#blind) |
+| **M50–M56** | [Verification and gaps](docs/acceptance-m50-m56.zh-CN.md) · [Direct conversations, permissions and delegated work](docs/roadmap-m50-m56.zh-CN.md) · [Implementation plan](docs/plan-m50-m56.zh-CN.md) · [Tests of agent autonomy](docs/plan-m50-m56.zh-CN.md#blind) |
 | **M43–M49** | [Single-machine agent collaboration roadmap](docs/roadmap-m43-m49.zh-CN.md) · [Implementation plan and acceptance criteria](docs/plan-m43-m49.zh-CN.md) · [Joint acceptance](docs/acceptance-m43-m49.zh-CN.md) |
 | **Working together** | [Write access](docs/work-scope.zh-CN.md) · [Candidate inspection and independent checks](docs/candidate-inspection.zh-CN.md) · [Submission receipts and continuation](docs/work-interactive.zh-CN.md) · [Local execution and recovery](docs/local-execution.zh-CN.md) |
 | **Long-term direction** | [General-purpose projects, non-code deliverables and distributed execution](docs/roadmap-long-term.zh-CN.md) |
