@@ -34,6 +34,7 @@ def capture():
                 ("high-contrast", (0, 0, 0), (100, 255, 241))):
             pref.write_text(theme + "\n")
             with Terminal(lab).open("zh", 92, 27) as tty:
+                tty.project_view()
                 tty.run("set-option", "status", "off")
                 tty.run("set-option", "-as", "terminal-features", ",xterm*:RGB")
                 tty.type("/")

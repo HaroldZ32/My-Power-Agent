@@ -33,6 +33,7 @@ def quit_terminal(tty, key):
 def open_from_terminal(root, bins, env, read_cards):
     tty = Terminal(SimpleNamespace(home=root, env=env))
     with tty.open("en", 76, 24, bins=bins):
+        tty.project_view()
         tty.keys("/")
         tty.wait("Tasks and evidence")
         tty.type("tasks")
@@ -70,6 +71,7 @@ def terminal(root, bins, env):
         ("zh", "需求会议", "进度与汇总", 32, 12),
     ]:
         with tty.open(language, width, height, bins=bins):
+            tty.project_view()
             tty.keys("/")
             tty.type("meeting")
             tty.wait(label)

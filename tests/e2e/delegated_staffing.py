@@ -129,6 +129,7 @@ def terminal(lab):
                 return lab.api("secretary", step="delegations", **params)["active"]
 
             with Terminal(lab).open("en", 94, 34) as tty:
+                tty.project_view()
                 tty.type("/delegate")
                 tty.keys("Enter")
                 tty.wait("Off · reviewed by you")
@@ -157,6 +158,7 @@ def terminal(lab):
             assert RESERVE not in lab.board()["seats"] and not manager.calls and not leader.calls
         with lab.serve():
             with Terminal(lab).open("zh", 32, 12) as tty:
+                tty.project_view()
                 tty.type("/delegate")
                 tty.keys("Enter")
                 tty.wait("已启用")

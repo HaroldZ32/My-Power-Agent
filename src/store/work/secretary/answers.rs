@@ -338,7 +338,45 @@ impl Query {
     }
 }
 
-pub(super) fn read(db: &Connection, req: &Value) -> Result<Value> {
+/// Page through the same immutable keys as the local decisions list. The
+/// caller separately checks the model and project access before each page.
+pub(in crate::store::work) fn decision_page(
+    db: &Connection,
+    scope: &Value,
+    cursor: &Value,
+) -> Result<Value> {
+    let mut query = json!({"view":"decisions","project":scope["project"],"instance":scope["instance"],"limit":12});
+    let summary = overview::read(
+        db,
+        &json!({"view":"project","project":scope["project"],"instance":scope["instance"]}),
+    )?;
+    let revision = sha256_hex(
+        &json!([
+            scope,
+            summary["version"],
+            summary["decisions"],
+            summary["updated_ms"]
+        ])
+        .to_string(),
+    );
+    if !cursor.is_null() {
+        models::check_fields(cursor, &["revision", "after"])?;
+        if cursor["revision"] != revision {
+            return conflict("chat_page_changed");
+        }
+        query["cursor"] =
+            json!({"after":field(cursor,"after")?,"context":sha256_hex(&query.to_string())});
+    }
+    let page = overview::read(db, &query)?;
+    let mut result = json!({"project":scope["project"],"project_status":summary["status"],"version":page["version"],
+        "topic":"decisions","total":summary["decisions"],"items":page["items"]});
+    if page["cursor"]["after"].is_string() {
+        result["cursor"] = json!({"revision":revision,"after":page["cursor"]["after"]});
+    }
+    Ok(result)
+}
+
+pub(in crate::store::work) fn read(db: &Connection, req: &Value) -> Result<Value> {
     let q = Query::parse(req)?;
     if q.topic.starts_with("team_") {
         return team(db, req, &q.topic);

@@ -452,3 +452,39 @@ impl Store {
         Ok(count)
     }
 }
+
+// Use the ordinary preview digest and grant ledger for a human-approved
+// chat delivery. A new local export has no order ID before approval. Bind
+// its exact plan to the just-created ID in the same transaction.
+pub(super) fn authorize_review(
+    db: &Connection,
+    order: &Value,
+    review: &Value,
+    key: &str,
+) -> Result<ControlOutcome> {
+    let project = field(order, "project")?;
+    let uid = field(order, "uid")?;
+    let p = Store::query_project(db, project)?
+        .ok_or_else(|| Error::NotFound("project_not_found".into()))?;
+    let mut r = json!({"action":"delivery.preview","id":order["id"],"serial":order["serial"],
+        "expected_instance":uid,"operation_id":order["operation_id"]});
+    let plan = &review["plan"];
+    if !plan.is_object() {
+        return invalid("missing_delivery_preview");
+    }
+    let checked = steps::inspect(db, &p, uid, &r, Some(plan), None)?.value;
+    if review["actions"] != checked["actions"]
+        || (review.get("digest").is_some() && review != &checked)
+        || (review.get("digest").is_none()
+            && !matches!(order["method"].as_str(), Some("directory" | "archive")))
+    {
+        return conflict("delivery_preview_changed");
+    }
+    r["action"] = json!("delivery.authorize");
+    r["request_id"] = json!(key);
+    r["expires_ms"] = json!(now_ms() + 15 * 60_000);
+    for k in ["version", "actions", "digest"] {
+        r[k] = checked[k].clone();
+    }
+    steps::inspect(db, &p, uid, &r, Some(plan), None)
+}

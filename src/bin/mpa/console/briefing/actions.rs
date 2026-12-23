@@ -90,6 +90,44 @@ impl App {
         }
     }
 
+    pub(in crate::console) fn briefing_menu(&mut self) {
+        let page = &self.briefing.page;
+        let mut options = Vec::new();
+        let mut add = |label: String, pick| {
+            options.push((label, composer::Choice::Perform(Op::BriefingPick(pick))))
+        };
+        for (i, row) in items(&page["items"]).iter().enumerate() {
+            let label = |verb: &str| {
+                format!(
+                    "{}  {verb} · {}  {}",
+                    i + 1,
+                    view::visible(text(&row["project"])),
+                    render::summary(row)
+                )
+            };
+            add(label(tr("Open", "办理")), Pick::Open(i));
+            if row["kind"] == "order" {
+                add(label(tr("Ask", "追问")), Pick::Detail(i));
+                if row["category"] != "complete" && row["current"]["version"].is_number() {
+                    add(label(tr("Track", "跟踪")), Pick::Track(i));
+                }
+            } else if row["kind"] == "report" && row["category"] == "decision" {
+                add(label(tr("Report", "查看报告")), Pick::Detail(i));
+            }
+        }
+        if page["next"].is_number() {
+            add(tr("Next page", "下一页").into(), Pick::Next);
+        }
+        add(tr("Later", "稍后再看").into(), Pick::Later);
+        self.composer.menu = Some(composer::Search {
+            contacts: true,
+            mention: false,
+            query: String::new(),
+            selected: 0,
+            options,
+        });
+    }
+
     fn review_briefing_tracking(&mut self, index: Option<usize>) -> Result<()> {
         let page = &self.briefing.page;
         let (id, row) = if let Some(i) = index {
@@ -217,7 +255,15 @@ impl App {
             .into();
             return Ok(());
         }
-        let action = if value.is_empty() {
+        let action = if let Op::BriefingPick(pick) = op {
+            match pick {
+                Pick::Open(i) => Command::Item(i, true),
+                Pick::Detail(i) => Command::Item(i, false),
+                Pick::Track(i) => Command::Track(Some(i)),
+                Pick::Next => Command::Next,
+                Pick::Later => return Ok(()),
+            }
+        } else if value.is_empty() {
             if self.briefing.page["next"].is_number() {
                 Command::Next
             } else {
@@ -294,7 +340,11 @@ impl App {
                 };
                 self.briefing.page = page;
                 self.briefing.focus = None;
-                self.dialog = Some(Dialog::Notice(message));
+                self.dialog = Some(if self.briefing.page["id"].is_string() {
+                    Dialog::Briefing(message)
+                } else {
+                    Dialog::Notice(message)
+                });
             }
         }
         if !value.is_empty() {
@@ -350,6 +400,19 @@ impl App {
         self.open_activity(client, &link).await?;
         if open && row["current"]["next"] == "scope_review" {
             self.scope_menu();
+        } else if open && row["category"] == "decision" {
+            let op = if row["kind"] == "report" {
+                Op::Reply
+            } else {
+                Op::Answer
+            };
+            if self
+                .rows
+                .get(self.selected)
+                .is_some_and(|r| r.ops.contains(&op))
+            {
+                self.open_question(op);
+            }
         }
         Ok(true)
     }

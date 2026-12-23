@@ -1,3 +1,5 @@
+pub(crate) mod acp;
+pub mod native;
 use crate::control_plane::{ControlPlaneHandle, ProjectEvent};
 use crate::memory::config::{ensure_private_dir, validate_ai_agent_id};
 use crate::orchestrator::agy::AgyHost;
@@ -131,6 +133,7 @@ pub struct HostConfig {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ServiceRole {
     Secretary,
+    Personal,
     Manager,
     Meeting,
 }
@@ -139,6 +142,7 @@ impl ServiceRole {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Secretary => "secretary",
+            Self::Personal => "personal",
             Self::Manager => "manager",
             Self::Meeting => "meeting",
         }
@@ -148,7 +152,8 @@ impl ServiceRole {
 impl HostConfig {
     pub fn service_role(&self) -> Option<ServiceRole> {
         match self.channel_env.get("MPA_PROJECT_ROLE").map(String::as_str) {
-            Some("secretary") => Some(ServiceRole::Secretary),
+            Some("secretary" | "personal_secretary") => Some(ServiceRole::Secretary),
+            Some("personal") => Some(ServiceRole::Personal),
             Some("manager") => Some(ServiceRole::Manager),
             Some("meeting") => Some(ServiceRole::Meeting),
             _ => None,
@@ -289,6 +294,11 @@ pub struct SessionSpec {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum HostEvent {
+    Interaction {
+        session_id: String,
+        request_id: String,
+        pending: bool,
+    },
     Heartbeat {
         session_id: String,
         timestamp_ms: i64,
@@ -399,6 +409,9 @@ pub trait HarnessHost: Send + Sync {
     fn send_prompt<'a>(&'a self, session_id: &'a str, prompt: &'a str) -> HostFuture<'a, ()>;
     fn cancel_session<'a>(&'a self, session_id: &'a str) -> HostFuture<'a, ()>;
     fn stop_host<'a>(&'a self) -> HostFuture<'a, ()>;
+    fn bind_native(&self, _session: &str) -> Option<native::Binding> {
+        None
+    }
     fn subscribe_events(&self) -> broadcast::Receiver<HostEvent>;
     fn is_alive(&self) -> bool;
     fn pid(&self) -> Option<u32>;
@@ -619,6 +632,17 @@ pub fn evaluate_tool_approval(
         "whoami"
             | "contacts"
             | "direct"
+            | "chat_lookup"
+            | "chat_question"
+            | "chat_assignment"
+            | "chat_import"
+            | "chat_goal"
+            | "chat_inquiry"
+            | "chat_meeting"
+            | "chat_coordination"
+            | "chat_delivery"
+            | "chat_staffing"
+            | "chat_follow"
             | "secretary_context"
             | "secretary_team"
             | "secretary_step"
@@ -654,6 +678,7 @@ pub fn evaluate_tool_approval(
             | "project_kb_get"
             | "project_kb_history"
             | "project_context"
+            | "project_question"
             | "project_work"
             | "project_candidate"
             | "project_snapshot"
@@ -4825,7 +4850,9 @@ pub(crate) fn spawn_captain_event_listener_parts(
                             }
                             break;
                         }
-                        HostEvent::Heartbeat { .. } | HostEvent::ToolUpdate { .. } => {}
+                        HostEvent::Interaction { .. }
+                        | HostEvent::Heartbeat { .. }
+                        | HostEvent::ToolUpdate { .. } => {}
                     }
                 }
                 Err(broadcast::error::RecvError::Lagged(_)) => continue,

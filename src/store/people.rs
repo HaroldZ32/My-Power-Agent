@@ -43,6 +43,10 @@ fn allocate(given: &str, family: &str, names: &[String], seed: usize) -> String 
     format!("{} {}", given[0], family[0])
 }
 
+pub(super) fn suggest(names: &[String], seed: usize) -> String {
+    allocate(GIVEN, FAMILY, names, seed)
+}
+
 fn system_label(id: &str, label: &str) -> bool {
     if !["-lead-", "-member-"].iter().any(|sep| {
         label
@@ -65,7 +69,7 @@ pub(super) fn insert(db: &Connection, id: &str, label: &str) -> rusqlite::Result
             .query_map([], |r| r.get(0))?
             .collect::<rusqlite::Result<Vec<String>>>()?;
         let seed = db.query_row("SELECT random()", [], |r| r.get::<_, i64>(0))? as usize;
-        (allocate(GIVEN, FAMILY, &names, seed), "generated")
+        (suggest(&names, seed), "generated")
     } else {
         (custom.trim().to_string(), "custom")
     };

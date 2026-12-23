@@ -40,6 +40,7 @@ pub(in crate::console) fn label(s: &str) -> &str {
         "deliveries" => tr("Deliveries", "交付"),
         "history" => tr("History", "历史"),
         "question" => tr("Question", "请示"),
+        "scope_review" => tr("Review write scope", "追加写入范围"),
         "proposal" => tr("Proposal", "提案"),
         "delivery" => tr("Delivery", "交付"),
         "staffing" => tr("Staffing request", "缺员申请"),

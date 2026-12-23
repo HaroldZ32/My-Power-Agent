@@ -131,7 +131,7 @@ impl Action {
                 tr("View, speak and decide in meetings", "查看会议、发言和决定")
             }
             Projects => tr("Switch project", "切换项目"),
-            All => tr("All projects", "全部项目"),
+            All => tr("Private chat", "一对一对话"),
             Jump(Section::Messages) => tr("Messages", "近期消息"),
             Jump(Section::Deliveries) => tr("Deliveries and receipts", "交付与回执"),
             Jump(Section::Matters) => tr("Open matters", "跟踪事项"),
@@ -340,13 +340,10 @@ impl App {
     pub(super) async fn load_room(
         &mut self,
         client: &AdminClient,
-        mut name: String,
+        name: String,
         more: bool,
     ) -> Result<()> {
         let projects = client.list_projects().await?;
-        if self.room.status.is_null() && name.is_empty() && projects.len() == 1 {
-            name = projects[0].name.clone();
-        }
         let same = self.project == name;
         let project = (!name.is_empty()).then_some(name.as_str());
         let status = client.secretary(json!({"action":"status"})).await?;
@@ -360,6 +357,13 @@ impl App {
                 "当前服务请使用 mpa --legacy。",
             )
             .into());
+        }
+        if project.is_none()
+            && items(&status["capabilities"])
+                .iter()
+                .any(|v| v == "personal.chat.v1")
+        {
+            self.load_personal(client, false).await?;
         }
         let mut devices = Vec::new();
         let mut data = Value::Null;
@@ -760,7 +764,14 @@ impl App {
         let mut secret = None;
         match action {
             Meeting(m) => return self.handle_meeting(client, m, &value).await,
-            All => return self.load_room(client, String::new(), false).await,
+            All => {
+                self.load_room(client, String::new(), false).await?;
+                if std::mem::take(&mut self.composer.workspace) {
+                    std::mem::swap(&mut self.composer.draft, &mut self.composer.workspace_draft);
+                }
+                self.composer.browsing = false;
+                return Ok(());
+            }
             CheckTargets => return self.review_targets(client).await,
             SaveTargets => return self.save_targets(client).await,
             ReviewDelivery(_) | DecideDelivery(_) => {
@@ -790,17 +801,30 @@ impl App {
                     }
                     request["review_id"] = card["review_id"].clone();
                 }
-                if dialogue {
-                    self.reserve_dialogue(&request)?;
-                }
                 let response = if action.hosted() {
+                    self.pointer.check_interrupt()?;
                     self.notice = tr("Generating…  Esc interrupt", "正在生成…  Esc 中断").into();
                     let cursor = if request["project"].as_str() == Some(&self.project) {
                         self.room.cursor
                     } else {
                         0
                     };
-                    model_reply(client, request, cursor, |chunk| {
+                    // Opening the event stream can also take time. Only reserve a
+                    // paid turn once it is ready and the user still wants to send.
+                    let stream = tokio::time::timeout(
+                        Duration::from_secs(2),
+                        client.subscribe_conversation(request["project"].as_str(), cursor),
+                    )
+                    .await
+                    .ok()
+                    .and_then(std::result::Result::ok);
+                    if dialogue {
+                        self.reserve_dialogue(&request)?;
+                    } else {
+                        self.pointer.check_interrupt()?;
+                    }
+                    let interrupt = self.pointer.interrupt.clone();
+                    model_reply(client, request, stream, interrupt, |chunk| {
                         if self.composer.live.len().saturating_add(chunk.len()) <= 32768 {
                             self.composer.live.push_str(chunk);
                         }
@@ -904,18 +928,12 @@ impl PendingDeltas {
 async fn model_reply(
     client: &AdminClient,
     req: Value,
-    cursor: u64,
+    mut stream: Option<ProjectEventStream>,
+    mut cancel: tokio::sync::watch::Receiver<bool>,
     mut display: impl FnMut(&str) -> Result<()>,
 ) -> Result<Value> {
     // Meeting streams can omit transient conversation deltas. Use a separate
     // subscription and bind to the operation of this particular user turn.
-    let mut stream = tokio::time::timeout(
-        Duration::from_secs(2),
-        client.subscribe_conversation(req["project"].as_str(), cursor),
-    )
-    .await
-    .ok()
-    .and_then(std::result::Result::ok);
     let mut operation = None;
     let mut pending = PendingDeltas::default();
     let mut finished = false;
@@ -929,7 +947,6 @@ async fn model_reply(
     let turn = client.conversation(req);
     let lookup = lookup_turn(|| client.conversation(receipt.clone()));
     tokio::pin!(turn, lookup);
-    let mut input = tokio::time::interval(Duration::from_millis(80));
     loop {
         tokio::select! {
             result=&mut turn=>return result,
@@ -960,15 +977,9 @@ async fn model_reply(
                     display(chunk)?;
                 }
             }
-            _=input.tick()=>{
-                if event::poll(Duration::ZERO).map_err(|e|e.to_string())? {
-                    if let Event::Key(k)=event::read().map_err(|e|e.to_string())?{
-                        if k.kind!=KeyEventKind::Release && (k.code==KeyCode::Esc ||
-                           k.code==KeyCode::Char('c') && k.modifiers.contains(KeyModifiers::CONTROL)){
-                            client.conversation(interrupt.clone()).await?;
-                        }
-                    }
-                }
+            changed=cancel.changed()=>{
+                changed.map_err(|_|"terminal_closed".to_owned())?;
+                client.conversation(interrupt.clone()).await?;
             }
         }
     }

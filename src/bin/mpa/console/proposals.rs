@@ -355,6 +355,12 @@ impl App {
                 )
             ));
         }
+        if view["kind"] == "people" {
+            lines.push(tr("New contacts · join separately", "新建人员 · 另行核对入组").into());
+            for person in items(&view["people"]) {
+                lines.push(person_label(person))
+            }
+        }
         if view["kind"] == "person" {
             lines.push(format!(
                 "1. {} {} #{}\n2. {} · {}",

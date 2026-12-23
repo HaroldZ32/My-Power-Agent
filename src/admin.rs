@@ -381,6 +381,7 @@ fn build_router_inner(
         .route("/api/v1/contacts", post(contacts_request))
         .route("/api/v1/direct", post(direct_request))
         .route("/api/v1/direct/events", get(direct_events))
+        .route("/api/v1/personal/events", get(personal_events))
         .route("/api/v1/secretary/briefings/events", get(briefing_events))
         .route("/api/v1/director", post(director_request))
         .route("/api/v1/secretary",post(secretary_request))
@@ -1442,9 +1443,9 @@ async fn secretary_request(
         return Err(ControlError::Invalid("local_secretary_only".into()).into());
     }
     if state.mode != "live-unix"
-        && request["action"]
-            .as_str()
-            .is_some_and(|s| s.starts_with("presence.") || s.starts_with("briefing."))
+        && request["action"].as_str().is_some_and(|s| {
+            s.starts_with("presence.") || s.starts_with("briefing.") || s.starts_with("personal.")
+        })
     {
         return Err(ControlError::Invalid("local_secretary_only".into()).into());
     }
@@ -1467,6 +1468,43 @@ async fn director_request(
 // Connecting before listing closes the read/subscribe race on reconnect.
 async fn direct_events(State(state): State<AdminState>) -> Result<Response, ApiError> {
     private_signal(state, "direct_changed")
+}
+
+// The private stream has its own publisher. Dropped deltas only require
+// a reload of durable receipts, never a second model invocation.
+async fn personal_events(State(state): State<AdminState>) -> Result<Response, ApiError> {
+    use futures_util::StreamExt;
+    if state.mode != "live-unix" || state.bearer_token.is_some() {
+        return Err(ControlError::Invalid("personal_local_only".into()).into());
+    }
+    let rx = require_control(&state)?.event_bus().subscribe_personal();
+    let stream = futures_util::stream::unfold(
+        (rx, state.shutdown),
+        |(mut rx, mut shutdown)| async move {
+            let payload = tokio::select! {
+                _=wait_for_shutdown(&mut shutdown)=>return None,
+                event=rx.recv()=> match event {
+                    Ok(value)=>value,
+                    Err(broadcast::error::RecvError::Lagged(_))=>json!({}),
+                    Err(broadcast::error::RecvError::Closed)=>return None,
+                }
+            };
+            let kind = if payload["text"].is_string() {
+                "delta"
+            } else {
+                "personal_changed"
+            };
+            let data = json!({"kind":kind,"seq":0,"project_name":"","timestamp_ms":crate::orchestrator::now_ms(),"payload":payload});
+            Some((
+                Ok::<_, Infallible>(Event::default().event(kind).data(data.to_string())),
+                (rx, shutdown),
+            ))
+        },
+    );
+    let hello = futures_util::stream::once(async { Ok(Event::default().comment("connected")) });
+    Ok(Sse::new(hello.chain(stream))
+        .keep_alive(KeepAlive::default())
+        .into_response())
 }
 
 async fn briefing_events(State(state): State<AdminState>) -> Result<Response, ApiError> {

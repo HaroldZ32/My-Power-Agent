@@ -68,6 +68,7 @@ def run(lab):
         before = lab.board()
         policy = lab.api("secretary", action="status")
         with tty.open("zh", 104, 31):
+            tty.project_view()
             question("这个工程一共有几个人", "3 人，含 1 位负责人")
             question("分别是谁", "Seat8101", "Seat8102", "Seat8103")
             question("不算带队的呢", "2 人，不含负责人")
@@ -82,7 +83,7 @@ def run(lab):
         before = lab.board()
         policy = lab.api("secretary", action="status")
         with tty.open("zh", 104, 31):
-            tty.keys("C-p", "Down", "Enter")
+            tty.project_view()
             tty.wait("试试")
             question("咱项目里有几个人？", "3 人，含 1 位负责人")
             question("谁有空？", "Seat8101", "Seat8102", "Seat8103", "未结")

@@ -153,10 +153,18 @@ impl Project<'_> {
                 next = "add_member";
             }
         }
+        if phase == "waiting" && o.scope_request["status"] == "pending" {
+            actor = if o.scope_request["requires_user"] == true {
+                "user"
+            } else {
+                "leader"
+            };
+            next = "scope_review";
+        }
         let decision = phase == "user_review"
             || next == "add_member"
             || (o.approval && phase == "queued")
-            || (phase == "waiting" && actor == "user" && next == "answer");
+            || (phase == "waiting" && actor == "user" && matches!(next, "answer" | "scope_review"));
         let attention = matches!(phase, "failed" | "waiting" | "unverified")
             || blockers
                 .iter()
@@ -196,7 +204,7 @@ impl Project<'_> {
         } else {
             abbreviate(&o.outcome)
         };
-        let mut card = json!({"id":o.id,"parent":o.parent,"kind":"order","version":o.version,"owner":o.owner,
+        let mut card = json!({"id":o.id,"parent":o.parent,"kind":"order","version":o.version,"owner":o.owner,"state":o.state,
             "owner_verified":profile.is_some(),"person":owner,"display_name":owner["display_name"],"outcome":outcome,
             "phase":stage.phase,"next":stage.next,"actor":stage.actor,"blockers":stage.blockers,
             "decision":stage.decision,"attention":stage.attention,"accepted":child.accepted,

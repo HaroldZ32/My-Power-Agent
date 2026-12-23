@@ -45,6 +45,7 @@ def internal(lab, server):
 
 
 def onboard(lab, tty, create_people):
+    tty.desk()
     tty.paste(IMPORT)
     tty.keys("Enter")
     assert "my-app" in tty.wait("Y Import")
@@ -120,8 +121,9 @@ def onboard(lab, tty, create_people):
     return goal["id"], leader, engineer, verifier
 
 
-def deliver(lab, tty, api, goal, leader, engineer, verifier):
+def login_workflow(lab, api, goal, leader, engineer, verifier, *, add_checks=False):
     stages = []
+    paths = ["login.py", "verify_login.py"] if add_checks else ["login.py"]
     def read():
         return lab.board(PROJECT)
 
@@ -134,10 +136,13 @@ def deliver(lab, tty, api, goal, leader, engineer, verifier):
         assert active["owner"] == server.owner
         tools = [m["content"] for m in request["messages"] if m.get("role") == "tool"]
         if server.owner == engineer:
-            assert active["parent"] == goal and active["write_paths"] == ["login.py"]
+            assert active["parent"] == goal and active["write_paths"] == paths
             if len(tools) == 1:
                 return dict(tool="write", args=dict(path="login.py", content=MODULE.format(revision="first")))
-            assert "login.py" in str(tools[-1])
+            if add_checks and len(tools) == 2:
+                assert "login.py" in str(tools[-1])
+                return dict(tool="write", args=dict(path="verify_login.py", content=CHECK))
+            assert paths[-1] in str(tools[-1])
             stages.append("implemented")
             server.owner = leader
             return dict(action="submit", evidence="Login module implemented")
@@ -155,7 +160,7 @@ def deliver(lab, tty, api, goal, leader, engineer, verifier):
             stages.append("planned")
             server.owner = engineer
             task = dict(action="create", owner=engineer, outcome="Implement the agreed lock policy",
-                        acceptance=CHECKS, scope="login module", write_paths=["login.py"])
+                        acceptance=CHECKS, scope="login module", write_paths=paths)
             return dict(action="wait", note="Implement then verify", actions=[task])
         approvals = [dict(action="accept", id=o["id"], note="Reviewed")
                      for o in children if o["state"] == "SUBMITTED"]
@@ -173,6 +178,15 @@ def deliver(lab, tty, api, goal, leader, engineer, verifier):
         return dict(action="submit", actions=approvals, integration_id=group["id"], evidence=signature)
 
     api.owner, api.workflow = leader, work
+    return stages, signature
+
+
+def deliver(lab, tty, api, goal, leader, engineer, verifier):
+    stages, signature = login_workflow(lab, api, goal, leader, engineer, verifier)
+
+    def read():
+        return lab.board(PROJECT)
+
     tty.keys("r")
     tty.wait("Run one goal")
     tty.keys("Enter")

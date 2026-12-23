@@ -38,6 +38,7 @@ def exercise(home):
 
         tty = Terminal(lab)
         with tty.open("zh", 108, 33):
+            tty.project_view()
             tty.keys("C-d")
             tty.wait("联系人")
             tty.type(api.owner)
@@ -56,6 +57,7 @@ def exercise(home):
             tty.keys("Enter")
             tty.wait("仅发送这条问题", also=["Seat8167", "转交 0 号"])
             tty.keys("n")
+            tty.wait("问他卡在哪儿了", absent=("仅发送这条问题",))
             assert not messages() and not api.calls
             tty.keys("Enter")
             tty.wait("仅发送这条问题")

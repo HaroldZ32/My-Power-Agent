@@ -22,12 +22,14 @@ def exercise(lab):
             return lab.api("conversation", action="messages", project="a")["messages"]
 
         with Terminal(lab).open("zh", 94, 28) as tty:
+            tty.project_view()
             tty.type("谁有空？")
             tty.keys("Enter")
             people = tty.wait("2 人，含 1 位负责人", also=("#8101", "#8102", "Ctrl+O 打开团队"))
             assert people.count("未结 0") == 2 and not messages()
 
         with Terminal(lab).open("zh", 94, 28) as tty:
+            tty.project_view()
             tty.type("给登录补测试")
             tty.keys("Enter")
             view = tty.wait("新建目标")
@@ -88,6 +90,7 @@ def exercise(lab):
             assert not lab.board()["automatic"]
             assert lab.api("secretary", action="status")["version"] == grant["version"]
         with Terminal(lab).open() as tty:
+            tty.project_view()
             tty.type("/private")
             tty.keys("Enter")
             tty.wait("Local only")

@@ -20,7 +20,8 @@ fn prompt(k: &str) -> &'static str {
         "cap" => tr("Max/call · e.g. CNY 0.25", "单次上限 · 例如 CNY 0.25"),
         "quote" => tr("Quoted cost per call", "该实例每次调用报价"),
         "target" => tr("Team members · 0–16", "执行成员总数 · 0–16"),
-        "name" => tr("Display name", "显示姓名"),
+        "name" => tr("Display name · blank for auto", "显示姓名 · 留空自动生成"),
+        "batch" => tr("New contacts · 1–16", "新建人数 · 1 至 16"),
         "outcome" => tr("Goal text", "目标描述"),
         "acceptance" => tr("How to verify", "验收方法"),
         "paths" => tr(
@@ -538,6 +539,18 @@ impl Panel {
                     );
                 }
             }
+            "people" => {
+                lines.push(
+                    tr(
+                        "New contacts and private credentials · no seats",
+                        "新建人员并签发私有凭据 · 不新增席位",
+                    )
+                    .into(),
+                );
+                for p in items(&v["people"]) {
+                    lines.push(format!("{} #{}", text(&p["name"]), text(&p["id"])))
+                }
+            }
             "person" => lines.push(format!(
                 "{} @{} · {}\n{}",
                 text(&v["name"]),
@@ -719,8 +732,8 @@ impl Panel {
             Page::Needs=>tr("↑↓ Enter Add · x Decline\nPgDn Details · Esc Team","↑↓ 回车选人 · x 拒绝\nPgDn 详情 · Esc 组队"),
             Page::Closing=>tr("F5 Check again · Esc Back","F5 重新检查 · Esc 返回"),
             Page::Team if self.need.is_object()=>tr("m Add · / Find · ⌫ Undo\nEnter Review · h Requests\nv Suggest · n New · i Log · PgDn Details","m 增补 · / 查找 · ⌫ 移除\n回车核对 · h 申请列表\nv 推荐 · n 新建 · i 回执 · PgDn 详情"),
-            Page::Team=>tr("↑↓  l Leader  m Member  / Find  ⌫ Undo  Enter Review\nn New  i History  g Goal  a Verify  w Scope  b Meeting\nv Suggest  d Draft  q Queue  PgDn Details  F5 Reload  Esc Later",
-                "↑↓ l 领队 m 成员 / 查找 ⌫ 移除 回车核对\nn 新建 i 回执 g 目标 a 验收 w 范围 b 先开会\nv 推荐 d 登记 q 排队 PgDn 详情 F5 刷新 Esc 稍后"),
+            Page::Team=>tr("↑↓  l Leader  m Member  / Find  ⌫ Undo  Enter Review\nn New  N Batch  i History  g Goal  a Verify  w Scope  b Meeting\nv Suggest  d Draft  q Queue  PgDn Details  F5 Reload  Esc Later",
+                "↑↓ l 领队 m 成员 / 查找 ⌫ 移除 回车核对\nn 新建 N 批量 i 回执 g 目标 a 验收 w 范围 b 先开会\nv 推荐 d 登记 q 排队 PgDn 详情 F5 刷新 Esc 稍后"),
             Page::Review=>tr("Y Apply · ↑↓ Details · Esc Back","Y 确认 · ↑↓ 详情 · Esc 返回"),
             Page::Receipt if self.view["kind"]=="goal" && self.view["grant_supported"]==true=>tr("r Run one goal · Esc Later","r 单目标执行 · Esc 稍后"),
             Page::Receipt if self.view["kind"]=="advice" && self.view["status"]=="done"=>tr("t Review team · Esc Manual","t 核对建议名单 · Esc 自选"),

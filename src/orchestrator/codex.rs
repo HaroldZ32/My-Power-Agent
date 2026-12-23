@@ -25,6 +25,8 @@ use tokio::net::UnixStream;
 use tokio::process::Command;
 use tokio::sync::{broadcast, mpsc, oneshot, Mutex as AsyncMutex};
 
+mod native;
+
 const CODEX_INIT_TIMEOUT: Duration = Duration::from_secs(15);
 const CODEX_CONTROL_TIMEOUT: Duration = Duration::from_secs(30);
 const CODEX_INTERRUPT_TIMEOUT: Duration = Duration::from_secs(2);
@@ -264,6 +266,7 @@ struct AppServerHandle {
 }
 
 pub struct CodexHost {
+    interactions: super::host::native::Interactions,
     role: HostRole,
     events: broadcast::Sender<HostEvent>,
     alive: Arc<AtomicBool>,
@@ -333,6 +336,7 @@ impl CodexHost {
         Self {
             role,
             events: events.clone(),
+            interactions: Default::default(),
             alive: Arc::new(AtomicBool::new(false)),
             intentional_stop: Arc::new(AtomicBool::new(false)),
             pid: Arc::new(StdRwLock::new(None)),
@@ -700,6 +704,15 @@ impl CodexHost {
             out.push_str("web_search = \"disabled\"\n");
         }
         out.push_str("\n[features]\n");
+        if self.interactions.bound()
+            && matches!(
+                cfg.channel_env.get("MPA_PROJECT_ROLE").map(String::as_str),
+                Some("personal" | "personal_secretary")
+            )
+            && self.role == HostRole::Captain
+        {
+            out.push_str("default_mode_request_user_input = true\n");
+        }
         if cfg.service_role().is_some() {
             out.push_str("multi_agent = false\ngoals = false\n");
         }
@@ -1366,9 +1379,7 @@ impl CodexHost {
             "item/tool/requestUserInput" => json!({
                 "jsonrpc": "2.0",
                 "id": req_id,
-                "result": {
-                    "answers": {},
-                },
+                "error": {"code":-32001,"message":"User input cancelled or unavailable in this session. No response was supplied."},
             }),
             "item/tool/call" => json!({
                 "jsonrpc": "2.0",
@@ -1581,6 +1592,11 @@ impl CodexHost {
         let intentional_stop = self.intentional_stop.clone();
         let host_role = self.role;
         let stdin_reply_tx = stdin_tx.clone();
+        let native = native::Route::new(
+            self.interactions.clone(),
+            sessions_ref.clone(),
+            stdin_reply_tx.clone(),
+        );
 
         let reader_task = tokio::spawn(async move {
             let mut out_lines = BufReader::new(stdout).lines();
@@ -1629,9 +1645,16 @@ impl CodexHost {
                         let sid_opt = thread_to_mpa_ref.lock().await.get(tid).cloned();
                         if let Some(sid) = sid_opt {
                             let _ = events.send(HostEvent::Heartbeat {
-                                session_id: sid,
+                                session_id: sid.clone(),
                                 timestamp_ms: now_ms(),
                             });
+                            if native
+                                .dispatch(&sid, req_id, method, params)
+                                .await
+                                .is_some()
+                            {
+                                continue;
+                            }
                         }
                     }
                     let (eff_role, eff_sub_role) = Self::resolve_roles_for_thread(
@@ -1676,6 +1699,7 @@ impl CodexHost {
                 };
 
                 match method {
+                    "serverRequest/resolved" => native.resolved(&sid, &params["requestId"]).await,
                     "item/agentMessage/delta" => {
                         let _ = events.send(HostEvent::Heartbeat {
                             session_id: sid.clone(),
@@ -1863,6 +1887,7 @@ impl CodexHost {
                         if skip_stale_cancelled {
                             continue;
                         }
+                        native.broker.close(&sid);
                         active_turns_ref.lock().await.remove(&sid);
 
                         if was_cancelled || intentional_stop.load(Ordering::SeqCst) {
@@ -3204,6 +3229,7 @@ impl HarnessHost for CodexHost {
 
     fn cancel_session<'a>(&'a self, session_id: &'a str) -> HostFuture<'a, ()> {
         Box::pin(async move {
+            self.interactions.close(session_id);
             let mode = self.mode.read().ok().and_then(|g| *g);
             if mode == Some(HostExecutionMode::Multiplexed) {
                 let turn_from_map = self.active_turns.lock().await.remove(session_id);
@@ -3306,6 +3332,10 @@ impl HarnessHost for CodexHost {
             }
             Ok(())
         })
+    }
+
+    fn bind_native(&self, session: &str) -> Option<super::host::native::Binding> {
+        self.interactions.bind(session, self.events.clone())
     }
 
     fn subscribe_events(&self) -> broadcast::Receiver<HostEvent> {

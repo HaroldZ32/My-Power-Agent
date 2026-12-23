@@ -6,7 +6,7 @@ use rusqlite::Transaction;
 mod continuity;
 pub(in crate::store::work) use continuity::message as meeting_message;
 pub(in crate::store::work) use continuity::message as staffing_message;
-mod answers;
+pub(super) mod answers;
 mod cards;
 pub(super) mod inquiries;
 mod overview;
@@ -31,6 +31,18 @@ mod intake;
 pub(in crate::store::work) use cards::Activity;
 pub(super) use events::board_changes;
 pub(in crate::store) use intake::initialize_secretary_goals;
+
+pub(in crate::store::work) fn failure_category(note: &str) -> &'static str {
+    match note {
+        "run timed out" => "run_timeout",
+        "interrupted; inspect workspace before retry" => "run_interrupted",
+        "host exited before delivery" => "host_exited",
+        "result too long" | "snapshot_result_contains_reserved_fields" => "invalid_result",
+        "invalid commit" | "commit not found on assigned hub branch" => "invalid_commit",
+        "missing_work_host_probe" | "incompatible_work_host_protocol" => "incompatible_host",
+        _ => "run_failed",
+    }
+}
 
 pub(in crate::store) fn secretary_id(db: &Connection) -> rusqlite::Result<String> {
     db.query_row(
@@ -117,7 +129,7 @@ impl Service {
     fn status(&self) -> Value {
         json!({"agent_id":self.id,"version":self.version,"policy":self.policy,
                "bound_instances":self.bindings["instances"],
-               "capabilities":["secretary.v1","director.proposals","manager.coordination.v1","manager.decisions.v1","secretary.continuity.v1","secretary.settings.v1","secretary.snapshots.v1","secretary.intake.v1","secretary.staffing.v1","secretary.drafts.v1","secretary.interpret.v1","secretary.drafts.read.v1","secretary.drafts.preview.v1","secretary.drafts.apply.v1","staffing.recommend.v1","staffing.delegation.v1","staffing.requests.v1","secretary.followups.v1","delivery.plan.v1","work.overview.v1","work.overview.events.v1","work.links.v1","secretary.team.v1","secretary.dialogue.v1","secretary.inquiries.v1","briefing.sources.v1","briefing.presence.v1","briefing.followups.v1","people.workspace.v1","work.groups.v1"]})
+               "capabilities":["secretary.v1","personal.chat.v1","personal.contacts.v1","personal.budget.v1","personal.requests.v1","personal.evidence.v1","personal.plans.v1","director.proposals","manager.coordination.v1","manager.decisions.v1","secretary.continuity.v1","secretary.settings.v1","secretary.snapshots.v1","secretary.intake.v1","secretary.staffing.v1","secretary.drafts.v1","secretary.interpret.v1","secretary.drafts.read.v1","secretary.drafts.preview.v1","secretary.drafts.apply.v1","staffing.recommend.v1","staffing.delegation.v1","staffing.requests.v1","secretary.followups.v1","delivery.plan.v1","work.overview.v1","work.overview.events.v1","work.links.v1","secretary.team.v1","secretary.dialogue.v1","secretary.inquiries.v1","briefing.sources.v1","briefing.presence.v1","briefing.followups.v1","people.workspace.v1","work.groups.v1"]})
     }
 
     fn configure(&mut self, tx: &Transaction<'_>, r: &Value) -> Result<Value> {
@@ -749,11 +761,17 @@ impl Store {
             Some("inquiry.preview" | "inquiry.send")
         ) {
             inquiries::handle(&tx, req, self.capacity)?
+        } else if req["action"] == "personal.perform" {
+            personal::perform(&tx, req, self.capacity)?
         } else {
             Self::secretary_tx(&tx, req)?
         };
         tx.commit()?;
-        if req["action"] == "staffing" && req["phase"] == "issue" {
+        if matches!(
+            req["action"].as_str(),
+            Some("staffing" | "personal.perform")
+        ) && req["phase"] == "issue"
+        {
             if let Some(id) = outcome.value["id"].as_str() {
                 self.roster.insert(id.to_owned());
             }
@@ -782,6 +800,9 @@ impl Store {
         }
         if action.starts_with("briefing.") {
             return briefing::request(tx, req);
+        }
+        if action.starts_with("personal.") {
+            return personal::handle(tx, req).map(ControlOutcome::plain);
         }
         if action == "tool.team" {
             return answers::tool_team(tx, req).map(ControlOutcome::plain);
@@ -824,7 +845,10 @@ impl Store {
                 continuity::request(tx, req, &service.id)?
             }
             "finish_turn" => continuity::finish_turn(tx, req)?,
-            "recover_turns" => continuity::recover_turns(tx)?,
+            "recover_turns" => {
+                personal::recover(tx)?;
+                continuity::recover_turns(tx)?
+            }
             "context" => continuity::context(tx, req)?,
             "matters" => continuity::matters(tx, req)?,
             "messages" => continuity::messages(tx, req)?,

@@ -71,10 +71,12 @@ def run(lab, stack):
         lab.api("secretary", action="access", project="a", enabled=True,
                 instance=lab.board()["instance"], version=lab.api("secretary", action="status")["version"])
         with first.open("zh", 110, 33):
+            first.project_view()
             first.type("开启上线简报")
             first.keys("Enter")
             first.wait("保留 30 天")
             first.keys("n")
+            first.wait("本机工作台", absent=("保留 30 天",))
             assert not lab.api("secretary", action="briefing.settings", project="a")["enabled"]
             first.type("开启上线简报")
             first.keys("Enter")
@@ -105,6 +107,7 @@ def run(lab, stack):
         assert sorted(item["category"] for item in b["items"]) == ["complete", "decision", "unread"]
         for tty in (first, second):
             tty.wait("查看上线简报")
+            tty.project_view()
             tty.type("我不在的时候发生了什么")
             tty.keys("Enter")
             frame = tty.wait(b["id"], also=["等你决定", "已完成", "Verify interval", "Check sample"])
@@ -121,11 +124,11 @@ def run(lab, stack):
             first.keys("Enter")
             first.wait("沿用已有跟踪", also=["Verify interval"])
             first.keys("y")
-            first.wait("已纳入项目跟踪")
+            first.wait("已纳入项目跟踪", absent=("沿用已有跟踪",))
         assert len(lab.api("secretary", action="matters", project="a")["matters"]) == 1
         assert before == lab.board()
         first.keys("Escape")
-        first.wait("秘书 · 发送前核对", also=["/help"])
+        first.wait("本机工作台", also=["/help"])
         first.type("办理第1条")
         first.keys("Enter")
         first.wait("Verify interval", also=["选择操作"])

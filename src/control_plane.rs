@@ -101,6 +101,8 @@ pub struct EventBus {
     direct: tokio::sync::watch::Sender<()>,
     dispatch: Arc<DispatchGates>,
     human_mail: tokio::sync::watch::Sender<()>,
+    // Only a local human can subscribe. Never forward private deltas to tx.
+    personal: broadcast::Sender<Value>,
     briefings: tokio::sync::watch::Sender<()>,
     seq: Arc<AtomicU64>,
 }
@@ -114,6 +116,7 @@ impl EventBus {
             direct: tokio::sync::watch::channel(()).0,
             dispatch: Default::default(),
             human_mail: tokio::sync::watch::channel(()).0,
+            personal: broadcast::channel(256).0,
             briefings: tokio::sync::watch::channel(()).0,
         }
     }
@@ -163,12 +166,29 @@ impl EventBus {
     pub(crate) fn subscribe_briefings(&self) -> tokio::sync::watch::Receiver<()> {
         self.briefings.subscribe()
     }
+    pub(crate) fn personal_event(&self, event: Value) {
+        let _ = self.personal.send(event);
+    }
+
+    pub(crate) fn subscribe_personal(&self) -> broadcast::Receiver<Value> {
+        self.personal.subscribe()
+    }
+
     pub(crate) fn subscribe_human_mail(&self) -> tokio::sync::watch::Receiver<()> {
         self.human_mail.subscribe()
     }
 
     pub(crate) fn subscribe_direct(&self) -> tokio::sync::watch::Receiver<()> {
         self.direct.subscribe()
+    }
+
+    pub fn dispatch_store_event(&self, ev: StoreEvent) {
+        if ev.kind == "personal_changed" {
+            // Keep the private stream separate from public project events.
+            self.personal_event(json!({}));
+        } else {
+            self.publish_store_event(ev);
+        }
     }
 
     pub fn publish_store_event(&self, ev: StoreEvent) -> ProjectEvent {
@@ -603,6 +623,33 @@ impl ControlPlaneHandle {
             .await?;
         serde_json::from_value(val)
             .map_err(|e| ControlError::Internal(format!("invalid agent record: {e}")))
+    }
+
+    pub(crate) fn verify_issued_contact(&self, id: &str) -> Result<(), ControlError> {
+        use std::os::unix::fs::MetadataExt;
+        validate_ai_agent_id(id)?;
+        let pending = || ControlError::Conflict("credential_pending_restart".into());
+        let digest = self
+            .roster
+            .read()
+            .map_err(|_| pending())?
+            .get(id)
+            .copied()
+            .ok_or_else(pending)?;
+        let path = self
+            .state_dir
+            .join("credentials")
+            .join(format!("agent-{id}.json"));
+        let meta = path.symlink_metadata().map_err(|_| pending())?;
+        if !meta.is_file() || meta.mode() & 0o777 != 0o600 || meta.len() > 4096 {
+            return Err(pending());
+        }
+        let body: Value = serde_json::from_slice(&fs::read(path).map_err(|_| pending())?)
+            .map_err(|_| pending())?;
+        if body["agent_id"] != id || body["token"].as_str().map(sha256_bytes) != Some(digest) {
+            return Err(pending());
+        }
+        Ok(())
     }
 
     pub(crate) fn installed_harnesses() -> Vec<&'static str> {

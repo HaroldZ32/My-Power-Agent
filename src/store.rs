@@ -79,6 +79,33 @@ pub fn validate_ai_agent_id(id: &str) -> Result<()> {
     Ok(())
 }
 
+/// Shared by CLI, local intake forms and reviewed private chat.
+pub fn project_name(root: &Path, projects: &[ProjectRecord]) -> String {
+    let slug: String = root
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .take(50)
+        .collect();
+    let slug = slug.trim_matches('-');
+    if !slug.is_empty() && !projects.iter().any(|p| p.name == slug) {
+        return slug.into();
+    }
+    format!(
+        "{}-{}",
+        if slug.is_empty() { "project" } else { slug },
+        &sha256_hex(&root.to_string_lossy())[..10]
+    )
+}
+
 pub fn validate_project_name(name: &str) -> Result<()> {
     if crate::orchestrator::validate_project_segment(name).is_err() {
         return invalid("invalid_project_name");
@@ -986,6 +1013,7 @@ impl Store {
         work::initialize_briefing(&mut db)?;
         work::initialize_presence(&mut db)?;
         work::initialize_manager_reviews(&mut db)?;
+        work::personal::initialize(&mut db)?;
         Ok(Self {
             db,
             capacity,

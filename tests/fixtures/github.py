@@ -39,6 +39,14 @@ class Service(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def hold(self, scenario):
+        if self.scenario == scenario:
+            import time
+            for _ in range(400):
+                if config.read_text() != scenario:
+                    break
+                time.sleep(.025)
+
     def transfer(self, path, query, data):
         auth = base64.b64encode(("x-access-token:" + token).encode()).decode()
         if self.headers.get("Authorization") != "Basic " + auth:
@@ -50,6 +58,8 @@ class Service(BaseHTTPRequestHandler):
                    REQUEST_METHOD=self.command, CONTENT_TYPE=self.headers.get("Content-Type", ""),
                    CONTENT_LENGTH=str(len(data)), REMOTE_USER="fixture", REMOTE_ADDR="127.0.0.1")
         raw = subprocess.check_output(["git", "http-backend"], input=data, env=env)
+        if path.endswith("/git-receive-pack"):
+            self.hold("pause-push")
         if path.endswith("/git-receive-pack") and self.scenario == "advance":
             git("update-ref", ref + "develop", (root / "next").read_text())
         if path.endswith("/git-receive-pack") and self.scenario == "lose-push":
@@ -101,12 +111,7 @@ class Service(BaseHTTPRequestHandler):
                 assert filters["state"] == ["all"] and filters["base"] == ["develop"]
                 assert filters["head"][0].startswith("fixture:delivery/")
                 self.record("list")
-                if self.scenario == "pause":
-                    import time
-                    for _ in range(400):
-                        if config.read_text() != "pause":
-                            break
-                        time.sleep(.025)
+                self.hold("pause")
                 if not pr.exists():
                     return self.send(200, [])
                 result = next((r for r in json.loads(pr.read_text())

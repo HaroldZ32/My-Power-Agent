@@ -1,4 +1,4 @@
-"""J6. Create a real 0.4.0 offline image, upgrade, and restore it in isolation."""
+"""J6 and V12. Upgrade and restore real 0.4.0 and 0.5.0 releases in isolation."""
 import argparse
 from contextlib import ExitStack
 import json
@@ -27,9 +27,9 @@ def channel(lab, who, **request):
     return result
 
 
-def create_work(lab, old, stack):
+def create_work(lab, old, stack, version):
     lab.select(old)
-    assert lab.invoke("mpa", "--version").strip() == b"mpa 0.4.0"
+    assert lab.invoke("mpa", "--version").strip() == f"mpa {version}".encode()
     lab.roots(lab.home / "primary")
     lead = lab.account(stack, "lead", LEAD, "pi")
     dev = lab.account(stack, "dev", DEV, "pi")
@@ -73,12 +73,12 @@ def create_work(lab, old, stack):
         memory = channel(lab, DEV, op="memory_add", tier="l1", content=NOTE,
                          title="Private example", request_id=nonce())
         assert memory
-    print("v0.4.0 created held work, a pending candidate and an exhausted goal grant", flush=True)
+    print(f"v{version} created held work, a pending candidate and an exhausted goal grant", flush=True)
     return dict(board=b, request=request, grant=grant, pair=legacy_pair, subscription=subscription,
                 receipt=receipt)
 
 
-def legacy_mail(lab, old, ctx):
+def legacy_mail(lab, old, ctx, version, original_writer):
     lab.env["MPA_HOST_MODE"] = "off"
     with lab.serve(old) as daemon:
         repo = lab.home / "resident"
@@ -103,14 +103,18 @@ def legacy_mail(lab, old, ctx):
         # New client with old daemon must still open without new capabilities.
         with Terminal(lab).open("en", 100, 30, bins=BINS) as tty:
             tty.wait("Conversation")
+            tty.type("UPGRADE-DRAFT-ONLY")
+            tty.keys("Enter")
+            tty.wait("Upgrade daemon for private chat", also=("UPGRADE-DRAFT-ONLY", "draft kept"))
+            assert lab.api("secretary", action="messages", project="reports")["messages"] == ctx["messages"]
         ctx["pause"] = doctor(lab, "--pause")["maintenance"]
         assert daemon.wait(22) == 0 and ctx["pause"]["phase"] == "paused"
     ctx["bundle"] = lab.home / "old-backup"
     image = doctor(lab, "--backup", ctx["bundle"])
     ctx["digest"] = image["sha256"]
     assert doctor(lab, "--verify-backup", ctx["bundle"], "--digest", ctx["digest"]) == image
-    assert writer(lab.root / "state/mailbox.sqlite3") == 38
-    print("v0.4.0 writer 38 paused, legacy mail, report, subscription and private memory backed up", flush=True)
+    assert writer(lab.root / "state/mailbox.sqlite3") == original_writer
+    print(f"v{version} writer {original_writer} paused, legacy mail, report, subscription and private memory backed up", flush=True)
 
 
 def verify_project(lab, old, ctx):
@@ -188,6 +192,9 @@ def restore(lab, bins, ctx, label, expected):
     assert writer(box) == expected
     with readonly(box) as db:
         assert db.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+        assert db.execute("SELECT count(*) FROM submissions WHERE payload LIKE '%UPGRADE-DRAFT-ONLY%'").fetchone() == (0,)
+        if expected >= 48:
+            assert db.execute("SELECT count(*) FROM personal_turns").fetchone() == (0,)
         board = json.loads(db.execute("SELECT body FROM work_boards WHERE project='a'").fetchone()[0])
         child = board["orders"][2]
         assert child["state"] == "SUBMITTED" and child["owner"] == DEV
@@ -202,18 +209,19 @@ def restore(lab, bins, ctx, label, expected):
     print("Original bundle restored in isolation, writer", expected, flush=True)
 
 
-def exercise(lab, old, stack):
-    ctx = create_work(lab, old, stack)
-    legacy_mail(lab, old, ctx)
+def exercise(lab, old, stack, version="0.4.0"):
+    original_writer = {"0.4.0": 38, "0.5.0": 47}[version]
+    ctx = create_work(lab, old, stack, version)
+    legacy_mail(lab, old, ctx, version, original_writer)
     primary = lab.root
-    restore(lab, old, ctx, "old", 38)
+    restore(lab, old, ctx, "old", original_writer)
     lab.roots(primary)
     doctor(lab, "--resume", ctx["pause"]["id"])
     lab.select(BINS)
     for _ in range(2):
         assert lab.cli("agent-channel", "storage-migrate")["writable"]
     current = writer(primary / "state/mailbox.sqlite3")
-    assert current == 47 and not lab.cli("agent-channel", "storage-check", bins=old)["writable"]
+    assert current == 53 and not lab.cli("agent-channel", "storage-check", bins=old)["writable"]
     for cmd in ("storage-migrate", "serve"):
         lab.invoke("agent-channel", cmd, bins=old, fail=True, timeout=12)
     with lab.serve():
@@ -224,10 +232,11 @@ def exercise(lab, old, stack):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--legacy-bin-dir", type=Path, required=True)
+    parser.add_argument("--version", choices=["0.4.0", "0.5.0"], default="0.4.0")
     args = parser.parse_args()
     old = args.legacy_bin_dir.resolve()
     with tempfile.TemporaryDirectory(prefix="team-upgrade-") as home, ExitStack() as stack:
-        exercise(UpgradeLab(Path(home)), old, stack)
+        exercise(UpgradeLab(Path(home)), old, stack, args.version)
     if sys.platform.startswith("linux"):
         with tempfile.TemporaryDirectory(prefix="managed-") as home:
-            managed_upgrade(Path(home), old, "0.4.0")
+            managed_upgrade(Path(home), old, args.version)

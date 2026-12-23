@@ -74,14 +74,18 @@ pub(super) fn changes(old: &Value, new: &Value) -> String {
     }
 }
 
-fn describe(d: &Value) -> String {
+pub(in crate::console) fn describe(d: &Value) -> String {
     let s = &d["source"];
-    let mut lines = vec![format!(
-        "{}  ·  v{}  ·  {}",
-        text(&d["project"]),
-        d["revision"],
-        text(&d["draft_id"])
-    )];
+    let mut lines = vec![if d["draft_id"].is_string() {
+        format!(
+            "{}  ·  v{}  ·  {}",
+            text(&d["project"]),
+            d["revision"],
+            text(&d["draft_id"])
+        )
+    } else {
+        text(&d["project"]).to_owned()
+    }];
     if d["status"] == "cancelled" {
         lines.push(
             tr(

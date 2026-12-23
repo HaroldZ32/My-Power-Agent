@@ -86,6 +86,7 @@ def terminal(lab):
             rename = lab.api("people", action="preview_rename", id=agent, display_name=name)["apply"]
             lab.api("people", request_id=nonce(), **rename)
         with Terminal(lab).open("en", 94, 28) as tty:
+            tty.project_view()
             tty.paste("让 Ethan 带队")
             tty.keys("Enter")
             matches = tty.wait("Choose by ID")
@@ -121,6 +122,7 @@ def terminal(lab):
             b = lab.board()
             assert len(b["orders"]) == 1 and not b["automatic"]
         with Terminal(lab).open("zh", 32, 12) as tty:
+            tty.project_view()
             tty.type("/staff")
             tty.keys("Enter")
             tty.wait("项目组队")
@@ -177,6 +179,7 @@ def intake_flow(lab):
         lab.request("secretary", goal, code=409)
         assert not lab.board()["orders"]
         with Terminal(lab).open("en", 90, 29) as tty:
+            tty.project_view()
             tty.type("/drafts")
             tty.keys("Enter")
             tty.wait("Local drafts")

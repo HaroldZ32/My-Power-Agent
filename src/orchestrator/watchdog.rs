@@ -611,7 +611,8 @@ impl Watchdog {
                 tool_name,
                 ..
             } => (session_id.as_str(), now, Some(tool_name.as_str())),
-            HostEvent::Completed { .. }
+            HostEvent::Interaction { .. }
+            | HostEvent::Completed { .. }
             | HostEvent::Failed { .. }
             | HostEvent::HostExited { .. } => return,
         };

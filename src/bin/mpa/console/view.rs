@@ -326,7 +326,14 @@ fn key_hint<'a>(key: &'a str, label: &'a str) -> [Span<'a>; 2] {
 
 impl App {
     pub(super) fn draw(&mut self, f: &mut Frame) {
+        self.pointer.frame();
         self.draw_page(f);
+        if let Some(panel) = &mut self.personal.panel {
+            self.pointer.frame();
+            panel.draw(f, &self.pointer);
+            self.appearance.paint(f);
+            return;
+        }
         let area = f.area();
         if area.width >= if self.modern() { 32 } else { 44 }
             && area.height >= if self.modern() { 12 } else { 14 }
@@ -340,7 +347,8 @@ impl App {
             && self.composer.menu.is_none()
         {
             if self.dialog.is_some() {
-                self.briefing.visible = self.briefing.read.is_some();
+                self.briefing.visible = matches!(self.dialog, Some(Dialog::Briefing(_)))
+                    && self.briefing.read.is_some();
             } else if self.briefing.badge && self.notice.is_empty() {
                 let hint = Rect::new(area.x, area.bottom() - 2, area.width, 1);
                 f.render_widget(Block::new().bg(INK), hint);
@@ -446,6 +454,75 @@ impl App {
                     f.render_widget(Line::from(format!(" {label}  {time}")).fg(MUTED), context);
                 }
             }
+        } else if self.personal_home() && self.editing() {
+            title.push(
+                if self.personal.stream.is_some() && !self.composer.disconnected {
+                    " ● ".fg(ACCENT)
+                } else {
+                    " ○ ".fg(GOLD)
+                },
+            );
+            title.push(self.personal.caption().bold());
+            title.push(tr(" ▾  One-to-one", " ▾  一对一").fg(ACCENT));
+            let mut labels = Vec::new();
+            let mut start = context.x;
+            use pointer::Target;
+            self.pointer.add(header, Target::Contact);
+            for (target, full, short) in [
+                (
+                    Target::Contact,
+                    tr(" Contacts ", " 切换 "),
+                    tr("Who ", "切换 "),
+                ),
+                (
+                    Target::Pending,
+                    tr(" Pending ", " 待办 "),
+                    tr("Ask ", "待办 "),
+                ),
+                (
+                    Target::Clear,
+                    tr(" Clear ", " 清屏 "),
+                    tr("Clear ", "清屏 "),
+                ),
+                (
+                    Target::History,
+                    tr(" History ", " 历史 "),
+                    tr("Past ", "历史 "),
+                ),
+                (Target::Send, tr(" Send ", " 发送 "), tr("Send ", "发送 ")),
+                (
+                    Target::Records,
+                    tr(" Receipts ", " 回执 "),
+                    tr("Log ", "回执 "),
+                ),
+                (
+                    Target::Toggle,
+                    if self.pointer.enabled {
+                        tr(" F8 Copy ", " F8 复制 ")
+                    } else {
+                        tr(" F8 Mouse ", " F8 鼠标 ")
+                    },
+                    "F8",
+                ),
+            ] {
+                if target == Target::Records && !self.capability("personal.evidence.v1") {
+                    continue;
+                }
+                let label = if area.width < 62 { short } else { full };
+                let n = Line::from(label).width() as u16;
+                if start + n > context.right() {
+                    break;
+                }
+                let send = target == Target::Send;
+                self.pointer.add(Rect::new(start, context.y, n, 1), target);
+                start += n;
+                labels.push(if send {
+                    label.fg(INK).bg(ACCENT).bold()
+                } else {
+                    label.fg(ACCENT)
+                })
+            }
+            f.render_widget(Line::from(labels), context);
         } else if followup {
             // A local follow-up has an instance and an answer, without a
             // queue snapshot or a conversation stream.
@@ -495,7 +572,11 @@ impl App {
                     if area.width < 43 {
                         tr("Chat", "对话")
                     } else {
-                        tr("Conversation", "秘书对话")
+                        if self.personal_home() && !self.personal.secretary() {
+                            tr("Conversation", "个人对话")
+                        } else {
+                            tr("Conversation", "秘书对话")
+                        }
                     },
                 ),
                 (Tab::Work, tr("Work", "工作看板")),
@@ -503,6 +584,13 @@ impl App {
                 (Tab::Settings, tr("Settings", "配置")),
             ] {
                 let tag = format!(" {label} ");
+                let left = bar.iter().map(Span::width).sum::<usize>() as u16;
+                self.pointer.text(
+                    Rect::new(nav.x + left, nav.y + 1, nav.width.saturating_sub(left), 1),
+                    "",
+                    &tag,
+                    pointer::Target::Tab(t),
+                );
                 bar.push(if self.tab == t {
                     tag.bg(ACCENT).fg(INK).bold()
                 } else {
@@ -517,6 +605,11 @@ impl App {
                     tr(
                         "   ↑↓ Choose   PgUp/PgDn Read",
                         "   ↑↓ 选择   PgUp/PgDn 阅读",
+                    )
+                } else if self.personal_home() && self.editing() {
+                    tr(
+                        "   Ctrl+D Switch    / Commands",
+                        "   Ctrl+D 切换对话    / 命令",
                     )
                 } else if self.editing() {
                     tr(
@@ -638,6 +731,21 @@ impl App {
             list,
             &mut state,
         );
+        let h = if !compact && list.height >= 10 { 2 } else { 1 };
+        for (pos, r) in self
+            .rows
+            .iter()
+            .enumerate()
+            .skip(state.offset())
+            .take((list.height.saturating_sub(2) / h) as usize)
+        {
+            let y = list.y + 1 + ((pos - state.offset()) as u16) * h;
+            self.pointer.add(
+                Rect::new(list.x + 1, y, list.width.saturating_sub(2), h),
+                pointer::Target::Row(pos, r.id.clone()),
+            );
+        }
+        self.pointer.add(detail, pointer::Target::Read);
         let selected = self.rows.get(self.selected);
         let mut lines = Vec::new();
         if let Some(row) = selected {
@@ -746,7 +854,20 @@ impl App {
         hints.extend(key_hint("Q", tr("Quit", "退出")));
         if matches!(self.tab, Tab::Work | Tab::People) {
             let keys = if self.tab == Tab::Work {
-                self.work_hints(area.width < 44)
+                let mut keys = self.work_hints(area.width < 44);
+                if self.work.search.is_none()
+                    && self.work.snapshot["historical"] != true
+                    && self.work.snapshot["view"].is_string()
+                {
+                    let action = tr("C Schedule", "C 协调");
+                    let extended = format!("{keys}  {action}");
+                    if Line::from(extended.as_str()).width() <= usize::from(footer.width) {
+                        keys = extended;
+                        self.pointer
+                            .button(footer, &keys, action, pointer::Target::Conflicts);
+                    }
+                }
+                keys
             } else {
                 self.people_hints(footer.width)
             };
@@ -767,6 +888,7 @@ impl App {
         } else {
             f.render_widget(Line::from(hints), footer);
         }
+        self.draw_choices(f, body);
         if let Some(dialog) = &self.dialog {
             self.popup_scroll = self.popup(f, dialog);
         }
@@ -774,20 +896,28 @@ impl App {
 
     fn popup(&self, f: &mut Frame, dialog: &Dialog) -> u16 {
         let area = f.area();
-        let width = area.width.saturating_sub(4).min(76);
+        let width = area
+            .width
+            .saturating_sub(4)
+            .min(if matches!(dialog, Dialog::Receipt(_)) {
+                108
+            } else {
+                76
+            });
         let extended = matches!(
             dialog,
-            Dialog::Confirm(
-                Op::Promote
-                    | Op::Coordinate
-                    | Op::Talk(
-                        Action::Write
-                            | Action::DecideDelivery(_)
-                            | Action::SaveTargets
-                            | Action::Meeting(_)
-                    ),
-                _
-            )
+            Dialog::Receipt(_)
+                | Dialog::Confirm(
+                    Op::Promote
+                        | Op::Coordinate
+                        | Op::Talk(
+                            Action::Write
+                                | Action::DecideDelivery(_)
+                                | Action::SaveTargets
+                                | Action::Meeting(_)
+                        ),
+                    _
+                )
         );
         let related =
             matches!(dialog, Dialog::Pick(ops, _) if matches!(ops.first(), Some(Op::OpenLink(_))));
@@ -796,6 +926,7 @@ impl App {
             Dialog::Pick(ops, _) => (ops.len().min(10) as u16 + 4).max(7),
             Dialog::Write(..) => 8,
             Dialog::Targets(_) | Dialog::Meeting(_) => 10,
+            Dialog::Receipt(_) => 42,
             _ if extended => 30,
             _ => 14,
         }
@@ -817,8 +948,12 @@ impl App {
             Dialog::Meeting(_) => tr("Requirement meeting", "需求会议"),
             Dialog::Targets(_) => tr("Set destinations", "补充交付目标"),
             Dialog::Pick(..) => tr("Choose action", "选择操作"),
+            Dialog::Briefing(_) => Op::Briefing.label(),
+            Dialog::Coordination(_) => Op::Coordination.label(),
+            Dialog::Receipt(_) => tr("Read-only receipt", "只读回执"),
             Dialog::Notice(_) => tr("Notice", "提示"),
         };
+        self.pointer.frame();
         let block = panel(title, ACCENT).bg(INK).fg(Color::White);
         let inner = block.inner(rect);
         f.render_widget(block, rect);
@@ -857,6 +992,11 @@ impl App {
                     }
                     ListItem::new(self.pick_label(op))
                 });
+                let options = options.collect::<Vec<_>>();
+                let heights = options
+                    .iter()
+                    .map(|i| i.height() as u16)
+                    .collect::<Vec<_>>();
                 let mut state = ListState::default().with_selected(Some(*index));
                 f.render_stateful_widget(
                     List::new(options)
@@ -865,6 +1005,17 @@ impl App {
                     content,
                     &mut state,
                 );
+                let mut y = content.y;
+                for (index, h) in heights.iter().enumerate().skip(state.offset()) {
+                    if y + *h > content.bottom() {
+                        break;
+                    }
+                    self.pointer.add(
+                        Rect::new(content.x, y, content.width, *h),
+                        pointer::Target::Pick(index),
+                    );
+                    y += *h
+                }
                 if choices.is_empty() {
                     f.render_widget(Line::from(tr("No matches", "无匹配项")).fg(GOLD), content);
                 }
@@ -973,6 +1124,7 @@ impl App {
                         | Op::Interpret(_)
                         | Op::Scope(..)
                         | Op::Direct(_)
+                        | Op::Personal(_)
                         | Op::Dialogue
                         | Op::Inquiry(_)
                 ) {
@@ -1027,7 +1179,14 @@ impl App {
                     tr("Y Confirm   N / Esc Cancel", "Y 确认   N / Esc 取消")
                 }
             }
-            Dialog::Notice(body) => {
+            Dialog::Briefing(body) | Dialog::Coordination(body) => {
+                message(f, body.clone());
+                tr(
+                    "Enter Actions  ↑↓ Read  Esc Later",
+                    "Enter 办理  ↑↓ 阅读  Esc 稍后",
+                )
+            }
+            Dialog::Notice(body) | Dialog::Receipt(body) => {
                 if message(f, body.clone()) {
                     tr("↑↓ Scroll   Esc Close", "↑↓ 滚动   Esc 关闭")
                 } else {
@@ -1043,11 +1202,42 @@ impl App {
                     tr("Enter Next ↑ Back Esc", "Enter 继续 ↑ 返回 Esc")
                 }
                 Dialog::Write(..) => tr("Enter Next  Esc Cancel", "Enter 下一步 Esc 取消"),
-                Dialog::Notice(..) => tr("↑↓ Read  Esc Close", "↑↓ 阅读 Esc 关闭"),
+                Dialog::Briefing(..) | Dialog::Coordination(..) => {
+                    tr("Enter Act ↑↓ Esc Later", "Enter 办理 ↑↓ Esc 稍后")
+                }
+                Dialog::Notice(..) | Dialog::Receipt(..) => {
+                    tr("↑↓ Read  Esc Close", "↑↓ 阅读 Esc 关闭")
+                }
             }
         } else {
             hint
         };
+        if let Dialog::Confirm(op, value) = dialog {
+            for label in [tr("Y Confirm", "Y 确认"), tr("Y Yes", "Y 确认")] {
+                self.pointer.button(
+                    footer,
+                    hint,
+                    label,
+                    pointer::Target::Confirm(*op, value.clone()),
+                );
+            }
+        } else {
+            self.pointer
+                .button(footer, hint, "Enter", pointer::Target::Next)
+        }
+        if let Some((prefix, _)) = hint.split_once("Esc") {
+            self.pointer.add(
+                Rect::new(
+                    footer.x + Line::from(prefix).width() as u16,
+                    footer.y,
+                    footer
+                        .width
+                        .saturating_sub(Line::from(prefix).width() as u16),
+                    1,
+                ),
+                pointer::Target::Close,
+            )
+        }
         f.render_widget(Line::from(hint).fg(ACCENT), footer);
         scroll
     }

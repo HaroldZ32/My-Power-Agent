@@ -37,6 +37,7 @@ def exercise(lab, lang, missing):
             before = lab.board()
             catalog = lab.api("models", action="list")
             with Terminal(lab).open(lang, 108, 29) as tty:
+                tty.project_view()
                 def see(label, *expected):
                     view = tty.wait(label, also=expected)
                     assert api.secret not in view

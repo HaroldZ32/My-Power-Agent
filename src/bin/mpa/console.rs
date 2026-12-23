@@ -12,8 +12,11 @@ mod intake;
 mod models;
 mod navigation;
 mod people;
+mod personal;
+mod pointer;
 mod promotion;
 mod proposals;
+mod requests;
 mod scope;
 mod staffing;
 mod understanding;
@@ -25,8 +28,8 @@ use super::*;
 use crossterm::{
     cursor::Show,
     event::{
-        self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEvent, KeyEventKind,
-        KeyModifiers,
+        self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+        Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers,
     },
     execute,
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
@@ -50,13 +53,17 @@ enum Tab {
 #[derive(Clone, Copy, PartialEq)]
 enum Op {
     Coordination,
+    Conflict(coordination::Pick),
     Coordinate,
     Briefing,
+    BriefingPick(briefing::Pick),
     BriefingApply,
     ScopeMenu,
     Scope(usize, bool),
     Direct(direct::Operation),
+    Personal(personal::Operation),
     WorkQuestion,
+    Respond(requests::Subject),
     Inquiry(bool),
     OpenLink(usize),
     Work,
@@ -109,11 +116,34 @@ impl Op {
             Self::ScopeMenu => tr("Review write requests", "核对写入申请"),
             Self::Scope(_, true) => tr("Approve write scope", "批准写入范围"),
             Self::Scope(_, false) => tr("Decline write scope", "拒绝写入范围"),
-            Self::Coordination => tr("Cross-project scheduling", "跨项目协调"),
-            Self::Coordinate => tr("Review scheduling", "请总经理核对排期"),
+            Self::Coordination | Self::Conflict(_) => tr("Cross-project scheduling", "跨项目协调"),
+            Self::Coordinate => tr("Review scheduling", "核对排期决定"),
             Self::BriefingApply => tr("Confirm briefing action", "确认简报操作"),
-            Self::Briefing => tr("Briefing", "上线简报"),
+            Self::Briefing | Self::BriefingPick(_) => tr("Briefing", "上线简报"),
             Self::Direct(_) => tr("Private messages", "私信"),
+            Self::Personal(personal::Operation::Workspace) => tr("Local workbench", "本机工作台"),
+            Self::Personal(personal::Operation::Clear) => tr("Hide history here", "收起本会话历史"),
+            Self::Personal(personal::Operation::Restore) => tr("Restore history", "恢复会话历史"),
+            Self::Personal(personal::Operation::Profiles) => {
+                tr("Personal chat model", "个人对话模型")
+            }
+            Self::Personal(personal::Operation::Defaults) => {
+                tr("Organization chat default", "组织对话默认模型")
+            }
+            Self::Personal(personal::Operation::Contacts) => tr("Switch contact", "切换联系人"),
+            Self::Personal(personal::Operation::Revoke) => {
+                tr("Revoke session access", "撤销本会话许可")
+            }
+            Self::Personal(personal::Operation::Records) => {
+                tr("Read-only receipts", "查看原始回执")
+            }
+            Self::Personal(personal::Operation::Pending) => tr("Pending decisions", "待处理请求"),
+            Self::Personal(personal::Operation::Decisions) => tr("Project decisions", "项目待办"),
+            Self::Personal(personal::Operation::Budget | personal::Operation::SetBudget) => {
+                tr("Chat turn limit", "对话轮次上限")
+            }
+            Self::Personal(personal::Operation::Bind) => tr("Change chat model", "更换对话模型"),
+            Self::Personal(_) => tr("One-to-one chat", "一对一对话"),
             Self::Work => tr("Work", "工作看板"),
             Self::Inquiry(_) => tr("Ask the leader", "向负责人查证"),
             Self::WorkQuestion | Self::OpenLink(_) => tr("Related work", "关联工作"),
@@ -160,6 +190,7 @@ impl Op {
             Self::ApproveOrder => tr("Approve task", "批准工单"),
             Self::ReleaseOrder => tr("Release hold", "解除暂停"),
             Self::Retry => tr("Retry task", "重试任务"),
+            Self::Respond(_) => tr("Answer question", "答复问题"),
             Self::Reply => tr("Reply to leader", "回复负责人"),
             Self::Approve => tr("Approve proposal", "批准提案"),
             Self::Reject => tr("Reject proposal", "拒绝提案"),
@@ -245,6 +276,9 @@ enum Dialog {
     Meeting(conversation::MeetingForm),
     Confirm(Op, String),
     Notice(String),
+    Receipt(String),
+    Briefing(String),
+    Coordination(String),
 }
 
 struct Row {
@@ -269,6 +303,7 @@ impl Row {
 
 #[derive(Default)]
 struct App {
+    pointer: pointer::Pointer,
     appearance: appearance::Appearance,
     briefing: briefing::Panel,
     coordination: coordination::Panel,
@@ -279,6 +314,7 @@ struct App {
     conference: Option<conversation::Conference>,
     composer: composer::Composer,
     direct: direct::Mailbox,
+    personal: personal::Thread,
     inquiry: Option<(String, Value)>,
     models: Option<models::Panel>,
     grant: Option<grants::Panel>,
@@ -423,7 +459,11 @@ impl App {
             Op::Talk(Action::Meeting(m)) if m.read_only() && m.prompt().is_none() => {
                 return Some((op, String::new()))
             }
+            Op::Reply | Op::Answer if self.open_question(op) => return None,
             Op::OpenLink(i) => return self.follow_link(i),
+            Op::Local if self.personal_home() => {
+                return self.begin(Op::Personal(personal::Operation::Workspace))
+            }
             Op::Local => self.local_only(),
             Op::Dialogue => self.dialog = Some(Dialog::Confirm(op, self.dialogue_consent())),
             Op::Interpret(session) => {
@@ -501,8 +541,11 @@ impl App {
             }
             Op::Help => self.scroll = 0,
             Op::Coordination
+            | Op::Conflict(_)
             | Op::Briefing
+            | Op::BriefingPick(_)
             | Op::Direct(_)
+            | Op::Personal(_)
             | Op::Work
             | Op::People
             | Op::Open(_)
@@ -523,6 +566,11 @@ impl App {
             return None;
         }
         self.notice.clear();
+        if let Some(panel) = &mut self.personal.panel {
+            let decision = panel.key(key)?;
+            self.personal.panel = None;
+            return Some(decision);
+        }
         if self.appearance.showing() {
             self.appearance.key(key.code);
             if !self.appearance.showing() && self.tab == self::Tab::Settings {
@@ -562,17 +610,37 @@ impl App {
         }
         if let Some(mut dialog) = self.dialog.take() {
             match (&mut dialog, key.code) {
-                (_, Esc) | (Dialog::Notice(_), Enter) | (Dialog::Confirm(..), Char('n' | 'N')) => {
+                (Dialog::Coordination(_), Enter) => {
+                    self.conflict_menu();
+                    return None;
+                }
+                (Dialog::Briefing(_), Enter) => {
+                    self.briefing_menu();
+                    return None;
+                }
+                (_, Esc)
+                | (Dialog::Notice(_) | Dialog::Receipt(_), Enter)
+                | (Dialog::Confirm(..), Char('n' | 'N')) => {
                     self.room.forget_review();
                     self.composer.locating = false;
                     return None;
                 }
-                (Dialog::Notice(_) | Dialog::Confirm(..), PageDown | Down) => {
-                    self.popup_scroll = self.popup_scroll.saturating_add(3)
-                }
-                (Dialog::Notice(_) | Dialog::Confirm(..), PageUp | Up) => {
-                    self.popup_scroll = self.popup_scroll.saturating_sub(3)
-                }
+                (
+                    Dialog::Notice(_)
+                    | Dialog::Receipt(_)
+                    | Dialog::Briefing(_)
+                    | Dialog::Coordination(_)
+                    | Dialog::Confirm(..),
+                    PageDown | Down,
+                ) => self.popup_scroll = self.popup_scroll.saturating_add(3),
+                (
+                    Dialog::Notice(_)
+                    | Dialog::Receipt(_)
+                    | Dialog::Briefing(_)
+                    | Dialog::Coordination(_)
+                    | Dialog::Confirm(..),
+                    PageUp | Up,
+                ) => self.popup_scroll = self.popup_scroll.saturating_sub(3),
                 (Dialog::Pick(_, i), Up | Left) => *i = i.saturating_sub(1),
                 (Dialog::Pick(ops, i), Down | Right | Tab) => {
                     *i = (*i + 1) % self.choices(ops).len().max(1)
@@ -784,15 +852,18 @@ impl App {
         value: String,
         terminal: &mut ConsoleTerminal,
     ) -> Result<()> {
-        if matches!(op, Op::Coordination | Op::Coordinate) {
+        if matches!(op, Op::Coordination | Op::Coordinate | Op::Conflict(_)) {
             return self
                 .coordination_action(&options()?.connect_client().await?, op, &value)
                 .await;
         }
-        if matches!(op, Op::Briefing | Op::BriefingApply) {
+        if matches!(op, Op::Briefing | Op::BriefingPick(_) | Op::BriefingApply) {
             return self
                 .briefing_action(&options()?.connect_client().await?, op, &value)
                 .await;
+        }
+        if let Op::Personal(operation) = op {
+            return self.personal_action(operation, &value).await;
         }
         if let Op::Direct(operation) = op {
             let client = options()?.connect_client().await?;
@@ -821,6 +892,7 @@ impl App {
         // A failed reload must never pair a newer version with stale UI data.
         let board = &mut self.data["board"].clone();
         match op {
+            Op::Respond(subject) => return self.respond(&client, subject, &value).await,
             Op::Inquiry(send) => return self.inquiry_action(&client, &value, send).await,
             Op::WorkQuestion => {
                 let raw = self.composer.draft.editor.text.trim().to_owned();
@@ -991,6 +1063,7 @@ impl Drop for Screen {
     fn drop(&mut self) {
         let _ = execute!(
             io::stdout(),
+            DisableMouseCapture,
             DisableBracketedPaste,
             LeaveAlternateScreen,
             Show
@@ -1001,6 +1074,7 @@ impl Drop for Screen {
 
 enum Input {
     Redraw,
+    Personal(Value),
     Terminal(Event),
     Update,
     Disconnected,
@@ -1031,6 +1105,9 @@ async fn read_input(app: &mut App) -> io::Result<Input> {
     }
     let overview = matches!(app.tab, Tab::Work | Tab::People);
     if app.dialog.is_some()
+        // A native request can expire while its host is running. Keep
+        // listening for closure without replacing an active selection.
+        || app.personal.panel.as_ref().is_some_and(|p|p.request["native"]!=true)
         || app.appearance.showing()
         || app.grant.is_some()
         || app.staffing.as_ref().is_some_and(|s| !s.waiting())
@@ -1042,7 +1119,10 @@ async fn read_input(app: &mut App) -> io::Result<Input> {
     {
         return terminal_input().await;
     }
-    let source = if app.direct.open() {
+    let personal = app.personal_home() && app.editing() && app.personal.stream.is_some();
+    let source = if personal {
+        &mut app.personal.stream
+    } else if app.direct.open() {
         &mut app.direct.stream
     } else if overview {
         &mut app.nav.stream
@@ -1059,6 +1139,7 @@ async fn read_input(app: &mut App) -> io::Result<Input> {
         tokio::select! {
             _=tokio::time::sleep(Duration::from_millis(70))=>{},
             next=stream.next_event()=>match next{
+                Ok(Some(e)) if personal=>return Ok(Input::Personal(e.payload)),
                 Ok(Some(e)) if overview=>{
                     if !navigation::accept_event(&mut app.nav.seq, e.seq) {continue;}
                     return Ok(Input::Update);
@@ -1077,19 +1158,49 @@ async fn session(app: &mut App, listener: &mut briefing::Listener) -> io::Result
     enable_raw_mode()?;
     let _screen = Screen;
     execute!(io::stdout(), EnterAlternateScreen, EnableBracketedPaste)?;
+    if app.pointer.enabled {
+        execute!(io::stdout(), EnableMouseCapture)?
+    }
     let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
     let mut pending = std::collections::VecDeque::new();
     while !app.quit {
+        if std::mem::take(&mut app.pointer.toggle) {
+            app.pointer.enabled = !app.pointer.enabled;
+            app.pointer.reset();
+            if app.pointer.enabled {
+                execute!(io::stdout(), EnableMouseCapture)?
+            } else {
+                execute!(io::stdout(), DisableMouseCapture)?
+            }
+            app.notice = if app.pointer.enabled {
+                tr("Mouse on · F8 to select text", "已启用鼠标 · F8 切换复制")
+            } else {
+                tr(
+                    "Use terminal selection · F8 for mouse",
+                    "使用终端选择复制 · F8 恢复鼠标",
+                )
+            }
+            .into()
+        }
         listener.prepare(app);
         terminal.draw(|f| app.draw(f))?;
         listener.drawn(app).await;
         let next = match pending.pop_front() {
-            Some(event) => Input::Terminal(event),
+            Some((focus, event)) if focus == app.focus() || matches!(event, Event::Resize(..)) => {
+                Input::Terminal(event)
+            }
+            Some(_) => continue,
             None => tokio::select! {
                 input=read_input(app)=>input?,
                 _=listener.changed()=>Input::Redraw
             },
         };
+        if matches!(
+            &next,
+            Input::Terminal(Event::Resize(..) | Event::Key(_) | Event::Paste(_))
+        ) {
+            app.pointer.release()
+        }
         let size = terminal.size()?;
         let (width, height) = if app.modern() { (32, 12) } else { (44, 14) };
         if (size.width < width || size.height < height)
@@ -1100,6 +1211,11 @@ async fn session(app: &mut App, listener: &mut briefing::Listener) -> io::Result
         }
         let action = match next {
             Input::Redraw => None,
+            Input::Personal(event) if event["text"].is_string() => {
+                app.personal.delta(&event);
+                None
+            }
+            Input::Personal(_) => Some((Op::Personal(personal::Operation::Update), String::new())),
             Input::Update if app.staffing.is_some() => {
                 app.staffing.as_mut().and_then(staffing::Panel::recheck)
             }
@@ -1108,6 +1224,7 @@ async fn session(app: &mut App, listener: &mut briefing::Listener) -> io::Result
             }
             Input::Update => Some((Op::Refresh, String::new())),
             Input::Disconnected => {
+                app.personal.stream = None;
                 app.direct.stream = None;
                 app.nav.stream = None;
                 app.room.stream = None;
@@ -1123,6 +1240,13 @@ async fn session(app: &mut App, listener: &mut briefing::Listener) -> io::Result
                 .into();
                 None
             }
+            Input::Terminal(Event::Key(k))
+                if k.kind == KeyEventKind::Press && k.code == KeyCode::F(8) =>
+            {
+                app.pointer.toggle = true;
+                None
+            }
+            Input::Terminal(Event::Mouse(m)) => app.mouse(m),
             Input::Terminal(Event::Key(k)) if k.kind != KeyEventKind::Release => app.key(k),
             Input::Terminal(Event::Paste(s)) => {
                 app.paste(&s);
@@ -1138,20 +1262,31 @@ async fn session(app: &mut App, listener: &mut briefing::Listener) -> io::Result
                 || matches!(op, Op::Interpret(_))
                 || op == Op::Dialogue
                 || op == Op::Preview && (app.session_permission() || app.dialogue_permitted());
-            app.notice = if model {
-                tr("Generating…  Esc interrupt", "正在生成…  Esc 中断")
-            } else {
-                tr("Working…  Ctrl+C quit", "处理中…  Ctrl+C 退出")
+            if op != Op::Personal(personal::Operation::Update) {
+                app.notice = if model {
+                    tr("Generating…  Esc interrupt", "正在生成…  Esc 中断")
+                } else {
+                    tr("Working…  Ctrl+C quit", "处理中…  Ctrl+C 退出")
+                }
+                .into();
+                terminal.draw(|f| app.draw(f))?;
+                app.notice.clear();
             }
-            .into();
-            terminal.draw(|f| app.draw(f))?;
-            app.notice.clear();
-            let typing = matches!(op, Op::Work | Op::WorkQuestion | Op::Direct(_))
-                || (op == Op::People && value.is_empty())
+            let typing = matches!(
+                op,
+                Op::Work | Op::WorkQuestion | Op::Direct(_) | Op::Personal(_)
+            ) || (op == Op::People && value.is_empty())
                 || (matches!(op, Op::Refresh | Op::Proposal)
                     && (app.editing()
                         || app.conference.is_some()
                         || matches!(app.tab, Tab::Work | Tab::People)));
+            let focus = app.focus();
+            let closing_native = app
+                .personal
+                .panel
+                .as_ref()
+                .is_some_and(|p| p.request["native"] == true);
+            let interrupt = app.pointer.begin_operation();
             let result = {
                 let long = model
                     || matches!(
@@ -1171,18 +1306,46 @@ async fn session(app: &mut App, listener: &mut briefing::Listener) -> io::Result
                 loop {
                     tokio::select! {
                         outcome = &mut result => break outcome,
-                        _ = tokio::time::sleep(Duration::from_millis(100)), if !model => {
-                            if event::poll(Duration::ZERO)? {
-                                let event = event::read()?;
-                                if matches!(event, Event::Key(k) if k.modifiers.contains(KeyModifiers::CONTROL) && k.code == KeyCode::Char('c')) {
-                                    return Err(io::Error::new(io::ErrorKind::Interrupted, tr("Exited. Check task status before retrying.", "已退出，请在重试前核对任务状态。")));
+                        _ = tokio::time::sleep(Duration::from_millis(50)) => {
+                            for _ in 0..64{
+                                if !event::poll(Duration::ZERO)?{break}
+                                let event=event::read()?;
+                                let ctrl_c=matches!(event,Event::Key(k) if k.kind!=KeyEventKind::Release && k.modifiers.contains(KeyModifiers::CONTROL) && k.code==KeyCode::Char('c'));
+                                if model && (ctrl_c || matches!(event,Event::Key(k) if k.kind==KeyEventKind::Press && k.code==KeyCode::Esc)){
+                                    interrupt.send_replace(true);
+                                    continue
                                 }
-                                if typing { pending.push_back(event); }
+                                if ctrl_c{
+                                    return Err(io::Error::new(io::ErrorKind::Interrupted,tr("Exited. Check task status before retrying.", "已退出，请在重试前核对任务状态。")));
+                                }
+                                if (typing || model || matches!(event,Event::Resize(..))) && pending.len()<2048 &&
+                                    !matches!(event,Event::Mouse(m) if m.kind==event::MouseEventKind::Moved){
+                                    pending.push_back((focus.clone(),event));
+                                }
                             }
                         }
                     }
                 }
             };
+            // Events already buffered by the terminal predate any newly
+            // displayed request. They must not confirm a different revision.
+            if focus != app.focus()
+                && (closing_native
+                    || app.personal.panel.is_some()
+                    || matches!(app.dialog, Some(Dialog::Confirm(..))))
+            {
+                app.pointer.reset();
+                for _ in 0..128 {
+                    if !event::poll(Duration::ZERO)? {
+                        break;
+                    }
+                    let event = event::read()?;
+                    if matches!(event,Event::Key(k) if k.modifiers.contains(KeyModifiers::CONTROL) && k.code==KeyCode::Char('c'))
+                    {
+                        app.quit = true
+                    }
+                }
+            }
             app.composer.live.clear();
             if let Err(e) = result.unwrap_or_else(|_| {
                 Err(tr(
@@ -1192,6 +1355,30 @@ async fn session(app: &mut App, listener: &mut briefing::Listener) -> io::Result
                 .into())
             }) {
                 app.composer.locating = false;
+                let e = if matches!(op, Op::Personal(_)) && e.contains("chat_budget_exhausted") {
+                    tr("Turn limit reached. Set a new limit with /budget. Reopen the original request with Ctrl+O.",
+                        "对话轮次已用完。用 /budget 调整上限，Ctrl+O 回到原请求。").to_owned()
+                } else if matches!(op, Op::Personal(_)) && e.contains("chat_budget_changed") {
+                    tr(
+                        "Usage or limit changed. Refresh and review /budget again.",
+                        "用量或上限已变化，请刷新后重新核对 /budget。",
+                    )
+                    .to_owned()
+                } else {
+                    e
+                };
+                if op == Op::Personal(personal::Operation::Update) {
+                    // A queued invalidation can outlive an appointment. Do not stack
+                    // notices over the contact picker or switch to a replacement.
+                    app.notice = format!(
+                        "{} · {e}",
+                        tr(
+                            "Refresh or choose another contact (Ctrl+D)",
+                            "刷新或按 Ctrl+D 重选联系人"
+                        )
+                    );
+                    continue;
+                }
                 if op == Op::Refresh {
                     app.nav.stream = None;
                     app.room.stream = None;

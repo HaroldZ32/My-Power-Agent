@@ -34,6 +34,14 @@ fn address_at(db: &Connection, r: &Value, key: &str) -> Result<Address> {
 }
 
 fn binding(db: &Connection, r: &Value) -> Result<Value> {
+    bind(db, r, false)
+}
+
+pub(in crate::store::work) fn inquiry_scope(db: &Connection, r: &Value) -> Result<Value> {
+    bind(db, r, true)
+}
+
+fn bind(db: &Connection, r: &Value, chat: bool) -> Result<Value> {
     let to = address_at(db, r, "to")?;
     let from = address_at(db, r, "from")?;
     if to.id == "0"
@@ -43,8 +51,11 @@ fn binding(db: &Connection, r: &Value) -> Result<Value> {
         return invalid("invalid_dialogue_parties");
     }
     let id = &to.id;
-    if from.role == "secretary"
-        && (to.role != "person" || !secretary::inquiries::is_leader(db, field(r, "project")?, id)?)
+    if (chat && (from.role != "secretary" || to.role != "person"))
+        || (from.role == "secretary"
+            && !chat
+            && (to.role != "person"
+                || !secretary::inquiries::is_leader(db, field(r, "project")?, id)?))
     {
         return invalid("invalid_inquiry_grant");
     }
@@ -64,6 +75,9 @@ fn binding(db: &Connection, r: &Value) -> Result<Value> {
             .filter(|p| p.status == "active")
             .ok_or_else(|| Error::NotFound("dialogue_seat_unavailable".into()))?;
         let board = Board::load(db, &p)?;
+        if chat && !board.leader(id) {
+            return conflict("stale_leader");
+        }
         let seat = board
             .seats
             .get(id)
@@ -173,8 +187,8 @@ pub(super) fn change(db: &Connection, r: &Value) -> Result<ControlOutcome> {
     Ok(result)
 }
 
-fn still_current(db: &Connection, scope: &Value) -> Result<bool> {
-    match binding(db, scope) {
+fn still_current(db: &Connection, scope: &Value, chat: bool) -> Result<bool> {
+    match bind(db, scope, chat) {
         Ok(v) => Ok(v == *scope),
         Err(e @ Error::Storage(_)) => Err(e),
         Err(_) => Ok(false),
@@ -193,15 +207,27 @@ pub(in crate::store::work) fn next(
         return Ok(Value::Null);
     }
     let mut query = db.prepare(
-        "SELECT a.identity,a.version,a.body,a.deadline,d.seq,d.message_id,d.body
-         FROM direct_permissions a JOIN direct_parties p ON p.identity=a.identity
+        // Positive versions belong to standing permissions. Version zero
+        // is valid only for the exact envelope in a live chat session.
+        "WITH permissions(identity,agent,version,body,budget,deadline,through_seq,only_seq) AS (
+           SELECT identity,agent,version,body,budget,deadline,through_seq,NULL FROM direct_permissions
+           UNION ALL
+           SELECT i.scope->>'$.to.identity',i.scope->>'$.to.id',0,i.scope,1,i.deadline,i.seq-1,i.seq
+           FROM chat_inquiries i JOIN chat_sessions s ON s.session=i.session
+           WHERE i.answered_ms IS NULL AND i.deadline>?1
+         )
+         SELECT a.identity,a.version,a.body,a.deadline,d.seq,d.message_id,d.body
+         FROM permissions a JOIN direct_parties p ON p.identity=a.identity
             AND p.seq>a.through_seq AND p.recipient=1 AND p.read_ms IS NULL
+            AND ((a.version=0 AND p.seq=a.only_seq) OR (a.version>0 AND NOT EXISTS(
+                SELECT 1 FROM chat_inquiries WHERE seq=p.seq)))
          JOIN direct_envelopes d ON d.seq=p.seq
-         WHERE a.budget>0 AND a.deadline>? AND json_array_length(d.body,'$.to')=1
+         WHERE a.budget>0 AND a.deadline>?1 AND json_array_length(d.body,'$.to')=1
          AND d.body->>'reply_to' IS NULL
          AND d.body->>'$.from.address.identity'=a.body->>'$.from.identity'
          AND d.body->'$.to[0].address'=a.body->'to'
          AND NOT EXISTS(SELECT 1 FROM work_runs WHERE owner=a.agent AND ended_ms IS NULL)
+         AND NOT EXISTS(SELECT 1 FROM personal_turns WHERE status='generating' AND body->>'$.to.id'=a.agent)
          AND NOT EXISTS(SELECT 1 FROM project_members m JOIN work_boards b ON b.project=m.project_name
              JOIN json_each(b.body,'$.orders') o
              WHERE m.agent_id=a.agent AND o.value->>'owner'=a.agent AND o.value->>'state'='RUNNING')
@@ -215,7 +241,11 @@ pub(in crate::store::work) fn next(
         if schedule.is_some_and(|(deferred, _)| deferred.iter().any(|agent| agent == id)) {
             continue;
         }
-        if !still_current(db, &scope)? {
+        let version: i64 = row.get(1)?;
+        let message: String = row.get(5)?;
+        if !still_current(db, &scope, version == 0)?
+            || (version != 0 && !secretary::inquiries::active(db, &message, &scope)?)
+        {
             continue;
         }
         // The daemon acquires the same per-agent gate used at resident dispatch
@@ -224,21 +254,18 @@ pub(in crate::store::work) fn next(
             return Ok(json!({"idle_candidate":id}));
         }
         let identity: String = row.get(0)?;
-        let version: i64 = row.get(1)?;
         let deadline: i64 = row.get(3)?;
         let seq: i64 = row.get(4)?;
-        let message: String = row.get(5)?;
-        if !secretary::inquiries::active(db, &message, &scope)? {
-            continue;
-        }
         let incoming = stored_json(row.get(6)?)?;
         let run = format!("DM-{}", mint_random_hex(16)?);
         let owner = &scope["to"]["id"];
         let record = json!({"owner":owner,"message_id":message});
-        db.execute(
-            "UPDATE direct_permissions SET budget=budget-1,through_seq=? WHERE identity=?",
-            params![seq, identity],
-        )?;
+        if version != 0 {
+            db.execute(
+                "UPDATE direct_permissions SET budget=budget-1,through_seq=? WHERE identity=?",
+                params![seq, identity],
+            )?;
+        }
         db.execute(
             "INSERT INTO direct_turns VALUES(?,?,?,?,'running',?,?)",
             params![run, identity, seq, version, record.to_string(), now_ms()],
@@ -254,15 +281,19 @@ pub(in crate::store::work) fn next(
 
 pub(in crate::store::work) fn active(db: &Connection, run: &str) -> Result<Option<Value>> {
     let data=db.query_row(
-        "SELECT a.body,t.body FROM direct_turns t JOIN direct_permissions a USING(identity,version)
+        "SELECT CASE WHEN t.version=0 THEN i.scope ELSE a.body END,t.body,t.version FROM direct_turns t
          JOIN direct_parties p USING(identity,seq)
-         WHERE t.id=? AND t.status='running' AND t.body->>'finished' IS NULL AND a.deadline>? AND p.recipient=1 AND p.read_ms IS NULL",
-        params![run,now_ms()],|r|Ok((stored_json(r.get(0)?)?,stored_json(r.get(1)?)?))).optional()?;
-    let Some((scope, mut turn)) = data else {
+         LEFT JOIN direct_permissions a ON a.identity=t.identity AND a.version=t.version
+         LEFT JOIN chat_inquiries i ON i.seq=t.seq AND i.message=t.body->>'message_id'
+         WHERE t.id=?1 AND t.status='running' AND t.body->>'finished' IS NULL AND p.recipient=1 AND p.read_ms IS NULL
+         AND ((t.version>0 AND a.deadline>?2) OR (t.version=0 AND i.deadline>?2 AND i.answered_ms IS NULL
+             AND EXISTS(SELECT 1 FROM chat_sessions WHERE session=i.session)))",
+        params![run,now_ms()],|r|Ok((stored_json(r.get(0)?)?,stored_json(r.get(1)?)?,r.get::<_,i64>(2)?))).optional()?;
+    let Some((scope, mut turn, version)) = data else {
         return Ok(None);
     };
-    if !still_current(db, &scope)?
-        || !secretary::inquiries::active(db, field(&turn, "message_id")?, &scope)?
+    if !still_current(db, &scope, version == 0)?
+        || (version != 0 && !secretary::inquiries::active(db, field(&turn, "message_id")?, &scope)?)
     {
         return Ok(None);
     }

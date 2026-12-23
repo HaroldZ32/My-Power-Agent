@@ -3,6 +3,7 @@
 //! board edit (including the local receipt) share one mailbox transaction.
 use super::*;
 mod advice;
+mod batch;
 pub(in crate::store::work::secretary) mod delegate;
 mod intake_link;
 mod proposals;
@@ -467,6 +468,7 @@ pub(super) fn handle(tx: &Transaction<'_>, service: &Service, r: &Value) -> Resu
             fields(plan, &["kind", "need_id"])?;
             json!({"kind":"decline","leader":b.leader,"may_start":b.automatic})
         }
+        "people" => batch::preview(tx, &uid, plan)?,
         "person" => {
             fields(plan, &["kind", "agent", "name"])?;
             let id = field(plan, "agent")?;
@@ -522,6 +524,9 @@ pub(super) fn handle(tx: &Transaction<'_>, service: &Service, r: &Value) -> Resu
     effect["status"] = json!("done");
     if matches!(kind, "delegate" | "delegate.stop") {
         return delegate::commit(tx, input, effect);
+    }
+    if kind == "people" {
+        return batch::apply(tx, &uid, r, effect);
     }
     if kind == "person" {
         // The control plane stages a private credential outside this

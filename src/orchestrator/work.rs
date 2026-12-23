@@ -277,7 +277,8 @@ impl ControlPlaneHandle {
             return None;
         }
         let _publishing = if r["op"] == "mpa_git_sync"
-            || (r["op"] == "project_work" && r["action"] == "confirm")
+            || (matches!(r["op"].as_str(), Some("project_work" | "project_question"))
+                && r["action"] == "confirm")
         {
             Some(self.submission_lock.lock().await)
         } else {
@@ -328,6 +329,13 @@ impl ControlPlaneHandle {
                 .context_tool(job, r)
                 .await
                 .unwrap_or_else(|e| json!({"ok":false,"error":e})),
+            Some("project_question") => match interaction::question(r) {
+                Ok(request) => self
+                    .interact(job, &request)
+                    .await
+                    .unwrap_or_else(|e| json!({"ok":false,"error":e})),
+                Err(error) => json!({"ok":false,"error":error}),
+            },
             Some("project_work") => {
                 let mut request = r.clone();
                 for field in ["op", "token", "agent_id"] {

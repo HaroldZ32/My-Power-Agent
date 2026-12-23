@@ -21,7 +21,7 @@ fn phase(raw: &str) -> &str {
     }
 }
 
-fn summary(row: &Value) -> String {
+pub(super) fn summary(row: &Value) -> String {
     let current = &row["current"];
     match text(&row["kind"]) {
         "unread" => {
@@ -67,8 +67,8 @@ pub(super) fn page(b: &mut Value) -> String {
     let mut lines = vec![
         format!("{} · {}", tr("Briefing", "上线简报"), text(&b["id"])),
         tr(
-            "Esc · Ask with “briefing 1” or open with “handle 1”",
-            "Esc 返回 · 输入「简报第1条」追问或「办理第1条」打开原事项",
+            "Enter to review, follow up or track an item",
+            "按 Enter 选择事项，办理、追问或跟踪",
         )
         .into(),
     ];
@@ -113,7 +113,7 @@ pub(super) fn page(b: &mut Value) -> String {
         }
     }
     if b["next"].is_number() {
-        lines.push(tr("Next page · “more briefing”", "下一页 · 输入「更多简报」").into());
+        lines.push(tr("Next page · Enter to choose", "下一页 · 按 Enter 选择").into());
     }
     lines.join("\n")
 }

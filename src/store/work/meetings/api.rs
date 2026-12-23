@@ -261,7 +261,7 @@ impl Meeting {
         Ok(())
     }
 
-    fn edit(
+    pub(super) fn edit(
         &mut self,
         db: &Connection,
         p: &ProjectRecord,

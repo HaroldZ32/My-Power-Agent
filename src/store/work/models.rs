@@ -300,6 +300,7 @@ fn references(db: &Connection, id: &str) -> Result<Vec<Value>> {
             "harness":row.get::<_,String>(2)?,"revision":row.get::<_,i64>(3)?}));
     }
     roles::references(db, id, &mut out)?;
+    personal::profile::references(db, id, &mut out)?;
     let policy: Value = db.query_row(
         "SELECT policy FROM secretary_service WHERE slot=1",
         [],
@@ -316,7 +317,7 @@ fn references(db: &Connection, id: &str) -> Result<Vec<Value>> {
     Ok(out)
 }
 
-fn list(db: &Connection, version: i64) -> Result<Value> {
+pub(super) fn list(db: &Connection, version: i64) -> Result<Value> {
     let mut st=db.prepare("SELECT body FROM model_profiles m WHERE revision=(SELECT max(revision) FROM model_profiles WHERE id=m.id) AND NOT json_extract(body,'$.deleted') ORDER BY id")?;
     let profiles = st
         .query_map([], |r| stored_json(r.get(0)?))?

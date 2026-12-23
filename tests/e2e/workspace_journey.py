@@ -209,7 +209,8 @@ def named_questions(lab, scope, other, waiting, pending):
         assert missing["reason"] == "unknown_member" and not missing["people"] and not missing["cards"]
 
     with Terminal(lab).open("en", 126, 36) as tty:
-        tty.keys("C-p")
+        tty.type("/project")
+        tty.keys("Enter")
         tty.wait("Choose action")
         tty.paste("a  ·")
         tty.wait("/ a  ·")
@@ -235,6 +236,7 @@ def named_questions(lab, scope, other, waiting, pending):
 def follow_up(lab, waiting, pending):
     draft, nested = "Keep the original draft?", "Pick up here?"
     with Terminal(lab).open("en", 126, 36) as tty:
+        tty.desk()
         tty.paste("Which projects are blocked?")
         tty.keys("Enter")
         tty.wait("a · Issues 2")
@@ -295,6 +297,12 @@ def exercise(lab, api):
     with lab.serve():
         lab.profile("local")
         lab.service("secretary", "local")
+        # The global directory matches substrings. A generated secretary
+        # name may contain "Alex" even though they hold no project seat.
+        secretary = lab.api("secretary", action="status")["agent_id"]
+        edit = lab.api("people", action="preview_rename", id=secretary, display_name="Alexis Reed")
+        lab.api("people", request_id=nonce(), **edit["apply"])
+        secretary_identity = edit["current"]["identity"]
         for agent in ("8911", "8912"):
             lab.spawn(agent)
             edit = lab.api("people", action="preview_rename", id=agent, display_name="Alex")
@@ -362,8 +370,14 @@ def exercise(lab, api):
         assert policy["collaborating"] == [owned] and policy["orders"][0]["order_id"] == pending
         assert policy["group"]["decisions"] == 1 and policy["group"]["orders"] == 1
 
-        alex = lab.api("secretary", action="people.list", q="Alex")["items"]
-        assert [(p["id"], p["identity"]) for p in alex] == [(k, roster[k]["identity"]) for k in sorted(roster)]
+        def namesakes(**target):
+            rows = lab.api("secretary", action="people.list", q="Alex", **target)["items"]
+            return [(p["id"], p["identity"]) for p in rows]
+
+        members = [(k, roster[k]["identity"]) for k in sorted(roster)]
+        assert namesakes() == sorted([*members, (secretary, secretary_identity)], key=lambda item: int(item[0]))
+        assert namesakes(**scope) == members
+        assert namesakes(**other) == [("8911", roster["8911"]["identity"])]
         run, = lab.api("secretary", **person, section="runs", **scope)["items"]
         assert run["order_id"] == proof and run["evidence"] and run["host_observed"]
         assert run["requested"] == run["actual"] == "fixture/bench"

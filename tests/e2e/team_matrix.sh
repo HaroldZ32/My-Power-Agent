@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# M43–M49. All model requests in this matrix use disposable loopback fixtures.
+# M43–M56. All model requests in this matrix use disposable loopback fixtures.
 # The separate live_team.py exercise requires explicit login and quota consent.
 set -euo pipefail
 unset PYTHONOPTIMIZE MPA_TEST_FIXTURE
@@ -8,13 +8,13 @@ export MPA_E2E_TMPDIR="${MPA_E2E_TMPDIR:-${TMPDIR:-/tmp}}"
 export AGENT_CHANNEL_BIN="$MPA_E2E_BIN_DIR/agent-channel"
 
 usage() {
-  echo "Run from the repository root with bash tests/e2e/team_matrix.sh [all|journeys|hosts|upgrades]"
+  echo "Run from the repository root with bash tests/e2e/team_matrix.sh [all|journeys|hosts|upgrades|dialogue]"
   echo "See docs/acceptance-m43-m49.zh-CN.md for the Linux clients and old releases."
 }
 
 suite="${1:-all}"
 case "$suite" in
-  all|journeys|hosts|upgrades) ;;
+  all|journeys|hosts|upgrades|dialogue) ;;
   --help|-h) usage; exit 0 ;;
   *) usage >&2; exit 2 ;;
 esac
@@ -24,6 +24,7 @@ if [[ "$suite" == upgrades || "$suite" == all ]]; then
   : "${OLD022:?set OLD022 to the extracted v0.2.2 directory}"
   : "${OLD030:?set OLD030 to the extracted v0.3.0 directory}"
   : "${OLD040:?set OLD040 to the extracted v0.4.0 directory}"
+  : "${OLD050:?set OLD050 to the extracted v0.5.0 directory}"
 fi
 if [[ ! -x "$AGENT_CHANNEL_BIN" ]]; then
   echo "Build the release binaries first with cargo build --locked --release --bins" >&2
@@ -38,6 +39,30 @@ run_fixture() {
   python3 -B "tests/e2e/$name.py" "$@"
   passed=$((passed+1))
 }
+
+if [[ "$suite" == dialogue || "$suite" == all ]]; then
+  run_fixture home_chat
+  run_fixture chat_budget
+  run_fixture chat_receipts
+  run_fixture personal_chat
+  run_fixture personal_tools
+  run_fixture personal_pointer
+  run_fixture work_overview --questions
+  run_fixture hiring_chat
+  run_fixture assignment_chat
+  run_fixture intake_chat
+  run_fixture goal_chat
+  run_fixture inquiry_chat
+  run_fixture meeting_chat
+  run_fixture briefing_chat
+  run_fixture coordination_chat
+  run_fixture delivery_chat
+  run_fixture native_pi
+  run_fixture native_codex
+  run_fixture native_acp dsh
+  run_fixture native_acp agy
+  run_fixture dialogue_journey
+fi
 
 if [[ "$suite" == journeys || "$suite" == all ]]; then
   for scenario in first_project repair_recovery secretary_composer secretary_paraphrases \
@@ -58,11 +83,12 @@ fi
 
 if [[ "$suite" == hosts || "$suite" == all ]]; then
   for host in codex dsh pi agy; do
+    run_fixture personal_hosts "$host"
     run_fixture harness_profiles "$host" --effort
     for mode in --legacy --meeting --roles; do
       run_fixture harness_profiles "$host" --effort "$mode"
     done
-    for tool in team direct run scope interactive context; do
+    for tool in team direct run scope interactive question context; do
       run_fixture "${tool}_tool_profiles" "$host"
     done
     echo "Running real_subagent_effort with $host"
@@ -77,6 +103,8 @@ fi
 
 if [[ "$suite" == upgrades || "$suite" == all ]]; then
   run_fixture team_050_upgrade --legacy-bin-dir "$OLD040"
+  run_fixture team_050_upgrade --legacy-bin-dir "$OLD050" --version 0.5.0
+  run_fixture dialogue_journey --legacy-bin-dir "$OLD050"
   run_fixture workbench_040_upgrade --legacy-bin-dir "$OLD030"
   run_fixture workbench_upgrade --legacy-bin-dir "$OLD022"
   run_fixture first_project --legacy-bin-dir "$OLD022"

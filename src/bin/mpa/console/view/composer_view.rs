@@ -63,7 +63,10 @@ impl App {
                 "Interpret text only · /local to revoke",
                 "仅解释原话 · /local 撤销",
             ),
-            _ => tr("Secretary · review before sending", "秘书 · 发送前核对"),
+            _ => tr(
+                "Local workbench · /home for private chat",
+                "本机工作台 · /home 返回私聊",
+            ),
         };
         let focused = if self.direct.open() {
             Some(format!(
@@ -71,6 +74,22 @@ impl App {
                 self.direct.caption(),
                 tr("Only this person", "仅此人")
             ))
+        } else if self.personal_home() && draft.action() == Action::Write {
+            let m = &self.personal.model;
+            Some(if m.is_object() {
+                format!(
+                    "{}{} · {} · {}",
+                    self.personal.budget["remaining"]
+                        .as_u64()
+                        .map(|n| format!("{} {n} · ", tr("Turns left", "剩余轮次")))
+                        .unwrap_or_default(),
+                    text(&m["harness"]),
+                    m["model"].as_str().unwrap_or(tr("default", "默认")),
+                    tr("One turn · charges may apply", "每条一轮 · 可能计费")
+                )
+            } else {
+                tr("Private · model unavailable", "一对一 · 模型不可用").into()
+            })
         } else if self.nav.focus.is_object() {
             let focus = &self.nav.focus;
             let key = ["order_id", "agent_id", "group_id", "meeting_id", "project"]
@@ -85,10 +104,18 @@ impl App {
         let inside = border.inner(input);
         f.render_widget(border, input);
         let top = (y + 1).saturating_sub(inside.height as usize);
+        self.pointer.add(inside, pointer::Target::Edit(top));
+        self.pointer.add(activity, pointer::Target::Read);
         if draft.editor.text.is_empty() {
             f.render_widget(
                 Line::from(if self.direct.open() {
                     tr("Private · review before sending", "私人消息 · 发送前核对")
+                } else if self.personal_home() && draft.action() == Action::Write {
+                    if self.personal.secretary() {
+                        tr("Message the secretary…", "发消息给秘书…")
+                    } else {
+                        tr("Private message…", "一对一消息…")
+                    }
                 } else if self.nav.focus.is_object() {
                     tr("Try progress or blockers", "试试「进度」或「为什么卡住了」")
                 } else {
@@ -107,6 +134,7 @@ impl App {
             f.render_widget(Paragraph::new(rendered), inside);
         }
         if self.dialog.is_none()
+            && self.personal.panel.is_none()
             && !self.appearance.showing()
             && self.composer.menu.is_none()
             && self.composer.live.is_empty()
@@ -114,8 +142,25 @@ impl App {
             f.set_cursor_position((inside.x + x as u16, inside.y + (y - top) as u16));
         }
         let narrow = body.width < 60;
+        let other;
         let status = if !self.notice.is_empty() {
             self.notice.as_str()
+        } else if self.personal_home() && !self.personal.pending.is_empty() {
+            tr("Ctrl+O · Pending request", "Ctrl+O · 待处理请求")
+        } else if self.personal_home() && !self.personal.other_pending.is_empty() {
+            let sender = &self.personal.other_pending[0]["peer"];
+            other = format!(
+                "Ctrl+O · {} {} · {} #{}",
+                self.personal
+                    .other_pending
+                    .iter()
+                    .filter_map(|p| p["count"].as_u64())
+                    .sum::<u64>(),
+                tr("pending", "待办"),
+                view::visible(text(&sender["name"])),
+                text(&sender["address"]["id"])
+            );
+            &other
         } else if self.composer.disconnected {
             tr("Offline · Ctrl+R reconnect", "已断线 · Ctrl+R 重连")
         } else {
@@ -132,6 +177,18 @@ impl App {
                 "Enter Ask  ^O Open  Esc Return",
                 "Enter 追问 ^O 打开 Esc 返回",
             )
+        } else if self.personal_home() {
+            if narrow {
+                tr(
+                    "Enter Send  ^D Switch  ^L Clear",
+                    "回车发送 ^D 切换 ^L 清屏 / 更多",
+                )
+            } else {
+                tr(
+                    " Enter Send   Ctrl+D Switch   Ctrl+L Clear   / More   ? Help",
+                    " Enter 发送   Ctrl+D 切换对话   Ctrl+L 清屏   / 更多   ? 帮助",
+                )
+            }
         } else if narrow {
             tr(
                 "Enter Send  / Menu  ? Help  ^C",
@@ -143,12 +200,56 @@ impl App {
                 " Enter 发送   / 命令   Ctrl+P 项目   ? 帮助",
             )
         };
+        if self.personal_home() {
+            for (button, target) in [
+                ("Ctrl+D", pointer::Target::Contact),
+                ("^D", pointer::Target::Contact),
+                ("Ctrl+L", pointer::Target::Clear),
+                ("^L", pointer::Target::Clear),
+                ("Enter", pointer::Target::Send),
+                ("回车", pointer::Target::Send),
+            ] {
+                self.pointer.button(footer, keys, button, target);
+            }
+        }
         f.render_widget(Line::from(keys).fg(ACCENT), footer);
+        self.draw_choices(f, body);
+    }
+
+    pub(super) fn draw_choices(&self, f: &mut Frame, body: Rect) {
         if let Some(menu) = &self.composer.menu {
             let h = (body.height + 1).min(12);
             let popup = Rect::new(body.x, body.bottom() - h.min(body.height), body.width, h);
             f.render_widget(Clear, popup);
-            let sign = if menu.contacts {
+            let sign = if menu.options.first().is_some_and(|(_, choice)| {
+                matches!(
+                    choice,
+                    composer::Choice::Personal(
+                        personal::Operation::Decisions | personal::Operation::Inspect,
+                        _
+                    )
+                )
+            }) {
+                tr("Pending ", "待办 ")
+            } else if menu.options.first().is_some_and(|(_, choice)| {
+                matches!(choice, composer::Choice::Perform(Op::BriefingPick(_)))
+            }) {
+                tr("Briefing ", "简报事项 ")
+            } else if menu.options.first().is_some_and(|(_, choice)| {
+                matches!(choice, composer::Choice::Perform(Op::Conflict(_)))
+            }) {
+                tr("Schedule ", "协调选项 ")
+            } else if menu.options.first().is_some_and(|(_, choice)| {
+                matches!(
+                    choice,
+                    composer::Choice::Personal(
+                        personal::Operation::Evidence | personal::Operation::MoreRecords,
+                        _
+                    )
+                )
+            }) {
+                tr("Receipts ", "回执记录 ")
+            } else if menu.contacts {
                 tr("Contact ", "联系人 ")
             } else if menu.mention {
                 "@"
@@ -163,6 +264,12 @@ impl App {
             // Clear resets both colors, including the foreground inherited
             // from the page. Paint ordinary rows and the empty state too.
             let border = panel(&title, ACCENT).bg(INK).fg(Color::Rgb(235, 241, 248));
+            self.pointer.frame();
+            let area = border.inner(popup);
+            self.pointer.add(
+                Rect::new(popup.x, popup.y, popup.width, 1),
+                pointer::Target::Close,
+            );
             let hits = menu.matches();
             if hits.is_empty() {
                 f.render_widget(
@@ -171,6 +278,7 @@ impl App {
                     popup,
                 );
             } else {
+                let mut state = ListState::default().with_selected(Some(menu.selected));
                 let rows = hits.iter().map(|(title, _)| ListItem::new(title.as_str()));
                 f.render_stateful_widget(
                     List::new(rows)
@@ -178,8 +286,19 @@ impl App {
                         .highlight_symbol("› ")
                         .highlight_style(Style::new().fg(INK).bg(ACCENT).bold()),
                     popup,
-                    &mut ListState::default().with_selected(Some(menu.selected)),
+                    &mut state,
                 );
+                for (i, (name, _)) in hits
+                    .iter()
+                    .enumerate()
+                    .skip(state.offset())
+                    .take(area.height as usize)
+                {
+                    self.pointer.add(
+                        Rect::new(area.x, area.y + (i - state.offset()) as u16, area.width, 1),
+                        pointer::Target::Menu(i, name.clone()),
+                    )
+                }
             }
         }
     }
@@ -221,6 +340,117 @@ impl App {
             let scroll = history
                 .line_count(rect.width)
                 .saturating_sub(rect.height as usize + self.direct.scroll as usize)
+                .min(u16::MAX as usize) as u16;
+            f.render_widget(history.scroll((scroll, 0)), rect);
+            return;
+        }
+        if self.personal_home() {
+            for turn in self.personal.visible() {
+                lines.push(Line::from(tr("You", "你")).fg(ACCENT).bold());
+                lines.extend(Text::from(visible(text(&turn["text"]))).lines);
+                for call in items(&turn["calls"]) {
+                    let source = &call["source"];
+                    let issuer = if call["state"] == "verified" {
+                        tr("Verified", "已核实")
+                    } else {
+                        tr("Tool", "工具")
+                    };
+                    lines.push(
+                        Line::from(format!(
+                            "{} · {} · {} {} · {}",
+                            issuer,
+                            text(&call["tool"]),
+                            visible(text(&source["project"])),
+                            requests::topic(text(&source["view"])),
+                            conversation::time_label(
+                                call["observed_ms"].as_i64().unwrap_or_default()
+                            )
+                        ))
+                        .fg(MUTED),
+                    );
+                }
+                if turn["business"].is_object() {
+                    lines.extend(Text::from(requests::receipt(&turn["business"])).lines);
+                    if turn["business"]["resume_skipped"] == "chat_budget_exhausted" {
+                        lines.push(
+                            Line::from(tr(
+                                "Receipt saved · no follow-up turn left",
+                                "已保存回执 · 续答轮次已用完",
+                            ))
+                            .fg(GOLD),
+                        );
+                    }
+                }
+                for item in items(&turn["inquiry_answers"]) {
+                    lines.push(
+                        Line::from(format!(
+                            "{} · {} · {} #{} · {}",
+                            tr("Leader reply", "负责人答复"),
+                            visible(text(&item["project"])),
+                            visible(text(&item["name"])),
+                            text(&item["id"]),
+                            item["observed_ms"]
+                        ))
+                        .fg(ACCENT),
+                    );
+                    lines.extend(Text::from(visible(text(&item["text"]))).lines);
+                }
+                let label = match text(&turn["status"]) {
+                    "waiting" => tr("Waiting · Ctrl+O", "待决定 · Ctrl+O"),
+                    "queued" => tr(
+                        "Received · queued · Esc to interrupt",
+                        "已收到 · 排队中 · Esc 中断",
+                    ),
+                    "generating" => tr(
+                        "Read · Responding · Esc to interrupt",
+                        "已读 · 正在回复 · Esc 中断",
+                    ),
+                    "interrupted" => tr("Interrupted", "已中断"),
+                    _ if self.personal.secretary() => tr("Secretary", "秘书"),
+                    _ => tr("Reply", "回复"),
+                };
+                lines.push(Line::from(label).fg(ACCENT).bold());
+                let value = turn["answer"]
+                    .as_str()
+                    .or_else(|| match turn["reason"].as_str() {
+                        Some("chat_budget_exhausted") => Some(tr(
+                            "Turn limit reached · /budget",
+                            "对话轮次已用完 · /budget",
+                        )),
+                        Some("empty_service_reply") => Some(tr(
+                            "The host ended this turn without a reply.",
+                            "宿主结束了本轮，未返回答复。",
+                        )),
+                        Some("native_input_cancelled") => Some(tr(
+                            "Question cancelled or unavailable. No answer sent.",
+                            "宿主提问已取消或不可用，未发送答案。",
+                        )),
+                        other => other,
+                    })
+                    .unwrap_or(if turn["status"] == "generating" {
+                        &self.personal.live
+                    } else {
+                        ""
+                    });
+                lines.extend(Text::from(visible(value)).lines);
+            }
+            if lines.is_empty() {
+                let welcome = if self.personal.model.is_object() {
+                    tr("What would you like to discuss?", "今天想聊什么？")
+                } else if !self.personal.secretary() {
+                    tr("/profile Choose a chat model", "/profile 选择个人对话模型")
+                } else {
+                    tr(
+                        "Choose a secretary model in Settings",
+                        "请在配置中选择秘书模型",
+                    )
+                };
+                lines.push(Line::from(welcome).fg(MUTED));
+            }
+            let history = Paragraph::new(lines).wrap(Wrap { trim: false });
+            let scroll = history
+                .line_count(rect.width)
+                .saturating_sub(rect.height as usize + self.personal.scroll as usize)
                 .min(u16::MAX as usize) as u16;
             f.render_widget(history.scroll((scroll, 0)), rect);
             return;

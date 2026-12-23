@@ -1,5 +1,6 @@
 //! A fresh restricted host per management turn. Its bearer and startup nonce
 //! live only until the turn ends, including cancellation of the caller.
+mod native;
 use super::*;
 use crate::control_plane::TokenDigest;
 use crate::memory::config::ensure_private_dir;
@@ -15,6 +16,7 @@ use std::{
 
 #[derive(Clone)]
 struct Scope {
+    native: Option<(String, crate::orchestrator::host::native::Interactions)>,
     agent: String,
     role: ServiceRole,
     harness: HarnessKind,
@@ -76,6 +78,7 @@ impl Services {
         sessions.insert(
             key,
             Scope {
+                native: None,
                 agent: agent.into(),
                 role: ServiceRole::Meeting,
                 harness,
@@ -121,6 +124,18 @@ impl Services {
             }
         });
         before != sessions.len()
+    }
+    pub(super) fn interrupt_personal(&self, id: &str) {
+        if let Ok(mut sessions) = self.0.lock() {
+            sessions.retain(|_, s| {
+                if s.context["personal_turn"] == id {
+                    s.stop.send_replace(true);
+                    false
+                } else {
+                    true
+                }
+            });
+        }
     }
     pub(super) fn interrupt_interpretation(&self, input: &Value) {
         if let Ok(mut sessions) = self.0.lock() {
@@ -241,6 +256,62 @@ impl ControlPlaneHandle {
         let denied = || json!({"ok":false,"error":"service_operation_denied"});
         if scope.agent != agent || scope.nonce.is_some() || Instant::now() >= scope.expires {
             return Some(denied());
+        }
+        if let Some(key) = scope.context["personal_turn"]
+            .as_str()
+            .filter(|_| req["op"] != "whoami")
+        {
+            let planning = matches!(
+                req["op"].as_str(),
+                Some(
+                    "chat_assignment"
+                        | "chat_import"
+                        | "chat_goal"
+                        | "chat_inquiry"
+                        | "chat_meeting"
+                        | "chat_coordination"
+                        | "chat_delivery"
+                        | "chat_staffing"
+                        | "chat_follow"
+                )
+            ) && scope.role == ServiceRole::Secretary
+                && personal::enabled("MPA_CHAT_PLANS");
+            if !planning && !matches!(req["op"].as_str(), Some("chat_lookup" | "chat_question"))
+                || !personal::enabled("MPA_CHAT_TOOLS")
+            {
+                return Some(denied());
+            }
+            let mut args = req.as_object()?.clone();
+            for name in ["op", "token", "agent_id"] {
+                args.remove(name);
+            }
+            let platform = if planning {
+                self.plan_platform().await
+            } else {
+                Value::Null
+            };
+            let args = Value::Object(args);
+            let mut call = json!({"action":"personal.tool","request_id":key,"actor":agent,"tool":req["op"],"args":args,"platform":platform});
+            if req["op"] == "chat_lookup" {
+                if let Some((sid, live)) = &scope.native {
+                    if let Some(id) = live.take_lookup(sid, &args) {
+                        call["native_grant"] = json!({"id":id,"session":sid});
+                    }
+                }
+            }
+            let result = self.personal_tool_call(token, call).await;
+            if !self.services.live(token) {
+                return Some(denied());
+            }
+            let output = result.unwrap_or_else(|e| json!({"ok":false,"error":e.code()}));
+            if output["state"] == "waiting" {
+                // Business decisions outlive the bounded provider session.
+                // Keep processing other conversations while the human decides.
+                scope.stop.send_replace(true);
+            } else {
+                self.event_bus().personal_event(json!({"request_id":key}));
+            }
+            return Some(output);
         }
         if req["op"] == "secretary_team" {
             if scope.role != ServiceRole::Secretary
@@ -413,12 +484,19 @@ impl ControlPlaneHandle {
             return Err(invalid("host_mode_off"));
         }
         let version = status["version"].as_i64();
-        let resolve_role = || {
-            self.work(WorkCommand::RoleLaunch {
-                project: None,
-                owner: name.into(),
-                version,
-            })
+        let turn_key = context["personal_turn"].clone();
+        let resolve_role = || async {
+            if role == ServiceRole::Personal {
+                self.secretary_store(json!({"action":"personal.live","request_id":turn_key}))
+                    .await
+            } else {
+                self.work(WorkCommand::RoleLaunch {
+                    project: None,
+                    owner: name.into(),
+                    version,
+                })
+                .await
+            }
         };
         let selected = resolve_role().await?;
         let harness = HarnessKind::parse(&profile.harness).map_err(ControlError::Invalid)?;
@@ -426,7 +504,7 @@ impl ControlPlaneHandle {
             return Err(invalid("secretary_policy_changed"));
         }
         let agent = match role {
-            ServiceRole::Secretary => field(status, "agent_id")?,
+            ServiceRole::Secretary | ServiceRole::Personal => field(status, "agent_id")?,
             ServiceRole::Manager => field(&context["context"], "author")?,
             ServiceRole::Meeting => return Err(invalid("requires_meeting_run")),
         }
@@ -469,7 +547,33 @@ impl ControlPlaneHandle {
             exec_socket: None,
             excerpt_only: false,
             channel_env: BTreeMap::from([
-                ("MPA_PROJECT_ROLE".into(), name.into()),
+                (
+                    "MPA_PROJECT_ROLE".into(),
+                    if turn_key.is_string() && role == ServiceRole::Secretary {
+                        "personal_secretary"
+                    } else {
+                        name
+                    }
+                    .into(),
+                ),
+                (
+                    "MPA_CHAT_TOOLS".into(),
+                    if personal::enabled("MPA_CHAT_TOOLS") {
+                        "on"
+                    } else {
+                        "off"
+                    }
+                    .into(),
+                ),
+                (
+                    "MPA_CHAT_PLANS".into(),
+                    if personal::enabled("MPA_CHAT_PLANS") {
+                        "on"
+                    } else {
+                        "off"
+                    }
+                    .into(),
+                ),
                 ("MPA_MANAGED_SUBAGENTS".into(), "0".into()),
                 ("AGENT_CHANNEL_ID".into(), agent.clone()),
                 ("AGENT_CHANNEL_TOKEN".into(), token),
@@ -485,7 +589,18 @@ impl ControlPlaneHandle {
             initial_prompt:context.to_string(),working_dir,resume_from:None,
         };
         let (stop, mut interrupted) = tokio::sync::watch::channel(false);
+        let host = DefaultHostFactory::new().create(harness, HostRole::Captain);
+        let binding = if turn_key.is_string()
+            && personal::enabled("MPA_NATIVE_REQUESTS")
+            && personal::enabled("MPA_CHAT_TOOLS")
+            && personal::enabled("MPA_CHAT_RESUME")
+        {
+            host.bind_native(&sid)
+        } else {
+            None
+        };
         let stream = context["stream"].clone();
+        let personal = context["personal_turn"].clone();
         let staffing = (role == ServiceRole::Manager && context["context"]["staffing"] == true)
             .then(|| context["context"].clone());
         {
@@ -500,6 +615,7 @@ impl ControlPlaneHandle {
             sessions.insert(
                 key,
                 Scope {
+                    native: native::registry(&binding),
                     agent,
                     role,
                     harness,
@@ -518,7 +634,6 @@ impl ControlPlaneHandle {
             services: self.services.clone(),
             key,
         };
-        let host = DefaultHostFactory::new().create(harness, HostRole::Captain);
         let mut rx = host.subscribe_events();
         let unavailable =
             || ControlError::Conflict(format!("{name}_{}_host_unavailable", harness.as_str()));
@@ -529,6 +644,10 @@ impl ControlPlaneHandle {
             }
             // A queued turn can outlive its device, matter or authority.
             // Validate before sending the first prompt as well as on output.
+            if personal.is_string() {
+                self.secretary_store(json!({"action":"personal.live","request_id":personal}))
+                    .await?;
+            }
             if stream.is_object() {
                 let active = self
                     .conversation_store(
@@ -564,7 +683,9 @@ impl ControlPlaneHandle {
             }
             let opened = host.start_session(&spec).await;
             let probe = host.runtime_probe();
-            if opened.is_ok() || probe.is_some_and(|p| p.observed()) {
+            if role != ServiceRole::Personal
+                && (opened.is_ok() || probe.is_some_and(|p| p.observed()))
+            {
                 let _ = self
                     .work(crate::store::WorkCommand::RoleObserved {
                         project: None,
@@ -579,6 +700,12 @@ impl ControlPlaneHandle {
             opened.map_err(|_| unavailable())?;
             loop {
                 match rx.recv().await.map_err(|_| unavailable())? {
+                    HostEvent::Delta { session_id, text }
+                        if session_id == sid && personal.is_string() && !text.is_empty() =>
+                    {
+                        self.event_bus()
+                            .personal_event(json!({"request_id":personal,"text":text}));
+                    }
                     HostEvent::Delta { session_id, text }
                         if session_id == sid && stream.is_object() && !text.is_empty() =>
                     {
@@ -595,6 +722,14 @@ impl ControlPlaneHandle {
                         }
                         return Ok(output);
                     }
+                    HostEvent::Failed {
+                        session_id, error, ..
+                    } if session_id == sid
+                        && binding.is_some()
+                        && error == "native_input_cancelled" =>
+                    {
+                        return Err(invalid("native_input_cancelled"))
+                    }
                     HostEvent::HostExited { .. } | HostEvent::Failed { .. } => {
                         return Err(unavailable())
                     }
@@ -605,8 +740,15 @@ impl ControlPlaneHandle {
         let outcome = tokio::select! {
             biased;
             _=interrupted.changed()=>Err(ControlError::Conflict("service_interrupted".into())),
+            _=async {
+                if let Some(owner)=&binding{
+                    self.native_events(host.subscribe_events(),&lease,owner,&sid).await;
+                }
+                std::future::pending::<()>().await
+            }=>Err(unavailable()),
             response=tokio::time::timeout(Duration::from_secs(120),turn)=>response.unwrap_or_else(|_|Err(ControlError::Conflict("service_timeout".into()))),
         };
+        drop(binding);
         drop(lease);
         if outcome.is_err() {
             let _ = tokio::time::timeout(Duration::from_secs(3), host.cancel_session(&sid)).await;

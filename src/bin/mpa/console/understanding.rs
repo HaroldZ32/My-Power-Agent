@@ -200,6 +200,11 @@ impl App {
         ) {
             return Err("stale_interpretation_approval".into());
         }
+        if let Err(error) = self.pointer.check_interrupt() {
+            self.composer.consent.permitted = None;
+            self.composer.consent.request = None;
+            return Err(error);
+        }
         let request = self
             .composer
             .consent
@@ -217,23 +222,15 @@ impl App {
         self.composer.consent.unknown.push(request.clone());
         let call = client.secretary(request.clone());
         tokio::pin!(call);
-        let mut tick = tokio::time::interval(Duration::from_millis(80));
-        let answer = loop {
-            tokio::select! {
-                r=&mut call=>break r?,
-                _=tick.tick()=>{
-                    if event::poll(Duration::ZERO).map_err(|e|e.to_string())? {
-                        if let Event::Key(k)=event::read().map_err(|e|e.to_string())? {
-                            if k.kind!=KeyEventKind::Release && (k.code==KeyCode::Esc ||
-                                k.code==KeyCode::Char('c') && k.modifiers.contains(KeyModifiers::CONTROL)) {
-                                self.composer.consent.permitted=None;
-                                break client.secretary(json!({"action":"draft","step":"interrupt","project":request["project"],
-                                    "expected_instance":request["expected_instance"],"request_id":request["request_id"]})).await?
-                            }
-                        }
-                    }
+        let mut interrupt = self.pointer.interrupt.clone();
+        let answer = tokio::select! {
+                r=&mut call=>r?,
+                changed=interrupt.changed()=>{
+                    changed.map_err(|_|"terminal_closed".to_owned())?;
+                    self.composer.consent.permitted=None;
+                    client.secretary(json!({"action":"draft","step":"interrupt","project":request["project"],
+                        "expected_instance":request["expected_instance"],"request_id":request["request_id"]})).await?
                 }
-            }
         };
         self.interpreted(client, request, answer).await
     }
@@ -313,6 +310,7 @@ impl App {
     }
 
     pub(super) fn reserve_dialogue(&mut self, request: &Value) -> Result<()> {
+        self.pointer.check_interrupt()?;
         if !self.dialogue_permitted() {
             return Err("project_dialogue_expired".into());
         }
@@ -575,13 +573,7 @@ impl App {
                 self.choose_project();
             }
             "那给他加个测试" | "给他加个测试" | "加一个测试" => {
-                self.dialog = Some(Dialog::Notice(
-                    tr(
-                        "Add a test case or a tester?",
-                        "要加一个测试用例，还是加一名测试人员？",
-                    )
-                    .into(),
-                ));
+                self.clarify_test();
                 self.composer.draft.sent(Action::Write, raw);
             }
             "只在本机" | "撤销会话授权" | "关闭会话授权" => {
@@ -609,6 +601,36 @@ mod dialogue_tests {
             json!({"text":"hello","project":"demo","expected_instance":"v","expected_policy_version":5}),
         );
         app
+    }
+
+    #[tokio::test]
+    async fn early_interrupt_leaves_no_interpretation_to_recover() {
+        let mut app = configured();
+        app.composer.consent.permitted = Some((Instant::now(), app.scope()));
+        // Esc was consumed during the preceding preview await. The local
+        // ledger must remain empty even when no server can be contacted.
+        let sender = app.pointer.begin_operation();
+        sender.send_replace(true);
+        let client = AdminClient::connect_unix("/no-mpa-test-socket".into());
+        assert!(app.interpret_action(&client, true, None).await.is_err());
+        assert!(app.composer.consent.unknown.is_empty());
+        assert!(!app.session_permission());
+    }
+
+    #[test]
+    fn early_interrupt_spends_no_dialogue_turn() {
+        let mut app = configured();
+        app.approve_dialogue(&app.dialogue_consent()).unwrap();
+        let sender = app.pointer.begin_operation();
+        sender.send_replace(true);
+        let req = json!({"request_id":"not-sent"});
+        assert!(app.reserve_dialogue(&req).is_err());
+        assert!(app.composer.consent.in_flight.is_empty());
+        assert_eq!(app.composer.consent.project.as_ref().unwrap().2, 20);
+        let _next = app.pointer.begin_operation();
+        sender.send_replace(true);
+        app.reserve_dialogue(&req).unwrap();
+        assert_eq!(app.composer.consent.project.as_ref().unwrap().2, 19);
     }
 
     #[test]

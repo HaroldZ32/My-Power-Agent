@@ -47,6 +47,7 @@ def exercise(lab):
             try:
                 assert closing.wait(40), api.error
                 with Terminal(lab).open("en", 92, 29) as tty:
+                    tty.project_view()
                     tty.wait("Cover both platforms")
                     tty.type("/staff")
                     tty.keys("Enter")
@@ -75,6 +76,7 @@ def exercise(lab):
             lab.write(action="automatic", on=False)
         with lab.serve():
             with Terminal(lab).open("zh", 32, 12) as tty:
+                tty.project_view()
                 tty.type("/staff")
                 tty.keys("Enter")
                 tty.wait("缺员申请")

@@ -72,6 +72,7 @@ def exercise(lab):
             tty.keys("Enter")
 
         with tty.open("zh", 112, 36):
+            tty.project_view()
             say("最近登录老出错，先看看谁在管")
             tty.wait("现任负责人", also=("Seat8211",))
             assert api.calls == 0
@@ -101,8 +102,19 @@ def exercise(lab):
             tty.wait("没有办理新操作")
             tty.keys("Enter")
             say("那给他加个测试")
+            tty.wait("测试用例，还是加一名测试人员", also=("自填答案",))
+            tty.keys("1", "Enter")
+            tty.wait("给出运行方法", also=("Y 确认",))
+            tty.keys("n")
+            assert lab.board() == before
+            say("加一个测试")
             tty.wait("测试用例，还是加一名测试人员")
+            tty.keys("e")
+            tty.paste("验证密码输入长度限制")
             tty.keys("Enter")
+            tty.wait("验证密码输入长度限制", also=("Y 确认",))
+            tty.keys("n")
+            assert lab.board() == before
             say("关闭会话授权")
             tty.wait("已关闭会话授权")
             tty.keys("Enter")

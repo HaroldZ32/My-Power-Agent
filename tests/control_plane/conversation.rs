@@ -827,3 +827,40 @@ async fn reviewed_actions_bind_original_message_and_are_not_available_to_paired_
     req["use_host"] = json!(true);
     assert!(local.conversation(req).await.is_err());
 }
+
+#[tokio::test]
+async fn private_turns_require_a_local_client_and_internal_transitions_are_not_public() {
+    let ws = TempWorkspace::new("personal");
+    let daemon = HttpDaemonProcess::spawn_serve(&ws.state_dir(), &ws.memory_dir(), &ws.data_dir());
+    let local = AdminClient::connect_unix(ws.state_dir().join(ADMIN_SOCK_FILE));
+    let admin = AdminClient::connect_http(&daemon.http_url, Some(daemon.token.clone())).unwrap();
+    let list = json!({"action":"personal.list"});
+    let view = local.secretary(list.clone()).await.unwrap();
+    assert_eq!(view["items"], json!([]));
+    assert_eq!(view["unavailable"], "service_host_not_configured");
+    assert!(local.subscribe_personal().await.is_ok());
+    assert!(admin.subscribe_personal().await.is_err());
+    assert!(admin.secretary(list.clone()).await.is_err());
+    assert!(local.conversation(list.clone()).await.is_err());
+    for action in [
+        "personal.finish",
+        "personal.acquire",
+        "personal.tool",
+        "personal.launch",
+        "personal.live",
+        "personal.ready",
+    ] {
+        assert!(local
+            .secretary(json!({"action":action,"request_id":"forged","answer":"yes"}))
+            .await
+            .is_err());
+    }
+    assert!(local
+        .secretary(
+            json!({"action":"personal.send","request_id":"unknown","to":view["peer"]["address"],
+        "text":"private","fingerprint":"none"})
+        )
+        .await
+        .is_err());
+    assert_eq!(view, local.secretary(list).await.unwrap());
+}

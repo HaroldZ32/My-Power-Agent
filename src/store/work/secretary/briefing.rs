@@ -262,3 +262,66 @@ pub(super) fn request(tx: &Transaction<'_>, r: &Value) -> Result<ControlOutcome>
     };
     Ok(ControlOutcome::plain(result))
 }
+
+// Use the same instance-only projection as a paired order reader. No
+// presence timestamps, global counters, private messages or acknowledgments.
+pub(in crate::store::work) fn chat(
+    db: &Connection,
+    scope: &Value,
+    cursor: &Value,
+    version: u64,
+) -> Result<Value> {
+    let project = field(scope, "project")?;
+    let uid = field(scope, "instance")?;
+    let mut response = json!({"project":project,"version":version,"items":[]});
+    if !enabled(db, uid)? || !granted(&Service::load(db)?, project, uid) {
+        response["availability"] = json!("briefing_not_enabled");
+        return Ok(response);
+    }
+    let mut req = json!({"limit":24});
+    if !cursor.is_null() {
+        models::check_fields(cursor, &["revision", "offset"])?;
+        req["briefing_id"] = json!(field(cursor, "revision")?);
+        req["offset"] = json!(integer(
+            cursor.get("offset"),
+            1,
+            i64::MAX,
+            "invalid_cursor"
+        )?);
+    }
+    let mut page = presence::view(db, &req, Some(uid))?;
+    if page["id"].is_null() {
+        return Ok(response);
+    }
+    response["briefing"] = page["id"].clone();
+    if page["next"].is_number() {
+        response["cursor"] = json!({"revision":page["id"],"offset":page["next"]});
+    }
+    if let Some(items) = page["items"].as_array_mut() {
+        facts::annotate(db, items)?;
+        for item in items.iter_mut() {
+            let v = &item["current"];
+            *item = json!({"id":item["object"],"version":v["version"],"source_version":item["version"],
+                "category":item["category"],"title":v["outcome"],"phase":v["phase"],"next":v["next"],
+                "changed_since":item["changed_since"],"updates":item["changes"],"observed_ms":item["created_ms"]});
+        }
+        response["items"] = json!(items);
+    }
+    Ok(response)
+}
+
+pub(in crate::store::work) fn verify_chat_scope(db: &Connection, r: &Value) -> Result<()> {
+    if r["topic"] == "briefing" && r["briefing"].is_string() {
+        let uid = field(&r["source"], "instance")?;
+        let project = field(&r["source"], "project")?;
+        if !enabled(db, uid)? || !granted(&Service::load(db)?, project, uid) {
+            return conflict("briefing_access_changed");
+        }
+        presence::view(
+            db,
+            &json!({"briefing_id":r["briefing"],"limit":1}),
+            Some(uid),
+        )?;
+    }
+    Ok(())
+}

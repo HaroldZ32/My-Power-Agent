@@ -13,6 +13,7 @@ pub(super) mod groups;
 pub(super) mod interaction;
 mod meetings;
 mod models;
+pub(super) mod personal;
 mod workspace;
 pub(super) use meetings::{initialize as initialize_meetings, prepare_meeting_deletion};
 pub(super) mod roles;
@@ -1262,6 +1263,9 @@ impl Board {
             _ => return invalid("forbidden_or_invalid_transition"),
         }
         o.version += 1;
+        if op == "wait" {
+            o.attach_options(r)?;
+        }
         if let Some(parent) = wake {
             self.wake_parent(&parent);
         }
@@ -1420,11 +1424,30 @@ impl Store {
         req: &Value,
         installed: Option<&[&str]>,
     ) -> Result<ControlOutcome> {
-        validate_project_name(project)?;
         let tx = self.db.transaction()?;
-        let p = Self::query_project(&tx, project)?
+        let out = Self::work_tx(&tx, project, actor, req, installed)?;
+        tx.commit()?;
+        if matches!(
+            req["action"].as_str(),
+            Some("knowledge.seed" | "knowledge.reindex")
+        ) {
+            flush_index(&self.db);
+        }
+        Ok(out)
+    }
+
+    // A reviewed chat plan commits its ordinary work action and receipt together.
+    fn work_tx(
+        tx: &rusqlite::Transaction<'_>,
+        project: &str,
+        actor: &str,
+        req: &Value,
+        installed: Option<&[&str]>,
+    ) -> Result<ControlOutcome> {
+        validate_project_name(project)?;
+        let p = Self::query_project(tx, project)?
             .ok_or_else(|| Error::NotFound("project_not_found".into()))?;
-        let mut b = Board::load(&tx, &p)?;
+        let mut b = Board::load(tx, &p)?;
         if actor != "0" && !b.seats.contains_key(actor) {
             return invalid("agent_not_in_project");
         }
@@ -1433,17 +1456,13 @@ impl Store {
             if actor != "0" {
                 return invalid("requires_local_user");
             }
-            let out = grants::request(&tx, &p, &mut b, req)?;
-            tx.commit()?;
-            return Ok(out);
+            return grants::request(tx, &p, &mut b, req);
         }
         if action.starts_with("meeting.") {
             if actor != "0" {
                 return invalid("requires_user");
             }
-            let out = meetings::request(&tx, &p, &mut b, actor, req, installed)?;
-            tx.commit()?;
-            return Ok(out);
+            return meetings::request(tx, &p, &mut b, actor, req, installed);
         }
         if action.starts_with("delivery.") {
             if p.snapshot_id.is_none() || !b.enabled {
@@ -1461,12 +1480,12 @@ impl Store {
                     | "delivery.baselines"
             ) {
                 return Ok(ControlOutcome::plain(delivery::read(
-                    &tx,
-                    &knowledge::uid(&tx, project)?,
+                    tx,
+                    &knowledge::uid(tx, project)?,
                     req,
                 )?));
             }
-            if field(req, "expected_instance")? != knowledge::uid(&tx, project)? {
+            if field(req, "expected_instance")? != knowledge::uid(tx, project)? {
                 return conflict("stale_project_instance");
             }
         }
@@ -1474,18 +1493,18 @@ impl Store {
             if actor != "0" || !b.enabled {
                 return invalid("requires_work_project");
             }
-            let scope = knowledge::uid(&tx, project)?;
+            let scope = knowledge::uid(tx, project)?;
             if action == "issue.history" {
-                return Ok(ControlOutcome::plain(issue::history(&tx, &scope, req)?));
+                return Ok(ControlOutcome::plain(issue::history(tx, &scope, req)?));
             }
             if action == "issue.list" {
                 return Ok(ControlOutcome::plain(
-                    json!({"items":issue::list(&tx,&scope)?,"version":b.version}),
+                    json!({"items":issue::list(tx,&scope)?,"version":b.version}),
                 ));
             }
             if action == "relation.list" {
                 return Ok(ControlOutcome::plain(
-                    json!({"items":relation::list(&tx,&scope)?,"version":b.version}),
+                    json!({"items":relation::list(tx,&scope)?,"version":b.version}),
                 ));
             }
             if p.status != "active"
@@ -1503,36 +1522,36 @@ impl Store {
                 "knowledge.search" | "knowledge.get" | "knowledge.history"
             ) {
                 return Ok(ControlOutcome::plain(knowledge::read(
-                    &tx, &p, &b, actor, req,
+                    tx, &p, &b, actor, req,
                 )?));
             }
             if action == "knowledge.preview" {
                 let o = &b.orders[b.index(field(req, "id")?)?];
                 return Ok(ControlOutcome::plain(knowledge::briefing(
-                    &tx, &p, &b, o, false,
+                    tx, &p, &b, o, false,
                 )?));
             }
         }
         if action == "list" {
             let mut view = if actor == "0" {
-                b.user_view(&tx, &p)?
+                b.user_view(tx, &p)?
             } else {
                 b.view(&p, actor)
             };
-            interaction::progress(&tx, &mut view)?;
+            interaction::progress(tx, &mut view)?;
             return Ok(ControlOutcome::plain(view));
         }
         if action == "run.capture" && actor == "0" {
-            return continuation::status(&tx, project, field(req, "run")?)
+            return continuation::status(tx, project, field(req, "run")?)
                 .map(ControlOutcome::plain);
         }
         if action == "run.receipt" && actor == "0" {
-            return interaction::lookup(&tx, project, actor, field(req, "ticket")?)
+            return interaction::lookup(tx, project, actor, field(req, "ticket")?)
                 .map(ControlOutcome::plain);
         }
         if action == "history" && actor == "0" {
             return Ok(ControlOutcome::plain(history(
-                &tx,
+                tx,
                 project,
                 req,
                 HistoryView::Admin,
@@ -1543,19 +1562,19 @@ impl Store {
                 return invalid("requires_user");
             }
             if action == "run.history" {
-                return Ok(ControlOutcome::plain(environment::history(&tx, &p, req)?));
+                return Ok(ControlOutcome::plain(environment::history(tx, &p, req)?));
             }
-            if req["expected_instance"] != knowledge::uid(&tx, project)? {
+            if req["expected_instance"] != knowledge::uid(tx, project)? {
                 return conflict("stale_project_instance");
             }
         }
         if action == "runtime.preview" {
             return Ok(ControlOutcome::plain(
-                b.runtime_batch(&tx, &p, req, false, installed)?,
+                b.runtime_batch(tx, &p, req, false, installed)?,
             ));
         }
         if action == "leader.preview" && actor == "0" {
-            let uid = knowledge::uid(&tx, project)?;
+            let uid = knowledge::uid(tx, project)?;
             if req["expected_instance"] != uid {
                 return conflict("stale_project_instance");
             }
@@ -1565,15 +1584,15 @@ impl Store {
         }
         if action == "snapshot.run" && actor == "0" {
             return Ok(ControlOutcome::plain(runs::inspect(
-                &tx,
-                &knowledge::uid(&tx, project)?,
+                tx,
+                &knowledge::uid(tx, project)?,
                 field(req, "run")?,
             )?));
         }
         if action == "integration.get" && actor == "0" {
             return Ok(ControlOutcome::plain(composition::inspect(
-                &tx,
-                &knowledge::uid(&tx, project)?,
+                tx,
+                &knowledge::uid(tx, project)?,
                 field(req, "id")?,
             )?));
         }
@@ -1582,8 +1601,8 @@ impl Store {
                 return invalid("requires_snapshot_admin");
             }
             return Ok(ControlOutcome::plain(promotion::read(
-                &tx,
-                &knowledge::uid(&tx, project)?,
+                tx,
+                &knowledge::uid(tx, project)?,
                 req,
             )?));
         }
@@ -1592,22 +1611,23 @@ impl Store {
         }
         let key = name(req.get("request_id"), "missing_request_id")?;
         if let Some(instance) = req.get("expected_instance") {
-            if *instance != knowledge::uid(&tx, project)? {
+            if *instance != knowledge::uid(tx, project)? {
                 return conflict("stale_project_instance");
             }
         }
         if key.starts_with("internal:") {
             return invalid("reserved_request_id");
         }
-        if let Some(response) = replay(&tx, project, actor, key, req)? {
+        if let Some(response) = replay(tx, project, actor, key, req)? {
             return Ok(ControlOutcome::plain(response));
         }
         if action == "start" && tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM direct_turns WHERE status='running' AND body->>'owner'=?)",
+            "SELECT EXISTS(SELECT 1 FROM direct_turns WHERE status='running' AND body->>'owner'=?1)
+              OR EXISTS(SELECT 1 FROM personal_turns WHERE status='generating' AND body->>'$.to.id'=?1)",
             [actor], |r|r.get::<_,bool>(0))? {
             return conflict("private_turn_active");
         }
-        if matches!(action, "automatic" | "start" | "enable") && migration_pending(&tx, project)? {
+        if matches!(action, "automatic" | "start" | "enable") && migration_pending(tx, project)? {
             return conflict("migration_paused");
         }
         if req["version"].as_u64() != Some(b.version) {
@@ -1626,9 +1646,9 @@ impl Store {
         if action == "join" {
             let id = field(req, "agent")?;
             if let Some(review) = req.get("person_review") {
-                availability::recheck(&tx, project, req, review, installed)?;
+                availability::recheck(tx, project, req, review, installed)?;
             }
-            let agent = Self::query_agent(&tx, id)?
+            let agent = Self::query_agent(tx, id)?
                 .ok_or_else(|| Error::NotFound("agent_not_found".into()))?;
             if agent.project_name.is_some()
                 || tx.query_row(
@@ -1645,42 +1665,42 @@ impl Store {
         }
         let before = b.resident_targets(&p);
         let mut result = if action == "runtime.set" {
-            b.set_runtime(&tx, &p, req)?
+            b.set_runtime(tx, &p, req)?
         } else if action == "runtime.batch" {
-            b.runtime_batch(&tx, &p, req, true, installed)?
+            b.runtime_batch(tx, &p, req, true, installed)?
         } else if action == "runtime.forget" {
             workspace::check_appointment(
-                &tx,
+                tx,
                 req,
                 Some(("on_demand", field(req, "expected_instance")?)),
             )?;
             b.forget_runtime(req)?
         } else if action == "join" && actor == "0" {
-            b.join_runtime(&tx, &p, req)?
+            b.join_runtime(tx, &p, req)?
         } else if action == "delivery.plan" {
-            delivery::plan::prepare(&tx, &p, &mut b, req)?
+            delivery::plan::prepare(tx, &p, &mut b, req)?
         } else if action == "delivery.integrate" {
-            delivery::drift::integrate(&tx, &p, &mut b, req)?
+            delivery::drift::integrate(tx, &p, &mut b, req)?
         } else if action.starts_with("delivery.") {
-            delivery::edit(&tx, &p, &b, actor, req)?
+            delivery::edit(tx, &p, &b, actor, req)?
         } else if action == "scope.decide" && actor == "0" {
-            if field(req, "expected_instance")? != knowledge::uid(&tx, project)? {
+            if field(req, "expected_instance")? != knowledge::uid(tx, project)? {
                 return conflict("stale_project_instance");
             }
-            scope::decide(&tx, &p, &mut b, actor, req)?
+            scope::decide(tx, &p, &mut b, actor, req)?
         } else if action == "integration.retry" && actor == "0" {
-            composition::retry(&tx, &p, &mut b, field(req, "id")?)?
+            composition::retry(tx, &p, &mut b, field(req, "id")?)?
         } else if action.starts_with("knowledge.") {
-            knowledge::edit(&tx, &p, &b, actor, req)?
+            knowledge::edit(tx, &p, &b, actor, req)?
         } else if action.starts_with("relation.") {
-            relation::edit(&tx, &p, actor, req)?
+            relation::edit(tx, &p, actor, req)?
         } else if action.starts_with("issue.") {
-            issue::edit(&tx, &p, &mut b, actor, req, None)?
+            issue::edit(tx, &p, &mut b, actor, req, None)?
         } else {
             b.apply(&p, actor, req)?
         };
-        b.after_action(&tx, &p, actor, req)?;
-        resolution::review(&tx, &p, &mut b)?;
+        b.after_action(tx, &p, actor, req)?;
+        resolution::review(tx, &p, &mut b)?;
         if matches!(
             action,
             "revise"
@@ -1693,15 +1713,15 @@ impl Store {
                 | "release"
                 | "approve"
         ) {
-            composition::invalidate(&tx, &p, &mut b)?;
+            composition::invalidate(tx, &p, &mut b)?;
         }
-        if action == "revise" && issue::cyclic(&tx, &p, &b)? {
+        if action == "revise" && issue::cyclic(tx, &p, &b)? {
             return conflict("circular_wait");
         }
         if matches!(action, "leave" | "leader") {
-            let uid = knowledge::uid(&tx, project)?;
-            secretary::reconcile_delegation(&tx, &uid, &b)?;
-            delivery::invalidate(&tx, &p, Some(&b))?;
+            let uid = knowledge::uid(tx, project)?;
+            secretary::reconcile_delegation(tx, &uid, &b)?;
+            delivery::invalidate(tx, &p, Some(&b))?;
             tx.execute(
                 "DELETE FROM kb_seen WHERE uid=? AND owner=?",
                 params![uid, field(req, "agent")?],
@@ -1709,8 +1729,8 @@ impl Store {
         }
         b.version += 1;
         result["version"] = json!(b.version);
-        b.save(&tx, project)?;
-        log(&tx, project, actor, key, req, &result)?;
+        b.save(tx, project)?;
+        log(tx, project, actor, key, req, &result)?;
         if actor != "0" {
             // Keep the binding private and atomic with the original audit entry.
             let signed = tx.execute(
@@ -1724,10 +1744,6 @@ impl Store {
             if signed != 1 {
                 return conflict("unverified_work_actor");
             }
-        }
-        tx.commit()?;
-        if matches!(action, "knowledge.seed" | "knowledge.reindex") {
-            flush_index(&self.db);
         }
         Ok(b.notify(&p, before, result))
     }
@@ -1781,6 +1797,7 @@ impl Store {
                     }
                     if tx.query_row(
                         "SELECT EXISTS(SELECT 1 FROM work_runs WHERE owner=?1 AND ended_ms IS NULL)
+                        OR EXISTS(SELECT 1 FROM personal_turns WHERE status='generating' AND body->>'$.to.id'=?1)
                         OR EXISTS(SELECT 1 FROM direct_turns WHERE status='running' AND body->>'owner'=?1)",
                         [&o.owner],
                         |r| r.get::<_, bool>(0),

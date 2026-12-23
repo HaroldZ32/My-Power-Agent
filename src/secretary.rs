@@ -4,6 +4,7 @@ mod continuity;
 mod conversation;
 mod drafts;
 pub(crate) mod intent;
+mod personal;
 pub mod proposal;
 mod service;
 mod staffing;
@@ -290,6 +291,16 @@ impl ControlPlaneHandle {
     pub async fn secretary_request(&self, request: Value) -> Result<Value, ControlError> {
         if request.to_string().len() > 65536 {
             return Err(invalid("request_too_large"));
+        }
+        if request["action"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("personal."))
+        {
+            let cp = self.clone();
+            // Finish the reservation even if the client drops the response.
+            return tokio::spawn(async move { cp.personal_request(request).await })
+                .await
+                .map_err(|_| invalid("personal_request_interrupted"))?;
         }
         if matches!(
             request["action"].as_str(),

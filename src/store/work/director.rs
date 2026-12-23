@@ -304,6 +304,74 @@ pub(super) fn replace_appointment(
 }
 
 impl Store {
+    pub(super) fn manager_policy(
+        tx: &Connection,
+        req: &Value,
+        m: &Value,
+    ) -> Result<(Option<String>, Value)> {
+        let action = field(req, "action")?;
+        if req["epoch"] != m["epoch"] {
+            return conflict("appointment_changed");
+        }
+        let mut policy = json!({});
+        let mut id = None;
+        if action == "appoint" {
+            let agent = field(req, "agent")?;
+            let record = Self::query_agent(tx, agent)?
+                .ok_or_else(|| Error::NotFound("agent_not_found".into()))?;
+            if record.project_name.is_some() || has_seat(tx, agent)? && m["agent"] != agent {
+                return conflict("manager_requires_free_agent");
+            }
+            let level = integer(req.get("level").or(Some(&json!(1))), 0, 3, "invalid_level")?;
+            let mut projects = json!({});
+            for item in req["projects"]
+                .as_array()
+                .filter(|a| !a.is_empty())
+                .ok_or_else(|| Error::Request("projects_required".into()))?
+            {
+                let p = Self::query_project(tx, item.as_str().unwrap_or(""))?
+                    .ok_or_else(|| Error::NotFound("project_not_found".into()))?;
+                projects[&p.name] = json!(knowledge::uid(tx, &p.name)?);
+            }
+            let until = integer(
+                req.get("expires_ms"),
+                now_ms() + 1,
+                i64::MAX,
+                "invalid_expiry",
+            )?;
+            policy = json!({"level":level,"projects":projects,"expires_ms":until,"watch":flag(req,"watch")?});
+            if flag(req, "contact")? {
+                if level == 0 {
+                    return invalid("contact_requires_adviser");
+                }
+                policy["contact"] = json!(true);
+            }
+            if flag(req, "meeting_technical")? {
+                if level < 1 {
+                    return invalid("meeting_authority_requires_adviser");
+                }
+                policy["meeting_technical"] = json!(true);
+            }
+            id = Some(agent);
+            if level == 3 {
+                let grant = &req["delegation"];
+                let provider = field(grant, "provider")?;
+                let scope = field(&policy["projects"], provider)?;
+                let link = relation::live(tx, field(grant, "relation")?, scope)?;
+                if link["to"] != scope
+                    || policy["projects"][field(&link, "caller")?] != link["from"]
+                    || !relation::enabled(&link, "report")
+                    || !relation::enabled(&link, "receipt")
+                {
+                    return conflict("outside_delegation");
+                }
+                policy["delegation"] = json!({"relation":link["id"],"provider":provider,"category":field(grant,"category")?,
+                        "remaining":integer(grant.get("quota"),1,100,"invalid_quota")?});
+            }
+        }
+        Ok((id.map(str::to_owned), policy))
+    }
+
     pub(in crate::store) fn director(
         &mut self,
         req: &Value,
@@ -360,66 +428,8 @@ impl Store {
             return Ok(ControlOutcome::plain(status));
         }
         if matches!(action, "appoint" | "dismiss") {
-            if req["epoch"] != m["epoch"] {
-                return conflict("appointment_changed");
-            }
-            let mut policy = json!({});
-            let mut id = None;
-            if action == "appoint" {
-                let agent = field(req, "agent")?;
-                let record = Self::query_agent(&tx, agent)?
-                    .ok_or_else(|| Error::NotFound("agent_not_found".into()))?;
-                if record.project_name.is_some() || has_seat(&tx, agent)? && m["agent"] != agent {
-                    return conflict("manager_requires_free_agent");
-                }
-                let level = integer(req.get("level").or(Some(&json!(1))), 0, 3, "invalid_level")?;
-                let mut projects = json!({});
-                for item in req["projects"]
-                    .as_array()
-                    .filter(|a| !a.is_empty())
-                    .ok_or_else(|| Error::Request("projects_required".into()))?
-                {
-                    let p = Self::query_project(&tx, item.as_str().unwrap_or(""))?
-                        .ok_or_else(|| Error::NotFound("project_not_found".into()))?;
-                    projects[&p.name] = json!(knowledge::uid(&tx, &p.name)?);
-                }
-                let until = integer(
-                    req.get("expires_ms"),
-                    now_ms() + 1,
-                    i64::MAX,
-                    "invalid_expiry",
-                )?;
-                policy = json!({"level":level,"projects":projects,"expires_ms":until,"watch":flag(req,"watch")?});
-                if flag(req, "contact")? {
-                    if level == 0 {
-                        return invalid("contact_requires_adviser");
-                    }
-                    policy["contact"] = json!(true);
-                }
-                if flag(req, "meeting_technical")? {
-                    if level < 1 {
-                        return invalid("meeting_authority_requires_adviser");
-                    }
-                    policy["meeting_technical"] = json!(true);
-                }
-                id = Some(agent);
-                if level == 3 {
-                    let grant = &req["delegation"];
-                    let provider = field(grant, "provider")?;
-                    let scope = field(&policy["projects"], provider)?;
-                    let link = relation::live(&tx, field(grant, "relation")?, scope)?;
-                    if link["to"] != scope
-                        || policy["projects"][field(&link, "caller")?] != link["from"]
-                        || !relation::enabled(&link, "report")
-                        || !relation::enabled(&link, "receipt")
-                    {
-                        return conflict("outside_delegation");
-                    }
-                    policy["delegation"] = json!({"relation":link["id"],"provider":provider,"category":field(grant,"category")?,
-                        "remaining":integer(grant.get("quota"),1,100,"invalid_quota")?});
-                }
-            }
-            let out = replace_appointment(&tx, id, &policy)?;
+            let (id, policy) = Self::manager_policy(&tx, req, &m)?;
+            let out = replace_appointment(&tx, id.as_deref(), &policy)?;
             tx.commit()?;
             return Ok(out);
         }
@@ -431,6 +441,7 @@ impl Store {
         }
         let mut b = Board::load(&tx, &p)?;
         let out = match action {
+            "question.respond" => questions::respond(&tx, &p, req)?,
             "share_skill" | "remove_skill" => {
                 let agent = field(req, "agent")?;
                 if !b.seats.contains_key(agent) {
@@ -474,8 +485,20 @@ impl Store {
                 if focus.is_some() && (device.is_some() || req.get("expected_instance").is_none()) {
                     return invalid("invalid_question_scope");
                 }
-                let mut questions=tx.prepare("SELECT id,asked_by,prompt,kind FROM human_questions WHERE project_name=?1 AND status='pending' AND (?2 IS NULL OR id=?2) ORDER BY created_ms,id LIMIT 100")?;
-                let pending=questions.query_map(params![project, focus],|r|Ok(json!({"id":r.get::<_,String>(0)?,"agent":r.get::<_,String>(1)?,"prompt":r.get::<_,String>(2)?,"kind":r.get::<_,String>(3)?})))?.collect::<rusqlite::Result<Vec<_>>>()?;
+                let mut questions=tx.prepare("SELECT id,asked_by,prompt,kind,options_json,metadata_json,submission_id FROM human_questions WHERE project_name=?1 AND status='pending' AND (?2 IS NULL OR id=?2) ORDER BY created_ms,id LIMIT 100")?;
+                let pending=questions.query_map(params![project, focus],|r|{
+                    let mut q=json!({"id":r.get::<_,String>(0)?,"agent":r.get::<_,String>(1)?,"prompt":r.get::<_,String>(2)?,"kind":r.get::<_,String>(3)?});
+                    if device.is_none(){
+                        let parse=|i:usize|r.get::<_,Option<String>>(i)?.map(stored_json).transpose();
+                        if let (Some(opts),Some(sub))=(parse(4)?,r.get::<_,Option<i64>>(6)?){
+                            if let Ok(choices)=questions::options(&opts,&parse(5)?.unwrap_or_default()){
+                                q["options"]=choices;
+                                q["revision"]=json!(sub);
+                            }
+                        }
+                    }
+                    Ok(q)
+                })?.collect::<rusqlite::Result<Vec<_>>>()?;
                 let (board, view) = if device.is_some() {
                     (proposal_board(&tx, &p, &b)?, HistoryView::ProposalDevice)
                 } else {

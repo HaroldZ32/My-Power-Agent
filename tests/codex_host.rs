@@ -1006,7 +1006,10 @@ async fn codex_host_app_server_multiplexed_captain_subagent_approvals_resume_can
     assert!(cap_reply_vals.iter().any(|v| v["id"]
         .as_str()
         .is_some_and(|s| s.starts_with("srv-uinput-"))
-        && v["result"]["answers"].is_object()));
+        && v.get("result").is_none()
+        && v["error"]["message"]
+            .as_str()
+            .is_some_and(|s| s.contains("unavailable"))));
     assert!(cap_reply_vals.iter().any(|v| v["id"]
         .as_str()
         .is_some_and(|s| s.starts_with("srv-tool-"))
