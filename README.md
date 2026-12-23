@@ -258,7 +258,7 @@ Try **“Hire two new developers for the login project. Use Codex for both and k
 
 ### Permissions and project work
 
-A question settles a missing detail. It grants no permission. A read request shows the tool, model and scope. Allow once or, where available, allow the same scope in this session for 15 minutes. A refusal blocks repeat requests for that scope. An approval covers only the displayed revision. Review the additional calls and destination before you start work or publish a delivery. [See a full example](docs/conversation.zh-CN.md#从排查到交付).
+A question settles a missing detail. It grants no permission. A read request shows the tool, model and scope. Allow once or, where available, allow the same scope in this session for 15 minutes. A refusal blocks repeat requests for that scope. An approval covers only the displayed revision. Review the additional calls and destination before you start work or publish a delivery. **Stop remaining steps** blocks pending writes under that delivery approval. Check the receipt for any operation already sent. [See a full example](docs/conversation.zh-CN.md#从排查到交付).
 
 Use `/project` for shared project activity. Paired devices can access only the projects and operations granted to them. `/chat` shares the text, `/private` records a local note and `/ask` requests a separate model response with shared context. The local project workbench retains the optional 15-minute, 20-turn shared chat mode. Use `/local` to end that permission.
 
