@@ -330,10 +330,23 @@ impl Call<'_> {
     }
 
     fn allowed(&self, resource: &Value) -> Result<Option<bool>> {
-        let permission=self.db.query_row("SELECT state FROM chat_requests WHERE session=? AND scope=? AND kind='permission'
-            AND (state='denied' OR (state='allowed_session' AND expires_ms>?)) ORDER BY seq DESC LIMIT 1",
-            params![self.session(),self.scope(resource),now_ms()],|r|r.get::<_,String>(0)).optional()?;
-        Ok(permission.map(|s| s == "allowed_session"))
+        let permission = self
+            .db
+            .query_row(
+                "SELECT state FROM chat_requests WHERE session=? AND scope=? AND kind='permission'
+            AND (state='denied' OR (body->>'native'=1 AND decision->>'decision'='deny')
+              OR (state IN ('allowed_session','native_live','native_held') AND expires_ms>?))
+            ORDER BY seq DESC LIMIT 1",
+                params![self.session(), self.scope(resource), now_ms()],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?;
+        match permission.as_deref() {
+            Some("native_live" | "native_held") => conflict("permission_already_pending"),
+            Some("allowed_session") => Ok(Some(true)),
+            Some(_) => Ok(Some(false)),
+            None => Ok(None),
+        }
     }
 
     fn run(&self, platform: &Value) -> Result<Value> {

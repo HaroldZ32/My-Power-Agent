@@ -146,7 +146,12 @@ impl Panel {
                     .into(),
                 );
             }
-            options.push(tr("Deny", "拒绝").into());
+            let deny = if self.request["tool"] == "chat_lookup" {
+                tr("Deny this scope for this session", "本会话拒绝同范围读取")
+            } else {
+                tr("Deny", "拒绝")
+            };
+            options.push(deny.into());
             options
         } else {
             let mut options: Vec<_> = items(&self.request["choices"])

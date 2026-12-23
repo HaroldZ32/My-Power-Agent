@@ -30,7 +30,7 @@ fn open(db: &Connection, req: &Value) -> Result<Value> {
     }
     let origin = field(details, "origin")?;
     let call = field(details, "call")?;
-    let scope =
+    let mut scope =
         sha256_hex(&json!([req["actor"], req["harness"], key, session, origin, call]).to_string());
     let count: i64 = db.query_row(
         "SELECT count(*) FROM chat_requests WHERE turn=? AND body->>'native'=1",
@@ -41,7 +41,7 @@ fn open(db: &Connection, req: &Value) -> Result<Value> {
         return conflict("native_request_limit");
     }
     if db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM chat_requests WHERE turn=? AND scope=?)",
+        "SELECT EXISTS(SELECT 1 FROM chat_requests WHERE turn=?1 AND (scope=?2 OR body->>'wire_scope'=?2))",
         params![key, scope],
         |r| r.get::<_, bool>(0),
     )? {
@@ -71,6 +71,10 @@ fn open(db: &Connection, req: &Value) -> Result<Value> {
         if let Some(allowed) = call.allowed(&resource)? {
             return Ok(json!({"reuse":allowed}));
         }
+        // Keep ACP replay protection scoped to the wire call. The human's
+        // refusal belongs to the exact platform read for this chat session.
+        body["wire_scope"] = json!(scope);
+        scope = call.scope(&resource);
         body["resource"] = resource;
         body["tool"] = json!("chat_lookup");
     }
