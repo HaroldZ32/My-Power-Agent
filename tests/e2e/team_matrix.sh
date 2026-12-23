@@ -55,6 +55,7 @@ if [[ "$suite" == dialogue || "$suite" == all ]]; then
   run_fixture coordination_chat
   run_fixture delivery_chat
   run_fixture native_pi
+  run_fixture native_codex
 fi
 
 if [[ "$suite" == journeys || "$suite" == all ]]; then

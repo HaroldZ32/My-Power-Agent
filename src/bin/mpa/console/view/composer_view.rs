@@ -387,7 +387,13 @@ impl App {
                 lines.push(Line::from(label).fg(ACCENT).bold());
                 let value = turn["answer"]
                     .as_str()
-                    .or_else(|| turn["reason"].as_str())
+                    .or_else(|| match turn["reason"].as_str() {
+                        Some("native_input_cancelled") => Some(tr(
+                            "Question cancelled or unavailable. No answer sent.",
+                            "宿主提问已取消或不可用，未发送答案。",
+                        )),
+                        other => other,
+                    })
                     .unwrap_or(if turn["status"] == "generating" {
                         &self.personal.live
                     } else {
