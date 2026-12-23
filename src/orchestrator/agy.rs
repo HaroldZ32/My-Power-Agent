@@ -26,6 +26,8 @@ use tokio::net::UnixStream;
 use tokio::process::Command;
 use tokio::sync::{broadcast, mpsc, oneshot, Mutex as AsyncMutex};
 
+mod permissions;
+
 const AGY_INIT_TIMEOUT: Duration = Duration::from_secs(15);
 const AGY_CONTROL_TIMEOUT: Duration = Duration::from_secs(30);
 const AGY_PROMPT_TIMEOUT: Duration = Duration::from_secs(3600);
@@ -107,6 +109,7 @@ struct AgySessionMeta {
 
 #[derive(Debug, Clone)]
 struct AgySessionState {
+    permissions: permissions::Permissions,
     meta: AgySessionMeta,
     turn_buffer: String,
     turn_active: bool,
@@ -140,6 +143,7 @@ struct AcpHostHandle {
 }
 
 pub struct AgyHost {
+    interactions: super::host::native::Interactions,
     role: HostRole,
     events: broadcast::Sender<HostEvent>,
     alive: Arc<AtomicBool>,
@@ -214,6 +218,7 @@ impl AgyHost {
         Self {
             role,
             events: events.clone(),
+            interactions: Default::default(),
             alive: Arc::new(AtomicBool::new(false)),
             intentional_stop: Arc::new(AtomicBool::new(false)),
             pid: Arc::new(StdRwLock::new(None)),
@@ -1104,31 +1109,6 @@ impl AgyHost {
         })
     }
 
-    async fn resolve_roles_for_ext_session(
-        host_role: HostRole,
-        ext_session_id: Option<&str>,
-        ext_to_mpa: &AsyncMutex<HashMap<String, String>>,
-        sessions: &AsyncMutex<HashMap<String, AgySessionState>>,
-    ) -> (HostRole, Option<SubagentRole>) {
-        if let Some(ext_id) = ext_session_id.map(str::trim).filter(|s| !s.is_empty()) {
-            let sid_opt = ext_to_mpa.lock().await.get(ext_id).cloned();
-            if let Some(sid) = sid_opt {
-                if let Some(st) = sessions.lock().await.get(&sid) {
-                    return (st.meta.role, st.meta.subagent_role);
-                }
-            }
-        }
-        // Fail closed when session metadata cannot be resolved
-        (
-            host_role,
-            if host_role == HostRole::Subagent {
-                Some(SubagentRole::Reader)
-            } else {
-                None
-            },
-        )
-    }
-
     pub fn resolve_mcp_tool_string(tool_call: &Value) -> Option<String> {
         let raw_name = tool_call["name"]
             .as_str()
@@ -1198,98 +1178,21 @@ impl AgyHost {
         }
     }
 
-    fn select_permission_option_id(params: &Value, allow: bool) -> String {
-        if let Some(options) = params["options"].as_array() {
-            let preferred_kinds: &[&str] = if allow {
-                &["allow_once", "allow-once", "allow_always", "allow-always"]
-            } else {
-                &[
-                    "reject_once",
-                    "reject-once",
-                    "reject_always",
-                    "reject-always",
-                ]
-            };
-            for target_kind in preferred_kinds {
-                if let Some(opt_id) = options.iter().find_map(|opt| {
-                    let kind = opt["kind"].as_str()?.trim().to_ascii_lowercase();
-                    if kind == *target_kind {
-                        opt["optionId"]
-                            .as_str()
-                            .or_else(|| opt["id"].as_str())
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_owned)
-                    } else {
-                        None
-                    }
-                }) {
-                    return opt_id;
-                }
-            }
-
-            let preferred_ids: &[&str] = if allow {
-                &["allow_once", "allow-once", "allow", "allow_always"]
-            } else {
-                &[
-                    "reject_once",
-                    "reject-once",
-                    "reject",
-                    "deny",
-                    "reject_always",
-                ]
-            };
-            for target_id in preferred_ids {
-                if let Some(opt_id) = options.iter().find_map(|opt| {
-                    let oid = opt["optionId"]
-                        .as_str()
-                        .or_else(|| opt["id"].as_str())?
-                        .trim();
-                    if oid.eq_ignore_ascii_case(target_id) {
-                        Some(oid.to_owned())
-                    } else {
-                        None
-                    }
-                }) {
-                    return opt_id;
-                }
-            }
-        }
-
-        if allow {
-            "allow-once".to_owned()
-        } else {
-            "reject-once".to_owned()
-        }
-    }
-
-    fn build_permission_reply(
+    fn permission_allowed(
         eff_role: HostRole,
         eff_sub_role: Option<SubagentRole>,
-        req_id: &Value,
         params: &Value,
         native_member: bool,
         meeting: bool,
-    ) -> Value {
-        let allow = if meeting {
+    ) -> bool {
+        if meeting {
             matches!(
                 Self::resolve_mcp_tool_string(&params["toolCall"]).as_deref(),
                 Some("mcp_agent_channel_whoami" | "mcp__agent_channel__whoami" | "whoami")
             )
         } else {
             native_member || Self::evaluate_acp_permission(eff_role, eff_sub_role, params)
-        };
-        let option_id = Self::select_permission_option_id(params, allow);
-        json!({
-            "jsonrpc": "2.0",
-            "id": req_id,
-            "result": {
-                "outcome": {
-                    "outcome": "selected",
-                    "optionId": option_id,
-                }
-            }
-        })
+        }
     }
 
     fn combine_system_and_prompt(system_prompt: &str, prompt: &str) -> String {
@@ -1453,6 +1356,7 @@ impl AgyHost {
                     prev.abort();
                 }
                 st.turn_buffer.clear();
+                st.permissions = permissions::Permissions::start(req_key.clone());
                 st.turn_active = true;
                 st.cancelled_by_host = false;
             }
@@ -1476,6 +1380,7 @@ impl AgyHost {
         let intentional_stop = self.intentional_stop.clone();
 
         let task_sid = session_id.clone();
+        let native = self.interactions.clone();
         let jh = tokio::spawn(async move {
             let outcome = match tokio::time::timeout(AGY_PROMPT_TIMEOUT, rx).await {
                 Ok(Ok(res)) => res,
@@ -1490,6 +1395,7 @@ impl AgyHost {
                 }
             };
 
+            native.close(&task_sid);
             let (output, cancelled_by_host, meta_to_persist) = {
                 let mut guard = sessions_ref.lock().await;
                 if let Some(st) = guard.get_mut(&task_sid) {
@@ -1584,7 +1490,9 @@ impl AgyHost {
             .arg(&gemini_dir)
             .arg("--app-data-dir")
             .arg("antigravity-cli");
-        if config.service_role() != Some(super::ServiceRole::Meeting) {
+        // Bound human sessions and meetings must receive the actual ACP options.
+        if config.service_role() != Some(super::ServiceRole::Meeting) && !self.interactions.bound()
+        {
             cmd.arg("--dangerously-skip-permissions");
         }
         cmd.arg("--disable-telemetry")
@@ -1701,6 +1609,8 @@ impl AgyHost {
         let sessions_ref = self.sessions.clone();
         let ext_to_mpa_ref = self.ext_to_mpa.clone();
         let native_member = config.native_member() && !config.source_read_only();
+        let native = self.interactions.clone();
+        let stopping = self.intentional_stop.clone();
         let meeting = config.service_role() == Some(super::ServiceRole::Meeting);
         let host_role = self.role;
         let stdin_reply_tx = stdin_tx.clone();
@@ -1753,21 +1663,50 @@ impl AgyHost {
                         let ext_sid = params["sessionId"]
                             .as_str()
                             .or_else(|| params["conversationId"].as_str());
-                        let (eff_role, eff_sub_role) = Self::resolve_roles_for_ext_session(
-                            host_role,
-                            ext_sid,
-                            &ext_to_mpa_ref,
-                            &sessions_ref,
-                        )
-                        .await;
-                        Self::build_permission_reply(
-                            eff_role,
-                            eff_sub_role,
-                            req_id,
-                            params,
-                            native_member,
-                            meeting,
-                        )
+                        let ext = ext_sid.unwrap_or_default();
+                        let session = ext_to_mpa_ref.lock().await.get(ext).cloned();
+                        let mut allowed = false;
+                        if let Some(sid) = session {
+                            let pending = pending_reader.lock().await;
+                            let mut sessions = sessions_ref.lock().await;
+                            if let Some(st) = sessions.get_mut(&sid).filter(|s| {
+                                s.turn_active
+                                    && !s.cancelled_by_host
+                                    && s.meta.role == host_role
+                                    && s.meta.external_session_id.as_deref() == Some(ext)
+                                    && pending.contains_key(&s.permissions.prompt)
+                                    && !stopping.load(Ordering::SeqCst)
+                            }) {
+                                if st.permissions.duplicate(req_id) {
+                                    continue;
+                                }
+                                let call = &params["toolCall"];
+                                allowed = st.permissions.consume(call)
+                                    && Self::permission_allowed(
+                                        st.meta.role,
+                                        st.meta.subagent_role,
+                                        params,
+                                        native_member,
+                                        meeting,
+                                    );
+                                if let Some(view) = permissions::directory(call)
+                                    .filter(|_| allowed && native.active(&sid))
+                                {
+                                    if super::host::acp::dispatch(
+                                        &native,
+                                        &sid,
+                                        req_id,
+                                        params,
+                                        view,
+                                        &stdin_reply_tx,
+                                    ) {
+                                        continue;
+                                    }
+                                    allowed = false;
+                                }
+                            }
+                        }
+                        json!({"jsonrpc":"2.0","id":req_id,"result":{"outcome":super::host::acp::outcome(params,allowed)}})
                     } else {
                         json!({
                             "jsonrpc": "2.0",
@@ -1799,6 +1738,18 @@ impl AgyHost {
                     };
 
                     let update = &params["update"];
+                    if matches!(
+                        update["sessionUpdate"].as_str(),
+                        Some("tool_call" | "tool_call_update")
+                    ) {
+                        if let Some(st) = sessions_ref.lock().await.get_mut(&sid) {
+                            if st.turn_active && st.permissions.observe(update) {
+                                if let Some(call) = update["toolCallId"].as_str() {
+                                    native.finish_call(&sid, call);
+                                }
+                            }
+                        }
+                    }
                     match update["sessionUpdate"].as_str().unwrap_or("") {
                         "agent_message_chunk" => {
                             let _ = events.send(HostEvent::Heartbeat {
@@ -2556,6 +2507,7 @@ impl HarnessHost for AgyHost {
                         meta: meta.clone(),
                         turn_buffer: String::new(),
                         turn_active: false,
+                        permissions: Default::default(),
                         cancelled_by_host: false,
                         prompt_task: None,
                         headless_capture_done: None,
@@ -2658,6 +2610,7 @@ impl HarnessHost for AgyHost {
                     meta,
                     turn_buffer: String::new(),
                     turn_active: true,
+                    permissions: Default::default(),
                     cancelled_by_host: false,
                     prompt_task: None,
                     headless_capture_done: None,
@@ -2879,6 +2832,7 @@ impl HarnessHost for AgyHost {
                                 meta: meta.clone(),
                                 turn_buffer: String::new(),
                                 turn_active: false,
+                                permissions: Default::default(),
                                 cancelled_by_host: false,
                                 prompt_task: None,
                                 headless_capture_done: None,
@@ -2979,6 +2933,7 @@ impl HarnessHost for AgyHost {
                         meta: meta.clone(),
                         turn_buffer: String::new(),
                         turn_active: true,
+                        permissions: Default::default(),
                         cancelled_by_host: false,
                         prompt_task: None,
                         headless_capture_done: None,
@@ -3056,6 +3011,7 @@ impl HarnessHost for AgyHost {
 
     fn cancel_session<'a>(&'a self, session_id: &'a str) -> HostFuture<'a, ()> {
         Box::pin(async move {
+            self.interactions.close(session_id);
             let mode = self.mode.read().ok().and_then(|g| *g);
             if mode == Some(HostExecutionMode::Multiplexed) {
                 let ext_id = {
@@ -3163,6 +3119,10 @@ impl HarnessHost for AgyHost {
             }
             Ok(())
         })
+    }
+
+    fn bind_native(&self, session: &str) -> Option<super::host::native::Binding> {
+        self.interactions.bind(session, self.events.clone())
     }
 
     fn subscribe_events(&self) -> broadcast::Receiver<HostEvent> {

@@ -388,6 +388,10 @@ impl App {
                 let value = turn["answer"]
                     .as_str()
                     .or_else(|| match turn["reason"].as_str() {
+                        Some("empty_service_reply") => Some(tr(
+                            "The host ended this turn without a reply.",
+                            "宿主结束了本轮，未返回答复。",
+                        )),
                         Some("native_input_cancelled") => Some(tr(
                             "Question cancelled or unavailable. No answer sent.",
                             "宿主提问已取消或不可用，未发送答案。",

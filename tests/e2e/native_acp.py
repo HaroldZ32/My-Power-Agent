@@ -56,7 +56,11 @@ class Directory(Model):
         self.send_header("Content-Type", "text/event-stream")
         self.send_header("Content-Length", str(len(body.encode())))
         self.end_headers()
-        self.wfile.write(body.encode())
+        try:
+            self.wfile.write(body.encode())
+        except (BrokenPipeError, ConnectionResetError):
+            # The host can be released immediately on a platform pause.
+            pass
 
 
 def policy(lab):
@@ -117,14 +121,25 @@ def exercise(lab, kind, native):
                 assert request["native"] and not request["session_allowed"]
                 assert request["resource"] == {"view": "people"}
                 assert turns(lab)["items"][-1]["status"] == "generating"
-                assert len(api.outcomes) == api.identities - 1
+                assert not request.get("used_by")
+                before = len(api.outcomes)
                 tty.keys(*action)
-                tty.wait("ACP-RESULT-" + api.case, absent=("正在回复", "宿主许可"), timeout=30)
+                # AGY 1.6.1 ends a rejected call without another model post.
+                stopped = kind == "agy" and api.case != "once"
+                if stopped:
+                    tty.wait("已中断", absent=("正在回复", "宿主许可"), timeout=30)
+                    item = turns(lab)["items"][-1]
+                    assert item["status"] == "interrupted", item.get("status")
+                    assert item["reason"] == "empty_service_reply", item.get("reason")
+                else:
+                    tty.wait("ACP-RESULT-" + api.case, absent=("正在回复", "宿主许可"), timeout=30)
                 receipt = lab.api("secretary", action="personal.request", id=request["id"])
                 assert receipt["state"] == state and not turns(lab)["pending"]
-                assert len(api.outcomes) == api.identities
-                assert ("verified" in api.outcomes[-1]) == (api.case == "once")
+                assert len(api.outcomes) == before + int(not stopped)
+                if not stopped:
+                    assert ("verified" in api.outcomes[-1]) == (api.case == "once")
                 assert bool(receipt.get("used_by")) == (api.case == "once")
+            assert api.identities == 3
             print(kind, "ACP only one prompt per read, one verified receipt, deny, cancel",
                   api.posts, "posts", api.identities, "identities")
 
