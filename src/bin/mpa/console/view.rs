@@ -326,9 +326,11 @@ fn key_hint<'a>(key: &'a str, label: &'a str) -> [Span<'a>; 2] {
 
 impl App {
     pub(super) fn draw(&mut self, f: &mut Frame) {
+        self.pointer.frame();
         self.draw_page(f);
         if let Some(panel) = &mut self.personal.panel {
-            panel.draw(f);
+            self.pointer.frame();
+            panel.draw(f, &self.pointer);
             self.appearance.paint(f);
             return;
         }
@@ -461,6 +463,57 @@ impl App {
             );
             title.push(self.personal.caption().bold());
             title.push(tr(" ▾  One-to-one", " ▾  一对一").fg(ACCENT));
+            let mut labels = Vec::new();
+            let mut start = context.x;
+            use pointer::Target;
+            self.pointer.add(header, Target::Contact);
+            for (target, full, short) in [
+                (
+                    Target::Contact,
+                    tr(" Contacts ", " 切换 "),
+                    tr("Who ", "切换 "),
+                ),
+                (
+                    Target::Pending,
+                    tr(" Pending ", " 待办 "),
+                    tr("Ask ", "待办 "),
+                ),
+                (
+                    Target::Clear,
+                    tr(" Clear ", " 清屏 "),
+                    tr("Clear ", "清屏 "),
+                ),
+                (
+                    Target::History,
+                    tr(" History ", " 历史 "),
+                    tr("Past ", "历史 "),
+                ),
+                (Target::Send, tr(" Send ", " 发送 "), tr("Send ", "发送 ")),
+                (
+                    Target::Toggle,
+                    if self.pointer.enabled {
+                        tr(" F8 Copy ", " F8 复制 ")
+                    } else {
+                        tr(" F8 Mouse ", " F8 鼠标 ")
+                    },
+                    "F8",
+                ),
+            ] {
+                let label = if area.width < 62 { short } else { full };
+                let n = Line::from(label).width() as u16;
+                if start + n > context.right() {
+                    break;
+                }
+                let send = target == Target::Send;
+                self.pointer.add(Rect::new(start, context.y, n, 1), target);
+                start += n;
+                labels.push(if send {
+                    label.fg(INK).bg(ACCENT).bold()
+                } else {
+                    label.fg(ACCENT)
+                })
+            }
+            f.render_widget(Line::from(labels), context);
         } else if followup {
             // A local follow-up has an instance and an answer, without a
             // queue snapshot or a conversation stream.
@@ -522,6 +575,13 @@ impl App {
                 (Tab::Settings, tr("Settings", "配置")),
             ] {
                 let tag = format!(" {label} ");
+                let left = bar.iter().map(Span::width).sum::<usize>() as u16;
+                self.pointer.text(
+                    Rect::new(nav.x + left, nav.y + 1, nav.width.saturating_sub(left), 1),
+                    "",
+                    &tag,
+                    pointer::Target::Tab(t),
+                );
                 bar.push(if self.tab == t {
                     tag.bg(ACCENT).fg(INK).bold()
                 } else {
@@ -662,6 +722,21 @@ impl App {
             list,
             &mut state,
         );
+        let h = if !compact && list.height >= 10 { 2 } else { 1 };
+        for (pos, r) in self
+            .rows
+            .iter()
+            .enumerate()
+            .skip(state.offset())
+            .take((list.height.saturating_sub(2) / h) as usize)
+        {
+            let y = list.y + 1 + ((pos - state.offset()) as u16) * h;
+            self.pointer.add(
+                Rect::new(list.x + 1, y, list.width.saturating_sub(2), h),
+                pointer::Target::Row(pos, r.id.clone()),
+            );
+        }
+        self.pointer.add(detail, pointer::Target::Read);
         let selected = self.rows.get(self.selected);
         let mut lines = Vec::new();
         if let Some(row) = selected {
@@ -843,6 +918,7 @@ impl App {
             Dialog::Pick(..) => tr("Choose action", "选择操作"),
             Dialog::Notice(_) => tr("Notice", "提示"),
         };
+        self.pointer.frame();
         let block = panel(title, ACCENT).bg(INK).fg(Color::White);
         let inner = block.inner(rect);
         f.render_widget(block, rect);
@@ -881,6 +957,11 @@ impl App {
                     }
                     ListItem::new(self.pick_label(op))
                 });
+                let options = options.collect::<Vec<_>>();
+                let heights = options
+                    .iter()
+                    .map(|i| i.height() as u16)
+                    .collect::<Vec<_>>();
                 let mut state = ListState::default().with_selected(Some(*index));
                 f.render_stateful_widget(
                     List::new(options)
@@ -889,6 +970,17 @@ impl App {
                     content,
                     &mut state,
                 );
+                let mut y = content.y;
+                for (index, h) in heights.iter().enumerate().skip(state.offset()) {
+                    if y + *h > content.bottom() {
+                        break;
+                    }
+                    self.pointer.add(
+                        Rect::new(content.x, y, content.width, *h),
+                        pointer::Target::Pick(index),
+                    );
+                    y += *h
+                }
                 if choices.is_empty() {
                     f.render_widget(Line::from(tr("No matches", "无匹配项")).fg(GOLD), content);
                 }
@@ -1073,6 +1165,32 @@ impl App {
         } else {
             hint
         };
+        if let Dialog::Confirm(op, value) = dialog {
+            for label in [tr("Y Confirm", "Y 确认"), tr("Y Yes", "Y 确认")] {
+                self.pointer.button(
+                    footer,
+                    hint,
+                    label,
+                    pointer::Target::Confirm(*op, value.clone()),
+                );
+            }
+        } else {
+            self.pointer
+                .button(footer, hint, "Enter", pointer::Target::Next)
+        }
+        if let Some((prefix, _)) = hint.split_once("Esc") {
+            self.pointer.add(
+                Rect::new(
+                    footer.x + Line::from(prefix).width() as u16,
+                    footer.y,
+                    footer
+                        .width
+                        .saturating_sub(Line::from(prefix).width() as u16),
+                    1,
+                ),
+                pointer::Target::Close,
+            )
+        }
         f.render_widget(Line::from(hint).fg(ACCENT), footer);
         scroll
     }

@@ -150,7 +150,11 @@ impl App {
 
     pub(super) fn next_page(&mut self, reverse: bool) -> Option<(Op, String)> {
         let i = self.tab.position()?;
-        self.switch(TABS[(i + if reverse { 3 } else { 1 }) % TABS.len()]);
+        self.open_page(TABS[(i + if reverse { 3 } else { 1 }) % TABS.len()])
+    }
+
+    pub(super) fn open_page(&mut self, tab: Tab) -> Option<(Op, String)> {
+        self.switch(tab);
         match self.tab {
             Tab::Work => Some((Op::Work, String::new())),
             Tab::People => Some((Op::People, String::new())),
