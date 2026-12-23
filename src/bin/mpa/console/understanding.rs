@@ -200,6 +200,11 @@ impl App {
         ) {
             return Err("stale_interpretation_approval".into());
         }
+        if let Err(error) = self.pointer.check_interrupt() {
+            self.composer.consent.permitted = None;
+            self.composer.consent.request = None;
+            return Err(error);
+        }
         let request = self
             .composer
             .consent
@@ -217,7 +222,7 @@ impl App {
         self.composer.consent.unknown.push(request.clone());
         let call = client.secretary(request.clone());
         tokio::pin!(call);
-        let mut interrupt = self.pointer.interrupt.subscribe();
+        let mut interrupt = self.pointer.interrupt.clone();
         let answer = tokio::select! {
                 r=&mut call=>r?,
                 changed=interrupt.changed()=>{
@@ -305,6 +310,7 @@ impl App {
     }
 
     pub(super) fn reserve_dialogue(&mut self, request: &Value) -> Result<()> {
+        self.pointer.check_interrupt()?;
         if !self.dialogue_permitted() {
             return Err("project_dialogue_expired".into());
         }
@@ -601,6 +607,36 @@ mod dialogue_tests {
             json!({"text":"hello","project":"demo","expected_instance":"v","expected_policy_version":5}),
         );
         app
+    }
+
+    #[tokio::test]
+    async fn early_interrupt_leaves_no_interpretation_to_recover() {
+        let mut app = configured();
+        app.composer.consent.permitted = Some((Instant::now(), app.scope()));
+        // Esc was consumed during the preceding preview await. The local
+        // ledger must remain empty even when no server can be contacted.
+        let sender = app.pointer.begin_operation();
+        sender.send_replace(true);
+        let client = AdminClient::connect_unix("/no-mpa-test-socket".into());
+        assert!(app.interpret_action(&client, true, None).await.is_err());
+        assert!(app.composer.consent.unknown.is_empty());
+        assert!(!app.session_permission());
+    }
+
+    #[test]
+    fn early_interrupt_spends_no_dialogue_turn() {
+        let mut app = configured();
+        app.approve_dialogue(&app.dialogue_consent()).unwrap();
+        let sender = app.pointer.begin_operation();
+        sender.send_replace(true);
+        let req = json!({"request_id":"not-sent"});
+        assert!(app.reserve_dialogue(&req).is_err());
+        assert!(app.composer.consent.in_flight.is_empty());
+        assert_eq!(app.composer.consent.project.as_ref().unwrap().2, 20);
+        let _next = app.pointer.begin_operation();
+        sender.send_replace(true);
+        app.reserve_dialogue(&req).unwrap();
+        assert_eq!(app.composer.consent.project.as_ref().unwrap().2, 19);
     }
 
     #[test]

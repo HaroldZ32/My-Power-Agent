@@ -1241,7 +1241,7 @@ async fn session(app: &mut App, listener: &mut briefing::Listener) -> io::Result
                         || app.conference.is_some()
                         || matches!(app.tab, Tab::Work | Tab::People)));
             let focus = app.focus();
-            let interrupt = app.pointer.interrupt.clone();
+            let interrupt = app.pointer.begin_operation();
             let result = {
                 let long = model
                     || matches!(
@@ -1267,7 +1267,7 @@ async fn session(app: &mut App, listener: &mut briefing::Listener) -> io::Result
                                 let event=event::read()?;
                                 let ctrl_c=matches!(event,Event::Key(k) if k.kind!=KeyEventKind::Release && k.modifiers.contains(KeyModifiers::CONTROL) && k.code==KeyCode::Char('c'));
                                 if model && (ctrl_c || matches!(event,Event::Key(k) if k.kind==KeyEventKind::Press && k.code==KeyCode::Esc)){
-                                    interrupt.send_modify(|n|*n=n.wrapping_add(1));
+                                    interrupt.send_replace(true);
                                     continue
                                 }
                                 if ctrl_c{
