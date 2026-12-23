@@ -17,6 +17,7 @@ struct Input {
     effort: Option<String>,
     leader: Option<String>,
     position: Option<String>,
+    positions: Vec<String>,
     group: Option<String>,
 }
 
@@ -34,7 +35,9 @@ impl Input {
             .unwrap_or_else(|| (self.names.len() + self.people.len()).max(1));
         if !(1..=8).contains(&n)
             || self.names.len() + self.people.len() > n
-            || !matches!(self.mode.as_str(), "hire" | "transfer" | "fill")
+            || !matches!(self.mode.as_str(), "hire" | "transfer" | "fill" | "mixed")
+            || self.mode == "mixed" && (self.people.is_empty() || self.people.len() >= n)
+            || !self.positions.is_empty() && (self.positions.len() != n || self.position.is_some())
             || self.mode == "hire" && !self.people.is_empty()
             || self.mode == "transfer" && !self.names.is_empty()
             || self.project.is_none()
@@ -46,6 +49,7 @@ impl Input {
                 .chain(&self.people)
                 .chain(&self.exclude)
                 .chain(self.position.iter())
+                .chain(&self.positions)
                 .chain(self.group.iter())
                 .chain(self.leader.iter())
                 .any(|s| !valid_name(s))
@@ -269,7 +273,9 @@ fn choose_existing(
         }
         picked.push(p.clone())
     }
-    if input.mode != "hire" {
+    // A mixed request fixes both the named transfers and the exact number
+    // of fresh hires. Never fill its remaining slots from spare capacity.
+    if matches!(input.mode.as_str(), "fill" | "transfer") {
         let mut candidates: Vec<_> = rows
             .iter()
             .filter(|r| {
@@ -380,7 +386,11 @@ fn project(call: &Call<'_>, input: &Input) -> Result<std::result::Result<Value, 
             "Leader required · 项目尚无负责人，请选择职责安排",
             choices,
         )?));
-    } else if let Some(leader) = input.leader.as_ref().filter(|s| *s != "first") {
+    } else if let Some(leader) = input
+        .leader
+        .as_ref()
+        .filter(|s| !matches!(s.as_str(), "first" | "first_hire"))
+    {
         let mut matches = Vec::new();
         for id in b.seats.keys() {
             let c = address::person(db, id)?;
@@ -542,10 +552,18 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
         "availability":r["availability"],"observation":r["review"],"appointments":entries(&r["appointments"]).len(),"queued":r["queued"]})).collect::<Vec<_>>();
     people.extend(proposed(db, &input, prior, &available, n - existing.len())?);
     if target.is_object() && target["leader"].is_null() {
-        target["leader"] = people[0]["id"].clone();
-        target["appoint"] = json!({"name":people[0]["name"],"id":people[0]["id"]})
+        let leader = if input.leader.as_deref() == Some("first_hire") {
+            let Some(hire) = people.iter().find(|p| p["create"] == true) else {
+                return Ok(Preview::Unavailable("no_new_leader_in_plan"));
+            };
+            hire
+        } else {
+            &people[0]
+        };
+        target["leader"] = leader["id"].clone();
+        target["appoint"] = json!({"name":leader["name"],"id":leader["id"]})
     }
-    for person in &mut people {
+    for (index, person) in people.iter_mut().enumerate() {
         let role = if target["leader"] == person["id"] {
             "leader"
         } else {
@@ -556,7 +574,11 @@ pub(super) fn preview(call: &Call<'_>, env: &Value, prior: &Value) -> Result<Pre
             Err(choice) => return Ok(choice),
         };
         person["role"] = json!(if target.is_null() { "person" } else { role });
-        person["position"] = json!(input.position.as_deref().unwrap_or(role));
+        person["position"] = json!(input
+            .positions
+            .get(index)
+            .or(input.position.as_ref())
+            .map_or(role, String::as_str));
         if person["create"] == true {
             let mut chat = if target.is_null() {
                 let mut c = runtime.clone();
@@ -716,7 +738,7 @@ pub(super) fn apply(tx: &Transaction<'_>, r: &Value, req: &Value) -> Result<Cont
         item["agent"] = json!(person);
         item["harness"] = runtime["harness"].clone();
         add.push(item);
-        people.push(json!({"id":person,"name":p["name"],"created":p["create"],"role":p["role"],"profile":runtime["binding"]}));
+        people.push(json!({"id":person,"name":p["name"],"created":p["create"],"role":p["role"],"position":p["position"],"profile":runtime["binding"]}));
     }
     if req["phase"] == "issue" {
         return conflict("unexpected_issuance");

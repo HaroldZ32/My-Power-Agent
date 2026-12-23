@@ -865,6 +865,66 @@ mod tests {
     }
 
     #[test]
+    fn mixed_staffing_preserves_the_new_leader_and_rejects_implicit_substitution() {
+        let mut store = store();
+        store
+            .execute_control(ControlCommand::CreateProject {
+                name: "portal".into(),
+                location: "/unused".into(),
+                hub_git_path: "/unused".into(),
+            })
+            .unwrap();
+        for id in ["8301", "8302", "8303"] {
+            store
+                .execute_control(ControlCommand::SpawnAgent {
+                    id: id.into(),
+                    name: id.into(),
+                    token_hash: sha256_hex(id),
+                    credentials_path: "/unused".into(),
+                })
+                .unwrap();
+        }
+        {
+            let tx = store.db.transaction().unwrap();
+            let p = Store::query_project(&tx, "portal").unwrap().unwrap();
+            let r = json!({"action":"enable","version":Board::load(&tx,&p).unwrap().version,"request_id":"setup"});
+            Store::work_tx(&tx, "portal", "0", &r, None).unwrap();
+            tx.commit().unwrap();
+        }
+        let db = &store.db;
+        models::write_model(
+            db,
+            &json!({"action":"create","request_id":"sample","profile_id":"sample","name":"sample",
+            "version":models::version(db).unwrap(),"harness":"pi","model":"fixture/chat"}),
+        )
+        .unwrap();
+        let key = "mixed";
+        begin(db, &message(db, key)).unwrap();
+        launch(db, key).unwrap();
+        let mut tool = json!({"action":"personal.tool","request_id":key,"actor":secretary_id(db).unwrap(),
+            "platform":{"installed":["pi"],"sources":[]},"tool":"chat_staffing",
+            "args":{"mode":"mixed","harness":"pi","count":3,"people":["8301"],"leader":"first_hire","project":"portal","positions":["test"]}});
+        assert!(requests::tool(db, &tool).is_err());
+        tool["args"]["positions"] = json!(["test", "lead", "developer"]);
+        let r = requests::tool(db, &tool).unwrap();
+        let plan =
+            requests::inspect(db, &json!({"action":"personal.request","id":r["request"]})).unwrap();
+        let e = &plan["effect"];
+        assert_eq!(e["create"], 2);
+        assert_eq!(e["transfer"], 1);
+        assert_eq!(e["people"][0]["id"], "8301");
+        assert_eq!(e["people"][0]["role"], "member");
+        assert_eq!(e["people"][1]["role"], "leader");
+        assert_eq!(e["target"]["leader"], e["people"][1]["id"]);
+        assert_eq!(e["people"][2]["position"], "developer");
+        assert!(e["people"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|v| v["id"] != "8302" && v["id"] != "8303"));
+    }
+
+    #[test]
     fn approved_batch_survives_a_lost_response_and_never_reissues_an_identity() {
         let mut store = store();
         let db = &store.db;
