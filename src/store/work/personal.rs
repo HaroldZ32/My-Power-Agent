@@ -388,6 +388,7 @@ fn finish(db: &Connection, req: &Value) -> Result<Value> {
     if !matches!(turn["status"].as_str(), Some("queued" | "generating")) {
         return Ok(turn);
     }
+    requests::native::close(db, key)?;
     let mut reason = req["reason"].clone();
     if req["action"] == "personal.interrupt" && turn["status"] == "generating" {
         // The reservation stays held until host teardown has completed.
@@ -432,6 +433,9 @@ fn finish(db: &Connection, req: &Value) -> Result<Value> {
 
 pub(super) fn handle(tx: &Transaction<'_>, req: &Value) -> Result<Value> {
     match field(req, "action")? {
+        "personal.native.open" | "personal.native.expire" | "personal.native.sent" => {
+            requests::native::handle(tx, req)
+        }
         "personal.tool" => requests::tool(tx, req),
         "personal.pause" => requests::plans::pause(tx, req),
         "personal.request" => requests::inspect(tx, req),
@@ -928,6 +932,100 @@ mod tests {
             receipt(&store.db, "first-batch").unwrap()["business"],
             result
         )
+    }
+
+    fn live_prompt(db: &Connection, key: &str, id: &str, kind: &str) -> Value {
+        let mut req = json!({"action":"personal.native.open","request_id":key,"id":id,"actor":secretary_id(db).unwrap(),
+            "harness":"pi","host_session":"host-A","details":{"ttl_ms":60000,"call":"tool-ref","origin":id,
+            "prompt":{"kind":kind,"question":"Preferred destination?","choices":["A","B"],"allow_text":true}}});
+        req["actor"] = json!("0");
+        assert!(requests::native::handle(db, &req).is_err());
+        req["actor"] = json!(secretary_id(db).unwrap());
+        let result = requests::native::handle(db, &req).unwrap();
+        assert!(requests::native::handle(db, &req).is_err());
+        result
+    }
+
+    #[test]
+    fn native_dead_session_expires_while_business_question_recovers() {
+        let s = store();
+        let db = &s.db;
+        let key = "parallel-native";
+        begin(db, &message(db, key)).unwrap();
+        launch(db, key).unwrap();
+        let id = mint_random_hex(16).unwrap();
+        live_prompt(db, key, &id, "question");
+        let visible = list(db, &json!({})).unwrap();
+        assert_eq!(visible["pending"][0]["id"], id);
+        assert_eq!(visible["pending"][0]["state"], "pending");
+        requests::decide(db, &json!({"id":id,"revision":1,"decision":"defer"})).unwrap();
+        let business = requests::tool(
+            db,
+            &json!({"request_id":key,"actor":secretary_id(db).unwrap(),
+            "tool":"chat_question","args":{"question":"Where next?","choices":["Left","Right"]}}),
+        )
+        .unwrap();
+        assert_eq!(business["revision"], 1);
+        recover(db).unwrap();
+        let restored = list(db, &json!({})).unwrap();
+        assert_eq!(restored["pending"][0]["id"], business["request"]);
+        assert_eq!(restored["pending"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            requests::inspect(db, &json!({"action":"personal.request","id":id})).unwrap()["state"],
+            "expired"
+        );
+        assert!(requests::decide(
+            db,
+            &json!({"id":id,"revision":1,"decision":"answer","choices":[2]})
+        )
+        .is_err());
+        assert_eq!(
+            requests::decide(
+                db,
+                &json!({"id":business["request"],"revision":1,"decision":"answer","choices":[1]})
+            )
+            .unwrap()["state"],
+            "answered"
+        );
+    }
+
+    #[test]
+    fn native_decision_is_once_only_never_queues_a_second_turn() {
+        let s = store();
+        let db = &s.db;
+        let key = "native-decision";
+        begin(db, &message(db, key)).unwrap();
+        launch(db, key).unwrap();
+        let id = mint_random_hex(16).unwrap();
+        live_prompt(db, key, &id, "permission");
+        for decision in ["session", "approve", "answer"] {
+            assert!(
+                requests::decide(db, &json!({"id":id,"revision":1,"decision":decision})).is_err()
+            );
+        }
+        let req = json!({"id":id,"revision":1,"decision":"once"});
+        let accepted = requests::decide(db, &req).unwrap();
+        assert_eq!(accepted["native_dispatch"]["reply"], req);
+        assert!(accepted.get("resume").is_none());
+        assert!(requests::decide(db, &req).is_err());
+        let mut sent =
+            json!({"action":"personal.native.sent","sent":true,"id":id,"host_session":"host-B"});
+        assert!(requests::native::handle(db, &sent).is_err());
+        sent["host_session"] = json!("host-A");
+        requests::native::handle(db, &sent).unwrap();
+        let replay = requests::decide(db, &req).unwrap();
+        assert_eq!(replay["replay"], true);
+        assert!(replay.get("native_dispatch").is_none());
+        assert_eq!(receipt(db, key).unwrap()["status"], "generating");
+        let next = mint_random_hex(16).unwrap();
+        live_prompt(db, key, &next, "question");
+        let answer = json!({"id":next,"revision":2,"decision":"answer","text":"Yes"});
+        requests::revoke(db, &json!({"session":receipt(db,key).unwrap()["session"]})).unwrap();
+        assert!(requests::decide(db, &answer).is_err());
+        assert!(list(db, &json!({})).unwrap()["pending"]
+            .as_array()
+            .unwrap()
+            .is_empty());
     }
 
     #[test]

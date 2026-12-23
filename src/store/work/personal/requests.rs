@@ -3,6 +3,7 @@
 use super::*;
 
 mod lookup;
+pub(super) mod native;
 pub(in crate::store::work) mod plans;
 
 const WAIT_MS: i64 = 24 * 60 * 60 * 1000;
@@ -68,7 +69,7 @@ pub(super) fn check_session(db: &Connection, turn: &Value) -> Result<()> {
 
 fn revoke_identity(db: &Connection, identity: &str) -> Result<()> {
     db.execute("DELETE FROM chat_sessions WHERE identity=?", [identity])?;
-    db.execute("UPDATE chat_requests SET state='revoked' WHERE identity=? AND state IN ('pending','deferred','executing','allowed_session')",[identity])?;
+    db.execute("UPDATE chat_requests SET state='revoked' WHERE identity=? AND state IN ('pending','deferred','executing','allowed_session','native_live','native_held','native_dispatch')",[identity])?;
     db.execute("UPDATE personal_turns SET status='interrupted',updated_ms=?,body=json_set(body,'$.reason','chat_session_revoked') WHERE identity=? AND status IN ('waiting','queued')",params![now_ms(),identity])?;
     Ok(())
 }
@@ -103,7 +104,7 @@ pub(super) fn expire(db: &Connection) -> Result<()> {
     let now = now_ms();
     db.execute("UPDATE personal_turns SET status='interrupted',updated_ms=?1,body=json_set(body,'$.reason','request_expired')
         WHERE status='waiting' AND request_id IN (SELECT turn FROM chat_requests WHERE state IN ('pending','deferred','executing') AND expires_ms<=?1)",[now])?;
-    db.execute("UPDATE chat_requests SET state='expired' WHERE state IN ('pending','deferred','executing','allowed_session') AND expires_ms<=?",[now])?;
+    db.execute("UPDATE chat_requests SET state='expired' WHERE state IN ('pending','deferred','executing','allowed_session','native_live','native_held','native_dispatch') AND expires_ms<=?",[now])?;
     Ok(())
 }
 
@@ -130,6 +131,13 @@ fn read(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
             body[k] = stored_json(v)?;
         }
     }
+    if body["native"] == true {
+        match body["state"].as_str() {
+            Some("native_live") => body["state"] = json!("pending"),
+            Some("native_held") => body["state"] = json!("deferred"),
+            _ => {}
+        }
+    }
     Ok(body)
 }
 
@@ -150,7 +158,10 @@ pub(super) fn page(db: &Connection, view: &mut Value) -> Result<()> {
         .optional()?;
     view["session"] = json!(session);
     let mut stmt = db.prepare(&format!(
-        "{REQUEST} WHERE identity=? AND state IN ('pending','deferred','executing') AND EXISTS(SELECT 1 FROM personal_turns t WHERE t.request_id=chat_requests.turn AND t.status='waiting') ORDER BY seq LIMIT 50"
+        "{REQUEST} WHERE identity=? AND state IN ('pending','deferred','executing','native_live','native_held')
+          AND EXISTS(SELECT 1 FROM personal_turns t WHERE t.request_id=chat_requests.turn
+          AND t.status=CASE WHEN chat_requests.state IN ('native_live','native_held') THEN 'generating' ELSE 'waiting' END)
+          ORDER BY seq LIMIT 50"
     ))?;
     let pending = stmt
         .query_map([&identity], read)?
@@ -162,7 +173,8 @@ pub(super) fn page(db: &Connection, view: &mut Value) -> Result<()> {
         "SELECT t.body->'to',COUNT(*),max(q.seq) FROM chat_requests q
         JOIN personal_turns t ON t.request_id=q.turn
         JOIN person_profiles p ON p.identity=q.identity
-        WHERE q.identity<>? AND q.state IN ('pending','deferred','executing') AND t.status='waiting'
+        WHERE q.identity<>? AND ((q.state IN ('pending','deferred','executing') AND t.status='waiting')
+        OR (q.state IN ('native_live','native_held') AND t.status='generating'))
         GROUP BY q.identity ORDER BY max(q.seq) DESC LIMIT 32",
     )?;
     let mut summaries = Vec::new();
@@ -244,7 +256,7 @@ impl Call<'_> {
         details["model"] = self.turn["model"].clone();
         details["tool"] = json!(self.tool);
         let version = self.db.query_row(
-            "SELECT count(*)+1 FROM chat_requests WHERE turn=?",
+            "SELECT count(*)+1 FROM chat_requests WHERE turn=? AND coalesce(body->>'native',0)=0",
             [self.key()],
             |r| r.get::<_, i64>(0),
         )?;
@@ -427,6 +439,9 @@ pub(super) fn decide(db: &Connection, req: &Value) -> Result<Value> {
     if request["revision"] != req["revision"] {
         return conflict("stale_chat_request");
     }
+    if request["native"] == true {
+        return native::decide(db, &request, req);
+    }
     if request["state"] == "executing" && request["kind"] == "plan" && action == "defer" {
         return Ok(json!({"state":"deferred","id":id,"turn":request["turn"]}));
     }
@@ -581,6 +596,10 @@ pub(super) fn recover(db: &Connection) -> Result<()> {
     // the host. Recover the business question, never the old invocation.
     db.execute("UPDATE personal_turns SET status='waiting' WHERE status='generating' AND
         EXISTS(SELECT 1 FROM chat_requests r WHERE r.id=personal_turns.body->>'waiting' AND r.turn=personal_turns.request_id AND r.state IN ('pending','deferred'))",[])?;
+    db.execute(
+        "UPDATE chat_requests SET state='expired',receipt=NULL WHERE state IN ('native_live','native_held','native_dispatch')",
+        [],
+    )?;
     db.execute(
         "UPDATE chat_requests SET state='expired' WHERE state='allowed_session'",
         [],

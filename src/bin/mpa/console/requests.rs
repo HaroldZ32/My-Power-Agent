@@ -319,7 +319,11 @@ impl Panel {
             height,
         );
         let r = &self.request;
-        let caption = if self.plan() {
+        let caption = if r["native"] == true && self.permission() {
+            tr("Host permission", "宿主许可")
+        } else if r["native"] == true {
+            tr("Host question", "宿主提问")
+        } else if self.plan() {
             tr("Review plan", "方案核对")
         } else if self.permission() {
             tr("Read permission", "读取许可")
@@ -368,6 +372,25 @@ impl Panel {
                 "{}\n{}",
                 view::visible(text(&r["question"])),
                 subject.impact()
+            )
+        } else if r["native"] == true {
+            format!(
+                "{} · {}\n{}\n{} {}",
+                text(&r["model"]["harness"]),
+                tr("This live session only", "仅当前在线会话"),
+                view::visible(text(&r["question"])),
+                if self.permission() {
+                    tr(
+                        "One call only. No standing permission.",
+                        "只限本次调用，不授予长期权限。",
+                    )
+                } else {
+                    tr("An answer grants no authority.", "回答不代表授权。")
+                },
+                tr(
+                    "Expires on timeout or disconnect. No new model turn.",
+                    "超时或宿主退出后失效，不另开模型会话。"
+                )
             )
         } else if self.plan() {
             plans::review(r)

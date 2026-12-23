@@ -57,6 +57,23 @@ impl ControlPlaneHandle {
                 } else {
                     self.secretary_store(req).await?
                 };
+                if let Some(dispatch) = reply
+                    .as_object_mut()
+                    .and_then(|v| v.remove("native_dispatch"))
+                {
+                    let sent = self.services.dispatch_native(&dispatch);
+                    self.secretary_store(
+                        json!({"action":"personal.native.sent","id":dispatch["id"],
+                        "host_session":dispatch["session"],"sent":sent}),
+                    )
+                    .await?;
+                    self.event_bus()
+                        .personal_event(json!({"request_id":reply["turn"]}));
+                    if !sent {
+                        return Err(invalid("native_session_closed"));
+                    }
+                    return Ok(reply);
+                }
                 if reply["state"] == "executing" {
                     let id = reply["id"].clone();
                     let cp = self.clone();

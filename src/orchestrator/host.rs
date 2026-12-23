@@ -1,3 +1,4 @@
+pub mod native;
 use crate::control_plane::{ControlPlaneHandle, ProjectEvent};
 use crate::memory::config::{ensure_private_dir, validate_ai_agent_id};
 use crate::orchestrator::agy::AgyHost;
@@ -292,6 +293,11 @@ pub struct SessionSpec {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum HostEvent {
+    Interaction {
+        session_id: String,
+        request_id: String,
+        pending: bool,
+    },
     Heartbeat {
         session_id: String,
         timestamp_ms: i64,
@@ -402,6 +408,9 @@ pub trait HarnessHost: Send + Sync {
     fn send_prompt<'a>(&'a self, session_id: &'a str, prompt: &'a str) -> HostFuture<'a, ()>;
     fn cancel_session<'a>(&'a self, session_id: &'a str) -> HostFuture<'a, ()>;
     fn stop_host<'a>(&'a self) -> HostFuture<'a, ()>;
+    fn bind_native(&self, _session: &str) -> Option<native::Binding> {
+        None
+    }
     fn subscribe_events(&self) -> broadcast::Receiver<HostEvent>;
     fn is_alive(&self) -> bool;
     fn pid(&self) -> Option<u32>;
@@ -4840,7 +4849,9 @@ pub(crate) fn spawn_captain_event_listener_parts(
                             }
                             break;
                         }
-                        HostEvent::Heartbeat { .. } | HostEvent::ToolUpdate { .. } => {}
+                        HostEvent::Interaction { .. }
+                        | HostEvent::Heartbeat { .. }
+                        | HostEvent::ToolUpdate { .. } => {}
                     }
                 }
                 Err(broadcast::error::RecvError::Lagged(_)) => continue,
