@@ -327,6 +327,11 @@ fn key_hint<'a>(key: &'a str, label: &'a str) -> [Span<'a>; 2] {
 impl App {
     pub(super) fn draw(&mut self, f: &mut Frame) {
         self.draw_page(f);
+        if let Some(panel) = &mut self.personal.panel {
+            panel.draw(f);
+            self.appearance.paint(f);
+            return;
+        }
         let area = f.area();
         if area.width >= if self.modern() { 32 } else { 44 }
             && area.height >= if self.modern() { 12 } else { 14 }

@@ -42,6 +42,7 @@ run_fixture() {
 if [[ "$suite" == dialogue || "$suite" == all ]]; then
   run_fixture home_chat
   run_fixture personal_chat
+  run_fixture personal_tools
 fi
 
 if [[ "$suite" == journeys || "$suite" == all ]]; then
@@ -63,6 +64,7 @@ fi
 
 if [[ "$suite" == hosts || "$suite" == all ]]; then
   for host in codex dsh pi agy; do
+    run_fixture personal_hosts "$host"
     run_fixture harness_profiles "$host" --effort
     for mode in --legacy --meeting --roles; do
       run_fixture harness_profiles "$host" --effort "$mode"

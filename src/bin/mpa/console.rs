@@ -15,6 +15,7 @@ mod people;
 mod personal;
 mod promotion;
 mod proposals;
+mod requests;
 mod scope;
 mod staffing;
 mod understanding;
@@ -126,6 +127,10 @@ impl Op {
                 tr("Organization chat default", "组织对话默认模型")
             }
             Self::Personal(personal::Operation::Contacts) => tr("Switch contact", "切换联系人"),
+            Self::Personal(personal::Operation::Revoke) => {
+                tr("Revoke session access", "撤销本会话许可")
+            }
+            Self::Personal(personal::Operation::Pending) => tr("Pending decisions", "待处理请求"),
             Self::Personal(personal::Operation::Bind) => tr("Change chat model", "更换对话模型"),
             Self::Personal(_) => tr("One-to-one chat", "一对一对话"),
             Self::Work => tr("Work", "工作看板"),
@@ -542,6 +547,11 @@ impl App {
             return None;
         }
         self.notice.clear();
+        if let Some(panel) = &mut self.personal.panel {
+            let decision = panel.key(key)?;
+            self.personal.panel = None;
+            return Some(decision);
+        }
         if self.appearance.showing() {
             self.appearance.key(key.code);
             if !self.appearance.showing() && self.tab == self::Tab::Settings {
@@ -1054,6 +1064,7 @@ async fn read_input(app: &mut App) -> io::Result<Input> {
     }
     let overview = matches!(app.tab, Tab::Work | Tab::People);
     if app.dialog.is_some()
+        || app.personal.panel.is_some()
         || app.appearance.showing()
         || app.grant.is_some()
         || app.staffing.as_ref().is_some_and(|s| !s.waiting())

@@ -7,6 +7,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Operation {
+    Pending,
+    Inspect,
+    Decide,
+    Revoke,
     Contacts,
     Open,
     Profiles,
@@ -32,10 +36,14 @@ pub(super) struct Thread {
     pub live: String,
     pub scroll: u16,
     pub next: Option<i64>,
+    pub pending: Vec<Value>,
+    pub panel: Option<requests::Panel>,
+    session: Value,
+    shown: BTreeSet<String>,
     drafts: BTreeMap<String, Draft>,
     guided: BTreeSet<String>,
     binding: Option<Value>,
-    hidden: BTreeMap<String, i64>,
+    hidden: BTreeMap<String, (i64, BTreeSet<String>)>,
     retry: BTreeMap<String, Value>,
 }
 
@@ -92,14 +100,13 @@ impl Thread {
     }
 
     pub fn visible(&self) -> impl Iterator<Item = &Value> {
-        let floor = self
-            .hidden
-            .get(self.identity())
-            .copied()
-            .unwrap_or_default();
-        self.turns
-            .iter()
-            .filter(move |v| v["seq"].as_i64().unwrap_or_default() > floor)
+        let hidden = self.hidden.get(self.identity());
+        self.turns.iter().filter(move |v| {
+            hidden.is_none_or(|(floor, pending)| {
+                v["seq"].as_i64().unwrap_or_default() > *floor
+                    || pending.contains(text(&v["request_id"]))
+            })
+        })
     }
 
     pub fn delta(&mut self, event: &Value) {
@@ -132,6 +139,8 @@ impl Thread {
         self.peer = page["peer"].clone();
         self.model = page["model"].clone();
         self.unavailable = text(&page["unavailable"]).into();
+        self.pending = items(&page["pending"]).to_vec();
+        self.session = page["session"].clone();
     }
 
     fn visibility(&mut self, restore: bool) {
@@ -139,14 +148,26 @@ impl Thread {
         if restore {
             self.hidden.remove(&id);
         } else {
+            // A deferred decision resumes the original row. Its next response
+            // remains visible even if the user clears newer finished turns.
             let last = self
                 .turns
-                .iter()
-                .rev()
-                .find(|v| !matches!(v["status"].as_str(), Some("queued" | "generating")))
+                .last()
                 .and_then(|v| v["seq"].as_i64())
                 .unwrap_or_default();
-            self.hidden.insert(id, last);
+            let pending = self
+                .turns
+                .iter()
+                .filter(|v| {
+                    matches!(
+                        v["status"].as_str(),
+                        Some("queued" | "generating" | "waiting")
+                    )
+                })
+                .map(|v| text(&v["request_id"]).to_owned())
+                .chain(self.pending.iter().map(|r| text(&r["turn"]).to_owned()))
+                .collect();
+            self.hidden.insert(id, (last, pending));
         }
         self.scroll = 0;
     }
@@ -180,6 +201,23 @@ impl App {
             self.mark_personal_seen(client).await?;
         }
         self.composer.disconnected = false;
+        if self.personal_home()
+            && self.editing()
+            && self.composer.draft.editor.text.is_empty()
+            && self.dialog.is_none()
+            && self.composer.menu.is_none()
+            && self.personal.panel.is_none()
+            && !older
+        {
+            if let Some(r) =
+                self.personal.pending.iter().find(|r| {
+                    r["state"] == "pending" && !self.personal.shown.contains(text(&r["id"]))
+                })
+            {
+                self.personal.shown.insert(text(&r["id"]).to_owned());
+                self.personal.panel = Some(requests::Panel::new(r.clone()))
+            }
+        }
         Ok(())
     }
 
@@ -330,6 +368,72 @@ impl App {
         };
         match op {
             Operation::Workspace | Operation::Clear | Operation::Restore => unreachable!(),
+            Operation::Pending => {
+                self.load_personal(&client, false).await?;
+                if self.personal.panel.is_some() {
+                    return Ok(());
+                }
+                match self.personal.pending.as_slice() {
+                    [] => self.notice = tr("No pending requests", "暂无待处理请求").into(),
+                    [one] => self.personal.panel = Some(requests::Panel::new(one.clone())),
+                    many => {
+                        let options = many
+                            .iter()
+                            .map(|r| {
+                                (
+                                    requests::title(r),
+                                    Choice::Personal(Operation::Inspect, r["id"].clone()),
+                                )
+                            })
+                            .collect();
+                        self.composer.menu = Some(Search {
+                            contacts: true,
+                            mention: false,
+                            selected: 0,
+                            query: String::new(),
+                            options,
+                        })
+                    }
+                }
+                return Ok(());
+            }
+            Operation::Inspect => {
+                let id: Value = serde_json::from_str(value).map_err(|e| e.to_string())?;
+                let r = client
+                    .secretary(json!({"action":"personal.request","id":id}))
+                    .await?;
+                if r["requester"]["identity"] != self.personal.identity()
+                    || !matches!(r["state"].as_str(), Some("pending" | "deferred"))
+                {
+                    return Err("inactive_chat_request".into());
+                }
+                self.personal.panel = Some(requests::Panel::new(r));
+                return Ok(());
+            }
+            Operation::Decide => {
+                let req: Value = serde_json::from_str(value).map_err(|e| e.to_string())?;
+                let reply = client.secretary(req).await?;
+                self.notice = match text(&reply["state"]) {
+                    "deferred" => tr("Deferred · Ctrl+O to return", "已暂缓 · Ctrl+O 找回"),
+                    "denied" => tr("Denied · nothing shared", "已拒绝 · 未分享资料"),
+                    "cancelled" => tr("Cancelled", "已取消"),
+                    "expired" => tr("Expired", "已过期"),
+                    _ => tr("Recorded · resuming", "已登记 · 正在续办"),
+                }
+                .into();
+            }
+            Operation::Revoke => {
+                if !self.personal.session.is_string() {
+                    self.notice = tr("No active session access", "没有有效会话许可").into();
+                    return Ok(());
+                }
+                client.secretary(json!({"action":"personal.revoke","to":self.personal.peer["address"],"session":self.personal.session})).await?;
+                self.notice = tr(
+                    "Access revoked · old decisions disabled",
+                    "已撤权 · 旧决定失效",
+                )
+                .into();
+            }
             Operation::Contacts => return self.personal_contacts(&client).await,
             Operation::Open => {
                 let to: Value = serde_json::from_str(value).map_err(|e| e.to_string())?;

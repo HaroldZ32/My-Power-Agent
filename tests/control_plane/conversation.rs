@@ -844,6 +844,8 @@ async fn private_turns_require_a_local_client_and_internal_transitions_are_not_p
     assert!(local.conversation(list.clone()).await.is_err());
     for action in [
         "personal.finish",
+        "personal.acquire",
+        "personal.tool",
         "personal.launch",
         "personal.live",
         "personal.ready",

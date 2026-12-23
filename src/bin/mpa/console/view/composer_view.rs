@@ -128,6 +128,7 @@ impl App {
             f.render_widget(Paragraph::new(rendered), inside);
         }
         if self.dialog.is_none()
+            && self.personal.panel.is_none()
             && !self.appearance.showing()
             && self.composer.menu.is_none()
             && self.composer.live.is_empty()
@@ -137,6 +138,8 @@ impl App {
         let narrow = body.width < 60;
         let status = if !self.notice.is_empty() {
             self.notice.as_str()
+        } else if self.personal_home() && !self.personal.pending.is_empty() {
+            tr("Ctrl+O · Pending request", "Ctrl+O · 待处理请求")
         } else if self.composer.disconnected {
             tr("Offline · Ctrl+R reconnect", "已断线 · Ctrl+R 重连")
         } else {
@@ -262,7 +265,27 @@ impl App {
             for turn in self.personal.visible() {
                 lines.push(Line::from(tr("You", "你")).fg(ACCENT).bold());
                 lines.extend(Text::from(visible(text(&turn["text"]))).lines);
+                for call in items(&turn["calls"]) {
+                    let source = &call["source"];
+                    let issuer = if call["state"] == "verified" {
+                        tr("Verified", "已核实")
+                    } else {
+                        tr("Tool", "工具")
+                    };
+                    lines.push(
+                        Line::from(format!(
+                            "{} · {} · {} {} · {}",
+                            issuer,
+                            text(&call["tool"]),
+                            visible(text(&source["project"])),
+                            requests::topic(text(&source["view"])),
+                            call["observed_ms"]
+                        ))
+                        .fg(MUTED),
+                    );
+                }
                 let label = match text(&turn["status"]) {
+                    "waiting" => tr("Waiting · Ctrl+O", "待决定 · Ctrl+O"),
                     "queued" => tr(
                         "Received · queued · Esc to interrupt",
                         "已收到 · 排队中 · Esc 中断",

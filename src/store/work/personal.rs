@@ -3,10 +3,12 @@
 use super::*;
 use rusqlite::Transaction;
 pub(super) mod profile;
+mod requests;
 
 pub(in crate::store) fn initialize(db: &mut Connection) -> rusqlite::Result<()> {
     if database::has_table(db, "personal_turns")? {
-        return profile::initialize(db);
+        profile::initialize(db)?;
+        return requests::initialize(db);
     }
     let tx = db.transaction()?;
     tx.execute_batch(
@@ -26,10 +28,12 @@ pub(in crate::store) fn initialize(db: &mut Connection) -> rusqlite::Result<()> 
         [database::PERSONAL_WRITER],
     )?;
     tx.commit()?;
-    profile::initialize(db)
+    profile::initialize(db)?;
+    requests::initialize(db)
 }
 
 pub(super) fn recover(db: &Connection) -> Result<()> {
+    requests::recover(db)?;
     // An interrupted provider call may already have been billed. Recovery
     // publishes a receipt and never re-submits the prompt.
     db.execute(
@@ -122,6 +126,7 @@ fn receipt(db: &Connection, key: &str) -> Result<Value> {
 
 fn list(db: &Connection, req: &Value) -> Result<Value> {
     models::check_fields(req, &["action", "to", "before"])?;
+    requests::expire(db)?;
     let contact = peer(db, req)?;
     let before = match req.get("before") {
         Some(v) => integer(Some(v), 1, i64::MAX, "invalid_cursor")?,
@@ -145,6 +150,7 @@ fn list(db: &Connection, req: &Value) -> Result<Value> {
         Ok((m, _)) => view["model"] = m,
         Err(e) => view["unavailable"] = json!(e.code()),
     }
+    requests::page(db, &mut view)?;
     Ok(view)
 }
 
@@ -243,7 +249,8 @@ fn begin(db: &Connection, req: &Value) -> Result<Value> {
         return conflict("personal_queue_full");
     }
     let manager = director::appointment(db)?["agent"] == contact.address.id;
-    let body = json!({"manager":manager,"to":contact.address, "name":contact.name,"model":selected,"text":text,"prompt":prompt});
+    let session = requests::session(db, &contact.address.identity, &selected)?;
+    let body = json!({"session":session,"manager":manager,"to":contact.address, "name":contact.name,"model":selected,"text":text,"prompt":prompt});
     let time = now_ms();
     if db.execute(
         "INSERT INTO personal_turns(identity,request_id,digest,status,body,created_ms,updated_ms)
@@ -265,6 +272,11 @@ fn begin(db: &Connection, req: &Value) -> Result<Value> {
 
 fn current(db: &Connection, turn: &Value) -> Result<()> {
     let contact = peer(db, turn)?;
+    requests::check_session(db, turn)?;
+    requests::check_continuation(db, turn)?;
+    if (director::appointment(db)?["agent"] == contact.address.id) != (turn["manager"] == true) {
+        return conflict("contact_changed");
+    }
     if profile::selected(db, &contact.address)?.0 != turn["model"] {
         return conflict("personal_model_changed");
     }
@@ -278,7 +290,7 @@ fn ready(db: &Connection, key: &str) -> Result<bool> {
     }
     db.query_row(
         "SELECT NOT EXISTS(SELECT 1 FROM personal_turns
-        WHERE identity=?1 AND seq<?2 AND status IN ('queued','generating'))
+        WHERE identity=?1 AND ((seq<?2 AND status='queued') OR status='generating'))
         AND NOT EXISTS(SELECT 1 FROM work_runs WHERE owner=?3 AND ended_ms IS NULL)
         AND NOT EXISTS(SELECT 1 FROM direct_turns WHERE status='running' AND body->>'owner'=?3)
         AND NOT EXISTS(SELECT 1 FROM project_members m JOIN work_boards b ON b.project=m.project_name
@@ -311,8 +323,15 @@ fn launch(db: &Connection, key: &str) -> Result<Value> {
     let mut bytes = 0;
     while let Some(r) = rows.next()? {
         let body = stored_json(r.get(0)?)?;
-        if body["model"]["fingerprint"] != turn["model"]["fingerprint"] {
+        if body["model"]["fingerprint"] != turn["model"]["fingerprint"]
+            || body["session"] != turn["session"]
+        {
             break;
+        }
+        // An answer derived from a tool may contain facts that are no longer
+        // authorized. Re-query the reference, never replay a private projection.
+        if body["restricted"] == true {
+            continue;
         }
         let pair = json!({"user":body["prompt"],"reply":body["answer"]});
         bytes += pair.to_string().len();
@@ -323,6 +342,8 @@ fn launch(db: &Connection, key: &str) -> Result<Value> {
     }
     history.reverse();
     turn["history"] = json!(history);
+    turn["earlier_answers"] = json!(requests::earlier_answers(db, &turn)?);
+    turn["has_project_reference"] = json!(requests::references(db, &turn)?);
     Ok(turn)
 }
 
@@ -337,6 +358,18 @@ fn finish(db: &Connection, req: &Value) -> Result<Value> {
         // The reservation stays held until host teardown has completed.
         db.execute("UPDATE personal_turns SET body=json_set(body,'$.cancelling',json('true')) WHERE request_id=?",[key])?;
         return receipt(db, key);
+    }
+    if let Some(id) = turn["waiting"].as_str() {
+        let pending:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM chat_requests WHERE id=? AND state IN ('pending','deferred'))",[id],|r|r.get(0))?;
+        if pending && turn["cancelling"] != true && current(db, &turn).is_ok() {
+            db.execute(
+                "UPDATE personal_turns SET status='waiting',updated_ms=? WHERE request_id=?",
+                params![now_ms(), key],
+            )?;
+            return receipt(db, key);
+        }
+        db.execute("UPDATE chat_requests SET state='cancelled' WHERE id=? AND state IN ('pending','deferred')",[id])?;
+        reason = json!("inactive_chat_request");
     }
     if req["action"] == "personal.interrupt" || turn["cancelling"] == true {
         reason = json!("service_interrupted");
@@ -364,6 +397,10 @@ fn finish(db: &Connection, req: &Value) -> Result<Value> {
 
 pub(super) fn handle(tx: &Transaction<'_>, req: &Value) -> Result<Value> {
     match field(req, "action")? {
+        "personal.tool" => requests::tool(tx, req),
+        "personal.request" => requests::inspect(tx, req),
+        "personal.decide" => requests::decide(tx, req),
+        "personal.revoke" => requests::revoke(tx, req),
         "personal.contacts" => contacts(tx, req),
         "personal.profiles" => profile::options(tx, req),
         "personal.bind" => profile::bind(tx, req),
@@ -496,6 +533,197 @@ mod tests {
         .unwrap();
         assert_eq!(fresh["model"]["origin"], "default");
         assert_eq!(fresh["items"], json!([]));
+    }
+
+    fn tool_request(db: &Connection, key: &str, op: &str, args: &Value) -> Value {
+        begin(db, &message(db, key)).unwrap();
+        launch(db, key).unwrap();
+        let req = json!({"action":"personal.tool","request_id":key,"actor":secretary_id(db).unwrap(),"tool":op,"args":args});
+        let mut forged = req.clone();
+        forged["actor"] = json!("0");
+        assert!(requests::tool(db, &forged).is_err());
+        let pending = requests::tool(db, &req).unwrap();
+        if pending["state"] == "waiting" {
+            assert!(requests::tool(db, &req).is_err());
+            let stopped = finish(
+                db,
+                &json!({"request_id":key,"reason":"service_interrupted"}),
+            )
+            .unwrap();
+            assert_eq!(stopped["status"], "waiting");
+        }
+        pending
+    }
+
+    #[test]
+    fn review_successive_clarifications_stay_in_this_turn_only() {
+        let store = store();
+        let db = &store.db;
+        let key = "schedule";
+        let first = tool_request(
+            db,
+            key,
+            "chat_question",
+            &json!({"question":"Timezone?","choices":["UTC","Local"]}),
+        );
+        requests::decide(
+            db,
+            &json!({"id":first["request"],"revision":1,"decision":"answer","choices":[1]}),
+        )
+        .unwrap();
+        launch(db, key).unwrap();
+        let second = requests::tool(
+            db,
+            &json!({"request_id":key,"actor":secretary_id(db).unwrap(),
+            "tool":"chat_question","args":{"question":"When?","choices":[]}}),
+        )
+        .unwrap();
+        finish(
+            db,
+            &json!({"request_id":key,"reason":"service_interrupted"}),
+        )
+        .unwrap();
+        requests::decide(
+            db,
+            &json!({"id":second["request"],"revision":2,"decision":"answer","text":"07:45"}),
+        )
+        .unwrap();
+        let turn = launch(db, key).unwrap();
+        assert_eq!(
+            turn["earlier_answers"],
+            json!([{"question":"Timezone?","choices":["UTC"],"text":null}])
+        );
+        assert_eq!(turn["continuation"]["text"], "07:45");
+        finish(db, &json!({"request_id":key,"answer":"scheduled"})).unwrap();
+        begin(db, &message(db, "later")).unwrap();
+        let next = launch(db, "later").unwrap();
+        assert_eq!(next["earlier_answers"], json!([]));
+        assert!(!next.to_string().contains("07:45"));
+    }
+
+    #[test]
+    fn review_decisions_project_only_the_pending_records_after_permission() {
+        let mut store = store();
+        store
+            .execute_control(ControlCommand::CreateProject {
+                name: "delta".into(),
+                location: "/unused".into(),
+                hub_git_path: "/unused".into(),
+            })
+            .unwrap();
+        let db = &store.db;
+        db.execute("INSERT INTO human_questions(id,project_name,asked_by,kind,prompt,metadata_json,created_ms) VALUES('q','delta','8311','decision','Which format?','never-send',1),('a','delta','8311','alert','Alert only',NULL,2)",[]).unwrap();
+        let r = tool_request(
+            db,
+            "check",
+            "chat_lookup",
+            &json!({"view":"decisions","project":"delta"}),
+        );
+        assert_eq!(r["state"], "waiting");
+        assert!(!r.to_string().contains("Which format?"));
+        let out = requests::decide(
+            db,
+            &json!({"id":r["request"],"revision":1,"decision":"once"}),
+        )
+        .unwrap();
+        let value = &out["resume"]["continuation"];
+        assert_eq!(value["state"], "verified");
+        assert_eq!(value["items"][0]["title"], "Which format?");
+        assert_eq!(value["items"][0]["kind"], "question");
+        assert_eq!(value["items"].as_array().unwrap().len(), 1);
+        assert!(!value.to_string().contains("never-send"))
+    }
+
+    #[test]
+    fn clarification_replays_only_the_saved_decision_across_restart() {
+        let store = store();
+        let db = &store.db;
+        let r = tool_request(
+            db,
+            "ask",
+            "chat_question",
+            &json!({"question":"What time?","choices":["now","later"],"recommended":2}),
+        );
+        let mut reply =
+            json!({"action":"personal.decide","decision":"defer","id":r["request"],"revision":1});
+        assert_eq!(requests::decide(db, &reply).unwrap()["state"], "deferred");
+        recover(db).unwrap();
+        assert_eq!(
+            list(db, &json!({})).unwrap()["pending"][0]["state"],
+            "deferred"
+        );
+        reply["decision"] = json!("answer");
+        reply["choices"] = json!([3]);
+        assert!(requests::decide(db, &reply).is_err());
+        reply["choices"] = json!([2]);
+        reply["revision"] = json!(9);
+        assert!(requests::decide(db, &reply).is_err());
+        reply["revision"] = json!(1);
+        let applied = requests::decide(db, &reply).unwrap();
+        assert_eq!(
+            applied["resume"]["continuation"]["choices"],
+            json!(["later"])
+        );
+        let repeat = requests::decide(db, &reply).unwrap();
+        assert_eq!(repeat["replay"], true);
+        assert!(repeat.get("resume").is_none());
+        reply["choices"] = json!([1]);
+        assert_eq!(
+            requests::decide(db, &reply).unwrap_err().code(),
+            "request_id_conflict"
+        );
+        launch(db, "ask").unwrap();
+        finish(
+            db,
+            &json!({"request_id":"ask","answer":"derived from choice"}),
+        )
+        .unwrap();
+        let msg = message(db, "again");
+        begin(db, &msg).unwrap();
+        assert_eq!(launch(db, "again").unwrap()["history"], json!([]));
+    }
+
+    #[test]
+    fn session_read_does_not_widen_and_revoke_prevents_queued_resumption() {
+        let store = store();
+        let db = &store.db;
+        let r = tool_request(db, "one", "chat_lookup", &json!({"view":"models"}));
+        assert_eq!(r["state"], "waiting");
+        assert!(r.get("items").is_none());
+        let allow =
+            json!({"action":"personal.decide","id":r["request"],"revision":1,"decision":"session"});
+        let resumed = requests::decide(db, &allow).unwrap();
+        assert_eq!(resumed["resume"]["continuation"]["state"], "verified");
+        launch(db, "one").unwrap();
+        finish(
+            db,
+            &json!({"request_id":"one","answer":"available profiles"}),
+        )
+        .unwrap();
+        assert_eq!(
+            tool_request(db, "two", "chat_lookup", &json!({"view":"models"}))["state"],
+            "verified"
+        );
+        finish(db, &json!({"request_id":"two","answer":"updated"})).unwrap();
+        let r = tool_request(db, "three", "chat_lookup", &json!({"view":"people"}));
+        assert_eq!(r["state"], "waiting");
+        let once =
+            json!({"action":"personal.decide","id":r["request"],"revision":1,"decision":"once"});
+        requests::decide(db, &once).unwrap();
+        let session = list(db, &json!({})).unwrap()["session"].clone();
+        requests::revoke(db, &json!({"session":session})).unwrap();
+        assert!(launch(db, "three").is_err());
+        assert!(requests::decide(db, &once).unwrap().get("resume").is_none());
+        let again = tool_request(db, "four", "chat_lookup", &json!({"view":"models"}));
+        assert_eq!(again["state"], "waiting");
+        db.execute(
+            "UPDATE chat_requests SET expires_ms=0 WHERE id=?",
+            [again["request"].as_str()],
+        )
+        .unwrap();
+        let expired=requests::decide(db,&json!({"action":"personal.decide","id":again["request"],"revision":1,"decision":"once"})).unwrap();
+        assert_eq!(expired["state"], "expired");
+        assert!(launch(db, "four").is_err());
     }
 
     #[test]
