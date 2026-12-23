@@ -46,6 +46,7 @@ if [[ "$suite" == dialogue || "$suite" == all ]]; then
   run_fixture personal_pointer
   run_fixture work_overview --questions
   run_fixture hiring_chat
+  run_fixture assignment_chat
 fi
 
 if [[ "$suite" == journeys || "$suite" == all ]]; then

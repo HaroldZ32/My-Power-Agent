@@ -1,6 +1,7 @@
 //! Render only the service's signed-off effects. The client never constructs
 //! an operation from labels, user edits or the provider's response.
 use super::*;
+mod assignment;
 
 fn label(value: &Value) -> String {
     view::visible(text(value)).replace('\n', " ")
@@ -145,6 +146,13 @@ fn staffing(e: &Value, lines: &mut Vec<String>) {
     }
 }
 
+fn effects(e: &Value, lines: &mut Vec<String>) {
+    match text(&e["kind"]) {
+        "assignment" => assignment::review(e, lines),
+        _ => staffing(e, lines),
+    }
+}
+
 pub(super) fn review(r: &Value) -> String {
     let mut lines = vec![format!(
         "{}  {}",
@@ -157,7 +165,7 @@ pub(super) fn review(r: &Value) -> String {
     if r["receipt"].is_object() {
         lines.push(receipt(&r["receipt"]))
     }
-    staffing(&r["effect"], &mut lines);
+    effects(&r["effect"], &mut lines);
     lines.push(
         tr(
             "Return result to secretary · up to 1 follow-up turn · price unknown",
@@ -172,7 +180,7 @@ pub(super) fn review(r: &Value) -> String {
     ));
     if r["previous_effect"].is_object() {
         lines.push(tr("Previous effects", "变更前").into());
-        staffing(&r["previous_effect"], &mut lines);
+        effects(&r["previous_effect"], &mut lines);
     }
     lines.join("\n")
 }
@@ -187,6 +195,7 @@ pub(in crate::console) fn receipt(b: &Value) -> String {
     )];
     for item in items(&b["completed"]) {
         match text(&item["kind"]) {
+            "assignment" => lines.push(assignment::receipt(item)),
             "created" => lines.push(format!(
                 "{} {} #{}",
                 tr("Created", "已创建"),

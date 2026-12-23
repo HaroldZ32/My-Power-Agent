@@ -76,6 +76,7 @@ def run(lab, stack):
             first.keys("Enter")
             first.wait("保留 30 天")
             first.keys("n")
+            first.wait("本机工作台", absent=("保留 30 天",))
             assert not lab.api("secretary", action="briefing.settings", project="a")["enabled"]
             first.type("开启上线简报")
             first.keys("Enter")
@@ -123,7 +124,7 @@ def run(lab, stack):
             first.keys("Enter")
             first.wait("沿用已有跟踪", also=["Verify interval"])
             first.keys("y")
-            first.wait("已纳入项目跟踪")
+            first.wait("已纳入项目跟踪", absent=("沿用已有跟踪",))
         assert len(lab.api("secretary", action="matters", project="a")["matters"]) == 1
         assert before == lab.board()
         first.keys("Escape")

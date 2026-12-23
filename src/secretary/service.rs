@@ -258,8 +258,10 @@ impl ControlPlaneHandle {
             .as_str()
             .filter(|_| req["op"] != "whoami")
         {
-            let planning = matches!(req["op"].as_str(), Some("chat_staffing" | "chat_follow"))
-                && scope.role == ServiceRole::Secretary
+            let planning = matches!(
+                req["op"].as_str(),
+                Some("chat_assignment" | "chat_staffing" | "chat_follow")
+            ) && scope.role == ServiceRole::Secretary
                 && personal::enabled("MPA_CHAT_PLANS");
             if !planning && !matches!(req["op"].as_str(), Some("chat_lookup" | "chat_question"))
                 || !personal::enabled("MPA_CHAT_TOOLS")
