@@ -2539,4 +2539,164 @@ mod tests {
         // Budget was charged exactly once per actual launch (4 starts total).
         assert_eq!(list(db, &json!({})).unwrap()["budget"]["started"], 4);
     }
+
+    #[test]
+    fn turn_evidence_keeps_distinct_pages_and_invalidates_candidates_on_cross_project_load() {
+        let mut s = store();
+        team(&mut s, "alpha");
+        s.execute_control(ControlCommand::CreateProject {
+            name: "beta".into(),
+            location: "/unused".into(),
+            hub_git_path: "/unused".into(),
+        })
+        .unwrap();
+        {
+            let tx = s.db.transaction().unwrap();
+            let p = Store::query_project(&tx, "beta").unwrap().unwrap();
+            Store::work_tx(
+                &tx,
+                "beta",
+                "0",
+                &json!({"action":"enable","version":Board::load(&tx,&p).unwrap().version,"request_id":"b-en"}),
+                None,
+            )
+            .unwrap();
+            tx.commit().unwrap();
+        }
+        // Create 26 people so people lookup spans 2 pages (limit 24).
+        for i in 0..26 {
+            let id = format!("85{:02}", i);
+            people::insert(&s.db, &id, &format!("Paged{i:02}")).unwrap();
+        }
+        let db = &s.db;
+        let actor = secretary_id(db).unwrap();
+        let key = "paged-and-candidates";
+        begin(db, &message(db, key)).unwrap();
+        launch(db, key).unwrap();
+        // Page 1 of people (session permit)
+        let p1 = requests::tool(
+            db,
+            &json!({"request_id":key,"actor":actor,"tool":"chat_lookup","args":{"view":"people"}}),
+        )
+        .unwrap();
+        finish(
+            db,
+            &json!({"request_id":key,"reason":"service_interrupted"}),
+        )
+        .unwrap();
+        let r1 = requests::decide(
+            db,
+            &json!({"id":p1["request"],"revision":1,"decision":"session"}),
+        )
+        .unwrap();
+        let cursor = r1["resume"]["continuation"]["cursor"].clone();
+        assert!(cursor.is_object());
+        launch(db, key).unwrap();
+        // Page 2 of people (reuses session permit)
+        let page2 = requests::tool(
+            db,
+            &json!({"request_id":key,"actor":actor,"tool":"chat_lookup","args":{"view":"people","cursor":cursor}}),
+        )
+        .unwrap();
+        assert_eq!(page2["state"], "verified");
+        assert!(page2["reused"].is_null());
+        // Candidates for beta (session permit)
+        let c1 = requests::tool(
+            db,
+            &json!({"request_id":key,"actor":actor,"tool":"chat_lookup","args":{"view":"candidates","project":"beta"}}),
+        )
+        .unwrap();
+        finish(
+            db,
+            &json!({"request_id":key,"reason":"service_interrupted"}),
+        )
+        .unwrap();
+        requests::decide(
+            db,
+            &json!({"id":c1["request"],"revision":2,"decision":"session"}),
+        )
+        .unwrap();
+        let resumed = launch(db, key).unwrap();
+        // Both page 1 and page 2 of people must remain independently reusable in turn_evidence!
+        let people_ev: Vec<&Value> = resumed["turn_evidence"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e["source"]["view"] == "people" && e["reusable"] == true)
+            .collect();
+        assert_eq!(people_ev.len(), 2, "{people_ev:?}");
+        // Now make candidate 8381 busy on alpha WITHOUT touching beta's board version!
+        let beta_before = Board::load(db, &Store::query_project(db, "beta").unwrap().unwrap())
+            .unwrap()
+            .version;
+        {
+            let tx = s.db.transaction().unwrap();
+            let p = Store::query_project(&tx, "alpha").unwrap().unwrap();
+            let v = Board::load(&tx, &p).unwrap().version;
+            Store::work_tx(
+                &tx,
+                "alpha",
+                "0",
+                &json!({"action":"create","version":v,"request_id":"a-work","outcome":"Busy task","scope":"s","acceptance":"a"}),
+                None,
+            )
+            .unwrap();
+            tx.commit().unwrap();
+        }
+        let db = &s.db;
+        let beta_after = Board::load(db, &Store::query_project(db, "beta").unwrap().unwrap())
+            .unwrap()
+            .version;
+        assert_eq!(beta_before, beta_after);
+        // Repeating candidates for beta MUST NOT return stale cached result!
+        let recheck = requests::tool(
+            db,
+            &json!({"request_id":key,"actor":actor,"tool":"chat_lookup","args":{"view":"candidates","project":"beta"}}),
+        )
+        .unwrap();
+        assert_eq!(recheck["state"], "verified");
+        assert!(recheck["reused"].is_null());
+        // Ask a clarification so beta's original candidates call enters turn_evidence, then verify freshness.
+        let q = requests::tool(
+            db,
+            &json!({"request_id":key,"actor":actor,"tool":"chat_question","args":{"question":"Pick?","choices":["A","B"]}}),
+        )
+        .unwrap();
+        finish(
+            db,
+            &json!({"request_id":key,"reason":"service_interrupted"}),
+        )
+        .unwrap();
+        requests::decide(
+            db,
+            &json!({"id":q["request"],"revision":3,"decision":"answer","choices":[1]}),
+        )
+        .unwrap();
+        // Queue another task in alpha so even the second candidates call becomes stale.
+        {
+            let tx = s.db.transaction().unwrap();
+            let p = Store::query_project(&tx, "alpha").unwrap().unwrap();
+            let v = Board::load(&tx, &p).unwrap().version;
+            Store::work_tx(
+                &tx,
+                "alpha",
+                "0",
+                &json!({"action":"create","version":v,"request_id":"a-work-2","outcome":"Busy task 2","scope":"s","acceptance":"a"}),
+                None,
+            )
+            .unwrap();
+            tx.commit().unwrap();
+        }
+        let final_turn = launch(&s.db, key).unwrap();
+        let cand_ev: Vec<&Value> = final_turn["turn_evidence"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e["source"]["view"] == "candidates")
+            .collect();
+        assert!(!cand_ev.is_empty());
+        assert!(cand_ev
+            .iter()
+            .all(|e| e["reusable"] == false && e["reason"] == "data_changed"));
+    }
 }

@@ -911,6 +911,7 @@ pub(super) fn turn_evidence(db: &Connection, turn: &Value) -> Result<(Vec<Value>
         "SELECT state FROM chat_requests WHERE turn=? AND session=? AND call_id=? ORDER BY seq DESC LIMIT 1",
     )?;
     let mut evidence: Vec<Value> = Vec::new();
+    let mut evidence_keys: Vec<(Value, String)> = Vec::new();
     let mut checked = Vec::new();
     for (id, tool, args, result) in rows {
         let state = result["state"].as_str().unwrap_or_default();
@@ -980,11 +981,14 @@ pub(super) fn turn_evidence(db: &Connection, turn: &Value) -> Result<(Vec<Value>
                 "reason": reason,
             }));
             if reusable {
-                // Keep only the latest reusable verified payload per scope+args so turn_evidence stays compact.
-                for prev in &mut evidence {
+                // Keep only the latest reusable verified payload per exact (source, args) so
+                // distinct paginated or filtered queries remain independently reusable.
+                let args_key = args.to_string();
+                for (prev, (prev_source, prev_args)) in evidence.iter_mut().zip(&evidence_keys) {
                     if prev["tool"] == "chat_lookup"
                         && prev["reusable"] == true
-                        && prev["source"] == *source
+                        && prev_source == source
+                        && *prev_args == args_key
                     {
                         if let Some(obj) = prev.as_object_mut() {
                             obj.remove("result");
@@ -1001,6 +1005,7 @@ pub(super) fn turn_evidence(db: &Connection, turn: &Value) -> Result<(Vec<Value>
                     "reusable": true,
                     "result": result,
                 }));
+                evidence_keys.push((source.clone(), args_key));
             } else {
                 evidence.push(json!({
                     "call_id": id,
@@ -1010,6 +1015,7 @@ pub(super) fn turn_evidence(db: &Connection, turn: &Value) -> Result<(Vec<Value>
                     "reusable": false,
                     "reason": reason,
                 }));
+                evidence_keys.push((source.clone(), args.to_string()));
             }
         } else if matches!(state, "unavailable" | "denied") {
             let mut item = json!({
@@ -1032,6 +1038,7 @@ pub(super) fn turn_evidence(db: &Connection, turn: &Value) -> Result<(Vec<Value>
                 "reason": result["reason"],
             }));
             evidence.push(item);
+            evidence_keys.push((source.clone(), args.to_string()));
         } else if state == "done" {
             let item = json!({
                 "call_id": id,
@@ -1043,6 +1050,7 @@ pub(super) fn turn_evidence(db: &Connection, turn: &Value) -> Result<(Vec<Value>
             });
             checked.push(item.clone());
             evidence.push(item);
+            evidence_keys.push((source.clone(), args.to_string()));
         }
     }
     // Keep turn_evidence within a 16 KiB budget, trimming oldest payloads to references first.

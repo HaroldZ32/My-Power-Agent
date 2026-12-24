@@ -447,7 +447,7 @@ impl Call<'_> {
                 })
                 .collect::<Vec<_>>();
             candidates.sort_by_key(|p| p["availability"] != "idle");
-            let mut result = json!({"project":project,"project_status":p.status,"version":board.version,"topic":topic,
+            let mut result = json!({"project":project,"project_status":p.status,"version":board.version,"observation":availability["observation"],"topic":topic,
                 "people":candidates,"total":candidates.len()});
             paginate(&mut result, "people", &self.args["cursor"])?;
             return Ok(result);
@@ -573,7 +573,18 @@ pub(super) fn fresh(db: &Connection, resource: &Value, result: &Value) -> Result
                 return Ok(false);
             };
             let board = Board::load(db, &p)?;
-            Ok(result["version"] == board.version)
+            if result["version"] != board.version {
+                return Ok(false);
+            }
+            if view == "candidates" {
+                let snap = availability::snapshot(
+                    db,
+                    &json!({"project": name, "expected_instance": uid}),
+                    None,
+                )?;
+                return Ok(result["observation"] == snap["observation"]);
+            }
+            Ok(true)
         }
     }
 }
