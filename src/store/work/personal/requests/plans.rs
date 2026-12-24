@@ -81,6 +81,18 @@ fn clarify(question: &str, choices: Vec<String>) -> Result<Preview> {
     ))
 }
 
+#[cfg(test)]
+pub(in crate::store::work::personal) const PLAN_TOOLS: &[&str] = &[
+    "chat_assignment",
+    "chat_import",
+    "chat_goal",
+    "chat_inquiry",
+    "chat_meeting",
+    "chat_coordination",
+    "chat_delivery",
+    "chat_staffing",
+];
+
 fn preview(call: &Call<'_>, env: &Value, previous: &Value) -> Result<Preview> {
     if !call.secretary() {
         return invalid("secretary_required");

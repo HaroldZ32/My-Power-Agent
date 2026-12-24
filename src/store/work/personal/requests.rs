@@ -413,6 +413,21 @@ impl Call<'_> {
     }
 }
 
+#[cfg(test)]
+pub(super) const DISPATCHED_CHAT_TOOLS: &[&str] = &[
+    "chat_question",
+    "chat_lookup",
+    "chat_assignment",
+    "chat_import",
+    "chat_goal",
+    "chat_inquiry",
+    "chat_meeting",
+    "chat_coordination",
+    "chat_delivery",
+    "chat_staffing",
+    "chat_follow",
+];
+
 pub(super) fn tool(db: &Connection, req: &Value) -> Result<Value> {
     let turn = receipt(db, field(req, "request_id")?)?;
     current(db, &turn)?;
@@ -816,9 +831,8 @@ pub(super) fn references(db: &Connection, turn: &Value) -> Result<bool> {
     Ok(exists)
 }
 
-pub(super) fn safe_args(tool: &str, args: &Value) -> Option<Value> {
-    let obj = args.as_object()?;
-    let allowed: &[&str] = match tool {
+pub(super) fn safe_args_fields(tool: &str) -> Option<&'static [&'static str]> {
+    Some(match tool {
         "chat_lookup" => &[
             "view", "project", "person", "people", "role", "harness", "discover", "refresh",
             "query", "model", "account", "effort", "scene", "turn",
@@ -883,7 +897,12 @@ pub(super) fn safe_args(tool: &str, args: &Value) -> Option<Value> {
             "revision",
         ],
         _ => return None,
-    };
+    })
+}
+
+pub(super) fn safe_args(tool: &str, args: &Value) -> Option<Value> {
+    let obj = args.as_object()?;
+    let allowed = safe_args_fields(tool)?;
     let mut out = serde_json::Map::new();
     for &key in allowed {
         if let Some(v) = obj.get(key) {

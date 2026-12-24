@@ -3,6 +3,7 @@
 use super::*;
 use rusqlite::Transaction;
 mod budget;
+pub(in crate::store) mod catalog;
 mod matters;
 pub(super) mod profile;
 mod requests;
