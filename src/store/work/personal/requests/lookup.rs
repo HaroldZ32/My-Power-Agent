@@ -457,6 +457,12 @@ impl Call<'_> {
             &json!({"action":"work.answer","project":project,"instance":resource["instance"],"topic":topic}),
         )?;
         let mut result = json!({"project":project,"project_status":p.status,"version":board.version,"topic":topic});
+        if topic.starts_with("team_") {
+            result["people_version"] = json!(team_people_fingerprint(self.db, &board)?);
+        } else if matches!(topic, "progress" | "attention") {
+            result["meetings_version"] =
+                json!(meetings_fingerprint(self.db, field(resource, "instance")?)?);
+        }
         for k in ["total", "leaders", "people", "lines"] {
             if let Some(v) = view.get(k) {
                 result[k] = v.clone()
@@ -540,6 +546,41 @@ fn projects_directory(db: &Connection) -> Result<(String, Vec<Value>)> {
     Ok((ver, items))
 }
 
+fn team_people_fingerprint(db: &Connection, board: &Board) -> Result<String> {
+    let mut stmt = db.prepare_cached(
+        "SELECT identity,revision,display_name FROM person_profiles WHERE agent=?",
+    )?;
+    let mut rows = Vec::with_capacity(board.seats.len());
+    for id in board.seats.keys() {
+        let profile = stmt
+            .query_row([id], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })
+            .optional()?;
+        rows.push((id.as_str(), profile));
+    }
+    Ok(sha256_hex(&json!(rows).to_string()))
+}
+
+fn meetings_fingerprint(db: &Connection, uid: &str) -> Result<String> {
+    let mut stmt = db
+        .prepare_cached("SELECT id,phase,body FROM requirement_meetings WHERE uid=? ORDER BY id")?;
+    let rows = stmt
+        .query_map([uid], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(sha256_hex(&json!(rows).to_string()))
+}
+
 pub(super) fn fresh(db: &Connection, resource: &Value, result: &Value) -> Result<bool> {
     let Some(view) = resource["view"].as_str() else {
         return Ok(false);
@@ -555,8 +596,8 @@ pub(super) fn fresh(db: &Connection, resource: &Value, result: &Value) -> Result
             let snap = director::coordination::owner::snapshot(db)?;
             Ok(result["version"] == sha256_hex(&snap["conflicts"].to_string()))
         }
-        // Deliveries, meetings, and human questions can change independently of board.version.
-        "deliveries" | "meetings" | "decisions" => Ok(false),
+        // Deliveries, meetings, decisions, groups, and one-time reports can change independently of board.version.
+        "deliveries" | "meetings" | "decisions" | "groups" | "reports" => Ok(false),
         _ => {
             let (Some(name), Some(uid)) =
                 (resource["project"].as_str(), resource["instance"].as_str())
@@ -576,6 +617,9 @@ pub(super) fn fresh(db: &Connection, resource: &Value, result: &Value) -> Result
             if result["version"] != board.version {
                 return Ok(false);
             }
+            if view != "briefing" && result["project_status"] != p.status {
+                return Ok(false);
+            }
             if view == "candidates" {
                 let snap = availability::snapshot(
                     db,
@@ -583,6 +627,12 @@ pub(super) fn fresh(db: &Connection, resource: &Value, result: &Value) -> Result
                     None,
                 )?;
                 return Ok(result["observation"] == snap["observation"]);
+            }
+            if view.starts_with("team_") {
+                return Ok(result["people_version"] == team_people_fingerprint(db, &board)?);
+            }
+            if matches!(view, "progress" | "attention") {
+                return Ok(result["meetings_version"] == meetings_fingerprint(db, uid)?);
             }
             Ok(true)
         }

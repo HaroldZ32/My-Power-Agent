@@ -2699,4 +2699,143 @@ mod tests {
             .iter()
             .all(|e| e["reusable"] == false && e["reason"] == "data_changed"));
     }
+
+    #[test]
+    fn team_lookup_freshness_invalidates_after_person_rename() {
+        let mut s = store();
+        team(&mut s, "alpha");
+        let actor = secretary_id(&s.db).unwrap();
+        let key = "team-rename-freshness";
+        begin(&s.db, &message(&s.db, key)).unwrap();
+        launch(&s.db, key).unwrap();
+
+        let mut rev = 0;
+        for view in ["team_names", "team_leader", "team_load"] {
+            rev += 1;
+            let p = requests::tool(
+                &s.db,
+                &json!({"request_id":key,"actor":actor,"tool":"chat_lookup","args":{"view":view,"project":"alpha"}}),
+            )
+            .unwrap();
+            finish(
+                &s.db,
+                &json!({"request_id":key,"reason":"service_interrupted"}),
+            )
+            .unwrap();
+            requests::decide(
+                &s.db,
+                &json!({"id":p["request"],"revision":rev,"decision":"session"}),
+            )
+            .unwrap();
+            launch(&s.db, key).unwrap();
+        }
+        // Before rename, repeating team_names reuses the verified result.
+        let cached = requests::tool(
+            &s.db,
+            &json!({"request_id":key,"actor":actor,"tool":"chat_lookup","args":{"view":"team_names","project":"alpha"}}),
+        )
+        .unwrap();
+        assert_eq!(cached["reused"], true);
+
+        // Rename leader 8381 via the real person rename path (board.version stays unchanged).
+        let before_board = Board::load(
+            &s.db,
+            &Store::query_project(&s.db, "alpha").unwrap().unwrap(),
+        )
+        .unwrap()
+        .version;
+        let preview = people::execute(
+            &mut s.db,
+            json!({
+                "action": "preview_rename",
+                "id": "8381",
+                "display_name": "RenamedLead8381",
+            }),
+            None,
+        )
+        .unwrap()
+        .value;
+        let mut apply = preview["apply"].clone();
+        apply["request_id"] = json!("rename-8381-1");
+        people::execute(&mut s.db, apply, None).unwrap();
+        let after_board = Board::load(
+            &s.db,
+            &Store::query_project(&s.db, "alpha").unwrap().unwrap(),
+        )
+        .unwrap()
+        .version;
+        assert_eq!(before_board, after_board);
+
+        // Repeating team_names, team_leader, and team_load must all fetch the updated name instead of stale cache.
+        for view in ["team_names", "team_leader", "team_load"] {
+            let fresh_res = requests::tool(
+                &s.db,
+                &json!({"request_id":key,"actor":actor,"tool":"chat_lookup","args":{"view":view,"project":"alpha"}}),
+            )
+            .unwrap();
+            assert_eq!(fresh_res["state"], "verified", "{view}: {fresh_res}");
+            assert!(fresh_res["reused"].is_null(), "{view}: {fresh_res}");
+            assert!(
+                fresh_res["people"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|p| p["display_name"] == "RenamedLead8381"),
+                "{view}: {fresh_res}"
+            );
+        }
+
+        // Rename member 8382 before resuming from a question: prior team lookups in turn_evidence must become non-reusable.
+        rev += 1;
+        let q = requests::tool(
+            &s.db,
+            &json!({"request_id":key,"actor":actor,"tool":"chat_question","args":{"question":"Continue?","choices":["Yes","No"]}}),
+        )
+        .unwrap();
+        finish(
+            &s.db,
+            &json!({"request_id":key,"reason":"service_interrupted"}),
+        )
+        .unwrap();
+        requests::decide(
+            &s.db,
+            &json!({"id":q["request"],"revision":rev,"decision":"answer","choices":[1]}),
+        )
+        .unwrap();
+        let preview = people::execute(
+            &mut s.db,
+            json!({
+                "action": "preview_rename",
+                "id": "8382",
+                "display_name": "RenamedMember8382",
+            }),
+            None,
+        )
+        .unwrap()
+        .value;
+        let mut apply = preview["apply"].clone();
+        apply["request_id"] = json!("rename-8382-1");
+        people::execute(&mut s.db, apply, None).unwrap();
+        let resumed = launch(&s.db, key).unwrap();
+        let team_ev: Vec<&Value> = resumed["turn_evidence"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| {
+                matches!(
+                    e["source"]["view"].as_str(),
+                    Some("team_names" | "team_leader" | "team_load")
+                )
+            })
+            .collect();
+        for view in ["team_names", "team_leader", "team_load"] {
+            assert!(
+                team_ev.iter().any(|e| e["source"]["view"] == view),
+                "missing {view} in {team_ev:?}"
+            );
+        }
+        assert!(team_ev
+            .iter()
+            .all(|e| e["reusable"] == false && e["reason"] == "data_changed"));
+    }
 }
