@@ -9,6 +9,10 @@ pub(in crate::store::work) mod plans;
 const WAIT_MS: i64 = 24 * 60 * 60 * 1000;
 const ALLOW_MS: i64 = 15 * 60 * 1000;
 
+pub(super) fn project_ref(db: &Connection, name: &str, uid: &str) -> Result<()> {
+    lookup::project_ref(db, name, uid)
+}
+
 pub(super) fn initialize(db: &mut Connection) -> rusqlite::Result<()> {
     if database::has_table(db, "chat_requests")? {
         return plans::initialize(db);
@@ -596,6 +600,7 @@ pub(super) fn decide(db: &Connection, req: &Value) -> Result<Value> {
         )?;
         db.execute("UPDATE personal_turns SET status='interrupted',updated_ms=?,body=json_set(body,'$.reason','cancelled','$.business',json(?)) WHERE request_id=?",
             params![now_ms(),result.to_string(),field(&request,"turn")?])?;
+        matters::sync_decision(db, &request, "cancel", &result)?;
         return Ok(result);
     }
     if request["decision"].is_object() {
@@ -712,6 +717,14 @@ pub(super) fn decide(db: &Connection, req: &Value) -> Result<Value> {
         "UPDATE chat_requests SET state=?,decision=?,receipt=?,expires_ms=? WHERE id=?",
         params![state, req.to_string(), result.to_string(), expires, id],
     )?;
+    match (action, state) {
+        ("answer", _) if resume => matters::sync_decision(db, &request, "answer", &reply)?,
+        ("edit", _) if resume => matters::sync_decision(db, &request, "edit", &reply)?,
+        (_, "denied") => matters::sync_decision(db, &request, "deny", &result)?,
+        (_, "cancelled") => matters::sync_decision(db, &request, "cancel", &result)?,
+        (_, "expired") => matters::sync_decision(db, &request, "expired", &result)?,
+        _ => {}
+    }
     let mut body = receipt(db, key)?;
     if resume {
         body["continuation"] = reply;
@@ -776,7 +789,7 @@ pub(super) fn safe_args(tool: &str, args: &Value) -> Option<Value> {
     let allowed: &[&str] = match tool {
         "chat_lookup" => &[
             "view", "project", "person", "people", "role", "harness", "discover", "refresh",
-            "query", "model", "account", "effort", "scene",
+            "query", "model", "account", "effort", "scene", "turn",
         ],
         "chat_staffing" => &[
             "mode",
@@ -791,6 +804,10 @@ pub(super) fn safe_args(tool: &str, args: &Value) -> Option<Value> {
             "profile",
             "model",
             "effort",
+            "account",
+            "choose_model",
+            "candidate_ref",
+            "choice_list_version",
             "group",
             "leader",
         ],
@@ -825,7 +842,14 @@ pub(super) fn safe_args(tool: &str, args: &Value) -> Option<Value> {
             "action", "project", "method", "goal", "delivery", "base", "branch",
         ],
         "chat_inquiry" => &["project", "immediate"],
-        "chat_follow" => &["action", "request"],
+        "chat_follow" => &[
+            "action",
+            "request",
+            "matter_id",
+            "project",
+            "status",
+            "revision",
+        ],
         _ => return None,
     };
     let mut out = serde_json::Map::new();

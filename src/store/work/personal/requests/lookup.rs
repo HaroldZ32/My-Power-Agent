@@ -14,6 +14,7 @@ pub(super) fn secretary_direct_view(view: &str) -> bool {
             | "projects"
             | "models"
             | "staff_config"
+            | "history"
             | "team_count"
             | "team_names"
             | "team_leader"
@@ -112,13 +113,14 @@ impl Call<'_> {
             self.args,
             &[
                 "view", "project", "cursor", "person", "people", "role", "harness", "discover",
-                "refresh", "query", "model", "account", "effort", "scene",
+                "refresh", "query", "model", "account", "effort", "scene", "turn",
             ],
         )?;
         let topic = field(self.args, "view")?;
-        let global = matches!(topic, "people" | "projects" | "coordination");
+        let global = matches!(topic, "people" | "projects" | "coordination" | "history");
         let staff_config = topic == "staff_config";
         let models_view = topic == "models";
+        let history_view = topic == "history";
         if matches!(
             topic,
             "candidates"
@@ -128,6 +130,7 @@ impl Call<'_> {
                 | "deliveries"
                 | "staff_config"
                 | "models"
+                | "history"
         ) && !self.secretary()
         {
             return invalid("outside_appointment");
@@ -161,12 +164,18 @@ impl Call<'_> {
         if has_people_filters && !matches!(topic, "people" | "staff_config") {
             return invalid("invalid_chat_view_filter");
         }
-        let has_model_filters = [
-            "harness", "discover", "refresh", "query", "model", "account", "effort", "scene",
+        let has_model_only_filters = [
+            "harness", "discover", "refresh", "model", "account", "effort", "scene",
         ]
         .iter()
         .any(|k| self.args.get(k).is_some_and(|v| !v.is_null()));
-        if has_model_filters && !models_view {
+        if has_model_only_filters && !models_view {
+            return invalid("invalid_chat_view_filter");
+        }
+        if self.args.get("query").is_some_and(|v| !v.is_null()) && !(models_view || history_view) {
+            return invalid("invalid_chat_view_filter");
+        }
+        if self.args.get("turn").is_some_and(|v| !v.is_null()) && !history_view {
             return invalid("invalid_chat_view_filter");
         }
         if self.args.get("role").is_some_and(|v| !v.is_null())
@@ -176,6 +185,16 @@ impl Call<'_> {
         }
         if models_view {
             models_view::validate_args(self.args)?;
+        } else if history_view {
+            for k in ["turn", "query"] {
+                if let Some(v) = self.args.get(k).filter(|v| !v.is_null()) {
+                    if v.as_str().is_none_or(|s| {
+                        s.trim().is_empty() || s.len() > 128 || s.chars().any(people::unsafe_char)
+                    }) {
+                        return invalid("invalid_chat_view_filter");
+                    }
+                }
+            }
         } else {
             if let Some(p) = self.args.get("person").filter(|v| !v.is_null()) {
                 if p.as_str().is_none_or(|s| {
@@ -299,6 +318,8 @@ impl Call<'_> {
                 return Ok(out);
             }
             out
+        } else if history_view {
+            self.chat_history()?
         } else if global {
             self.directory(topic, platform)?
         } else {
@@ -405,6 +426,127 @@ impl Call<'_> {
             "ask_user_for_missing_constraint_or_change_query"
         ]);
         Ok(Some(reused))
+    }
+
+    /// Recall sanitized turns strictly from this secretary's own personal chat
+    /// history beyond the rolling 12-turn / 24 KiB window. Never returns other
+    /// contacts' threads, project reports, local paths, or restricted replies.
+    fn chat_history(&self) -> Result<Value> {
+        let identity = field(&self.turn["to"], "identity")?;
+        let current_seq = self.turn["seq"].as_i64().unwrap_or(i64::MAX);
+        let target_turn = self.args["turn"].as_str().map(str::trim);
+        let query = self.args["query"].as_str().map(people::fold);
+        let max_seq: i64 = self.db.query_row(
+            "SELECT coalesce(max(seq),0) FROM personal_turns WHERE identity=? AND seq<?",
+            params![identity, current_seq],
+            |r| r.get(0),
+        )?;
+        let mut stmt = self.db.prepare(
+            "SELECT seq,request_id,status,body,created_ms FROM personal_turns
+             WHERE identity=?1 AND seq<?2 AND status IN ('done','interrupted')
+               AND (?3 IS NULL OR request_id=?3)
+             ORDER BY seq DESC LIMIT 200",
+        )?;
+        let mut call_stmt = self.db.prepare(
+            "SELECT id,tool,args,result FROM chat_calls WHERE turn=? ORDER BY seq ASC LIMIT 24",
+        )?;
+        let rows = stmt
+            .query_map(params![identity, current_seq, target_turn], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    stored_json(r.get(3)?)?,
+                    r.get::<_, i64>(4)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut items = Vec::new();
+        for (seq, req_id, status, body, created_ms) in rows {
+            let prompt = body["prompt"].as_str().unwrap_or_default();
+            if let Some(q) = &query {
+                if !people::fold(prompt).contains(q) {
+                    continue;
+                }
+            }
+            let calls = call_stmt
+                .query_map([&req_id], |c| {
+                    Ok((
+                        c.get::<_, String>(0)?,
+                        c.get::<_, String>(1)?,
+                        stored_json(c.get(2)?)?,
+                        stored_json(c.get(3)?)?,
+                    ))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let has_host_records = body["host_records"]
+                .as_array()
+                .is_some_and(|v| !v.is_empty());
+            let mut disclosed = has_host_records || body["restricted"] == true || !calls.is_empty();
+            let mut refs = Vec::new();
+            for (cid, tool, args, result) in &calls {
+                let state = result["state"].as_str().unwrap_or_default();
+                if matches!(state, "verified" | "answered" | "done") {
+                    disclosed = true;
+                }
+                let mut ev = json!({
+                    "call_id": cid,
+                    "tool": tool,
+                    "source": result["source"],
+                    "state": state,
+                });
+                if result["observed_ms"].is_number() {
+                    ev["observed_ms"] = result["observed_ms"].clone();
+                }
+                if result["reason"].is_string() {
+                    ev["reason"] = result["reason"].clone();
+                }
+                if result["request"].is_string() {
+                    ev["request"] = result["request"].clone();
+                }
+                if matches!(state, "unavailable" | "denied") {
+                    if let Some(input) = safe_args(tool, args) {
+                        ev["input"] = input;
+                    }
+                }
+                refs.push(ev);
+            }
+            let mut entry = json!({
+                "seq": seq,
+                "turn": req_id,
+                "created_ms": created_ms,
+                "status": status,
+                "same_session": body["session"] == self.turn["session"],
+                "user": prompt,
+                "calls": refs,
+            });
+            if status == "interrupted" && body["reason"].is_string() {
+                entry["reason"] = body["reason"].clone();
+            }
+            if disclosed {
+                entry["reply"] = Value::Null;
+                entry["reply_withheld"] = json!("verifiable_references_only");
+            } else if status == "done" {
+                entry["reply"] = body["answer"].clone();
+            }
+            if body["business"].is_object() {
+                entry["business"] = json!({
+                    "state": body["business"]["state"],
+                    "request": body["business"]["id"],
+                    "revision": body["business"]["revision"],
+                });
+            }
+            items.push(entry);
+        }
+        let total = items.len();
+        let mut result = json!({
+            "version": max_seq,
+            "identity": identity,
+            "items": items,
+            "total": total,
+        });
+        page_size(&mut result, "items", &self.args["cursor"], 10)?;
+        Ok(result)
     }
 
     fn directory(&self, topic: &str, platform: &Value) -> Result<Value> {
@@ -1236,6 +1378,17 @@ pub(super) fn fresh(db: &Connection, resource: &Value, result: &Value) -> Result
         // Models combines DB catalog with filesystem-backed sources/harnesses and
         // live discovery (which has its own 60s cache), so always re-read fresh.
         "models" => Ok(false),
+        "history" => {
+            let Some(identity) = result["identity"].as_str() else {
+                return Ok(false);
+            };
+            let max_seq: i64 = db.query_row(
+                "SELECT coalesce(max(seq),0) FROM personal_turns WHERE identity=?",
+                [identity],
+                |r| r.get(0),
+            )?;
+            Ok(result["version"] == json!(max_seq))
+        }
         "projects" => Ok(result["version"] == json!(projects_directory(db)?.0)),
         "coordination" => {
             let snap = director::coordination::owner::snapshot(db)?;

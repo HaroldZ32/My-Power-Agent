@@ -3,6 +3,7 @@
 use super::*;
 use rusqlite::Transaction;
 mod budget;
+mod matters;
 pub(super) mod profile;
 mod requests;
 pub(super) use requests::plans::{inquiry, perform};
@@ -11,7 +12,8 @@ pub(in crate::store) fn initialize(db: &mut Connection) -> rusqlite::Result<()> 
     if database::has_table(db, "personal_turns")? {
         profile::initialize(db)?;
         requests::initialize(db)?;
-        return budget::initialize(db);
+        budget::initialize(db)?;
+        return matters::initialize(db);
     }
     let tx = db.transaction()?;
     tx.execute_batch(
@@ -33,7 +35,8 @@ pub(in crate::store) fn initialize(db: &mut Connection) -> rusqlite::Result<()> 
     tx.commit()?;
     profile::initialize(db)?;
     requests::initialize(db)?;
-    budget::initialize(db)
+    budget::initialize(db)?;
+    matters::initialize(db)
 }
 
 pub(super) fn recover(db: &Connection) -> Result<()> {
@@ -649,6 +652,7 @@ fn launch_round(db: &Connection, key: &str, expected_round: Option<u64>) -> Resu
         let (history, recent_references) = secretary_history(db, &turn)?;
         turn["history"] = json!(history);
         turn["recent_references"] = recent_references;
+        turn["open_matters"] = matters::summary_for_turn(db, &turn)?;
     } else {
         // Keep a bounded sequence of successful exchanges from this immutable
         // thread. Explicit local notes and unsubmitted drafts cannot enter it.
@@ -3522,6 +3526,492 @@ mod tests {
             requests::tool(
                 db,
                 &json!({"request_id":"nonsec-models","actor":"8382","tool":"chat_lookup","args":{"view":"models","discover":true}})
+            )
+            .unwrap_err()
+            .code(),
+            "outside_appointment"
+        );
+    }
+
+    #[test]
+    fn models_view_marks_incomplete_when_sources_exceed_target_limit_and_budgets_large_responses() {
+        let s = store();
+        let db = &s.db;
+        let actor = secretary_id(db).unwrap();
+
+        // 1. 10 available Pi sources (> MAX_TARGETS=8): pass 1 reports omitted_targets=2,
+        // pass 2 marks incomplete=true and refuses to claim unique_match.
+        let sources: Vec<Value> = (0..10)
+            .map(|i| {
+                json!({
+                    "alias": format!("pi-src-{i}"),
+                    "harness": "pi",
+                    "available": true,
+                    "source_ref": {"kind": "private", "source_id": format!("src-{i}"), "revision": 1},
+                })
+            })
+            .collect();
+        let platform_many = json!({"installed": ["pi"], "sources": sources});
+        let req = message(db, "m60-trunc-targets");
+        begin(db, &req).unwrap();
+        launch(db, "m60-trunc-targets").unwrap();
+
+        let plan = requests::tool(
+            db,
+            &json!({
+                "request_id": "m60-trunc-targets",
+                "actor": actor,
+                "tool": "chat_lookup",
+                "args": {"view": "models", "harness": "pi", "query": "GLM5.3 Flash"},
+                "platform": platform_many,
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            plan["model_discovery"]["targets"].as_array().unwrap().len(),
+            8
+        );
+        assert_eq!(plan["model_discovery"]["omitted_targets"], 2);
+
+        let entries: Vec<Value> = (0..8)
+            .map(|i| {
+                let models = if i == 0 {
+                    json!([{"provider":"fixture","id":"glm-5.3-flash","display_name":"glm-5.3-flash","selection":"fixture/glm-5.3-flash","current":true,"effort":{"kind":"parameter","levels":["low","medium","high"]}}])
+                } else {
+                    json!([])
+                };
+                json!({
+                    "alias": format!("pi-src-{i}"),
+                    "harness": "pi",
+                    "source_ref": {"kind": "private", "source_id": format!("src-{i}"), "revision": 1},
+                    "response": {"harness":"pi","scope":"complete","truncated":false,"reason":null,"observed_ms":now_ms(),"verified_ms":null,"models":models}
+                })
+            })
+            .collect();
+        let pass2 = requests::tool(
+            db,
+            &json!({
+                "request_id": "m60-trunc-targets",
+                "actor": actor,
+                "tool": "chat_lookup",
+                "args": {"view": "models", "harness": "pi", "query": "GLM5.3 Flash"},
+                "platform": {
+                    "installed": ["pi"],
+                    "sources": platform_many["sources"],
+                    "discovery": {"entries": entries, "omitted_targets": 2},
+                },
+            }),
+        )
+        .unwrap();
+        assert_eq!(pass2["incomplete"], true);
+        assert_eq!(pass2["omitted_targets"], 2);
+        assert_eq!(
+            pass2["match_result"]["match_state"],
+            "uncertain_incomplete_discovery"
+        );
+        assert!(pass2["match_result"]["unique"].is_null());
+
+        // 2. Large saved catalog (30 profiles) + 8 sources x 24 models stays under 24 KiB.
+        for i in 0..30 {
+            let v = models::version(db).unwrap();
+            models::write_model(
+                db,
+                &json!({
+                    "action": "create",
+                    "version": v,
+                    "profile_id": format!("large-prof-{i:02}"),
+                    "name": format!("Large Profile Display Name Number {i:02}"),
+                    "harness": "pi",
+                    "model": format!("fixture/large-model-variant-{i:02}"),
+                    "request_id": format!("m60-large-{i}"),
+                }),
+            )
+            .unwrap();
+        }
+        let big_models: Vec<Value> = (0..24)
+            .map(|j| {
+                json!({
+                    "provider": "fixture-provider",
+                    "id": format!("long-discovered-model-identifier-{j:02}"),
+                    "display_name": format!("Long Discovered Model Display Name {j:02}"),
+                    "selection": format!("fixture-provider/long-discovered-model-identifier-{j:02}"),
+                    "current": j == 0,
+                    "effort": {"kind":"parameter","levels":["low","medium","high"]},
+                })
+            })
+            .collect();
+        let big_entries: Vec<Value> = (0..8)
+            .map(|i| {
+                json!({
+                    "alias": format!("pi-src-{i}"),
+                    "harness": "pi",
+                    "source_ref": {"kind": "private", "source_id": format!("src-{i}"), "revision": 1},
+                    "response": {"harness":"pi","scope":"complete","truncated":false,"reason":null,"observed_ms":now_ms(),"verified_ms":null,"models":big_models}
+                })
+            })
+            .collect();
+        let big_res = requests::tool(
+            db,
+            &json!({
+                "request_id": "m60-trunc-targets",
+                "actor": actor,
+                "tool": "chat_lookup",
+                "args": {"view": "models", "harness": "pi", "discover": true, "refresh": true},
+                "platform": {
+                    "installed": ["pi"],
+                    "sources": platform_many["sources"],
+                    "discovery": {"entries": big_entries, "omitted_targets": 0},
+                },
+            }),
+        )
+        .unwrap();
+        assert_eq!(big_res["state"], "verified");
+        assert!(big_res.to_string().len() <= 24576);
+        assert_eq!(big_res["total"], 30);
+        assert!(big_res["saved_profiles_omitted"].as_u64().unwrap_or(0) > 0);
+    }
+
+    #[test]
+    fn open_matters_track_failures_prefer_over_old_plan_and_survive_model_switch() {
+        let mut s = store();
+        team(&mut s, "alpha");
+        s.execute_control(ControlCommand::CreateProject {
+            name: "beta".into(),
+            location: "/unused".into(),
+            hub_git_path: "/unused".into(),
+        })
+        .unwrap();
+        {
+            let tx = s.db.transaction().unwrap();
+            for mut r in [
+                json!({"action":"enable"}),
+                json!({"action":"join","agent":"8381","harness":"codex"}),
+                json!({"action":"leader","agent":"8381"}),
+            ] {
+                let p = Store::query_project(&tx, "beta").unwrap().unwrap();
+                r["version"] = json!(Board::load(&tx, &p).unwrap().version);
+                r["request_id"] = json!(mint_random_hex(8).unwrap());
+                Store::work_tx(&tx, "beta", "0", &r, None).unwrap();
+            }
+            tx.commit().unwrap();
+        }
+        let db = &s.db;
+        let actor = secretary_id(db).unwrap();
+
+        // 1. Small talk creates zero open matters.
+        let small = message(db, "m60-smalltalk");
+        begin(db, &small).unwrap();
+        launch(db, "m60-smalltalk").unwrap();
+        finish(
+            db,
+            &json!({"action":"personal.finish","request_id":"m60-smalltalk","attempt":1,"answer":"你好！"}),
+        )
+        .unwrap();
+        let count: i64 = db
+            .query_row("SELECT count(*) FROM chat_open_matters", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 0);
+
+        // 2. Create & approve an older staffing plan on alpha with an available saved profile.
+        let v = models::version(db).unwrap();
+        models::write_model(
+            db,
+            &json!({
+                "action":"create","version":v,"profile_id":"pi-ok","name":"Pi Ok",
+                "harness":"pi","model":"fixture/glm-5.3","request_id":"m60-prof-ok"
+            }),
+        )
+        .unwrap();
+        let platform = json!({"installed":["pi"],"sources":[]});
+        let p1_req = message(db, "m60-plan-alpha");
+        begin(db, &p1_req).unwrap();
+        launch(db, "m60-plan-alpha").unwrap();
+        let waiting = requests::tool(
+            db,
+            &json!({
+                "request_id":"m60-plan-alpha","actor":actor,"tool":"chat_staffing",
+                "args":{"mode":"hire","project":"alpha","count":1,"harness":"pi","model":"fixture/glm-5.3"},
+                "platform":platform
+            }),
+        )
+        .unwrap();
+        assert_eq!(waiting["state"], "waiting");
+        let plan_req_id = waiting["request"].as_str().unwrap().to_owned();
+        finish(
+            db,
+            &json!({"action":"personal.finish","request_id":"m60-plan-alpha","attempt":1,"answer":"请确认"}),
+        )
+        .unwrap();
+        // Approve & complete via a mock done state on the open matter by cancelling or marking done.
+        let auth = requests::decide(
+            db,
+            &json!({"action":"personal.decide","id":plan_req_id,"revision":1,"decision":"approve"}),
+        )
+        .unwrap();
+        assert_eq!(auth["state"], "executing");
+        // Mark request done via perform path? Simpler: check open matter recorded as waiting_decision, then cancel -> cancelled, OR simulate a completed older plan!
+        db.execute(
+            "UPDATE chat_requests SET state='done', receipt=?1 WHERE id=?2",
+            params![
+                json!({"state":"done","id":plan_req_id,"revision":1,"result":{"kind":"staffing","added":1}}).to_string(),
+                plan_req_id
+            ],
+        )
+        .unwrap();
+        db.execute(
+            "UPDATE chat_open_matters SET state='done', updated_ms=updated_ms-5000 WHERE request_id=?",
+            [&plan_req_id],
+        )
+        .unwrap();
+        db.execute(
+            "UPDATE personal_turns SET status='done', body=json_remove(body,'$.waiting') WHERE request_id='m60-plan-alpha'",
+            [],
+        )
+        .unwrap();
+
+        // 3. First failed proposal (standalone projectless, no compatible profile) records open matter.
+        let mut f1 = message(db, "m60-fail-standalone");
+        f1["text"] = json!("先单招一个用 Pi GLM5.3 Flash 的人");
+        begin(db, &f1).unwrap();
+        launch(db, "m60-fail-standalone").unwrap();
+        let fail1 = requests::tool(
+            db,
+            &json!({
+                "request_id":"m60-fail-standalone","actor":actor,"tool":"chat_staffing",
+                "args":{"mode":"hire","count":1,"harness":"pi","model":"fixture/glm-5.3-flash"},
+                "platform":platform
+            }),
+        )
+        .unwrap();
+        assert_eq!(fail1["state"], "unavailable");
+        assert_eq!(fail1["reason"], "no_compatible_profile");
+        let matter1_id = fail1["matter_id"].as_str().unwrap().to_owned();
+
+        // 4. Second failed proposal on project beta coexists alongside standalone matter.
+        let fail2 = requests::tool(
+            db,
+            &json!({
+                "request_id":"m60-fail-standalone","actor":actor,"tool":"chat_staffing",
+                "args":{"mode":"hire","project":"beta","count":1,"harness":"pi","model":"fixture/glm-5.3-flash"},
+                "platform":platform
+            }),
+        )
+        .unwrap();
+        assert_eq!(fail2["state"], "unavailable");
+        let matter2_id = fail2["matter_id"].as_str().unwrap().to_owned();
+        assert_ne!(matter1_id, matter2_id);
+
+        // 5. chat_follow(action="status") without request prefers the newer unapproved open matter
+        // over the older approved plan!
+        let status = requests::tool(
+            db,
+            &json!({
+                "request_id":"m60-fail-standalone","actor":actor,"tool":"chat_follow",
+                "args":{"action":"status"}
+            }),
+        )
+        .unwrap();
+        assert_eq!(status["state"], "verified");
+        assert_eq!(status["kind"], "open_matter");
+        assert_eq!(status["matter"]["matter_id"], matter2_id);
+        assert_eq!(status["matter"]["last_reason"], "no_compatible_profile");
+
+        finish(
+            db,
+            &json!({"action":"personal.finish","request_id":"m60-fail-standalone","attempt":1,"answer":"缺少匹配实例"}),
+        )
+        .unwrap();
+
+        // 6. Switch secretary's model (creates brand new session) and verify open_matters survives,
+        // reports multiple_open_same_kind, flags stale_project_instance after beta is recreated,
+        // and cross-session chat_follow(action="status", request=old_plan) still works.
+        db.execute(
+            "UPDATE project_instances SET uid='beta-recreated-uid' WHERE project='beta'",
+            [],
+        )
+        .unwrap();
+        s.secretary(&json!({"action":"profile","role":"secretary","profile":{"harness":"pi","model":"fixture/other-model"},"version":1}))
+            .unwrap();
+        let db = &s.db;
+        let after_switch = message(db, "m60-after-switch");
+        begin(db, &after_switch).unwrap();
+        let launched = launch(db, "m60-after-switch").unwrap();
+        let om = &launched["open_matters"];
+        assert_eq!(om["open"].as_array().unwrap().len(), 2);
+        assert_eq!(om["multiple_open_same_kind"], json!(["staffing"]));
+        let beta_matter = om["open"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["matter_id"] == matter2_id)
+            .unwrap();
+        assert_eq!(beta_matter["stale_project_instance"], true);
+
+        // Cross-session status of older completed plan still succeeds.
+        let old_status = requests::tool(
+            db,
+            &json!({
+                "request_id":"m60-after-switch","actor":actor,"tool":"chat_follow",
+                "args":{"action":"status","request":plan_req_id}
+            }),
+        )
+        .unwrap();
+        assert_eq!(old_status["state"], "verified");
+        assert_eq!(old_status["status"], "done");
+        assert_eq!(old_status["result"]["added"], 1);
+
+        // Dismiss standalone open matter with optimistic revision check.
+        assert_eq!(
+            requests::tool(
+                db,
+                &json!({
+                    "request_id":"m60-after-switch","actor":actor,"tool":"chat_follow",
+                    "args":{"action":"dismiss","matter_id":matter1_id,"revision":99}
+                }),
+            )
+            .unwrap_err()
+            .code(),
+            "stale_matter_revision"
+        );
+        let dismissed = requests::tool(
+            db,
+            &json!({
+                "request_id":"m60-after-switch","actor":actor,"tool":"chat_follow",
+                "args":{"action":"dismiss","matter_id":matter1_id,"revision":1}
+            }),
+        )
+        .unwrap();
+        assert_eq!(dismissed["status"], "cancelled");
+
+        let listed = requests::tool(
+            db,
+            &json!({
+                "request_id":"m60-after-switch","actor":actor,"tool":"chat_follow",
+                "args":{"action":"matters","project":"beta"}
+            }),
+        )
+        .unwrap();
+        assert_eq!(listed["open"].as_array().unwrap().len(), 1);
+        assert_eq!(listed["open"][0]["matter_id"], matter2_id);
+    }
+
+    #[test]
+    fn history_lookup_recalls_older_turns_without_leaking_restricted_replies_or_other_contacts() {
+        let mut s = store();
+        team(&mut s, "gamma");
+        let db = &s.db;
+        let actor = secretary_id(db).unwrap();
+
+        // Turn 1: restricted turn (made a lookup call) with a sensitive reply string.
+        let mut t1 = message(db, "hist-t1");
+        t1["text"] = json!("帮我查一下早期关键词 ALPHA-EARLY 的情况");
+        begin(db, &t1).unwrap();
+        launch(db, "hist-t1").unwrap();
+        let l1 = requests::tool(
+            db,
+            &json!({"request_id":"hist-t1","actor":actor,"tool":"chat_lookup","args":{"view":"projects"}}),
+        )
+        .unwrap();
+        assert_eq!(l1["state"], "verified");
+        finish(
+            db,
+            &json!({"action":"personal.finish","request_id":"hist-t1","attempt":1,"answer":"SECRET-RESTRICTED-REPLY-XYZ"}),
+        )
+        .unwrap();
+
+        // Add 14 more plain turns so turn 1 falls outside the 12-turn rolling window.
+        for i in 2..=15 {
+            let key = format!("hist-t{i}");
+            let mut req = message(db, &key);
+            req["text"] = json!(format!("普通闲聊第 {i} 轮"));
+            begin(db, &req).unwrap();
+            launch(db, &key).unwrap();
+            finish(
+                db,
+                &json!({"action":"personal.finish","request_id":key,"attempt":1,"answer":format!("回复 {i}")}),
+            )
+            .unwrap();
+        }
+
+        // Add a turn for another contact (8382, already created by team()) so we can prove strict thread isolation.
+        let v = models::version(db).unwrap();
+        models::write_model(
+            db,
+            &json!({"action":"create","version":v,"profile_id":"chat","name":"Chat","harness":"pi","model":"fixture/bench","request_id":"hist-chat"}),
+        )
+        .unwrap();
+        profile::bind(
+            db,
+            &json!({"action":"personal.bind","scope":"default","version":0,"binding":{"profile_id":"chat","revision":1},"request_id":"hist-bind"}),
+        )
+        .unwrap();
+        let to_member = json!(address::person(db, "8382").unwrap().address);
+        let mfp = list(db, &json!({"to": to_member})).unwrap()["model"]["fingerprint"].clone();
+        let mreq = json!({"action":"personal.send","to":to_member,"text":"OTHER-CONTACT-PRIVATE-MSG","request_id":"member-t1","fingerprint":mfp});
+        begin(db, &mreq).unwrap();
+        launch(db, "member-t1").unwrap();
+        finish(
+            db,
+            &json!({"action":"personal.finish","request_id":"member-t1","attempt":1,"answer":"MEMBER-PRIVATE-REPLY"}),
+        )
+        .unwrap();
+
+        // Turn 16: rolling history has only 12 entries (missing hist-t1),
+        // while chat_lookup(view="history") retrieves hist-t1 directly with zero prompt.
+        let mut t16 = message(db, "hist-t16");
+        t16["text"] = json!("回顾一下最早那轮");
+        begin(db, &t16).unwrap();
+        let launched = launch(db, "hist-t16").unwrap();
+        assert_eq!(launched["history"].as_array().unwrap().len(), 12);
+        assert!(!launched["history"].to_string().contains("ALPHA-EARLY"));
+
+        let by_turn = requests::tool(
+            db,
+            &json!({"request_id":"hist-t16","actor":actor,"tool":"chat_lookup","args":{"view":"history","turn":"hist-t1"}}),
+        )
+        .unwrap();
+        assert_eq!(by_turn["state"], "verified");
+        assert_eq!(by_turn["total"], 1);
+        assert_eq!(by_turn["items"][0]["turn"], "hist-t1");
+        assert!(by_turn["items"][0]["reply"].is_null());
+        assert_eq!(
+            by_turn["items"][0]["reply_withheld"],
+            "verifiable_references_only"
+        );
+        assert!(!by_turn.to_string().contains("SECRET-RESTRICTED-REPLY-XYZ"));
+
+        // Searching by restricted reply text returns 0 matches (no search oracle leak!).
+        let oracle = requests::tool(
+            db,
+            &json!({"request_id":"hist-t16","actor":actor,"tool":"chat_lookup","args":{"view":"history","query":"SECRET-RESTRICTED-REPLY-XYZ"}}),
+        )
+        .unwrap();
+        assert_eq!(oracle["total"], 0);
+
+        // Searching by sanitized user prompt finds hist-t1, and never finds member-t1.
+        let by_query = requests::tool(
+            db,
+            &json!({"request_id":"hist-t16","actor":actor,"tool":"chat_lookup","args":{"view":"history","query":"ALPHA-EARLY"}}),
+        )
+        .unwrap();
+        assert_eq!(by_query["total"], 1);
+        assert_eq!(by_query["items"][0]["turn"], "hist-t1");
+
+        let cross_contact = requests::tool(
+            db,
+            &json!({"request_id":"hist-t16","actor":actor,"tool":"chat_lookup","args":{"view":"history","query":"OTHER-CONTACT-PRIVATE-MSG"}}),
+        )
+        .unwrap();
+        assert_eq!(cross_contact["total"], 0);
+
+        // Non-secretary cannot access history view.
+        let mreq2 = json!({"action":"personal.send","to":to_member,"text":"check","request_id":"member-t2","fingerprint":mfp});
+        begin(db, &mreq2).unwrap();
+        launch(db, "member-t2").unwrap();
+        assert_eq!(
+            requests::tool(
+                db,
+                &json!({"request_id":"member-t2","actor":"8382","tool":"chat_lookup","args":{"view":"history"}})
             )
             .unwrap_err()
             .code(),

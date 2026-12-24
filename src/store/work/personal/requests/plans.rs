@@ -119,11 +119,35 @@ fn present(call: &Call<'_>, effect: Value, prior: &Value) -> Result<Value> {
         details["previous_effect"] = prior["effect"].clone();
         details["completed"] = json!(summary(call.db, field(prior, "id")?)?);
     }
-    call.ask(
+    let project = match (
+        effect["target"]["project"].as_str(),
+        effect["target"]["instance"].as_str(),
+    ) {
+        (Some(p), Some(u)) => Some((p.to_owned(), u.to_owned())),
+        _ => None,
+    };
+    let replaces = prior["id"].as_str().map(str::to_owned);
+    let waiting = call.ask(
         "plan",
         &json!({"kind":effect["kind"],"review_id":digest}),
         details,
-    )
+    )?;
+    if let Some(req_id) = waiting["request"].as_str() {
+        matters::record_proposal_outcome(
+            call.db,
+            call.turn,
+            call.tool,
+            call.args,
+            matters::ProposalOutcome::Planned {
+                request_id: req_id.to_owned(),
+                review_id: digest,
+                effect,
+                project,
+                replaces,
+            },
+        )?;
+    }
+    Ok(waiting)
 }
 
 pub(super) fn propose(call: &Call<'_>, env: &Value) -> Result<Value> {
@@ -136,28 +160,222 @@ pub(super) fn propose(call: &Call<'_>, env: &Value) -> Result<Value> {
         Preview::Inspect(request) => Ok(json!({"local_inspection":request})),
         Preview::Clarify(mut question) => {
             question["input"] = call.args.clone();
-            call.ask("question", &json!({"kind":"plan_details"}), question)
+            let waiting = call.ask(
+                "question",
+                &json!({"kind":"plan_details"}),
+                question.clone(),
+            )?;
+            if let Some(req_id) = waiting["request"].as_str() {
+                matters::record_proposal_outcome(
+                    call.db,
+                    call.turn,
+                    call.tool,
+                    call.args,
+                    matters::ProposalOutcome::Clarifying {
+                        request_id: req_id.to_owned(),
+                        question,
+                        project: None,
+                    },
+                )?;
+            }
+            Ok(waiting)
         }
-        Preview::Unavailable(reason) => call.record(
-            &json!({"kind":"plan"}),
-            json!({"state":"unavailable","reason":reason}),
-        ),
+        Preview::Unavailable(reason) => {
+            let matter = matters::record_proposal_outcome(
+                call.db,
+                call.turn,
+                call.tool,
+                call.args,
+                matters::ProposalOutcome::Failed {
+                    reason,
+                    project: None,
+                },
+            )?;
+            let mut body = json!({"state":"unavailable","reason":reason});
+            if let Some(m) = matter {
+                body["matter_id"] = m["matter_id"].clone();
+                body["matter_revision"] = m["revision"].clone();
+            }
+            call.record(&json!({"kind":"plan"}), body)
+        }
     }
 }
 
 pub(super) fn follow(call: &Call<'_>) -> Result<Value> {
-    models::check_fields(call.args, &["request", "action"])?;
+    models::check_fields(
+        call.args,
+        &[
+            "request",
+            "action",
+            "matter_id",
+            "project",
+            "status",
+            "revision",
+        ],
+    )?;
     if !call.secretary() {
         return invalid("secretary_required");
     }
+    let identity = field(&call.turn["to"], "identity")?;
     let action = field(call.args, "action")?;
     let id = call
         .args
         .get("request")
+        .filter(|v| !v.is_null())
         .map(|_| field(call.args, "request"))
         .transpose()?;
-    let target=call.db.query_row(&format!("{REQUEST} WHERE session=?1 AND kind='plan' AND (?2 IS NULL OR id=?2) ORDER BY seq DESC LIMIT 1"),
-        params![call.session(),id],read).optional()?;
+    let matter_id = call
+        .args
+        .get("matter_id")
+        .filter(|v| !v.is_null())
+        .map(|_| field(call.args, "matter_id"))
+        .transpose()?;
+    let project = call
+        .args
+        .get("project")
+        .filter(|v| !v.is_null())
+        .map(|_| field(call.args, "project"))
+        .transpose()?;
+    let status_filter = call
+        .args
+        .get("status")
+        .filter(|v| !v.is_null())
+        .map(|_| field(call.args, "status"))
+        .transpose()?;
+    if let Some(st) = status_filter {
+        if !matches!(
+            st,
+            "open" | "waiting_decision" | "done" | "declined" | "cancelled" | "all"
+        ) {
+            return invalid("invalid_matter_status");
+        }
+    }
+    let expected_revision = call
+        .args
+        .get("revision")
+        .filter(|v| !v.is_null())
+        .map(|v| integer(Some(v), 1, i64::MAX, "invalid_matter_revision"))
+        .transpose()?;
+
+    if action == "matters" {
+        let out = matters::list_for_follow(call.db, identity, matter_id, project, status_filter)?;
+        return call.record(&json!({"kind":"open_matters"}), out);
+    }
+    if action == "dismiss" {
+        let Some(mid) = matter_id else {
+            return invalid("missing_matter_id");
+        };
+        let out = matters::dismiss(call.db, identity, mid, expected_revision)?;
+        return call.record(&json!({"kind":"open_matters"}), out);
+    }
+
+    if action == "status" {
+        if let Some(mid) = matter_id {
+            let out = matters::list_for_follow(call.db, identity, Some(mid), project, Some("all"))?;
+            if out["open"].as_array().is_none_or(Vec::is_empty)
+                && out["recent_done"].as_array().is_none_or(Vec::is_empty)
+            {
+                return call.record(
+                    &json!({"kind":"open_matters"}),
+                    json!({"state":"unavailable","reason":"unknown_open_matter"}),
+                );
+            }
+            return call.record(&json!({"kind":"open_matters"}), out);
+        }
+        if let Some(req_id) = id {
+            let target = call
+                .db
+                .query_row(
+                    &format!("{REQUEST} WHERE identity=?1 AND kind='plan' AND id=?2 ORDER BY seq DESC LIMIT 1"),
+                    params![identity, req_id],
+                    read,
+                )
+                .optional()?;
+            let Some(r) = target else {
+                return call.record(
+                    &json!({"kind":"plan"}),
+                    json!({"state":"unavailable","reason":"no_plan"}),
+                );
+            };
+            let mut out = json!({
+                "state":"verified",
+                "request":r["id"],
+                "revision":r["revision"],
+                "status":r["state"],
+                "completed":summary(call.db,field(&r,"id")?)?.len(),
+            });
+            if r["state"] == "done" && r["receipt"]["result"].is_object() {
+                out["result"] = r["receipt"]["result"].clone();
+            }
+            return call.record(&json!({"kind":"plan_status"}), out);
+        }
+        let target = call
+            .db
+            .query_row(
+                &format!("{REQUEST} WHERE session=?1 AND kind='plan' ORDER BY seq DESC LIMIT 1"),
+                params![call.session()],
+                read,
+            )
+            .optional()?
+            .or_else(|| {
+                call.db
+                    .query_row(
+                        &format!("{REQUEST} WHERE identity=?1 AND kind='plan' AND state='done' ORDER BY seq DESC LIMIT 1"),
+                        params![identity],
+                        read,
+                    )
+                    .optional()
+                    .ok()
+                    .flatten()
+            });
+        let latest_plan_ms = target
+            .as_ref()
+            .and_then(|r| r["created_ms"].as_i64())
+            .unwrap_or(0);
+        if let Some(open_matter) =
+            matters::latest_unapproved_open(call.db, identity, latest_plan_ms)?
+        {
+            let mut out = json!({
+                "state": "verified",
+                "kind": "open_matter",
+                "matter": open_matter,
+            });
+            if let Some(r) = target {
+                out["latest_plan"] = json!({
+                    "request": r["id"],
+                    "revision": r["revision"],
+                    "status": r["state"],
+                });
+            }
+            return call.record(&json!({"kind":"open_matters"}), out);
+        }
+        let Some(r) = target else {
+            return call.record(
+                &json!({"kind":"plan"}),
+                json!({"state":"unavailable","reason":"no_plan"}),
+            );
+        };
+        let mut out = json!({
+            "state":"verified",
+            "request":r["id"],
+            "revision":r["revision"],
+            "status":r["state"],
+            "completed":summary(call.db,field(&r,"id")?)?.len(),
+        });
+        if r["state"] == "done" && r["receipt"]["result"].is_object() {
+            out["result"] = r["receipt"]["result"].clone();
+        }
+        return call.record(&json!({"kind":"plan_status"}), out);
+    }
+
+    let target = call
+        .db
+        .query_row(
+            &format!("{REQUEST} WHERE session=?1 AND kind='plan' AND (?2 IS NULL OR id=?2) ORDER BY seq DESC LIMIT 1"),
+            params![call.session(), id],
+            read,
+        )
+        .optional()?;
     let Some(r) = target else {
         return call.record(
             &json!({"kind":"plan"}),
@@ -165,11 +383,6 @@ pub(super) fn follow(call: &Call<'_>) -> Result<Value> {
         );
     };
     match action {
-        "status" => call.record(
-            &json!({"kind":"plan_status"}),
-            json!({"state":"verified","request":r["id"],"revision":r["revision"],
-            "status":r["state"],"completed":summary(call.db,field(&r,"id")?)?.len()}),
-        ),
         "withdraw" | "continue"
             if matches!(
                 r["state"].as_str(),
@@ -286,7 +499,9 @@ pub(in crate::store::work::personal) fn pause(db: &Connection, req: &Value) -> R
     if r["state"] != "executing" {
         return Ok(r["receipt"].clone());
     }
-    publish(db, &r, json!({"state":"executing","reason":req["reason"]}))
+    let out = publish(db, &r, json!({"state":"executing","reason":req["reason"]}))?;
+    matters::sync_decision(db, &r, "executing", &out)?;
+    Ok(out)
 }
 
 fn complete(db: &Connection, r: &Value, outcome: &mut ControlOutcome, resume: bool) -> Result<()> {
@@ -300,6 +515,7 @@ fn complete(db: &Connection, r: &Value, outcome: &mut ControlOutcome, resume: bo
         resume
     };
     let mut result = publish(db, r, report)?;
+    matters::sync_decision(db, r, "done", &result)?;
     // The reviewed audience receives the minimal result. No credential,
     // raw directory entry or unreviewed project fields enter the prompt.
     let continuation =
