@@ -48,6 +48,10 @@ class Terminal:
         self.run("load-buffer", "-", data=text)
         self.run("paste-buffer", "-p", "-d")
 
+    def say(self, text):
+        self.type(text)
+        self.keys("Enter")
+
     def wait(self, label, timeout=12, *, also=(), absent=()):
         # tmux can capture a partial redraw. Require the title and all review
         # fields in one frame before sending any confirmation keys.
@@ -63,3 +67,25 @@ class Terminal:
             time.sleep(.05)
         raise AssertionError(([text for text in expected if text not in view],
                               [text for text in absent if text in view], view[-1400:]))
+
+
+def turn_metrics(turn, model_requests, decisions=0):
+    """Collect host starts, tool calls, duplicates and user decisions for a turn."""
+    calls = turn.get("calls") or []
+    seen = {}
+    tools = []
+    for c in calls:
+        src = c.get("source") or {}
+        key = (c.get("tool"), src.get("view") or src.get("kind"), src.get("project"))
+        tools.append((c.get("tool"), src.get("view") or src.get("kind"), c.get("state")))
+        if c.get("state") != "waiting":
+            seen[key] = seen.get(key, 0) + 1
+    duplicates = sum(max(0, count - 1) for count in seen.values())
+    return dict(
+        decisions=decisions,
+        host_starts=int(turn.get("starts") or 0),
+        model_requests=model_requests,
+        tools=tools,
+        tool_calls=len(calls),
+        duplicate_tools=duplicates,
+    )
