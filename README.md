@@ -411,6 +411,7 @@ See the [full static channel & Meeting protocol specification](README.zh-CN.md#�
 | **Harnesses & Plugins** | [DSH, Codex, AGY & Pi plugins and resident teams](docs/harnesses.md) |
 | **MemOS Memory Engine** | [MemOS Universal Management API (`/api/v1`)](docs/memory-api.md) |
 | **Upgrades, Backups & Handover** | [Offline storage preflight & upgrade](docs/storage-preflight.zh-CN.md) · [Offline backup, restore & handover](docs/recovery.zh-CN.md) |
+| **M64–M70 (proposed)** | [Home secretary repair plan](docs/plan-m64-m70.zh-CN.md) · [46 user operation groups](docs/secretary-actions-m64-m70.zh-CN.md) · [Acceptance criteria](docs/plan-m64-m70.zh-CN.md#verification) |
 | **M57–M63** | [Acceptance report & open items](docs/acceptance-m57-m63.zh-CN.md) · [Secretary continuity, staff directory and hiring plan](docs/plan-m57-m63.zh-CN.md) · [Permissions](docs/plan-m57-m63.zh-CN.md#access) · [Acceptance criteria](docs/plan-m57-m63.zh-CN.md#verification) |
 | **M50–M56** | [Verification and gaps](docs/acceptance-m50-m56.zh-CN.md) · [Direct conversations, permissions and delegated work](docs/roadmap-m50-m56.zh-CN.md) · [Implementation plan](docs/plan-m50-m56.zh-CN.md) · [Tests of agent autonomy](docs/plan-m50-m56.zh-CN.md#blind) |
 | **M43–M49** | [Single-machine agent collaboration roadmap](docs/roadmap-m43-m49.zh-CN.md) · [Implementation plan and acceptance criteria](docs/plan-m43-m49.zh-CN.md) · [Joint acceptance](docs/acceptance-m43-m49.zh-CN.md) |
