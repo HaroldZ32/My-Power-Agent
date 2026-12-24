@@ -283,7 +283,7 @@ def restore_legacy(lab, context, old):
 def managed_upgrade(home, old, version="0.2.2"):
     """Upgrade a real Linux installation and restore its automatic backup with both releases."""
     old_writer, old_memory = {"0.2.2": (29, 2), "0.3.0": (35, 3), "0.4.0": (38, 3),
-                              "0.5.0": (47, 3)}[version]
+                              "0.5.0": (47, 3), "0.6.0": (53, 3)}[version]
     lab = Lab(home)
     installed = home / ".local/bin"
     state = home / "state"
