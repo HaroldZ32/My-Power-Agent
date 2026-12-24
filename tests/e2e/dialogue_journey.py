@@ -14,7 +14,7 @@ from first_project import PROJECT, login_workflow
 from harness_profiles import Model
 from model_meeting import CHECK, CHECKS, MODULE
 from personal_chat import pick
-from personal_tools import Chat, say, setup, turns
+from personal_tools import Chat, model_input, say, setup, turns
 from plan_lab import approve, pending, proposed, send
 from roadmap_lab import BINS, nonce
 from terminal_lab import Terminal
@@ -33,36 +33,40 @@ ONLY = "KEEP-IN-QA-CHAT"
 def secretary(api, messages, names):
     wire = str(messages)
     assert ONLY not in wire and api.home not in wire
+    payload = model_input(messages)
+    cont = payload.get("continuation") or {}
+    cont_wire = json.dumps(cont, ensure_ascii=False)
+    tools_wire = "\n".join(str(m["content"]) for m in messages if m["role"] == "tool")
     if api.stage == "hello":
         return "HELLO-LOGIN"
     if api.stage == "follow":
         assert "HELLO-LOGIN" in wire
         return "CHECK-REPEATED-INPUT"
     if api.stage == "intake":
-        if '"candidates"' in wire and '"verified"' in wire:
+        if '"candidates"' in tools_wire and '"verified"' in tools_wire:
             # Read only the candidate returned by this conversation. The
             # model fixture cannot use a name from the test observer.
-            data = wire.split('"people":', 1)[1].lstrip()
+            data = tools_wire.split('"people":', 1)[1].lstrip()
             people, _ = json.JSONDecoder().raw_decode(data)
             person, = people
             return "chat_staffing", dict(mode="mixed", project=PROJECT, count=3, people=[person["name"]],
                                          leader="first_hire", positions=["测试", "负责人", "开发"])
-        if '"imported"' in wire:
-            assert "joined" not in wire
+        if '"imported"' in cont_wire:
+            assert "joined" not in cont_wire
             return "chat_lookup", dict(view="candidates", project=PROJECT)
-    if api.stage == "repair" and '"done"' not in wire:
-        if "submitted_evidence" not in wire:
+    if api.stage == "repair" and cont.get("state") != "done":
+        if "submitted_evidence" not in cont_wire:
             return "chat_lookup", dict(view="reports", project=PROJECT)
-        assert FOUND in wire and SUMMARY in wire and "observed_ms" in wire
+        assert FOUND in cont_wire and SUMMARY in cont_wire and "observed_ms" in cont_wire
         return api.tool, api.params
     if api.stage == "load":
         assert SUMMARY not in wire and FOUND not in wire
-        if "verified" in wire and "observed_ms" in wire:
+        if '"verified"' in tools_wire and "observed_ms" in tools_wire:
             return "PAY-TEAM-CHECKED"
         return "chat_lookup", dict(view="team_load", project="pay")
     if api.stage == "question":
-        if "answered" in wire:
-            assert "Directory" in wire
+        if cont.get("state") == "answered":
+            assert "Directory" in cont_wire
             return "CHOICE-SAVED"
         return "chat_question", dict(question="Choose a delivery format", choices=["Archive", "Directory"])
     return proposed(api, messages, names)
@@ -87,10 +91,8 @@ def onboarding(lab, api, tty, source):
     req = pending(lab, tty)
     tty.wait("本机接入", also=("只读", "不启动付费执行", str(source)))
     tty.keys("1", "Enter")
-    tty.wait("读取许可", also=("可调入人选", "允许一次"), timeout=35)
+    tty.wait("新建 2", also=("任命负责人", "开发", "测试"), absent=("读取许可",), timeout=35)
     assert lab.api("secretary", action="personal.request", id=req["id"])["state"] == "done"
-    tty.keys("1", "Enter")
-    tty.wait("新建 2", also=("任命负责人", "开发", "测试"), timeout=35)
     assert not lab.board(PROJECT)["seats"]
     req = pending(lab, tty)
     qa, leader, dev = req["effect"]["people"]
@@ -219,11 +221,8 @@ def other_project(lab, api, tty):
     approve(lab, api, tty, pending(lab, tty))
     api.stage = "load"
     say(tty, "先别动登录项目，支付那边现在谁有空？")
-    tty.wait("读取许可", also=("pay", "姓名、职位和工作负载"), timeout=35)
-    r, = turns(lab)["pending"]
-    assert r["resource"]["project"] == "pay" and r["resource"]["instance"] == lab.board("pay")["instance"]
-    tty.keys("1", "Enter")
-    tty.wait("PAY-TEAM-CHECKED", also=("已核实",), absent=("正在回复",), timeout=35)
+    tty.wait("PAY-TEAM-CHECKED", also=("已核实",), absent=("正在回复", "读取许可"), timeout=35)
+    assert not turns(lab)["pending"]
     assert lab.board(PROJECT) == before and not lab.board("pay")["seats"]
     api.stage = "question"
     say(tty, "这版交付前问我一下格式。")

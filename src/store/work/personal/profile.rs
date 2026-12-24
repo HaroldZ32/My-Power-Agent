@@ -60,6 +60,76 @@ pub(super) fn selected(db: &Connection, address: &address::Address) -> Result<(V
     Ok((view, seat))
 }
 
+pub(super) fn describe(db: &Connection, address: &address::Address) -> Result<Value> {
+    if address.id == secretary_id(db)? {
+        return match roles::service_seat(db, "secretary") {
+            Ok((version, seat)) => Ok(json!({
+                "state": "configured",
+                "origin": "secretary",
+                "inherited_from": Value::Null,
+                "harness": seat.harness,
+                "model": seat.model,
+                "model_state": if seat.model.is_none() { "host_default" } else { "configured" },
+                "effort": seat.effort,
+                "profile_id": seat.profile.as_ref().map(|b| &b.profile_id),
+                "revision": seat.profile.as_ref().map(|b| b.revision),
+                "source_ref": seat.source_ref,
+                "version": version,
+            })),
+            Err(e @ Error::Storage(_)) => Err(e),
+            Err(_) => Ok(json!({
+                "state": "unconfigured",
+                "origin": "secretary",
+                "inherited_from": Value::Null,
+                "model_state": "unconfigured",
+            })),
+        };
+    }
+    let personal = record(db, &address.identity)?;
+    let (origin, inherited_from, setting) = if personal["binding"].is_object() {
+        ("person", Value::Null, personal)
+    } else {
+        let org = record(db, DEFAULT)?;
+        if org["binding"].is_object() {
+            ("organization_default", json!("organization"), org)
+        } else {
+            return Ok(json!({
+                "state": "unconfigured",
+                "origin": "none",
+                "inherited_from": Value::Null,
+                "model_state": "unconfigured",
+            }));
+        }
+    };
+    let binding = models::Binding::from_request(&setting["binding"])?;
+    match binding.resolve(db) {
+        Ok(seat) => Ok(json!({
+            "state": "configured",
+            "origin": origin,
+            "inherited_from": inherited_from,
+            "harness": seat.harness,
+            "model": seat.model,
+            "model_state": if seat.model.is_none() { "host_default" } else { "configured" },
+            "effort": seat.effort,
+            "profile_id": binding.profile_id,
+            "revision": binding.revision,
+            "source_ref": seat.source_ref,
+            "version": setting["version"],
+        })),
+        Err(e @ Error::Storage(_)) => Err(e),
+        Err(e) => Ok(json!({
+            "state": "unavailable",
+            "origin": origin,
+            "inherited_from": inherited_from,
+            "model_state": "unavailable",
+            "issue": e.code(),
+            "profile_id": binding.profile_id,
+            "revision": binding.revision,
+            "version": setting["version"],
+        })),
+    }
+}
+
 pub(super) fn options(db: &Connection, req: &Value) -> Result<Value> {
     models::check_fields(req, &["action", "to"])?;
     let contact = peer(db, req)?;

@@ -285,7 +285,14 @@ impl ControlPlaneHandle {
             for name in ["op", "token", "agent_id"] {
                 args.remove(name);
             }
-            let platform = if planning {
+            let needs_platform = planning
+                || (req["op"] == "chat_lookup"
+                    && scope.role == ServiceRole::Secretary
+                    && matches!(
+                        args.get("view").and_then(Value::as_str),
+                        Some("models" | "people" | "staff_config" | "candidates")
+                    ));
+            let platform = if needs_platform {
                 self.plan_platform().await
             } else {
                 Value::Null

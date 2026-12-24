@@ -51,9 +51,12 @@ pub(crate) fn directory(args: &Value) -> Option<&str> {
     if args.as_object()?.len() != 1 {
         return None;
     }
-    args["view"]
-        .as_str()
-        .filter(|v| matches!(*v, "people" | "projects" | "models" | "coordination"))
+    args["view"].as_str().filter(|v| {
+        matches!(
+            *v,
+            "people" | "projects" | "models" | "coordination" | "staff_config"
+        )
+    })
 }
 
 // Returns true only if the ordinary synchronous reply must be suppressed.

@@ -349,6 +349,52 @@ fn ready_round(db: &Connection, key: &str, expected_round: Option<u64>) -> Resul
     .map_err(Into::into)
 }
 
+fn find_non_overlapping(
+    haystack: &str,
+    needle: &str,
+    claimed: &[(usize, usize)],
+    word_boundary: bool,
+) -> Option<(usize, usize)> {
+    if needle.is_empty() {
+        return None;
+    }
+    let starts_alnum = needle
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_alphanumeric());
+    let ends_alnum = needle
+        .chars()
+        .last()
+        .is_some_and(|c| c.is_ascii_alphanumeric());
+    let mut start = 0;
+    while start < haystack.len() {
+        let rel = haystack[start..].find(needle)?;
+        let abs_start = start + rel;
+        let abs_end = abs_start + needle.len();
+        let overlaps = claimed.iter().any(|&(s, e)| abs_start < e && abs_end > s);
+        let boundary_ok = !word_boundary
+            || ((!starts_alnum
+                || haystack[..abs_start]
+                    .chars()
+                    .next_back()
+                    .is_none_or(|c| !c.is_ascii_alphanumeric()))
+                && (!ends_alnum
+                    || haystack[abs_end..]
+                        .chars()
+                        .next()
+                        .is_none_or(|c| !c.is_ascii_alphanumeric())));
+        if !overlaps && boundary_ok {
+            return Some((abs_start, abs_end));
+        }
+        start = abs_start
+            + haystack[abs_start..]
+                .chars()
+                .next()
+                .map_or(1, char::len_utf8);
+    }
+    None
+}
+
 fn align_displayed_people(observed: &[Value], answer: &str) -> Vec<Value> {
     let mut name_counts: BTreeMap<String, usize> = BTreeMap::new();
     for entry in observed {
@@ -358,24 +404,57 @@ fn align_displayed_people(observed: &[Value], answer: &str) -> Vec<Value> {
         }
     }
     let answer_folded = people::fold(answer);
-    let mut ranked: Vec<(bool, usize, usize, bool, Value)> = Vec::new();
-    for (idx, entry) in observed.iter().enumerate() {
-        let id = entry["id"].as_str().unwrap_or_default();
-        let name = entry["name"].as_str().unwrap_or_default().trim();
+    let mut offsets: Vec<Option<usize>> = vec![None; observed.len()];
+    let mut ambiguous_flags: Vec<bool> = vec![false; observed.len()];
+    let mut claimed: Vec<(usize, usize)> = Vec::new();
+    // Pass 1: exact #id mentions (longest ID first so #8381 claims before #838).
+    let mut id_order: Vec<usize> = (0..observed.len()).collect();
+    id_order.sort_by(|&a, &b| {
+        let la = observed[a]["id"].as_str().map_or(0, str::len);
+        let lb = observed[b]["id"].as_str().map_or(0, str::len);
+        lb.cmp(&la).then(a.cmp(&b))
+    });
+    for idx in id_order {
+        let id = observed[idx]["id"].as_str().unwrap_or_default();
+        if id.is_empty() {
+            continue;
+        }
         let id_tag = people::fold(&format!("#{id}"));
-        let mut offset = (!id.is_empty())
-            .then(|| answer_folded.find(&id_tag))
-            .flatten();
-        let mut ambiguous = false;
-        if offset.is_none() && !name.is_empty() {
-            let folded = people::fold(name);
+        if let Some((s, e)) = find_non_overlapping(&answer_folded, &id_tag, &claimed, true) {
+            offsets[idx] = Some(s);
+            claimed.push((s, e));
+        }
+    }
+    // Pass 2: folded names, longest first so e.g. "Anna" / "小王子" claims before "Ann" / "小王".
+    let mut name_order: Vec<(usize, String)> = observed
+        .iter()
+        .enumerate()
+        .filter(|(idx, _)| offsets[*idx].is_none())
+        .filter_map(|(idx, entry)| {
+            let name = entry["name"].as_str().unwrap_or_default().trim();
+            (!name.is_empty()).then(|| (idx, people::fold(name)))
+        })
+        .collect();
+    name_order.sort_by(|(ia, na), (ib, nb)| nb.len().cmp(&na.len()).then(ia.cmp(ib)));
+    for (idx, folded) in name_order {
+        let homonym = name_counts.get(&folded).copied().unwrap_or(0) > 1;
+        if let Some((s, e)) = find_non_overlapping(&answer_folded, &folded, &claimed, true) {
+            offsets[idx] = Some(s);
+            claimed.push((s, e));
+            if homonym {
+                ambiguous_flags[idx] = true;
+            }
+        } else if homonym {
             if let Some(pos) = answer_folded.find(&folded) {
-                offset = Some(pos);
-                if name_counts.get(&folded).copied().unwrap_or(0) > 1 {
-                    ambiguous = true;
-                }
+                offsets[idx] = Some(pos);
+                ambiguous_flags[idx] = true;
             }
         }
+    }
+    let mut ranked: Vec<(bool, usize, usize, Value)> = Vec::new();
+    for (idx, entry) in observed.iter().enumerate() {
+        let offset = offsets[idx];
+        let ambiguous = ambiguous_flags[idx];
         let mentioned = offset.is_some();
         let mut clean = json!({
             "id": entry["id"],
@@ -392,19 +471,13 @@ fn align_displayed_people(observed: &[Value], answer: &str) -> Vec<Value> {
         if ambiguous {
             clean["ambiguous_order"] = json!(true);
         }
-        ranked.push((
-            !mentioned,
-            offset.unwrap_or(usize::MAX),
-            idx,
-            ambiguous,
-            clean,
-        ));
+        ranked.push((!mentioned, offset.unwrap_or(usize::MAX), idx, clean));
     }
-    ranked.sort_by_key(|(unmentioned, offset, idx, _, _)| (*unmentioned, *offset, *idx));
+    ranked.sort_by_key(|(unmentioned, offset, idx, _)| (*unmentioned, *offset, *idx));
     ranked
         .into_iter()
         .enumerate()
-        .map(|(ordinal, (_, _, _, _, mut item))| {
+        .map(|(ordinal, (_, _, _, mut item))| {
             item["ordinal"] = json!(ordinal + 1);
             item
         })
@@ -847,12 +920,13 @@ mod tests {
     #[test]
     fn chat_budget_holds_the_original_read_without_granting_or_losing_it() {
         let mut s = store();
+        team(&mut s, "delta");
         set_turn_limit(&mut s, "one", json!(1));
         let waiting = tool_request(
             &s.db,
             "lookup-budget",
             "chat_lookup",
-            &json!({"view":"people"}),
+            &json!({"view":"progress","project":"delta"}),
         );
         let req = json!({"action":"personal.decide","id":waiting["request"],"revision":1,"decision":"session"});
         assert_eq!(
@@ -902,15 +976,35 @@ mod tests {
     #[test]
     fn personal_evidence_is_read_only_and_scoped_to_the_original_recipient_and_call() {
         let mut s = store();
+        team(&mut s, "delta");
         people::insert(&s.db, "8141", "ReceiptFixture8141").unwrap();
         let actor = json!(address::person(&s.db, "8141").unwrap().address);
-        let pending = tool_request(&s.db, "proof", "chat_lookup", &json!({"view":"people"}));
+        {
+            let tx = s.db.transaction().unwrap();
+            let p = Store::query_project(&tx, "delta").unwrap().unwrap();
+            let v = Board::load(&tx, &p).unwrap().version;
+            Store::work_tx(
+                &tx,
+                "delta",
+                "0",
+                &json!({"action":"create","version":v,"request_id":"e-task","outcome":"ReceiptFixtureTask","scope":"s","acceptance":"a"}),
+                None,
+            )
+            .unwrap();
+            tx.commit().unwrap();
+        }
+        let pending = tool_request(
+            &s.db,
+            "proof",
+            "chat_lookup",
+            &json!({"view":"progress","project":"delta"}),
+        );
         let page = list(&s.db, &json!({})).unwrap();
         let turn = &page["items"][0];
         let query = json!({"action":"personal.evidence","request_id":"proof","to":turn["to"],"call_id":turn["calls"][0]["call_id"]});
         let before = s.secretary(&query).unwrap().value;
         assert_eq!(before["request"]["state"], "pending");
-        assert!(before["result"].is_null() && !before.to_string().contains("ReceiptFixture8141"));
+        assert!(before["result"].is_null() && !before.to_string().contains("ReceiptFixtureTask"));
         let decision = json!({"id":pending["request"],"revision":1,"decision":"once"});
         requests::decide(&s.db, &decision).unwrap();
         launch(&s.db, "proof").unwrap();
@@ -918,7 +1012,7 @@ mod tests {
         let proof = s.secretary(&query).unwrap().value;
         assert_eq!(proof["request"]["state"], "allowed_once");
         assert_eq!(proof["result"]["state"], "verified");
-        assert!(proof["result"].to_string().contains("ReceiptFixture8141"));
+        assert!(proof["result"].to_string().contains("ReceiptFixtureTask"));
         assert!(proof["request"].get("host_session").is_none());
         assert!(proof["request"].get("scope").is_none());
         let mut wrong = query.clone();
@@ -927,7 +1021,12 @@ mod tests {
         wrong = query.clone();
         wrong["call_id"] = json!("other");
         assert!(s.secretary(&wrong).is_err());
-        let other = tool_request(&s.db, "refusal", "chat_lookup", &json!({"view":"people"}));
+        let other = tool_request(
+            &s.db,
+            "refusal",
+            "chat_lookup",
+            &json!({"view":"progress","project":"delta"}),
+        );
         requests::decide(
             &s.db,
             &json!({"id":other["request"],"revision":1,"decision":"deny"}),
@@ -939,7 +1038,7 @@ mod tests {
         wrong["call_id"] = receipt(&s.db, "refusal").unwrap()["calls"][0]["call_id"].clone();
         let denied = s.secretary(&wrong).unwrap().value;
         assert_eq!(denied["request"]["state"], "denied");
-        assert!(!denied.to_string().contains("ReceiptFixture8141"));
+        assert!(!denied.to_string().contains("ReceiptFixtureTask"));
         requests::revoke(
             &s.db,
             &json!({"action":"personal.revoke","session":turn["session"],"to":turn["to"]}),
@@ -1566,8 +1665,18 @@ mod tests {
         let turn = launch(db, key).unwrap();
         let actor = secretary_id(db).unwrap();
         let id = mint_random_hex(16).unwrap();
+        // Direct secretary directory views skip native prompts automatically.
+        for direct in ["people", "models", "projects", "staff_config"] {
+            let direct_open = json!({"action":"personal.native.open","request_id":key,"actor":actor,"id":mint_random_hex(16).unwrap(),"harness":"pi","host_session":"one",
+                "details":{"ttl_ms":70000,"origin":format!("dir-{direct}"),"call":"lookup","prompt":{"kind":"permission","question":"Directory?","directory":direct}}});
+            assert_eq!(
+                requests::native::handle(db, &direct_open).unwrap()["reuse"],
+                true
+            );
+        }
+        // Restricted coordination view still requires native permission and honors refusals.
         let mut open = json!({"action":"personal.native.open","request_id":key,"actor":actor,"id":id,"harness":"pi","host_session":"one",
-            "details":{"ttl_ms":70000,"origin":"wire","call":"lookup","prompt":{"kind":"permission","question":"Directory?","directory":"people"}}});
+            "details":{"ttl_ms":70000,"origin":"wire","call":"lookup","prompt":{"kind":"permission","question":"Conflicts?","directory":"coordination"}}});
         requests::native::handle(db, &open).unwrap();
         requests::decide(db, &json!({"id":id,"revision":1,"decision":"deny"})).unwrap();
         open["id"] = json!(mint_random_hex(16).unwrap());
@@ -1579,22 +1688,21 @@ mod tests {
             &json!({"action":"personal.native.sent","sent":true,"id":id,"host_session":"one"}),
         )
         .unwrap();
-        let args =
-            json!({"request_id":key,"actor":actor,"tool":"chat_lookup","args":{"view":"people"}});
+        let args = json!({"request_id":key,"actor":actor,"tool":"chat_lookup","args":{"view":"coordination"}});
         assert_eq!(requests::tool(db, &args).unwrap()["state"], "denied");
         assert_eq!(list(db, &json!({})).unwrap()["pending"], json!([]));
-        open["details"]["prompt"]["directory"] = json!("models");
-        assert_eq!(
-            requests::native::handle(db, &open).unwrap()["id"],
-            open["id"]
-        );
         finish(db, &json!({"request_id":key,"answer":"Stopped."})).unwrap();
         requests::revoke(
             db,
             &json!({"action":"personal.revoke","session":turn["session"],"to":turn["to"]}),
         )
         .unwrap();
-        let lookup = tool_request(db, "after-revoke", "chat_lookup", &json!({"view":"people"}));
+        let lookup = tool_request(
+            db,
+            "after-revoke",
+            "chat_lookup",
+            &json!({"view":"coordination"}),
+        );
         assert_eq!(lookup["state"], "waiting");
     }
 
@@ -1608,10 +1716,9 @@ mod tests {
         let actor = secretary_id(db).unwrap();
         let id = mint_random_hex(16).unwrap();
         let mut open = json!({"action":"personal.native.open","request_id":key,"actor":actor,"id":id,"harness":"pi","host_session":"owner",
-            "details":{"ttl_ms":70000,"origin":"wire","call":"lookup","prompt":{"kind":"permission","question":"Directory?","directory":"people"}}});
+            "details":{"ttl_ms":70000,"origin":"wire","call":"lookup","prompt":{"kind":"permission","question":"Conflicts?","directory":"coordination"}}});
         requests::native::handle(db, &open).unwrap();
-        let read =
-            json!({"request_id":key,"actor":actor,"tool":"chat_lookup","args":{"view":"people"}});
+        let read = json!({"request_id":key,"actor":actor,"tool":"chat_lookup","args":{"view":"coordination"}});
         open["id"] = json!(mint_random_hex(16).unwrap());
         open["details"]["origin"] = json!("second");
         open["details"]["call"] = json!("other");
@@ -1644,16 +1751,16 @@ mod tests {
         launch(db, key).unwrap();
         let actor = secretary_id(db).unwrap();
         let id = mint_random_hex(16).unwrap();
-        let mut open = json!({"action":"personal.native.open","request_id":key,"actor":actor,"id":id,"harness":"pi","host_session":"owner",
-            "details":{"ttl_ms":70000,"origin":"wire","call":"lookup","prompt":{"kind":"permission","question":"Directory?","directory":"people"}}});
+        let open = json!({"action":"personal.native.open","request_id":key,"actor":actor,"id":id,"harness":"pi","host_session":"owner",
+            "details":{"ttl_ms":70000,"origin":"wire","call":"lookup","prompt":{"kind":"permission","question":"Conflicts?","directory":"coordination"}}});
         requests::native::handle(db, &open).unwrap();
-        let mut read = json!({"request_id":key,"actor":actor,"tool":"chat_lookup","args":{"view":"people"},
+        let mut read = json!({"request_id":key,"actor":actor,"tool":"chat_lookup","args":{"view":"coordination"},
             "native_grant":{"id":id,"session":"owner"}});
         assert!(requests::tool(db, &read).is_err());
         requests::decide(db, &json!({"id":id,"revision":1,"decision":"once"})).unwrap();
         read["args"]["view"] = json!("models");
         assert!(requests::tool(db, &read).is_err());
-        read["args"]["view"] = json!("people");
+        read["args"]["view"] = json!("coordination");
         read["native_grant"]["session"] = json!("elsewhere");
         assert!(requests::tool(db, &read).is_err());
         read["native_grant"]["session"] = json!("owner");
@@ -1668,26 +1775,6 @@ mod tests {
         read.as_object_mut().unwrap().remove("native_grant");
         let pending = requests::tool(db, &read).unwrap();
         assert_eq!(pending["state"], "waiting");
-        finish(
-            db,
-            &json!({"request_id":key,"reason":"service_interrupted"}),
-        )
-        .unwrap();
-        requests::decide(
-            db,
-            &json!({"id":pending["request"],"revision":pending["revision"],"decision":"session"}),
-        )
-        .unwrap();
-        launch(db, key).unwrap();
-        open["id"] = json!(mint_random_hex(16).unwrap());
-        open["details"]["origin"] = json!("second");
-        open["host_session"] = json!("new-host");
-        assert_eq!(requests::native::handle(db, &open).unwrap()["reuse"], true);
-        assert_eq!(requests::tool(db, &read).unwrap()["state"], "verified");
-        assert!(list(db, &json!({})).unwrap()["pending"]
-            .as_array()
-            .unwrap()
-            .is_empty());
     }
 
     #[test]
@@ -1998,27 +2085,39 @@ mod tests {
 
     #[test]
     fn session_read_does_not_widen_and_revoke_prevents_queued_resumption() {
-        let store = store();
+        let mut store = store();
+        team(&mut store, "delta");
         let db = &store.db;
-        let r = tool_request(db, "one", "chat_lookup", &json!({"view":"models"}));
+        let r = tool_request(
+            db,
+            "one",
+            "chat_lookup",
+            &json!({"view":"progress","project":"delta"}),
+        );
         assert_eq!(r["state"], "waiting");
-        assert!(r.get("items").is_none());
+        assert!(r.get("lines").is_none());
         let allow =
             json!({"action":"personal.decide","id":r["request"],"revision":1,"decision":"session"});
         let resumed = requests::decide(db, &allow).unwrap();
         assert_eq!(resumed["resume"]["continuation"]["state"], "verified");
         launch(db, "one").unwrap();
-        finish(
-            db,
-            &json!({"request_id":"one","answer":"available profiles"}),
-        )
-        .unwrap();
+        finish(db, &json!({"request_id":"one","answer":"progress checked"})).unwrap();
         assert_eq!(
-            tool_request(db, "two", "chat_lookup", &json!({"view":"models"}))["state"],
+            tool_request(
+                db,
+                "two",
+                "chat_lookup",
+                &json!({"view":"progress","project":"delta"})
+            )["state"],
             "verified"
         );
         finish(db, &json!({"request_id":"two","answer":"updated"})).unwrap();
-        let r = tool_request(db, "three", "chat_lookup", &json!({"view":"people"}));
+        let r = tool_request(
+            db,
+            "three",
+            "chat_lookup",
+            &json!({"view":"attention","project":"delta"}),
+        );
         assert_eq!(r["state"], "waiting");
         let once =
             json!({"action":"personal.decide","id":r["request"],"revision":1,"decision":"once"});
@@ -2027,7 +2126,12 @@ mod tests {
         requests::revoke(db, &json!({"session":session})).unwrap();
         assert!(launch(db, "three").is_err());
         assert!(requests::decide(db, &once).unwrap().get("resume").is_none());
-        let again = tool_request(db, "four", "chat_lookup", &json!({"view":"models"}));
+        let again = tool_request(
+            db,
+            "four",
+            "chat_lookup",
+            &json!({"view":"progress","project":"delta"}),
+        );
         assert_eq!(again["state"], "waiting");
         db.execute(
             "UPDATE chat_requests SET expires_ms=0 WHERE id=?",
@@ -2283,27 +2387,17 @@ mod tests {
         begin(db, &m).unwrap();
         launch(db, "t1").unwrap();
         finish(db, &json!({"request_id":"t1","answer":"CHIT-REPLY"})).unwrap();
-        // Turn 2: verified roster lookup with reversed answer display order
+        // Turn 2: direct verified roster lookup with reversed answer display order (zero prompts!)
         let mut m = message(db, "t2");
         m["text"] = json!("ROSTER-PROMPT");
         begin(db, &m).unwrap();
         launch(db, "t2").unwrap();
-        let pending = requests::tool(
+        let roster = requests::tool(
             db,
             &json!({"request_id":"t2","actor":secretary_id(db).unwrap(),"tool":"chat_lookup","args":{"view":"people"}}),
         )
         .unwrap();
-        finish(
-            db,
-            &json!({"request_id":"t2","reason":"service_interrupted"}),
-        )
-        .unwrap();
-        requests::decide(
-            db,
-            &json!({"id":pending["request"],"revision":1,"decision":"session"}),
-        )
-        .unwrap();
-        launch(db, "t2").unwrap();
+        assert_eq!(roster["state"], "verified");
         finish(
             db,
             &json!({"request_id":"t2","answer":"先列 BetaTwo，再列 AlphaOne"}),
@@ -2331,14 +2425,14 @@ mod tests {
             &json!({"request_id":"t3","answer":"FAIL-REPLY-NO-PROFILE"}),
         )
         .unwrap();
-        // Turn 4: denied read
+        // Turn 4: denied restricted read (progress still requires permission!)
         let mut m = message(db, "t4");
         m["text"] = json!("DENY-PROMPT");
         begin(db, &m).unwrap();
         launch(db, "t4").unwrap();
         let deny_req = requests::tool(
             db,
-            &json!({"request_id":"t4","actor":secretary_id(db).unwrap(),"tool":"chat_lookup","args":{"view":"team_load","project":"delta"}}),
+            &json!({"request_id":"t4","actor":secretary_id(db).unwrap(),"tool":"chat_lookup","args":{"view":"progress","project":"delta"}}),
         )
         .unwrap();
         finish(
@@ -2434,11 +2528,13 @@ mod tests {
         assert_eq!(first["starts"], 1);
         // Stale launch with wrong round cannot steal or double-deduct budget.
         assert!(launch_round(db, key, Some(0)).is_err());
+        // Direct people lookup returns verified immediately with zero permission prompts.
         let p1 = requests::tool(
             db,
             &json!({"request_id":key,"actor":secretary_id(db).unwrap(),"attempt":1,"tool":"chat_lookup","args":{"view":"people"}}),
         )
         .unwrap();
+        assert_eq!(p1["state"], "verified");
         // Tool call with stale attempt is rejected.
         assert_eq!(
             requests::tool(
@@ -2449,6 +2545,22 @@ mod tests {
             .code(),
             "personal_turn_inactive"
         );
+        // Duplicate identical direct lookup in the same turn reuses verified data without re-querying.
+        let dup = requests::tool(
+            db,
+            &json!({"request_id":key,"actor":secretary_id(db).unwrap(),"attempt":1,"tool":"chat_lookup","args":{"view":"people"}}),
+        )
+        .unwrap();
+        assert_eq!(dup["state"], "verified");
+        assert_eq!(dup["reused"], true);
+        assert_eq!(dup["no_new_information"], true);
+        // Call 2: session-permitted read on progress (still restricted!)
+        let p_prog = requests::tool(
+            db,
+            &json!({"request_id":key,"actor":secretary_id(db).unwrap(),"attempt":1,"tool":"chat_lookup","args":{"view":"progress","project":"delta"}}),
+        )
+        .unwrap();
+        assert_eq!(p_prog["state"], "waiting");
         finish(
             db,
             &json!({"request_id":key,"attempt":1,"reason":"service_interrupted"}),
@@ -2456,7 +2568,7 @@ mod tests {
         .unwrap();
         requests::decide(
             db,
-            &json!({"id":p1["request"],"revision":1,"decision":"session"}),
+            &json!({"id":p_prog["request"],"revision":1,"decision":"session"}),
         )
         .unwrap();
         // Round is now 1; stale launcher for round 0 must not acquire.
@@ -2474,19 +2586,10 @@ mod tests {
         .unwrap();
         assert_eq!(ignored["status"], "generating");
         assert_eq!(ignored["starts"], 2);
-        // Duplicate identical lookup in the same turn reuses verified data without re-prompting.
-        let dup = requests::tool(
-            db,
-            &json!({"request_id":key,"actor":secretary_id(db).unwrap(),"attempt":2,"tool":"chat_lookup","args":{"view":"people"}}),
-        )
-        .unwrap();
-        assert_eq!(dup["state"], "verified");
-        assert_eq!(dup["reused"], true);
-        assert_eq!(dup["no_new_information"], true);
-        // Call 2: one-time read on team_load
+        // Call 3: one-time read on attention
         let p2 = requests::tool(
             db,
-            &json!({"request_id":key,"actor":secretary_id(db).unwrap(),"attempt":2,"tool":"chat_lookup","args":{"view":"team_load","project":"delta"}}),
+            &json!({"request_id":key,"actor":secretary_id(db).unwrap(),"attempt":2,"tool":"chat_lookup","args":{"view":"attention","project":"delta"}}),
         )
         .unwrap();
         finish(
@@ -2501,12 +2604,15 @@ mod tests {
         .unwrap();
         let third = launch_round(db, key, Some(2)).unwrap();
         assert_eq!(third["starts"], 3);
-        // Earlier session-permitted people lookup is preserved in turn_evidence!
+        // Earlier direct people & session-permitted progress lookups are preserved in turn_evidence!
         let ev = third["turn_evidence"].as_array().unwrap();
         assert!(ev
             .iter()
             .any(|e| e["source"]["view"] == "people" && e["reusable"] == true));
-        // Call 3: question; after answering, one-time team_load must NOT be replayed.
+        assert!(ev
+            .iter()
+            .any(|e| e["source"]["view"] == "progress" && e["reusable"] == true));
+        // Call 4: question; after answering, one-time attention must NOT be replayed.
         let p3 = requests::tool(
             db,
             &json!({"request_id":key,"actor":secretary_id(db).unwrap(),"attempt":3,"tool":"chat_question","args":{"question":"Continue?","choices":["Yes","No"]}}),
@@ -2527,12 +2633,11 @@ mod tests {
         let fourth = launch_round(db, key, Some(3)).unwrap();
         assert_eq!(fourth["starts"], 4);
         let ev4 = fourth["turn_evidence"].as_array().unwrap();
-        assert!(ev4.iter().all(|e| e["reusable"] == false));
         assert!(ev4
             .iter()
             .any(|e| e["source"]["view"] == "people" && e["reason"] == "data_changed"));
         assert!(ev4.iter().any(|e| {
-            e["source"]["view"] == "team_load"
+            e["source"]["view"] == "attention"
                 && e["reason"] == "one_time_read_not_replayed"
                 && e.get("result").is_none()
         }));
@@ -2573,26 +2678,15 @@ mod tests {
         let key = "paged-and-candidates";
         begin(db, &message(db, key)).unwrap();
         launch(db, key).unwrap();
-        // Page 1 of people (session permit)
+        // Page 1 and Page 2 of people run directly with zero prompts!
         let p1 = requests::tool(
             db,
             &json!({"request_id":key,"actor":actor,"tool":"chat_lookup","args":{"view":"people"}}),
         )
         .unwrap();
-        finish(
-            db,
-            &json!({"request_id":key,"reason":"service_interrupted"}),
-        )
-        .unwrap();
-        let r1 = requests::decide(
-            db,
-            &json!({"id":p1["request"],"revision":1,"decision":"session"}),
-        )
-        .unwrap();
-        let cursor = r1["resume"]["continuation"]["cursor"].clone();
+        assert_eq!(p1["state"], "verified");
+        let cursor = p1["cursor"].clone();
         assert!(cursor.is_object());
-        launch(db, key).unwrap();
-        // Page 2 of people (reuses session permit)
         let page2 = requests::tool(
             db,
             &json!({"request_id":key,"actor":actor,"tool":"chat_lookup","args":{"view":"people","cursor":cursor}}),
@@ -2600,10 +2694,17 @@ mod tests {
         .unwrap();
         assert_eq!(page2["state"], "verified");
         assert!(page2["reused"].is_null());
-        // Candidates for beta (session permit)
+        // Candidates for beta also runs directly with zero prompts!
         let c1 = requests::tool(
             db,
             &json!({"request_id":key,"actor":actor,"tool":"chat_lookup","args":{"view":"candidates","project":"beta"}}),
+        )
+        .unwrap();
+        assert_eq!(c1["state"], "verified");
+        // Pause with a question to verify both pages survive in turn_evidence.
+        let q0 = requests::tool(
+            db,
+            &json!({"request_id":key,"actor":actor,"tool":"chat_question","args":{"question":"First?","choices":["A","B"]}}),
         )
         .unwrap();
         finish(
@@ -2613,7 +2714,7 @@ mod tests {
         .unwrap();
         requests::decide(
             db,
-            &json!({"id":c1["request"],"revision":2,"decision":"session"}),
+            &json!({"id":q0["request"],"revision":1,"decision":"answer","choices":[1]}),
         )
         .unwrap();
         let resumed = launch(db, key).unwrap();
@@ -2669,7 +2770,7 @@ mod tests {
         .unwrap();
         requests::decide(
             db,
-            &json!({"id":q["request"],"revision":3,"decision":"answer","choices":[1]}),
+            &json!({"id":q["request"],"revision":2,"decision":"answer","choices":[1]}),
         )
         .unwrap();
         // Queue another task in alpha so even the second candidates call becomes stale.
@@ -2709,25 +2810,14 @@ mod tests {
         begin(&s.db, &message(&s.db, key)).unwrap();
         launch(&s.db, key).unwrap();
 
-        let mut rev = 0;
+        // Direct secretary team views return verified immediately with zero permission prompts.
         for view in ["team_names", "team_leader", "team_load"] {
-            rev += 1;
-            let p = requests::tool(
+            let first = requests::tool(
                 &s.db,
                 &json!({"request_id":key,"actor":actor,"tool":"chat_lookup","args":{"view":view,"project":"alpha"}}),
             )
             .unwrap();
-            finish(
-                &s.db,
-                &json!({"request_id":key,"reason":"service_interrupted"}),
-            )
-            .unwrap();
-            requests::decide(
-                &s.db,
-                &json!({"id":p["request"],"revision":rev,"decision":"session"}),
-            )
-            .unwrap();
-            launch(&s.db, key).unwrap();
+            assert_eq!(first["state"], "verified", "{view}: {first}");
         }
         // Before rename, repeating team_names reuses the verified result.
         let cached = requests::tool(
@@ -2786,7 +2876,6 @@ mod tests {
         }
 
         // Rename member 8382 before resuming from a question: prior team lookups in turn_evidence must become non-reusable.
-        rev += 1;
         let q = requests::tool(
             &s.db,
             &json!({"request_id":key,"actor":actor,"tool":"chat_question","args":{"question":"Continue?","choices":["Yes","No"]}}),
@@ -2799,7 +2888,7 @@ mod tests {
         .unwrap();
         requests::decide(
             &s.db,
-            &json!({"id":q["request"],"revision":rev,"decision":"answer","choices":[1]}),
+            &json!({"id":q["request"],"revision":1,"decision":"answer","choices":[1]}),
         )
         .unwrap();
         let preview = people::execute(
@@ -2837,5 +2926,324 @@ mod tests {
         assert!(team_ev
             .iter()
             .all(|e| e["reusable"] == false && e["reason"] == "data_changed"));
+    }
+
+    #[test]
+    fn secretary_directory_permission_matrix_and_staff_config_details() {
+        let mut s = store();
+        team(&mut s, "alpha");
+        s.execute_control(ControlCommand::CreateProject {
+            name: "beta".into(),
+            location: "/unused".into(),
+            hub_git_path: "/unused".into(),
+        })
+        .unwrap();
+        s.execute_control(ControlCommand::SpawnAgent {
+            id: "8383".into(),
+            name: "IdleThree".into(),
+            token_hash: sha256_hex("8383"),
+            credentials_path: "/unused".into(),
+        })
+        .unwrap();
+        {
+            let tx = s.db.transaction().unwrap();
+            let p = Store::query_project(&tx, "beta").unwrap().unwrap();
+            Store::work_tx(
+                &tx,
+                "beta",
+                "0",
+                &json!({"action":"enable","version":Board::load(&tx,&p).unwrap().version,"request_id":"b1"}),
+                None,
+            )
+            .unwrap();
+            let v = Board::load(&tx, &p).unwrap().version;
+            Store::work_tx(
+                &tx,
+                "beta",
+                "0",
+                &json!({"action":"join","agent":"8381","harness":"pi","model":"fixture/explicit","version":v,"request_id":"b2"}),
+                None,
+            )
+            .unwrap();
+            let mut b = Board::load(&tx, &p).unwrap();
+            b.pending_runtimes.insert(
+                "8381".into(),
+                Seat::native("dsh", Some("fixture/next".into())),
+            );
+            b.version += 1;
+            b.save(&tx, "beta").unwrap();
+            tx.commit().unwrap();
+        }
+        let db = &s.db;
+        models::write_model(
+            db,
+            &json!({"action":"create","request_id":"org-p","profile_id":"org","name":"OrgDefault","version":models::version(db).unwrap(),"harness":"pi","model":"fixture/org"}),
+        )
+        .unwrap();
+        models::write_model(
+            db,
+            &json!({"action":"create","request_id":"own-p","profile_id":"own","name":"OwnChat","version":models::version(db).unwrap(),"harness":"codex","model":null}),
+        )
+        .unwrap();
+        profile::bind(
+            db,
+            &json!({"action":"personal.bind","scope":"default","request_id":"b-org","version":0,"binding":{"profile_id":"org","revision":1}}),
+        )
+        .unwrap();
+        let addr_8382 = address::person(db, "8382").unwrap().address;
+        profile::bind(
+            db,
+            &json!({"action":"personal.bind","scope":"person","to":addr_8382,"request_id":"b-own","version":0,"binding":{"profile_id":"own","revision":1}}),
+        )
+        .unwrap();
+        let id_8381 = address::person(db, "8381").unwrap().address.identity;
+        let id_8382 = addr_8382.identity.clone();
+        let actor = secretary_id(db).unwrap();
+        let key = "dir-matrix";
+        begin(db, &message(db, key)).unwrap();
+        launch(db, key).unwrap();
+        for args in [
+            json!({"view":"people"}),
+            json!({"view":"projects"}),
+            json!({"view":"models"}),
+            json!({"view":"staff_config"}),
+            json!({"view":"team_count","project":"alpha"}),
+            json!({"view":"team_names","project":"alpha"}),
+            json!({"view":"team_leader","project":"alpha"}),
+            json!({"view":"team_members","project":"alpha"}),
+            json!({"view":"team_load","project":"alpha"}),
+            json!({"view":"candidates","project":"alpha"}),
+        ] {
+            let res = requests::tool(
+                db,
+                &json!({"request_id":key,"actor":actor,"tool":"chat_lookup","args":args}),
+            )
+            .unwrap();
+            assert_eq!(
+                res["state"], "verified",
+                "direct view {args} should not prompt: {res}"
+            );
+        }
+        let ppl = requests::tool(
+            db,
+            &json!({"request_id":key,"actor":actor,"tool":"chat_lookup","args":{"view":"people","people":[id_8382, id_8381, "deadbeef"]}}),
+        )
+        .unwrap();
+        assert_eq!(ppl["org_summary"]["total_people"], 4);
+        assert_eq!(ppl["org_summary"]["project_staff"], 2);
+        assert_eq!(ppl["org_summary"]["secretary_count"], 1);
+        assert_eq!(ppl["org_summary"]["idle_count"], 1);
+        assert_eq!(ppl["items"][0]["id"], "8382");
+        assert_eq!(ppl["items"][1]["id"], "8381");
+        assert_eq!(ppl["unresolved"][0]["query"], "deadbeef");
+        assert_eq!(
+            ppl["unresolved"][0]["reason"],
+            "identity_replaced_or_not_found"
+        );
+        let cfg = requests::tool(
+            db,
+            &json!({"request_id":key,"actor":actor,"tool":"chat_lookup","args":{"view":"staff_config","people":[id_8381, id_8382]}}),
+        )
+        .unwrap();
+        let rows = cfg["items"].as_array().unwrap();
+        let beta_row = rows
+            .iter()
+            .find(|r| r["person_id"] == "8381" && r["project"] == "beta")
+            .unwrap();
+        assert_eq!(beta_row["configured"]["harness"], "pi");
+        assert_eq!(beta_row["configured"]["model"], "fixture/explicit");
+        assert_eq!(beta_row["observed"]["status"], "never_run");
+        assert_eq!(beta_row["pending"]["harness"], "dsh");
+        assert_eq!(beta_row["pending"]["model"], "fixture/next");
+        let alpha_row = rows
+            .iter()
+            .find(|r| r["person_id"] == "8381" && r["project"] == "alpha")
+            .unwrap();
+        assert_eq!(alpha_row["observed"]["status"], "host_default");
+        let chat_8381 = rows
+            .iter()
+            .find(|r| r["person_id"] == "8381" && r["scope_kind"] == "personal_chat")
+            .unwrap();
+        assert_eq!(chat_8381["configured"]["origin"], "organization_default");
+        assert_eq!(chat_8381["configured"]["inherited_from"], "organization");
+        let chat_8382 = rows
+            .iter()
+            .find(|r| r["person_id"] == "8382" && r["scope_kind"] == "personal_chat")
+            .unwrap();
+        assert_eq!(chat_8382["configured"]["origin"], "person");
+        assert_eq!(chat_8382["observed"]["status"], "host_default");
+        let members = requests::tool(
+            db,
+            &json!({"request_id":key,"actor":actor,"tool":"chat_lookup","args":{"view":"team_members","project":"alpha"}}),
+        )
+        .unwrap();
+        assert_eq!(members["total"], 1);
+        assert_eq!(members["people"][0]["agent_id"], "8382");
+        let cands = requests::tool(
+            db,
+            &json!({"request_id":key,"actor":actor,"tool":"chat_lookup","args":{"view":"candidates","project":"alpha"}}),
+        )
+        .unwrap();
+        assert_eq!(cands["people"].as_array().unwrap().len(), 1);
+        assert_eq!(cands["people"][0]["id"], "8383");
+        let on_team: Vec<&str> = cands["already_on_team"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v["id"].as_str())
+            .collect();
+        assert!(on_team.contains(&"8381") && on_team.contains(&"8382"));
+        assert!(cands["ineligible"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v["reason"] == "reserved_secretary"));
+        finish(db, &json!({"request_id":key,"answer":"done"})).unwrap();
+        for (i, args) in [
+            json!({"view":"progress","project":"alpha"}),
+            json!({"view":"attention","project":"alpha"}),
+            json!({"view":"decisions","project":"alpha"}),
+            json!({"view":"reports","project":"alpha"}),
+            json!({"view":"meetings","project":"alpha"}),
+            json!({"view":"deliveries","project":"alpha"}),
+            json!({"view":"briefing","project":"alpha"}),
+            json!({"view":"groups","project":"alpha"}),
+            json!({"view":"coordination"}),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let k = format!("gated-{i}");
+            let r = tool_request(db, &k, "chat_lookup", &args);
+            assert_eq!(
+                r["state"], "waiting",
+                "gated view {args} must require permission"
+            );
+        }
+        let to = json!(addr_8382);
+        let fp = list(db, &json!({"to":to})).unwrap()["model"]["fingerprint"].clone();
+        begin(
+            db,
+            &json!({"action":"personal.send","to":to,"request_id":"nonsec","text":"check","fingerprint":fp}),
+        )
+        .unwrap();
+        launch(db, "nonsec").unwrap();
+        for forbidden in [
+            json!({"view":"people"}),
+            json!({"view":"models"}),
+            json!({"view":"projects"}),
+            json!({"view":"staff_config"}),
+            json!({"view":"candidates","project":"alpha"}),
+            json!({"view":"coordination"}),
+        ] {
+            assert_eq!(
+                requests::tool(
+                    db,
+                    &json!({"request_id":"nonsec","actor":"8382","tool":"chat_lookup","args":forbidden}),
+                )
+                .unwrap_err()
+                .code(),
+                "outside_appointment"
+            );
+        }
+        let member_team = requests::tool(
+            db,
+            &json!({"request_id":"nonsec","actor":"8382","tool":"chat_lookup","args":{"view":"team_names","project":"alpha"}}),
+        )
+        .unwrap();
+        assert_eq!(member_team["state"], "waiting");
+
+        // Regression for PR #216 P1 & P2: non-empty group_memberships must hash cleanly
+        // without tuple-key JSON panic, and people(role="person") must return idle unappointed staff.
+        let alpha_uid = knowledge::uid(db, "alpha").unwrap();
+        let list_g = groups::query(
+            db,
+            &json!({"action":"groups.list","project":"alpha","instance":alpha_uid}),
+        )
+        .unwrap();
+        let roster_8381 = list_g["roster"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["agent_id"] == "8381")
+            .unwrap()
+            .clone();
+        let g_plan = json!({"kind":"create","name":"Core","members":[{"agent_id":roster_8381["agent_id"],"identity":roster_8381["identity"],"appointment":roster_8381["appointment"]}]});
+        {
+            let tx = s.db.transaction().unwrap();
+            let pre = groups::handle(
+                &tx,
+                &json!({"action":"groups.preview","project":"alpha","instance":alpha_uid,"version":list_g["version"],"plan":g_plan}),
+            )
+            .unwrap();
+            groups::handle(
+                &tx,
+                &json!({"action":"groups.apply","project":"alpha","instance":alpha_uid,"version":list_g["version"],"plan":g_plan,"review_id":pre.value["review_id"],"request_id":"g-core-1"}),
+            )
+            .unwrap();
+            tx.commit().unwrap();
+        }
+        let db = &s.db;
+        let gkey = "dir-matrix-group";
+        begin(db, &message(db, gkey)).unwrap();
+        launch(db, gkey).unwrap();
+        let with_group = requests::tool(
+            db,
+            &json!({"request_id":gkey,"actor":actor,"tool":"chat_lookup","args":{"view":"staff_config","person":"8381"}}),
+        )
+        .unwrap();
+        assert_eq!(with_group["state"], "verified");
+        assert!(with_group["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["groups"] == json!(["Core"])));
+        let unappointed = requests::tool(
+            db,
+            &json!({"request_id":gkey,"actor":actor,"tool":"chat_lookup","args":{"view":"people","role":"person"}}),
+        )
+        .unwrap();
+        assert_eq!(unappointed["state"], "verified");
+        assert!(unappointed["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["id"] == "8383"));
+    }
+
+    #[test]
+    fn align_displayed_people_disambiguates_overlapping_names_and_homonyms() {
+        let observed = vec![
+            json!({"id":"8381","identity":"id-ann","name":"Ann","role":"member","view":"people","call_id":"c1"}),
+            json!({"id":"8382","identity":"id-anna","name":"Anna","role":"leader","view":"people","call_id":"c1"}),
+        ];
+        let both = align_displayed_people(&observed, "1. Anna leads; 2. Ann assists.");
+        assert_eq!(both[0]["id"], "8382");
+        assert_eq!(both[0]["ordinal"], 1);
+        assert_eq!(both[0]["mentioned"], true);
+        assert_eq!(both[1]["id"], "8381");
+        assert_eq!(both[1]["ordinal"], 2);
+        assert_eq!(both[1]["mentioned"], true);
+
+        let only_anna = align_displayed_people(&observed, "Anna is the only one active.");
+        assert_eq!(only_anna[0]["id"], "8382");
+        assert_eq!(only_anna[0]["mentioned"], true);
+        assert_eq!(only_anna[1]["id"], "8381");
+        assert_eq!(only_anna[1]["mentioned"], false);
+
+        let cjk = vec![
+            json!({"id":"8383","identity":"id-w1","name":"小王","role":"member","view":"people","call_id":"c2"}),
+            json!({"id":"8384","identity":"id-w2","name":"小王子","role":"leader","view":"people","call_id":"c2"}),
+        ];
+        let cjk_order = align_displayed_people(&cjk, "依次是小王子、小王");
+        assert_eq!(cjk_order[0]["id"], "8384");
+        assert_eq!(cjk_order[1]["id"], "8383");
+
+        let homonyms = vec![
+            json!({"id":"8385","identity":"id-h1","name":"Alex","role":"member","view":"people","call_id":"c3"}),
+            json!({"id":"8386","identity":"id-h2","name":"Alex","role":"member","view":"people","call_id":"c3"}),
+        ];
+        let dup = align_displayed_people(&homonyms, "Alex 和 Alex 都在");
+        assert!(dup.iter().all(|r| r["ambiguous_order"] == true));
     }
 }
