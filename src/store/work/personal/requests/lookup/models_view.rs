@@ -648,10 +648,9 @@ impl Call<'_> {
                     }
                 }
                 let sel = p["model"].as_str().unwrap_or_default();
-                let name = p["name"].as_str();
                 let bare = sel.split_once('/').map(|(_, id)| id);
                 let prov = sel.split_once('/').map(|(pr, _)| pr);
-                if let Some(tier) = match_tier(q, prov, bare, name, sel) {
+                if let Some(tier) = match_tier(q, prov, bare, None, sel) {
                     let mut row = p.clone();
                     row["match_tier"] = json!(tier);
                     saved_matches.push((tier, row));

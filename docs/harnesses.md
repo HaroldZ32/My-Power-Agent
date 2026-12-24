@@ -215,21 +215,21 @@ pi mcp list
 
 | 宿主和模式 | 发现与认证 | 可转交的问题 | 可转交的许可和实际选项 | 取消、超时与限制 |
 |---|---|---|---|---|
-| Codex 0.179.0 app-server | 12 项，`whoami` 通过 | 实测 `message_user.request_user_input`。一次 1 至 3 题，按原选项或允许的自填回答。仅本机服务的单字段普通 MCP 表单有协议验证 | 个人会话为只读，命令和文件审批拒绝，权限请求不授予能力 | X 取消并中断本轮，避免空答案继续计费。超时或断线终止。关闭转交后本版仍列出该命名空间，调用返回不可用 |
-| DSH 0.2.2-rc.5 ACP | 12 项，`whoami` 通过 | 平台提问 | 原装策略使用平台许可。临时收紧策略实测目录读取，关联工具通知与调用号，按宿主给出的 ID 选择允许一次、拒绝一次或取消 | X 取消。缺通知、会话已换、过期或无安全选项时不允许。没有启用永久许可 |
+| Codex 0.180.0 app-server | 12 项，`whoami` 通过 | 实测 `message_user.request_user_input`。一次 1 至 3 题，按原选项或允许的自填回答。仅本机服务的单字段普通 MCP 表单有协议验证 | 个人会话为只读，命令和文件审批拒绝，权限请求不授予能力 | X 取消并中断本轮，避免空答案继续计费。超时或断线终止。关闭转交后本版仍列出该命名空间，调用返回不可用 |
+| DSH 0.2.2-rc.5 ACP | 12 项，`whoami` 通过 | 平台提问 | 原装策略使用平台许可。组织与人事目录（`people`/`projects`/`models`/`staff_config`/`team_*`/`candidates`/`history`）由本机秘书直查免弹窗；仍受限的 `coordination` 等跨项目视图实测原生读取许可，关联工具通知与调用号，按宿主给出的 ID 选择允许一次、拒绝一次或取消 | X 取消。缺通知、会话已换、过期或无安全选项时不允许。没有启用永久许可 |
 | Pi 1.10.0 SDK | 12 项，`whoami` 通过 | 临时扩展实测 `select`、`confirm` 和 `input`。返回原选项、布尔值或自填文字 | SDK 的确认题只答题，业务和读取由平台另行核对 | X 取消。SDK 主动结束、撤权和过期后拒绝迟到答复。CLI RPC 另验三种取消，当前命令行降级模式不转交个人请求 |
-| AGY 1.6.1 ACP | 12 项，`whoami` 通过 | 平台提问 | 绑定的个人会话实测目录读取，按当次选项允许一次、拒绝或取消。关闭原生转交时走平台许可 | 此版本在拒绝或取消后可能直接结束生成，终端显示中断。过期和断线后不能补批。会议和受限角色保持工具过滤及钩子限制 |
+| AGY 1.6.3 ACP | 12 项，`whoami` 通过 | 平台提问 | 绑定的个人会话中组织与人事目录直查免弹窗；仍受限的 `coordination` 等视图实测原生读取许可，按当次选项允许一次、拒绝或取消。关闭原生转交时走平台许可 | 此版本在拒绝或取消后可能直接结束生成，终端显示中断。过期和断线后不能补批。会议和受限角色保持工具过滤及钩子限制 |
 
 **时限与身份**　每个原生请求最多 75 秒，同时受当前轮剩余时间约束。Esc 暂缓不会延长期限。只有仍在线的原宿主、原调用、原身份和会话可以使用回传。平台待办另行持久化。原生调用消失后，重新打开终端也不会重发旧答案。每轮最多 8 个原生请求。公开的通知不带问题和回答正文。
 
-**一次读取**　ACP 仅可转交秘书调用 `chat_lookup` 时的人员、项目、可用模型和资源冲突四种目录首页。平台仍校验实际调用。已有同范围的会话许可会复用，用户拒绝的范围在该会话内不再询问。不同目标、不同人员、项目资料和具体写入另行检查。原生许可不能放开沙箱、工作区或其他角色的限制。
+**一次读取与直查边界**　平台与 ACP 原生请求共用同一份权限清单。本机秘书调用 `chat_lookup` 查询组织人事目录、任职配置、宿主可发现模型与本人脱敏历史索引时直接返回、零次读取弹窗；跨项目冲突（`coordination`）及项目正文视图仍受权限门禁保护，ACP 原生许可仅转交仍受限的 `coordination` 视图，其余项目正文走平台许可。平台仍校验实际调用，已有同范围的会话许可会复用，用户拒绝的范围在该会话内不再询问。原生许可不能放开沙箱、工作区或其他角色的限制。
 
 | 个人工具 | 使用范围 |
 |---|---|
-| `whoami`、`chat_lookup`、`chat_question` | 核对身份、按需查询、提问。成员只可在任职和个人资料边界内查询 |
-| `chat_staffing`、`chat_assignment`、`chat_import` | 秘书拟办人员、任职和本机项目接入 |
+| `whoami`、`chat_lookup`、`chat_question` | 核对身份、按需查询、提问。本机秘书可直查组织目录（`people`/`projects`/`models`/`staff_config`/`team_*`/`candidates`/`history`），项目正文仍需许可；成员只可在任职和个人资料边界内查询 |
+| `chat_staffing`、`chat_assignment`、`chat_import` | 秘书拟办人员、任职和本机项目接入。`chat_staffing` 支持空实例目录只读发现、常用模型名匹配、显式 `choose_model` 版本化选型与合并审批（批准时幂等建实例） |
 | `chat_goal`、`chat_inquiry`、`chat_meeting`、`chat_coordination`、`chat_delivery` | 秘书拟办目标、验收、代问、会议、协调和交付 |
-| `chat_follow` | 秘书按已有依据跟进，不能用文字替用户批准 |
+| `chat_follow` | 秘书跨重启与换模型核对未结事项（`matters`）、已办回执（`status`）、撤销未批事项（`dismiss`）或找回在办方案（`withdraw`/`continue`），不能用文字替用户批准 |
 
 在守护进程启动环境设置 `MPA_NATIVE_REQUESTS=off` 可关闭原生转交。其余[分项开关和恢复步骤](recovery.zh-CN.md#个人会话与办理中断)可按需要分别使用。
 
@@ -296,7 +296,7 @@ DSH 和 Gemini 的单独地址文件只支持 HTTPS 或本机回环 HTTP，无�
 
 ### 本机只读发现
 
-`mpa models` 的 `capabilities` 包含 `models.discover.v1` 时，本机可单独读取候选。也可进入[实例与批量配置](conversation.zh-CN.md#实例与批量配置)，在登录或实例上按 `d`。服务角色的「指定模型」会定位到该角色的登录，常驻子模型用 `b`。
+`mpa models` 的 `capabilities` 包含 `models.discover.v1` 时，本机可单独读取候选。也可进入[实例与批量配置](conversation.zh-CN.md#实例与批量配置)，在登录或实例上按 `d`，或在秘书一对一对话中通过 `chat_lookup(view="models", discover=true)` 与空目录 `chat_staffing` 复用同一只读发现服务（不试调模型、不自动保存实例）。服务角色的「指定模型」会定位到该角色的登录，常驻子模型用 `b`。
 
     mpa models '{"action":"discover","harness":"pi","role":"leader","scene":"work"}'
 
@@ -317,11 +317,11 @@ DSH 和 Gemini 的单独地址文件只支持 HTTPS 或本机回环 HTTP，无�
 | `effort.kind` | 使用方法 |
 | --- | --- |
 | `parameter` | Codex 参考 `model/list`，私有网关仍需单独核实。DSH 使用当前模型的 `configOptions`。Pi 使用已安装 SDK 的 `getSupportedThinkingLevels` |
-| `variant` | AGY Gemini 1.6.1 按受测系列和实际候选取交集。选择 `variants` 中的完整原生 ID。只有列出了 `default_selection` 才能选未附档位的原生 ID |
+| `variant` | AGY Gemini 1.6.1 / 1.6.3 按受测系列和实际候选取交集。选择 `variants` 中的完整原生 ID。只有列出了 `default_selection` 才能选未附档位的原生 ID |
 | `unsupported` | 宿主明确报告无独立档位，如 Pi 的非推理模型 |
 | `unknown` | 没有可靠依据。保留原生模型值，不按名称拆分或猜测档位 |
 
-本机回环验证使用 Codex CLI 0.179.0、DSH 0.2.2-rc.5、Pi 1.10.0 和 AGY 1.6.1（Gemini）。运行 `python3 -B tests/e2e/harness_profiles.py codex`，或将最后一项换为 `dsh`、`pi`、`agy`，可复测双来源并发、认证的 `whoami`、切换、重启和来源丢失。加 `--legacy` 验证原有登录路径。AGY OAuth 使用脚本宿主测试，未登录真实账号。
+本机回环验证使用 Codex CLI 0.180.0、DSH 0.2.2-rc.5、Pi 1.10.0 和 AGY 1.6.3（Gemini）。运行 `python3 -B tests/e2e/harness_profiles.py codex`，或将最后一项换为 `dsh`、`pi`、`agy`，可复测双来源并发、认证的 `whoami`、切换、重启和来源丢失。加 `--legacy` 验证原有登录路径。AGY OAuth 使用脚本宿主测试，未登录真实账号。
 
 同一脚本加 `--roles` 可验证常驻 Leader 从原登录切到私有实例、重启后维持登录、离任、秘书与 Manager 分别使用两个来源。测试向本机服务发送工具调用并核对身份、请求模型和会话报告。常驻子模型使用同一来源，切换主模型前也要确认新来源提供该子模型。测试不会修改个人客户端配置。
 
@@ -336,7 +336,7 @@ DSH 和 Gemini 的单独地址文件只支持 HTTPS 或本机回环 HTTP，无�
 | Codex | 写入该角色的隔离 `config.toml`。app-server 按当前 `model/list` 检查档位，在新建和恢复线程时传入 `model_reasoning_effort`，逐轮传入 `effort`。核对线程回报的 `reasoningEffort`。手动选择无头模式时用单次 `-c` 参数，无法取得线程回报 |
 | DSH | 先通过 ACP 选定模型，按新模型返回的 `configOptions` 核对可选值及选项 ID。当前值相同时无需再次设置。未显式选择时保留原有 `MPA_DSH_REASONING_EFFORT` 行为 |
 | Pi | SDK 解析原生模型规格和旧的 `:level` 简写。独立档位与简写须一致。桥接只向 SDK 传一份 `thinkingLevel`，再核对会话实际值 |
-| AGY | 仅对 Gemini 1.6.1 当前登录列出的、已验证的完整原生 ID 接受显式档位。通过 ACP 的 `session/set_model` 传递完整 ID。未知型号和旧绑定仍可按原生 ID 使用 |
+| AGY | 仅对 Gemini 1.6.1 / 1.6.3 当前登录列出的、已验证的完整原生 ID 接受显式档位。通过 ACP 的 `session/set_model` 传递完整 ID。未知型号和旧绑定仍可按原生 ID 使用 |
 
 DSH、Pi 和 AGY 的无头模式无法完成相同的会话核对，显式设置档位时要求使用托管会话。宿主明确拒绝档位或回报冲突时不会发送工作正文。请重新发现并选择当前模型可用的档位，或清除显式覆盖后新建会话。
 

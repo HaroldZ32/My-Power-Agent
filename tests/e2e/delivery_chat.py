@@ -11,7 +11,7 @@ import tempfile
 
 from goal_chat import integrated, PROJECT
 from model_meeting import MODULE
-from personal_tools import turns
+from personal_tools import model_input, turns
 from plan_lab import approve, pending, proposed, send
 from roadmap_lab import Lab, nonce
 from intake_chat import git
@@ -63,7 +63,8 @@ def local(lab, api, tty):
     def lookup(api, messages, names):
         wire = str(messages)
         assert str(archive) not in wire and expected not in wire
-        if order["id"] in wire and "SUCCEEDED" in wire:
+        cont = model_input(messages).get("continuation") or {}
+        if cont.get("state") == "verified" and order["id"] in str(cont) and "SUCCEEDED" in str(cont):
             assert order["operation_id"] not in wire and order["source"]["root"] not in wire
             return "VERIFIED-ARCHIVE"
         return "chat_lookup", dict(view="deliveries", project=PROJECT)

@@ -182,8 +182,7 @@ impl Profiles<'_> {
                 };
                 let prov = sel.split_once('/').map(|(p, _)| p);
                 let bare = sel.split_once('/').map(|(_, id)| id);
-                let pname = b["name"].as_str();
-                let Some(t) = match_tier(want_model, prov, bare, pname, sel) else {
+                let Some(t) = match_tier(want_model, prov, bare, None, sel) else {
                     continue;
                 };
                 t

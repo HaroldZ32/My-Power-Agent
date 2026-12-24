@@ -4496,5 +4496,131 @@ mod tests {
         let req_b_after =
             requests::inspect(db, &json!({"action":"personal.request","id":id_b})).unwrap();
         assert!(req_b_after.get("replaces").is_none());
+        finish(
+            db,
+            &json!({"action":"personal.finish","request_id":"m61-indep-b","attempt":1,"answer":"方案B"}),
+        )
+        .unwrap();
+
+        // 3. PR #220 P2 regression: a profile named "GLM5.3 Flash" whose actual model is
+        // "fixture/glm-5.4" MUST NOT match a model query for "GLM5.3 Flash".
+        let ver = models::version(db).unwrap();
+        models::write_model(
+            db,
+            &json!({
+                "action":"create","version":ver,"profile_id":"misleading-name","name":"GLM5.3 Flash",
+                "harness":"pi","model":"fixture/glm-5.4","request_id":"m63-misleading"
+            }),
+        )
+        .unwrap();
+        let req_c = message(db, "m63-misleading-check");
+        begin(db, &req_c).unwrap();
+        launch(db, "m63-misleading-check").unwrap();
+        let lookup_res = requests::tool(
+            db,
+            &json!({
+                "request_id":"m63-misleading-check","actor":actor,"tool":"chat_lookup",
+                "args":{"view":"models","harness":"pi","query":"GLM5.3 Flash","discover":false},
+                "platform":platform_base
+            }),
+        )
+        .unwrap();
+        let matched_ids: Vec<&str> = lookup_res["match_result"]["saved_matches"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|p| p["profile"].as_str())
+            .collect();
+        assert_eq!(matched_ids, vec!["saved-flash"]);
+    }
+
+    #[test]
+    fn open_matters_never_exposes_local_paths_from_choices_or_completed_steps() {
+        let mut s = store();
+        team(&mut s, "alpha");
+        let db = &s.db;
+
+        let req1 = message(db, "m63-path-1");
+        begin(db, &req1).unwrap();
+        let turn1 = launch(db, "m63-path-1").unwrap();
+        matters::record_proposal_outcome(
+            db,
+            &turn1,
+            "chat_import",
+            &json!({"project": "alpha"}),
+            matters::ProposalOutcome::Clarifying {
+                request_id: "CR-LOCAL-CHOICE".into(),
+                question: json!({
+                    "question": "请选择本机来源",
+                    "local_choices": true,
+                    "choices": ["/home/alice/secret-repo-a", "/home/alice/secret-repo-b"]
+                }),
+                project: None,
+            },
+        )
+        .unwrap();
+        finish(
+            db,
+            &json!({"action":"personal.finish","request_id":"m63-path-1","attempt":1,"answer":"请选择来源"}),
+        )
+        .unwrap();
+
+        let req2 = message(db, "m63-path-2");
+        begin(db, &req2).unwrap();
+        let turn2 = launch(db, "m63-path-2").unwrap();
+        matters::record_proposal_outcome(
+            db,
+            &turn2,
+            "chat_delivery",
+            &json!({"project": "alpha"}),
+            matters::ProposalOutcome::Planned {
+                request_id: "CR-DELIVERY-DONE".into(),
+                review_id: "RV-DELIVERY-1".into(),
+                effect: json!({"kind": "delivery", "target": {"project": "alpha"}}),
+                project: None,
+                replaces: None,
+            },
+        )
+        .unwrap();
+        matters::sync_decision(
+            db,
+            &json!({"id": "CR-DELIVERY-DONE", "revision": 1}),
+            "done",
+            &json!({
+                "completed": [{"kind": "delivery", "destination": "/home/alice/private-output.tar"}],
+                "result": {"delivery": "DLV-1", "status": "SUCCEEDED", "method": "archive"}
+            }),
+        )
+        .unwrap();
+        finish(
+            db,
+            &json!({"action":"personal.finish","request_id":"m63-path-2","attempt":1,"answer":"交付完成"}),
+        )
+        .unwrap();
+
+        let req3 = message(db, "m63-path-3");
+        begin(db, &req3).unwrap();
+        let turn3 = launch(db, "m63-path-3").unwrap();
+        let wire = turn3["open_matters"].to_string();
+        assert!(!wire.contains("/home/alice"), "local path leaked: {wire}");
+        assert!(!wire.contains("secret-repo"), "local repo leaked: {wire}");
+        assert!(
+            !wire.contains("private-output.tar"),
+            "delivery path leaked: {wire}"
+        );
+        assert_eq!(
+            turn3["open_matters"]["open"][0]["option_order"],
+            json!([
+                {"ordinal": 1, "local_choice": true},
+                {"ordinal": 2, "local_choice": true}
+            ])
+        );
+        assert_eq!(
+            turn3["open_matters"]["recent_done"][0]["receipt_ref"]["completed_steps"],
+            1
+        );
+        assert!(turn3["open_matters"]["recent_done"][0]["receipt_ref"]
+            .get("completed")
+            .is_none());
     }
 }

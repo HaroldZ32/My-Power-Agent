@@ -44,3 +44,5 @@ mpa_project secretary '{"action":"people.workspace","agent_id":"17","identity":"
 从人员页编辑前，向本机 `POST /api/v1/models` 发送 `{"action":"list"}`，检查 `capabilities` 中是否有 `models.appointment.v1`。旧服务可继续查看人员，按人修改前需升级。管理共享实例、职责默认值或其他席位，请从「配置」进入。
 
 按人编辑时，将上面九个任职字段组成 `expected_appointment` 对象，随预览、确认、清除偏好及新建模型实例的请求发送。每次只选一个席位。服务在写入事务中复核人员身份、工程实例、任职与版本。总经理换届或任期到期也会使旧预览失效。若先保存了新模型实例，常驻任职的 `version` 随目录版本加一，再用新版本预览席位变更。重复确认时使用原请求编号和相同参数获取回执。
+
+在本机一对一对话中，内置秘书可直接读取同一份只读人员目录与分任职配置（`people`、`staff_config`），无需读取弹窗；配对设备与 HTTP 管理令牌仍无权访问这些全局查询。

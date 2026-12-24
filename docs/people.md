@@ -10,7 +10,8 @@ Run `mpa` or `mpa 0` on the local machine. Press **Tab** twice from Conversation
 | Follow a task or attempt | Press **2** or **3**. Search with **/**, filter by state with **F** or by the last day, week or 30 days with **T**. Open a row with **Enter**. If another page exists, select it at the end of the list. |
 | Change one appointment | Press **5**, select the project and role, then press **Enter**. Review the agent ID and the proposed change before pressing **Y**. A claimed Run keeps its original settings. |
 | Inspect [project groups](groups.md) | Select a project with **P** and press **G**. You can also press **G** on a project appointment under Appointments or Configuration. |
-| Read and return | **PgUp** and **PgDn** scroll the details. **X** clears filters, **R** refreshes, **Esc** goes back and **?** opens help. |
+| Ask the secretary | Select an active or paused project on the person's page and press **A** to ask about that person. To ask about a specific order, press **Enter** to open it first, then press **A**. |
+| Read and return | **PgUp** and **PgDn** scroll the details. **X** clears filters, **R** refreshes, **Esc** goes back, **D** returns to the directory, and **?** opens help. |
 
 ## Read a person's history
 
@@ -41,3 +42,5 @@ mpa_project secretary '{"action":"people.workspace","agent_id":"8412","identity"
 Pages default to 24 items. Set `limit` from 1 to 50. Send `next_cursor` as `cursor` with the unchanged query to read the next page. Drop the cursor when you change the person, project or filters.
 
 The terminal opens the model picker with `view=appointment` and copies `project`, `instance`, `mode`, `role`, `agent_id`, `person_id`, `identity`, `appointment` and `version` from the selected appointment. A service seat uses `secretary` or `manager` as its `agent_id`. Its `person_id` still identifies the person. Refresh and reselect if the assignment, identity or revision has changed.
+
+Before editing from a person's page, check `capabilities` on `POST /api/v1/models` (`{"action":"list"}`) for `models.appointment.v1` and pass the nine appointment fields as `expected_appointment` with preview, confirm, clear, or new-profile requests. In local 1-on-1 chat, the built-in secretary can directly query the same read-only directory and per-appointment configuration (`people` and `staff_config`) without permission prompts; paired devices and HTTP administrator tokens remain excluded.

@@ -28,8 +28,8 @@ Give a team a goal in plain language. A read-only **Leader** breaks work into at
 <table>
   <tr>
     <td width="50%" valign="top">
-      <img src="docs/assets/icons/helm.svg" width="20" height="20" align="absmiddle" alt="" />&nbsp;<strong>Agent 0 Control &amp; Secretary Desk</strong><br/>
-      Run <code>mpa</code> for a bilingual terminal UI, talk to the built-in Secretary to track goals and follow-ups, or pair a browser/phone via <code>/desk</code> with scoped device permissions.
+      <img src="docs/assets/icons/helm.svg" width="20" height="20" align="absmiddle" alt="" />&nbsp;<strong>Agent 0 Control &amp; Continuous Secretary</strong><br/>
+      Run <code>mpa</code> for a bilingual 1-on-1 chat UI: the local Secretary directly inspects staff directory, per-appointment configs, and host-discoverable models (even from an empty profile catalog), tracks open matters across restarts, and keeps project content strictly permission-gated. Switch to the project workbench with <code>/desk</code>, or pair a browser/phone over HTTP <code>/desk</code> with scoped device permissions.
     </td>
     <td width="50%" valign="top">
       <img src="docs/assets/icons/snapshot.svg" width="20" height="20" align="absmiddle" alt="" />&nbsp;<strong>Project Snapshots &amp; Isolated Runs</strong><br/>
@@ -346,7 +346,7 @@ Missing or empty directories receive a Git repo with an empty initial commit. Ex
 
 ## Snapshots, Controlled Delivery & Recovery
 
-My-Power-Agent `0.2.0` introduces end-to-end isolation and durability from project intake to machine migration:
+My-Power-Agent provides end-to-end isolation and durability from project intake to machine migration:
 
 - **Project Snapshots ([Guide](docs/snapshots.zh-CN.md))**: Import plain folders or exact commits with a read-only preview digest. Each agent run gets a clean disposable workspace with `write_paths` enforcement, build artifact separation, conflict handling, joint integration verification, and formal version promotion.
 - **Controlled Delivery ([Guide](docs/delivery.zh-CN.md))**: From a promoted version, approve each destination independently — **Local Directory**, **Source Archive (`.tar`)**, **Local Git Branch**, or **GitHub Branch + PR**. Every target generates a preview digest and receipt, detects upstream baseline drift, and stops at PR creation.
@@ -411,7 +411,7 @@ See the [full static channel & Meeting protocol specification](README.zh-CN.md#�
 | **Harnesses & Plugins** | [DSH, Codex, AGY & Pi plugins and resident teams](docs/harnesses.md) |
 | **MemOS Memory Engine** | [MemOS Universal Management API (`/api/v1`)](docs/memory-api.md) |
 | **Upgrades, Backups & Handover** | [Offline storage preflight & upgrade](docs/storage-preflight.zh-CN.md) · [Offline backup, restore & handover](docs/recovery.zh-CN.md) |
-| **v0.7.0 plan · M57–M63** | [Secretary conversations, staff directory and hiring](docs/plan-m57-m63.zh-CN.md) · [Permissions](docs/plan-m57-m63.zh-CN.md#access) · [Acceptance criteria](docs/plan-m57-m63.zh-CN.md#verification) |
+| **M57–M63** | [Acceptance report & open items](docs/acceptance-m57-m63.zh-CN.md) · [Secretary continuity, staff directory and hiring plan](docs/plan-m57-m63.zh-CN.md) · [Permissions](docs/plan-m57-m63.zh-CN.md#access) · [Acceptance criteria](docs/plan-m57-m63.zh-CN.md#verification) |
 | **M50–M56** | [Verification and gaps](docs/acceptance-m50-m56.zh-CN.md) · [Direct conversations, permissions and delegated work](docs/roadmap-m50-m56.zh-CN.md) · [Implementation plan](docs/plan-m50-m56.zh-CN.md) · [Tests of agent autonomy](docs/plan-m50-m56.zh-CN.md#blind) |
 | **M43–M49** | [Single-machine agent collaboration roadmap](docs/roadmap-m43-m49.zh-CN.md) · [Implementation plan and acceptance criteria](docs/plan-m43-m49.zh-CN.md) · [Joint acceptance](docs/acceptance-m43-m49.zh-CN.md) |
 | **Working together** | [Write access](docs/work-scope.zh-CN.md) · [Candidate inspection and independent checks](docs/candidate-inspection.zh-CN.md) · [Submission receipts and continuation](docs/work-interactive.zh-CN.md) · [Local execution and recovery](docs/local-execution.zh-CN.md) |

@@ -387,13 +387,20 @@ pub(super) fn record_proposal_outcome(
         } => {
             body["last_reason"] = Value::Null;
             body["question"] = question["question"].clone();
+            let local_only = tool == "chat_import" || question["local_choices"] == true;
             if let Some(opts) = question["choice_options"].as_array() {
                 body["option_order"] = Value::Array(opts.clone());
             } else if let Some(choices) = question["choices"].as_array() {
                 let ordered: Vec<Value> = choices
                     .iter()
                     .enumerate()
-                    .map(|(i, c)| json!({"ordinal": i + 1, "label": c}))
+                    .map(|(i, c)| {
+                        if local_only {
+                            json!({"ordinal": i + 1, "local_choice": true})
+                        } else {
+                            json!({"ordinal": i + 1, "label": c})
+                        }
+                    })
                     .collect();
                 body["option_order"] = json!(ordered);
             }
@@ -536,11 +543,13 @@ pub(super) fn sync_decision(
         }
         "done" => {
             body["missing"] = json!([]);
+            // Keep only the model-safe minimal result and step count; never project
+            // local operator step records (which may include local filesystem paths).
             body["receipt_ref"] = json!({
                 "request_id": req_id,
                 "revision": request["revision"],
                 "state": "done",
-                "completed": reply["completed"],
+                "completed_steps": reply["completed"].as_array().map_or(0, Vec::len),
                 "result": reply["result"],
             });
             "done"
@@ -550,7 +559,7 @@ pub(super) fn sync_decision(
                 "request_id": req_id,
                 "revision": request["revision"],
                 "state": "executing",
-                "completed": reply["completed"],
+                "completed_steps": reply["completed"].as_array().map_or(0, Vec::len),
                 "reason": reply["reason"],
             });
             body["missing"] = json!(["resume_or_reconcile_partial_plan"]);
@@ -693,8 +702,10 @@ fn format_for_model(db: &Connection, m: &Value) -> Value {
     if !m["effect_summary"].is_null() {
         item["effect_summary"] = m["effect_summary"].clone();
     }
-    if !m["receipt_ref"].is_null() {
-        item["receipt_ref"] = m["receipt_ref"].clone();
+    if let Some(rr) = m["receipt_ref"].as_object() {
+        let mut safe_rr = rr.clone();
+        safe_rr.remove("completed");
+        item["receipt_ref"] = Value::Object(safe_rr);
     }
     item
 }
