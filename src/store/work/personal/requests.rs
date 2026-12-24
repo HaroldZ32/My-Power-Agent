@@ -774,7 +774,10 @@ pub(super) fn references(db: &Connection, turn: &Value) -> Result<bool> {
 pub(super) fn safe_args(tool: &str, args: &Value) -> Option<Value> {
     let obj = args.as_object()?;
     let allowed: &[&str] = match tool {
-        "chat_lookup" => &["view", "project", "person", "people", "role"],
+        "chat_lookup" => &[
+            "view", "project", "person", "people", "role", "harness", "discover", "refresh",
+            "query", "model", "account", "effort", "scene",
+        ],
         "chat_staffing" => &[
             "mode",
             "project",

@@ -2,6 +2,8 @@
 //! into a prompt just because a conversation began.
 use super::*;
 
+pub(in crate::store::work::personal) mod models_view;
+
 /// Shared read-only organization, directory, appointment-config and
 /// eligibility views that the local secretary can query directly without
 /// prompting the human. Project content views remain permission-gated.
@@ -108,20 +110,31 @@ impl Call<'_> {
     pub(super) fn lookup(&self, granted: Option<&Value>, platform: &Value) -> Result<Value> {
         models::check_fields(
             self.args,
-            &["view", "project", "cursor", "person", "people", "role"],
+            &[
+                "view", "project", "cursor", "person", "people", "role", "harness", "discover",
+                "refresh", "query", "model", "account", "effort", "scene",
+            ],
         )?;
         let topic = field(self.args, "view")?;
-        let global = matches!(topic, "people" | "models" | "projects" | "coordination");
+        let global = matches!(topic, "people" | "projects" | "coordination");
         let staff_config = topic == "staff_config";
+        let models_view = topic == "models";
         if matches!(
             topic,
-            "candidates" | "briefing" | "meetings" | "coordination" | "deliveries" | "staff_config"
+            "candidates"
+                | "briefing"
+                | "meetings"
+                | "coordination"
+                | "deliveries"
+                | "staff_config"
+                | "models"
         ) && !self.secretary()
         {
             return invalid("outside_appointment");
         }
         if !global
             && !staff_config
+            && !models_view
             && !matches!(
                 topic,
                 "team_names"
@@ -142,40 +155,59 @@ impl Call<'_> {
         {
             return invalid("invalid_chat_view");
         }
-        let has_filters = ["person", "people", "role"]
+        let has_people_filters = ["person", "people"]
             .iter()
             .any(|k| self.args.get(k).is_some_and(|v| !v.is_null()));
-        if has_filters && !matches!(topic, "people" | "staff_config") {
+        if has_people_filters && !matches!(topic, "people" | "staff_config") {
             return invalid("invalid_chat_view_filter");
         }
-        if let Some(p) = self.args.get("person").filter(|v| !v.is_null()) {
-            if p.as_str().is_none_or(|s| {
-                s.trim().is_empty() || s.len() > 128 || s.chars().any(people::unsafe_char)
-            }) {
-                return invalid("invalid_person_filter");
-            }
+        let has_model_filters = [
+            "harness", "discover", "refresh", "query", "model", "account", "effort", "scene",
+        ]
+        .iter()
+        .any(|k| self.args.get(k).is_some_and(|v| !v.is_null()));
+        if has_model_filters && !models_view {
+            return invalid("invalid_chat_view_filter");
         }
-        if let Some(list) = self.args.get("people").filter(|v| !v.is_null()) {
-            let Some(arr) = list.as_array() else {
-                return invalid("invalid_person_filter");
-            };
-            if arr.is_empty()
-                || arr.len() > 24
-                || arr.iter().any(|v| {
-                    v.as_str().is_none_or(|s| {
-                        s.trim().is_empty() || s.len() > 128 || s.chars().any(people::unsafe_char)
+        if self.args.get("role").is_some_and(|v| !v.is_null())
+            && !matches!(topic, "people" | "staff_config" | "models")
+        {
+            return invalid("invalid_chat_view_filter");
+        }
+        if models_view {
+            models_view::validate_args(self.args)?;
+        } else {
+            if let Some(p) = self.args.get("person").filter(|v| !v.is_null()) {
+                if p.as_str().is_none_or(|s| {
+                    s.trim().is_empty() || s.len() > 128 || s.chars().any(people::unsafe_char)
+                }) {
+                    return invalid("invalid_person_filter");
+                }
+            }
+            if let Some(list) = self.args.get("people").filter(|v| !v.is_null()) {
+                let Some(arr) = list.as_array() else {
+                    return invalid("invalid_person_filter");
+                };
+                if arr.is_empty()
+                    || arr.len() > 24
+                    || arr.iter().any(|v| {
+                        v.as_str().is_none_or(|s| {
+                            s.trim().is_empty()
+                                || s.len() > 128
+                                || s.chars().any(people::unsafe_char)
+                        })
                     })
-                })
-            {
-                return invalid("invalid_person_filter");
+                {
+                    return invalid("invalid_person_filter");
+                }
             }
-        }
-        if let Some(role) = self.args.get("role").filter(|v| !v.is_null()) {
-            if !matches!(
-                role.as_str(),
-                Some("leader" | "member" | "secretary" | "manager" | "person")
-            ) {
-                return invalid("invalid_role_filter");
+            if let Some(role) = self.args.get("role").filter(|v| !v.is_null()) {
+                if !matches!(
+                    role.as_str(),
+                    Some("leader" | "member" | "secretary" | "manager" | "person")
+                ) {
+                    return invalid("invalid_role_filter");
+                }
             }
         }
         if self.args.get("project").is_some_and(|v| {
@@ -186,7 +218,7 @@ impl Call<'_> {
         }
         let resource = if let Some(scope) = granted {
             scope.clone()
-        } else if global || (staff_config && self.args.get("project").is_none()) {
+        } else if global || ((staff_config || models_view) && self.args.get("project").is_none()) {
             if global && self.args.get("project").is_some() {
                 return invalid("invalid_project_reference");
             }
@@ -227,10 +259,13 @@ impl Call<'_> {
         };
         self.can_read(&resource)?;
         if granted.is_none() {
+            let allow_reuse = !(models_view && self.args["refresh"] == true);
             match self.allowed(&resource)? {
                 Some(true) => {
-                    if let Some(reused) = self.reuse_in_turn(&resource)? {
-                        return self.record(&resource, reused);
+                    if allow_reuse {
+                        if let Some(reused) = self.reuse_in_turn(&resource)? {
+                            return self.record(&resource, reused);
+                        }
                     }
                 }
                 Some(false) => {
@@ -240,8 +275,10 @@ impl Call<'_> {
                     )
                 }
                 None if self.secretary() && secretary_direct_view(topic) => {
-                    if let Some(reused) = self.reuse_in_turn(&resource)? {
-                        return self.record(&resource, reused);
+                    if allow_reuse {
+                        if let Some(reused) = self.reuse_in_turn(&resource)? {
+                            return self.record(&resource, reused);
+                        }
                     }
                 }
                 None => {
@@ -256,6 +293,12 @@ impl Call<'_> {
         }
         let mut result = if staff_config {
             self.staff_config(&resource, platform)?
+        } else if models_view {
+            let out = self.models_view(&resource, platform)?;
+            if out.get("model_discovery").is_some() {
+                return Ok(out);
+            }
+            out
         } else if global {
             self.directory(topic, platform)?
         } else {
@@ -383,52 +426,6 @@ impl Call<'_> {
             "projects" => {
                 let (ver, items) = projects_directory(self.db)?;
                 let mut result = json!({"version":ver,"items":items,"total":items.len()});
-                paginate(&mut result, "items", &self.args["cursor"])?;
-                Ok(result)
-            }
-            "models" => {
-                let ver = models::version(self.db)?;
-                let items: Vec<Value> = models::list(self.db, ver)?["profiles"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter(|p| p["disabled"] != true)
-                    .map(|p| {
-                        json!({
-                            "profile": p["profile_id"],
-                            "revision": p["revision"],
-                            "name": p["name"],
-                            "harness": p["harness"],
-                            "model": p["model"],
-                            "effort": p["effort"],
-                            "account": account_alias(platform, &p["source_ref"]),
-                        })
-                    })
-                    .collect();
-                let sources: Vec<Value> = platform["sources"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .map(|s| {
-                        json!({
-                            "alias": s["alias"],
-                            "harness": s["harness"],
-                            "available": s["available"],
-                            "source_id": s["source_ref"]["source_id"],
-                            "revision": s["source_ref"]["revision"],
-                            "kind": s["source_ref"]["kind"],
-                        })
-                    })
-                    .collect();
-                let empty_catalog = items.is_empty();
-                let mut result = json!({
-                    "version": ver,
-                    "installed_harnesses": platform["installed"],
-                    "sources": sources,
-                    "empty_catalog": empty_catalog,
-                    "items": items,
-                    "total": items.len(),
-                });
                 paginate(&mut result, "items", &self.args["cursor"])?;
                 Ok(result)
             }
@@ -794,6 +791,19 @@ impl Call<'_> {
                 }
             }
             candidates.sort_by_key(|p| p["availability"] != "idle");
+            let cap_diag = |rows: &[Value], max_bytes: usize| -> Vec<Value> {
+                let mut out = Vec::new();
+                let mut used = 0usize;
+                for item in rows.iter().take(16) {
+                    let sz = item.to_string().len() + 2;
+                    if !out.is_empty() && used + sz > max_bytes {
+                        break;
+                    }
+                    used += sz;
+                    out.push(item.clone());
+                }
+                out
+            };
             let mut result = json!({
                 "project": project,
                 "project_status": p.status,
@@ -802,8 +812,10 @@ impl Call<'_> {
                 "topic": topic,
                 "people": candidates,
                 "total": candidates.len(),
-                "already_on_team": already_on_team.iter().take(48).cloned().collect::<Vec<_>>(),
-                "ineligible": ineligible.iter().take(48).cloned().collect::<Vec<_>>(),
+                "already_on_team": cap_diag(&already_on_team, 2048),
+                "already_on_team_total": already_on_team.len(),
+                "ineligible": cap_diag(&ineligible, 2048),
+                "ineligible_total": ineligible.len(),
             });
             paginate(&mut result, "people", &self.args["cursor"])?;
             return Ok(result);
@@ -1188,12 +1200,13 @@ fn people_directory_version(
     } else {
         0
     };
+    let catalog_ver = models::version(db)?;
     let group_entries: Vec<(&str, &str, &[String])> = groups
         .iter()
         .map(|((agent, uid), names)| (agent.as_str(), uid.as_str(), names.as_slice()))
         .collect();
     Ok(sha256_hex(
-        &json!([snap_obs, profile_seq, group_entries]).to_string(),
+        &json!([snap_obs, profile_seq, catalog_ver, group_entries]).to_string(),
     ))
 }
 
@@ -1220,7 +1233,9 @@ pub(super) fn fresh(db: &Connection, resource: &Value, result: &Value) -> Result
             )?;
             Ok(result["version"] == ver)
         }
-        "models" => Ok(result["version"] == json!(models::version(db)?)),
+        // Models combines DB catalog with filesystem-backed sources/harnesses and
+        // live discovery (which has its own 60s cache), so always re-read fresh.
+        "models" => Ok(false),
         "projects" => Ok(result["version"] == json!(projects_directory(db)?.0)),
         "coordination" => {
             let snap = director::coordination::owner::snapshot(db)?;

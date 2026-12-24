@@ -336,6 +336,43 @@ impl ControlPlaneHandle {
         }
     }
 
+    async fn run_chat_model_discovery(&self, plan: &Value) -> Value {
+        let targets = plan["targets"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let futs = targets.iter().take(8).map(|target| {
+            let cp = self.clone();
+            let target = target.clone();
+            async move {
+                if let Some(reason) = target["unavailable"].as_str() {
+                    return json!({
+                        "alias": target["alias"],
+                        "harness": target["harness"],
+                        "source_ref": target["source_ref"],
+                        "error": reason,
+                    });
+                }
+                match crate::orchestrator::discovery::discover(&cp, target["request"].clone()).await
+                {
+                    Ok(resp) => json!({
+                        "alias": target["alias"],
+                        "harness": target["harness"],
+                        "source_ref": target["source_ref"],
+                        "response": resp,
+                    }),
+                    Err(e) => json!({
+                        "alias": target["alias"],
+                        "harness": target["harness"],
+                        "source_ref": target["source_ref"],
+                        "error": e.code(),
+                    }),
+                }
+            }
+        });
+        Value::Array(futures_util::future::join_all(futs).await)
+    }
+
     // This exchange is internal. Never return a path, manifest or file
     // diagnostic to the host, even if the inspection races the session.
     pub(super) async fn personal_tool_call(
@@ -344,6 +381,20 @@ impl ControlPlaneHandle {
         mut request: Value,
     ) -> Result<Value, ControlError> {
         let mut answer = self.secretary_store(request.clone()).await?;
+        if let Some(plan) = answer.get("model_discovery").cloned() {
+            // Read-only host discovery runs strictly outside SQLite transactions
+            // and lifecycle locks. Re-verify sources, identity and project on return.
+            let discovered = self.run_chat_model_discovery(&plan).await;
+            if !self.services.live(token) {
+                return Err(invalid("service_interrupted"));
+            }
+            request["platform"] = self.plan_platform().await;
+            request["platform"]["discovery"] = discovered;
+            answer = self.secretary_store(request.clone()).await?;
+            if answer.get("model_discovery").is_some() {
+                return Err(invalid("discovery_changed"));
+            }
+        }
         if let Some(local) = answer.get("local_inspection") {
             let _guard = if local["operation"] == "delivery_review" {
                 None

@@ -3246,4 +3246,286 @@ mod tests {
         let dup = align_displayed_people(&homonyms, "Alex 和 Alex 都在");
         assert!(dup.iter().all(|r| r["ambiguous_order"] == true));
     }
+
+    #[test]
+    fn secretary_models_discovery_matching_and_uncertainty() {
+        let mut s = store();
+        team(&mut s, "alpha");
+        let db = &s.db;
+        let actor = secretary_id(db).unwrap();
+        let key = "m59-discovery";
+        begin(db, &message(db, key)).unwrap();
+        launch(db, key).unwrap();
+
+        let src_a = json!({"kind":"pi","source_id":"src-a","revision":1});
+        let src_b = json!({"kind":"pi","source_id":"src-b","revision":1});
+        let platform_one = json!({
+            "installed": ["pi"],
+            "sources": [
+                {"alias": "pi-primary", "harness": "pi", "available": true, "source_ref": src_a}
+            ]
+        });
+
+        // 1. Empty catalog: pass 1 asks for async discovery without recording a call yet.
+        let plan = requests::tool(
+            db,
+            &json!({
+                "request_id": key,
+                "actor": actor,
+                "tool": "chat_lookup",
+                "args": {"view": "models", "harness": "pi", "query": "GLM5.3 Flash"},
+                "platform": platform_one,
+            }),
+        )
+        .unwrap();
+        assert!(plan["model_discovery"]["targets"].is_array());
+        assert_eq!(plan["model_discovery"]["targets"][0]["alias"], "pi-primary");
+
+        // Pass 2 with complete discovery containing 3 Pi models including fixture/glm-5.3-flash.
+        let pi_models = json!([
+            {"provider":"fixture","id":"glm-5.3-flash","display_name":"glm-5.3-flash","selection":"fixture/glm-5.3-flash","current":false,"effort":{"kind":"parameter","levels":["low","medium"]}},
+            {"provider":"fixture","id":"glm-5.3","display_name":"glm-5.3","selection":"fixture/glm-5.3","current":false,"effort":{"kind":"parameter","levels":["low","high"]}},
+            {"provider":"fixture","id":"glm-5.4","display_name":"glm-5.4","selection":"fixture/glm-5.4","current":true,"effort":{"kind":"parameter","levels":["low","high"]}}
+        ]);
+        let mut p_discovered = platform_one.clone();
+        p_discovered["discovery"] = json!([{
+            "alias": "pi-primary",
+            "harness": "pi",
+            "source_ref": src_a,
+            "response": {
+                "harness": "pi",
+                "host_version": "1.10.0",
+                "scope": "complete",
+                "truncated": false,
+                "reason": null,
+                "observed_ms": now_ms(),
+                "verified_ms": null,
+                "models": pi_models,
+            }
+        }]);
+        for q in [
+            "GLM5.3 Flash",
+            "GLM-5.3-Flash",
+            "glm-5.3-flash",
+            "fixture/glm-5.3-flash",
+        ] {
+            let res = requests::tool(
+                db,
+                &json!({
+                    "request_id": key,
+                    "actor": actor,
+                    "tool": "chat_lookup",
+                    "args": {"view": "models", "harness": "pi", "query": q},
+                    "platform": p_discovered,
+                }),
+            )
+            .unwrap();
+            assert_eq!(res["state"], "verified", "{q}: {res}");
+            assert_eq!(res["empty_catalog"], true);
+            assert!(res["verified_ms"].is_null());
+            assert_eq!(
+                res["match_result"]["match_state"], "unique_match",
+                "{q}: {res}"
+            );
+            assert_eq!(
+                res["match_result"]["unique"]["selection"],
+                "fixture/glm-5.3-flash"
+            );
+            assert!(res["match_result"]["unique"]["candidate_ref"]
+                .as_str()
+                .is_some_and(|s| s.starts_with("cand-")));
+            assert!(res["appointments_in_use"]
+                .as_array()
+                .is_some_and(|a| !a.is_empty()));
+        }
+
+        // Counter-examples: glm-5.3 matches ONLY glm-5.3; glm-5.4 matches ONLY glm-5.4; missing effort rejected.
+        let m53 = requests::tool(
+            db,
+            &json!({
+                "request_id": key,
+                "actor": actor,
+                "tool": "chat_lookup",
+                "args": {"view": "models", "harness": "pi", "query": "glm-5.3"},
+                "platform": p_discovered,
+            }),
+        )
+        .unwrap();
+        assert_eq!(m53["match_result"]["match_state"], "unique_match");
+        assert_eq!(
+            m53["match_result"]["unique"]["selection"],
+            "fixture/glm-5.3"
+        );
+
+        let bad_effort = requests::tool(
+            db,
+            &json!({
+                "request_id": key,
+                "actor": actor,
+                "tool": "chat_lookup",
+                "args": {"view": "models", "harness": "pi", "query": "GLM5.3 Flash", "effort": "high"},
+                "platform": p_discovered,
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            bad_effort["match_result"]["match_state"],
+            "effort_unsupported"
+        );
+        assert!(bad_effort["match_result"]["unique"].is_null());
+
+        // 2. Truncated or timed-out discovery MUST NEVER claim unique_match or no_match!
+        let mut p_trunc = platform_one.clone();
+        p_trunc["discovery"] = json!([{
+            "alias": "pi-primary",
+            "harness": "pi",
+            "source_ref": src_a,
+            "response": {
+                "harness": "pi",
+                "scope": "partial",
+                "truncated": true,
+                "reason": "discovery_truncated",
+                "observed_ms": now_ms(),
+                "verified_ms": null,
+                "models": pi_models,
+            }
+        }]);
+        let trunc_res = requests::tool(
+            db,
+            &json!({
+                "request_id": key,
+                "actor": actor,
+                "tool": "chat_lookup",
+                "args": {"view": "models", "harness": "pi", "query": "GLM5.3 Flash", "refresh": true},
+                "platform": p_trunc,
+            }),
+        )
+        .unwrap();
+        assert_eq!(trunc_res["incomplete"], true);
+        assert_eq!(
+            trunc_res["match_result"]["match_state"],
+            "uncertain_incomplete_discovery"
+        );
+        assert!(trunc_res["match_result"]["unique"].is_null());
+
+        // 3. Multi-source ambiguity when two available Pi sources both offer the same model.
+        let p_two = json!({
+            "installed": ["pi"],
+            "sources": [
+                {"alias": "pi-a", "harness": "pi", "available": true, "source_ref": src_a},
+                {"alias": "pi-b", "harness": "pi", "available": true, "source_ref": src_b},
+            ],
+            "discovery": [
+                {"alias": "pi-a", "harness": "pi", "source_ref": src_a, "response": {"harness":"pi","scope":"complete","truncated":false,"reason":null,"observed_ms":now_ms(),"verified_ms":null,"models":pi_models}},
+                {"alias": "pi-b", "harness": "pi", "source_ref": src_b, "response": {"harness":"pi","scope":"complete","truncated":false,"reason":null,"observed_ms":now_ms(),"verified_ms":null,"models":pi_models}},
+            ]
+        });
+        let ambig = requests::tool(
+            db,
+            &json!({
+                "request_id": key,
+                "actor": actor,
+                "tool": "chat_lookup",
+                "args": {"view": "models", "harness": "pi", "query": "GLM5.3 Flash", "refresh": true},
+                "platform": p_two,
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            ambig["match_result"]["match_state"],
+            "ambiguous_multiple_sources"
+        );
+        assert!(ambig["match_result"]["unique"].is_null());
+
+        // Explicit missing account never silently falls back to another source!
+        let missing_acc_plan = requests::tool(
+            db,
+            &json!({
+                "request_id": key,
+                "actor": actor,
+                "tool": "chat_lookup",
+                "args": {"view": "models", "harness": "pi", "account": "no-such-acct", "query": "GLM5.3 Flash"},
+                "platform": platform_one,
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            missing_acc_plan["model_discovery"]["targets"][0]["unavailable"],
+            "model_source_unavailable"
+        );
+
+        // 4. Stale/disappeared source on pass 2 is rejected as model_source_unavailable.
+        let p_gone = json!({
+            "installed": ["pi"],
+            "sources": [],
+            "discovery": [{
+                "alias": "pi-primary",
+                "harness": "pi",
+                "source_ref": src_a,
+                "response": {"harness":"pi","scope":"complete","truncated":false,"reason":null,"observed_ms":now_ms(),"verified_ms":null,"models":pi_models}
+            }]
+        });
+        let gone_res = requests::tool(
+            db,
+            &json!({
+                "request_id": key,
+                "actor": actor,
+                "tool": "chat_lookup",
+                "args": {"view": "models", "harness": "pi", "query": "GLM5.3 Flash", "refresh": true},
+                "platform": p_gone,
+            }),
+        )
+        .unwrap();
+        assert_eq!(gone_res["incomplete"], true);
+        assert_eq!(
+            gone_res["match_result"]["match_state"],
+            "uncertain_incomplete_discovery"
+        );
+
+        // 5. Scene unsupported (agy_snapshot_requires_gemini).
+        let p_scene = json!({
+            "installed": ["agy"],
+            "sources": [],
+            "discovery": [{
+                "alias": "host login",
+                "harness": "agy",
+                "source_ref": Value::Null,
+                "response": {"harness":"agy","scope":"unsupported","truncated":false,"reason":"agy_snapshot_requires_gemini","observed_ms":now_ms(),"verified_ms":null,"models":[]}
+            }]
+        });
+        let scene_res = requests::tool(
+            db,
+            &json!({
+                "request_id": key,
+                "actor": actor,
+                "tool": "chat_lookup",
+                "args": {"view": "models", "harness": "agy", "scene": "snapshot", "query": "gemini-3.1-pro"},
+                "platform": p_scene,
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            scene_res["match_result"]["match_state"],
+            "scene_unsupported"
+        );
+
+        // 6. Ordinary team member cannot use models discovery.
+        let model_v = models::version(db).unwrap();
+        models::write_model(db,&json!({"action":"create","version":model_v,"profile_id":"chat","name":"Chat","harness":"pi","model":"fixture/bench","request_id":"m59-chat"})).unwrap();
+        profile::bind(db,&json!({"action":"personal.bind","scope":"default","version":0,"binding":{"profile_id":"chat","revision":1},"request_id":"m59-org"})).unwrap();
+        let to = json!(address::person(db, "8382").unwrap().address);
+        let fp = list(db, &json!({"to": to})).unwrap()["model"]["fingerprint"].clone();
+        let member_req = json!({"action":"personal.send","to":to,"text":"models","request_id":"nonsec-models","fingerprint":fp});
+        begin(db, &member_req).unwrap();
+        launch(db, "nonsec-models").unwrap();
+        assert_eq!(
+            requests::tool(
+                db,
+                &json!({"request_id":"nonsec-models","actor":"8382","tool":"chat_lookup","args":{"view":"models","discover":true}})
+            )
+            .unwrap_err()
+            .code(),
+            "outside_appointment"
+        );
+    }
 }
